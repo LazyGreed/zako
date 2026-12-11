@@ -307,13 +307,19 @@ __global__ void k_moe_dn_lamq_sm86(
     const int rel_wi = (lane * 24) >> 5;
     const int off3   = (lane * 24) & 31;
 
-    for (int rr = 0; rr < rows_per_warp; ++rr) {
-        const int r = row_base + rr;
-        const uint32_t* row_u32 = codes + (size_t)r * wpr;
-        float acc = 0.0f;
-        if (dn_k == 3) {
-            uint32_t w_a = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
-            uint32_t w_b = (lane < 24) ? __ldg(row_u32 + 24 + lane) : 0u;
+    if (dn_k == 3) {
+        const uint32_t* r0_u32 = codes + (size_t)row_base * 48;
+        uint32_t w_a = (rows_per_warp > 0 && lane < 25) ? __ldg(r0_u32 + lane) : 0u;
+        uint32_t w_b = (rows_per_warp > 0 && lane < 24) ? __ldg(r0_u32 + 24 + lane) : 0u;
+        for (int rr = 0; rr < rows_per_warp; ++rr) {
+            const int r = row_base + rr;
+            uint32_t w_a_nxt = 0u, w_b_nxt = 0u;
+            if (rr + 1 < rows_per_warp) {
+                const uint32_t* rn_u32 = codes + (size_t)(r + 1) * 48;
+                if (lane < 25) w_a_nxt = __ldg(rn_u32 + lane);
+                if (lane < 24) w_b_nxt = __ldg(rn_u32 + 24 + lane);
+            }
+            float acc = 0.0f;
             {
                 uint32_t w0 = __shfl_sync(0xFFFFFFFFu, w_a, rel_wi);
                 uint32_t w1 = __shfl_sync(0xFFFFFFFFu, w_a, rel_wi + 1);
@@ -330,9 +336,24 @@ __global__ void k_moe_dn_lamq_sm86(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc = fmaf(s_lut[(bits >> (j * 3)) & 4095u], xrev[p + j], acc);
             }
-        } else {
-            uint32_t w_a = __ldg(row_u32 + lane);
-            uint32_t w_b = __ldg(row_u32 + 32 + lane);
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+            if (lane == 0) y_dst[r] = acc * __half2float(scales[r]);
+            w_a = w_a_nxt; w_b = w_b_nxt;
+        }
+    } else {
+        const uint32_t* r0_u32 = codes + (size_t)row_base * 64;
+        uint32_t w_a = (rows_per_warp > 0) ? __ldg(r0_u32 + lane) : 0u;
+        uint32_t w_b = (rows_per_warp > 0) ? __ldg(r0_u32 + 32 + lane) : 0u;
+        for (int rr = 0; rr < rows_per_warp; ++rr) {
+            const int r = row_base + rr;
+            uint32_t w_a_nxt = 0u, w_b_nxt = 0u;
+            if (rr + 1 < rows_per_warp) {
+                const uint32_t* rn_u32 = codes + (size_t)(r + 1) * 64;
+                w_a_nxt = __ldg(rn_u32 + lane);
+                w_b_nxt = __ldg(rn_u32 + 32 + lane);
+            }
+            float acc = 0.0f;
             {
                 uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_a, 1);
                 uint32_t b0 = __shfl_sync(0xFFFFFFFFu, w_b, 0);
@@ -350,13 +371,10 @@ __global__ void k_moe_dn_lamq_sm86(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc = fmaf(s_lut[(w01 >> (j * 4)) & 4095u], xrev[p + j], acc);
             }
-        }
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
-        }
-        if (lane == 0) {
-            y_dst[r] = acc * __half2float(scales[r]);
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+            if (lane == 0) y_dst[r] = acc * __half2float(scales[r]);
+            w_a = w_a_nxt; w_b = w_b_nxt;
         }
     }
 }
@@ -527,7 +545,8 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
                 for (int blk = 0; blk < 256; blk += 32) {
                     uint32_t w_nxt = (blk + 32 < 256) ? __ldg(row_u32 + blk + 32 + lane) : 0u;
                     uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_cur, 1);
-                    if (lane == 31) w1 = (blk + 32 < 256) ? __ldg(row_u32 + blk + 32) : 0u;
+                    uint32_t nxt0 = __shfl_sync(0xFFFFFFFFu, w_nxt, 0);
+                    if (lane == 31) w1 = nxt0;
                     uint64_t w01 = (uint64_t)w_cur | ((uint64_t)w1 << 32);
                     float wv[8];
                     #pragma unroll
