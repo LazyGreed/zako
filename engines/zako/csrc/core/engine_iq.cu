@@ -329,6 +329,7 @@ struct Qwen4IQEngine {
     cudaStream_t exp_copy_stream = nullptr;
     cudaEvent_t  ev_stage_done   = nullptr;
     cudaEvent_t  ev_moe_done     = nullptr;
+    cudaEvent_t  ev_sh_done      = nullptr;
     cudaEvent_t  ev_pf_h2d_done[2]{};
     bool use_async_pf_stage      = true;
     bool use_dynamic_residency   = true;
@@ -873,6 +874,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamCreateWithFlags(&exp_copy_stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_done, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_done, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_sh_done, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_h2d_done[0], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_h2d_done[1], cudaEventDisableTiming));
         // Wave 117: keep use_async_pf_stage enabled for max_slots > 1 (+2.19x multi-slot prefill + idle-slab decode cache!)
@@ -3405,7 +3407,7 @@ struct Qwen4IQEngine {
     }
 
     void run_layer_shared_expert_canonical(
-        int l, int B, bool exact_path, bool need_dense_q8)
+        int l, int B, bool exact_path, bool need_dense_q8, bool include_lamq_pre = true)
     {
         const auto& lw = layers[l];
         // Shared Expert (Q8_0) + Shared Gate (F32)
@@ -3430,7 +3432,7 @@ struct Qwen4IQEngine {
         k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, stream>>>(d_sh_g, d_sh_u, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr);
         matmul_iq(lw.moe_sh_d, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr, d_sh_out, B, false, false, exact_path);
 
-        if (use_lamq && B <= LAMQ_CHUNK_B) {
+        if (include_lamq_pre && use_lamq && B <= LAMQ_CHUNK_B) {
             k_lamq_rht_in_2048_rev<<<B, 256, 0, stream>>>(
                 d_mixed, d_lamq_gu_s_in + (size_t)l * HIDDEN_SIZE, d_lamq_xr_gu, B);
             if (B > 1) {
@@ -3784,9 +3786,12 @@ struct Qwen4IQEngine {
                 int mb = lg_mb;
                 int gm = mb * 2 + (use_sparse ? 1 : 0);
                 CUDA_CHECK(cudaGraphLaunch(g_l_pre[gm][l], stream));
+                CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
+                // Wave 6: Overlap VRAM Shared Expert on exp_copy_stream concurrently with PCIe-bound Routed MoE!
+                CUDA_CHECK(cudaStreamWaitEvent(exp_copy_stream, ev_stage_done, 0));
+                CUDA_CHECK(cudaGraphLaunch(g_l_lamq_sh[mb][l], exp_copy_stream));
+                CUDA_CHECK(cudaEventRecord(ev_sh_done, exp_copy_stream));
                 if (exp_direct_fd >= 0) {
-                    CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
-                    CUDA_CHECK(cudaGraphLaunch(g_l_lamq_sh[mb][l], stream));
                     CUDA_CHECK(cudaEventSynchronize(ev_stage_done));
                     uint32_t* lhist  = h_exp_hist.data()  + (size_t)l * NUM_EXPERTS;
                     uint32_t* lshort = h_exp_short.data() + (size_t)l * NUM_EXPERTS;
@@ -3865,9 +3870,9 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaGraphLaunch(g_l_moe[mb][l], stream));
                     }
                 } else {
-                    CUDA_CHECK(cudaGraphLaunch(g_l_lamq_sh[mb][l], stream));
                     CUDA_CHECK(cudaGraphLaunch(g_l_moe[mb][l], stream));
                 }
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ev_sh_done, 0));
             } else if (do_cpu_cold_lg) {
                 do_cpu_cold = true;
                 int mb = lg_mb;
@@ -4730,11 +4735,11 @@ struct Qwen4IQEngine {
                         g_l_pre[mb * 2 + 1][l] = g_l_pre[mb * 2 + 0][l];
                     }
                     g_l_lamq_sh[mb][l] = cap([&, l, bsz]() {
-                        run_layer_shared_expert_canonical(l, bsz, true, true);
+                        run_layer_shared_expert_canonical(l, bsz, true, true, false);
                     });
                     g_l_moe[mb][l] = cap([&, l, bsz]() {
                         bool dummy_busy = false;
-                        run_layer_routed_moe_canonical(l, bsz, true, true, true, false, dummy_busy, true);
+                        run_layer_routed_moe_canonical(l, bsz, true, true, true, false, dummy_busy, false);
                     });
                 }
             }
