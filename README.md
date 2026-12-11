@@ -2,7 +2,7 @@
 
 **Native C++17/CUDA inference engine for Qwen4-35B-A3B on consumer Ampere (`sm_86`) and Blackwell (`sm_120a`) GPUs.**
 
-`zako` runs Qwen4-35B-A3B without PyTorch or `llama.cpp`, enforcing hard per-GPU memory and thread budgets in code (`engines/zako/csrc/core/engine_contracts.hpp`). It supports `LookAtMyQuant-5.3-13.5GB` (`rtr3`/`rtr4`, 131K context), `LookAtMyQuant-14.7GB` (262K context), and `Cyber Q4_K_M` (131K context) with bit-exact greedy parity (`0-DIFF` between `NOSPEC` and `HYBRID` speculative decode).
+`zako` runs Qwen4-35B-A3B without PyTorch or `llama.cpp`, enforcing hard per-GPU memory and thread budgets in code (`engines/zako/csrc/core/engine_contracts.hpp`). It supports `LookAtMyQuant-5.3-13.5GB` (`rtr3`/`rtr4`, 131K context), `LookAtMyQuant-14.7GB` (131K–262K context), and `Cyber Q4_K_M` (131K context) with bit-exact greedy parity (`0-DIFF` between `NOSPEC` and `HYBRID` speculative decode).
 
 - [Architecture](docs/01-architecture.md)
 - [Ampere `sm_86` Research Note (RTX 3050 6 GB)](docs/02-ampere-sm86-research.md)
@@ -17,18 +17,17 @@ All measurements below enforce the runtime hardware contracts (`rtx3050-6gb`: `<
 | GPU | Backend / Model | Regime | Throughput | Prefill | Peak VRAM | Peak RSS | Parity |
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
 | **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | Short-ctx (`max_new=2048`) | **338.9 tok/s** wall (**363.9** `B=128` steady-state) | — | `4.91 GiB` | `9,980 MiB` | `256/256` 0-DIFF |
-| **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | Short-ctx (`max_new=512`) | **288.7 tok/s** def · **275.9** coding | — | `4.91 GiB` | `9,995 MiB` | `256/256` 0-DIFF |
-| **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | **131K** (`ctx=130,560`, `max_new=512`) | **115.8 tok/s** wall (**227.0** `B=64`, **168.4** `B=128`) | **634.5 tok/s** (`205.8s`) | `4.90 GiB` | `9,944 MiB` | `64/64` 0-DIFF (8K/32K) |
-| **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | `NOSPEC` autoregressive | **27.0 tok/s** short · **22.3** at 8K · **21.0** at 32K | **657.7 tok/s** (8K) | `4.90 GiB` | `9,980 MiB` | Baseline |
-| **RTX 5070 Ti 16 GB** (`sm_120a`) | `zako-lamq14` / LAMQ-14.7GB (262K) | `HYBRID` (`T=128`, `def 512`) | **575.4 tok/s** peak (**567.2–575.4**) | — | `10,042 MiB` (`61.6%`) | `5.90 GiB` | `512/512` 0-DIFF |
-| **RTX 5070 Ti 16 GB** (`sm_120a`) | `zako-lamq14` / LAMQ-14.7GB (262K) | `NOSPEC` autoregressive | **97.73 tok/s** pure (**93.50** wall) | **905.7 tok/s** (256K) | `10,042 MiB` (`61.6%`) | `5.90 GiB` | `512/512` 0-DIFF |
+| **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | **131K** (`ctx=130,560`, `max_new=512`) | **147.2 tok/s** wall (**176.0** `B=128` @ `458.3 ms`) | **777.8 tok/s** (`167.9s`) | `4.90 GiB` | `9,988 MiB` | `64/64` 0-DIFF (8K/32K) |
+| **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | `8K` / `32K` (`hybrid-both`) | **34.9–36.4 tok/s** `HYBRID` · **21.2–21.9** `NOSPEC` | **802.2 tok/s** (8K) · **802.1** (32K) | `4.90 GiB` | `9,988 MiB` | `64/64` 0-DIFF |
+| **RTX 5070 Ti 16 GB** (`sm_120a`) | `zako-lamq14` / LAMQ-14.7GB (131K) | **131K `HYBRID`** (`DEF4096` / `DEF16384`) | **711.98 tok/s** (`DEF4096`) · **549.22** (`DEF16384`) | **1,923.6 tok/s** (130K, `67.58s`) | `10,042 MiB` (`61.6%`) | `7.36 GiB` | `512/512` 0-DIFF |
+| **RTX 5070 Ti 16 GB** (`sm_120a`) | `zako-lamq14` / LAMQ-14.7GB (2K/131K) | `HYBRID` `DEF512` · `NOSPEC` | **581.37 tok/s** (2K) · **504.34** (131K) · **56.73** `NOSPEC` @ 130K | **1,807.4 tok/s** (4K) | `10,042 MiB` (`61.6%`) | `7.36 GiB` | `512/512` 0-DIFF |
 
 ## System Overview
 
 ```text
 zako (CLI dispatcher, engines/zako/csrc/zako_main.cpp)
  ├── zako-core    [sm_86 & sm_120a]  Cyber Q4_K_M + LAMQ-5.3-13.5GB (rtr3/rtr4, DFlash2, Paged KV, Tier-4 O_DIRECT NVMe)
- └── zako-lamq14  [sm_120a only]     LAMQ-14.7GB standalone 262K safetensors-mmap engine
+ └── zako-lamq14  [sm_120a only]     LAMQ-14.7GB standalone 131K–262K safetensors-mmap engine
 ```
 
 Both GPUs share `engines/zako/csrc/core/`. `HardwareProfile::detect()` inspects total GPU VRAM at startup (overridable via `ZAKO_PROFILE=rtx3050|rtx5070ti`) and clamps thread count, host RAM, VRAM, and speculation latency priors before allocating memory.

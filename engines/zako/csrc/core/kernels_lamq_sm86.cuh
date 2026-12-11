@@ -382,11 +382,11 @@ __global__ void k_moe_dn_lamq_sm86(
 // 5. Fused DN output RHT (2048) + s_out + router weight -> d_moe_out [B * 8, 2048] (F32)
 // Grid: (B * 8), Block: (256)
 __global__ void k_moe_lamq_dn_out_rht(
-    const float* __restrict__ dn_y_rot,          // [B*8, 2048]
+    const float* dn_y_rot,                       // [B*8, 2048] (may alias d_moe_out in-place!)
     const int* __restrict__ topk_ids,            // [B*8]
     const float* __restrict__ topk_w,            // [B*8]
     const uint8_t* const* __restrict__ exp_ptrs, // [256]
-    float* __restrict__ d_moe_out,               // [B*8, 2048]
+    float* d_moe_out,                            // [B*8, 2048]
     int B
 ) {
     const int slot_idx = blockIdx.x;
@@ -425,7 +425,7 @@ __global__ void k_lamq_group_slots(
     int* __restrict__ num_groups      // [1]
 ) {
     const int e = threadIdx.x;
-    __shared__ int s_ids[4096];
+    __shared__ int s_ids[8192];
     __shared__ int s_ng;
     if (e == 0) s_ng = 0;
     for (int idx = e; idx < N; idx += 256) s_ids[idx] = topk_ids[idx];

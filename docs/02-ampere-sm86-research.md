@@ -1,12 +1,12 @@
 # Breaking the PCIe Wall on a 6 GB Laptop GPU (`sm_86`)
 
-*Empirical systems notes on running Qwen4-35B-A3B (`LookAtMyQuant-5.3-13.5GB`) at 338.9 tok/s short-context and 634.5 tok/s 131K prefill inside 4.90 GiB VRAM and 9.94 GiB host RAM on an RTX 3050 6 GB Laptop GPU.*
+*Empirical systems notes on running Qwen4-35B-A3B (`LookAtMyQuant-5.3-13.5GB`) at 338.9 tok/s short-context and 777.8 tok/s 131K prefill / 147.2 tok/s 131K decode inside 4.90 GiB VRAM and 9.99 GiB host RAM on an RTX 3050 6 GB Laptop GPU.*
 
 ## Abstract
 
 Running a 35B-parameter Mixture-of-Experts model on an NVIDIA RTX 3050 6 GB Laptop GPU (`sm_86`, 20 SMs, `5.69 GiB` usable VRAM, `168 GB/s` GDDR6, `~12.5 GB/s` PCIe Gen4 x8) paired with an Intel Core i5-12450HX (`8` pinned threads) is a bandwidth problem masquerading as a compute problem. Only `794 / 10,240` experts (`7.8%`) fit in VRAM; the remaining `92.2%` stream over PCIe or `O_DIRECT` NVMe.
 
-At `B = 1` autoregressive decode, PCIe bandwidth caps throughput at `27.0 tok/s`. By converting MoE verification into a single-pass, zero-stack TF32 Tensor Core sweep over `B = 128` speculative tokens (`c95756d`) and eliminating two latent long-context bugs plus four sparse-attention bottlenecks at 131,072 tokens (`da535e3`), we raised throughput from `27.0 tok/s` to **338.9 tok/s** wall (`363.9 tok/s` steady-state) at short context and **634.5 tok/s prefill / 115.8 tok/s decode** at `130,560` occupied tokens, with `0-DIFF` greedy parity.
+At `B = 1` autoregressive decode, PCIe bandwidth caps throughput at `27.0 tok/s`. By converting MoE verification into a single-pass, zero-stack TF32 Tensor Core sweep over `B = 128` speculative tokens (`c95756d`) and eliminating two latent long-context bugs plus four sparse-attention bottlenecks at 131,072 tokens (`da535e3`), we raised throughput from `27.0 tok/s` to **338.9 tok/s** wall (`363.9 tok/s` steady-state) at short context and **777.8 tok/s prefill / 147.2 tok/s decode** at `130,560` occupied tokens (`802.2 tok/s` at 8K/32K), with `0-DIFF` greedy parity.
 
 ---
 
@@ -35,7 +35,8 @@ If we verify `B = 128` tokens in one pass instead of two `B = 64` passes (or 128
 | 5 | `b64ff03` | Skip prefill staging on LAMQ verify, `k_tile = 16` grouped MoE | `191.7 tok/s` | `225.0 tok/s` (`B=64`) | — |
 | 6 | `e58b8a7` | Coalesced TF32 Tensor Core LAMQ MoE (1-pass `B <= 64`), `vt = 8`, `pl_win = 64` | `243.0 tok/s` | `312.2 tok/s` (`B=64`) | — |
 | 7+8 | `c95756d` | 1-pass `B = 128`, zero-stack TF32 `s_lut[4096]` + `#pragma unroll` epilogue (`-98 ms/step`), instant periodic ramp | **338.9 tok/s** (`def 2048`) | **363.9 tok/s** (`351.8 ms`) | `382.0 tok/s` (32K) |
-| 9 | `da535e3` | Fix QSA `<16>` & Tier-4 NVMe prefill parity bugs, 64-tok 1-pass scorer, FP16-TC verify, 1-pass `LAMQ_CHUNK_B = 512` | **338.9 tok/s** | **392.2 tok/s** (8K) · **355.7** (32K) | **634.5 tok/s** (`130.6K`) |
+| 9 | `da535e3` | Fix QSA `<16>` & Tier-4 NVMe prefill parity bugs, 64-tok 1-pass scorer, FP16-TC verify, 1-pass `LAMQ_CHUNK_B = 512` | **338.9 tok/s** | **392.2 tok/s** (8K) · **355.7** (32K) | `634.5 tok/s` (`130.6K`) |
+| **10** | *(HEAD)* | **1-pass `LAMQ_CHUNK_B = 1024` + `pf_chunk = 1024`, in-place `d_lamq_dn_y = d_moe_part8` (`-64 MiB` VRAM), enable FP16-TC + Chunk-64 WY GDN prefill on 6 GB, FP16-TC QSA for `B >= 8` verify, DMA-only `topk_ids` D2H (fixes OOB mirror & saves `92 MiB/chunk`)** | **338.9 tok/s** | **147.2 tok/s** wall (`130.6K`) · **176.0** (`B=128`, `458.3 ms`) | **777.8 tok/s** (`130.6K`, `167.9s`) · **802.2** (8K/32K) |
 
 ---
 
@@ -96,3 +97,21 @@ Four changes resolved both bottlenecks:
 | `8,192` | `388.2 tok/s` (`21.10s`) | **`657.7 tok/s`** (`12.46s`, `+69.4%`) | `172.1 tok/s` (`B=128`: `392.2`) | `64/64` 0-DIFF |
 | `32,768` | `382.0 tok/s` (`85.78s`) | **`653.7 tok/s`** (`50.13s`, `+71.1%`) | `128.8 tok/s` (`B=128`: `355.7`) | `64/64` 0-DIFF |
 | `130,560` | `~380 tok/s` (`~343s` est.) | **`634.5 tok/s`** (`205.78s`) | **`115.8 tok/s`** (`B=64`: `227.0`, `B=128`: `168.4`) | Matches 1K–32K |
+
+---
+
+## 6. Wave 10: Breaking 777 tok/s 131K Prefill & 147 tok/s 131K Decode
+
+Per-stage profiling (`BW_PROFILE_LAYERS=2`) on `B = 512` prefill (`780 ms/chunk`) and `B = 8 / 32 / 64` verify exposed five remaining bottlenecks on 6 GB `sm_86`:
+
+1. **`gpu_moe` took `442 ms` (`56.7%`) per 512-token chunk**, pinned at the `~13.6 GB/s` PCIe Gen4 x8 roofline. Doubling `LAMQ_CHUNK_B` and `pf_chunk` to **`1024`** (`s_ids[8192]` in `k_lamq_group_slots`, `<= 320 <= 512` sub-groups) halves the number of full-model PCIe expert sweeps across a 131K prompt.
+2. **In-place `d_lamq_dn_y = d_moe_part8` aliasing (`-64 MiB` VRAM at `C = 1024`):** `k_moe_lamq_dn_out_rht` already loads all 2,048 floats into `__shared__ float sm[2048]` before running the FWHT, so aliasing `d_lamq_dn_y` and `d_lamq_gu_y` directly onto `d_moe_part8` eliminates `64 MiB` of duplicate scratch.
+3. **Enabling FP16-TC (`d_pf_A_f16`) + Chunk-64 WY GDN prefill on 6 GB:** Previously gated on `>= 14 GiB` VRAM, leaving all 30 GDN layers in serial token-by-token recurrence (`206 ms/chunk`, `26.4%`) and dense prefill GEMMs in BF16-TC. Enabling both on 6 GB LAMQ fits inside the `64 MiB` saved by `d_lamq_dn_y` aliasing (`VRAM` stays pinned at **`4.90 GiB`**).
+4. **FP16-TC QSA attention for `B >= 8` verify (`n_splits = 1/2/4`):** Profiling showed `B = 32` scalar split-KV (`14.10 ms`) was slower than `B = 64` FP16-TC (`10.61 ms`). Extending `k_qsa_gqa8_f16tc_iq` down to `B = 8` cut `B = 8 / 32 / 64` verify latency across `8K–131K`.
+5. **DMA-only `topk_ids` D2H in `use_lamq`:** Caught via `compute-sanitizer --tool memcheck` — `k_mirror_cold_d2h` was writing `B > 16` rows into 16-token `h_cold_x_q8` / `h_cold_topk_w` buffers. Replacing it with `cudaMemcpyAsync(h_cold_topk_ids, d_topk_ids, ...)` on `exp_copy_stream` fixed the OOB write and eliminated `92 MiB/chunk` of unused D2H traffic.
+
+| Context | Wave 9 Prefill (`da535e3`) | Wave 10 Prefill | Wave 9 Decode (`HYBRID`) | Wave 10 Decode (`HYBRID`) | Peak VRAM / RSS | Parity |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `8,192` | `657.7 tok/s` (`12.46s`) | **`802.2 tok/s`** (`10.21s`, **`+22.0%`**) | `34.3 tok/s` (`B=64`: `320.4 ms`) | **`34.9–35.4 tok/s`** (`B=64`: `301.9 ms`) | `4.90 GiB` / `9,988 MiB` | `64/64` 0-DIFF |
+| `32,768` | `653.7 tok/s` (`50.13s`) | **`802.1 tok/s`** (`40.85s`, **`+22.7%`**) | `33.6 tok/s` (`B=8`: `116.7 ms`) | **`36.4 tok/s`** (`B=8`: `110.4 ms`) | `4.90 GiB` / `9,988 MiB` | `64/64` 0-DIFF |
+| `130,560` | `634.5 tok/s` (`205.78s`) | **`777.8 tok/s`** (`167.85s`, **`+22.6%`**) | `115.8 tok/s` (`B=128`: `490.6 ms`) | **`147.2 tok/s`** (`B=128`: **`458.3 ms`**, **`+27.1%`**) | `4.90 GiB` / `<= 10,000 MiB` | Matches 8K/32K |
