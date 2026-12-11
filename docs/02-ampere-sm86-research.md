@@ -115,3 +115,21 @@ Per-stage profiling (`BW_PROFILE_LAYERS=2`) on `B = 512` prefill (`780 ms/chunk`
 | `8,192` | `657.7 tok/s` (`12.46s`) | **`802.2 tok/s`** (`10.21s`, **`+22.0%`**) | `34.3 tok/s` (`B=64`: `320.4 ms`) | **`34.9–35.4 tok/s`** (`B=64`: `301.9 ms`) | `4.90 GiB` / `9,988 MiB` | `64/64` 0-DIFF |
 | `32,768` | `653.7 tok/s` (`50.13s`) | **`802.1 tok/s`** (`40.85s`, **`+22.7%`**) | `33.6 tok/s` (`B=8`: `116.7 ms`) | **`36.4 tok/s`** (`B=8`: `110.4 ms`) | `4.90 GiB` / `9,988 MiB` | `64/64` 0-DIFF |
 | `130,560` | `634.5 tok/s` (`205.78s`) | **`777.8 tok/s`** (`167.85s`, **`+22.6%`**) | `115.8 tok/s` (`B=128`: `490.6 ms`) | **`147.2 tok/s`** (`B=128`: **`458.3 ms`**, **`+27.1%`**) | `4.90 GiB` / `<= 10,000 MiB` | Matches 8K/32K |
+---
+
+## 7. Wave 11: Extreme `sm_86` Tuning for 128K Input + 32K Sustained (`163,840` Context)
+
+Extending `zako-core` from `131,072` to **`163,840` context** (`131,072` input + `32,768` sustained output) on 6 GB VRAM initially triggered two cliffs: `idx_batch` dropped `64 -> 16` above `32,768` groups (`4×` more QSA indexer sweeps) and scratch buffers squeezed resident VRAM experts down to `294 / 10,240`. Seven targeted `sm_86` kernel and memory-architecture optimizations eliminated both cliffs and pushed sustained `128K + 32K` decode past **322 tok/s**:
+
+1. **Unified Disjoint Phase Scratch Arena (`d_phase_arena`) + `d_pf_W_bf16` Tail Aliasing (`-48 MiB`):** Aliased the four non-overlapping layer phases (PLE, GDN + Chunk-64 WY, QSA + split-KV, and MoE `d_moe_part8` + LAMQ `xr_gu`/`xr_dn`) into one arena, keeping `d_ple_gvn` separate for verify commit. Tightened `d_q8_*` to `max(max_verify_T, 64)`, `d_df_q8_*` to `64`, and skipped `d_moe_inter_q8` on LAMQ.
+2. **Eliminated `d_gdn_qkvz_save[30]` (`-180 MiB` VRAM at `T=256`) + Bit-Exact BF16 `d_gdn_preconv[30]` (`-60 MiB`):** Verify now writes directly into arena `d_gdn_qkvz` while saving bit-exact BF16 pre-conv `qkv` in `d_gdn_preconv[30]`. Commit replays post-conv `qkv` and updates `d_gdn_conv_state[30]` in a single pass via `k_gdn_conv1d_silu_replay_iq`. Together with arena aliasing, resident VRAM experts jumped **`294 -> 452 / 10,240` (`+53.7%`, `527.0 MiB`)** even at `max_seq = 163,840` + `T = 256` (cutting Tier-4 NVMe cold experts to `3,346 / 10,240`).
+3. **`idx_batch = 64` up to 262K (`max_groups <= 65536`):** Keeps 64-token 1-pass `k_qsa_idx_score_s8tc_b64` active across the full `163,840` window (`4×` fewer `d_idx_k_grp` sweeps).
+4. **1-Pass `LAMQ_CHUNK_B = 2048` + `pf_chunk = 2048`:** Shrunk `k_lamq_group_slots` shared memory from `int s_ids[8192]` (32 KB) to `uint8_t s_ids[16384]` (16 KB), halving PCIe MoE sweeps again during 128K prefill (`777.8 -> 794.4 tok/s` even at `163,840` KV).
+5. **`T = 256` Speculative Verify Ladder (`PinnedStepIO[256]`):** Extends verbatim/periodic block verification from `T = 128` to `T = 256` on LAMQ, doubling sustained tokens-per-step across `131K -> 163.8K`.
+6. **Hardware `__funnelshift_r` + Register-Cached LAMQ Dequant (`k_moe_lamq_tf32_coal_sm86`):** Replaces 64-bit pair-construct+shift with Ampere `shf.r.wrap.b32` and hoists `s_w` words into registers before the `ks = 0..3` MMA loop.
+7. **Fused QSA Score Reduce + Online Softmax (`k_qsa_gqa8_f16tc_iq`):** Eliminates `sS[16][8]` shared memory and removes 1 `__syncthreads()` per 16-KV tile (`-128` barriers/token).
+
+| Benchmark (`max_seq = 163,840`, RTX 3050 6 GB) | Prefill | Decode (`HYBRID`) | VRAM Experts | Peak VRAM | Peak RSS | Parity / Tests |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`131,072` in + `32,752` out sustained** (`T=256`, `pf_chunk=2048`) | **`794.4 tok/s`** (`165.0s`) | **`322.8 tok/s`** (`avg_accept=237.4`, `101.5s`) | `452 / 10,240` (`527 MiB`) | `4.91 / 5.69 GiB` | `9,955.8 MiB` | `make test` PASS |
+| **`2,560` in + `64` out (`hybrid-both`)** | `688.7 tok/s` | `23.4 tok/s` (`NOSPEC` `18.9`) | `452 / 10,240` (`527 MiB`) | `4.91 / 5.69 GiB` | `9,972.5 MiB` | **`64/64` 0-DIFF** |

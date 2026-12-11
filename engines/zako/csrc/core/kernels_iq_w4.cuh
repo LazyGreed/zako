@@ -1689,7 +1689,6 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     __shared__ half  sK[16][264];
     __shared__ half  sV[16][264];
     __shared__ float sS_part[4][16][8];
-    __shared__ float sS[16][8];
     __shared__ half  sP[8][24];
     __shared__ float s_alpha[8];
     __shared__ float s_m[8];
@@ -1799,23 +1798,21 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
         sS_part[wid][gid    ][2*gth+0] = sc[0]; sS_part[wid][gid    ][2*gth+1] = sc[1];
         sS_part[wid][gid + 8][2*gth+0] = sc[2]; sS_part[wid][gid + 8][2*gth+1] = sc[3];
         __syncthreads();
-        {
-            int kv_r = tid >> 3, qh_l = tid & 7;
-            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
-            sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
-        }
-        __syncthreads();
-
         if (tid < 8) {
             int qh_l = tid;
+            float sv[16];
             float m_old = s_m[qh_l], m_new = m_old;
             #pragma unroll
-            for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
+            for (int k = 0; k < 16; ++k) {
+                float tot = (sS_part[0][k][qh_l] + sS_part[1][k][qh_l]) + (sS_part[2][k][qh_l] + sS_part[3][k][qh_l]);
+                sv[k] = (s_pos[k] >= 0) ? tot : -1e30f;
+                m_new = fmaxf(m_new, sv[k]);
+            }
             float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
             float l_add = 0.0f;
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
-                float p = (s_pos[k] >= 0) ? __expf(sS[k][qh_l] - m_new) : 0.0f;
+                float p = (s_pos[k] >= 0) ? __expf(sv[k] - m_new) : 0.0f;
                 sP[qh_l][k] = __float2half(p);
                 l_add += p;
             }
@@ -1864,18 +1861,44 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
 }
 
 // ============================================================================
+// 6b. Wave 11: Replay post-conv qkv from BF16 preconv_save into d_gdn_qkvz AND commit conv_state in-place!
+// Eliminates d_gdn_qkvz_save[30] completely (-180 MiB VRAM at T=256 -> +155 resident VRAM experts!)
+__global__ void __launch_bounds__(128) k_gdn_conv1d_silu_replay_iq(
+    const __nv_bfloat16* __restrict__ preconv_save, // [max_T, 8192] BF16
+    __nv_bfloat16* __restrict__ qkvz_out,           // [B, 12288] BF16 (writes cols 0..8191)
+    const float* __restrict__ conv_w,               // [8192, 4] F32
+    float* __restrict__ conv_state,                 // [3, 8192] F32 (updated in-place!)
+    int B
+) {
+    int c = blockIdx.x * 128 + threadIdx.x;
+    if (c >= GDN_QKV_DIM) return;
+    float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+    float h0 = conv_state[0 * GDN_QKV_DIM + c];
+    float h1 = conv_state[1 * GDN_QKV_DIM + c];
+    float h2 = conv_state[2 * GDN_QKV_DIM + c];
+    for (int b = 0; b < B; ++b) {
+        float x = __bfloat162float(preconv_save[(size_t)b * GDN_QKV_DIM + c]);
+        float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
+        qkvz_out[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+        h0 = h1; h1 = h2; h2 = x;
+    }
+    conv_state[0 * GDN_QKV_DIM + c] = h0;
+    conv_state[1 * GDN_QKV_DIM + c] = h1;
+    conv_state[2 * GDN_QKV_DIM + c] = h2;
+}
+
 // 6. Zero-Stack Arbitrary-Length GDN Conv1D Commit (acc_len = 1..64!)
 // ============================================================================
 __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
-    float* const* __restrict__ conv_states,   // [30] -> [3, 8192]
-    float* const* __restrict__ preconv_saves, // [30] -> [max_T, 8192]
+    float* const* __restrict__ conv_states,           // [30] -> [3, 8192]
+    __nv_bfloat16* const* __restrict__ preconv_saves, // [30] -> [max_T, 8192] BF16 (bit-exact!)
     int acc_len
 ) {
     int c  = blockIdx.x * 256 + threadIdx.x;
     int gi = blockIdx.y;
     if (c >= GDN_QKV_DIM) return;
     float* cs = conv_states[gi];
-    const float* ps = preconv_saves[gi];
+    const __nv_bfloat16* ps = preconv_saves[gi];
     float o0 = cs[0 * GDN_QKV_DIM + c];
     float o1 = cs[1 * GDN_QKV_DIM + c];
     float o2 = cs[2 * GDN_QKV_DIM + c];
@@ -1883,7 +1906,7 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
         if (idx == 0) return o0;
         if (idx == 1) return o1;
         if (idx == 2) return o2;
-        return ps[(size_t)(idx - 3) * GDN_QKV_DIM + c];
+        return __bfloat162float(ps[(size_t)(idx - 3) * GDN_QKV_DIM + c]);
     };
     cs[0 * GDN_QKV_DIM + c] = get_val(acc_len + 0);
     cs[1 * GDN_QKV_DIM + c] = get_val(acc_len + 1);
@@ -1895,7 +1918,7 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     __nv_bfloat16* __restrict__ qkvz,       // [B, 12288]
     const float* __restrict__ conv_w,       // [8192, 4] F32
     float* __restrict__ conv_state,         // [3, 8192] F32
-    float* __restrict__ preconv_save,       // optional [B, 8192] F32
+    __nv_bfloat16* __restrict__ preconv_save, // optional [B, 8192] BF16 (bit-exact!)
     int B, int commit_n
 ) {
     int c = blockIdx.x * 128 + threadIdx.x;
@@ -1907,8 +1930,9 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     float s0 = h0, s1 = h1, s2 = h2;
 
     for (int b = 0; b < B; ++b) {
-        float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
-        if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
+        __nv_bfloat16 xb = qkvz[(size_t)b * 12288 + c];
+        float x = __bfloat162float(xb);
+        if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = xb;
         float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
         qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
         h0 = h1; h1 = h2; h2 = x;

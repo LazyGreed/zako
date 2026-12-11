@@ -425,10 +425,10 @@ __global__ void k_lamq_group_slots(
     int* __restrict__ num_groups      // [1]
 ) {
     const int e = threadIdx.x;
-    __shared__ int s_ids[8192];
+    __shared__ uint8_t s_ids[16384];
     __shared__ int s_ng;
     if (e == 0) s_ng = 0;
-    for (int idx = e; idx < N; idx += 256) s_ids[idx] = topk_ids[idx];
+    for (int idx = e; idx < N; idx += 256) s_ids[idx] = (uint8_t)topk_ids[idx];
     __syncthreads();
 
     uint16_t my_slots[128];
@@ -875,20 +875,23 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
 
             if (bits_k == 3) {
                 const int sw0 = sub * 3;
-                const uint32_t* W0 = &s_w[warp][gid][sw0];
-                const uint32_t* W1 = &s_w[warp][gid + 8][sw0];
+                const uint32_t w0_0 = s_w[warp][gid][sw0 + 0], w0_1 = s_w[warp][gid][sw0 + 1],
+                               w0_2 = s_w[warp][gid][sw0 + 2], w0_3 = s_w[warp][gid][sw0 + 3];
+                const uint32_t w1_0 = s_w[warp][gid + 8][sw0 + 0], w1_1 = s_w[warp][gid + 8][sw0 + 1],
+                               w1_2 = s_w[warp][gid + 8][sw0 + 2], w1_3 = s_w[warp][gid + 8][sw0 + 3];
+                auto dec3r = [&](uint32_t r0w, uint32_t r1w, uint32_t r2w, uint32_t r3w, int c) -> uint32_t {
+                    int bit = c * 3;
+                    int wi = bit >> 5, sh = bit & 31;
+                    uint32_t lo = (wi == 0) ? r0w : ((wi == 1) ? r1w : r2w);
+                    uint32_t hi = (wi == 0) ? r1w : ((wi == 1) ? r2w : r3w);
+                    return s_lut[__funnelshift_r(lo, hi, sh) & 4095u];
+                };
                 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     int c_a = ks * 8 + tig;
                     int c_b = ks * 8 + tig + 4;
-                    auto dec3 = [&](const uint32_t* W, int c) -> uint32_t {
-                        int bit = c * 3;
-                        int wi = bit >> 5, sh = bit & 31;
-                        uint64_t b = ((uint64_t)W[wi] | ((uint64_t)W[wi + 1] << 32)) >> sh;
-                        return s_lut[b & 4095u];
-                    };
-                    uint32_t a0 = dec3(W0, c_a), a1 = dec3(W1, c_a);
-                    uint32_t a2 = dec3(W0, c_b), a3 = dec3(W1, c_b);
+                    uint32_t a0 = dec3r(w0_0, w0_1, w0_2, w0_3, c_a), a1 = dec3r(w1_0, w1_1, w1_2, w1_3, c_a);
+                    uint32_t a2 = dec3r(w0_0, w0_1, w0_2, w0_3, c_b), a3 = dec3r(w1_0, w1_1, w1_2, w1_3, c_b);
                     if (n_tiles == MAX_NT) {
                         #pragma unroll
                         for (int nt = 0; nt < MAX_NT; ++nt) {
@@ -907,20 +910,23 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
                 }
             } else {
                 const int sw0 = sub * 4;
-                const uint32_t* W0 = &s_w[warp][gid][sw0];
-                const uint32_t* W1 = &s_w[warp][gid + 8][sw0];
+                const uint32_t w0_0 = s_w[warp][gid][sw0 + 0], w0_1 = s_w[warp][gid][sw0 + 1],
+                               w0_2 = s_w[warp][gid][sw0 + 2], w0_3 = s_w[warp][gid][sw0 + 3], w0_4 = s_w[warp][gid][sw0 + 4];
+                const uint32_t w1_0 = s_w[warp][gid + 8][sw0 + 0], w1_1 = s_w[warp][gid + 8][sw0 + 1],
+                               w1_2 = s_w[warp][gid + 8][sw0 + 2], w1_3 = s_w[warp][gid + 8][sw0 + 3], w1_4 = s_w[warp][gid + 8][sw0 + 4];
+                auto dec4r = [&](uint32_t r0w, uint32_t r1w, uint32_t r2w, uint32_t r3w, uint32_t r4w, int c) -> uint32_t {
+                    int bit = c * 4;
+                    int wi = bit >> 5, sh = bit & 31;
+                    uint32_t lo = (wi == 0) ? r0w : ((wi == 1) ? r1w : ((wi == 2) ? r2w : r3w));
+                    uint32_t hi = (wi == 0) ? r1w : ((wi == 1) ? r2w : ((wi == 2) ? r3w : r4w));
+                    return s_lut[__funnelshift_r(lo, hi, sh) & 4095u];
+                };
                 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     int c_a = ks * 8 + tig;
                     int c_b = ks * 8 + tig + 4;
-                    auto dec4 = [&](const uint32_t* W, int c) -> uint32_t {
-                        int bit = c * 4;
-                        int wi = bit >> 5, sh = bit & 31;
-                        uint64_t b = ((uint64_t)W[wi] | ((uint64_t)W[wi + 1] << 32)) >> sh;
-                        return s_lut[b & 4095u];
-                    };
-                    uint32_t a0 = dec4(W0, c_a), a1 = dec4(W1, c_a);
-                    uint32_t a2 = dec4(W0, c_b), a3 = dec4(W1, c_b);
+                    uint32_t a0 = dec4r(w0_0, w0_1, w0_2, w0_3, w0_4, c_a), a1 = dec4r(w1_0, w1_1, w1_2, w1_3, w1_4, c_a);
+                    uint32_t a2 = dec4r(w0_0, w0_1, w0_2, w0_3, w0_4, c_b), a3 = dec4r(w1_0, w1_1, w1_2, w1_3, w1_4, c_b);
                     if (n_tiles == MAX_NT) {
                         #pragma unroll
                         for (int nt = 0; nt < MAX_NT; ++nt) {
