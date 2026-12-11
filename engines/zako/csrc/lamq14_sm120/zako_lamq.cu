@@ -32,6 +32,7 @@
 #include "qwen4_ops_sm120.cuh"
 #include "ple_embed_cpu.hpp"
 #include "lamq_dflash2_sm120.cuh"
+#include "../core/engine_contracts.hpp"
 
 #define CUDA_CHECK(call) do { \
     cudaError_t err = (call); \
@@ -1731,6 +1732,7 @@ public:
                     launch_fwht_rht_bf16_in(d_h_in, L.gu.d_s_in, d_f32_a, T, H, stream);
                     qwen4_moe_group_gpu_sm120_kernel<<<1, 256, 0, stream>>>(
                         d_topk_idx, ntk, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks);
+                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_sort += ms; cudaEventRecord(pe0, stream); }
                     if (T >= 16) {
                         int max_t = std::min(ntk, 256);
                         lamq_moe_ptr_rtr_tf32_sm120_kernel<H, K_TOP><<<dim3((2 * I_MOE + 63) / 64, max_t), 128, 0, stream>>>(
@@ -1742,8 +1744,9 @@ public:
                             L.gu.d_codes_ptrs, L.gu.d_scales_ptrs, L.gu.d_kbits,
                             d_lut_rtr3, d_lut_rtr4, d_moe_gu, 2 * I_MOE);
                         if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_gu += ms; cudaEventRecord(pe0, stream); }
-                    moe_mid_fused_sm120_kernel<<<ntk, 256, 0, stream>>>(
+                        moe_mid_fused_sm120_kernel<<<ntk, 256, 0, stream>>>(
                             d_moe_gu, d_topk_idx, L.gu.d_s_out, L.dn.d_s_in, d_moe_mid_rot, ntk);
+                        if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_mid += ms; cudaEventRecord(pe0, stream); }
                         lamq_moe_ptr_rtr_tf32_sm120_kernel<I_MOE, 1><<<dim3((H + 63) / 64, max_t), 128, 0, stream>>>(
                             d_moe_mid_rot, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
                             L.dn.d_codes_ptrs, L.dn.d_scales_ptrs, L.dn.d_kbits,
@@ -1757,8 +1760,10 @@ public:
                             d_f32_a, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
                             L.gu.d_codes_ptrs, L.gu.d_scales_ptrs, L.gu.d_kbits,
                             d_lut_rtr3, d_lut_rtr4, d_moe_gu, 2 * I_MOE);
+                        if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_gu += ms; cudaEventRecord(pe0, stream); }
                         moe_mid_fused_sm120_kernel<<<ntk, 256, 0, stream>>>(
                             d_moe_gu, d_topk_idx, L.gu.d_s_out, L.dn.d_s_in, d_moe_mid_rot, ntk);
+                        if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_mid += ms; cudaEventRecord(pe0, stream); }
                         lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel<I_MOE, 1, 8><<<dim3((H + 63) / 64, std::min(ntk, 256)), 256, 0, stream>>>(
                             d_moe_mid_rot, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
                             L.dn.d_codes_ptrs, L.dn.d_scales_ptrs, L.dn.d_kbits,
@@ -1769,7 +1774,7 @@ public:
                         d_moe_dn, d_topk_idx, L.dn.d_s_out, d_moe_dn_rot, ntk);
                     qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
                         d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, T, C, H);
-                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_moe += ms; }
+                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_post += ms; p_moe = p_m_sort + p_m_gu + p_m_mid + p_m_dn + p_m_post; }
                 } else if (T > 1) {
                     if (prof_ver) cudaEventRecord(pe0, stream);
                     int ntk = T * K_TOP;
@@ -2010,8 +2015,8 @@ public:
                 cudaEventRecord(pe1, stream); cudaEventRecord(pt1, stream); cudaEventSynchronize(pt1);
                 float ms=0, tot=0; cudaEventElapsedTime(&ms, pe0, pe1); cudaEventElapsedTime(&tot, pt0, pt1);
                 p_lm = ms; p_tot = tot;
-                fprintf(stderr, "[PROF T=%d] total=%.2fms | gdn=%.2fms fa=%.2fms sh=%.2fms moe=%.2fms lm=%.2fms hc+other=%.2fms\n",
-                        T, p_tot, p_gdn, p_fa, p_sh, p_moe, p_lm, p_tot - (p_gdn+p_fa+p_sh+p_moe+p_lm));
+                fprintf(stderr, "[PROF T=%d] total=%.2fms | gdn=%.2fms fa=%.2fms sh=%.2fms moe=%.2fms (sort=%.2f gu=%.2f mid=%.2f dn=%.2f post=%.2f) lm=%.2fms hc+other=%.2fms\n",
+                        T, p_tot, p_gdn, p_fa, p_sh, p_moe, p_m_sort, p_m_gu, p_m_mid, p_m_dn, p_m_post, p_lm, p_tot - (p_gdn+p_fa+p_sh+p_moe+p_lm));
                 cudaEventDestroy(pe0); cudaEventDestroy(pe1); cudaEventDestroy(pt0); cudaEventDestroy(pt1);
             }
             return;
@@ -2813,7 +2818,8 @@ public:
     }
 
     // 4-gram Prompt Lookup with periodic/verbatim wrap (returns total block size 8 or 16, or 0 if no hit)
-    static int lookup_ngram_draft(const std::vector<int64_t>& hist, int64_t cur_tok, int64_t* out_draft, int max_T, int streak, int rem_new) {
+    static int lookup_ngram_draft(const std::vector<int64_t>& hist, int64_t cur_tok, int64_t* out_draft, int max_T, int streak, int rem_new,
+                                  int* out_ctx = nullptr, int* out_avail = nullptr, bool* out_periodic = nullptr) {
         int n = (int)hist.size();
         if (n < 8) return 0;
         int best_ctx = 0;
@@ -2844,6 +2850,9 @@ public:
         for (int k = 1; k < target_T; ++k) {
             out_draft[k] = (k <= avail) ? hist[best_i + k] : out_draft[k - avail];
         }
+        if (out_ctx) *out_ctx = best_ctx;
+        if (out_avail) *out_avail = avail;
+        if (out_periodic) *out_periodic = is_periodic;
         return target_T;
     }
 
@@ -2852,10 +2861,12 @@ public:
         int total_emitted = 0;
         int lookup_hits = 0;
         int dflash_steps = 0;
+        int ar_steps = 0;
         double draft_ms = 0.0;
         double emb_ms = 0.0;
         double verify_ms = 0.0;
         double commit_ms = 0.0;
+        double ar_ms = 0.0;
     };
 
     void run_spec_decode(
@@ -2868,9 +2879,11 @@ public:
         const std::vector<int>& stop_ids,
         std::vector<int>& out,
         SpecStats& st,
-        std::function<void(const int*, int)> on_tokens = nullptr
+        std::function<void(const int*, int)> on_tokens = nullptr,
+        bool force_structured = false
     ) {
         if (!spec_graphs_ready) capture_spec_graphs();
+        if (!graph_ready) capture_decode_graph();
         auto is_stop = [&](int t) {
             if (!stop_ids.empty()) {
                 for (int sid : stop_ids) if (t == sid) return true;
@@ -2889,7 +2902,8 @@ public:
         int lookup_streak = 0;
         bool adapted_once = false;
         int last_adapt_emitted = 0;
-        double ema_df_acc = 3.0;
+        bw_contract::AdaptiveSpecCostModel cost_model;
+        cost_model.init_for_profile(bw_contract::HardwareProfile::rtx5070ti_16gb(), /*is_lamq=*/true, /*sampled=*/need_sample);
 
         std::vector<CandProb> draft_dists[8];
         std::vector<CandProb> p_dist;
@@ -2915,19 +2929,73 @@ public:
                 continue;
             }
 
-            // 1. Draft block (lookup / DFlash2 / hybrid)
+            // 1. Draft block (cost-model-gated lookup / DFlash2 / NOSPEC_AR)
             auto td0 = std::chrono::steady_clock::now();
+            const int rem_new = n_gen - (int)out.size();
+            const bool structured_out = force_structured || (!out.empty() &&
+                (out[0] == 90 || out[0] == 58 || out[0] == 4913 || out[0] == 517 || out[0] == 73594 || out[0] == 4754));
             int T = 0;
+            bool used_lookup = false;
             bool draft_has_q = false;
+            int lookup_ctx = 0, lookup_avail = 0;
+            bool lookup_periodic = false;
             if (use_lookup) {
-                T = lookup_ngram_draft(hist, cur_tok, draft, max_T_allowed, lookup_streak, n_gen - (int)out.size());
+                T = lookup_ngram_draft(hist, cur_tok, draft, max_T_allowed, lookup_streak, rem_new,
+                                       &lookup_ctx, &lookup_avail, &lookup_periodic);
                 if (T > max_T_allowed) T = 0;
+                if (T > 0) {
+                    if (cost_model.allow_lookup(rem_new, (int)out.size(), lookup_ctx, lookup_avail, lookup_periodic, structured_out)) {
+                        used_lookup = true;
+                    } else {
+                        T = 0;
+                        used_lookup = false;
+                    }
+                }
             }
-            if (T > 0) {
-                st.lookup_hits++;
-            } else if (use_dflash && max_T_allowed >= 4) {
+            bw_contract::SpecDecision step_dec = cost_model.select_step(
+                rem_new,
+                use_dflash && (max_T_allowed >= 4),
+                /*allow_ar_fallback=*/true,
+                used_lookup,
+                T,
+                (lookup_avail > 0) ? lookup_avail : T);
+
+            if (step_dec.action == bw_contract::SpecAction::NOSPEC_AR) {
+                T = 0;
+                used_lookup = false;
+                auto tar0 = std::chrono::steady_clock::now();
+                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
+                if (nt < 0) break;
+                if (dflash.enabled) {
+                    dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
+                    dflash.ctx_len = cache.seen_tokens;
+                }
+                double ar_step_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count() * 1000.0;
+                cost_model.observe_ar((float)ar_step_ms);
+                lookup_streak = 0;
+                out.push_back(nt);
+                hist.push_back(nt);
+                token_counts[nt]++;
+                if (on_tokens) on_tokens(&nt, 1);
+                cur_tok = nt;
+                st.steps++;
+                st.total_emitted++;
+                st.ar_steps++;
+                st.ar_ms += ar_step_ms;
+                if (!adapted_once && st.total_emitted >= 48) {
+                    adapted_once = true;
+                    adapt_hot_experts(64, 1);
+                    last_adapt_emitted = st.total_emitted;
+                } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 1024) {
+                    adapt_hot_experts(64, 2);
+                    last_adapt_emitted = st.total_emitted;
+                }
+                continue;
+            } else if (step_dec.action == bw_contract::SpecAction::DFLASH2 && use_dflash && max_T_allowed >= 4) {
+                T = 0;
+                used_lookup = false;
                 static int env_df_t = std::getenv("ZAKO_DF_T") ? std::atoi(std::getenv("ZAKO_DF_T")) : 0;
-                int want_T = (env_df_t == 4 || env_df_t == 8) ? env_df_t : ((ema_df_acc >= 3.35 && max_T_allowed >= 8) ? 8 : 4);
+                int want_T = (env_df_t == 4 || env_df_t == 8) ? env_df_t : ((step_dec.verify_width >= 8 && max_T_allowed >= 8) ? 8 : 4);
                 if (want_T > max_T_allowed) want_T = 4;
                 int64_t anchor = cur_tok;
                 embed_cpu.lookup_bf16(&anchor, 1, h_x_emb_pin);
@@ -2954,9 +3022,21 @@ public:
                     T = want_T;
                 }
                 st.dflash_steps++;
+            } else if (used_lookup && T > 0) {
+                st.lookup_hits++;
             } else {
-                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
+                T = 0;
+                used_lookup = false;
+                auto tar0 = std::chrono::steady_clock::now();
+                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
                 if (nt < 0) break;
+                if (dflash.enabled) {
+                    dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
+                    dflash.ctx_len = cache.seen_tokens;
+                }
+                double ar_step_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count() * 1000.0;
+                cost_model.observe_ar((float)ar_step_ms);
+                lookup_streak = 0;
                 out.push_back(nt);
                 hist.push_back(nt);
                 token_counts[nt]++;
@@ -2964,10 +3044,13 @@ public:
                 cur_tok = nt;
                 st.steps++;
                 st.total_emitted++;
+                st.ar_steps++;
+                st.ar_ms += ar_step_ms;
                 continue;
             }
             auto td1 = std::chrono::steady_clock::now();
-            st.draft_ms += std::chrono::duration<double>(td1 - td0).count() * 1000.0;
+            double step_draft_ms = std::chrono::duration<double>(td1 - td0).count() * 1000.0;
+            st.draft_ms += step_draft_ms;
 
             // 2. Embed + PLE lookup for T draft tokens (save PLE ctx for exact rollback!)
             auto te0 = std::chrono::steady_clock::now();
@@ -2977,7 +3060,8 @@ public:
             ple_cpu.lookup_bf16(draft, T, h_ple_emb_pin);
             for (int t = 0; t < T; ++t) h_pos_pin[t] = cache.seen_tokens + t;
             auto te1 = std::chrono::steady_clock::now();
-            st.emb_ms += std::chrono::duration<double>(te1 - te0).count() * 1000.0;
+            double step_emb_ms = std::chrono::duration<double>(te1 - te0).count() * 1000.0;
+            st.emb_ms += step_emb_ms;
 
             // 3. CUDA-Graphed Batched Verify
             auto tv0 = std::chrono::steady_clock::now();
@@ -2997,7 +3081,8 @@ public:
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
             auto tv1 = std::chrono::steady_clock::now();
-            st.verify_ms += std::chrono::duration<double>(tv1 - tv0).count() * 1000.0;
+            double step_ver_ms = std::chrono::duration<double>(tv1 - tv0).count() * 1000.0;
+            st.verify_ms += step_ver_ms;
 
             // 4. Acceptance (Exact Lossless Greedy OR Exact Leviathan Distribution-Preserving Rejection Sampling!)
             int n_acc = 1;
@@ -3067,12 +3152,20 @@ public:
                 commit_verify_body(n_acc, d_pos_t1);
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            if (use_lookup && n_acc >= T) lookup_streak++;
+            if (used_lookup && n_acc >= T) lookup_streak++;
             else lookup_streak = 0;
             cache.seen_tokens += n_acc;
             if (dflash.enabled) dflash.ctx_len = cache.seen_tokens;
             auto tc1 = std::chrono::steady_clock::now();
-            st.commit_ms += std::chrono::duration<double>(tc1 - tc0).count() * 1000.0;
+            double step_com_ms = std::chrono::duration<double>(tc1 - tc0).count() * 1000.0;
+            st.commit_ms += step_com_ms;
+
+            double step_ms = std::chrono::duration<double>(tc1 - td0).count() * 1000.0;
+            if (used_lookup) {
+                cost_model.observe_lookup(T, n_acc, (float)step_ms);
+            } else {
+                cost_model.observe_dflash(T, n_acc, (float)step_ms, -1.0f);
+            }
 
             // 6. Emit accepted draft[1..n_acc-1] + bonus/corrected next_tok
             st.steps++;
@@ -3093,10 +3186,6 @@ public:
                 emit_buf[n_emit++] = next_tok;
                 st.total_emitted++;
                 cur_tok = next_tok;
-            }
-            if (T == 4 || T == 8) {
-                if (T == 4 && n_acc == 4) ema_df_acc = std::max(ema_df_acc, 3.6);
-                else ema_df_acc = 0.7 * ema_df_acc + 0.3 * (double)n_acc;
             }
             if (on_tokens && n_emit > 0) on_tokens(emit_buf, n_emit);
 
@@ -3283,6 +3372,7 @@ int main(int argc, char** argv) {
     std::string routing_profile_path;
     std::string save_routing_profile_path;
     bool no_prefix_cache = false;
+    bool structured_flag = false;
     BlackwellLAMQEngine::SamplingParams default_sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -3323,6 +3413,7 @@ int main(int argc, char** argv) {
         else if (a == "--routing-profile" && i + 1 < argc) routing_profile_path = argv[++i];
         else if (a == "--save-routing-profile" && i + 1 < argc) save_routing_profile_path = argv[++i];
         else if (a == "--no-prefix-cache") no_prefix_cache = true;
+        else if (a == "--structured") structured_flag = true;
     }
     if ((spec_mode == "dflash2" || spec_mode == "hybrid") && dflash_path.empty()) {
         dflash_path = "models/DFlash2/dflash2_q4.q4iq";
@@ -3404,6 +3495,7 @@ int main(int argc, char** argv) {
             }
             auto sp = default_sp;
             sp.stop_on_eos = !stop_ids.empty();
+            bool req_structured = structured_flag;
             std::string kv;
             while (iss >> kv) {
                 auto eq = kv.find('=');
@@ -3418,6 +3510,7 @@ int main(int argc, char** argv) {
                     else if (k == "freq") sp.frequency_penalty = std::stof(v);
                     else if (k == "rep") sp.repetition_penalty = std::stof(v);
                     else if (k == "seed") sp.seed = std::stoull(v);
+                    else if (k == "structured") req_structured = (std::stoi(v) != 0);
                 } catch (...) {}
             }
             std::string eff_mode = (req_mode == "auto" || req_mode == "default") ? spec_mode : req_mode;
@@ -3470,7 +3563,7 @@ int main(int argc, char** argv) {
                         printf("\n");
                         fflush(stdout);
                     };
-                    eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks);
+                    eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks, req_structured);
                     avg_acc = (double)sst.total_emitted / std::max(1, sst.steps);
                 } else {
                     for (int s = 1; s < n_gen; ++s) {
@@ -3517,6 +3610,7 @@ int main(int argc, char** argv) {
         bool use_spec = (spec_mode != "nospec");
         if (use_spec) {
             if (!eng.spec_graphs_ready) eng.capture_spec_graphs();
+            if (use_graph && !eng.graph_ready) eng.capture_decode_graph();
         } else {
             if (use_graph && !eng.graph_ready) eng.capture_decode_graph();
         }
@@ -3527,17 +3621,18 @@ int main(int argc, char** argv) {
         if (use_spec) {
             BlackwellLAMQEngine::SpecStats sst;
             std::vector<int> empty_stops;
-            eng.run_spec_decode(pids, tok, n_gen, spec_mode, sp, token_counts, rng, empty_stops, out, sst);
+            eng.run_spec_decode(pids, tok, n_gen, spec_mode, sp, token_counts, rng, empty_stops, out, sst, nullptr, structured_flag);
             actual_steps = (int)out.size() - 1;
-            fprintf(stderr, "[SPEC %s%s] steps=%d emitted=%d avg_accept=%.3f (lookup=%d dflash=%d) | draft=%.2fms emb=%.2fms ver=%.2fms com=%.2fms\n",
+            fprintf(stderr, "[SPEC %s%s] steps=%d emitted=%d avg_accept=%.3f (lookup=%d dflash=%d ar=%d) | draft=%.2fms emb=%.2fms ver=%.2fms com=%.2fms ar=%.2fms\n",
                     spec_mode.c_str(), sp.is_greedy_unpenalized() ? "" : "+sampled",
                     sst.steps, sst.total_emitted,
                     (double)sst.total_emitted / std::max(1, sst.steps),
-                    sst.lookup_hits, sst.dflash_steps,
+                    sst.lookup_hits, sst.dflash_steps, sst.ar_steps,
                     sst.draft_ms / std::max(1, sst.steps),
                     sst.emb_ms / std::max(1, sst.steps),
                     sst.verify_ms / std::max(1, sst.steps),
-                    sst.commit_ms / std::max(1, sst.steps));
+                    sst.commit_ms / std::max(1, sst.steps),
+                    sst.ar_ms / std::max(1, sst.ar_steps));
         } else if (!(sp.stop_on_eos && is_eos(tok))) {
             for (int s = 1; s < n_gen; ++s) {
                 tok = eng.decode_step(tok, sp, token_counts, rng, use_graph);

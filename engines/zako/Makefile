@@ -32,6 +32,7 @@ CORE_DEPS := csrc/core/engine_iq.cu \
              csrc/core/model_format_iq.hpp
 
 LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
+               csrc/core/engine_contracts.hpp \
                csrc/lamq14_sm120/lamq_kernels_sm120.cuh \
                csrc/lamq14_sm120/lamq_extra_kernels_sm120.cuh \
                csrc/lamq14_sm120/lamq_fast_dense_sm120.cuh \
