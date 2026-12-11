@@ -5158,6 +5158,8 @@ struct Qwen4IQEngine {
         int cur_df_T = cold_adaptive ? 8 : df_verify_T;
         bw_contract::ConfidenceVerifyPolicy conf_policy;
         conf_policy.init_for_profile(hw_profile, use_lamq);
+        bw_contract::AdaptiveSpecCostModel cost_model;
+        cost_model.init_for_profile(hw_profile, use_lamq, use_sample);
         int64_t* draft_blk  = h_io->draft_blk;
         int64_t* verify_ids = h_io->verify_ids;
         uint64_t rf_steps[129]{}, rf_acc[129]{}, rf_uniq[129]{}, rf_bytes[129]{}, rf_cassign[129]{}, rf_tassign[129]{};
@@ -5168,6 +5170,9 @@ struct Qwen4IQEngine {
             int used_B = 0;
             int T = 8;
             bool got_lookup = false;
+            int lookup_ctx = 0;
+            int lookup_avail = 0;
+            bool lookup_periodic = false;
             if (strict_hybrid_copy && hist.size() >= 12) {
                 const int64_t N = (int64_t)hist.size();
                 const int64_t k0 = hist[N - 5], k1 = hist[N - 4], k2 = hist[N - 3],
@@ -5259,10 +5264,14 @@ struct Qwen4IQEngine {
                         got_lookup = true;
                     }
                 } else if ((!allow_dflash && (avail >= 4 || is_periodic)) || (allow_dflash && ((best_ctx >= 6 && avail >= 4) || is_periodic))) {
-                    // High-confidence verbatim or periodic match -> fast ramp up to T=64!
-                    if ((best_ctx >= 8 || is_periodic) && (avail >= 128 || is_periodic)) pl_win = std::max(pl_win, std::min(256, eff_max_T));
-                    else if ((best_ctx >= 8 || is_periodic) && (avail >= 64 || is_periodic)) pl_win = std::max(pl_win, std::min(128, eff_max_T));
-                    else if ((best_ctx >= 8 || is_periodic) && (avail >= 32 || is_periodic)) pl_win = std::max(pl_win, std::min(64, eff_max_T));
+                    // On cold-MoE systems, probe unproven matches at T<=16 first and let AIMD (pl_win *= 2 on full accept) ramp to 32/64/128.
+                    if (!cold_adaptive) {
+                        if ((best_ctx >= 8 || is_periodic) && (avail >= 128 || is_periodic)) pl_win = std::max(pl_win, std::min(256, eff_max_T));
+                        else if ((best_ctx >= 8 || is_periodic) && (avail >= 64 || is_periodic)) pl_win = std::max(pl_win, std::min(128, eff_max_T));
+                        else if ((best_ctx >= 8 || is_periodic) && (avail >= 32 || is_periodic)) pl_win = std::max(pl_win, std::min(64, eff_max_T));
+                    } else if ((best_ctx >= 8 || is_periodic) && (avail >= 8 || is_periodic)) {
+                        pl_win = std::max(pl_win, std::min(16, eff_max_T));
+                    }
                     int cap_win = std::min(pl_win, eff_max_T);
                     if      (cap_win >= 256 && (avail >= 128 || is_periodic) && rem_new >= 128 && cur_pos + 256 < max_seq) T = 256;
                     else if (cap_win >= 128 && (avail >= 64 || is_periodic) && rem_new >= 64 && cur_pos + 128 < max_seq) T = 128;
@@ -5275,9 +5284,35 @@ struct Qwen4IQEngine {
                         draft_blk[k] = (k <= avail) ? hist[mpos + k] : draft_blk[k - avail];
                     }
                     got_lookup = true;
+                    lookup_ctx = best_ctx;
+                    lookup_avail = avail;
+                    lookup_periodic = is_periodic;
                 }
             }
 
+            const int rem_step = max_new - (int)out.size();
+            const bool structured_out = (!out.empty() &&
+                (out[0] == 90 || out[0] == 58 || out[0] == 4754 || out[0] == 4913 || out[0] == 517 || out[0] == 73594));
+            if (got_lookup && cold_adaptive && !strict_hybrid_copy) {
+                int chk_ctx = (lookup_ctx > 0) ? lookup_ctx : 4;
+                int chk_avail = (lookup_avail > 0) ? lookup_avail : T;
+                if (!cost_model.allow_lookup(rem_step, (int)out.size(), chk_ctx, chk_avail, lookup_periodic, structured_out)) {
+                    got_lookup = false;
+                }
+            }
+            bw_contract::SpecDecision step_dec = cost_model.select_step(
+                rem_step, (has_dflash && allow_dflash), cold_adaptive, got_lookup, T,
+                (lookup_avail > 0 ? lookup_avail : T));
+            bool force_ar_step = false;
+            if (cold_adaptive) {
+                if (step_dec.action == bw_contract::SpecAction::NOSPEC_AR) {
+                    got_lookup = false;
+                    force_ar_step = true;
+                } else if (step_dec.action == bw_contract::SpecAction::DFLASH2) {
+                    got_lookup = false;
+                    cur_df_T = step_dec.verify_width;
+                }
+            }
             bool sparse = (cur_pos + T > 2051);
             int n_acc = 1;
             int used_vt = 0;
@@ -5320,7 +5355,7 @@ struct Qwen4IQEngine {
                         else break;
                     }
                 }
-            } else if (has_dflash && allow_dflash) {
+            } else if (has_dflash && allow_dflash && !force_ar_step) {
                 T = 8;
                 h_io->in.pos = cur_pos;
                 h_io->in.df_ctx_len = df_ctx_len;
@@ -5432,7 +5467,20 @@ struct Qwen4IQEngine {
             } else if (use_dynamic_residency && use_cpu_cold_moe && vram_experts < total_experts && !stage_promo_q.empty()) {
                 promote_hot_cold_to_stage_async(24);
             }
-            if (cold_adaptive && !got_lookup && used_vt > 0) {
+            if (cold_adaptive && step_t0 > 0.0) {
+                float obs_ms = (float)((now_sec() - step_t0) * 1e3);
+                if (got_lookup) {
+                    cost_model.observe_lookup(used_B, n_acc, obs_ms);
+                } else if (used_B == 1) {
+                    cost_model.observe_ar(obs_ms);
+                } else if (used_vt > 1) {
+                    float miss_r = (step_tot_assign > 0)
+                        ? ((float)step_cold_assign / (float)step_tot_assign)
+                        : -1.0f;
+                    cost_model.observe_dflash(used_vt, n_acc, obs_ms, miss_r);
+                }
+            }
+            if (cold_adaptive && !got_lookup && used_vt > 1) {
                 float step_ms = (float)((now_sec() - step_t0) * 1e3);
                 if (use_conf_spec) {
                     conf_policy.observe_step(used_vt, n_acc, step_ms, h_io->df_probs);

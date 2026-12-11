@@ -307,4 +307,288 @@ struct ColdSchedulePolicy {
     }
 };
 
+
+// Milestone 2: Shared adaptive speculation cost-model contract (used by both sm_86 zako-core and sm_120a zako-lamq14).
+// Dynamically selects NOSPEC_AR (T=1), DFLASH2 (optimal T), or LOOKUP based on measured cycle latency,
+// acceptance rate, MoE VRAM miss traffic, sampling overhead, and short structured-output guards.
+enum class SpecAction : int {
+    NOSPEC_AR = 0,
+    DFLASH2   = 1,
+    LOOKUP    = 2,
+};
+
+struct SpecDecision {
+    SpecAction action = SpecAction::DFLASH2;
+    int   verify_width = 4;
+    float pred_spec_tps = 0.0f;
+    float pred_ar_tps = 0.0f;
+};
+
+struct AdaptiveSpecCostModel {
+    static constexpr int MAX_WIDTHS = 4;
+
+    int   widths[MAX_WIDTHS] = {4, 6, 8, 0};
+    int   num_widths = 3;
+    float df_ms[MAX_WIDTHS] = {70.0f, 95.0f, 130.0f, 0.0f};
+    float ar_ms = 42.0f;
+    float lookup_ms_base = 55.0f;
+    float lookup_ms_per_tok = 3.0f;
+    float p_accept_ema = 0.72f;
+    float df_acc_ema = 2.16f;
+    float df_tested_ema = 3.0f;
+    float lookup_acc_ema = 4.0f;
+    float expert_miss_rate_ema = 0.25f;
+    float base_miss_rate = 0.25f;
+    float miss_traffic_beta = 0.25f;
+    float ar_hysteresis = 1.02f;
+    bool  is_sampled = false;
+    int   lookup_fail_streak = 0;
+    int   lookup_cooldown = 0;
+    int   ar_steps_since_probe = 0;
+    int   ar_probe_interval = 8;
+    uint32_t df_width_obs[MAX_WIDTHS] = {0, 0, 0, 0};
+    uint64_t ar_steps_total = 0;
+    uint64_t df_steps_total = 0;
+    uint64_t lookup_steps_total = 0;
+    uint64_t lookup_suppressed_total = 0;
+
+    void init_for_profile(const HardwareProfile& p,
+                          bool is_lamq,
+                          bool sampled = false,
+                          const int* custom_widths = nullptr,
+                          int n_widths = 0) {
+        is_sampled = sampled;
+        lookup_fail_streak = 0;
+        lookup_cooldown = 0;
+        ar_steps_since_probe = 0;
+        ar_steps_total = df_steps_total = lookup_steps_total = lookup_suppressed_total = 0;
+        for (int i = 0; i < MAX_WIDTHS; ++i) df_width_obs[i] = 0;
+        p_accept_ema = sampled ? 0.65f : 0.80f;
+        df_tested_ema = 3.0f;
+        df_acc_ema = df_tested_ema * p_accept_ema;
+        lookup_acc_ema = 4.0f;
+
+        if (p.tier == HardwareTier::RTX5070TI_16GB) {
+            num_widths = 2;
+            widths[0] = 4; widths[1] = 8; widths[2] = 0; widths[3] = 0;
+            ar_ms = sampled ? 15.5f : 10.5f;
+            df_ms[0] = sampled ? 30.0f : 22.0f;
+            df_ms[1] = sampled ? 42.0f : 31.0f;
+            df_ms[2] = df_ms[3] = 0.0f;
+            lookup_ms_base = sampled ? 24.0f : 17.0f;
+            lookup_ms_per_tok = 0.8f;
+            expert_miss_rate_ema = 0.08f;
+            base_miss_rate = 0.08f;
+            miss_traffic_beta = 0.25f;
+        } else {
+            num_widths = 3;
+            widths[0] = 4; widths[1] = 6; widths[2] = 8; widths[3] = 0;
+            ar_ms = sampled ? 50.0f : (is_lamq ? 46.0f : 52.0f);
+            df_ms[0] = sampled ? 102.0f : (is_lamq ? 86.0f  : 98.0f);
+            df_ms[1] = sampled ? 114.0f : (is_lamq ? 96.0f  : 112.0f);
+            df_ms[2] = sampled ? 128.0f : (is_lamq ? 108.0f : 128.0f);
+            df_ms[3] = 0.0f;
+            lookup_ms_base = sampled ? 72.0f : 58.0f;
+            lookup_ms_per_tok = sampled ? 4.8f : 4.5f;
+            expert_miss_rate_ema = 0.80f;
+            base_miss_rate = 0.80f;
+            miss_traffic_beta = 0.25f;
+        }
+
+        if (custom_widths && n_widths > 0) {
+            num_widths = std::min(n_widths, MAX_WIDTHS);
+            for (int i = 0; i < num_widths; ++i) {
+                widths[i] = custom_widths[i];
+                if (df_ms[i] <= 0.0f) {
+                    df_ms[i] = ar_ms * (1.4f + 0.18f * (float)widths[i]);
+                }
+            }
+        }
+    }
+
+    int width_index(int vt) const {
+        int best = 0;
+        int best_d = 1000000;
+        for (int i = 0; i < num_widths; ++i) {
+            int d = std::abs(widths[i] - vt);
+            if (d < best_d) { best_d = d; best = i; }
+        }
+        return best;
+    }
+
+    float expected_accepted(int vt) const {
+        float p = std::max(0.05f, std::min(0.985f, p_accept_ema));
+        return (1.0f - powf(p, (float)vt)) / (1.0f - p);
+    }
+
+    float predict_dflash_tps(int idx) const {
+        int vt = widths[idx];
+        float ea = expected_accepted(vt);
+        float base_w = (float)std::max(1, widths[0]);
+        float excess_miss = std::max(0.0f, expert_miss_rate_ema - base_miss_rate);
+        float traffic_pen = 1.0f + miss_traffic_beta * excess_miss *
+                            std::max(0.0f, ((float)vt - base_w) / 4.0f);
+        float eff_ms = std::max(1.0f, df_ms[idx]) * traffic_pen;
+        return 1000.0f * ea / eff_ms;
+    }
+
+    float predict_lookup_tps(int cand_T, int avail) const {
+        float eff_acc = std::min((float)std::max(1, avail + 1), std::max(1.0f, lookup_acc_ema));
+        float est_ms = std::max(1.0f, lookup_ms_base + lookup_ms_per_tok * (float)std::max(0, cand_T - 1));
+        return 1000.0f * eff_acc / est_ms;
+    }
+
+    bool allow_lookup(int rem_new,
+                      int out_len,
+                      int best_ctx,
+                      int avail,
+                      bool is_periodic,
+                      bool structured_output) {
+        if (lookup_cooldown > 0 || rem_new < 8) {
+            lookup_suppressed_total++;
+            return false;
+        }
+        // Prevent unproductive 4-gram prompt-schema lookup during short structured outputs
+        if (structured_output && !is_periodic && out_len < 48 && best_ctx < 8) {
+            lookup_suppressed_total++;
+            return false;
+        }
+        float ar_tps = 1000.0f / std::max(1.0f, ar_ms);
+        int cand_T = std::min(std::max(8, avail), 16);
+        if (!is_periodic && best_ctx < 6 && predict_lookup_tps(cand_T, avail) < ar_tps * ar_hysteresis) {
+            lookup_suppressed_total++;
+            return false;
+        }
+        return true;
+    }
+
+    SpecDecision select_step(int rem_new,
+                             bool has_dflash,
+                             bool allow_ar_fallback,
+                             bool has_lookup_cand,
+                             int lookup_T,
+                             int lookup_avail) {
+        SpecDecision d;
+        d.pred_ar_tps = 1000.0f / std::max(1.0f, ar_ms);
+
+        // Near end-of-generation (<=2 tokens left): pure AR avoids wasted draft/verify work.
+        if (allow_ar_fallback && rem_new <= 2) {
+            d.action = SpecAction::NOSPEC_AR;
+            d.verify_width = 1;
+            d.pred_spec_tps = d.pred_ar_tps;
+            return d;
+        }
+
+        if (has_lookup_cand && lookup_T >= 4) {
+            float l_tps = predict_lookup_tps(lookup_T, lookup_avail);
+            if (!allow_ar_fallback || l_tps >= d.pred_ar_tps) {
+                d.action = SpecAction::LOOKUP;
+                d.verify_width = lookup_T;
+                d.pred_spec_tps = l_tps;
+                return d;
+            }
+        }
+
+        if (!has_dflash || num_widths <= 0) {
+            d.action = SpecAction::NOSPEC_AR;
+            d.verify_width = 1;
+            d.pred_spec_tps = d.pred_ar_tps;
+            return d;
+        }
+
+        int best_idx = 0;
+        float best_tps = -1.0f;
+        for (int i = 0; i < num_widths; ++i) {
+            if (widths[i] <= 1) continue;
+            // Don't pick a width larger than remaining tokens + 1 unless it's the smallest available width
+            if (i > 0 && widths[i] > rem_new + 1) continue;
+            float tps = predict_dflash_tps(i);
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_idx = i;
+            }
+        }
+
+        d.pred_spec_tps = best_tps;
+        if (allow_ar_fallback && best_tps < d.pred_ar_tps * ar_hysteresis) {
+            if (ar_steps_since_probe < ar_probe_interval) {
+                d.action = SpecAction::NOSPEC_AR;
+                d.verify_width = 1;
+                return d;
+            }
+            // Periodic probe with smallest speculative width to detect acceptance recovery
+            d.action = SpecAction::DFLASH2;
+            d.verify_width = widths[0];
+            return d;
+        }
+
+        d.action = SpecAction::DFLASH2;
+        d.verify_width = widths[best_idx];
+        return d;
+    }
+
+    void observe_ar(float step_ms) {
+        float m = std::max(1.0f, std::min(500.0f, step_ms));
+        float alpha = (ar_steps_total == 0) ? 0.55f : ((ar_steps_total == 1) ? 0.35f : 0.20f);
+        ar_ms = (1.0f - alpha) * ar_ms + alpha * m;
+        ar_steps_since_probe++;
+        ar_steps_total++;
+        if (lookup_cooldown > 0) lookup_cooldown--;
+    }
+
+    void observe_dflash(int used_vt, int n_acc, float step_ms, float miss_rate = -1.0f) {
+        float m = std::max(2.0f, std::min(1000.0f, step_ms));
+        int idx = width_index(used_vt);
+        if (std::abs(widths[idx] - used_vt) <= 1) {
+            float lat_alpha = (df_width_obs[idx] == 0) ? 0.50f : ((df_width_obs[idx] == 1) ? 0.30f : 0.20f);
+            float prev_ms = std::max(1.0f, df_ms[idx]);
+            df_ms[idx] = (1.0f - lat_alpha) * prev_ms + lat_alpha * m;
+            float scale = std::max(0.60f, std::min(2.50f, df_ms[idx] / prev_ms));
+            for (int j = 0; j < num_widths; ++j) {
+                if (j != idx && df_width_obs[j] == 0) {
+                    df_ms[j] = std::max(2.0f, std::min(1000.0f, df_ms[j] * scale));
+                }
+            }
+            df_width_obs[idx]++;
+            // Keep monotonic latency ordering across widths
+            for (int i = 1; i < num_widths; ++i) {
+                if (df_ms[i] < df_ms[i - 1] + 0.5f) df_ms[i] = df_ms[i - 1] + 0.5f;
+            }
+        }
+        // Unbiased geometric acceptance MLE: E[n_acc - 1] / E[min(n_acc, used_vt - 1)]
+        int tested = std::min(n_acc, std::max(0, used_vt - 1));
+        if (tested > 0) {
+            float a = (float)std::max(0, n_acc - 1);
+            float t = (float)tested;
+            float alpha = 0.20f;
+            df_acc_ema    = (1.0f - alpha) * df_acc_ema    + alpha * a;
+            df_tested_ema = (1.0f - alpha) * df_tested_ema + alpha * t;
+            p_accept_ema  = std::max(0.05f, std::min(0.985f, df_acc_ema / std::max(0.25f, df_tested_ema)));
+        }
+        if (miss_rate >= 0.0f && miss_rate <= 1.0f) {
+            expert_miss_rate_ema = 0.80f * expert_miss_rate_ema + 0.20f * miss_rate;
+        }
+        ar_steps_since_probe = 0;
+        df_steps_total++;
+        if (lookup_cooldown > 0) lookup_cooldown--;
+    }
+
+    void observe_lookup(int used_T, int n_acc, float step_ms) {
+        float m = std::max(2.0f, std::min(1000.0f, step_ms));
+        float est_base = std::max(2.0f, m - lookup_ms_per_tok * (float)std::max(0, used_T - 1));
+        lookup_ms_base = 0.80f * lookup_ms_base + 0.20f * est_base;
+        float acc_alpha = (n_acc >= used_T) ? 0.50f : 0.25f;
+        lookup_acc_ema = (1.0f - acc_alpha) * lookup_acc_ema + acc_alpha * (float)std::max(1, n_acc);
+        lookup_steps_total++;
+        if (n_acc <= 2) {
+            lookup_fail_streak++;
+            int shift = std::min(lookup_fail_streak - 1, 3);
+            lookup_cooldown = std::min(24, 4 << shift);
+        } else if (n_acc >= 4) {
+            lookup_fail_streak = 0;
+            lookup_cooldown = 0;
+        }
+    }
+};
+
 } // namespace bw_contract
