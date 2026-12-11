@@ -67,3 +67,37 @@ python3 scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --out
 # LiveCodeBench v6
 python3 scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
 ```
+
+## 4. RTX 5070 Ti 16 GB (`sm_120a`) Verification & Practical Benchmarks
+
+```bash
+# GPU regression suite (context overflow, bit-exact GDN/PLE/KV/QSA rollback, sampled spec decode, <10 GiB RSS)
+make -C engines/zako test-gpu
+
+# 40-run practical non-repetitive benchmark (4 modes x 2 regimes x 5 workloads)
+/opt/miniforge/envs/ocr/bin/python3.12 benchmarks/bench_lamq14_practical.py benchmarks/results_lamq14_p1.json
+```
+
+See [docs/LAMQ14_P0_P1_P2_REPORT.md](LAMQ14_P0_P1_P2_REPORT.md) for full raw results, model SHA256 hashes, hardware specs, and measured vs. theoretical ceilings.
+
+## 4. P0/P1/P2 Reproducible Verification & Model Hashes (`sm_86`)
+
+**Verified Model SHA-256 Hashes:**
+- `models/Cyber-Q4_K_M/cyber_q4km.q4iq`: `f84a361e0ca1dff298a06d92f00a2bf9c788f080e8cd80945ecb3afc58293c6b`
+- `models/Cyber-Q4_K_M/dflash2_q4.q4iq`: `cdb3a9fd8812c36ec9f62c382033076ae07368313aac2a0014b280fbd0f28760`
+- `models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin`: `2ca9bf6e2ad380e663ec42650bcd893a5cd48f394b7e260e36256ba465f838c4`
+
+**Reproducible Test & Benchmark Commands:**
+```bash
+# 1. C++ contract & cold-MoE unit tests + unified HTTP server unit tests
+make -C engines/zako test
+python3 -m unittest -v tests/test_serve_worker.py
+
+# 2. GPU regression suite (unsupported HW, context overflow, GDN/PLE/KV rollback,
+#    full-vocab sampled speculative, bounded prefix cache 0-DIFF, VRAM <= 5050 / RSS <= 10000 MiB)
+python3 -u tests/test_gpu_regression.py
+
+# 3. Full P2 empirical matrix (4 modes x greedy/sampled x 5 non-repetitive workloads)
+python3 -u scripts/bench_p2_matrix.py --max-seq 16384 --max-new 96 --out docs/p2_sm86_results.json
+```
+Raw 40-row JSON results (including TTFT, prefill/decode/e2e TPS, p50/p95 ms/tok, `avg_accept`, `io_read_mb`, peak RSS/VRAM, and task checks) are stored in `docs/p2_sm86_results.json`.

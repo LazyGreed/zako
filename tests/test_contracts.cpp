@@ -31,7 +31,7 @@ int main() {
         HardwareProfile p5070 = HardwareProfile::detect(16303);
         assert(p5070.tier == HardwareTier::RTX5070TI_16GB);
         assert(p5070.max_cpu_threads == 12);
-        assert(p5070.max_ram_cap_mb == 15360);
+        assert(p5070.max_ram_cap_mb == 10000);
         assert(p5070.max_vram_cap_mb == 11412);
 
         MemoryBudgetContract c;
@@ -41,7 +41,7 @@ int main() {
         c.vram_cap_mb = 16000;
         c.enforce_caps();
         assert(c.cpu_threads == 12);
-        assert(c.ram_cap_mb == 15360);
+        assert(c.ram_cap_mb == 10000);
         assert(c.vram_cap_mb == 11412);
     }
 
@@ -67,6 +67,22 @@ int main() {
         float lo[7] = {0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
         assert(pol.select_verify_width(hi) == 8);
         assert(pol.select_verify_width(lo) == 2);
+    }
+
+
+    // 5. Explicit unsupported hardware & context overflow rejection (P0)
+    {
+        char err[256] = {};
+        assert(HardwareProfile::validate_hardware(8, 6, 5825, nullptr, err, sizeof(err)));
+        assert(HardwareProfile::validate_hardware(12, 0, 16303, "rtx5070ti", err, sizeof(err)));
+        assert(!HardwareProfile::validate_hardware(7, 5, 8192, nullptr, err, sizeof(err)));   // Turing rejected
+        assert(!HardwareProfile::validate_hardware(8, 6, 4096, nullptr, err, sizeof(err)));   // <5 GiB rejected
+        assert(!HardwareProfile::validate_hardware(8, 6, 6144, "gtx1060", err, sizeof(err))); // Unknown profile rejected
+
+        assert(HardwareProfile::validate_context_bounds(1024, 512, 131072, true, err, sizeof(err)));
+        assert(!HardwareProfile::validate_context_bounds(0, 64, 131072, true, err, sizeof(err)));
+        assert(!HardwareProfile::validate_context_bounds(131072, 1, 131072, false, err, sizeof(err)));
+        assert(!HardwareProfile::validate_context_bounds(131000, 128, 131072, true, err, sizeof(err)));
     }
 
     printf("test_contracts (multi-GPU rtx3050 + rtx5070ti): ALL PASS\n");

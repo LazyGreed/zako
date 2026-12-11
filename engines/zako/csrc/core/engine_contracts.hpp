@@ -33,7 +33,7 @@ struct HardwareProfile {
         p.tier            = HardwareTier::RTX5070TI_16GB;
         p.name            = "rtx5070ti-16gb";
         p.max_cpu_threads = 12;
-        p.max_ram_cap_mb  = 15360; // <= 15 GiB
+        p.max_ram_cap_mb  = 10000; // < 10 GiB (10240 MiB)
         p.max_vram_cap_mb = 11412; // <= 70% of 16,303 MiB
         p.default_vram_mb = 10850;
         p.cyber_lat_ms[0] = 20.0f; p.cyber_lat_ms[1] = 24.0f;
@@ -55,6 +55,59 @@ struct HardwareProfile {
             }
         }
         return (gpu_total_vram_mb >= 12288) ? rtx5070ti_16gb() : rtx3050_6gb();
+    }
+
+    // Explicit hardware validation: reject unsupported compute capability, VRAM, or unknown ZAKO_PROFILE.
+    static bool validate_hardware(
+        int sm_major, int sm_minor, size_t gpu_total_vram_mb,
+        const char* env_override, char* err_buf, size_t err_cap
+    ) {
+        if (env_override && env_override[0] != '\0') {
+            bool known = std::strstr(env_override, "5070") || std::strstr(env_override, "blackwell") ||
+                         std::strstr(env_override, "16gb") || std::strstr(env_override, "3050") ||
+                         std::strstr(env_override, "ampere") || std::strstr(env_override, "6gb");
+            if (!known) {
+                if (err_buf && err_cap > 0)
+                    snprintf(err_buf, err_cap, "Unsupported ZAKO_PROFILE='%s' (expected rtx3050|rtx5070ti)", env_override);
+                return false;
+            }
+        }
+        if (sm_major < 8) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap, "Unsupported GPU compute capability sm_%d%d (minimum sm_80 required)", sm_major, sm_minor);
+            return false;
+        }
+        if (gpu_total_vram_mb < 5120) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap, "Unsupported GPU VRAM %zu MiB (minimum 5120 MiB required)", gpu_total_vram_mb);
+            return false;
+        }
+        return true;
+    }
+
+    // Explicit context overflow validation (never silently accept prompt >= max_seq).
+    static bool validate_context_bounds(
+        int prompt_len, int req_max_new, int max_seq, bool strict_total,
+        char* err_buf, size_t err_cap
+    ) {
+        if (prompt_len <= 0) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "Empty prompt (prompt_len=%d)", prompt_len);
+            return false;
+        }
+        static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+        if (max_seq <= CONTEXT_SAFETY_MARGIN || prompt_len >= max_seq - CONTEXT_SAFETY_MARGIN) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap, "Context overflow: prompt_len (%d) >= usable max_seq (%d - %d margin)",
+                         prompt_len, max_seq, CONTEXT_SAFETY_MARGIN);
+            return false;
+        }
+        if (strict_total && req_max_new > 0 && (int64_t)prompt_len + (int64_t)req_max_new > (int64_t)max_seq) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap, "Context overflow: prompt_len (%d) + max_new (%d) > max_seq (%d)",
+                         prompt_len, req_max_new, max_seq);
+            return false;
+        }
+        return true;
     }
 };
 
