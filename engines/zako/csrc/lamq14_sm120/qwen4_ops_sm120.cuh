@@ -171,11 +171,15 @@ __global__ void qwen4_gdn_conv1d_t1_sm120_kernel(
     float s2 = __bfloat162float(conv_state[2 * C + c]);
     float x3 = __bfloat162float(qkv[c]);
 
-    const __nv_bfloat16* wc = w + c * 4;
-    float acc = s0 * __bfloat162float(wc[0])
-              + s1 * __bfloat162float(wc[1])
-              + s2 * __bfloat162float(wc[2])
-              + x3 * __bfloat162float(wc[3]);
+    // Load 4 bf16 weights in 1 coalesced 8-byte uint2 load instead of 4 scalar loads
+    uint2 w4 = reinterpret_cast<const uint2*>(w + c * 4)[0];
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w4);
+    float2 wf0 = __bfloat1622float2(w2[0]);
+    float2 wf1 = __bfloat1622float2(w2[1]);
+    float acc = s0 * wf0.x
+              + s1 * wf0.y
+              + s2 * wf1.x
+              + x3 * wf1.y;
 
     // Shift ring state
     conv_state[0 * C + c] = __float2bfloat16(s1);
@@ -215,7 +219,8 @@ __global__ void qwen4_gdn_recurrence_t1_sm120_kernel(
     float qv = __bfloat162float(conv_out[hk * 128 + j]);
     float kv = __bfloat162float(conv_out[2048 + hk * 128 + j]);
 
-    // Warp reduce q^2 and k^2 across 128 threads (4 warps)
+    // Warp reduce q^2 and k^2 across 128 threads (4 warps) in ONE sync
+    __shared__ float s_red2[2][4];
     float q2 = qv * qv;
     float k2 = kv * kv;
     int lane = j & 31;
@@ -225,14 +230,13 @@ __global__ void qwen4_gdn_recurrence_t1_sm120_kernel(
         q2 += __shfl_down_sync(0xffffffffu, q2, s);
         k2 += __shfl_down_sync(0xffffffffu, k2, s);
     }
-    if (lane == 0) s_red[warp] = q2;
+    if (lane == 0) {
+        s_red2[0][warp] = q2;
+        s_red2[1][warp] = k2;
+    }
     __syncthreads();
-    float q_sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-    __syncthreads();
-    if (lane == 0) s_red[warp] = k2;
-    __syncthreads();
-    float k_sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-    __syncthreads();
+    float q_sum = s_red2[0][0] + s_red2[0][1] + s_red2[0][2] + s_red2[0][3];
+    float k_sum = s_red2[1][0] + s_red2[1][1] + s_red2[1][2] + s_red2[1][3];
 
     // qf = q * rsqrt(sum(q^2) + 1e-6) * (128^-0.5)
     // kf = k * rsqrt(sum(k^2) + 1e-6)
@@ -246,20 +250,21 @@ __global__ void qwen4_gdn_recurrence_t1_sm120_kernel(
 
     float* Sh = S + (int64_t)hv * 128 * 128;
 
-    // Pass 1: decay S and compute v_pred[j] = sum_i (S[i,j] * gt) * k[i]
+    // 1-pass 64KB dynamic SMEM-cached S[128][128]: 0 stack frame, eliminates 60 MB/tok 2nd global read!
+    extern __shared__ float s_mat[];
     float v_pred = 0.0f;
     #pragma unroll 4
     for (int i = 0; i < 128; ++i) {
         float sij = Sh[i * 128 + j] * gt;
+        s_mat[i * 128 + j] = sij;
         v_pred = fmaf(sij, s_k[i], v_pred);
     }
     float delta_j = (vt - v_pred) * bt;
 
-    // Pass 2: update S[i,j] = S[i,j]*gt + k[i]*delta_j, compute out[j] = sum_i S[i,j] * q[i]
     float out_j = 0.0f;
     #pragma unroll 4
     for (int i = 0; i < 128; ++i) {
-        float sij = fmaf(s_k[i], delta_j, Sh[i * 128 + j] * gt);
+        float sij = fmaf(s_k[i], delta_j, s_mat[i * 128 + j]);
         Sh[i * 128 + j] = sij;
         out_j = fmaf(sij, s_q[i], out_j);
     }

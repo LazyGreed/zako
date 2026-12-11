@@ -16,7 +16,7 @@ namespace lamq {
 // - Zero warp divergence between rtr3 and rtr4 (1 expert per blockIdx.y)
 // - 100% CUDA-Graph safe + live zero-VRAM hot-expert pointer swapping!
 // ============================================================================
-template <int N_DIM, int X_DIV>
+template <int N_DIM, int X_DIV, int ROWS_PER_WARP = 4>
 __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
     const float* __restrict__ x_rot,                // [T, N_DIM] or [T*K, N_DIM]
     const int* __restrict__ topk_idx,               // [T * K]
@@ -34,8 +34,8 @@ __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
 
     __shared__ float s_lut[4096];
     __shared__ float s_x[N_DIM];
-    // Per-warp coalesced row staging buffer: max wpr = 256 uint32 (for N=2048, kbits=4)
-    __shared__ uint32_t s_row[8][256];
+    // Per-warp coalesced row staging buffer (+1 zero-pad sentinel for branchless hi load!)
+    __shared__ uint32_t s_row[8][260];
 
     const float* lut = (kbits == 3) ? lut_rtr3 : lut_rtr4;
     // Vectorized float4 load of 16KB LUT (1024 float4s across 256 threads = 4 loads/thread)
@@ -54,26 +54,37 @@ __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
 
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row0 = blockIdx.x * 32 + warp * 4;
+    int row0 = blockIdx.x * (8 * ROWS_PER_WARP) + warp * ROWS_PER_WARP;
     if (row0 >= M) return;
 
     int wpr = (N_DIM * kbits + 31) >> 5;
-    int wpr4 = wpr >> 2; // 192->48, 256->64, 48->12, 64->16 (ALL exact multiples of 4!)
+    int wpr4 = wpr >> 2; // 192->48, 256->64, 48->12, 64->16 (ALL <= 64 -> at most 2 uint4/lane!)
     uint32_t* my_row = s_row[warp];
     uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
+    if (lane == 0) my_row[wpr] = 0u;
     float* yrow = y + (int64_t)tk * M;
 
+    // Prologue: load row 0 into smem via 100% coalesced uint4 bursts
+    {
+        const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)row0 * wpr);
+        if (lane < wpr4) my_row4[lane] = src4[lane];
+        if (lane + 32 < wpr4) my_row4[lane + 32] = src4[lane + 32];
+        __syncwarp();
+    }
+
     #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
         int row = row0 + r;
         if (row >= M) break;
 
-        // 100% COALESCED 128-byte cache-line uint4 burst load (works over PCIe UVA & GDDR7!)
-        const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)row * wpr);
-        for (int i = lane; i < wpr4; i += 32) {
-            my_row4[i] = src4[i];
+        // Software-pipelined prefetch of row r+1 into registers while computing row r!
+        uint4 p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0};
+        bool has_next = (r + 1 < ROWS_PER_WARP) && (row + 1 < M);
+        if (has_next) {
+            const uint4* nsrc4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)(row + 1) * wpr);
+            if (lane < wpr4) p0 = nsrc4[lane];
+            if (lane + 32 < wpr4) p1 = nsrc4[lane + 32];
         }
-        __syncwarp();
 
         float acc = 0.0f;
         if (kbits == 3) {
@@ -82,9 +93,7 @@ __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
                 uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
                 uint32_t wi = bp >> 5;
                 uint32_t off = bp & 31u;
-                uint32_t lo = my_row[wi];
-                uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
+                uint32_t st = __funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu;
                 acc = fmaf(s_lut[st], s_x[col], acc);
             }
         } else {
@@ -93,9 +102,7 @@ __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
                 uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
                 uint32_t wi = bp >> 5;
                 uint32_t off = bp & 31u;
-                uint32_t lo = my_row[wi];
-                uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
+                uint32_t st = __funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu;
                 acc = fmaf(s_lut[st], s_x[col], acc);
             }
         }
@@ -107,7 +114,12 @@ __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
         if (lane == 0) {
             yrow[row] = acc * __half2float(e_scales[row]);
         }
-        __syncwarp();
+        if (has_next) {
+            __syncwarp();
+            if (lane < wpr4) my_row4[lane] = p0;
+            if (lane + 32 < wpr4) my_row4[lane + 32] = p1;
+            __syncwarp();
+        }
     }
 }
 
@@ -192,7 +204,7 @@ __global__ void lamq_moe_ptr_rtr_dn512_64r_sm120_kernel(
 
     __shared__ float s_lut[4096];
     __shared__ float s_x[512];
-    __shared__ uint32_t s_row[8][64];
+    __shared__ uint32_t s_row[8][2][68];
 
     const float* lut = (kbits == 3) ? lut_rtr3 : lut_rtr4;
     const float4* lut4 = reinterpret_cast<const float4*>(lut);
@@ -210,51 +222,73 @@ __global__ void lamq_moe_ptr_rtr_dn512_64r_sm120_kernel(
 
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
+    int sub  = lane >> 4;   // 0 or 1 (2 rows loaded in parallel per burst!)
+    int l16  = lane & 15;   // 0..15
     int row0 = blockIdx.x * 64 + warp * 8;
     if (row0 >= M) return;
 
     int wpr = (512 * kbits) >> 5; // 48 or 64
     int wpr4 = wpr >> 2;          // 12 or 16
-    uint32_t* my_row = s_row[warp];
-    uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
+    if (l16 == 0) s_row[warp][sub][wpr] = 0u;
     float* yrow = y + (int64_t)tk * M;
 
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        int row = row0 + r;
-        if (row >= M) break;
-        const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)row * wpr);
-        if (lane < wpr4) my_row4[lane] = src4[lane];
+    // Prologue: load first 2 rows in parallel (16 lanes each)
+    {
+        int r_load = row0 + sub;
+        if (r_load < M && l16 < wpr4) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)r_load * wpr);
+            reinterpret_cast<uint4*>(s_row[warp][sub])[l16] = src4[l16];
+        }
         __syncwarp();
+    }
 
-        float acc = 0.0f;
-        if (kbits == 3) {
-            #pragma unroll 8
-            for (int col = lane; col < 512; col += 32) {
-                uint32_t bp = (uint32_t)(511 - col) * 3u;
-                uint32_t wi = bp >> 5;
-                uint32_t off = bp & 31u;
-                uint32_t lo = my_row[wi];
-                uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
-                acc = fmaf(s_lut[st], s_x[col], acc);
-            }
-        } else {
-            #pragma unroll 8
-            for (int col = lane; col < 512; col += 32) {
-                uint32_t bp = (uint32_t)(511 - col) * 4u;
-                uint32_t wi = bp >> 5;
-                uint32_t off = bp & 31u;
-                uint32_t lo = my_row[wi];
-                uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
-                acc = fmaf(s_lut[st], s_x[col], acc);
+    #pragma unroll
+    for (int r = 0; r < 8; r += 2) {
+        // Software-pipelined prefetch of next 2 rows into 1 uint4 register per lane!
+        uint4 nxt = {0, 0, 0, 0};
+        bool has_next = (r + 2 < 8) && (row0 + r + 2 < M);
+        if (has_next) {
+            int nr_load = row0 + r + 2 + sub;
+            if (nr_load < M && l16 < wpr4) {
+                const uint4* nsrc4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)nr_load * wpr);
+                nxt = nsrc4[l16];
             }
         }
+
         #pragma unroll
-        for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
-        if (lane == 0) yrow[row] = acc * __half2float(e_scales[row]);
-        __syncwarp();
+        for (int b = 0; b < 2; ++b) {
+            int row = row0 + r + b;
+            if (row >= M) break;
+            const uint32_t* my_row = s_row[warp][b];
+            float acc = 0.0f;
+            if (kbits == 3) {
+                #pragma unroll 8
+                for (int col = lane; col < 512; col += 32) {
+                    uint32_t bp = (uint32_t)(511 - col) * 3u;
+                    uint32_t wi = bp >> 5;
+                    uint32_t off = bp & 31u;
+                    uint32_t st = __funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu;
+                    acc = fmaf(s_lut[st], s_x[col], acc);
+                }
+            } else {
+                #pragma unroll 8
+                for (int col = lane; col < 512; col += 32) {
+                    uint32_t bp = (uint32_t)(511 - col) * 4u;
+                    uint32_t wi = bp >> 5;
+                    uint32_t off = bp & 31u;
+                    uint32_t st = __funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu;
+                    acc = fmaf(s_lut[st], s_x[col], acc);
+                }
+            }
+            #pragma unroll
+            for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
+            if (lane == 0) yrow[row] = acc * __half2float(e_scales[row]);
+        }
+        if (has_next) {
+            __syncwarp();
+            if (l16 < wpr4) reinterpret_cast<uint4*>(s_row[warp][sub])[l16] = nxt;
+            __syncwarp();
+        }
     }
 }
 
