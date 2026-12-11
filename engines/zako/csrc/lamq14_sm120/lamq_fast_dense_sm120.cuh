@@ -687,6 +687,173 @@ __global__ void lamq_lm5_gemv_n2048_fast_kernel(
 //    C: up_q + inline RHT(256) (LM8 FWHT256 & NVFP4R block16-RHT256)
 //    D: fused router(256) + sh_gate(1) BF16 GEMV (257 rows in 1 launch!)
 // ============================================================================
+// Wave 10B: Batched Fused RMSNorm(4x2048) + FWHT(8192) -> BF16 for T > 8 (Prefill & Verify!)
+// Grid: T, Block: 512 -> eliminates separate rms_norm + fwht_f32 + cast_f32_to_bf16!
+// Wave 10E: Batched Fused HC Combine (d_h += inj * sub_out) + RMSNorm(4x2048) + FWHT(8192) -> BF16!
+// Grid: T, Block: 512 -> eliminates separate hc_combine + 64MB d_h read/write per layer (Prefill & Verify)!
+__global__ void qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
+    __nv_bfloat16* __restrict__ h_inout,        // [T, 8192] (IN-PLACE updated!)
+    const __nv_bfloat16* __restrict__ sub_out,  // [T, 2048]
+    const __nv_bfloat16* __restrict__ inj,      // [T, 4]
+    const __nv_bfloat16* __restrict__ norm_w,   // [4 * 2048]
+    const int8_t* __restrict__ s_in,            // [8192]
+    __nv_bfloat16* __restrict__ h_norm_out,     // [T, 8192]
+    __nv_bfloat16* __restrict__ x_rot_bf16,     // [T, 8192]
+    float eps
+) {
+    __shared__ float smem[8192];
+    __shared__ float s_sq[4][4];
+    int t = blockIdx.x;
+    int tid = threadIdx.x;
+    int c = tid >> 7;
+    int lt = tid & 127;
+    int lw = lt >> 5;
+    int lane = tid & 31;
+
+    int64_t base = (int64_t)t * 8192;
+    float inj_c = __bfloat162float(inj[(int64_t)t * 4 + c]);
+    const __nv_bfloat16* so = sub_out + (int64_t)t * 2048;
+    __nv_bfloat16* hc = h_inout + base + c * 2048;
+
+    float hv[16];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        int i = lt + k * 128;
+        float v = __bfloat162float(hc[i]) + inj_c * __bfloat162float(so[i]);
+        __nv_bfloat16 vb_h = __float2bfloat16(v);
+        hc[i] = vb_h;
+        float vf = __bfloat162float(vb_h);
+        hv[k] = vf;
+        ss = fmaf(vf, vf, ss);
+    }
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, s);
+    if (lane == 0) s_sq[c][lw] = ss;
+    __syncthreads();
+
+    float rrms = rsqrtf((s_sq[c][0] + s_sq[c][1] + s_sq[c][2] + s_sq[c][3]) * (1.0f / 2048.0f) + eps);
+    const __nv_bfloat16* wc = norm_w + c * 2048;
+    __nv_bfloat16* oc = h_norm_out + base + c * 2048;
+    const int8_t* sc = s_in + c * 2048;
+
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        int i = lt + k * 128;
+        float v = hv[k] * rrms * (1.0f + __bfloat162float(wc[i]));
+        __nv_bfloat16 vb = __float2bfloat16(v);
+        oc[i] = vb;
+        float r = __bfloat162float(vb) * (float)sc[i];
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, r, d);
+            r = (lane & d) ? (other - r) : (r + other);
+        }
+        smem[c * 2048 + i] = r;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int stage = 5; stage < 13; ++stage) {
+        int len = 1 << stage;
+        int mask = len - 1;
+        #pragma unroll
+        for (int p = tid; p < 4096; p += 512) {
+            int blk = p >> stage;
+            int off = p & mask;
+            int i0 = (blk << (stage + 1)) | off;
+            int i1 = i0 + len;
+            float u = smem[i0], v = smem[i1];
+            smem[i0] = u + v;
+            smem[i1] = u - v;
+        }
+        __syncthreads();
+    }
+    float inv_sq = rsqrtf(8192.0f);
+    __nv_bfloat16* out_t = x_rot_bf16 + base;
+    #pragma unroll
+    for (int i = tid; i < 8192; i += 512) {
+        out_t[i] = __float2bfloat16(smem[i] * inv_sq);
+    }
+}
+
+__global__ void qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
+    const __nv_bfloat16* __restrict__ h_in,     // [T, 8192]
+    const __nv_bfloat16* __restrict__ norm_w,   // [4 * 2048]
+    const int8_t* __restrict__ s_in,            // [8192]
+    __nv_bfloat16* __restrict__ h_norm_out,     // [T, 8192]
+    __nv_bfloat16* __restrict__ x_rot_bf16,     // [T, 8192]
+    float eps
+) {
+    __shared__ float smem[8192];
+    __shared__ float s_sq[4][4];
+    int t = blockIdx.x;
+    int tid = threadIdx.x;
+    int c = tid >> 7;
+    int lt = tid & 127;
+    int lw = lt >> 5;
+    int lane = tid & 31;
+
+    int64_t base = (int64_t)t * 8192;
+    float hv[16];
+    float ss = 0.0f;
+    const __nv_bfloat16* hc = h_in + base + c * 2048;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        float v = __bfloat162float(hc[lt + k * 128]);
+        hv[k] = v;
+        ss = fmaf(v, v, ss);
+    }
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, s);
+    if (lane == 0) s_sq[c][lw] = ss;
+    __syncthreads();
+
+    float rrms = rsqrtf((s_sq[c][0] + s_sq[c][1] + s_sq[c][2] + s_sq[c][3]) * (1.0f / 2048.0f) + eps);
+    const __nv_bfloat16* wc = norm_w + c * 2048;
+    __nv_bfloat16* oc = h_norm_out + base + c * 2048;
+    const int8_t* sc = s_in + c * 2048;
+
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        int i = lt + k * 128;
+        float v = hv[k] * rrms * (1.0f + __bfloat162float(wc[i]));
+        __nv_bfloat16 vb = __float2bfloat16(v);
+        oc[i] = vb;
+        float r = __bfloat162float(vb) * (float)sc[i];
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, r, d);
+            r = (lane & d) ? (other - r) : (r + other);
+        }
+        smem[c * 2048 + i] = r;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int stage = 5; stage < 13; ++stage) {
+        int len = 1 << stage;
+        int mask = len - 1;
+        #pragma unroll
+        for (int p = tid; p < 4096; p += 512) {
+            int blk = p >> stage;
+            int off = p & mask;
+            int i0 = (blk << (stage + 1)) | off;
+            int i1 = i0 + len;
+            float u = smem[i0], v = smem[i1];
+            smem[i0] = u + v;
+            smem[i1] = u - v;
+        }
+        __syncthreads();
+    }
+    float inv_sq = rsqrtf(8192.0f);
+    __nv_bfloat16* out_t = x_rot_bf16 + base;
+    #pragma unroll
+    for (int i = tid; i < 8192; i += 512) {
+        out_t[i] = __float2bfloat16(smem[i] * inv_sq);
+    }
+}
+
 __global__ void qwen4_hc_rmsnorm_fwht8192_sm120_kernel(
     const __nv_bfloat16* __restrict__ h_in,     // [8192]
     const __nv_bfloat16* __restrict__ norm_w,   // [4 * 2048]

@@ -40,11 +40,11 @@ __device__ __forceinline__ float decode_e4m3fn(uint8_t u) {
 //    y_blk = (x_blk * s_blk) @ H_16.T  (normalized by 1/4)
 //    x: [B, N] (bf16 or fp32), s_blk: [16] int8, y: [B, N] fp32
 // ============================================================================
-template <typename Tin>
+template <typename Tin, typename Tout = float>
 __global__ void block16_rht_in_sm120_kernel(
     const Tin* __restrict__ x,
     const int8_t* __restrict__ s_blk, // [16]
-    float* __restrict__ y,
+    Tout* __restrict__ y,
     int B, int N
 ) {
     // Each warp handles 2 blocks of 16 elements (lane 0..15 and lane 16..31)
@@ -68,7 +68,11 @@ __global__ void block16_rht_in_sm120_kernel(
         float peer = __shfl_xor_sync(0xffffffffu, v, stride);
         v = (lane16 & stride) ? (peer - v) : (v + peer);
     }
-    y[idx] = v * 0.25f;
+    if constexpr (sizeof(Tout) == 2) {
+        y[idx] = __float2bfloat16(v * 0.25f);
+    } else {
+        y[idx] = v * 0.25f;
+    }
 }
 
 // ============================================================================
@@ -165,15 +169,27 @@ __global__ void dequant_lm8_to_bf16_kernel(
     const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
     const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
 ) {
+    // Wave 10C: 8 elements per thread (2x uint32 loads -> 8x fewer blocks & s_lut loads!)
     __shared__ float s_lut[256];
-    if (threadIdx.x < 256) s_lut[threadIdx.x] = lut[threadIdx.x];
+    s_lut[threadIdx.x] = lut[threadIdx.x];
     __syncthreads();
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total = (int64_t)M * N;
-    if (idx >= total) return;
-    int row = (int)(idx / N);
+    int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int n8 = N >> 3;
+    if (g >= (int64_t)M * n8) return;
+    int row = (int)(g / n8);
+    int col8 = (int)(g % n8);
     float sc = __half2float(scales[row]);
-    out[idx] = __float2bfloat16(s_lut[codes[idx]] * sc);
+    const uint2 c2 = reinterpret_cast<const uint2*>(codes)[g];
+    uint32_t w0 = c2.x, w1 = c2.y;
+    __nv_bfloat16* o = out + (int64_t)row * N + (col8 << 3);
+    o[0] = __float2bfloat16(s_lut[w0 & 255u] * sc);
+    o[1] = __float2bfloat16(s_lut[(w0 >> 8) & 255u] * sc);
+    o[2] = __float2bfloat16(s_lut[(w0 >> 16) & 255u] * sc);
+    o[3] = __float2bfloat16(s_lut[(w0 >> 24) & 255u] * sc);
+    o[4] = __float2bfloat16(s_lut[w1 & 255u] * sc);
+    o[5] = __float2bfloat16(s_lut[(w1 >> 8) & 255u] * sc);
+    o[6] = __float2bfloat16(s_lut[(w1 >> 16) & 255u] * sc);
+    o[7] = __float2bfloat16(s_lut[(w1 >> 24) & 255u] * sc);
 }
 
 __global__ void dequant_lm6_to_bf16_kernel(
@@ -244,22 +260,39 @@ __global__ void dequant_rtr_to_bf16_kernel(
     const uint32_t* __restrict__ codes, const __half* __restrict__ scales,
     const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
 ) {
+    // Wave 10C: Coalesced row-wise dequant: Grid ((M + 31) / 32), Block 256 (8 warps, 4 rows/warp)
+    // 256x fewer s_lut loads than 1-elem/thread!
     __shared__ float s_lut[4096];
-    for (int i = threadIdx.x; i < 4096; i += blockDim.x) s_lut[i] = lut[i];
+    const float4* lut4 = reinterpret_cast<const float4*>(lut);
+    float4* slut4 = reinterpret_cast<float4*>(s_lut);
+    #pragma unroll
+    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = lut4[i];
     __syncthreads();
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (int64_t)M * N) return;
-    int row = (int)(idx / N);
-    int col = (int)(idx % N);
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = blockIdx.x * 32 + warp * 4;
+    if (row0 >= M) return;
     int wpr = (N * KBITS + 31) >> 5;
-    const uint32_t* crow = codes + (int64_t)row * wpr;
-    uint32_t bp = (uint32_t)(N - 1 - col) * (uint32_t)KBITS;
-    uint32_t wi = bp >> 5;
-    uint32_t off = bp & 31u;
-    uint32_t lo = crow[wi];
-    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? crow[wi + 1] : 0u;
-    uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
-    out[idx] = __float2bfloat16(s_lut[st] * __half2float(scales[row]));
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int row = row0 + r;
+        if (row >= M) break;
+        const uint32_t* crow = codes + (int64_t)row * wpr;
+        float sc = __half2float(scales[row]);
+        __nv_bfloat16* dst = out + (int64_t)row * N;
+        #pragma unroll 8
+        for (int col = lane; col < N; col += 32) {
+            uint32_t bp = (uint32_t)(N - 1 - col) * (uint32_t)KBITS;
+            uint32_t wi = bp >> 5;
+            uint32_t off = bp & 31u;
+            uint32_t lo = crow[wi];
+            uint32_t hi = (wi + 1 < (uint32_t)wpr) ? crow[wi + 1] : 0u;
+            uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
+            dst[col] = __float2bfloat16(s_lut[st] * sc);
+        }
+    }
 }
 
 __global__ void dequant_nvfp4r_to_bf16_kernel(
@@ -286,18 +319,18 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ x, __nv_bfloat
 }
 
 
-template <int N>
+template <int N, typename Tout = float>
 __global__ void fwht_rht_bf16_in_sm120_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int8_t* __restrict__ signs,
-    float* __restrict__ y,
+    Tout* __restrict__ y,
     int rows
 ) {
     int r = blockIdx.x;
     if (r >= rows) return;
     __shared__ float smem[N];
     const __nv_bfloat16* xr = x + (int64_t)r * N;
-    float* yr = y + (int64_t)r * N;
+    Tout* yr = y + (int64_t)r * N;
     int lane = threadIdx.x & 31;
     // Stages 0..4 (len=1..16) in registers via warp shuffle (0 barriers, 0 smem!)
     for (int i = threadIdx.x; i < N; i += blockDim.x) {
@@ -325,7 +358,11 @@ __global__ void fwht_rht_bf16_in_sm120_kernel(
         __syncthreads();
     }
     float inv_sq = rsqrtf((float)N);
-    for (int i = threadIdx.x; i < N; i += blockDim.x) yr[i] = smem[i] * inv_sq;
+    if constexpr (sizeof(Tout) == 2) {
+        for (int i = threadIdx.x; i < N; i += blockDim.x) yr[i] = __float2bfloat16(smem[i] * inv_sq);
+    } else {
+        for (int i = threadIdx.x; i < N; i += blockDim.x) yr[i] = smem[i] * inv_sq;
+    }
 }
 
 inline void launch_fwht_rht_bf16_in(
@@ -339,6 +376,20 @@ inline void launch_fwht_rht_bf16_in(
         case 2048: fwht_rht_bf16_in_sm120_kernel<2048><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
         case 4096: fwht_rht_bf16_in_sm120_kernel<4096><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
         case 8192: fwht_rht_bf16_in_sm120_kernel<8192><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+    }
+}
+
+inline void launch_fwht_rht_bf16_in_bf16(
+    const __nv_bfloat16* x, const int8_t* signs, __nv_bfloat16* y, int rows, int N, cudaStream_t stream
+) {
+    dim3 grid(rows);
+    switch (N) {
+        case 256:  fwht_rht_bf16_in_sm120_kernel<256,  __nv_bfloat16><<<grid, 256, 0, stream>>>(x, signs, y, rows); break;
+        case 512:  fwht_rht_bf16_in_sm120_kernel<512,  __nv_bfloat16><<<grid, 256, 0, stream>>>(x, signs, y, rows); break;
+        case 1024: fwht_rht_bf16_in_sm120_kernel<1024, __nv_bfloat16><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+        case 2048: fwht_rht_bf16_in_sm120_kernel<2048, __nv_bfloat16><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+        case 4096: fwht_rht_bf16_in_sm120_kernel<4096, __nv_bfloat16><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+        case 8192: fwht_rht_bf16_in_sm120_kernel<8192, __nv_bfloat16><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
     }
 }
 

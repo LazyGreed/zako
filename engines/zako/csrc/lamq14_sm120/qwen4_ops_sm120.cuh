@@ -656,6 +656,169 @@ __global__ void qwen4_gdn_norm_gate_sm120_kernel(
     core_out[idx] = __float2bfloat16(normed * g_out);
 }
 
+// Wave 10A: 4-Split Register-Resident GDN Recurrence Verify (READ-ONLY S, 128 blocks, 0 SMEM!)
+// Grid: dim3(4, 32), Block: 128 -> 128 blocks (saturates all 70 SMs on RTX 5070 Ti!)
+// Followed by qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, T), 128>>> for exact RMSNorm + sigmoid gate.
+__global__ void qwen4_gdn_recurrence_reg_verify_sm120_kernel(
+    const __nv_bfloat16* __restrict__ conv_out, // [T, 8192]
+    const __nv_bfloat16* __restrict__ b_p,      // [T, 32]
+    const __nv_bfloat16* __restrict__ a_p,      // [T, 32]
+    const float* __restrict__ A_exp_neg,        // [32]
+    const float* __restrict__ dt_bias,          // [32]
+    const float* __restrict__ S,                // [32, 128, 128] (READ-ONLY!)
+    __nv_bfloat16* __restrict__ out_raw,        // [T, 4096] (BF16 pre-norm output)
+    int T
+) {
+    int bx   = blockIdx.x;        // 0..3 (32 cols per block)
+    int hv   = blockIdx.y;        // 0..31
+    int hk   = hv >> 1;
+    int tid  = threadIdx.x;       // 0..127
+    int c    = tid & 31;          // 0..31 (col offset)
+    int rg   = tid >> 5;          // 0..3  (row group: rows rg*32 .. rg*32+31)
+    int j    = bx * 32 + c;       // 0..127 (global col)
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_red2[2][4];
+    __shared__ float s_red4[4][33];
+
+    const float* Sh = S + (int64_t)hv * 128 * 128;
+    float s_reg[32];
+    int row0 = rg * 32;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) s_reg[r] = Sh[(row0 + r) * 128 + j];
+
+    float A_neg = A_exp_neg[hv];
+    float dt_b = dt_bias[hv];
+    constexpr float scale = 0.08838834764831845f; // rsqrt(128)
+
+    for (int t = 0; t < T; ++t) {
+        const __nv_bfloat16* ct = conv_out + (int64_t)t * 8192;
+        float qv = __bfloat162float(ct[hk * 128 + tid]);
+        float kv = __bfloat162float(ct[2048 + hk * 128 + tid]);
+        float q2 = qv * qv, k2 = kv * kv;
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            q2 += __shfl_down_sync(0xffffffffu, q2, s);
+            k2 += __shfl_down_sync(0xffffffffu, k2, s);
+        }
+        if (c == 0) { s_red2[0][rg] = q2; s_red2[1][rg] = k2; }
+        __syncthreads();
+
+        float q_sum = s_red2[0][0] + s_red2[0][1] + s_red2[0][2] + s_red2[0][3];
+        float k_sum = s_red2[1][0] + s_red2[1][1] + s_red2[1][2] + s_red2[1][3];
+        s_q[tid] = qv * rsqrtf(q_sum + 1e-6f) * scale;
+        s_k[tid] = kv * rsqrtf(k_sum + 1e-6f);
+        __syncthreads();
+
+        float bt = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
+        float gt = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
+
+        float vp = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            float sij = s_reg[r] * gt;
+            s_reg[r] = sij;
+            vp = fmaf(sij, s_k[row0 + r], vp);
+        }
+        s_red4[rg][c] = vp;
+        __syncthreads();
+
+        float v_pred = s_red4[0][c] + s_red4[1][c] + s_red4[2][c] + s_red4[3][c];
+        float vt = __bfloat162float(ct[4096 + hv * 128 + j]);
+        float delta_j = (vt - v_pred) * bt;
+
+        float op = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            float sij = fmaf(s_k[row0 + r], delta_j, s_reg[r]);
+            s_reg[r] = sij;
+            op = fmaf(sij, s_q[row0 + r], op);
+        }
+        s_red4[rg][c] = op;
+        __syncthreads();
+
+        if (rg == 0) {
+            float out_j = s_red4[0][c] + s_red4[1][c] + s_red4[2][c] + s_red4[3][c];
+            out_raw[(int64_t)t * 4096 + hv * 128 + j] = __float2bfloat16(out_j);
+        }
+        __syncthreads();
+    }
+}
+
+// Wave 10A: 4-Split Register-Resident GDN Recurrence Commit (IN-PLACE S, 128 blocks, 0 SMEM!)
+// Grid: dim3(4, 32), Block: 128 -> 128 blocks, skips q & out_raw completely!
+__global__ void qwen4_gdn_recurrence_reg_commit_sm120_kernel(
+    const __nv_bfloat16* __restrict__ conv_out, // [T, 8192]
+    const __nv_bfloat16* __restrict__ b_p,      // [T, 32]
+    const __nv_bfloat16* __restrict__ a_p,      // [T, 32]
+    const float* __restrict__ A_exp_neg,        // [32]
+    const float* __restrict__ dt_bias,          // [32]
+    float* __restrict__ S,                      // [32, 128, 128] (IN-PLACE)
+    int n_acc
+) {
+    int bx   = blockIdx.x;        // 0..3 (32 cols per block)
+    int hv   = blockIdx.y;        // 0..31
+    int hk   = hv >> 1;
+    int tid  = threadIdx.x;       // 0..127
+    int c    = tid & 31;          // 0..31 (col offset)
+    int rg   = tid >> 5;          // 0..3  (row group: rows rg*32 .. rg*32+31)
+    int j    = bx * 32 + c;       // 0..127 (global col)
+
+    __shared__ float s_k[128];
+    __shared__ float s_red[4];
+    __shared__ float s_red4[4][33];
+
+    float* Sh = S + (int64_t)hv * 128 * 128;
+    float s_reg[32];
+    int row0 = rg * 32;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) s_reg[r] = Sh[(row0 + r) * 128 + j];
+
+    float A_neg = A_exp_neg[hv];
+    float dt_b = dt_bias[hv];
+
+    for (int t = 0; t < n_acc; ++t) {
+        const __nv_bfloat16* ct = conv_out + (int64_t)t * 8192;
+        float kv = __bfloat162float(ct[2048 + hk * 128 + tid]);
+        float k2 = kv * kv;
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) k2 += __shfl_down_sync(0xffffffffu, k2, s);
+        if (c == 0) s_red[rg] = k2;
+        __syncthreads();
+
+        float k_sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        s_k[tid] = kv * rsqrtf(k_sum + 1e-6f);
+        __syncthreads();
+
+        float bt = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
+        float gt = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
+
+        float vp = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            float sij = s_reg[r] * gt;
+            s_reg[r] = sij;
+            vp = fmaf(sij, s_k[row0 + r], vp);
+        }
+        s_red4[rg][c] = vp;
+        __syncthreads();
+
+        float v_pred = s_red4[0][c] + s_red4[1][c] + s_red4[2][c] + s_red4[3][c];
+        float vt = __bfloat162float(ct[4096 + hv * 128 + j]);
+        float delta_j = (vt - v_pred) * bt;
+
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            s_reg[r] = fmaf(s_k[row0 + r], delta_j, s_reg[r]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) Sh[(row0 + r) * 128 + j] = s_reg[r];
+}
+
 // 64KB SMEM-cached GDN Recurrence Commit for exactly n_acc tokens (updates S in place!)
 __global__ void qwen4_gdn_recurrence_smem_commit_sm120_kernel(
     const __nv_bfloat16* __restrict__ conv_out, // [T, 8192]
