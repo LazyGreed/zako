@@ -1892,7 +1892,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
     int n_groups = (base_pos + active_B) >> 2;
     if (n_groups <= 0) return;
-    constexpr int M_TILES = (B_TOK <= 4) ? 1 : 2;
+    constexpr int M_TILES = (B_TOK + 3) / 4;
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int gid  = lane >> 2;
@@ -1981,6 +1981,132 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
 }
 
 // ============================================================================
+// Wave 9: 64-token 1-pass Group-4 QSA Indexer Scorer on INT8 Tensor Cores!
+// 256 threads (8 warps): each warp scores 8 tokens (M_TILES=2), all 8 warps share 32-group SMEM K tile -> 4x less GDDR6 BW!
+__global__ void __launch_bounds__(256) k_qsa_idx_score_s8tc_b64(
+    const int8_t* __restrict__ idx_q_s8,     // [<=64, 4, 128]
+    const float* __restrict__ idx_q_sc,      // [<=64, 4]
+    const int8_t* __restrict__ idx_k_grp,    // [max_groups, 128] INT8
+    const float* __restrict__ idx_k_grp_sc,  // [max_groups] FP32
+    float* __restrict__ scores_out,          // [<=64, scores_stride]
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B
+) {
+    int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
+    int n_groups = (base_pos + active_B) >> 2;
+    if (n_groups <= 0) return;
+
+    int tid  = threadIdx.x; // 0..255
+    int wid  = tid >> 5;    // 0..7
+    int lane = tid & 31;    // 0..31
+    int gid  = lane >> 2;   // 0..7
+    int gth  = lane & 3;    // 0..3
+
+    uint32_t a_reg[2][4][4];
+    float q_sc0[2], q_sc1[2];
+    int max_r = active_B * 4;
+    bool warp_active = (wid * 8 < active_B);
+    if (warp_active) {
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            int r0 = wid * 32 + mt * 16 + gid;
+            int r1 = r0 + 8;
+            q_sc0[mt] = (r0 < max_r) ? idx_q_sc[r0] : 0.0f;
+            q_sc1[mt] = (r1 < max_r) ? idx_q_sc[r1] : 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                int c0 = ks * 32 + gth * 4;
+                int c1 = c0 + 16;
+                a_reg[mt][ks][0] = (r0 < max_r) ? *reinterpret_cast<const uint32_t*>(idx_q_s8 + (size_t)r0 * 128 + c0) : 0u;
+                a_reg[mt][ks][1] = (r1 < max_r) ? *reinterpret_cast<const uint32_t*>(idx_q_s8 + (size_t)r1 * 128 + c0) : 0u;
+                a_reg[mt][ks][2] = (r0 < max_r) ? *reinterpret_cast<const uint32_t*>(idx_q_s8 + (size_t)r0 * 128 + c1) : 0u;
+                a_reg[mt][ks][3] = (r1 < max_r) ? *reinterpret_cast<const uint32_t*>(idx_q_s8 + (size_t)r1 * 128 + c1) : 0u;
+            }
+        }
+    }
+
+    __shared__ uint32_t s_k[32][36]; // 4608 B: 16B-aligned rows, 0 bank conflicts!
+    __shared__ float    s_ksc[32];
+
+    int g_loc = tid >> 3;        // 0..31
+    int w_off = (tid & 7) * 4;   // 0, 4, ..., 28 (uint32 offset)
+
+    for (int gb_blk = blockIdx.x * 32; gb_blk < n_groups; gb_blk += gridDim.x * 32) {
+        int gn_load = gb_blk + g_loc;
+        uint4 kv = (gn_load < n_groups)
+            ? *reinterpret_cast<const uint4*>(idx_k_grp + (size_t)gn_load * 128 + w_off * 4)
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&s_k[g_loc][w_off]) = kv;
+        if (tid < 32) {
+            int gsc = gb_blk + tid;
+            s_ksc[tid] = (gsc < n_groups) ? idx_k_grp_sc[gsc] : 0.0f;
+        }
+        __syncthreads();
+
+        if (warp_active) {
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                int g_sub = sub * 8;
+                int gb = gb_blk + g_sub;
+                if (gb >= n_groups) break;
+
+                int acc[2][4];
+                acc[0][0] = acc[0][1] = acc[0][2] = acc[0][3] = 0;
+                acc[1][0] = acc[1][1] = acc[1][2] = acc[1][3] = 0;
+
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    int c0_w = ks * 8 + gth;
+                    int c1_w = c0_w + 4;
+                    uint32_t b0 = s_k[g_sub + gid][c0_w];
+                    uint32_t b1 = s_k[g_sub + gid][c1_w];
+                    #pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        mma_m16n8k32_s8(
+                            acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
+                            a_reg[mt][ks][0], a_reg[mt][ks][1], a_reg[mt][ks][2], a_reg[mt][ks][3],
+                            b0, b1
+                        );
+                    }
+                }
+
+                int col0 = gb + 2 * gth + 0;
+                int col1 = gb + 2 * gth + 1;
+                float ksc0 = s_ksc[g_sub + 2 * gth + 0];
+                float ksc1 = s_ksc[g_sub + 2 * gth + 1];
+
+                #pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    float f0 = fmaxf(0.0f, (float)acc[mt][0] * q_sc0[mt] * ksc0);
+                    float f1 = fmaxf(0.0f, (float)acc[mt][1] * q_sc0[mt] * ksc1);
+                    float f2 = fmaxf(0.0f, (float)acc[mt][2] * q_sc1[mt] * ksc0);
+                    float f3 = fmaxf(0.0f, (float)acc[mt][3] * q_sc1[mt] * ksc1);
+
+                    f0 += __shfl_xor_sync(0xFFFFFFFFu, f0, 4); f0 += __shfl_xor_sync(0xFFFFFFFFu, f0, 8);
+                    f1 += __shfl_xor_sync(0xFFFFFFFFu, f1, 4); f1 += __shfl_xor_sync(0xFFFFFFFFu, f1, 8);
+                    f2 += __shfl_xor_sync(0xFFFFFFFFu, f2, 4); f2 += __shfl_xor_sync(0xFFFFFFFFu, f2, 8);
+                    f3 += __shfl_xor_sync(0xFFFFFFFFu, f3, 4); f3 += __shfl_xor_sync(0xFFFFFFFFu, f3, 8);
+
+                    if ((gid & 3) == 0) {
+                        int tok0 = wid * 8 + mt * 4 + (gid >> 2);
+                        int tok1 = tok0 + 2;
+                        int max_g0 = (base_pos + tok0 + 1) >> 2;
+                        int max_g1 = (base_pos + tok1 + 1) >> 2;
+                        if (tok0 < active_B) {
+                            if (col0 < n_groups) scores_out[(size_t)tok0 * scores_stride + col0] = (col0 < max_g0) ? f0 : -1e30f;
+                            if (col1 < n_groups) scores_out[(size_t)tok0 * scores_stride + col1] = (col1 < max_g0) ? f1 : -1e30f;
+                        }
+                        if (tok1 < active_B) {
+                            if (col0 < n_groups) scores_out[(size_t)tok1 * scores_stride + col0] = (col0 < max_g1) ? f2 : -1e30f;
+                            if (col1 < n_groups) scores_out[(size_t)tok1 * scores_stride + col1] = (col1 < max_g1) ? f3 : -1e30f;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // 8. Exact QSA Top-512 Groups (= 2,048 KV tokens) Fast Histogram Selector!
 //    Wave 22b: zero-bin skip, 256 bins -> selects 512 group IDs in <0.05 ms!
 //    Grid: (B), Block: (512)
@@ -2010,8 +2136,14 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __shared__ float s_scale;
     __shared__ int s_topk[GRP_BUDGET];
 
+    const int valid_g4 = valid_g >> 2;
+    const float4* sc4 = reinterpret_cast<const float4*>(sc);
     float lmax = 0.0f;
-    for (int i = tid; i < valid_g; i += 512) lmax = fmaxf(lmax, sc[i]);
+    for (int i = tid; i < valid_g4; i += 512) {
+        float4 v4 = sc4[i];
+        lmax = fmaxf(lmax, fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)));
+    }
+    for (int i = (valid_g4 << 2) + tid; i < valid_g; i += 512) lmax = fmaxf(lmax, sc[i]);
     lmax = warp_reduce_max(lmax);
     if ((tid & 31) == 0) s_max[tid >> 5] = lmax;
     if (tid < 256) s_hist[tid] = 0;
@@ -2027,12 +2159,16 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __syncthreads();
 
     float scale = s_scale;
-    for (int i = tid; i < valid_g; i += 512) {
+    for (int i = tid; i < valid_g4; i += 512) {
+        float4 v4 = sc4[i];
+        if (v4.x > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v4.x * scale)))], 1u);
+        if (v4.y > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v4.y * scale)))], 1u);
+        if (v4.z > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v4.z * scale)))], 1u);
+        if (v4.w > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v4.w * scale)))], 1u);
+    }
+    for (int i = (valid_g4 << 2) + tid; i < valid_g; i += 512) {
         float v = sc[i];
-        if (v > 0.0f) {
-            int bin = min(255, max(1, (int)(v * scale)));
-            atomicAdd(&s_hist[bin], 1u);
-        }
+        if (v > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v * scale)))], 1u);
     }
     __syncthreads();
 
@@ -2048,7 +2184,19 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __syncthreads();
 
     int tb = s_thresh_bin;
-    for (int i = tid; i < valid_g; i += 512) {
+    for (int i = tid; i < valid_g4; i += 512) {
+        float4 v4 = sc4[i];
+        int b0 = (v4.x > 0.0f) ? min(255, max(1, (int)(v4.x * scale))) : 0;
+        int b1 = (v4.y > 0.0f) ? min(255, max(1, (int)(v4.y * scale))) : 0;
+        int b2 = (v4.z > 0.0f) ? min(255, max(1, (int)(v4.z * scale))) : 0;
+        int b3 = (v4.w > 0.0f) ? min(255, max(1, (int)(v4.w * scale))) : 0;
+        int base_i = i << 2;
+        if (b0 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 0; }
+        if (b1 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 1; }
+        if (b2 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 2; }
+        if (b3 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 3; }
+    }
+    for (int i = (valid_g4 << 2) + tid; i < valid_g; i += 512) {
         float v = sc[i];
         int bin = (v > 0.0f) ? min(255, max(1, (int)(v * scale))) : 0;
         if (bin > tb) {

@@ -425,7 +425,7 @@ __global__ void k_lamq_group_slots(
     int* __restrict__ num_groups      // [1]
 ) {
     const int e = threadIdx.x;
-    __shared__ int s_ids[1024];
+    __shared__ int s_ids[4096];
     __shared__ int s_ng;
     if (e == 0) s_ng = 0;
     for (int idx = e; idx < N; idx += 256) s_ids[idx] = topk_ids[idx];
@@ -434,17 +434,29 @@ __global__ void k_lamq_group_slots(
     uint16_t my_slots[128];
     int cnt = 0;
     for (int s = 0; s < N; ++s) {
-        if (s_ids[s] == e && cnt < 128) {
+        if (s_ids[s] == e) {
             my_slots[cnt++] = (uint16_t)s;
+            if (cnt == 128) {
+                int g = atomicAdd(&s_ng, 1);
+                if (g < 512) {
+                    grp_eids[g] = e;
+                    grp_counts[g] = 128;
+                    int* dst = grp_slots + g * 128;
+                    for (int k = 0; k < 128; ++k) dst[k] = (int)my_slots[k];
+                }
+                cnt = 0;
+            }
         }
     }
     if (cnt > 0) {
         int g = atomicAdd(&s_ng, 1);
-        grp_eids[g] = e;
-        grp_counts[g] = cnt;
-        int* dst = grp_slots + g * 128;
-        for (int k = 0; k < cnt; ++k) {
-            dst[k] = (int)my_slots[k];
+        if (g < 512) {
+            grp_eids[g] = e;
+            grp_counts[g] = cnt;
+            int* dst = grp_slots + g * 128;
+            for (int k = 0; k < cnt; ++k) {
+                dst[k] = (int)my_slots[k];
+            }
         }
     }
     __syncthreads();
