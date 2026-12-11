@@ -760,6 +760,12 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
     uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
     if (lane == 0) my_row[wpr] = 0u;
 
+    // Wave 5: Loop-invariant bit offset and word index step (32*kbits is an exact multiple of 32!)
+    const uint32_t bp0 = (uint32_t)(N_DIM - 1 - lane) * (uint32_t)kbits;
+    const uint32_t wi0 = bp0 >> 5;
+    const uint32_t off0 = bp0 & 31u;
+    const uint32_t wi_step = (uint32_t)kbits;
+
     // Prologue: coalesced __ldg uint4 load of row 0
     {
         const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)row0 * wpr);
@@ -787,22 +793,11 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
         if (cnt == 1) {
             const float* xp0 = x_rot + (int64_t)s_xidx[0] * N_DIM;
             float a0 = 0.0f;
-            if (kbits == 3) {
-                #pragma unroll 8
-                for (int col = lane; col < N_DIM; col += 32) {
-                    uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
-                    uint32_t wi = bp >> 5;
-                    uint32_t off = bp & 31u;
-                    a0 = fmaf(s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu], __ldg(&xp0[col]), a0);
-                }
-            } else {
-                #pragma unroll 8
-                for (int col = lane; col < N_DIM; col += 32) {
-                    uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
-                    uint32_t wi = bp >> 5;
-                    uint32_t off = bp & 31u;
-                    a0 = fmaf(s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu], __ldg(&xp0[col]), a0);
-                }
+            uint32_t wi = wi0;
+            #pragma unroll 8
+            for (int col = lane; col < N_DIM; col += 32) {
+                a0 = fmaf(s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu], __ldg(&xp0[col]), a0);
+                wi -= wi_step;
             }
             #pragma unroll
             for (int s = 16; s > 0; s >>= 1) a0 += __shfl_down_sync(0xffffffffu, a0, s);
@@ -811,26 +806,13 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
             const float* xp0 = x_rot + (int64_t)s_xidx[0] * N_DIM;
             const float* xp1 = x_rot + (int64_t)s_xidx[1] * N_DIM;
             float a0 = 0.0f, a1 = 0.0f;
-            if (kbits == 3) {
-                #pragma unroll 8
-                for (int col = lane; col < N_DIM; col += 32) {
-                    uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
-                    uint32_t wi = bp >> 5;
-                    uint32_t off = bp & 31u;
-                    float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
-                    a0 = fmaf(w, __ldg(&xp0[col]), a0);
-                    a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                }
-            } else {
-                #pragma unroll 8
-                for (int col = lane; col < N_DIM; col += 32) {
-                    uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
-                    uint32_t wi = bp >> 5;
-                    uint32_t off = bp & 31u;
-                    float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
-                    a0 = fmaf(w, __ldg(&xp0[col]), a0);
-                    a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                }
+            uint32_t wi = wi0;
+            #pragma unroll 8
+            for (int col = lane; col < N_DIM; col += 32) {
+                float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
+                a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                wi -= wi_step;
             }
             #pragma unroll
             for (int s = 16; s > 0; s >>= 1) {
@@ -840,6 +822,31 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
             if (lane == 0) {
                 y[(int64_t)s_tk[0] * M + row] = a0 * sc;
                 y[(int64_t)s_tk[1] * M + row] = a1 * sc;
+            }
+        } else if (cnt == 3) {
+            const float* xp0 = x_rot + (int64_t)s_xidx[0] * N_DIM;
+            const float* xp1 = x_rot + (int64_t)s_xidx[1] * N_DIM;
+            const float* xp2 = x_rot + (int64_t)s_xidx[2] * N_DIM;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+            uint32_t wi = wi0;
+            #pragma unroll 8
+            for (int col = lane; col < N_DIM; col += 32) {
+                float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
+                a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                a2 = fmaf(w, __ldg(&xp2[col]), a2);
+                wi -= wi_step;
+            }
+            #pragma unroll
+            for (int s = 16; s > 0; s >>= 1) {
+                a0 += __shfl_down_sync(0xffffffffu, a0, s);
+                a1 += __shfl_down_sync(0xffffffffu, a1, s);
+                a2 += __shfl_down_sync(0xffffffffu, a2, s);
+            }
+            if (lane == 0) {
+                y[(int64_t)s_tk[0] * M + row] = a0 * sc;
+                y[(int64_t)s_tk[1] * M + row] = a1 * sc;
+                y[(int64_t)s_tk[2] * M + row] = a2 * sc;
             }
         } else if (cnt > 4) {
             for (int j0 = 0; j0 < cnt; j0 += 8) {
@@ -860,30 +867,15 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                 const float* xp7 = x_rot + (int64_t)s_xidx[j7] * N_DIM;
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-                if (kbits == 3) {
-                    #pragma unroll 4
-                    for (int col = lane; col < N_DIM; col += 32) {
-                        uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
-                        uint32_t wi = bp >> 5;
-                        uint32_t off = bp & 31u;
-                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
-                        a0 = fmaf(w, __ldg(&xp0[col]), a0); a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                        a2 = fmaf(w, __ldg(&xp2[col]), a2); a3 = fmaf(w, __ldg(&xp3[col]), a3);
-                        a4 = fmaf(w, __ldg(&xp4[col]), a4); a5 = fmaf(w, __ldg(&xp5[col]), a5);
-                        a6 = fmaf(w, __ldg(&xp6[col]), a6); a7 = fmaf(w, __ldg(&xp7[col]), a7);
-                    }
-                } else {
-                    #pragma unroll 4
-                    for (int col = lane; col < N_DIM; col += 32) {
-                        uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
-                        uint32_t wi = bp >> 5;
-                        uint32_t off = bp & 31u;
-                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
-                        a0 = fmaf(w, __ldg(&xp0[col]), a0); a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                        a2 = fmaf(w, __ldg(&xp2[col]), a2); a3 = fmaf(w, __ldg(&xp3[col]), a3);
-                        a4 = fmaf(w, __ldg(&xp4[col]), a4); a5 = fmaf(w, __ldg(&xp5[col]), a5);
-                        a6 = fmaf(w, __ldg(&xp6[col]), a6); a7 = fmaf(w, __ldg(&xp7[col]), a7);
-                    }
+                uint32_t wi = wi0;
+                #pragma unroll 4
+                for (int col = lane; col < N_DIM; col += 32) {
+                    float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
+                    a0 = fmaf(w, __ldg(&xp0[col]), a0); a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                    a2 = fmaf(w, __ldg(&xp2[col]), a2); a3 = fmaf(w, __ldg(&xp3[col]), a3);
+                    a4 = fmaf(w, __ldg(&xp4[col]), a4); a5 = fmaf(w, __ldg(&xp5[col]), a5);
+                    a6 = fmaf(w, __ldg(&xp6[col]), a6); a7 = fmaf(w, __ldg(&xp7[col]), a7);
+                    wi -= wi_step;
                 }
                 #pragma unroll
                 for (int s = 16; s > 0; s >>= 1) {
@@ -904,53 +896,34 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                 }
             }
         } else {
-            for (int j0 = 0; j0 < cnt; j0 += 4) {
-                int j1 = (j0 + 1 < cnt) ? j0 + 1 : j0;
-                int j2 = (j0 + 2 < cnt) ? j0 + 2 : j0;
-                int j3 = (j0 + 3 < cnt) ? j0 + 3 : j0;
-                const float* xp0 = x_rot + (int64_t)s_xidx[j0] * N_DIM;
-                const float* xp1 = x_rot + (int64_t)s_xidx[j1] * N_DIM;
-                const float* xp2 = x_rot + (int64_t)s_xidx[j2] * N_DIM;
-                const float* xp3 = x_rot + (int64_t)s_xidx[j3] * N_DIM;
-                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                if (kbits == 3) {
-                    #pragma unroll 4
-                    for (int col = lane; col < N_DIM; col += 32) {
-                        uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
-                        uint32_t wi = bp >> 5;
-                        uint32_t off = bp & 31u;
-                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
-                        a0 = fmaf(w, __ldg(&xp0[col]), a0);
-                        a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                        a2 = fmaf(w, __ldg(&xp2[col]), a2);
-                        a3 = fmaf(w, __ldg(&xp3[col]), a3);
-                    }
-                } else {
-                    #pragma unroll 4
-                    for (int col = lane; col < N_DIM; col += 32) {
-                        uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
-                        uint32_t wi = bp >> 5;
-                        uint32_t off = bp & 31u;
-                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
-                        a0 = fmaf(w, __ldg(&xp0[col]), a0);
-                        a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                        a2 = fmaf(w, __ldg(&xp2[col]), a2);
-                        a3 = fmaf(w, __ldg(&xp3[col]), a3);
-                    }
-                }
-                #pragma unroll
-                for (int s = 16; s > 0; s >>= 1) {
-                    a0 += __shfl_down_sync(0xffffffffu, a0, s);
-                    a1 += __shfl_down_sync(0xffffffffu, a1, s);
-                    a2 += __shfl_down_sync(0xffffffffu, a2, s);
-                    a3 += __shfl_down_sync(0xffffffffu, a3, s);
-                }
-                if (lane == 0) {
-                    y[(int64_t)s_tk[j0] * M + row] = a0 * sc;
-                    if (j0 + 1 < cnt) y[(int64_t)s_tk[j0 + 1] * M + row] = a1 * sc;
-                    if (j0 + 2 < cnt) y[(int64_t)s_tk[j0 + 2] * M + row] = a2 * sc;
-                    if (j0 + 3 < cnt) y[(int64_t)s_tk[j0 + 3] * M + row] = a3 * sc;
-                }
+            // cnt == 4
+            const float* xp0 = x_rot + (int64_t)s_xidx[0] * N_DIM;
+            const float* xp1 = x_rot + (int64_t)s_xidx[1] * N_DIM;
+            const float* xp2 = x_rot + (int64_t)s_xidx[2] * N_DIM;
+            const float* xp3 = x_rot + (int64_t)s_xidx[3] * N_DIM;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            uint32_t wi = wi0;
+            #pragma unroll 4
+            for (int col = lane; col < N_DIM; col += 32) {
+                float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
+                a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                a2 = fmaf(w, __ldg(&xp2[col]), a2);
+                a3 = fmaf(w, __ldg(&xp3[col]), a3);
+                wi -= wi_step;
+            }
+            #pragma unroll
+            for (int s = 16; s > 0; s >>= 1) {
+                a0 += __shfl_down_sync(0xffffffffu, a0, s);
+                a1 += __shfl_down_sync(0xffffffffu, a1, s);
+                a2 += __shfl_down_sync(0xffffffffu, a2, s);
+                a3 += __shfl_down_sync(0xffffffffu, a3, s);
+            }
+            if (lane == 0) {
+                y[(int64_t)s_tk[0] * M + row] = a0 * sc;
+                y[(int64_t)s_tk[1] * M + row] = a1 * sc;
+                y[(int64_t)s_tk[2] * M + row] = a2 * sc;
+                y[(int64_t)s_tk[3] * M + row] = a3 * sc;
             }
         }
         if (has_next) {

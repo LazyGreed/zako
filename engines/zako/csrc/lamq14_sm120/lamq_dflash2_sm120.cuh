@@ -93,6 +93,151 @@ __global__ void lamq_lm8_gemm_t_sm120_kernel(
     }
 }
 
+// 1a. Wave 5: SMEM-Tiled Bank-Conflict-Free Batched LM8 GEMM (T <= 8, N % 512 == 0)
+// 256 threads (8 warps, 2 rows/warp = 16 rows/block). Loads x_rot[T, 512] coalesced into SMEM
+// with 17-float stride per 16 floats (gcd(17, 32) == 1 -> 0 bank conflicts!), cutting x_rot L1/L2 traffic 4x-8x!
+template <typename Tout, int MAX_T>
+__global__ void lamq_lm8_gemm_t_smem_sm120_kernel(
+    const float* __restrict__ x_rot,   // [T, N]
+    const uint8_t* __restrict__ codes, // [M, N]
+    const __half* __restrict__ scales, // [M]
+    const float* __restrict__ lut,     // [256]
+    Tout* __restrict__ y,              // [T, out_stride]
+    int M, int N, int T,
+    const int* __restrict__ row_map,
+    int out_stride
+) {
+    __shared__ float s_lut[256];
+    __shared__ float s_x[MAX_T][544]; // 512 + 32 pad: idx = c + (c >> 4) -> 17*lane + k
+    s_lut[threadIdx.x] = __ldg(&lut[threadIdx.x]);
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = blockIdx.x * 16 + warp * 2;
+    int row1 = row0 + 1;
+    bool valid0 = (row0 < M);
+    bool valid1 = (row1 < M);
+
+    const uint4* crow0 = valid0 ? reinterpret_cast<const uint4*>(codes + (int64_t)row0 * N) : nullptr;
+    const uint4* crow1 = valid1 ? reinterpret_cast<const uint4*>(codes + (int64_t)row1 * N) : nullptr;
+
+    float acc0[MAX_T], acc1[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+    int n_tiles = N >> 9; // N / 512
+    int total_f4 = T << 7; // T * 128 float4s per 512-col tile
+    int sbase = lane * 17;
+
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        int base = tile << 9;
+        for (int idx = threadIdx.x; idx < total_f4; idx += 256) {
+            int t = idx >> 7;
+            int c4 = idx & 127;
+            int c = c4 << 2;
+            float4 v = __ldg(reinterpret_cast<const float4*>(x_rot + (int64_t)t * N + base) + c4);
+            int sidx = c + (c >> 4);
+            s_x[t][sidx]     = v.x;
+            s_x[t][sidx + 1] = v.y;
+            s_x[t][sidx + 2] = v.z;
+            s_x[t][sidx + 3] = v.w;
+        }
+        __syncthreads();
+
+        if (valid0) {
+            uint4 c0 = __ldg(&crow0[(tile << 5) + lane]);
+            const uint8_t* b0 = reinterpret_cast<const uint8_t*>(&c0);
+            float w0[16];
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) w0[k] = s_lut[b0[k]];
+
+            if (valid1) {
+                uint4 c1 = __ldg(&crow1[(tile << 5) + lane]);
+                const uint8_t* b1 = reinterpret_cast<const uint8_t*>(&c1);
+                float w1[16];
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) w1[k] = s_lut[b1[k]];
+
+                if (MAX_T == 8 && T == 8) {
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const float* sx = &s_x[t][sbase];
+                        float a0 = acc0[t], a1 = acc1[t];
+                        #pragma unroll
+                        for (int k = 0; k < 16; ++k) {
+                            float xv = sx[k];
+                            a0 = fmaf(w0[k], xv, a0);
+                            a1 = fmaf(w1[k], xv, a1);
+                        }
+                        acc0[t] = a0; acc1[t] = a1;
+                    }
+                } else if (T == 4) {
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        const float* sx = &s_x[t][sbase];
+                        float a0 = acc0[t], a1 = acc1[t];
+                        #pragma unroll
+                        for (int k = 0; k < 16; ++k) {
+                            float xv = sx[k];
+                            a0 = fmaf(w0[k], xv, a0);
+                            a1 = fmaf(w1[k], xv, a1);
+                        }
+                        acc0[t] = a0; acc1[t] = a1;
+                    }
+                } else {
+                    for (int t = 0; t < T; ++t) {
+                        const float* sx = &s_x[t][sbase];
+                        float a0 = acc0[t], a1 = acc1[t];
+                        #pragma unroll
+                        for (int k = 0; k < 16; ++k) {
+                            float xv = sx[k];
+                            a0 = fmaf(w0[k], xv, a0);
+                            a1 = fmaf(w1[k], xv, a1);
+                        }
+                        acc0[t] = a0; acc1[t] = a1;
+                    }
+                }
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const float* sx = &s_x[t][sbase];
+                    float a0 = acc0[t];
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) a0 = fmaf(w0[k], sx[k], a0);
+                    acc0[t] = a0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid0) {
+        float sc0 = __half2float(__ldg(&scales[row0]));
+        int out_r0 = (row_map != nullptr) ? row_map[row0] : row0;
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < T) {
+                float a = acc0[t];
+                #pragma unroll
+                for (int s = 16; s > 0; s >>= 1) a += __shfl_down_sync(0xffffffffu, a, s);
+                if (lane == 0) y[(int64_t)t * out_stride + out_r0] = cast_f32_out<Tout>(a * sc0);
+            }
+        }
+    }
+    if (valid1) {
+        float sc1 = __half2float(__ldg(&scales[row1]));
+        int out_r1 = (row_map != nullptr) ? row_map[row1] : row1;
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < T) {
+                float a = acc1[t];
+                #pragma unroll
+                for (int s = 16; s > 0; s >>= 1) a += __shfl_down_sync(0xffffffffu, a, s);
+                if (lane == 0) y[(int64_t)t * out_stride + out_r1] = cast_f32_out<Tout>(a * sc1);
+            }
+        }
+    }
+}
+
 // 1b. Batched LM8 Wide GEMM (M <= 256, N >= 4096: 1 block/row, 256 threads = 8 warps split-N!)
 template <typename Tout, int MAX_T>
 __global__ void lamq_lm8_gemm_t_wide_sm120_kernel(
