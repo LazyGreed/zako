@@ -563,6 +563,18 @@ struct Qwen4IQEngine {
     float*  d_idx_q_sc = nullptr;
     float*  d_qsa_scores = nullptr; // [max_b_scores, max_groups]
     int*    d_qsa_topk   = nullptr; // [pf_chunk, 512]
+    // Wave 5: Zero-Extra-VRAM Union-KV Staging for UVA INT4 KV (carved from Phase 2b arena tail)
+    bool     use_kv_stage      = true;
+    int      kv_stage_max_groups = 0;
+    int      kv_stage_max_qt   = 0;
+    uint8_t* d_kv_stage_k      = nullptr;
+    uint8_t* d_kv_stage_v      = nullptr;
+    half*    d_kv_stage_ks     = nullptr;
+    half*    d_kv_stage_vs     = nullptr;
+    int*     d_kv_stage_glist  = nullptr;
+    int*     d_kv_stage_topk   = nullptr;
+    int*     d_kv_stage_gmap   = nullptr; // 256 KiB persistent map (-1 initialized)
+    int*     d_kv_stage_num_u  = nullptr; // 4B persistent counter
     float *d_part_O = nullptr, *d_part_m = nullptr, *d_part_l = nullptr;
 
     float *d_router_logits = nullptr, *d_topk_w = nullptr, *d_moe_part8 = nullptr;
@@ -1493,37 +1505,68 @@ struct Qwen4IQEngine {
         std::vector<std::pair<int, int>> order;
         order.reserve(NUM_LAYERS * NUM_EXPERTS);
         bool loaded_prof = false;
-        if (!exp_prof_path.empty() && !use_lamq) {
-            FILE* ef = fopen(exp_prof_path.c_str(), "rb");
+        std::vector<uint32_t> prof_cnts;
+        std::string resolved_prof = exp_prof_path;
+        if (resolved_prof.empty() && !(std::getenv("ZAKO_NO_AUTO_PROFILE") && atoi(std::getenv("ZAKO_NO_AUTO_PROFILE")) != 0)) {
+            const char* cands[] = {
+                "engines/zako/profiles/expert_profile_q4ep.bin",
+                "profiles/expert_profile_q4ep.bin",
+            };
+            for (const char* cp : cands) {
+                if (access(cp, R_OK) == 0) { resolved_prof = cp; break; }
+            }
+        }
+        if (!resolved_prof.empty()) {
+            FILE* ef = fopen(resolved_prof.c_str(), "rb");
             if (ef) {
                 uint32_t magic = 0;
                 if (fread(&magic, 4, 1, ef) == 1 && magic == 0x50453451u) { // "Q4EP"
-                    std::vector<uint32_t> cnts(NUM_LAYERS * NUM_EXPERTS);
-                    if (fread(cnts.data(), 4, cnts.size(), ef) == cnts.size()) {
-                        std::vector<std::pair<uint32_t, int>> ranked;
-                        ranked.reserve(cnts.size());
-                        for (int idx = 0; idx < NUM_LAYERS * NUM_EXPERTS; ++idx) {
-                            ranked.push_back({cnts[idx], idx});
-                        }
-                        std::stable_sort(ranked.begin(), ranked.end(),
-                            [](const auto& a, const auto& b){ return a.first > b.first; });
-                        for (const auto& r : ranked) order.push_back({r.second / NUM_EXPERTS, r.second % NUM_EXPERTS});
+                    prof_cnts.resize(NUM_LAYERS * NUM_EXPERTS);
+                    if (fread(prof_cnts.data(), 4, prof_cnts.size(), ef) == prof_cnts.size()) {
                         loaded_prof = true;
+                    } else {
+                        prof_cnts.clear();
                     }
                 }
                 fclose(ef);
             }
         }
         if (use_lamq) {
-            // Prioritize LAMQ calibrated ram_mask hot experts FIRST (interleaved across layers), then cold experts!
-            for (int e = 0; e < NUM_EXPERTS; ++e)
-                for (int l = 0; l < NUM_LAYERS; ++l)
-                    if (h_lamq_ram_mask[(size_t)l * NUM_EXPERTS + e]) order.push_back({l, e});
-            for (int e = 0; e < NUM_EXPERTS; ++e)
-                for (int l = 0; l < NUM_LAYERS; ++l)
-                    if (!h_lamq_ram_mask[(size_t)l * NUM_EXPERTS + e]) order.push_back({l, e});
-        } else if (!loaded_prof) {
-            order.clear();
+            // Wave 5: Keep LAMQ calibrated ram_mask hot experts FIRST (off NVMe!), ranked by Q4EP frequency
+            // so the hottest 1038 fill VRAM and the hottest non-ram_mask experts fill UVA instead of NVMe!
+            if (loaded_prof) {
+                std::vector<std::pair<int, int>> hot_v, cold_v;
+                for (int e = 0; e < NUM_EXPERTS; ++e)
+                    for (int l = 0; l < NUM_LAYERS; ++l) {
+                        if (h_lamq_ram_mask[(size_t)l * NUM_EXPERTS + e]) hot_v.push_back({l, e});
+                        else cold_v.push_back({l, e});
+                    }
+                auto cmp = [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                    return prof_cnts[(size_t)a.first * NUM_EXPERTS + a.second] >
+                           prof_cnts[(size_t)b.first * NUM_EXPERTS + b.second];
+                };
+                std::stable_sort(hot_v.begin(), hot_v.end(), cmp);
+                std::stable_sort(cold_v.begin(), cold_v.end(), cmp);
+                order.insert(order.end(), hot_v.begin(), hot_v.end());
+                order.insert(order.end(), cold_v.begin(), cold_v.end());
+            } else {
+                for (int e = 0; e < NUM_EXPERTS; ++e)
+                    for (int l = 0; l < NUM_LAYERS; ++l)
+                        if (h_lamq_ram_mask[(size_t)l * NUM_EXPERTS + e]) order.push_back({l, e});
+                for (int e = 0; e < NUM_EXPERTS; ++e)
+                    for (int l = 0; l < NUM_LAYERS; ++l)
+                        if (!h_lamq_ram_mask[(size_t)l * NUM_EXPERTS + e]) order.push_back({l, e});
+            }
+        } else if (loaded_prof) {
+            std::vector<std::pair<uint32_t, int>> ranked;
+            ranked.reserve(prof_cnts.size());
+            for (int idx = 0; idx < NUM_LAYERS * NUM_EXPERTS; ++idx) {
+                ranked.push_back({prof_cnts[idx], idx});
+            }
+            std::stable_sort(ranked.begin(), ranked.end(),
+                [](const auto& a, const auto& b){ return a.first > b.first; });
+            for (const auto& r : ranked) order.push_back({r.second / NUM_EXPERTS, r.second % NUM_EXPERTS});
+        } else {
             for (int e = 0; e < NUM_EXPERTS; ++e)
                 for (int l = 0; l < NUM_LAYERS; ++l)
                     order.push_back({l, e});
@@ -1744,7 +1787,7 @@ struct Qwen4IQEngine {
         printf("Experts resident: %d/%d (%.1f%% VRAM = %.2f GiB, UVA RAM = %.2f GiB, profile=%s) loaded in %.2fs\n",
                vram_experts, total_experts, 100.0 * vram_experts / total_experts,
                vram_exp_bytes / 1073741824.0, uva_exp_bytes / 1073741824.0,
-               loaded_prof ? "yes" : "round-robin", now_sec() - te);
+               loaded_prof ? (use_lamq ? "ram_mask+q4ep" : "yes") : "round-robin", now_sec() - te);
         {
             double rss_mib = 0.0;
             FILE* sf = fopen("/proc/self/status", "r");
@@ -1984,7 +2027,26 @@ struct Qwen4IQEngine {
             d_qsa_scores = reinterpret_cast<float*>(d_phase_arena + off);         off += al256((size_t)idx_batch * max_groups * sizeof(float));
             d_part_O     = reinterpret_cast<float*>(d_phase_arena + off);         off += al256(max_part_slots * 256 * sizeof(float));
             d_part_m     = reinterpret_cast<float*>(d_phase_arena + off);         off += al256(max_part_slots * sizeof(float));
-            d_part_l     = reinterpret_cast<float*>(d_phase_arena + off);
+            d_part_l     = reinterpret_cast<float*>(d_phase_arena + off);         off += al256(max_part_slots * sizeof(float));
+
+            // Wave 5: Carve Zero-Extra-VRAM Union-KV staging buffer from unused Phase 2b arena tail!
+            if (const char* e = std::getenv("ZAKO_KV_STAGE")) use_kv_stage = (atoi(e) != 0);
+            size_t qsa_tail = (arena_bytes > off) ? (arena_bytes - off) : 0;
+            if (use_kv_stage && kv_in_uva && kv_mode == 2 && qsa_tail >= (10ULL << 20)) {
+                int cap_g = (qsa_tail >= (38ULL << 20)) ? 16384 : ((qsa_tail >= (20ULL << 20)) ? 8192 : 4096);
+                kv_stage_max_groups = cap_g;
+                kv_stage_max_qt = std::min(32, cap_g / 512);
+                d_kv_stage_k     = reinterpret_cast<uint8_t*>(d_phase_arena + off); off += al256((size_t)cap_g * 4 * 2 * 128);
+                d_kv_stage_v     = reinterpret_cast<uint8_t*>(d_phase_arena + off); off += al256((size_t)cap_g * 4 * 2 * 128);
+                d_kv_stage_ks    = reinterpret_cast<half*>(d_phase_arena + off);    off += al256((size_t)cap_g * 4 * 2 * 8 * sizeof(half));
+                d_kv_stage_vs    = reinterpret_cast<half*>(d_phase_arena + off);    off += al256((size_t)cap_g * 4 * 2 * 8 * sizeof(half));
+                d_kv_stage_glist = reinterpret_cast<int*>(d_phase_arena + off);     off += al256((size_t)cap_g * sizeof(int));
+                d_kv_stage_topk  = reinterpret_cast<int*>(d_phase_arena + off);     off += al256((size_t)kv_stage_max_qt * 512 * sizeof(int));
+                CUDA_CHECK(cudaMalloc(&d_kv_stage_gmap,  (size_t)max_groups * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_kv_stage_num_u, sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_kv_stage_gmap,  0xFF, (size_t)max_groups * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_kv_stage_num_u, 0,    sizeof(int)));
+            }
 
             // Carve Phase 3 (MoE)
             off = 0;
@@ -3201,7 +3263,66 @@ struct Qwen4IQEngine {
             static const bool qsa_verify_f16tc = (!std::getenv("QWEN4_QSA_VERIFY_F16TC") || atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
             bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot && (cur_kv_base == 0 || kv_pt_arg != nullptr));
             int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4)) : ((is_verify || B == 1) ? 16 : 1);
-            if (use_f16tc_gqa) {
+            bool can_stage_kv = (use_kv_stage && kv_in_uva && kv_mode == 2 && d_kv_stage_k != nullptr &&
+                                 !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
+            if (can_stage_kv) {
+                const uint8_t* src_k = reinterpret_cast<const uint8_t*>(d_k_cache[qi]);
+                const uint8_t* src_v = reinterpret_cast<const uint8_t*>(d_v_cache[qi]);
+                if (!use_sparse) {
+                    k_qsa_stage_contig_kv_int4_iq<<<80, 256, 0, stream>>>(
+                        src_k, src_v, d_k_scales[qi], d_v_scales[qi],
+                        d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs,
+                        pos_ptr, pos_imm, B, kv_stage_max_groups * 4);
+                    if (use_f16tc_gqa) {
+                        k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, nullptr,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, nullptr);
+                    } else {
+                        k_qsa_splitkv_gqa8_iq<2><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
+                            d_q_rot, d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, nullptr,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits,
+                            nullptr, nullptr, 0, nullptr, 0, nullptr);
+                    }
+                } else {
+                    int qt = (B <= kv_stage_max_qt) ? B : kv_stage_max_qt;
+                    for (int q0 = 0; q0 < B; q0 += qt) {
+                        int qb = std::min(qt, B - q0);
+                        const int* tile_pos_ptr = (q0 == 0) ? pos_ptr : nullptr;
+                        k_qsa_union_mark_iq<<<qb, 256, 0, stream>>>(
+                            d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u,
+                            tile_pos_ptr, pos_imm + q0, max_groups);
+                        k_qsa_union_remap_iq<<<qb, 256, 0, stream>>>(
+                            d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_topk,
+                            tile_pos_ptr, pos_imm + q0, max_groups);
+                        k_qsa_gather_kv_int4_iq<<<80, 256, 0, stream>>>(
+                            src_k, src_v, d_k_scales[qi], d_v_scales[qi],
+                            d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs,
+                            d_kv_stage_glist, d_kv_stage_num_u);
+                        if (use_f16tc_gqa) {
+                            k_qsa_gqa8_f16tc_iq<2><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(
+                                d_q_rot + (size_t)q0 * 16 * 256,
+                                d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, d_kv_stage_topk,
+                                d_part_O + (size_t)q0 * 16 * n_splits * 256,
+                                d_part_m + (size_t)q0 * 16 * n_splits,
+                                d_part_l + (size_t)q0 * 16 * n_splits,
+                                tile_pos_ptr, pos_imm + q0, n_splits, nullptr,
+                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi]);
+                        } else {
+                            k_qsa_splitkv_gqa8_iq<2><<<dim3(qb, 2, n_splits), 256, 0, stream>>>(
+                                d_q_rot + (size_t)q0 * 16 * 256,
+                                d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, d_kv_stage_topk,
+                                d_part_O + (size_t)q0 * 16 * n_splits * 256,
+                                d_part_m + (size_t)q0 * 16 * n_splits,
+                                d_part_l + (size_t)q0 * 16 * n_splits,
+                                tile_pos_ptr, pos_imm + q0, n_splits,
+                                nullptr, nullptr, 0, nullptr, 0, nullptr,
+                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi]);
+                        }
+                        k_qsa_union_clear_iq<<<1, 256, 0, stream>>>(
+                            d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u);
+                    }
+                }
+            } else if (use_f16tc_gqa) {
                 if (kv_mode == 0) {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
