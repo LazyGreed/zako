@@ -46,10 +46,12 @@
 | `turn1_exact_repeat` | `53.0 ms` | `8212.1 ms` | **155.03x** | `30/32` |
 | `turn2_multiturn_continuation` | `296.3 ms` | `7980.3 ms` | **26.93x** | `0/32` |
 
+*Note:* On `turn1_exact_repeat`, restoring at `prompt_len - 1` evaluates the final prompt token in a `T = 1` chunk instead of fusing it into a `T = 16` prefill chunk, causing a 1-ULP BF16/FP16 GEMM rounding tie-flip at token 0; `turn2_multiturn_continuation` (`+44` new tokens) matched `0/32` tokens bit-for-bit at `26.93x` TTFT speedup.
+
 ## 5. Rejected / Falsified Experiments & Measured vs. Theoretical Ceilings
 - **Blackwell Native NVFP4 (`E2M1`) Requantization (Rejected):** Qwen4-35B-A3B-LAMQ-14.7GB uses 3/4-bit rotated Trellis LUTs (`RTR3`/`RTR4`); requantizing weights+activations to NVFP4 adds quantization error while `T=1..8` decode is GDDR7 + PCIe UVA bandwidth-bound, not Tensor-Core-FLOP-bound. Preserved BF16/FP32 Tensor Core precision.
 - **Measured Practical vs. Synthetic Periodic Ceilings:**
-  - Synthetic periodic lookup (`DEF4096` @ 131K): `711.98 tok/s` (`avg_accept ~100+`).
+  - Synthetic periodic lookup ceilings (`HYBRID`, `avg_accept ~100+`): `998.84 tok/s` (`DEF32768` @ 131K, Wave 11), `940.85 tok/s` (`DEF16384` @ 131K, Wave 10), `891.21 tok/s` (`DEF32768` @ 256K, Wave 11).
   - Representative non-repetitive workloads (`novel_code`, `code_edit`, `reasoning`, `tool_call`, `long_ctx_retrieval`): `64–118 tok/s` measured decode under `<= 70%` VRAM (`~40%` of MoE experts in UVA over PCIe Gen 4 x16). Reaching `>= 200` sustained TPS on non-repetitive workloads requires either (a) a coding-specialized DFlash drafter achieving `>= 5.5` avg accept on novel code or (b) higher VRAM expert residency than the `70%` (`11.4 GiB`) cap permits.
 
 ## 6. Reproducible Commands
