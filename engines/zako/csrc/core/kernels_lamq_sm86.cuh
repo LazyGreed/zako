@@ -501,18 +501,14 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
     const int rel_wi = (lane * 24) >> 5;
     const int off3   = (lane * 24) & 31;
 
-    for (int k0 = 0; k0 < cnt; k0 += 8) {
-        const int kcnt = (cnt - k0 < 8) ? (cnt - k0) : 8;
-        const float4* xptrs4[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const float* xp = (k < kcnt) ? (xr_gu_rev + (size_t)s_toks[k0 + k] * 2048) : xr_gu_rev;
-            xptrs4[k] = reinterpret_cast<const float4*>(xp);
-        }
+    const float4* xr_gu_f4 = reinterpret_cast<const float4*>(xr_gu_rev);
+    for (int k0 = 0; k0 < cnt; k0 += 16) {
+        const int kcnt = (cnt - k0 < 16) ? (cnt - k0) : 16;
         for (int rr = 0; rr < rows_per_warp; ++rr) {
             const int r = row_base + rr;
             const uint32_t* row_u32 = codes + (size_t)r * wpr;
-            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                             0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             if (gu_k == 3) {
                 uint32_t w_cur = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
                 #pragma unroll
@@ -528,8 +524,9 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(bits >> (j * 3)) & 4095u];
                     const int p4 = (blk + lane) * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        float4 x0 = __ldg(xptrs4[k] + p4);
-                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        const float4* xp = xr_gu_f4 + (size_t)s_toks[k0 + k] * 512 + p4;
+                        float4 x0 = __ldg(xp);
+                        float4 x1 = __ldg(xp + 1);
                         float a = acc[k];
                         a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
                         a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
@@ -553,8 +550,9 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(w01 >> (j * 4)) & 4095u];
                     const int p4 = (blk + lane) * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        float4 x0 = __ldg(xptrs4[k] + p4);
-                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        const float4* xp = xr_gu_f4 + (size_t)s_toks[k0 + k] * 512 + p4;
+                        float4 x0 = __ldg(xp);
+                        float4 x1 = __ldg(xp + 1);
                         float a = acc[k];
                         a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
                         a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
@@ -627,18 +625,14 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
     const int rel_wi = (lane * 24) >> 5;
     const int off3   = (lane * 24) & 31;
 
-    for (int k0 = 0; k0 < cnt; k0 += 8) {
-        const int kcnt = (cnt - k0 < 8) ? (cnt - k0) : 8;
-        const float4* xptrs4[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const float* xp = (k < kcnt) ? (xr_dn_rev + (size_t)s_slots[k0 + k] * 512) : xr_dn_rev;
-            xptrs4[k] = reinterpret_cast<const float4*>(xp);
-        }
+    const float4* xr_dn_f4 = reinterpret_cast<const float4*>(xr_dn_rev);
+    for (int k0 = 0; k0 < cnt; k0 += 16) {
+        const int kcnt = (cnt - k0 < 16) ? (cnt - k0) : 16;
         for (int rr = 0; rr < rows_per_warp; ++rr) {
             const int r = row_base + rr;
             const uint32_t* row_u32 = codes + (size_t)r * wpr;
-            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                             0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             if (dn_k == 3) {
                 uint32_t w_a = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
                 uint32_t w_b = (lane < 24) ? __ldg(row_u32 + 24 + lane) : 0u;
@@ -651,8 +645,9 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(bits >> (j * 3)) & 4095u];
                     const int p4 = lane * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        float4 x0 = __ldg(xptrs4[k] + p4);
-                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        const float4* xp = xr_dn_f4 + (size_t)s_slots[k0 + k] * 128 + p4;
+                        float4 x0 = __ldg(xp);
+                        float4 x1 = __ldg(xp + 1);
                         float a = acc[k];
                         a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
                         a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
@@ -670,8 +665,9 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(bits >> (j * 3)) & 4095u];
                     const int p4 = (32 + lane) * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        float4 x0 = __ldg(xptrs4[k] + p4);
-                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        const float4* xp = xr_dn_f4 + (size_t)s_slots[k0 + k] * 128 + p4;
+                        float4 x0 = __ldg(xp);
+                        float4 x1 = __ldg(xp + 1);
                         float a = acc[k];
                         a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
                         a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
@@ -693,8 +689,9 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(w01 >> (j * 4)) & 4095u];
                     const int p4 = lane * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        float4 x0 = __ldg(xptrs4[k] + p4);
-                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        const float4* xp = xr_dn_f4 + (size_t)s_slots[k0 + k] * 128 + p4;
+                        float4 x0 = __ldg(xp);
+                        float4 x1 = __ldg(xp + 1);
                         float a = acc[k];
                         a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
                         a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
@@ -712,8 +709,9 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(w01 >> (j * 4)) & 4095u];
                     const int p4 = (32 + lane) * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        float4 x0 = __ldg(xptrs4[k] + p4);
-                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        const float4* xp = xr_dn_f4 + (size_t)s_slots[k0 + k] * 128 + p4;
+                        float4 x0 = __ldg(xp);
+                        float4 x1 = __ldg(xp + 1);
                         float a = acc[k];
                         a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
                         a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);

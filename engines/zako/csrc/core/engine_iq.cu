@@ -3330,7 +3330,7 @@ struct Qwen4IQEngine {
         if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); double t = now_sec(); prof_embed_ms += (t - pt0) * 1e3; pt0 = t; }
 
 
-        bool do_stage_prefill = (!exact_path || (B > 16 && exp_direct_fd >= 0)) && use_async_pf_stage && d_exp_stage != nullptr;
+        bool do_stage_prefill = (!exact_path || (!use_lamq && B > 16 && exp_direct_fd >= 0)) && use_async_pf_stage && d_exp_stage != nullptr;
         if (do_stage_prefill && stage_cache_active) {
             evict_stage_decode_cache();
         }
