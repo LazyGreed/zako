@@ -259,7 +259,7 @@ struct EngineCache {
 
         size_t kv_bytes = (size_t)2 * max_seq * 256;
         size_t sc_bytes = (size_t)2 * max_seq * 8 * 2;
-        kv_in_vram = (max_seq <= 8192);
+        kv_in_vram = (max_seq <= 131072);
         for (int fi = 0; fi < 10; ++fi) {
             if (kv_in_vram) {
                 k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_bytes);
@@ -308,6 +308,7 @@ public:
     static constexpr int VOCAB = 248320;
     static constexpr float EPS = 1e-6f;
     static constexpr int MAX_CHUNK = 128;
+    int pf_chunk = 128;
 
     cublasHandle_t cublas = nullptr;
     cudaStream_t stream = nullptr;
@@ -588,6 +589,7 @@ public:
         CUDA_CHECK(cudaStreamCreate(&stream2));
         CUDA_CHECK(cudaFuncSetAttribute(qwen4_gdn_recurrence_t1_sm120_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         CUDA_CHECK(cudaFuncSetAttribute(qwen4_gdn_recurrence_smem_verify_sm120_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+        CUDA_CHECK(cudaFuncSetAttribute(qwen4_gdn_recurrence_smem_prefill_sm120_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         CUDA_CHECK(cudaFuncSetAttribute(qwen4_gdn_recurrence_smem_commit_sm120_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         CUDA_CHECK(cudaFuncSetAttribute(lamq_moe_ptr_rtr_tf32_sm120_kernel<H, K_TOP>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         CUDA_CHECK(cudaFuncSetAttribute(lamq_moe_ptr_rtr_tf32_sm120_kernel<I_MOE, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
@@ -598,9 +600,10 @@ public:
         CUDA_CHECK(cudaMalloc(&d_bf16_d2, 4096 * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaHostAlloc(&h_swap_c, 32 * 1024 * 1024, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_swap_s, 131072, cudaHostAllocDefault));
-        CUDA_CHECK(cudaMalloc(&d_moe_tasks, (size_t)MAX_CHUNK * K_TOP * sizeof(MoEGroupTask)));
-        CUDA_CHECK(cudaMalloc(&d_moe_sorted_tk, (size_t)MAX_CHUNK * K_TOP * sizeof(int)));
-        CUDA_CHECK(cudaHostAlloc(&h_topk_pin, (size_t)MAX_CHUNK * K_TOP * sizeof(int), cudaHostAllocDefault));
+        pf_chunk = (max_seq > 8192) ? 1024 : ((max_seq > 4096) ? 512 : 128);
+        CUDA_CHECK(cudaMalloc(&d_moe_tasks, (size_t)pf_chunk * K_TOP * sizeof(MoEGroupTask)));
+        CUDA_CHECK(cudaMalloc(&d_moe_sorted_tk, (size_t)pf_chunk * K_TOP * sizeof(int)));
+        CUDA_CHECK(cudaHostAlloc(&h_topk_pin, (size_t)pf_chunk * K_TOP * sizeof(int), cudaHostAllocDefault));
         CUBLAS_CHECK(cublasSetStream(cublas, stream));
 
         // 1. LUTs
@@ -686,30 +689,30 @@ public:
 
         // 6. Cache & Scratch buffers (allocate BEFORE MoE slabs so VRAM budget is exact!)
         cache.init(max_seq);
-        d_h          = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * CH * 2);
-        d_h_norm     = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * CH * 2);
-        d_x_emb      = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * H * 2);
-        d_ple_emb    = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * H * 2);
-        d_h_in       = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * H * 2);
-        d_inj_raw    = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * C * 2);
-        d_inj        = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * C * 2);
-        d_mix_w      = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * 256 * 2);
-        d_sub_out    = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * H * 2);
-        d_f32_a      = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * CH * 4);
-        d_f32_b      = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * CH * 4);
-        d_f32_c      = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * 4096 * 4);
-        d_bf16_a     = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * CH * 2);
-        d_bf16_b     = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * CH * 2);
-        d_bf16_c     = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * 4096 * 2);
-        d_bf16_d     = (__nv_bfloat16*)gpu_alloc_zero((size_t)MAX_CHUNK * 4096 * 2);
+        d_h          = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
+        d_h_norm     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
+        d_x_emb      = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
+        d_ple_emb    = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
+        d_h_in       = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
+        d_inj_raw    = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * C * 2);
+        d_inj        = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * C * 2);
+        d_mix_w      = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * 256 * 2);
+        d_sub_out    = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
+        d_f32_a      = (float*)gpu_alloc_zero((size_t)pf_chunk * CH * 4);
+        d_f32_b      = (float*)gpu_alloc_zero((size_t)pf_chunk * CH * 4);
+        d_f32_c      = (float*)gpu_alloc_zero((size_t)pf_chunk * 4096 * 4);
+        d_bf16_a     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
+        d_bf16_b     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
+        d_bf16_c     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * 4096 * 2);
+        d_bf16_d     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * 4096 * 2);
         d_w_dequant  = (__nv_bfloat16*)gpu_alloc_zero((size_t)8192 * 2048 * 2); // 32 MB reusable Tensor Core scratch
 
-        d_topk_idx   = (int*)gpu_alloc_zero((size_t)MAX_CHUNK * K_TOP * 4);
-        d_topk_w     = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * K_TOP * 4);
-        d_sh_gate    = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * 4);
-        d_moe_mid_rot= (float*)gpu_alloc_zero((size_t)MAX_CHUNK * K_TOP * I_MOE * 4);
-        d_moe_dn     = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * K_TOP * H * 4);
-        d_moe_dn_rot = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * K_TOP * H * 4);
+        d_topk_idx   = (int*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * 4);
+        d_topk_w     = (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * 4);
+        d_sh_gate    = (float*)gpu_alloc_zero((size_t)pf_chunk * 4);
+        d_moe_mid_rot= (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * I_MOE * 4);
+        d_moe_dn     = (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * H * 4);
+        d_moe_dn_rot = (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * H * 4);
         d_moe_gu     = d_moe_dn_rot; // Non-overlapping lifetime (GU dies before DN RHT writes dn_rot)
 
         d_qsa_scores = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * cache.max_groups * 4);
@@ -747,8 +750,8 @@ public:
         swap_tmp_c.resize(2 * 1024 * 1024);
         swap_tmp_s.resize(16 * 1024);
 
-        CUDA_CHECK(cudaHostAlloc(&h_x_emb_pin, (size_t)MAX_VERIFY_T * H * 2, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_ple_emb_pin, (size_t)MAX_VERIFY_T * H * 2, cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_x_emb_pin, (size_t)std::max(pf_chunk, MAX_VERIFY_T) * H * 2, cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_ple_emb_pin, (size_t)std::max(pf_chunk, MAX_VERIFY_T) * H * 2, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_pos_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_out_tok_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_logits_pin, (size_t)VOCAB * sizeof(float), cudaHostAllocDefault));
@@ -1286,7 +1289,7 @@ public:
             } else {
                 run_hc(L.attn_hc, d_h, d_h_in, d_inj, T);
             }
-            if (dflash.enabled && li >= 20 && li <= 36 && ((li - 20) % 4 == 0)) {
+            if (dflash.enabled && T <= MAX_VERIFY_T && li >= 20 && li <= 36 && ((li - 20) % 4 == 0)) {
                 int tap_idx = (li - 20) / 4;
                 int64_t tot = (int64_t)T * H;
                 qwen4_capture_df_tap_kernel<<<(int)((tot + 255) / 256), 256, 0, stream>>>(d_h_in, dflash.d_taps, T, tap_idx);
@@ -1344,7 +1347,7 @@ public:
                     else {
                         qwen4_gdn_conv1d_prefill_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
                             cache.gdn_conv[li], d_bf16_b, L.d_conv_w, d_bf16_a, T, CH);
-                        qwen4_gdn_recurrence_prefill_sm120_kernel<<<32, 128, 0, stream>>>(
+                        qwen4_gdn_recurrence_smem_prefill_sm120_kernel<<<32, 128, 65536, stream>>>(
                             d_bf16_a, d_bf16_c, d_b_p, d_a_p,
                             L.d_A_exp_neg, L.d_dt_bias, L.d_gdn_norm_w,
                             cache.gdn_rec[li], d_bf16_b, T, EPS);
@@ -1413,26 +1416,38 @@ public:
                         cache.qsa_k_raw[fi], cache.qsa_k_cmp[fi], T, 128, EPS);
                 }
 
-                // QSA score + top-512
-                int active_groups = (pos_dev != nullptr) ? cache.max_groups : std::min(cache.max_groups, (start_pos + T + 3) / 4);
-                if (active_groups > 0) {
-                    dim3 sg((active_groups + 3) / 4, T);
-                    qwen4_qsa_score_groups_sm120_kernel<<<sg, 128, 0, stream>>>(
-                        d_bf16_c, cache.qsa_k_cmp[fi], pos_dev, start_pos, d_qsa_scores, T, cache.max_groups);
-                }
-                qwen4_qsa_topk512_sm120_kernel<<<T, 256, 0, stream>>>(
-                    d_qsa_scores, pos_dev, start_pos, d_qsa_top_g, d_qsa_top_c, T, cache.max_groups);
+                // QSA score + top-512 + attend (tiled by 128 so d_qsa_scores stays 16 MiB even at pf_chunk=512!)
+                for (int qt0 = 0; qt0 < T; qt0 += MAX_CHUNK) {
+                    int nt = std::min(MAX_CHUNK, T - qt0);
+                    const int* p_tile = pos_dev ? (pos_dev + qt0) : nullptr;
+                    int sp_tile = start_pos + qt0;
+                    int active_groups = (p_tile != nullptr) ? cache.max_groups : std::min(cache.max_groups, (sp_tile + nt + 3) / 4);
+                    if (active_groups > 0) {
+                        if (nt >= 4) {
+                            dim3 sg((active_groups + 31) / 32, (nt + 15) / 16);
+                            qwen4_qsa_score_groups_tc_sm120_kernel<<<sg, 128, 0, stream>>>(
+                                d_bf16_c + (size_t)qt0 * 512, cache.qsa_k_cmp[fi], p_tile, sp_tile, d_qsa_scores, nt, cache.max_groups);
+                        } else {
+                            dim3 sg((active_groups + 3) / 4, nt);
+                            qwen4_qsa_score_groups_sm120_kernel<<<sg, 128, 0, stream>>>(
+                                d_bf16_c + (size_t)qt0 * 512, cache.qsa_k_cmp[fi], p_tile, sp_tile, d_qsa_scores, nt, cache.max_groups);
+                        }
+                    }
+                    qwen4_qsa_topk512_sm120_kernel<<<nt, 256, 0, stream>>>(
+                        d_qsa_scores, p_tile, sp_tile, d_qsa_top_g, d_qsa_top_c, nt, cache.max_groups);
 
-                // QSA Attention (GQA-8 Split-K Coalesced int4, 16-tok sliced for low VRAM!)
-                for (int q0 = 0; q0 < T; q0 += 16) {
-                    int nq = std::min(16, T - q0);
-                    qwen4_qsa_attend_gqa8_splitk_kernel<<<dim3(2, QSA_SPLITS, nq), 128, 0, stream>>>(
-                        d_q + (size_t)q0 * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
-                        d_qsa_top_g + (size_t)q0 * 512, d_qsa_top_c + q0,
-                        (pos_dev ? (pos_dev + q0) : nullptr), start_pos + q0,
-                        d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.max_seq);
-                    qwen4_qsa_splitk_reduce_kernel<<<dim3(16, nq), 256, 0, stream>>>(
-                        d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)q0 * 4096, d_bf16_d + (size_t)q0 * 4096, nq);
+                    // QSA Attention (GQA-8 Split-K Coalesced int4, 16-tok sliced for low VRAM!)
+                    for (int q0 = 0; q0 < nt; q0 += 16) {
+                        int nq = std::min(16, nt - q0);
+                        int gq = qt0 + q0;
+                        qwen4_qsa_attend_gqa8_splitk_kernel<<<dim3(2, QSA_SPLITS, nq), 128, 0, stream>>>(
+                            d_q + (size_t)gq * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
+                            d_qsa_top_g + (size_t)q0 * 512, d_qsa_top_c + q0,
+                            (pos_dev ? (pos_dev + gq) : nullptr), start_pos + gq,
+                            d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.max_seq);
+                        qwen4_qsa_splitk_reduce_kernel<<<dim3(16, nq), 256, 0, stream>>>(
+                            d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)gq * 4096, d_bf16_d + (size_t)gq * 4096, nq);
+                    }
                 }
 
                 run_dense_bf16out(L.o_proj, d_bf16_d, d_sub_out, T);
@@ -1624,8 +1639,9 @@ public:
 
                     // Reuse 32 MiB d_w_dequant with ZERO extra VRAM:
                     // [0..4MiB] weight, [4..12MiB] x_bf16 [<=2048, 2048], [12..28MiB] y_f32 [<=2048, 2048]
-                    __nv_bfloat16* d_moe_x_bf16 = d_w_dequant + 2097152;
-                    float* d_moe_y_f32 = reinterpret_cast<float*>(d_w_dequant + 6291456);
+                    // GU scratch aliases d_moe_dn (unused during GU): first half=x_bf16 [n_big, H], second half=y_f32 [n_big, 2*I_MOE]
+                    __nv_bfloat16* d_moe_x_bf16 = reinterpret_cast<__nv_bfloat16*>(d_moe_dn);
+                    float* d_moe_y_f32 = d_moe_dn + (size_t)pf_chunk * K_TOP * (H / 2);
                     float alpha = 1.0f, beta = 0.0f;
 
                     // GU: big experts via BF16 Tensor Core cuBLAS + small via grouped kernel
@@ -1659,6 +1675,9 @@ public:
                     moe_mid_fused_sm120_kernel<<<ntk, 256, 0, stream>>>(
                         d_moe_gu, d_topk_idx, L.gu.d_s_out, L.dn.d_s_in, d_moe_mid_rot, ntk);
 
+                    // DN scratch: x_bf16 [n_big, I_MOE] fits in d_w_dequant+4MB; y_f32 [n_big, H] aliases d_moe_dn_rot (d_moe_gu dead!)
+                    d_moe_x_bf16 = d_w_dequant + 2097152;
+                    d_moe_y_f32 = d_moe_dn_rot;
                     // DN: big experts via BF16 Tensor Core cuBLAS + small via grouped kernel
                     if (n_big > 0) {
                         moe_gather_f32_to_bf16_kernel<I_MOE, 1><<<n_big, 256, 0, stream>>>(d_moe_mid_rot, d_moe_sorted_tk, d_moe_x_bf16, n_big);
@@ -2111,42 +2130,71 @@ public:
         dflash.reset(stream);
         CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
         int total = (int)prompt_ids.size();
-        std::vector<uint16_t> x_buf((size_t)MAX_CHUNK * H);
-        std::vector<uint16_t> p_buf((size_t)MAX_CHUNK * H);
+        int df_win_start = std::max(0, total - DF_SLIDING_WIN);
 
-        double pf_cpu_s = 0.0, pf_gpu_s = 0.0;
-        for (int off = 0; off < total; off += MAX_CHUNK) {
-            int chunk = std::min(MAX_CHUNK, total - off);
+        // Double-buffered pinned H2D so CPU embed/PLE overlaps 100% with GPU run_body
+        uint16_t* h_x_alt = nullptr;
+        uint16_t* h_p_alt = nullptr;
+        cudaEvent_t h2d_ev[2] = {nullptr, nullptr};
+        if (total > pf_chunk) {
+            CUDA_CHECK(cudaHostAlloc(&h_x_alt, (size_t)pf_chunk * H * 2, cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_p_alt, (size_t)pf_chunk * H * 2, cudaHostAllocDefault));
+            CUDA_CHECK(cudaEventCreateWithFlags(&h2d_ev[0], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&h2d_ev[1], cudaEventDisableTiming));
+        }
+        uint16_t* x_buf[2] = {h_x_emb_pin, h_x_alt ? h_x_alt : h_x_emb_pin};
+        uint16_t* p_buf[2] = {h_ple_emb_pin, h_p_alt ? h_p_alt : h_ple_emb_pin};
+
+        auto t_pf_all0 = std::chrono::steady_clock::now();
+        double pf_cpu_s = 0.0;
+        int slot = 0;
+        bool slot_in_use[2] = {false, false};
+        for (int off = 0; off < total; ) {
+            int step_cap = pf_chunk;
+            if (dflash.enabled) {
+                if (off >= df_win_start) step_cap = MAX_CHUNK;
+                else if (off + step_cap > df_win_start) step_cap = df_win_start - off;
+            }
+            int chunk = std::min(step_cap, total - off);
             bool is_last = (off + chunk == total);
+            if (slot_in_use[slot]) {
+                CUDA_CHECK(cudaEventSynchronize(h2d_ev[slot]));
+            }
             auto tc0 = std::chrono::steady_clock::now();
-            embed_cpu.lookup_bf16(prompt_ids.data() + off, chunk, x_buf.data());
-            ple_cpu.lookup_bf16(prompt_ids.data() + off, chunk, p_buf.data());
+            embed_cpu.lookup_bf16(prompt_ids.data() + off, chunk, x_buf[slot]);
+            ple_cpu.lookup_bf16(prompt_ids.data() + off, chunk, p_buf[slot]);
             auto tc1 = std::chrono::steady_clock::now();
             pf_cpu_s += std::chrono::duration<double>(tc1 - tc0).count();
-            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, x_buf.data(), (size_t)chunk * H * 2, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, p_buf.data(), (size_t)chunk * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, x_buf[slot], (size_t)chunk * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, p_buf[slot], (size_t)chunk * H * 2, cudaMemcpyHostToDevice, stream));
+            if (h2d_ev[slot]) {
+                CUDA_CHECK(cudaEventRecord(h2d_ev[slot], stream));
+                slot_in_use[slot] = true;
+            }
             if (debug_norms && off == 0) {
                 double xn = 0, pn = 0;
                 for (int i = 0; i < H; ++i) {
-                    double xv = bf16_to_f32_cpu(x_buf[i]); xn += xv * xv;
-                    double pv = bf16_to_f32_cpu(p_buf[i]); pn += pv * pv;
+                    double xv = bf16_to_f32_cpu(x_buf[slot][i]); xn += xv * xv;
+                    double pv = bf16_to_f32_cpu(p_buf[slot][i]); pn += pv * pv;
                 }
                 fprintf(stderr, "DBG x_emb[0,:4]: [%.5f, %.5f, %.5f, %.5f] norm=%.5f\n",
-                        bf16_to_f32_cpu(x_buf[0]), bf16_to_f32_cpu(x_buf[1]), bf16_to_f32_cpu(x_buf[2]), bf16_to_f32_cpu(x_buf[3]), std::sqrt(xn));
+                        bf16_to_f32_cpu(x_buf[slot][0]), bf16_to_f32_cpu(x_buf[slot][1]), bf16_to_f32_cpu(x_buf[slot][2]), bf16_to_f32_cpu(x_buf[slot][3]), std::sqrt(xn));
                 fprintf(stderr, "DBG ple_emb[0,:4]: [%.5f, %.5f, %.5f, %.5f] norm=%.5f\n",
-                        bf16_to_f32_cpu(p_buf[0]), bf16_to_f32_cpu(p_buf[1]), bf16_to_f32_cpu(p_buf[2]), bf16_to_f32_cpu(p_buf[3]), std::sqrt(pn));
+                        bf16_to_f32_cpu(p_buf[slot][0]), bf16_to_f32_cpu(p_buf[slot][1]), bf16_to_f32_cpu(p_buf[slot][2]), bf16_to_f32_cpu(p_buf[slot][3]), std::sqrt(pn));
             }
-            auto tg0 = std::chrono::steady_clock::now();
             run_body(chunk, cache.seen_tokens, nullptr, is_last);
-            if (dflash.enabled) {
+            if (dflash.enabled && (off + chunk > df_win_start)) {
                 dflash.commit_ctx(chunk, nullptr, cache.seen_tokens, stream, 0);
             }
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            auto tg1 = std::chrono::steady_clock::now();
-            pf_gpu_s += std::chrono::duration<double>(tg1 - tg0).count();
             cache.seen_tokens += chunk;
+            off += chunk;
+            if (h_x_alt) slot ^= 1;
         }
-        if (total >= 256) fprintf(stderr, "[PREFILL %d] cpu_emb_ple=%.3fs gpu_body=%.3fs (gpu_tps=%.1f)\n", total, pf_cpu_s, pf_gpu_s, (double)total / std::max(1e-6, pf_gpu_s));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf_all0).count();
+        if (h2d_ev[0]) { cudaEventDestroy(h2d_ev[0]); cudaEventDestroy(h2d_ev[1]); }
+        if (h_x_alt) { cudaFreeHost(h_x_alt); cudaFreeHost(h_p_alt); }
+        if (total >= 256) fprintf(stderr, "[PREFILL %d] cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n", total, pf_cpu_s, pf_wall_s, (double)total / std::max(1e-6, pf_wall_s));
         return sample_next_token(sp, seen_gen, rng);
     }
 
@@ -2540,6 +2588,11 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_ids_str = argv[++i];
+        else if (a == "--prompt-file" && i + 1 < argc) {
+            std::ifstream pf(argv[++i]);
+            if (!pf) { fprintf(stderr, "Failed to open prompt file: %s\n", argv[i]); return 1; }
+            prompt_ids_str.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        }
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::stoi(argv[++i]);
         else if (a == "--vram-target-mib" && i + 1 < argc) vram_target_mib = std::stod(argv[++i]);
