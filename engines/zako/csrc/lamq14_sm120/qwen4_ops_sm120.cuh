@@ -449,6 +449,95 @@ __global__ void qwen4_gdn_recurrence_smem_verify_sm120_kernel(
     }
 }
 
+// 64KB SMEM-cached GDN Recurrence Prefill: loads S once, runs T steps in SMEM, writes S back once (128x less DRAM!)
+__global__ void qwen4_gdn_recurrence_smem_prefill_sm120_kernel(
+    const __nv_bfloat16* __restrict__ conv_out, // [T, 8192]
+    const __nv_bfloat16* __restrict__ z_raw,    // [T, 4096]
+    const __nv_bfloat16* __restrict__ b_p,      // [T, 32]
+    const __nv_bfloat16* __restrict__ a_p,      // [T, 32]
+    const float* __restrict__ A_exp_neg,        // [32]
+    const float* __restrict__ dt_bias,          // [32]
+    const float* __restrict__ norm_w,           // [128]
+    float* __restrict__ S,                      // [32, 128, 128] (IN-PLACE!)
+    __nv_bfloat16* __restrict__ core_out,       // [T, 4096]
+    int T, float eps
+) {
+    int hv = blockIdx.x;
+    int hk = hv >> 1;
+    int j  = threadIdx.x;
+    int lane = j & 31;
+    int warp = j >> 5;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_red2[2][4];
+    __shared__ float s_red[4];
+    extern __shared__ float s_mat[]; // 128*128 = 64KB
+
+    float* Sh = S + (int64_t)hv * 128 * 128;
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) s_mat[i * 128 + j] = Sh[i * 128 + j];
+
+    float A_neg = A_exp_neg[hv];
+    float dt_b = dt_bias[hv];
+    float nw = norm_w[j];
+
+    for (int t = 0; t < T; ++t) {
+        const __nv_bfloat16* ct = conv_out + (int64_t)t * 8192;
+        float qv = __bfloat162float(ct[hk * 128 + j]);
+        float kv = __bfloat162float(ct[2048 + hk * 128 + j]);
+        float q2 = qv * qv, k2 = kv * kv;
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            q2 += __shfl_down_sync(0xffffffffu, q2, s);
+            k2 += __shfl_down_sync(0xffffffffu, k2, s);
+        }
+        if (lane == 0) { s_red2[0][warp] = q2; s_red2[1][warp] = k2; }
+        __syncthreads();
+        float q_sum = s_red2[0][0] + s_red2[0][1] + s_red2[0][2] + s_red2[0][3];
+        float k_sum = s_red2[1][0] + s_red2[1][1] + s_red2[1][2] + s_red2[1][3];
+        s_q[j] = qv * rsqrtf(q_sum + 1e-6f) * 0.08838834764831845f;
+        s_k[j] = kv * rsqrtf(k_sum + 1e-6f);
+        __syncthreads();
+
+        float vt = __bfloat162float(ct[4096 + hv * 128 + j]);
+        float bt = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
+        float gt = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
+
+        float v_pred = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            float sij = s_mat[i * 128 + j] * gt;
+            s_mat[i * 128 + j] = sij;
+            v_pred = fmaf(sij, s_k[i], v_pred);
+        }
+        float delta_j = (vt - v_pred) * bt;
+        float out_j = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            float sij = fmaf(s_k[i], delta_j, s_mat[i * 128 + j]);
+            s_mat[i * 128 + j] = sij;
+            out_j = fmaf(sij, s_q[i], out_j);
+        }
+
+        float out_bf = __bfloat162float(__float2bfloat16(out_j));
+        float o2 = out_bf * out_bf;
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) o2 += __shfl_down_sync(0xffffffffu, o2, s);
+        if (lane == 0) s_red[warp] = o2;
+        __syncthreads();
+        float o_sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        float inv_rms = rsqrtf(o_sum * (1.0f / 128.0f) + eps);
+        float normed = __bfloat162float(__float2bfloat16(out_bf * inv_rms)) * nw;
+        float g_out = sigmoid_f32(__bfloat162float(z_raw[(int64_t)t * 4096 + hv * 128 + j]));
+        core_out[(int64_t)t * 4096 + hv * 128 + j] = __float2bfloat16(normed * g_out);
+        __syncthreads();
+    }
+
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) Sh[i * 128 + j] = s_mat[i * 128 + j];
+}
+
 // 64KB SMEM-cached GDN Recurrence Commit for exactly n_acc tokens (updates S in place!)
 __global__ void qwen4_gdn_recurrence_smem_commit_sm120_kernel(
     const __nv_bfloat16* __restrict__ conv_out, // [T, 8192]
@@ -859,16 +948,16 @@ __global__ void qwen4_qsa_score_groups_sm120_kernel(
     int T, int max_groups
 ) {
     int t = blockIdx.y;
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int g = blockIdx.x * 4 + warp;
-    if (t >= T || g >= max_groups) return;
+    if (t >= T) return;
     int pos = (pos_dev != nullptr) ? pos_dev[t] : (start_pos + t);
     int completed = (pos + 1) >> 2;
-    if (g >= completed) {
-        if (lane == 0) scores[(int64_t)t * max_groups + g] = -1.0f;
-        return;
-    }
+    int g_base = blockIdx.x * 4;
+    if (g_base >= completed) return; // topk512 only reads g < completed
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = g_base + warp;
+    if (g >= completed || g >= max_groups) return;
 
     const __nv_bfloat16* cg = cmp + (int64_t)g * 128;
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
@@ -884,6 +973,7 @@ __global__ void qwen4_qsa_score_groups_sm120_kernel(
         d2 = fmaf(__bfloat162float(q2[i]), c, d2);
         d3 = fmaf(__bfloat162float(q3[i]), c, d3);
     }
+
     #pragma unroll
     for (int s = 16; s > 0; s >>= 1) {
         d0 += __shfl_down_sync(0xffffffffu, d0, s);
@@ -897,8 +987,120 @@ __global__ void qwen4_qsa_score_groups_sm120_kernel(
     }
 }
 
-// Fast GPU top-512 selection from scores[t, 0..completed-1] (or identity 0..completed-1 if completed <= 512)
-// 1 block per query t, 256 threads/block
+// Tiled BF16 Tensor-Core QSA group scorer for T >= 4 (16x less cmp bandwidth, 128x fewer blocks at 131K!)
+// Grid: ((active_groups + 31) / 32, (T + 15) / 16), Block: 128 threads (4 warps: 1 warp = 4 tokens x 4 heads = 16 rows)
+__global__ void qwen4_qsa_score_groups_tc_sm120_kernel(
+    const __nv_bfloat16* __restrict__ iq,      // [T, 4, 128]
+    const __nv_bfloat16* __restrict__ cmp,     // [max_groups, 128]
+    const int* __restrict__ pos_dev,
+    int start_pos,
+    float* __restrict__ scores,                // [T, max_groups]
+    int T, int max_groups
+) {
+    int g_base = blockIdx.x * 32;
+    int t_blk = blockIdx.y * 16;
+    if (g_base >= max_groups || t_blk >= T) return;
+
+    int t_last = min(T - 1, t_blk + 15);
+    int pos_last = (pos_dev != nullptr) ? pos_dev[t_last] : (start_pos + t_last);
+    int max_comp = (pos_last + 1) >> 2;
+    if (g_base >= max_comp) return;
+
+    __shared__ __align__(16) __nv_bfloat16 s_q[64][136]; // 17.4 KB (stride 136 BF16 = 272B, 16B aligned, bank-conflict-free)
+    __shared__ __align__(16) __nv_bfloat16 s_k[32][136]; // 8.7 KB
+
+    int tid = threadIdx.x;
+    int r_sub = tid >> 4;        // 0..7 (8 rows per step)
+    int c_vec = (tid & 15) * 8;  // 0, 8, ..., 120 (16 threads cover 128 BF16 via uint4)
+
+    // Load s_q[64][128] (16 tokens x 4 heads)
+    #pragma unroll
+    for (int rb = 0; rb < 64; rb += 8) {
+        int row = rb + r_sub;
+        int t = t_blk + (row >> 2);
+        int h = row & 3;
+        uint4 v = (t < T)
+            ? *reinterpret_cast<const uint4*>(iq + ((int64_t)t * 4 + h) * 128 + c_vec)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&s_q[row][c_vec]) = v;
+    }
+    // Load s_k[32][128] (32 compressed groups)
+    #pragma unroll
+    for (int rb = 0; rb < 32; rb += 8) {
+        int gr = rb + r_sub;
+        int g = g_base + gr;
+        uint4 v = (g < max_comp && g < max_groups)
+            ? *reinterpret_cast<const uint4*>(cmp + (int64_t)g * 128 + c_vec)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&s_k[gr][c_vec]) = v;
+    }
+    __syncthreads();
+
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int groupID = lane >> 2;      // 0..7
+    int tid_in_group = lane & 3;  // 0..3
+
+    float acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f}};
+
+    #pragma unroll
+    for (int ks = 0; ks < 128; ks += 16) {
+        int r0 = warp * 16 + groupID;
+        int r1 = r0 + 8;
+        int k0 = ks + 2 * tid_in_group;
+        int k1 = k0 + 8;
+        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[r0][k0]);
+        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[r1][k0]);
+        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[r0][k1]);
+        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[r1][k1]);
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int gr = nt * 8 + groupID;
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_k[gr][k0]);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_k[gr][k1]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+            );
+        }
+    }
+
+    int t0 = t_blk + warp * 4 + (groupID >> 2);
+    int t2 = t0 + 2;
+    int comp0 = (t0 < T) ? ((((pos_dev != nullptr) ? pos_dev[t0] : (start_pos + t0)) + 1) >> 2) : 0;
+    int comp2 = (t2 < T) ? ((((pos_dev != nullptr) ? pos_dev[t2] : (start_pos + t2)) + 1) >> 2) : 0;
+
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        float s0 = fmaxf(acc[nt][0], 0.0f);
+        float s1 = fmaxf(acc[nt][1], 0.0f);
+        float s2 = fmaxf(acc[nt][2], 0.0f);
+        float s3 = fmaxf(acc[nt][3], 0.0f);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 4); s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 4); s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, 4); s2 += __shfl_xor_sync(0xffffffffu, s2, 8);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, 4); s3 += __shfl_xor_sync(0xffffffffu, s3, 8);
+        if ((groupID & 3) == 0) {
+            int g0 = g_base + nt * 8 + 2 * tid_in_group;
+            if (t0 < T) {
+                if (g0 < comp0)     scores[(int64_t)t0 * max_groups + g0]     = s0;
+                if (g0 + 1 < comp0) scores[(int64_t)t0 * max_groups + g0 + 1] = s1;
+            }
+            if (t2 < T) {
+                if (g0 < comp2)     scores[(int64_t)t2 * max_groups + g0]     = s2;
+                if (g0 + 1 < comp2) scores[(int64_t)t2 * max_groups + g0 + 1] = s3;
+            }
+        }
+    }
+}
+
+// Fast GPU top-512 selection from scores[t, 0..completed-1] (4-pass 8-bit SMEM Radix Select + warp-ballot tie-break!)
+// 1 block per query t, 256 threads/block (7.75x fewer global reads than 31-pass binary search, 100% bit-exact!)
 __global__ void qwen4_qsa_topk512_sm120_kernel(
     const float* __restrict__ scores, // [T, max_groups]
     const int* __restrict__ pos_dev,
@@ -919,38 +1121,56 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
         return;
     }
 
-    // Radix/histogram threshold selection in float32 bits (exact bit-level top-512 with earlier-ID tie-break!)
-    // Since scores >= 0, IEEE-754 float32 bits are monotonically ordered!
     const float* sc = scores + (int64_t)t * max_groups;
-    __shared__ uint32_t s_lo, s_hi;
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
     __shared__ uint32_t s_cnt;
-    if (threadIdx.x == 0) { s_lo = 0u; s_hi = 0x7f800000u; }
+    __shared__ uint32_t s_ballot[8];
+
+    int tid = threadIdx.x;
+    if (tid == 0) { s_prefix = 0u; s_rem = 512u; }
     __syncthreads();
 
-    // 31-step binary search on IEEE-754 uint32 threshold to find exact 512th largest score!
-    for (int iter = 0; iter < 31; ++iter) {
-        uint32_t mid = s_lo + ((s_hi - s_lo) >> 1);
-        uint32_t local_gt = 0;
-        for (int g = threadIdx.x; g < completed; g += blockDim.x) {
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        int shift = 24 - pass * 8;
+        uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        uint32_t pfx = s_prefix;
+        s_hist[tid] = 0u;
+        __syncthreads();
+
+        for (int g = tid; g < completed; g += 256) {
             uint32_t bits = __float_as_uint(sc[g]);
-            if (bits >= mid) local_gt++;
+            if ((bits & mask) == pfx) {
+                atomicAdd(&s_hist[(bits >> shift) & 0xffu], 1u);
+            }
         }
-        if (threadIdx.x == 0) s_cnt = 0;
         __syncthreads();
-        atomicAdd(&s_cnt, local_gt);
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            if (s_cnt >= 512u) s_lo = mid;
-            else s_hi = mid;
+
+        if (tid == 0) {
+            uint32_t rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                uint32_t c = s_hist[b];
+                if (rem <= c) {
+                    chosen = (uint32_t)b;
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix = pfx | (chosen << shift);
+            s_rem = rem;
         }
         __syncthreads();
     }
-    uint32_t thresh = s_lo;
-    if (threadIdx.x == 0) s_cnt = 0;
+
+    uint32_t thresh = s_prefix;
+    if (tid == 0) s_cnt = 0u;
     __syncthreads();
 
     // Collect strictly > thresh first
-    for (int g = threadIdx.x; g < completed; g += blockDim.x) {
+    for (int g = tid; g < completed; g += 256) {
         if (__float_as_uint(sc[g]) > thresh) {
             uint32_t idx = atomicAdd(&s_cnt, 1u);
             if (idx < 512u) out[idx] = g;
@@ -958,16 +1178,31 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
     }
     __syncthreads();
 
-    // Fill remaining slots up to 512 with == thresh in ascending group-ID order (deterministic earlier-group tie-break!)
-    if (threadIdx.x == 0) {
-        uint32_t cur = s_cnt;
-        for (int g = 0; g < completed && cur < 512u; ++g) {
-            if (__float_as_uint(sc[g]) == thresh) {
-                out[cur++] = g;
+    // Parallel 256-wide warp-ballot ascending group-ID tie-break for == thresh
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    for (int base = 0; base < completed; base += 256) {
+        if (s_cnt >= 512u) break;
+        int g = base + tid;
+        bool eq = (g < completed) && (__float_as_uint(sc[g]) == thresh);
+        uint32_t m = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) s_ballot[warp] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t cur = s_cnt;
+            for (int w = 0; w < 8 && cur < 512u; ++w) {
+                uint32_t bm = s_ballot[w];
+                while (bm && cur < 512u) {
+                    int bit = __ffs(bm) - 1;
+                    bm &= (bm - 1u);
+                    out[cur++] = base + w * 32 + bit;
+                }
             }
+            s_cnt = cur;
         }
-        top_counts[t] = 512;
+        __syncthreads();
     }
+    if (tid == 0) top_counts[t] = 512;
 }
 
 // QSA Sparse + Causal Tail Attention (reads q8_0 K/V from UVA host_q8 or VRAM, applies sigmoid gate!)
