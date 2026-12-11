@@ -1,0 +1,457 @@
+#pragma once
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <stdint.h>
+#include <math.h>
+#include "lamq_kernels_sm120.cuh"
+
+namespace lamq {
+
+// ============================================================================
+// E2M1 & E4M3fn exact lookup tables (device inline helpers)
+// ============================================================================
+__device__ __forceinline__ float decode_e2m1(uint32_t nib) {
+    // 0..7: 0, 0.5, 1, 1.5, 2, 3, 4, 6; 8..15: negated
+    static constexpr float TBL[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    return TBL[nib & 15u];
+}
+
+__device__ __forceinline__ float decode_e4m3fn(uint8_t u) {
+    uint32_t s = (u >> 7) & 1u;
+    uint32_t e = (u >> 3) & 15u;
+    uint32_t m = u & 7u;
+    float val;
+    if (e == 0) {
+        val = ldexpf((float)m, -9); // m * 2^-9
+    } else if (e == 15 && m == 7) {
+        val = 0.0f; // NaN slot unused in valid scales
+    } else {
+        val = ldexpf(1.0f + (float)m * 0.125f, (int)e - 7);
+    }
+    return s ? -val : val;
+}
+
+// ============================================================================
+// 1. Block-16 Hadamard input rotation for nvfp4r:
+//    y_blk = (x_blk * s_blk) @ H_16.T  (normalized by 1/4)
+//    x: [B, N] (bf16 or fp32), s_blk: [16] int8, y: [B, N] fp32
+// ============================================================================
+template <typename Tin>
+__global__ void block16_rht_in_sm120_kernel(
+    const Tin* __restrict__ x,
+    const int8_t* __restrict__ s_blk, // [16]
+    float* __restrict__ y,
+    int B, int N
+) {
+    // Each warp handles 2 blocks of 16 elements (lane 0..15 and lane 16..31)
+    int blk_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
+    int lane16 = threadIdx.x & 15;
+    int total_blks = B * (N >> 4);
+    if (blk_idx >= total_blks) return;
+
+    int idx = (blk_idx << 4) + lane16;
+    float v;
+    if constexpr (sizeof(Tin) == 2) {
+        v = __bfloat162float(x[idx]);
+    } else {
+        v = (float)x[idx];
+    }
+    v *= (float)s_blk[lane16];
+
+    // 4-stage butterfly within 16-lane half-warp!
+    #pragma unroll
+    for (int stride = 1; stride < 16; stride <<= 1) {
+        float peer = __shfl_xor_sync(0xffffffffu, v, stride);
+        v = (lane16 & stride) ? (peer - v) : (v + peer);
+    }
+    y[idx] = v * 0.25f;
+}
+
+// ============================================================================
+// 2. Dense nvfp4r GEMV (T=1, 4 warps/block, 1 row/warp):
+//    codes: uint8[M, N/2] (low nib = even col, high nib = odd col)
+//    block_scales: uint8[M, N/16] (e4m3fn)
+//    outer: float[1]
+// ============================================================================
+__global__ void lamq_nvfp4r_gemv_sm120_kernel(
+    const float* __restrict__ x_rot,         // [N]
+    const uint8_t* __restrict__ codes,       // [M, N/2]
+    const uint8_t* __restrict__ bscales,     // [M, N/16]
+    const float* __restrict__ outer,         // [1]
+    float* __restrict__ y,                   // [M]
+    int M, int N
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp;
+    if (row >= M) return;
+
+    const uint8_t* crow = codes + (int64_t)row * (N >> 1);
+    const uint8_t* srow = bscales + (int64_t)row * (N >> 4);
+    int n_blks = N >> 4;
+    float acc = 0.0f;
+
+    // Each lane processes 16-element blocks strided by 32 (or 8 bytes per block)
+    for (int blk = lane; blk < n_blks; blk += 32) {
+        float sc = decode_e4m3fn(srow[blk]);
+        const uint8_t* cb = crow + (blk << 3);
+        const float* xb = x_rot + (blk << 4);
+        float bacc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint8_t b = cb[j];
+            bacc = fmaf(decode_e2m1(b & 15u), xb[2 * j], bacc);
+            bacc = fmaf(decode_e2m1(b >> 4),  xb[2 * j + 1], bacc);
+        }
+        acc = fmaf(bacc, sc, acc);
+    }
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
+    if (lane == 0) y[row] = acc * outer[0];
+}
+
+// ============================================================================
+// 3. Fast BF16 GEMV for small steering linears (T=1, 4 warps/block)
+//    x: [N] (bf16 or fp32), W: [M, N] bf16 -> y: [M] (bf16 or fp32)
+// ============================================================================
+template <typename Tin, typename Tout>
+__global__ void lamq_bf16_gemv_sm120_kernel(
+    const Tin* __restrict__ x,
+    const __nv_bfloat16* __restrict__ W,
+    Tout* __restrict__ y,
+    int M, int N
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp;
+    if (row >= M) return;
+
+    const __nv_bfloat162* wrow2 = reinterpret_cast<const __nv_bfloat162*>(W + (int64_t)row * N);
+    int n2 = N >> 1;
+    float acc = 0.0f;
+    if constexpr (sizeof(Tin) == 2) {
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x);
+        for (int i = lane; i < n2; i += 32) {
+            float2 wv = __bfloat1622float2(wrow2[i]);
+            float2 xv = __bfloat1622float2(x2[i]);
+            acc = fmaf(wv.x, xv.x, acc);
+            acc = fmaf(wv.y, xv.y, acc);
+        }
+    } else {
+        const float2* x2 = reinterpret_cast<const float2*>(x);
+        for (int i = lane; i < n2; i += 32) {
+            float2 wv = __bfloat1622float2(wrow2[i]);
+            float2 xv = x2[i];
+            acc = fmaf(wv.x, xv.x, acc);
+            acc = fmaf(wv.y, xv.y, acc);
+        }
+    }
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
+    if (lane == 0) {
+        if constexpr (sizeof(Tout) == 2) y[row] = __float2bfloat16(acc);
+        else y[row] = acc;
+    }
+}
+
+// ============================================================================
+// 4. Batched Dequant-to-BF16 kernels for T > 1 prefill (feeds cublasGemmEx!)
+// ============================================================================
+__global__ void dequant_lm8_to_bf16_kernel(
+    const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
+    const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
+) {
+    __shared__ float s_lut[256];
+    if (threadIdx.x < 256) s_lut[threadIdx.x] = lut[threadIdx.x];
+    __syncthreads();
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)M * N;
+    if (idx >= total) return;
+    int row = (int)(idx / N);
+    float sc = __half2float(scales[row]);
+    out[idx] = __float2bfloat16(s_lut[codes[idx]] * sc);
+}
+
+__global__ void dequant_lm6_to_bf16_kernel(
+    const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
+    const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
+) {
+    __shared__ float s_lut[64];
+    if (threadIdx.x < 64) s_lut[threadIdx.x] = lut[threadIdx.x];
+    __syncthreads();
+    int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = N >> 2;
+    if (g >= (int64_t)M * n4) return;
+    int row = (int)(g / n4);
+    int col4 = (int)(g % n4);
+    float sc = __half2float(scales[row]);
+    const uint8_t* p = codes + ((int64_t)row * n4 + col4) * 3;
+    uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+    __nv_bfloat16* o = out + (int64_t)row * N + (col4 << 2);
+    o[0] = __float2bfloat16(s_lut[w & 63u] * sc);
+    o[1] = __float2bfloat16(s_lut[(w >> 6) & 63u] * sc);
+    o[2] = __float2bfloat16(s_lut[(w >> 12) & 63u] * sc);
+    o[3] = __float2bfloat16(s_lut[(w >> 18) & 63u] * sc);
+}
+
+__global__ void dequant_lm5_to_bf16_kernel(
+    const uint32_t* __restrict__ codes, const __half* __restrict__ scales,
+    const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
+) {
+    __shared__ float s_lut[32];
+    if (threadIdx.x < 32) s_lut[threadIdx.x] = lut[threadIdx.x];
+    __syncthreads();
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)M * N) return;
+    int row = (int)(idx / N);
+    int col = (int)(idx % N);
+    int wpr = (N * 5 + 31) >> 5;
+    const uint32_t* crow = codes + (int64_t)row * wpr;
+    uint32_t bp = (uint32_t)col * 5u;
+    uint32_t wi = bp >> 5;
+    uint32_t off = bp & 31u;
+    uint32_t lo = crow[wi];
+    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? crow[wi + 1] : 0u;
+    uint32_t q = __funnelshift_r(lo, hi, off) & 31u;
+    out[idx] = __float2bfloat16(s_lut[q] * __half2float(scales[row]));
+}
+
+__global__ void dequant_lm4_to_bf16_kernel(
+    const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
+    const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
+) {
+    __shared__ float s_lut[16];
+    if (threadIdx.x < 16) s_lut[threadIdx.x] = lut[threadIdx.x];
+    __syncthreads();
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int n2 = N >> 1;
+    if (idx >= (int64_t)M * n2) return;
+    int row = (int)(idx / n2);
+    int col2 = (int)(idx % n2);
+    float sc = __half2float(scales[row]);
+    uint8_t b = codes[idx];
+    __nv_bfloat16* o = out + (int64_t)row * N + (col2 << 1);
+    o[0] = __float2bfloat16(s_lut[b & 15u] * sc);
+    o[1] = __float2bfloat16(s_lut[(b >> 4) & 15u] * sc);
+}
+
+template <int KBITS>
+__global__ void dequant_rtr_to_bf16_kernel(
+    const uint32_t* __restrict__ codes, const __half* __restrict__ scales,
+    const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
+) {
+    __shared__ float s_lut[4096];
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) s_lut[i] = lut[i];
+    __syncthreads();
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)M * N) return;
+    int row = (int)(idx / N);
+    int col = (int)(idx % N);
+    int wpr = (N * KBITS + 31) >> 5;
+    const uint32_t* crow = codes + (int64_t)row * wpr;
+    uint32_t bp = (uint32_t)(N - 1 - col) * (uint32_t)KBITS;
+    uint32_t wi = bp >> 5;
+    uint32_t off = bp & 31u;
+    uint32_t lo = crow[wi];
+    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? crow[wi + 1] : 0u;
+    uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
+    out[idx] = __float2bfloat16(s_lut[st] * __half2float(scales[row]));
+}
+
+__global__ void dequant_nvfp4r_to_bf16_kernel(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ bscales,
+    const float* __restrict__ outer, __nv_bfloat16* __restrict__ out, int M, int N
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int n2 = N >> 1;
+    if (idx >= (int64_t)M * n2) return;
+    int row = (int)(idx / n2);
+    int col2 = (int)(idx % n2);
+    int blk = col2 >> 3; // col / 16
+    float sc = decode_e4m3fn(bscales[(int64_t)row * (N >> 4) + blk]) * outer[0];
+    uint8_t b = codes[idx];
+    __nv_bfloat16* o = out + (int64_t)row * N + (col2 << 1);
+    o[0] = __float2bfloat16(decode_e2m1(b & 15u) * sc);
+    o[1] = __float2bfloat16(decode_e2m1(b >> 4) * sc);
+}
+
+// Cast fp32 <-> bf16 helper
+__global__ void cast_f32_to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2bfloat16(x[i]);
+}
+
+
+template <int N>
+__global__ void fwht_rht_bf16_in_sm120_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ signs,
+    float* __restrict__ y,
+    int rows
+) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    __shared__ float smem[N];
+    const __nv_bfloat16* xr = x + (int64_t)r * N;
+    float* yr = y + (int64_t)r * N;
+    int lane = threadIdx.x & 31;
+    // Stages 0..4 (len=1..16) in registers via warp shuffle (0 barriers, 0 smem!)
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        float v = __bfloat162float(xr[i]) * (float)signs[i];
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, v, d);
+            v = (lane & d) ? (other - v) : (v + other);
+        }
+        smem[i] = v;
+    }
+    __syncthreads();
+    for (int stage = 5; (1 << stage) < N; ++stage) {
+        int len = 1 << stage;
+        int mask = len - 1;
+        for (int p = threadIdx.x; p < (N >> 1); p += blockDim.x) {
+            int blk = p >> stage;
+            int off = p & mask;
+            int i0 = (blk << (stage + 1)) | off;
+            int i1 = i0 + len;
+            float u = smem[i0], v = smem[i1];
+            smem[i0] = u + v;
+            smem[i1] = u - v;
+        }
+        __syncthreads();
+    }
+    float inv_sq = rsqrtf((float)N);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) yr[i] = smem[i] * inv_sq;
+}
+
+inline void launch_fwht_rht_bf16_in(
+    const __nv_bfloat16* x, const int8_t* signs, float* y, int rows, int N, cudaStream_t stream
+) {
+    dim3 grid(rows);
+    switch (N) {
+        case 256:  fwht_rht_bf16_in_sm120_kernel<256><<<grid, 256, 0, stream>>>(x, signs, y, rows); break;
+        case 512:  fwht_rht_bf16_in_sm120_kernel<512><<<grid, 256, 0, stream>>>(x, signs, y, rows); break;
+        case 1024: fwht_rht_bf16_in_sm120_kernel<1024><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+        case 2048: fwht_rht_bf16_in_sm120_kernel<2048><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+        case 4096: fwht_rht_bf16_in_sm120_kernel<4096><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+        case 8192: fwht_rht_bf16_in_sm120_kernel<8192><<<grid, 512, 0, stream>>>(x, signs, y, rows); break;
+    }
+}
+
+
+// High-occupancy 1-row-per-block LM8 GEMV for wide-N small-M matrices (e.g. 256x8192, 512x2048)
+// 128 threads/block -> 256 blocks saturate all 70 SMs on RTX 5070 Ti!
+__global__ void lamq_lm8_gemv_wide_sm120_kernel(
+    const float* __restrict__ x_rot,
+    const uint8_t* __restrict__ codes,
+    const __half* __restrict__ scales,
+    const float* __restrict__ lut,
+    float* __restrict__ y,
+    int M, int N
+) {
+    __shared__ float s_lut[256];
+    __shared__ float s_red[4];
+    for (int i = threadIdx.x; i < 256; i += 128) s_lut[i] = lut[i];
+    __syncthreads();
+
+    int row = blockIdx.x;
+    if (row >= M) return;
+    const uchar4* crow4 = reinterpret_cast<const uchar4*>(codes + (int64_t)row * N);
+    const float4* xr4 = reinterpret_cast<const float4*>(x_rot);
+    int n4 = N >> 2;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += 128) {
+        uchar4 c = crow4[i];
+        float4 xv = xr4[i];
+        acc = fmaf(s_lut[c.x], xv.x, acc);
+        acc = fmaf(s_lut[c.y], xv.y, acc);
+        acc = fmaf(s_lut[c.z], xv.z, acc);
+        acc = fmaf(s_lut[c.w], xv.w, acc);
+    }
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        y[row] = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) * __half2float(scales[row]);
+    }
+}
+
+// High-occupancy 1-row-per-block LM5 GEMV for wide-N small-M matrices (e.g. 256x8192)
+__global__ void lamq_lm5_gemv_wide_sm120_kernel(
+    const float* __restrict__ x_rot,
+    const uint32_t* __restrict__ codes,
+    const __half* __restrict__ scales,
+    const float* __restrict__ lut,
+    float* __restrict__ y,
+    int M, int N
+) {
+    __shared__ float s_lut[32];
+    __shared__ float s_red[4];
+    if (threadIdx.x < 32) s_lut[threadIdx.x] = lut[threadIdx.x];
+    __syncthreads();
+
+    int row = blockIdx.x;
+    if (row >= M) return;
+    int wpr = (N * 5 + 31) >> 5;
+    const uint32_t* crow = codes + (int64_t)row * wpr;
+    float acc = 0.0f;
+    for (int col = threadIdx.x; col < N; col += 128) {
+        uint32_t bp = (uint32_t)col * 5u;
+        uint32_t wi = bp >> 5;
+        uint32_t off = bp & 31u;
+        uint32_t lo = crow[wi];
+        uint32_t hi = (wi + 1 < (uint32_t)wpr) ? crow[wi + 1] : 0u;
+        uint32_t q = __funnelshift_r(lo, hi, off) & 31u;
+        acc = fmaf(s_lut[q], x_rot[col], acc);
+    }
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        y[row] = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) * __half2float(scales[row]);
+    }
+}
+
+// Fast 2-rows-per-warp (16 lanes/row, 8 rows/block) NVFP4R GEMV for N=256 (100% lane utilization!)
+__global__ void lamq_nvfp4r_gemv_n256_sm120_kernel(
+    const float* __restrict__ x_rot,         // [256]
+    const uint8_t* __restrict__ codes,       // [M, 128]
+    const uint8_t* __restrict__ bscales,     // [M, 16]
+    const float* __restrict__ outer,         // [1]
+    float* __restrict__ y,                   // [M]
+    int M
+) {
+    __shared__ float s_x[256];
+    for (int i = threadIdx.x; i < 256; i += 128) s_x[i] = x_rot[i];
+    __syncthreads();
+
+    int half_warp = threadIdx.x >> 4; // 0..7
+    int blk = threadIdx.x & 15;       // 0..15 (1 block of 16 elements per lane!)
+    int row = blockIdx.x * 8 + half_warp;
+    if (row >= M) return;
+
+    float sc = decode_e4m3fn(bscales[(int64_t)row * 16 + blk]);
+    const uint8_t* cb = codes + (int64_t)row * 128 + (blk << 3);
+    const float* xb = s_x + (blk << 4);
+    float bacc = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint8_t b = cb[j];
+        bacc = fmaf(decode_e2m1(b & 15u), xb[2 * j], bacc);
+        bacc = fmaf(decode_e2m1(b >> 4),  xb[2 * j + 1], bacc);
+    }
+    float acc = bacc * sc;
+    #pragma unroll
+    for (int s = 8; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s, 16);
+    if (blk == 0) y[row] = acc * outer[0];
+}
+
+} // namespace lamq

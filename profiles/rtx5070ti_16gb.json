@@ -1,0 +1,21 @@
+{
+  "profile": "rtx5070ti-16gb",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti 16GB",
+  "arch": "sm_120a",
+  "contracts": {
+    "max_cpu_threads": 12,
+    "max_ram_cap_mb": 15360,
+    "max_vram_cap_mb": 11412,
+    "default_vram_cap_mb": 10850,
+    "max_gpu_util_pct": 70
+  },
+  "defaults": {
+    "backend": "auto",
+    "kv_mode": "int8",
+    "max_seq_cyber": 131072,
+    "max_seq_lamq14": 262144,
+    "mode": "hybrid",
+    "sampling_preset": "qwen4",
+    "reasoning_effort": "high"
+  }
+}
