@@ -425,24 +425,24 @@ __global__ void k_lamq_group_slots(
     int* __restrict__ num_groups      // [1]
 ) {
     const int e = threadIdx.x;
-    __shared__ int s_ids[256];
+    __shared__ int s_ids[512];
     __shared__ int s_ng;
     if (e == 0) s_ng = 0;
-    if (e < N) s_ids[e] = topk_ids[e];
+    for (int idx = e; idx < N; idx += 256) s_ids[idx] = topk_ids[idx];
     __syncthreads();
 
-    uint8_t my_slots[32];
+    uint16_t my_slots[64];
     int cnt = 0;
     for (int s = 0; s < N; ++s) {
-        if (s_ids[s] == e && cnt < 32) {
-            my_slots[cnt++] = (uint8_t)s;
+        if (s_ids[s] == e && cnt < 64) {
+            my_slots[cnt++] = (uint16_t)s;
         }
     }
     if (cnt > 0) {
         int g = atomicAdd(&s_ng, 1);
         grp_eids[g] = e;
         grp_counts[g] = cnt;
-        int* dst = grp_slots + g * 32;
+        int* dst = grp_slots + g * 64;
         for (int k = 0; k < cnt; ++k) {
             dst[k] = (int)my_slots[k];
         }
@@ -482,11 +482,11 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
     const float*    g_lut  = (gu_k == 3) ? lut_rtr3 : lut_rtr4;
 
     __shared__ float s_lut[4096];
-    __shared__ int   s_slots[32];
-    __shared__ int   s_toks[32];
+    __shared__ int   s_slots[64];
+    __shared__ int   s_toks[64];
     d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
-        int sl = grp_slots[g * 32 + threadIdx.x];
+        int sl = grp_slots[g * 64 + threadIdx.x];
         s_slots[threadIdx.x] = sl;
         s_toks[threadIdx.x]  = sl >> 3;
     }
@@ -611,10 +611,10 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
     const float*    g_lut  = (dn_k == 3) ? lut_rtr3 : lut_rtr4;
 
     __shared__ float s_lut[4096];
-    __shared__ int   s_slots[32];
+    __shared__ int   s_slots[64];
     d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
-        s_slots[threadIdx.x] = grp_slots[g * 32 + threadIdx.x];
+        s_slots[threadIdx.x] = grp_slots[g * 64 + threadIdx.x];
     }
     __syncthreads();
 
