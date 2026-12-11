@@ -353,7 +353,7 @@ struct Qwen4IQEngine {
     float*       d_cold_x_f32    = nullptr; // mapped device ptr
 
     // Native LookAtMyQuant (LAMQ) rtr3/rtr4 + switchable router mode
-    static constexpr int LAMQ_CHUNK_B = 512;
+    static constexpr int LAMQ_CHUNK_B = 1024;
     bool use_lamq = false;
     std::string lamq_experts_path;
     std::string lamq_meta_path;
@@ -428,13 +428,15 @@ struct Qwen4IQEngine {
     uint64_t ple_file_off   = 0;
     uint64_t ple_file_bytes = 0;
     // Wave 66: Built-in per-layer critical-path profiler (BW_PROFILE_LAYERS=1)
-    bool     profile_layers = false;
+    int      profile_layers = 0;
     FILE*    route_trace_fp = nullptr;
     FILE*    df_trace_fp    = nullptr;
     uint32_t route_trace_step = 0;
     bool     profile_roofline = false;
     uint64_t prof_steps = 0;
     double prof_embed_ms = 0, prof_ple_ms = 0, prof_attn_ms = 0, prof_router_ms = 0;
+    double prof_gdn_ms = 0, prof_qsa_idx_ms = 0, prof_qsa_attn_ms = 0, prof_nvme_ms = 0;
+    uint64_t prof_nvme_misses = 0;
     double prof_gpu_moe_ms = 0, prof_cold_d2h_ms = 0, prof_cold_avx_ms = 0, prof_cold_h2d_ms = 0;
     double prof_combine_ms = 0, prof_lm_ms = 0, prof_total_ms = 0;
     uint64_t prof_cold_exps_total = 0, prof_hot_exps_total = 0;
@@ -878,7 +880,7 @@ struct Qwen4IQEngine {
             if (ram_cap_mb > 22000) ple_on_demand = (atoi(e) != 0);
         }
         if (const char* e = std::getenv("BW_STAGE_DECODE_CACHE")) use_stage_decode_cache = (atoi(e) != 0);
-        if (const char* e = std::getenv("BW_PROFILE_LAYERS")) profile_layers = (atoi(e) != 0);
+        if (const char* e = std::getenv("BW_PROFILE_LAYERS")) profile_layers = atoi(e);
         if (const char* e = std::getenv("BW_PROFILE_ROOFLINE")) profile_roofline = (atoi(e) != 0);
         if (const char* e = std::getenv("BW_TRACE_ROUTES")) {
             if (e[0] && !route_trace_fp) {
@@ -950,7 +952,7 @@ struct Qwen4IQEngine {
         if (eff_total_b >= (20ULL << 30))      pf_chunk = (req_max_seq <= 262144) ? 2048 : ((req_max_seq <= 524544) ? 1024 : 512);
         else if (eff_total_b >= (14ULL << 30)) pf_chunk = 512;
         else if (eff_total_b >= (10ULL << 30)) pf_chunk = 256;
-        else                                   pf_chunk = (!lamq_meta_path.empty() ? 512 : 128);
+        else                                   pf_chunk = (!lamq_meta_path.empty() ? 1024 : 128);
         if (const char* e = std::getenv("QWEN4_PF_CHUNK")) { int v = atoi(e); if (v >= 64 && v <= 2048) pf_chunk = v; }
         if (const char* e = std::getenv("QWEN4_MAX_VERIFY_T")) { int v = atoi(e); if (v >= 8 && v <= 128) max_verify_T = v; }
         if (max_slots > max_verify_T) max_verify_T = max_slots;
@@ -1040,8 +1042,9 @@ struct Qwen4IQEngine {
             embed_row_bytes = (e.shape[0] > 0) ? (e.nbytes / (size_t)e.shape[0]) : 0;
             posix_fadvise(embed_fd, (off_t)embed_file_off, (off_t)e.nbytes, POSIX_FADV_DONTNEED);
             emb_cache.assign(EMB_CACHE_SLOTS, EmbCacheEntry{-1, {}});
-            CUDA_CHECK(cudaHostAlloc(&h_embed_hyper_tmp, 512 * HC_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
-            CUDA_CHECK(cudaHostAlloc(&h_embed_hyper_pf_alt, 512 * HC_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
+            size_t pf_pipe_cap = (size_t)std::max(512, pf_chunk);
+            CUDA_CHECK(cudaHostAlloc(&h_embed_hyper_tmp, pf_pipe_cap * HC_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_embed_hyper_pf_alt, pf_pipe_cap * HC_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
             CUDA_CHECK(cudaHostAlloc(&h_df_anchor_emb, HIDDEN_SIZE * sizeof(__nv_bfloat16), cudaHostAllocDefault));
             CUDA_CHECK(cudaMalloc(&d_df_mask7, 7 * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
             std::vector<__nv_bfloat16> mrow(HIDDEN_SIZE);
@@ -1304,11 +1307,12 @@ struct Qwen4IQEngine {
                 if (ple_fd < 0) { fprintf(stderr, "Failed to open PLE GGUF: %s\n", ple_gguf_path.c_str()); std::exit(1); }
                 posix_fadvise(ple_fd, (off_t)ple_off, (off_t)ple_bytes, POSIX_FADV_DONTNEED);
                 ple_cache.assign(PLE_CACHE_SLOTS, PleCacheEntry{-1, {}});
-                CUDA_CHECK(cudaHostAlloc(&h_ple_tok_tmp,   512 * sizeof(int64_t), cudaHostAllocDefault));
-                CUDA_CHECK(cudaHostAlloc(&h_ple_slots_tmp, 512 * sizeof(int),     cudaHostAllocDefault));
+                size_t ple_pipe_cap = (size_t)std::max(512, pf_chunk);
+                CUDA_CHECK(cudaHostAlloc(&h_ple_tok_tmp,   ple_pipe_cap * sizeof(int64_t), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&h_ple_slots_tmp, ple_pipe_cap * sizeof(int),     cudaHostAllocDefault));
                 CUDA_CHECK(cudaHostAlloc(&h_ple_prev_tmp,  64 * 2 * sizeof(int64_t), cudaHostAllocDefault));
-                CUDA_CHECK(cudaHostAlloc(&h_ple_emb_tmp,   512 * PLE_IN_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
-                CUDA_CHECK(cudaHostAlloc(&h_ple_emb_pf_alt, 512 * PLE_IN_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&h_ple_emb_tmp,   ple_pipe_cap * PLE_IN_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&h_ple_emb_pf_alt, ple_pipe_cap * PLE_IN_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault));
                 d_ple_tbl = nullptr;
                 printf("PLE IQ4_NL table (%.2f GiB) -> on-demand %s + %.1f MiB hot-row cache (BW_RAM_CAP_MB=%d, saves 10.73 GiB RAM!)\n",
                        ple_bytes / 1073741824.0, ple_direct_io ? "O_DIRECT" : "pread()", (PLE_CACHE_SLOTS * sizeof(PleCacheEntry)) / 1048576.0, ram_cap_mb); if (false) printf("%.2f %.1f %d",
@@ -1351,7 +1355,7 @@ struct Qwen4IQEngine {
                 kv_mode = 2; // INT4 KV on <=6 GiB Ampere GPU (~0.68 GiB @ 131K)
             }
         }
-        allocate_states_and_scratch(!disable_wy && eff_total_b >= (14ULL << 30));
+        allocate_states_and_scratch(!disable_wy && (eff_total_b >= (14ULL << 30) || !lamq_meta_path.empty()));
 
         // 6. Auto-Resident Expert Placement (100% VRAM on 3090/4090/16GB/5090; Hot-VRAM + UVA RAM on 12GB 4070!)
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1439,8 +1443,9 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpy(d_lamq_gu_s_in, h_lamq_gu_s_in.data(), h_lamq_gu_s_in.size() * sizeof(float), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMalloc(&d_lamq_xr_gu, (size_t)LAMQ_CHUNK_B * 2048 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_lamq_xr_dn, (size_t)LAMQ_CHUNK_B * 8 * 512 * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_lamq_dn_y,  (size_t)LAMQ_CHUNK_B * 8 * 2048 * sizeof(float)));
-            d_lamq_gu_y = d_lamq_dn_y; // disjoint lifetime: GU->SwiGLU->xr_dn before DN writes dn_y
+            // Wave 10: Alias d_lamq_dn_y & d_lamq_gu_y directly onto d_moe_part8 (in-place RHT out -> saves 64 MiB VRAM at C=1024!)
+            d_lamq_dn_y = d_moe_part8;
+            d_lamq_gu_y = d_moe_part8;
             CUDA_CHECK(cudaMalloc(&d_lamq_grp_eids,   512 * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_lamq_grp_counts, 512 * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_lamq_grp_slots,  512 * 128 * sizeof(int)));
@@ -1448,7 +1453,7 @@ struct Qwen4IQEngine {
             use_lamq = true;
             if (!std::getenv("BW_GPU_COLD_PCT")) gpu_cold_pct = 100;
             // Re-account exact VRAM used by LAMQ LUTs/scratch so VRAM stays under cap!
-            size_t lamq_extra = (size_t)LAMQ_CHUNK_B * (2048 + 8 * 512 + 8 * 2048) * sizeof(float)
+            size_t lamq_extra = (size_t)LAMQ_CHUNK_B * (2048 + 8 * 512) * sizeof(float)
                               + (512 * 130) * sizeof(int) + (1ULL << 20);
             avail_for_exp = (avail_for_exp > lamq_extra) ? (avail_for_exp - lamq_extra) : 0;
             printf("Native LAMQ active: router=%s (idx=%d) | ram_mask hot=%d/10240 | max_blob=%.2f MiB\n",
@@ -1525,7 +1530,7 @@ struct Qwen4IQEngine {
         }
         size_t ram_cap_bytes = (size_t)ram_cap_mb << 20;
         // Reserve current RSS + NVMe aligned cache + 480 MiB runtime/CUDA host headroom so total RSS stays strictly < ram_cap_mb
-        size_t ram_pad = use_lamq ? (512ULL << 20) : (480ULL << 20);
+        size_t ram_pad = use_lamq ? (576ULL << 20) : (480ULL << 20);
         size_t host_reserve_bytes = cur_rss_bytes + nvme_cache_est + ram_pad;
         size_t uva_budget_bytes = (ram_cap_bytes > host_reserve_bytes) ? (ram_cap_bytes - host_reserve_bytes) : 0;
         int nvme_quota = 0;
@@ -2062,7 +2067,7 @@ struct Qwen4IQEngine {
             cur_paged_slot = slot;
         }
         int pos = 0;
-        bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 512 && n > 0);
+        bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 1024 && n > 0);
         __nv_bfloat16* emb_bufs[2] = {h_embed_hyper_tmp, h_embed_hyper_pf_alt};
         __nv_bfloat16* ple_bufs[2] = {h_ple_emb_tmp, h_ple_emb_pf_alt};
         bool ev_recorded[2] = {false, false};
@@ -3001,10 +3006,12 @@ struct Qwen4IQEngine {
                 }
                 topk_arg = d_qsa_topk;
             }
+            double tqsa_mid = 0.0;
+            if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); tqsa_mid = now_sec(); prof_qsa_idx_ms += (tqsa_mid - pt0) * 1e3; }
 
             static const bool qsa_verify_f16tc = (!std::getenv("QWEN4_QSA_VERIFY_F16TC") || atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
-            bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 64 && !is_multi_slot && (cur_kv_base == 0 || kv_pt_arg != nullptr));
-            int n_splits = use_f16tc_gqa ? 1 : ((is_verify || B == 1) ? 16 : 1);
+            bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot && (cur_kv_base == 0 || kv_pt_arg != nullptr));
+            int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4)) : ((is_verify || B == 1) ? 16 : 1);
             if (use_f16tc_gqa) {
                 if (kv_mode == 0) {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
@@ -3049,6 +3056,7 @@ struct Qwen4IQEngine {
             k_qsa_splitkv_stage2_gate_q8<<<dim3(B, 16), 256, 0, stream>>>(
                 d_part_O, d_part_m, d_part_l, d_q_gate, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, n_splits);
             matmul_iq(lw.attn_o, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
+            if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); prof_qsa_attn_ms += (now_sec() - tqsa_mid) * 1e3; }
         }
 
         // Attn HC Combine + Next FFN HC Norm + Inline Q8_1
@@ -3075,8 +3083,12 @@ struct Qwen4IQEngine {
             } else {
                 CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(exp_copy_stream, ev_stage_done, 0));
-                k_mirror_cold_d2h<<<B, 256, 0, exp_copy_stream>>>(d_q8_2048, d_topk_ids, d_topk_w, d_cold_x_q8, d_cold_topk_ids, d_cold_topk_w);
-                // LAMQ runs 100% on GPU (VRAM + Stage + DDR5 UVA + GPU-mapped NVMe cache)
+                if (use_lamq) {
+                    // Wave 10: LAMQ only needs topk_ids on host for Tier-4 NVMe prefetch — avoid OOB mirror into 16-tok h_cold_x_q8/w & save 92 MiB/chunk D2H!
+                    CUDA_CHECK(cudaMemcpyAsync(h_cold_topk_ids, d_topk_ids, (size_t)B * 8 * sizeof(int), cudaMemcpyDeviceToHost, exp_copy_stream));
+                } else {
+                    k_mirror_cold_d2h<<<B, 256, 0, exp_copy_stream>>>(d_q8_2048, d_topk_ids, d_topk_w, d_cold_x_q8, d_cold_topk_ids, d_cold_topk_w);
+                }
             }
         }
         if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); double t = now_sec(); prof_router_ms += (t - pt0) * 1e3; pt0 = t; }
@@ -3328,7 +3340,7 @@ struct Qwen4IQEngine {
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
         bool need_dense_q8 = exact_path;
-        bool do_prof = (profile_layers && !in_graph_capture && B <= 128);
+        bool do_prof = ((profile_layers == 1 && !in_graph_capture && B <= 128) || (profile_layers >= 2 && !in_graph_capture));
         step_uniq_cold = 0; step_cold_bytes = 0; step_cold_assign = 0; step_tot_assign = 0;
         double pt_step0 = do_prof ? now_sec() : 0.0;
         double pt0 = pt_step0;
@@ -3477,8 +3489,11 @@ struct Qwen4IQEngine {
                         }
                     }
                     if (n_nv > 0) {
+                        uint64_t m0 = nvme_exp_misses;
+                        double tnv0 = do_prof ? now_sec() : 0.0;
                         const uint8_t* tmp_p[NUM_EXPERTS];
                         fetch_nvme_experts_parallel(l, nv_list, n_nv, tmp_p);
+                        if (do_prof) { prof_nvme_ms += (now_sec() - tnv0) * 1e3; prof_nvme_misses += (nvme_exp_misses - m0); }
                         auto& mlw = layers[l];
                         const uint8_t** pin_p = h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS;
                         for (int k = 0; k < n_nv; ++k) {
@@ -3513,6 +3528,7 @@ struct Qwen4IQEngine {
                                         pos_ptr, pos_imm, is_multi_slot, do_cpu_cold || do_lamq_gpu_nvme, false, do_prof, pt0);
                 if (do_lamq_gpu_nvme) {
                     run_layer_shared_expert_canonical(l, B, exact_path, need_dense_q8);
+
                     CUDA_CHECK(cudaStreamSynchronize(exp_copy_stream));
                     uint32_t* lhist  = h_exp_hist.data()  + (size_t)l * NUM_EXPERTS;
                     uint32_t* lshort = h_exp_short.data() + (size_t)l * NUM_EXPERTS;
@@ -3529,8 +3545,11 @@ struct Qwen4IQEngine {
                         }
                     }
                     if (n_nv > 0) {
+                        uint64_t m0 = nvme_exp_misses;
+                        double tnv0 = do_prof ? now_sec() : 0.0;
                         const uint8_t* tmp_p[NUM_EXPERTS];
                         fetch_nvme_experts_parallel(l, nv_list, n_nv, tmp_p);
+                        if (do_prof) { prof_nvme_ms += (now_sec() - tnv0) * 1e3; prof_nvme_misses += (nvme_exp_misses - m0); }
                         auto& mlw = layers[l];
                         const uint8_t** pin_p = h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS;
                         for (int k = 0; k < n_nv; ++k) {
@@ -3721,7 +3740,18 @@ struct Qwen4IQEngine {
             prof_lm_ms += (t - pt0) * 1e3;
             prof_total_ms += (t - pt_step0) * 1e3;
             prof_steps++;
-            if ((prof_steps % 32) == 0) {
+            if (profile_layers >= 2) {
+                fprintf(stderr,
+                    "[PROF2 step=%llu B=%d pos=%d] total=%.2fms | embed=%.2f ple=%.2f attn=%.2f(qsa_idx=%.2f qsa_attn=%.2f) router=%.2f gpu_moe=%.2f(nvme=%.2f misses=%llu) comb=%.2f lm=%.2f\n",
+                    (unsigned long long)prof_steps, B, pos_imm, prof_total_ms,
+                    prof_embed_ms, prof_ple_ms, prof_attn_ms, prof_qsa_idx_ms, prof_qsa_attn_ms,
+                    prof_router_ms, prof_gpu_moe_ms, prof_nvme_ms, (unsigned long long)prof_nvme_misses,
+                    prof_combine_ms, prof_lm_ms);
+                fflush(stderr);
+                prof_embed_ms = prof_ple_ms = prof_attn_ms = prof_qsa_idx_ms = prof_qsa_attn_ms = 0;
+                prof_router_ms = prof_gpu_moe_ms = prof_nvme_ms = prof_combine_ms = prof_lm_ms = prof_total_ms = 0;
+                prof_nvme_misses = 0;
+            } else if ((prof_steps % 32) == 0) {
                 double inv = 1.0 / (double)prof_steps;
                 double tot = prof_total_ms * inv;
                 double sum = (prof_embed_ms + prof_ple_ms + prof_attn_ms + prof_router_ms + prof_gpu_moe_ms +
@@ -4322,7 +4352,7 @@ struct Qwen4IQEngine {
             df_taps_host.resize((size_t)N * 10240);
             df_final_h_host.resize((size_t)N * HIDDEN_SIZE);
         }
-        bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 512 && N > 0);
+        bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 1024 && N > 0);
         __nv_bfloat16* emb_bufs[2] = {h_embed_hyper_tmp, h_embed_hyper_pf_alt};
         __nv_bfloat16* ple_bufs[2] = {h_ple_emb_tmp, h_ple_emb_pf_alt};
         bool ev_recorded[2] = {false, false};
