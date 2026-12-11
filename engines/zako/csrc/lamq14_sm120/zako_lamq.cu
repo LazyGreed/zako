@@ -10,6 +10,9 @@
 #include <thread>
 #include <random>
 #include <unordered_set>
+#include <unordered_map>
+#include <functional>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <map>
@@ -220,7 +223,8 @@ struct EngineCache {
     int max_seq = 4096;
     int max_groups = 1024;
     int seen_tokens = 0;
-    bool kv_in_vram = false;
+    int kv_vram_cap = 0;
+    int kv_uva_cap = 0;
 
     // GDN states (30 layers)
     std::vector<__nv_bfloat16*> gdn_conv; // [3, 8192]
@@ -229,11 +233,19 @@ struct EngineCache {
     // PLE conv state (layer 1: st_len = 3 * 3 = 9)
     __nv_bfloat16* ple_conv = nullptr; // [9, 8192]
 
-    // FullAttn KV (10 layers, host_q8 pinned UVA!)
-    std::vector<int8_t*> k_q8;  // [2, max_seq, 256] (pinned host UVA)
-    std::vector<__half*> k_sc;  // [2, max_seq, 8]
-    std::vector<int8_t*> v_q8;  // [2, max_seq, 256]
-    std::vector<__half*> v_sc;  // [2, max_seq, 8]
+    // FullAttn KV (10 layers, Two-Tier: Tier 0 GDDR7 VRAM [0..kv_vram_cap) + Tier 1 Pinned Host UVA [kv_vram_cap..max_seq))
+    std::vector<int8_t*> k_q8;      // [2, kv_vram_cap, 256] (VRAM)
+    std::vector<__half*> k_sc;      // [2, kv_vram_cap, 8]
+    std::vector<int8_t*> v_q8;      // [2, kv_vram_cap, 256]
+    std::vector<__half*> v_sc;      // [2, kv_vram_cap, 8]
+    std::vector<int8_t*> k_q8_uva;  // [2, kv_uva_cap, 256] (Pinned Host UVA)
+    std::vector<__half*> k_sc_uva;
+    std::vector<int8_t*> v_q8_uva;
+    std::vector<__half*> v_sc_uva;
+    std::vector<int8_t*> k_q8_uva_dev;
+    std::vector<__half*> k_sc_uva_dev;
+    std::vector<int8_t*> v_q8_uva_dev;
+    std::vector<__half*> v_sc_uva_dev;
 
     // QSA indexer states (10 layers, GPU VRAM)
     std::vector<__nv_bfloat16*> qsa_k_raw; // [16, 128]
@@ -253,28 +265,41 @@ struct EngineCache {
         }
         ple_conv = (__nv_bfloat16*)gpu_alloc_zero(9 * 8192 * 2);
 
-        k_q8.resize(10); k_sc.resize(10);
-        v_q8.resize(10); v_sc.resize(10);
+        k_q8.resize(10, nullptr); k_sc.resize(10, nullptr);
+        v_q8.resize(10, nullptr); v_sc.resize(10, nullptr);
+        k_q8_uva.resize(10, nullptr); k_sc_uva.resize(10, nullptr);
+        v_q8_uva.resize(10, nullptr); v_sc_uva.resize(10, nullptr);
+        k_q8_uva_dev.resize(10, nullptr); k_sc_uva_dev.resize(10, nullptr);
+        v_q8_uva_dev.resize(10, nullptr); v_sc_uva_dev.resize(10, nullptr);
         qsa_k_raw.resize(10); qsa_k_cmp.resize(10);
 
-        size_t kv_bytes = (size_t)2 * max_seq * 256;
-        size_t sc_bytes = (size_t)2 * max_seq * 8 * 2;
-        kv_in_vram = (max_seq <= 262144);
+        // Two-Tier KV Cache: keep first 131,072 positions in 896 GB/s GDDR7 VRAM, overflow [131K..max_seq) to pinned host UVA!
+        kv_vram_cap = std::min(max_seq, 131072);
+        kv_uva_cap = std::max(0, max_seq - kv_vram_cap);
+        size_t kv_v_bytes = (size_t)2 * kv_vram_cap * 256;
+        size_t sc_v_bytes = (size_t)2 * kv_vram_cap * 8 * 2;
+        size_t kv_u_bytes = (size_t)2 * kv_uva_cap * 256;
+        size_t sc_u_bytes = (size_t)2 * kv_uva_cap * 8 * 2;
         for (int fi = 0; fi < 10; ++fi) {
-            if (kv_in_vram) {
-                k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_bytes);
-                k_sc[fi] = (__half*)gpu_alloc_zero(sc_bytes);
-                v_q8[fi] = (int8_t*)gpu_alloc_zero(kv_bytes);
-                v_sc[fi] = (__half*)gpu_alloc_zero(sc_bytes);
-            } else {
-                CUDA_CHECK(cudaHostAlloc(&k_q8[fi], kv_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&k_sc[fi], sc_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&v_q8[fi], kv_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&v_sc[fi], sc_bytes, cudaHostAllocMapped));
-                std::memset(k_q8[fi], 0, kv_bytes);
-                std::memset(k_sc[fi], 0, sc_bytes);
-                std::memset(v_q8[fi], 0, kv_bytes);
-                std::memset(v_sc[fi], 0, sc_bytes);
+            if (kv_vram_cap > 0) {
+                k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes);
+                k_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes);
+                v_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes);
+                v_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes);
+            }
+            if (kv_uva_cap > 0) {
+                CUDA_CHECK(cudaHostAlloc(&k_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostAlloc(&k_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostAlloc(&v_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostAlloc(&v_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped));
+                std::memset(k_q8_uva[fi], 0, kv_u_bytes);
+                std::memset(k_sc_uva[fi], 0, sc_u_bytes);
+                std::memset(v_q8_uva[fi], 0, kv_u_bytes);
+                std::memset(v_sc_uva[fi], 0, sc_u_bytes);
+                CUDA_CHECK(cudaHostGetDevicePointer(&k_q8_uva_dev[fi], k_q8_uva[fi], 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&k_sc_uva_dev[fi], k_sc_uva[fi], 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&v_q8_uva_dev[fi], v_q8_uva[fi], 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&v_sc_uva_dev[fi], v_sc_uva[fi], 0));
             }
             qsa_k_raw[fi] = (__nv_bfloat16*)gpu_alloc_zero(128 * 128 * 2);
             qsa_k_cmp[fi] = (__nv_bfloat16*)gpu_alloc_zero((size_t)max_groups * 128 * 2);
@@ -394,6 +419,7 @@ public:
     int* h_pos_pin = nullptr;
     int* h_out_tok_pin = nullptr;
     float* h_logits_pin = nullptr;
+    float* h_logits_spec_pin = nullptr; // [16 * VOCAB] for distribution-preserving speculative sampling
 
     // CUDA Graph for T=1 decode
     cudaGraph_t decode_graph = nullptr;
@@ -586,6 +612,29 @@ public:
     void load(const std::string& model_dir, int max_seq, double vram_target_mib, double gu_ratio = 0.65,
               const std::string& dflash_path = "", bool enable_spec = false) {
         auto t0 = std::chrono::steady_clock::now();
+        int dev_cnt = 0;
+        if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
+            fprintf(stderr, "[FATAL] No CUDA GPU detected.\n");
+            std::exit(1);
+        }
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        if (prop.major < 12) {
+            fprintf(stderr, "[FATAL] zako-lamq14 requires Blackwell GPU (sm_120+, cc >= 12.0), detected %s (cc %d.%d). Use zako-core for Ampere/Ada GPUs.\n",
+                    prop.name, prop.major, prop.minor);
+            std::exit(1);
+        }
+        if (max_seq <= 0 || max_seq > 262144) {
+            fprintf(stderr, "[FATAL] Unsupported --max-seq %d (valid range: 1..262144).\n", max_seq);
+            std::exit(1);
+        }
+        double total_vram_mib = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
+        double max_allowed_target = std::min(12350.0, total_vram_mib * 0.76);
+        if (vram_target_mib <= 0.0 || vram_target_mib > max_allowed_target) {
+            fprintf(stderr, "[zako-lamq] Clamping vram_target_mib %.1f -> %.1f MiB (70%% NVML budget on %.0f MiB GPU)\n",
+                    vram_target_mib, max_allowed_target, total_vram_mib);
+            vram_target_mib = max_allowed_target;
+        }
         spec_enabled = enable_spec || !dflash_path.empty();
         CUBLAS_CHECK(cublasCreate(&cublas));
         CUDA_CHECK(cudaStreamCreate(&stream));
@@ -764,6 +813,9 @@ public:
         CUDA_CHECK(cudaHostAlloc(&h_pos_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_out_tok_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_logits_pin, (size_t)VOCAB * sizeof(float), cudaHostAllocDefault));
+        if (spec_enabled) {
+            CUDA_CHECK(cudaHostAlloc(&h_logits_spec_pin, (size_t)16 * VOCAB * sizeof(float), cudaHostAllocDefault));
+        }
 
         // 7. Pass 1: load ALL dense linears & steering for all 40 layers into VRAM first!
         int full_cnt = 0, gdn_cnt = 0;
@@ -868,10 +920,15 @@ public:
 
         auto t1 = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(t1 - t0).count();
+        double rss_now = get_rss_gib();
         fprintf(stderr, "[zako-lamq] Loaded 40L in %.2fs | VRAM=%.1f MiB (dense=%.1f, target=%.1f) | RSS=%.2f GiB | MoE sides: %d VRAM / %d UVA (%.1f%% VRAM)\n",
-                dt, get_vram_used_mib(), vram_after_dense, vram_target_mib, get_rss_gib(),
+                dt, get_vram_used_mib(), vram_after_dense, vram_target_mib, rss_now,
                 total_experts_vram, total_experts_uva,
                 100.0 * total_experts_vram / std::max(1, total_experts_vram + total_experts_uva));
+        if (rss_now >= 10.0) {
+            fprintf(stderr, "[FATAL] Host RAM RSS %.2f GiB exceeded 10.0 GiB hardware budget!\n", rss_now);
+            std::exit(1);
+        }
     }
 
     // ========================================================================
@@ -1404,17 +1461,10 @@ public:
                 __nv_bfloat16* d_q = d_bf16_a;
                 __nv_bfloat16* d_gate = d_bf16_a + (size_t)T * 4096;
 
-                int8_t* k_q8_dev = nullptr; __half* k_sc_dev = nullptr;
-                int8_t* v_q8_dev = nullptr; __half* v_sc_dev = nullptr;
-                if (cache.kv_in_vram) {
-                    k_q8_dev = cache.k_q8[fi]; k_sc_dev = cache.k_sc[fi];
-                    v_q8_dev = cache.v_q8[fi]; v_sc_dev = cache.v_sc[fi];
-                } else {
-                    CUDA_CHECK(cudaHostGetDevicePointer(&k_q8_dev, cache.k_q8[fi], 0));
-                    CUDA_CHECK(cudaHostGetDevicePointer(&k_sc_dev, cache.k_sc[fi], 0));
-                    CUDA_CHECK(cudaHostGetDevicePointer(&v_q8_dev, cache.v_q8[fi], 0));
-                    CUDA_CHECK(cudaHostGetDevicePointer(&v_sc_dev, cache.v_sc[fi], 0));
-                }
+                int8_t* k_q8_dev = cache.k_q8[fi]; __half* k_sc_dev = cache.k_sc[fi];
+                int8_t* v_q8_dev = cache.v_q8[fi]; __half* v_sc_dev = cache.v_sc[fi];
+                int8_t* k_q8_u = cache.k_q8_uva_dev[fi]; __half* k_sc_u = cache.k_sc_uva_dev[fi];
+                int8_t* v_q8_u = cache.v_q8_uva_dev[fi]; __half* v_sc_u = cache.v_sc_uva_dev[fi];
 
                 if (T == 1 && can_run_t1_on_stream2(L.k_proj) && can_run_t1_on_stream2(L.v_proj)) {
                     // Dual-stream FA: overlap k_proj + v_proj + idx_qk on stream2 behind q_proj + q_norm_rope on stream!
@@ -1432,7 +1482,8 @@ public:
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
                     qwen4_kv_write_q8_sm120_kernel<<<2, 256, 0, stream>>>(
                         d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
-                        k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev, 1, cache.max_seq, EPS);
+                        k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
+                        k_q8_u, k_sc_u, v_q8_u, v_sc_u, 1, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
                     qwen4_indexer_prep_sm120_kernel<<<4, 128, 0, stream>>>(
                         d_bf16_d2, L.d_idx_q_norm, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                         d_bf16_c, cache.qsa_k_raw[fi], cache.qsa_k_cmp[fi], 1, 128, EPS);
@@ -1448,7 +1499,8 @@ public:
                         d_bf16_b, L.d_q_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos, d_q, d_gate, T, EPS);
                     qwen4_kv_write_q8_sm120_kernel<<<T * 2, 256, 0, stream>>>(
                         d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
-                        k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev, T, cache.max_seq, EPS);
+                        k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
+                        k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
                     run_bf16_linear(L.d_idx_qk_w, d_h_in, d_bf16_b, 640, H, T);
                     qwen4_indexer_prep_sm120_kernel<<<T * 4, 128, 0, stream>>>(
                         d_bf16_b, L.d_idx_q_norm, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
@@ -1482,17 +1534,19 @@ public:
                     if (nt >= 32) {
                         qwen4_qsa_attend_gqa8_direct_kernel<<<dim3(2, nt), 128, 0, stream>>>(
                             d_q + (size_t)qt0 * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
+                            k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                             d_qsa_top_g, d_qsa_top_c, p_tile, sp_tile,
-                            d_gate + (size_t)qt0 * 4096, d_bf16_d + (size_t)qt0 * 4096, nt, cache.max_seq);
+                            d_gate + (size_t)qt0 * 4096, d_bf16_d + (size_t)qt0 * 4096, nt, cache.kv_vram_cap, cache.kv_uva_cap);
                     } else {
                         for (int q0 = 0; q0 < nt; q0 += 16) {
                             int nq = std::min(16, nt - q0);
                             int gq = qt0 + q0;
                             qwen4_qsa_attend_gqa8_splitk_kernel<<<dim3(2, QSA_SPLITS, nq), 128, 0, stream>>>(
                                 d_q + (size_t)gq * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
+                                k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                                 d_qsa_top_g + (size_t)q0 * 512, d_qsa_top_c + q0,
                                 (pos_dev ? (pos_dev + gq) : nullptr), start_pos + gq,
-                                d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.max_seq);
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, nq, cache.kv_vram_cap, cache.kv_uva_cap);
                             qwen4_qsa_splitk_reduce_kernel<<<dim3(16, nq), 256, 0, stream>>>(
                                 d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)gq * 4096, d_bf16_d + (size_t)gq * 4096, nq);
                         }
@@ -2168,44 +2222,49 @@ public:
         int top_k = 20;
         float min_p = 0.0f;
         float presence_penalty = 0.0f;
+        float frequency_penalty = 0.0f;
         float repetition_penalty = 1.0f;
         uint64_t seed = 42;
         bool stop_on_eos = false;
+
+        bool is_greedy_unpenalized() const {
+            return (temperature <= 1e-6f) && (presence_penalty == 0.0f) &&
+                   (frequency_penalty == 0.0f) && (std::fabs(repetition_penalty - 1.0f) <= 1e-6f);
+        }
     };
 
-    int sample_next_token(const SamplingParams& sp, const std::unordered_set<int>& seen_gen, std::mt19937_64& rng) {
-        bool need_sample = (sp.temperature > 1e-6f) || (sp.presence_penalty != 0.0f) || (std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f);
-        if (!need_sample) {
-            CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            return *h_out_tok_pin;
-        }
-        CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+    struct CandProb { int id; double p; };
 
-        float* logits = h_logits_pin;
-        if (sp.presence_penalty != 0.0f || std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
-            for (int tid : seen_gen) {
-                if (tid < 0 || tid >= VOCAB) continue;
+    static void build_target_dist(
+        float* logits,
+        const SamplingParams& sp,
+        const std::unordered_map<int, int>& token_counts,
+        std::vector<CandProb>& out_dist
+    ) {
+        out_dist.clear();
+        if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
+            for (const auto& kv : token_counts) {
+                int tid = kv.first;
+                int cnt = kv.second;
+                if (cnt <= 0 || tid < 0 || tid >= VOCAB) continue;
                 float v = logits[tid];
                 if (std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
                     v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
                 }
                 v -= sp.presence_penalty;
+                v -= sp.frequency_penalty * (float)cnt;
                 logits[tid] = v;
             }
         }
-
         if (sp.temperature <= 1e-6f) {
             int best_i = 0;
             float best_v = logits[0];
             for (int i = 1; i < VOCAB; ++i) {
                 if (logits[i] > best_v) { best_v = logits[i]; best_i = i; }
             }
-            return best_i;
+            out_dist.push_back({best_i, 1.0});
+            return;
         }
-
-        // Top-K selection (default top_k=20 is tiny -> O(V) partial scan is <0.15ms!)
         int k = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : 256;
         struct Cand { float v; int id; };
         std::vector<Cand> cands;
@@ -2241,14 +2300,12 @@ public:
         }
         for (double& x : probs) x /= sum_p;
 
-        // Min-P filter
         size_t keep = cands.size();
         if (sp.min_p > 0.0f) {
             double thresh = (double)sp.min_p * probs[0];
             keep = 1;
             while (keep < cands.size() && probs[keep] >= thresh) ++keep;
         }
-        // Top-P nucleus filter
         if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
             double cum = 0.0;
             size_t np = 0;
@@ -2258,20 +2315,49 @@ public:
             }
             keep = std::max<size_t>(1, np);
         }
-
         double total = 0.0;
         for (size_t i = 0; i < keep; ++i) total += probs[i];
-        std::uniform_real_distribution<double> dist(0.0, total);
-        double r = dist(rng);
-        double acc = 0.0;
+        out_dist.reserve(keep);
         for (size_t i = 0; i < keep; ++i) {
-            acc += probs[i];
-            if (r <= acc) return cands[i].id;
+            out_dist.push_back({cands[i].id, probs[i] / total});
         }
-        return cands[keep - 1].id;
     }
 
-    int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_set<int>& seen_gen, std::mt19937_64& rng) {
+    static int sample_from_dist(const std::vector<CandProb>& dist, std::mt19937_64& rng) {
+        double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+        double acc = 0.0;
+        for (const auto& c : dist) {
+            acc += c.p;
+            if (r <= acc) return c.id;
+        }
+        return dist.back().id;
+    }
+
+    static double lookup_prob(const std::vector<CandProb>& dist, int tok_id) {
+        for (const auto& c : dist) {
+            if (c.id == tok_id) return c.p;
+        }
+        return 0.0;
+    }
+
+    int sample_next_token(const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng) {
+        if (sp.is_greedy_unpenalized()) {
+            CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            return *h_out_tok_pin;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<CandProb> dist;
+        build_target_dist(h_logits_pin, sp, token_counts, dist);
+        return sample_from_dist(dist, rng);
+    }
+
+    int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng) {
+        if (prompt_ids.empty() || (int)prompt_ids.size() >= cache.max_seq) {
+            fprintf(stderr, "[ERROR] Context overflow: prompt_len=%zu exceeds max_seq=%d\n", prompt_ids.size(), cache.max_seq);
+            return -1;
+        }
         cache.reset();
         ple_cpu.reset_ctx();
         dflash.reset(stream);
@@ -2361,7 +2447,7 @@ public:
         double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf_all0).count();
         if (h2d_ev[0]) { cudaEventDestroy(h2d_ev[0]); cudaEventDestroy(h2d_ev[1]); }
         if (total >= 256) fprintf(stderr, "[PREFILL %d] cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n", total, pf_cpu_s, pf_wall_s, (double)total / std::max(1e-6, pf_wall_s));
-        return sample_next_token(sp, seen_gen, rng);
+        return sample_next_token(sp, token_counts, rng);
     }
 
     void capture_decode_graph() {
@@ -2382,7 +2468,8 @@ public:
     double acc_emb_s = 0.0, acc_ple_s = 0.0, acc_gpu_s = 0.0;
     int acc_steps = 0;
 
-    int decode_step(int64_t tok_id, const SamplingParams& sp, const std::unordered_set<int>& seen_gen, std::mt19937_64& rng, bool use_graph = true) {
+    int decode_step(int64_t tok_id, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool use_graph = true) {
+        if (cache.seen_tokens >= cache.max_seq) return -1;
         auto t0 = std::chrono::steady_clock::now();
         embed_cpu.lookup_bf16(&tok_id, 1, h_x_emb_pin);
         auto t1 = std::chrono::steady_clock::now();
@@ -2391,7 +2478,7 @@ public:
         *h_pos_pin = cache.seen_tokens;
 
         int out_tok;
-        bool need_sample = (sp.temperature > 1e-6f) || (sp.presence_penalty != 0.0f) || (std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f);
+        bool need_sample = !sp.is_greedy_unpenalized();
         if (use_graph) {
             if (!graph_ready) capture_decode_graph();
             CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
@@ -2399,14 +2486,14 @@ public:
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 out_tok = *h_out_tok_pin;
             } else {
-                out_tok = sample_next_token(sp, seen_gen, rng);
+                out_tok = sample_next_token(sp, token_counts, rng);
             }
         } else {
             CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, 4, cudaMemcpyHostToDevice, stream));
             run_body(1, 0, d_pos_t1, true);
-            out_tok = sample_next_token(sp, seen_gen, rng);
+            out_tok = sample_next_token(sp, token_counts, rng);
         }
         auto t3 = std::chrono::steady_clock::now();
         acc_emb_s += std::chrono::duration<double>(t1 - t0).count();
@@ -2592,52 +2679,101 @@ public:
         const std::vector<int64_t>& prompt_ids,
         int first_tok, int n_gen,
         const std::string& spec_mode,
-        bool stop_on_eos,
+        const SamplingParams& sp,
+        std::unordered_map<int, int>& token_counts,
+        std::mt19937_64& rng,
+        const std::vector<int>& stop_ids,
         std::vector<int>& out,
-        SpecStats& st
+        SpecStats& st,
+        std::function<void(const int*, int)> on_tokens = nullptr
     ) {
         if (!spec_graphs_ready) capture_spec_graphs();
-        auto is_eos = [](int t) { return t == 248046 || t == 248044 || t == 151645 || t == 151643; };
+        auto is_stop = [&](int t) {
+            if (!stop_ids.empty()) {
+                for (int sid : stop_ids) if (t == sid) return true;
+                return false;
+            }
+            return sp.stop_on_eos && (t == 248046 || t == 248044 || t == 151645 || t == 151643);
+        };
 
         std::vector<int64_t> hist = prompt_ids;
         hist.push_back(first_tok);
         int cur_tok = first_tok;
-        bool use_lookup = (spec_mode == "hybrid");
+        bool use_lookup = (spec_mode == "hybrid" || spec_mode == "lookup");
+        bool use_dflash = (spec_mode == "hybrid" || spec_mode == "dflash2") && dflash.enabled;
+        bool need_sample = !sp.is_greedy_unpenalized();
         int64_t draft[MAX_VERIFY_T];
         int lookup_streak = 0;
         bool adapted_once = false;
         int last_adapt_emitted = 0;
 
-        while ((int)out.size() < n_gen) {
-            if (stop_on_eos && is_eos(cur_tok)) break;
+        std::vector<CandProb> draft_dists[8];
+        std::vector<CandProb> p_dist;
+        std::vector<CandProb> resid;
+        p_dist.reserve(256);
+        resid.reserve(256);
 
-            // 1. Draft block (HYBRID 4-gram lookup -> DFlash2 fallback)
+        while ((int)out.size() < n_gen && cache.seen_tokens < cache.max_seq) {
+            if (is_stop(cur_tok)) break;
+
+            int rem_ctx = cache.max_seq - cache.seen_tokens;
+            int max_T_allowed = std::min(need_sample ? 8 : MAX_VERIFY_T, rem_ctx);
+            if (max_T_allowed < 4) {
+                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
+                if (nt < 0) break;
+                out.push_back(nt);
+                hist.push_back(nt);
+                token_counts[nt]++;
+                if (on_tokens) on_tokens(&nt, 1);
+                cur_tok = nt;
+                st.steps++;
+                st.total_emitted++;
+                continue;
+            }
+
+            // 1. Draft block (lookup / DFlash2 / hybrid)
             auto td0 = std::chrono::steady_clock::now();
             int T = 0;
+            bool draft_has_q = false;
             if (use_lookup) {
-                T = lookup_ngram_draft(hist, cur_tok, draft, MAX_VERIFY_T, lookup_streak, n_gen - (int)out.size());
+                T = lookup_ngram_draft(hist, cur_tok, draft, max_T_allowed, lookup_streak, n_gen - (int)out.size());
+                if (T > max_T_allowed) T = 0;
             }
             if (T > 0) {
                 st.lookup_hits++;
-            } else if (dflash.enabled) {
+            } else if (use_dflash && max_T_allowed >= 8) {
                 int64_t anchor = cur_tok;
                 embed_cpu.lookup_bf16(&anchor, 1, h_x_emb_pin);
                 *dflash.h_anchor_tok_pin = anchor;
                 *dflash.h_ctx_len_pin = cache.seen_tokens;
                 CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                static int df_t = std::getenv("ZAKO_DF_T") ? std::atoi(std::getenv("ZAKO_DF_T")) : 8;
-                for (int k = 0; k < df_t; ++k) draft[k] = dflash.h_out_block_pin[k];
-                T = (df_t == 4) ? 4 : 8;
+                if (need_sample) {
+                    CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)7 * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    draft[0] = cur_tok;
+                    auto draft_counts = token_counts;
+                    for (int k = 0; k < 7; ++k) {
+                        build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k]);
+                        int dk = sample_from_dist(draft_dists[k], rng);
+                        draft[k + 1] = dk;
+                        draft_counts[dk]++;
+                    }
+                    draft_has_q = true;
+                    T = 8;
+                } else {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    static int df_t = std::getenv("ZAKO_DF_T") ? std::atoi(std::getenv("ZAKO_DF_T")) : 8;
+                    for (int k = 0; k < df_t; ++k) draft[k] = dflash.h_out_block_pin[k];
+                    T = (df_t == 4) ? 4 : 8;
+                }
                 st.dflash_steps++;
             } else {
-                // No drafter & no lookup hit -> fallback to T=1
-                SamplingParams greedy_sp;
-                std::unordered_set<int> dummy_seen;
-                std::mt19937_64 dummy_rng(42);
-                int nt = decode_step(cur_tok, greedy_sp, dummy_seen, dummy_rng, true);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
+                if (nt < 0) break;
                 out.push_back(nt);
                 hist.push_back(nt);
+                token_counts[nt]++;
+                if (on_tokens) on_tokens(&nt, 1);
                 cur_tok = nt;
                 st.steps++;
                 st.total_emitted++;
@@ -2656,7 +2792,7 @@ public:
             auto te1 = std::chrono::steady_clock::now();
             st.emb_ms += std::chrono::duration<double>(te1 - te0).count() * 1000.0;
 
-            // 3. CUDA-Graphed Batched Verify (T=8 or T=16)
+            // 3. CUDA-Graphed Batched Verify
             auto tv0 = std::chrono::steady_clock::now();
             static bool prof_ver_env = (std::getenv("ZAKO_PROF_VER") != nullptr);
             if (prof_ver_env && (T == 64 || T == 128)) {
@@ -2669,16 +2805,61 @@ public:
                 cudaGraphExec_t vg = (T == 128) ? graph_ver_t128 : (T == 64) ? graph_ver_t64 : (T == 32) ? graph_ver_t32 : (T == 16) ? graph_ver_t16 : (T == 4) ? graph_ver_t4 : graph_ver_t8;
                 CUDA_CHECK(cudaGraphLaunch(vg, stream));
             }
+            if (need_sample) {
+                CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            }
             CUDA_CHECK(cudaStreamSynchronize(stream));
             auto tv1 = std::chrono::steady_clock::now();
             st.verify_ms += std::chrono::duration<double>(tv1 - tv0).count() * 1000.0;
 
-            // 4. Exact Lossless Greedy Acceptance
+            // 4. Acceptance (Exact Lossless Greedy OR Exact Leviathan Distribution-Preserving Rejection Sampling!)
             int n_acc = 1;
-            int next_tok = h_out_tok_pin[0];
-            while (n_acc < T && next_tok == (int)draft[n_acc]) {
-                next_tok = h_out_tok_pin[n_acc];
-                n_acc++;
+            int next_tok = 0;
+            if (!need_sample) {
+                next_tok = h_out_tok_pin[0];
+                while (n_acc < T && next_tok == (int)draft[n_acc]) {
+                    next_tok = h_out_tok_pin[n_acc];
+                    n_acc++;
+                }
+            } else {
+                bool rejected = false;
+                for (int t = 0; t < T - 1; ++t) {
+                    build_target_dist(h_logits_spec_pin + (size_t)t * VOCAB, sp, token_counts, p_dist);
+                    int x = (int)draft[t + 1];
+                    double px = lookup_prob(p_dist, x);
+                    double qx = draft_has_q ? lookup_prob(draft_dists[t], x) : 1.0;
+                    double alpha = (qx > 0.0) ? std::min(1.0, px / qx) : 0.0;
+                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                    if (u < alpha) {
+                        token_counts[x]++;
+                        n_acc++;
+                    } else {
+                        resid.clear();
+                        double rsum = 0.0;
+                        for (const auto& cp : p_dist) {
+                            double qy = draft_has_q ? lookup_prob(draft_dists[t], cp.id) : ((cp.id == x) ? 1.0 : 0.0);
+                            double diff = cp.p - qy;
+                            if (diff > 0.0) {
+                                resid.push_back({cp.id, diff});
+                                rsum += diff;
+                            }
+                        }
+                        if (rsum > 1e-12) {
+                            for (auto& rc : resid) rc.p /= rsum;
+                            next_tok = sample_from_dist(resid, rng);
+                        } else {
+                            next_tok = x;
+                        }
+                        token_counts[next_tok]++;
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    build_target_dist(h_logits_spec_pin + (size_t)(T - 1) * VOCAB, sp, token_counts, p_dist);
+                    next_tok = sample_from_dist(p_dist, rng);
+                    token_counts[next_tok]++;
+                }
             }
 
             // 5. Exact State Commit (PLE CPU ctx + GPU PLE/GDN/DFlash2 commit graph)
@@ -2708,19 +2889,26 @@ public:
 
             // 6. Emit accepted draft[1..n_acc-1] + bonus/corrected next_tok
             st.steps++;
+            int emit_buf[MAX_VERIFY_T + 1];
+            int n_emit = 0;
+            bool stopped = false;
             for (int k = 1; k < n_acc && (int)out.size() < n_gen; ++k) {
                 int tk = (int)draft[k];
                 out.push_back(tk);
                 hist.push_back(tk);
+                emit_buf[n_emit++] = tk;
                 st.total_emitted++;
-                if (stop_on_eos && is_eos(tk)) { cur_tok = tk; break; }
+                if (is_stop(tk)) { cur_tok = tk; stopped = true; break; }
             }
-            if ((int)out.size() < n_gen && !(stop_on_eos && is_eos(cur_tok))) {
+            if (!stopped && (int)out.size() < n_gen && !is_stop(cur_tok)) {
                 out.push_back(next_tok);
                 hist.push_back(next_tok);
+                emit_buf[n_emit++] = next_tok;
                 st.total_emitted++;
                 cur_tok = next_tok;
             }
+            if (on_tokens && n_emit > 0) on_tokens(emit_buf, n_emit);
+
             if (!adapted_once && st.total_emitted >= 48) {
                 adapted_once = true;
                 adapt_hot_experts(64, 1);
@@ -2730,6 +2918,152 @@ public:
                 last_adapt_emitted = st.total_emitted;
             }
         }
+    }
+
+    // P0.6: Verify actual GDN, PLE, and KV/QSA GPU state integrity after speculative rejection
+    bool self_test_rollback(const std::vector<int64_t>& prompt_ids) {
+        if (!spec_graphs_ready) capture_spec_graphs();
+        SamplingParams gsp;
+        std::unordered_map<int, int> dummy_cnt;
+        std::mt19937_64 dummy_rng(42);
+
+        // 1. Reference T=1 token sequence (18 steps)
+        constexpr int N_REF = 18;
+        int tok0 = prefill(prompt_ids, gsp, dummy_cnt, dummy_rng);
+        if (tok0 < 0) return false;
+        std::vector<int64_t> ref_seq;
+        ref_seq.push_back(tok0);
+        int cur = tok0;
+        for (int i = 0; i < N_REF; ++i) {
+            cur = decode_step(cur, gsp, dummy_cnt, dummy_rng, false);
+            ref_seq.push_back(cur);
+        }
+        int ref_seen = cache.seen_tokens;
+        int ref_groups = ref_seen / 4;
+
+        auto run_spec_plan = [&](bool corrupt_tails, std::vector<int>& ver_toks) -> bool {
+            int t0 = prefill(prompt_ids, gsp, dummy_cnt, dummy_rng);
+            if (t0 != tok0) return false;
+            const int acc_plan[] = {1, 2, 3, 5, 7}; // sum=18, crosses multiple 4-tok QSA group boundaries
+            int offset = 0;
+            ver_toks.clear();
+            for (int n_acc : acc_plan) {
+                int64_t draft[8];
+                for (int k = 0; k < n_acc; ++k) draft[k] = ref_seq[offset + k];
+                for (int k = n_acc; k < 8; ++k) {
+                    draft[k] = corrupt_tails
+                        ? ((ref_seq[std::min((int)ref_seq.size() - 1, offset + k)] + 137 + k) % 100000)
+                        : ref_seq[std::min((int)ref_seq.size() - 1, offset + k)];
+                }
+                int64_t ple_p1 = 0, ple_p2 = 0;
+                ple_cpu.get_ctx(ple_p1, ple_p2);
+                embed_cpu.lookup_bf16(draft, 8, h_x_emb_pin);
+                ple_cpu.lookup_bf16(draft, 8, h_ple_emb_pin);
+                for (int t = 0; t < 8; ++t) h_pos_pin[t] = cache.seen_tokens + t;
+                CUDA_CHECK(cudaGraphLaunch(graph_ver_t8, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (int k = 0; k < n_acc; ++k) ver_toks.push_back(h_out_tok_pin[k]);
+
+                ple_cpu.set_ctx(ple_p1, ple_p2);
+                ple_cpu.advance_ctx(draft, n_acc);
+                *h_pos_pin = cache.seen_tokens;
+                CUDA_CHECK(cudaGraphLaunch(graph_commit[n_acc - 1], stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                cache.seen_tokens += n_acc;
+                offset += n_acc;
+            }
+            return true;
+        };
+
+        // 2. Clean speculative run (uncorrupted tails) -> snapshot EVERY GPU state tensor!
+        std::vector<int> clean_toks, rej_toks;
+        if (!run_spec_plan(false, clean_toks)) return false;
+        int clean_seen = cache.seen_tokens;
+        int64_t clean_ple_p1 = 0, clean_ple_p2 = 0;
+        ple_cpu.get_ctx(clean_ple_p1, clean_ple_p2);
+
+        std::vector<uint16_t> ref_ple_conv(9 * CH);
+        CUDA_CHECK(cudaMemcpy(ref_ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
+        std::vector<std::vector<uint16_t>> ref_gdn_conv(40);
+        std::vector<std::vector<float>> ref_gdn_rec(40);
+        for (int li = 0; li < 40; ++li) {
+            if (layers[li].is_full_attn) continue;
+            ref_gdn_conv[li].resize(3 * CH);
+            ref_gdn_rec[li].resize(32 * 128 * 128);
+            CUDA_CHECK(cudaMemcpy(ref_gdn_conv[li].data(), cache.gdn_conv[li], 3 * CH * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ref_gdn_rec[li].data(), cache.gdn_rec[li], 32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
+        }
+        std::vector<std::vector<int8_t>> ref_kq8(10), ref_vq8(10);
+        std::vector<std::vector<uint16_t>> ref_ksc(10), ref_vsc(10), ref_qcmp(10);
+        for (int fi = 0; fi < 10; ++fi) {
+            ref_kq8[fi].resize((size_t)2 * ref_seen * 256);
+            ref_vq8[fi].resize((size_t)2 * ref_seen * 256);
+            ref_ksc[fi].resize((size_t)2 * ref_seen * 8);
+            ref_vsc[fi].resize((size_t)2 * ref_seen * 8);
+            ref_qcmp[fi].resize((size_t)ref_groups * 128);
+            for (int h = 0; h < 2; ++h) {
+                CUDA_CHECK(cudaMemcpy(ref_kq8[fi].data() + (size_t)h * ref_seen * 256,
+                                      cache.k_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ref_vq8[fi].data() + (size_t)h * ref_seen * 256,
+                                      cache.v_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ref_ksc[fi].data() + (size_t)h * ref_seen * 8,
+                                      cache.k_sc[fi] + (size_t)h * cache.kv_vram_cap * 8, (size_t)ref_seen * 8 * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ref_vsc[fi].data() + (size_t)h * ref_seen * 8,
+                                      cache.v_sc[fi] + (size_t)h * cache.kv_vram_cap * 8, (size_t)ref_seen * 8 * 2, cudaMemcpyDeviceToHost));
+            }
+            CUDA_CHECK(cudaMemcpy(ref_qcmp[fi].data(), cache.qsa_k_cmp[fi], (size_t)ref_groups * 128 * 2, cudaMemcpyDeviceToHost));
+        }
+
+        // 3. Corrupted-tail speculative run (forced rejections at n_acc={1,2,3,5,7}) -> MUST match BIT-FOR-BIT!
+        if (!run_spec_plan(true, rej_toks)) return false;
+        int rej_seen = cache.seen_tokens;
+        int64_t rej_ple_p1 = 0, rej_ple_p2 = 0;
+        ple_cpu.get_ctx(rej_ple_p1, rej_ple_p2);
+
+        size_t ple_conv_diffs = 0, gdn_conv_diffs = 0, gdn_rec_diffs = 0, kv_diffs = 0, qsa_diffs = 0;
+        std::vector<uint16_t> cur_ple_conv(9 * CH);
+        CUDA_CHECK(cudaMemcpy(cur_ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < cur_ple_conv.size(); ++i) if (cur_ple_conv[i] != ref_ple_conv[i]) ple_conv_diffs++;
+
+        for (int li = 0; li < 40; ++li) {
+            if (layers[li].is_full_attn) continue;
+            std::vector<uint16_t> gc(3 * CH);
+            std::vector<float> gr(32 * 128 * 128);
+            CUDA_CHECK(cudaMemcpy(gc.data(), cache.gdn_conv[li], 3 * CH * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(gr.data(), cache.gdn_rec[li], 32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < gc.size(); ++i) if (gc[i] != ref_gdn_conv[li][i]) gdn_conv_diffs++;
+            for (size_t i = 0; i < gr.size(); ++i) if (gr[i] != ref_gdn_rec[li][i]) gdn_rec_diffs++;
+        }
+        for (int fi = 0; fi < 10; ++fi) {
+            std::vector<int8_t> kq((size_t)2 * ref_seen * 256), vq((size_t)2 * ref_seen * 256);
+            std::vector<uint16_t> ks((size_t)2 * ref_seen * 8), vs((size_t)2 * ref_seen * 8), qc((size_t)ref_groups * 128);
+            for (int h = 0; h < 2; ++h) {
+                CUDA_CHECK(cudaMemcpy(kq.data() + (size_t)h * ref_seen * 256,
+                                      cache.k_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(vq.data() + (size_t)h * ref_seen * 256,
+                                      cache.v_q8[fi] + (size_t)h * cache.kv_vram_cap * 256, (size_t)ref_seen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ks.data() + (size_t)h * ref_seen * 8,
+                                      cache.k_sc[fi] + (size_t)h * cache.kv_vram_cap * 8, (size_t)ref_seen * 8 * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(vs.data() + (size_t)h * ref_seen * 8,
+                                      cache.v_sc[fi] + (size_t)h * cache.kv_vram_cap * 8, (size_t)ref_seen * 8 * 2, cudaMemcpyDeviceToHost));
+            }
+            CUDA_CHECK(cudaMemcpy(qc.data(), cache.qsa_k_cmp[fi], (size_t)ref_groups * 128 * 2, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < kq.size(); ++i) if (kq[i] != ref_kq8[fi][i] || vq[i] != ref_vq8[fi][i]) kv_diffs++;
+            for (size_t i = 0; i < ks.size(); ++i) if (ks[i] != ref_ksc[fi][i] || vs[i] != ref_vsc[fi][i]) kv_diffs++;
+            for (size_t i = 0; i < qc.size(); ++i) if (qc[i] != ref_qcmp[fi][i]) qsa_diffs++;
+        }
+
+        int tok_diffs_t1 = 0;
+        for (int i = 0; i < N_REF; ++i) if (rej_toks[i] != (int)ref_seq[i + 1]) tok_diffs_t1++;
+        bool state_ok = (rej_seen == clean_seen) && (rej_seen == ref_seen) &&
+                        (rej_ple_p1 == clean_ple_p1) && (rej_ple_p2 == clean_ple_p2) &&
+                        (ple_conv_diffs == 0) && (gdn_conv_diffs == 0) && (gdn_rec_diffs == 0) &&
+                        (kv_diffs == 0) && (qsa_diffs == 0) && (tok_diffs_t1 == 0) && (rej_toks == clean_toks);
+        fprintf(stderr, "[SELFTEST ROLLBACK] %s | seen=%d/%d ple_ctx=(%lld,%lld) | bit-exact diffs: ple_conv=%zu gdn_conv=%zu gdn_rec=%zu kv_q8_sc=%zu qsa_cmp=%zu | t1_tok_diffs=%d/%d\n",
+                state_ok ? "PASS" : "FAIL", rej_seen, ref_seen,
+                (long long)rej_ple_p1, (long long)rej_ple_p2,
+                ple_conv_diffs, gdn_conv_diffs, gdn_rec_diffs, kv_diffs, qsa_diffs, tok_diffs_t1, N_REF);
+        return state_ok;
     }
 };
 
@@ -2749,6 +3083,8 @@ int main(int argc, char** argv) {
     double pace_ms = 0.0;
     bool use_graph = true;
     bool daemon_mode = false;
+    bool serve_stdin = false;
+    bool self_test_rollback = false;
     bool debug_norms = false;
     bool do_profile = false;
     std::string dflash_path = "";
@@ -2777,12 +3113,15 @@ int main(int argc, char** argv) {
         else if (a == "--top-k" && i + 1 < argc) default_sp.top_k = std::stoi(argv[++i]);
         else if (a == "--min-p" && i + 1 < argc) default_sp.min_p = std::stof(argv[++i]);
         else if (a == "--presence-penalty" && i + 1 < argc) default_sp.presence_penalty = std::stof(argv[++i]);
+        else if (a == "--frequency-penalty" && i + 1 < argc) default_sp.frequency_penalty = std::stof(argv[++i]);
         else if (a == "--repetition-penalty" && i + 1 < argc) default_sp.repetition_penalty = std::stof(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) default_sp.seed = std::stoull(argv[++i]);
         else if (a == "--stop-on-eos") default_sp.stop_on_eos = true;
         else if (a == "--ignore-eos") default_sp.stop_on_eos = false;
         else if (a == "--no-graph") use_graph = false;
         else if (a == "--daemon") { daemon_mode = true; default_sp.stop_on_eos = true; }
+        else if (a == "--serve-stdin") serve_stdin = true;
+        else if (a == "--self-test-rollback") self_test_rollback = true;
         else if (a == "--debug-norms") debug_norms = true;
         else if (a == "--profile") do_profile = true;
         else if (a == "--dflash" && i + 1 < argc) dflash_path = argv[++i];
@@ -2796,23 +3135,172 @@ int main(int argc, char** argv) {
 
     BlackwellLAMQEngine eng;
     eng.debug_norms = debug_norms;
-    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, spec_mode != "nospec");
+    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback);
+
+    auto parse_i64_csv = [](const std::string& csv) {
+        std::vector<int64_t> res;
+        size_t pos = 0;
+        while (pos < csv.size()) {
+            size_t c = csv.find(',', pos);
+            if (c == std::string::npos) c = csv.size();
+            if (c > pos) res.push_back(std::stoll(csv.substr(pos, c - pos)));
+            pos = c + 1;
+        }
+        return res;
+    };
+
+    if (self_test_rollback) {
+        std::vector<int64_t> pids = parse_i64_csv(prompt_ids_str);
+        bool ok = eng.self_test_rollback(pids);
+        return ok ? 0 : 1;
+    }
+
+    if (serve_stdin) {
+        if (eng.spec_enabled && !eng.spec_graphs_ready) eng.capture_spec_graphs();
+        if (use_graph && !eng.graph_ready) eng.capture_decode_graph();
+        printf("READY\n");
+        fflush(stdout);
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            if (line == "QUIT") break;
+            std::istringstream iss(line);
+            std::string cmd, req_mode, stops_csv, prompt_csv;
+            int req_max_new = max_tokens;
+            if (!(iss >> cmd >> req_mode >> req_max_new >> stops_csv >> prompt_csv) || cmd != "GEN") {
+                printf("ERR bad_request\n");
+                fflush(stdout);
+                continue;
+            }
+            std::vector<int64_t> pids;
+            try { pids = parse_i64_csv(prompt_csv); } catch (...) {
+                printf("ERR invalid_prompt_ids\n");
+                fflush(stdout);
+                continue;
+            }
+            if (pids.empty() || (int)pids.size() >= eng.cache.max_seq) {
+                printf("ERR context_length_exceeded prompt_len=%zu max_seq=%d\n", pids.size(), eng.cache.max_seq);
+                fflush(stdout);
+                continue;
+            }
+            std::vector<int> stop_ids;
+            if (stops_csv != "-") {
+                for (int64_t v : parse_i64_csv(stops_csv)) stop_ids.push_back((int)v);
+            }
+            auto sp = default_sp;
+            sp.stop_on_eos = !stop_ids.empty();
+            std::string kv;
+            while (iss >> kv) {
+                auto eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+                try {
+                    if (k == "temp") sp.temperature = std::stof(v);
+                    else if (k == "top_p") sp.top_p = std::stof(v);
+                    else if (k == "top_k") sp.top_k = std::stoi(v);
+                    else if (k == "min_p") sp.min_p = std::stof(v);
+                    else if (k == "pres") sp.presence_penalty = std::stof(v);
+                    else if (k == "freq") sp.frequency_penalty = std::stof(v);
+                    else if (k == "rep") sp.repetition_penalty = std::stof(v);
+                    else if (k == "seed") sp.seed = std::stoull(v);
+                } catch (...) {}
+            }
+            std::string eff_mode = (req_mode == "auto" || req_mode == "default") ? spec_mode : req_mode;
+            if (eff_mode == "dflash") eff_mode = "dflash2";
+            if (eff_mode != "nospec" && eff_mode != "dflash2" && eff_mode != "lookup" && eff_mode != "hybrid") {
+                printf("ERR unsupported_spec_mode %s\n", eff_mode.c_str());
+                fflush(stdout);
+                continue;
+            }
+            if ((eff_mode == "dflash2") && !eng.dflash.enabled) {
+                printf("ERR dflash_not_loaded\n");
+                fflush(stdout);
+                continue;
+            }
+
+            std::unordered_map<int, int> token_counts;
+            std::mt19937_64 rng(sp.seed);
+            int n_gen = std::max(1, std::min(req_max_new, eng.cache.max_seq - (int)pids.size()));
+            auto tp0 = std::chrono::steady_clock::now();
+            int tok = eng.prefill(pids, sp, token_counts, rng);
+            eng.adapt_hot_experts(16);
+            auto tp1 = std::chrono::steady_clock::now();
+            if (tok < 0) {
+                printf("ERR prefill_failed\n");
+                fflush(stdout);
+                continue;
+            }
+            double pf_s = std::chrono::duration<double>(tp1 - tp0).count();
+            double pf_tps = (double)pids.size() / std::max(1e-6, pf_s);
+            std::vector<int> out;
+            out.reserve(n_gen);
+            out.push_back(tok);
+            token_counts[tok]++;
+            printf("T %d\n", tok);
+            fflush(stdout);
+
+            auto is_stop_id = [&](int t) {
+                for (int sid : stop_ids) if (t == sid) return true;
+                return false;
+            };
+
+            auto td0 = std::chrono::steady_clock::now();
+            double avg_acc = 1.0;
+            if (!is_stop_id(tok) && n_gen > 1) {
+                if (eff_mode != "nospec") {
+                    BlackwellLAMQEngine::SpecStats sst;
+                    auto on_toks = [&](const int* toks, int cnt) {
+                        printf("T ");
+                        for (int i = 0; i < cnt; ++i) printf("%s%d", (i ? "," : ""), toks[i]);
+                        printf("\n");
+                        fflush(stdout);
+                    };
+                    eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks);
+                    avg_acc = (double)sst.total_emitted / std::max(1, sst.steps);
+                } else {
+                    for (int s = 1; s < n_gen; ++s) {
+                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph && sp.is_greedy_unpenalized());
+                        if (tok < 0) break;
+                        out.push_back(tok);
+                        token_counts[tok]++;
+                        printf("T %d\n", tok);
+                        fflush(stdout);
+                        if (is_stop_id(tok)) break;
+                    }
+                }
+            }
+            auto td1 = std::chrono::steady_clock::now();
+            double dec_s = std::chrono::duration<double>(td1 - td0).count();
+            int dec_cnt = std::max(0, (int)out.size() - 1);
+            double dec_tps = (dec_cnt > 0) ? ((double)dec_cnt / std::max(1e-6, dec_s)) : 0.0;
+            printf("DONE %zu %.2f %.2f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
+            fflush(stdout);
+        }
+        return 0;
+    }
 
     auto run_one = [&](const std::vector<int64_t>& pids, int n_gen, double p_ms, const BlackwellLAMQEngine::SamplingParams& sp) {
+        if (pids.empty() || (int)pids.size() >= eng.cache.max_seq) {
+            fprintf(stderr, "[FATAL] Context overflow: prompt_len=%zu >= max_seq=%d\n", pids.size(), eng.cache.max_seq);
+            std::exit(1);
+        }
+        std::unordered_map<int, int> token_counts;
         std::mt19937_64 rng(sp.seed);
-        std::unordered_set<int> seen_gen;
+
         auto tp0 = std::chrono::steady_clock::now();
-        int tok = eng.prefill(pids, sp, seen_gen, rng);
+        int tok = eng.prefill(pids, sp, token_counts, rng);
         eng.adapt_hot_experts(16);
         auto tp1 = std::chrono::steady_clock::now();
+        if (tok < 0) std::exit(1);
         double prefill_s = std::chrono::duration<double>(tp1 - tp0).count();
-
         std::vector<int> out;
+        out.reserve(n_gen);
         out.push_back(tok);
-        seen_gen.insert(tok);
+        token_counts[tok]++;
 
         if (do_profile) eng.profile_t1();
-        bool use_spec = (spec_mode != "nospec") && (sp.temperature <= 1e-6f) && (sp.presence_penalty == 0.0f) && (std::fabs(sp.repetition_penalty - 1.0f) <= 1e-6f);
+        bool use_spec = (spec_mode != "nospec");
         if (use_spec) {
             if (!eng.spec_graphs_ready) eng.capture_spec_graphs();
         } else {
@@ -2824,10 +3312,12 @@ int main(int argc, char** argv) {
         int actual_steps = 0;
         if (use_spec) {
             BlackwellLAMQEngine::SpecStats sst;
-            eng.run_spec_decode(pids, tok, n_gen, spec_mode, sp.stop_on_eos, out, sst);
+            std::vector<int> empty_stops;
+            eng.run_spec_decode(pids, tok, n_gen, spec_mode, sp, token_counts, rng, empty_stops, out, sst);
             actual_steps = (int)out.size() - 1;
-            fprintf(stderr, "[SPEC %s] steps=%d emitted=%d avg_accept=%.3f (lookup=%d dflash=%d) | draft=%.2fms emb=%.2fms ver=%.2fms com=%.2fms\n",
-                    spec_mode.c_str(), sst.steps, sst.total_emitted,
+            fprintf(stderr, "[SPEC %s%s] steps=%d emitted=%d avg_accept=%.3f (lookup=%d dflash=%d) | draft=%.2fms emb=%.2fms ver=%.2fms com=%.2fms\n",
+                    spec_mode.c_str(), sp.is_greedy_unpenalized() ? "" : "+sampled",
+                    sst.steps, sst.total_emitted,
                     (double)sst.total_emitted / std::max(1, sst.steps),
                     sst.lookup_hits, sst.dflash_steps,
                     sst.draft_ms / std::max(1, sst.steps),
@@ -2836,9 +3326,10 @@ int main(int argc, char** argv) {
                     sst.commit_ms / std::max(1, sst.steps));
         } else if (!(sp.stop_on_eos && is_eos(tok))) {
             for (int s = 1; s < n_gen; ++s) {
-                tok = eng.decode_step(tok, sp, seen_gen, rng, use_graph);
+                tok = eng.decode_step(tok, sp, token_counts, rng, use_graph && sp.is_greedy_unpenalized());
+                if (tok < 0) break;
                 out.push_back(tok);
-                seen_gen.insert(tok);
+                token_counts[tok]++;
                 actual_steps++;
                 if (sp.stop_on_eos && is_eos(tok)) break;
                 if (s % 32 == 0) {
@@ -2897,18 +3388,14 @@ int main(int argc, char** argv) {
             if (req.has("top_k")) sp.top_k = req["top_k"].as_int();
             if (req.has("min_p")) sp.min_p = (float)req["min_p"].as_double();
             if (req.has("presence_penalty")) sp.presence_penalty = (float)req["presence_penalty"].as_double();
+            if (req.has("frequency_penalty")) sp.frequency_penalty = (float)req["frequency_penalty"].as_double();
             if (req.has("repetition_penalty")) sp.repetition_penalty = (float)req["repetition_penalty"].as_double();
             if (req.has("seed")) sp.seed = (uint64_t)req["seed"].as_i64();
             if (req.has("stop_on_eos")) sp.stop_on_eos = (req["stop_on_eos"].as_int() != 0);
             run_one(pids, n_gen, p_ms, sp);
         }
     } else {
-        std::vector<int64_t> pids;
-        std::stringstream ss(prompt_ids_str);
-        std::string item;
-        while (std::getline(ss, item, ',')) {
-            if (!item.empty()) pids.push_back(std::stoll(item));
-        }
+        std::vector<int64_t> pids = parse_i64_csv(prompt_ids_str);
         run_one(pids, max_tokens, pace_ms, default_sp);
     }
     return 0;

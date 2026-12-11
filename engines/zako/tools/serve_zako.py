@@ -82,16 +82,30 @@ def build_default_engine_cmd(
     max_seq: Optional[int],
     kv_mode: Optional[str],
     expert_profile: Optional[str],
+    spec_mode: str = "hybrid",
+    dflash_path: Optional[str] = None,
+    vram_target_mib: float = 12350.0,
+    model_dir_override: Optional[str] = None,
 ) -> Tuple[List[str], str]:
-    """Auto-detect binary, weights, KV precision, and 12 GB expert profile."""
+    """Auto-detect binary, weights, KV precision, and hardware-specific backend (lamq14 / nvfp4 / iq3_xxs)."""
     gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
+    lamq14_bin = _exe(repo_root / "zako-lamq14")
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
-    iq_bin = _exe(repo_root / "qwen4_fast_iq")
+    iq_bin = _exe(repo_root / "zako-core") if _exe(repo_root / "zako-core").exists() else _exe(repo_root / "qwen4_fast_iq")
+
+    lamq_dir_cands = [
+        Path(model_dir_override) if model_dir_override else None,
+        models_dir / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+        repo_root.parent.parent / "models" / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+    ]
+    lamq_dir = next((p for p in lamq_dir_cands if p is not None and p.exists()), None)
 
     if track == "auto":
         nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
         iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
-        if cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
+        if cc_major >= 12 and lamq14_bin.exists() and lamq_dir is not None:
+            track = "lamq14"
+        elif cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
             track = "nvfp4"
         elif iq_bin.exists() and iq_weights.exists():
             track = "iq3_xxs"
@@ -99,6 +113,37 @@ def build_default_engine_cmd(
             track = "nvfp4"
         else:
             track = "iq3_xxs"
+
+    if track == "lamq14":
+        if not lamq14_bin.exists():
+            raise FileNotFoundError(f"Blackwell LAMQ14 binary not found: {lamq14_bin}. Run `make -C engines/zako lamq14`.")
+        if lamq_dir is None:
+            raise FileNotFoundError("LAMQ14 model directory not found (pass --model-dir).")
+        seq = max_seq or 262144
+        eff_spec = "dflash2" if spec_mode == "dflash" else spec_mode
+        if eff_spec == "hybrid-copy":
+            eff_spec = "hybrid"
+        df = dflash_path
+        if not df:
+            for cand in (
+                models_dir / "DFlash2" / "dflash2_q4.q4iq",
+                repo_root.parent.parent / "models" / "DFlash2" / "dflash2_q4.q4iq",
+            ):
+                if cand.exists():
+                    df = str(cand)
+                    break
+        cmd = [
+            str(lamq14_bin),
+            "--model-dir", str(lamq_dir),
+            "--max-seq", str(seq),
+            "--vram-target-mib", f"{vram_target_mib:g}",
+            "--spec-mode", eff_spec,
+            "--serve-stdin",
+        ]
+        if df and eff_spec in ("dflash2", "hybrid"):
+            cmd.extend(["--dflash", df])
+        desc = f"lamq14 (sm_120a, spec={eff_spec}, max_seq={seq}, vram_target={vram_target_mib:g}MiB, gpu={gpu_name or 'Blackwell'})"
+        return cmd, desc
 
     if track == "nvfp4":
         binary = nvfp4_bin
@@ -1620,7 +1665,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=str(repo_root / "models"), help="Directory containing downloaded weights & tokenizer-compat")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
-    ap.add_argument("--track", choices=["auto", "nvfp4", "iq3_xxs"], default="auto", help="Weight track")
+    ap.add_argument("--track", choices=["auto", "lamq14", "nvfp4", "iq3_xxs"], default="auto", help="Weight/backend track")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
@@ -1633,7 +1678,9 @@ def main() -> None:
     ap.add_argument("--lamq-experts", default=None, help="Path to packed native LAMQ experts (.bin)")
     ap.add_argument("--lamq-meta", default=None, help="Path to packed native LAMQ metadata (.bin)")
     ap.add_argument("--router-mode", choices=["stock", "balanced", "sweetspot", "turbo"], default="stock", help="LAMQ router mode (default: stock for max accuracy)")
-    ap.add_argument("--mode", choices=["hybrid", "hybrid-copy", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
+    ap.add_argument("--mode", "--spec-mode", dest="mode", choices=["hybrid", "hybrid-copy", "dflash2", "lookup", "nospec"], default="hybrid", help="Speculative decode mode (default: hybrid)")
+    ap.add_argument("--model-dir", default=None, help="LAMQ14 model directory override")
+    ap.add_argument("--vram-target-mib", type=float, default=12350.0, help="VRAM allocator target MiB for lamq14 (default: 12350 <= 70% NVML on 16GB)")
     ap.add_argument("--max-slots", type=int, default=1, help="Concurrent slots (>1 enables --serve-batch)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
     ap.add_argument("--max-tokens", type=int, default=16384, help="Default max_tokens when omitted by client")
@@ -1649,9 +1696,18 @@ def main() -> None:
     args = ap.parse_args()
 
     models_dir = Path(args.models_dir)
-    tok_dir = Path(args.tokenizer) if args.tokenizer else (models_dir / "tokenizer-compat")
+    if args.tokenizer:
+        tok_dir = Path(args.tokenizer)
+    else:
+        tok_cands = [
+            models_dir / "tokenizer-compat",
+            Path(args.model_dir) if args.model_dir else None,
+            models_dir / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+            repo_root.parent.parent / "models" / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+        ]
+        tok_dir = next((p for p in tok_cands if p is not None and (p / "tokenizer.json").exists()), models_dir / "tokenizer-compat")
     if not tok_dir.exists():
-        sys.exit(f"ERROR: Tokenizer directory not found: {tok_dir}. Check TOKENIZER_DIR in scripts/common.sh.")
+        sys.exit(f"ERROR: Tokenizer directory not found: {tok_dir}. Pass --tokenizer or --model-dir.")
 
     print(f"[serve] Loading tokenizer from {tok_dir}...", flush=True)
     tokenizer = load_qwen4_tokenizer(tok_dir)
@@ -1693,6 +1749,10 @@ def main() -> None:
             max_seq=args.max_seq,
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
+            spec_mode=args.mode,
+            dflash_path=args.dflash,
+            vram_target_mib=args.vram_target_mib,
+            model_dir_override=args.model_dir,
         )
 
     worker = EngineWorker(cmd, default_mode=args.mode)
