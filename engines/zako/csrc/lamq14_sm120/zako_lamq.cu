@@ -707,9 +707,9 @@ public:
             CUDA_CHECK(cudaEventCreateWithFlags(&dq_ev[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&gm_ev[b], cudaEventDisableTiming));
         }
-        CUDA_CHECK(cudaMalloc(&d_f32_a2, 8192 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_f32_a2, 16384 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_bf16_c2, 4096 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_bf16_d2, 4096 * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_bf16_d2, 8192 * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaHostAlloc(&h_swap_c, 32 * 1024 * 1024, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_swap_s, 131072, cudaHostAllocDefault));
         pf_chunk = (!spec_enabled && max_seq > 8192) ? 4096 : ((max_seq >= 262144) ? 512 : ((max_seq > 8192) ? 1024 : ((max_seq > 4096) ? 512 : 128)));
@@ -1255,6 +1255,26 @@ public:
         }
     }
 
+    void run_hc_tail_batched8(const GatedResidualGPU& hc, __nv_bfloat16* mixed_out, __nv_bfloat16* inj_out, int T) {
+        int n_blk = 256 + (inj_out != nullptr ? C : 0);
+        if (hc.down_q.fmt == FMT_LM8) {
+            lamq_lm8_gemm_wide_u4_silu_batched_kernel<8><<<n_blk, 128, 0, stream>>>(
+                d_f32_a, (const uint8_t*)hc.down_q.d_codes, hc.down_q.d_scales, hc.down_q.d_lut, d_mix_w, 256, CH, T, 0.25f,
+                d_h_norm, hc.d_block_inject, inj_out);
+        } else {
+            lamq_lm5_gemm_n8192_silu_batched_kernel<8><<<n_blk, 256, 0, stream>>>(
+                d_f32_a, (const uint32_t*)hc.down_q.d_codes, hc.down_q.d_scales, hc.down_q.d_lut, d_mix_w, 256, T, 0.25f,
+                d_h_norm, hc.d_block_inject, inj_out);
+        }
+        if (hc.up_q.fmt == FMT_LM8) {
+            lamq_lm8_gemm_n256_rht_mix_batched_kernel<8><<<H / 16, 256, 0, stream>>>(
+                d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_scales, hc.up_q.d_lut, d_h_norm, mixed_out, T);
+        } else {
+            lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel<8><<<H / 16, 256, 0, stream>>>(
+                d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_bscales, hc.up_q.d_outer, d_h_norm, mixed_out, T);
+        }
+    }
+
     void run_hc(const GatedResidualGPU& hc, const __nv_bfloat16* h_in_4, __nv_bfloat16* mixed_out, __nv_bfloat16* inj_out, int T) {
         if (T == 1 && !hc.is_bf16_weights && (hc.down_q.fmt == FMT_LM8 || hc.down_q.fmt == FMT_LM5) &&
             (hc.up_q.fmt == FMT_LM8 || hc.up_q.fmt == FMT_NVFP4R)) {
@@ -1262,6 +1282,14 @@ public:
             qwen4_hc_rmsnorm_fwht8192_sm120_kernel<<<1, 512, 0, stream>>>(
                 h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
             run_hc_tail_t1(hc, mixed_out, inj_out);
+            return;
+        }
+        // Wave M3 Opt 3: Fused 3-kernel batched HC for T=2..8!
+        if (T >= 2 && T <= 8 && !hc.is_bf16_weights && (hc.down_q.fmt == FMT_LM8 || hc.down_q.fmt == FMT_LM5) &&
+            (hc.up_q.fmt == FMT_LM8 || hc.up_q.fmt == FMT_NVFP4R)) {
+            qwen4_hc_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
+                h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
+            run_hc_tail_batched8(hc, mixed_out, inj_out, T);
             return;
         }
         // Wave 10B: Fused multi-token HC for T > 8 (Prefill & Verify T=16..128):
@@ -1395,9 +1423,35 @@ public:
     }
 
     void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false) {
-        double p_gdn=0, p_fa=0, p_sh=0, p_moe=0, p_lm=0, p_tot=0, p_hc=0, p_m_sort=0, p_m_gu=0, p_m_mid=0, p_m_dn=0, p_m_post=0;
-        cudaEvent_t pe0=nullptr, pe1=nullptr, pt0=nullptr, pt1=nullptr;
-        if (prof_ver) { cudaEventCreate(&pe0); cudaEventCreate(&pe1); cudaEventCreate(&pt0); cudaEventCreate(&pt1); cudaEventRecord(pt0, stream); }
+        enum ProfCat { PC_HC=0, PC_GDN, PC_FA, PC_SH, PC_RTR, PC_MSORT, PC_MGU, PC_MMID, PC_MDN, PC_MPOST, PC_LM, PC_N };
+        struct ProfSpan { int cat; cudaEvent_t e0, e1; };
+        std::vector<ProfSpan> prof_spans;
+        cudaEvent_t pt0=nullptr, pt1=nullptr;
+        auto prof_begin = [&](int cat) -> size_t {
+            if (!prof_ver) return 0;
+            cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+            cudaEventRecord(a, stream);
+            prof_spans.push_back({cat, a, b});
+            return prof_spans.size() - 1;
+        };
+        auto prof_end = [&](size_t idx) {
+            if (!prof_ver) return;
+            cudaEventRecord(prof_spans[idx].e1, stream);
+        };
+        auto prof_finish = [&](double p[PC_N], double& p_tot) {
+            for (int i = 0; i < PC_N; ++i) p[i] = 0.0;
+            cudaEventRecord(pt1, stream);
+            cudaEventSynchronize(pt1);
+            float tot = 0; cudaEventElapsedTime(&tot, pt0, pt1); p_tot = tot;
+            for (auto& s : prof_spans) {
+                float ms = 0; cudaEventElapsedTime(&ms, s.e0, s.e1);
+                p[s.cat] += ms;
+                cudaEventDestroy(s.e0); cudaEventDestroy(s.e1);
+            }
+            cudaEventDestroy(pt0); cudaEventDestroy(pt1);
+        };
+        if (prof_ver) { prof_spans.reserve(512); cudaEventCreate(&pt0); cudaEventCreate(&pt1); cudaEventRecord(pt0, stream); }
+        size_t ps_cur = 0;
         // Replicate x_emb [T, H] -> d_h [T, 4*H] (1-launch kernel)
         {
             int64_t tot = (int64_t)T * C * H;
@@ -1436,9 +1490,9 @@ public:
                 run_hc_tail_t1(L.attn_hc, d_h_in, d_inj);
                 attn_hc_precomputed = false;
             } else {
-                if (prof_ver) cudaEventRecord(pe0, stream);
+                ps_cur = prof_begin(PC_HC);
                 run_hc(L.attn_hc, d_h, d_h_in, d_inj, T);
-                if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_hc += ms; }
+                prof_end(ps_cur);
             }
             if (dflash.enabled && T <= MAX_VERIFY_T && li >= 20 && li <= 36 && ((li - 20) % 4 == 0)) {
                 int tap_idx = (li - 20) / 4;
@@ -1468,16 +1522,31 @@ public:
                         L.d_A_exp_neg, L.d_dt_bias, L.d_gdn_norm_w,
                         cache.gdn_rec[li], d_bf16_b, EPS);
                 } else if (is_verify) {
-                    if (prof_ver) cudaEventRecord(pe0, stream);
+                    ps_cur = prof_begin(PC_GDN);
                     int gi = gdn_idx_of[li];
                     __nv_bfloat16* d_va = d_ver_gdn_ab[gi];
                     __nv_bfloat16* d_vb = d_ver_gdn_ab[gi] + (size_t)MAX_VERIFY_T * 32;
-                    run_dense_bf16out(L.gdn_qkv, d_h_in, d_ver_gdn_qkv[gi], T);
-                    run_dense_bf16out(L.gdn_z, d_h_in, d_bf16_c, T);
-                    run_bf16_linear(L.d_in_proj_a, d_h_in, d_va, 32, H, T);
-                    run_bf16_linear(L.d_in_proj_b, d_h_in, d_vb, 32, H, T);
-                    qwen4_gdn_conv1d_verify_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
-                        cache.gdn_conv[li], d_ver_gdn_qkv[gi], L.d_conv_w, d_ver_gdn_conv[gi], T, CH);
+                    if (T >= 2 && T <= 8) {
+                        // Dual-stream GDN verify: overlap z + a + b on stream2 behind qkv + conv1d on stream!
+                        CUDA_CHECK(cudaEventRecord(ev1, stream));
+                        CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
+                        dispatch_dense_batched<__nv_bfloat16, 8>(L.gdn_z, d_h_in, d_bf16_c, T, stream2, d_f32_a2);
+                        lamq_bf16_gemm_t_smallm_sm120_kernel<__nv_bfloat16><<<dim3(32, T), 256, 0, stream2>>>(d_h_in, L.d_in_proj_a, d_va, 32, H);
+                        lamq_bf16_gemm_t_smallm_sm120_kernel<__nv_bfloat16><<<dim3(32, T), 256, 0, stream2>>>(d_h_in, L.d_in_proj_b, d_vb, 32, H);
+                        CUDA_CHECK(cudaEventRecord(ev2, stream2));
+
+                        run_dense_bf16out(L.gdn_qkv, d_h_in, d_ver_gdn_qkv[gi], T);
+                        qwen4_gdn_conv1d_verify_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                            cache.gdn_conv[li], d_ver_gdn_qkv[gi], L.d_conv_w, d_ver_gdn_conv[gi], T, CH);
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
+                    } else {
+                        run_dense_bf16out(L.gdn_qkv, d_h_in, d_ver_gdn_qkv[gi], T);
+                        run_dense_bf16out(L.gdn_z, d_h_in, d_bf16_c, T);
+                        run_bf16_linear(L.d_in_proj_a, d_h_in, d_va, 32, H, T);
+                        run_bf16_linear(L.d_in_proj_b, d_h_in, d_vb, 32, H, T);
+                        qwen4_gdn_conv1d_verify_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                            cache.gdn_conv[li], d_ver_gdn_qkv[gi], L.d_conv_w, d_ver_gdn_conv[gi], T, CH);
+                    }
                     qwen4_gdn_recurrence_reg_verify_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
                         d_ver_gdn_conv[gi], d_vb, d_va,
                         L.d_A_exp_neg, L.d_dt_bias,
@@ -1485,7 +1554,7 @@ public:
                     qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, T), 128, 0, stream>>>(
                         d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, T, EPS);
                 } else {
-                    if (prof_ver) cudaEventRecord(pe0, stream);
+                    ps_cur = prof_begin(PC_GDN);
                     run_dense_bf16out(L.gdn_qkv, d_h_in, d_bf16_b, T);
                     run_dense_bf16out(L.gdn_z, d_h_in, d_bf16_c, T);
                     run_bf16_linear(L.d_in_proj_a, d_h_in, d_a_p, 32, H, T);
@@ -1509,7 +1578,7 @@ public:
                     }
                 }
                 run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, T);
-                if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_gdn += ms; }
+                prof_end(ps_cur);
             } else {
                 int fi = L.full_idx;
                 __nv_bfloat16* d_k_raw = d_bf16_c;
@@ -1546,8 +1615,33 @@ public:
                     qwen4_indexer_compress_sm120_kernel<<<1, 128, 0, stream>>>(
                         d_bf16_d2, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                         cache.qsa_k_raw[fi], cache.qsa_k_cmp[fi], 1, 128, EPS);
+                } else if (is_verify && T >= 2 && T <= 8) {
+                    ps_cur = prof_begin(PC_FA);
+                    // Dual-stream FA verify: overlap k_proj + v_proj + idx_qk on stream2 behind q_proj + q_norm_rope on stream!
+                    CUDA_CHECK(cudaEventRecord(ev1, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
+                    dispatch_dense_batched<__nv_bfloat16, 8>(L.k_proj, d_h_in, d_k_raw, T, stream2, d_f32_a2);
+                    dispatch_dense_batched<__nv_bfloat16, 8>(L.v_proj, d_h_in, d_v_raw, T, stream2, d_f32_a2);
+                    lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 8><<<(640 + 3) / 4, 128, 0, stream2>>>(d_h_in, L.d_idx_qk_w, d_bf16_d2, 640, H, T, nullptr, 640);
+                    CUDA_CHECK(cudaEventRecord(ev2, stream2));
+
+                    run_dense_bf16out(L.q_proj, d_h_in, d_bf16_b, T);
+                    qwen4_q_norm_rope_sm120_kernel<<<T * 16, 256, 0, stream>>>(
+                        d_bf16_b, L.d_q_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos, d_q, d_gate, T, EPS);
+
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
+                    qwen4_kv_write_q8_sm120_kernel<<<T * 2, 256, 0, stream>>>(
+                        d_k_raw, d_v_raw, L.d_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
+                        k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
+                        k_q8_u, k_sc_u, v_q8_u, v_sc_u, T, cache.kv_vram_cap, cache.kv_uva_cap, EPS);
+                    qwen4_indexer_prep_sm120_kernel<<<T * 4, 128, 0, stream>>>(
+                        d_bf16_d2, L.d_idx_q_norm, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
+                        d_bf16_c, cache.qsa_k_raw[fi], cache.qsa_k_cmp[fi], T, 128, EPS);
+                    qwen4_indexer_compress_sm120_kernel<<<1, 128, 0, stream>>>(
+                        d_bf16_d2, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
+                        cache.qsa_k_raw[fi], cache.qsa_k_cmp[fi], T, 128, EPS);
                 } else {
-                    if (prof_ver) cudaEventRecord(pe0, stream);
+                    ps_cur = prof_begin(PC_FA);
                     run_dense_bf16out(L.q_proj, d_h_in, d_bf16_b, T);
                     run_dense_bf16out(L.k_proj, d_h_in, d_k_raw, T);
                     run_dense_bf16out(L.v_proj, d_h_in, d_v_raw, T);
@@ -1610,7 +1704,7 @@ public:
                 }
 
                 run_dense_bf16out(L.o_proj, d_bf16_d, d_sub_out, T);
-                if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_fa += ms; }
+                prof_end(ps_cur);
             }
 
             if (debug_norms && li == 0 && pos_dev == nullptr) dbg_norm_bf16("L0 gdn_out", d_sub_out + (size_t)(T-1)*H, H);
@@ -1621,8 +1715,16 @@ public:
                 qwen4_hc_combine_rmsnorm_fwht8192_sm120_kernel<<<1, 512, 0, stream>>>(
                     d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
                 run_hc_tail_t1(L.mlp_hc, d_h_in, d_inj);
+            } else if (T >= 2 && T <= 8 && !L.mlp_hc.is_bf16_weights &&
+                (L.mlp_hc.down_q.fmt == FMT_LM8 || L.mlp_hc.down_q.fmt == FMT_LM5) &&
+                (L.mlp_hc.up_q.fmt == FMT_LM8 || L.mlp_hc.up_q.fmt == FMT_NVFP4R) && !debug_norms) {
+                ps_cur = prof_begin(PC_HC);
+                qwen4_hc_combine_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
+                    d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
+                run_hc_tail_batched8(L.mlp_hc, d_h_in, d_inj, T);
+                prof_end(ps_cur);
             } else if (T > 8 && !L.mlp_hc.is_bf16_weights && L.mlp_hc.down_q.fmt != FMT_NVFP4R && !debug_norms) {
-                if (prof_ver) cudaEventRecord(pe0, stream);
+                ps_cur = prof_begin(PC_HC);
                 qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel<<<T, 512, 0, stream>>>(
                     d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_bf16_a, EPS);
                 run_dense_tc<float>(L.mlp_hc.down_q, d_h_norm, d_f32_b, T, true);
@@ -1631,16 +1733,16 @@ public:
                 run_bf16_linear(L.mlp_hc.d_block_inject, d_h_norm, d_inj_raw, C, CH, T);
                 dim3 g((H + 255) / 256, T);
                 qwen4_hc_mix_inj_sm120_kernel<float><<<g, 256, 0, stream>>>(d_h_norm, d_f32_b, d_inj_raw, d_h_in, d_inj, T, C, H);
-                if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_hc += ms; }
+                prof_end(ps_cur);
             } else {
+                ps_cur = prof_begin(PC_HC);
                 {
                     dim3 g((H + 255) / 256, T);
                     qwen4_hc_combine_sm120_kernel<<<g, 256, 0, stream>>>(d_h, d_sub_out, d_inj, d_h, T, C, H);
                 }
                 if (debug_norms && li == 0 && pos_dev == nullptr) dbg_norm_bf16("L0 after_attn_h", d_h + (size_t)(T-1)*CH, CH);
-                if (prof_ver) cudaEventRecord(pe0, stream);
                 run_hc(L.mlp_hc, d_h, d_h_in, d_inj, T);
-                if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_hc += ms; }
+                prof_end(ps_cur);
                 if (debug_norms && li == 0 && pos_dev == nullptr) { dbg_norm_bf16("L0 mlp_hc h_in", d_h_in + (size_t)(T-1)*H, H); dbg_norm_bf16("L0 mlp_hc inj", d_inj + (size_t)(T-1)*C, C); }
             }
 
@@ -1692,13 +1794,26 @@ public:
                         d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, 1, C, H);
                 }
             } else {
-                if (prof_ver) cudaEventRecord(pe0, stream);
-                run_dense_bf16out(L.sh_gate, d_h_in, d_bf16_c, T);
-                run_dense_bf16out(L.sh_up, d_h_in, d_bf16_d, T);
-                qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream>>>(d_bf16_c, d_bf16_d, d_bf16_c, T * 512);
-                run_dense_f32out(L.sh_down, d_bf16_c, d_f32_c, T);
-                if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_sh += ms; }
+                bool sh_overlapped = (is_verify && T >= 2 && T <= 8);
+                if (sh_overlapped) {
+                    // Fork stream2 for Shared Expert (overlapped behind Router + MoE!)
+                    CUDA_CHECK(cudaEventRecord(ev1, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
+                    dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_gate, d_h_in, d_bf16_c2, T, stream2, d_f32_a2);
+                    dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_up, d_h_in, d_bf16_d2, T, stream2, d_f32_a2);
+                    qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
+                    dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                    CUDA_CHECK(cudaEventRecord(ev2, stream2));
+                } else {
+                    ps_cur = prof_begin(PC_SH);
+                    run_dense_bf16out(L.sh_gate, d_h_in, d_bf16_c, T);
+                    run_dense_bf16out(L.sh_up, d_h_in, d_bf16_d, T);
+                    qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream>>>(d_bf16_c, d_bf16_d, d_bf16_c, T * 512);
+                    run_dense_f32out(L.sh_down, d_bf16_c, d_f32_c, T);
+                    prof_end(ps_cur);
+                }
 
+                ps_cur = prof_begin(PC_RTR);
                 if (T == 1) {
                     lamq_router_shgate_gemv_u4_kernel<<<257, 128, 0, stream>>>(d_h_in, L.d_router_w, L.d_sh_gate_w, d_f32_b, H);
                     qwen4_moe_softmax_topk_fast_kernel<<<1, 32, 0, stream>>>(d_f32_b, d_f32_b + 256, d_topk_idx, d_topk_w, d_sh_gate, d_exp_counts + li * 256, 1);
@@ -1726,13 +1841,14 @@ public:
                     qwen4_moe_softmax_topk_fast_kernel<<<T, 32, 0, stream>>>(d_f32_b, d_f32_b + (size_t)T * 256, d_topk_idx, d_topk_w, d_sh_gate, d_exp_counts + li * 256, T);
                 }
 
+                prof_end(ps_cur);
                 if (is_verify) {
-                    if (prof_ver) cudaEventRecord(pe0, stream);
+                    ps_cur = prof_begin(PC_MSORT);
                     int ntk = T * K_TOP;
                     launch_fwht_rht_bf16_in(d_h_in, L.gu.d_s_in, d_f32_a, T, H, stream);
                     qwen4_moe_group_gpu_sm120_kernel<<<1, 256, 0, stream>>>(
                         d_topk_idx, ntk, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks);
-                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_sort += ms; cudaEventRecord(pe0, stream); }
+                    prof_end(ps_cur); ps_cur = prof_begin(PC_MGU);
                     if (T >= 16) {
                         int max_t = std::min(ntk, 256);
                         lamq_moe_ptr_rtr_tf32_sm120_kernel<H, K_TOP><<<dim3((2 * I_MOE + 63) / 64, max_t), 128, 0, stream>>>(
@@ -1743,10 +1859,10 @@ public:
                             d_f32_a, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
                             L.gu.d_codes_ptrs, L.gu.d_scales_ptrs, L.gu.d_kbits,
                             d_lut_rtr3, d_lut_rtr4, d_moe_gu, 2 * I_MOE);
-                        if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_gu += ms; cudaEventRecord(pe0, stream); }
+                        prof_end(ps_cur); ps_cur = prof_begin(PC_MMID);
                         moe_mid_fused_sm120_kernel<<<ntk, 256, 0, stream>>>(
                             d_moe_gu, d_topk_idx, L.gu.d_s_out, L.dn.d_s_in, d_moe_mid_rot, ntk);
-                        if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_mid += ms; cudaEventRecord(pe0, stream); }
+                        prof_end(ps_cur); ps_cur = prof_begin(PC_MDN);
                         lamq_moe_ptr_rtr_tf32_sm120_kernel<I_MOE, 1><<<dim3((H + 63) / 64, max_t), 128, 0, stream>>>(
                             d_moe_mid_rot, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
                             L.dn.d_codes_ptrs, L.dn.d_scales_ptrs, L.dn.d_kbits,
@@ -1760,23 +1876,26 @@ public:
                             d_f32_a, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
                             L.gu.d_codes_ptrs, L.gu.d_scales_ptrs, L.gu.d_kbits,
                             d_lut_rtr3, d_lut_rtr4, d_moe_gu, 2 * I_MOE);
-                        if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_gu += ms; cudaEventRecord(pe0, stream); }
+                        prof_end(ps_cur); ps_cur = prof_begin(PC_MMID);
                         moe_mid_fused_sm120_kernel<<<ntk, 256, 0, stream>>>(
                             d_moe_gu, d_topk_idx, L.gu.d_s_out, L.dn.d_s_in, d_moe_mid_rot, ntk);
-                        if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_mid += ms; cudaEventRecord(pe0, stream); }
+                        prof_end(ps_cur); ps_cur = prof_begin(PC_MDN);
                         lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel<I_MOE, 1, 8><<<dim3((H + 63) / 64, std::min(ntk, 256)), 256, 0, stream>>>(
                             d_moe_mid_rot, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
                             L.dn.d_codes_ptrs, L.dn.d_scales_ptrs, L.dn.d_kbits,
                             d_lut_rtr3, d_lut_rtr4, d_moe_dn, H);
                     }
-                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_dn += ms; cudaEventRecord(pe0, stream); }
+                    prof_end(ps_cur); ps_cur = prof_begin(PC_MPOST);
                     fwht_rht_expert_indexed_sm120_kernel<float, 2048, true><<<ntk, 256, 0, stream>>>(
                         d_moe_dn, d_topk_idx, L.dn.d_s_out, d_moe_dn_rot, ntk);
+                    if (sh_overlapped) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
+                    }
                     qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
                         d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, T, C, H);
-                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_post += ms; p_moe = p_m_sort + p_m_gu + p_m_mid + p_m_dn + p_m_post; }
+                    prof_end(ps_cur);
                 } else if (T > 1) {
-                    if (prof_ver) cudaEventRecord(pe0, stream);
+                    ps_cur = prof_begin(PC_MSORT);
                     int ntk = T * K_TOP;
                     CUDA_CHECK(cudaMemcpyAsync(h_topk_pin, d_topk_idx, (size_t)ntk * sizeof(int), cudaMemcpyDeviceToHost, stream));
                     launch_fwht_rht_bf16_in(d_h_in, L.gu.d_s_in, d_f32_a, T, H, stream);
@@ -1824,7 +1943,7 @@ public:
                     float alpha = 1.0f, beta = 0.0f;
 
 
-                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_sort += ms; cudaEventRecord(pe0, stream); }
+                    prof_end(ps_cur); ps_cur = prof_begin(PC_MGU);
                     // GU: big experts via BF16 Tensor Core Grouped Batched GEMM + small via grouped kernel
                     if (n_big > 0) {
                         moe_gather_f32_to_bf16_kernel<H, K_TOP><<<n_big, 256, 0, stream>>>(d_f32_a, d_moe_sorted_tk, d_moe_x_bf16, n_big);
@@ -1893,7 +2012,7 @@ public:
                             moe_gather_f32_to_bf16_kernel<I_MOE, 1><<<n_big, 256, 0, stream>>>(d_moe_mid_rot, d_moe_sorted_tk, d_moe_x_bf16, n_big);
                         }
                     }
-                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_mid += ms; cudaEventRecord(pe0, stream); }
+                    prof_end(ps_cur); ps_cur = prof_begin(PC_MDN);
                     d_moe_y_f32 = d_moe_dn_rot;
                     if (n_big > 0) {
                         static constexpr size_t DN_STRIDE = (size_t)H * I_MOE; // 1M BF16 = 2MB
@@ -1962,7 +2081,7 @@ public:
                             d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate,
                             d_h, d_inj, d_h, T, C, H);
                     }
-                    if (prof_ver) { cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1); float ms=0; cudaEventElapsedTime(&ms, pe0, pe1); p_m_post += ms; p_moe = p_m_sort + p_m_gu + p_m_mid + p_m_dn + p_m_post; }
+                    prof_end(ps_cur);
                 } else {
                     launch_fwht_rht_bf16_in(d_h_in, L.gu.d_s_in, d_f32_a, 1, H, stream);
                     lamq_moe_ptr_rtr_topk_sm120_kernel<H, K_TOP><<<dim3((2 * I_MOE + 31) / 32, K_TOP), 256, 0, stream>>>(
@@ -1992,17 +2111,17 @@ public:
 
         if (!compute_logits) {
             if (prof_ver) {
-                cudaEventRecord(pt1, stream); cudaEventSynchronize(pt1);
-                float tot = 0; cudaEventElapsedTime(&tot, pt0, pt1);
-                fprintf(stderr, "[PROF_PF T=%d] total=%.2fms | gdn=%.2fms fa=%.2fms sh=%.2fms hc=%.2fms moe=%.2fms (sort=%.1f gu=%.1f mid=%.1f dn=%.1f post=%.1f) rest=%.2fms\n",
-                        T, tot, p_gdn, p_fa, p_sh, p_hc, p_moe, p_m_sort, p_m_gu, p_m_mid, p_m_dn, p_m_post, tot - (p_gdn + p_fa + p_sh + p_hc + p_moe));
-                cudaEventDestroy(pe0); cudaEventDestroy(pe1); cudaEventDestroy(pt0); cudaEventDestroy(pt1);
+                double p[PC_N], tot = 0; prof_finish(p, tot);
+                double p_moe = p[PC_MSORT] + p[PC_MGU] + p[PC_MMID] + p[PC_MDN] + p[PC_MPOST];
+                fprintf(stderr, "[PROF_PF T=%d] total=%.2fms | hc=%.2f gdn=%.2f fa=%.2f sh=%.2f rtr=%.2f moe=%.2f (sort=%.2f gu=%.2f mid=%.2f dn=%.2f post=%.2f) other=%.2fms\n",
+                        T, tot, p[PC_HC], p[PC_GDN], p[PC_FA], p[PC_SH], p[PC_RTR], p_moe, p[PC_MSORT], p[PC_MGU], p[PC_MMID], p[PC_MDN], p[PC_MPOST],
+                        tot - (p[PC_HC] + p[PC_GDN] + p[PC_FA] + p[PC_SH] + p[PC_RTR] + p_moe));
             }
             return;
         }
 
         if (is_verify) {
-            if (prof_ver) cudaEventRecord(pe0, stream);
+            ps_cur = prof_begin(PC_LM);
             run_hc(final_mixer, d_h, d_h_in, nullptr, T);
             if (T >= 16) {
                 run_lm_head_argmax_tc(d_h_in, d_out_tok, T);
@@ -2011,13 +2130,13 @@ public:
                 qwen4_argmax_stage1_batched_kernel<<<dim3(256, T), 256, 0, stream>>>(d_logits, d_arg_v, d_arg_i, VOCAB);
                 qwen4_argmax_stage2_batched_kernel<<<T, 256, 0, stream>>>(d_arg_v, d_arg_i, d_out_tok, 256);
             }
+            prof_end(ps_cur);
             if (prof_ver) {
-                cudaEventRecord(pe1, stream); cudaEventRecord(pt1, stream); cudaEventSynchronize(pt1);
-                float ms=0, tot=0; cudaEventElapsedTime(&ms, pe0, pe1); cudaEventElapsedTime(&tot, pt0, pt1);
-                p_lm = ms; p_tot = tot;
-                fprintf(stderr, "[PROF T=%d] total=%.2fms | gdn=%.2fms fa=%.2fms sh=%.2fms moe=%.2fms (sort=%.2f gu=%.2f mid=%.2f dn=%.2f post=%.2f) lm=%.2fms hc+other=%.2fms\n",
-                        T, p_tot, p_gdn, p_fa, p_sh, p_moe, p_m_sort, p_m_gu, p_m_mid, p_m_dn, p_m_post, p_lm, p_tot - (p_gdn+p_fa+p_sh+p_moe+p_lm));
-                cudaEventDestroy(pe0); cudaEventDestroy(pe1); cudaEventDestroy(pt0); cudaEventDestroy(pt1);
+                double p[PC_N], tot = 0; prof_finish(p, tot);
+                double p_moe = p[PC_MSORT] + p[PC_MGU] + p[PC_MMID] + p[PC_MDN] + p[PC_MPOST];
+                fprintf(stderr, "[PROF T=%d] total=%.2fms | hc=%.2f gdn=%.2f fa=%.2f sh=%.2f rtr=%.2f moe=%.2f (sort=%.2f gu=%.2f mid=%.2f dn=%.2f post=%.2f) lm=%.2f other=%.2fms\n",
+                        T, tot, p[PC_HC], p[PC_GDN], p[PC_FA], p[PC_SH], p[PC_RTR], p_moe, p[PC_MSORT], p[PC_MGU], p[PC_MMID], p[PC_MDN], p[PC_MPOST],
+                        p[PC_LM], tot - (p[PC_HC] + p[PC_GDN] + p[PC_FA] + p[PC_SH] + p[PC_RTR] + p_moe + p[PC_LM]));
             }
             return;
         }
