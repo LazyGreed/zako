@@ -353,7 +353,7 @@ struct Qwen4IQEngine {
     float*       d_cold_x_f32    = nullptr; // mapped device ptr
 
     // Native LookAtMyQuant (LAMQ) rtr3/rtr4 + switchable router mode
-    static constexpr int LAMQ_CHUNK_B = 128;
+    static constexpr int LAMQ_CHUNK_B = 512;
     bool use_lamq = false;
     std::string lamq_experts_path;
     std::string lamq_meta_path;
@@ -906,7 +906,7 @@ struct Qwen4IQEngine {
         nvme_cold_pct = -1; // auto-compute from ram_cap_mb
         if (const char* e = std::getenv("BW_NVME_COLD_PCT")) { int v = atoi(e); if (v >= 0 && v <= 95) nvme_cold_pct = v; }
         if (gpu_cold_pct < 0) gpu_cold_pct = 0;
-        CUDA_CHECK(cudaHostAlloc(&h_cold_topk_ids, 128 * 8 * sizeof(int), cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostAlloc(&h_cold_topk_ids, LAMQ_CHUNK_B * 8 * sizeof(int), cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_ids, h_cold_topk_ids, 0));
         CUDA_CHECK(cudaHostAlloc(&h_cold_topk_w,   16 * 8 * sizeof(float), cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_w, h_cold_topk_w, 0));
@@ -950,7 +950,7 @@ struct Qwen4IQEngine {
         if (eff_total_b >= (20ULL << 30))      pf_chunk = (req_max_seq <= 262144) ? 2048 : ((req_max_seq <= 524544) ? 1024 : 512);
         else if (eff_total_b >= (14ULL << 30)) pf_chunk = 512;
         else if (eff_total_b >= (10ULL << 30)) pf_chunk = 256;
-        else                                   pf_chunk = 128;
+        else                                   pf_chunk = (!lamq_meta_path.empty() ? 512 : 128);
         if (const char* e = std::getenv("QWEN4_PF_CHUNK")) { int v = atoi(e); if (v >= 64 && v <= 2048) pf_chunk = v; }
         if (const char* e = std::getenv("QWEN4_MAX_VERIFY_T")) { int v = atoi(e); if (v >= 8 && v <= 128) max_verify_T = v; }
         if (max_slots > max_verify_T) max_verify_T = max_slots;
@@ -1441,14 +1441,15 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_lamq_xr_dn, (size_t)LAMQ_CHUNK_B * 8 * 512 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_lamq_dn_y,  (size_t)LAMQ_CHUNK_B * 8 * 2048 * sizeof(float)));
             d_lamq_gu_y = d_lamq_dn_y; // disjoint lifetime: GU->SwiGLU->xr_dn before DN writes dn_y
-            CUDA_CHECK(cudaMalloc(&d_lamq_grp_eids,   256 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_lamq_grp_counts, 256 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_lamq_grp_slots,  256 * LAMQ_CHUNK_B * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_lamq_grp_eids,   512 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_lamq_grp_counts, 512 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_lamq_grp_slots,  512 * 128 * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_lamq_num_groups, sizeof(int)));
             use_lamq = true;
             if (!std::getenv("BW_GPU_COLD_PCT")) gpu_cold_pct = 100;
-            // Re-account VRAM used by LAMQ LUTs/scratch (~4 MiB)
-            size_t lamq_extra = (4ULL << 20);
+            // Re-account exact VRAM used by LAMQ LUTs/scratch so VRAM stays under cap!
+            size_t lamq_extra = (size_t)LAMQ_CHUNK_B * (2048 + 8 * 512 + 8 * 2048) * sizeof(float)
+                              + (512 * 130) * sizeof(int) + (1ULL << 20);
             avail_for_exp = (avail_for_exp > lamq_extra) ? (avail_for_exp - lamq_extra) : 0;
             printf("Native LAMQ active: router=%s (idx=%d) | ram_mask hot=%d/10240 | max_blob=%.2f MiB\n",
                    lamq_router_mode.c_str(), mode_idx, n_hot_mask, lamq_max_blob_bytes / 1048576.0);
@@ -2977,6 +2978,16 @@ struct Qwen4IQEngine {
                         d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
                         d_qsa_scores, pos_ptr, pos_imm, max_groups, B);
                     k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups);
+                } else if (idx_batch >= 64) {
+                    for (int q0 = 0; q0 < B; q0 += 64) {
+                        int qb = std::min(64, B - q0);
+                        k_qsa_idx_score_s8tc_b64<<<256, 256, 0, stream>>>(
+                            d_idx_q_s8 + (size_t)q0 * 512, d_idx_q_sc + (size_t)q0 * 4,
+                            d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            d_qsa_scores, pos_ptr, pos_imm + q0, max_groups, qb);
+                        k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
+                            d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups);
+                    }
                 } else {
                     for (int q0 = 0; q0 < B; q0 += 16) {
                         int qb = std::min(16, B - q0);
@@ -2991,8 +3002,10 @@ struct Qwen4IQEngine {
                 topk_arg = d_qsa_topk;
             }
 
-            int n_splits = (is_verify || B == 1) ? 16 : 1;
-            if (!is_verify && B >= 64 && !is_multi_slot && (cur_kv_base == 0 || kv_pt_arg != nullptr)) {
+            static const bool qsa_verify_f16tc = (!std::getenv("QWEN4_QSA_VERIFY_F16TC") || atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
+            bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 64 && !is_multi_slot && (cur_kv_base == 0 || kv_pt_arg != nullptr));
+            int n_splits = use_f16tc_gqa ? 1 : ((is_verify || B == 1) ? 16 : 1);
+            if (use_f16tc_gqa) {
                 if (kv_mode == 0) {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
@@ -3137,7 +3150,7 @@ struct Qwen4IQEngine {
                         d_lamq_xr_dn, d_topk_ids + t0 * 8, active_ptrs,
                         d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y, 1);
                 } else {
-                    const int max_g = std::min(256, cb * 8);
+                    const int max_g = (cb <= 128) ? std::min(256, cb * 8) : std::min(512, 256 + (cb * 8) / 128);
                     if (!(lamq_pre_done && t0 == 0 && B <= LAMQ_CHUNK_B)) {
                         k_lamq_group_slots<<<1, 256, 0, stream>>>(
                             d_topk_ids + t0 * 8, cb * 8,
@@ -3493,7 +3506,7 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
                 CUDA_CHECK(cudaGraphLaunch(g_mb_moe_cache[B][l], stream));
             } else {
-                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && exact_path && B <= 128 && vram_experts < total_experts && exp_direct_fd >= 0);
+                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && !stage_this_layer && B <= LAMQ_CHUNK_B && vram_experts < total_experts && exp_direct_fd >= 0);
                 do_cpu_cold = (!use_lamq && use_cpu_cold_moe && !in_graph_capture && exact_path && B <= 16
                                && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
                 run_layer_pre_canonical(l, B, is_verify, use_sparse, exact_path, need_dense_q8,
