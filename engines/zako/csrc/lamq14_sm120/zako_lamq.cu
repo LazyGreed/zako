@@ -259,7 +259,7 @@ struct EngineCache {
 
         size_t kv_bytes = (size_t)2 * max_seq * 256;
         size_t sc_bytes = (size_t)2 * max_seq * 8 * 2;
-        kv_in_vram = (max_seq <= 131072);
+        kv_in_vram = (max_seq <= 262144);
         for (int fi = 0; fi < 10; ++fi) {
             if (kv_in_vram) {
                 k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_bytes);
@@ -607,7 +607,7 @@ public:
         CUDA_CHECK(cudaMalloc(&d_bf16_d2, 4096 * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaHostAlloc(&h_swap_c, 32 * 1024 * 1024, cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_swap_s, 131072, cudaHostAllocDefault));
-        pf_chunk = (!spec_enabled && max_seq > 8192) ? 4096 : ((max_seq > 8192) ? 1024 : ((max_seq > 4096) ? 512 : 128));
+        pf_chunk = (!spec_enabled && max_seq > 8192) ? 4096 : ((max_seq >= 262144) ? 512 : ((max_seq > 8192) ? 1024 : ((max_seq > 4096) ? 512 : 128)));
         CUDA_CHECK(cudaMalloc(&d_moe_tasks, (size_t)pf_chunk * K_TOP * sizeof(MoEGroupTask)));
         CUDA_CHECK(cudaMalloc(&d_moe_sorted_tk, (size_t)pf_chunk * K_TOP * sizeof(int)));
         CUDA_CHECK(cudaHostAlloc(&h_topk_pin, (size_t)pf_chunk * K_TOP * sizeof(int), cudaHostAllocDefault));
@@ -705,9 +705,8 @@ public:
         d_inj        = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * C * 2);
         d_mix_w      = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * 256 * 2);
         d_sub_out    = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
-        d_f32_a      = (float*)gpu_alloc_zero((size_t)pf_chunk * CH * 4);
-        d_f32_b      = (float*)gpu_alloc_zero((size_t)pf_chunk * CH * 4);
-        d_f32_c      = (float*)gpu_alloc_zero((size_t)pf_chunk * 4096 * 4);
+        d_f32_a      = (float*)gpu_alloc_zero(std::max((size_t)pf_chunk * H, (size_t)8 * CH) * 4);
+        d_f32_c      = (float*)gpu_alloc_zero((size_t)pf_chunk * H * 4);
         d_bf16_a     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
         d_bf16_b     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
         d_bf16_c     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * 4096 * 2);
@@ -717,10 +716,11 @@ public:
         d_topk_idx   = (int*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * 4);
         d_topk_w     = (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * 4);
         d_sh_gate    = (float*)gpu_alloc_zero((size_t)pf_chunk * 4);
-        d_moe_mid_rot= (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * I_MOE * 4);
         d_moe_dn     = (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * H * 4);
         d_moe_dn_rot = (float*)gpu_alloc_zero((size_t)pf_chunk * K_TOP * H * 4);
         d_moe_gu     = d_moe_dn_rot; // Non-overlapping lifetime (GU dies before DN RHT writes dn_rot)
+        d_f32_b      = d_moe_dn;     // Non-overlapping lifetime (HC/router die before MoE GU/DN)
+        d_moe_mid_rot= reinterpret_cast<float*>(d_bf16_b); // Exact same byte size (pf_chunk*8*512*4 == pf_chunk*8192*2), disjoint from MoE
 
         d_qsa_scores = (float*)gpu_alloc_zero((size_t)MAX_CHUNK * cache.max_groups * 4);
         d_qsa_top_g  = (int*)gpu_alloc_zero((size_t)MAX_CHUNK * 512 * 4);
