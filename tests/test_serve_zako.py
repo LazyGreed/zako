@@ -1,0 +1,597 @@
+import http.client
+import json
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engines" / "zako" / "tools"))
+import serve_zako as srv
+
+
+class FakeTokenizer:
+    """Deterministic minimal tokenizer for HTTP/SSE integration tests."""
+
+    SPECIALS = {
+        "<|im_end|>": srv.STOP_TOKEN_IM_END,
+        "<|endoftext|>": srv.STOP_TOKEN_EOS,
+        "<think>": srv.TOK_THINK_START,
+        "</think>": srv.TOK_THINK_END,
+        "<tool_call>": srv.TOK_TOOL_CALL_START,
+        "</tool_call>": srv.TOK_TOOL_CALL_END,
+    }
+    ID_TO_STR = {
+        10: "Hello",
+        11: " ",
+        12: "world",
+        13: "!",
+        14: "ST",
+        15: "OP",
+        16: "AFTER",
+        17: "CUT",
+        18: "REQ1",
+        19: "REQ2",
+        20: "A",
+        21: "B",
+        22: "C",
+    }
+
+    def convert_tokens_to_ids(self, tok_str: str) -> int:
+        return self.SPECIALS.get(tok_str, -1)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+        if not text:
+            return []
+        # 1 token per word (plus deterministic marker for specific words)
+        words = text.split()
+        out: List[int] = []
+        for w in words:
+            if w == "REQ1":
+                out.append(18)
+            elif w == "REQ2":
+                out.append(19)
+            elif w == "STOPTEST":
+                out.append(14)
+            elif w == "SLOW":
+                out.append(20)
+            else:
+                out.append(100 + (sum(ord(c) for c in w) % 50))
+        return out
+
+    def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
+        parts: List[str] = []
+        for tid in ids:
+            if tid in self.ID_TO_STR:
+                parts.append(self.ID_TO_STR[tid])
+            elif not skip_special_tokens:
+                parts.append(f"<{tid}>")
+        return "".join(parts)
+
+    def apply_chat_template(self, messages: List[Dict[str, Any]], **kwargs: Any) -> List[int]:
+        ids: List[int] = [1]
+        for m in messages:
+            content = m.get("content") or ""
+            ids.extend(self.encode(str(content)))
+        return ids
+
+
+MOCK_ENGINE_SCRIPT = r"""
+import os, sys, time
+
+log_path = os.environ.get("MOCK_GEN_LOG")
+slow_delay = float(os.environ.get("MOCK_SLOW_DELAY", "0.0"))
+token_delay = float(os.environ.get("MOCK_TOKEN_DELAY", "0.0"))
+print("READY", flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    if line == "QUIT":
+        break
+    if line.startswith("GEN "):
+        if log_path:
+            with open(log_path, "a", encoding="utf-8") as lf:
+                lf.write(line + "\n")
+        parts = line.split()
+        max_new = int(parts[2])
+        prompt_ids = [int(x) for x in parts[4].split(",") if x]
+        if slow_delay > 0:
+            time.sleep(slow_delay)
+        if 14 in prompt_ids:
+            # Multi-token stop sequence test: "Hello ST OP AFTER"
+            seq = [10, 11, 14, 15, 16]
+        elif 18 in prompt_ids:
+            seq = [18, 11, 17, 11, 12]
+        elif 19 in prompt_ids:
+            seq = [19, 11, 17, 11, 13]
+        elif 20 in prompt_ids:
+            # Long slow stream for disconnect testing
+            seq = [20] * 16
+        else:
+            seq = [10, 11, 12, 13]
+        emitted = seq[:max_new]
+        for tid in emitted:
+            print(f"T {tid}", flush=True)
+            if token_delay > 0:
+                time.sleep(token_delay)
+        print(f"DONE {len(emitted)} 500.0 100.0 1.00", flush=True)
+"""
+
+
+def _start_test_server(
+    *,
+    max_queue: int = 8,
+    max_seq: Optional[int] = 64,
+    context_safety_margin: int = 4,
+    slow_delay: float = 0.0,
+    token_delay: float = 0.0,
+    log_path: Optional[str] = None,
+    sampling_preset: str = "qwen4",
+) -> Tuple[srv.ZakoHTTPServer, srv.ServerContext, threading.Thread, int]:
+    env_prefix = []
+    if slow_delay > 0:
+        env_prefix.append(f"os.environ['MOCK_SLOW_DELAY']={str(slow_delay)!r}")
+    if token_delay > 0:
+        env_prefix.append(f"os.environ['MOCK_TOKEN_DELAY']={str(token_delay)!r}")
+    if log_path:
+        env_prefix.append(f"os.environ['MOCK_GEN_LOG']={log_path!r}")
+    script = "import os\n" + "\n".join(env_prefix) + "\n" + MOCK_ENGINE_SCRIPT
+    worker = srv.EngineWorker(
+        [sys.executable, "-u", "-c", script],
+        default_mode="nospec",
+        startup_timeout_s=5.0,
+        request_timeout_s=15.0,
+    )
+    ctx = srv.ServerContext(
+        worker=worker,
+        tokenizer=FakeTokenizer(),
+        model_id="zako-test-model",
+        default_reasoning_effort="off",
+        default_max_tokens=32,
+        backend_desc="mock-zako (sm_86)",
+        sampling_preset=sampling_preset,
+        max_queue=max_queue,
+        max_seq=max_seq,
+        context_safety_margin=context_safety_margin,
+    )
+    httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx))
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    return httpd, ctx, t, port
+
+
+def _stop_test_server(httpd: srv.ZakoHTTPServer, ctx: srv.ServerContext, t: threading.Thread) -> None:
+    ctx.begin_shutdown()
+    httpd.shutdown()
+    httpd.server_close()
+    ctx.worker.stop()
+    t.join(timeout=3.0)
+
+
+def _http_json(
+    port: int,
+    method: str,
+    path: str,
+    body: Optional[Any] = None,
+    raw_body: Optional[bytes] = None,
+) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+    try:
+        headers: Dict[str, str] = {}
+        payload: Optional[bytes] = None
+        if raw_body is not None:
+            payload = raw_body
+            headers["Content-Type"] = "application/json"
+        elif body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8")
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, json.loads(data)
+    finally:
+        conn.close()
+
+
+class TestServeZakoProduction(unittest.TestCase):
+    def test_health_and_models_endpoints(self):
+        httpd, ctx, t, port = _start_test_server(max_queue=4, max_seq=128)
+        try:
+            code, _, health = _http_json(port, "GET", "/health")
+            self.assertEqual(code, 200)
+            self.assertEqual(health["status"], "ok")
+            self.assertTrue(health["ready"])
+            self.assertEqual(health["backend_status"], "ready")
+            self.assertEqual(health["active_requests"], 0)
+            self.assertEqual(health["queued_requests"], 0)
+            self.assertEqual(health["max_queue"], 4)
+            self.assertEqual(health["max_seq"], 128)
+            self.assertEqual(health["model"], "zako-test-model")
+
+            code_m, _, models = _http_json(port, "GET", "/v1/models")
+            self.assertEqual(code_m, 200)
+            self.assertEqual(models["object"], "list")
+            self.assertEqual(len(models["data"]), 1)
+            self.assertEqual(models["data"][0]["id"], "zako-test-model")
+            self.assertEqual(models["data"][0]["object"], "model")
+
+            # Stop worker -> /health reports 503 unavailable
+            ctx.worker.stop()
+            code_down, _, health_down = _http_json(port, "GET", "/health")
+            self.assertEqual(code_down, 503)
+            self.assertFalse(health_down["ready"])
+            self.assertEqual(health_down["backend_status"], "stopped")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_non_streaming_max_completion_tokens_and_stop(self):
+        httpd, ctx, t, port = _start_test_server()
+        try:
+            # max_completion_tokens alias limits output to 2 tokens ("Hello ")
+            code, _, resp = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "zako-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_completion_tokens": 2,
+                "temperature": 0.0,
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(resp["choices"][0]["message"]["content"], "Hello ")
+            self.assertEqual(resp["choices"][0]["finish_reason"], "length")
+            self.assertEqual(resp["usage"]["completion_tokens"], 2)
+            self.assertEqual(
+                resp["usage"]["total_tokens"],
+                resp["usage"]["prompt_tokens"] + resp["usage"]["completion_tokens"],
+            )
+
+            # String stop sequence
+            code2, _, resp2 = _http_json(port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": "world",
+                "temperature": 0.0,
+            })
+            self.assertEqual(code2, 200)
+            self.assertEqual(resp2["choices"][0]["message"]["content"], "Hello ")
+            self.assertEqual(resp2["choices"][0]["finish_reason"], "stop")
+
+            # List stop sequence (earliest match wins)
+            code3, _, resp3 = _http_json(port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "STOPTEST"}],
+                "stop": ["AFTER", "STOP"],
+                "temperature": 0.0,
+            })
+            self.assertEqual(code3, 200)
+            self.assertEqual(resp3["choices"][0]["message"]["content"], "Hello ")
+            self.assertEqual(resp3["choices"][0]["finish_reason"], "stop")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_streaming_sse_include_usage_and_multitoken_stop(self):
+        httpd, ctx, t, port = _start_test_server()
+        try:
+            # 1. Standard stream with stream_options.include_usage=True
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            body = json.dumps({
+                "model": "zako-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": 0.0,
+            }).encode("utf-8")
+            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            raw = resp.read().decode("utf-8")
+            conn.close()
+
+            data_lines = [ln[6:] for ln in raw.splitlines() if ln.startswith("data: ")]
+            self.assertGreaterEqual(len(data_lines), 4)
+            self.assertEqual(data_lines[-1], "[DONE]")
+            events = [json.loads(x) for x in data_lines[:-1]]
+
+            content_joined = "".join(
+                c["delta"].get("content", "")
+                for ev in events
+                for c in ev.get("choices", [])
+            )
+            self.assertEqual(content_joined, "Hello world!")
+
+            # Second-to-last event has finish_reason; last JSON event is usage chunk with choices=[]
+            self.assertEqual(events[-2]["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(events[-1]["choices"], [])
+            self.assertIn("usage", events[-1])
+            self.assertEqual(events[-1]["usage"]["completion_tokens"], 4)
+            self.assertEqual(
+                events[-1]["usage"]["total_tokens"],
+                events[-1]["usage"]["prompt_tokens"] + 4,
+            )
+
+            # 2. Multi-token stop sequence ("ST" + "OP") must NOT leak "ST"
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            body2 = json.dumps({
+                "messages": [{"role": "user", "content": "STOPTEST"}],
+                "stream": True,
+                "stop": ["STOP"],
+                "temperature": 0.0,
+            }).encode("utf-8")
+            conn2.request("POST", "/v1/chat/completions", body=body2, headers={"Content-Type": "application/json"})
+            resp2 = conn2.getresponse()
+            raw2 = resp2.read().decode("utf-8")
+            conn2.close()
+            data_lines2 = [ln[6:] for ln in raw2.splitlines() if ln.startswith("data: ")]
+            self.assertEqual(data_lines2[-1], "[DONE]")
+            events2 = [json.loads(x) for x in data_lines2[:-1]]
+            content2 = "".join(
+                c["delta"].get("content", "")
+                for ev in events2
+                for c in ev.get("choices", [])
+            )
+            self.assertEqual(content2, "Hello ")
+            self.assertEqual(events2[-1]["choices"][0]["finish_reason"], "stop")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_400_error_envelope_for_bad_and_oversized_inputs(self):
+        httpd, ctx, t, port = _start_test_server(max_seq=16, context_safety_margin=4)
+        try:
+            # Malformed JSON
+            code, _, err = _http_json(port, "POST", "/v1/chat/completions", raw_body=b"{not-json")
+            self.assertEqual(code, 400)
+            self.assertEqual(err["error"]["type"], "invalid_request_error")
+            self.assertEqual(err["error"]["code"], "invalid_json")
+            self.assertTrue(err["error"]["message"])
+
+            # Non-object JSON
+            code, _, err = _http_json(port, "POST", "/v1/chat/completions", raw_body=b"[1, 2, 3]")
+            self.assertEqual(code, 400)
+            self.assertEqual(err["error"]["code"], "invalid_json")
+
+            # Missing messages
+            code, _, err = _http_json(port, "POST", "/v1/chat/completions", {"model": "zako-test-model"})
+            self.assertEqual(code, 400)
+            self.assertEqual(err["error"]["code"], "invalid_messages")
+
+            # Invalid max_tokens
+            code, _, err = _http_json(port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": -5,
+            })
+            self.assertEqual(code, 400)
+            self.assertEqual(err["error"]["code"], "invalid_max_tokens")
+
+            # Invalid sampling
+            code, _, err = _http_json(port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "top_p": 1.5,
+            })
+            self.assertEqual(code, 400)
+            self.assertEqual(err["error"]["code"], "invalid_sampling")
+
+            # Oversized prompt (> max_seq - margin = 12) for both non-stream and stream
+            big_prompt = " ".join(f"w{i}" for i in range(15))
+            for is_stream in (False, True):
+                code, _, err = _http_json(port, "POST", "/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": big_prompt}],
+                    "stream": is_stream,
+                })
+                self.assertEqual(code, 400)
+                self.assertEqual(err["error"]["type"], "invalid_request_error")
+                self.assertEqual(err["error"]["code"], "context_length_exceeded")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_backpressure_429_when_queue_saturated(self):
+        httpd, ctx, t, port = _start_test_server(max_queue=1, slow_delay=0.35)
+        try:
+            results: Dict[str, Tuple[int, Dict[str, str], Dict[str, Any]]] = {}
+
+            def run_req(name: str) -> None:
+                results[name] = _http_json(port, "POST", "/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "temperature": 0.0,
+                })
+
+            t1 = threading.Thread(target=run_req, args=("r1",))
+            t2 = threading.Thread(target=run_req, args=("r2",))
+            t1.start()
+            time.sleep(0.05)  # r1 is active
+            t2.start()
+            time.sleep(0.05)  # r2 is queued (queue full: 1/1)
+
+            # Check /health shows active=1, queued=1
+            h_code, _, health = _http_json(port, "GET", "/health")
+            self.assertEqual(h_code, 200)
+            self.assertEqual(health["active_requests"], 1)
+            self.assertEqual(health["queued_requests"], 1)
+
+            # 3rd request must be rejected immediately with 429
+            t0 = time.monotonic()
+            c3, h3, b3 = _http_json(port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.0,
+            })
+            dt3 = time.monotonic() - t0
+            self.assertEqual(c3, 429)
+            self.assertLess(dt3, 0.25)
+            self.assertEqual(h3.get("retry-after"), "1")
+            self.assertEqual(b3["error"]["type"], "rate_limit_error")
+            self.assertEqual(b3["error"]["code"], "server_overloaded")
+
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            self.assertEqual(results["r1"][0], 200)
+            self.assertEqual(results["r2"][0], 200)
+
+            # Queue drained back to 0
+            _, _, health_after = _http_json(port, "GET", "/health")
+            self.assertEqual(health_after["active_requests"], 0)
+            self.assertEqual(health_after["queued_requests"], 0)
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_client_disconnect_mid_stream_does_not_desync_or_wedge(self):
+        httpd, ctx, t, port = _start_test_server(token_delay=0.02)
+        try:
+            # Open raw TCP socket, start streaming slow 16-token response, read first chunk, hard-close socket
+            s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            payload = json.dumps({
+                "messages": [{"role": "user", "content": "SLOW"}],
+                "stream": True,
+                "temperature": 0.0,
+            }).encode("utf-8")
+            req = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8") + payload
+            s.sendall(req)
+            chunk = s.recv(4096)
+            self.assertIn(b"200 OK", chunk)
+            s.close()
+
+            # Immediately issue a clean follow-up request: must NOT get any "A" tokens from SLOW turn!
+            code, _, resp = _http_json(port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.0,
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(resp["choices"][0]["message"]["content"], "Hello world!")
+            self.assertTrue(ctx.worker.is_ready())
+
+            _, _, health = _http_json(port, "GET", "/health")
+            self.assertEqual(health["active_requests"], 0)
+            self.assertEqual(health["queued_requests"], 0)
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_session_isolation_keepalive_and_concurrent(self):
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            log_path = tf.name
+        httpd, ctx, t, port = _start_test_server(max_queue=8, log_path=log_path)
+        try:
+            # Sequential requests over the SAME HTTP/1.1 keep-alive connection
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            try:
+                # Req 1: custom sampling + seed + stop="CUT"
+                b1 = json.dumps({
+                    "messages": [{"role": "user", "content": "REQ1"}],
+                    "temperature": 0.8,
+                    "top_p": 0.5,
+                    "seed": 12345,
+                    "stop": "CUT",
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=b1, headers={"Content-Type": "application/json"})
+                r1 = conn.getresponse()
+                d1 = json.loads(r1.read().decode("utf-8"))
+                self.assertEqual(r1.status, 200)
+                self.assertEqual(d1["choices"][0]["message"]["content"], "REQ1 ")
+
+                # Req 2: no stop, no seed, default sampling -> must NOT inherit stop="CUT" or seed=12345
+                b2 = json.dumps({
+                    "messages": [{"role": "user", "content": "REQ2"}],
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=b2, headers={"Content-Type": "application/json"})
+                r2 = conn.getresponse()
+                d2 = json.loads(r2.read().decode("utf-8"))
+                self.assertEqual(r2.status, 200)
+                self.assertEqual(d2["choices"][0]["message"]["content"], "REQ2 CUT !")
+
+                # Req 3: greedy temperature=0.0 -> must NOT inherit top_p=0.5 or seed=12345
+                b3 = json.dumps({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "temperature": 0.0,
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=b3, headers={"Content-Type": "application/json"})
+                r3 = conn.getresponse()
+                d3 = json.loads(r3.read().decode("utf-8"))
+                self.assertEqual(r3.status, 200)
+                self.assertEqual(d3["choices"][0]["message"]["content"], "Hello world!")
+            finally:
+                conn.close()
+
+            gen_lines = Path(log_path).read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(gen_lines), 3)
+            self.assertIn("temp=0.8", gen_lines[0])
+            self.assertIn("top_p=0.5", gen_lines[0])
+            self.assertIn("seed=12345", gen_lines[0])
+
+            # Req 2 must NOT have seed=12345 or top_p=0.5
+            self.assertNotIn("seed=", gen_lines[1])
+            self.assertNotIn("top_p=0.5", gen_lines[1])
+
+            # Req 3 greedy must NOT have temp=, top_p=, or seed=
+            self.assertNotIn("temp=", gen_lines[2])
+            self.assertNotIn("top_p=", gen_lines[2])
+            self.assertNotIn("seed=", gen_lines[2])
+
+            # Concurrent requests with distinct stop/content stay isolated
+            conc_out: Dict[int, str] = {}
+            def worker_fn(idx: int) -> None:
+                if idx % 2 == 0:
+                    c, _, d = _http_json(port, "POST", "/v1/chat/completions", {
+                        "messages": [{"role": "user", "content": "REQ1"}],
+                        "stop": ["CUT"],
+                        "seed": 100 + idx,
+                    })
+                else:
+                    c, _, d = _http_json(port, "POST", "/v1/chat/completions", {
+                        "messages": [{"role": "user", "content": "REQ2"}],
+                        "temperature": 0.0,
+                    })
+                self.assertEqual(c, 200)
+                conc_out[idx] = d["choices"][0]["message"]["content"]
+
+            threads = [threading.Thread(target=worker_fn, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10.0)
+            self.assertEqual(conc_out[0], "REQ1 ")
+            self.assertEqual(conc_out[1], "REQ2 CUT !")
+            self.assertEqual(conc_out[2], "REQ1 ")
+            self.assertEqual(conc_out[3], "REQ2 CUT !")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+            Path(log_path).unlink(missing_ok=True)
+
+    def test_early_generator_close_drains_engine_pipe(self):
+        script = (
+            "import sys\n"
+            "print('READY', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    if line.startswith('QUIT'): break\n"
+            "    if line.startswith('GEN '):\n"
+            "        p = line.split()[4]\n"
+            "        if p == '1':\n"
+            "            for i in range(5): print(f'T {10 + i}', flush=True)\n"
+            "            print('DONE 5 100 50 1.0', flush=True)\n"
+            "        else:\n"
+            "            print('T 99', flush=True)\n"
+            "            print('DONE 1 100 50 1.0', flush=True)\n"
+        )
+        w = srv.EngineWorker([sys.executable, "-u", "-c", script], startup_timeout_s=3.0, request_timeout_s=5.0)
+        try:
+            gen = w.stream_tokens([1], 5, [])
+            first = next(gen)
+            self.assertEqual(first, ("tokens", [10]))
+            gen.close()  # Abandon mid-turn without reading remaining 4 tokens + DONE
+
+            # Next turn must receive ONLY [99] (zero bleed from turn 1)
+            evs = list(w.stream_tokens([2], 5, []))
+            toks = [tid for ev, pay in evs if ev == "tokens" for tid in pay]
+            self.assertEqual(toks, [99])
+            self.assertTrue(w.is_ready())
+        finally:
+            w.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

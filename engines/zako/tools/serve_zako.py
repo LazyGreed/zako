@@ -622,6 +622,18 @@ class EngineWorker:
         if rt is not None and rt.is_alive() and rt is not threading.current_thread():
             rt.join(timeout=2.0)
 
+    def is_ready(self) -> bool:
+        proc = self.proc
+        return proc is not None and proc.poll() is None and not self._stop_ev.is_set()
+
+    def backend_status(self) -> str:
+        proc = self.proc
+        if proc is None:
+            return "stopped"
+        if proc.poll() is None:
+            return "ready"
+        return "crashed"
+
     def stream_tokens(
         self,
         prompt_ids: List[int],
@@ -714,37 +726,63 @@ class EngineWorker:
                 self.proc.stdin.flush()
 
             stdout_fd = self.proc.stdout.fileno()
-            while True:
-                try:
-                    line = self._read_line_fd(stdout_fd, deadline, cancel_event)
-                except TimeoutError:
-                    self.stop()
-                    raise TimeoutError("Single-user generation exceeded deadline; worker restarted")
-                if line is None:
-                    self.stop()
-                    return
-                if line == "":
-                    rc = self.proc.wait()
-                    self.proc = None
-                    raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
-                s = line.strip()
-                if not s:
-                    continue
-                if s.startswith("T "):
-                    ids = [int(x) for x in s[2:].split(",") if x]
-                    yield ("tokens", ids)
-                elif s.startswith("DONE "):
-                    parts = s.split()
-                    stats = {
-                        "completion_tokens": int(parts[1]) if len(parts) > 1 else 0,
-                        "prefill_tps": float(parts[2]) if len(parts) > 2 else 0.0,
-                        "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
-                        "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
-                    }
-                    yield ("done", stats)
-                    return
-                elif s.startswith("ERR "):
-                    raise ValueError(s[4:])
+            turn_finished = False
+            try:
+                while True:
+                    try:
+                        line = self._read_line_fd(stdout_fd, deadline, cancel_event)
+                    except TimeoutError:
+                        turn_finished = True
+                        self.stop()
+                        raise TimeoutError("Single-user generation exceeded deadline; worker restarted")
+                    if line is None:
+                        turn_finished = True
+                        self.stop()
+                        return
+                    if line == "":
+                        turn_finished = True
+                        rc = self.proc.wait()
+                        self.proc = None
+                        raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if s.startswith("T "):
+                        ids = [int(x) for x in s[2:].split(",") if x]
+                        yield ("tokens", ids)
+                    elif s.startswith("DONE "):
+                        turn_finished = True
+                        parts = s.split()
+                        stats = {
+                            "completion_tokens": int(parts[1]) if len(parts) > 1 else 0,
+                            "prefill_tps": float(parts[2]) if len(parts) > 2 else 0.0,
+                            "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
+                            "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
+                        }
+                        yield ("done", stats)
+                        return
+                    elif s.startswith("ERR "):
+                        turn_finished = True
+                        raise ValueError(s[4:])
+            finally:
+                # If caller exited early (e.g. client disconnect / GeneratorExit), drain remaining
+                # engine output up to DONE/ERR before releasing self.lock so --serve-stdin stays synced.
+                if not turn_finished and self.proc is not None and self.proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        self.stop()
+                    else:
+                        drain_deadline = min(deadline, time.monotonic() + 30.0)
+                        try:
+                            while True:
+                                dline = self._read_line_fd(stdout_fd, drain_deadline, None)
+                                if not dline:
+                                    self.stop()
+                                    break
+                                ds = dline.strip()
+                                if ds.startswith("DONE ") or ds.startswith("ERR "):
+                                    break
+                        except Exception:
+                            self.stop()
 
 
 QWEN4_THINKING_SAMPLING: Dict[str, Any] = {
@@ -784,6 +822,79 @@ EFFORT_ALIASES: Dict[str, str] = {
 }
 
 
+CONTEXT_SAFETY_MARGIN = 16
+
+
+class ServerOverloadedError(RuntimeError):
+    """Raised when the bounded request queue is saturated (HTTP 429)."""
+
+
+class ServiceUnavailableError(RuntimeError):
+    """Raised when the server or engine is shutting down or unavailable (HTTP 503)."""
+
+
+class _StopStringFilter:
+    """Per-request streaming stop-sequence filter holding back at most (max_stop_len - 1) chars."""
+
+    def __init__(self, stop_strings: List[str]):
+        self.stops = [s for s in stop_strings if s]
+        self.max_hold = max((len(s) for s in self.stops), default=0) - 1
+        self.buf = ""
+        self.triggered = False
+
+    def push(self, piece: str) -> str:
+        if self.triggered or not piece:
+            return ""
+        if not self.stops:
+            return piece
+        self.buf += piece
+        cut_at: Optional[int] = None
+        for ss in self.stops:
+            pos = self.buf.find(ss)
+            if pos != -1 and (cut_at is None or pos < cut_at):
+                cut_at = pos
+        if cut_at is not None:
+            out = self.buf[:cut_at]
+            self.buf = ""
+            self.triggered = True
+            return out
+        if self.max_hold <= 0:
+            out = self.buf
+            self.buf = ""
+            return out
+        if len(self.buf) > self.max_hold:
+            emit_len = len(self.buf) - self.max_hold
+            out = self.buf[:emit_len]
+            self.buf = self.buf[emit_len:]
+            return out
+        return ""
+
+    def flush(self) -> str:
+        if self.triggered or not self.buf:
+            self.buf = ""
+            return ""
+        out = self.buf
+        self.buf = ""
+        return out
+
+
+class ZakoHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _extract_max_seq_from_cmd(cmd: List[str]) -> Optional[int]:
+    for i, tok in enumerate(cmd):
+        if tok == "--max-seq" and i + 1 < len(cmd):
+            try:
+                val = int(cmd[i + 1])
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return None
+
+
 class ServerContext:
     def __init__(
         self,
@@ -795,6 +906,9 @@ class ServerContext:
         backend_desc: str,
         default_sampling: Optional[Dict[str, Any]] = None,
         sampling_preset: str = "qwen4",
+        max_queue: int = 16,
+        max_seq: Optional[int] = None,
+        context_safety_margin: int = CONTEXT_SAFETY_MARGIN,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -806,6 +920,19 @@ class ServerContext:
         self.default_sampling: Dict[str, Any] = {
             k: v for k, v in (default_sampling or {}).items() if v is not None
         }
+        self.max_queue = max(0, int(max_queue))
+        self.max_concurrent = (
+            max(1, int(getattr(worker, "max_inflight", 1)))
+            if getattr(worker, "batch_mode", False)
+            else 1
+        )
+        self.max_seq = int(max_seq) if max_seq is not None and int(max_seq) > 0 else None
+        self.context_safety_margin = max(0, int(context_safety_margin))
+        self._req_lock = threading.Lock()
+        self._req_cond = threading.Condition(self._req_lock)
+        self._active_requests = 0
+        self._queued_requests = 0
+        self._shutting_down = False
 
         # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
         def tok_id(tok_str: str, fallback: int) -> int:
@@ -820,6 +947,104 @@ class ServerContext:
         self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
         self.stop_ids = sorted({self.id_im_end, self.id_eos})
 
+    def acquire_slot(self, timeout_s: Optional[float] = None) -> None:
+        with self._req_cond:
+            if self._shutting_down:
+                raise ServiceUnavailableError("Server is shutting down")
+            if self._active_requests < self.max_concurrent:
+                self._active_requests += 1
+                return
+            if self._queued_requests >= self.max_queue:
+                raise ServerOverloadedError(
+                    f"Server overloaded: {self._active_requests} active, "
+                    f"{self._queued_requests}/{self.max_queue} queued requests"
+                )
+            self._queued_requests += 1
+            try:
+                deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
+                while self._active_requests >= self.max_concurrent:
+                    if self._shutting_down:
+                        raise ServiceUnavailableError("Server is shutting down")
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise ServerOverloadedError("Request timed out waiting in queue")
+                        self._req_cond.wait(timeout=rem)
+                    else:
+                        self._req_cond.wait(timeout=0.5)
+                self._active_requests += 1
+            finally:
+                self._queued_requests -= 1
+
+    def release_slot(self) -> None:
+        with self._req_cond:
+            if self._active_requests > 0:
+                self._active_requests -= 1
+            self._req_cond.notify()
+
+    def begin_shutdown(self) -> None:
+        with self._req_cond:
+            self._shutting_down = True
+            self._req_cond.notify_all()
+
+    def queue_stats(self) -> Dict[str, int]:
+        with self._req_lock:
+            return {
+                "active_requests": self._active_requests,
+                "queued_requests": self._queued_requests,
+                "max_concurrent": self.max_concurrent,
+                "max_queue": self.max_queue,
+            }
+
+    def health_snapshot(self) -> Tuple[int, Dict[str, Any]]:
+        worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
+        backend_status = (
+            self.worker.backend_status()
+            if hasattr(self.worker, "backend_status")
+            else ("ready" if worker_ready else "stopped")
+        )
+        ready = bool(worker_ready) and not self._shutting_down
+        payload: Dict[str, Any] = {
+            "status": "ok" if ready else "unavailable",
+            "ready": ready,
+            "model": self.model_id,
+            "backend": self.backend_desc,
+            "backend_status": "shutting_down" if self._shutting_down else backend_status,
+            **self.queue_stats(),
+            "max_seq": self.max_seq,
+        }
+        return (200 if ready else 503), payload
+
+    def validate_prompt_bounds(self, prompt_len: int, max_tokens: int) -> int:
+        if prompt_len <= 0:
+            raise ValueError("Prompt encoded to zero tokens")
+        if self.max_seq is None:
+            return max_tokens
+        margin = self.context_safety_margin if self.max_seq > self.context_safety_margin else 0
+        prompt_limit = self.max_seq - margin
+        if prompt_len >= prompt_limit:
+            raise ValueError(
+                f"Prompt length ({prompt_len} tokens) exceeds maximum context length "
+                f"({prompt_limit} usable of max_seq={self.max_seq})"
+            )
+        avail = max(1, prompt_limit - prompt_len)
+        return min(max_tokens, avail)
+
+    @staticmethod
+    def _parse_float(val: Any, name: str) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"`{name}` must be a number")
+        f = float(val)
+        if f != f or f in (float("inf"), float("-inf")):
+            raise ValueError(f"`{name}` must be finite")
+        return f
+
+    @staticmethod
+    def _parse_int(val: Any, name: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"`{name}` must be an integer")
+        return int(val)
+
     def resolve_sampling(self, body: Dict[str, Any], is_thinking: bool = True) -> Dict[str, Any]:
         if self.sampling_preset == "qwen4":
             base = dict(QWEN4_THINKING_SAMPLING if is_thinking else QWEN4_NON_THINKING_SAMPLING)
@@ -827,23 +1052,36 @@ class ServerContext:
             base = dict(GREEDY_SAMPLING)
         base.update(self.default_sampling)
         has_temp = ("temperature" in body and body["temperature"] is not None)
-        temp = float(body["temperature"]) if has_temp else float(base["temperature"])
+        temp = self._parse_float(body["temperature"], "temperature") if has_temp else float(base["temperature"])
         if temp < 0.0:
-            temp = 0.0
+            raise ValueError("`temperature` must be >= 0")
+        raw_seed = body.get("seed")
+        seed = self._parse_int(raw_seed, "seed") if raw_seed is not None else None
         # Explicit temperature=0 with no explicit penalties preserves exact 0-DIFF greedy contract
         explicit_penalties = any(
             body.get(k) is not None for k in ("presence_penalty", "frequency_penalty", "repetition_penalty")
         )
         if has_temp and temp == 0.0 and not explicit_penalties:
-            return dict(GREEDY_SAMPLING, seed=body.get("seed"))
+            return dict(GREEDY_SAMPLING, seed=seed)
+        top_p = self._parse_float(body["top_p"], "top_p") if body.get("top_p") is not None else float(base["top_p"])
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError("`top_p` must be in (0, 1]")
+        top_k = self._parse_int(body["top_k"], "top_k") if body.get("top_k") is not None else int(base["top_k"])
+        if top_k < 0:
+            raise ValueError("`top_k` must be >= 0")
+        pres = self._parse_float(body["presence_penalty"], "presence_penalty") if body.get("presence_penalty") is not None else float(base["presence_penalty"])
+        freq = self._parse_float(body["frequency_penalty"], "frequency_penalty") if body.get("frequency_penalty") is not None else float(base["frequency_penalty"])
+        rep = self._parse_float(body["repetition_penalty"], "repetition_penalty") if body.get("repetition_penalty") is not None else float(base["repetition_penalty"])
+        if rep <= 0.0:
+            raise ValueError("`repetition_penalty` must be > 0")
         return {
             "temperature": temp,
-            "top_p": float(body["top_p"]) if body.get("top_p") is not None else float(base["top_p"]),
-            "top_k": int(body["top_k"]) if body.get("top_k") is not None else int(base["top_k"]),
-            "presence_penalty": float(body["presence_penalty"]) if body.get("presence_penalty") is not None else float(base["presence_penalty"]),
-            "frequency_penalty": float(body["frequency_penalty"]) if body.get("frequency_penalty") is not None else float(base["frequency_penalty"]),
-            "repetition_penalty": float(body["repetition_penalty"]) if body.get("repetition_penalty") is not None else float(base["repetition_penalty"]),
-            "seed": body.get("seed"),
+            "top_p": top_p,
+            "top_k": top_k,
+            "presence_penalty": pres,
+            "frequency_penalty": freq,
+            "repetition_penalty": rep,
+            "seed": seed,
         }
 
     def resolve_thinking_config(self, body: Dict[str, Any]) -> Tuple[Optional[str], Optional[bool], Optional[bool]]:
@@ -977,6 +1215,160 @@ class LightweightQwen4Tokenizer:
         return self._tok.encode(rendered, add_special_tokens=False).ids
 
 
+class PurePythonQwen4Tokenizer:
+    """Zero-dependency pure-Python ByteLevel BPE + Jinja2 fallback when neither `tokenizers` nor `transformers` is installed."""
+
+    def __init__(self, tok_dir: Path):
+        import jinja2
+
+        data = json.loads((tok_dir / "tokenizer.json").read_text(encoding="utf-8"))
+        self.vocab: Dict[str, int] = dict(data["model"]["vocab"])
+        self.added: Dict[str, int] = {}
+        for at in data.get("added_tokens", []):
+            self.vocab[at["content"]] = int(at["id"])
+            self.added[at["content"]] = int(at["id"])
+        self.id_to_tok: Dict[int, str] = {v: k for k, v in self.vocab.items()}
+        self.merges: Dict[Tuple[str, str], int] = {}
+        for rank, m in enumerate(data["model"]["merges"]):
+            if isinstance(m, str):
+                a, b = m.split(" ", 1)
+            else:
+                a, b = m[0], m[1]
+            self.merges[(a, b)] = rank
+        bs = (
+            list(range(ord("!"), ord("~") + 1))
+            + list(range(ord("¡"), ord("¬") + 1))
+            + list(range(ord("®"), ord("ÿ") + 1))
+        )
+        cs = bs[:]
+        n = 0
+        for b in range(256):
+            if b not in bs:
+                bs.append(b)
+                cs.append(256 + n)
+                n += 1
+        self._b2u: Dict[int, str] = {b: chr(c) for b, c in zip(bs, cs)}
+        self._u2b: Dict[str, int] = {v: k for k, v in self._b2u.items()}
+        self._bpe_cache: Dict[str, List[str]] = {}
+        specials = sorted(self.added.keys(), key=len, reverse=True)
+        self._spec_re = re.compile("(" + "|".join(re.escape(s) for s in specials) + ")") if specials else None
+        self._pat = re.compile(r"""'s|'t|'re|'ve|'m|'ll|'d| ?[A-Za-z]+| ?[0-9]| ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+""")
+
+        tpl_text = (tok_dir / "chat_template.jinja").read_text(encoding="utf-8")
+        tpl_text = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tpl_text)
+        env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False, keep_trailing_newline=True)
+        env.filters["tojson"] = lambda v: json.dumps(v, ensure_ascii=False)
+        env.filters["items"] = lambda d: d.items()
+        def _raise(msg: str):
+            raise ValueError(msg)
+        env.globals["raise_exception"] = _raise
+        self._tpl = env.from_string(tpl_text)
+
+    def _bpe(self, token: str) -> List[str]:
+        cached = self._bpe_cache.get(token)
+        if cached is not None:
+            return cached
+        word = list(token)
+        while len(word) > 1:
+            best_pair = None
+            best_rank = 10**18
+            for i in range(len(word) - 1):
+                pair = (word[i], word[i + 1])
+                r = self.merges.get(pair)
+                if r is not None and r < best_rank:
+                    best_rank = r
+                    best_pair = pair
+            if best_pair is None:
+                break
+            a, b = best_pair
+            new_word: List[str] = []
+            i = 0
+            while i < len(word):
+                if i < len(word) - 1 and word[i] == a and word[i + 1] == b:
+                    new_word.append(a + b)
+                    i += 2
+                else:
+                    new_word.append(word[i])
+                    i += 1
+            word = new_word
+        self._bpe_cache[token] = word
+        return word
+
+    def convert_tokens_to_ids(self, tok_str: str) -> int:
+        return int(self.vocab.get(tok_str, -1))
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+        ids: List[int] = []
+        parts = self._spec_re.split(text) if self._spec_re else [text]
+        for part in parts:
+            if not part:
+                continue
+            if part in self.added:
+                ids.append(self.added[part])
+                continue
+            for m in self._pat.findall(part):
+                enc = "".join(self._b2u[b] for b in m.encode("utf-8"))
+                for piece in self._bpe(enc):
+                    tid = self.vocab.get(piece)
+                    if tid is not None:
+                        ids.append(tid)
+        return ids
+
+    def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
+        out_parts: List[str] = []
+        byte_buf = bytearray()
+        for tid in ids:
+            tok = self.id_to_tok.get(int(tid))
+            if tok is None:
+                continue
+            if tok in self.added:
+                if byte_buf:
+                    out_parts.append(byte_buf.decode("utf-8", errors="replace"))
+                    byte_buf.clear()
+                if not skip_special_tokens:
+                    out_parts.append(tok)
+                continue
+            for ch in tok:
+                b = self._u2b.get(ch)
+                if b is not None:
+                    byte_buf.append(b)
+                else:
+                    if byte_buf:
+                        out_parts.append(byte_buf.decode("utf-8", errors="replace"))
+                        byte_buf.clear()
+                    out_parts.append(ch)
+        if byte_buf:
+            out_parts.append(byte_buf.decode("utf-8", errors="replace"))
+        return "".join(out_parts)
+
+    def apply_chat_template(
+        self,
+        messages: List[Dict[str, Any]],
+        tokenize: bool = True,
+        add_generation_prompt: bool = True,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        enable_thinking: Optional[bool] = None,
+        reasoning_effort: Optional[str] = None,
+        preserve_thinking: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> Any:
+        tpl_vars: Dict[str, Any] = {
+            "messages": messages,
+            "add_generation_prompt": add_generation_prompt,
+            "tools": tools,
+            "enable_thinking": enable_thinking,
+            "reasoning_effort": reasoning_effort,
+            "preserve_thinking": preserve_thinking,
+            "bos_token": "",
+            "eos_token": "<|im_end|>",
+        }
+        tpl_vars.update(kwargs)
+        rendered = self._tpl.render(**tpl_vars)
+        if not tokenize:
+            return rendered
+        return self.encode(rendered, add_special_tokens=False)
+
+
 def load_qwen4_tokenizer(tok_dir: Path) -> Any:
     # Prefer LightweightQwen4Tokenizer (~135 MiB RSS vs ~930 MiB for transformers+torch)
     # so host RAM stays strictly < 10 GiB while maximizing engine DDR5 expert residency.
@@ -985,8 +1377,13 @@ def load_qwen4_tokenizer(tok_dir: Path) -> Any:
             return LightweightQwen4Tokenizer(tok_dir)
         except Exception:
             pass
-    from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
+    try:
+        from transformers import AutoTokenizer
+        return AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
+    except Exception:
+        if (tok_dir / "tokenizer.json").exists():
+            return PurePythonQwen4Tokenizer(tok_dir)
+        raise
 
 
 def make_handler(ctx: ServerContext):
@@ -1001,14 +1398,48 @@ def make_handler(ctx: ServerContext):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
 
-        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+        def _send_json(
+            self,
+            code: int,
+            payload: Dict[str, Any],
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> bool:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self._send_cors()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return False
+
+        def _send_error(
+            self,
+            status_code: int,
+            message: str,
+            err_type: str = "invalid_request_error",
+            code: Optional[str] = None,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> bool:
+            return self._send_json(
+                status_code,
+                {
+                    "error": {
+                        "message": message,
+                        "type": err_type,
+                        "param": None,
+                        "code": code,
+                    }
+                },
+                extra_headers=extra_headers,
+            )
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
@@ -1017,79 +1448,133 @@ def make_handler(ctx: ServerContext):
             self.end_headers()
 
         def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
-            if path in ("/", "/index.html"):
-                ui_path = Path(__file__).resolve().parent / "chat_ui.html"
-                if ui_path.exists():
-                    raw = ui_path.read_bytes()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+            try:
+                path = self.path.split("?", 1)[0]
+                if path in ("/", "/index.html"):
+                    ui_path = Path(__file__).resolve().parent / "chat_ui.html"
+                    if ui_path.exists():
+                        raw = ui_path.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                if path in ("/health", "/v1/health"):
+                    status_code, snap = ctx.health_snapshot()
+                    self._send_json(status_code, snap)
                     return
-            if path in ("/health", "/v1/health"):
-                self._send_json(200, {
-                    "status": "ok",
-                    "model": ctx.model_id,
-                    "backend": ctx.backend_desc,
-                })
-                return
-            if path in ("/v1/models", "/models"):
-                now = int(time.time())
-                self._send_json(200, {
-                    "object": "list",
-                    "data": [
-                        {
-                            "id": ctx.model_id,
-                            "object": "model",
-                            "created": now,
-                            "owned_by": "qwen4_fast",
-                        },
-                    ],
-                })
-                return
-            self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
+                if path in ("/v1/models", "/models"):
+                    now = int(time.time())
+                    self._send_json(200, {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": ctx.model_id,
+                                "object": "model",
+                                "created": now,
+                                "owned_by": "zako",
+                            },
+                        ],
+                    })
+                    return
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except Exception as e:
+                sys.stderr.write(f"[error] GET failed: {e}\n")
+                self._send_error(500, str(e), "server_error", "internal_error")
+
+        @staticmethod
+        def _parse_max_tokens(body: Dict[str, Any]) -> int:
+            raw = None
+            field_name = "max_tokens"
+            if "max_completion_tokens" in body and body["max_completion_tokens"] is not None:
+                raw = body["max_completion_tokens"]
+                field_name = "max_completion_tokens"
+            elif "max_tokens" in body and body["max_tokens"] is not None:
+                raw = body["max_tokens"]
+                field_name = "max_tokens"
+            if raw is None:
+                return max(1, min(16384, int(ctx.default_max_tokens)))
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"`{field_name}` must be a positive integer")
+            if raw < 1:
+                raise ValueError(f"`{field_name}` must be >= 1")
+            return min(16384, raw)
+
+        @staticmethod
+        def _parse_stop_strings(body: Dict[str, Any]) -> List[str]:
+            raw_stops = body.get("stop")
+            if raw_stops is None:
+                return []
+            if isinstance(raw_stops, str):
+                return [raw_stops] if raw_stops else []
+            if isinstance(raw_stops, list):
+                out: List[str] = []
+                for item in raw_stops:
+                    if not isinstance(item, str):
+                        raise ValueError("`stop` list elements must be strings")
+                    if item:
+                        out.append(item)
+                return out
+            raise ValueError("`stop` must be a string or list of strings")
 
         def do_POST(self) -> None:
+            try:
+                self._do_post_inner()
+            except Exception as e:
+                sys.stderr.write(f"[error] POST failed: {e}\n")
+                self._send_error(500, str(e), "server_error", "internal_error")
+
+        def _do_post_inner(self) -> None:
             path = self.path.split("?", 1)[0]
             is_chat = path in ("/v1/chat/completions", "/chat/completions")
             is_text = path in ("/v1/completions", "/completions")
             if not is_chat and not is_text:
-                self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
                 return
 
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
+                raw_clen = self.headers.get("Content-Length")
+                if raw_clen is None:
+                    raise ValueError("Missing Content-Length header")
+                clen = int(raw_clen)
+                if clen < 0:
+                    raise ValueError("Negative Content-Length")
                 raw_body = self.rfile.read(clen)
                 body = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object")
             except Exception as e:
-                self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
+                self._send_error(400, f"Invalid JSON body: {e}", "invalid_request_error", "invalid_json")
                 return
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
-            include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
-            max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or ctx.default_max_tokens
-            try:
-                max_tokens = max(1, min(16384, int(max_tokens)))
-            except Exception:
-                max_tokens = ctx.default_max_tokens
+            stream_opts = body.get("stream_options")
+            if stream_opts is not None and not isinstance(stream_opts, dict):
+                self._send_error(400, "`stream_options` must be an object", "invalid_request_error", "invalid_request")
+                return
+            include_usage = bool((stream_opts or {}).get("include_usage", False))
 
-            raw_stops = body.get("stop")
-            stop_strings: List[str] = []
-            if isinstance(raw_stops, str) and raw_stops:
-                stop_strings = [raw_stops]
-            elif isinstance(raw_stops, list):
-                stop_strings = [s for s in raw_stops if isinstance(s, str) and s]
+            try:
+                max_tokens = self._parse_max_tokens(body)
+            except ValueError as e:
+                self._send_error(400, str(e), "invalid_request_error", "invalid_max_tokens")
+                return
+
+            try:
+                stop_strings = self._parse_stop_strings(body)
+            except ValueError as e:
+                self._send_error(400, str(e), "invalid_request_error", "invalid_stop")
+                return
 
             created = int(time.time())
 
             if is_text:
                 try:
-                    self._req_sampling = ctx.resolve_sampling(body, is_thinking=False)
+                    req_sampling = ctx.resolve_sampling(body, is_thinking=False)
                 except Exception as e:
-                    self._send_json(400, {"error": {"message": f"Invalid sampling parameter: {e}", "type": "invalid_request_error"}})
+                    self._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
                     return
                 raw_prompt = body.get("prompt")
                 echo = bool(body.get("echo", False))
@@ -1099,7 +1584,7 @@ def make_handler(ctx: ServerContext):
                         prompt_text = raw_prompt
                         prompt_ids = ctx.tokenizer.encode(prompt_text, add_special_tokens=False)
                     elif isinstance(raw_prompt, list) and raw_prompt:
-                        if all(isinstance(x, int) for x in raw_prompt):
+                        if all(isinstance(x, int) and not isinstance(x, bool) for x in raw_prompt):
                             prompt_ids = list(raw_prompt)
                             if echo:
                                 prompt_text = ctx.tokenizer.decode(prompt_ids, skip_special_tokens=False)
@@ -1113,26 +1598,51 @@ def make_handler(ctx: ServerContext):
                     if not prompt_ids:
                         raise ValueError("`prompt` encoded to zero tokens")
                 except Exception as e:
-                    self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                    self._send_error(400, str(e), "invalid_request_error", "invalid_prompt")
+                    return
+
+                try:
+                    eff_max_tokens = ctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
+                except ValueError as e:
+                    self._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
+                    return
+
+                try:
+                    ctx.acquire_slot()
+                except ServerOverloadedError as e:
+                    self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
+                    return
+                except ServiceUnavailableError as e:
+                    self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
                     return
 
                 req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
                 prompt_tok_count = len(prompt_ids)
-                if stream:
-                    self._handle_text_stream(
-                        req_id, created, model_name, prompt_ids, prompt_tok_count,
-                        max_tokens, stop_strings, include_usage, prompt_text if echo else "",
-                    )
-                else:
-                    self._handle_text_non_stream(
-                        req_id, created, model_name, prompt_ids, prompt_tok_count,
-                        max_tokens, stop_strings, prompt_text if echo else "",
-                    )
+                try:
+                    if stream:
+                        self._handle_text_stream(
+                            req_id, created, model_name, prompt_ids, prompt_tok_count,
+                            eff_max_tokens, stop_strings, include_usage, prompt_text if echo else "",
+                            req_sampling,
+                        )
+                    else:
+                        self._handle_text_non_stream(
+                            req_id, created, model_name, prompt_ids, prompt_tok_count,
+                            eff_max_tokens, stop_strings, prompt_text if echo else "",
+                            req_sampling,
+                        )
+                finally:
+                    ctx.release_slot()
                 return
 
             messages = body.get("messages")
-            if not isinstance(messages, list) or not messages:
-                self._send_json(400, {"error": {"message": "`messages` must be a non-empty list", "type": "invalid_request_error"}})
+            if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+                self._send_error(
+                    400,
+                    "`messages` must be a non-empty list of message objects",
+                    "invalid_request_error",
+                    "invalid_messages",
+                )
                 return
 
             tools = body.get("tools")
@@ -1140,28 +1650,47 @@ def make_handler(ctx: ServerContext):
             try:
                 prompt_ids, starts_in_think = ctx.encode_chat(messages, tools, body)
             except Exception as e:
-                self._send_json(400, {"error": {"message": f"Chat template encoding failed: {e}", "type": "invalid_request_error"}})
+                self._send_error(400, f"Chat template encoding failed: {e}", "invalid_request_error", "invalid_messages")
                 return
 
             try:
-                self._req_sampling = ctx.resolve_sampling(body, is_thinking=starts_in_think)
+                req_sampling = ctx.resolve_sampling(body, is_thinking=starts_in_think)
             except Exception as e:
-                self._send_json(400, {"error": {"message": f"Invalid sampling parameter: {e}", "type": "invalid_request_error"}})
+                self._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
+                return
+
+            try:
+                eff_max_tokens = ctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
+            except ValueError as e:
+                self._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
+                return
+
+            try:
+                ctx.acquire_slot()
+            except ServerOverloadedError as e:
+                self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
+                return
+            except ServiceUnavailableError as e:
+                self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
                 return
 
             req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             prompt_tok_count = len(prompt_ids)
-
-            if stream:
-                self._handle_stream(
-                    req_id, created, model_name, prompt_ids, prompt_tok_count,
-                    max_tokens, starts_in_think, tools, stop_strings, include_usage,
-                )
-            else:
-                self._handle_non_stream(
-                    req_id, created, model_name, prompt_ids, prompt_tok_count,
-                    max_tokens, starts_in_think, tools, stop_strings,
-                )
+            try:
+                if stream:
+                    self._handle_stream(
+                        req_id, created, model_name, prompt_ids, prompt_tok_count,
+                        eff_max_tokens, starts_in_think, tools, stop_strings, include_usage,
+                        req_sampling,
+                    )
+                else:
+                    self._handle_non_stream(
+                        req_id, created, model_name, prompt_ids, prompt_tok_count,
+                        eff_max_tokens, starts_in_think, tools, stop_strings,
+                        req_sampling,
+                    )
+            finally:
+                ctx.release_slot()
 
         def _handle_text_stream(
             self,
@@ -1174,6 +1703,7 @@ def make_handler(ctx: ServerContext):
             stop_strings: List[str],
             include_usage: bool,
             echo_prefix: str,
+            req_sampling: Dict[str, Any],
         ) -> None:
             self.send_response(200)
             self._send_cors()
@@ -1194,17 +1724,19 @@ def make_handler(ctx: ServerContext):
                 })
 
             dec = IncrementalDecoder(ctx.tokenizer)
-            emitted_so_far = ""
-            hit_stop_string = False
+            stop_flt = _StopStringFilter(stop_strings)
             hit_eos_token = False
+            emitted_tok_count = 0
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
 
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=getattr(self, "_req_sampling", None)):
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
-                    if hit_stop_string:
+                    emitted_tok_count += len(payload)
+                    if not client_alive or stop_flt.triggered:
+                        # Drain remaining engine tokens cleanly so --serve-stdin stays synced
                         continue
                     for tid in payload:
                         if tid in ctx.stop_ids:
@@ -1213,34 +1745,37 @@ def make_handler(ctx: ServerContext):
                         piece = dec.push(tid)
                         if not piece:
                             continue
-                        if stop_strings:
-                            combined = emitted_so_far + piece
-                            cut_idx = -1
-                            for ss in stop_strings:
-                                idx = combined.find(ss)
-                                if idx != -1 and (cut_idx == -1 or idx < cut_idx):
-                                    cut_idx = idx
-                            if cut_idx != -1:
-                                piece = combined[len(emitted_so_far):cut_idx]
-                                hit_stop_string = True
-                        emitted_so_far += piece
-                        if piece and client_alive:
+                        out_piece = stop_flt.push(piece)
+                        if out_piece and client_alive:
                             client_alive = self._send_sse({
                                 "id": req_id,
                                 "object": "text_completion",
                                 "created": created,
                                 "model": model_name,
-                                "choices": [{"index": 0, "text": piece, "logprobs": None, "finish_reason": None}],
+                                "choices": [{"index": 0, "text": out_piece, "logprobs": None, "finish_reason": None}],
                             })
-                        if hit_stop_string:
+                        if stop_flt.triggered or not client_alive:
                             break
             except Exception as e:
                 if client_alive:
-                    self._send_sse({"error": {"message": str(e), "type": "server_error"}})
+                    err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "server_error"
+                    self._send_sse({"error": {"message": str(e), "type": "server_error", "param": None, "code": err_code}})
                 return
 
-            comp_tokens = stats.get("completion_tokens", 0)
-            finish_reason = "stop" if (hit_eos_token or hit_stop_string or comp_tokens < max_tokens) else "length"
+            if client_alive and not stop_flt.triggered:
+                rem = dec.flush()
+                tail = (stop_flt.push(rem) if rem else "") + stop_flt.flush()
+                if tail:
+                    client_alive = self._send_sse({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": tail, "logprobs": None, "finish_reason": None}],
+                    })
+
+            comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
+            finish_reason = "stop" if (hit_eos_token or stop_flt.triggered or comp_tokens < max_tokens) else "length"
             if client_alive:
                 final_chunk: Dict[str, Any] = {
                     "id": req_id,
@@ -1249,18 +1784,25 @@ def make_handler(ctx: ServerContext):
                     "model": model_name,
                     "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish_reason}],
                 }
-                if include_usage:
-                    final_chunk["usage"] = {
+                client_alive = self._send_sse(final_chunk)
+            if client_alive and include_usage:
+                client_alive = self._send_sse({
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [],
+                    "usage": {
                         "prompt_tokens": prompt_tok_count,
                         "completion_tokens": comp_tokens,
                         "total_tokens": prompt_tok_count + comp_tokens,
-                    }
-                client_alive = self._send_sse(final_chunk)
+                    },
+                })
             if client_alive:
                 try:
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
 
         def _handle_text_non_stream(
@@ -1273,37 +1815,44 @@ def make_handler(ctx: ServerContext):
             max_tokens: int,
             stop_strings: List[str],
             echo_prefix: str,
+            req_sampling: Dict[str, Any],
         ) -> None:
             out_ids: List[int] = []
             hit_eos_token = False
+            emitted_tok_count = 0
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
 
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=getattr(self, "_req_sampling", None)):
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
+                    emitted_tok_count += len(payload)
                     for tid in payload:
                         if tid in ctx.stop_ids:
                             hit_eos_token = True
                             continue
                         out_ids.append(tid)
             except ValueError as e:
-                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "invalid_request"
+                self._send_error(400, str(e), "invalid_request_error", err_code)
                 return
             except Exception as e:
-                self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+                self._send_error(500, str(e), "server_error", "internal_error")
                 return
 
             text = ctx.tokenizer.decode(out_ids, skip_special_tokens=False) if out_ids else ""
             hit_stop_string = False
+            earliest_idx: Optional[int] = None
             for ss in stop_strings:
                 idx = text.find(ss)
-                if idx != -1:
-                    text = text[:idx]
-                    hit_stop_string = True
+                if idx != -1 and (earliest_idx is None or idx < earliest_idx):
+                    earliest_idx = idx
+            if earliest_idx is not None:
+                text = text[:earliest_idx]
+                hit_stop_string = True
 
-            comp_tokens = stats.get("completion_tokens", 0)
+            comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
             finish_reason = "stop" if (hit_eos_token or hit_stop_string or comp_tokens < max_tokens) else "length"
 
             self._send_json(200, {
@@ -1334,7 +1883,7 @@ def make_handler(ctx: ServerContext):
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 return True
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 return False
 
         def _handle_stream(
@@ -1349,13 +1898,17 @@ def make_handler(ctx: ServerContext):
             tools: Optional[List[Dict[str, Any]]],
             stop_strings: List[str],
             include_usage: bool,
+            req_sampling: Dict[str, Any],
         ) -> None:
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            try:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
             self.close_connection = True
 
             # Initial role chunk
@@ -1372,11 +1925,11 @@ def make_handler(ctx: ServerContext):
             just_left_think = False
             think_dec = IncrementalDecoder(ctx.tokenizer)
             content_dec = IncrementalDecoder(ctx.tokenizer)
+            stop_flt = _StopStringFilter(stop_strings)
             tool_ids: List[int] = []
             tool_calls_out: List[Dict[str, Any]] = []
-            emitted_content_so_far = ""
-            hit_stop_string = False
             hit_eos_token = False
+            emitted_tok_count = 0
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
 
             def emit_delta(delta: Dict[str, Any]) -> None:
@@ -1392,14 +1945,17 @@ def make_handler(ctx: ServerContext):
                 })
 
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=getattr(self, "_req_sampling", None)):
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
-                    if hit_stop_string:
-                        # Drain remaining engine tokens cleanly so pipe stays synced
+                    emitted_tok_count += len(payload)
+                    if not client_alive or stop_flt.triggered:
+                        # Drain remaining engine tokens cleanly so --serve-stdin stays synced
                         continue
                     for tid in payload:
+                        if not client_alive or stop_flt.triggered:
+                            break
                         if tid in ctx.stop_ids:
                             hit_eos_token = True
                             continue
@@ -1438,7 +1994,12 @@ def make_handler(ctx: ServerContext):
                         if tid == ctx.id_tc_start:
                             rem = content_dec.flush()
                             if rem:
-                                emit_delta({"content": rem})
+                                out_rem = stop_flt.push(rem)
+                                if out_rem:
+                                    emit_delta({"content": out_rem})
+                            tail = stop_flt.flush()
+                            if tail:
+                                emit_delta({"content": tail})
                             content_dec.reset()
                             in_tool = True
                             tool_ids.clear()
@@ -1455,50 +2016,40 @@ def make_handler(ctx: ServerContext):
                                 if piece:
                                     just_left_think = False
                             if piece:
-                                if stop_strings:
-                                    cand = emitted_content_so_far + piece
-                                    cut_at = None
-                                    for ss in stop_strings:
-                                        pos = cand.find(ss)
-                                        if pos != -1 and (cut_at is None or pos < cut_at):
-                                            cut_at = pos
-                                    if cut_at is not None:
-                                        safe_tail = cand[len(emitted_content_so_far):cut_at]
-                                        if safe_tail:
-                                            emit_delta({"content": safe_tail})
-                                        hit_stop_string = True
-                                        break
-                                emitted_content_so_far += piece
-                                emit_delta({"content": piece})
+                                out_piece = stop_flt.push(piece)
+                                if out_piece:
+                                    emit_delta({"content": out_piece})
 
-                # Flush decoders & unclosed tool call if any
-                if in_think:
-                    rem = think_dec.flush()
-                    if rem:
-                        emit_delta({"reasoning_content": rem})
-                elif in_tool and tool_ids:
-                    tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
-                    parsed = parse_qwen4_tool_call(tc_text, tools)
-                    if parsed:
-                        idx = len(tool_calls_out)
-                        tool_calls_out.append(parsed)
-                        emit_delta({
-                            "tool_calls": [{
-                                "index": idx,
-                                "id": parsed["id"],
-                                "type": "function",
-                                "function": parsed["function"],
-                            }]
-                        })
-                elif not hit_stop_string:
-                    rem = content_dec.flush()
-                    if rem:
-                        emit_delta({"content": rem})
+                # Flush decoders & unclosed tool call if client is still connected
+                if client_alive:
+                    if in_think:
+                        rem = think_dec.flush()
+                        if rem:
+                            emit_delta({"reasoning_content": rem})
+                    elif in_tool and tool_ids:
+                        tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
+                        parsed = parse_qwen4_tool_call(tc_text, tools)
+                        if parsed:
+                            idx = len(tool_calls_out)
+                            tool_calls_out.append(parsed)
+                            emit_delta({
+                                "tool_calls": [{
+                                    "index": idx,
+                                    "id": parsed["id"],
+                                    "type": "function",
+                                    "function": parsed["function"],
+                                }]
+                            })
+                    elif not stop_flt.triggered:
+                        rem = content_dec.flush()
+                        tail = (stop_flt.push(rem) if rem else "") + stop_flt.flush()
+                        if tail:
+                            emit_delta({"content": tail})
 
-                comp_tokens = stats.get("completion_tokens", 0)
+                comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
                 if tool_calls_out:
                     finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                elif hit_eos_token or stop_flt.triggered or comp_tokens < max_tokens:
                     finish_reason = "stop"
                 else:
                     finish_reason = "length"
@@ -1511,28 +2062,38 @@ def make_handler(ctx: ServerContext):
                         "model": model_name,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                     }
-                    if include_usage:
-                        final_chunk["usage"] = {
+                    client_alive = self._send_sse(final_chunk)
+                if client_alive and include_usage:
+                    client_alive = self._send_sse({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [],
+                        "usage": {
                             "prompt_tokens": prompt_tok_count,
                             "completion_tokens": comp_tokens,
                             "total_tokens": prompt_tok_count + comp_tokens,
-                        }
-                    self._send_sse(final_chunk)
+                        },
+                    })
+                if client_alive:
                     try:
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         pass
 
                 sys.stderr.write(
                     f"[gen] stream prompt={prompt_tok_count} comp={comp_tokens} "
                     f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
-                    f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
+                    f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason} "
+                    f"client_alive={client_alive}\n"
                 )
             except Exception as e:
                 sys.stderr.write(f"[error] stream failed: {e}\n")
                 if client_alive:
-                    self._send_sse({"error": {"message": str(e), "type": "server_error"}})
+                    err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "server_error"
+                    self._send_sse({"error": {"message": str(e), "type": "server_error", "param": None, "code": err_code}})
 
         def _handle_non_stream(
             self,
@@ -1545,6 +2106,7 @@ def make_handler(ctx: ServerContext):
             starts_in_think: bool,
             tools: Optional[List[Dict[str, Any]]],
             stop_strings: List[str],
+            req_sampling: Dict[str, Any],
         ) -> None:
             in_think = starts_in_think
             in_tool = False
@@ -1553,13 +2115,15 @@ def make_handler(ctx: ServerContext):
             tool_blocks: List[List[int]] = []
             cur_tool: List[int] = []
             hit_eos_token = False
+            emitted_tok_count = 0
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
 
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=getattr(self, "_req_sampling", None)):
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
+                    emitted_tok_count += len(payload)
                     for tid in payload:
                         if tid in ctx.stop_ids:
                             hit_eos_token = True
@@ -1587,10 +2151,11 @@ def make_handler(ctx: ServerContext):
                         else:
                             content_ids.append(tid)
             except ValueError as e:
-                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "invalid_request"
+                self._send_error(400, str(e), "invalid_request_error", err_code)
                 return
             except Exception as e:
-                self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+                self._send_error(500, str(e), "server_error", "internal_error")
                 return
 
             if cur_tool:
@@ -1602,11 +2167,14 @@ def make_handler(ctx: ServerContext):
                 content_text = content_text.lstrip("\n")
 
             hit_stop_string = False
+            earliest_idx: Optional[int] = None
             for ss in stop_strings:
                 idx = content_text.find(ss)
-                if idx != -1:
-                    content_text = content_text[:idx]
-                    hit_stop_string = True
+                if idx != -1 and (earliest_idx is None or idx < earliest_idx):
+                    earliest_idx = idx
+            if earliest_idx is not None:
+                content_text = content_text[:earliest_idx]
+                hit_stop_string = True
 
             tool_calls = []
             for blk in tool_blocks:
@@ -1614,7 +2182,7 @@ def make_handler(ctx: ServerContext):
                 if parsed:
                     tool_calls.append(parsed)
 
-            comp_tokens = stats.get("completion_tokens", 0)
+            comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
             if tool_calls:
                 finish_reason = "tool_calls"
             elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
@@ -1680,8 +2248,9 @@ def main() -> None:
     ap.add_argument("--router-mode", choices=["stock", "balanced", "sweetspot", "turbo"], default="stock", help="LAMQ router mode (default: stock for max accuracy)")
     ap.add_argument("--mode", "--spec-mode", dest="mode", choices=["hybrid", "hybrid-copy", "dflash2", "lookup", "nospec"], default="hybrid", help="Speculative decode mode (default: hybrid)")
     ap.add_argument("--model-dir", default=None, help="LAMQ14 model directory override")
-    ap.add_argument("--vram-target-mib", type=float, default=12350.0, help="VRAM allocator target MiB for lamq14 (default: 12350 <= 70% NVML on 16GB)")
+    ap.add_argument("--vram-target-mib", type=float, default=12350.0, help="VRAM allocator target MiB for lamq14 (default: 12350 <= 70%% NVML on 16GB)")
     ap.add_argument("--max-slots", type=int, default=1, help="Concurrent slots (>1 enables --serve-batch)")
+    ap.add_argument("--max-queue", type=int, default=16, help="Max bounded pending requests before HTTP 429 (default: 16)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
     ap.add_argument("--max-tokens", type=int, default=16384, help="Default max_tokens when omitted by client")
     ap.add_argument("--sampling-preset", choices=["qwen4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/pres=0, non-thinking 0.7/0.8/20/pres=1.5; greedy: 0-DIFF)")
@@ -1755,6 +2324,7 @@ def main() -> None:
             model_dir_override=args.model_dir,
         )
 
+    effective_max_seq = args.max_seq or _extract_max_seq_from_cmd(cmd)
     worker = EngineWorker(cmd, default_mode=args.mode)
     ctx = ServerContext(
         worker=worker,
@@ -1771,13 +2341,15 @@ def main() -> None:
             "presence_penalty": args.default_presence_penalty,
             "repetition_penalty": args.default_repetition_penalty,
         },
+        max_queue=args.max_queue,
+        max_seq=effective_max_seq,
     )
 
-    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(ctx))
-    httpd.daemon_threads = True
+    httpd = ZakoHTTPServer((args.host, args.port), make_handler(ctx))
 
     def handle_sig(signum: int, _frame: Any) -> None:
         print(f"\n[serve] Shutting down (signal {signum})...", flush=True)
+        ctx.begin_shutdown()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, handle_sig)
