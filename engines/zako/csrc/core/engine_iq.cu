@@ -290,8 +290,9 @@ struct Qwen4IQEngine {
     cudaStream_t stream = nullptr;
     cublasHandle_t cublas_h = nullptr;
     void* d_cublas_ws = nullptr;
-    int max_seq = 65536;
-    int max_groups = 16384;
+    int max_seq = 262144;
+    int max_groups = 65536;
+    bool kv_in_uva = false;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
     int max_verify_T = 8;
@@ -381,7 +382,7 @@ struct Qwen4IQEngine {
     // Wave 62 + Wave 115: Multi-user continuous batching slots + Dynamic Paged KV Pool
     static constexpr int KV_PAGE_TOKENS = 256;
     int max_slots = 1;
-    int slot_max_seq = 131072;
+    int slot_max_seq = 262144;
     int cur_kv_base = 0;
     bool use_paged_kv = true;
     int kv_num_pages = 0;
@@ -1371,6 +1372,20 @@ struct Qwen4IQEngine {
                 kv_mode = 2; // INT4 KV on <=6 GiB Ampere GPU (~0.68 GiB @ 131K)
             }
         }
+        {
+            size_t kv_row_b = (kv_mode == 0) ? (2ULL * 256ULL * sizeof(__nv_bfloat16))
+                            : (kv_mode == 1) ? (2ULL * 256ULL * sizeof(int8_t))
+                                             : (2ULL * 128ULL * sizeof(uint8_t));
+            size_t sc_row_b = (kv_mode == 0) ? 0ULL : (2ULL * 8ULL * sizeof(half));
+            size_t total_kv_b = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)max_seq * (kv_row_b + sc_row_b);
+            kv_in_uva = (eff_total_b < (10ULL << 30)) && (total_kv_b >= (512ULL << 20));
+            if (const char* e = std::getenv("ZAKO_KV_UVA")) kv_in_uva = (atoi(e) != 0);
+            if (kv_in_uva) {
+                const char* km = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4");
+                printf("  KV cache (%s, max_seq=%d, %.1f MiB) -> zero-copy pinned UVA RAM (frees %.1f MiB VRAM for hot experts!)\n",
+                       km, max_seq, total_kv_b / 1048576.0, total_kv_b / 1048576.0);
+            }
+        }
         allocate_states_and_scratch(!disable_wy && (eff_total_b >= (14ULL << 30) || !lamq_meta_path.empty()));
 
         // 6. Auto-Resident Expert Placement (100% VRAM on 3090/4090/16GB/5090; Hot-VRAM + UVA RAM on 12GB 4070!)
@@ -1392,7 +1407,8 @@ struct Qwen4IQEngine {
             }
             size_t cap_b = (size_t)hard_vcap_mb << 20;
             size_t used_now = total_b - free_b;
-            size_t vram_pad = (!lamq_experts_path.empty() && !lamq_meta_path.empty()) ? (44ULL << 20) : (112ULL << 20);
+            // Reserve 256 MiB for cuBLAS warmup + CUDA Graph capture + dynamic residency swap buffers so NVML peak VRAM <= 5050 MiB!
+            size_t vram_pad = (!lamq_experts_path.empty() && !lamq_meta_path.empty()) ? (256ULL << 20) : (256ULL << 20);
             size_t cap_avail = (cap_b > used_now + vram_pad) ? (cap_b - used_now - vram_pad) : 0;
             if (cap_avail < avail_for_exp) avail_for_exp = cap_avail;
             // Keep use_async_pf_stage=true: stages Tier-3/Tier-4 cold experts during prefill and doubles as dynamic decode VRAM cache!
@@ -1743,8 +1759,8 @@ struct Qwen4IQEngine {
                 }
                 fclose(sf);
             }
-            printf("Ready! max_seq=%d (%s KV, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free) | Host RSS: %.2f / %.2f GiB cap\n",
-                   max_seq, kv_str, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0,
+            printf("Ready! max_seq=%d (%s KV%s, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free) | Host RSS: %.2f / %.2f GiB cap\n",
+                   max_seq, kv_str, kv_in_uva ? "-UVA" : "", (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0,
                    rss_mib / 1024.0, ram_cap_mb / 1024.0);
         }
 
@@ -1796,26 +1812,39 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpy(d_gdn_conv_ptrs, d_gdn_conv_state, 30 * sizeof(float*), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_gdn_preconv_ptrs, d_gdn_preconv, 30 * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
 
-        // KV Cache (10 QSA layers)
+        // KV Cache (10 QSA layers; optionally zero-copy pinned UVA RAM on <=8 GiB GPUs for 256K context!)
+        auto alloc_kv_buf = [&](void** d_ptr, size_t bytes) {
+            if (kv_in_uva) {
+                void* h_ptr = nullptr;
+                CUDA_CHECK(cudaHostAlloc(&h_ptr, bytes, cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(d_ptr, h_ptr, 0));
+            } else {
+                CUDA_CHECK(cudaMalloc(d_ptr, bytes));
+            }
+        };
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
             if (kv_mode == 0) {
                 size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
-                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
+                alloc_kv_buf(&d_k_cache[q], kb);
+                alloc_kv_buf(&d_v_cache[q], kb);
             } else if (kv_mode == 1) {
                 size_t kb = (size_t)max_seq * 2 * 256 * sizeof(int8_t);
                 size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
-                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
-                CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
+                alloc_kv_buf(&d_k_cache[q], kb);
+                alloc_kv_buf(&d_v_cache[q], kb);
+                void *ks = nullptr, *vs = nullptr;
+                alloc_kv_buf(&ks, sb); alloc_kv_buf(&vs, sb);
+                d_k_scales[q] = reinterpret_cast<half*>(ks);
+                d_v_scales[q] = reinterpret_cast<half*>(vs);
             } else {
                 size_t kb = (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
                 size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
-                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
-                CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
+                alloc_kv_buf(&d_k_cache[q], kb);
+                alloc_kv_buf(&d_v_cache[q], kb);
+                void *ks = nullptr, *vs = nullptr;
+                alloc_kv_buf(&ks, sb); alloc_kv_buf(&vs, sb);
+                d_k_scales[q] = reinterpret_cast<half*>(ks);
+                d_v_scales[q] = reinterpret_cast<half*>(vs);
             }
             CUDA_CHECK(cudaMalloc(&d_idx_k_grp[q], (size_t)max_groups * 128 * sizeof(int8_t)));
             CUDA_CHECK(cudaMalloc(&d_idx_k_sc[q],  (size_t)max_groups * sizeof(float)));
@@ -4697,11 +4726,11 @@ struct Qwen4IQEngine {
         c.idx_k_sc.resize((size_t)NUM_QSA_LAYERS * n_grp);
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
             CUDA_CHECK(cudaMemcpyAsync(c.idx_tail.data() + q * 3ULL * 128ULL, d_idx_tail[q], 3ULL * 128ULL * 2, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b, d_k_cache[q], kv_b, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b, d_v_cache[q], kv_b, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b, d_k_cache[q], kv_b, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b, d_v_cache[q], kv_b, cudaMemcpyDefault, stream));
             if (sc_elems > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems, d_k_scales[q], sc_elems * 2, cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems, d_v_scales[q], sc_elems * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems, d_k_scales[q], sc_elems * 2, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems, d_v_scales[q], sc_elems * 2, cudaMemcpyDefault, stream));
             }
             if (n_grp > 0) {
                 CUDA_CHECK(cudaMemcpyAsync(c.idx_k_grp.data() + q * n_grp * 128ULL, d_idx_k_grp[q], n_grp * 128ULL, cudaMemcpyDeviceToHost, stream));
@@ -4747,11 +4776,11 @@ struct Qwen4IQEngine {
         size_t n_grp = (size_t)((P + 3) / 4);
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
             CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], c.idx_tail.data() + q * 3ULL * 128ULL, 3ULL * 128ULL * 2, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_k_cache[q], c.k_cache.data() + q * kv_b, kv_b, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_v_cache[q], c.v_cache.data() + q * kv_b, kv_b, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_k_cache[q], c.k_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_v_cache[q], c.v_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
             if (sc_elems > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q], c.k_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q], c.v_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q], c.k_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q], c.v_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
             }
             if (n_grp > 0) {
                 CUDA_CHECK(cudaMemcpyAsync(d_idx_k_grp[q], c.idx_k_grp.data() + q * n_grp * 128ULL, n_grp * 128ULL, cudaMemcpyHostToDevice, stream));
@@ -5811,11 +5840,11 @@ struct Qwen4IQEngine {
             }
             for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
                 CUDA_CHECK(cudaMemcpy(s.idx_tail.data() + (size_t)q * 3 * 128, d_idx_tail[q], 3 * 128 * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(s.k_cache.data() + (size_t)q * kv_bytes_per_layer, d_k_cache[q], kv_bytes_per_layer, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(s.v_cache.data() + (size_t)q * kv_bytes_per_layer, d_v_cache[q], kv_bytes_per_layer, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(s.k_cache.data() + (size_t)q * kv_bytes_per_layer, d_k_cache[q], kv_bytes_per_layer, cudaMemcpyDefault));
+                CUDA_CHECK(cudaMemcpy(s.v_cache.data() + (size_t)q * kv_bytes_per_layer, d_v_cache[q], kv_bytes_per_layer, cudaMemcpyDefault));
                 if (sc_elems_per_layer > 0) {
-                    CUDA_CHECK(cudaMemcpy(s.k_scales.data() + (size_t)q * sc_elems_per_layer, d_k_scales[q], sc_elems_per_layer * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(s.v_scales.data() + (size_t)q * sc_elems_per_layer, d_v_scales[q], sc_elems_per_layer * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(s.k_scales.data() + (size_t)q * sc_elems_per_layer, d_k_scales[q], sc_elems_per_layer * sizeof(uint16_t), cudaMemcpyDefault));
+                    CUDA_CHECK(cudaMemcpy(s.v_scales.data() + (size_t)q * sc_elems_per_layer, d_v_scales[q], sc_elems_per_layer * sizeof(uint16_t), cudaMemcpyDefault));
                 }
             }
             return s;
@@ -5999,7 +6028,7 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
-    int max_seq = 131072, max_new = 128, kv_mode = 2, vram_res = 256, force_vram = 0, df_vocab = VOCAB_SIZE;
+    int max_seq = 262144, max_new = 128, kv_mode = 2, vram_res = 256, force_vram = 0, df_vocab = VOCAB_SIZE;
     Qwen4IQEngine::SamplingParams cli_sp;
     float cvec_scale = 1.0f;
     bool profile_step = false;

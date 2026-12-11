@@ -21,6 +21,8 @@ struct HardwareProfile {
     int          max_ram_cap_mb     = 10000; // < 10 GiB (10240 MiB)
     int          max_vram_cap_mb    = 5050;  // < 5 GiB (5120 MiB)
     int          default_vram_mb    = 5050;
+    static constexpr int DEFAULT_MAX_SEQ = 262144;
+    static constexpr int DEFAULT_MAX_NEW = 32768;
     float        cyber_lat_ms[4]    = {115.0f, 175.0f, 240.0f, 300.0f};
     float        lamq_lat_ms[4]     = {48.0f,  54.0f,  60.0f,  68.0f};
 

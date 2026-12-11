@@ -593,5 +593,29 @@ class TestServeZakoProduction(unittest.TestCase):
             w.stop()
 
 
+    def test_256k_context_and_32k_max_tokens(self):
+        httpd, ctx, t, port = _start_test_server(max_seq=262144, context_safety_margin=16)
+        ctx.default_max_tokens = 32768
+        try:
+            # Verify health advertises 256K max_seq
+            st, _hdrs, health = _http_json(port, "GET", "/health")
+            self.assertEqual(st, 200)
+            self.assertEqual(health["max_seq"], 262144)
+            # Verify validate_prompt_bounds allows 32768 max_tokens at 256K context
+            self.assertEqual(ctx.validate_prompt_bounds(229360, 32768), 32768)
+            self.assertEqual(ctx.validate_prompt_bounds(229376, 32768), 32752)
+            self.assertEqual(ctx.validate_prompt_bounds(262000, 32768), 128)
+            # Verify 32768 max_tokens request is accepted without clamping to 16384
+            st, _hdrs, resp = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 32768,
+            })
+            self.assertEqual(st, 200)
+            self.assertIn("choices", resp)
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+
 if __name__ == "__main__":
     unittest.main()

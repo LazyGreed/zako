@@ -83,6 +83,13 @@ int main() {
         assert(!HardwareProfile::validate_context_bounds(0, 64, 131072, true, err, sizeof(err)));
         assert(!HardwareProfile::validate_context_bounds(131072, 1, 131072, false, err, sizeof(err)));
         assert(!HardwareProfile::validate_context_bounds(131000, 128, 131072, true, err, sizeof(err)));
+        // 256K context + 32K max output bounds
+        assert(HardwareProfile::DEFAULT_MAX_SEQ == 262144);
+        assert(HardwareProfile::DEFAULT_MAX_NEW == 32768);
+        assert(HardwareProfile::validate_context_bounds(229376, 32768, 262144, true, err, sizeof(err)));
+        assert(HardwareProfile::validate_context_bounds(262127, 1, 262144, false, err, sizeof(err)));
+        assert(!HardwareProfile::validate_context_bounds(262128, 1, 262144, false, err, sizeof(err)));
+        assert(!HardwareProfile::validate_context_bounds(230000, 32768, 262144, true, err, sizeof(err)));
     }
 
 
