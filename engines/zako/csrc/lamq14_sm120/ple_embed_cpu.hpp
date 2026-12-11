@@ -211,6 +211,9 @@ class FlashPLENgramCPU {
     int dim = 128;
     int block_rows = 4096;
     int n_buckets = 0;
+    static constexpr int PLE_CACHE_SZ = 8192;
+    mutable std::vector<int64_t> ple_cache_keys;
+    mutable std::vector<uint16_t> ple_cache_vals;
 
     struct PLEBucket {
         std::string fmt;
@@ -236,6 +239,14 @@ public:
     }
 
     void reset_ctx() { prev_ctx[0] = eos_id; prev_ctx[1] = eos_id; }
+    void get_ctx(int64_t& p0, int64_t& p1) const { p0 = prev_ctx[0]; p1 = prev_ctx[1]; }
+    void set_ctx(int64_t p0, int64_t p1) { prev_ctx[0] = p0; prev_ctx[1] = p1; }
+    void advance_ctx(const int64_t* ids, int n) {
+        for (int i = 0; i < n; ++i) {
+            prev_ctx[0] = prev_ctx[1];
+            prev_ctx[1] = ids[i];
+        }
+    }
 
     void open(
         const std::string& model_dir,
@@ -297,6 +308,8 @@ public:
         bucket_ids = reinterpret_cast<const uint8_t*>(idx_mm);
         block_prefix = reinterpret_cast<const uint32_t*>(bucket_ids + num_rows);
 
+        ple_cache_keys.assign(PLE_CACHE_SZ, -1);
+        ple_cache_vals.assign((size_t)PLE_CACHE_SZ * dim, 0);
         bin_fd = ::open((model_dir + "/ple_ngram.bin").c_str(), O_RDONLY);
         if (bin_fd < 0) throw std::runtime_error("Cannot open ple_ngram.bin");
     }
@@ -341,6 +354,12 @@ public:
                 int64_t mixed = (h < 8) ? m2 : m3;
                 int64_t r_id = py_mod(mixed, vsizes[h]) + offsets[h];
 
+                uint16_t* dst = out_bf16 + ((size_t)t * 16 + h) * dim;
+                size_t cslot = (size_t)((uint64_t)r_id * 11400714819323198485ULL) & (PLE_CACHE_SZ - 1);
+                if (ple_cache_keys[cslot] == r_id) {
+                    std::memcpy(dst, ple_cache_vals.data() + cslot * dim, dim * 2);
+                    continue;
+                }
                 int64_t bi = r_id >> 12;
                 int kb = (int)bucket_ids[r_id];
                 int64_t start = bi << 12;
@@ -349,7 +368,6 @@ public:
                 int64_t loc = (int64_t)block_prefix[bi * n_buckets + kb] + prev;
 
                 const PLEBucket& b = buckets[kb];
-                uint16_t* dst = out_bf16 + ((size_t)t * 16 + h) * dim;
                 if (b.fmt == "mean") {
                     for (int c = 0; c < dim; ++c) dst[c] = f32_to_bf16_cpu(b.mean[c]);
                 } else if (b.fmt == "zero") {
@@ -369,6 +387,8 @@ public:
                         for (int c = 0; c < dim; ++c) dst[c] = f32_to_bf16_cpu(tmp[c]);
                     }
                 }
+                ple_cache_keys[cslot] = r_id;
+                std::memcpy(ple_cache_vals.data() + cslot * dim, dst, dim * 2);
             }
         }
     }
