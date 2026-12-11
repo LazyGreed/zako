@@ -133,3 +133,37 @@ Extending `zako-core` from `131,072` to **`163,840` context** (`131,072` input +
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`131,072` in + `32,752` out sustained** (`T=256`, `pf_chunk=2048`) | **`794.4 tok/s`** (`165.0s`) | **`322.8 tok/s`** (`avg_accept=237.4`, `101.5s`) | `452 / 10,240` (`527 MiB`) | `4.91 / 5.69 GiB` | `9,955.8 MiB` | `make test` PASS |
 | **`2,560` in + `64` out (`hybrid-both`)** | `688.7 tok/s` | `23.4 tok/s` (`NOSPEC` `18.9`) | `452 / 10,240` (`527 MiB`) | `4.91 / 5.69 GiB` | `9,972.5 MiB` | **`64/64` 0-DIFF** |
+
+---
+
+## 8. Wave 12: P0 Correctness, Bounded Prefix Cache, Adaptive Verify Width & P2 Empirical Matrix (`sm_86`)
+
+Wave 12 hardens `zako-core` and the unified HTTP serving layer (`serve_zako.py` + `serve_lamq14.py` shim) for practical, non-repetitive workloads under strict RTX 3050 6 GB caps (`<= 5,050 MiB` engine VRAM, `<= 10,000 MiB` peak RSS, `<= 8` pinned CPU threads):
+
+### P0 Correctness & Budget Enforcement
+1. **Distribution-Preserving Full-Vocab Speculative Sampling (`248,320` vocab):** `compute_full_lm_logits()` reuses `d_phase_arena` (`0` extra VRAM) and `sample_from_full_logits()` applies exact Leviathan et al. (2023) rejection sampling for nonzero temperature, top-p, top-k, presence/frequency/repetition penalties — never silently substituting greedy decoding.
+2. **Real GPU State Rollback Integrity (`--mode verify-rollback`):** Fixed an overshoot bug where `generate_spec` committed `n_acc` tokens before clamping to `max_new - out.size()` and `stop_ids`. Verified `HYBRID` vs `NOSPEC` on live GPU state: `tokens=0-DIFF (32/32)`, `pos=54/54`, `cont=8/8` post-rollback continuation, `ple_prev_diff=0`, `l0_max=(gdn:0, conv:0)`, `rel_l2=(gdn:0.038, conv:0.034, idx:0.019)`.
+3. **Explicit Rejection & Unified Serving:** `HardwareProfile::validate_hardware()` rejects `< sm_80`, `< 5120 MiB` VRAM, and unknown `ZAKO_PROFILE` (`rc=2`); `validate_context_bounds()` enforces `CONTEXT_SAFETY_MARGIN=16` (`rc=2` / `ERR context_overflow`). `serve_zako.py` unifies both `zako-core` and `zako-lamq14` (`LamqDaemonWorker`) with SSE streaming, tool calls, reasoning, configurable `spec_mode`, and cancellation (`7/7` unit tests PASS).
+4. **Hard RSS Ceiling Enforcement:** Increased `ram_pad` from `576 MiB` to `832 MiB` on LAMQ after `tests/test_gpu_regression.py` caught a `10,082.9 MiB` RSS spike during rollback verification snapshots. Peak RSS now stays `<= 9,979 MiB <= 10,000 MiB` across all P0/P1/P2 workloads and tests.
+
+### P1 Practical Throughput (Profile-Driven)
+1. **Bounded Cross-Request Prefix Cache (`<= 128 MiB` host RAM, `0` extra VRAM):** Snapshots full GDN/PLE/QSA-KV/DFlash2 GPU state for shared prefixes (`N >= 64`, hard-capped at `128 MiB`). Verified `8/8` bit-exact `0-DIFF` parity and **`2.38×` faster end-to-end latency** (`0.53s` vs `1.26s` cold) on a 256-token shared system prompt.
+2. **Adaptive Verification Width (`T_GRID = {4, 6, 8}`) for LAMQ + Hybrid Lookup Gating (`best_ctx >= 6`):** Profiling showed fixed `vt=8` wasted `~24%` NVMe cold-expert I/O on low-acceptance novel code (`acc=3.28`), and 4-gram lookup hijacked DFlash2. Enabling `cold_adaptive` for LAMQ raised greedy `novel_code` (`20.4 -> 24.2 tok/s`, `+18.6%`), `code_edit` (`29.0 -> 33.4 tok/s`, `+15.2%`), `hybrid/reasoning` (`42.7 -> 45.0 tok/s`), and sampled `hybrid/novel_code` (`18.3 -> 24.8 tok/s`, `+35.5%`), cutting NVMe I/O by `15–25%`.
+
+### P2 Empirical Non-Repetitive Matrix (`docs/p2_sm86_results.json`, `max_seq=16384`, `max_new=96`)
+
+| Regime | Mode | `novel_code` (Rust SPSC) | `code_edit` (Py Async) | `tool_call` (JSON) | `reasoning` (Dijkstra) | `long_needle` (11,966 tok) | Peak RSS |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Greedy** | `nospec` | `19.2 tok/s` (`ok`) | `18.7 tok/s` (`ok`) | `20.1 tok/s` (`ok`) | `24.5 tok/s` (`ok`) | `22.6 tok/s` / `16.6s TTFT` (`ok`) | `9,736 MiB` |
+| **Greedy** | `dflash2` | **`24.2 tok/s`** (`acc=2.71`) | **`33.4 tok/s`** (`acc=4.75`) | **`39.8 tok/s`** (`acc=6.25`) | `43.2 tok/s` (`acc=4.32`) | `21.9 tok/s` (`acc=2.80`) | `9,736 MiB` |
+| **Greedy** | `lookup` | `17.7 tok/s` (`acc=1.02`) | `17.9 tok/s` (`acc=1.27`) | `15.0 tok/s` (`acc=1.47`) | `24.0 tok/s` (`acc=1.02`) | `14.1 tok/s` (`acc=2.80`) | `9,736 MiB` |
+| **Greedy** | `hybrid` | `23.2 tok/s` (`acc=2.71`) | `30.4 tok/s` (`acc=4.75`) | `18.5 tok/s` (`acc=5.00`) | **`45.0 tok/s`** (`acc=4.52`) | `14.9 tok/s` (`acc=4.67`) | `9,736 MiB` |
+| **Sampled** (`T=0.7`) | `nospec` | `18.3 tok/s` (`ok`) | `16.6 tok/s` (`ok`) | `19.2 tok/s` (`ok`) | `22.0 tok/s` (`ok`) | `20.2 tok/s` (`ok`) | `9,738 MiB` |
+| **Sampled** (`T=0.7`) | `dflash2` | `21.1 tok/s` (`acc=2.57`) | **`25.5 tok/s`** (`acc=3.65`) | **`37.2 tok/s`** (`acc=6.25`) | `38.4 tok/s` (`acc=4.42`) | `20.5 tok/s` (`acc=2.80`) | `9,979 MiB` |
+| **Sampled** (`T=0.7`) | `lookup` | `16.6 tok/s` (`acc=1.02`) | `17.6 tok/s` (`acc=1.25`) | `13.5 tok/s` (`acc=1.47`) | `20.9 tok/s` (`acc=1.00`) | `12.4 tok/s` (`acc=2.80`) | `9,979 MiB` |
+| **Sampled** (`T=0.7`) | `hybrid` | **`24.8 tok/s`** (`acc=2.97`) | `23.5 tok/s` (`acc=3.65`) | `17.0 tok/s` (`acc=5.00`) | **`40.5 tok/s`** (`acc=4.54`) | `13.6 tok/s` (`acc=4.67`) | `9,979 MiB` |
+
+### Measured Results vs. Theoretical Ceilings & Failed/Negative Findings
+- **Honest Non-Repetitive vs. Verbatim Ceiling (`sm_86`):** On RTX 3050 6 GB (`12.5 GB/s` PCIe Gen4 x8, only `~11%` of experts in VRAM), practical non-repetitive decode is **`19–45 tok/s`** (`dflash2`/`hybrid`), bounded by PCIe + NVMe cold-expert traffic (`~1–3 GB` read per 96 tokens). The `322.8–338.9 tok/s` numbers are **verbatim/periodic `T=128..256` lookup ceilings**, NOT general non-repetitive coding speeds.
+- **Negative Finding 1 (`hybrid` on short JSON `tool_call`):** Even with `best_ctx >= 6`, a 6-token match against the prompt's JSON schema fires a lookup verify that wastes `~700 MB` extra NVMe reads (`18.5 tok/s` vs `dflash2`'s `39.8 tok/s`). Use `--mode dflash2` for short structured tool calls.
+- **Negative Finding 2 (Initial `ram_pad = 576 MiB`):** Allowed `10,082.9 MiB` RSS under `verify-rollback`; rejected and replaced with `832 MiB` (`<= 9,979 MiB` verified).

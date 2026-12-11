@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engines" / "zako" / "tools"))
-import serve_q4km as srv
+import serve_zako as srv
 
 
 class TestEngineWorker(unittest.TestCase):
