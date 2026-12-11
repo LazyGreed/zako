@@ -167,7 +167,7 @@ def build_default_engine_cmd(
     binary = iq_bin
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
-    seq = max_seq or 65536
+    seq = max_seq or 262144
     if kv_mode:
         kv = kv_mode
     elif vram_mb >= 22000:
@@ -1494,12 +1494,12 @@ def make_handler(ctx: ServerContext):
                 raw = body["max_tokens"]
                 field_name = "max_tokens"
             if raw is None:
-                return max(1, min(16384, int(ctx.default_max_tokens)))
+                return max(1, min(32768, int(ctx.default_max_tokens)))
             if isinstance(raw, bool) or not isinstance(raw, int):
                 raise ValueError(f"`{field_name}` must be a positive integer")
             if raw < 1:
                 raise ValueError(f"`{field_name}` must be >= 1")
-            return min(16384, raw)
+            return min(32768, raw)
 
         @staticmethod
         def _parse_stop_strings(body: Dict[str, Any]) -> List[str]:
@@ -2252,7 +2252,7 @@ def main() -> None:
     ap.add_argument("--max-slots", type=int, default=1, help="Concurrent slots (>1 enables --serve-batch)")
     ap.add_argument("--max-queue", type=int, default=16, help="Max bounded pending requests before HTTP 429 (default: 16)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
-    ap.add_argument("--max-tokens", type=int, default=16384, help="Default max_tokens when omitted by client")
+    ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
     ap.add_argument("--sampling-preset", choices=["qwen4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/pres=0, non-thinking 0.7/0.8/20/pres=1.5; greedy: 0-DIFF)")
     ap.add_argument("--default-temperature", type=float, default=None, help="Optional static override for default sampling temperature")
     ap.add_argument("--default-top-p", type=float, default=None, help="Optional static override for default nucleus top_p")
