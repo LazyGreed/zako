@@ -1,0 +1,75 @@
+NVCC ?= $(shell command -v nvcc 2>/dev/null || ([ -x /opt/cuda/bin/nvcc ] && echo /opt/cuda/bin/nvcc) || echo /usr/local/cuda/bin/nvcc)
+CXX  ?= g++
+
+# Auto-detect GPU compute capability (e.g. 8.6 -> sm_86, 12.0 -> sm_120a); override with ARCH=sm_86|sm_120a
+DETECTED_CC := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]')
+ifeq ($(DETECTED_CC),12.0)
+  DEFAULT_ARCH := sm_120a
+else ifneq ($(DETECTED_CC),)
+  DEFAULT_ARCH := sm_$(subst .,,$(DETECTED_CC))
+else
+  DEFAULT_ARCH := sm_86
+endif
+ARCH ?= $(DEFAULT_ARCH)
+
+# Detect AVX-VNNI support on host CPU cleanly
+HAS_AVXVNNI := $(shell grep -qw avx_vnni /proc/cpuinfo 2>/dev/null && echo 1 || echo 0)
+VNNI_FLAG   := $(if $(filter 1,$(HAS_AVXVNNI)),-mavxvnni,)
+
+CXXFLAGS_CORE   ?= -O3 -std=c++17 -march=native -mavx2 -mfma -mf16c $(VNNI_FLAG) -pthread
+CXXFLAGS_LAMQ14 ?= -O3 -std=c++17 -march=native -pthread
+
+CORE_DEPS := csrc/core/engine_iq.cu \
+             csrc/core/engine_contracts.hpp \
+             csrc/core/cpu_cold_moe.hpp \
+             csrc/core/cpu_cold_lamq.hpp \
+             csrc/core/lamq_rtr_common.hpp \
+             csrc/core/kernels_iq_sm86.cuh \
+             csrc/core/kernels_iq_w4.cuh \
+             csrc/core/kernels_lamq_sm86.cuh \
+             csrc/core/ggml_iq_common.cuh \
+             csrc/core/ggml_iq_tables.cuh \
+             csrc/core/model_format_iq.hpp
+
+LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
+               csrc/lamq14_sm120/lamq_kernels_sm120.cuh \
+               csrc/lamq14_sm120/lamq_extra_kernels_sm120.cuh \
+               csrc/lamq14_sm120/lamq_fast_dense_sm120.cuh \
+               csrc/lamq14_sm120/lamq_moe_ptr_sm120.cuh \
+               csrc/lamq14_sm120/qwen4_ops_sm120.cuh \
+               csrc/lamq14_sm120/ple_embed_cpu.hpp \
+               csrc/lamq14_sm120/safetensors_mmap.hpp \
+               csrc/lamq14_sm120/json_lite.hpp
+
+# Build zako-lamq14 automatically on Blackwell (sm_120*)
+TARGETS := zako zako-core
+ifneq ($(filter sm_120%,$(ARCH)),)
+  TARGETS += zako-lamq14
+endif
+
+.PHONY: all core lamq14 test clean info
+
+all: $(TARGETS)
+
+info:
+	@echo "DETECTED_CC=$(DETECTED_CC) ARCH=$(ARCH) HAS_AVXVNNI=$(HAS_AVXVNNI) TARGETS=$(TARGETS)"
+
+zako: csrc/zako_main.cpp
+	$(CXX) -O3 -std=c++17 -o $@ $<
+
+zako-core: $(CORE_DEPS)
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_CORE)" -o $@ csrc/core/engine_iq.cu -lcublas -lpthread
+
+zako-lamq14: $(LAMQ14_DEPS)
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
+
+core: zako zako-core
+lamq14: zako zako-lamq14
+
+test:
+	$(CXX) -O2 -std=c++17 -I csrc/core ../../tests/test_contracts.cpp -o /tmp/zako_test_contracts && /tmp/zako_test_contracts
+	$(CXX) -O2 -std=c++17 -march=native -mavx2 -mfma -mf16c $(VNNI_FLAG) -pthread -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
+	@rm -f /tmp/zako_test_contracts /tmp/zako_test_cold_moe
+
+clean:
+	rm -f zako zako-core zako-lamq14

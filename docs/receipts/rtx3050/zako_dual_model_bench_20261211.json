@@ -1,0 +1,120 @@
+{
+  "engine": "zako",
+  "date": "2026-12-11",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3050 6GB Laptop GPU (sm_86, 20 SMs)",
+    "cpu": "12th Gen Intel Core i5-12450HX (8/8 pinned cores, CPUs=[0,2,4,6,8,9,10,11])",
+    "caps": {
+      "max_cpu_cores": 8,
+      "max_ram_gib": 10.0,
+      "max_vram_gib": 5.0
+    }
+  },
+  "parity": {
+    "cyber_q4km": "64/64 exact match (0-DIFF PASS)",
+    "lamq_sweetspot": "128/128 exact match (0-DIFF PASS)",
+    "lamq_turbo": "128/128 exact match (0-DIFF PASS)",
+    "contract_tests": "test_contracts.cpp: ALL PASS"
+  },
+  "openai_server_131k_hybrid": {
+    "cyber_q4km": {
+      "config": "cyber",
+      "peak_vram_mib": 5013,
+      "peak_total_rss_mib": 9764,
+      "peak_engine_rss_mib": 9627,
+      "peak_server_rss_mib": 136,
+      "workloads": [
+        {
+          "workload": "VERBATIM_EDIT",
+          "tokens": 323,
+          "ttft_s": 2.455,
+          "decode_tps": 12.64,
+          "e2e_tps": 11.57,
+          "preview": "The user wants the module copied verbatim with only two changes: function name `compute_metrics` \u2192 `evaluate_metrics`, and `timeout=30` \u2192 `timeout=60`. No commentary.\\n\\nNote: `timeout=30` appears in th"
+        },
+        {
+          "workload": "TOOL_CALLING",
+          "tokens": 253,
+          "ttft_s": 2.186,
+          "decode_tps": 8.99,
+          "e2e_tps": 8.37,
+          "preview": "The user wants a SQL query. I should return a JSON tool call object.\\n\\nLet me write the query: join customers and orders, filter orders in 2026, group by customer, sum amount, order desc, limit 10.\\n\\nCo"
+        },
+        {
+          "workload": "RUST_1K",
+          "tokens": 384,
+          "ttft_s": 2.923,
+          "decode_tps": 7.68,
+          "e2e_tps": 7.28,
+          "preview": "We need a concise, idiomatic SPSC lock-free ring buffer using std::sync::atomic. Provide code with push/pop and a unit test.\\n\\nDesign: fixed-size power-of-two capacity, CachePadded AtomicUsize head/tai"
+        }
+      ]
+    },
+    "lamq_sweetspot": {
+      "config": "lamq_sweetspot",
+      "peak_vram_mib": 4963,
+      "peak_total_rss_mib": 9742,
+      "peak_engine_rss_mib": 9600,
+      "peak_server_rss_mib": 142,
+      "workloads": [
+        {
+          "workload": "VERBATIM_EDIT",
+          "tokens": 282,
+          "ttft_s": 2.409,
+          "decode_tps": 34.24,
+          "e2e_tps": 26.56,
+          "preview": "The user wants me to copy the module verbatim, changing only `compute_metrics` to `evaluate_metrics` and `timeout=30` to `timeout=60`. No commentary.\\n\\nNote: `timeout: int = 30` is the dataclass field "
+        },
+        {
+          "workload": "TOOL_CALLING",
+          "tokens": 256,
+          "ttft_s": 1.04,
+          "decode_tps": 27.65,
+          "e2e_tps": 24.95,
+          "preview": "We need to construct a SQL query. The user wants top 10 customers by total order amount for year 2026, from tables `customers` and `orders`. The notation `customers(id, name)` and `orders(id, customer"
+        },
+        {
+          "workload": "RUST_1K",
+          "tokens": 384,
+          "ttft_s": 0.657,
+          "decode_tps": 22.95,
+          "e2e_tps": 22.13,
+          "preview": "```rust\\nuse std::sync::atomic::{AtomicUsize, AtomicPtr, Ordering};\\n\\npub struct Ring {\\n    buf: *mut *mut T,\\n    mask: usize,\\n    head: AtomicUsize,\\n    tail: AtomicUsize,\\n}\\n```\\n\\nThe user wants a conci"
+        }
+      ]
+    },
+    "lamq_turbo": {
+      "config": "lamq_turbo",
+      "peak_vram_mib": 4963,
+      "peak_total_rss_mib": 9740,
+      "peak_engine_rss_mib": 9598,
+      "peak_server_rss_mib": 141,
+      "workloads": [
+        {
+          "workload": "VERBATIM_EDIT",
+          "tokens": 248,
+          "ttft_s": 2.36,
+          "decode_tps": 41.06,
+          "e2e_tps": 29.61,
+          "preview": "Only copy verbatim, changing function name and timeout=30 to timeout=60.\\n\\nNote: the dataclass field `timeout: int = 30` \u2192 `timeout: int = 60`. And `def compute_metrics` \u2192 `def evaluate_metrics`.\\n\\nEver"
+        },
+        {
+          "workload": "TOOL_CALLING",
+          "tokens": 255,
+          "ttft_s": 1.025,
+          "decode_tps": 28.18,
+          "e2e_tps": 25.4,
+          "preview": "The user wants to query the top 10 customers by total order amount in 2026, from tables `customers` (id, name) and `orders` (id, customer_id, amount, created_at).\\n\\nI need to produce a JSON tool call o"
+        },
+        {
+          "workload": "RUST_1K",
+          "tokens": 384,
+          "ttft_s": 0.62,
+          "decode_tps": 24.36,
+          "e2e_tps": 23.49,
+          "preview": "Here's a brief, idiomatic Rust SPSC ring buffer using `std::sync::atomic` with `push` and `pop` methods, plus a unit test. No long explanation.\\n\\nLet me write a concise implementation.\\n\\n```rust\\nuse std"
+        }
+      ]
+    }
+  }
+}

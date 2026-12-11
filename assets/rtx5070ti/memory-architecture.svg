@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 360" width="980" height="360">
+<rect width="980" height="360" rx="12" fill="#FAF9F6" stroke="#E5E2DC" stroke-width="1"/>
+<text x="32" y="36" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1A1917">Unified zako Engine — Three-Tier Memory &amp; Execution Topology</text>
+<text x="32" y="55" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#6B6760">One auto-detecting CLI (engines/zako/zako) dispatching to specialized sm_120a backends inside strict 70% VRAM &amp; 15 GiB RAM caps</text>
+<rect x="310" y="72" width="360" height="36" rx="18" fill="#1A1917"/>
+<text x="490" y="95" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#FFFFFF">zako --model &lt;dir/manifest.json | model.q4iq&gt;</text>
+<path d="M 410 108 L 250 132" stroke="#C84B31" stroke-width="2" fill="none"/>
+<path d="M 570 108 L 730 132" stroke="#1F6F78" stroke-width="2" fill="none"/>
+<rect x="32" y="132" width="444" height="206" rx="8" fill="#FFFFFF" stroke="#C84B31" stroke-width="1.5"/>
+<text x="50" y="156" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#C84B31">zako-cyber · Qwen4-35B-A3B-Cyber Q4_K_M (30.62 GiB)</text>
+<rect x="48" y="170" width="412" height="44" rx="6" fill="#FDECE8" stroke="#C84B31" stroke-opacity="0.35"/>
+<text x="58" y="187" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#C84B31">Tier 1 · GDDR7 (≤10.97 GiB / 62.8–69.5%)</text>
+<text x="58" y="203" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#1A1917">Dense INT8-TC (2.5G) + INT4 KV 131K (0.68G) + DFlash2 (0.4G) + ~41% Hot MoE</text>
+<rect x="48" y="222" width="412" height="44" rx="6" fill="#EDF2F7" stroke="#4A5568" stroke-opacity="0.35"/>
+<text x="58" y="239" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#4A5568">Tier 2 · DDR5 UVA (≤12.10 GiB RSS)</text>
+<text x="58" y="255" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#1A1917">Cold MoE Experts → 12T (8P+4E) LPT Work-Stealing 4-Row AVX-VNNI + Zero-Copy Mapped</text>
+<rect x="48" y="274" width="412" height="44" rx="6" fill="#F5F2EB" stroke="#C58B2A" stroke-opacity="0.35"/>
+<text x="58" y="291" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#C58B2A">Tier 3 · NVMe O_DIRECT (0 Page Cache)</text>
+<text x="58" y="307" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#1A1917">10.73 GiB IQ4_NL PLE + 0.95 GiB BF16 Embed → Lock-Free Cache + Layer-0 Overlap</text>
+<rect x="504" y="132" width="444" height="206" rx="8" fill="#FFFFFF" stroke="#1F6F78" stroke-width="1.5"/>
+<text x="522" y="156" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#1F6F78">zako-lamq · LookAtMyQuant-14.7GB (262,144 ctx)</text>
+<rect x="520" y="170" width="412" height="44" rx="6" fill="#E6F4F5" stroke="#1F6F78" stroke-opacity="0.35"/>
+<text x="530" y="187" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#1F6F78">Tier 1 · GDDR7 (10.70 GiB / 67.23% NVML)</text>
+<text x="530" y="203" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#1A1917">Dense LM5/LM8/NVFP4R (3.29G) + 69.5% Hot RTR3/4 MoE (92.8–98.0% Live Hit Rate)</text>
+<rect x="520" y="222" width="412" height="44" rx="6" fill="#EDF2F7" stroke="#4A5568" stroke-opacity="0.35"/>
+<text x="530" y="239" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#4A5568">Tier 2 · Pinned Host UVA (4.34 GiB RSS)</text>
+<text x="530" y="255" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#1A1917">30.5% Cold MoE (uint4-staged PCIe) + Batched Live Swapper + Host Q8_0 KV (262K)</text>
+<rect x="520" y="274" width="412" height="44" rx="6" fill="#F5F2EB" stroke="#C58B2A" stroke-opacity="0.35"/>
+<text x="530" y="291" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#C58B2A">Tier 3 · Flash PLE + Dual-Stream CUDA Graph</text>
+<text x="530" y="307" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#1A1917">Zero-PyTorch C++/CUDA · GDN &amp; FA Dual-Stream Overlap · BF16 TC MoE Prefill</text>
+</svg>

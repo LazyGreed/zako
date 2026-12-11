@@ -1,0 +1,24 @@
+# Compiled binaries
+engines/zako/zako
+engines/zako/zako-core
+engines/zako/zako-lamq14
+*.o
+*.so
+*.cubin
+*.ptx
+
+# Python / venv / caches
+__pycache__/
+*.pyc
+.venv*/
+.pytest_cache/
+*.egg-info/
+
+# Local model weights & runtime logs
+*.q4iq
+*.gguf
+*.safetensors
+models/
+logs/
+*.log
+/tmp/
