@@ -47,7 +47,7 @@ ifneq ($(filter sm_120%,$(ARCH)),)
   TARGETS += zako-lamq14
 endif
 
-.PHONY: all core lamq14 test clean info
+.PHONY: all core lamq14 test test-gpu clean info
 
 all: $(TARGETS)
 
@@ -70,6 +70,9 @@ test:
 	$(CXX) -O2 -std=c++17 -I csrc/core ../../tests/test_contracts.cpp -o /tmp/zako_test_contracts && /tmp/zako_test_contracts
 	$(CXX) -O2 -std=c++17 -march=native -mavx2 -mfma -mf16c $(VNNI_FLAG) -pthread -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
 	@rm -f /tmp/zako_test_contracts /tmp/zako_test_cold_moe
+
+test-gpu: lamq14
+	../../tests/test_lamq14_gpu.sh
 
 clean:
 	rm -f zako zako-core zako-lamq14
