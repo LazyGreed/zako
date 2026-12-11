@@ -722,7 +722,7 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
     if (task >= *d_num_tasks) return;
 
     __shared__ float s_lut[4096];
-    __shared__ uint32_t s_row[8][256];
+    __shared__ uint32_t s_row[8][260];
     __shared__ int s_tk[64];
     __shared__ int s_xidx[64];
 
@@ -739,7 +739,7 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
     const float4* lut4 = reinterpret_cast<const float4*>(lut);
     float4* slut4 = reinterpret_cast<float4*>(s_lut);
     #pragma unroll
-    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = lut4[i];
+    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = __ldg(&lut4[i]);
     if (threadIdx.x < cnt) {
         int tk = sorted_tk[start + threadIdx.x];
         s_tk[threadIdx.x] = tk;
@@ -755,20 +755,34 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
     const uint32_t* e_codes = codes_ptrs[e];
     const __half* e_scales = scales_ptrs[e];
     int wpr = (N_DIM * kbits + 31) >> 5;
-    int wpr4 = wpr >> 2;
+    int wpr4 = wpr >> 2; // <= 64 -> at most 2 uint4/lane
     uint32_t* my_row = s_row[warp];
     uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
+    if (lane == 0) my_row[wpr] = 0u;
+
+    // Prologue: coalesced __ldg uint4 load of row 0
+    {
+        const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)row0 * wpr);
+        if (lane < wpr4) my_row4[lane] = __ldg(&src4[lane]);
+        if (lane + 32 < wpr4) my_row4[lane + 32] = __ldg(&src4[lane + 32]);
+        __syncwarp();
+    }
 
     #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
         int row = row0 + r;
         if (row >= M) break;
 
-        const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)row * wpr);
-        for (int i = lane; i < wpr4; i += 32) my_row4[i] = src4[i];
-        __syncwarp();
+        // Software-pipelined prefetch of row r+1 into registers while computing row r!
+        uint4 p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0};
+        bool has_next = (r + 1 < ROWS_PER_WARP) && (row + 1 < M);
+        if (has_next) {
+            const uint4* nsrc4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)(row + 1) * wpr);
+            if (lane < wpr4) p0 = __ldg(&nsrc4[lane]);
+            if (lane + 32 < wpr4) p1 = __ldg(&nsrc4[lane + 32]);
+        }
 
-        float sc = __half2float(e_scales[row]);
+        float sc = __half2float(__ldg(&e_scales[row]));
 
         if (cnt == 1) {
             const float* xp0 = x_rot + (int64_t)s_xidx[0] * N_DIM;
@@ -779,9 +793,7 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                     uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
                     uint32_t wi = bp >> 5;
                     uint32_t off = bp & 31u;
-                    uint32_t lo = my_row[wi];
-                    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                    a0 = fmaf(s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu], xp0[col], a0);
+                    a0 = fmaf(s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu], __ldg(&xp0[col]), a0);
                 }
             } else {
                 #pragma unroll 8
@@ -789,9 +801,7 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                     uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
                     uint32_t wi = bp >> 5;
                     uint32_t off = bp & 31u;
-                    uint32_t lo = my_row[wi];
-                    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                    a0 = fmaf(s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu], xp0[col], a0);
+                    a0 = fmaf(s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu], __ldg(&xp0[col]), a0);
                 }
             }
             #pragma unroll
@@ -807,11 +817,9 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                     uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
                     uint32_t wi = bp >> 5;
                     uint32_t off = bp & 31u;
-                    uint32_t lo = my_row[wi];
-                    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                    float w = s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu];
-                    a0 = fmaf(w, xp0[col], a0);
-                    a1 = fmaf(w, xp1[col], a1);
+                    float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
+                    a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                    a1 = fmaf(w, __ldg(&xp1[col]), a1);
                 }
             } else {
                 #pragma unroll 8
@@ -819,11 +827,9 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                     uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
                     uint32_t wi = bp >> 5;
                     uint32_t off = bp & 31u;
-                    uint32_t lo = my_row[wi];
-                    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                    float w = s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu];
-                    a0 = fmaf(w, xp0[col], a0);
-                    a1 = fmaf(w, xp1[col], a1);
+                    float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
+                    a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                    a1 = fmaf(w, __ldg(&xp1[col]), a1);
                 }
             }
             #pragma unroll
@@ -860,13 +866,11 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                         uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
                         uint32_t wi = bp >> 5;
                         uint32_t off = bp & 31u;
-                        uint32_t lo = my_row[wi];
-                        uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                        float w = s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu];
-                        a0 = fmaf(w, xp0[col], a0); a1 = fmaf(w, xp1[col], a1);
-                        a2 = fmaf(w, xp2[col], a2); a3 = fmaf(w, xp3[col], a3);
-                        a4 = fmaf(w, xp4[col], a4); a5 = fmaf(w, xp5[col], a5);
-                        a6 = fmaf(w, xp6[col], a6); a7 = fmaf(w, xp7[col], a7);
+                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
+                        a0 = fmaf(w, __ldg(&xp0[col]), a0); a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                        a2 = fmaf(w, __ldg(&xp2[col]), a2); a3 = fmaf(w, __ldg(&xp3[col]), a3);
+                        a4 = fmaf(w, __ldg(&xp4[col]), a4); a5 = fmaf(w, __ldg(&xp5[col]), a5);
+                        a6 = fmaf(w, __ldg(&xp6[col]), a6); a7 = fmaf(w, __ldg(&xp7[col]), a7);
                     }
                 } else {
                     #pragma unroll 4
@@ -874,13 +878,11 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                         uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
                         uint32_t wi = bp >> 5;
                         uint32_t off = bp & 31u;
-                        uint32_t lo = my_row[wi];
-                        uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                        float w = s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu];
-                        a0 = fmaf(w, xp0[col], a0); a1 = fmaf(w, xp1[col], a1);
-                        a2 = fmaf(w, xp2[col], a2); a3 = fmaf(w, xp3[col], a3);
-                        a4 = fmaf(w, xp4[col], a4); a5 = fmaf(w, xp5[col], a5);
-                        a6 = fmaf(w, xp6[col], a6); a7 = fmaf(w, xp7[col], a7);
+                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
+                        a0 = fmaf(w, __ldg(&xp0[col]), a0); a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                        a2 = fmaf(w, __ldg(&xp2[col]), a2); a3 = fmaf(w, __ldg(&xp3[col]), a3);
+                        a4 = fmaf(w, __ldg(&xp4[col]), a4); a5 = fmaf(w, __ldg(&xp5[col]), a5);
+                        a6 = fmaf(w, __ldg(&xp6[col]), a6); a7 = fmaf(w, __ldg(&xp7[col]), a7);
                     }
                 }
                 #pragma unroll
@@ -917,13 +919,11 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                         uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
                         uint32_t wi = bp >> 5;
                         uint32_t off = bp & 31u;
-                        uint32_t lo = my_row[wi];
-                        uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                        float w = s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu];
-                        a0 = fmaf(w, xp0[col], a0);
-                        a1 = fmaf(w, xp1[col], a1);
-                        a2 = fmaf(w, xp2[col], a2);
-                        a3 = fmaf(w, xp3[col], a3);
+                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
+                        a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                        a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                        a2 = fmaf(w, __ldg(&xp2[col]), a2);
+                        a3 = fmaf(w, __ldg(&xp3[col]), a3);
                     }
                 } else {
                     #pragma unroll 4
@@ -931,13 +931,11 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                         uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
                         uint32_t wi = bp >> 5;
                         uint32_t off = bp & 31u;
-                        uint32_t lo = my_row[wi];
-                        uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
-                        float w = s_lut[__funnelshift_r(lo, hi, off) & 0xFFFu];
-                        a0 = fmaf(w, xp0[col], a0);
-                        a1 = fmaf(w, xp1[col], a1);
-                        a2 = fmaf(w, xp2[col], a2);
-                        a3 = fmaf(w, xp3[col], a3);
+                        float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu];
+                        a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                        a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                        a2 = fmaf(w, __ldg(&xp2[col]), a2);
+                        a3 = fmaf(w, __ldg(&xp3[col]), a3);
                     }
                 }
                 #pragma unroll
@@ -955,7 +953,12 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                 }
             }
         }
-        __syncwarp();
+        if (has_next) {
+            __syncwarp();
+            if (lane < wpr4) my_row4[lane] = p0;
+            if (lane + 32 < wpr4) my_row4[lane + 32] = p1;
+            __syncwarp();
+        }
     }
 }
 
