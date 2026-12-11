@@ -2543,7 +2543,9 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     float* __restrict__ part_l,                // [B, 16, n_splits]
     const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
     const int* __restrict__ d_batch_pos = nullptr, const int* __restrict__ d_batch_kv_base = nullptr, int kv_base_imm = 0,
-    const int* __restrict__ d_kv_page_table = nullptr, int kv_page_stride = 0, const int* __restrict__ d_batch_slots = nullptr
+    const int* __restrict__ d_kv_page_table = nullptr, int kv_page_stride = 0, const int* __restrict__ d_batch_slots = nullptr,
+    const void* __restrict__ K_tail = nullptr, const void* __restrict__ V_tail = nullptr,
+    const half* __restrict__ Ks_tail = nullptr, const half* __restrict__ Vs_tail = nullptr
 ) {
     int b    = blockIdx.x;
     int kh   = blockIdx.y; // 0 or 1
@@ -2595,6 +2597,7 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
         // Phase 1: All 8 warps cooperatively load 8 KV tokens (1 KV token per warp, vectorized!)
         int idx = ii + wid;
         int pos = -1;
+        bool is_tl = false;
         if (idx < i1) {
             if (grp_ptr != nullptr) {
                 if (idx < n_grp_items * 4) {
@@ -2602,12 +2605,13 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                     if (g >= 0) pos = (g << 2) + (idx & 3);
                 } else {
                     pos = tail_start + (idx - n_grp_items * 4);
+                    is_tl = (K_tail != nullptr);
                 }
             } else {
                 pos = idx;
             }
         }
-        bool ok = (pos >= 0 && pos < valid_len);
+        bool ok = (K_tail != nullptr && !is_tl) ? (pos >= 0) : (pos >= 0 && pos < valid_len);
         if (lane == 0) s_ok[wid] = ok ? 1 : 0;
 
         if (ok) {
@@ -2638,10 +2642,15 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                     vf[j] = (float)vp[j] * vsc;
                 }
             } else {
-                float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
-                float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
-                uint32_t kw = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache) + kv_base * 128)[lane];
-                uint32_t vw = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache) + kv_base * 128)[lane];
+                const bool tl = (K_tail != nullptr && is_tl);
+                const half* Ksc_p = tl ? Ks_tail : K_scales;
+                const half* Vsc_p = tl ? Vs_tail : V_scales;
+                const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : K_cache);
+                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : V_cache);
+                float ksc = __half2float(Ksc_p[kv_base * 8 + blk32]);
+                float vsc = __half2float(Vsc_p[kv_base * 8 + blk32]);
+                uint32_t kw = reinterpret_cast<const uint32_t*>(Kc_p + kv_base * 128)[lane];
+                uint32_t vw = reinterpret_cast<const uint32_t*>(Vc_p + kv_base * 128)[lane];
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
