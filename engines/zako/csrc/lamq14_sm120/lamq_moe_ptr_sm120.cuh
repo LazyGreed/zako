@@ -721,8 +721,9 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
     int task = blockIdx.y;
     if (task >= *d_num_tasks) return;
 
+    constexpr int ROW_STRIDE = (N_DIM / 8) + 4;
     __shared__ float s_lut[4096];
-    __shared__ uint32_t s_row[8][260];
+    __shared__ uint32_t s_row[8][ROW_STRIDE];
     __shared__ int s_tk[64];
     __shared__ int s_xidx[64];
 

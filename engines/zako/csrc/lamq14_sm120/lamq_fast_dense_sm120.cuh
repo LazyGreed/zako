@@ -2259,3 +2259,70 @@ __global__ void lamq_router_shgate_gemv_u4_kernel(
 }
 
 } // namespace lamq
+
+// Wave 6: Fused Batched (T<=16) Router (256 rows) + Shared-Expert Gate (1 row) BF16 GEMM
+// Grid: 257 blocks (0..255 = router, 256 = sh_gate), Block: 128 threads, uint4 coalesced loads!
+// Replaces 2x scalar lamq_bf16_gemm_t_sm120_kernel launches (64 + 1 blocks) per layer -> ~4x faster!
+template <int MAX_T>
+__global__ void lamq_router_shgate_gemm_t_u4_kernel(
+    const __nv_bfloat16* __restrict__ x,          // [T, N]
+    const __nv_bfloat16* __restrict__ W_rtr,      // [256, N]
+    const __nv_bfloat16* __restrict__ W_sh,       // [1, N]
+    float* __restrict__ y_out,                    // [T*256 + T] (router [T, 256], then sh_gate [T])
+    int N, int T
+) {
+    int row = blockIdx.x;
+    bool is_sh = (row == 256);
+    const __nv_bfloat16* wrow = is_sh ? W_sh : (W_rtr + (int64_t)row * N);
+    const uint4* w8 = reinterpret_cast<const uint4*>(wrow);
+    int n8 = N >> 3;
+
+    float acc[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+
+    for (int i = threadIdx.x; i < n8; i += 128) {
+        uint4 wv = __ldg(&w8[i]);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 wf0 = __bfloat1622float2(wb[0]);
+        float2 wf1 = __bfloat1622float2(wb[1]);
+        float2 wf2 = __bfloat1622float2(wb[2]);
+        float2 wf3 = __bfloat1622float2(wb[3]);
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= T) break;
+            const uint4* x8 = reinterpret_cast<const uint4*>(x + (int64_t)t * N);
+            uint4 xv = __ldg(&x8[i]);
+            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            float2 xf0 = __bfloat1622float2(xb[0]);
+            float2 xf1 = __bfloat1622float2(xb[1]);
+            float2 xf2 = __bfloat1622float2(xb[2]);
+            float2 xf3 = __bfloat1622float2(xb[3]);
+            float s = acc[t];
+            s = fmaf(wf0.x, xf0.x, s); s = fmaf(wf0.y, xf0.y, s);
+            s = fmaf(wf1.x, xf1.x, s); s = fmaf(wf1.y, xf1.y, s);
+            s = fmaf(wf2.x, xf2.x, s); s = fmaf(wf2.y, xf2.y, s);
+            s = fmaf(wf3.x, xf3.x, s); s = fmaf(wf3.y, xf3.y, s);
+            acc[t] = s;
+        }
+    }
+
+    __shared__ float s_red[4][MAX_T];
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t >= T) break;
+        float v = acc[t];
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) v += __shfl_down_sync(0xffffffffu, v, s);
+        if (lane == 0) s_red[warp][t] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < T) {
+        int t = threadIdx.x;
+        float tot = s_red[0][t] + s_red[1][t] + s_red[2][t] + s_red[3][t];
+        if (is_sh) y_out[(int64_t)T * 256 + t] = tot;
+        else y_out[(int64_t)t * 256 + row] = tot;
+    }
+}
