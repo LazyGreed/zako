@@ -1371,7 +1371,8 @@ struct Qwen4IQEngine {
             }
             size_t cap_b = (size_t)hard_vcap_mb << 20;
             size_t used_now = total_b - free_b;
-            size_t cap_avail = (cap_b > used_now + (112ULL << 20)) ? (cap_b - used_now - (112ULL << 20)) : 0;
+            size_t vram_pad = (!lamq_experts_path.empty() && !lamq_meta_path.empty()) ? (44ULL << 20) : (112ULL << 20);
+            size_t cap_avail = (cap_b > used_now + vram_pad) ? (cap_b - used_now - vram_pad) : 0;
             if (cap_avail < avail_for_exp) avail_for_exp = cap_avail;
             // Keep use_async_pf_stage=true: stages Tier-3/Tier-4 cold experts during prefill and doubles as dynamic decode VRAM cache!
         }
@@ -1522,7 +1523,8 @@ struct Qwen4IQEngine {
         }
         size_t ram_cap_bytes = (size_t)ram_cap_mb << 20;
         // Reserve current RSS + NVMe aligned cache + 480 MiB runtime/CUDA host headroom so total RSS stays strictly < ram_cap_mb
-        size_t host_reserve_bytes = cur_rss_bytes + nvme_cache_est + (480ULL << 20);
+        size_t ram_pad = use_lamq ? (512ULL << 20) : (480ULL << 20);
+        size_t host_reserve_bytes = cur_rss_bytes + nvme_cache_est + ram_pad;
         size_t uva_budget_bytes = (ram_cap_bytes > host_reserve_bytes) ? (ram_cap_bytes - host_reserve_bytes) : 0;
         int nvme_quota = 0;
         int forced_nvme_start = (nvme_cold_pct >= 0) ? (total_exp_all - (total_exp_all * nvme_cold_pct) / 100) : total_exp_all;
@@ -3730,8 +3732,9 @@ struct Qwen4IQEngine {
             host_list.reserve(NUM_EXPERTS);
             for (int e = 0; e < NUM_EXPERTS; ++e) {
                 uint32_t sc = h_exp_short[(size_t)l * NUM_EXPERTS + e] * 2u + (h_exp_hist[(size_t)l * NUM_EXPERTS + e] >> 3);
+                uint32_t min_sc = use_lamq ? 6u : 12u;
                 if (lw.in_vram[e]) vram_list.push_back({sc, e});
-                else if (!lw.is_nvme[e] && sc >= 12) host_list.push_back({sc, e});
+                else if (!lw.is_nvme[e] && sc >= min_sc) host_list.push_back({sc, e});
             }
             if (vram_list.empty() || host_list.empty()) continue;
             std::sort(vram_list.begin(), vram_list.end());
@@ -3750,13 +3753,13 @@ struct Qwen4IQEngine {
                 int picked = 0;
                 for (size_t hi = 0; hi < host_list.size() && picked < max_swaps_per_layer; ++hi) {
                     uint32_t hc = host_list[hi].first;
-                    if (hc < 12) break;
+                    if (hc < 6) break;
                     int he = host_list[hi].second;
                     size_t bsz = exp_blob_bytes(l, he);
                     for (size_t vi = 0; vi < vram_list.size(); ++vi) {
                         if (v_used[vi]) continue;
                         uint32_t vc = vram_list[vi].first;
-                        if (hc < (vc * 3) / 2 + 8) break;
+                        if (hc < (vc * 3) / 2 + 4) break;
                         int ve = vram_list[vi].second;
                         if (exp_blob_bytes(l, ve) == bsz) {
                             v_used[vi] = 1;
@@ -3774,9 +3777,10 @@ struct Qwen4IQEngine {
             std::sort(cands.begin(), cands.end(), [](const SwapCand& a, const SwapCand& b) {
                 return a.gain > b.gain;
             });
-            int max_global_swaps = use_lamq ? 24 : 32;
+            int max_global_swaps = use_lamq ? 48 : 32;
+            int chunk_limit = use_lamq ? 24 : 32;
             int n_swaps = std::min((int)cands.size(), max_global_swaps);
-            size_t need_cap = (size_t)n_swaps * max_bsz;
+            size_t need_cap = (size_t)std::min(n_swaps, chunk_limit) * max_bsz;
             if (need_cap > swap_bounce_cap) {
                 if (h_swap_bounce) CUDA_CHECK(cudaFreeHost(h_swap_bounce));
                 swap_bounce_cap = need_cap;
@@ -3791,26 +3795,27 @@ struct Qwen4IQEngine {
                 uint8_t* bounce;
                 const uint8_t* staged_ptr;
             };
-            std::vector<ExecSwap> execs;
-            execs.reserve(n_swaps);
             std::array<bool, NUM_LAYERS> dirty{};
-            for (int i = 0; i < n_swaps; ++i) {
-                int l = cands[i].l, he = cands[i].he, ve = cands[i].ve;
-                auto& lw = layers[l];
-                if (lw.in_vram[he] || !lw.in_vram[ve]) continue;
-                uint8_t* vptr = const_cast<uint8_t*>(lw.h_ptrs[ve]);
-                size_t host_off = (size_t)(lw.h_ptrs[he] - d_exp_uva_dev);
-                uint8_t* hptr_host = h_exp_uva + host_off;
-                uint8_t* bounce = h_swap_bounce + (size_t)execs.size() * max_bsz;
-                size_t bsz = exp_blob_bytes(l, he);
-                CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, bsz, cudaMemcpyDeviceToHost, exp_copy_stream));
-                execs.push_back({l, he, ve, bsz, host_off, vptr, hptr_host, bounce, lw.h_ptrs_staged[he]});
-                dirty[l] = true;
-            }
-            if (!execs.empty()) {
-                // 1 sync for entire D2H batch
+            std::vector<ExecSwap> execs;
+            execs.reserve(chunk_limit);
+            for (int base = 0; base < n_swaps; base += chunk_limit) {
+                int end = std::min(n_swaps, base + chunk_limit);
+                execs.clear();
+                for (int i = base; i < end; ++i) {
+                    int l = cands[i].l, he = cands[i].he, ve = cands[i].ve;
+                    auto& lw = layers[l];
+                    if (lw.in_vram[he] || !lw.in_vram[ve]) continue;
+                    uint8_t* vptr = const_cast<uint8_t*>(lw.h_ptrs[ve]);
+                    size_t host_off = (size_t)(lw.h_ptrs[he] - d_exp_uva_dev);
+                    uint8_t* hptr_host = h_exp_uva + host_off;
+                    uint8_t* bounce = h_swap_bounce + (size_t)execs.size() * max_bsz;
+                    size_t bsz = exp_blob_bytes(l, he);
+                    CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, bsz, cudaMemcpyDeviceToHost, exp_copy_stream));
+                    execs.push_back({l, he, ve, bsz, host_off, vptr, hptr_host, bounce, lw.h_ptrs_staged[he]});
+                    dirty[l] = true;
+                }
+                if (execs.empty()) continue;
                 CUDA_CHECK(cudaStreamSynchronize(exp_copy_stream));
-                // Queue all H2D copies asynchronously on exp_copy_stream, then wait before overwriting h_exp_uva
                 for (const auto& sw : execs) {
                     CUDA_CHECK(cudaMemcpyAsync(sw.vptr, sw.hptr_host, sw.bsz, cudaMemcpyHostToDevice, exp_copy_stream));
                 }
@@ -3826,6 +3831,8 @@ struct Qwen4IQEngine {
                     lw.in_vram[sw.ve] = false;
                     total_swaps++;
                 }
+            }
+            if (total_swaps > 0) {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     if (!dirty[l]) continue;
                     auto& lw = layers[l];
@@ -3909,7 +3916,7 @@ struct Qwen4IQEngine {
                 }
             }
         }
-        for (auto& c : h_exp_short) c >>= 1;
+        if (!use_lamq || total_swaps > 0) { for (auto& c : h_exp_short) c >>= 1; }
         if ((rebalance_epoch & 1) == 0) {
             for (auto& c : h_exp_hist) c >>= 1;
         }
@@ -4548,7 +4555,7 @@ struct Qwen4IQEngine {
             if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
             if (is_stop(tok)) break;
             int ns_step = (int)out.size();
-            if ((ns_step == 16 || (ns_step & 31) == 0) && use_dynamic_residency && (use_cpu_cold_moe || use_lamq) && vram_experts < total_experts) {
+            if ((ns_step == 8 || ns_step == 16 || ns_step == 24 || (ns_step & 31) == 0) && use_dynamic_residency && (use_cpu_cold_moe || use_lamq) && vram_experts < total_experts) {
                 rebalance_experts_online(4);
             }
         }
@@ -4884,7 +4891,7 @@ struct Qwen4IQEngine {
                 rf_cassign[used_B] += step_cold_assign;
                 rf_tassign[used_B] += step_tot_assign;
             }
-            if ((steps == 4 || steps == 12 || (steps & 15) == 0) && use_dynamic_residency && use_cpu_cold_moe && vram_experts < total_experts) {
+            if ((steps == 2 || steps == 4 || steps == 8 || steps == 12 || (steps & 15) == 0) && use_dynamic_residency && (use_cpu_cold_moe || use_lamq) && vram_experts < total_experts) {
                 rebalance_experts_online(4);
             } else if (use_dynamic_residency && use_cpu_cold_moe && vram_experts < total_experts && !stage_promo_q.empty()) {
                 promote_hot_cold_to_stage_async(24);
