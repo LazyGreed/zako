@@ -967,6 +967,17 @@ __global__ void qwen4_gdn_recurrence_prefill_sm120_kernel(
 // 5. Full Attention: Q/K RMSNorm + Partial RoPE (rd=64) + KV q8_0 Write + QSA
 // ============================================================================
 // q_raw: [T, 16, 512] bf16 -> q_out: [T, 16, 256] bf16, gate_out: [T, 4096] bf16
+// On-the-fly FP64 partial RoPE (rd=64, 32 pairs) — eliminates 128 MiB VRAM cos/sin tables at 256K!
+__constant__ double c_qwen4_rope_inv_freq[32];
+
+__device__ __forceinline__ void qwen4_rope_cs(int pos, int d, float& c, float& s) {
+    double ang = (double)pos * c_qwen4_rope_inv_freq[d & 31];
+    double sd, cd;
+    sincos(ang, &sd, &cd);
+    c = (float)cd;
+    s = (float)sd;
+}
+
 // k_raw: [T, 2, 256] bf16, v_raw: [T, 2, 256] bf16 -> written as q8_0 into k_cache[2, cap, 256] / v_cache[2, cap, 256]
 // pos_ptr: device int32[T] (or start_pos + t)
 __global__ void qwen4_q_norm_rope_sm120_kernel(
@@ -1016,8 +1027,8 @@ __global__ void qwen4_q_norm_rope_sm120_kernel(
 
     // Partial RoPE on d < 64: rotate_half on [0..31, 32..63]
     if (d < 64) {
-        float c = cos_tbl[(int64_t)pos * 64 + d];
-        float s = sin_tbl[(int64_t)pos * 64 + d];
+        float c, s;
+        qwen4_rope_cs(pos, d, c, s);
         float rot = (d < 32) ? (-s_q[d + 32]) : s_q[d - 32];
         qo[d] = __float2bfloat16(s_q[d] * c + rot * s);
     } else {
@@ -1075,8 +1086,8 @@ __global__ void qwen4_kv_write_q8_sm120_kernel(
 
     float k_final;
     if (d < 64) {
-        float c = cos_tbl[(int64_t)pos * 64 + d];
-        float s = sin_tbl[(int64_t)pos * 64 + d];
+        float c, s;
+        qwen4_rope_cs(pos, d, c, s);
         float rot = (d < 32) ? (-s_k[d + 32]) : s_k[d - 32];
         k_final = __bfloat162float(__float2bfloat16(s_k[d] * c + rot * s));
     } else {
@@ -1155,8 +1166,8 @@ __global__ void qwen4_indexer_prep_sm120_kernel(
         __syncthreads();
 
         if (d < 64) {
-            float c = cos_tbl[(int64_t)pos * 64 + d];
-            float s = sin_tbl[(int64_t)pos * 64 + d];
+            float c, s;
+            qwen4_rope_cs(pos, d, c, s);
             float rot = (d < 32) ? (-s_v[d + 32]) : s_v[d - 32];
             dst[d] = __float2bfloat16(s_v[d] * c + rot * s);
         } else {
@@ -1209,8 +1220,8 @@ __global__ void qwen4_indexer_compress_sm120_kernel(
             __syncthreads();
 
             if (d < 64) {
-                float c = cos_tbl[(int64_t)g_start * 64 + d];
-                float s = sin_tbl[(int64_t)g_start * 64 + d];
+                float c, s;
+                qwen4_rope_cs(g_start, d, c, s);
                 float rot = (d < 32) ? (-s_m[d + 32]) : s_m[d - 32];
                 qsa_k_cmp[(int64_t)gid * 128 + d] = __float2bfloat16(s_m[d] * c + rot * s);
             } else {
@@ -1238,40 +1249,54 @@ __global__ void qwen4_qsa_score_groups_sm120_kernel(
     int t = blockIdx.y;
     if (t >= T) return;
     int pos = (pos_dev != nullptr) ? pos_dev[t] : (start_pos + t);
-    int completed = (pos + 1) >> 2;
-    int g_base = blockIdx.x * 4;
-    if (g_base >= completed) return; // topk512 only reads g < completed
+    int completed = min(max_groups, (pos + 1) >> 2);
+    if (completed <= 512) return; // topk512 directly takes 0..completed-1 without reading scores!
+    int g_first = blockIdx.x * 4;
+    if (g_first >= completed) return;
 
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int g = g_base + warp;
-    if (g >= completed || g >= max_groups) return;
 
-    const __nv_bfloat16* cg = cmp + (int64_t)g * 128;
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    // Load Q once into registers and grid-stride across all completed groups (64x fewer blocks at 256K!)
     const __nv_bfloat16* q0 = iq + ((int64_t)t * 4 + 0) * 128;
     const __nv_bfloat16* q1 = iq + ((int64_t)t * 4 + 1) * 128;
     const __nv_bfloat16* q2 = iq + ((int64_t)t * 4 + 2) * 128;
     const __nv_bfloat16* q3 = iq + ((int64_t)t * 4 + 3) * 128;
+    float rq0[4], rq1[4], rq2[4], rq3[4];
     #pragma unroll
-    for (int i = lane; i < 128; i += 32) {
-        float c = __bfloat162float(cg[i]);
-        d0 = fmaf(__bfloat162float(q0[i]), c, d0);
-        d1 = fmaf(__bfloat162float(q1[i]), c, d1);
-        d2 = fmaf(__bfloat162float(q2[i]), c, d2);
-        d3 = fmaf(__bfloat162float(q3[i]), c, d3);
+    for (int k = 0; k < 4; ++k) {
+        int i = lane + k * 32;
+        rq0[k] = __bfloat162float(q0[i]);
+        rq1[k] = __bfloat162float(q1[i]);
+        rq2[k] = __bfloat162float(q2[i]);
+        rq3[k] = __bfloat162float(q3[i]);
     }
 
-    #pragma unroll
-    for (int s = 16; s > 0; s >>= 1) {
-        d0 += __shfl_down_sync(0xffffffffu, d0, s);
-        d1 += __shfl_down_sync(0xffffffffu, d1, s);
-        d2 += __shfl_down_sync(0xffffffffu, d2, s);
-        d3 += __shfl_down_sync(0xffffffffu, d3, s);
-    }
-    if (lane == 0) {
-        float sc = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
-        scores[(int64_t)t * max_groups + g] = sc;
+    int stride = gridDim.x * 4;
+    for (int g_base = g_first; g_base < completed; g_base += stride) {
+        int g = g_base + warp;
+        if (g >= completed) break;
+        const __nv_bfloat16* cg = cmp + (int64_t)g * 128;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float c = __bfloat162float(cg[lane + k * 32]);
+            d0 = fmaf(rq0[k], c, d0);
+            d1 = fmaf(rq1[k], c, d1);
+            d2 = fmaf(rq2[k], c, d2);
+            d3 = fmaf(rq3[k], c, d3);
+        }
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            d0 += __shfl_down_sync(0xffffffffu, d0, s);
+            d1 += __shfl_down_sync(0xffffffffu, d1, s);
+            d2 += __shfl_down_sync(0xffffffffu, d2, s);
+            d3 += __shfl_down_sync(0xffffffffu, d3, s);
+        }
+        if (lane == 0) {
+            float sc = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+            scores[(int64_t)t * max_groups + g] = sc;
+        }
     }
 }
 
@@ -1285,14 +1310,15 @@ __global__ void qwen4_qsa_score_groups_tc_sm120_kernel(
     float* __restrict__ scores,                // [T, max_groups]
     int T, int max_groups
 ) {
-    int g_base = blockIdx.x * 32;
     int t_blk = blockIdx.y * 16;
-    if (g_base >= max_groups || t_blk >= T) return;
+    if (t_blk >= T) return;
 
     int t_last = min(T - 1, t_blk + 15);
     int pos_last = (pos_dev != nullptr) ? pos_dev[t_last] : (start_pos + t_last);
-    int max_comp = (pos_last + 1) >> 2;
-    if (g_base >= max_comp) return;
+    int max_comp = min(max_groups, (pos_last + 1) >> 2);
+    if (max_comp <= 512) return; // topk512 directly takes 0..completed-1 without reading scores!
+    int g_first = blockIdx.x * 32;
+    if (g_first >= max_comp) return;
 
     __shared__ __align__(16) __nv_bfloat16 s_q[64][136]; // 17.4 KB (stride 136 BF16 = 272B, 16B aligned, bank-conflict-free)
     __shared__ __align__(16) __nv_bfloat16 s_k[32][136]; // 8.7 KB
@@ -1301,7 +1327,7 @@ __global__ void qwen4_qsa_score_groups_tc_sm120_kernel(
     int r_sub = tid >> 4;        // 0..7 (8 rows per step)
     int c_vec = (tid & 15) * 8;  // 0, 8, ..., 120 (16 threads cover 128 BF16 via uint4)
 
-    // Load s_q[64][128] (16 tokens x 4 heads)
+    // Load s_q[64][128] ONCE per block (reused across all grid-stride group tiles!)
     #pragma unroll
     for (int rb = 0; rb < 64; rb += 8) {
         int row = rb + r_sub;
@@ -1312,78 +1338,82 @@ __global__ void qwen4_qsa_score_groups_tc_sm120_kernel(
             : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&s_q[row][c_vec]) = v;
     }
-    // Load s_k[32][128] (32 compressed groups)
-    #pragma unroll
-    for (int rb = 0; rb < 32; rb += 8) {
-        int gr = rb + r_sub;
-        int g = g_base + gr;
-        uint4 v = (g < max_comp && g < max_groups)
-            ? *reinterpret_cast<const uint4*>(cmp + (int64_t)g * 128 + c_vec)
-            : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(&s_k[gr][c_vec]) = v;
-    }
-    __syncthreads();
 
     int warp = tid >> 5;
     int lane = tid & 31;
     int groupID = lane >> 2;      // 0..7
     int tid_in_group = lane & 3;  // 0..3
-
-    float acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f},
-                       {0.0f, 0.0f, 0.0f, 0.0f},
-                       {0.0f, 0.0f, 0.0f, 0.0f},
-                       {0.0f, 0.0f, 0.0f, 0.0f}};
-
-    #pragma unroll
-    for (int ks = 0; ks < 128; ks += 16) {
-        int r0 = warp * 16 + groupID;
-        int r1 = r0 + 8;
-        int k0 = ks + 2 * tid_in_group;
-        int k1 = k0 + 8;
-        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[r0][k0]);
-        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[r1][k0]);
-        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[r0][k1]);
-        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[r1][k1]);
-        #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            int gr = nt * 8 + groupID;
-            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_k[gr][k0]);
-            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_k[gr][k1]);
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-            );
-        }
-    }
-
     int t0 = t_blk + warp * 4 + (groupID >> 2);
     int t2 = t0 + 2;
-    int comp0 = (t0 < T) ? ((((pos_dev != nullptr) ? pos_dev[t0] : (start_pos + t0)) + 1) >> 2) : 0;
-    int comp2 = (t2 < T) ? ((((pos_dev != nullptr) ? pos_dev[t2] : (start_pos + t2)) + 1) >> 2) : 0;
+    int comp0 = (t0 < T) ? min(max_groups, (((pos_dev != nullptr) ? pos_dev[t0] : (start_pos + t0)) + 1) >> 2) : 0;
+    int comp2 = (t2 < T) ? min(max_groups, (((pos_dev != nullptr) ? pos_dev[t2] : (start_pos + t2)) + 1) >> 2) : 0;
 
-    #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        float s0 = fmaxf(acc[nt][0], 0.0f);
-        float s1 = fmaxf(acc[nt][1], 0.0f);
-        float s2 = fmaxf(acc[nt][2], 0.0f);
-        float s3 = fmaxf(acc[nt][3], 0.0f);
-        s0 += __shfl_xor_sync(0xffffffffu, s0, 4); s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
-        s1 += __shfl_xor_sync(0xffffffffu, s1, 4); s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
-        s2 += __shfl_xor_sync(0xffffffffu, s2, 4); s2 += __shfl_xor_sync(0xffffffffu, s2, 8);
-        s3 += __shfl_xor_sync(0xffffffffu, s3, 4); s3 += __shfl_xor_sync(0xffffffffu, s3, 8);
-        if ((groupID & 3) == 0) {
-            int g0 = g_base + nt * 8 + 2 * tid_in_group;
-            if (t0 < T) {
-                if (g0 < comp0)     scores[(int64_t)t0 * max_groups + g0]     = s0;
-                if (g0 + 1 < comp0) scores[(int64_t)t0 * max_groups + g0 + 1] = s1;
-            }
-            if (t2 < T) {
-                if (g0 < comp2)     scores[(int64_t)t2 * max_groups + g0]     = s2;
-                if (g0 + 1 < comp2) scores[(int64_t)t2 * max_groups + g0 + 1] = s3;
+    int stride = gridDim.x * 32;
+    for (int g_base = g_first; g_base < max_comp; g_base += stride) {
+        // Load s_k[32][128] (32 compressed groups)
+        #pragma unroll
+        for (int rb = 0; rb < 32; rb += 8) {
+            int gr = rb + r_sub;
+            int g = g_base + gr;
+            uint4 v = (g < max_comp)
+                ? *reinterpret_cast<const uint4*>(cmp + (int64_t)g * 128 + c_vec)
+                : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&s_k[gr][c_vec]) = v;
+        }
+        __syncthreads();
+
+        float acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f},
+                           {0.0f, 0.0f, 0.0f, 0.0f},
+                           {0.0f, 0.0f, 0.0f, 0.0f},
+                           {0.0f, 0.0f, 0.0f, 0.0f}};
+
+        #pragma unroll
+        for (int ks = 0; ks < 128; ks += 16) {
+            int r0 = warp * 16 + groupID;
+            int r1 = r0 + 8;
+            int k0 = ks + 2 * tid_in_group;
+            int k1 = k0 + 8;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[r0][k0]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[r1][k0]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[r0][k1]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[r1][k1]);
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int gr = nt * 8 + groupID;
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_k[gr][k0]);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_k[gr][k1]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
             }
         }
+
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            float s0 = fmaxf(acc[nt][0], 0.0f);
+            float s1 = fmaxf(acc[nt][1], 0.0f);
+            float s2 = fmaxf(acc[nt][2], 0.0f);
+            float s3 = fmaxf(acc[nt][3], 0.0f);
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 4); s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 4); s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+            s2 += __shfl_xor_sync(0xffffffffu, s2, 4); s2 += __shfl_xor_sync(0xffffffffu, s2, 8);
+            s3 += __shfl_xor_sync(0xffffffffu, s3, 4); s3 += __shfl_xor_sync(0xffffffffu, s3, 8);
+            if ((groupID & 3) == 0) {
+                int g0 = g_base + nt * 8 + 2 * tid_in_group;
+                if (t0 < T) {
+                    if (g0 < comp0)     scores[(int64_t)t0 * max_groups + g0]     = s0;
+                    if (g0 + 1 < comp0) scores[(int64_t)t0 * max_groups + g0 + 1] = s1;
+                }
+                if (t2 < T) {
+                    if (g0 < comp2)     scores[(int64_t)t2 * max_groups + g0]     = s2;
+                    if (g0 + 1 < comp2) scores[(int64_t)t2 * max_groups + g0 + 1] = s3;
+                }
+            }
+        }
+        __syncthreads();
     }
 }
 
