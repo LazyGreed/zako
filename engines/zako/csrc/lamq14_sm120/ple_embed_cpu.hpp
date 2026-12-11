@@ -211,7 +211,7 @@ class FlashPLENgramCPU {
     int dim = 128;
     int block_rows = 4096;
     int n_buckets = 0;
-    static constexpr int PLE_CACHE_SZ = 8192;
+    static constexpr int PLE_CACHE_SZ = 65536;
     mutable std::vector<int64_t> ple_cache_keys;
     mutable std::vector<uint16_t> ple_cache_vals;
 
