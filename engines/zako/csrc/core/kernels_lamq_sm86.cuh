@@ -425,16 +425,16 @@ __global__ void k_lamq_group_slots(
     int* __restrict__ num_groups      // [1]
 ) {
     const int e = threadIdx.x;
-    __shared__ int s_ids[512];
+    __shared__ int s_ids[1024];
     __shared__ int s_ng;
     if (e == 0) s_ng = 0;
     for (int idx = e; idx < N; idx += 256) s_ids[idx] = topk_ids[idx];
     __syncthreads();
 
-    uint16_t my_slots[64];
+    uint16_t my_slots[128];
     int cnt = 0;
     for (int s = 0; s < N; ++s) {
-        if (s_ids[s] == e && cnt < 64) {
+        if (s_ids[s] == e && cnt < 128) {
             my_slots[cnt++] = (uint16_t)s;
         }
     }
@@ -442,7 +442,7 @@ __global__ void k_lamq_group_slots(
         int g = atomicAdd(&s_ng, 1);
         grp_eids[g] = e;
         grp_counts[g] = cnt;
-        int* dst = grp_slots + g * 64;
+        int* dst = grp_slots + g * 128;
         for (int k = 0; k < cnt; ++k) {
             dst[k] = (int)my_slots[k];
         }
@@ -486,7 +486,7 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
     __shared__ int   s_toks[64];
     d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
-        int sl = grp_slots[g * 64 + threadIdx.x];
+        int sl = grp_slots[g * 128 + threadIdx.x];
         s_slots[threadIdx.x] = sl;
         s_toks[threadIdx.x]  = sl >> 3;
     }
@@ -611,7 +611,7 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
     __shared__ int   s_slots[64];
     d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
-        s_slots[threadIdx.x] = grp_slots[g * 64 + threadIdx.x];
+        s_slots[threadIdx.x] = grp_slots[g * 128 + threadIdx.x];
     }
     __syncthreads();
 
@@ -755,7 +755,7 @@ __device__ __forceinline__ void lamq_mma_m16n8k8_tf32(
 }
 
 // 100% coalesced 128-byte/96-byte PCIe weight loader + TF32 mma.sync.m16n8k8!
-template<int N_OUT, int K_IN, bool IS_GU>
+template<int N_OUT, int K_IN, bool IS_GU, int MAX_NT = 8>
 __global__ void k_moe_lamq_tf32_coal_sm86(
     const float* __restrict__ xr_in,
     const int* __restrict__ grp_eids,
@@ -785,18 +785,23 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
     const int warp = tid >> 5;    // 0..3
     const int lane = tid & 31;    // 0..31
 
-    __shared__ float    s_lut[4096];        // 16.0 KB
-    __shared__ uint32_t s_x[64][36];        //  9.2 KB
-    __shared__ uint32_t s_w[4][16][34];     //  8.7 KB (up to 33 words for k=4 + 1 overlap)
-    __shared__ int      s_slots[64];
-    __shared__ int      s_toks[64];
+    __shared__ uint32_t s_lut[4096];            // 16.0 KB (pre-converted TF32!)
+    __shared__ uint32_t s_x[MAX_NT * 8][33];    //  8.4 KB (MAX_NT=8) or 16.9 KB (MAX_NT=16), bank-conflict-free!
+    __shared__ uint32_t s_w[4][16][34];         //  8.7 KB (up to 33 words for k=4 + 1 overlap)
+    __shared__ int      s_slots[MAX_NT * 8];
+    __shared__ int      s_toks[MAX_NT * 8];
 
     const float4* lut_src = reinterpret_cast<const float4*>((bits_k == 3) ? lut_rtr3 : lut_rtr4);
-    float4* lut_dst = reinterpret_cast<float4*>(s_lut);
-    for (int i = tid; i < 1024; i += 128) lut_dst[i] = __ldg(lut_src + i);
+    for (int i = tid; i < 1024; i += 128) {
+        float4 v = __ldg(lut_src + i);
+        s_lut[i * 4 + 0] = lamq_f32_to_tf32(v.x);
+        s_lut[i * 4 + 1] = lamq_f32_to_tf32(v.y);
+        s_lut[i * 4 + 2] = lamq_f32_to_tf32(v.z);
+        s_lut[i * 4 + 3] = lamq_f32_to_tf32(v.w);
+    }
 
     if (tid < cnt) {
-        int sl = grp_slots[g * 64 + tid];
+        int sl = grp_slots[g * 128 + tid];
         s_slots[tid] = sl;
         s_toks[tid]  = IS_GU ? (sl >> 3) : sl;
     }
@@ -809,9 +814,9 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
     const int r1 = row_base + gid + 8;
 
     const int n_tiles = (cnt + 7) >> 3;
-    float c0[8], c1[8], c2[8], c3[8];
+    float c0[MAX_NT], c1[MAX_NT], c2[MAX_NT], c3[MAX_NT];
     #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) { c0[nt] = 0.f; c1[nt] = 0.f; c2[nt] = 0.f; c3[nt] = 0.f; }
+    for (int nt = 0; nt < MAX_NT; ++nt) { c0[nt] = 0.f; c1[nt] = 0.f; c2[nt] = 0.f; c3[nt] = 0.f; }
 
     // Outer loop: K_BIG = 256 cols -> 24 words (k=3) or 32 words (k=4) per row, 100% coalesced!
     for (int kb = 0; kb < K_IN; kb += 256) {
@@ -858,8 +863,8 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
 
             if (bits_k == 3) {
                 const int sw0 = sub * 3;
-                uint32_t W0[4] = { s_w[warp][gid][sw0], s_w[warp][gid][sw0+1], s_w[warp][gid][sw0+2], s_w[warp][gid][sw0+3] };
-                uint32_t W1[4] = { s_w[warp][gid+8][sw0], s_w[warp][gid+8][sw0+1], s_w[warp][gid+8][sw0+2], s_w[warp][gid+8][sw0+3] };
+                const uint32_t* W0 = &s_w[warp][gid][sw0];
+                const uint32_t* W1 = &s_w[warp][gid + 8][sw0];
                 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     int c_a = ks * 8 + tig;
@@ -868,23 +873,30 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
                         int bit = c * 3;
                         int wi = bit >> 5, sh = bit & 31;
                         uint64_t b = ((uint64_t)W[wi] | ((uint64_t)W[wi + 1] << 32)) >> sh;
-                        return lamq_f32_to_tf32(s_lut[b & 4095u]);
+                        return s_lut[b & 4095u];
                     };
                     uint32_t a0 = dec3(W0, c_a), a1 = dec3(W1, c_a);
                     uint32_t a2 = dec3(W0, c_b), a3 = dec3(W1, c_b);
-                    #pragma unroll
-                    for (int nt = 0; nt < 8; ++nt) {
-                        if (nt < n_tiles) {
-                            uint32_t b0 = s_x[nt * 8 + gid][c_a];
-                            uint32_t b1 = s_x[nt * 8 + gid][c_b];
-                            lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3, b0, b1);
+                    if (n_tiles == MAX_NT) {
+                        #pragma unroll
+                        for (int nt = 0; nt < MAX_NT; ++nt) {
+                            lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3,
+                                                  s_x[nt * 8 + gid][c_a], s_x[nt * 8 + gid][c_b]);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int nt = 0; nt < MAX_NT; ++nt) {
+                            if (nt < n_tiles) {
+                                lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3,
+                                                      s_x[nt * 8 + gid][c_a], s_x[nt * 8 + gid][c_b]);
+                            }
                         }
                     }
                 }
             } else {
                 const int sw0 = sub * 4;
-                uint32_t W0[5] = { s_w[warp][gid][sw0], s_w[warp][gid][sw0+1], s_w[warp][gid][sw0+2], s_w[warp][gid][sw0+3], s_w[warp][gid][sw0+4] };
-                uint32_t W1[5] = { s_w[warp][gid+8][sw0], s_w[warp][gid+8][sw0+1], s_w[warp][gid+8][sw0+2], s_w[warp][gid+8][sw0+3], s_w[warp][gid+8][sw0+4] };
+                const uint32_t* W0 = &s_w[warp][gid][sw0];
+                const uint32_t* W1 = &s_w[warp][gid + 8][sw0];
                 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     int c_a = ks * 8 + tig;
@@ -893,16 +905,23 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
                         int bit = c * 4;
                         int wi = bit >> 5, sh = bit & 31;
                         uint64_t b = ((uint64_t)W[wi] | ((uint64_t)W[wi + 1] << 32)) >> sh;
-                        return lamq_f32_to_tf32(s_lut[b & 4095u]);
+                        return s_lut[b & 4095u];
                     };
                     uint32_t a0 = dec4(W0, c_a), a1 = dec4(W1, c_a);
                     uint32_t a2 = dec4(W0, c_b), a3 = dec4(W1, c_b);
-                    #pragma unroll
-                    for (int nt = 0; nt < 8; ++nt) {
-                        if (nt < n_tiles) {
-                            uint32_t b0 = s_x[nt * 8 + gid][c_a];
-                            uint32_t b1 = s_x[nt * 8 + gid][c_b];
-                            lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3, b0, b1);
+                    if (n_tiles == MAX_NT) {
+                        #pragma unroll
+                        for (int nt = 0; nt < MAX_NT; ++nt) {
+                            lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3,
+                                                  s_x[nt * 8 + gid][c_a], s_x[nt * 8 + gid][c_b]);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int nt = 0; nt < MAX_NT; ++nt) {
+                            if (nt < n_tiles) {
+                                lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3,
+                                                      s_x[nt * 8 + gid][c_a], s_x[nt * 8 + gid][c_b]);
+                            }
                         }
                     }
                 }
@@ -913,18 +932,21 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
 
     const float sc0 = __half2float(__ldg(scales + r0));
     const float sc1 = __half2float(__ldg(scales + r1));
-    for (int nt = 0; nt < n_tiles; ++nt) {
-        int t0 = nt * 8 + tig * 2;
-        int t1 = t0 + 1;
-        if (t0 < cnt) {
-            int sl0 = s_slots[t0];
-            y_out[(size_t)sl0 * N_OUT + r0] = c0[nt] * sc0;
-            y_out[(size_t)sl0 * N_OUT + r1] = c2[nt] * sc1;
-        }
-        if (t1 < cnt) {
-            int sl1 = s_slots[t1];
-            y_out[(size_t)sl1 * N_OUT + r0] = c1[nt] * sc0;
-            y_out[(size_t)sl1 * N_OUT + r1] = c3[nt] * sc1;
+    #pragma unroll
+    for (int nt = 0; nt < MAX_NT; ++nt) {
+        if (nt < n_tiles) {
+            int t0 = nt * 8 + tig * 2;
+            int t1 = t0 + 1;
+            if (t0 < cnt) {
+                int sl0 = s_slots[t0];
+                y_out[(size_t)sl0 * N_OUT + r0] = c0[nt] * sc0;
+                y_out[(size_t)sl0 * N_OUT + r1] = c2[nt] * sc1;
+            }
+            if (t1 < cnt) {
+                int sl1 = s_slots[t1];
+                y_out[(size_t)sl1 * N_OUT + r0] = c1[nt] * sc0;
+                y_out[(size_t)sl1 * N_OUT + r1] = c3[nt] * sc1;
+            }
         }
     }
 }

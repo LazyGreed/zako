@@ -353,7 +353,7 @@ struct Qwen4IQEngine {
     float*       d_cold_x_f32    = nullptr; // mapped device ptr
 
     // Native LookAtMyQuant (LAMQ) rtr3/rtr4 + switchable router mode
-    static constexpr int LAMQ_CHUNK_B = 64;
+    static constexpr int LAMQ_CHUNK_B = 128;
     bool use_lamq = false;
     std::string lamq_experts_path;
     std::string lamq_meta_path;
@@ -606,9 +606,9 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_commit[8]{};
     // Wave 99/101: Per-layer CUDA Graphs for ALL hybrid decode/adaptive-verify batch sizes B in {1, 4, 6, 8}!
     // mb: 0=B1, 1=B4, 2=B6, 3=B8; gm = mb*2 + sparse (0..7); GDN layers share dense/sparse.
-    cudaGraphExec_t g_l_pre[16][NUM_LAYERS]{};
-    cudaGraphExec_t g_l_lamq_sh[8][NUM_LAYERS]{};
-    cudaGraphExec_t g_l_moe[8][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_pre[18][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_lamq_sh[9][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_moe[9][NUM_LAYERS]{};
     bool layer_graphs_captured = false;
     bool lamq_layer_graphs_captured = false;
     // Wave 114: Lazy-cached per-layer CUDA graphs for multi-slot continuous batching!
@@ -906,7 +906,7 @@ struct Qwen4IQEngine {
         nvme_cold_pct = -1; // auto-compute from ram_cap_mb
         if (const char* e = std::getenv("BW_NVME_COLD_PCT")) { int v = atoi(e); if (v >= 0 && v <= 95) nvme_cold_pct = v; }
         if (gpu_cold_pct < 0) gpu_cold_pct = 0;
-        CUDA_CHECK(cudaHostAlloc(&h_cold_topk_ids, 64 * 8 * sizeof(int), cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostAlloc(&h_cold_topk_ids, 128 * 8 * sizeof(int), cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_ids, h_cold_topk_ids, 0));
         CUDA_CHECK(cudaHostAlloc(&h_cold_topk_w,   16 * 8 * sizeof(float), cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_w, h_cold_topk_w, 0));
@@ -945,8 +945,8 @@ struct Qwen4IQEngine {
         bool embed_in_uva = (eff_total_b < (20ULL << 30));
         use_s8tc_packed   = true; // Ampere sm_86: in-place INT8-TC dense weights -> 0-DIFF parity + faster verify!
         if (eff_total_b >= (20ULL << 30))      max_verify_T = (req_max_seq <= 262144) ? 128 : 64;
-        else if (eff_total_b >= (14ULL << 30)) max_verify_T = 64;
-        else                                   max_verify_T = 64;
+        else if (eff_total_b >= (14ULL << 30)) max_verify_T = (!lamq_meta_path.empty() ? 128 : 64);
+        else                                   max_verify_T = (!lamq_meta_path.empty() ? 128 : 64);
         if (eff_total_b >= (20ULL << 30))      pf_chunk = (req_max_seq <= 262144) ? 2048 : ((req_max_seq <= 524544) ? 1024 : 512);
         else if (eff_total_b >= (14ULL << 30)) pf_chunk = 512;
         else if (eff_total_b >= (10ULL << 30)) pf_chunk = 256;
@@ -3143,14 +3143,24 @@ struct Qwen4IQEngine {
                             d_topk_ids + t0 * 8, cb * 8,
                             d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups);
                     }
-                    if (cb >= 16) {
-                        k_moe_lamq_tf32_coal_sm86<1024, 2048, true><<<dim3(1024 / 64, max_g), 128, 0, stream>>>(
+                    if (cb > 64) {
+                        k_moe_lamq_tf32_coal_sm86<1024, 2048, true, 16><<<dim3(1024 / 64, max_g), 128, 0, stream>>>(
                             d_lamq_xr_gu, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
                             active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_gu_y);
                         k_moe_lamq_mid_rht<<<cb * 8, 256, 0, stream>>>(
                             d_lamq_gu_y, d_topk_ids + t0 * 8, active_ptrs,
                             d_lamq_xr_dn, cb);
-                        k_moe_lamq_tf32_coal_sm86<2048, 512, false><<<dim3(2048 / 64, max_g), 128, 0, stream>>>(
+                        k_moe_lamq_tf32_coal_sm86<2048, 512, false, 16><<<dim3(2048 / 64, max_g), 128, 0, stream>>>(
+                            d_lamq_xr_dn, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
+                            active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y);
+                    } else if (cb >= 16) {
+                        k_moe_lamq_tf32_coal_sm86<1024, 2048, true, 8><<<dim3(1024 / 64, max_g), 128, 0, stream>>>(
+                            d_lamq_xr_gu, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
+                            active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_gu_y);
+                        k_moe_lamq_mid_rht<<<cb * 8, 256, 0, stream>>>(
+                            d_lamq_gu_y, d_topk_ids + t0 * 8, active_ptrs,
+                            d_lamq_xr_dn, cb);
+                        k_moe_lamq_tf32_coal_sm86<2048, 512, false, 8><<<dim3(2048 / 64, max_g), 128, 0, stream>>>(
                             d_lamq_xr_dn, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
                             active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y);
                     } else {
@@ -3305,7 +3315,7 @@ struct Qwen4IQEngine {
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
         bool need_dense_q8 = exact_path;
-        bool do_prof = (profile_layers && !in_graph_capture && B <= 64);
+        bool do_prof = (profile_layers && !in_graph_capture && B <= 128);
         step_uniq_cold = 0; step_cold_bytes = 0; step_cold_assign = 0; step_tot_assign = 0;
         double pt_step0 = do_prof ? now_sec() : 0.0;
         double pt0 = pt_step0;
@@ -3422,6 +3432,7 @@ struct Qwen4IQEngine {
             else if (B == 16 && is_verify && use_lamq && max_verify_T >= 16) lg_mb = 5;
             else if (B == 32 && is_verify && use_lamq && max_verify_T >= 32) lg_mb = 6;
             else if (B == 64 && is_verify && use_lamq && max_verify_T >= 64) lg_mb = 7;
+            else if (B == 128 && is_verify && use_lamq && max_verify_T >= 128) lg_mb = 8;
             bool do_lamq_lg = (lamq_layer_graphs_captured && use_lamq && lg_mb >= 0 && !in_graph_capture && !do_prof
                                && !is_multi_slot && cur_kv_base == 0 && pos_ptr == d_pos
                                && vram_experts < total_experts);
@@ -3482,7 +3493,7 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
                 CUDA_CHECK(cudaGraphLaunch(g_mb_moe_cache[B][l], stream));
             } else {
-                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && exact_path && B <= 64 && vram_experts < total_experts && exp_direct_fd >= 0);
+                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && exact_path && B <= 128 && vram_experts < total_experts && exp_direct_fd >= 0);
                 do_cpu_cold = (!use_lamq && use_cpu_cold_moe && !in_graph_capture && exact_path && B <= 16
                                && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
                 run_layer_pre_canonical(l, B, is_verify, use_sparse, exact_path, need_dense_q8,
@@ -4152,11 +4163,11 @@ struct Qwen4IQEngine {
         for (int i = 0; i < 8; ++i) clr(graph_commit[i]);
         for (int l = 0; l < NUM_LAYERS; ++l) {
             if (l % 4 != 3) {
-                for (int mb = 0; mb < 8; ++mb) g_l_pre[mb * 2 + 1][l] = nullptr;
+                for (int mb = 0; mb < 9; ++mb) g_l_pre[mb * 2 + 1][l] = nullptr;
             }
-            for (int m = 0; m < 16; ++m) clr(g_l_pre[m][l]);
-            for (int m = 0; m < 8; ++m) clr(g_l_lamq_sh[m][l]);
-            for (int m = 0; m < 8; ++m) clr(g_l_moe[m][l]);
+            for (int m = 0; m < 18; ++m) clr(g_l_pre[m][l]);
+            for (int m = 0; m < 9; ++m) clr(g_l_lamq_sh[m][l]);
+            for (int m = 0; m < 9; ++m) clr(g_l_moe[m][l]);
         }
         layer_graphs_captured = false;
         lamq_layer_graphs_captured = false;
@@ -4251,10 +4262,10 @@ struct Qwen4IQEngine {
             }
             layer_graphs_captured = true;
         } else if (use_lamq && vram_experts < total_experts) {
-            static constexpr int LG_B[8] = {1, 2, 4, 6, 8, 16, 32, 64};
+            static constexpr int LG_B[9] = {1, 2, 4, 6, 8, 16, 32, 64, 128};
             const bool need_mirror = (exp_direct_fd >= 0);
             for (int l = 0; l < NUM_LAYERS; ++l) {
-                for (int mb = 0; mb < 8; ++mb) {
+                for (int mb = 0; mb < 9; ++mb) {
                     int bsz = LG_B[mb];
                     if (bsz > max_verify_T) continue;
                     bool isv = (bsz > 1);
@@ -4694,8 +4705,8 @@ struct Qwen4IQEngine {
         conf_policy.init_for_profile(hw_profile, use_lamq);
         int64_t* draft_blk  = h_io->draft_blk;
         int64_t* verify_ids = h_io->verify_ids;
-        uint64_t rf_steps[65]{}, rf_acc[65]{}, rf_uniq[65]{}, rf_bytes[65]{}, rf_cassign[65]{}, rf_tassign[65]{};
-        double   rf_ms[65]{};
+        uint64_t rf_steps[129]{}, rf_acc[129]{}, rf_uniq[129]{}, rf_bytes[129]{}, rf_cassign[129]{}, rf_tassign[129]{};
+        double   rf_ms[129]{};
 
         while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
             double step_t0 = (cold_adaptive || profile_roofline) ? now_sec() : 0.0;
@@ -4743,20 +4754,27 @@ struct Qwen4IQEngine {
                         int ctx = 4;
                         while (ctx < 16 && cand - ctx >= 0 && (int)hs - 1 - ctx >= 0 &&
                                hist[cand - ctx] == hist[hs - 1 - ctx]) ctx++;
-                        if (avail < 4 && ctx < 6) continue;
+                        if (avail < 4 && ctx < 4) continue;
                         if (ctx > best_ctx || (ctx == best_ctx && avail > best_avail && best_avail < pl_win)) {
                             best_ctx = ctx; best_avail = avail; mpos = cand;
                         }
                     }
                 }
                 int avail = (mpos >= 0) ? ((int)hs - 1 - mpos) : 0;
-                const bool is_periodic = (mpos >= 0 && avail >= 1 && best_ctx >= 6 && mpos + avail == (int)hs - 1);
+                const bool is_periodic = (mpos >= 0 && avail >= 1 && (best_ctx >= 6 || (avail <= 4 && best_ctx >= 4)) && mpos + avail == (int)hs - 1);
                 const int cold_cap_T = (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts) ? 16 : max_verify_T;
                 const int eff_max_T  = std::min(max_verify_T, cold_cap_T);
                 int rem_new = max_new - (int)out.size();
                 if (use_verbatim_ngram) {
-                    // Wave 68 + LAMQ Wave 4: High-confidence verbatim/periodic block match -> T=64/32/16!
-                    if (use_lamq && best_ctx >= 6 && (avail >= 32 || is_periodic) && rem_new >= 32 && cur_pos + 64 < max_seq) {
+                    // Wave 68 + LAMQ Wave 7: High-confidence verbatim/periodic block match -> T=128/64/32/16!
+                    if (use_lamq && (best_ctx >= 6 || is_periodic) && (avail >= 64 || is_periodic) && rem_new >= 64 && cur_pos + 128 < max_seq) {
+                        T = std::min(128, eff_max_T);
+                        draft_blk[0] = anchor;
+                        for (int k = 1; k < T; ++k) {
+                            draft_blk[k] = (k <= avail) ? hist[mpos + k] : draft_blk[k - avail];
+                        }
+                        got_lookup = true;
+                    } else if (use_lamq && (best_ctx >= 6 || is_periodic) && (avail >= 32 || is_periodic) && rem_new >= 32 && cur_pos + 64 < max_seq) {
                         T = std::min(64, eff_max_T);
                         draft_blk[0] = anchor;
                         for (int k = 1; k < T; ++k) {
@@ -4780,7 +4798,8 @@ struct Qwen4IQEngine {
                     }
                 } else if (avail >= 4 || is_periodic) {
                     // High-confidence verbatim or periodic match -> fast ramp up to T=64!
-                    if (best_ctx >= 8 && (avail >= 32 || is_periodic)) pl_win = std::max(pl_win, std::min(64, eff_max_T));
+                    if ((best_ctx >= 8 || is_periodic) && (avail >= 64 || is_periodic)) pl_win = std::max(pl_win, std::min(128, eff_max_T));
+                    else if ((best_ctx >= 8 || is_periodic) && (avail >= 32 || is_periodic)) pl_win = std::max(pl_win, std::min(64, eff_max_T));
                     int cap_win = std::min(pl_win, eff_max_T);
                     if      (cap_win >= 128 && (avail >= 64 || is_periodic) && rem_new >= 64 && cur_pos + 128 < max_seq) T = 128;
                     else if (cap_win >= 64  && (avail >= 32 || is_periodic) && rem_new >= 32 && cur_pos + 64  < max_seq) T = 64;
@@ -4914,7 +4933,7 @@ struct Qwen4IQEngine {
             if (has_dflash) df_ctx_len = cur_pos;
             steps++;
             total_acc += n_acc;
-            if (profile_roofline && used_B >= 1 && used_B <= 64) {
+            if (profile_roofline && used_B >= 1 && used_B <= 128) {
                 double sms = (now_sec() - step_t0) * 1e3;
                 rf_steps[used_B]++;
                 rf_ms[used_B]      += sms;
@@ -4994,7 +5013,7 @@ struct Qwen4IQEngine {
         avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
         if (profile_roofline) {
             uint64_t tot_bytes = 0, tot_acc_rf = 0, tot_uniq = 0, tot_st = 0;
-            for (int b = 1; b <= 64; ++b) {
+            for (int b = 1; b <= 128; ++b) {
                 if (!rf_steps[b]) continue;
                 tot_bytes += rf_bytes[b]; tot_acc_rf += rf_acc[b]; tot_uniq += rf_uniq[b]; tot_st += rf_steps[b];
                 double ms_s = rf_ms[b] / rf_steps[b];
