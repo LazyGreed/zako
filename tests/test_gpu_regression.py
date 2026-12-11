@@ -109,22 +109,32 @@ def test_prefix_cache_hit_parity_and_speedup():
             for ev, pay in w.stream_tokens(p1, 8, stop_ids, mode="nospec", sampling={"temperature": 0.0}):
                 if ev == "tokens": out1.extend(pay)
             t1 = time.perf_counter() - t0
+            t_rep_0 = time.perf_counter()
+            out_rep_g = []
+            for ev, pay in w.stream_tokens(p1, 32, stop_ids, mode="nospec", sampling={"temperature": 0.0}):
+                if ev == "tokens": out_rep_g.extend(pay)
+            t_rep_g = time.perf_counter() - t_rep_0
+            out_rep_s = []
+            for ev, pay in w.stream_tokens(p1, 32, stop_ids, mode="nospec", sampling={"temperature": 0.8, "top_p": 0.95, "top_k": 40, "seed": 42}):
+                if ev == "tokens": out_rep_s.extend(pay)
             t2_0 = time.perf_counter()
             out2 = []
             for ev, pay in w.stream_tokens(p2, 8, stop_ids, mode="nospec", sampling={"temperature": 0.0}):
                 if ev == "tokens": out2.extend(pay)
             t2 = time.perf_counter() - t2_0
-            return out1, out2, t1, t2
+            return out1, out_rep_g, out_rep_s, out2, t1, t_rep_g, t2
         finally:
             w.stop()
             if old_env is None: os.environ.pop("ZAKO_PREFIX_CACHE", None)
             else: os.environ["ZAKO_PREFIX_CACHE"] = old_env
 
-    c_out1, c_out2, c_t1, c_t2 = run_pair(True)
-    n_out1, n_out2, n_t1, n_t2 = run_pair(False)
+    c_out1, c_rep_g, c_rep_s, c_out2, c_t1, c_t_rep, c_t2 = run_pair(True)
+    n_out1, n_rep_g, n_rep_s, n_out2, n_t1, n_t_rep, n_t2 = run_pair(False)
     assert c_out1 == n_out1, f"Prefix-cache p1 mismatch: {c_out1} vs {n_out1}"
+    assert c_rep_g == n_rep_g, f"Prefix-cache exact-repeat greedy mismatch: {c_rep_g} vs {n_rep_g}"
+    assert c_rep_s == n_rep_s, f"Prefix-cache exact-repeat sampled mismatch: {c_rep_s} vs {n_rep_s}"
     assert c_out2 == n_out2, f"Prefix-cache p2 mismatch (0-DIFF broken!): {c_out2} vs {n_out2}"
-    print(f"[PASS] 5. Bounded prefix cache 0-DIFF verified (p2={len(c_out2)}/8 exact, cached_p2={c_t2:.2f}s vs cold_p2={n_t2:.2f}s)")
+    print(f"[PASS] 5. Bounded prefix cache 0-DIFF verified (exact_repeat greedy={len(c_rep_g)}/32 & sampled={len(c_rep_s)}/32, p2={len(c_out2)}/8, cached_rep={c_t_rep:.2f}s vs cold={n_t_rep:.2f}s)")
 
 
 def main():
