@@ -502,13 +502,12 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
     const int off3   = (lane * 24) & 31;
 
     const float4* xr_gu_f4 = reinterpret_cast<const float4*>(xr_gu_rev);
-    for (int k0 = 0; k0 < cnt; k0 += 16) {
-        const int kcnt = (cnt - k0 < 16) ? (cnt - k0) : 16;
+    for (int k0 = 0; k0 < cnt; k0 += 8) {
+        const int kcnt = (cnt - k0 < 8) ? (cnt - k0) : 8;
         for (int rr = 0; rr < rows_per_warp; ++rr) {
             const int r = row_base + rr;
             const uint32_t* row_u32 = codes + (size_t)r * wpr;
-            float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
-                             0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             if (gu_k == 3) {
                 uint32_t w_cur = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
                 #pragma unroll
@@ -626,13 +625,12 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
     const int off3   = (lane * 24) & 31;
 
     const float4* xr_dn_f4 = reinterpret_cast<const float4*>(xr_dn_rev);
-    for (int k0 = 0; k0 < cnt; k0 += 16) {
-        const int kcnt = (cnt - k0 < 16) ? (cnt - k0) : 16;
+    for (int k0 = 0; k0 < cnt; k0 += 8) {
+        const int kcnt = (cnt - k0 < 8) ? (cnt - k0) : 8;
         for (int rr = 0; rr < rows_per_warp; ++rr) {
             const int r = row_base + rr;
             const uint32_t* row_u32 = codes + (size_t)r * wpr;
-            float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
-                             0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             if (dn_k == 3) {
                 uint32_t w_a = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
                 uint32_t w_b = (lane < 24) ? __ldg(row_u32 + 24 + lane) : 0u;
@@ -735,3 +733,199 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
         }
     }
 }
+
+// Wave 6: Coalesced 128B/96B PCIe weight loader + TF32 Tensor Core m16n8k8 (1-pass B<=64)
+__device__ __forceinline__ uint32_t lamq_f32_to_tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ void lamq_mma_m16n8k8_tf32(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+// 100% coalesced 128-byte/96-byte PCIe weight loader + TF32 mma.sync.m16n8k8!
+template<int N_OUT, int K_IN, bool IS_GU>
+__global__ void k_moe_lamq_tf32_coal_sm86(
+    const float* __restrict__ xr_in,
+    const int* __restrict__ grp_eids,
+    const int* __restrict__ grp_counts,
+    const int* __restrict__ grp_slots,
+    const int* __restrict__ num_groups,
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const float* __restrict__ lut_rtr3,
+    const float* __restrict__ lut_rtr4,
+    float* __restrict__ y_out
+) {
+    const int g = blockIdx.y;
+    if (g >= *num_groups) return;
+    const int eid = grp_eids[g];
+    if ((unsigned)eid >= 256u) return;
+    const uint8_t* blob = exp_ptrs[eid];
+    if (!blob) return;
+
+    const int cnt = grp_counts[g];
+    const auto* hdr = reinterpret_cast<const lamq::LamqBlobHeader*>(blob);
+    const int bits_k = IS_GU ? (int)hdr->gu_k : (int)hdr->dn_k;
+    const int wpr    = IS_GU ? ((bits_k == 3) ? 192 : 256) : ((bits_k == 3) ? 48 : 64);
+    const uint32_t* codes  = reinterpret_cast<const uint32_t*>(blob + (IS_GU ? hdr->gu_codes_off : hdr->dn_codes_off));
+    const __half*   scales = reinterpret_cast<const __half*>(blob + (IS_GU ? hdr->gu_scales_off : hdr->dn_scales_off));
+
+    const int tid  = threadIdx.x; // 0..127
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;    // 0..31
+
+    __shared__ float    s_lut[4096];        // 16.0 KB
+    __shared__ uint32_t s_x[64][36];        //  9.2 KB
+    __shared__ uint32_t s_w[4][16][34];     //  8.7 KB (up to 33 words for k=4 + 1 overlap)
+    __shared__ int      s_slots[64];
+    __shared__ int      s_toks[64];
+
+    const float4* lut_src = reinterpret_cast<const float4*>((bits_k == 3) ? lut_rtr3 : lut_rtr4);
+    float4* lut_dst = reinterpret_cast<float4*>(s_lut);
+    for (int i = tid; i < 1024; i += 128) lut_dst[i] = __ldg(lut_src + i);
+
+    if (tid < cnt) {
+        int sl = grp_slots[g * 64 + tid];
+        s_slots[tid] = sl;
+        s_toks[tid]  = IS_GU ? (sl >> 3) : sl;
+    }
+    __syncthreads();
+
+    const int row_base = blockIdx.x * 64 + warp * 16;
+    const int gid = lane >> 2;  // 0..7
+    const int tig = lane & 3;   // 0..3
+    const int r0 = row_base + gid;
+    const int r1 = row_base + gid + 8;
+
+    const int n_tiles = (cnt + 7) >> 3;
+    float c0[8], c1[8], c2[8], c3[8];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) { c0[nt] = 0.f; c1[nt] = 0.f; c2[nt] = 0.f; c3[nt] = 0.f; }
+
+    // Outer loop: K_BIG = 256 cols -> 24 words (k=3) or 32 words (k=4) per row, 100% coalesced!
+    for (int kb = 0; kb < K_IN; kb += 256) {
+        if (bits_k == 3) {
+            const int wb = (kb >> 8) * 24;
+            if (lane < 25) {
+                const int cw = wb + lane;
+                const bool in_b = (cw < wpr);
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    s_w[warp][r][lane] = in_b ? __ldg(codes + (size_t)(row_base + r) * wpr + cw) : 0u;
+                }
+            }
+        } else {
+            const int wb = (kb >> 8) * 32;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                s_w[warp][r][lane] = __ldg(codes + (size_t)(row_base + r) * wpr + wb + lane);
+            }
+            if (lane == 0) {
+                const int cw = wb + 32;
+                const bool in_b = (cw < wpr);
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    s_w[warp][r][32] = in_b ? __ldg(codes + (size_t)(row_base + r) * wpr + cw) : 0u;
+                }
+            }
+        }
+        __syncwarp();
+
+        // Inner loop: 8 sub-tiles of 32 cols
+        for (int sub = 0; sub < 8; ++sub) {
+            const int kt = kb + sub * 32;
+            const int tok_lane = tid >> 3;
+            const int col4     = tid & 7;
+            for (int t = tok_lane; t < cnt; t += 16) {
+                const float4 xv = __ldg(reinterpret_cast<const float4*>(xr_in + (size_t)s_toks[t] * K_IN + kt) + col4);
+                s_x[t][col4 * 4 + 0] = lamq_f32_to_tf32(xv.x);
+                s_x[t][col4 * 4 + 1] = lamq_f32_to_tf32(xv.y);
+                s_x[t][col4 * 4 + 2] = lamq_f32_to_tf32(xv.z);
+                s_x[t][col4 * 4 + 3] = lamq_f32_to_tf32(xv.w);
+            }
+            __syncthreads();
+
+            if (bits_k == 3) {
+                const int sw0 = sub * 3;
+                uint32_t W0[4] = { s_w[warp][gid][sw0], s_w[warp][gid][sw0+1], s_w[warp][gid][sw0+2], s_w[warp][gid][sw0+3] };
+                uint32_t W1[4] = { s_w[warp][gid+8][sw0], s_w[warp][gid+8][sw0+1], s_w[warp][gid+8][sw0+2], s_w[warp][gid+8][sw0+3] };
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    int c_a = ks * 8 + tig;
+                    int c_b = ks * 8 + tig + 4;
+                    auto dec3 = [&](const uint32_t* W, int c) -> uint32_t {
+                        int bit = c * 3;
+                        int wi = bit >> 5, sh = bit & 31;
+                        uint64_t b = ((uint64_t)W[wi] | ((uint64_t)W[wi + 1] << 32)) >> sh;
+                        return lamq_f32_to_tf32(s_lut[b & 4095u]);
+                    };
+                    uint32_t a0 = dec3(W0, c_a), a1 = dec3(W1, c_a);
+                    uint32_t a2 = dec3(W0, c_b), a3 = dec3(W1, c_b);
+                    #pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        if (nt < n_tiles) {
+                            uint32_t b0 = s_x[nt * 8 + gid][c_a];
+                            uint32_t b1 = s_x[nt * 8 + gid][c_b];
+                            lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3, b0, b1);
+                        }
+                    }
+                }
+            } else {
+                const int sw0 = sub * 4;
+                uint32_t W0[5] = { s_w[warp][gid][sw0], s_w[warp][gid][sw0+1], s_w[warp][gid][sw0+2], s_w[warp][gid][sw0+3], s_w[warp][gid][sw0+4] };
+                uint32_t W1[5] = { s_w[warp][gid+8][sw0], s_w[warp][gid+8][sw0+1], s_w[warp][gid+8][sw0+2], s_w[warp][gid+8][sw0+3], s_w[warp][gid+8][sw0+4] };
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    int c_a = ks * 8 + tig;
+                    int c_b = ks * 8 + tig + 4;
+                    auto dec4 = [&](const uint32_t* W, int c) -> uint32_t {
+                        int bit = c * 4;
+                        int wi = bit >> 5, sh = bit & 31;
+                        uint64_t b = ((uint64_t)W[wi] | ((uint64_t)W[wi + 1] << 32)) >> sh;
+                        return lamq_f32_to_tf32(s_lut[b & 4095u]);
+                    };
+                    uint32_t a0 = dec4(W0, c_a), a1 = dec4(W1, c_a);
+                    uint32_t a2 = dec4(W0, c_b), a3 = dec4(W1, c_b);
+                    #pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        if (nt < n_tiles) {
+                            uint32_t b0 = s_x[nt * 8 + gid][c_a];
+                            uint32_t b1 = s_x[nt * 8 + gid][c_b];
+                            lamq_mma_m16n8k8_tf32(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3, b0, b1);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const float sc0 = __half2float(__ldg(scales + r0));
+    const float sc1 = __half2float(__ldg(scales + r1));
+    for (int nt = 0; nt < n_tiles; ++nt) {
+        int t0 = nt * 8 + tig * 2;
+        int t1 = t0 + 1;
+        if (t0 < cnt) {
+            int sl0 = s_slots[t0];
+            y_out[(size_t)sl0 * N_OUT + r0] = c0[nt] * sc0;
+            y_out[(size_t)sl0 * N_OUT + r1] = c2[nt] * sc1;
+        }
+        if (t1 < cnt) {
+            int sl1 = s_slots[t1];
+            y_out[(size_t)sl1 * N_OUT + r0] = c1[nt] * sc0;
+            y_out[(size_t)sl1 * N_OUT + r1] = c3[nt] * sc1;
+        }
+    }
+}
+
