@@ -5,13 +5,66 @@
 #include <cstdint>
 #include "lamq_rtr_common.hpp"
 
-// Fast in-block power-of-2 Sylvester FWHT in shared memory (N = 512, 1024, or 2048; 256 threads).
+// Fast in-block power-of-2 Sylvester FWHT (N = 512, 1024, or 2048; 256 threads).
+// First 6-8 stages run register-resident (intra-thread + warp __shfl_xor_sync) with zero barriers;
+// only the top 3 inter-warp stages touch shared memory (4 __syncthreads total vs 9-11).
 template <int N>
 __device__ __forceinline__ void d_fwht_smem(float* sm) {
-    const int tid = threadIdx.x;
-    for (int h = 1; h < N; h <<= 1) {
+    static_assert(N == 512 || N == 1024 || N == 2048, "d_fwht_smem supports N=512,1024,2048");
+    constexpr int E = N / 256; // 2, 4, or 8 contiguous elements per thread
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int base = tid * E;
+
+    float v[E];
+    #pragma unroll
+    for (int j = 0; j < E; ++j) v[j] = sm[base + j];
+
+    // Intra-thread butterfly stages: h = 1, (2), (4)
+    #pragma unroll
+    for (int j = 0; j < E; j += 2) {
+        float a = v[j], b = v[j + 1];
+        v[j]     = a + b;
+        v[j + 1] = a - b;
+    }
+    if constexpr (E >= 4) {
+        #pragma unroll
+        for (int j = 0; j < E; j += 4) {
+            float a0 = v[j],     b0 = v[j + 2];
+            float a1 = v[j + 1], b1 = v[j + 3];
+            v[j]     = a0 + b0; v[j + 2] = a0 - b0;
+            v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+        }
+    }
+    if constexpr (E >= 8) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = v[j], b = v[j + 4];
+            v[j]     = a + b;
+            v[j + 4] = a - b;
+        }
+    }
+
+    // Intra-warp butterfly stages: s = 1, 2, 4, 8, 16 (5 stages, zero barriers)
+    #pragma unroll
+    for (int s = 1; s <= 16; s <<= 1) {
+        const bool is_hi = (lane & s) != 0;
+        #pragma unroll
+        for (int j = 0; j < E; ++j) {
+            float other = __shfl_xor_sync(0xFFFFFFFFu, v[j], s);
+            v[j] = is_hi ? (other - v[j]) : (v[j] + other);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < E; ++j) sm[base + j] = v[j];
+    __syncthreads();
+
+    // Remaining 3 inter-warp stages in shared memory: h = 32*E, 64*E, 128*E
+    #pragma unroll
+    for (int h = 32 * E; h < N; h <<= 1) {
         const int step = h << 1;
-        for (int idx = tid; idx < (N >> 1); idx += blockDim.x) {
+        for (int idx = tid; idx < (N >> 1); idx += 256) {
             int blk = idx / h;
             int off = idx - blk * h;
             int i0  = blk * step + off;
@@ -23,11 +76,24 @@ __device__ __forceinline__ void d_fwht_smem(float* sm) {
         }
         __syncthreads();
     }
+
     const float inv = rsqrtf((float)N);
-    for (int i = tid; i < N; i += blockDim.x) {
+    for (int i = tid; i < N; i += 256) {
         sm[i] *= inv;
     }
     __syncthreads();
+}
+
+// Vectorized float4 copy into shared memory (N_FLOATS must be multiple of 1024 for 256 threads)
+template <int N_FLOATS>
+__device__ __forceinline__ void d_load_smem_f4(float* __restrict__ dst, const float* __restrict__ src) {
+    float4* dst4 = reinterpret_cast<float4*>(dst);
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    constexpr int N4 = N_FLOATS >> 2;
+    #pragma unroll
+    for (int i = threadIdx.x; i < N4; i += 256) {
+        dst4[i] = __ldg(src4 + i);
+    }
 }
 
 // 1. Pre-rotate + reverse input X [B, 2048] (BF16) with shared layer gu_s_in [2048] (F32) -> xr_gu_rev [B, 2048] (F32).
@@ -53,11 +119,10 @@ __global__ void k_lamq_rht_in_2048_rev(
     }
 }
 
-// 2. Batched LAMQ MoE Gate+Up (rtr3/rtr4) on GPU for resident VRAM experts!
-// Grid: (128, B * 8) -> 128 blocks per (tok, slot), each block = 8 warps (256 threads) computing 8 output rows!
-// Wait: to keep 16 KB LUT in shared memory with max occupancy on sm_86 (48-100 KB smem/SM),
-// 1 block of 256 threads (8 warps) loads lut[4096] (16 KB) ONCE and computes 32 rows (32 blocks/slot)!
-// Grid: (32, B * 8), Block: (256)
+// 2. Batched LAMQ MoE Gate+Up (rtr3/rtr4) on GPU for resident VRAM/UVA experts!
+// Supports dynamic gridDim.x (divides 1024 rows across gridDim.x blocks -> fewer LUT/x reloads!).
+// Software-pipelined coalesced warp-shuffle loads overlap PCIe/GDDR6 latency with LUT+FMA compute.
+// Grid: (G_X, B * 8) where 1024 % (G_X * 8) == 0, Block: (256)
 __global__ void k_moe_gu_lamq_sm86(
     const float* __restrict__ xr_gu_rev,     // [B, 2048]
     const int* __restrict__ topk_ids,        // [B * 8]
@@ -86,53 +151,59 @@ __global__ void k_moe_gu_lamq_sm86(
 
     __shared__ float s_lut[4096];
     __shared__ float s_x[2048];
-    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
-        s_lut[i] = g_lut[i];
-    }
-    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
-        s_x[i] = g_xrev[i];
-    }
+    d_load_smem_f4<4096>(s_lut, g_lut);
+    d_load_smem_f4<2048>(s_x, g_xrev);
     __syncthreads();
 
     const float* xrev = s_x;
     const int warp = threadIdx.x >> 5; // 0..7
     const int lane = threadIdx.x & 31;
 
-    // 16 blocks * 64 rows/block = 1024 rows; each warp handles 8 rows (2x fewer LUT reloads!)
-    const int row_base = blockIdx.x * 32 + warp * 4;
+    const int rows_per_block = 1024 / gridDim.x;
+    const int rows_per_warp  = rows_per_block >> 3;
+    const int row_base = blockIdx.x * rows_per_block + warp * rows_per_warp;
     float* y_dst = gu_y_rot + (size_t)slot_idx * 1024;
 
-    #pragma unroll
-    for (int rr = 0; rr < 4; ++rr) {
+    const int rel_wi = (lane * 24) >> 5;
+    const int off3   = (lane * 24) & 31;
+
+    for (int rr = 0; rr < rows_per_warp; ++rr) {
         const int r = row_base + rr;
         const uint32_t* row_u32 = codes + (size_t)r * wpr;
         float acc = 0.0f;
         if (gu_k == 3) {
-            // 2048 cols / 32 lanes = 64 cols/lane; process 8 cols at a time (aligned to 24 bits!)
+            uint32_t w_cur = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
+            #pragma unroll
             for (int blk = 0; blk < 256; blk += 32) {
-                int p = (blk + lane) * 8;
-                int bp = p * 3;
-                int wi = bp >> 5;
-                int off = bp & 31;
-                uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 192) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
-                uint64_t bits = w01 >> off;
+                const int next_base = ((blk + 32) >> 2) * 3;
+                uint32_t w_nxt = (blk + 32 < 256 && lane < 25 && (next_base + lane) < 192)
+                                 ? __ldg(row_u32 + next_base + lane) : 0u;
+                uint32_t w0 = __shfl_sync(0xFFFFFFFFu, w_cur, rel_wi);
+                uint32_t w1 = __shfl_sync(0xFFFFFFFFu, w_cur, rel_wi + 1);
+                uint64_t bits = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> off3;
+                const int p = (blk + lane) * 8;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     acc = fmaf(s_lut[(bits >> (j * 3)) & 4095u], xrev[p + j], acc);
                 }
+                w_cur = w_nxt;
             }
         } else {
+            uint32_t w_cur = __ldg(row_u32 + lane);
+            #pragma unroll
             for (int blk = 0; blk < 256; blk += 32) {
-                int p = (blk + lane) * 8;
-                int wi = p >> 3;
-                uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 256) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+                uint32_t w_nxt = (blk + 32 < 256) ? __ldg(row_u32 + blk + 32 + lane) : 0u;
+                uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_cur, 1);
+                if (lane == 31) w1 = (blk + 32 < 256) ? __ldg(row_u32 + blk + 32) : 0u;
+                uint64_t w01 = (uint64_t)w_cur | ((uint64_t)w1 << 32);
+                const int p = (blk + lane) * 8;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     acc = fmaf(s_lut[(w01 >> (j * 4)) & 4095u], xrev[p + j], acc);
                 }
+                w_cur = w_nxt;
             }
         }
-        // Warp reduction
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
@@ -164,10 +235,7 @@ __global__ void k_moe_lamq_mid_rht(
     const uint8_t* dn_sin  = blob + hdr->dn_sin_off;
 
     __shared__ float sm[1024];
-    const float* src = gu_y_rot + (size_t)slot_idx * 1024;
-    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
-        sm[i] = src[i];
-    }
+    d_load_smem_f4<1024>(sm, gu_y_rot + (size_t)slot_idx * 1024);
     __syncthreads();
     d_fwht_smem<1024>(sm);
 
@@ -191,7 +259,9 @@ __global__ void k_moe_lamq_mid_rht(
 }
 
 // 4. Batched LAMQ MoE Down (rtr3/rtr4) on GPU -> dn_y_rot [B*8, 2048]
-// Grid: (64, B * 8), Block: (256) -> 64 blocks * 32 rows/block = 2048 rows
+// Supports dynamic gridDim.x (divides 2048 rows across gridDim.x blocks -> fewer LUT/x reloads!).
+// Issues BOTH blk=0 and blk=32 coalesced loads upfront per row to overlap PCIe/GDDR6 latency!
+// Grid: (G_X, B * 8) where 2048 % (G_X * 8) == 0, Block: (256)
 __global__ void k_moe_dn_lamq_sm86(
     const float* __restrict__ xr_dn_rev,         // [B*8, 512]
     const int* __restrict__ topk_ids,            // [B*8]
@@ -219,48 +289,66 @@ __global__ void k_moe_dn_lamq_sm86(
 
     __shared__ float s_lut[4096];
     __shared__ float s_x[512];
-    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
-        s_lut[i] = g_lut[i];
-    }
-    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
-        s_x[i] = g_xrev[i];
+    d_load_smem_f4<4096>(s_lut, g_lut);
+    if (threadIdx.x < 128) {
+        reinterpret_cast<float4*>(s_x)[threadIdx.x] = __ldg(reinterpret_cast<const float4*>(g_xrev) + threadIdx.x);
     }
     __syncthreads();
 
     const float* xrev = s_x;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row_base = blockIdx.x * 32 + warp * 4;
+
+    const int rows_per_block = 2048 / gridDim.x;
+    const int rows_per_warp  = rows_per_block >> 3;
+    const int row_base = blockIdx.x * rows_per_block + warp * rows_per_warp;
     float* y_dst = dn_y_rot + (size_t)slot_idx * 2048;
 
-    #pragma unroll
-    for (int rr = 0; rr < 4; ++rr) {
+    const int rel_wi = (lane * 24) >> 5;
+    const int off3   = (lane * 24) & 31;
+
+    for (int rr = 0; rr < rows_per_warp; ++rr) {
         const int r = row_base + rr;
         const uint32_t* row_u32 = codes + (size_t)r * wpr;
         float acc = 0.0f;
         if (dn_k == 3) {
-            // 512 cols / 8 = 64 chunks; 32 lanes -> 2 iterations!
-            for (int blk = 0; blk < 64; blk += 32) {
-                int p = (blk + lane) * 8;
-                int bp = p * 3;
-                int wi = bp >> 5;
-                int off = bp & 31;
-                uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 48) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
-                uint64_t bits = w01 >> off;
+            uint32_t w_a = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
+            uint32_t w_b = (lane < 24) ? __ldg(row_u32 + 24 + lane) : 0u;
+            {
+                uint32_t w0 = __shfl_sync(0xFFFFFFFFu, w_a, rel_wi);
+                uint32_t w1 = __shfl_sync(0xFFFFFFFFu, w_a, rel_wi + 1);
+                uint64_t bits = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> off3;
+                const int p = lane * 8;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    acc = fmaf(s_lut[(bits >> (j * 3)) & 4095u], xrev[p + j], acc);
-                }
+                for (int j = 0; j < 8; ++j) acc = fmaf(s_lut[(bits >> (j * 3)) & 4095u], xrev[p + j], acc);
+            }
+            {
+                uint32_t w0 = __shfl_sync(0xFFFFFFFFu, w_b, rel_wi);
+                uint32_t w1 = __shfl_sync(0xFFFFFFFFu, w_b, rel_wi + 1);
+                uint64_t bits = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> off3;
+                const int p = (32 + lane) * 8;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc = fmaf(s_lut[(bits >> (j * 3)) & 4095u], xrev[p + j], acc);
             }
         } else {
-            for (int blk = 0; blk < 64; blk += 32) {
-                int p = (blk + lane) * 8;
-                int wi = p >> 3;
-                uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 64) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+            uint32_t w_a = __ldg(row_u32 + lane);
+            uint32_t w_b = __ldg(row_u32 + 32 + lane);
+            {
+                uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_a, 1);
+                uint32_t b0 = __shfl_sync(0xFFFFFFFFu, w_b, 0);
+                if (lane == 31) w1 = b0;
+                uint64_t w01 = (uint64_t)w_a | ((uint64_t)w1 << 32);
+                const int p = lane * 8;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    acc = fmaf(s_lut[(w01 >> (j * 4)) & 4095u], xrev[p + j], acc);
-                }
+                for (int j = 0; j < 8; ++j) acc = fmaf(s_lut[(w01 >> (j * 4)) & 4095u], xrev[p + j], acc);
+            }
+            {
+                uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_b, 1);
+                if (lane == 31) w1 = 0u;
+                uint64_t w01 = (uint64_t)w_b | ((uint64_t)w1 << 32);
+                const int p = (32 + lane) * 8;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc = fmaf(s_lut[(w01 >> (j * 4)) & 4095u], xrev[p + j], acc);
             }
         }
         #pragma unroll
@@ -295,10 +383,7 @@ __global__ void k_moe_lamq_dn_out_rht(
     const float w = topk_w[slot_idx];
 
     __shared__ float sm[2048];
-    const float* src = dn_y_rot + (size_t)slot_idx * 2048;
-    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
-        sm[i] = src[i];
-    }
+    d_load_smem_f4<2048>(sm, dn_y_rot + (size_t)slot_idx * 2048);
     __syncthreads();
     d_fwht_smem<2048>(sm);
 
@@ -349,8 +434,9 @@ __global__ void k_lamq_group_slots(
 }
 
 // 7. Expert-Grouped Batched LAMQ MoE Gate+Up (rtr3/rtr4) for B > 1.
-// Reads each unique expert ONCE from VRAM/UVA and reuses decoded weights across all tokens hitting eid!
-// Grid: (32, min(256, cb * 8)), Block: (256)
+// Reads each unique expert ONCE from VRAM/UVA (software-pipelined coalesced warp-shuffle) and reuses decoded weights!
+// Supports dynamic gridDim.x (1024 % (gridDim.x * 8) == 0).
+// Grid: (G_X, min(256, cb * 8)), Block: (256)
 __global__ void k_moe_gu_lamq_grouped_sm86(
     const float* __restrict__ xr_gu_rev,         // [B, 2048]
     const int* __restrict__ grp_eids,            // [256]
@@ -380,9 +466,7 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
     __shared__ float s_lut[4096];
     __shared__ int   s_slots[32];
     __shared__ int   s_toks[32];
-    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
-        s_lut[i] = g_lut[i];
-    }
+    d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
         int sl = grp_slots[g * 32 + threadIdx.x];
         s_slots[threadIdx.x] = sl;
@@ -392,54 +476,74 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row_base = blockIdx.x * 32 + warp * 4;
+    const int rows_per_block = 1024 / gridDim.x;
+    const int rows_per_warp  = rows_per_block >> 3;
+    const int row_base = blockIdx.x * rows_per_block + warp * rows_per_warp;
+
+    const int rel_wi = (lane * 24) >> 5;
+    const int off3   = (lane * 24) & 31;
 
     for (int k0 = 0; k0 < cnt; k0 += 8) {
         const int kcnt = (cnt - k0 < 8) ? (cnt - k0) : 8;
-        const float* xptrs[8];
+        const float4* xptrs4[8];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            xptrs[k] = (k < kcnt) ? (xr_gu_rev + (size_t)s_toks[k0 + k] * 2048) : xr_gu_rev;
+            const float* xp = (k < kcnt) ? (xr_gu_rev + (size_t)s_toks[k0 + k] * 2048) : xr_gu_rev;
+            xptrs4[k] = reinterpret_cast<const float4*>(xp);
         }
-        #pragma unroll
-        for (int rr = 0; rr < 4; ++rr) {
+        for (int rr = 0; rr < rows_per_warp; ++rr) {
             const int r = row_base + rr;
             const uint32_t* row_u32 = codes + (size_t)r * wpr;
             float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             if (gu_k == 3) {
+                uint32_t w_cur = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
+                #pragma unroll
                 for (int blk = 0; blk < 256; blk += 32) {
-                    int p = (blk + lane) * 8;
-                    int bp = p * 3;
-                    int wi = bp >> 5;
-                    int off = bp & 31;
-                    uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 192) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
-                    uint64_t bits = w01 >> off;
+                    const int next_base = ((blk + 32) >> 2) * 3;
+                    uint32_t w_nxt = (blk + 32 < 256 && lane < 25 && (next_base + lane) < 192)
+                                     ? __ldg(row_u32 + next_base + lane) : 0u;
+                    uint32_t w0 = __shfl_sync(0xFFFFFFFFu, w_cur, rel_wi);
+                    uint32_t w1 = __shfl_sync(0xFFFFFFFFu, w_cur, rel_wi + 1);
+                    uint64_t bits = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> off3;
                     float wv[8];
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(bits >> (j * 3)) & 4095u];
+                    const int p4 = (blk + lane) * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        const float* xr = xptrs[k] + p;
+                        float4 x0 = __ldg(xptrs4[k] + p4);
+                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
                         float a = acc[k];
-                        #pragma unroll
-                        for (int j = 0; j < 8; ++j) a = fmaf(wv[j], xr[j], a);
+                        a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
+                        a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
+                        a = fmaf(wv[4], x1.x, a); a = fmaf(wv[5], x1.y, a);
+                        a = fmaf(wv[6], x1.z, a); a = fmaf(wv[7], x1.w, a);
                         acc[k] = a;
                     }
+                    w_cur = w_nxt;
                 }
             } else {
+                uint32_t w_cur = __ldg(row_u32 + lane);
+                #pragma unroll
                 for (int blk = 0; blk < 256; blk += 32) {
-                    int p = (blk + lane) * 8;
-                    int wi = p >> 3;
-                    uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 256) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+                    uint32_t w_nxt = (blk + 32 < 256) ? __ldg(row_u32 + blk + 32 + lane) : 0u;
+                    uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_cur, 1);
+                    if (lane == 31) w1 = (blk + 32 < 256) ? __ldg(row_u32 + blk + 32) : 0u;
+                    uint64_t w01 = (uint64_t)w_cur | ((uint64_t)w1 << 32);
                     float wv[8];
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(w01 >> (j * 4)) & 4095u];
+                    const int p4 = (blk + lane) * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        const float* xr = xptrs[k] + p;
+                        float4 x0 = __ldg(xptrs4[k] + p4);
+                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
                         float a = acc[k];
-                        #pragma unroll
-                        for (int j = 0; j < 8; ++j) a = fmaf(wv[j], xr[j], a);
+                        a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
+                        a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
+                        a = fmaf(wv[4], x1.x, a); a = fmaf(wv[5], x1.y, a);
+                        a = fmaf(wv[6], x1.z, a); a = fmaf(wv[7], x1.w, a);
                         acc[k] = a;
                     }
+                    w_cur = w_nxt;
                 }
             }
             const float sc = __half2float(scales[r]);
@@ -458,7 +562,9 @@ __global__ void k_moe_gu_lamq_grouped_sm86(
 }
 
 // 8. Expert-Grouped Batched LAMQ MoE Down (rtr3/rtr4) for B > 1.
-// Grid: (64, min(256, cb * 8)), Block: (256)
+// Supports dynamic gridDim.x (2048 % (gridDim.x * 8) == 0).
+// Issues BOTH blk=0 and blk=32 coalesced loads upfront per row!
+// Grid: (G_X, min(256, cb * 8)), Block: (256)
 __global__ void k_moe_dn_lamq_grouped_sm86(
     const float* __restrict__ xr_dn_rev,         // [B * 8, 512]
     const int* __restrict__ grp_eids,            // [256]
@@ -487,9 +593,7 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
 
     __shared__ float s_lut[4096];
     __shared__ int   s_slots[32];
-    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
-        s_lut[i] = g_lut[i];
-    }
+    d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
         s_slots[threadIdx.x] = grp_slots[g * 32 + threadIdx.x];
     }
@@ -497,52 +601,105 @@ __global__ void k_moe_dn_lamq_grouped_sm86(
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row_base = blockIdx.x * 32 + warp * 4;
+    const int rows_per_block = 2048 / gridDim.x;
+    const int rows_per_warp  = rows_per_block >> 3;
+    const int row_base = blockIdx.x * rows_per_block + warp * rows_per_warp;
+
+    const int rel_wi = (lane * 24) >> 5;
+    const int off3   = (lane * 24) & 31;
 
     for (int k0 = 0; k0 < cnt; k0 += 8) {
         const int kcnt = (cnt - k0 < 8) ? (cnt - k0) : 8;
-        const float* xptrs[8];
+        const float4* xptrs4[8];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            xptrs[k] = (k < kcnt) ? (xr_dn_rev + (size_t)s_slots[k0 + k] * 512) : xr_dn_rev;
+            const float* xp = (k < kcnt) ? (xr_dn_rev + (size_t)s_slots[k0 + k] * 512) : xr_dn_rev;
+            xptrs4[k] = reinterpret_cast<const float4*>(xp);
         }
-        #pragma unroll
-        for (int rr = 0; rr < 4; ++rr) {
+        for (int rr = 0; rr < rows_per_warp; ++rr) {
             const int r = row_base + rr;
             const uint32_t* row_u32 = codes + (size_t)r * wpr;
             float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             if (dn_k == 3) {
-                for (int blk = 0; blk < 64; blk += 32) {
-                    int p = (blk + lane) * 8;
-                    int bp = p * 3;
-                    int wi = bp >> 5;
-                    int off = bp & 31;
-                    uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 48) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
-                    uint64_t bits = w01 >> off;
+                uint32_t w_a = (lane < 25) ? __ldg(row_u32 + lane) : 0u;
+                uint32_t w_b = (lane < 24) ? __ldg(row_u32 + 24 + lane) : 0u;
+                {
+                    uint32_t w0 = __shfl_sync(0xFFFFFFFFu, w_a, rel_wi);
+                    uint32_t w1 = __shfl_sync(0xFFFFFFFFu, w_a, rel_wi + 1);
+                    uint64_t bits = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> off3;
                     float wv[8];
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(bits >> (j * 3)) & 4095u];
+                    const int p4 = lane * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        const float* xr = xptrs[k] + p;
+                        float4 x0 = __ldg(xptrs4[k] + p4);
+                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
                         float a = acc[k];
-                        #pragma unroll
-                        for (int j = 0; j < 8; ++j) a = fmaf(wv[j], xr[j], a);
+                        a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
+                        a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
+                        a = fmaf(wv[4], x1.x, a); a = fmaf(wv[5], x1.y, a);
+                        a = fmaf(wv[6], x1.z, a); a = fmaf(wv[7], x1.w, a);
+                        acc[k] = a;
+                    }
+                }
+                {
+                    uint32_t w0 = __shfl_sync(0xFFFFFFFFu, w_b, rel_wi);
+                    uint32_t w1 = __shfl_sync(0xFFFFFFFFu, w_b, rel_wi + 1);
+                    uint64_t bits = ((uint64_t)w0 | ((uint64_t)w1 << 32)) >> off3;
+                    float wv[8];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) wv[j] = s_lut[(bits >> (j * 3)) & 4095u];
+                    const int p4 = (32 + lane) * 2;
+                    for (int k = 0; k < kcnt; ++k) {
+                        float4 x0 = __ldg(xptrs4[k] + p4);
+                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        float a = acc[k];
+                        a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
+                        a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
+                        a = fmaf(wv[4], x1.x, a); a = fmaf(wv[5], x1.y, a);
+                        a = fmaf(wv[6], x1.z, a); a = fmaf(wv[7], x1.w, a);
                         acc[k] = a;
                     }
                 }
             } else {
-                for (int blk = 0; blk < 64; blk += 32) {
-                    int p = (blk + lane) * 8;
-                    int wi = p >> 3;
-                    uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < 64) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+                uint32_t w_a = __ldg(row_u32 + lane);
+                uint32_t w_b = __ldg(row_u32 + 32 + lane);
+                {
+                    uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_a, 1);
+                    uint32_t b0 = __shfl_sync(0xFFFFFFFFu, w_b, 0);
+                    if (lane == 31) w1 = b0;
+                    uint64_t w01 = (uint64_t)w_a | ((uint64_t)w1 << 32);
                     float wv[8];
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) wv[j] = s_lut[(w01 >> (j * 4)) & 4095u];
+                    const int p4 = lane * 2;
                     for (int k = 0; k < kcnt; ++k) {
-                        const float* xr = xptrs[k] + p;
+                        float4 x0 = __ldg(xptrs4[k] + p4);
+                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
                         float a = acc[k];
-                        #pragma unroll
-                        for (int j = 0; j < 8; ++j) a = fmaf(wv[j], xr[j], a);
+                        a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
+                        a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
+                        a = fmaf(wv[4], x1.x, a); a = fmaf(wv[5], x1.y, a);
+                        a = fmaf(wv[6], x1.z, a); a = fmaf(wv[7], x1.w, a);
+                        acc[k] = a;
+                    }
+                }
+                {
+                    uint32_t w1 = __shfl_down_sync(0xFFFFFFFFu, w_b, 1);
+                    if (lane == 31) w1 = 0u;
+                    uint64_t w01 = (uint64_t)w_b | ((uint64_t)w1 << 32);
+                    float wv[8];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) wv[j] = s_lut[(w01 >> (j * 4)) & 4095u];
+                    const int p4 = (32 + lane) * 2;
+                    for (int k = 0; k < kcnt; ++k) {
+                        float4 x0 = __ldg(xptrs4[k] + p4);
+                        float4 x1 = __ldg(xptrs4[k] + p4 + 1);
+                        float a = acc[k];
+                        a = fmaf(wv[0], x0.x, a); a = fmaf(wv[1], x0.y, a);
+                        a = fmaf(wv[2], x0.z, a); a = fmaf(wv[3], x0.w, a);
+                        a = fmaf(wv[4], x1.x, a); a = fmaf(wv[5], x1.y, a);
+                        a = fmaf(wv[6], x1.z, a); a = fmaf(wv[7], x1.w, a);
                         acc[k] = a;
                     }
                 }
