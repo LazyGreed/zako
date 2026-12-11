@@ -4427,6 +4427,8 @@ struct Qwen4IQEngine {
         std::vector<int8_t> idx_k_grp;
         std::vector<float> idx_k_sc;
         std::vector<uint16_t> df_k, df_v;
+        std::vector<uint16_t> last_mixed;
+        std::vector<block_q8_1> last_q8_2048;
     };
     PrefixCacheEntry prefix_cache;
     bool use_prefix_cache = true;
@@ -4456,6 +4458,8 @@ struct Qwen4IQEngine {
             size_t df_s = (size_t)std::min(df_len, DF_SLIDING_WIN);
             b += (size_t)DF_NUM_LAYERS * 2ULL * df_s * 2ULL * 128ULL * sizeof(uint16_t);
         }
+        b += (size_t)HIDDEN_SIZE * sizeof(uint16_t);
+        b += (size_t)(HIDDEN_SIZE / 32) * sizeof(block_q8_1);
         return b;
     }
 
@@ -4516,6 +4520,10 @@ struct Qwen4IQEngine {
                 }
             }
         }
+        c.last_mixed.resize(HIDDEN_SIZE);
+        c.last_q8_2048.resize(HIDDEN_SIZE / 32);
+        CUDA_CHECK(cudaMemcpyAsync(c.last_mixed.data(), d_mixed, HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(c.last_q8_2048.data(), d_q8_2048, (HIDDEN_SIZE / 32) * sizeof(block_q8_1), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         c.valid = true;
     }
@@ -4560,6 +4568,13 @@ struct Qwen4IQEngine {
                 }
             }
         }
+        if (c.last_mixed.size() == HIDDEN_SIZE) {
+            CUDA_CHECK(cudaMemcpyAsync(d_mixed, c.last_mixed.data(), HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        }
+        if (c.last_q8_2048.size() == (HIDDEN_SIZE / 32)) {
+            CUDA_CHECK(cudaMemcpyAsync(d_q8_2048, c.last_q8_2048.data(), (HIDDEN_SIZE / 32) * sizeof(block_q8_1), cudaMemcpyHostToDevice, stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_out_ids, &c.next_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));

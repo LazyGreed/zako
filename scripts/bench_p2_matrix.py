@@ -157,6 +157,43 @@ WORKLOADS = {
         + "\n".join(f"[2026-12-01 10:{(i+185)//60:02d}:{(i+185)%60:02d}] worker-{i%8} heartbeat ok latency_ms={11 + (i*5)%29}" for i in range(180))
         + "\nQuestion: What is the exact SECURITY_AUDIT_CODE in the logs above? Reply with the code only."
     ),
+    "bug_fix": (
+        "Find and fix the two bugs (off-by-one and memory/handle leak) in this C++ helper, and return the fixed function:\n"
+        "```cpp\nint sum_file_bytes(const char* path, int max_n) {\n"
+        "    FILE* f = fopen(path, \"rb\");\n"
+        "    if (!f) return -1;\n"
+        "    unsigned char* buf = new unsigned char[max_n];\n"
+        "    size_t n = fread(buf, 1, max_n, f);\n"
+        "    int total = 0;\n"
+        "    for (size_t i = 0; i <= n; ++i) total += buf[i];\n"
+        "    return total;\n}\n```"
+    ),
+    "multi_tool_json": (
+        "Return ONLY a compact JSON array of two tool calls to (1) read `config.toml` and (2) run `cargo test --lib`:\n"
+        'Schema: [{"tool": "read_file", "args": {"path": "..."}}, {"tool": "run_cmd", "args": {"cmd": "..."}}]'
+    ),
+    "sql_analytics": (
+        "Write a PostgreSQL query using a CTE and window function over `orders(id, customer_id, created_at, amount_cents)` "
+        "to return each customer's rolling 7-day spend and rank per day for the last 30 days. Be concise."
+    ),
+    "synthetic_lookup_ceiling": (
+        "Return the exact Python snippet below verbatim, changing ONLY `timeout_s = 30` to `timeout_s = 60`:\n"
+        "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8080\n"
+        "    workers: int = 4\n    timeout_s: int = 30\n    enable_metrics: bool = False\n"
+        "    max_conns: int = 1024\n    keepalive_s: int = 15\n```"
+    ),
+}
+
+WORKLOAD_CATEGORIES = {
+    "novel_code": "practical",
+    "code_edit": "practical",
+    "tool_call": "practical",
+    "reasoning": "practical",
+    "long_needle": "practical",
+    "bug_fix": "practical",
+    "multi_tool_json": "practical",
+    "sql_analytics": "practical",
+    "synthetic_lookup_ceiling": "synthetic_ceiling",
 }
 
 
@@ -203,7 +240,8 @@ def main():
     ap.add_argument("--max-seq", type=int, default=16384)
     ap.add_argument("--max-new", type=int, default=96)
     ap.add_argument("--modes", default="nospec,dflash2,lookup,hybrid")
-    ap.add_argument("--workloads", default="novel_code,code_edit,tool_call,reasoning,long_needle")
+    ap.add_argument("--track", choices=["core", "lamq14"], default="core")
+    ap.add_argument("--workloads", default="novel_code,code_edit,tool_call,reasoning,long_needle,bug_fix,multi_tool_json,sql_analytics,synthetic_lookup_ceiling")
     ap.add_argument("--regimes", default="greedy,sampled")
     ap.add_argument("--out", default="docs/p2_sm86_results.json")
     ap.add_argument("--dry-run-tok", action="store_true")
@@ -218,17 +256,26 @@ def main():
             print(f"[TOK OK] {k:11s}: {len(ids)} tokens")
         return
 
-    cmd = [
-        "./engines/zako/zako-core",
-        "--model", "models/Cyber-Q4_K_M/cyber_q4km.q4iq",
-        "--ple-gguf", "models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf",
-        "--lamq-meta", "models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin",
-        "--lamq-experts", "models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin",
-        "--dflash", "models/Cyber-Q4_K_M/dflash2_q4.q4iq",
-        "--kv", "int4",
-        "--max-seq", str(args.max_seq),
-        "--serve-stdin",
-    ]
+    if args.track == "lamq14":
+        cmd = [
+            "./engines/zako/zako-lamq14",
+            "--model", "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+            "--dflash", "models/DFlash2/dflash2_q4.q4iq",
+            "--max-seq", str(args.max_seq),
+            "--serve-stdin",
+        ]
+    else:
+        cmd = [
+            "./engines/zako/zako-core",
+            "--model", "models/Cyber-Q4_K_M/cyber_q4km.q4iq",
+            "--ple-gguf", "models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf",
+            "--lamq-meta", "models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin",
+            "--lamq-experts", "models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin",
+            "--dflash", "models/Cyber-Q4_K_M/dflash2_q4.q4iq",
+            "--kv", "int4",
+            "--max-seq", str(args.max_seq),
+            "--serve-stdin",
+        ]
     # Disable prefix cache during independent mode/workload benchmarking so each run is apples-to-apples
     os.environ["ZAKO_PREFIX_CACHE"] = "0"
     worker = srv.EngineWorker(cmd, default_mode="hybrid", startup_timeout_s=180.0, request_timeout_s=300.0)
@@ -289,6 +336,7 @@ def main():
                         "regime": regime_name,
                         "mode": mode,
                         "workload": wname,
+                        "category": WORKLOAD_CATEGORIES.get(wname, "practical"),
                         "prompt_tokens": len(pids),
                         "completion_tokens": len(gen_ids),
                         "ttft_s": round(first_t or total_s, 3),
@@ -318,7 +366,18 @@ def main():
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w") as f:
-        json.dump({"max_seq": args.max_seq, "max_new": args.max_new, "results": results}, f, indent=2)
+        # Separate practical vs synthetic ceiling aggregates
+        summary = {}
+        for cat in ("practical", "synthetic_ceiling"):
+            cat_rows = [r for r in results if r.get("category") == cat]
+            if not cat_rows:
+                continue
+            by_rm = {}
+            for r in cat_rows:
+                k = f"{r['regime']}/{r['mode']}"
+                by_rm.setdefault(k, []).append(r["decode_tps"])
+            summary[cat] = {k: round(statistics.mean(v), 2) for k, v in sorted(by_rm.items())}
+        json.dump({"track": args.track, "max_seq": args.max_seq, "max_new": args.max_new, "summary_mean_decode_tps": summary, "results": results}, f, indent=2)
     print(f"Saved {len(results)} rows to {out_path}", flush=True)
 
 
