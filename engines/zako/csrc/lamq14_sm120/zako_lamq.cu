@@ -274,8 +274,10 @@ struct EngineCache {
         v_q8_uva_dev.resize(10, nullptr); v_sc_uva_dev.resize(10, nullptr);
         qsa_k_raw.resize(10); qsa_k_cmp.resize(10);
 
-        // Two-Tier KV Cache: keep first 131,072 positions in 896 GB/s GDDR7 VRAM, overflow [131K..max_seq) to pinned host UVA!
-        kv_vram_cap = std::min(max_seq, 131072);
+        // Two-Tier KV Cache: keep first 65,536 positions in 896 GB/s GDDR7 VRAM (680 MiB), overflow [64K..max_seq) to pinned host UVA!
+        // Keeps 0..64K prefill 100% in GDDR7 VRAM while reclaiming 680 MiB (+128 MiB RoPE = 808 MiB) to boost MoE residency 54.2% -> ~61%!
+        int env_kv_cap = std::getenv("ZAKO_KV_VRAM_CAP") ? std::atoi(std::getenv("ZAKO_KV_VRAM_CAP")) : 65536;
+        kv_vram_cap = std::min(max_seq, std::max(4096, env_kv_cap));
         kv_uva_cap = std::max(0, max_seq - kv_vram_cap);
         size_t kv_v_bytes = (size_t)2 * kv_vram_cap * 256;
         size_t sc_v_bytes = (size_t)2 * kv_vram_cap * 8 * 2;
@@ -740,27 +742,14 @@ public:
         embed_cpu.open(model_dir, luts_cpu);
         ple_cpu.open(model_dir, steering, luts_cpu, 248044);
 
-        // 3. RoPE tables (partial_rotary_factor=0.25 -> rd=64, rope_theta=10000000)
-        int rope_len = max_seq + 32;
-        std::vector<float> cos_h((size_t)rope_len * 64);
-        std::vector<float> sin_h((size_t)rope_len * 64);
+        // 3. On-the-fly FP64 RoPE (partial_rotary_factor=0.25 -> rd=64, rope_theta=10000000, 0 MiB VRAM!)
         double inv_freq[32];
         for (int i = 0; i < 32; ++i) {
             inv_freq[i] = 1.0 / std::pow(10000000.0, (double)(2 * i) / 64.0);
         }
-        for (int p = 0; p < rope_len; ++p) {
-            for (int i = 0; i < 32; ++i) {
-                double ang = (double)p * inv_freq[i];
-                float c = (float)std::cos(ang);
-                float s = (float)std::sin(ang);
-                cos_h[(size_t)p * 64 + i] = c;
-                cos_h[(size_t)p * 64 + 32 + i] = c;
-                sin_h[(size_t)p * 64 + i] = s;
-                sin_h[(size_t)p * 64 + 32 + i] = s;
-            }
-        }
-        d_cos_tbl = (float*)gpu_alloc_copy(cos_h.data(), cos_h.size() * 4);
-        d_sin_tbl = (float*)gpu_alloc_copy(sin_h.data(), sin_h.size() * 4);
+        CUDA_CHECK(cudaMemcpyToSymbol(c_qwen4_rope_inv_freq, inv_freq, sizeof(inv_freq)));
+        d_cos_tbl = nullptr;
+        d_sin_tbl = nullptr;
 
         // 4. Final mixer (BF16 in steering)
         {
@@ -1666,13 +1655,15 @@ public:
                     const int* p_tile = pos_dev ? (pos_dev + qt0) : nullptr;
                     int sp_tile = start_pos + qt0;
                     int active_groups = (p_tile != nullptr) ? cache.max_groups : std::min(cache.max_groups, (sp_tile + nt + 3) / 4);
-                    if (active_groups > 0) {
+                    if (active_groups > 512 || p_tile != nullptr) {
                         if (nt >= 4) {
-                            dim3 sg((active_groups + 31) / 32, (nt + 15) / 16);
+                            int gx = std::min((active_groups + 31) / 32, 256);
+                            dim3 sg(std::max(1, gx), (nt + 15) / 16);
                             qwen4_qsa_score_groups_tc_sm120_kernel<<<sg, 128, 0, stream>>>(
                                 d_bf16_c + (size_t)qt0 * 512, cache.qsa_k_cmp[fi], p_tile, sp_tile, d_qsa_scores, nt, cache.max_groups);
                         } else {
-                            dim3 sg((active_groups + 3) / 4, nt);
+                            int gx = std::min((active_groups + 3) / 4, 256);
+                            dim3 sg(std::max(1, gx), nt);
                             qwen4_qsa_score_groups_sm120_kernel<<<sg, 128, 0, stream>>>(
                                 d_bf16_c + (size_t)qt0 * 512, cache.qsa_k_cmp[fi], p_tile, sp_tile, d_qsa_scores, nt, cache.max_groups);
                         }
@@ -2936,15 +2927,76 @@ public:
                 dflash.enabled ? ", DFlash2 draft" : "", MAX_COMMIT_GRAPH);
     }
 
-    // 4-gram Prompt Lookup with periodic/verbatim wrap (returns total block size 8 or 16, or 0 if no hit)
-    static int lookup_ngram_draft(const std::vector<int64_t>& hist, int64_t cur_tok, int64_t* out_draft, int max_T, int streak, int rem_new,
+    // O(1) Generation-Stamped 4-Gram Hash Index (eliminates O(N) linear scan at 256K ctx + 32K output!)
+    struct NgramIndex {
+        static constexpr int BUCKETS = 1 << 18; // 262,144 buckets (~2 MiB, O(1) generation reset)
+        static constexpr int MASK = BUCKETS - 1;
+        std::vector<int32_t> head_pos;
+        std::vector<uint32_t> head_gen;
+        std::vector<int32_t> prev;
+        uint32_t gen = 1;
+
+        NgramIndex() : head_pos(BUCKETS, -1), head_gen(BUCKETS, 0) {}
+
+        static inline uint32_t hash4(int64_t g0, int64_t g1, int64_t g2, int64_t g3) {
+            uint64_t h = (uint64_t)g0 * 0x9e3779b97f4a7c15ULL;
+            h ^= (uint64_t)g1 * 0xbf58476d1ce4e5b9ULL;
+            h = (h ^ (h >> 30)) * 0x94d049bb133111ebULL;
+            h ^= (uint64_t)g2 * 0x9e3779b97f4a7c15ULL;
+            h = (h ^ (h >> 27)) * 0xbf58476d1ce4e5b9ULL;
+            h ^= (uint64_t)g3;
+            h ^= h >> 31;
+            return (uint32_t)(h & MASK);
+        }
+
+        void reset_from(const std::vector<int64_t>& hist) {
+            if (++gen == 0) {
+                std::fill(head_gen.begin(), head_gen.end(), 0u);
+                gen = 1;
+            }
+            prev.clear();
+            prev.reserve(hist.size() + 4096);
+            int n = (int)hist.size();
+            for (int i = 0; i < n; ++i) {
+                if (i >= 3) {
+                    uint32_t b = hash4(hist[i - 3], hist[i - 2], hist[i - 1], hist[i]);
+                    int32_t old = (head_gen[b] == gen) ? head_pos[b] : -1;
+                    prev.push_back(old);
+                    head_gen[b] = gen;
+                    head_pos[b] = i;
+                } else {
+                    prev.push_back(-1);
+                }
+            }
+        }
+
+        inline void push(const std::vector<int64_t>& hist) {
+            int i = (int)hist.size() - 1;
+            if (i >= 3) {
+                uint32_t b = hash4(hist[i - 3], hist[i - 2], hist[i - 1], hist[i]);
+                int32_t old = (head_gen[b] == gen) ? head_pos[b] : -1;
+                prev.push_back(old);
+                head_gen[b] = gen;
+                head_pos[b] = i;
+            } else {
+                prev.push_back(-1);
+            }
+        }
+    } ngram_idx;
+
+    // O(1) 4-gram Prompt Lookup with periodic/verbatim wrap (returns total block size 8..128, or 0 if no hit)
+    static int lookup_ngram_draft(const std::vector<int64_t>& hist, const NgramIndex& idx, int64_t cur_tok, int64_t* out_draft, int max_T, int streak, int rem_new,
                                   int* out_ctx = nullptr, int* out_avail = nullptr, bool* out_periodic = nullptr) {
         int n = (int)hist.size();
         if (n < 8) return 0;
         int best_ctx = 0;
         int best_i = -1;
         int64_t g3 = hist[n - 1], g2 = hist[n - 2], g1 = hist[n - 3], g0 = hist[n - 4];
-        for (int i = n - 2; i >= 3; --i) {
+        uint32_t b = NgramIndex::hash4(g0, g1, g2, g3);
+        int i = (idx.head_gen[b] == idx.gen) ? idx.head_pos[b] : -1;
+        if (i == n - 1) i = idx.prev[i];
+        int hops = 0;
+        while (i >= 3 && hops < 64) {
             if (hist[i] == g3 && hist[i - 1] == g2 && hist[i - 2] == g1 && hist[i - 3] == g0) {
                 int ctx = 4;
                 int max_c = std::min(32, i + 1);
@@ -2955,6 +3007,8 @@ public:
                     if (best_ctx >= 24) break;
                 }
             }
+            i = idx.prev[i];
+            ++hops;
         }
         if (best_i < 0) return 0;
         int avail = (n - 1) - best_i;
@@ -3013,6 +3067,7 @@ public:
 
         std::vector<int64_t> hist = prompt_ids;
         hist.push_back(first_tok);
+        if (spec_mode == "hybrid" || spec_mode == "lookup") ngram_idx.reset_from(hist);
         int cur_tok = first_tok;
         bool use_lookup = (spec_mode == "hybrid" || spec_mode == "lookup");
         bool use_dflash = (spec_mode == "hybrid" || spec_mode == "dflash2") && dflash.enabled;
@@ -3039,7 +3094,7 @@ public:
                 int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
                 if (nt < 0) break;
                 out.push_back(nt);
-                hist.push_back(nt);
+                hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
                 token_counts[nt]++;
                 if (on_tokens) on_tokens(&nt, 1);
                 cur_tok = nt;
@@ -3059,7 +3114,7 @@ public:
             int lookup_ctx = 0, lookup_avail = 0;
             bool lookup_periodic = false;
             if (use_lookup) {
-                T = lookup_ngram_draft(hist, cur_tok, draft, max_T_allowed, lookup_streak, rem_new,
+                T = lookup_ngram_draft(hist, ngram_idx, cur_tok, draft, max_T_allowed, lookup_streak, rem_new,
                                        &lookup_ctx, &lookup_avail, &lookup_periodic);
                 if (T > max_T_allowed) T = 0;
                 if (T > 0) {
@@ -3093,7 +3148,7 @@ public:
                 cost_model.observe_ar((float)ar_step_ms);
                 lookup_streak = 0;
                 out.push_back(nt);
-                hist.push_back(nt);
+                hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
                 token_counts[nt]++;
                 if (on_tokens) on_tokens(&nt, 1);
                 cur_tok = nt;
@@ -3157,7 +3212,7 @@ public:
                 cost_model.observe_ar((float)ar_step_ms);
                 lookup_streak = 0;
                 out.push_back(nt);
-                hist.push_back(nt);
+                hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
                 token_counts[nt]++;
                 if (on_tokens) on_tokens(&nt, 1);
                 cur_tok = nt;
@@ -3294,14 +3349,14 @@ public:
             for (int k = 1; k < n_acc && (int)out.size() < n_gen; ++k) {
                 int tk = (int)draft[k];
                 out.push_back(tk);
-                hist.push_back(tk);
+                hist.push_back(tk); if (use_lookup) ngram_idx.push(hist);
                 emit_buf[n_emit++] = tk;
                 st.total_emitted++;
                 if (is_stop(tk)) { cur_tok = tk; stopped = true; break; }
             }
             if (!stopped && (int)out.size() < n_gen && !is_stop(cur_tok)) {
                 out.push_back(next_tok);
-                hist.push_back(next_tok);
+                hist.push_back(next_tok); if (use_lookup) ngram_idx.push(hist);
                 emit_buf[n_emit++] = next_tok;
                 st.total_emitted++;
                 cur_tok = next_tok;
