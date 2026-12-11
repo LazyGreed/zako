@@ -1,10 +1,10 @@
 # Fitting 35 Billion Parameters Inside 11.1 GiB VRAM (`sm_120a`)
 
-*Empirical systems notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB` at 131K–262K and `Cyber Q4_K_M` at 131K) on an RTX 5070 Ti 16 GB Blackwell GPU under strict workstation caps (`<= 70%` NVML VRAM, `<= 15 GiB` host RAM, `<= 12` CPU threads).*
+*Empirical systems notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB` at 131K–262K and `Cyber Q4_K_M` at 131K) on an RTX 5070 Ti 16 GB Blackwell GPU under strict workstation caps (`<= 70%` NVML VRAM, `< 10 GiB` host RAM, `<= 12` CPU threads).*
 
 ## Abstract
 
-On an NVIDIA RTX 5070 Ti (`sm_120a`, 70 SMs, `16,303 MiB` GDDR7, `~896 GB/s` peak) paired with an Intel Core i7-14700F (`8P + 12E`, `79.76 GB/s` measured DDR5 roofline) under WSL2, desktop stability caps global VRAM at `11,412 MiB` (`70%`) and host RSS at `15,360 MiB`. Neither `Cyber Q4_K_M` (`30.62 GiB`) nor `LookAtMyQuant-14.7GB` (`14.7 GiB` + KV + scratch) fits wholly in VRAM.
+On an NVIDIA RTX 5070 Ti (`sm_120a`, 70 SMs, `16,303 MiB` GDDR7, `~896 GB/s` peak) paired with an Intel Core i7-14700F (`8P + 12E`, `79.76 GB/s` measured DDR5 roofline) under WSL2, desktop stability caps global VRAM at `11,412 MiB` (`70%`) and host RSS at `< 10 GiB` (`10,240 MiB`). Neither `Cyber Q4_K_M` (`30.62 GiB`) nor `LookAtMyQuant-14.7GB` (`14.7 GiB` + KV + scratch) fits wholly in VRAM.
 
 By replacing `llama.cpp` and PyTorch with a standalone C++/CUDA engine (`zako-lamq14` + `zako-core`), pipelining trellis dequantization into `K_TILE = 256` TF32 Tensor Core MoE kernels, and stacking native `sm_120a` 131K kernels across Waves 8–9 (`669f908`, `eef2b8d`) — direct 1-pass GQA-8 attention, register-resident 4-split GDN prefill, batch-4 dual-stream double-buffered `d_w_dequant` MoE, and dynamic `pf_chunk = 2048` — we reached **1,923.6 tok/s** 130K prefill (**7.50x** over the `256.4 tok/s` baseline), **711.98 tok/s** 131K `HYBRID` (`DEF4096`, **2.12x** over `336.36 tok/s`), and **549.22 tok/s** sustained across 16,384 generated tokens (`DEF16384`) — all under **`10,042 MiB` NVML VRAM (`61.6%`)** and **`7.36–7.59 GiB` RSS**.
 
