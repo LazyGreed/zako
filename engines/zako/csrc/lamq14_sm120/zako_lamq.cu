@@ -484,6 +484,13 @@ public:
     int total_experts_vram = 0;
     int total_experts_uva = 0;
 
+    // Wave 5: Persistent hardware latency priors (indexed 0=greedy, 1=sampled) calibrated to actual MoE VRAM residency
+    bool  hw_lat_init[2] = {false, false};
+    float hw_ar_ms[2] = {0.0f, 0.0f};
+    float hw_df4_ms[2] = {0.0f, 0.0f};
+    float hw_df8_ms[2] = {0.0f, 0.0f};
+    float hw_lkp_base_ms[2] = {0.0f, 0.0f};
+
     DenseLinearGPU load_dense(
         const SafetensorsFile& st, const std::string& key_prefix,
         const JsonVal& meta_entry
@@ -993,7 +1000,10 @@ public:
         switch (lin.fmt) {
             case FMT_LM8:
                 if (lin.M <= 256 && lin.N >= 4096) lamq_lm8_gemm_t_wide_sm120_kernel<Tout, MAX_T><<<lin.M, 256, 0, st>>>(f32_rot, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y, lin.M, lin.N, T);
-                else lamq_lm8_gemm_t_sm120_kernel<Tout, MAX_T><<<g4, 128, 0, st>>>(f32_rot, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y, lin.M, lin.N, T, nullptr, lin.M);
+                else if constexpr (MAX_T <= 8) {
+                    if ((lin.N & 511) == 0) lamq_lm8_gemm_t_smem_sm120_kernel<Tout, MAX_T><<<(lin.M + 15) / 16, 256, 0, st>>>(f32_rot, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y, lin.M, lin.N, T, nullptr, lin.M);
+                    else lamq_lm8_gemm_t_sm120_kernel<Tout, MAX_T><<<g4, 128, 0, st>>>(f32_rot, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y, lin.M, lin.N, T, nullptr, lin.M);
+                } else lamq_lm8_gemm_t_sm120_kernel<Tout, MAX_T><<<g4, 128, 0, st>>>(f32_rot, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y, lin.M, lin.N, T, nullptr, lin.M);
                 break;
             case FMT_LM6:  lamq_lm6_gemm_t_sm120_kernel<Tout, MAX_T><<<g4, 128, 0, st>>>(f32_rot, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y, lin.M, lin.N, T, nullptr, lin.M); break;
             case FMT_LM5:
@@ -3078,6 +3088,24 @@ public:
         int last_adapt_emitted = 0;
         bw_contract::AdaptiveSpecCostModel cost_model;
         cost_model.init_for_profile(bw_contract::HardwareProfile::rtx5070ti_16gb(), /*is_lamq=*/true, /*sampled=*/need_sample);
+        {
+            int si = need_sample ? 1 : 0;
+            double vram_frac = (double)total_experts_vram / std::max(1, total_experts_vram + total_experts_uva);
+            float uva_excess = (float)std::max(0.0, 0.95 - vram_frac);
+            if (hw_lat_init[si]) {
+                cost_model.ar_ms = hw_ar_ms[si];
+                cost_model.df_ms[1] = hw_df8_ms[si];
+                cost_model.df_ms[0] = std::max(hw_df4_ms[si], hw_df8_ms[si] * 0.78f);
+                cost_model.lookup_ms_base = hw_lkp_base_ms[si];
+            } else if (uva_excess > 0.05f) {
+                cost_model.ar_ms *= (1.0f + 0.70f * uva_excess);
+                cost_model.df_ms[1] *= (1.0f + 1.10f * uva_excess);
+                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * (1.0f + 1.50f * uva_excess), cost_model.df_ms[1] * 0.78f);
+            }
+            float est_miss = std::max(0.08f, (float)(1.0 - vram_frac) * 0.50f);
+            cost_model.expert_miss_rate_ema = est_miss;
+            cost_model.base_miss_rate = est_miss;
+        }
 
         std::vector<CandProb> draft_dists[8];
         std::vector<CandProb> p_dist;
@@ -3372,6 +3400,21 @@ public:
                 last_adapt_emitted = st.total_emitted;
             }
         }
+        {
+            int si = need_sample ? 1 : 0;
+            if (!hw_lat_init[si]) {
+                hw_ar_ms[si] = cost_model.ar_ms;
+                hw_df4_ms[si] = cost_model.df_ms[0];
+                hw_df8_ms[si] = cost_model.df_ms[1];
+                hw_lkp_base_ms[si] = cost_model.lookup_ms_base;
+                hw_lat_init[si] = true;
+            } else {
+                if (cost_model.ar_steps_total > 0) hw_ar_ms[si] = 0.65f * hw_ar_ms[si] + 0.35f * cost_model.ar_ms;
+                if (cost_model.df_width_obs[0] > 0) hw_df4_ms[si] = 0.65f * hw_df4_ms[si] + 0.35f * cost_model.df_ms[0];
+                if (cost_model.df_width_obs[1] > 0) hw_df8_ms[si] = 0.65f * hw_df8_ms[si] + 0.35f * cost_model.df_ms[1];
+                if (cost_model.lookup_steps_total > 0) hw_lkp_base_ms[si] = 0.65f * hw_lkp_base_ms[si] + 0.35f * cost_model.lookup_ms_base;
+            }
+        }
     }
 
     // P0.6: Verify actual GDN, PLE, and KV/QSA GPU state integrity after speculative rejection
@@ -3529,7 +3572,7 @@ int main(int argc, char** argv) {
     std::string prompt_ids_str = "9707";
     int max_tokens = 32;
     int max_seq = 4096;
-    double vram_target_mib = 12000.0;
+    double vram_target_mib = 12280.0;
     double gu_ratio = 0.60;
     int adapt_min_cnt = 1;
     int adapt_max_swaps = 16;
