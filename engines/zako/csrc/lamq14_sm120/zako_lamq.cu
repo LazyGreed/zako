@@ -276,7 +276,7 @@ struct EngineCache {
 
         // Two-Tier KV Cache: keep first 65,536 positions in 896 GB/s GDDR7 VRAM (680 MiB), overflow [64K..max_seq) to pinned host UVA!
         // Keeps 0..64K prefill 100% in GDDR7 VRAM while reclaiming 680 MiB (+128 MiB RoPE = 808 MiB) to boost MoE residency 54.2% -> ~61%!
-        int env_kv_cap = std::getenv("ZAKO_KV_VRAM_CAP") ? std::atoi(std::getenv("ZAKO_KV_VRAM_CAP")) : 65536;
+        int env_kv_cap = std::getenv("ZAKO_KV_VRAM_CAP") ? std::atoi(std::getenv("ZAKO_KV_VRAM_CAP")) : 16384;
         kv_vram_cap = std::min(max_seq, std::max(4096, env_kv_cap));
         kv_uva_cap = std::max(0, max_seq - kv_vram_cap);
         size_t kv_v_bytes = (size_t)2 * kv_vram_cap * 256;
@@ -1820,11 +1820,9 @@ public:
                     qwen4_moe_softmax_topk_fast_kernel<<<1, 32, 0, stream>>>(d_f32_b, d_f32_b + 256, d_topk_idx, d_topk_w, d_sh_gate, d_exp_counts + li * 256, 1);
                 } else if (is_verify) {
                     if (T <= 8) {
-                        lamq_bf16_gemm_t_sm120_kernel<float, 8><<<(256 + 3) / 4, 128, 0, stream>>>(d_h_in, L.d_router_w, d_f32_b, 256, H, T, nullptr, 256);
-                        lamq_bf16_gemm_t_sm120_kernel<float, 8><<<1, 128, 0, stream>>>(d_h_in, L.d_sh_gate_w, d_f32_b + (size_t)T * 256, 1, H, T, nullptr, 1);
+                        lamq_router_shgate_gemm_t_u4_kernel<8><<<257, 128, 0, stream>>>(d_h_in, L.d_router_w, L.d_sh_gate_w, d_f32_b, H, T);
                     } else if (T <= 16) {
-                        lamq_bf16_gemm_t_sm120_kernel<float, 16><<<(256 + 3) / 4, 128, 0, stream>>>(d_h_in, L.d_router_w, d_f32_b, 256, H, T, nullptr, 256);
-                        lamq_bf16_gemm_t_sm120_kernel<float, 16><<<1, 128, 0, stream>>>(d_h_in, L.d_sh_gate_w, d_f32_b + (size_t)T * 256, 1, H, T, nullptr, 1);
+                        lamq_router_shgate_gemm_t_u4_kernel<16><<<257, 128, 0, stream>>>(d_h_in, L.d_router_w, L.d_sh_gate_w, d_f32_b, H, T);
                     } else {
                         float alpha = 1.0f, beta = 0.0f;
                         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, 256, T, H, &alpha,
@@ -3092,16 +3090,21 @@ public:
             int si = need_sample ? 1 : 0;
             double vram_frac = (double)total_experts_vram / std::max(1, total_experts_vram + total_experts_uva);
             float uva_excess = (float)std::max(0.0, 0.95 - vram_frac);
+            // Context-length adjustment for FA/KV scan latency so long-context prompts don't inherit optimistic short-context AR priors.
+            float ctx_ar_add = std::min(7.0f, (float)std::max(0, cache.seen_tokens - 2048) * 0.00011f);
             if (hw_lat_init[si]) {
-                cost_model.ar_ms = hw_ar_ms[si];
-                cost_model.df_ms[1] = hw_df8_ms[si];
-                cost_model.df_ms[0] = std::max(hw_df4_ms[si], hw_df8_ms[si] * 0.78f);
-                cost_model.lookup_ms_base = hw_lkp_base_ms[si];
+                cost_model.ar_ms = hw_ar_ms[si] + ctx_ar_add;
+                cost_model.df_ms[1] = hw_df8_ms[si] + ctx_ar_add;
+                cost_model.df_ms[0] = std::max(hw_df4_ms[si] + ctx_ar_add, cost_model.df_ms[1] * 0.84f);
+                cost_model.lookup_ms_base = hw_lkp_base_ms[si] + ctx_ar_add;
             } else if (uva_excess > 0.05f) {
-                cost_model.ar_ms *= (1.0f + 0.70f * uva_excess);
-                cost_model.df_ms[1] *= (1.0f + 1.10f * uva_excess);
-                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * (1.0f + 1.50f * uva_excess), cost_model.df_ms[1] * 0.78f);
+                cost_model.ar_ms = cost_model.ar_ms * (1.0f + 0.70f * uva_excess) + ctx_ar_add;
+                cost_model.df_ms[1] = cost_model.df_ms[1] * (1.0f + 1.10f * uva_excess) + ctx_ar_add;
+                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * (1.0f + 1.50f * uva_excess) + ctx_ar_add, cost_model.df_ms[1] * 0.84f);
             }
+            // Prevent transient UVA/WSL jitter spikes from triggering 8-step NOSPEC_AR fallback on high-accept workloads.
+            cost_model.ar_hysteresis = 1.00f;
+            cost_model.ar_probe_interval = 6;
             float est_miss = std::max(0.08f, (float)(1.0 - vram_frac) * 0.50f);
             cost_model.expert_miss_rate_ema = est_miss;
             cost_model.base_miss_rate = est_miss;
@@ -3184,12 +3187,12 @@ public:
                 st.total_emitted++;
                 st.ar_steps++;
                 st.ar_ms += ar_step_ms;
-                if (!adapted_once && st.total_emitted >= 48) {
+                if (!adapted_once && st.total_emitted >= 128) {
                     adapted_once = true;
-                    adapt_hot_experts(64, 1);
+                    adapt_hot_experts(32, 2);
                     last_adapt_emitted = st.total_emitted;
                 } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 1024) {
-                    adapt_hot_experts(64, 2);
+                    adapt_hot_experts(32, 2);
                     last_adapt_emitted = st.total_emitted;
                 }
                 continue;
@@ -3391,16 +3394,16 @@ public:
             }
             if (on_tokens && n_emit > 0) on_tokens(emit_buf, n_emit);
 
-            if (!adapted_once && st.total_emitted >= 48) {
+            if (!adapted_once && st.total_emitted >= 128) {
                 adapted_once = true;
-                adapt_hot_experts(64, 1);
+                adapt_hot_experts(32, 2);
                 last_adapt_emitted = st.total_emitted;
             } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 1024) {
-                adapt_hot_experts(64, 2);
+                adapt_hot_experts(32, 2);
                 last_adapt_emitted = st.total_emitted;
             }
         }
-        {
+        if (prompt_ids.size() <= 4096) {
             int si = need_sample ? 1 : 0;
             if (!hw_lat_init[si]) {
                 hw_ar_ms[si] = cost_model.ar_ms;
@@ -3748,7 +3751,8 @@ int main(int argc, char** argv) {
             int n_gen = std::max(1, std::min(req_max_new, eng.cache.max_seq - (int)pids.size()));
             auto tp0 = std::chrono::steady_clock::now();
             int tok = eng.prefill(pids, sp, token_counts, rng);
-            eng.adapt_hot_experts(16);
+            if (pids.size() <= 4096) eng.adapt_hot_experts(16);
+            CUDA_CHECK(cudaMemsetAsync(eng.d_exp_counts, 0, 40 * 256 * 4, eng.stream));
             auto tp1 = std::chrono::steady_clock::now();
             if (tok < 0) {
                 printf("ERR prefill_failed\n");

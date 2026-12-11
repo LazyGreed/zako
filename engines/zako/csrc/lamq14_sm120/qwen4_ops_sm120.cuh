@@ -1469,7 +1469,26 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
         for (int i = tid; i < nbins; i += 256) s_hist[i] = 0u;
         __syncthreads();
 
-        for (int g4 = tid; g4 < n4; g4 += 256) {
+        auto agg_add = [&](uint32_t bits) {
+            bool match = ((bits & mask) == pfx);
+            uint32_t bin = (bits >> shift) & bmask;
+            uint32_t active = __ballot_sync(0xffffffffu, match);
+            if (match) {
+                uint32_t peers = __match_any_sync(active, bin);
+                if ((tid & 31) == (__ffs(peers) - 1)) {
+                    atomicAdd(&s_hist[bin], (uint32_t)__popc(peers));
+                }
+            }
+        };
+        int n4_full = n4 & ~31;
+        for (int g4 = tid; g4 < n4_full; g4 += 256) {
+            float4 v = sc4[g4];
+            agg_add(__float_as_uint(v.x));
+            agg_add(__float_as_uint(v.y));
+            agg_add(__float_as_uint(v.z));
+            agg_add(__float_as_uint(v.w));
+        }
+        for (int g4 = n4_full + tid; g4 < n4; g4 += 256) {
             float4 v = sc4[g4];
             uint32_t b0 = __float_as_uint(v.x);
             uint32_t b1 = __float_as_uint(v.y);
