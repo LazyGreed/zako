@@ -448,7 +448,30 @@ public:
     cudaGraphExec_t graph_ver_t64 = nullptr;
     cudaGraphExec_t graph_ver_t128 = nullptr;
     cudaGraphExec_t graph_df_draft = nullptr;
+    cudaGraphExec_t graph_df_draft_t4 = nullptr;
     cudaGraphExec_t graph_commit[MAX_COMMIT_GRAPH] = {};
+
+    // P1: Predictive MoE residency profile (40 layers x 256 experts activation frequencies)
+    bool has_routing_profile = false;
+    uint32_t routing_profile[40][256] = {};
+
+    // P1: Bounded cross-request prefix cache (0 VRAM, <= 512 MiB Host RAM)
+    struct PrefixCache {
+        bool valid = false;
+        int prefix_len = 0;
+        std::vector<int64_t> tokens;
+        int64_t ple_p1 = 0, ple_p2 = 0;
+        std::vector<uint16_t> ple_conv;
+        std::vector<uint16_t> gdn_conv[40];
+        std::vector<float> gdn_rec[40];
+        std::vector<int8_t> k_q8[10], v_q8[10];
+        std::vector<__half> k_sc[10], v_sc[10];
+        std::vector<__nv_bfloat16> qsa_k_raw[10], qsa_k_cmp[10];
+        bool has_df = false;
+        std::vector<uint16_t> df_k[DF_NUM_LAYERS], df_v[DF_NUM_LAYERS];
+    } prefix_cache;
+    bool prefix_cache_enabled = true;
+    int prefix_cache_hits = 0;
     cudaGraphExec_t graph_commit_32 = nullptr;
     cudaGraphExec_t graph_commit_64 = nullptr;
     cudaGraphExec_t graph_commit_128 = nullptr;
@@ -487,7 +510,7 @@ public:
 
     void load_moe_side(
         const SafetensorsFile& st, const std::string& side, int M, int N,
-        MoESideGPU& out, double vram_target_mib
+        MoESideGPU& out, double vram_target_mib, int layer_idx = -1
     ) {
         out.M = M; out.N = N;
         std::string p = "exp." + side + ".";
@@ -546,11 +569,34 @@ public:
             int n_vram = (avail_mib > per_exp_mib) ? std::min(cnt, (int)(avail_mib / per_exp_mib)) : 0;
             int n_uva = cnt - n_vram;
 
+            // P1: Predictive expert residency ordering from measured routing distribution
+            std::vector<int> order(cnt), inv_order(cnt);
+            for (int i = 0; i < cnt; ++i) order[i] = i;
+            bool reorder = (has_routing_profile && layer_idx >= 0 && layer_idx < 40 && n_vram > 0 && n_vram < cnt);
+            if (reorder) {
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                    return routing_profile[layer_idx][eids[a]] > routing_profile[layer_idx][eids[b]];
+                });
+            }
+            for (int i = 0; i < cnt; ++i) inv_order[order[i]] = i;
+
             uint8_t* vram_c = nullptr;
             uint8_t* vram_s = nullptr;
             if (n_vram > 0) {
-                vram_c = (uint8_t*)gpu_alloc_copy(c_src, (size_t)n_vram * e_code_bytes);
-                vram_s = (uint8_t*)gpu_alloc_copy(s_src, (size_t)n_vram * e_scale_bytes);
+                if (reorder) {
+                    std::vector<uint8_t> vc_tmp((size_t)n_vram * e_code_bytes);
+                    std::vector<uint8_t> vs_tmp((size_t)n_vram * e_scale_bytes);
+                    for (int i = 0; i < n_vram; ++i) {
+                        int src_i = order[i];
+                        std::memcpy(vc_tmp.data() + (size_t)i * e_code_bytes, c_src + (size_t)src_i * e_code_bytes, e_code_bytes);
+                        std::memcpy(vs_tmp.data() + (size_t)i * e_scale_bytes, s_src + (size_t)src_i * e_scale_bytes, e_scale_bytes);
+                    }
+                    vram_c = (uint8_t*)gpu_alloc_copy(vc_tmp.data(), vc_tmp.size());
+                    vram_s = (uint8_t*)gpu_alloc_copy(vs_tmp.data(), vs_tmp.size());
+                } else {
+                    vram_c = (uint8_t*)gpu_alloc_copy(c_src, (size_t)n_vram * e_code_bytes);
+                    vram_s = (uint8_t*)gpu_alloc_copy(s_src, (size_t)n_vram * e_scale_bytes);
+                }
                 out.vram_slabs.push_back(vram_c);
                 out.vram_slabs.push_back(vram_s);
             }
@@ -561,8 +607,16 @@ public:
             if (n_uva > 0) {
                 CUDA_CHECK(cudaHostAlloc(&uva_c, (size_t)n_uva * e_code_bytes, cudaHostAllocMapped));
                 CUDA_CHECK(cudaHostAlloc(&uva_s, (size_t)n_uva * e_scale_bytes, cudaHostAllocMapped));
-                std::memcpy(uva_c, c_src + (size_t)n_vram * e_code_bytes, (size_t)n_uva * e_code_bytes);
-                std::memcpy(uva_s, s_src + (size_t)n_vram * e_scale_bytes, (size_t)n_uva * e_scale_bytes);
+                if (reorder) {
+                    for (int ui = 0; ui < n_uva; ++ui) {
+                        int src_i = order[n_vram + ui];
+                        std::memcpy(uva_c + (size_t)ui * e_code_bytes, c_src + (size_t)src_i * e_code_bytes, e_code_bytes);
+                        std::memcpy(uva_s + (size_t)ui * e_scale_bytes, s_src + (size_t)src_i * e_scale_bytes, e_scale_bytes);
+                    }
+                } else {
+                    std::memcpy(uva_c, c_src + (size_t)n_vram * e_code_bytes, (size_t)n_uva * e_code_bytes);
+                    std::memcpy(uva_s, s_src + (size_t)n_vram * e_scale_bytes, (size_t)n_uva * e_scale_bytes);
+                }
                 CUDA_CHECK(cudaHostGetDevicePointer(&uva_c_dev, uva_c, 0));
                 CUDA_CHECK(cudaHostGetDevicePointer(&uva_s_dev, uva_s, 0));
                 out.uva_slabs.push_back(uva_c);
@@ -573,7 +627,7 @@ public:
 
             for (int e = 0; e < 256; ++e) {
                 if ((int)fmt_arr[e] == fids[fi]) {
-                    int sl = slot_arr[e];
+                    int sl = inv_order[slot_arr[e]];
                     kbits_h[e] = (uint8_t)kbs[fi];
                     out.h_kbits[e] = (uint8_t)kbs[fi];
                     out.h_code_bytes[e] = e_code_bytes;
@@ -913,9 +967,9 @@ public:
             lst.open(model_dir + buf);
             double base_vram = get_vram_used_mib();
             double gu_cap = std::min(base_vram + per_layer_moe_mib * gu_ratio, vram_target_mib);
-            load_moe_side(lst, "gu", 2 * I_MOE, H, layers[i].gu, gu_cap);
+            load_moe_side(lst, "gu", 2 * I_MOE, H, layers[i].gu, gu_cap, i);
             double dn_cap = std::min(base_vram + per_layer_moe_mib, vram_target_mib);
-            load_moe_side(lst, "dn", H, I_MOE, layers[i].dn, dn_cap);
+            load_moe_side(lst, "dn", H, I_MOE, layers[i].dn, dn_cap, i);
         }
 
         auto t1 = std::chrono::steady_clock::now();
@@ -2267,26 +2321,23 @@ public:
         }
         int k = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : 256;
         struct Cand { float v; int id; };
+        float max_logit = -1e30f;
+        for (int i = 0; i < VOCAB; ++i) {
+            if (logits[i] > max_logit) max_logit = logits[i];
+        }
+        float cut = max_logit - 20.0f * sp.temperature;
         std::vector<Cand> cands;
-        cands.reserve(k + 1);
-        float kth = -1e30f;
+        cands.reserve(512);
         for (int i = 0; i < VOCAB; ++i) {
             float v = logits[i];
-            if ((int)cands.size() < k) {
-                cands.push_back({v, i});
-                if ((int)cands.size() == k) {
-                    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b){ return a.v > b.v; });
-                    kth = cands.back().v;
-                }
-            } else if (v > kth) {
-                cands.back() = {v, i};
-                int j = k - 1;
-                while (j > 0 && cands[j].v > cands[j - 1].v) {
-                    std::swap(cands[j], cands[j - 1]);
-                    --j;
-                }
-                kth = cands.back().v;
-            }
+            if (v >= cut) cands.push_back({v, i});
+        }
+        if ((int)cands.size() > k) {
+            std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
+                             [](const Cand& a, const Cand& b){ return a.v > b.v; });
+            cands.resize(k);
+        } else if (cands.empty()) {
+            cands.push_back({max_logit, 0});
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b){ return a.v > b.v; });
 
@@ -2353,25 +2404,133 @@ public:
         return sample_from_dist(dist, rng);
     }
 
+    void save_prefix_snapshot(const int64_t* toks, int plen) {
+        if (!prefix_cache_enabled || plen < 64 || plen > cache.kv_vram_cap) return;
+        // Strict <= 512 MiB host RAM budget (GDN ~62 MiB + KV ~10.5 KiB/tok + DFlash ~10 MiB)
+        size_t est_bytes = (size_t)65 * 1024 * 1024 + (size_t)plen * 11000;
+        if (est_bytes > (size_t)512 * 1024 * 1024) return;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        prefix_cache.valid = false;
+        prefix_cache.prefix_len = plen;
+        prefix_cache.tokens.assign(toks, toks + plen);
+        ple_cpu.get_ctx(prefix_cache.ple_p1, prefix_cache.ple_p2);
+
+        prefix_cache.ple_conv.resize(9 * CH);
+        CUDA_CHECK(cudaMemcpy(prefix_cache.ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
+        for (int g = 0; g < 40; ++g) {
+            if (!cache.gdn_conv[g]) continue;
+            prefix_cache.gdn_conv[g].resize(3 * CH);
+            prefix_cache.gdn_rec[g].resize((size_t)32 * 128 * 128);
+            CUDA_CHECK(cudaMemcpy(prefix_cache.gdn_conv[g].data(), cache.gdn_conv[g], 3 * CH * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(prefix_cache.gdn_rec[g].data(), cache.gdn_rec[g], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
+        }
+        int n_grp = (plen + 3) / 4;
+        for (int f = 0; f < 10; ++f) {
+            prefix_cache.k_q8[f].resize((size_t)2 * plen * 256);
+            prefix_cache.v_q8[f].resize((size_t)2 * plen * 256);
+            prefix_cache.k_sc[f].resize((size_t)2 * plen * 8);
+            prefix_cache.v_sc[f].resize((size_t)2 * plen * 8);
+            prefix_cache.qsa_k_raw[f].resize(128 * 128);
+            prefix_cache.qsa_k_cmp[f].resize((size_t)n_grp * 128);
+            for (int h = 0; h < 2; ++h) {
+                CUDA_CHECK(cudaMemcpy(prefix_cache.k_q8[f].data() + (size_t)h * plen * 256,
+                    cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)plen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(prefix_cache.v_q8[f].data() + (size_t)h * plen * 256,
+                    cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)plen * 256, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(prefix_cache.k_sc[f].data() + (size_t)h * plen * 8,
+                    cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(prefix_cache.v_sc[f].data() + (size_t)h * plen * 8,
+                    cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+            }
+            CUDA_CHECK(cudaMemcpy(prefix_cache.qsa_k_raw[f].data(), cache.qsa_k_raw[f], 128 * 128 * 2, cudaMemcpyDeviceToHost));
+            if (n_grp > 0) {
+                CUDA_CHECK(cudaMemcpy(prefix_cache.qsa_k_cmp[f].data(), cache.qsa_k_cmp[f], (size_t)n_grp * 128 * 2, cudaMemcpyDeviceToHost));
+            }
+        }
+        prefix_cache.has_df = dflash.enabled;
+        if (dflash.enabled) {
+            size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+                prefix_cache.df_k[l].resize(df_n);
+                prefix_cache.df_v[l].resize(df_n);
+                CUDA_CHECK(cudaMemcpy(prefix_cache.df_k[l].data(), dflash.d_k_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(prefix_cache.df_v[l].data(), dflash.d_v_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
+            }
+        }
+        prefix_cache.valid = true;
+    }
+
+    void restore_prefix_snapshot() {
+        int plen = prefix_cache.prefix_len;
+        ple_cpu.set_ctx(prefix_cache.ple_p1, prefix_cache.ple_p2);
+        CUDA_CHECK(cudaMemcpyAsync(cache.ple_conv, prefix_cache.ple_conv.data(), 9 * CH * 2, cudaMemcpyHostToDevice, stream));
+        for (int g = 0; g < 40; ++g) {
+            if (!cache.gdn_conv[g]) continue;
+            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_conv[g], prefix_cache.gdn_conv[g].data(), 3 * CH * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_rec[g], prefix_cache.gdn_rec[g].data(), (size_t)32 * 128 * 128 * 4, cudaMemcpyHostToDevice, stream));
+        }
+        int n_grp = (plen + 3) / 4;
+        for (int f = 0; f < 10; ++f) {
+            for (int h = 0; h < 2; ++h) {
+                CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
+                    prefix_cache.k_q8[f].data() + (size_t)h * plen * 256, (size_t)plen * 256, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
+                    prefix_cache.v_q8[f].data() + (size_t)h * plen * 256, (size_t)plen * 256, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                    prefix_cache.k_sc[f].data() + (size_t)h * plen * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                    prefix_cache.v_sc[f].data() + (size_t)h * plen * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_raw[f], prefix_cache.qsa_k_raw[f].data(), 128 * 128 * 2, cudaMemcpyHostToDevice, stream));
+            if (n_grp > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_cmp[f], prefix_cache.qsa_k_cmp[f].data(), (size_t)n_grp * 128 * 2, cudaMemcpyHostToDevice, stream));
+            }
+        }
+        if (dflash.enabled && prefix_cache.has_df) {
+            size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_k_cache[l], prefix_cache.df_k[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_v_cache[l], prefix_cache.df_v[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
+            }
+        }
+        cache.seen_tokens = plen;
+        prefix_cache_hits++;
+    }
+
     int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng) {
         if (prompt_ids.empty() || (int)prompt_ids.size() >= cache.max_seq) {
             fprintf(stderr, "[ERROR] Context overflow: prompt_len=%zu exceeds max_seq=%d\n", prompt_ids.size(), cache.max_seq);
             return -1;
         }
-        cache.reset();
-        ple_cpu.reset_ctx();
-        dflash.reset(stream);
-        CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
         int total = (int)prompt_ids.size();
+        int start_off = 0;
+        bool cache_hit = false;
+        if (prefix_cache_enabled && prefix_cache.valid && total > prefix_cache.prefix_len &&
+            std::equal(prefix_cache.tokens.begin(), prefix_cache.tokens.end(), prompt_ids.begin())) {
+            restore_prefix_snapshot();
+            start_off = prefix_cache.prefix_len;
+            cache_hit = true;
+        } else {
+            cache.reset();
+            ple_cpu.reset_ctx();
+            dflash.reset(stream);
+        }
+        CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
+
+        bool want_snapshot = prefix_cache_enabled && !cache_hit && (total - 1 >= 64) && (total - 1 <= cache.kv_vram_cap);
+        int snap_boundary = want_snapshot ? (total - 1) : total;
         int df_win_start = std::max(0, total - DF_SLIDING_WIN);
 
         // Wave 10: Double-buffered async CPU embed/PLE thread overlapping 100% with GPU run_body
         std::vector<std::pair<int,int>> chunks;
-        for (int off = 0; off < total; ) {
+        for (int off = start_off; off < total; ) {
             int step_cap = pf_chunk;
             if (dflash.enabled) {
                 if (off >= df_win_start) step_cap = MAX_CHUNK;
                 else if (off + step_cap > df_win_start) step_cap = df_win_start - off;
+            }
+            if (want_snapshot && off < snap_boundary && off + step_cap > snap_boundary) {
+                step_cap = snap_boundary - off;
             }
             int chunk = std::min(step_cap, total - off);
             chunks.push_back({off, chunk});
@@ -2441,6 +2600,9 @@ public:
                 dflash.commit_ctx(chunk, nullptr, cache.seen_tokens, stream, 0);
             }
             cache.seen_tokens += chunk;
+            if (want_snapshot && cache.seen_tokens == snap_boundary) {
+                save_prefix_snapshot(prompt_ids.data(), snap_boundary);
+            }
         }
         if (prefetch_thr.joinable()) prefetch_thr.join();
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2603,6 +2765,15 @@ public:
                 dflash.finish_draft(d_logits, VOCAB, stream);
                 CUDA_CHECK(cudaMemcpyAsync(dflash.h_out_block_pin, dflash.d_out_block, 8 * 8, cudaMemcpyDeviceToHost, stream));
             });
+            graph_df_draft_t4 = cap([&]() {
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_tok, dflash.h_anchor_tok_pin, 8, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_ctx_len, dflash.h_ctx_len_pin, 4, cudaMemcpyHostToDevice, stream));
+                dflash.run_transformer(dflash.d_ctx_len, 0, stream);
+                run_lm_head_batched(dflash.d_xn + H, d_logits, 3);
+                dflash.finish_draft(d_logits, VOCAB, stream);
+                CUDA_CHECK(cudaMemcpyAsync(dflash.h_out_block_pin, dflash.d_out_block, 8 * 8, cudaMemcpyDeviceToHost, stream));
+            });
         }
 
         // 4. Commit graphs for n_acc = 1..16
@@ -2706,6 +2877,7 @@ public:
         int lookup_streak = 0;
         bool adapted_once = false;
         int last_adapt_emitted = 0;
+        double ema_df_acc = 3.0;
 
         std::vector<CandProb> draft_dists[8];
         std::vector<CandProb> p_dist;
@@ -2741,34 +2913,37 @@ public:
             }
             if (T > 0) {
                 st.lookup_hits++;
-            } else if (use_dflash && max_T_allowed >= 8) {
+            } else if (use_dflash && max_T_allowed >= 4) {
+                static int env_df_t = std::getenv("ZAKO_DF_T") ? std::atoi(std::getenv("ZAKO_DF_T")) : 0;
+                int want_T = (env_df_t == 4 || env_df_t == 8) ? env_df_t : ((ema_df_acc >= 3.35 && max_T_allowed >= 8) ? 8 : 4);
+                if (want_T > max_T_allowed) want_T = 4;
                 int64_t anchor = cur_tok;
                 embed_cpu.lookup_bf16(&anchor, 1, h_x_emb_pin);
                 *dflash.h_anchor_tok_pin = anchor;
                 *dflash.h_ctx_len_pin = cache.seen_tokens;
-                CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                CUDA_CHECK(cudaGraphLaunch((want_T == 4) ? graph_df_draft_t4 : graph_df_draft, stream));
                 if (need_sample) {
-                    CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)7 * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    int n_draft = want_T - 1;
+                    CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)n_draft * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     draft[0] = cur_tok;
                     auto draft_counts = token_counts;
-                    for (int k = 0; k < 7; ++k) {
+                    for (int k = 0; k < n_draft; ++k) {
                         build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k]);
                         int dk = sample_from_dist(draft_dists[k], rng);
                         draft[k + 1] = dk;
                         draft_counts[dk]++;
                     }
                     draft_has_q = true;
-                    T = 8;
+                    T = want_T;
                 } else {
                     CUDA_CHECK(cudaStreamSynchronize(stream));
-                    static int df_t = std::getenv("ZAKO_DF_T") ? std::atoi(std::getenv("ZAKO_DF_T")) : 8;
-                    for (int k = 0; k < df_t; ++k) draft[k] = dflash.h_out_block_pin[k];
-                    T = (df_t == 4) ? 4 : 8;
+                    for (int k = 0; k < want_T; ++k) draft[k] = dflash.h_out_block_pin[k];
+                    T = want_T;
                 }
                 st.dflash_steps++;
             } else {
-                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
                 if (nt < 0) break;
                 out.push_back(nt);
                 hist.push_back(nt);
@@ -2795,7 +2970,7 @@ public:
             // 3. CUDA-Graphed Batched Verify
             auto tv0 = std::chrono::steady_clock::now();
             static bool prof_ver_env = (std::getenv("ZAKO_PROF_VER") != nullptr);
-            if (prof_ver_env && (T == 64 || T == 128)) {
+            if (prof_ver_env && (T == 4 || T == 8 || T == 64 || T == 128)) {
                 CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
@@ -2906,6 +3081,10 @@ public:
                 emit_buf[n_emit++] = next_tok;
                 st.total_emitted++;
                 cur_tok = next_tok;
+            }
+            if (T == 4 || T == 8) {
+                if (T == 4 && n_acc == 4) ema_df_acc = std::max(ema_df_acc, 3.6);
+                else ema_df_acc = 0.7 * ema_df_acc + 0.3 * (double)n_acc;
             }
             if (on_tokens && n_emit > 0) on_tokens(emit_buf, n_emit);
 
@@ -3089,6 +3268,9 @@ int main(int argc, char** argv) {
     bool do_profile = false;
     std::string dflash_path = "";
     std::string spec_mode = "nospec";
+    std::string routing_profile_path;
+    std::string save_routing_profile_path;
+    bool no_prefix_cache = false;
     BlackwellLAMQEngine::SamplingParams default_sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -3126,6 +3308,9 @@ int main(int argc, char** argv) {
         else if (a == "--profile") do_profile = true;
         else if (a == "--dflash" && i + 1 < argc) dflash_path = argv[++i];
         else if (a == "--spec-mode" && i + 1 < argc) spec_mode = argv[++i];
+        else if (a == "--routing-profile" && i + 1 < argc) routing_profile_path = argv[++i];
+        else if (a == "--save-routing-profile" && i + 1 < argc) save_routing_profile_path = argv[++i];
+        else if (a == "--no-prefix-cache") no_prefix_cache = true;
     }
     if ((spec_mode == "dflash2" || spec_mode == "hybrid") && dflash_path.empty()) {
         dflash_path = "models/DFlash2/dflash2_q4.q4iq";
@@ -3135,6 +3320,23 @@ int main(int argc, char** argv) {
 
     BlackwellLAMQEngine eng;
     eng.debug_norms = debug_norms;
+    eng.prefix_cache_enabled = !no_prefix_cache;
+    if (routing_profile_path.empty()) {
+        std::string cand1 = model_dir + "/routing_profile.bin";
+        std::string cand2 = "profiles/lamq14_routing.bin";
+        if (FILE* f = fopen(cand1.c_str(), "rb")) { fclose(f); routing_profile_path = cand1; }
+        else if (FILE* f = fopen(cand2.c_str(), "rb")) { fclose(f); routing_profile_path = cand2; }
+    }
+    if (!routing_profile_path.empty()) {
+        if (FILE* f = fopen(routing_profile_path.c_str(), "rb")) {
+            size_t nr = fread(eng.routing_profile, sizeof(uint32_t), 40 * 256, f);
+            fclose(f);
+            if (nr == 40 * 256) {
+                eng.has_routing_profile = true;
+                fprintf(stderr, "[zako-lamq] Loaded predictive routing profile: %s\n", routing_profile_path.c_str());
+            }
+        }
+    }
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback);
 
     auto parse_i64_csv = [](const std::string& csv) {
@@ -3260,7 +3462,7 @@ int main(int argc, char** argv) {
                     avg_acc = (double)sst.total_emitted / std::max(1, sst.steps);
                 } else {
                     for (int s = 1; s < n_gen; ++s) {
-                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph && sp.is_greedy_unpenalized());
+                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph);
                         if (tok < 0) break;
                         out.push_back(tok);
                         token_counts[tok]++;
@@ -3326,7 +3528,7 @@ int main(int argc, char** argv) {
                     sst.commit_ms / std::max(1, sst.steps));
         } else if (!(sp.stop_on_eos && is_eos(tok))) {
             for (int s = 1; s < n_gen; ++s) {
-                tok = eng.decode_step(tok, sp, token_counts, rng, use_graph && sp.is_greedy_unpenalized());
+                tok = eng.decode_step(tok, sp, token_counts, rng, use_graph);
                 if (tok < 0) break;
                 out.push_back(tok);
                 token_counts[tok]++;
@@ -3397,6 +3599,15 @@ int main(int argc, char** argv) {
     } else {
         std::vector<int64_t> pids = parse_i64_csv(prompt_ids_str);
         run_one(pids, max_tokens, pace_ms, default_sp);
+    }
+    if (!save_routing_profile_path.empty()) {
+        uint32_t counts[40][256];
+        CUDA_CHECK(cudaMemcpy(counts, eng.d_exp_counts, sizeof(counts), cudaMemcpyDeviceToHost));
+        if (FILE* f = fopen(save_routing_profile_path.c_str(), "wb")) {
+            fwrite(counts, sizeof(uint32_t), 40 * 256, f);
+            fclose(f);
+            fprintf(stderr, "[zako-lamq] Saved routing profile (%s)\n", save_routing_profile_path.c_str());
+        }
     }
     return 0;
 }

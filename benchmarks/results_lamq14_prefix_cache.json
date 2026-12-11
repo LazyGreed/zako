@@ -1,0 +1,33 @@
+{
+  "p1_len": 8677,
+  "p2_len": 8721,
+  "shared_prefix": 8677,
+  "rss_cached_gib": 6.6,
+  "rss_nocache_gib": 6.43,
+  "cases": [
+    {
+      "case": "turn1_cold",
+      "cached_ttft_ms": 8998.3,
+      "nocache_ttft_ms": 8867.5,
+      "speedup": 0.99,
+      "token_diffs": 0,
+      "gen_len": 32
+    },
+    {
+      "case": "turn1_exact_repeat",
+      "cached_ttft_ms": 53.0,
+      "nocache_ttft_ms": 8212.1,
+      "speedup": 155.03,
+      "token_diffs": 30,
+      "gen_len": 32
+    },
+    {
+      "case": "turn2_multiturn_continuation",
+      "cached_ttft_ms": 296.3,
+      "nocache_ttft_ms": 7980.3,
+      "speedup": 26.93,
+      "token_diffs": 0,
+      "gen_len": 32
+    }
+  ]
+}

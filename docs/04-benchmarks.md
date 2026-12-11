@@ -47,3 +47,15 @@ python3 scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --out
 # LiveCodeBench v6
 python3 scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
 ```
+
+## 4. RTX 5070 Ti 16 GB (`sm_120a`) Verification & Practical Benchmarks
+
+```bash
+# GPU regression suite (context overflow, bit-exact GDN/PLE/KV/QSA rollback, sampled spec decode, <10 GiB RSS)
+make -C engines/zako test-gpu
+
+# 40-run practical non-repetitive benchmark (4 modes x 2 regimes x 5 workloads)
+/opt/miniforge/envs/ocr/bin/python3.12 benchmarks/bench_lamq14_practical.py benchmarks/results_lamq14_p1.json
+```
+
+See [docs/LAMQ14_P0_P1_P2_REPORT.md](LAMQ14_P0_P1_P2_REPORT.md) for full raw results, model SHA256 hashes, hardware specs, and measured vs. theoretical ceilings.

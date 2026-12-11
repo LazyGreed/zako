@@ -8,11 +8,12 @@
 - [Ampere `sm_86` Research Note (RTX 3050 6 GB)](docs/02-ampere-sm86-research.md)
 - [Blackwell `sm_120a` Research Note (RTX 5070 Ti 16 GB)](docs/03-blackwell-sm120-research.md)
 - [Benchmarks & Reproduction](docs/04-benchmarks.md)
+- [Blackwell P0/P1/P2 Verification & Practical Throughput Report](docs/LAMQ14_P0_P1_P2_REPORT.md)
 - [Techniques Index](techniques/README.md)
 
 ## Verified Throughput
 
-All measurements below enforce the runtime hardware contracts (`rtx3050-6gb`: `<= 8` pinned CPU threads, `<= 10,000 MiB` host RSS, `<= 5,050 MiB` VRAM; `rtx5070ti-16gb`: `<= 12` CPU threads, `<= 15,360 MiB` host RSS, `<= 11,412 MiB` NVML VRAM).
+All measurements below enforce the runtime hardware contracts (`rtx3050-6gb`: `<= 8` pinned CPU threads, `<= 10,000 MiB` host RSS, `<= 5,050 MiB` VRAM; `rtx5070ti-16gb`: `<= 12` CPU threads, `< 10 GiB` (`10,240 MiB`) host RSS, `<= 11,412 MiB` NVML VRAM).
 
 | GPU | Backend / Model | Regime | Throughput | Prefill | Peak VRAM | Peak RSS | Parity |
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
@@ -40,6 +41,9 @@ make -C engines/zako -j$(nproc)
 
 # Run hardware-contract and AVX-VNNI cold-MoE parity tests
 make -C engines/zako test
+
+# Run Blackwell GPU regression suite (rollback, sampled spec decode, overflow, RSS ceiling)
+make -C engines/zako test-gpu
 
 # Start the OpenAI-compatible server
 TRACK=lamq13 ./scripts/launch.sh   # LookAtMyQuant-5.3-13.5GB (131K)
