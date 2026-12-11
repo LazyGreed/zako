@@ -296,6 +296,141 @@ __global__ void lamq_moe_ptr_rtr_dn512_64r_sm120_kernel(
 // Fused MoE Mid Kernel: GU RHT_out (1024) + SwiGLU (512) + DN RHT_in (512)
 // Replaces 3 serial kernels + 2 global round-trips with 1 SINGLE KERNEL!
 // ============================================================================
+// Wave 10D: Zero-scatter/zero-gather fused GU-out -> SwiGLU -> FWHT512 -> sorted BF16 DN-in!
+// Eliminates moe_scatter_f32<1024> + d_moe_gu + d_moe_mid_rot + moe_gather_f32_to_bf16<512> (-15.4 GB/4K chunk)!
+__global__ void moe_mid_fused_sorted_to_bf16_sm120_kernel(
+    const float* __restrict__ gu_sorted,    // [n_big, 1024]
+    const int* __restrict__ sorted_tk,      // [n_big]
+    const int* __restrict__ topk_idx,       // [TK]
+    const int8_t* __restrict__ gu_s_out,    // [256, 1024]
+    const int8_t* __restrict__ dn_s_in,     // [256, 512]
+    __nv_bfloat16* __restrict__ dn_in_bf16, // [n_big, 512] (sorted!)
+    int n_big
+) {
+    int bi = blockIdx.x;
+    if (bi >= n_big) return;
+    int tk = sorted_tk[bi];
+    int eid = topk_idx[tk];
+    const float* xr = gu_sorted + (int64_t)bi * 1024;
+    const int8_t* sg = gu_s_out + (int64_t)eid * 1024;
+    const int8_t* sd = dn_s_in + (int64_t)eid * 512;
+    __nv_bfloat16* yr = dn_in_bf16 + (int64_t)bi * 512;
+
+    __shared__ float smem[1024];
+    int lane = threadIdx.x & 31;
+
+    for (int i = threadIdx.x; i < 1024; i += 256) {
+        float v = xr[i];
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, v, d);
+            v = (lane & d) ? (other - v) : (v + other);
+        }
+        smem[i] = v;
+    }
+    __syncthreads();
+    for (int stage = 5; stage < 10; ++stage) {
+        int len = 1 << stage;
+        int mask = len - 1;
+        for (int p = threadIdx.x; p < 512; p += 256) {
+            int blk = p >> stage;
+            int off = p & mask;
+            int i0 = (blk << (stage + 1)) | off;
+            int i1 = i0 + len;
+            float u = smem[i0], v = smem[i1];
+            smem[i0] = u + v;
+            smem[i1] = u - v;
+        }
+        __syncthreads();
+    }
+
+    const float inv1024 = 0.03125f;
+    for (int i = threadIdx.x; i < 512; i += 256) {
+        float g = smem[i] * inv1024 * (float)sg[i];
+        float u = smem[i + 512] * inv1024 * (float)sg[i + 512];
+        float sw = (g / (1.0f + expf(-g))) * u;
+        float mid_bf16 = __bfloat162float(__float2bfloat16(sw));
+        float v = mid_bf16 * (float)sd[i];
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, v, d);
+            v = (lane & d) ? (other - v) : (v + other);
+        }
+        smem[i] = v;
+    }
+    __syncthreads();
+
+    for (int stage = 5; stage < 9; ++stage) {
+        int len = 1 << stage;
+        int mask = len - 1;
+        int p = threadIdx.x;
+        int blk = p >> stage;
+        int off = p & mask;
+        int i0 = (blk << (stage + 1)) | off;
+        int i1 = i0 + len;
+        float u = smem[i0], v = smem[i1];
+        smem[i0] = u + v;
+        smem[i1] = u - v;
+        __syncthreads();
+    }
+
+    float inv512 = rsqrtf(512.0f);
+    for (int i = threadIdx.x; i < 512; i += 256) yr[i] = __float2bfloat16(smem[i] * inv512);
+}
+
+// Wave 10D: Fused DN-out FWHT(2048) + s_out + scatter directly into unsorted d_moe_dn[tk]!
+// Eliminates moe_scatter_f32<2048> (-20.5 GB/4K chunk)!
+template <int N>
+__global__ void fwht_rht_expert_scatter_sm120_kernel(
+    const float* __restrict__ x_sorted, // [n_big, N]
+    const int* __restrict__ sorted_tk,  // [n_big]
+    const int* __restrict__ topk_idx,   // [TK]
+    const int8_t* __restrict__ s_all,   // [256, N]
+    float* __restrict__ y_unsorted,     // [TK, N]
+    int n_big
+) {
+    int bi = blockIdx.x;
+    if (bi >= n_big) return;
+    int tk = sorted_tk[bi];
+    int eid = topk_idx[tk];
+    const float* xr = x_sorted + (int64_t)bi * N;
+    const int8_t* sr = s_all + (int64_t)eid * N;
+    float* yr = y_unsorted + (int64_t)tk * N;
+
+    __shared__ float smem[N];
+    int lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        float v = xr[i];
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, v, d);
+            v = (lane & d) ? (other - v) : (v + other);
+        }
+        smem[i] = v;
+    }
+    __syncthreads();
+
+    for (int stage = 5; (1 << stage) < N; ++stage) {
+        int len = 1 << stage;
+        int mask = len - 1;
+        for (int p = threadIdx.x; p < (N >> 1); p += blockDim.x) {
+            int blk = p >> stage;
+            int off = p & mask;
+            int i0 = (blk << (stage + 1)) | off;
+            int i1 = i0 + len;
+            float u = smem[i0], v = smem[i1];
+            smem[i0] = u + v;
+            smem[i1] = u - v;
+        }
+        __syncthreads();
+    }
+
+    float inv_sq = rsqrtf((float)N);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        yr[i] = smem[i] * inv_sq * (float)sr[i];
+    }
+}
+
 __global__ void moe_mid_fused_sm120_kernel(
     const float* __restrict__ gu_raw,       // [TK, 1024]
     const int* __restrict__ topk_idx,       // [TK]
@@ -846,6 +981,91 @@ __global__ void qwen4_replicate_emb_kernel(
 // Wave 22: Coalesced RTR3/RTR4 Expert Dequant -> BF16 [M, N_DIM] for cuBLAS TC
 // Grid: ((M + 31) / 32), Block: 256 (8 warps, 4 rows/warp)
 // ============================================================================
+struct BatchDeqArgs {
+    int n;
+    int e[8];
+};
+
+// Wave 10B: Fused Batched RTR3/RTR4 Expert Dequant -> BF16 [batch, M, N_DIM] in 1 launch!
+// Grid: dim3((M + 31) / 32, args.n), Block: 256
+template <int N_DIM>
+__global__ void dequant_rtr_expert_bf16_batch_kernel(
+    const uint32_t* const* __restrict__ codes_ptrs,
+    const __half* const* __restrict__ scales_ptrs,
+    const uint8_t* __restrict__ kbits_arr,
+    BatchDeqArgs args,
+    const float* __restrict__ lut_rtr3,
+    const float* __restrict__ lut_rtr4,
+    __nv_bfloat16* __restrict__ w_out_base,
+    int M,
+    size_t stride_elems
+) {
+    int bi = blockIdx.y;
+    if (bi >= args.n) return;
+    int e = args.e[bi];
+    int kbits = (int)kbits_arr[e];
+    const uint32_t* e_codes = (const uint32_t*)codes_ptrs[e];
+    const __half* e_scales = (const __half*)scales_ptrs[e];
+    __nv_bfloat16* w_out = w_out_base + (size_t)bi * stride_elems;
+
+    __shared__ float s_lut[4096];
+    __shared__ uint32_t s_row[8][256];
+
+    const float* lut = (kbits == 3) ? lut_rtr3 : lut_rtr4;
+    const float4* lut4 = reinterpret_cast<const float4*>(lut);
+    float4* slut4 = reinterpret_cast<float4*>(s_lut);
+    #pragma unroll
+    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = lut4[i];
+    __syncthreads();
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = blockIdx.x * 32 + warp * 4;
+    if (row0 >= M) return;
+
+    int wpr = (N_DIM * kbits + 31) >> 5;
+    int wpr4 = wpr >> 2;
+    uint32_t* my_row = s_row[warp];
+    uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int row = row0 + r;
+        if (row >= M) break;
+
+        const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)row * wpr);
+        for (int i = lane; i < wpr4; i += 32) my_row4[i] = src4[i];
+        __syncwarp();
+
+        float sc = __half2float(e_scales[row]);
+        __nv_bfloat16* dst = w_out + (int64_t)row * N_DIM;
+        if (kbits == 3) {
+            #pragma unroll 8
+            for (int col = lane; col < N_DIM; col += 32) {
+                uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 3u;
+                uint32_t wi = bp >> 5;
+                uint32_t off = bp & 31u;
+                uint32_t lo = my_row[wi];
+                uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
+                uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
+                dst[col] = __float2bfloat16(s_lut[st] * sc);
+            }
+        } else {
+            #pragma unroll 8
+            for (int col = lane; col < N_DIM; col += 32) {
+                uint32_t bp = (uint32_t)(N_DIM - 1 - col) * 4u;
+                uint32_t wi = bp >> 5;
+                uint32_t off = bp & 31u;
+                uint32_t lo = my_row[wi];
+                uint32_t hi = (wi + 1 < (uint32_t)wpr) ? my_row[wi + 1] : 0u;
+                uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
+                dst[col] = __float2bfloat16(s_lut[st] * sc);
+            }
+        }
+        __syncwarp();
+    }
+}
+
 template <int N_DIM>
 __global__ void dequant_rtr_expert_bf16_kernel(
     const uint32_t* __restrict__ e_codes,
@@ -929,6 +1149,21 @@ __global__ void moe_gather_f32_to_bf16_kernel(
     for (int col = threadIdx.x; col < N_DIM; col += blockDim.x) {
         dst[col] = __float2bfloat16(src[col]);
     }
+}
+
+template <int D>
+__global__ void moe_scatter_bf16_to_f32_kernel(
+    const __nv_bfloat16* __restrict__ y_in,
+    const int* __restrict__ sorted_tk,
+    float* __restrict__ out_f32,
+    int n_big
+) {
+    int i = blockIdx.x;
+    if (i >= n_big) return;
+    int tk = sorted_tk[i];
+    const __nv_bfloat16* src = y_in + (int64_t)i * D;
+    float* dst = out_f32 + (int64_t)tk * D;
+    for (int j = threadIdx.x; j < D; j += blockDim.x) dst[j] = __bfloat162float(src[j]);
 }
 
 template <int M_DIM>
