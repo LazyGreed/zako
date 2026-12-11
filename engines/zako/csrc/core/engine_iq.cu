@@ -363,6 +363,7 @@ struct Qwen4IQEngine {
     std::vector<lamq::LamqExpEntry> h_lamq_entries;
     size_t lamq_max_blob_bytes = 0;
     uint8_t* d_nvme_exp_data_dev = nullptr;
+    const uint8_t** h_lamq_ptrs_pinned = nullptr;
     float *d_lamq_lut3 = nullptr, *d_lamq_lut4 = nullptr, *d_lamq_gu_s_in = nullptr;
     float *d_lamq_xr_gu = nullptr, *d_lamq_gu_y = nullptr, *d_lamq_xr_dn = nullptr, *d_lamq_dn_y = nullptr;
     int   *d_lamq_grp_eids = nullptr, *d_lamq_grp_counts = nullptr, *d_lamq_grp_slots = nullptr, *d_lamq_num_groups = nullptr;
@@ -605,9 +606,11 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_commit[8]{};
     // Wave 99/101: Per-layer CUDA Graphs for ALL hybrid decode/adaptive-verify batch sizes B in {1, 4, 6, 8}!
     // mb: 0=B1, 1=B4, 2=B6, 3=B8; gm = mb*2 + sparse (0..7); GDN layers share dense/sparse.
-    cudaGraphExec_t g_l_pre[8][NUM_LAYERS]{};
-    cudaGraphExec_t g_l_moe[4][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_pre[10][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_lamq_sh[5][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_moe[5][NUM_LAYERS]{};
     bool layer_graphs_captured = false;
+    bool lamq_layer_graphs_captured = false;
     // Wave 114: Lazy-cached per-layer CUDA graphs for multi-slot continuous batching!
     static constexpr int MAX_MB_B = 16;
     cudaGraphExec_t g_mb_pre_cache[MAX_MB_B + 1][NUM_LAYERS]{};
@@ -1678,6 +1681,10 @@ struct Qwen4IQEngine {
                 }
             }
             layers[l].h_ptrs_gpu_only = gpu_only;
+            if (use_lamq) {
+                if (!h_lamq_ptrs_pinned) CUDA_CHECK(cudaHostAlloc(&h_lamq_ptrs_pinned, (size_t)NUM_LAYERS * NUM_EXPERTS * sizeof(uint8_t*), cudaHostAllocDefault));
+                memcpy(h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS, gpu_only.data(), NUM_EXPERTS * sizeof(uint8_t*));
+            }
             CUDA_CHECK(cudaMalloc(&layers[l].d_exp_ptrs_gpu_only, NUM_EXPERTS * sizeof(uint8_t*)));
             CUDA_CHECK(cudaMemcpy(layers[l].d_exp_ptrs_gpu_only, gpu_only.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
         }
@@ -3059,9 +3066,8 @@ struct Qwen4IQEngine {
         if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); double t = now_sec(); prof_router_ms += (t - pt0) * 1e3; pt0 = t; }
     }
 
-    void run_layer_moe_canonical(
-        int l, int B, bool exact_path, bool need_dense_q8,
-        bool do_cpu_cold, bool stage_this_layer, bool& stage_busy)
+    void run_layer_shared_expert_canonical(
+        int l, int B, bool exact_path, bool need_dense_q8)
     {
         const auto& lw = layers[l];
         // Shared Expert (Q8_0) + Shared Gate (F32)
@@ -3086,6 +3092,21 @@ struct Qwen4IQEngine {
         k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, stream>>>(d_sh_g, d_sh_u, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr);
         matmul_iq(lw.moe_sh_d, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr, d_sh_out, B, false, false, exact_path);
 
+        if (use_lamq && B <= LAMQ_CHUNK_B) {
+            k_lamq_rht_in_2048_rev<<<B, 256, 0, stream>>>(
+                d_mixed, d_lamq_gu_s_in + (size_t)l * HIDDEN_SIZE, d_lamq_xr_gu, B);
+            if (B > 1) {
+                k_lamq_group_slots<<<1, 256, 0, stream>>>(
+                    d_topk_ids, B * 8, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups);
+            }
+        }
+    }
+
+    void run_layer_routed_moe_canonical(
+        int l, int B, bool exact_path, bool need_dense_q8,
+        bool do_cpu_cold, bool stage_this_layer, bool& stage_busy, bool lamq_pre_done = false)
+    {
+        const auto& lw = layers[l];
         // MoE Routed Experts (GPU Hot + concurrent 8-core AVX2 CPU Cold)
         const uint8_t** dec_ptrs = do_cpu_cold ? lw.d_exp_ptrs_gpu_only : lw.d_exp_ptrs;
         if (use_lamq) {
@@ -3096,10 +3117,12 @@ struct Qwen4IQEngine {
             }
             for (int t0 = 0; t0 < B; t0 += LAMQ_CHUNK_B) {
                 int cb = std::min(LAMQ_CHUNK_B, B - t0);
-                k_lamq_rht_in_2048_rev<<<cb, 256, 0, stream>>>(
-                    d_mixed + (size_t)t0 * HIDDEN_SIZE,
-                    d_lamq_gu_s_in + (size_t)l * HIDDEN_SIZE,
-                    d_lamq_xr_gu, cb);
+                if (!(lamq_pre_done && t0 == 0 && B <= LAMQ_CHUNK_B)) {
+                    k_lamq_rht_in_2048_rev<<<cb, 256, 0, stream>>>(
+                        d_mixed + (size_t)t0 * HIDDEN_SIZE,
+                        d_lamq_gu_s_in + (size_t)l * HIDDEN_SIZE,
+                        d_lamq_xr_gu, cb);
+                }
                 if (cb == 1) {
                     k_moe_gu_lamq_sm86<<<dim3(1024 / 32, 8), 256, 0, stream>>>(
                         d_lamq_xr_gu, d_topk_ids + t0 * 8, active_ptrs,
@@ -3112,9 +3135,11 @@ struct Qwen4IQEngine {
                         d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y, 1);
                 } else {
                     const int max_g = std::min(256, cb * 8);
-                    k_lamq_group_slots<<<1, 256, 0, stream>>>(
-                        d_topk_ids + t0 * 8, cb * 8,
-                        d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups);
+                    if (!(lamq_pre_done && t0 == 0 && B <= LAMQ_CHUNK_B)) {
+                        k_lamq_group_slots<<<1, 256, 0, stream>>>(
+                            d_topk_ids + t0 * 8, cb * 8,
+                            d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups);
+                    }
                     k_moe_gu_lamq_grouped_sm86<<<dim3(1024 / 32, max_g), 256, 0, stream>>>(
                         d_lamq_xr_gu, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
                         active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_gu_y);
@@ -3203,6 +3228,14 @@ struct Qwen4IQEngine {
                 }
             }
         }
+    }
+
+    void run_layer_moe_canonical(
+        int l, int B, bool exact_path, bool need_dense_q8,
+        bool do_cpu_cold, bool stage_this_layer, bool& stage_busy)
+    {
+        run_layer_shared_expert_canonical(l, B, exact_path, need_dense_q8);
+        run_layer_routed_moe_canonical(l, B, exact_path, need_dense_q8, do_cpu_cold, stage_this_layer, stage_busy, use_lamq && B <= LAMQ_CHUNK_B);
     }
 
     void ensure_batch_layer_graphs(int B) {
@@ -3367,35 +3400,77 @@ struct Qwen4IQEngine {
 
             int lg_mb = -1;
             if (B == 1 && !is_verify)      lg_mb = 0;
-            else if (B == 4 && is_verify)  lg_mb = 1;
-            else if (B == 6 && is_verify)  lg_mb = 2;
-            else if (B == 8 && is_verify)  lg_mb = 3;
-            bool do_cpu_cold_lg = (layer_graphs_captured && lg_mb >= 0 && use_cpu_cold_moe && !in_graph_capture && !do_prof
+            else if (B == 2 && is_verify)  lg_mb = 1;
+            else if (B == 4 && is_verify)  lg_mb = 2;
+            else if (B == 6 && is_verify)  lg_mb = 3;
+            else if (B == 8 && is_verify)  lg_mb = 4;
+            bool do_lamq_lg = (lamq_layer_graphs_captured && use_lamq && lg_mb >= 0 && !in_graph_capture && !do_prof
+                               && !is_multi_slot && cur_kv_base == 0 && pos_ptr == d_pos
+                               && vram_experts < total_experts);
+            bool do_cpu_cold_lg = (layer_graphs_captured && !use_lamq && lg_mb >= 0 && use_cpu_cold_moe && !in_graph_capture && !do_prof
                                    && !is_multi_slot && cur_kv_base == 0 && pos_ptr == d_pos
-                                   && vram_experts < total_experts && (use_lamq || (lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K)));
+                                   && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
             bool do_batch_lg = (batch_lg_ready && g_mb_pre_cache[B][l] != nullptr && g_mb_moe_cache[B][l] != nullptr);
             bool do_cpu_cold = false;
-            if (do_cpu_cold_lg) {
+            if (do_lamq_lg) {
+                int mb = lg_mb;
+                int gm = mb * 2 + (use_sparse ? 1 : 0);
+                CUDA_CHECK(cudaGraphLaunch(g_l_pre[gm][l], stream));
+                if (exp_direct_fd >= 0) {
+                    CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
+                    CUDA_CHECK(cudaGraphLaunch(g_l_lamq_sh[mb][l], stream));
+                    CUDA_CHECK(cudaEventSynchronize(ev_stage_done));
+                    uint32_t* lhist  = h_exp_hist.data()  + (size_t)l * NUM_EXPERTS;
+                    uint32_t* lshort = h_exp_short.data() + (size_t)l * NUM_EXPERTS;
+                    uint8_t step_seen[NUM_EXPERTS]{};
+                    int nv_list[128];
+                    int n_nv = 0;
+                    for (int t = 0; t < B; ++t) {
+                        for (int sl = 0; sl < 8; ++sl) {
+                            int eid = h_cold_topk_ids[t * 8 + sl];
+                            if ((unsigned)eid < (unsigned)NUM_EXPERTS && !step_seen[eid]) {
+                                step_seen[eid] = 1; lhist[eid]++; lshort[eid] += 4;
+                                if (lw.is_nvme[eid]) nv_list[n_nv++] = eid;
+                            }
+                        }
+                    }
+                    if (n_nv > 0) {
+                        const uint8_t* tmp_p[128];
+                        fetch_nvme_experts_parallel(l, nv_list, n_nv, tmp_p);
+                        auto& mlw = layers[l];
+                        const uint8_t** pin_p = h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS;
+                        for (int k = 0; k < n_nv; ++k) {
+                            const uint8_t* dev_p = d_nvme_exp_data_dev + (size_t)(tmp_p[k] - nvme_exp_data);
+                            mlw.h_ptrs_gpu_only[nv_list[k]] = dev_p;
+                            pin_p[nv_list[k]] = dev_p;
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(mlw.d_exp_ptrs_gpu_only, pin_p,
+                                                   NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
+                    }
+                } else {
+                    CUDA_CHECK(cudaGraphLaunch(g_l_lamq_sh[mb][l], stream));
+                }
+                CUDA_CHECK(cudaGraphLaunch(g_l_moe[mb][l], stream));
+            } else if (do_cpu_cold_lg) {
                 do_cpu_cold = true;
                 int mb = lg_mb;
                 int gm = mb * 2 + (use_sparse ? 1 : 0);
                 CUDA_CHECK(cudaGraphLaunch(g_l_pre[gm][l], stream));
                 CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
                 CUDA_CHECK(cudaGraphLaunch(g_l_moe[mb][l], stream));
-
             } else if (do_batch_lg) {
                 do_cpu_cold = true;
                 CUDA_CHECK(cudaGraphLaunch(g_mb_pre_cache[B][l], stream));
                 CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
                 CUDA_CHECK(cudaGraphLaunch(g_mb_moe_cache[B][l], stream));
-
             } else {
-                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && exact_path && B <= 16 && vram_experts < total_experts);
+                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && exact_path && B <= 16 && vram_experts < total_experts && exp_direct_fd >= 0);
                 do_cpu_cold = (!use_lamq && use_cpu_cold_moe && !in_graph_capture && exact_path && B <= 16
                                && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
                 run_layer_pre_canonical(l, B, is_verify, use_sparse, exact_path, need_dense_q8,
                                         pos_ptr, pos_imm, is_multi_slot, do_cpu_cold || do_lamq_gpu_nvme, false, do_prof, pt0);
                 if (do_lamq_gpu_nvme) {
+                    run_layer_shared_expert_canonical(l, B, exact_path, need_dense_q8);
                     CUDA_CHECK(cudaStreamSynchronize(exp_copy_stream));
                     uint32_t* lhist  = h_exp_hist.data()  + (size_t)l * NUM_EXPERTS;
                     uint32_t* lshort = h_exp_short.data() + (size_t)l * NUM_EXPERTS;
@@ -3407,13 +3482,7 @@ struct Qwen4IQEngine {
                             int eid = h_cold_topk_ids[t * 8 + sl];
                             if ((unsigned)eid < (unsigned)NUM_EXPERTS && !step_seen[eid]) {
                                 step_seen[eid] = 1; lhist[eid]++; lshort[eid] += 4;
-                                if (use_dynamic_residency && stage_cache_active && !lw.in_vram[eid] && !lw.is_nvme[eid] &&
-                                    lshort[eid] >= 4 && stage_slot_of[l * NUM_EXPERTS + eid] < 0 && stage_promo_q.size() < 64) {
-                                    stage_promo_q.push_back({l, eid});
-                                }
-                                if (exp_direct_fd >= 0 && lw.is_nvme[eid]) {
-                                    nv_list[n_nv++] = eid;
-                                }
+                                if (lw.is_nvme[eid]) nv_list[n_nv++] = eid;
                             }
                         }
                     }
@@ -3421,37 +3490,41 @@ struct Qwen4IQEngine {
                         const uint8_t* tmp_p[128];
                         fetch_nvme_experts_parallel(l, nv_list, n_nv, tmp_p);
                         auto& mlw = layers[l];
+                        const uint8_t** pin_p = h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS;
                         for (int k = 0; k < n_nv; ++k) {
-                            mlw.h_ptrs_gpu_only[nv_list[k]] = d_nvme_exp_data_dev + (size_t)(tmp_p[k] - nvme_exp_data);
+                            const uint8_t* dev_p = d_nvme_exp_data_dev + (size_t)(tmp_p[k] - nvme_exp_data);
+                            mlw.h_ptrs_gpu_only[nv_list[k]] = dev_p;
+                            pin_p[nv_list[k]] = dev_p;
                         }
-                        CUDA_CHECK(cudaMemcpyAsync(mlw.d_exp_ptrs_gpu_only, mlw.h_ptrs_gpu_only.data(),
+                        CUDA_CHECK(cudaMemcpyAsync(mlw.d_exp_ptrs_gpu_only, pin_p,
                                                    NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream));
                     }
-                }
-                if (stage_this_layer && exp_direct_fd >= 0 && !do_cpu_cold && !do_lamq_gpu_nvme) {
-                    std::vector<int> h_pf_topk((size_t)B * TOP_K);
-                    CUDA_CHECK(cudaMemcpyAsync(h_pf_topk.data(), d_topk_ids, h_pf_topk.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    uint8_t seen_nv[NUM_EXPERTS]{};
-                    int act_nv[NUM_EXPERTS];
-                    int n_act_nv = 0;
-                    for (int id : h_pf_topk) {
-                        if ((unsigned)id < (unsigned)NUM_EXPERTS && lw.is_nvme[id] && !seen_nv[id]) {
-                            seen_nv[id] = 1;
-                            act_nv[n_act_nv++] = id;
+                    run_layer_routed_moe_canonical(l, B, exact_path, need_dense_q8, true, stage_this_layer, stage_busy, B <= LAMQ_CHUNK_B);
+                } else {
+                    if (stage_this_layer && exp_direct_fd >= 0 && !do_cpu_cold) {
+                        std::vector<int> h_pf_topk((size_t)B * TOP_K);
+                        CUDA_CHECK(cudaMemcpyAsync(h_pf_topk.data(), d_topk_ids, h_pf_topk.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        uint8_t seen_nv[NUM_EXPERTS]{};
+                        int act_nv[NUM_EXPERTS];
+                        int n_act_nv = 0;
+                        for (int id : h_pf_topk) {
+                            if ((unsigned)id < (unsigned)NUM_EXPERTS && lw.is_nvme[id] && !seen_nv[id]) {
+                                seen_nv[id] = 1; act_nv[n_act_nv++] = id;
+                            }
                         }
-                    }
-                    if (n_act_nv > 0) {
-                        const uint8_t* nv_ptrs[NUM_EXPERTS];
-                        fetch_nvme_experts_parallel(l, act_nv, n_act_nv, nv_ptrs);
-                        for (int k = 0; k < n_act_nv; ++k) {
-                            CUDA_CHECK(cudaMemcpyAsync(d_exp_stage + lw.nvme_stage_off[act_nv[k]], nv_ptrs[k], exp_blob_bytes(l, act_nv[k]), cudaMemcpyHostToDevice, exp_copy_stream));
+                        if (n_act_nv > 0) {
+                            const uint8_t* nv_ptrs[NUM_EXPERTS];
+                            fetch_nvme_experts_parallel(l, act_nv, n_act_nv, nv_ptrs);
+                            for (int k = 0; k < n_act_nv; ++k) {
+                                CUDA_CHECK(cudaMemcpyAsync(d_exp_stage + lw.nvme_stage_off[act_nv[k]], nv_ptrs[k], exp_blob_bytes(l, act_nv[k]), cudaMemcpyHostToDevice, exp_copy_stream));
+                            }
                         }
+                        CUDA_CHECK(cudaEventRecord(ev_stage_done, exp_copy_stream));
                     }
-                    CUDA_CHECK(cudaEventRecord(ev_stage_done, exp_copy_stream));
+                    run_layer_moe_canonical(l, B, exact_path, need_dense_q8, do_cpu_cold || (use_lamq && vram_experts < total_experts), stage_this_layer, stage_busy);
                 }
-                run_layer_moe_canonical(l, B, exact_path, need_dense_q8, do_cpu_cold || do_lamq_gpu_nvme, stage_this_layer, stage_busy);
-                        } // end if (!do_cpu_cold_lg)
+            } // end if (!do_lamq_lg && !do_cpu_cold_lg)
 
             if (l == 0 && ple_on_demand && !in_graph_capture && ple_staged_pre_l0 && !ple_async_fut.valid() && use_decode_ple_overlap) {
                 // Wave 109: Overlap decode PLE lookup with Layer-0 GPU execution (g_l_pre[0] + g_l_moe[0])!
@@ -3640,7 +3713,7 @@ struct Qwen4IQEngine {
     }
     // Wave 71A: Cross-layer global top-K utility allocation + batched 1-CPU-sync async migration!
     int rebalance_experts_online(int max_swaps_per_layer = 3) {
-        if (use_lamq || !use_dynamic_residency || vram_experts >= total_experts || vram_experts == 0) return 0;
+        if (!use_dynamic_residency || vram_experts >= total_experts || vram_experts == 0) return 0;
         struct SwapCand {
             uint32_t gain;
             int l;
@@ -3663,12 +3736,37 @@ struct Qwen4IQEngine {
             if (vram_list.empty() || host_list.empty()) continue;
             std::sort(vram_list.begin(), vram_list.end());
             std::sort(host_list.begin(), host_list.end(), [](auto& a, auto& b){ return a.first > b.first; });
-            int lim = std::min({max_swaps_per_layer, (int)vram_list.size(), (int)host_list.size()});
-            for (int k = 0; k < lim; ++k) {
-                uint32_t hc = host_list[k].first, vc = vram_list[k].first;
-                if (hc < 12 || hc < (vc * 3) / 2 + 8) break;
-                cands.push_back({hc - vc, l, host_list[k].second, vram_list[k].second});
-                if (lw.blob_bytes > max_bsz) max_bsz = lw.blob_bytes;
+            if (!use_lamq) {
+                int lim = std::min({max_swaps_per_layer, (int)vram_list.size(), (int)host_list.size()});
+                for (int k = 0; k < lim; ++k) {
+                    uint32_t hc = host_list[k].first, vc = vram_list[k].first;
+                    if (hc < 12 || hc < (vc * 3) / 2 + 8) break;
+                    cands.push_back({hc - vc, l, host_list[k].second, vram_list[k].second});
+                    if (lw.blob_bytes > max_bsz) max_bsz = lw.blob_bytes;
+                }
+            } else {
+                // Exact same-size-bucket 1-to-1 GDDR6<->UVA swaps for LAMQ (zero fragmentation, 0-DIFF!)
+                std::vector<uint8_t> v_used(vram_list.size(), 0);
+                int picked = 0;
+                for (size_t hi = 0; hi < host_list.size() && picked < max_swaps_per_layer; ++hi) {
+                    uint32_t hc = host_list[hi].first;
+                    if (hc < 12) break;
+                    int he = host_list[hi].second;
+                    size_t bsz = exp_blob_bytes(l, he);
+                    for (size_t vi = 0; vi < vram_list.size(); ++vi) {
+                        if (v_used[vi]) continue;
+                        uint32_t vc = vram_list[vi].first;
+                        if (hc < (vc * 3) / 2 + 8) break;
+                        int ve = vram_list[vi].second;
+                        if (exp_blob_bytes(l, ve) == bsz) {
+                            v_used[vi] = 1;
+                            cands.push_back({hc - vc, l, he, ve});
+                            if (bsz > max_bsz) max_bsz = bsz;
+                            picked++;
+                            break;
+                        }
+                    }
+                }
             }
         }
         int total_swaps = 0;
@@ -3676,8 +3774,8 @@ struct Qwen4IQEngine {
             std::sort(cands.begin(), cands.end(), [](const SwapCand& a, const SwapCand& b) {
                 return a.gain > b.gain;
             });
-            constexpr int MAX_GLOBAL_SWAPS = 32;
-            int n_swaps = std::min((int)cands.size(), MAX_GLOBAL_SWAPS);
+            int max_global_swaps = use_lamq ? 24 : 32;
+            int n_swaps = std::min((int)cands.size(), max_global_swaps);
             size_t need_cap = (size_t)n_swaps * max_bsz;
             if (need_cap > swap_bounce_cap) {
                 if (h_swap_bounce) CUDA_CHECK(cudaFreeHost(h_swap_bounce));
@@ -3704,8 +3802,9 @@ struct Qwen4IQEngine {
                 size_t host_off = (size_t)(lw.h_ptrs[he] - d_exp_uva_dev);
                 uint8_t* hptr_host = h_exp_uva + host_off;
                 uint8_t* bounce = h_swap_bounce + (size_t)execs.size() * max_bsz;
-                CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, lw.blob_bytes, cudaMemcpyDeviceToHost, exp_copy_stream));
-                execs.push_back({l, he, ve, lw.blob_bytes, host_off, vptr, hptr_host, bounce, lw.h_ptrs_staged[he]});
+                size_t bsz = exp_blob_bytes(l, he);
+                CUDA_CHECK(cudaMemcpyAsync(bounce, vptr, bsz, cudaMemcpyDeviceToHost, exp_copy_stream));
+                execs.push_back({l, he, ve, bsz, host_off, vptr, hptr_host, bounce, lw.h_ptrs_staged[he]});
                 dirty[l] = true;
             }
             if (!execs.empty()) {
@@ -3735,13 +3834,13 @@ struct Qwen4IQEngine {
                     if (lw.d_exp_ptrs_gpu_only) {
                         auto& gpu_only = lw.h_ptrs_gpu_only;
                         for (int e = 0; e < NUM_EXPERTS; ++e) {
-                            if (lw.in_vram[e]) {
+                            if (lw.in_vram[e] || (use_lamq && gpu_cold_pct == 100 && !lw.is_nvme[e])) {
                                 gpu_only[e] = lw.h_ptrs[e];
                                 lw.h_cold_host_ptrs[e] = nullptr;
                             } else if (!lw.is_nvme[e]) {
                                 gpu_only[e] = nullptr;
                                 lw.h_cold_host_ptrs[e] = h_exp_uva + (size_t)(lw.h_ptrs[e] - d_exp_uva_dev);
-                            } else {
+                            } else if (!use_lamq) {
                                 gpu_only[e] = nullptr;
                                 lw.h_cold_host_ptrs[e] = nullptr;
                             }
@@ -3752,7 +3851,13 @@ struct Qwen4IQEngine {
                                 lw.h_cold_host_ptrs[sl.exp] = nullptr;
                             }
                         }
-                        CUDA_CHECK(cudaMemcpyAsync(lw.d_exp_ptrs_gpu_only, gpu_only.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, exp_copy_stream));
+                        if (use_lamq && h_lamq_ptrs_pinned) {
+                            const uint8_t** pin_p = h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS;
+                            memcpy(pin_p, gpu_only.data(), NUM_EXPERTS * sizeof(uint8_t*));
+                            CUDA_CHECK(cudaMemcpyAsync(lw.d_exp_ptrs_gpu_only, pin_p, NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, exp_copy_stream));
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(lw.d_exp_ptrs_gpu_only, gpu_only.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, exp_copy_stream));
+                        }
                     }
                 }
                 static cudaEvent_t swap_done_evt = nullptr;
@@ -3813,7 +3918,7 @@ struct Qwen4IQEngine {
 
     // Online LFU/LRU expert residency promotion: swap hot host experts into VRAM between requests!
     int rebalance_experts(int max_swaps_per_layer = 6) {
-        if (use_cpu_cold_moe && vram_experts < total_experts) return rebalance_experts_online(max_swaps_per_layer);
+        if ((use_cpu_cold_moe || use_lamq) && vram_experts < total_experts) return rebalance_experts_online(max_swaps_per_layer);
         if (!use_dynamic_residency || d_exp_hist == nullptr || vram_experts >= total_experts || vram_experts == 0) return 0;
         std::vector<uint32_t> cnts(NUM_LAYERS * NUM_EXPERTS, 0);
         CUDA_CHECK(cudaMemcpy(cnts.data(), d_exp_hist, cnts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -4024,12 +4129,14 @@ struct Qwen4IQEngine {
         for (int i = 0; i < 8; ++i) clr(graph_commit[i]);
         for (int l = 0; l < NUM_LAYERS; ++l) {
             if (l % 4 != 3) {
-                for (int mb = 0; mb < 4; ++mb) g_l_pre[mb * 2 + 1][l] = nullptr;
+                for (int mb = 0; mb < 5; ++mb) g_l_pre[mb * 2 + 1][l] = nullptr;
             }
-            for (int m = 0; m < 8; ++m) clr(g_l_pre[m][l]);
-            for (int m = 0; m < 4; ++m) clr(g_l_moe[m][l]);
+            for (int m = 0; m < 10; ++m) clr(g_l_pre[m][l]);
+            for (int m = 0; m < 5; ++m) clr(g_l_lamq_sh[m][l]);
+            for (int m = 0; m < 5; ++m) clr(g_l_moe[m][l]);
         }
         layer_graphs_captured = false;
+        lamq_layer_graphs_captured = false;
 
         auto cap = [&](auto fn) -> cudaGraphExec_t {
             cudaGraph_t g = nullptr;
@@ -4095,10 +4202,10 @@ struct Qwen4IQEngine {
             graph_commit[n_acc - 1] = cap([&, n_acc]() { commit_verify_state_body(n_acc, d_pos, 0); });
         }
         if (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts) {
-            static constexpr int LG_B[4] = {1, 4, 6, 8};
+            static constexpr int LG_B[5] = {1, 2, 4, 6, 8};
             for (int l = 0; l < NUM_LAYERS; ++l) {
-                if (!use_lamq && (layers[l].gu_type != GGML_TYPE_Q4_K || layers[l].dn_type != GGML_TYPE_Q4_K)) continue;
-                for (int mb = 0; mb < 4; ++mb) {
+                if (layers[l].gu_type != GGML_TYPE_Q4_K || layers[l].dn_type != GGML_TYPE_Q4_K) continue;
+                for (int mb = 0; mb < 5; ++mb) {
                     int bsz = LG_B[mb];
                     bool isv = (bsz > 1);
                     g_l_pre[mb * 2 + 0][l] = cap([&, l, bsz, isv]() {
@@ -4120,6 +4227,35 @@ struct Qwen4IQEngine {
                 }
             }
             layer_graphs_captured = true;
+        } else if (use_lamq && vram_experts < total_experts) {
+            static constexpr int LG_B[5] = {1, 2, 4, 6, 8};
+            const bool need_mirror = (exp_direct_fd >= 0);
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                for (int mb = 0; mb < 5; ++mb) {
+                    int bsz = LG_B[mb];
+                    bool isv = (bsz > 1);
+                    g_l_pre[mb * 2 + 0][l] = cap([&, l, bsz, isv, need_mirror]() {
+                        double dummy_pt0 = 0.0;
+                        run_layer_pre_canonical(l, bsz, isv, false, true, true, d_pos, 0, false, need_mirror, true, false, dummy_pt0);
+                    });
+                    if (l % 4 == 3) {
+                        g_l_pre[mb * 2 + 1][l] = cap([&, l, bsz, isv, need_mirror]() {
+                            double dummy_pt0 = 0.0;
+                            run_layer_pre_canonical(l, bsz, isv, true, true, true, d_pos, 0, false, need_mirror, true, false, dummy_pt0);
+                        });
+                    } else {
+                        g_l_pre[mb * 2 + 1][l] = g_l_pre[mb * 2 + 0][l];
+                    }
+                    g_l_lamq_sh[mb][l] = cap([&, l, bsz]() {
+                        run_layer_shared_expert_canonical(l, bsz, true, true);
+                    });
+                    g_l_moe[mb][l] = cap([&, l, bsz]() {
+                        bool dummy_busy = false;
+                        run_layer_routed_moe_canonical(l, bsz, true, true, true, false, dummy_busy, true);
+                    });
+                }
+            }
+            lamq_layer_graphs_captured = true;
         }
         graphs_captured = true;
         printf("CUDA Graphs captured (T=1..%d dense+sparse, pf_chunk=%d, commit[1..8]%s, df_vocab=%d)!\n",
@@ -4411,6 +4547,10 @@ struct Qwen4IQEngine {
             out.push_back(tok);
             if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
             if (is_stop(tok)) break;
+            int ns_step = (int)out.size();
+            if ((ns_step == 16 || (ns_step & 31) == 0) && use_dynamic_residency && (use_cpu_cold_moe || use_lamq) && vram_experts < total_experts) {
+                rebalance_experts_online(4);
+            }
         }
         dec_sec = now_sec() - td0;
         return out;
