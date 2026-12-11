@@ -468,6 +468,7 @@ public:
         std::vector<__half> k_sc[10], v_sc[10];
         std::vector<__nv_bfloat16> qsa_k_raw[10], qsa_k_cmp[10];
         bool has_df = false;
+        int df_ctx_len = 0;
         std::vector<uint16_t> df_k[DF_NUM_LAYERS], df_v[DF_NUM_LAYERS];
     } prefix_cache;
     bool prefix_cache_enabled = true;
@@ -2413,7 +2414,10 @@ public:
         prefix_cache.valid = false;
         prefix_cache.prefix_len = plen;
         prefix_cache.tokens.assign(toks, toks + plen);
-        ple_cpu.get_ctx(prefix_cache.ple_p1, prefix_cache.ple_p2);
+        // Compute PLE n-gram context deterministically at snap_boundary (plen >= 64)
+        // to avoid racing with prefetch_thr which already advanced ple_cpu for the next chunk.
+        prefix_cache.ple_p1 = toks[plen - 2];
+        prefix_cache.ple_p2 = toks[plen - 1];
 
         prefix_cache.ple_conv.resize(9 * CH);
         CUDA_CHECK(cudaMemcpy(prefix_cache.ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
@@ -2448,6 +2452,7 @@ public:
             }
         }
         prefix_cache.has_df = dflash.enabled;
+        prefix_cache.df_ctx_len = dflash.enabled ? dflash.ctx_len : 0;
         if (dflash.enabled) {
             size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
             for (int l = 0; l < DF_NUM_LAYERS; ++l) {
@@ -2485,6 +2490,10 @@ public:
             if (n_grp > 0) {
                 CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_cmp[f], prefix_cache.qsa_k_cmp[f].data(), (size_t)n_grp * 128 * 2, cudaMemcpyHostToDevice, stream));
             }
+            if (n_grp < cache.max_groups) {
+                CUDA_CHECK(cudaMemsetAsync(cache.qsa_k_cmp[f] + (size_t)n_grp * 128, 0,
+                    (size_t)(cache.max_groups - n_grp) * 128 * 2, stream));
+            }
         }
         if (dflash.enabled && prefix_cache.has_df) {
             size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
@@ -2492,6 +2501,9 @@ public:
                 CUDA_CHECK(cudaMemcpyAsync(dflash.d_k_cache[l], prefix_cache.df_k[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(dflash.d_v_cache[l], prefix_cache.df_v[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
             }
+            dflash.ctx_len = prefix_cache.df_ctx_len;
+        } else if (dflash.enabled) {
+            dflash.reset(stream);
         }
         cache.seen_tokens = plen;
         prefix_cache_hits++;
