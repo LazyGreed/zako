@@ -1403,7 +1403,7 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
     }
 
     const float* sc = scores + (int64_t)t * max_groups;
-    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_hist[2048];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_rem;
     __shared__ uint32_t s_cnt;
@@ -1413,26 +1413,47 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
     if (tid == 0) { s_prefix = 0u; s_rem = 512u; }
     __syncthreads();
 
+    // Wave 11: 3-pass (11+10+10-bit) float4 vectorized radix select (16x less pass-0 atomic contention, 25% less DRAM traffic)
+    // QSA scores are non-negative ReLU sums (bit 31 == 0).
+    constexpr int SHIFTS[3] = {20, 10, 0};
+    constexpr int NBINS[3]  = {2048, 1024, 1024};
+    constexpr uint32_t BMASK[3] = {0x7ffu, 0x3ffu, 0x3ffu};
+    constexpr uint32_t PMASK[3] = {0u, 0xfff00000u, 0xfffffc00u};
+    int n4 = completed >> 2;
+    const float4* sc4 = reinterpret_cast<const float4*>(sc);
+
     #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-        int shift = 24 - pass * 8;
-        uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+    for (int pass = 0; pass < 3; ++pass) {
+        int shift = SHIFTS[pass];
+        int nbins = NBINS[pass];
+        uint32_t bmask = BMASK[pass];
+        uint32_t mask = PMASK[pass];
         uint32_t pfx = s_prefix;
-        s_hist[tid] = 0u;
+        for (int i = tid; i < nbins; i += 256) s_hist[i] = 0u;
         __syncthreads();
 
-        for (int g = tid; g < completed; g += 256) {
-            uint32_t bits = __float_as_uint(sc[g]);
-            if ((bits & mask) == pfx) {
-                atomicAdd(&s_hist[(bits >> shift) & 0xffu], 1u);
-            }
+        for (int g4 = tid; g4 < n4; g4 += 256) {
+            float4 v = sc4[g4];
+            uint32_t b0 = __float_as_uint(v.x);
+            uint32_t b1 = __float_as_uint(v.y);
+            uint32_t b2 = __float_as_uint(v.z);
+            uint32_t b3 = __float_as_uint(v.w);
+            if ((b0 & mask) == pfx) atomicAdd(&s_hist[(b0 >> shift) & bmask], 1u);
+            if ((b1 & mask) == pfx) atomicAdd(&s_hist[(b1 >> shift) & bmask], 1u);
+            if ((b2 & mask) == pfx) atomicAdd(&s_hist[(b2 >> shift) & bmask], 1u);
+            if ((b3 & mask) == pfx) atomicAdd(&s_hist[(b3 >> shift) & bmask], 1u);
+        }
+        int g_tail = (n4 << 2) + tid;
+        if (g_tail < completed) {
+            uint32_t bits = __float_as_uint(sc[g_tail]);
+            if ((bits & mask) == pfx) atomicAdd(&s_hist[(bits >> shift) & bmask], 1u);
         }
         __syncthreads();
 
         if (tid == 0) {
             uint32_t rem = s_rem;
             uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
+            for (int b = nbins - 1; b >= 0; --b) {
                 uint32_t c = s_hist[b];
                 if (rem <= c) {
                     chosen = (uint32_t)b;
@@ -1450,12 +1471,19 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
     if (tid == 0) s_cnt = 0u;
     __syncthreads();
 
-    // Collect strictly > thresh first
-    for (int g = tid; g < completed; g += 256) {
-        if (__float_as_uint(sc[g]) > thresh) {
-            uint32_t idx = atomicAdd(&s_cnt, 1u);
-            if (idx < 512u) out[idx] = g;
-        }
+    // Collect strictly > thresh first (float4 vectorized)
+    for (int g4 = tid; g4 < n4; g4 += 256) {
+        float4 v = sc4[g4];
+        int base = g4 << 2;
+        if (__float_as_uint(v.x) > thresh) { uint32_t idx = atomicAdd(&s_cnt, 1u); if (idx < 512u) out[idx] = base; }
+        if (__float_as_uint(v.y) > thresh) { uint32_t idx = atomicAdd(&s_cnt, 1u); if (idx < 512u) out[idx] = base + 1; }
+        if (__float_as_uint(v.z) > thresh) { uint32_t idx = atomicAdd(&s_cnt, 1u); if (idx < 512u) out[idx] = base + 2; }
+        if (__float_as_uint(v.w) > thresh) { uint32_t idx = atomicAdd(&s_cnt, 1u); if (idx < 512u) out[idx] = base + 3; }
+    }
+    int g_tail = (n4 << 2) + tid;
+    if (g_tail < completed && __float_as_uint(sc[g_tail]) > thresh) {
+        uint32_t idx = atomicAdd(&s_cnt, 1u);
+        if (idx < 512u) out[idx] = g_tail;
     }
     __syncthreads();
 
