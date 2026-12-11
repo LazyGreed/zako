@@ -3143,15 +3143,27 @@ struct Qwen4IQEngine {
                             d_topk_ids + t0 * 8, cb * 8,
                             d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups);
                     }
-                    k_moe_gu_lamq_grouped_sm86<<<dim3(1024 / 32, max_g), 256, 0, stream>>>(
-                        d_lamq_xr_gu, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
-                        active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_gu_y);
-                    k_moe_lamq_mid_rht<<<cb * 8, 256, 0, stream>>>(
-                        d_lamq_gu_y, d_topk_ids + t0 * 8, active_ptrs,
-                        d_lamq_xr_dn, cb);
-                    k_moe_dn_lamq_grouped_sm86<<<dim3(2048 / 32, max_g), 256, 0, stream>>>(
-                        d_lamq_xr_dn, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
-                        active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y);
+                    if (cb >= 16) {
+                        k_moe_lamq_tf32_coal_sm86<1024, 2048, true><<<dim3(1024 / 64, max_g), 128, 0, stream>>>(
+                            d_lamq_xr_gu, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
+                            active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_gu_y);
+                        k_moe_lamq_mid_rht<<<cb * 8, 256, 0, stream>>>(
+                            d_lamq_gu_y, d_topk_ids + t0 * 8, active_ptrs,
+                            d_lamq_xr_dn, cb);
+                        k_moe_lamq_tf32_coal_sm86<2048, 512, false><<<dim3(2048 / 64, max_g), 128, 0, stream>>>(
+                            d_lamq_xr_dn, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
+                            active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y);
+                    } else {
+                        k_moe_gu_lamq_grouped_sm86<<<dim3(1024 / 32, max_g), 256, 0, stream>>>(
+                            d_lamq_xr_gu, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
+                            active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_gu_y);
+                        k_moe_lamq_mid_rht<<<cb * 8, 256, 0, stream>>>(
+                            d_lamq_gu_y, d_topk_ids + t0 * 8, active_ptrs,
+                            d_lamq_xr_dn, cb);
+                        k_moe_dn_lamq_grouped_sm86<<<dim3(2048 / 32, max_g), 256, 0, stream>>>(
+                            d_lamq_xr_dn, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
+                            active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y);
+                    }
                 }
                 k_moe_lamq_dn_out_rht<<<cb * 8, 256, 0, stream>>>(
                     d_lamq_dn_y, d_topk_ids + t0 * 8, d_topk_w + t0 * 8, active_ptrs,
@@ -3293,7 +3305,7 @@ struct Qwen4IQEngine {
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
         bool need_dense_q8 = exact_path;
-        bool do_prof = (profile_layers && !in_graph_capture && B <= 16);
+        bool do_prof = (profile_layers && !in_graph_capture && B <= 64);
         step_uniq_cold = 0; step_cold_bytes = 0; step_cold_assign = 0; step_tot_assign = 0;
         double pt_step0 = do_prof ? now_sec() : 0.0;
         double pt0 = pt_step0;
@@ -4670,7 +4682,7 @@ struct Qwen4IQEngine {
         int steps = 0, total_acc = 0;
         int pl_win = 8; // AIMD adaptive lookup window (8 -> 16 -> 32 -> 64 -> 128 on full accept!)
         int ngram_cooldown = 0;
-        const bool cold_adaptive = (use_cpu_cold_moe && vram_experts < total_experts && use_adaptive_spec);
+        const bool cold_adaptive = (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts && use_adaptive_spec);
         static constexpr int T_GRID[3] = {4, 6, 8}; // Wave 101: 100% graph-covered adaptive verify grid!
         // Wave 72: Drop B=3 (sub-optimal due to fixed cold-MoE base latency), start at B=8!
         // E[A_T(p)] = (1 - p^T) / (1 - p), L(T) = lat_base + lat_slope * (T - 1)
@@ -4768,7 +4780,7 @@ struct Qwen4IQEngine {
                     }
                 } else if (avail >= 4 || is_periodic) {
                     // High-confidence verbatim or periodic match -> fast ramp up to T=64!
-                    if (best_ctx >= 8 && (avail >= 32 || is_periodic)) pl_win = std::max(pl_win, std::min(32, eff_max_T));
+                    if (best_ctx >= 8 && (avail >= 32 || is_periodic)) pl_win = std::max(pl_win, std::min(64, eff_max_T));
                     int cap_win = std::min(pl_win, eff_max_T);
                     if      (cap_win >= 128 && (avail >= 64 || is_periodic) && rem_new >= 64 && cur_pos + 128 < max_seq) T = 128;
                     else if (cap_win >= 64  && (avail >= 32 || is_periodic) && rem_new >= 32 && cur_pos + 64  < max_seq) T = 64;
@@ -4833,7 +4845,7 @@ struct Qwen4IQEngine {
                 h_io->in.df_ctx_len = df_ctx_len;
                 h_io->in.anchor = anchor;
                 CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->in, sizeof(StepIn), cudaMemcpyHostToDevice, stream));
-                int vt = (use_cpu_cold_moe && vram_experts < total_experts && use_adaptive_spec) ? cur_df_T : df_verify_T;
+                int vt = cold_adaptive ? cur_df_T : (use_lamq && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T);
                 if (ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
                     if (embed_on_demand) cpu_df_embed_anchor_to_device(anchor);
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
