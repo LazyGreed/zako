@@ -17,7 +17,7 @@ All measurements below enforce the runtime hardware contracts (`rtx3050-6gb`: `<
 | GPU | Backend / Model | Regime | Throughput | Prefill | Peak VRAM | Peak RSS | Parity |
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
 | **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | Short-ctx (`max_new=2048`) | **338.9 tok/s** wall (**363.9** `B=128` steady-state) | — | `4.91 GiB` | `9,980 MiB` | `256/256` 0-DIFF |
-| **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | **131K** (`ctx=130,560`, `max_new=512`) | **147.2 tok/s** wall (**176.0** `B=128` @ `458.3 ms`) | **777.8 tok/s** (`167.9s`) | `4.90 GiB` | `9,988 MiB` | `64/64` 0-DIFF (8K/32K) |
+| **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | **128K + 32K sustained** (`131,072` in + `32,752` out, `max_seq=163,840`) | **322.8 tok/s** wall (`avg_accept=237.4`, `T=256`, `101.5s`) | **794.4 tok/s** (`165.0s`) | `4.91 GiB` | `9,956 MiB` | `64/64` 0-DIFF |
 | **RTX 3050 6 GB** (`sm_86`) | `zako-core` / LAMQ-5.3 (`turbo`, INT4 KV) | `8K` / `32K` (`hybrid-both`) | **34.9–36.4 tok/s** `HYBRID` · **21.2–21.9** `NOSPEC` | **802.2 tok/s** (8K) · **802.1** (32K) | `4.90 GiB` | `9,988 MiB` | `64/64` 0-DIFF |
 | **RTX 5070 Ti 16 GB** (`sm_120a`) | `zako-lamq14` / LAMQ-14.7GB (131K) | **131K `HYBRID`** (`DEF4096` / `DEF16384`) | **711.98 tok/s** (`DEF4096`) · **549.22** (`DEF16384`) | **1,923.6 tok/s** (130K, `67.58s`) | `10,042 MiB` (`61.6%`) | `7.36 GiB` | `512/512` 0-DIFF |
 | **RTX 5070 Ti 16 GB** (`sm_120a`) | `zako-lamq14` / LAMQ-14.7GB (2K/131K) | `HYBRID` `DEF512` · `NOSPEC` | **581.37 tok/s** (2K) · **504.34** (131K) · **56.73** `NOSPEC` @ 130K | **1,807.4 tok/s** (4K) | `10,042 MiB` (`61.6%`) | `7.36 GiB` | `512/512` 0-DIFF |
