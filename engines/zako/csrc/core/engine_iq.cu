@@ -606,9 +606,9 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_commit[8]{};
     // Wave 99/101: Per-layer CUDA Graphs for ALL hybrid decode/adaptive-verify batch sizes B in {1, 4, 6, 8}!
     // mb: 0=B1, 1=B4, 2=B6, 3=B8; gm = mb*2 + sparse (0..7); GDN layers share dense/sparse.
-    cudaGraphExec_t g_l_pre[10][NUM_LAYERS]{};
-    cudaGraphExec_t g_l_lamq_sh[5][NUM_LAYERS]{};
-    cudaGraphExec_t g_l_moe[5][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_pre[14][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_lamq_sh[7][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_moe[7][NUM_LAYERS]{};
     bool layer_graphs_captured = false;
     bool lamq_layer_graphs_captured = false;
     // Wave 114: Lazy-cached per-layer CUDA graphs for multi-slot continuous batching!
@@ -906,7 +906,7 @@ struct Qwen4IQEngine {
         nvme_cold_pct = -1; // auto-compute from ram_cap_mb
         if (const char* e = std::getenv("BW_NVME_COLD_PCT")) { int v = atoi(e); if (v >= 0 && v <= 95) nvme_cold_pct = v; }
         if (gpu_cold_pct < 0) gpu_cold_pct = 0;
-        CUDA_CHECK(cudaHostAlloc(&h_cold_topk_ids, 16 * 8 * sizeof(int), cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostAlloc(&h_cold_topk_ids, 32 * 8 * sizeof(int), cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_ids, h_cold_topk_ids, 0));
         CUDA_CHECK(cudaHostAlloc(&h_cold_topk_w,   16 * 8 * sizeof(float), cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_w, h_cold_topk_w, 0));
@@ -945,8 +945,8 @@ struct Qwen4IQEngine {
         bool embed_in_uva = (eff_total_b < (20ULL << 30));
         use_s8tc_packed   = true; // Ampere sm_86: in-place INT8-TC dense weights -> 0-DIFF parity + faster verify!
         if (eff_total_b >= (20ULL << 30))      max_verify_T = (req_max_seq <= 262144) ? 128 : 64;
-        else if (eff_total_b >= (14ULL << 30)) max_verify_T = 8;
-        else                                   max_verify_T = 8;
+        else if (eff_total_b >= (14ULL << 30)) max_verify_T = 32;
+        else                                   max_verify_T = 32;
         if (eff_total_b >= (20ULL << 30))      pf_chunk = (req_max_seq <= 262144) ? 2048 : ((req_max_seq <= 524544) ? 1024 : 512);
         else if (eff_total_b >= (14ULL << 30)) pf_chunk = 512;
         else                                   pf_chunk = 256;
@@ -3406,6 +3406,8 @@ struct Qwen4IQEngine {
             else if (B == 4 && is_verify)  lg_mb = 2;
             else if (B == 6 && is_verify)  lg_mb = 3;
             else if (B == 8 && is_verify)  lg_mb = 4;
+            else if (B == 16 && is_verify && use_lamq && max_verify_T >= 16) lg_mb = 5;
+            else if (B == 32 && is_verify && use_lamq && max_verify_T >= 32) lg_mb = 6;
             bool do_lamq_lg = (lamq_layer_graphs_captured && use_lamq && lg_mb >= 0 && !in_graph_capture && !do_prof
                                && !is_multi_slot && cur_kv_base == 0 && pos_ptr == d_pos
                                && vram_experts < total_experts);
@@ -3425,7 +3427,7 @@ struct Qwen4IQEngine {
                     uint32_t* lhist  = h_exp_hist.data()  + (size_t)l * NUM_EXPERTS;
                     uint32_t* lshort = h_exp_short.data() + (size_t)l * NUM_EXPERTS;
                     uint8_t step_seen[NUM_EXPERTS]{};
-                    int nv_list[128];
+                    int nv_list[NUM_EXPERTS];
                     int n_nv = 0;
                     for (int t = 0; t < B; ++t) {
                         for (int sl = 0; sl < 8; ++sl) {
@@ -3437,7 +3439,7 @@ struct Qwen4IQEngine {
                         }
                     }
                     if (n_nv > 0) {
-                        const uint8_t* tmp_p[128];
+                        const uint8_t* tmp_p[NUM_EXPERTS];
                         fetch_nvme_experts_parallel(l, nv_list, n_nv, tmp_p);
                         auto& mlw = layers[l];
                         const uint8_t** pin_p = h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS;
@@ -3466,7 +3468,7 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaEventRecord(ev_stage_done, stream));
                 CUDA_CHECK(cudaGraphLaunch(g_mb_moe_cache[B][l], stream));
             } else {
-                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && exact_path && B <= 16 && vram_experts < total_experts && exp_direct_fd >= 0);
+                bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && exact_path && B <= 32 && vram_experts < total_experts && exp_direct_fd >= 0);
                 do_cpu_cold = (!use_lamq && use_cpu_cold_moe && !in_graph_capture && exact_path && B <= 16
                                && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
                 run_layer_pre_canonical(l, B, is_verify, use_sparse, exact_path, need_dense_q8,
@@ -3477,7 +3479,7 @@ struct Qwen4IQEngine {
                     uint32_t* lhist  = h_exp_hist.data()  + (size_t)l * NUM_EXPERTS;
                     uint32_t* lshort = h_exp_short.data() + (size_t)l * NUM_EXPERTS;
                     uint8_t step_seen[NUM_EXPERTS]{};
-                    int nv_list[128];
+                    int nv_list[NUM_EXPERTS];
                     int n_nv = 0;
                     for (int t = 0; t < B; ++t) {
                         for (int sl = 0; sl < 8; ++sl) {
@@ -3489,7 +3491,7 @@ struct Qwen4IQEngine {
                         }
                     }
                     if (n_nv > 0) {
-                        const uint8_t* tmp_p[128];
+                        const uint8_t* tmp_p[NUM_EXPERTS];
                         fetch_nvme_experts_parallel(l, nv_list, n_nv, tmp_p);
                         auto& mlw = layers[l];
                         const uint8_t** pin_p = h_lamq_ptrs_pinned + (size_t)l * NUM_EXPERTS;
@@ -3566,7 +3568,7 @@ struct Qwen4IQEngine {
                 const uint8_t* dec_nv_ptrs[NUM_EXPERTS]{};
                 if (exp_direct_fd >= 0) {
                     uint8_t nv_seen[NUM_EXPERTS]{};
-                    int nv_list[128];
+                    int nv_list[NUM_EXPERTS];
                     int n_nv = 0;
                     for (int t = 0; t < B; ++t) {
                         for (int sl = 0; sl < 8; ++sl) {
@@ -3578,7 +3580,7 @@ struct Qwen4IQEngine {
                         }
                     }
                     if (n_nv > 0) {
-                        const uint8_t* tmp_p[128];
+                        const uint8_t* tmp_p[NUM_EXPERTS];
                         fetch_nvme_experts_parallel(l, nv_list, n_nv, tmp_p);
                         for (int k = 0; k < n_nv; ++k) dec_nv_ptrs[nv_list[k]] = tmp_p[k];
                     }
@@ -4136,11 +4138,11 @@ struct Qwen4IQEngine {
         for (int i = 0; i < 8; ++i) clr(graph_commit[i]);
         for (int l = 0; l < NUM_LAYERS; ++l) {
             if (l % 4 != 3) {
-                for (int mb = 0; mb < 5; ++mb) g_l_pre[mb * 2 + 1][l] = nullptr;
+                for (int mb = 0; mb < 7; ++mb) g_l_pre[mb * 2 + 1][l] = nullptr;
             }
-            for (int m = 0; m < 10; ++m) clr(g_l_pre[m][l]);
-            for (int m = 0; m < 5; ++m) clr(g_l_lamq_sh[m][l]);
-            for (int m = 0; m < 5; ++m) clr(g_l_moe[m][l]);
+            for (int m = 0; m < 14; ++m) clr(g_l_pre[m][l]);
+            for (int m = 0; m < 7; ++m) clr(g_l_lamq_sh[m][l]);
+            for (int m = 0; m < 7; ++m) clr(g_l_moe[m][l]);
         }
         layer_graphs_captured = false;
         lamq_layer_graphs_captured = false;
@@ -4235,11 +4237,12 @@ struct Qwen4IQEngine {
             }
             layer_graphs_captured = true;
         } else if (use_lamq && vram_experts < total_experts) {
-            static constexpr int LG_B[5] = {1, 2, 4, 6, 8};
+            static constexpr int LG_B[7] = {1, 2, 4, 6, 8, 16, 32};
             const bool need_mirror = (exp_direct_fd >= 0);
             for (int l = 0; l < NUM_LAYERS; ++l) {
-                for (int mb = 0; mb < 5; ++mb) {
+                for (int mb = 0; mb < 7; ++mb) {
                     int bsz = LG_B[mb];
+                    if (bsz > max_verify_T) continue;
                     bool isv = (bsz > 1);
                     g_l_pre[mb * 2 + 0][l] = cap([&, l, bsz, isv, need_mirror]() {
                         double dummy_pt0 = 0.0;
@@ -4677,8 +4680,8 @@ struct Qwen4IQEngine {
         conf_policy.init_for_profile(hw_profile, use_lamq);
         int64_t* draft_blk  = h_io->draft_blk;
         int64_t* verify_ids = h_io->verify_ids;
-        uint64_t rf_steps[17]{}, rf_acc[17]{}, rf_uniq[17]{}, rf_bytes[17]{}, rf_cassign[17]{}, rf_tassign[17]{};
-        double   rf_ms[17]{};
+        uint64_t rf_steps[33]{}, rf_acc[33]{}, rf_uniq[33]{}, rf_bytes[33]{}, rf_cassign[33]{}, rf_tassign[33]{};
+        double   rf_ms[33]{};
 
         while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
             double step_t0 = (cold_adaptive || profile_roofline) ? now_sec() : 0.0;
@@ -4732,12 +4735,19 @@ struct Qwen4IQEngine {
                     }
                 }
                 int avail = (mpos >= 0) ? ((int)hs - 1 - mpos) : 0;
-                const int cold_cap_T = (use_cpu_cold_moe && vram_experts < total_experts) ? 16 : max_verify_T;
+                const int cold_cap_T = (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts) ? 16 : max_verify_T;
                 const int eff_max_T  = std::min(max_verify_T, cold_cap_T);
                 int rem_new = max_new - (int)out.size();
                 if (use_verbatim_ngram) {
-                    // Wave 68: High-confidence verbatim block match (>=6 consecutive tokens, >=8 avail) -> T=16 inside fast AVX-VNNI path!
-                    if (best_ctx >= 6 && avail >= 8 && rem_new >= 8 && cur_pos + 16 < max_seq) {
+                    // Wave 68 + LAMQ Wave 3: High-confidence verbatim block match -> T=32 (LAMQ GPU) or T=16 (CPU AVX-VNNI)!
+                    if (use_lamq && best_ctx >= 6 && avail >= 16 && rem_new >= 16 && cur_pos + 32 < max_seq) {
+                        T = std::min(32, eff_max_T);
+                        draft_blk[0] = anchor;
+                        for (int k = 1; k < T; ++k) {
+                            draft_blk[k] = (k <= avail) ? hist[mpos + k] : hist[mpos + avail];
+                        }
+                        got_lookup = true;
+                    } else if (best_ctx >= 6 && avail >= 8 && rem_new >= 8 && cur_pos + 16 < max_seq) {
                         T = std::min(16, eff_max_T);
                         draft_blk[0] = anchor;
                         for (int k = 1; k < T; ++k) {
@@ -4881,7 +4891,7 @@ struct Qwen4IQEngine {
             if (has_dflash) df_ctx_len = cur_pos;
             steps++;
             total_acc += n_acc;
-            if (profile_roofline && used_B >= 1 && used_B <= 16) {
+            if (profile_roofline && used_B >= 1 && used_B <= 32) {
                 double sms = (now_sec() - step_t0) * 1e3;
                 rf_steps[used_B]++;
                 rf_ms[used_B]      += sms;
@@ -4961,7 +4971,7 @@ struct Qwen4IQEngine {
         avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
         if (profile_roofline) {
             uint64_t tot_bytes = 0, tot_acc_rf = 0, tot_uniq = 0, tot_st = 0;
-            for (int b = 1; b <= 16; ++b) {
+            for (int b = 1; b <= 32; ++b) {
                 if (!rf_steps[b]) continue;
                 tot_bytes += rf_bytes[b]; tot_acc_rf += rf_acc[b]; tot_uniq += rf_uniq[b]; tot_st += rf_steps[b];
                 double ms_s = rf_ms[b] / rf_steps[b];
