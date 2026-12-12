@@ -98,5 +98,19 @@ class TestM4DrafterCodec(unittest.TestCase):
         self.assertLess(rel_rmse, 0.01, f"Real D0.o Q4_0 round-trip rel_rmse={rel_rmse}")
 
 
+
+    def test_thinking_longctx_prompt_bank(self):
+        from prompt_bank_ext import build_thinking_longctx_prompts
+        prompts = build_thinking_longctx_prompts()
+        self.assertGreaterEqual(len(prompts), 30)
+        self.assertLessEqual(len(prompts), 40)
+        names = [n for n, _, _ in prompts]
+        self.assertEqual(len(names), len(set(names)), "Duplicate prompt names in thinking_longctx")
+        self.assertTrue(all(th for _, th, _ in prompts), "All thinking_longctx prompts must enable <think>")
+        cats = {n.split("_")[1] for n in names}
+        for req in ("think", "multifile", "debug", "sql", "tool"):
+            self.assertIn(req, cats, f"Missing category {req} in thinking_longctx")
+
+
 if __name__ == "__main__":
     unittest.main()

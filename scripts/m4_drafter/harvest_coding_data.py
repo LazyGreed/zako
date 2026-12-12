@@ -34,6 +34,7 @@ from prompt_bank_ext import (
     TOOL_TASKS,
     build_long_context_prompts,
     build_longctx_supp_prompts,
+    build_thinking_longctx_prompts,
 )
 
 
@@ -146,11 +147,21 @@ def main():
     ap.add_argument("--spec-mode", default="dflash2")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--skip-embed-head", action="store_true")
-    ap.add_argument("--mode", choices=["coding", "longctx"], default="coding", help="Prompt bank mode")
+    ap.add_argument("--mode", choices=["coding", "longctx", "thinking_longctx"], default="coding", help="Prompt bank mode")
+    ap.add_argument("--temp", type=float, default=None, help="Sampling temperature (default: 0.6 for thinking_longctx, else 0.0)")
+    ap.add_argument("--top-p", type=float, default=0.95, help="Top-p for sampled harvesting")
+    ap.add_argument("--top-k", type=int, default=20, help="Top-k for sampled harvesting")
+    ap.add_argument("--max-minutes", type=float, default=0.0, help="Stop harvesting cleanly after N minutes (0=unlimited)")
     ap.add_argument("--dry-run", action="store_true", help="Print prompt bank stats and exit.")
     args = ap.parse_args()
 
-    all_prompts = list(build_longctx_supp_prompts()) if args.mode == "longctx" else list(CODING_PROMPTS)
+    if args.mode == "longctx":
+        all_prompts = list(build_longctx_supp_prompts())
+    elif args.mode == "thinking_longctx":
+        all_prompts = list(build_thinking_longctx_prompts())
+    else:
+        all_prompts = list(CODING_PROMPTS)
+    eff_temp = (0.6 if args.mode == "thinking_longctx" else 0.0) if args.temp is None else args.temp
     rng = random.Random(args.seed)
     rng.shuffle(all_prompts)
     prompts = all_prompts[: min(args.num_prompts, len(all_prompts))]
@@ -169,7 +180,9 @@ def main():
             "thinking_prompts": n_think,
             "prompt_toks_sum": sum(plen),
             "prompt_toks_avg": round(sum(plen) / max(1, len(plen)), 1),
+            "prompt_toks_min": min(plen) if plen else 0,
             "prompt_toks_max": max(plen) if plen else 0,
+            "eff_temp": eff_temp,
             "categories": dict(sorted(cats.items())),
         }, indent=2))
         return
@@ -215,11 +228,17 @@ def main():
     peak_vram = 0
     peak_rss = 0.0
     for idx, (name, thinking, text) in enumerate(prompts):
+        if args.max_minutes > 0.0 and (time.time() - t_all) / 60.0 >= args.max_minutes:
+            print(f"[harvest] Reached max_minutes={args.max_minutes:.1f} after {idx}/{len(prompts)} prompts; stopping cleanly.", flush=True)
+            break
         pids = format_prompt(tok, text, thinking=thinking)
         if len(pids) + args.max_new_tokens + 16 > args.max_seq:
             pids = pids[: max(64, args.max_seq - args.max_new_tokens - 16)]
         csv = ",".join(str(x) for x in pids)
-        req = f"GEN {args.spec_mode} {args.max_new_tokens} 248046,248044 {csv} temp=0.0\n"
+        if eff_temp > 0.0:
+            req = f"GEN {args.spec_mode} {args.max_new_tokens} 248046,248044 {csv} temp={eff_temp} top_p={args.top_p} top_k={args.top_k} seed={args.seed + idx}\n"
+        else:
+            req = f"GEN {args.spec_mode} {args.max_new_tokens} 248046,248044 {csv} temp=0.0\n"
         t0 = time.time()
         proc.stdin.write(req)
         proc.stdin.flush()
