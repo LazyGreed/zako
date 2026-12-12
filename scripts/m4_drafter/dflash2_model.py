@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact PyTorch BF16 implementation of Zako's 5-layer DFlash2 drafter.
+"""Exact PyTorch BF16/FP32-master implementation of Zako's 5-layer DFlash2 drafter.
 
 Matches `engines/zako/csrc/lamq14_sm120/lamq_dflash2_sm120.cuh` mathematically:
   - Target conditioning: 5 taps (target layers 20,24,28,32,36) -> [T, 10240]
@@ -14,8 +14,8 @@ Matches `engines/zako/csrc/lamq14_sm120/lamq_dflash2_sm120.cuh` mathematically:
       * Pre-MLP dynamic grouped Conv1D (side=0) -> SwiGLU (6144) -> dn -> post-MLP Conv1D (side=1) -> residual + next_norm
   - Output: normalized hidden states [B, 7, 2048] (positions 1..7) -> shared target lm_head!
 
-Supports LoRA adapters on all linear projections (fc, qkv, o, gu, dn) + optional full fine-tuning
-of small BF16 norms & dynamic convs for ultra-fast, low-VRAM training on RTX 5070 Ti.
+Supports both full BF16/FP32-master fine-tuning (`lora_rank=0`) and LoRA adapters (`lora_rank>0`)
+on all linear projections (fc, qkv, o, gu, dn) plus unfrozen norms & dynamic convs.
 """
 from __future__ import annotations
 
@@ -48,15 +48,13 @@ def plain_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float = DF_RMS_EPS) -> 
 
 
 def apply_rope_128(x: torch.Tensor, positions: torch.Tensor, theta: float = DF_ROPE_THETA) -> torch.Tensor:
-    """Exact match to df_attn_sm120_kernel / df_store_ctx_kv_sm120_kernel RoPE-128 (rotate_half).
-    x: [..., S, H, 128], positions: [..., S] (int64 or float64)
-    """
+    """Exact match to df_attn_sm120_kernel / df_store_ctx_kv_sm120_kernel RoPE-128 (rotate_half)."""
     device = x.device
     pair = torch.arange(64, device=device, dtype=torch.float64)
-    inv_freq = 1.0 / (theta ** (2.0 * pair / 128.0))  # [64]
-    ang = positions.to(torch.float64).unsqueeze(-1) * inv_freq  # [..., S, 64]
-    c = torch.cos(ang).to(torch.float32).unsqueeze(-2)  # [..., S, 1, 64]
-    s = torch.sin(ang).to(torch.float32).unsqueeze(-2)  # [..., S, 1, 64]
+    inv_freq = 1.0 / (theta ** (2.0 * pair / 128.0))
+    ang = positions.to(torch.float64).unsqueeze(-1) * inv_freq
+    c = torch.cos(ang).to(torch.float32).unsqueeze(-2)
+    s = torch.sin(ang).to(torch.float32).unsqueeze(-2)
     xf = x.float()
     x0 = xf[..., :64]
     x1 = xf[..., 64:]
@@ -66,27 +64,23 @@ def apply_rope_128(x: torch.Tensor, positions: torch.Tensor, theta: float = DF_R
 
 
 def grouped_dynamic_conv(
-    x: torch.Tensor,       # [..., B, 2048]
-    coeffs: torch.Tensor,  # [..., B, 512]
-    base: torch.Tensor,    # [2, 2, 2048]
+    x: torch.Tensor,
+    coeffs: torch.Tensor,
+    base: torch.Tensor,
     side: int,
 ) -> torch.Tensor:
-    """Exact match to df_grouped_conv_sm120_kernel:
-    128 groups of 16 channels, 2 taps (t=0 current, t=1 previous within block).
-    """
+    """Exact match to df_grouped_conv_sm120_kernel: 128 groups of 16 channels, 2 taps."""
     orig_dtype = x.dtype
     xf = x.float()
     cf = coeffs.float()
     bf = base.float()
 
-    # coeffs layout: [..., B, (side*2 + tap) * 128 + g], each group repeats 16 channels
     c0 = cf[..., (side * 2 + 0) * 128 : (side * 2 + 1) * 128].repeat_interleave(16, dim=-1)
     c1 = cf[..., (side * 2 + 1) * 128 : (side * 2 + 2) * 128].repeat_interleave(16, dim=-1)
 
-    w0 = bf[side, 0] + c0  # [..., B, 2048]
+    w0 = bf[side, 0] + c0
     y = w0 * xf
 
-    # Tap 1: shifted by 1 along block dim (-2), zero at b=0
     x_prev = torch.zeros_like(xf)
     x_prev[..., 1:, :] = xf[..., :-1, :]
     w1 = bf[side, 1] + c1
@@ -97,31 +91,39 @@ def grouped_dynamic_conv(
 class LoRALinear(nn.Module):
     """Linear layer wrapping a frozen BF16 base weight with optional LoRA (A, B) or full tuning."""
 
-    def __init__(self, weight: torch.Tensor, rank: int = 0, alpha: float = 16.0):
+    def __init__(self, weight: torch.Tensor, rank: int = 0, alpha: float = 16.0, fp32_master: bool = False):
         super().__init__()
         self.out_features, self.in_features = weight.shape
         self.rank = rank
         self.scaling = (alpha / rank) if rank > 0 else 0.0
+        param_dtype = torch.float32 if fp32_master else torch.bfloat16
         if rank > 0:
             self.register_buffer("weight", weight.to(torch.bfloat16).contiguous())
-            self.lora_a = nn.Parameter(torch.empty(rank, self.in_features, dtype=torch.bfloat16))
-            self.lora_b = nn.Parameter(torch.zeros(self.out_features, rank, dtype=torch.bfloat16))
+            self.lora_a = nn.Parameter(torch.empty(rank, self.in_features, dtype=param_dtype))
+            self.lora_b = nn.Parameter(torch.zeros(self.out_features, rank, dtype=param_dtype))
             nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
         else:
-            self.weight = nn.Parameter(weight.to(torch.bfloat16).contiguous())
+            self.weight = nn.Parameter(weight.to(param_dtype).contiguous())
             self.lora_a = None
             self.lora_b = None
 
     def forward(self, x: torch.Tensor, row_slice: Optional[Tuple[int, int]] = None) -> torch.Tensor:
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
         if row_slice is not None:
             r0, r1 = row_slice
-            out = F.linear(x, self.weight[r0:r1])
+            out = F.linear(x, w[r0:r1])
             if self.rank > 0:
-                out = out + F.linear(F.linear(x, self.lora_a), self.lora_b[r0:r1]) * self.scaling
+                la = self.lora_a if self.lora_a.dtype == x.dtype else self.lora_a.to(x.dtype)
+                lb = self.lora_b[r0:r1]
+                if lb.dtype != x.dtype:
+                    lb = lb.to(x.dtype)
+                out = out + F.linear(F.linear(x, la), lb) * self.scaling
             return out
-        out = F.linear(x, self.weight)
+        out = F.linear(x, w)
         if self.rank > 0:
-            out = out + F.linear(F.linear(x, self.lora_a), self.lora_b) * self.scaling
+            la = self.lora_a if self.lora_a.dtype == x.dtype else self.lora_a.to(x.dtype)
+            lb = self.lora_b if self.lora_b.dtype == x.dtype else self.lora_b.to(x.dtype)
+            out = out + F.linear(F.linear(x, la), lb) * self.scaling
         return out
 
     @torch.no_grad()
@@ -132,26 +134,33 @@ class LoRALinear(nn.Module):
 
 
 class DFlash2Layer(nn.Module):
-    def __init__(self, weights: Dict[str, torch.Tensor], prefix: str, lora_rank: int = 32, lora_alpha: float = 32.0):
+    def __init__(
+        self,
+        weights: Dict[str, torch.Tensor],
+        prefix: str,
+        lora_rank: int = 32,
+        lora_alpha: float = 32.0,
+        fp32_master: bool = False,
+    ):
         super().__init__()
         self.prefix = prefix
-        self.in_norm = nn.Parameter(weights[prefix + "in_norm"].to(torch.bfloat16))
-        self.post_norm = nn.Parameter(weights[prefix + "post_norm"].to(torch.bfloat16))
-        self.q_norm = nn.Parameter(weights[prefix + "q_norm"].to(torch.bfloat16))
-        self.k_norm = nn.Parameter(weights[prefix + "k_norm"].to(torch.bfloat16))
-        self.aconv_base = nn.Parameter(weights[prefix + "aconv.base"].to(torch.bfloat16))
-        self.aconv_proj = nn.Parameter(weights[prefix + "aconv.proj"].to(torch.bfloat16))
-        self.mconv_base = nn.Parameter(weights[prefix + "mconv.base"].to(torch.bfloat16))
-        self.mconv_proj = nn.Parameter(weights[prefix + "mconv.proj"].to(torch.bfloat16))
+        pd = torch.float32 if fp32_master else torch.bfloat16
+        self.in_norm = nn.Parameter(weights[prefix + "in_norm"].to(pd))
+        self.post_norm = nn.Parameter(weights[prefix + "post_norm"].to(pd))
+        self.q_norm = nn.Parameter(weights[prefix + "q_norm"].to(pd))
+        self.k_norm = nn.Parameter(weights[prefix + "k_norm"].to(pd))
+        self.aconv_base = nn.Parameter(weights[prefix + "aconv.base"].to(pd))
+        self.aconv_proj = nn.Parameter(weights[prefix + "aconv.proj"].to(pd))
+        self.mconv_base = nn.Parameter(weights[prefix + "mconv.base"].to(pd))
+        self.mconv_proj = nn.Parameter(weights[prefix + "mconv.proj"].to(pd))
 
-        self.qkv = LoRALinear(weights[prefix + "qkv"], rank=lora_rank, alpha=lora_alpha)
-        self.o = LoRALinear(weights[prefix + "o"], rank=lora_rank, alpha=lora_alpha)
-        self.gu = LoRALinear(weights[prefix + "gu"], rank=lora_rank, alpha=lora_alpha)
-        self.dn = LoRALinear(weights[prefix + "dn"], rank=lora_rank, alpha=lora_alpha)
+        self.qkv = LoRALinear(weights[prefix + "qkv"], rank=lora_rank, alpha=lora_alpha, fp32_master=fp32_master)
+        self.o = LoRALinear(weights[prefix + "o"], rank=lora_rank, alpha=lora_alpha, fp32_master=fp32_master)
+        self.gu = LoRALinear(weights[prefix + "gu"], rank=lora_rank, alpha=lora_alpha, fp32_master=fp32_master)
+        self.dn = LoRALinear(weights[prefix + "dn"], rank=lora_rank, alpha=lora_alpha, fp32_master=fp32_master)
 
     def project_ctx_kv(self, ctx_h: torch.Tensor, ctx_pos: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """ctx_h: [C, 2048], ctx_pos: [C] -> K, V: [C, 2, 128]"""
-        kv = self.qkv(ctx_h, row_slice=(2048, 2560))  # [C, 512]
+        kv = self.qkv(ctx_h, row_slice=(2048, 2560))
         k = kv[:, :256].view(-1, DF_KV_HEADS, DF_HEAD_DIM)
         v = kv[:, 256:].view(-1, DF_KV_HEADS, DF_HEAD_DIM)
         k = plain_rmsnorm(k, self.k_norm)
@@ -160,62 +169,53 @@ class DFlash2Layer(nn.Module):
 
     def forward_blocks(
         self,
-        x: torch.Tensor,           # [N, 8, 2048]
-        xn: torch.Tensor,          # [N, 8, 2048]
-        ctx_k: torch.Tensor,       # [C, 2, 128]
-        ctx_v: torch.Tensor,       # [C, 2, 128]
-        anchor_pos: torch.Tensor,  # [N] int64 (ctx_len for each block)
-        next_norm: torch.Tensor,   # [2048]
+        x: torch.Tensor,
+        xn: torch.Tensor,
+        ctx_k: torch.Tensor,
+        ctx_v: torch.Tensor,
+        anchor_pos: torch.Tensor,
+        next_norm: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         N, B, _ = x.shape
         device = x.device
 
-        # 1. Pre-attn dynamic conv
-        coeffs = F.linear(xn, self.aconv_proj)  # [N, 8, 512]
+        ap = self.aconv_proj if self.aconv_proj.dtype == xn.dtype else self.aconv_proj.to(xn.dtype)
+        coeffs = F.linear(xn, ap)
         c1 = grouped_dynamic_conv(xn, coeffs, self.aconv_base, side=0)
 
-        # 2. Block QKV
-        qkv = self.qkv(c1)  # [N, 8, 2560]
+        qkv = self.qkv(c1)
         q = qkv[..., :2048].view(N, B, DF_Q_HEADS, DF_HEAD_DIM)
         k_blk = qkv[..., 2048:2304].view(N, B, DF_KV_HEADS, DF_HEAD_DIM)
         v_blk = qkv[..., 2304:2560].view(N, B, DF_KV_HEADS, DF_HEAD_DIM)
 
-        blk_pos = anchor_pos.unsqueeze(1) + torch.arange(B, device=device, dtype=torch.long).unsqueeze(0)  # [N, 8]
+        blk_pos = anchor_pos.unsqueeze(1) + torch.arange(B, device=device, dtype=torch.long).unsqueeze(0)
         q = plain_rmsnorm(q, self.q_norm)
         q = apply_rope_128(q, blk_pos)
         k_blk = plain_rmsnorm(k_blk, self.k_norm)
         k_blk = apply_rope_128(k_blk, blk_pos)
 
-        # 3. Causal sliding-window GQA against shared trajectory ctx_k/v [C, 2, 128] + block k/v [N, 8, 2, 128]
         C = ctx_k.shape[0]
-        # Repeat KV heads 8x for GQA (16 / 2 = 8)
-        # Shapes for SDPA / manual matmul:
-        # q: [N, 16, 8, 128]
-        q_h = q.transpose(1, 2)  # [N, 16, 8, 128]
-        k_blk_h = k_blk.repeat_interleave(8, dim=2).transpose(1, 2)  # [N, 16, 8, 128]
-        v_blk_h = v_blk.repeat_interleave(8, dim=2).transpose(1, 2)  # [N, 16, 8, 128]
+        q_h = q.transpose(1, 2)
+        k_blk_h = k_blk.repeat_interleave(8, dim=2).transpose(1, 2)
+        v_blk_h = v_blk.repeat_interleave(8, dim=2).transpose(1, 2)
 
-        ctx_k_h = ctx_k.repeat_interleave(8, dim=1).transpose(0, 1)  # [16, C, 128]
-        ctx_v_h = ctx_v.repeat_interleave(8, dim=1).transpose(0, 1)  # [16, C, 128]
+        ctx_k_h = ctx_k.repeat_interleave(8, dim=1).transpose(0, 1)
+        ctx_v_h = ctx_v.repeat_interleave(8, dim=1).transpose(0, 1)
 
         scale = 1.0 / math.sqrt(DF_HEAD_DIM)
-        # Scores against context: [N, 16, 8, C]
         scores_ctx = torch.einsum("nhbd,hcd->nhbc", q_h.float(), ctx_k_h.float()) * scale
-        # Mask context positions: valid iff (c < anchor_pos[n]) and (c >= anchor_pos[n] + b - DF_SLIDING_WIN + 1)
         c_idx = torch.arange(C, device=device, dtype=torch.long).view(1, 1, 1, C)
         a_pos = anchor_pos.view(N, 1, 1, 1)
         b_idx = torch.arange(B, device=device, dtype=torch.long).view(1, 1, B, 1)
         win_lo = a_pos + b_idx - (DF_SLIDING_WIN - 1)
-        ctx_mask = (c_idx < a_pos) & (c_idx >= win_lo)  # [N, 1, 8, C]
+        ctx_mask = (c_idx < a_pos) & (c_idx >= win_lo)
         scores_ctx = scores_ctx.masked_fill(~ctx_mask, float("-inf"))
 
-        # Scores against causal block: [N, 16, 8, 8]
         scores_blk = torch.einsum("nhbd,nhkd->nhbk", q_h.float(), k_blk_h.float()) * scale
         causal_blk = torch.tril(torch.ones(B, B, device=device, dtype=torch.bool)).view(1, 1, B, B)
         scores_blk = scores_blk.masked_fill(~causal_blk, float("-inf"))
 
-        # Combined softmax over C + 8
-        scores = torch.cat([scores_ctx, scores_blk], dim=-1)  # [N, 16, 8, C+8]
+        scores = torch.cat([scores_ctx, scores_blk], dim=-1)
         probs = F.softmax(scores, dim=-1)
         probs_ctx = probs[..., :C]
         probs_blk = probs[..., C:]
@@ -224,14 +224,13 @@ class DFlash2Layer(nn.Module):
         attn_blk = torch.einsum("nhbk,nhkd->nhbd", probs_blk, v_blk_h.float())
         attn = (attn_ctx + attn_blk).to(x.dtype).transpose(1, 2).reshape(N, B, DF_HIDDEN)
 
-        # 4. O proj + post-attn conv + residual + post_norm
         o = self.o(attn)
         c1 = grouped_dynamic_conv(o, coeffs, self.aconv_base, side=1)
         x = (x.float() + c1.float()).to(x.dtype)
         xn = plain_rmsnorm(x, self.post_norm)
 
-        # 5. Pre-MLP conv + SwiGLU + post-MLP conv + residual + next_norm
-        mcoeffs = F.linear(xn, self.mconv_proj)
+        mp = self.mconv_proj if self.mconv_proj.dtype == xn.dtype else self.mconv_proj.to(xn.dtype)
+        mcoeffs = F.linear(xn, mp)
         c1 = grouped_dynamic_conv(xn, mcoeffs, self.mconv_base, side=0)
         gu = self.gu(c1)
         mid = F.silu(gu[..., :DF_INTER].float()) * gu[..., DF_INTER:].float()
@@ -243,38 +242,41 @@ class DFlash2Layer(nn.Module):
 
 
 class DFlash2Model(nn.Module):
-    def __init__(self, weights: Dict[str, torch.Tensor], lora_rank: int = 32, lora_alpha: float = 32.0):
+    def __init__(
+        self,
+        weights: Dict[str, torch.Tensor],
+        lora_rank: int = 32,
+        lora_alpha: float = 32.0,
+        fp32_master: bool = False,
+    ):
         super().__init__()
-        self.fc = LoRALinear(weights["fc"], rank=lora_rank, alpha=lora_alpha)
-        self.hidden_norm = nn.Parameter(weights["hidden_norm"].to(torch.bfloat16))
-        self.norm = nn.Parameter(weights["norm"].to(torch.bfloat16))
+        pd = torch.float32 if fp32_master else torch.bfloat16
+        self.fc = LoRALinear(weights["fc"], rank=lora_rank, alpha=lora_alpha, fp32_master=fp32_master)
+        self.hidden_norm = nn.Parameter(weights["hidden_norm"].to(pd))
+        self.norm = nn.Parameter(weights["norm"].to(pd))
         self.layers = nn.ModuleList(
-            [DFlash2Layer(weights, f"D{l}.", lora_rank=lora_rank, lora_alpha=lora_alpha) for l in range(DF_NUM_LAYERS)]
+            [DFlash2Layer(weights, f"D{l}.", lora_rank=lora_rank, lora_alpha=lora_alpha, fp32_master=fp32_master) for l in range(DF_NUM_LAYERS)]
         )
 
     @classmethod
-    def from_q4iq(cls, path: str, lora_rank: int = 32, lora_alpha: float = 32.0) -> "DFlash2Model":
+    def from_q4iq(cls, path: str, lora_rank: int = 32, lora_alpha: float = 32.0, fp32_master: bool = False) -> "DFlash2Model":
         weights, _ = load_q4iq_tensors(path, include_codebooks=False, dtype=torch.bfloat16)
-        return cls(weights, lora_rank=lora_rank, lora_alpha=lora_alpha)
+        return cls(weights, lora_rank=lora_rank, lora_alpha=lora_alpha, fp32_master=fp32_master)
 
     def forward_trajectory(
         self,
-        taps: torch.Tensor,          # [C, 10240] BF16 (target hidden taps for positions 0..C-1)
-        anchor_embs: torch.Tensor,   # [N, 2048] BF16 (embeddings of anchor tokens at anchor_pos)
-        mask_emb: torch.Tensor,      # [2048] BF16
-        anchor_pos: torch.Tensor,    # [N] int64 (number of context tokens before anchor, i.e., anchor's own pos!)
+        taps: torch.Tensor,
+        anchor_embs: torch.Tensor,
+        mask_emb: torch.Tensor,
+        anchor_pos: torch.Tensor,
     ) -> torch.Tensor:
-        """Run all N training blocks in parallel over one trajectory of length C.
-        Returns normalized hidden states for the 7 predicted slots: [N, 7, 2048] BF16.
-        """
         C = taps.shape[0]
         N = anchor_embs.shape[0]
         device = taps.device
 
-        ctx_h = plain_rmsnorm(self.fc(taps), self.hidden_norm)  # [C, 2048]
+        ctx_h = plain_rmsnorm(self.fc(taps), self.hidden_norm)
         ctx_pos = torch.arange(C, device=device, dtype=torch.long)
 
-        # Build block inputs: [N, 8, 2048] = [anchor_emb, mask_emb x 7]
         x = mask_emb.view(1, 1, DF_HIDDEN).expand(N, DF_BLOCK_SIZE, DF_HIDDEN).clone()
         x[:, 0, :] = anchor_embs
         xn = plain_rmsnorm(x, self.layers[0].in_norm)
@@ -284,7 +286,7 @@ class DFlash2Model(nn.Module):
             next_norm = self.layers[l + 1].in_norm if (l + 1 < DF_NUM_LAYERS) else self.norm
             x, xn = layer.forward_blocks(x, xn, ctx_k, ctx_v, anchor_pos, next_norm)
 
-        return xn[:, 1:, :]  # [N, 7, 2048]
+        return xn[:, 1:, :]
 
     @torch.no_grad()
     def export_state_dict_for_q4iq(self) -> Dict[str, torch.Tensor]:
