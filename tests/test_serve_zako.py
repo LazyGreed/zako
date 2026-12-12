@@ -872,7 +872,7 @@ if __name__ == "__main__":
 
 class TestEngineSubprocessEnv(unittest.TestCase):
     def test_preserves_existing_ld_library_path_order(self):
-        env = sz._engine_subprocess_env({"LD_LIBRARY_PATH": "/custom/lib"})
+        env = srv._engine_subprocess_env({"LD_LIBRARY_PATH": "/custom/lib"})
         parts = env["LD_LIBRARY_PATH"].split(":")
         self.assertEqual(parts[0], "/custom/lib")
         self.assertEqual(len(parts), len(set(parts)))
