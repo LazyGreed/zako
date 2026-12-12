@@ -175,6 +175,7 @@ class DFlash2Layer(nn.Module):
         ctx_v: torch.Tensor,
         anchor_pos: torch.Tensor,
         next_norm: torch.Tensor,
+        ctx_offset: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         N, B, _ = x.shape
         device = x.device
@@ -204,7 +205,7 @@ class DFlash2Layer(nn.Module):
 
         scale = 1.0 / math.sqrt(DF_HEAD_DIM)
         scores_ctx = torch.einsum("nhbd,hcd->nhbc", q_h.float(), ctx_k_h.float()) * scale
-        c_idx = torch.arange(C, device=device, dtype=torch.long).view(1, 1, 1, C)
+        c_idx = (ctx_offset + torch.arange(C, device=device, dtype=torch.long)).view(1, 1, 1, C)
         a_pos = anchor_pos.view(N, 1, 1, 1)
         b_idx = torch.arange(B, device=device, dtype=torch.long).view(1, 1, B, 1)
         win_lo = a_pos + b_idx - (DF_SLIDING_WIN - 1)
@@ -269,13 +270,14 @@ class DFlash2Model(nn.Module):
         anchor_embs: torch.Tensor,
         mask_emb: torch.Tensor,
         anchor_pos: torch.Tensor,
+        ctx_offset: int = 0,
     ) -> torch.Tensor:
         C = taps.shape[0]
         N = anchor_embs.shape[0]
         device = taps.device
 
         ctx_h = plain_rmsnorm(self.fc(taps), self.hidden_norm)
-        ctx_pos = torch.arange(C, device=device, dtype=torch.long)
+        ctx_pos = ctx_offset + torch.arange(C, device=device, dtype=torch.long)
 
         x = mask_emb.view(1, 1, DF_HIDDEN).expand(N, DF_BLOCK_SIZE, DF_HIDDEN).clone()
         x[:, 0, :] = anchor_embs
@@ -284,7 +286,7 @@ class DFlash2Model(nn.Module):
         for l, layer in enumerate(self.layers):
             ctx_k, ctx_v = layer.project_ctx_kv(ctx_h, ctx_pos)
             next_norm = self.layers[l + 1].in_norm if (l + 1 < DF_NUM_LAYERS) else self.norm
-            x, xn = layer.forward_blocks(x, xn, ctx_k, ctx_v, anchor_pos, next_norm)
+            x, xn = layer.forward_blocks(x, xn, ctx_k, ctx_v, anchor_pos, next_norm, ctx_offset=ctx_offset)
 
         return xn[:, 1:, :]
 

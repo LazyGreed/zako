@@ -31,7 +31,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dflash2_model import DF_BLOCK_SIZE, DF_HIDDEN, DF_MASK_TOKEN_ID, DFlash2Model
+from dflash2_model import DF_BLOCK_SIZE, DF_HIDDEN, DF_MASK_TOKEN_ID, DF_SLIDING_WIN, DFlash2Model
 
 VOCAB_SIZE = 248320
 
@@ -51,9 +51,10 @@ class TrajectoryIndex:
     n_taps_rows: int                      # C = sum of n_tok across chunks
     tap_dim: int                          # 10240
     taps_chunks: List[Tuple[int, int]]    # list of (file_byte_offset, n_tok)
+    file_idx: int = 0
 
 
-def index_dftr_trajectories(path: str | Path, min_gen_tokens: int = 16) -> List[TrajectoryIndex]:
+def index_dftr_trajectories(path: str | Path, min_gen_tokens: int = 16, file_idx: int = 0) -> List[TrajectoryIndex]:
     trajs: List[TrajectoryIndex] = []
     cur_toks: List[np.ndarray] = []
     cur_chunks: List[Tuple[int, int]] = []
@@ -97,6 +98,7 @@ def index_dftr_trajectories(path: str | Path, min_gen_tokens: int = 16) -> List[
                             n_taps_rows=n_taps_rows,
                             tap_dim=tap_dim,
                             taps_chunks=cur_chunks,
+                            file_idx=file_idx,
                         ))
                 in_seq = False
             else:
@@ -104,15 +106,27 @@ def index_dftr_trajectories(path: str | Path, min_gen_tokens: int = 16) -> List[
     return trajs
 
 
-def read_taps_u16(fh: BinaryIO, traj: TrajectoryIndex) -> np.ndarray:
-    out = np.empty((traj.n_taps_rows, traj.tap_dim), dtype=np.uint16)
-    row = 0
+def read_taps_u16(fh: BinaryIO, traj: TrajectoryIndex, row_start: int = 0, row_end: int | None = None) -> np.ndarray:
+    if row_end is None or row_end > traj.n_taps_rows:
+        row_end = traj.n_taps_rows
+    row_start = max(0, row_start)
+    need = max(0, row_end - row_start)
+    out = np.empty((need, traj.tap_dim), dtype=np.uint16)
     row_bytes = traj.tap_dim * 2
+    cur = 0
+    dst = 0
     for off, n_tok in traj.taps_chunks:
-        fh.seek(off)
-        buf = fh.read(n_tok * row_bytes)
-        out[row : row + n_tok] = np.frombuffer(buf, dtype=np.uint16).reshape(n_tok, traj.tap_dim)
-        row += n_tok
+        c0 = cur
+        c1 = cur + n_tok
+        cur = c1
+        ov0 = max(c0, row_start)
+        ov1 = min(c1, row_end)
+        if ov1 > ov0:
+            take = ov1 - ov0
+            fh.seek(off + (ov0 - c0) * row_bytes)
+            buf = fh.read(take * row_bytes)
+            out[dst : dst + take] = np.frombuffer(buf, dtype=np.uint16).reshape(take, traj.tap_dim)
+            dst += take
     return out
 
 
@@ -224,7 +238,7 @@ def compute_block_loss_and_metrics(
 def evaluate(
     model: DFlash2Model,
     trajs: List[TrajectoryIndex],
-    dftr_fh: BinaryIO,
+    dftr_fhs: List[BinaryIO] | BinaryIO,
     embed_mm: np.memmap,
     lm_head: torch.Tensor,
     mask_emb: torch.Tensor,
@@ -234,6 +248,7 @@ def evaluate(
 ) -> Dict[str, float]:
     model.eval()
     rng = random.Random(12345)
+    fhs = dftr_fhs if isinstance(dftr_fhs, list) else [dftr_fhs]
     tot_loss = 0.0
     tot_acc = 0.0
     tot_blocks = 0
@@ -243,7 +258,9 @@ def evaluate(
         anchors = sample_anchors(traj, max_blocks_per_traj, rng, train=False)
         if not anchors:
             continue
-        taps_np = read_taps_u16(dftr_fh, traj)
+        ctx_lo = max(0, min(anchors) - DF_SLIDING_WIN)
+        ctx_hi = min(traj.n_taps_rows, max(anchors))
+        taps_np = read_taps_u16(fhs[traj.file_idx], traj, row_start=ctx_lo, row_end=ctx_hi)
         taps = torch.from_numpy(taps_np).view(torch.bfloat16).to(device, non_blocking=True)
         anc_toks = traj.tokens[anchors]
         anc_embs = torch.from_numpy(np.array(embed_mm[anc_toks], copy=True)).view(torch.bfloat16).to(device)
@@ -253,7 +270,7 @@ def evaluate(
             device=device,
             dtype=torch.long,
         )
-        hidden = model.forward_trajectory(taps, anc_embs, mask_emb, anc_pos)
+        hidden = model.forward_trajectory(taps, anc_embs, mask_emb, anc_pos, ctx_offset=ctx_lo)
         _, m = compute_block_loss_and_metrics(hidden, targets, lm_head, slot_weights, survival_mix=0.5, chunk_n=8)
         nb = m["n_blocks"]
         tot_loss += m["loss"] * nb
@@ -291,6 +308,8 @@ def main():
     ap = argparse.ArgumentParser(description="Train M4 Coding-Specialized DFlash2 Drafter (scaled).")
     ap.add_argument("--base-q4iq", default="models/DFlash2/dflash2_q4.q4iq")
     ap.add_argument("--dftr", default="/tmp/m4_coding_scaled.dftr")
+    ap.add_argument("--data", action="append", default=None, help="One or more .dftr files (overrides --dftr)")
+    ap.add_argument("--supp-repeat", type=int, default=4, help="Upsample factor for supplemental (non-primary) .dftr files")
     ap.add_argument("--io-dir", default="/tmp/m4_target_io")
     ap.add_argument("--out-ckpt", default="/tmp/m4_drafter_v2_best.pt")
     ap.add_argument("--metrics-json", default="/tmp/m4_train_v2_metrics.json")
@@ -325,15 +344,30 @@ def main():
     assert device.type == "cuda", "CUDA GPU required for M4 DFlash2 training"
 
     t_start = time.time()
-    print(f"[train] Indexing trajectories from {args.dftr}...", flush=True)
-    trajs = index_dftr_trajectories(args.dftr)
-    assert len(trajs) >= 4, f"Need at least 4 trajectories, found {len(trajs)}"
-    total_toks = sum(t.n_taps_rows for t in trajs)
+    data_paths: List[str] = []
+    if args.data:
+        for item in args.data:
+            data_paths.extend([p.strip() for p in item.split(",") if p.strip()])
+    else:
+        data_paths = [args.dftr]
+    print(f"[train] Indexing trajectories from {data_paths}...", flush=True)
     rng = random.Random(args.seed)
-    rng.shuffle(trajs)
-    n_val = max(2, min(40, int(round(len(trajs) * args.val_frac))))
-    val_trajs = trajs[:n_val]
-    train_trajs = trajs[n_val:]
+    trajs: List[TrajectoryIndex] = []
+    train_trajs: List[TrajectoryIndex] = []
+    val_trajs: List[TrajectoryIndex] = []
+    for fidx, dp in enumerate(data_paths):
+        sub = index_dftr_trajectories(dp, file_idx=fidx)
+        assert len(sub) >= 2, f"Need at least 2 trajectories in {dp}, found {len(sub)}"
+        rng.shuffle(sub)
+        nv = max(2, min(32, int(round(len(sub) * args.val_frac))))
+        val_trajs.extend(sub[:nv])
+        tr_sub = sub[nv:]
+        rep = 1 if fidx == 0 else max(1, args.supp_repeat)
+        for _ in range(rep):
+            train_trajs.extend(tr_sub)
+        trajs.extend(sub)
+        print(f"  [src {fidx}] {dp}: total={len(sub)} train={len(tr_sub)}x{rep} val={nv} toks={sum(t.n_taps_rows for t in sub):,}", flush=True)
+    total_toks = sum(t.n_taps_rows for t in trajs)
     print(
         f"[train] Indexed {len(trajs)} trajectories ({total_toks:,} tokens): "
         f"train={len(train_trajs)}, val={len(val_trajs)} | RSS={get_rss_mib():.1f} MiB",
@@ -369,10 +403,10 @@ def main():
 
     slot_weights = torch.tensor([args.gamma ** k for k in range(7)], device=device, dtype=torch.float32)
 
-    dftr_fh = open(args.dftr, "rb")
+    dftr_fhs = [open(dp, "rb") for dp in data_paths]
     try:
         base_val = evaluate(
-            model, val_trajs, dftr_fh, embed_mm, lm_head, mask_emb, slot_weights, device,
+            model, val_trajs, dftr_fhs, embed_mm, lm_head, mask_emb, slot_weights, device,
             max_blocks_per_traj=args.eval_blocks,
         )
         print(
@@ -411,7 +445,9 @@ def main():
                 anchors = sample_anchors(traj, args.blocks_per_traj, rng, train=True)
                 if not anchors:
                     continue
-                taps_np = read_taps_u16(dftr_fh, traj)
+                ctx_lo = max(0, min(anchors) - DF_SLIDING_WIN)
+                ctx_hi = min(traj.n_taps_rows, max(anchors))
+                taps_np = read_taps_u16(dftr_fhs[traj.file_idx], traj, row_start=ctx_lo, row_end=ctx_hi)
                 taps = torch.from_numpy(taps_np).view(torch.bfloat16).to(device, non_blocking=True)
                 anc_toks = traj.tokens[anchors]
                 anc_embs = torch.from_numpy(np.array(embed_mm[anc_toks], copy=True)).view(torch.bfloat16).to(device)
@@ -422,7 +458,7 @@ def main():
                     dtype=torch.long,
                 )
 
-                hidden = model.forward_trajectory(taps, anc_embs, mask_emb, anc_pos)
+                hidden = model.forward_trajectory(taps, anc_embs, mask_emb, anc_pos, ctx_offset=ctx_lo)
                 loss, m = compute_block_loss_and_metrics(
                     hidden, targets, lm_head, slot_weights, survival_mix=args.survival_mix, chunk_n=args.chunk_n
                 )
@@ -446,7 +482,7 @@ def main():
                     peak_nvml = max(peak_nvml, get_nvml_mib())
 
             val_m = evaluate(
-                model, val_trajs, dftr_fh, embed_mm, lm_head, mask_emb, slot_weights, device,
+                model, val_trajs, dftr_fhs, embed_mm, lm_head, mask_emb, slot_weights, device,
                 max_blocks_per_traj=args.eval_blocks,
             )
             peak_vram = torch.cuda.max_memory_allocated() / 1048576.0
@@ -477,7 +513,8 @@ def main():
                 torch.save({"state_dict": state, "epoch": ep, "val_metrics": val_m, "args": vars(args)}, args.out_ckpt)
                 print(f"  -> Saved checkpoint to {args.out_ckpt} (val_E[acc]={val_m['val_mean_accept']:.3f})", flush=True)
     finally:
-        dftr_fh.close()
+        for fh in dftr_fhs:
+            fh.close()
 
     summary = {
         "n_trajs": len(trajs),
