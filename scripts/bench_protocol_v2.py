@@ -381,22 +381,319 @@ def _check_budget_entry(
                 )
 
 
+def _load_build_manifest_module():
+    import importlib.util
+
+    bm_path = Path(__file__).resolve().parent / "build_manifest.py"
+    if not bm_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("zako_build_manifest", bm_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def collect_release_manifest(
+    profile: Optional[str] = None,
+    repo_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Collect deterministic build_manifest.py metadata and attach normalized
+    top-level convenience fields (git_sha, dirty, cxx_version, nvcc_version,
+    binaries_sha256) for release certificates.
+    """
+    root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
+    bm = _load_build_manifest_module()
+    if bm is not None and hasattr(bm, "build_manifest"):
+        raw = bm.build_manifest(root, profile_override=profile)
+    else:
+        raw = {
+            "active_caps": {},
+            "binaries": {},
+            "git": {"branch": "unknown", "dirty": False, "sha": "unknown", "short_sha": "unknown"},
+            "host": {},
+            "release_track": "v0.1.0-dev",
+            "schema_version": "1.0",
+            "toolchain": {"cxx": "g++", "cxx_version": None, "nvcc": "nvcc", "nvcc_version": None},
+        }
+    return _normalize_manifest(raw)
+
+
+def _normalize_manifest(raw: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(raw)
+    git_obj = raw.get("git") if isinstance(raw.get("git"), dict) else {}
+    tc_obj = raw.get("toolchain") if isinstance(raw.get("toolchain"), dict) else {}
+    bins_obj = raw.get("binaries") if isinstance(raw.get("binaries"), dict) else {}
+
+    out.setdefault("git_sha", git_obj.get("sha", "unknown"))
+    out.setdefault("dirty", bool(git_obj.get("dirty", False)))
+    out.setdefault("cxx_version", tc_obj.get("cxx_version"))
+    out.setdefault("nvcc_version", tc_obj.get("nvcc_version"))
+    if "binaries_sha256" not in out:
+        out["binaries_sha256"] = {
+            name: (meta.get("sha256") if isinstance(meta, dict) else None)
+            for name, meta in bins_obj.items()
+        }
+    return out
+
+
+def _load_gate_json(path_str: str, *, allow_jsonl: bool = False) -> Dict[str, Any]:
+    path = Path(path_str)
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        if not allow_jsonl:
+            raise
+    if allow_jsonl:
+        records = [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+        total = len(records)
+        passed_count = sum(1 for r in records if isinstance(r, dict) and r.get("passed") is True)
+        pass_at_1 = (passed_count / total) if total > 0 else 0.0
+        return {
+            "source_format": "jsonl",
+            "total": total,
+            "passed_count": passed_count,
+            "pass_at_1": round(pass_at_1, 4),
+            "passed": total > 0 and passed_count > 0,
+        }
+    raise ValueError(f"Expected JSON object in {path_str}")
+
+
+def _check_full_256k_gate(
+    data: Any,
+    budget: HardwareBudget,
+    failures: List[str],
+    min_ctx_tokens: int = 245000,
+    min_gen_tokens: int = 32768,
+) -> bool:
+    before = len(failures)
+    if not isinstance(data, dict):
+        failures.append("full_256k: missing or malformed")
+        return False
+
+    if data.get("all_passed") is not True and data.get("passed") is not True:
+        failures.append("full_256k: all_passed flag is not True")
+
+    needle = data.get("needle_256k")
+    if not isinstance(needle, dict):
+        failures.append("full_256k: missing needle_256k block")
+    else:
+        if needle.get("passed") is not True:
+            failures.append("full_256k.needle_256k: passed is not True")
+        if needle.get("exact_match") is not True:
+            failures.append("full_256k.needle_256k: exact_match is not True")
+        prompt_len = int(needle.get("prompt_len") or 0)
+        if prompt_len < min_ctx_tokens:
+            failures.append(f"full_256k.needle_256k: prompt_len={prompt_len} < {min_ctx_tokens}")
+        if needle.get("ram_cap_pass") is False:
+            failures.append("full_256k.needle_256k: ram_cap_pass failed")
+        if needle.get("vram_cap_pass") is False:
+            failures.append("full_256k.needle_256k: vram_cap_pass failed")
+        peak_ram = needle.get("peak_ram_mib")
+        if peak_ram is None or float(peak_ram) <= 0.0:
+            failures.append("full_256k.needle_256k: missing or zero peak_ram_mib")
+        elif float(peak_ram) > budget.ram_cap_mib:
+            failures.append(
+                f"full_256k.needle_256k: peak_ram_mib={float(peak_ram):.1f} > {budget.ram_cap_mib:.1f} cap ({budget.name})"
+            )
+        peak_vram = needle.get("peak_vram_mib")
+        if peak_vram is None or float(peak_vram) <= 0.0:
+            failures.append("full_256k.needle_256k: missing or zero peak_vram_mib")
+        elif budget.vram_cap_mib is not None and float(peak_vram) > budget.vram_cap_mib:
+            failures.append(
+                f"full_256k.needle_256k: peak_vram_mib={float(peak_vram):.1f} > {budget.vram_cap_mib:.1f} cap ({budget.name})"
+            )
+
+    gen32 = data.get("gen_32k")
+    if not isinstance(gen32, dict):
+        failures.append("full_256k: missing gen_32k block")
+    else:
+        if gen32.get("passed") is not True:
+            failures.append("full_256k.gen_32k: passed is not True")
+        actual_gen = int(gen32.get("actual_gen_len") or 0)
+        if actual_gen < min_gen_tokens:
+            failures.append(f"full_256k.gen_32k: actual_gen_len={actual_gen} < {min_gen_tokens}")
+        if int(gen32.get("invalid_token_count") or 0) != 0:
+            failures.append(f"full_256k.gen_32k: invalid_token_count={gen32.get('invalid_token_count')} != 0")
+        if gen32.get("has_nan_or_cuda_err") is True:
+            failures.append("full_256k.gen_32k: has_nan_or_cuda_err is True")
+        if gen32.get("ram_cap_pass") is False:
+            failures.append("full_256k.gen_32k: ram_cap_pass failed")
+        if gen32.get("vram_cap_pass") is False:
+            failures.append("full_256k.gen_32k: vram_cap_pass failed")
+        peak_ram = gen32.get("peak_ram_mib")
+        if peak_ram is None or float(peak_ram) <= 0.0:
+            failures.append("full_256k.gen_32k: missing or zero peak_ram_mib")
+        elif float(peak_ram) > budget.ram_cap_mib:
+            failures.append(
+                f"full_256k.gen_32k: peak_ram_mib={float(peak_ram):.1f} > {budget.ram_cap_mib:.1f} cap ({budget.name})"
+            )
+        peak_vram = gen32.get("peak_vram_mib")
+        if peak_vram is None or float(peak_vram) <= 0.0:
+            failures.append("full_256k.gen_32k: missing or zero peak_vram_mib")
+        elif budget.vram_cap_mib is not None and float(peak_vram) > budget.vram_cap_mib:
+            failures.append(
+                f"full_256k.gen_32k: peak_vram_mib={float(peak_vram):.1f} > {budget.vram_cap_mib:.1f} cap ({budget.name})"
+            )
+
+    return len(failures) == before
+
+
+def _check_heldout_gate(
+    data: Any,
+    failures: List[str],
+    min_pass_at_1: float = 0.5,
+) -> bool:
+    before = len(failures)
+    if not isinstance(data, dict):
+        failures.append("heldout: missing or malformed")
+        return False
+
+    if data.get("passed") is False:
+        failures.append("heldout: passed flag is False")
+
+    total = data.get("total", data.get("scored", data.get("cases")))
+    if total is not None and int(total) <= 0:
+        failures.append(f"heldout: zero evaluated problems (total={total})")
+
+    score = data.get("pass_at_1", data.get("accuracy"))
+    if score is not None:
+        if float(score) < min_pass_at_1:
+            failures.append(f"heldout: pass@1={float(score):.4f} < {min_pass_at_1:.4f} floor")
+    elif data.get("passed") is not True:
+        failures.append("heldout: missing passed=True and missing pass_at_1/accuracy")
+
+    if data.get("passed") is None and score is not None and total is None:
+        failures.append("heldout: missing problem count (total/scored)")
+
+    return len(failures) == before
+
+
+def _check_quality_gate(
+    data: Any,
+    failures: List[str],
+    min_pass_at_1: float = 0.7,
+) -> bool:
+    before = len(failures)
+    if not isinstance(data, dict):
+        failures.append("quality: missing or malformed")
+        return False
+
+    if data.get("passed") is False:
+        failures.append("quality: passed flag is False")
+
+    summary = data.get("summary")
+    if isinstance(summary, dict):
+        scored = int(summary.get("scored") or 0)
+        if scored <= 0:
+            failures.append(f"quality: summary.scored={scored} <= 0")
+        acc = summary.get("accuracy")
+        if acc is None:
+            acc = summary.get("pass_at_1")
+        if acc is None:
+            failures.append("quality: summary missing accuracy/pass_at_1")
+        elif float(acc) < min_pass_at_1:
+            failures.append(f"quality: accuracy={float(acc):.4f} < {min_pass_at_1:.4f} floor")
+    else:
+        if data.get("passed") is not True:
+            failures.append("quality: passed is not True")
+        scored = data.get("scored", data.get("total"))
+        if scored is not None and int(scored) <= 0:
+            failures.append(f"quality: scored={scored} <= 0")
+        acc = data.get("pass_at_1", data.get("accuracy"))
+        if acc is not None and float(acc) < min_pass_at_1:
+            failures.append(f"quality: pass@1={float(acc):.4f} < {min_pass_at_1:.4f} floor")
+
+    return len(failures) == before
+
+
+def _check_soak_gate(data: Any, failures: List[str]) -> bool:
+    before = len(failures)
+    if not isinstance(data, dict):
+        failures.append("soak: missing or malformed")
+        return False
+
+    if data.get("passed") is not True:
+        failures.append("soak: passed flag is not True")
+
+    counts = data.get("counts")
+    if isinstance(counts, dict):
+        if int(counts.get("total_requests") or 0) <= 0:
+            failures.append("soak: total_requests <= 0")
+        if int(counts.get("unexpected_errors") or 0) != 0:
+            failures.append(f"soak: unexpected_errors={counts.get('unexpected_errors')} != 0")
+        if "expected_cancels" in counts and "observed_cancels" in counts:
+            if int(counts["observed_cancels"]) != int(counts["expected_cancels"]):
+                failures.append(
+                    f"soak: cancel mismatch observed={counts['observed_cancels']} != expected={counts['expected_cancels']}"
+                )
+
+    health = data.get("health")
+    if isinstance(health, dict):
+        active_end = health.get("requests_active_end")
+        if active_end is None and isinstance(health.get("final"), dict):
+            active_end = health["final"].get("requests_active")
+        if active_end is not None and int(active_end) != 0:
+            failures.append(f"soak: stuck slots at end (requests_active={active_end})")
+        restarts = health.get("engine_restarts")
+        if restarts is not None and int(restarts) != 0:
+            failures.append(f"soak: engine_restarts={restarts} != 0")
+        drift = health.get("rss_drift_mib")
+        max_drift = health.get("max_rss_drift_mib")
+        if drift is not None and max_drift is not None and float(drift) > float(max_drift):
+            failures.append(f"soak: rss_drift_mib={float(drift):.3f} > max_rss_drift_mib={float(max_drift):.3f}")
+
+    return len(failures) == before
+
+
 def evaluate_release_gate(
     results: Dict[str, Any],
     profile: Optional[str] = None,
     require_parity: bool = True,
     require_distribution_eq: bool = False,
+    require_v010_gates: bool = False,
+    full_256k: Optional[Dict[str, Any]] = None,
+    heldout: Optional[Dict[str, Any]] = None,
+    quality: Optional[Dict[str, Any]] = None,
+    soak: Optional[Dict[str, Any]] = None,
+    manifest: Optional[Dict[str, Any]] = None,
+    repo_root: Optional[Path] = None,
+    min_heldout_pass_at_1: float = 0.5,
+    min_quality_pass_at_1: float = 0.7,
 ) -> Dict[str, Any]:
     """
     Fail-closed release gate validator for Zako benchmark & correctness runs.
+    Automatically embeds deterministic build_manifest.py metadata into every
+    generated release certificate.
     """
     prof_name = profile or results.get("profile") or "rtx5070ti"
     budget = get_budget(prof_name)
     failures: List[str] = []
 
+    eff_require_parity = bool(require_parity or require_v010_gates)
+    eff_require_dist_eq = bool(require_distribution_eq or require_v010_gates)
+
+    # 0. Build manifest embedding
+    raw_manifest = manifest if manifest is not None else results.get("manifest")
+    if isinstance(raw_manifest, dict):
+        cert_manifest = _normalize_manifest(raw_manifest)
+    else:
+        cert_manifest = collect_release_manifest(profile=budget.name, repo_root=repo_root)
+
+    manifest_ok = bool(cert_manifest.get("git_sha") and cert_manifest.get("git_sha") != "unknown")
+    if require_v010_gates and not manifest_ok:
+        failures.append("manifest: missing valid git_sha")
+
     # 1. Greedy parity gate
     gp = results.get("greedy_parity")
-    if require_parity:
+    if eff_require_parity:
         if not isinstance(gp, dict) or gp.get("passed") is not True:
             failures.append("greedy_parity: missing or failed")
     elif isinstance(gp, dict) and gp.get("passed") is False:
@@ -413,7 +710,7 @@ def evaluate_release_gate(
 
     # 3. Speculative sampling distribution equivalence gate
     sd = results.get("spec_distribution")
-    if require_distribution_eq:
+    if eff_require_dist_eq:
         if not isinstance(sd, dict) or sd.get("passed") is not True:
             failures.append("spec_distribution: missing or failed")
     elif isinstance(sd, dict) and sd.get("passed") is False:
@@ -457,12 +754,43 @@ def evaluate_release_gate(
         if isinstance(tel, dict):
             _check_budget_entry("harness_256k", tel, budget, failures)
 
-    return {
+    # 7. v0.1.0 release gates (actual 250K/32K, held-out coding, quality pass@1, prolonged soak)
+    f256_data = full_256k if full_256k is not None else results.get("full_256k")
+    heldout_data = heldout if heldout is not None else results.get("heldout")
+    quality_data = quality if quality is not None else results.get("quality")
+    soak_data = soak if soak is not None else results.get("soak")
+
+    v010_status: Dict[str, Optional[bool]] = {
+        "full_256k": None,
+        "heldout": None,
+        "quality": None,
+        "soak": None,
+        "spec_distribution": (isinstance(sd, dict) and sd.get("passed") is True) if (sd is not None or eff_require_dist_eq) else None,
+        "manifest": manifest_ok,
+    }
+
+    if f256_data is not None or require_v010_gates:
+        v010_status["full_256k"] = _check_full_256k_gate(f256_data, budget, failures)
+    if heldout_data is not None or require_v010_gates:
+        v010_status["heldout"] = _check_heldout_gate(heldout_data, failures, min_pass_at_1=min_heldout_pass_at_1)
+    if quality_data is not None or require_v010_gates:
+        v010_status["quality"] = _check_quality_gate(quality_data, failures, min_pass_at_1=min_quality_pass_at_1)
+    if soak_data is not None or require_v010_gates:
+        v010_status["soak"] = _check_soak_gate(soak_data, failures)
+
+    cert: Dict[str, Any] = {
         "passed": len(failures) == 0,
         "profile": budget.name,
         "budget": asdict(budget),
+        "manifest": cert_manifest,
         "failures": failures,
     }
+    if require_v010_gates or any(x is not None for x in (f256_data, heldout_data, quality_data, soak_data)):
+        cert["v010_gates"] = {
+            "required": bool(require_v010_gates),
+            "gates": v010_status,
+        }
+    return cert
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -471,16 +799,41 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--profile", default=None, help="Hardware budget profile (rtx5070ti | rtx3050)")
     parser.add_argument("--no-require-parity", action="store_true", help="Do not require greedy_parity block")
     parser.add_argument("--require-dist-eq", action="store_true", help="Require spec_distribution equivalence block")
+    parser.add_argument("--full-256k-json", default=None, help="Path to bench_256k_full.py JSON report")
+    parser.add_argument("--heldout-json", default=None, help="Path to held-out coding eval JSON or JSONL report")
+    parser.add_argument("--quality-json", default=None, help="Path to quality_check.py JSON report")
+    parser.add_argument("--soak-json", default=None, help="Path to soak_serve.py JSON report")
+    parser.add_argument(
+        "--require-v010-gates",
+        action="store_true",
+        help="Fail-closed: require full 250K/32K, held-out coding, quality pass@1, soak, dist-eq, caps, and manifest",
+    )
+    parser.add_argument("--out", default=None, help="Optional path to write generated JSON certificate")
     args = parser.parse_args(argv)
 
     data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    full_256k = _load_gate_json(args.full_256k_json) if args.full_256k_json else None
+    heldout = _load_gate_json(args.heldout_json, allow_jsonl=True) if args.heldout_json else None
+    quality = _load_gate_json(args.quality_json) if args.quality_json else None
+    soak = _load_gate_json(args.soak_json) if args.soak_json else None
+
     gate = evaluate_release_gate(
         data,
         profile=args.profile,
         require_parity=not args.no_require_parity,
         require_distribution_eq=args.require_dist_eq,
+        require_v010_gates=args.require_v010_gates,
+        full_256k=full_256k,
+        heldout=heldout,
+        quality=quality,
+        soak=soak,
     )
-    print(json.dumps(gate, indent=2))
+    rendered = json.dumps(gate, indent=2)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
     return 0 if gate["passed"] else 1
 
 
