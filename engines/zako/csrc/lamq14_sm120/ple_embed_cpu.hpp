@@ -287,7 +287,7 @@ class FlashPLENgramCPU {
             }
         }
 
-        void run(const FlashPLENgramCPU* self, const PLEMissJob* jarr, int nj) {
+        void start(const FlashPLENgramCPU* self, const PLEMissJob* jarr, int nj) {
             ensure_init(8);
             owner = self;
             jobs = jarr;
@@ -299,8 +299,28 @@ class FlashPLENgramCPU {
                 ++epoch;
             }
             cv_start.notify_all();
+        }
+
+        void help_and_wait() {
+            const FlashPLENgramCPU* self = owner;
+            const PLEMissJob* jarr = jobs;
+            int nj = n_jobs;
+            if (next_idx.load(std::memory_order_relaxed) < nj) {
+                std::vector<uint8_t> raw_buf(256);
+                std::vector<float> tmp(256);
+                while (true) {
+                    int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= nj) break;
+                    self->decode_single_row(jarr[idx].r_id, jarr[idx].dst, raw_buf, tmp);
+                }
+            }
             std::unique_lock<std::mutex> lk(mtx);
             cv_done.wait(lk, [&]() { return remaining == 0; });
+        }
+
+        void run(const FlashPLENgramCPU* self, const PLEMissJob* jarr, int nj) {
+            start(self, jarr, nj);
+            help_and_wait();
         }
 
         ~PLEWorkerPool() {
@@ -443,6 +463,71 @@ public:
         ple_cache_vals.assign((size_t)PLE_CACHE_SZ * dim, 0);
         bin_fd = ::open((model_dir + "/ple_ngram.bin").c_str(), O_RDONLY);
         if (bin_fd < 0) throw std::runtime_error("Cannot open ple_ngram.bin");
+        pool.ensure_init(6);
+    }
+
+    template <typename OverlapFn>
+    void lookup_bf16_overlapped(const int64_t* token_ids, int T, uint16_t* out_bf16, OverlapFn&& overlap_fn) {
+        std::vector<int64_t> hist(2 + T);
+        hist[0] = prev_ctx[0];
+        hist[1] = prev_ctx[1];
+        for (int t = 0; t < T; ++t) hist[2 + t] = token_ids[t];
+        prev_ctx[0] = hist[T];
+        prev_ctx[1] = hist[T + 1];
+
+        int S = 2 + T;
+        std::vector<int64_t> prev_eos(S, -1);
+        int64_t last_eos = -1;
+        for (int p = 0; p < S; ++p) {
+            prev_eos[p] = last_eos;
+            if (hist[p] == eos_id) last_eos = p;
+        }
+
+        std::vector<PLEMissJob> misses;
+        misses.reserve((size_t)T * 16);
+
+        for (int t = 0; t < T; ++t) {
+            int p = 2 + t;
+            int64_t pos_in_seg = p - (prev_eos[p] + 1);
+            int64_t s0 = hist[p];
+            int64_t s1 = (pos_in_seg >= 1 && p >= 1) ? hist[p - 1] : eos_id;
+            int64_t s2 = (pos_in_seg >= 2 && p >= 2) ? hist[p - 2] : eos_id;
+
+            int64_t m2 = (s0 * mult[0]) ^ (s1 * mult[1]);
+            int64_t m3 = m2 ^ (s2 * mult[2]);
+
+            for (int h = 0; h < 16; ++h) {
+                int64_t mixed = (h < 8) ? m2 : m3;
+                int64_t r_id = py_mod(mixed, vsizes[h]) + offsets[h];
+                uint16_t* dst = out_bf16 + ((size_t)t * 16 + h) * dim;
+                size_t cslot = (size_t)((uint64_t)r_id * 11400714819323198485ULL) & (PLE_CACHE_SZ - 1);
+                if (ple_cache_keys[cslot] == r_id) {
+                    std::memcpy(dst, ple_cache_vals.data() + cslot * dim, dim * 2);
+                } else {
+                    misses.push_back({r_id, cslot, dst});
+                }
+            }
+        }
+
+        int n_miss = (int)misses.size();
+        if (n_miss >= 4) {
+            pool.start(this, misses.data(), n_miss);
+            overlap_fn();
+            pool.help_and_wait();
+        } else {
+            overlap_fn();
+            if (n_miss > 0) {
+                std::vector<uint8_t> raw_buf(256);
+                std::vector<float> tmp(dim);
+                for (int i = 0; i < n_miss; ++i) {
+                    decode_single_row(misses[i].r_id, misses[i].dst, raw_buf, tmp);
+                }
+            }
+        }
+        for (int i = 0; i < n_miss; ++i) {
+            ple_cache_keys[misses[i].cslot] = misses[i].r_id;
+            std::memcpy(ple_cache_vals.data() + misses[i].cslot * dim, misses[i].dst, dim * 2);
+        }
     }
 
     // Exact Python/PyTorch modulo for signed int64 with positive divisor d: returns [0, d-1]

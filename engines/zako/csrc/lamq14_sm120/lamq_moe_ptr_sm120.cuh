@@ -1408,4 +1408,17 @@ __global__ void qwen4_argmax_chunk_update_kernel(
     }
 }
 
+__global__ void qwen4_scatter_logits_chunk_kernel(
+    const float* __restrict__ tile,   // [T, chunk]
+    const int* __restrict__ rows,     // [chunk]
+    float* __restrict__ logits_out,   // [T, vocab]
+    int chunk, int vocab, int T
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (i < chunk && t < T) {
+        logits_out[(int64_t)t * vocab + rows[i]] = tile[(int64_t)t * chunk + i];
+    }
+}
+
 } // namespace lamq
