@@ -866,6 +866,208 @@ class TestDflashOverridePrecedence(unittest.TestCase):
         with self.assertRaises(ValueError):
             spec_dist.resolve_dflash_path("unknown_track", cli_dflash=None, env={})
 
+
+
+class TestUnifiedRegistryServeWiring(unittest.TestCase):
+    """Focused tests for Wave 13A unified model_registry wiring in serve_zako.py."""
+
+    def _make_unified_layout(self, root: Path):
+        repo_root = root / "engines" / "zako"
+        models_dir = root / "models"
+        repo_root.mkdir(parents=True)
+        for bin_name in ("zako-lamq14", "qwen4_fast", "zako-core"):
+            (repo_root / bin_name).write_text("#!/bin/sh\n", encoding="utf-8")
+
+        # 1. Stock LAMQ14 pack
+        lamq14_dir = models_dir / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB"
+        lamq14_dir.mkdir(parents=True)
+        (lamq14_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        (lamq14_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+        # 2. Cyber-Q4_K_M core pack
+        cyber_dir = models_dir / "Qwen4-35B-A3B-Cyber-Q4_K_M"
+        cyber_dir.mkdir(parents=True)
+        (cyber_dir / "qwen4_cyber_q4km.q4iq").write_bytes(b"q4iq")
+        (cyber_dir / "Qwen4-35B-A3B-ngram-Q4_K_M.gguf").write_bytes(b"ple")
+        (cyber_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+        # 3. LAMQ-5.3 hot-expert overlay
+        lamq53_dir = models_dir / "LookAtMyQuant-5.3-13.5GB"
+        lamq53_dir.mkdir(parents=True)
+        (lamq53_dir / "lamq_experts.bin").write_bytes(b"exp")
+        (lamq53_dir / "lamq_meta.bin").write_bytes(b"meta")
+
+        # 4. Swift-Qwen4-35B-A3B packs (both core .q4iq and GGUF)
+        swift_dir = models_dir / "Swift-Qwen4-35B-A3B"
+        swift_dir.mkdir(parents=True)
+        (swift_dir / "swift_qwen4_q4km.q4iq").write_bytes(b"swift")
+        (swift_dir / "Swift-Qwen4-35B-A3B-Q4_K_M.gguf").write_bytes(b"ple")
+        (swift_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+        # 5. IQ3_XXS and NVFP4
+        iq3_dir = models_dir / "iq3_xxs"
+        iq3_dir.mkdir(parents=True)
+        (iq3_dir / "qwen4_iq.q4iq").write_bytes(b"iq3")
+        (iq3_dir / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf").write_bytes(b"ple")
+
+        nvfp4_dir = models_dir / "nvfp4"
+        nvfp4_dir.mkdir(parents=True)
+        (nvfp4_dir / "qwen4_gpu.q4b").write_bytes(b"nvfp4")
+        (nvfp4_dir / "dflash2.q4b").write_bytes(b"df4b")
+
+        # 6. Drafters: v4, v3, base dflash2_q4.q4iq
+        df_dir = models_dir / "DFlash2"
+        df_dir.mkdir(parents=True)
+        (df_dir / "dflash2_m4_coding_v4.q4iq").write_bytes(b"v4")
+        (df_dir / "dflash2_m4_coding_v3.q4iq").write_bytes(b"v3")
+        (df_dir / "dflash2_q4.q4iq").write_bytes(b"base")
+
+        return repo_root, models_dir
+
+    @staticmethod
+    def _flag(cmd, flag):
+        idx = cmd.index(flag)
+        return cmd[idx + 1]
+
+    def test_track_auto_detects_sm86_sm120a_and_gb10(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, models_dir = self._make_unified_layout(Path(td))
+
+            # sm_86 -> core (Cyber-Q4_K_M + LAMQ-5.3 hot overlay)
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 3050 Laptop GPU", 6144, 8)):
+                cmd, desc = srv.build_default_engine_cmd(
+                    repo_root=repo_root, models_dir=models_dir, track="auto",
+                    prec_flag="--fp6", max_seq=262144, kv_mode="int4",
+                    expert_profile=None, env={},
+                )
+                self.assertTrue(cmd[0].endswith("zako-core"))
+                self.assertIn("qwen4_cyber_q4km.q4iq", self._flag(cmd, "--model"))
+                self.assertIn("lamq_experts.bin", self._flag(cmd, "--lamq-experts"))
+                self.assertIn("core (", desc)
+
+            # sm_120a -> lamq14 (prefers v4 drafter)
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 5070 Ti", 16384, 12)):
+                cmd, desc = srv.build_default_engine_cmd(
+                    repo_root=repo_root, models_dir=models_dir, track="auto",
+                    prec_flag="--fp6", max_seq=262144, kv_mode="int8",
+                    expert_profile=None, env={},
+                )
+                self.assertTrue(cmd[0].endswith("zako-lamq14"))
+                self.assertIn("Qwen4-35B-A3B-LookAtMyQuant-14.7GB", self._flag(cmd, "--model-dir"))
+                self.assertTrue(self._flag(cmd, "--dflash").endswith("dflash2_m4_coding_v4.q4iq"))
+                self.assertIn("lamq14 (", desc)
+
+            # gb10 -> gb10 track
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
+                cmd, desc = srv.build_default_engine_cmd(
+                    repo_root=repo_root, models_dir=models_dir, track="auto",
+                    prec_flag="--fp6", max_seq=262144, kv_mode="int8",
+                    expert_profile=None, env={},
+                )
+                self.assertIn("gb10 (", desc)
+                self.assertIn("sm_121", desc)
+
+    def test_model_resolution_lamq14_core_swift_and_direct_path(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, models_dir = self._make_unified_layout(Path(td))
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 3050 Laptop GPU", 6144, 8)):
+                # Explicit --model lamq14 even on sm_86 selects lamq14 track & model dir
+                spec, trk, _prof, df = srv.resolve_model_selection(models_dir, model_arg="lamq14", track="auto", env={})
+                self.assertIsNotNone(spec)
+                self.assertEqual(trk, "lamq14")
+                self.assertEqual(spec.recommended_reasoning_effort, "high")
+                self.assertTrue(df.endswith("dflash2_m4_coding_v4.q4iq"))
+
+                # Explicit --model Cyber-Q4_K_M and LookAtMyQuant-5.3-13.5GB both resolve core + hot overlay
+                for alias in ("Cyber-Q4_K_M", "LookAtMyQuant-5.3-13.5GB", "core"):
+                    spec_c, trk_c, _, _ = srv.resolve_model_selection(models_dir, model_arg=alias, track="auto", env={})
+                    self.assertIsNotNone(spec_c, alias)
+                    self.assertEqual(trk_c, "core", alias)
+                    self.assertIsNotNone(spec_c.lamq_hot_dir, alias)
+
+                # Swift-Qwen4-35B-A3B defaults to xhigh reasoning effort
+                spec_sw, trk_sw, _, _ = srv.resolve_model_selection(
+                    models_dir, model_arg="Swift-Qwen4-35B-A3B", track="auto", env={}
+                )
+                self.assertIsNotNone(spec_sw)
+                self.assertEqual(spec_sw.family, "swift-qwen4-35b-a3b")
+                self.assertEqual(spec_sw.recommended_reasoning_effort, "xhigh")
+                self.assertEqual(trk_sw, "core")
+                cmd_sw, _ = srv.build_default_engine_cmd(
+                    repo_root=repo_root, models_dir=models_dir, track="auto",
+                    prec_flag="--fp6", max_seq=65536, kv_mode="int4",
+                    expert_profile=None, model="Swift-Qwen4-35B-A3B", env={},
+                )
+                self.assertIn("swift_qwen4_q4km.q4iq", self._flag(cmd_sw, "--model"))
+
+                # Direct file path works
+                direct_file = models_dir / "Swift-Qwen4-35B-A3B" / "swift_qwen4_q4km.q4iq"
+                spec_dir, trk_dir, _, _ = srv.resolve_model_selection(
+                    models_dir, model_arg=str(direct_file), track="auto", env={}
+                )
+                self.assertEqual(spec_dir.model_file, str(direct_file))
+                self.assertEqual(spec_dir.recommended_reasoning_effort, "xhigh")
+                self.assertEqual(trk_dir, "core")
+
+    def test_drafter_precedence_cli_over_env_over_registry(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, models_dir = self._make_unified_layout(Path(td))
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 5070 Ti", 16384, 12)):
+                # 1. Registry default picks v4 > v3 > dflash2_q4.q4iq
+                cmd_reg, _ = srv.build_default_engine_cmd(
+                    repo_root=repo_root, models_dir=models_dir, track="lamq14",
+                    prec_flag="--fp6", max_seq=262144, kv_mode="int8",
+                    expert_profile=None, dflash_path=None, env={},
+                )
+                self.assertTrue(self._flag(cmd_reg, "--dflash").endswith("dflash2_m4_coding_v4.q4iq"))
+
+                # 2. $DFLASH overrides registry default
+                env_df = "/tmp/env_dflash_override.q4iq"
+                cmd_env, _ = srv.build_default_engine_cmd(
+                    repo_root=repo_root, models_dir=models_dir, track="lamq14",
+                    prec_flag="--fp6", max_seq=262144, kv_mode="int8",
+                    expert_profile=None, dflash_path=None, env={"DFLASH": env_df},
+                )
+                self.assertEqual(self._flag(cmd_env, "--dflash"), env_df)
+
+                # 3. Explicit --dflash overrides $DFLASH
+                cli_df = "/tmp/cli_dflash_override.q4iq"
+                cmd_cli, _ = srv.build_default_engine_cmd(
+                    repo_root=repo_root, models_dir=models_dir, track="lamq14",
+                    prec_flag="--fp6", max_seq=262144, kv_mode="int8",
+                    expert_profile=None, dflash_path=cli_df, env={"DFLASH": env_df},
+                )
+                self.assertEqual(self._flag(cmd_cli, "--dflash"), cli_df)
+
+    def test_v1_models_enrichment_preserves_openai_compat(self):
+        httpd, ctx, t, port = _start_test_server(max_queue=4, max_seq=128)
+        try:
+            ctx.model_aliases = ["qwen4-35b-a3b", "lamq14"]
+            ctx.resolved_track = "lamq14"
+            ctx.resolved_family = "qwen4-35b-a3b"
+            ctx.resolved_weight_format = "lamq14"
+            code, _, models = _http_json(port, "GET", "/v1/models")
+            self.assertEqual(code, 200)
+            self.assertEqual(models["object"], "list")
+            self.assertEqual(len(models["data"]), 1)
+            entry = models["data"][0]
+            self.assertEqual(entry["id"], "zako-test-model")
+            self.assertEqual(entry["object"], "model")
+            self.assertEqual(entry["owned_by"], "zako")
+            self.assertEqual(entry["aliases"], ["qwen4-35b-a3b", "lamq14"])
+            self.assertEqual(entry["track"], "lamq14")
+            self.assertEqual(entry["family"], "qwen4-35b-a3b")
+            self.assertEqual(entry["weight_format"], "lamq14")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -44,6 +44,11 @@ TOK_THINK_END = 248069          # </think>
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+import model_registry as _model_registry  # noqa: E402
+
 
 def detect_nvidia_gpu() -> Tuple[str, int, int]:
     """Return (gpu_name, vram_mb, sm_major) via nvidia-smi, or ('', 0, 0) if unavailable."""
@@ -66,12 +71,396 @@ def detect_nvidia_gpu() -> Tuple[str, int, int]:
         return "", 0, 0
 
 
+def detect_nvidia_compute_cap() -> Tuple[int, int]:
+    """Return (cc_major, cc_minor) via nvidia-smi, or (0, 0) if unavailable."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=compute_cap",
+                "--format=csv,noheader",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip().splitlines()[0].strip()
+        parts = out.split(".")
+        return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+    except Exception:
+        return 0, 0
+
+
+def detect_gpu_profile(
+    gpu_info: Optional[Tuple[str, int, int]] = None,
+    compute_cap: Optional[Tuple[int, int]] = None,
+) -> str:
+    """Detect canonical GPU profile: 'sm_86', 'sm_120a', 'gb10', or 'auto'."""
+    gpu_name, _vram_mb, cc_major = detect_nvidia_gpu() if gpu_info is None else gpu_info
+    name_low = (gpu_name or "").strip().lower()
+    if any(tok in name_low for tok in ("gb10", "dgx spark", "spark", "grace blackwell", "sm_121", "sm121")):
+        return "gb10"
+    if compute_cap is not None and compute_cap == (12, 1):
+        return "gb10"
+    if cc_major >= 12:
+        if compute_cap is None and not name_low:
+            cc_det = detect_nvidia_compute_cap()
+            if cc_det == (12, 1):
+                return "gb10"
+        return "sm_120a"
+    if cc_major > 0:
+        return "sm_86"
+    return "auto"
+
+
+def track_for_gpu_profile(gpu_profile: str) -> str:
+    """Map canonical GPU profile to default backend track (sm_86->core, sm_120a->lamq14, gb10->gb10)."""
+    prof = _model_registry.normalize_gpu_profile(gpu_profile)
+    if prof == "gb10":
+        return "gb10"
+    if prof == "sm_120a":
+        return "lamq14"
+    return "core"
+
+
 def _exe(path: Path) -> Path:
     if os.name == "nt":
         win_p = path.with_suffix(".exe")
         if win_p.exists():
             return win_p
     return path
+
+
+def _resolve_env_dflash(env: Optional[Dict[str, str]] = None) -> str:
+    env_map = os.environ if env is None else env
+    for key in ("DFLASH", "ZAKO_DFLASH"):
+        val = env_map.get(key, "")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_registry.ModelSpec]:
+    """Build a ModelSpec from a direct file or directory path."""
+    name = path.name
+    low = name.lower()
+    is_swift = _model_registry._is_swift_name(name) or _model_registry._is_swift_name(path.parent.name)
+    family = _model_registry.FAMILY_SWIFT if is_swift else _model_registry.FAMILY_QWEN4
+    effort = (
+        _model_registry.REASONING_EFFORT_SWIFT
+        if is_swift
+        else _model_registry.REASONING_EFFORT_STOCK
+    )
+    lamq_hot = _model_registry._find_lamq_hot_dir(models_dir)
+    lamq_hot_str = str(lamq_hot) if lamq_hot is not None else None
+
+    if path.is_dir():
+        if _model_registry._is_lamq14_dir(path) or ("lamq14" in low or ("lookatmyquant" in low and "14" in low)):
+            return _model_registry.ModelSpec(
+                model_id="swift-qwen4-35b-a3b-lamq14" if is_swift else "qwen4-35b-a3b-lamq14",
+                family=family,
+                weight_format="lamq14",
+                recommended_track="lamq14",
+                model_dir=str(path),
+                tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
+                recommended_reasoning_effort=effort,
+            )
+        q4iq_files = _model_registry._find_non_dflash_files(path, ".q4iq")
+        gguf_files = _model_registry._find_non_dflash_files(path, ".gguf")
+        q4b_files = _model_registry._find_non_dflash_files(path, ".q4b")
+        if "nvfp4" in low and q4b_files:
+            return _model_registry.ModelSpec(
+                model_id="qwen4-35b-a3b-nvfp4",
+                family=family,
+                weight_format="nvfp4",
+                recommended_track="nvfp4",
+                model_dir=str(path),
+                model_file=str(q4b_files[0]),
+                tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
+                recommended_reasoning_effort=effort,
+            )
+        if ("iq3_xxs" in low or "iq3-xxs" in low) and q4iq_files:
+            return _model_registry.ModelSpec(
+                model_id="qwen4-35b-a3b-iq3-xxs",
+                family=family,
+                weight_format="iq3_xxs",
+                recommended_track="iq3_xxs",
+                model_dir=str(path),
+                model_file=str(q4iq_files[0]),
+                ple_gguf=_model_registry._pick_ple_gguf(gguf_files),
+                tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
+                recommended_reasoning_effort=effort,
+            )
+        if q4iq_files:
+            mid = "swift-qwen4-35b-a3b-q4iq" if is_swift else (
+                "qwen4-35b-a3b-cyber-q4km" if ("cyber" in low or "q4_k_m" in low or "q4km" in low) else "qwen4-35b-a3b-core"
+            )
+            return _model_registry.ModelSpec(
+                model_id=mid,
+                family=family,
+                weight_format="q4iq_core",
+                recommended_track="core",
+                model_dir=str(path),
+                model_file=str(q4iq_files[0]),
+                ple_gguf=_model_registry._pick_ple_gguf(gguf_files),
+                lamq_hot_dir=None if is_swift else lamq_hot_str,
+                tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
+                recommended_reasoning_effort=effort,
+            )
+        if gguf_files:
+            mid = _model_registry._classify_swift_gguf_id(f"{name} {gguf_files[0].name}") if is_swift else "qwen4-35b-a3b-gguf"
+            return _model_registry.ModelSpec(
+                model_id=mid,
+                family=family,
+                weight_format="gguf",
+                recommended_track="core",
+                model_dir=str(path),
+                model_file=str(gguf_files[0]),
+                ple_gguf=str(gguf_files[0]),
+                tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
+                recommended_reasoning_effort=effort,
+            )
+        return None
+
+    ext = path.suffix.lower()
+    if ext == ".q4b":
+        return _model_registry.ModelSpec(
+            model_id="qwen4-35b-a3b-nvfp4",
+            family=family,
+            weight_format="nvfp4",
+            recommended_track="nvfp4",
+            model_dir=str(path.parent),
+            model_file=str(path),
+            tokenizer_dir=_model_registry._find_tokenizer_dir(path.parent, models_dir, family),
+            recommended_reasoning_effort=effort,
+        )
+    if ext == ".gguf":
+        mid = _model_registry._classify_swift_gguf_id(name) if is_swift else "qwen4-35b-a3b-gguf"
+        return _model_registry.ModelSpec(
+            model_id=mid,
+            family=family,
+            weight_format="gguf",
+            recommended_track="core",
+            model_dir=str(path.parent),
+            model_file=str(path),
+            ple_gguf=str(path),
+            tokenizer_dir=_model_registry._find_tokenizer_dir(path.parent, models_dir, family),
+            recommended_reasoning_effort=effort,
+        )
+    if ext == ".q4iq":
+        is_iq3 = "iq3_xxs" in low or "iq3-xxs" in low or "iq3_xxs" in path.parent.name.lower()
+        gguf_files = _model_registry._find_non_dflash_files(path.parent, ".gguf") if path.parent.is_dir() else []
+        if is_iq3:
+            return _model_registry.ModelSpec(
+                model_id="qwen4-35b-a3b-iq3-xxs",
+                family=family,
+                weight_format="iq3_xxs",
+                recommended_track="iq3_xxs",
+                model_dir=str(path.parent),
+                model_file=str(path),
+                ple_gguf=_model_registry._pick_ple_gguf(gguf_files),
+                tokenizer_dir=_model_registry._find_tokenizer_dir(path.parent, models_dir, family),
+                recommended_reasoning_effort=effort,
+            )
+        mid = "swift-qwen4-35b-a3b-q4iq" if is_swift else (
+            "qwen4-35b-a3b-cyber-q4km" if ("cyber" in low or "q4_k_m" in low or "q4km" in low or "cyber" in path.parent.name.lower()) else "qwen4-35b-a3b-core"
+        )
+        return _model_registry.ModelSpec(
+            model_id=mid,
+            family=family,
+            weight_format="q4iq_core",
+            recommended_track="core",
+            model_dir=str(path.parent),
+            model_file=str(path),
+            ple_gguf=_model_registry._pick_ple_gguf(gguf_files),
+            lamq_hot_dir=None if is_swift else lamq_hot_str,
+            tokenizer_dir=_model_registry._find_tokenizer_dir(path.parent, models_dir, family),
+            recommended_reasoning_effort=effort,
+        )
+    return None
+
+
+def resolve_model_selection(
+    models_dir: Path,
+    model_arg: Optional[str] = None,
+    track: str = "auto",
+    gpu_profile: Optional[str] = None,
+    explicit_dflash: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[_model_registry.ModelSpec], str, str, Optional[str]]:
+    """Resolve (ModelSpec | None, resolved_track, gpu_profile, resolved_dflash) via model_registry.
+
+    Supports registered model IDs/aliases (`lamq14`, `Cyber-Q4_K_M`, `LookAtMyQuant-5.3-13.5GB`,
+    `Swift-Qwen4-35B-A3B*`, `iq3_xxs`, `nvfp4`) as well as direct file/directory paths.
+    Drafter precedence: explicit `--dflash` > `$DFLASH` (> `$ZAKO_DFLASH`) > registry default.
+    """
+    prof = _model_registry.normalize_gpu_profile(gpu_profile) if gpu_profile else detect_gpu_profile()
+    discovered = _model_registry.discover_models(models_dir, gpu_profile=prof)
+    spec: Optional[_model_registry.ModelSpec] = None
+    explicit_model = (model_arg or "").strip()
+
+    if explicit_model:
+        raw_path = Path(explicit_model)
+        # 1. Direct path (existing file/dir, or explicit path syntax / weight suffix)
+        looks_like_path = (
+            raw_path.exists()
+            or "/" in explicit_model
+            or "\\" in explicit_model
+            or raw_path.suffix.lower() in {".q4iq", ".gguf", ".q4b"}
+        )
+        if looks_like_path:
+            if raw_path.is_dir() and _model_registry._is_lamq53_hot_dir(raw_path):
+                # Hot-expert overlay directory: attach to best core model.
+                core_cands = [s for s in discovered if s.weight_format == "q4iq_core"]
+                if core_cands:
+                    base = _model_registry.select_default_model(core_cands, prof)
+                    assert base is not None
+                    spec = _model_registry.ModelSpec(**base.to_dict())
+                    spec.lamq_hot_dir = str(raw_path)
+            else:
+                resolved_str = str(raw_path.resolve()) if raw_path.exists() else str(raw_path)
+                for cand in discovered:
+                    if cand.model_file and (
+                        cand.model_file == str(raw_path)
+                        or (Path(cand.model_file).exists() and str(Path(cand.model_file).resolve()) == resolved_str)
+                    ):
+                        spec = cand
+                        break
+                    if cand.model_dir and raw_path.is_dir() and (
+                        cand.model_dir == str(raw_path)
+                        or (Path(cand.model_dir).exists() and str(Path(cand.model_dir).resolve()) == resolved_str)
+                    ):
+                        spec = cand
+                        break
+                if spec is None:
+                    spec = _synthesize_spec_from_path(raw_path, models_dir)
+
+        # 2. Registry ID / friendly alias lookup
+        if spec is None:
+            q = explicit_model.lower()
+            q_norm = re.sub(r"[^a-z0-9]+", "-", q).strip("-")
+
+            # Exact model_id match
+            for cand in discovered:
+                if cand.model_id.lower() == q or cand.model_id.lower() == q_norm:
+                    spec = cand
+                    break
+
+            # Exact dir basename or file name/stem match
+            if spec is None:
+                for cand in discovered:
+                    names = []
+                    if cand.model_dir:
+                        names.append(Path(cand.model_dir).name.lower())
+                    if cand.model_file:
+                        pf = Path(cand.model_file)
+                        names.extend([pf.name.lower(), pf.stem.lower()])
+                    if q in names:
+                        spec = cand
+                        break
+
+            # LAMQ-5.3 hot-expert overlay alias (e.g. LookAtMyQuant-5.3-13.5GB, lamq53, lamq-5.3)
+            if spec is None and (
+                ("lookatmyquant" in q and ("5.3" in q or "5_3" in q or "13.5" in q))
+                or q_norm in {"lamq53", "lamq-5-3", "lamq-53"}
+            ):
+                core_cands = [s for s in discovered if s.weight_format == "q4iq_core"]
+                if core_cands:
+                    with_hot = [s for s in core_cands if s.lamq_hot_dir]
+                    base = _model_registry.select_default_model(with_hot or core_cands, prof)
+                    if base is not None:
+                        spec = _model_registry.ModelSpec(**base.to_dict())
+                        if not spec.lamq_hot_dir:
+                            hot = _model_registry._find_lamq_hot_dir(models_dir)
+                            if hot is not None:
+                                spec.lamq_hot_dir = str(hot)
+
+            # Canonical track / family aliases
+            if spec is None:
+                cands: List[_model_registry.ModelSpec] = []
+                if q_norm in {"lamq14", "lookatmyquant-14-7gb", "qwen4-lamq14"}:
+                    cands = [s for s in discovered if s.weight_format == "lamq14" and s.family == _model_registry.FAMILY_QWEN4]
+                    if not cands:
+                        cands = [s for s in discovered if s.weight_format == "lamq14"]
+                elif q_norm in {"cyber-q4-k-m", "cyber-q4km", "q4-k-m", "q4km", "core"}:
+                    cands = [s for s in discovered if s.weight_format == "q4iq_core" and s.family == _model_registry.FAMILY_QWEN4]
+                    if not cands:
+                        cands = [s for s in discovered if s.weight_format == "q4iq_core"]
+                elif q_norm in {"iq3-xxs", "iq3xxs"}:
+                    cands = [s for s in discovered if s.weight_format == "iq3_xxs"]
+                elif q_norm in {"nvfp4"}:
+                    cands = [s for s in discovered if s.weight_format == "nvfp4"]
+                elif "swift" in q:
+                    swift_all = [s for s in discovered if s.family == _model_registry.FAMILY_SWIFT]
+                    if "lamq14" in q:
+                        cands = [s for s in swift_all if s.weight_format == "lamq14"] or swift_all
+                    elif "gsq" in q or "rco" in q:
+                        cands = [s for s in swift_all if "gsq" in s.model_id or "rco" in s.model_id] or swift_all
+                    elif "q4km" in q or "q4_k_m" in q or "q4-k-m" in q:
+                        cands = [s for s in swift_all if "q4km" in s.model_id or s.weight_format == "q4iq_core"] or swift_all
+                    elif "q4iq" in q:
+                        cands = [s for s in swift_all if s.weight_format == "q4iq_core"] or swift_all
+                    else:
+                        cands = swift_all
+                else:
+                    # Substring fallback on model_id / dir / file
+                    for cand in discovered:
+                        hay = " ".join(
+                            x for x in (
+                                cand.model_id,
+                                Path(cand.model_dir).name if cand.model_dir else "",
+                                Path(cand.model_file).name if cand.model_file else "",
+                            ) if x
+                        ).lower()
+                        if q in hay or (q_norm and q_norm in re.sub(r"[^a-z0-9]+", "-", hay)):
+                            cands.append(cand)
+                if cands:
+                    spec = _model_registry.select_default_model(cands, prof)
+
+        if spec is None:
+            avail = ", ".join(s.model_id for s in discovered) or "(none discovered)"
+            raise FileNotFoundError(
+                f"Model '{explicit_model}' not found in {models_dir} or as a direct path. Available: {avail}"
+            )
+    else:
+        if track == "auto":
+            spec = _model_registry.select_default_model(discovered, prof)
+        elif track in ("lamq14", "gb10"):
+            cands = [s for s in discovered if s.weight_format == "lamq14"]
+            spec = _model_registry.select_default_model(cands, prof) if cands else None
+        elif track == "core":
+            cands = [s for s in discovered if s.weight_format in ("q4iq_core", "gguf")]
+            spec = _model_registry.select_default_model(cands, prof) if cands else None
+        elif track == "nvfp4":
+            cands = [s for s in discovered if s.weight_format == "nvfp4"]
+            spec = _model_registry.select_default_model(cands, prof) if cands else None
+        elif track == "iq3_xxs":
+            cands = [s for s in discovered if s.weight_format == "iq3_xxs"]
+            spec = _model_registry.select_default_model(cands, prof) if cands else None
+
+    # Determine resolved track
+    if track != "auto":
+        resolved_track = track
+    elif explicit_model and spec is not None:
+        if prof == "gb10" and spec.recommended_track == "lamq14":
+            resolved_track = "gb10"
+        else:
+            resolved_track = spec.recommended_track
+    elif prof in ("sm_86", "sm_120a", "gb10"):
+        resolved_track = track_for_gpu_profile(prof)
+    elif spec is not None:
+        resolved_track = spec.recommended_track
+    else:
+        resolved_track = "core"
+
+    env_df = _resolve_env_dflash(env)
+    drafter_track = "lamq14" if resolved_track == "gb10" else resolved_track
+    resolved_dflash = _model_registry.resolve_best_drafter(
+        models_dir=models_dir,
+        track=drafter_track,
+        model_spec=spec,
+        explicit_dflash=(explicit_dflash or ""),
+        env_dflash=env_df,
+    )
+    return spec, resolved_track, prof, resolved_dflash
 
 
 def build_default_engine_cmd(
@@ -86,77 +475,133 @@ def build_default_engine_cmd(
     dflash_path: Optional[str] = None,
     vram_target_mib: float = 12350.0,
     model_dir_override: Optional[str] = None,
+    model: Optional[str] = None,
+    ple_gguf: Optional[str] = None,
+    lamq_experts: Optional[str] = None,
+    lamq_meta: Optional[str] = None,
+    router_mode: str = "stock",
+    max_slots: int = 1,
+    env: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[str], str]:
-    """Auto-detect binary, weights, KV precision, and hardware-specific backend (lamq14 / nvfp4 / iq3_xxs)."""
+    """Auto-detect binary, weights, KV precision, and hardware-specific backend (core / lamq14 / gb10 / nvfp4 / iq3_xxs)."""
     gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
+    gpu_profile = detect_gpu_profile((gpu_name, vram_mb, cc_major))
     lamq14_bin = _exe(repo_root / "zako-lamq14")
+    gb10_bin = _exe(repo_root / "zako-gb10") if _exe(repo_root / "zako-gb10").exists() else lamq14_bin
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
     iq_bin = _exe(repo_root / "zako-core") if _exe(repo_root / "zako-core").exists() else _exe(repo_root / "qwen4_fast_iq")
 
+    resolved_spec, resolved_track, _prof, resolved_dflash = resolve_model_selection(
+        models_dir=models_dir,
+        model_arg=model,
+        track=track,
+        gpu_profile=gpu_profile,
+        explicit_dflash=dflash_path,
+        env=env,
+    )
+    env_df = _resolve_env_dflash(env)
+    explicit_or_env_df = (
+        dflash_path.strip()
+        if isinstance(dflash_path, str) and dflash_path.strip()
+        else (env_df or None)
+    )
+
     lamq_dir_cands = [
         Path(model_dir_override) if model_dir_override else None,
+        Path(resolved_spec.model_dir) if (resolved_spec and resolved_spec.weight_format == "lamq14" and resolved_spec.model_dir) else None,
         models_dir / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
         repo_root.parent.parent / "models" / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
     ]
     lamq_dir = next((p for p in lamq_dir_cands if p is not None and p.exists()), None)
 
-    if track == "auto":
+    effective_track = resolved_track
+    if track == "auto" and not model:
         nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
         iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
-        if cc_major >= 12 and lamq14_bin.exists() and lamq_dir is not None:
-            track = "lamq14"
+        if effective_track == "gb10" and gb10_bin.exists() and lamq_dir is not None:
+            effective_track = "gb10"
+        elif effective_track == "lamq14" and lamq14_bin.exists() and lamq_dir is not None:
+            effective_track = "lamq14"
         elif cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
-            track = "nvfp4"
+            effective_track = "nvfp4"
+        elif resolved_spec is not None and resolved_spec.weight_format in ("q4iq_core", "gguf") and iq_bin.exists():
+            effective_track = "core"
         elif iq_bin.exists() and iq_weights.exists():
-            track = "iq3_xxs"
+            effective_track = "iq3_xxs"
         elif nvfp4_bin.exists() and nvfp4_weights.exists():
-            track = "nvfp4"
+            effective_track = "nvfp4"
         else:
-            track = "iq3_xxs"
+            effective_track = "core"
 
-    if track == "lamq14":
-        if not lamq14_bin.exists():
-            raise FileNotFoundError(f"Blackwell LAMQ14 binary not found: {lamq14_bin}. Run `make -C engines/zako lamq14`.")
+    if effective_track in ("lamq14", "gb10"):
+        binary = gb10_bin if effective_track == "gb10" else lamq14_bin
+        if not binary.exists():
+            raise FileNotFoundError(
+                f"Blackwell {'GB10' if effective_track == 'gb10' else 'LAMQ14'} binary not found: {binary}. "
+                f"Run `make -C engines/zako lamq14`."
+            )
         if lamq_dir is None:
-            raise FileNotFoundError("LAMQ14 model directory not found (pass --model-dir).")
+            raise FileNotFoundError("LAMQ14 model directory not found (pass --model or --model-dir).")
         seq = max_seq or 262144
         eff_spec = "dflash2" if spec_mode == "dflash" else spec_mode
         if eff_spec == "hybrid-copy":
             eff_spec = "hybrid"
-        df = dflash_path.strip() if isinstance(dflash_path, str) and dflash_path.strip() else None
+        df = explicit_or_env_df or resolved_dflash
         if not df:
             for cand in (
+                models_dir / "DFlash2" / "dflash2_m4_coding_v4.q4iq",
+                models_dir / "DFlash2" / "dflash2_m4_coding_v3.q4iq",
                 models_dir / "DFlash2" / "dflash2_q4.q4iq",
+                repo_root.parent.parent / "models" / "DFlash2" / "dflash2_m4_coding_v4.q4iq",
                 repo_root.parent.parent / "models" / "DFlash2" / "dflash2_q4.q4iq",
             ):
                 if cand.exists():
                     df = str(cand)
                     break
         cmd = [
-            str(lamq14_bin),
+            str(binary),
             "--model-dir", str(lamq_dir),
             "--max-seq", str(seq),
             "--vram-target-mib", f"{vram_target_mib:g}",
             "--spec-mode", eff_spec,
-            "--serve-stdin",
         ]
+        if max_slots and max_slots > 1:
+            cmd.extend(["--serve-batch", "--max-slots", str(max_slots)])
+        else:
+            cmd.append("--serve-stdin")
         if df and eff_spec in ("dflash2", "hybrid"):
             cmd.extend(["--dflash", df])
-        desc = f"lamq14 (sm_120a, spec={eff_spec}, max_seq={seq}, vram_target={vram_target_mib:g}MiB, gpu={gpu_name or 'Blackwell'})"
+        arch_label = "sm_121" if effective_track == "gb10" else "sm_120a"
+        model_label = f"{resolved_spec.model_id}, " if resolved_spec else ""
+        desc = (
+            f"{effective_track} ({model_label}{arch_label}, spec={eff_spec}, max_seq={seq}, "
+            f"vram_target={vram_target_mib:g}MiB, gpu={gpu_name or ('GB10' if effective_track == 'gb10' else 'Blackwell')})"
+        )
         return cmd, desc
 
-    if track == "nvfp4":
+    if effective_track == "nvfp4":
         binary = nvfp4_bin
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
         seq = max_seq or 262144
         kv = kv_mode or "fp8"
-        df = dflash_path.strip() if isinstance(dflash_path, str) and dflash_path.strip() else str(models_dir / "nvfp4" / "dflash2.q4b")
+        model_file = (
+            resolved_spec.model_file
+            if (resolved_spec and resolved_spec.weight_format == "nvfp4" and resolved_spec.model_file)
+            else str(models_dir / "nvfp4" / "qwen4_gpu.q4b")
+        )
+        model_parent = Path(model_file).parent
+        df = explicit_or_env_df
+        if not df:
+            if resolved_dflash and resolved_dflash.lower().endswith(".q4b"):
+                df = resolved_dflash
+            else:
+                df = str(model_parent / "dflash2.q4b")
         cmd = [
             str(binary),
-            "--model", str(models_dir / "nvfp4" / "qwen4_gpu.q4b"),
+            "--model", model_file,
             "--dflash", df,
-            "--ple-dir", str(models_dir / "nvfp4" / "ple_fp8"),
+            "--ple-dir", str(model_parent / "ple_fp8"),
             prec_flag,
             "--max-seq", str(seq),
             "--kv", kv,
@@ -165,6 +610,60 @@ def build_default_engine_cmd(
         desc = f"nvfp4 ({prec_flag}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
         return cmd, desc
 
+    if effective_track == "core" and resolved_spec is not None and resolved_spec.model_file:
+        binary = iq_bin
+        if not binary.exists():
+            raise FileNotFoundError(f"Engine binary not found: {binary}. Run `make -C engines/zako core`.")
+        seq = max_seq or 262144
+        if kv_mode:
+            kv = kv_mode
+        elif vram_mb >= 22000:
+            kv = "bf16"
+        else:
+            kv = "int8"
+        df = explicit_or_env_df or resolved_dflash
+        cmd = [
+            str(binary),
+            "--model", resolved_spec.model_file,
+        ]
+        eff_ple = ple_gguf or resolved_spec.ple_gguf
+        if eff_ple:
+            cmd.extend(["--ple-gguf", eff_ple])
+        if df:
+            cmd.extend(["--dflash", df])
+        eff_lamq_experts = lamq_experts
+        eff_lamq_meta = lamq_meta
+        if not eff_lamq_experts and resolved_spec.lamq_hot_dir:
+            cand_exp = Path(resolved_spec.lamq_hot_dir) / "lamq_experts.bin"
+            cand_meta = Path(resolved_spec.lamq_hot_dir) / "lamq_meta.bin"
+            if cand_exp.is_file() and cand_meta.is_file():
+                eff_lamq_experts = str(cand_exp)
+                eff_lamq_meta = eff_lamq_meta or str(cand_meta)
+        if eff_lamq_experts:
+            cmd.extend(["--lamq-experts", eff_lamq_experts])
+        if eff_lamq_meta:
+            cmd.extend(["--lamq-meta", eff_lamq_meta])
+        if eff_lamq_experts and router_mode:
+            cmd.extend(["--router-mode", router_mode])
+        cmd.extend(["--max-seq", str(seq), "--kv", kv])
+        prof = expert_profile
+        if not prof and 0 < vram_mb < 15000:
+            cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
+            cand_b = Path(resolved_spec.model_dir) / "expert_profile_q4ep.bin" if resolved_spec.model_dir else None
+            if cand_a.exists():
+                prof = str(cand_a)
+            elif cand_b is not None and cand_b.exists():
+                prof = str(cand_b)
+        if prof:
+            cmd.extend(["--expert-profile", prof])
+        if max_slots and max_slots > 1:
+            cmd.extend(["--serve-batch", "--max-slots", str(max_slots)])
+        else:
+            cmd.append("--serve-stdin")
+        desc = f"core ({resolved_spec.model_id}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+        return cmd, desc
+
+    # Legacy iq3_xxs / fallback core path
     binary = iq_bin
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
@@ -176,11 +675,26 @@ def build_default_engine_cmd(
     else:
         kv = "int8"
 
-    df = dflash_path.strip() if isinstance(dflash_path, str) and dflash_path.strip() else str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq")
+    iq_model_file = (
+        resolved_spec.model_file
+        if (resolved_spec and resolved_spec.weight_format == "iq3_xxs" and resolved_spec.model_file)
+        else str(models_dir / "iq3_xxs" / "qwen4_iq.q4iq")
+    )
+    iq_ple = (
+        ple_gguf
+        or (resolved_spec.ple_gguf if (resolved_spec and resolved_spec.weight_format == "iq3_xxs") else None)
+        or str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf")
+    )
+    df = explicit_or_env_df
+    if not df:
+        if model and resolved_dflash:
+            df = resolved_dflash
+        else:
+            df = str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq")
     cmd = [
         str(binary),
-        "--model", str(models_dir / "iq3_xxs" / "qwen4_iq.q4iq"),
-        "--ple-gguf", str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
+        "--model", iq_model_file,
+        "--ple-gguf", iq_ple,
         "--dflash", df,
         "--max-seq", str(seq),
         "--kv", kv,
@@ -958,10 +1472,18 @@ class ServerContext:
         max_queue: int = 16,
         max_seq: Optional[int] = None,
         context_safety_margin: int = CONTEXT_SAFETY_MARGIN,
+        model_aliases: Optional[List[str]] = None,
+        resolved_track: Optional[str] = None,
+        resolved_family: Optional[str] = None,
+        resolved_weight_format: Optional[str] = None,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
         self.model_id = model_id
+        self.model_aliases: List[str] = list(model_aliases or [])
+        self.resolved_track = resolved_track
+        self.resolved_family = resolved_family
+        self.resolved_weight_format = resolved_weight_format
         self.default_reasoning_effort = default_reasoning_effort
         self.default_max_tokens = default_max_tokens
         self.backend_desc = backend_desc
@@ -1529,16 +2051,23 @@ def make_handler(ctx: ServerContext):
                     return
                 if path in ("/v1/models", "/models"):
                     now = int(time.time())
+                    model_entry: Dict[str, Any] = {
+                        "id": ctx.model_id,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": "zako",
+                    }
+                    if ctx.model_aliases:
+                        model_entry["aliases"] = list(ctx.model_aliases)
+                    if ctx.resolved_track:
+                        model_entry["track"] = ctx.resolved_track
+                    if ctx.resolved_family:
+                        model_entry["family"] = ctx.resolved_family
+                    if ctx.resolved_weight_format:
+                        model_entry["weight_format"] = ctx.resolved_weight_format
                     self._send_json(200, {
                         "object": "list",
-                        "data": [
-                            {
-                                "id": ctx.model_id,
-                                "object": "model",
-                                "created": now,
-                                "owned_by": "zako",
-                            },
-                        ],
+                        "data": [model_entry],
                     })
                     return
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
@@ -2301,12 +2830,12 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=str(repo_root / "models"), help="Directory containing downloaded weights & tokenizer-compat")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
-    ap.add_argument("--track", choices=["auto", "core", "lamq14", "nvfp4", "iq3_xxs"], default="auto", help="Weight/backend track")
+    ap.add_argument("--track", choices=["auto", "core", "lamq14", "gb10", "nvfp4", "iq3_xxs"], default="auto", help="Weight/backend track (default: auto-detects sm_86->core, sm_120a->lamq14, gb10->gb10)")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--engine", default=None, help="Path to ampere_q4km engine binary")
-    ap.add_argument("--model", default=None, help="Path to packed .q4iq model file")
+    ap.add_argument("--model", default=None, help="Registered model ID/alias (lamq14, Cyber-Q4_K_M, LookAtMyQuant-5.3-13.5GB, Swift-Qwen4-35B-A3B*, iq3_xxs, nvfp4) or direct path")
     ap.add_argument("--ple-gguf", dest="ple_gguf", default=None, help="Path to source GGUF for PLE weights")
     ap.add_argument("--dflash", default=None, help="Path to packed DFlash2 drafter .q4iq file")
     ap.add_argument("--kv", "--kv-mode", dest="kv", choices=["bf16", "fp8", "int8", "int4"], default="int8", help="KV cache precision (default: int8)")
@@ -2319,7 +2848,7 @@ def main() -> None:
     ap.add_argument("--vram-target-mib", type=float, default=12350.0, help="VRAM allocator target MiB for lamq14 (default: 12350 <= 70%% NVML on 16GB)")
     ap.add_argument("--max-slots", type=int, default=1, help="Concurrent slots (>1 enables --serve-batch)")
     ap.add_argument("--max-queue", type=int, default=16, help="Max bounded pending requests before HTTP 429 (default: 16)")
-    ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
+    ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default=None, help="Default Qwen4 reasoning effort (auto: xhigh for Swift-Qwen4-35B-A3B*, high for stock)")
     ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
     ap.add_argument("--sampling-preset", choices=["qwen4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/pres=0, non-thinking 0.7/0.8/20/pres=1.5; greedy: 0-DIFF)")
     ap.add_argument("--default-temperature", type=float, default=None, help="Optional static override for default sampling temperature")
@@ -2327,16 +2856,31 @@ def main() -> None:
     ap.add_argument("--default-top-k", type=int, default=None, help="Optional static override for default top_k (0=disabled)")
     ap.add_argument("--default-presence-penalty", type=float, default=None, help="Optional static override for default OpenAI presence_penalty")
     ap.add_argument("--default-repetition-penalty", type=float, default=None, help="Optional static override for default repetition_penalty")
-    ap.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Served OpenAI model ID")
+    ap.add_argument("--model-id", default=None, help="Served OpenAI model ID (default: resolved registry model ID or qwen4-35b-a3b)")
     ap.add_argument("--open", action="store_true", help="Open local browser chat UI automatically")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin or --serve-batch)")
     args = ap.parse_args()
 
     models_dir = Path(args.models_dir)
+    resolved_spec: Optional[_model_registry.ModelSpec] = None
+    resolved_track: Optional[str] = None
+    if not args.engine_cmd and not (args.engine and args.model):
+        try:
+            resolved_spec, resolved_track, _gpu_prof, _resolved_df = resolve_model_selection(
+                models_dir=models_dir,
+                model_arg=args.model,
+                track=args.track,
+                explicit_dflash=args.dflash,
+            )
+        except FileNotFoundError:
+            if args.model:
+                raise
+
     if args.tokenizer:
         tok_dir = Path(args.tokenizer)
     else:
         tok_cands = [
+            Path(resolved_spec.tokenizer_dir) if (resolved_spec and resolved_spec.tokenizer_dir) else None,
             models_dir / "tokenizer-compat",
             Path(args.model_dir) if args.model_dir else None,
             models_dir / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
@@ -2356,8 +2900,9 @@ def main() -> None:
         cmd = [args.engine, "--model", args.model]
         if args.ple_gguf:
             cmd += ["--ple-gguf", args.ple_gguf]
-        if args.dflash:
-            cmd += ["--dflash", args.dflash]
+        eff_df = (args.dflash or "").strip() or _resolve_env_dflash()
+        if eff_df:
+            cmd += ["--dflash", eff_df]
         if args.expert_profile:
             cmd += ["--expert-profile", args.expert_profile]
         if args.lamq_experts:
@@ -2390,15 +2935,42 @@ def main() -> None:
             dflash_path=args.dflash,
             vram_target_mib=args.vram_target_mib,
             model_dir_override=args.model_dir,
+            model=args.model,
+            ple_gguf=args.ple_gguf,
+            lamq_experts=args.lamq_experts,
+            lamq_meta=args.lamq_meta,
+            router_mode=args.router_mode,
+            max_slots=args.max_slots,
         )
+
+    effective_reasoning = (
+        args.reasoning_effort
+        if args.reasoning_effort is not None
+        else (resolved_spec.recommended_reasoning_effort if resolved_spec else "high")
+    )
+    effective_model_id = (
+        args.model_id
+        if args.model_id
+        else (resolved_spec.model_id if resolved_spec else DEFAULT_MODEL_ID)
+    )
+    model_aliases: List[str] = []
+    for alias in (
+        DEFAULT_MODEL_ID,
+        resolved_spec.model_id if resolved_spec else None,
+        args.model if (args.model and not Path(args.model).exists()) else None,
+    ):
+        if alias and alias != effective_model_id and alias not in model_aliases:
+            model_aliases.append(alias)
+    args.model_id = effective_model_id
+    args.reasoning_effort = effective_reasoning
 
     effective_max_seq = args.max_seq or _extract_max_seq_from_cmd(cmd)
     worker = EngineWorker(cmd, default_mode=args.mode)
     ctx = ServerContext(
         worker=worker,
         tokenizer=tokenizer,
-        model_id=args.model_id,
-        default_reasoning_effort=args.reasoning_effort,
+        model_id=effective_model_id,
+        default_reasoning_effort=effective_reasoning,
         default_max_tokens=args.max_tokens,
         backend_desc=backend_desc,
         sampling_preset=args.sampling_preset,
@@ -2411,6 +2983,10 @@ def main() -> None:
         },
         max_queue=args.max_queue,
         max_seq=effective_max_seq,
+        model_aliases=model_aliases,
+        resolved_track=resolved_track,
+        resolved_family=resolved_spec.family if resolved_spec else None,
+        resolved_weight_format=resolved_spec.weight_format if resolved_spec else None,
     )
 
     httpd = ZakoHTTPServer((args.host, args.port), make_handler(ctx))
