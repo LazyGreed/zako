@@ -1,103 +1,111 @@
 # Benchmarks & Reproduction
 
-## 1. Build & Regression Tests
+All `v1.0.0` release numbers are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
+
+Source certificates:
+- [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `b868f5b`, `zako-lamq14` + M4 `v3`)
+- [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `b12f7ac`, `zako-core`)
+
+## 1. Certified 9-Workload Matrix (`max_seq = 262,144`)
+
+| Workload | In / Out | RTX 5070 Ti `NOSPEC` | RTX 5070 Ti `HYBRID` | 5070 Ti Gain | RTX 3050 `NOSPEC` | RTX 3050 `HYBRID` | 3050 Gain |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `novel_code` | `73` / `96` | `82.7` | **91.7** | `1.11×` | `22.3` | **26.7** | `1.20×` |
+| `code_edit` | `219` / `96` | `83.0` | **104.3** | `1.26×` | `22.6` | **42.6** | `1.89×` |
+| `tool_call` | `65` / `26` | `85.8` | **173.1** | `2.02×` | `24.3` | **36.5** | `1.50×` |
+| `reasoning` | `101` / `96` | `76.7` | **101.6** | `1.32×` | `26.1` | **46.3** | `1.77×` |
+| `long_needle` | `11,966` / `15` | `67.9` | **96.9** | `1.43×` | `24.4` | **36.3** | `1.49×` |
+| `bug_fix` | `164` / `96` | `74.8` | **78.5** | `1.05×` | `25.2` | **48.7** | `1.93×` |
+| `multi_tool_json` | `82` / `63` or `36` | `83.5` | **102.0** | `1.22×` | `26.0` | **31.7** | `1.22×` |
+| `sql_analytics` | `67` / `96` | `79.2` | **123.6** | `1.56×` | `24.8` | **44.6** | `1.80×` |
+| **Practical 8-Mean** | — | **`79.20`** | **`108.96`** | **`1.38×`** | **`24.46`** | **`39.17`** | **`1.60×`** |
+| `synthetic_lookup_ceiling` | `134` / `92` | `84.7` | **234.8** | `2.77×` | `27.5` | **81.4** | `2.96×` |
+| **All-9 Mean** | — | **`79.81`** | **`122.94`** | **`1.54×`** | **`24.80`** | **`43.87`** | **`1.77×`** |
+
+Units: decode `tok/s`. Both GPUs report `0` regressions vs `NOSPEC` and `all_task_ok = true`.
+
+## 2. 256K OpenAI Coding-Harness Suite (`6 / 6` Pass on Both GPUs)
+
+| Scenario | RTX 5070 Ti (`sm_120a`, `q8_0`) | RTX 3050 (`sm_86`, `int4`) |
+| :--- | :--- | :--- |
+| 1. Multi-turn prefix cache (`1,062` tok) | `2.706s -> 0.036s` TTFT · `139.86 tok/s` (`0` diffs) | `2.187s -> 0.105s` TTFT · `18.42 tok/s` (`0` diffs) |
+| 2. Tool JSON + stop + usage | `edit_file` parsed (`34` tok, `0.639s`) | `edit_file` parsed (`32` tok, `2.017s`) |
+| 3. Mid-stream disconnect recovery | `RECOVERED_OK` | `RECOVERED_OK` |
+| 4. `max_queue=2` backpressure | `3× HTTP 200`, `1× HTTP 429` | `3× HTTP 200`, `1× HTTP 429` |
+| 5. Overflow `400` + `32,768` accept | `HTTP 400 context_length_exceeded` + `32K` OK | `HTTP 400 context_length_exceeded` + `32K` OK |
+| 6. `61,203`-tok needle + `2,250`-tok decode | `1,229.1 tok/s` prefill (`49.8s`) · `127.06 tok/s` decode | `570.8 tok/s` prefill (`107.2s`) · `48.98 tok/s` decode |
+| Peak VRAM / Peak Service RSS / Orphans | `10,040 MiB` (`61.58%`) / `9,423.4 MiB` / `0` | `5,024 MiB` (`81.77%`) / `3,605.9 MiB` (`9,144.7` HWM) / `0` |
+
+## 3. Parity & Speculative Distribution Equivalence
+
+Both tracks are tested at `temperature=0.9, top_p=0.95, top_k=40` (`48` independent draws, `max_new=8`, permutation `α=0.01`):
+
+| Check | RTX 5070 Ti (`sm_120a`) | RTX 3050 (`sm_86`) |
+| :--- | :--- | :--- |
+| Greedy parity (`DFlash2` & `HYBRID` vs `NOSPEC`) | `0 / 32` diffs | `0 / 32` diffs |
+| Rollback self-test (GDN/PLE/KV/QSA) | `0` state diffs · `0 / 18` tok diffs | `0 / 32` tok diffs (`avg_accept=4.429`) |
+| `DFlash2` pooled permutation test (`336` steps) | `TVD=0.0774`, `p_tvd=0.9905`, `p_chi2=0.9465` | `TVD=0.0923`, `p_tvd=1.00`, `p_chi2=1.00` |
+| `HYBRID` pooled permutation test (`336` steps) | `TVD=0.0506`, `p_tvd=1.00`, `p_chi2=0.9855` | `TVD=0.0625`, `p_tvd=1.00`, `p_chi2=1.00` |
+
+## 4. Verified Model & Profile SHA-256 Hashes
+
+- `models/DFlash2/dflash2_m4_coding_v3.q4iq`: `cf1938ccf5beae0afb35ef5c05c67d1e2a80383951cbce53234c9d551727bbc0`
+- `models/DFlash2/dflash2_q4.q4iq`: `315ed661c82d1be9ca05885bb631689ac075f2e732137939a26d355168d4d208`
+- `models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB/config.json`: `14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba`
+- `profiles/lamq14_routing.bin`: `6d5543b3ede7594a4947b7aabb4415fbaebfe71e5ccf1248b005ee60c6cb9873`
+- `models/Cyber-Q4_K_M/cyber_q4km.q4iq`: `f84a361e0ca1dff298a06d92f00a2bf9c788f080e8cd80945ecb3afc58293c6b`
+- `models/Cyber-Q4_K_M/dflash2_q4.q4iq`: `cdb3a9fd8812c36ec9f62c382033076ae07368313aac2a0014b280fbd0f28760`
+- `models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin`: `2ca9bf6e2ad380e663ec42650bcd893a5cd48f394b7e260e36256ba465f838c4`
+
+## 5. Reproduction Commands
+
+### Build & CPU/Unit Tests
 
 ```bash
 export PATH="/usr/lib/wsl/lib:/usr/local/cuda/bin:$PATH"   # WSL2 only
 make -C engines/zako -j$(nproc)
 make -C engines/zako test
-make -C engines/zako test-gpu   # Blackwell sm_120a GPU regression suite
+python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-- `make -C engines/zako test` runs `tests/test_contracts.cpp` (hardware caps, `SpeculativeStateGuard`, `ConfidenceVerifyPolicy`) and `tests/test_cold_moe.cpp` (AVX-VNNI cold-MoE parity + 20× concurrency stress).
-- `make -C engines/zako test-gpu` runs `tests/test_lamq14_gpu.sh` (context boundary/overflow rejection, `--self-test-rollback` bit-exact GDN/PLE/KV/QSA state integrity, distribution-preserving sampled DFlash2 seed sensitivity, and repeated `--serve-stdin` requests under `< 10 GiB` RSS).
-
-## 2. RTX 3050 6 GB (`sm_86`) Verification Commands
-
-Short-context throughput and `0-DIFF` parity (`c95756d` / `da535e3`):
+### Blackwell `sm_120a` (`zako-lamq14` + M4 `v3`)
 
 ```bash
-./engines/zako/zako-core \
-  --model models/Cyber-Q4_K_M/cyber_q4km.q4iq \
-  --ple-gguf models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf \
-  --lamq-meta models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin \
-  --lamq-experts models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin \
-  --dflash models/Cyber-Q4_K_M/dflash2_q4.q4iq \
-  --router-mode turbo --mode hybrid-both --kv int4 --max-seq 131072 --max-new 256
+# GPU regression (4/4: overflow, rollback, sampled spec, <10 GiB RSS)
+DFLASH=models/DFlash2/dflash2_m4_coding_v3.q4iq make -C engines/zako test-gpu
+
+# 9-workload 256K matrix
+python3 -u scripts/bench_p2_matrix.py \
+  --track lamq14 --profile 256k --modes nospec,hybrid --regimes greedy \
+  --dflash models/DFlash2/dflash2_m4_coding_v3.q4iq --out /tmp/matrix_sm120.json
+
+# Distribution equivalence & 256K coding-harness suite
+python3 -u tests/test_spec_distribution.py \
+  --track lamq14 --dflash models/DFlash2/dflash2_m4_coding_v3.q4iq --draws 48
+python3 -u tests/test_256k_harness.py \
+  --live-gpu --profile rtx5070ti --max-seq 262144 --kv q8_0 --mode hybrid
 ```
 
-Long-context (`8K`, `32K`, `130.6K`, `163.8K`) prefill, decode, and `0-DIFF` parity (`da535e3` / `826f059`):
+### Ampere `sm_86` (`zako-core`)
 
 ```bash
-BW_PROFILE_ROOFLINE=1 ./engines/zako/zako-core \
-  --model models/Cyber-Q4_K_M/cyber_q4km.q4iq \
-  --ple-gguf models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf \
-  --lamq-meta models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin \
-  --lamq-experts models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin \
-  --dflash models/Cyber-Q4_K_M/dflash2_q4.q4iq \
-  --router-mode turbo --mode hybrid-both --kv int4 --max-seq 131072 \
-  --max-new 64 --ids-file /path/to/prompt_32768.ids
-```
-
-## 3. RTX 5070 Ti 16 GB (`sm_120a`) Verification & Practical Benchmarks
-
-```bash
-# 40-run practical non-repetitive suite (4 modes x 2 regimes x 5 workloads)
-/opt/miniforge/envs/ocr/bin/python3.12 benchmarks/bench_lamq14_practical.py benchmarks/results_lamq14_p1.json
-
-# Unified OpenAI-compatible HTTP/SSE server (supports nospec|dflash2|lookup|hybrid, tools, reasoning)
-/opt/miniforge/envs/ocr/bin/python3.12 engines/zako/tools/serve_zako.py \
-  --track lamq14 --mode hybrid --max-seq 16384 --vram-target-mib 11000 --port 8080
-
-# Bit-exact GDN/PLE/KV/QSA speculative rollback self-test
-./engines/zako/zako-lamq14 \
-  --model-dir models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB \
-  --dflash models/DFlash2/dflash2_q4.q4iq \
-  --max-seq 4096 --vram-target-mib 11000 --self-test-rollback
-```
-
-See [docs/LAMQ14_P0_P1_P2_REPORT.md](LAMQ14_P0_P1_P2_REPORT.md) for full raw results (`results_lamq14_baseline.json`, `results_lamq14_p1.json`, `results_lamq14_prefix_cache.json`), model SHA256 hashes, hardware specs, and measured vs. theoretical ceilings.
-
-## 4. Quality Gates
-
-```bash
-# HumanEval+ (164 problems)
-python3 scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --output /tmp/he_zako.jsonl
-
-# LiveCodeBench v6
-python3 scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
-```
-
-## 4. RTX 5070 Ti 16 GB (`sm_120a`) Verification & Practical Benchmarks
-
-```bash
-# GPU regression suite (context overflow, bit-exact GDN/PLE/KV/QSA rollback, sampled spec decode, <10 GiB RSS)
-make -C engines/zako test-gpu
-
-# 40-run practical non-repetitive benchmark (4 modes x 2 regimes x 5 workloads)
-/opt/miniforge/envs/ocr/bin/python3.12 benchmarks/bench_lamq14_practical.py benchmarks/results_lamq14_p1.json
-```
-
-See [docs/LAMQ14_P0_P1_P2_REPORT.md](LAMQ14_P0_P1_P2_REPORT.md) for full raw results, model SHA256 hashes, hardware specs, and measured vs. theoretical ceilings.
-
-## 4. P0/P1/P2 Reproducible Verification & Model Hashes (`sm_86`)
-
-**Verified Model SHA-256 Hashes:**
-- `models/Cyber-Q4_K_M/cyber_q4km.q4iq`: `f84a361e0ca1dff298a06d92f00a2bf9c788f080e8cd80945ecb3afc58293c6b`
-- `models/Cyber-Q4_K_M/dflash2_q4.q4iq`: `cdb3a9fd8812c36ec9f62c382033076ae07368313aac2a0014b280fbd0f28760`
-- `models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin`: `2ca9bf6e2ad380e663ec42650bcd893a5cd48f394b7e260e36256ba465f838c4`
-
-**Reproducible Test & Benchmark Commands:**
-```bash
-# 1. C++ contract & cold-MoE unit tests + unified HTTP server unit tests
-make -C engines/zako test
-python3 -m unittest -v tests/test_serve_worker.py
-
-# 2. GPU regression suite (unsupported HW, context overflow, GDN/PLE/KV rollback,
-#    full-vocab sampled speculative, bounded prefix cache 0-DIFF, VRAM <= 5050 / RSS <= 10000 MiB)
+# GPU regression (6/6: unsupported HW, overflow, rollback, sampled spec, prefix cache, caps)
 python3 -u tests/test_gpu_regression.py
 
-# 3. Full P2 empirical matrix (4 modes x greedy/sampled x 5 non-repetitive workloads)
-python3 -u scripts/bench_p2_matrix.py --max-seq 16384 --max-new 96 --out docs/p2_sm86_results.json
+# 9-workload 256K matrix
+python3 -u scripts/bench_p2_matrix.py \
+  --track core --profile 256k --modes nospec,hybrid --regimes greedy \
+  --out /tmp/matrix_sm86.json
+
+# Distribution equivalence & 256K coding-harness suite
+python3 -u tests/test_spec_distribution.py --track core --draws 48
+python3 -u tests/test_256k_harness.py \
+  --live-gpu --profile rtx3050 --max-seq 262144 --kv int4 --mode hybrid
 ```
-Raw 40-row JSON results (including TTFT, prefill/decode/e2e TPS, p50/p95 ms/tok, `avg_accept`, `io_read_mb`, peak RSS/VRAM, and task checks) are stored in `docs/p2_sm86_results.json`.
+
+### Code Quality Gates (OpenAI Endpoint)
+
+```bash
+python3 scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --output /tmp/he_zako.jsonl
+python3 scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
+```

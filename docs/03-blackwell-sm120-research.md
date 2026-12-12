@@ -1,43 +1,52 @@
-# Fitting 35 Billion Parameters Inside 11.1 GiB VRAM (`sm_120a`)
+# Blackwell `sm_120a` Research Notes (RTX 5070 Ti 16 GB)
 
-*Empirical systems notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB` at 131K–262K and `Cyber Q4_K_M` at 131K) on an RTX 5070 Ti 16 GB Blackwell GPU under strict workstation caps (`<= 70%` NVML VRAM, `< 10 GiB` host RAM, `<= 12` CPU threads).*
+Empirical notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB`) at `262,144` context and `32,768` max output on an NVIDIA RTX 5070 Ti (`sm_120a`, 70 SMs, `16,303 MiB` GDDR7, `~896 GB/s`, PCIe Gen4 x16) paired with an Intel Core i7-14700F (`<= 12` threads) under strict workstation caps (`<= 11,412 MiB` / `70%` NVML VRAM, `<= 10,000 MiB` host RSS).
 
-## Abstract
+## 1. Optimization Progression (`sm_120a`)
 
-On an NVIDIA RTX 5070 Ti (`sm_120a`, 70 SMs, `16,303 MiB` GDDR7, `~896 GB/s` peak, PCIe Gen 4 x16) paired with an Intel Core i7-14700F (`8P + 12E`, capped to `<= 12` threads) under WSL2, desktop stability caps global NVML VRAM at `11,412 MiB` (`70%`) and host RSS at `< 10 GiB` (`10,240 MiB`). Neither `Cyber Q4_K_M` (`30.62 GiB`) nor `LookAtMyQuant-14.7GB` (`14.7 GiB` + KV + scratch) fits wholly in VRAM.
+| Stage | Commit | Key Mechanism | Measured Result |
+| :---: | :---: | :--- | :--- |
+| Wave 7–9 | `66e9588`..`eef2b8d` | `T=128` graphed verify, `K_TILE=256` TF32 MoE, 1-pass GQA-8 QSA, 4-split reg-resident GDN prefill, batch-4 dual-stream `d_w_dequant` | `1,923.6 tok/s` 130K prefill · `711.98` `DEF4096` |
+| Wave 10–11 | `d9fdd3d`..`b17c7e8` | 4-split reg-resident GDN verify, batched MoE dequant (`B4` GU / `B8` DN), `pf_chunk=4096`, 3-pass `float4` QSA radix select | `2,511.65 tok/s` 130K prefill · `998.84` 131K / `891.21` 256K `DEF32768` |
+| Wave 12 + P0–P2 | `5127f8a`..`37f31b0` | Two-Tier VRAM+UVA Q8 KV, `nth_element` sampled CUDA Graph, predictive routing (`lamq14_routing.bin`, `95.6%` HIT), `<= 512 MiB` prefix cache | `81.65` greedy / `63.39` sampled 5-task avg · `26.93×` multi-turn TTFT |
+| M2–M3 + 256K | `3b8dd98`..`b16fb30` | `AdaptiveSpecCostModel`, dual-stream verify overlap, fused batched HC (`T=2..8`), 0-VRAM FP64 RoPE, 64K KV tier split, `O(1)` 4-gram index | Native 256K/32K inside `<= 70%` VRAM |
+| Wave 5–6 (256K) | `0f0bfd4`..`65da033` | SMEM-tiled LM8 GEMM, loop-invariant MoE RTR, 256K cost-model priors (`+11.2%` Wave 5, `+5.7%` all-9 / `+10.7%` `gen_2048` Wave 6) | Faster 256K decode + sustained gen |
+| **Wave 8–10 (`v1.0.0`)** | **`681e7ba`..`f142f2c`** | **Zero-VRAM union-KV prefill staging (`+53–99%` 32K–128K prefill) + M4 `v3` coding drafter (444-prompt full-BF16/FP32-master trainer)** | **108.96 tok/s** prac-8 mean · **122.94** all-9 · **6/6** 256K harness |
 
-Across Waves 5–12 and P0/P1/P2 (`1f9c49f` through `37f31b0`), `zako-lamq14` reached:
-- **Synthetic / long-context ceilings:** **2,511.65 tok/s** 130K prefill (`51.76s`), **2,398.11 tok/s** 256K prefill (`106.75s`), **998.84 tok/s** sustained 131K+32K `HYBRID` (`DEF32768`), and **891.21 tok/s** sustained 256K+32K `HYBRID` (`DEF32768`) — all under `<= 69.8%` NVML VRAM and `6.25–7.94 GiB` RSS.
-- **Practical non-repetitive workloads (`37f31b0`, 40-run P2 suite):** **81.65 tok/s** `greedy/hybrid` (`+19.6%`, `reasoning` `108.66 tok/s`), **69.34 tok/s** `sampled/lookup` (`+25.9%`), **64.29 tok/s** `sampled/nospec` (`+26.9%`), **63.39 tok/s** `sampled/hybrid` (`+44.1%`), and **26.93×** multi-turn TTFT speedup (`296.3 ms` vs `7,980.3 ms`, `0/32` diffs) via bounded `<= 512 MiB` prefix caching — all at `Peak RSS = 5.40 GiB` and `Peak NVML = 11,392 MiB (69.88%)`.
+## 2. Core Mechanisms (`sm_120a`)
 
-## 1. Blackwell Optimization Waves (`zako-lamq14`)
+1. **Zero-VRAM Union-KV Prefill Staging (`b868f5b`, `qwen4_ops_sm120.cuh`):** During `>64K` prefill that spills into Two-Tier UVA `q8_0` KV, `zako-lamq14` aliases the unused `32 MiB` `d_w_dequant` scratch buffer to stage contiguous KV writes before DMA, delivering **+53% to +99%** higher 32K–128K prefill throughput at `0` additional VRAM.
+2. **Batch-4/8 Dual-Stream Double-Buffered MoE (`lamq_moe_ptr_sm120.cuh`):** Overlaps PCIe UVA dequantization on `stream2` with BF16 Tensor Core `cublasGemmEx` on `stream`. For wide verification (`T=64/128`), `K_TILE=256` TF32 Tensor Core MoE streams directly from pinned UVA.
+3. **Register-Resident 4-Split GDN & 1-Pass GQA-8 QSA (`qwen4_ops_sm120.cuh`):** Holds `s_reg[32]` strictly in registers across GDN prefill and speculative verify/commit; QSA fuses `sigmoid(gate)` and uses a 3-pass `float4` SMEM radix select with zero split-K scratch.
+4. **M4 `v3` Coding Drafter (`scripts/m4_drafter/`):** Trained on 444 coding/agentic prompts harvested directly from `zako-lamq14` using a full-BF16 / FP32-master streaming trainer (`681e7ba`). Exported as `models/DFlash2/dflash2_m4_coding_v3.q4iq`, lifting practical 8-workload mean to **108.96 tok/s** (`1.38×` vs `NOSPEC`, `0` regressions).
+5. **Fast Sampled Decode & Prefix Cache (`zako_lamq.cu`):** 2-pass max + `max - 20*T` filter + `std::nth_element` cuts target sampling setup from `~3.5 ms` to `~0.12 ms` and keeps CUDA Graphs active during sampled decode. Cross-request prefix snapshots fit inside `<= 512 MiB` host RAM and `0` VRAM.
 
-| Wave | Commit | Mechanism | Autoregressive (`NOSPEC`) | Speculative (`HYBRID`) | Prefill | NVML VRAM | Host RSS |
-| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| Base | `1f856eb` | Standalone `sm_120a` safetensors-mmap engine, dual-stream GDN/FA, 256K NIAH `ALL_PASS` | `87.77 tok/s` (`91.02` peak) | — | — | `10.70 GiB` (`67.2%`) | `4.34 GiB` |
-| 5 | `1f9c49f` | Software-pipelined RTR/MoE, fused HC/GDN/SH/LM scatter | `94.1–96.7 tok/s` | — | — | `<= 70%` | `<= 6 GiB` |
-| 6A–6D | `e6fb669` | Low-overhead Blackwell dense/MoE scheduling & kernel fusion | **99.09 tok/s** pure (`94.99` wall) | — | — | `69.88%` | `<= 6 GiB` |
-| 7 | `66e9588` | DFlash2 + `HYBRID` `T = 128` graphed verify, `K_TILE = 256` TF32 TC MoE, VRAM Q8 KV, tiled BF16 TC LM-head, 8192-entry PLE cache | `97.73 tok/s` pure (`93.50` wall) | `575.4 tok/s` (`def 512`, 2K ctx) | `256.4 tok/s` (130K) | `10,042 MiB` (`61.6%`) | `5.90 GiB` |
-| 8 | `669f908` | Native 131K VRAM Q8 KV (`1,360 MiB`), BF16 TC QSA group scorer + 4-pass 8-bit SMEM Radix Select top-512, 64 KB SMEM GDN prefill, dynamic `pf_chunk = 1024` | `56.73 tok/s` pure at `pos = 130K` | `576.10` (`DEF4096` 131K) · `517.06` (`DEF16384` 131K) | `1,142.1 tok/s` (130K) | `10,044 MiB` (`61.6%`) | `7.07–7.59 GiB` |
-| 9 | `eef2b8d` | 1-pass direct GQA-8 QSA attention, register-resident 4-split GDN prefill, batch-4 dual-stream double-buffered `d_w_dequant` MoE, `pf_chunk = 2048`, `PLE_CACHE_SZ = 65536` | `56.73 tok/s` pure at `pos = 130K` | `711.98` (`DEF4096` 131K) · `549.22` (`DEF16384` 131K) | `1,923.6 tok/s` (130K) | `10,042 MiB` (`61.6%`) | `7.36 GiB` |
-| 10 | `d9fdd3d` | 4-split reg-resident GDN verify/commit, periodic 1024-tok hot-swap, direct-BF16 FWHT/dense TC, batched MoE dequant (`B4` GU / `B8` DN), `pf_chunk = 4096`, async CPU embed/PLE prefetch | — | **940.85 tok/s** (`DEF16384` 131K) · **891.13** (`DEF4096` 131K) | **2,511.65 tok/s** (130K, `51.76s`) | `11,034 MiB` (`67.7%`) | `6.68–7.13 GiB` |
-| 11 | `b17c7e8` | Native 262K VRAM Q8 KV, disjoint scratch reclamation (`-320 MiB`), 3-pass `float4` QSA top-512 radix select | — | **998.84 tok/s** (`DEF32768` 131K) · **891.21** (`DEF32768` 256K) | **2,398.11 tok/s** (256K, `106.75s`) | `11,382 MiB` (`69.8%`) | `6.25–7.94 GiB` |
-| 12 + P0 | `5127f8a` | Two-Tier KV (VRAM + UVA overflow), unified `serve_zako.py --track lamq14` HTTP/SSE/tools/cancel/400 overflow, distribution-preserving spec sampling, `--self-test-rollback`, `test-gpu` | `64.05 tok/s` pure @ `256K` | `0-DIFF` parity + `32/32` seed-sensitive sampled spec | `776.6 tok/s` (256K Two-Tier) | `11,310 MiB` (`69.37%`) | `5.90–7.65 GiB` |
-| **P1 + P2** | **`37f31b0`** | **Fast sampled decode + CUDA Graph (`nth_element`), adaptive `T=4/8` + `graph_df_draft_t4`, predictive routing residency (`lamq14_routing.bin`, `95.6%` HIT), bounded `<= 512 MiB` prefix cache** | **68.18** greedy / **64.29** sampled (5-task avg) | **81.65** greedy / **63.39** sampled (5-task non-rep avg; `reasoning` **108.66**) | **26.93×** multi-turn TTFT (`296.3 ms`) | **11,392 MiB** (`69.88%`) | **5.40 GiB** |
+## 3. Certified `v1.0.0` 256K/32K Results (`docs/release_cert_256k_sm120.json`)
 
-## 2. Key Mechanisms (`sm_120a`)
+Measured at `max_seq = 262,144`, `kv = q8_0`, `dflash = dflash2_m4_coding_v3.q4iq`, `Peak VRAM = 11,320.0 MiB` (`69.44% <= 70%`), `Peak Matrix RSS = 8,121.3 MiB` (`Peak Harness RSS = 9,423.4 MiB <= 10,000 MiB`):
 
-1. **Batch-4/8 Dual-Stream Double-Buffered `d_w_dequant` MoE (`lamq_moe_ptr_sm120.cuh`, `zako_lamq.cu`):** Overlaps PCIe UVA dequantization on `stream2` with BF16 Tensor Core `cublasGemmEx` on `stream`. For `T = 64 / 128` verification, `K_TILE = 256` TF32 Tensor Core MoE saturates Blackwell Tensor Cores directly from pinned UVA memory.
-2. **Register-Resident 4-Split GDN Prefill & Verify/Commit (`qwen4_gdn_recurrence_reg_prefill_sm120_kernel`):** Holds `s_reg[32]` strictly in registers with zero shared-memory matrix traffic across prefill and speculative verify/commit.
-3. **1-Pass Direct GQA-8 QSA Attention + BF16 TC Scorer + 3-Pass `float4` SMEM Radix Select (`qwen4_ops_sm120.cuh`):** Eliminates split-K scratch/reduce and fuses `sigmoid(gate)` epilogue.
-4. **Fast Sampled Decoding + Adaptive `T=4`/`T=8` (`zako_lamq.cu`):** 2-pass max + `max - 20*T` filter + `std::nth_element` cuts target distribution build from `~3.5 ms` to `~0.12 ms` and re-enables CUDA Graphs in sampled `decode_step` (`+26.9%` `sampled/nospec`, `+44.1%` `sampled/hybrid`). Adaptive `T=4`/`T=8` with 3-head `graph_df_draft_t4` prevents `T=8` verify stalls on hard non-repetitive code.
-5. **Predictive Expert Residency & Bounded Prefix Cache (`zako_lamq.cu`):** Pre-sorts MoE experts by measured routing frequency (`profiles/lamq14_routing.bin`, `95.6%` HIT) before VRAM/UVA placement; snapshots full GDN/PLE/KV/QSA/DFlash state at `prompt_len - 1` within `<= 512 MiB` host RAM and `0` VRAM.
+| Workload | Prompt / Out | `NOSPEC` | `HYBRID` | Speedup | Avg Accept |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `novel_code` | `73` / `96` | `82.7` | **91.7 tok/s** | `1.11×` | `2.64` |
+| `code_edit` | `219` / `96` | `83.0` | **104.3 tok/s** | `1.26×` | `2.64` |
+| `tool_call` | `65` / `26` | `85.8` | **173.1 tok/s** | `2.02×` | `6.25` |
+| `reasoning` | `101` / `96` | `76.7` | **101.6 tok/s** | `1.32×` | `3.07` |
+| `long_needle` | `11,966` / `15` | `67.9` | **96.9 tok/s** | `1.43×` | `4.67` |
+| `bug_fix` | `164` / `96` | `74.8` | **78.5 tok/s** | `1.05×` | `2.02` |
+| `multi_tool_json` | `82` / `63` | `83.5` | **102.0 tok/s** | `1.22×` | `2.95` |
+| `sql_analytics` | `67` / `96` | `79.2` | **123.6 tok/s** | `1.56×` | `4.75` |
+| **Practical 8-Mean** | — | **`79.20`** | **`108.96 tok/s`** | **`1.38×`** | — |
+| `synthetic_lookup_ceiling` | `134` / `92` | `84.7` | **234.8 tok/s** | `2.77×` | `10.11` |
+| **All-9 Mean** | — | **`79.81`** | **`122.94 tok/s`** | **`1.54×`** | — |
 
-## 3. Falsified & Rejected Hypotheses (With Measurements)
+- **256K Harness (`6/6` pass):** `61,203`-tok prefill at `1,229.1 tok/s` (`49.8s` TTFT, needle pass), `2,250`-tok sustained decode at `127.06 tok/s` (`122.48` e2e), prefix-cache repeat `2.706s -> 0.036s` TTFT (`0` diffs).
+- **Parity & Dist-Eq:** `0/32` greedy diffs, `0` rollback diffs across PLE/GDN/KV/QSA + `0/18` token diffs, sampled dist-eq PASS (`HYBRID` pooled `TVD=0.0506`, `p_tvd=1.00`, `p_chi2=0.9855`).
 
-- **Blackwell Native NVFP4 (`E2M1`) Requantization (Rejected):** Qwen4-35B-A3B-LAMQ-14.7GB uses 3/4-bit rotated Trellis LUTs (`RTR3`/`RTR4`); requantizing weights + activations to NVFP4 adds quantization error while `T = 1..8` decode is GDDR7 + PCIe Gen 4 x16 UVA bandwidth-bound, not Tensor-Core-FLOP-bound. BF16/FP32 Tensor Core precision is preserved.
-- **Hoisting `q8_1` registers in 8-warp SMEM MoE:** `-2.7 tok/s` (register pressure reduced occupancy).
+## 4. Rejected / Falsified Experiments
+
+- **Blackwell Native NVFP4 (`E2M1`) Requantization:** `LAMQ-14.7GB` already uses 3/4-bit rotated trellis LUTs (`RTR3`/`RTR4`); requantizing to NVFP4 adds error while `T=1..8` decode is GDDR7 + PCIe Gen4 x16 bandwidth-bound, not FLOP-bound. Rejected; BF16/FP32 Tensor Core precision preserved.
+- **Hoisting `q8_1` registers in 8-warp SMEM MoE:** `-2.7 tok/s` (register pressure cut occupancy).
 - **L2 persistence arena + streaming bypass:** `-0.8 tok/s` (evicted hot dense weights from L2).
 - **Persistent-CTA MoE:** `-10 tok/s` (tail latency across imbalanced expert buckets).
 
-See [LAMQ14_P0_P1_P2_REPORT.md](LAMQ14_P0_P1_P2_REPORT.md) for the complete 40-run raw empirical tables, SHA256 hashes, and measured vs. theoretical ceiling analysis.
+For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`LAMQ14_P0_P1_P2_REPORT.md`](LAMQ14_P0_P1_P2_REPORT.md).
