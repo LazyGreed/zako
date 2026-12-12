@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Extended prompt families: unified diffs, SQL analytics, JSON tool calls, multi-turn debugging, reasoning, long-context."""
 from __future__ import annotations
+import hashlib
 
 from typing import List, Tuple
 
@@ -523,5 +524,254 @@ def build_longctx_supp_prompts() -> List[Tuple[str, bool, str]]:
     ]
     for name, prompt in long_gen_tasks:
         out.append((name, False, prompt))
+
+    return out
+
+
+def _make_realistic_module(pkg: str, mod_idx: int, role: str, cls: str, f1: str, f2: str, extra_methods: int = 3) -> str:
+    """Build a realistic multi-method Python/service module for 4K-20K context prompts."""
+    lines = [
+        f"# === File {mod_idx}: {pkg}/{role}.py ===",
+        "from __future__ import annotations",
+        "import asyncio, hashlib, hmac, json, logging, math, threading, time",
+        "from dataclasses import dataclass, field",
+        "from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple",
+        f"LOG = logging.getLogger('{pkg}.{role}')",
+        f"SCHEMA_VERSION = '2026.12.{mod_idx:02d}'",
+        "",
+        "@dataclass",
+        f"class {cls}Record_{mod_idx}:",
+        "    record_id: str",
+        f"    {f1}: int",
+        f"    {f2}: str",
+        "    tenant_id: str = 'default'",
+        "    created_ms: int = 0",
+        "    updated_ms: int = 0",
+        "    version: int = 1",
+        "    metadata: Dict[str, Any] = field(default_factory=dict)",
+        "",
+        "    def fingerprint(self) -> str:",
+        f"        raw = f'{{self.record_id}}|{{self.{f1}}}|{{self.{f2}}}|{{self.tenant_id}}|{{self.version}}'",
+        "        return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:20]",
+        "",
+        f"class {cls}{role.title().replace('_', '')}Handler:",
+        "    def __init__(self, max_items: int = 4096, ttl_ms: int = 300_000) -> None:",
+        "        self._lock = threading.RLock()",
+        "        self._max_items = max_items",
+        "        self._ttl_ms = ttl_ms",
+        f"        self._store: Dict[str, {cls}Record_{mod_idx}] = {{}}",
+        "        self._stats: Dict[str, int] = {'hits': 0, 'misses': 0, 'evictions': 0, 'errors': 0}",
+        "",
+        f"    def upsert(self, rec: {cls}Record_{mod_idx}, now_ms: Optional[int] = None) -> bool:",
+        "        ts = now_ms if now_ms is not None else int(time.time() * 1000)",
+        "        with self._lock:",
+        "            prev = self._store.get(rec.record_id)",
+        "            if prev is not None and rec.version < prev.version:",
+        "                self._stats['errors'] += 1",
+        "                return False",
+        "            if len(self._store) >= self._max_items and rec.record_id not in self._store:",
+        "                oldest_k = min(self._store, key=lambda k: self._store[k].updated_ms)",
+        "                del self._store[oldest_k]",
+        "                self._stats['evictions'] += 1",
+        "            rec.updated_ms = ts",
+        "            self._store[rec.record_id] = rec",
+        "            return True",
+        "",
+    ]
+    for m in range(extra_methods):
+        lines.extend([
+            f"    def compute_window_metric_{m}(self, tenant_id: str, cutoff_ms: int, limit: int = 64) -> Dict[str, Any]:",
+            "        with self._lock:",
+            "            matched = [r for r in self._store.values() if r.tenant_id == tenant_id and r.updated_ms >= cutoff_ms]",
+            f"        matched.sort(key=lambda r: (r.{f1}, r.updated_ms), reverse=True)",
+            "        top = matched[:limit]",
+            f"        total_val = sum(r.{f1} for r in top)",
+            "        avg_val = (total_val / len(top)) if top else 0.0",
+            f"        return {{'role': '{role}', 'bucket': {m}, 'count': len(top), 'sum': total_val, 'avg': round(avg_val, 3)}}",
+            "",
+        ])
+    return "\n".join(lines)
+
+
+def build_thinking_longctx_prompts() -> List[Tuple[str, bool, str]]:
+    """Generate 36 diverse sampled-thinking + 4K-20K context coding/debugging/SQL/tool-call prompts."""
+    out: List[Tuple[str, bool, str]] = []
+
+    # 1. 8 <think> systems/algorithmic reasoning prompts with 4K-10K context
+    think_specs = [
+        ("gpu_occ_sm120", 45, "CUDA SM_120A MoE kernel occupancy & register spill trace"),
+        ("raft_split_vote", 55, "Raft consensus election log with asymmetric network partition"),
+        ("lockfree_aba", 65, "C++20 lock-free MPMC queue memory-ordering & hazard-pointer audit"),
+        ("kv_quant_err", 50, "Q8_0 KV-cache attention drift analysis across 64K-256K context"),
+        ("pg_card_bug", 75, "PostgreSQL query planner cardinality misestimation & hash-join spill"),
+        ("evict_storm", 85, "Redis + local LRU tiered cache eviction storm under Zipf skew"),
+        ("async_deadlock", 60, "Python asyncio + ThreadPoolExecutor lock-inversion deadlock trace"),
+        ("regalloc_spill", 70, "LLVM linear-scan vs graph-coloring register allocation spill trace"),
+    ]
+    for i, (tag, n_events, title) in enumerate(think_specs):
+        rows = [f"# Diagnostic Trace: {title} (case={tag})"]
+        bug_idx = (n_events * (2 + (i % 3))) // 5
+        for k in range(n_events):
+            ts = f"2026-12-12T{10 + (k // 60):02d}:{k % 60:02d}:{(k * 17) % 60:02d}.{(k * 31) % 1000:03d}Z"
+            rows.append(
+                f"{ts} TRACE [{tag}] step={k:04d} node=w{k%8} tid={1000+(k%16)} "
+                f"lat_us={120 + (k*29)%890} mem_kb={4096 + k*32} q_depth={k%24} "
+                f"hit_rate={0.71 + ((k*7)%25)*0.01:.2f} epoch={(k//20)+1} crc=0x{(0x8a1f0000 + k*131 + i*19):08x}"
+            )
+            if k == bug_idx:
+                rows.append(
+                    f"{ts} ERROR [{tag}] ANOMALY_ROOT_CAUSE step={k:04d} node=w{k%8} "
+                    f"invariant_violated='expected_monotonic_epoch' observed_delta=-{3 + i} "
+                    f"stall_ms={412 + i*37} retry_budget_exhausted=true ref_id=BUG-{tag.upper()}-{k:04d}"
+                )
+        body = "\n".join(rows)
+        ask = (
+            f"Analyze the `{title}` trace above carefully step by step.\n"
+            f"1. Identify the exact `ANOMALY_ROOT_CAUSE` step, `ref_id`, and why the invariant broke.\n"
+            f"2. Derive the quantitative impact (throughput or latency bound) and propose a concrete code-level fix."
+        )
+        out.append((f"v4_think_{tag}", True, f"{body}\n\n{ask}"))
+
+    # 2. 8 Multi-file repository edits & refactoring prompts (6K-18K context)
+    repo_specs = [
+        ("ledger_core", "Posting", "amount_cents", "currency", 4, 2, "Fix race condition on concurrent balance check and add idempotency_key deduplication across storage & service."),
+        ("spec_router", "DraftSlot", "verify_width", "mode_name", 6, 3, "Wire live UVA expert miss-rate feedback into verify-width selection and add per-tenant stats export."),
+        ("k8s_autoscale", "ReplicaMetric", "cpu_millicores", "pod_zone", 8, 3, "Fix scale-down thrashing by adding a cooldown hysteresis window and respecting PodDisruptionBudget."),
+        ("stream_ingest", "BatchChunk", "byte_offset", "partition_id", 10, 4, "Prevent duplicate offset commits on consumer rebalance and add backpressure watermarks."),
+        ("auth_gateway", "TokenClaim", "expires_epoch", "issuer_key", 5, 2, "Fix constant-time signature verification bug and support dual-key JWKS rotation without downtime."),
+        ("search_engine", "IndexShard", "doc_count", "analyzer_id", 9, 4, "Fix tombstone leak during segment compaction and add bounded memory merge scheduling."),
+        ("ml_scheduler", "GpuLease", "vram_mib", "worker_host", 11, 4, "Enforce hard 70% VRAM cap during gang scheduling and preempt lowest-priority leases cleanly."),
+        ("billing_sync", "InvoiceRow", "tax_bps", "region_code", 7, 3, "Fix rounding drift in multi-currency prorated invoices and emit deterministic audit hashes."),
+    ]
+    roles = ["models", "storage", "cache", "validator", "router", "service", "worker", "metrics", "audit", "api",
+             "scheduler", "reconciler", "client", "middleware", "codec", "policy", "health", "cli"]
+    for pkg, cls, f1, f2, n_files, extra_m, task_desc in repo_specs:
+        files = []
+        for fi in range(n_files):
+            files.append(_make_realistic_module(pkg, fi + 1, roles[fi % len(roles)], cls, f1, f2, extra_methods=extra_m))
+        repo_blob = "\n\n".join(files)
+        ask = (
+            f"You are refactoring the `{pkg}` repository ({n_files} files shown above).\n"
+            f"Task: {task_desc}\n"
+            f"Reason through the cross-file dependencies first, then output a clean unified diff (`---`/`+++`) covering the exact files that need changes plus 2 unit tests."
+        )
+        out.append((f"v4_multifile_{pkg}", True, f"```python\n{repo_blob}\n```\n\n{ask}"))
+
+    # 3. 7 Production debugging & log/trace forensics prompts (8K-20K context)
+    debug_specs = [
+        ("cuda_oom_256k", 52, "zako-lamq14", "ERR_VRAM_BUDGET_EXCEEDED_11412MIB", "KV-cache UVA spillover threshold off-by-one at 64K boundary"),
+        ("grpc_deadline_cascade", 68, "mesh-ingress", "DEADLINE_EXCEEDED_HOP4_RETRY_STORM", "Unbounded exponential retry amplification across 4 microservices"),
+        ("pg_wal_bloat", 80, "pg-primary-02", "REPLICATION_SLOT_INACTIVE_WAL_180GB", "Orphaned logical replication slot blocking WAL recycling"),
+        ("tls_handshake_drop", 48, "edge-envoy", "SSL_R_WRONG_VERSION_NUMBER_SNI_MISMATCH", "Stale SNI certificate map after canary reload"),
+        ("kafka_rebalance_loop", 95, "order-consumer", "MAX_POLL_INTERVAL_EXCEEDED_300000MS", "Synchronous downstream DB flush exceeding max.poll.interval.ms"),
+        ("nvme_io_stall", 105, "checkpoint-io", "FDATASYNC_LATENCY_SPIKE_4200MS", "Unthrottled dirty-page writeback colliding with mmap reads"),
+        ("dns_conntrack_drop", 115, "kube-dns", "NF_CONNTRACK_TABLE_FULL_UDP_DROP", "Conntrack table exhaustion from uncached ndots:5 lookups"),
+    ]
+    for i, (tag, n_blocks, svc, err_code, hint) in enumerate(debug_specs):
+        lines = []
+        fault_pos = (n_blocks * (3 + (i % 4))) // 8
+        for b in range(n_blocks):
+            ts = f"2026-12-12T{b // 60:02d}:{b % 60:02d}:{(b * 11) % 60:02d}Z"
+            lines.append(
+                f"{ts} INFO  [{svc}] pod={svc}-{b%12:02d} az=ap-se1-{chr(97 + b%3)} "
+                f"rps={800 + (b*17)%1400} p50={3.1 + (b%7)*0.4:.1f}ms p99={22.4 + (b%19)*3.1:.1f}ms "
+                f"rss_mb={1800 + (b*13)%900} fd_open={140 + (b*5)%400} tx=0x{(0x40000000 + b*257 + i*17):08x}"
+            )
+            lines.append(
+                f"{ts} DEBUG [{svc}] upstream=10.88.{b%32}.{20 + b%200}:9090 inflight={4 + b%28} "
+                f"pool_wait_us={90 + (b*23)%600} gc_pause_ms={0.4 + (b%5)*0.3:.1f} retries={b%3}"
+            )
+            if b == fault_pos:
+                lines.append(
+                    f"{ts} FATAL [{svc}] code={err_code} pod={svc}-{b%12:02d} "
+                    f"root_signal='{hint}' impacted_tenants=14 fallback=DEGRADED_MODE"
+                )
+        body = "\n".join(lines)
+        ask = (
+            f"Perform root-cause forensics on the `{svc}` production log above.\n"
+            f"1. Quote the exact `FATAL` timestamp, `code`, `pod`, and `root_signal`.\n"
+            f"2. Explain the failure mechanism and provide both an immediate mitigation command and a permanent fix."
+        )
+        out.append((f"v4_debug_{tag}", True, f"```log\n{body}\n```\n\n{ask}"))
+
+    # 4. 6 Complex SQL analytics & schema/migration debugging prompts (4K-14K context)
+    sql_specs = [
+        ("ledger_recon", 10, "Find accounts where journal_entries sum diverges from cached account_balances by > 0 cents and write a lock-safe reconciliation CTE."),
+        ("cohort_ltv", 13, "Write a PostgreSQL query computing 90-day net revenue retention, rolling 28-day churn hazard, and top-3 upgrade paths per signup cohort."),
+        ("slow_join_plan", 18, "Diagnose why the composite index is bypassed in the query plan below and write the exact covering index + rewritten LATERAL query."),
+        ("fraud_velocity", 12, "Detect card-testing rings with >=5 declined authorizations across >=3 distinct merchants within a sliding 10-minute window using window frames."),
+        ("inventory_alloc", 16, "Write an idempotent `SELECT ... FOR UPDATE SKIP LOCKED` warehouse reservation query preventing overselling across regional hubs."),
+        ("sla_breach_agg", 22, "Compute per-service p95/p99 latency, error budget burn rate over 1h/6h/24h windows, and alert-eligible breaches from partitioned telemetry."),
+    ]
+    for i, (tag, n_tables, task_desc) in enumerate(sql_specs):
+        ddl_parts = [f"-- Database Schema & Telemetry Catalog for {tag}"]
+        for t in range(n_tables):
+            tname = f"{tag}_tbl_{t:02d}"
+            cols = [
+                "    id BIGSERIAL PRIMARY KEY,",
+                "    tenant_id UUID NOT NULL,",
+                "    account_id BIGINT NOT NULL,",
+                f"    metric_{t}_cents BIGINT NOT NULL DEFAULT 0,",
+                f"    status_code SMALLINT NOT NULL DEFAULT {t % 4},",
+                "    region_code VARCHAR(16) NOT NULL,",
+                "    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,",
+                "    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),",
+                "    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+            ]
+            ddl_parts.append(f"CREATE TABLE {tname} (\n" + "\n".join(cols) + "\n);")
+            ddl_parts.append(f"CREATE INDEX idx_{tname}_tenant_ts ON {tname} (tenant_id, created_at DESC) INCLUDE (account_id, metric_{t}_cents);")
+            # Sample EXPLAIN rows & stats
+            for s in range(4):
+                ddl_parts.append(
+                    f"-- stats[{tname}] partition_2026_{9+s:02d}: rows={120000 + t*15000 + s*8000} "
+                    f"dead_tuples={400 + t*90 + s*110} seq_scans={12 + (t+s)%9} idx_scans={9800 + t*310}"
+                )
+        schema_txt = "\n".join(ddl_parts)
+        ask = (
+            f"Given the PostgreSQL 16 schema and partition statistics above:\n"
+            f"{task_desc}\n"
+            f"Think through index selectivity, null handling, and edge cases before writing the final SQL."
+        )
+        out.append((f"v4_sql_{tag}", True, f"```sql\n{schema_txt}\n```\n\n{ask}"))
+
+    # 5. 7 Agentic multi-step tool calls & JSON orchestration prompts (4K-16K context)
+    tool_specs = [
+        ("ci_flaky_triage", 85, "Triage the failing GPU CI suite, inspect the failing test file, and emit the exact sequence of JSON tool calls to reproduce and patch."),
+        ("sec_dep_audit", 105, "Identify all high-severity CVEs in the dependency manifest below and emit structured JSON tool calls to bump pinned versions and run tests."),
+        ("k8s_canary_rollback", 145, "Evaluate canary error-rate metrics across 12 clusters and emit the exact JSON tool calls to abort rollout in degraded regions only."),
+        ("db_mig_orchestrate", 120, "Plan a zero-downtime expand-contract schema migration from the repo diff below and emit JSON tool calls for dry-run, apply, and verify."),
+        ("perf_bisect_agent", 185, "Locate the commit introducing the 14% decode TPS regression in the benchmark history below and emit JSON tool calls to bisect and verify."),
+        ("incident_pager_flow", 160, "Correlate alerts across 8 services from the incident feed and emit JSON tool calls to page the primary owner, snapshot heap dumps, and open a postmortem."),
+        ("api_contract_sync", 130, "Find all breaking OpenAPI v3.1 schema mismatches against the server routes below and emit JSON tool calls to update client SDKs and contract tests."),
+    ]
+    tool_schema = (
+        "Available tools (emit a JSON array of calls `{tool, args}`):\n"
+        "- `read_file(path, start_line, end_line)`\n"
+        "- `grep_search(pattern, path)`\n"
+        "- `run_command(cmd, timeout_sec)`\n"
+        "- `edit_file(path, old_text, new_text)`\n"
+        "- `emit_alert(service, severity, summary)`"
+    )
+    for i, (tag, n_entries, task_desc) in enumerate(tool_specs):
+        entries = [f"# Workspace Context Manifest ({tag})"]
+        hit_idx = (n_entries * (2 + (i % 3))) // 5
+        for k in range(n_entries):
+            entries.append(
+                f"item[{k:03d}] path=services/svc_{k%16}/module_{k%9}.py "
+                f"sha={hashlib.md5(f'{tag}:{k}'.encode()).hexdigest()[:12]} "
+                f"status={'OK' if k != hit_idx else 'FAIL'} "
+                f"latency_ms={11.2 + (k%23)*1.4:.1f} owner=team_{k%7}"
+            )
+            if k == hit_idx:
+                entries.append(
+                    f"item[{k:03d}] DETAIL failure='AssertionError: expected <= 11412 MiB, got 12190 MiB in test_{tag}_cap' "
+                    f"file='services/svc_{k%16}/module_{k%9}.py' line={142 + i*11}"
+                )
+        body = "\n".join(entries)
+        ask = (
+            f"{tool_schema}\n\n{task_desc}\n"
+            f"Reason briefly about the exact failure item and minimal safe steps, then output ONLY valid JSON for the tool-call plan."
+        )
+        out.append((f"v4_tool_{tag}", True, f"{body}\n\n{ask}"))
 
     return out
