@@ -41,6 +41,7 @@ enum class AllocError {
     DOUBLE_FREE,
     UNDERFLOW,
     ALLOC_FAILED,
+    INVALID_TIER,
 };
 
 inline const char* alloc_error_name(AllocError err) {
@@ -52,6 +53,7 @@ inline const char* alloc_error_name(AllocError err) {
         case AllocError::DOUBLE_FREE:  return "double_free";
         case AllocError::UNDERFLOW:    return "underflow";
         case AllocError::ALLOC_FAILED: return "alloc_failed";
+        case AllocError::INVALID_TIER: return "invalid_tier";
     }
     return "unknown";
 }
@@ -86,6 +88,7 @@ public:
 
     void set_tier_cap_bytes(MemoryTier tier, uint64_t cap_bytes) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return;
         tiers_[idx(tier)].cap_bytes = cap_bytes;
     }
 
@@ -133,6 +136,7 @@ public:
     // Atomically validate hard cap and record a live allocation under `tag`.
     [[nodiscard]] AllocError record_alloc(MemoryTier tier, const std::string& tag, uint64_t bytes) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return AllocError::INVALID_TIER;
         if (tag.empty()) return AllocError::INVALID_TAG;
         if (bytes == 0)  return AllocError::INVALID_SIZE;
 
@@ -165,6 +169,7 @@ public:
     // Release `bytes` previously recorded under `tag` in `tier`.
     [[nodiscard]] AllocError record_free(MemoryTier tier, const std::string& tag, uint64_t bytes) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return AllocError::INVALID_TIER;
         if (tag.empty()) return AllocError::INVALID_TAG;
         if (bytes == 0)  return AllocError::INVALID_SIZE;
 
@@ -186,6 +191,7 @@ public:
     // Release all currently live bytes for `tag` in `tier`.
     [[nodiscard]] AllocError release_tag(MemoryTier tier, const std::string& tag) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return AllocError::INVALID_TIER;
         if (tag.empty()) return AllocError::INVALID_TAG;
         auto& tier_tags = tags_[idx(tier)];
         auto it = tier_tags.find(tag);
@@ -201,16 +207,19 @@ public:
 
     uint64_t live_bytes(MemoryTier tier) const {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return 0;
         return tiers_[idx(tier)].live_bytes;
     }
 
     uint64_t peak_bytes(MemoryTier tier) const {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return 0;
         return tiers_[idx(tier)].peak_bytes;
     }
 
     uint64_t cap_bytes(MemoryTier tier) const {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return 0;
         return tiers_[idx(tier)].cap_bytes;
     }
 
@@ -221,6 +230,7 @@ public:
 
     uint64_t headroom_bytes(MemoryTier tier) const {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return 0;
         const TierStats& ts = tiers_[idx(tier)];
         uint64_t tier_headroom = (ts.cap_bytes > 0)
             ? ((ts.live_bytes < ts.cap_bytes) ? (ts.cap_bytes - ts.live_bytes) : 0ULL)
@@ -247,11 +257,17 @@ public:
 
     TierStats tier_stats(MemoryTier tier) const {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) {
+            TierStats invalid{};
+            invalid.tier = tier;
+            return invalid;
+        }
         return tiers_[idx(tier)];
     }
 
     TagAccounting tag_stats(MemoryTier tier, const std::string& tag) const {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!is_valid_tier(tier)) return TagAccounting{};
         const auto& tier_tags = tags_[idx(tier)];
         auto it = tier_tags.find(tag);
         if (it == tier_tags.end()) return TagAccounting{};
@@ -338,6 +354,10 @@ public:
     }
 
 private:
+    static constexpr bool is_valid_tier(MemoryTier tier) {
+        return static_cast<size_t>(tier) < kNumTiers;
+    }
+
     static constexpr size_t idx(MemoryTier tier) {
         return static_cast<size_t>(tier);
     }
@@ -369,6 +389,7 @@ private:
     }
 
     AllocError check_reserve_locked(MemoryTier tier, uint64_t bytes) const {
+        if (!is_valid_tier(tier)) return AllocError::INVALID_TIER;
         if (bytes == 0) return AllocError::INVALID_SIZE;
         const TierStats& ts = tiers_[idx(tier)];
         if (ts.cap_bytes > 0) {

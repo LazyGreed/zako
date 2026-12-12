@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "alloc_ledger.hpp"
@@ -273,10 +274,107 @@ static void test_serve_protocol_parsing() {
     assert(!normalize_spec_mode("bogus_mode", "nospec", norm));
 }
 
+static void test_alloc_ledger_tier_bounds_check() {
+    AllocationLedger ledger;
+    const MemoryTier oob_tiers[] = {
+        MemoryTier::COUNT,
+        static_cast<MemoryTier>(99),
+    };
+    for (MemoryTier bad : oob_tiers) {
+        ledger.set_tier_cap_bytes(bad, 1024);
+        assert(ledger.try_reserve(bad, 128) == AllocError::INVALID_TIER);
+        assert(ledger.record_alloc(bad, "bad_tag", 128) == AllocError::INVALID_TIER);
+        assert(ledger.record_free(bad, "bad_tag", 128) == AllocError::INVALID_TIER);
+        assert(ledger.release_tag(bad, "bad_tag") == AllocError::INVALID_TIER);
+        assert(ledger.live_bytes(bad) == 0);
+        assert(ledger.peak_bytes(bad) == 0);
+        assert(ledger.cap_bytes(bad) == 0);
+        assert(ledger.headroom_bytes(bad) == 0);
+        assert(ledger.tier_stats(bad).live_bytes == 0);
+        assert(ledger.tag_stats(bad, "bad_tag").live_bytes == 0);
+    }
+    assert(std::strcmp(alloc_error_name(AllocError::INVALID_TIER), "invalid_tier") == 0);
+}
+
+static void test_int4_uva_overflow_kv_placement() {
+    GpuProperties amp{};
+    amp.sm_major         = 8;
+    amp.sm_minor         = 6;
+    amp.total_vram_bytes = 6ULL * kGiB;
+    amp.total_ram_bytes  = 16ULL * kGiB;
+    const HardwareCapabilityPlan amp_hw = build_hardware_capability_plan(amp);
+    assert(amp_hw.kv_tier == KvTierDefault::INT4_UVA_OVERFLOW);
+
+    const uint64_t dense   = 1ULL * kGiB;
+    const uint64_t kv      = 2ULL * kGiB;
+    const uint64_t scratch = 256ULL * kMiB;
+    const uint64_t staging = 256ULL * kMiB;
+    const uint64_t experts = 8ULL * kGiB;
+
+    const UnifiedPlacementPlan plan = build_unified_placement_plan(
+        amp_hw, experts, kv, dense, scratch, staging);
+    assert(plan.kv_placement_tier == MemoryTier::PINNED_UVA);
+
+    // KV must NOT be charged to fixed_vram when kv_tier == INT4_UVA_OVERFLOW.
+    const uint64_t vram_cap_bytes = static_cast<uint64_t>(amp_hw.vram_cap_mb) * kMiB;
+    const uint64_t expected_avail = vram_cap_bytes - (dense + scratch + staging);
+    assert(plan.resident_expert_bytes == expected_avail);
+    assert(plan.overflow_expert_bytes == experts - expected_avail);
+    assert(plan.fits_within_cap);
+
+    // Oversized UVA KV exceeding ram_cap must fail fits_within_cap.
+    const UnifiedPlacementPlan over_kv = build_unified_placement_plan(
+        amp_hw, experts, 12ULL * kGiB, dense, scratch, staging);
+    assert(over_kv.kv_placement_tier == MemoryTier::PINNED_UVA);
+    assert(!over_kv.fits_within_cap);
+}
+
+static void test_unified_allocator_free_on_ledger_error_and_atomics() {
+    AllocationLedger ledger;
+    ledger.set_tier_cap_mb(MemoryTier::UNIFIED_MANAGED, 64);
+    ledger.set_unified_pool_cap_mb(64);
+    UnifiedMemoryAllocator alloc(ledger, 0);
+
+    // 1) Free must release underlying pointer and clear buf even when ledger_.record_free fails.
+    UnifiedBuffer buf{};
+    assert(alloc.allocate("leak_guard", 1 * kMiB, buf, false, false) == AllocError::OK);
+    assert(buf.ptr != nullptr);
+    ledger.reset(); // Force record_free to return DOUBLE_FREE
+    assert(alloc.free(buf) == AllocError::DOUBLE_FREE);
+    assert(buf.ptr == nullptr);
+    assert(buf.bytes == 0);
+    assert(alloc.free_calls() == 1);
+    assert(alloc.free(buf) == AllocError::DOUBLE_FREE);
+    assert(alloc.free_calls() == 1);
+
+    // 2) Concurrent alloc/free across 4 threads exercises atomic counters safely.
+    constexpr int kThreads = 4;
+    constexpr int kIters   = 50;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&alloc, t]() {
+            const std::string tag = "thr_" + std::to_string(t);
+            for (int i = 0; i < kIters; ++i) {
+                UnifiedBuffer b{};
+                assert(alloc.allocate(tag, 4096, b, false, false) == AllocError::OK);
+                assert(alloc.free(b) == AllocError::OK);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    assert(alloc.alloc_calls() == 1 + static_cast<uint64_t>(kThreads * kIters));
+    assert(alloc.free_calls()  == 1 + static_cast<uint64_t>(kThreads * kIters));
+    assert(ledger.live_bytes(MemoryTier::UNIFIED_MANAGED) == 0);
+}
+
 int main() {
     test_alloc_ledger_caps_and_watermarks();
+    test_alloc_ledger_tier_bounds_check();
     test_gb10_vs_discrete_placement();
+    test_int4_uva_overflow_kv_placement();
     test_unified_memory_allocator_host_mock();
+    test_unified_allocator_free_on_ledger_error_and_atomics();
     test_serve_protocol_parsing();
     std::printf("ALL GB10, ALLOC_LEDGER & SERVE_PROTOCOL TESTS PASSED!\n");
     return 0;

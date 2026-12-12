@@ -144,8 +144,10 @@ def query_openai_compatible(
     )
     t0 = time.perf_counter()
     first_t: Optional[float] = None
-    chunks: List[str] = []
+    content_chunks: List[str] = []
+    reasoning_chunks: List[str] = []
     completion_tokens = 0
+    reasoning_text = ""
 
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -164,22 +166,32 @@ def query_openai_compatible(
                 choices = ev.get("choices") or []
                 if choices:
                     delta = choices[0].get("delta") or {}
-                    piece = delta.get("content") or ""
-                    if piece:
+                    reasoning_piece = delta.get("reasoning_content") or ""
+                    content_piece = delta.get("content") or ""
+                    if reasoning_piece:
                         if first_t is None:
                             first_t = time.perf_counter() - t0
-                        chunks.append(piece)
+                        reasoning_chunks.append(reasoning_piece)
+                        completion_tokens += 1
+                    if content_piece:
+                        if first_t is None:
+                            first_t = time.perf_counter() - t0
+                        content_chunks.append(content_piece)
                         completion_tokens += 1
                 usage = ev.get("usage")
                 if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
                     completion_tokens = usage["completion_tokens"]
-            text = "".join(chunks)
+            content_text = "".join(content_chunks)
+            reasoning_text = "".join(reasoning_chunks)
+            text = content_text if content_text else reasoning_text
         else:
             body = json.loads(resp.read().decode("utf-8"))
             first_t = time.perf_counter() - t0
             choices = body.get("choices") or []
             msg = (choices[0].get("message") or {}) if choices else {}
-            text = msg.get("content") or ""
+            content_text = msg.get("content") or ""
+            reasoning_text = msg.get("reasoning_content") or ""
+            text = content_text if content_text else reasoning_text
             usage = body.get("usage") or {}
             if isinstance(usage.get("completion_tokens"), int):
                 completion_tokens = usage["completion_tokens"]
@@ -193,6 +205,7 @@ def query_openai_compatible(
     e2e_tps = completion_tokens / total_s if completion_tokens > 0 else 0.0
     return {
         "text": text,
+        "reasoning_text": reasoning_text,
         "completion_tokens": completion_tokens,
         "ttft_s": round(ttft_s, 3),
         "decode_tps": round(decode_tps, 2),
@@ -288,6 +301,25 @@ def run_llama_cli_baseline(
                 "kind": "llama_cli",
                 "status": "error",
                 "reason": f"{type(exc).__name__}: {exc}",
+                "tasks_run": len(rows),
+                "passed": None,
+                "pass_rate": None,
+                "mean_decode_tps": None,
+                "mean_e2e_tps": None,
+                "mean_ttft_s": None,
+                "peak_rss_mib": None,
+                "peak_vram_mib": None,
+                "results": rows,
+            }
+        if proc.returncode != 0:
+            err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            err_tail = err_lines[-1] if err_lines else ""
+            reason = f"exit_code={proc.returncode}" + (f": {err_tail}" if err_tail else "")
+            return {
+                "name": name,
+                "kind": "llama_cli",
+                "status": "error",
+                "reason": reason,
                 "tasks_run": len(rows),
                 "passed": None,
                 "pass_rate": None,

@@ -1112,13 +1112,13 @@ class TestDefaultModelsDirResolution(unittest.TestCase):
         self.assertEqual(srv.resolve_default_models_dir(), expected)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestEngineSubprocessEnv(unittest.TestCase):
     def test_preserves_existing_ld_library_path_order(self):
         env = srv._engine_subprocess_env({"LD_LIBRARY_PATH": "/custom/lib"})
         parts = env["LD_LIBRARY_PATH"].split(":")
         self.assertEqual(parts[0], "/custom/lib")
         self.assertEqual(len(parts), len(set(parts)))
+
+
+if __name__ == "__main__":
+    unittest.main()

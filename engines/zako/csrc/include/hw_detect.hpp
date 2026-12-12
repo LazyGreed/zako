@@ -76,7 +76,7 @@ inline int bytes_to_mib_floor(uint64_t bytes) {
 
 inline bool is_gb10_unified_memory(const GpuProperties& props) {
     const int sm = props.sm_version();
-    return sm >= 120 && (props.integrated || props.pageable_memory_access);
+    return sm >= 120 && props.integrated;
 }
 
 inline BackendProfile classify_backend_profile(const GpuProperties& props) {
