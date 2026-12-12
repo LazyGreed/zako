@@ -136,6 +136,8 @@ struct MoESideGPU {
     const uint32_t** d_codes_ptrs = nullptr;  // [256]
     const __half** d_scales_ptrs = nullptr;   // [256]
     uint8_t* d_kbits = nullptr;               // [256] (3 or 4)
+    uint32_t* d_uva_mask = nullptr;           // [8] bitmask: bit set => UVA resident
+    uint32_t h_uva_mask[8] = {};
     int8_t* d_s_in = nullptr;                 // gu: [2048], dn: [256, 512]
     int8_t* d_s_out = nullptr;                // gu: [256, 1024], dn: [256, 2048]
     // Host-side live pointer & residency table for Zero-VRAM Adaptive Swapping!
@@ -341,7 +343,7 @@ public:
     cublasHandle_t cublas = nullptr;
     cudaStream_t stream = nullptr;
     cudaStream_t stream2 = nullptr;
-    cudaEvent_t ev1 = nullptr, ev2 = nullptr;
+    cudaEvent_t ev1 = nullptr, ev2 = nullptr, ev_pf = nullptr, ev_pf_done = nullptr;
     cudaEvent_t dq_ev[2] = {nullptr, nullptr}, gm_ev[2] = {nullptr, nullptr};
     float* d_f32_a2 = nullptr;
     __nv_bfloat16* d_bf16_c2 = nullptr;
@@ -457,6 +459,8 @@ public:
     // P1: Predictive MoE residency profile (40 layers x 256 experts activation frequencies)
     bool has_routing_profile = false;
     uint32_t routing_profile[40][256] = {};
+    float exp_ewma[40][256] = {};
+    bool ewma_initialized = false;
 
     // P1: Bounded cross-request prefix cache (0 VRAM, <= 512 MiB Host RAM)
     struct PrefixCache {
@@ -725,6 +729,11 @@ public:
         out.d_kbits = (uint8_t*)gpu_alloc_copy(kbits_h.data(), 256);
         out.d_codes_ptrs = (const uint32_t**)gpu_alloc_copy(c_ptrs_h.data(), 256 * sizeof(void*));
         out.d_scales_ptrs = (const __half**)gpu_alloc_copy(s_ptrs_h.data(), 256 * sizeof(void*));
+        std::memset(out.h_uva_mask, 0, sizeof(out.h_uva_mask));
+        for (int e = 0; e < 256; ++e) {
+            if (!out.h_in_vram[e]) out.h_uva_mask[e >> 5] |= (1u << (e & 31));
+        }
+        out.d_uva_mask = (uint32_t*)gpu_alloc_copy(out.h_uva_mask, sizeof(out.h_uva_mask));
     }
 
     void load(const std::string& model_dir, int max_seq, double vram_target_mib, double gu_ratio = 0.65,
@@ -765,6 +774,8 @@ public:
         CUDA_CHECK(cudaFuncSetAttribute(lamq_moe_ptr_rtr_tf32_sm120_kernel<I_MOE, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev2, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_done, cudaEventDisableTiming));
         for (int b = 0; b < 2; ++b) {
             CUDA_CHECK(cudaEventCreateWithFlags(&dq_ev[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&gm_ev[b], cudaEventDisableTiming));
@@ -1026,6 +1037,16 @@ public:
         auto t1 = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(t1 - t0).count();
         double rss_now = get_rss_gib();
+        // Wave 11: Seed scale-invariant normalized EWMA residency distribution (sum_e == 1.0 per layer)
+        if (has_routing_profile) {
+            for (int li = 0; li < 40; ++li) {
+                double sum_p = 0.0;
+                for (int e = 0; e < 256; ++e) sum_p += (double)routing_profile[li][e];
+                float inv_s = (sum_p > 0.0) ? (float)(1.0 / sum_p) : (1.0f / 256.0f);
+                for (int e = 0; e < 256; ++e) exp_ewma[li][e] = (float)routing_profile[li][e] * inv_s;
+            }
+            ewma_initialized = true;
+        }
         fprintf(stderr, "[zako-lamq] Loaded 40L in %.2fs | VRAM=%.1f MiB (dense=%.1f, target=%.1f) | RSS=%.2f GiB | MoE sides: %d VRAM / %d UVA (%.1f%% VRAM)\n",
                 dt, get_vram_used_mib(), vram_after_dense, vram_target_mib, rss_now,
                 total_experts_vram, total_experts_uva,
@@ -1948,6 +1969,15 @@ public:
                     launch_fwht_rht_bf16_in(d_h_in, L.gu.d_s_in, d_f32_a, T, H, stream);
                     qwen4_moe_group_gpu_sm120_kernel<<<1, 256, 0, stream>>>(
                         d_topk_idx, ntk, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks);
+                    // Wave 11: Async UVA->L2 prefetch for L.dn overlapped with L.gu on stream2 (0 extra VRAM, CUDA-Graph safe)
+                    static bool enable_uva_pf = (std::getenv("ZAKO_UVA_PREFETCH") && std::atoi(std::getenv("ZAKO_UVA_PREFETCH")) != 0);
+                    if (enable_uva_pf) {
+                        CUDA_CHECK(cudaEventRecord(ev_pf, stream));
+                        CUDA_CHECK(cudaStreamWaitEvent(stream2, ev_pf, 0));
+                        lamq_moe_prefetch_uva_l2_sm120_kernel<I_MOE><<<std::min(ntk, 256), 256, 0, stream2>>>(
+                            d_moe_exp_ids, d_moe_num_tasks, L.dn.d_codes_ptrs, L.dn.d_kbits, L.dn.d_uva_mask, H);
+                        CUDA_CHECK(cudaEventRecord(ev_pf_done, stream2));
+                    }
                     prof_end(ps_cur); ps_cur = prof_begin(PC_MGU);
                     if (T >= 16) {
                         int max_t = std::min(ntk, 256);
@@ -1991,6 +2021,7 @@ public:
                     if (sh_overlapped) {
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
                     }
+                    if (enable_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_pf_done, 0));
                     qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
                         d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, T, C, H);
                     prof_end(ps_cur);
@@ -2363,10 +2394,22 @@ public:
 
 
     // Zero-VRAM In-Place Adaptive Hot-Expert Swapper (double-buffered async PCIe + CPU memcpy overlap)
-    int adapt_hot_experts(int max_swaps_per_layer = 16, uint32_t min_cold_count = 1) {
+    int adapt_hot_experts(int max_swaps_per_layer = 16, uint32_t min_cold_count = 1,
+                          float ewma_decay = 0.75f, float swap_margin = 1.15f) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         uint32_t counts[40][256];
         CUDA_CHECK(cudaMemcpy(counts, d_exp_counts, sizeof(counts), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, sizeof(counts), stream));
+        for (int li = 0; li < 40; ++li) {
+            double sum_c = 0.0;
+            for (int e = 0; e < 256; ++e) sum_c += (double)counts[li][e];
+            if (sum_c > 0.0) {
+                float inv_c = (float)((1.0 - (double)ewma_decay) / sum_c);
+                for (int e = 0; e < 256; ++e) {
+                    exp_ewma[li][e] = exp_ewma[li][e] * ewma_decay + (float)counts[li][e] * inv_c;
+                }
+            }
+        }
         int total_swaps = 0;
 
         constexpr size_t HALF_C = 16 * 1024 * 1024;
@@ -2425,7 +2468,7 @@ public:
             finish_slot(cur);
         };
 
-        auto queue_side = [&](MoESideGPU& side, const uint32_t* lcnt) {
+        auto queue_side = [&](MoESideGPU& side, const uint32_t* lcnt, const float* lewma) {
             int added = 0;
             for (int kb : {4, 3}) {
                 std::vector<int> cold_cands, hot_cands;
@@ -2435,14 +2478,14 @@ public:
                     if (side.h_in_vram[e]) hot_cands.push_back(e);
                 }
                 if (cold_cands.empty() || hot_cands.empty()) continue;
-                std::sort(cold_cands.begin(), cold_cands.end(), [&](int a, int b) { return lcnt[a] > lcnt[b]; });
-                std::sort(hot_cands.begin(), hot_cands.end(), [&](int a, int b) { return lcnt[a] < lcnt[b]; });
+                std::sort(cold_cands.begin(), cold_cands.end(), [&](int a, int b) { return lewma[a] > lewma[b]; });
+                std::sort(hot_cands.begin(), hot_cands.end(), [&](int a, int b) { return lewma[a] < lewma[b]; });
 
                 size_t n_pair = std::min(cold_cands.size(), hot_cands.size());
                 for (size_t k = 0; k < n_pair && added < max_swaps_per_layer; ++k) {
                     int ec = cold_cands[k];
                     int eh = hot_cands[k];
-                    if (lcnt[ec] <= lcnt[eh]) break;
+                    if (lewma[ec] <= lewma[eh] * swap_margin) break;
                     size_t cb = side.h_code_bytes[ec];
                     size_t sb = side.h_scale_bytes[ec];
                     if (off_c + cb > HALF_C || off_s + sb > HALF_S) {
@@ -2458,8 +2501,8 @@ public:
         };
 
         for (int li = 0; li < 40; ++li) {
-            queue_side(layers[li].gu, counts[li]);
-            queue_side(layers[li].dn, counts[li]);
+            queue_side(layers[li].gu, counts[li], exp_ewma[li]);
+            queue_side(layers[li].dn, counts[li], exp_ewma[li]);
         }
         flush_batch();
         finish_slot(0);
@@ -2467,8 +2510,13 @@ public:
         CUDA_CHECK(cudaEventDestroy(ev_h2d[0]));
         CUDA_CHECK(cudaEventDestroy(ev_h2d[1]));
         for (MoESideGPU* s : dirty_sides) {
+            std::memset(s->h_uva_mask, 0, sizeof(s->h_uva_mask));
+            for (int e = 0; e < 256; ++e) {
+                if (!s->h_in_vram[e]) s->h_uva_mask[e >> 5] |= (1u << (e & 31));
+            }
             CUDA_CHECK(cudaMemcpyAsync(s->d_codes_ptrs, s->h_codes_dev_ptr, 256 * sizeof(void*), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(s->d_scales_ptrs, s->h_scales_dev_ptr, 256 * sizeof(void*), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(s->d_uva_mask, s->h_uva_mask, sizeof(s->h_uva_mask), cudaMemcpyHostToDevice, stream));
         }
         return total_swaps;
     }
@@ -3245,6 +3293,8 @@ public:
             int T = 0;
             bool used_lookup = false;
             bool draft_has_q = false;
+            bool tok0_overlapped = false;
+            int64_t ple_p1_ov = 0, ple_p2_ov = 0;
             int lookup_ctx = 0, lookup_avail = 0;
             bool lookup_periodic = false;
             if (use_lookup) {
@@ -3293,10 +3343,10 @@ public:
                 st.ar_ms += ar_step_ms;
                 if (!adapted_once && st.total_emitted >= 128) {
                     adapted_once = true;
-                    adapt_hot_experts(32, 2);
+                    adapt_hot_experts(16, 2, 0.50f, 1.15f);
                     last_adapt_emitted = st.total_emitted;
-                } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 1024) {
-                    adapt_hot_experts(32, 2);
+                } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 512) {
+                    adapt_hot_experts(16, 2, 0.50f, 1.15f);
                     last_adapt_emitted = st.total_emitted;
                 }
                 continue;
@@ -3311,6 +3361,10 @@ public:
                 *dflash.h_anchor_tok_pin = anchor;
                 *dflash.h_ctx_len_pin = cache.seen_tokens;
                 CUDA_CHECK(cudaGraphLaunch((want_T == 4) ? graph_df_draft_t4 : graph_df_draft, stream));
+                // Wave 11: Overlap token-0 PLE lookup on CPU while GPU executes 5L DFlash2 draft!
+                ple_cpu.get_ctx(ple_p1_ov, ple_p2_ov);
+                ple_cpu.lookup_bf16(&anchor, 1, h_ple_emb_pin);
+                tok0_overlapped = true;
                 if (need_sample) {
                     int n_draft = want_T - 1;
                     CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)n_draft * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -3365,9 +3419,18 @@ public:
             // 2. Embed + PLE lookup for T draft tokens (save PLE ctx for exact rollback!)
             auto te0 = std::chrono::steady_clock::now();
             int64_t ple_p1 = 0, ple_p2 = 0;
-            ple_cpu.get_ctx(ple_p1, ple_p2);
-            embed_cpu.lookup_bf16(draft, T, h_x_emb_pin);
-            ple_cpu.lookup_bf16(draft, T, h_ple_emb_pin);
+            if (tok0_overlapped) {
+                ple_p1 = ple_p1_ov;
+                ple_p2 = ple_p2_ov;
+                if (T > 1) {
+                    embed_cpu.lookup_bf16(draft + 1, T - 1, h_x_emb_pin + H);
+                    ple_cpu.lookup_bf16(draft + 1, T - 1, h_ple_emb_pin + H);
+                }
+            } else {
+                ple_cpu.get_ctx(ple_p1, ple_p2);
+                embed_cpu.lookup_bf16(draft, T, h_x_emb_pin);
+                ple_cpu.lookup_bf16(draft, T, h_ple_emb_pin);
+            }
             for (int t = 0; t < T; ++t) h_pos_pin[t] = cache.seen_tokens + t;
             auto te1 = std::chrono::steady_clock::now();
             double step_emb_ms = std::chrono::duration<double>(te1 - te0).count() * 1000.0;
@@ -3502,10 +3565,10 @@ public:
 
             if (!adapted_once && st.total_emitted >= 128) {
                 adapted_once = true;
-                adapt_hot_experts(32, 2);
+                adapt_hot_experts(16, 2, 0.50f, 1.15f);
                 last_adapt_emitted = st.total_emitted;
-            } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 1024) {
-                adapt_hot_experts(32, 2);
+            } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 512) {
+                adapt_hot_experts(16, 2, 0.50f, 1.15f);
                 last_adapt_emitted = st.total_emitted;
             }
         }
@@ -3946,8 +4009,7 @@ int main(int argc, char** argv) {
             int n_gen = std::max(1, std::min(req_max_new, eng.cache.max_seq - (int)pids.size()));
             auto tp0 = std::chrono::steady_clock::now();
             int tok = eng.prefill(pids, sp, token_counts, rng);
-            if (pids.size() <= 4096) eng.adapt_hot_experts(16);
-            CUDA_CHECK(cudaMemsetAsync(eng.d_exp_counts, 0, 40 * 256 * 4, eng.stream));
+            eng.adapt_hot_experts(20, 1, 0.20f, 1.05f);
             auto tp1 = std::chrono::steady_clock::now();
             if (tok < 0) {
                 printf("ERR prefill_failed\n");

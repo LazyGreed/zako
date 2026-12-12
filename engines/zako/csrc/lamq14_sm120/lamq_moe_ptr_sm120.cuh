@@ -1351,6 +1351,28 @@ __global__ void lamq_moe_ptr_rtr_tf32_sm120_kernel(
 }
 
 // Wave 7D: Chunked Argmax Init + Update for Tiled Tensor-Core LM Head!
+// Wave 11: Zero-VRAM, read-only L2 cache prefetch for UVA-resident MoE experts (overlapped on stream2)
+template <int N_DIM>
+__global__ void lamq_moe_prefetch_uva_l2_sm120_kernel(
+    const int* __restrict__ exp_ids,
+    const int* __restrict__ d_num_tasks,
+    const uint32_t* const* __restrict__ codes_ptrs,
+    const uint8_t* __restrict__ kbits_arr,
+    const uint32_t* __restrict__ uva_mask,
+    int M
+) {
+    int task = blockIdx.x;
+    if (task >= *d_num_tasks) return;
+    int e = exp_ids[task];
+    if (!((uva_mask[e >> 5] >> (e & 31)) & 1u)) return;
+    const char* base = reinterpret_cast<const char*>(codes_ptrs[e]);
+    int kbits = (int)kbits_arr[e];
+    size_t n_bytes = (size_t)M * (((size_t)N_DIM * (size_t)kbits + 31u) >> 5) * 4u;
+    for (size_t off = (size_t)threadIdx.x * 128u; off < n_bytes; off += (size_t)blockDim.x * 128u) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(base + off));
+    }
+}
+
 __global__ void qwen4_argmax_init_kernel(float* __restrict__ best_v, int* __restrict__ best_i, int T) {
     int t = threadIdx.x;
     if (t < T) { best_v[t] = -1e30f; best_i[t] = 0; }
