@@ -26,7 +26,7 @@ struct HardwareProfile {
     static constexpr int DEFAULT_MAX_SEQ = 262144;
     static constexpr int DEFAULT_MAX_NEW = 32768;
     float        cyber_lat_ms[4]    = {115.0f, 175.0f, 240.0f, 300.0f};
-    float        lamq_lat_ms[4]     = {48.0f,  54.0f,  60.0f,  68.0f};
+    float        lamq_lat_ms[4]     = {64.0f,  78.0f,  92.0f, 105.0f};
 
     static HardwareProfile rtx3050_6gb() {
         return HardwareProfile{};
@@ -489,13 +489,13 @@ struct AdaptiveSpecCostModel {
         } else {
             num_widths = 3;
             widths[0] = 4; widths[1] = 6; widths[2] = 8; widths[3] = 0;
-            ar_ms = sampled ? 50.0f : (is_lamq ? 46.0f : 52.0f);
-            df_ms[0] = sampled ? 102.0f : (is_lamq ? 86.0f  : 98.0f);
-            df_ms[1] = sampled ? 114.0f : (is_lamq ? 96.0f  : 112.0f);
-            df_ms[2] = sampled ? 128.0f : (is_lamq ? 108.0f : 128.0f);
+            ar_ms = sampled ? 48.0f : (is_lamq ? 42.0f : 50.0f);
+            df_ms[0] = sampled ? 96.0f  : (is_lamq ? 78.0f  : 94.0f);
+            df_ms[1] = sampled ? 110.0f : (is_lamq ? 92.0f  : 108.0f);
+            df_ms[2] = sampled ? 124.0f : (is_lamq ? 105.0f : 124.0f);
             df_ms[3] = 0.0f;
-            lookup_ms_base = sampled ? 72.0f : 58.0f;
-            lookup_ms_per_tok = sampled ? 4.8f : 4.5f;
+            lookup_ms_base = sampled ? 66.0f : 52.0f;
+            lookup_ms_per_tok = sampled ? 7.8f : 7.5f;
             expert_miss_rate_ema = 0.80f;
             base_miss_rate = 0.80f;
             miss_traffic_beta = 0.25f;
