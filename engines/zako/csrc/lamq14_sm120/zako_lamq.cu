@@ -476,6 +476,59 @@ public:
     } prefix_cache;
     bool prefix_cache_enabled = true;
     int prefix_cache_hits = 0;
+
+    // Opt-in M4 DFlash2 training data dump (--dump-dflash-train <path>); nullptr = zero overhead
+    FILE* dump_dflash_fp = nullptr;
+    std::vector<uint16_t> dump_taps_host;
+
+    void open_dflash_dump(const std::string& path) {
+        dump_dflash_fp = fopen(path.c_str(), "wb");
+        if (!dump_dflash_fp) {
+            fprintf(stderr, "[ERROR] Failed to open --dump-dflash-train: %s\n", path.c_str());
+            exit(1);
+        }
+        const char magic[8] = {'D','F','T','R','v','0','0','1'};
+        uint32_t meta[2] = {(uint32_t)DF_HIDDEN, 5u};
+        fwrite(magic, 1, 8, dump_dflash_fp);
+        fwrite(meta, 4, 2, dump_dflash_fp);
+        fflush(dump_dflash_fp);
+        prefix_cache_enabled = false;
+        fprintf(stderr, "[zako-lamq] Opt-in DFlash2 training dump enabled: %s\n", path.c_str());
+    }
+
+    void close_dflash_dump() {
+        if (dump_dflash_fp) {
+            fclose(dump_dflash_fp);
+            dump_dflash_fp = nullptr;
+        }
+    }
+
+    void dump_dflash_seq_start() {
+        if (!dump_dflash_fp) return;
+        int32_t rec[2] = {1, 0};
+        fwrite(rec, 4, 2, dump_dflash_fp);
+    }
+
+    void dump_dflash_tokens(const int64_t* toks, int n_tok, int is_prompt) {
+        if (!dump_dflash_fp || !dflash.enabled || n_tok <= 0) return;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        size_t n_elems = (size_t)n_tok * 5 * DF_HIDDEN;
+        if (dump_taps_host.size() < n_elems) dump_taps_host.resize(n_elems);
+        CUDA_CHECK(cudaMemcpy(dump_taps_host.data(), dflash.d_taps, n_elems * 2, cudaMemcpyDeviceToHost));
+        int32_t hdr[3] = {2, n_tok, is_prompt};
+        fwrite(hdr, 4, 3, dump_dflash_fp);
+        std::vector<int32_t> t32(n_tok);
+        for (int i = 0; i < n_tok; ++i) t32[i] = (int32_t)toks[i];
+        fwrite(t32.data(), 4, n_tok, dump_dflash_fp);
+        fwrite(dump_taps_host.data(), 2, n_elems, dump_dflash_fp);
+    }
+
+    void dump_dflash_seq_end(int final_tok) {
+        if (!dump_dflash_fp) return;
+        int32_t rec[3] = {3, 1, final_tok};
+        fwrite(rec, 4, 3, dump_dflash_fp);
+        fflush(dump_dflash_fp);
+    }
     cudaGraphExec_t graph_commit_32 = nullptr;
     cudaGraphExec_t graph_commit_64 = nullptr;
     cudaGraphExec_t graph_commit_128 = nullptr;
@@ -2654,7 +2707,8 @@ public:
 
         bool want_snapshot = prefix_cache_enabled && !cache_hit && (total - 1 >= 64) && (total - 1 <= cache.kv_vram_cap);
         int snap_boundary = want_snapshot ? (total - 1) : total;
-        int df_win_start = std::max(0, total - DF_SLIDING_WIN);
+        if (dump_dflash_fp) dump_dflash_seq_start();
+        int df_win_start = dump_dflash_fp ? 0 : std::max(0, total - DF_SLIDING_WIN);
 
         // Wave 10: Double-buffered async CPU embed/PLE thread overlapping 100% with GPU run_body
         std::vector<std::pair<int,int>> chunks;
@@ -2733,6 +2787,7 @@ public:
             run_body(chunk, cache.seen_tokens, nullptr, is_last, false, prof_pf && ci == 0);
             if (dflash.enabled && (off + chunk > df_win_start)) {
                 dflash.commit_ctx(chunk, nullptr, cache.seen_tokens, stream, 0);
+                if (dump_dflash_fp) dump_dflash_tokens(prompt_ids.data() + off, chunk, 1);
             }
             cache.seen_tokens += chunk;
             if (want_snapshot && cache.seen_tokens == snap_boundary) {
@@ -3174,6 +3229,7 @@ public:
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
+                    if (dump_dflash_fp) { int64_t ct = cur_tok; dump_dflash_tokens(&ct, 1, 0); }
                 }
                 double ar_step_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count() * 1000.0;
                 cost_model.observe_ar((float)ar_step_ms);
@@ -3238,6 +3294,7 @@ public:
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
+                    if (dump_dflash_fp) { int64_t ct = cur_tok; dump_dflash_tokens(&ct, 1, 0); }
                 }
                 double ar_step_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count() * 1000.0;
                 cost_model.observe_ar((float)ar_step_ms);
@@ -3357,6 +3414,7 @@ public:
                 commit_verify_body(n_acc, d_pos_t1);
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (dump_dflash_fp) dump_dflash_tokens(draft, n_acc, 0);
             if (used_lookup && n_acc >= T) lookup_streak++;
             else lookup_streak = 0;
             cache.seen_tokens += n_acc;
@@ -3403,6 +3461,7 @@ public:
                 last_adapt_emitted = st.total_emitted;
             }
         }
+        if (dump_dflash_fp) dump_dflash_seq_end(cur_tok);
         if (prompt_ids.size() <= 4096) {
             int si = need_sample ? 1 : 0;
             if (!hw_lat_init[si]) {
@@ -3589,6 +3648,8 @@ int main(int argc, char** argv) {
     bool do_profile = false;
     std::string dflash_path = "";
     std::string spec_mode = "nospec";
+    std::string dump_dflash_train_path = "";
+    std::string dump_embed_head_dir = "";
     std::string routing_profile_path;
     std::string save_routing_profile_path;
     bool no_prefix_cache = false;
@@ -3629,6 +3690,8 @@ int main(int argc, char** argv) {
         else if (a == "--debug-norms") debug_norms = true;
         else if (a == "--profile") do_profile = true;
         else if (a == "--dflash" && i + 1 < argc) dflash_path = argv[++i];
+        else if (a == "--dump-dflash-train" && i + 1 < argc) dump_dflash_train_path = argv[++i];
+        else if (a == "--dump-embed-head" && i + 1 < argc) dump_embed_head_dir = argv[++i];
         else if (a == "--spec-mode" && i + 1 < argc) spec_mode = argv[++i];
         else if (a == "--routing-profile" && i + 1 < argc) routing_profile_path = argv[++i];
         else if (a == "--save-routing-profile" && i + 1 < argc) save_routing_profile_path = argv[++i];
@@ -3640,6 +3703,89 @@ int main(int argc, char** argv) {
     }
 
     auto is_eos = [](int t) { return t == 248046 || t == 248044 || t == 151645 || t == 151643; };
+
+    if (!dump_embed_head_dir.empty()) {
+        std::map<std::string, std::vector<float>> luts_cpu;
+        SafetensorsFile lut_st;
+        lut_st.open(model_dir + "/luts.safetensors");
+        for (const char* nm : {"lm4", "lm5", "lm6", "lm8", "rtr1", "rtr2", "rtr3", "rtr4"}) {
+            if (lut_st.has(nm)) {
+                auto& ti = lut_st.get(nm);
+                std::vector<float> v(ti.nbytes / sizeof(float));
+                std::memcpy(v.data(), lut_st.tensor_ptr(nm), ti.nbytes);
+                luts_cpu[nm] = std::move(v);
+            }
+        }
+        // 1. Dump embed_tokens.bf16 [248320, 2048]
+        {
+            PackedQwen4EmbedCPU emb;
+            emb.open(model_dir, luts_cpu);
+            std::string ep = dump_embed_head_dir + "/embed_tokens.bf16";
+            FILE* f = fopen(ep.c_str(), "wb");
+            if (!f) { fprintf(stderr, "[ERROR] Cannot write %s\n", ep.c_str()); return 1; }
+            const int V = 248320, D = 2048, B = 4096;
+            std::vector<int64_t> ids(B);
+            std::vector<uint16_t> buf((size_t)B * D);
+            for (int r0 = 0; r0 < V; r0 += B) {
+                int cur = std::min(B, V - r0);
+                for (int i = 0; i < cur; ++i) ids[i] = r0 + i;
+                emb.lookup_bf16(ids.data(), cur, buf.data());
+                fwrite(buf.data(), 2, (size_t)cur * D, f);
+            }
+            fclose(f);
+            fprintf(stderr, "[dump-embed-head] Wrote %s\n", ep.c_str());
+        }
+        // 2. Dump lm_head.bf16 [248320, 2048]
+        {
+            auto hmeta = JsonParser::parse_file(model_dir + "/head_meta.json");
+            int V = hmeta["shape"][0].as_int();
+            int D = hmeta["shape"][1].as_int();
+            SafetensorsFile hst;
+            hst.open(model_dir + "/head_packed.safetensors");
+            std::vector<uint16_t> out((size_t)V * D, 0);
+            std::vector<float> tmp(D);
+            for (auto& bm : hmeta["buckets"].arr) {
+                int kb = bm["bucket"].as_int();
+                std::string fmt_s = bm["fmt"].as_str();
+                int rows = bm["rows"].as_int();
+                std::string p = "b" + std::to_string(kb) + ".";
+                const int32_t* row_ids = reinterpret_cast<const int32_t*>(hst.tensor_ptr(p + "rows"));
+                if (fmt_s == "fp16") {
+                    auto& ti = hst.get(p + "dense");
+                    const uint16_t* dense = reinterpret_cast<const uint16_t*>(hst.tensor_ptr(p + "dense"));
+                    bool is_bf16 = (ti.dtype == "BF16");
+                    for (int loc = 0; loc < rows; ++loc) {
+                        uint16_t* dst = out.data() + (size_t)row_ids[loc] * D;
+                        const uint16_t* src_r = dense + (size_t)loc * D;
+                        if (is_bf16) std::memcpy(dst, src_r, D * 2);
+                        else for (int c = 0; c < D; ++c) dst[c] = f32_to_bf16_cpu(fp16_to_f32_cpu(src_r[c]));
+                    }
+                } else {
+                    auto& ci = hst.get(p + "codes");
+                    const uint8_t* codes = reinterpret_cast<const uint8_t*>(hst.tensor_ptr(p + "codes"));
+                    size_t rcb = ci.nbytes / (size_t)ci.shape[0];
+                    const uint16_t* scales = reinterpret_cast<const uint16_t*>(hst.tensor_ptr(p + "scales"));
+                    const int8_t* s_in = reinterpret_cast<const int8_t*>(hst.tensor_ptr(p + "s_in"));
+                    const float* lut = hst.has(p + "lut")
+                        ? reinterpret_cast<const float*>(hst.tensor_ptr(p + "lut"))
+                        : luts_cpu.at(fmt_s).data();
+                    for (int loc = 0; loc < rows; ++loc) {
+                        float sc = fp16_to_f32_cpu(scales[loc]);
+                        decode_row_cpu(fmt_s, codes + (size_t)loc * rcb, sc, lut, s_in, tmp.data(), D);
+                        uint16_t* dst = out.data() + (size_t)row_ids[loc] * D;
+                        for (int c = 0; c < D; ++c) dst[c] = f32_to_bf16_cpu(tmp[c]);
+                    }
+                }
+            }
+            std::string hp = dump_embed_head_dir + "/lm_head.bf16";
+            FILE* f = fopen(hp.c_str(), "wb");
+            if (!f) { fprintf(stderr, "[ERROR] Cannot write %s\n", hp.c_str()); return 1; }
+            fwrite(out.data(), 2, (size_t)V * D, f);
+            fclose(f);
+            fprintf(stderr, "[dump-embed-head] Wrote %s\n", hp.c_str());
+        }
+        return 0;
+    }
 
     BlackwellLAMQEngine eng;
     eng.debug_norms = debug_norms;
@@ -3661,6 +3807,7 @@ int main(int argc, char** argv) {
         }
     }
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback);
+    if (!dump_dflash_train_path.empty()) eng.open_dflash_dump(dump_dflash_train_path);
 
     auto parse_i64_csv = [](const std::string& csv) {
         std::vector<int64_t> res;
