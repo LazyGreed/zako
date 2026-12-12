@@ -430,6 +430,26 @@ def _current_rss_mib() -> float:
         return 0.0
 
 
+def _engine_subprocess_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return subprocess env with standard CUDA lib64 dirs appended to LD_LIBRARY_PATH."""
+    env = dict(os.environ if base_env is None else base_env)
+    existing = [x for x in env.get("LD_LIBRARY_PATH", "").split(":") if x]
+    candidates = [
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda/targets/x86_64-linux/lib",
+    ]
+    cuda_root = Path("/usr/local")
+    if cuda_root.is_dir():
+        for d in sorted(cuda_root.glob("cuda-*/lib64"), reverse=True):
+            candidates.append(str(d))
+    for c in candidates:
+        if c not in existing and os.path.isdir(c):
+            existing.append(c)
+    if existing:
+        env["LD_LIBRARY_PATH"] = ":".join(existing)
+    return env
+
+
 class EngineWorker:
     """Thread-safe manager around `--serve-stdin` or concurrent `--serve-batch` CUDA engine.
     Enforces explicit lifecycle, bounded queues, request deadlines, and cancellation."""
@@ -591,6 +611,7 @@ class EngineWorker:
             stderr=sys.stderr,
             text=True,
             bufsize=1,
+            env=_engine_subprocess_env(),
         )
         assert self.proc.stdout is not None
         stdout_fd = self.proc.stdout.fileno()
