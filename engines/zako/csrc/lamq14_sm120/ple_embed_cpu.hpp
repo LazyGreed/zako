@@ -9,6 +9,10 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <cerrno>
+#include <cstdlib>
+#include <algorithm>
+#include <exception>
 #include <stdexcept>
 #include <thread>
 #include <mutex>
@@ -21,6 +25,22 @@
 #include "json_lite.hpp"
 
 namespace lamq {
+
+inline void pread_full(int fd, void* buf, size_t n, off_t off) {
+    uint8_t* dst = static_cast<uint8_t*>(buf);
+    size_t done = 0;
+    while (done < n) {
+        ssize_t got = ::pread(fd, dst + done, n - done, off + static_cast<off_t>(done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("pread ple_ngram.bin failed: ") + std::strerror(errno));
+        }
+        if (got == 0) {
+            throw std::runtime_error("pread ple_ngram.bin unexpected EOF");
+        }
+        done += static_cast<size_t>(got);
+    }
+}
 
 inline float fp16_to_f32_cpu(uint16_t h) {
     uint32_t s = (h & 0x8000u) << 16;
@@ -253,10 +273,25 @@ class FlashPLENgramCPU {
         const PLEMissJob* jobs = nullptr;
         int n_jobs = 0;
         std::atomic<int> next_idx{0};
+        std::exception_ptr first_exc = nullptr;
 
-        void ensure_init(int num_t = 8) {
+        static int resolve_num_threads(int default_cap = 6) {
+            unsigned hc = std::thread::hardware_concurrency();
+            int hw_cap = (hc > 0u) ? std::min((int)hc, 12) : 6;
+            int target = (default_cap > 0) ? default_cap : 6;
+            if (const char* env = std::getenv("ZAKO_THREADS")) {
+                char* end = nullptr;
+                long v = std::strtol(env, &end, 10);
+                if (end != env) {
+                    target = (v < 1L) ? 1 : (v > (long)hw_cap ? hw_cap : (int)v);
+                }
+            }
+            return std::max(1, std::min(target, hw_cap));
+        }
+
+        void ensure_init(int default_cap = 6) {
             if (n_threads > 0) return;
-            n_threads = std::max(1, std::min(num_t, 8));
+            n_threads = resolve_num_threads(default_cap);
             workers.reserve(n_threads);
             for (int w = 0; w < n_threads; ++w) {
                 workers.emplace_back([this]() {
@@ -273,10 +308,15 @@ class FlashPLENgramCPU {
                         const FlashPLENgramCPU* self = owner;
                         const PLEMissJob* jarr = jobs;
                         int nj = n_jobs;
-                        while (true) {
-                            int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                            if (idx >= nj) break;
-                            self->decode_single_row(jarr[idx].r_id, jarr[idx].dst, raw_buf, tmp);
+                        try {
+                            while (true) {
+                                int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= nj) break;
+                                self->decode_single_row(jarr[idx].r_id, jarr[idx].dst, raw_buf, tmp);
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            if (!first_exc) first_exc = std::current_exception();
                         }
                         {
                             std::lock_guard<std::mutex> lk(mtx);
@@ -288,13 +328,14 @@ class FlashPLENgramCPU {
         }
 
         void start(const FlashPLENgramCPU* self, const PLEMissJob* jarr, int nj) {
-            ensure_init(8);
+            ensure_init();
             owner = self;
             jobs = jarr;
             n_jobs = nj;
             next_idx.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(mtx);
+                first_exc = nullptr;
                 remaining = n_threads;
                 ++epoch;
             }
@@ -305,17 +346,29 @@ class FlashPLENgramCPU {
             const FlashPLENgramCPU* self = owner;
             const PLEMissJob* jarr = jobs;
             int nj = n_jobs;
+            std::exception_ptr caller_exc = nullptr;
             if (next_idx.load(std::memory_order_relaxed) < nj) {
-                std::vector<uint8_t> raw_buf(256);
-                std::vector<float> tmp(256);
-                while (true) {
-                    int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= nj) break;
-                    self->decode_single_row(jarr[idx].r_id, jarr[idx].dst, raw_buf, tmp);
+                try {
+                    std::vector<uint8_t> raw_buf(256);
+                    std::vector<float> tmp(256);
+                    while (true) {
+                        int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= nj) break;
+                        self->decode_single_row(jarr[idx].r_id, jarr[idx].dst, raw_buf, tmp);
+                    }
+                } catch (...) {
+                    caller_exc = std::current_exception();
                 }
             }
-            std::unique_lock<std::mutex> lk(mtx);
-            cv_done.wait(lk, [&]() { return remaining == 0; });
+            std::exception_ptr worker_exc = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_done.wait(lk, [&]() { return remaining == 0; });
+                worker_exc = first_exc;
+                first_exc = nullptr;
+            }
+            if (caller_exc) std::rethrow_exception(caller_exc);
+            if (worker_exc) std::rethrow_exception(worker_exc);
         }
 
         void run(const FlashPLENgramCPU* self, const PLEMissJob* jarr, int nj) {
@@ -350,8 +403,8 @@ class FlashPLENgramCPU {
         } else {
             if ((int)raw_buf.size() < b.row_bytes) raw_buf.resize(b.row_bytes);
             if ((int)tmp.size() < dim) tmp.resize(dim);
-            ssize_t got = ::pread(bin_fd, raw_buf.data(), b.row_bytes, b.byte_offset + loc * b.row_bytes);
-            if (got != b.row_bytes) throw std::runtime_error("pread ple_ngram.bin short read");
+            pread_full(bin_fd, raw_buf.data(), (size_t)b.row_bytes,
+                       (off_t)(b.byte_offset + loc * (int64_t)b.row_bytes));
             if (b.fmt == "fp16") {
                 std::memcpy(dst, raw_buf.data(), dim * 2);
             } else {
@@ -512,7 +565,12 @@ public:
         int n_miss = (int)misses.size();
         if (n_miss >= 4) {
             pool.start(this, misses.data(), n_miss);
-            overlap_fn();
+            try {
+                overlap_fn();
+            } catch (...) {
+                try { pool.help_and_wait(); } catch (...) {}
+                throw;
+            }
             pool.help_and_wait();
         } else {
             overlap_fn();
