@@ -172,5 +172,38 @@ class TestReleaseGate(unittest.TestCase):
         self.assertFalse(bp.evaluate_release_gate(res)["passed"])
 
 
+    def test_harness_256k_gate_accepts_clean_and_rejects_orphans_or_short_seq(self):
+        res = _passing_results("rtx3050")
+        res["harness_256k"] = {
+            "passed": True,
+            "max_seq": 262144,
+            "orphan_processes": 0,
+            "telemetry": {
+                "samples": 80,
+                "cap_vram_pass": True,
+                "vram_peak_mib": 4950.0,
+                "vram_peak_pct": 80.5,
+                "ram_samples": 80,
+                "ram_peak_mib": 9850.0,
+                "rss_mib": 9850.0,
+                "cap_ram_peak_pass": True,
+            },
+        }
+        gate = bp.evaluate_release_gate(res, profile="rtx3050")
+        self.assertTrue(gate["passed"], gate["failures"])
+
+        res_orphan = _passing_results("rtx3050")
+        res_orphan["harness_256k"] = dict(res["harness_256k"], orphan_processes=1)
+        gate_o = bp.evaluate_release_gate(res_orphan, profile="rtx3050")
+        self.assertFalse(gate_o["passed"])
+        self.assertTrue(any("orphan_processes" in f for f in gate_o["failures"]), gate_o["failures"])
+
+        res_16k = _passing_results("rtx3050")
+        res_16k["harness_256k"] = dict(res["harness_256k"], max_seq=16384)
+        gate_s = bp.evaluate_release_gate(res_16k, profile="rtx3050")
+        self.assertFalse(gate_s["passed"])
+        self.assertTrue(any("max_seq" in f for f in gate_s["failures"]), gate_s["failures"])
+
+
 if __name__ == "__main__":
     unittest.main()
