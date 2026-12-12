@@ -187,4 +187,4 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+GNU General Public License v3.0 (GPL-3.0) — see [`LICENSE`](LICENSE).
