@@ -559,19 +559,34 @@ def _check_heldout_gate(
     if data.get("passed") is False:
         failures.append("heldout: passed flag is False")
 
-    total = data.get("total", data.get("scored", data.get("cases")))
-    if total is not None and int(total) <= 0:
-        failures.append(f"heldout: zero evaluated problems (total={total})")
+    sbm = data.get("summary_by_mode")
+    if isinstance(sbm, dict) and sbm:
+        for mode_name, m in sbm.items():
+            if not isinstance(m, dict):
+                failures.append(f"heldout[{mode_name}]: malformed summary_by_mode entry")
+                continue
+            m_total = int(m.get("total") or 0)
+            if m_total <= 0:
+                failures.append(f"heldout[{mode_name}]: zero evaluated problems (total={m_total})")
+            m_score = m.get("pass_rate", m.get("pass_at_1", m.get("accuracy")))
+            if m_score is None:
+                failures.append(f"heldout[{mode_name}]: missing pass_rate/pass_at_1/accuracy")
+            elif float(m_score) < min_pass_at_1:
+                failures.append(f"heldout[{mode_name}]: pass_rate={float(m_score):.4f} < {min_pass_at_1:.4f} floor")
+    else:
+        total = data.get("total", data.get("scored", data.get("cases")))
+        if total is not None and int(total) <= 0:
+            failures.append(f"heldout: zero evaluated problems (total={total})")
 
-    score = data.get("pass_at_1", data.get("accuracy"))
-    if score is not None:
-        if float(score) < min_pass_at_1:
-            failures.append(f"heldout: pass@1={float(score):.4f} < {min_pass_at_1:.4f} floor")
-    elif data.get("passed") is not True:
-        failures.append("heldout: missing passed=True and missing pass_at_1/accuracy")
+        score = data.get("pass_at_1", data.get("accuracy"))
+        if score is not None:
+            if float(score) < min_pass_at_1:
+                failures.append(f"heldout: pass@1={float(score):.4f} < {min_pass_at_1:.4f} floor")
+        elif data.get("passed") is not True:
+            failures.append("heldout: missing passed=True and missing pass_at_1/accuracy")
 
-    if data.get("passed") is None and score is not None and total is None:
-        failures.append("heldout: missing problem count (total/scored)")
+        if data.get("passed") is None and score is not None and total is None:
+            failures.append("heldout: missing problem count (total/scored)")
 
     return len(failures) == before
 
@@ -590,7 +605,23 @@ def _check_quality_gate(
         failures.append("quality: passed flag is False")
 
     summary = data.get("summary")
-    if isinstance(summary, dict):
+    sbm = data.get("summary_by_mode")
+    if isinstance(sbm, dict) and sbm:
+        for mode_name, m in sbm.items():
+            if not isinstance(m, dict):
+                failures.append(f"quality[{mode_name}]: malformed summary_by_mode entry")
+                continue
+            m_total = int(m.get("total", m.get("scored")) or 0)
+            if m_total <= 0:
+                failures.append(f"quality[{mode_name}]: total={m_total} <= 0")
+            m_acc = m.get("pass_at_1", m.get("accuracy"))
+            if m_acc is None:
+                failures.append(f"quality[{mode_name}]: missing pass_at_1/accuracy")
+            elif float(m_acc) < min_pass_at_1:
+                failures.append(f"quality[{mode_name}]: pass@1={float(m_acc):.4f} < {min_pass_at_1:.4f} floor")
+            if m.get("quality_preserved") is False:
+                failures.append(f"quality[{mode_name}]: quality_preserved is False")
+    elif isinstance(summary, dict):
         scored = int(summary.get("scored") or 0)
         if scored <= 0:
             failures.append(f"quality: summary.scored={scored} <= 0")

@@ -948,6 +948,10 @@ def main() -> int:
                         if first_t is None:
                             first_t = time.perf_counter() - t0
                         gen_ids.append(payload)
+                    elif ev == "tokens":
+                        if first_t is None and payload:
+                            first_t = time.perf_counter() - t0
+                        gen_ids.extend(payload)
                     elif ev == "done":
                         stats = payload or {}
                 total_s = max(time.perf_counter() - t0, 1e-6)

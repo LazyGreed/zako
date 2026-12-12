@@ -773,6 +773,8 @@ def main() -> int:
                 for ev, payload in worker.stream_tokens(pids, args.max_new, stop_ids, mode=mode, sampling=sampling):
                     if ev == "tok":
                         gen_ids.append(payload)
+                    elif ev == "tokens":
+                        gen_ids.extend(payload)
                     elif ev == "done":
                         stats = payload or {}
                 total_s = max(time.perf_counter() - t0, 1e-6)

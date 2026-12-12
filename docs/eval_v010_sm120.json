@@ -1,0 +1,174 @@
+{
+  "schema_version": "zako_eval_v010_summary_v1",
+  "generated_at_utc": "2026-12-12T13:16:25Z",
+  "base_git_sha": "e48e95ef388dd4a7a825ebc5a5db402009d9244a",
+  "host": "ftc",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti (16303 MiB, sm_120a)",
+  "track": "lamq14",
+  "dflash": "models/DFlash2/dflash2_m4_coding_v4.q4iq",
+  "caps": {
+    "max_cpu_threads": 12,
+    "ram_cap_mib": 10000,
+    "vram_cap_mib": 11412,
+    "vram_cap_pct": 70.0
+  },
+  "unified_auto_dispatch_smoke": {
+    "passed": true,
+    "command": "python3 engines/zako/tools/serve_zako.py --track auto --port 18989",
+    "auto_detected_track": "lamq14",
+    "resolved_dflash": "models/DFlash2/dflash2_m4_coding_v4.q4iq",
+    "health_ready": true,
+    "models_endpoint_track": "lamq14",
+    "orphan_processes_after_stop": 0
+  },
+  "heldout_coding_12": {
+    "summary_by_mode": {
+      "nospec": {
+        "passed": 11,
+        "total": 12,
+        "pass_rate": 0.9167,
+        "mean_decode_tps": 80.71,
+        "mean_avg_accept": 1.0
+      },
+      "hybrid": {
+        "passed": 11,
+        "total": 12,
+        "pass_rate": 0.9167,
+        "mean_decode_tps": 136.39,
+        "mean_avg_accept": 4.673
+      }
+    },
+    "hardware_telemetry": {
+      "peak_rss_mib": 5478.72,
+      "peak_vram_mib": 11322.0
+    }
+  },
+  "quality_20_pass_at_1": {
+    "summary_by_mode": {
+      "nospec": {
+        "passed": 19,
+        "total": 20,
+        "pass_at_1": 0.95,
+        "delta_vs_nospec": 0.0,
+        "quality_preserved": true,
+        "mean_decode_tps": 78.41
+      },
+      "hybrid": {
+        "passed": 19,
+        "total": 20,
+        "pass_at_1": 0.95,
+        "delta_vs_nospec": 0.0,
+        "quality_preserved": true,
+        "mean_decode_tps": 144.51
+      }
+    }
+  },
+  "http_soak": {
+    "passed": true,
+    "counts": {
+      "total_requests": 36,
+      "sync_ok": 16,
+      "sse_ok": 11,
+      "completed_ok": 27,
+      "expected_cancels": 9,
+      "observed_cancels": 9,
+      "http_429": 0,
+      "burst_total": 0,
+      "burst_200": 0,
+      "burst_429": 0,
+      "burst_errors": 0,
+      "unexpected_errors": 0
+    },
+    "latency_s": null,
+    "health": {
+      "requests_active_end": 0,
+      "queue_depth_end": 0,
+      "engine_restarts": 0,
+      "rss_baseline_mib": 164.45,
+      "rss_peak_mib": 164.73,
+      "rss_final_mib": 164.64,
+      "rss_drift_mib": 0.28,
+      "max_rss_drift_mib": 64.0
+    },
+    "checks": {
+      "server_ready_end": true,
+      "zero_stuck_slots": true,
+      "exact_cancel_accounting": true,
+      "zero_engine_restarts": true,
+      "rss_drift_ok": true,
+      "all_completed_valid": true,
+      "burst_429_ok": true,
+      "health_polls_ok": true
+    }
+  },
+  "baseline_check": {
+    "ollama_installed": true,
+    "ollama_list": [
+      "embeddinggemma-2:270m-q8_0-text (303 MB, embedding-only)"
+    ],
+    "comparable_local_llm_available": false
+  },
+  "full_256k_32k": {
+    "all_passed": true,
+    "needle_250k": {},
+    "gen_32k": {
+      "passed": true,
+      "prompt_len": 83,
+      "target_gen_len": 32768,
+      "actual_gen_len": 32768,
+      "invalid_token_count": 0,
+      "has_nan_or_cuda_err": false,
+      "ttft_s": 0.4035,
+      "decode_wall_s": 276.118,
+      "decode_tps": 118.67,
+      "decode_tps_wall": 118.67,
+      "avg_acc": null,
+      "quartiles": {
+        "0-8K": {
+          "tokens": 8191,
+          "elapsed_s": 83.497,
+          "decode_tps": 98.1
+        },
+        "8K-16K": {
+          "tokens": 8192,
+          "elapsed_s": 64.515,
+          "decode_tps": 126.98
+        },
+        "16K-24K": {
+          "tokens": 8192,
+          "elapsed_s": 62.851,
+          "decode_tps": 130.34
+        },
+        "24K-32K": {
+          "tokens": 8192,
+          "elapsed_s": 65.254,
+          "decode_tps": 125.54
+        }
+      },
+      "peak_ram_mib": 8855.1,
+      "peak_vram_mib": 10540.0,
+      "ram_cap_pass": true,
+      "vram_cap_pass": true,
+      "sample_mid": "48-token context. 18T tokens is 2048-token context. 18T tokens is 2048-token context. 18T tokens is 2048-token context. 18T tokens is 2048-token context. 18T tokens is 2048-token context. 18T tokens is 2048-token context. 18T tokens is 2048",
+      "engine_done": {
+        "raw": "DONE 32768 205.77 118.67 5.580"
+      }
+    }
+  },
+  "release_cert": {
+    "path": "docs/release_cert_256k_sm120.json",
+    "passed": true,
+    "failures": [],
+    "v010_gates": {
+      "required": true,
+      "gates": {
+        "full_256k": true,
+        "heldout": true,
+        "quality": true,
+        "soak": true,
+        "spec_distribution": true,
+        "manifest": true
+      }
+    }
+  }
+}
