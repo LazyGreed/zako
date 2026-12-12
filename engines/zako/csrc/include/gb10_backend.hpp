@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -81,17 +82,22 @@ inline UnifiedPlacementPlan build_unified_placement_plan(
     plan.zero_copy_resident     = false;
     plan.split_experts_vram_uva = true;
     plan.expert_placement_tier  = MemoryTier::VRAM;
-    plan.kv_placement_tier      = MemoryTier::VRAM;
+    const bool kv_in_uva        = (hw_plan.kv_tier == KvTierDefault::INT4_UVA_OVERFLOW);
+    plan.kv_placement_tier      = kv_in_uva ? MemoryTier::PINNED_UVA : MemoryTier::VRAM;
     plan.unified_pool_cap_bytes = 0;
     plan.pcie_staging_bytes     = discrete_pcie_staging_bytes;
 
-    const uint64_t fixed_vram = dense_weight_bytes + kv_cache_bytes + scratch_bytes + discrete_pcie_staging_bytes;
+    const uint64_t vram_kv_bytes = kv_in_uva ? 0ULL : kv_cache_bytes;
+    const uint64_t uva_kv_bytes  = kv_in_uva ? kv_cache_bytes : 0ULL;
+    const uint64_t fixed_vram    = dense_weight_bytes + vram_kv_bytes + scratch_bytes + discrete_pcie_staging_bytes;
     const uint64_t avail_vram_for_experts =
         (fixed_vram < vram_cap_bytes) ? (vram_cap_bytes - fixed_vram) : 0ULL;
 
     plan.resident_expert_bytes = std::min(total_expert_bytes, avail_vram_for_experts);
     plan.overflow_expert_bytes = total_expert_bytes - plan.resident_expert_bytes;
-    plan.fits_within_cap       = (fixed_vram <= vram_cap_bytes) && (plan.overflow_expert_bytes <= ram_cap_bytes);
+    plan.fits_within_cap       = (fixed_vram <= vram_cap_bytes) &&
+                                 (uva_kv_bytes <= ram_cap_bytes) &&
+                                 (plan.overflow_expert_bytes <= ram_cap_bytes - uva_kv_bytes);
     plan.expert_resident_fraction = (total_expert_bytes > 0)
         ? (static_cast<double>(plan.resident_expert_bytes) / static_cast<double>(total_expert_bytes))
         : 1.0;
@@ -165,7 +171,7 @@ public:
         if (advise_cpu_accessed) {
             (void)advise(out, MemAdviseHint::SET_ACCESSED_BY_CPU);
         }
-        alloc_calls_++;
+        alloc_calls_.fetch_add(1, std::memory_order_relaxed);
         return AllocError::OK;
     }
 
@@ -216,7 +222,7 @@ public:
                 break;
         }
 #endif
-        advise_calls_++;
+        advise_calls_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -227,7 +233,7 @@ public:
             return false;
         }
 #endif
-        prefetch_gpu_calls_++;
+        prefetch_gpu_calls_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -238,7 +244,7 @@ public:
             return false;
         }
 #endif
-        prefetch_cpu_calls_++;
+        prefetch_cpu_calls_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -246,25 +252,25 @@ public:
         if (buf.ptr == nullptr || buf.bytes == 0) {
             return AllocError::DOUBLE_FREE;
         }
-        AllocError err = ledger_.record_free(buf.tier, buf.tag, buf.bytes);
-        if (err != AllocError::OK) {
-            return err;
-        }
+        const MemoryTier  tier  = buf.tier;
+        const std::string tag   = buf.tag;
+        const uint64_t    bytes = buf.bytes;
+        void*             ptr   = buf.ptr;
 #if defined(__CUDACC__)
-        (void)cudaFree(buf.ptr);
+        (void)cudaFree(ptr);
 #else
-        std::free(buf.ptr);
+        std::free(ptr);
 #endif
         buf = UnifiedBuffer{};
-        free_calls_++;
-        return AllocError::OK;
+        free_calls_.fetch_add(1, std::memory_order_relaxed);
+        return ledger_.record_free(tier, tag, bytes);
     }
 
-    uint64_t alloc_calls() const        { return alloc_calls_; }
-    uint64_t free_calls() const         { return free_calls_; }
-    uint64_t advise_calls() const       { return advise_calls_; }
-    uint64_t prefetch_gpu_calls() const { return prefetch_gpu_calls_; }
-    uint64_t prefetch_cpu_calls() const { return prefetch_cpu_calls_; }
+    uint64_t alloc_calls() const        { return alloc_calls_.load(std::memory_order_relaxed); }
+    uint64_t free_calls() const         { return free_calls_.load(std::memory_order_relaxed); }
+    uint64_t advise_calls() const       { return advise_calls_.load(std::memory_order_relaxed); }
+    uint64_t prefetch_gpu_calls() const { return prefetch_gpu_calls_.load(std::memory_order_relaxed); }
+    uint64_t prefetch_cpu_calls() const { return prefetch_cpu_calls_.load(std::memory_order_relaxed); }
     int      device_id() const          { return device_id_; }
     static constexpr bool is_cuda_compiled() {
 #if defined(__CUDACC__)
@@ -275,13 +281,13 @@ public:
     }
 
 private:
-    AllocationLedger& ledger_;
-    int               device_id_          = 0;
-    uint64_t          alloc_calls_        = 0;
-    uint64_t          free_calls_         = 0;
-    uint64_t          advise_calls_       = 0;
-    uint64_t          prefetch_gpu_calls_ = 0;
-    uint64_t          prefetch_cpu_calls_ = 0;
+    AllocationLedger&     ledger_;
+    int                   device_id_ = 0;
+    std::atomic<uint64_t> alloc_calls_{0};
+    std::atomic<uint64_t> free_calls_{0};
+    std::atomic<uint64_t> advise_calls_{0};
+    std::atomic<uint64_t> prefetch_gpu_calls_{0};
+    std::atomic<uint64_t> prefetch_cpu_calls_{0};
 };
 
 } // namespace bw_contract

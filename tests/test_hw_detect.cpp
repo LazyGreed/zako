@@ -78,20 +78,29 @@ int main() {
         assert(plan.kv_tier == KvTierDefault::Q8_0_UNIFIED_ZERO_COPY);
     }
 
-    // 4. Pageable memory access on sm_120+ also selects unified zero-copy mode
+    // 4. Regression: discrete sm_120 (RTX 5070 Ti) on Linux HMM (integrated=false,
+    // pageable_memory_access=true) MUST classify as BLACKWELL_SM120_DISCRETE, not GB10.
     {
         GpuProperties p{};
-        p.sm_major               = 12;
-        p.sm_minor               = 0;
-        p.total_vram_bytes       = GiB(64);
-        p.total_ram_bytes        = GiB(64);
-        p.integrated             = false;
-        p.pageable_memory_access = true;
+        p.sm_major                  = 12;
+        p.sm_minor                  = 0;
+        p.total_vram_bytes          = MiB(16303);
+        p.total_ram_bytes           = GiB(64);
+        p.integrated                = false;
+        p.concurrent_managed_access = true;
+        p.pageable_memory_access    = true;
 
+        assert(!is_gb10_unified_memory(p));
         HardwareCapabilityPlan plan = build_hardware_capability_plan(p);
-        assert(plan.profile == BackendProfile::GB10_UNIFIED_MEMORY);
-        assert(plan.use_unified_memory && plan.skip_pcie_staging);
-        assert(plan.vram_cap_mb == 49152);
+        assert(plan.supported);
+        assert(plan.profile == BackendProfile::BLACKWELL_SM120_DISCRETE);
+        assert(std::strcmp(plan.profile_name, "blackwell-sm120-discrete") == 0);
+        assert(!plan.use_unified_memory);
+        assert(!plan.skip_pcie_staging);
+        assert(plan.vram_cap_mb == 11412);
+        assert(plan.default_vram_mb == 10850);
+        assert(plan.max_cpu_threads <= 12 && plan.max_cpu_threads == 12);
+        assert(plan.kv_tier == KvTierDefault::Q8_0_TWO_TIER);
     }
 
     // 5. Generic CUDA (e.g. Ada sm_89 24GB) + unsupported Turing sm_75

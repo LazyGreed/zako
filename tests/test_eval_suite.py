@@ -281,6 +281,78 @@ class TestBaselinesHarness(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_llama_cli_nonzero_exit_returns_error(self):
+        import os
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_cli = Path(td) / "llama-cli"
+            fake_cli.write_text("#!/bin/sh\necho 'boom: failed to load model' >&2\nexit 2\n")
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+            fake_model = Path(td) / "dummy.gguf"
+            fake_model.write_bytes(b"GGUF")
+
+            res = bb.run_llama_cli_baseline(
+                name="llama.cpp (failing)",
+                binary_path=str(fake_cli),
+                model_path=str(fake_model),
+                tasks=bhc.HELDOUT_TASKS[:1],
+            )
+            self.assertEqual(res["status"], "error")
+            self.assertIsNone(res["passed"])
+            self.assertIsNone(res["pass_rate"])
+            self.assertIn("exit_code=2", res["reason"])
+            self.assertIn("boom: failed to load model", res["reason"])
+
+    def test_openai_sse_reasoning_content_parsing(self):
+        class _ReasoningSSEHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                prompt = body["messages"][-1]["content"]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if "only_reasoning" in prompt:
+                    events = [
+                        {"choices": [{"delta": {"reasoning_content": "thinking step 1 "}}]},
+                        {"choices": [{"delta": {"reasoning_content": "final thought"}}]},
+                    ]
+                else:
+                    events = [
+                        {"choices": [{"delta": {"reasoning_content": "step 1: analyze "}}]},
+                        {"choices": [{"delta": {"reasoning_content": "step 2: answer"}}]},
+                        {"choices": [{"delta": {"content": "42"}}]},
+                    ]
+                for ev in events:
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ReasoningSSEHandler)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{port}/v1"
+            both = bb.query_openai_compatible(url, "mock-r", "with_content", stream=True)
+            self.assertEqual(both["text"], "42")
+            self.assertEqual(both["reasoning_text"], "step 1: analyze step 2: answer")
+            self.assertEqual(both["completion_tokens"], 3)
+            self.assertGreater(both["decode_tps"], 0.0)
+
+            only_r = bb.query_openai_compatible(url, "mock-r", "only_reasoning", stream=True)
+            self.assertEqual(only_r["text"], "thinking step 1 final thought")
+            self.assertEqual(only_r["reasoning_text"], "thinking step 1 final thought")
+            self.assertEqual(only_r["completion_tokens"], 2)
+            self.assertGreater(only_r["decode_tps"], 0.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
