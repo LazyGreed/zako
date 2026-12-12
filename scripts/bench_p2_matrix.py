@@ -235,6 +235,49 @@ def format_prompt(tok, text: str) -> list:
     return tok.encode(s, add_special_tokens=False)
 
 
+DEFAULT_DFLASH_BY_TRACK = {
+    "core": "models/Cyber-Q4_K_M/dflash2_q4.q4iq",
+    "lamq14": "models/DFlash2/dflash2_q4.q4iq",
+}
+
+
+def resolve_dflash_path(track: str, cli_dflash=None, env=None) -> str:
+    """Resolve DFlash2 drafter path with precedence: --dflash CLI > DFLASH env > track default."""
+    if cli_dflash is not None and str(cli_dflash).strip():
+        return str(cli_dflash).strip()
+    env_map = os.environ if env is None else env
+    env_val = env_map.get("DFLASH", "")
+    if env_val and str(env_val).strip():
+        return str(env_val).strip()
+    if track not in DEFAULT_DFLASH_BY_TRACK:
+        raise ValueError(f"Unsupported track: {track}")
+    return DEFAULT_DFLASH_BY_TRACK[track]
+
+
+def build_bench_engine_cmd(track: str, max_seq: int, cli_dflash=None, env=None) -> list:
+    """Build zako-core / zako-lamq14 command line for bench_p2_matrix."""
+    dflash_path = resolve_dflash_path(track, cli_dflash=cli_dflash, env=env)
+    if track == "lamq14":
+        return [
+            "./engines/zako/zako-lamq14",
+            "--model", "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+            "--dflash", dflash_path,
+            "--max-seq", str(max_seq),
+            "--serve-stdin",
+        ]
+    return [
+        "./engines/zako/zako-core",
+        "--model", "models/Cyber-Q4_K_M/cyber_q4km.q4iq",
+        "--ple-gguf", "models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf",
+        "--lamq-meta", "models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin",
+        "--lamq-experts", "models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin",
+        "--dflash", dflash_path,
+        "--kv", "int4",
+        "--max-seq", str(max_seq),
+        "--serve-stdin",
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--profile", choices=["256k", "16k"], default="256k",
@@ -244,6 +287,7 @@ def main():
     ap.add_argument("--max-new", type=int, default=96)
     ap.add_argument("--modes", default="nospec,dflash2,lookup,hybrid")
     ap.add_argument("--track", choices=["core", "lamq14"], default="core")
+    ap.add_argument("--dflash", default=None, help="Override DFlash2 drafter .q4iq path (default: $DFLASH or track default)")
     ap.add_argument("--workloads", default="novel_code,code_edit,tool_call,reasoning,long_needle,bug_fix,multi_tool_json,sql_analytics,synthetic_lookup_ceiling")
     ap.add_argument("--regimes", default="greedy,sampled")
     ap.add_argument("--out", default="docs/p2_sm86_results.json")
@@ -261,26 +305,8 @@ def main():
             print(f"[TOK OK] {k:11s}: {len(ids)} tokens")
         return
 
-    if args.track == "lamq14":
-        cmd = [
-            "./engines/zako/zako-lamq14",
-            "--model", "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
-            "--dflash", "models/DFlash2/dflash2_q4.q4iq",
-            "--max-seq", str(args.max_seq),
-            "--serve-stdin",
-        ]
-    else:
-        cmd = [
-            "./engines/zako/zako-core",
-            "--model", "models/Cyber-Q4_K_M/cyber_q4km.q4iq",
-            "--ple-gguf", "models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf",
-            "--lamq-meta", "models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin",
-            "--lamq-experts", "models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin",
-            "--dflash", "models/Cyber-Q4_K_M/dflash2_q4.q4iq",
-            "--kv", "int4",
-            "--max-seq", str(args.max_seq),
-            "--serve-stdin",
-        ]
+    dflash_path = resolve_dflash_path(args.track, cli_dflash=args.dflash)
+    cmd = build_bench_engine_cmd(args.track, args.max_seq, cli_dflash=args.dflash)
     # Disable prefix cache during independent mode/workload benchmarking so each run is apples-to-apples
     os.environ["ZAKO_PREFIX_CACHE"] = "0"
     worker = srv.EngineWorker(cmd, default_mode="hybrid", startup_timeout_s=180.0, request_timeout_s=300.0)
@@ -382,7 +408,7 @@ def main():
                 k = f"{r['regime']}/{r['mode']}"
                 by_rm.setdefault(k, []).append(r["decode_tps"])
             summary[cat] = {k: round(statistics.mean(v), 2) for k, v in sorted(by_rm.items())}
-        json.dump({"track": args.track, "max_seq": args.max_seq, "max_new": args.max_new, "summary_mean_decode_tps": summary, "results": results}, f, indent=2)
+        json.dump({"track": args.track, "dflash": dflash_path, "max_seq": args.max_seq, "max_new": args.max_new, "summary_mean_decode_tps": summary, "results": results}, f, indent=2)
     print(f"Saved {len(results)} rows to {out_path}", flush=True)
 
 
