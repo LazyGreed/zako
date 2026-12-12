@@ -38,12 +38,32 @@ DEFAULT_PROMPT_IDS = [
 STOP_IDS = [248046, 248044]
 
 
-def default_engine_cmd(track: str) -> list[str]:
+DEFAULT_DFLASH_BY_TRACK = {
+    "core": str(ROOT / "models/Cyber-Q4_K_M/dflash2_q4.q4iq"),
+    "lamq14": str(ROOT / "models/DFlash2/dflash2_q4.q4iq"),
+}
+
+
+def resolve_dflash_path(track: str, cli_dflash=None, env=None) -> str:
+    """Resolve DFlash2 drafter path with precedence: --dflash CLI > DFLASH env > track default."""
+    if cli_dflash is not None and str(cli_dflash).strip():
+        return str(cli_dflash).strip()
+    env_map = os.environ if env is None else env
+    env_val = env_map.get("DFLASH", "")
+    if env_val and str(env_val).strip():
+        return str(env_val).strip()
+    if track not in DEFAULT_DFLASH_BY_TRACK:
+        raise ValueError(f"Unsupported track: {track}")
+    return DEFAULT_DFLASH_BY_TRACK[track]
+
+
+def default_engine_cmd(track: str, cli_dflash=None, env=None) -> list[str]:
+    dflash_path = resolve_dflash_path(track, cli_dflash=cli_dflash, env=env)
     if track == "lamq14":
         return [
             str(ROOT / "engines/zako/zako-lamq14"),
             "--model", str(ROOT / "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB"),
-            "--dflash", str(ROOT / "models/DFlash2/dflash2_q4.q4iq"),
+            "--dflash", dflash_path,
             "--max-seq", "4096",
             "--serve-stdin",
         ]
@@ -53,7 +73,7 @@ def default_engine_cmd(track: str) -> list[str]:
         "--ple-gguf", str(ROOT / "models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"),
         "--lamq-meta", str(ROOT / "models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin"),
         "--lamq-experts", str(ROOT / "models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin"),
-        "--dflash", str(ROOT / "models/Cyber-Q4_K_M/dflash2_q4.q4iq"),
+        "--dflash", dflash_path,
         "--kv", "int4",
         "--max-seq", "4096",
         "--serve-stdin",
@@ -124,6 +144,7 @@ def draw_one(worker: srv.EngineWorker, prompt_ids: list[int], max_new: int, mode
 def main():
     ap = argparse.ArgumentParser(description="Statistical speculative-sampling distribution equivalence test")
     ap.add_argument("--track", choices=["core", "lamq14"], default="core")
+    ap.add_argument("--dflash", default=None, help="Override DFlash2 drafter .q4iq path (default: $DFLASH or track default)")
     ap.add_argument("--draws", type=int, default=64, help="Independent draws per mode")
     ap.add_argument("--max-new", type=int, default=8, help="Tokens per sampled draw")
     ap.add_argument("--temp", type=float, default=0.9)
@@ -134,7 +155,9 @@ def main():
     ap.add_argument("--out", type=str, default="", help="Optional JSON output path")
     args = ap.parse_args()
 
-    cmd = default_engine_cmd(args.track)
+    dflash_path = resolve_dflash_path(args.track, cli_dflash=args.dflash)
+    cmd = default_engine_cmd(args.track, cli_dflash=args.dflash)
+    print(f"[CONFIG] track={args.track} dflash={dflash_path} draws={args.draws} max_new={args.max_new}", flush=True)
     # Build a natural >=64-token prompt using the tokenizer (falls back to DEFAULT_PROMPT_IDS)
     tok_path = ROOT / "models/LookAtMyQuant-5.3-13.5GB/tokenizer.json"
     if not tok_path.exists():
@@ -162,6 +185,7 @@ def main():
     worker = srv.EngineWorker(cmd, default_mode="nospec", startup_timeout_s=180.0)
     report = {
         "track": args.track,
+        "dflash": dflash_path,
         "draws": args.draws,
         "max_new": args.max_new,
         "sampling": {"temperature": args.temp, "top_p": args.top_p, "top_k": args.top_k},

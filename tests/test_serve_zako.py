@@ -731,5 +731,39 @@ class TestDflashOverridePrecedence(unittest.TestCase):
             cmd_blank_both = bench.build_bench_engine_cmd(track, 262144, cli_dflash="", env={"DFLASH": "  "})
             self.assertEqual(self._extract_flag(cmd_blank_both, "--dflash"), default_df)
 
+    def test_spec_distribution_dflash_precedence(self):
+        import importlib.util
+
+        spec_dist_path = Path(__file__).resolve().parents[1] / "tests" / "test_spec_distribution.py"
+        spec = importlib.util.spec_from_file_location("test_spec_distribution", spec_dist_path)
+        spec_dist = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(spec_dist)
+
+        repo_root = Path(__file__).resolve().parents[1]
+        for track, default_df in (
+            ("core", str(repo_root / "models/Cyber-Q4_K_M/dflash2_q4.q4iq")),
+            ("lamq14", str(repo_root / "models/DFlash2/dflash2_q4.q4iq")),
+        ):
+            # 1. Track default when neither CLI nor env is set
+            cmd_def = spec_dist.default_engine_cmd(track, cli_dflash=None, env={})
+            self.assertEqual(self._extract_flag(cmd_def, "--dflash"), default_df)
+
+            # 2. DFLASH env var overrides track default
+            cmd_env = spec_dist.default_engine_cmd(track, cli_dflash=None, env={"DFLASH": "  /env/df.q4iq  "})
+            self.assertEqual(self._extract_flag(cmd_env, "--dflash"), "/env/df.q4iq")
+
+            # 3. Explicit --dflash CLI overrides both DFLASH env var and track default
+            cmd_cli = spec_dist.default_engine_cmd(track, cli_dflash=" /cli/df.q4iq ", env={"DFLASH": "/env/df.q4iq"})
+            self.assertEqual(self._extract_flag(cmd_cli, "--dflash"), "/cli/df.q4iq")
+
+            # 4. Blank CLI falls back to DFLASH env; blank env falls back to track default
+            cmd_blank_cli = spec_dist.default_engine_cmd(track, cli_dflash="   ", env={"DFLASH": "/env/df.q4iq"})
+            self.assertEqual(self._extract_flag(cmd_blank_cli, "--dflash"), "/env/df.q4iq")
+            cmd_blank_both = spec_dist.default_engine_cmd(track, cli_dflash="", env={"DFLASH": "  \t "})
+            self.assertEqual(self._extract_flag(cmd_blank_both, "--dflash"), default_df)
+
+        with self.assertRaises(ValueError):
+            spec_dist.resolve_dflash_path("unknown_track", cli_dflash=None, env={})
+
 if __name__ == "__main__":
     unittest.main()
