@@ -2326,6 +2326,120 @@ __global__ void qwen4_qsa_splitk_reduce_kernel(
     out[oi] = __float2bfloat16(val * (1.0f / (1.0f + expf(-g))));
 }
 
+// Wave 9: Zero-Extra-VRAM Union-KV Staging for 256K Prefill UVA INT8 KV
+// Collect unique UVA groups (g >= vram_groups) across a prefill tile of T tokens.
+__global__ void qwen4_qsa_collect_uva_groups_kernel(
+    const int* __restrict__ top_groups, // [T, 512]
+    const int* __restrict__ top_counts, // [T]
+    int start_pos,
+    int T,
+    int vram_groups,
+    int active_groups,
+    int max_stage_g,
+    int* __restrict__ uva_map,          // [max_groups], -1 for [vram_groups..active_groups)
+    int* __restrict__ unique_g,         // [max_stage_g]
+    int* __restrict__ u_cnt             // [1], initialized to 0
+) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int tid = threadIdx.x;
+    int n_grp = top_counts[t];
+    const int* tg = top_groups + (int64_t)t * 512;
+    for (int i = tid; i < n_grp; i += blockDim.x) {
+        int g = tg[i];
+        if (g >= vram_groups && g < active_groups) {
+            if (uva_map[g] == -1) {
+                if (atomicCAS(&uva_map[g], -1, -2) == -1) {
+                    int slot = atomicAdd(u_cnt, 1);
+                    if (slot < max_stage_g) {
+                        unique_g[slot] = g;
+                        uva_map[g] = slot;
+                    } else {
+                        uva_map[g] = -3;
+                    }
+                }
+            }
+        }
+    }
+    if (tid == 0) {
+        int pos = start_pos + t;
+        int tail_g = (pos + 1) >> 2;
+        int n_tail = (pos + 1) - (tail_g << 2);
+        if (n_tail > 0 && tail_g >= vram_groups && tail_g < active_groups) {
+            if (uva_map[tail_g] == -1) {
+                if (atomicCAS(&uva_map[tail_g], -1, -2) == -1) {
+                    int slot = atomicAdd(u_cnt, 1);
+                    if (slot < max_stage_g) {
+                        unique_g[slot] = tail_g;
+                        uva_map[tail_g] = slot;
+                    } else {
+                        uva_map[tail_g] = -3;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Coalesced 128B-burst gather of unique UVA INT8 KV groups into VRAM scratch (d_w_dequant).
+// Grid: (2 kv_heads, min(256, max_stage_g)), Block: 128 threads.
+__global__ void qwen4_qsa_stage_uva_groups_kernel(
+    const int8_t* __restrict__ k_q8_uva, // [2, uva_cap, 256]
+    const __half* __restrict__ k_sc_uva, // [2, uva_cap, 8]
+    const int8_t* __restrict__ v_q8_uva, // [2, uva_cap, 256]
+    const __half* __restrict__ v_sc_uva, // [2, uva_cap, 8]
+    const int* __restrict__ unique_g,    // [max_stage_g]
+    const int* __restrict__ u_cnt_ptr,   // [1]
+    int vram_cap,
+    int uva_cap,
+    int max_stage_g,
+    int8_t* __restrict__ st_k_q8,        // [2, max_stage_g * 4, 256]
+    __half* __restrict__ st_k_sc,        // [2, max_stage_g * 4, 8]
+    int8_t* __restrict__ st_v_q8,        // [2, max_stage_g * 4, 256]
+    __half* __restrict__ st_v_sc         // [2, max_stage_g * 4, 8]
+) {
+    int kv_h = blockIdx.x;
+    int u_cnt = min(*u_cnt_ptr, max_stage_g);
+    if (u_cnt <= 0) return;
+
+    int tid = threadIdx.x; // 0..127
+    int is_v = tid >> 6;   // 0=K, 1=V
+    int loc  = tid & 63;   // 0..63 int4s (4 tokens * 16 int4s)
+    int tok  = loc >> 4;   // 0..3
+    int l16  = loc & 15;   // 0..15
+
+    int64_t stage_cap_tok = (int64_t)max_stage_g * 4;
+    const int8_t* src_q8 = (is_v ? v_q8_uva : k_q8_uva) + (int64_t)kv_h * uva_cap * 256;
+    int8_t*       dst_q8 = (is_v ? st_v_q8  : st_k_q8)  + (int64_t)kv_h * stage_cap_tok * 256;
+    const __half* src_ks = k_sc_uva + (int64_t)kv_h * uva_cap * 8;
+    const __half* src_vs = v_sc_uva + (int64_t)kv_h * uva_cap * 8;
+    __half*       dst_ks = st_k_sc  + (int64_t)kv_h * stage_cap_tok * 8;
+    __half*       dst_vs = st_v_sc  + (int64_t)kv_h * stage_cap_tok * 8;
+
+    for (int slot = blockIdx.y; slot < u_cnt; slot += gridDim.y) {
+        int g = unique_g[slot];
+        int lp0 = (g << 2) - vram_cap;
+        int dst0 = slot << 2;
+        if (lp0 + tok < uva_cap) {
+            reinterpret_cast<int4*>(dst_q8 + (int64_t)(dst0 + tok) * 256)[l16] =
+                reinterpret_cast<const int4*>(src_q8 + (int64_t)(lp0 + tok) * 256)[l16];
+        }
+        if (tid < 8) {
+            int s_v = tid >> 2;
+            int stok = tid & 3;
+            if (lp0 + stok < uva_cap) {
+                if (s_v == 0) {
+                    reinterpret_cast<int4*>(dst_ks + (int64_t)(dst0 + stok) * 8)[0] =
+                        reinterpret_cast<const int4*>(src_ks + (int64_t)(lp0 + stok) * 8)[0];
+                } else {
+                    reinterpret_cast<int4*>(dst_vs + (int64_t)(dst0 + stok) * 8)[0] =
+                        reinterpret_cast<const int4*>(src_vs + (int64_t)(lp0 + stok) * 8)[0];
+                }
+            }
+        }
+    }
+}
+
 // Direct 1-Pass No-SplitK GQA-8 QSA Attention for T >= 32 (Prefill & T=64/128 Verify)
 // Grid: (2 kv_heads, T), Block: 128 threads -> 2*T blocks saturate all 70 SMs with ZERO split-K scratch or reduce!
 __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
@@ -2344,7 +2458,13 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
     int start_pos,
     const __nv_bfloat16* __restrict__ gate,    // [T, 16, 256]
     __nv_bfloat16* __restrict__ out,           // [T, 16, 256]
-    int T, int vram_cap, int uva_cap
+    int T, int vram_cap, int uva_cap,
+    const int* __restrict__ uva_map = nullptr,
+    const int8_t* __restrict__ st_k_q8 = nullptr,
+    const __half* __restrict__ st_k_sc = nullptr,
+    const int8_t* __restrict__ st_v_q8 = nullptr,
+    const __half* __restrict__ st_v_sc = nullptr,
+    int max_stage_g = 0
 ) {
     int kv_h = blockIdx.x;   // 0..1
     int t    = blockIdx.y;   // 0..T-1
@@ -2379,6 +2499,11 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
     const __half* kh_sc_u = k_sc_uva ? (k_sc_uva + (int64_t)kv_h * uva_cap * 8) : nullptr;
     const int8_t* vh_q8_u = v_q8_uva ? (v_q8_uva + (int64_t)kv_h * uva_cap * 256) : nullptr;
     const __half* vh_sc_u = v_sc_uva ? (v_sc_uva + (int64_t)kv_h * uva_cap * 8) : nullptr;
+    int64_t stage_cap_tok = (int64_t)max_stage_g * 4;
+    const int8_t* st_kh_q8 = st_k_q8 ? (st_k_q8 + (int64_t)kv_h * stage_cap_tok * 256) : nullptr;
+    const __half* st_kh_sc = st_k_sc ? (st_k_sc + (int64_t)kv_h * stage_cap_tok * 8) : nullptr;
+    const int8_t* st_vh_q8 = st_v_q8 ? (st_v_q8 + (int64_t)kv_h * stage_cap_tok * 256) : nullptr;
+    const __half* st_vh_sc = st_v_sc ? (st_v_sc + (int64_t)kv_h * stage_cap_tok * 8) : nullptr;
     const int* tg = top_groups + (int64_t)t * 512;
 
     __shared__ int4 s_k[4][16];
@@ -2395,15 +2520,26 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
             int idx = base + tok_slot;
             int kv_pos = (idx < n_grp * 4) ? ((tg[idx >> 2] << 2) + (idx & 3)) : (tail_start + (idx - n_grp * 4));
             bool in_v = (kv_pos < vram_cap);
-            int lp = in_v ? kv_pos : (kv_pos - vram_cap);
+            int lp;
+            const int8_t* kp; const __half* ksp;
+            const int8_t* vp; const __half* vsp;
+            if (in_v) {
+                lp = kv_pos;
+                kp = kh_q8; ksp = kh_sc; vp = vh_q8; vsp = vh_sc;
+            } else {
+                int st_slot = (uva_map != nullptr) ? uva_map[kv_pos >> 2] : -1;
+                if (st_slot >= 0) {
+                    lp = (st_slot << 2) + (kv_pos & 3);
+                    kp = st_kh_q8; ksp = st_kh_sc; vp = st_vh_q8; vsp = st_vh_sc;
+                } else {
+                    lp = kv_pos - vram_cap;
+                    kp = kh_q8_u; ksp = kh_sc_u; vp = vh_q8_u; vsp = vh_sc_u;
+                }
+            }
             if (hw < 4) {
-                const int8_t* kp = in_v ? kh_q8 : kh_q8_u;
-                const __half* ksp = in_v ? kh_sc : kh_sc_u;
                 s_k[tok_slot][l16] = reinterpret_cast<const int4*>(kp + (int64_t)lp * 256)[l16];
                 if (l16 < 8) s_ks[tok_slot][l16] = __half2float(ksp[(int64_t)lp * 8 + l16]);
             } else {
-                const int8_t* vp = in_v ? vh_q8 : vh_q8_u;
-                const __half* vsp = in_v ? vh_sc : vh_sc_u;
                 s_v[tok_slot][l16] = reinterpret_cast<const int4*>(vp + (int64_t)lp * 256)[l16];
                 if (l16 < 8) s_vs[tok_slot][l16] = __half2float(vsp[(int64_t)lp * 8 + l16]);
             }

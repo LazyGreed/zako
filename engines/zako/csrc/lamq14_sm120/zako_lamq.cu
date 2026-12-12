@@ -277,7 +277,7 @@ struct EngineCache {
         // Two-Tier KV Cache: keep first 65,536 positions in 896 GB/s GDDR7 VRAM (680 MiB), overflow [64K..max_seq) to pinned host UVA!
         // Keeps 0..64K prefill 100% in GDDR7 VRAM while reclaiming 680 MiB (+128 MiB RoPE = 808 MiB) to boost MoE residency 54.2% -> ~61%!
         int env_kv_cap = std::getenv("ZAKO_KV_VRAM_CAP") ? std::atoi(std::getenv("ZAKO_KV_VRAM_CAP")) : 16384;
-        kv_vram_cap = std::min(max_seq, std::max(4096, env_kv_cap));
+        kv_vram_cap = std::min(max_seq, std::max(4096, env_kv_cap)) & ~3;
         kv_uva_cap = std::max(0, max_seq - kv_vram_cap);
         size_t kv_v_bytes = (size_t)2 * kv_vram_cap * 256;
         size_t sc_v_bytes = (size_t)2 * kv_vram_cap * 8 * 2;
@@ -1736,11 +1736,59 @@ public:
 
                     // QSA Attention: 1-pass direct kernel for nt >= 32 (zero split-K scratch/reduce!), split-K for small T
                     if (nt >= 32) {
+                        // Wave 9: Zero-extra-VRAM Union-KV staging into unused 32 MiB d_w_dequant for >kv_vram_cap prefill!
+                        const int* d_uva_map_arg = nullptr;
+                        const int8_t* st_k_q8_arg = nullptr;
+                        const __half* st_k_sc_arg = nullptr;
+                        const int8_t* st_v_q8_arg = nullptr;
+                        const __half* st_v_sc_arg = nullptr;
+                        int stage_g_arg = 0;
+                        int vram_groups = cache.kv_vram_cap >> 2;
+                        if (p_tile == nullptr && cache.kv_uva_cap > 0 && active_groups > vram_groups && cache.max_groups <= 65536) {
+                            uint8_t* st_base = reinterpret_cast<uint8_t*>(d_w_dequant);
+                            int* d_uva_map  = reinterpret_cast<int*>(st_base);                              // 256 KiB
+                            int* d_unique_g = reinterpret_cast<int*>(st_base + 262144);                     // up to 64 KiB
+                            int* d_u_cnt    = reinterpret_cast<int*>(st_base + 327680);                     // 256 B
+                            int max_stage_g;
+                            int8_t* st_k_q8;
+                            int8_t* st_v_q8;
+                            __half* st_k_sc;
+                            __half* st_v_sc;
+                            if (pf_chunk >= 512) {
+                                // Zero-extra-VRAM: alias dead 32 MiB d_moe_dn + 32 MiB d_moe_dn_rot -> 14,336 unique UVA groups (57,344 tok)!
+                                max_stage_g = 14336;
+                                st_k_q8 = reinterpret_cast<int8_t*>(d_moe_dn);                              // 28.0 MiB <= 32 MiB
+                                st_v_q8 = reinterpret_cast<int8_t*>(d_moe_dn_rot);                          // 28.0 MiB <= 32 MiB
+                                st_k_sc = reinterpret_cast<__half*>(st_base + 327936);                      // 1.75 MiB
+                                st_v_sc = reinterpret_cast<__half*>(st_base + 327936 + 1835008);            // 1.75 MiB
+                            } else {
+                                max_stage_g = 7168;
+                                st_k_q8 = reinterpret_cast<int8_t*>(st_base + 327936);                      // 14.0 MiB
+                                st_v_q8 = reinterpret_cast<int8_t*>(st_base + 327936 + 14680064);           // 14.0 MiB
+                                st_k_sc = reinterpret_cast<__half*>(st_base + 327936 + 29360128);           // 0.875 MiB
+                                st_v_sc = reinterpret_cast<__half*>(st_base + 327936 + 29360128 + 917504);  // 0.875 MiB
+                            }
+                            int n_uva_g = active_groups - vram_groups;
+                            CUDA_CHECK(cudaMemsetAsync(d_uva_map + vram_groups, 0xFF, (size_t)n_uva_g * sizeof(int), stream));
+                            CUDA_CHECK(cudaMemsetAsync(d_u_cnt, 0, sizeof(int), stream));
+                            qwen4_qsa_collect_uva_groups_kernel<<<nt, 256, 0, stream>>>(
+                                d_qsa_top_g, d_qsa_top_c, sp_tile, nt, vram_groups, active_groups, max_stage_g,
+                                d_uva_map, d_unique_g, d_u_cnt);
+                            qwen4_qsa_stage_uva_groups_kernel<<<dim3(2, 256), 128, 0, stream>>>(
+                                k_q8_u, k_sc_u, v_q8_u, v_sc_u, d_unique_g, d_u_cnt,
+                                cache.kv_vram_cap, cache.kv_uva_cap, max_stage_g,
+                                st_k_q8, st_k_sc, st_v_q8, st_v_sc);
+                            d_uva_map_arg = d_uva_map;
+                            st_k_q8_arg = st_k_q8; st_k_sc_arg = st_k_sc;
+                            st_v_q8_arg = st_v_q8; st_v_sc_arg = st_v_sc;
+                            stage_g_arg = max_stage_g;
+                        }
                         qwen4_qsa_attend_gqa8_direct_kernel<<<dim3(2, nt), 128, 0, stream>>>(
                             d_q + (size_t)qt0 * 4096, k_q8_dev, k_sc_dev, v_q8_dev, v_sc_dev,
                             k_q8_u, k_sc_u, v_q8_u, v_sc_u,
                             d_qsa_top_g, d_qsa_top_c, p_tile, sp_tile,
-                            d_gate + (size_t)qt0 * 4096, d_bf16_d + (size_t)qt0 * 4096, nt, cache.kv_vram_cap, cache.kv_uva_cap);
+                            d_gate + (size_t)qt0 * 4096, d_bf16_d + (size_t)qt0 * 4096, nt, cache.kv_vram_cap, cache.kv_uva_cap,
+                            d_uva_map_arg, st_k_q8_arg, st_k_sc_arg, st_v_q8_arg, st_v_sc_arg, stage_g_arg);
                     } else {
                         for (int q0 = 0; q0 < nt; q0 += 16) {
                             int nq = std::min(16, nt - q0);

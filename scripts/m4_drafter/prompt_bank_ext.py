@@ -362,3 +362,166 @@ def build_long_context_prompts() -> List[Tuple[str, bool, str]]:
             f"2. Write a small Python log-parser function that detects `{err_code}` bursts and outputs a JSON alert payload.",
         ))
     return out
+
+
+def build_longctx_supp_prompts() -> List[Tuple[str, bool, str]]:
+    """Generate 44 diverse long-context (1.5K-5K tok) needle/code-reading/multi-file + long-gen prompts."""
+    out: List[Tuple[str, bool, str]] = []
+
+    # A. 16 Long-context needle / config / incident-log extraction prompts (1.8K-4.5K tokens)
+    needle_specs = [
+        ("vault_audit", "VAULT-K92-PHNOM-4418", "payment-ledger", 26),
+        ("k8s_deploy", "ROLLOUT-7731-BGP-WEST", "ingress-ctrl", 30),
+        ("tls_rotate", "CERT-FP-9A4C-E102-88F1", "edge-proxy", 36),
+        ("db_failover", "PRIMARY-REPLICA-LSN-884920", "pg-shard-04", 28),
+        ("gpu_cluster", "NODE-SM120-RACK07-T55", "trainer-pool", 40),
+        ("fraud_rule", "RULE-VEL-904-STRICT", "risk-engine", 26),
+        ("kafka_lag", "OFFSET-COMMIT-5192044", "order-stream", 32),
+        ("s3_lifecycle", "BUCKET-ARCHIVE-2026Q4-Z9", "blob-store", 24),
+        ("iam_policy", "ROLE-ARN-PROD-AUDITOR-19", "iam-broker", 34),
+        ("dns_cutover", "TXT-VERIFY-8821-DKIM", "dns-sync", 28),
+        ("cache_stampede", "SHARD-KEY-HOT-99182", "redis-mesh", 38),
+        ("ci_artifact", "SHA256-BUILD-7F2E91A0", "release-pipe", 32),
+        ("billing_recon", "INVOICE-BATCH-202612-884", "settlement", 26),
+        ("grpc_deadline", "TRACE-ID-44C9-B712-901A", "mesh-gw", 34),
+        ("ml_canary", "MODEL-CKPT-V3-EP04-091", "serve-router", 40),
+        ("sec_alert", "INCIDENT-SOC-2026-6631", "siem-ingest", 28),
+    ]
+    for i, (tag, secret_val, svc, n_blocks) in enumerate(needle_specs):
+        lines = []
+        target_pos = (n_blocks * ((i % 3) + 1)) // 4
+        for b in range(n_blocks):
+            ts = f"2026-12-12T{b // 6:02d}:{(b * 7) % 60:02d}:{(b * 13) % 60:02d}Z"
+            lines.append(
+                f"{ts} INFO  [{svc}] worker={b%8} region=ap-southeast-{1 + (b%3)} "
+                f"req_rate={420 + b*11}/s p50_ms={4.2 + (b%5)*0.7:.1f} p99_ms={18.5 + (b%7)*2.3:.1f} "
+                f"mem_mb={2048 + b*19} queue_depth={b%12} checksum=0x{(0x1a2b3c4d + b*97 + i*31):08x}"
+            )
+            lines.append(
+                f"{ts} DEBUG [{svc}] pool_conn active={8 + (b%16)}/32 idle={16 - (b%8)} "
+                f"upstream=10.42.{b%16}.{10 + (b%200)}:8443 tls=1.3 cipher=AES256-GCM retries={b%3}"
+            )
+            if b == target_pos:
+                lines.append(
+                    f"{ts} WARN  [{svc}] CRITICAL_CHECKPOINT token={secret_val} "
+                    f"owner=ops-team-{i%5} threshold_ms={250 + i*15} status=ACTION_REQUIRED "
+                    f"note='Verify {secret_val} before promoting {svc} release.'"
+                )
+        body = "\n".join(lines)
+        ask = (
+            f"Read the full operational log stream for `{svc}` above.\n"
+            f"1. Quote the exact `CRITICAL_CHECKPOINT` token, owner, and threshold_ms.\n"
+            f"2. Write a compact JSON object with keys `service`, `token`, `owner`, `threshold_ms`, and `recommended_action`."
+        )
+        out.append((f"lctx_needle_{tag}", False, f"```log\n{body}\n```\n\n{ask}"))
+
+    # B. 14 Multi-file code-reading & cross-file bug/refactor prompts (1.5K-3.5K tokens)
+    domains = [
+        ("ledger_svc", "Transaction", "amount_cents", "currency"),
+        ("job_runner", "JobSpec", "max_retries", "queue_name"),
+        ("rate_guard", "QuotaRule", "burst_limit", "tenant_id"),
+        ("search_rank", "DocScore", "bm25_weight", "index_name"),
+        ("event_bus", "Envelope", "partition_key", "topic_name"),
+        ("cache_tier", "CacheEntry", "ttl_seconds", "namespace"),
+        ("auth_token", "SessionClaim", "expires_at", "issuer_id"),
+        ("file_sync", "ChunkMeta", "byte_offset", "bucket_id"),
+        ("metric_agg", "SamplePoint", "window_sec", "metric_key"),
+        ("order_book", "LimitOrder", "price_ticks", "symbol_id"),
+        ("notify_pipe", "AlertEvent", "severity_lvl", "channel_id"),
+        ("schema_mig", "MigrationStep", "version_num", "table_name"),
+        ("route_mesh", "BackendNode", "weight_score", "cluster_id"),
+        ("feature_srv", "FeatureVec", "freshness_s", "entity_key"),
+    ]
+    for i, (dom, cls, f1, f2) in enumerate(domains):
+        files_txt = []
+        for mod_idx, mod_role in enumerate(["models", "storage", "validator", "service", "api"]):
+            files_txt.append(f"# === File {mod_idx+1}: {dom}/{mod_role}.py ===")
+            files_txt.append("from __future__ import annotations")
+            files_txt.append("import hashlib, json, logging, threading, time")
+            files_txt.append("from dataclasses import dataclass, field")
+            files_txt.append("from typing import Any, Dict, List, Optional, Tuple")
+            files_txt.append(f"LOG = logging.getLogger('{dom}.{mod_role}')")
+            if mod_role == "models":
+                files_txt.extend([
+                    "@dataclass",
+                    f"class {cls}:",
+                    "    item_id: str",
+                    f"    {f1}: int",
+                    f"    {f2}: str",
+                    "    created_ts: float = 0.0",
+                    "    tags: List[str] = field(default_factory=list)",
+                ])
+            elif mod_role == "storage":
+                files_txt.extend([
+                    f"class {cls}Store:",
+                    f"    def __init__(self, cap: int = {128 + i*16}):",
+                    "        self.cap = cap",
+                    "        self._lock = threading.Lock()",
+                    "        self._rows: Dict[str, Dict[str, Any]] = {}",
+                    "    def upsert(self, key: str, row: Dict[str, Any]) -> None:",
+                    "        with self._lock:",
+                    "            if len(self._rows) >= self.cap and key not in self._rows:",
+                    "                oldest = next(iter(self._rows))",
+                    "                del self._rows[oldest]",
+                    "            self._rows[key] = dict(row)",
+                    "    def fetch(self, key: str) -> Optional[Dict[str, Any]]:",
+                    "        with self._lock:",
+                    "            return self._rows.get(key)",
+                ])
+            elif mod_role == "validator":
+                files_txt.extend([
+                    f"def validate_{dom}(row: Dict[str, Any]) -> Tuple[bool, str]:",
+                    "    if not row.get('item_id'): return False, 'missing item_id'",
+                    f"    if int(row.get('{f1}', -1)) < 0: return False, 'negative {f1}'",
+                    f"    if not row.get('{f2}'): return False, 'missing {f2}'",
+                    "    return True, 'ok'",
+                ])
+            elif mod_role == "service":
+                files_txt.extend([
+                    f"class {cls}Service:",
+                    "    def __init__(self, store):",
+                    "        self.store = store",
+                    "        self.processed = 0",
+                    "        self.rejected = 0",
+                    "    def ingest(self, row: Dict[str, Any]) -> Dict[str, Any]:",
+                    f"        # BUG: skips validate_{dom} and mutates caller dict without lock on counters",
+                    "        row['ingested_ts'] = time.time()",
+                    "        self.store.upsert(row['item_id'], row)",
+                    "        self.processed += 1",
+                    "        return {'ok': True, 'id': row['item_id'], 'processed': self.processed}",
+                ])
+            else:
+                files_txt.extend([
+                    "def handle_request(service, payload_json: str) -> str:",
+                    "    data = json.loads(payload_json)",
+                    "    res = service.ingest(data)",
+                    "    return json.dumps(res, sort_keys=True)",
+                ])
+        code_bundle = "\n".join(files_txt)
+        ask = (
+            f"Review all 5 files in `{dom}/` above. Identify the cross-file bugs in `{cls}Service.ingest` and `handle_request`, "
+            f"then provide the corrected `{cls}Service` class and a concise unit test verifying invalid `{f1}` rejection and thread-safe counters."
+        )
+        out.append((f"lctx_multi_{dom}", False, f"```python\n{code_bundle}\n```\n\n{ask}"))
+
+    # C. 14 Long-generation coding / architecture / SQL / JSON prompts
+    long_gen_tasks = [
+        ("lgen_rust_ring", "Implement a complete, self-contained Rust bounded MPMC ring buffer with sequence numbers, `try_push`, `try_pop`, `len`, and unit tests. No external crates."),
+        ("lgen_py_sched", "Write a complete Python asyncio DAG task scheduler supporting dependencies, concurrency limits, per-task retries with exponential backoff, cancellation, and structured execution metrics."),
+        ("lgen_sql_cohort", "Write a PostgreSQL analytics script with CTEs for monthly user retention cohorts, 30-day rolling revenue, churn hazard rate, and top-5 product categories per cohort, with clear comments."),
+        ("lgen_cuda_norm", "Write a complete CUDA C++ fused RMSNorm + residual add + FP16/BF16 quantization kernel using warp-shuffle reductions, vectorized 128-bit loads, and a host launch wrapper with error checks."),
+        ("lgen_go_ratelimit", "Implement a Go distributed-ready token bucket + sliding window rate limiter HTTP middleware with per-key cleanup, Prometheus-style counters, and table-driven unit tests."),
+        ("lgen_ts_state", "Write a TypeScript finite state machine library with typed transitions, guards, async entry/exit actions, serialization snapshots, and an order-fulfillment workflow example."),
+        ("lgen_py_btree", "Implement an in-memory B+ tree in Python supporting insert, point lookup, range scan `[lo, hi]`, and node splitting with invariant assertions."),
+        ("lgen_cpp_arena", "Write a C++17 bump/slab memory arena allocator with alignment support, scoped checkpoints/rewind, high-water mark stats, and a benchmark harness."),
+        ("lgen_json_openapi", "Generate a complete OpenAPI 3.1 JSON specification for a multi-tenant Inference Gateway API with `/v1/chat/completions`, `/v1/models`, `/v1/health`, streaming SSE schema, and error schemas."),
+        ("lgen_py_diff", "Implement Myers shortest-edit-script diff algorithm in Python that outputs standard unified diff hunks (`@@ -a,b +c,d @@`) with configurable context lines and tests."),
+        ("lgen_rust_lru", "Write a safe Rust O(1) LRU cache with TTL expiration using `HashMap` and an arena-indexed doubly-linked list (no `unsafe`), including `get`, `put`, `evict_expired`, and tests."),
+        ("lgen_sql_ledger", "Design a double-entry accounting ledger schema in PostgreSQL with accounts, journal_entries, postings, balance-check triggers, idempotency keys, and reconciliation queries."),
+        ("lgen_py_parser", "Write a recursive-descent expression & query filter parser in Python supporting boolean logic (`AND`, `OR`, `NOT`), comparisons, `IN (...)`, parentheses, AST nodes, and evaluator."),
+        ("lgen_k8s_runbook", "Write a concise, structured incident response runbook in Markdown for diagnosing GPU inference server OOMs, PCIe bandwidth bottlenecks, and KV-cache eviction storms, with concrete shell commands."),
+    ]
+    for name, prompt in long_gen_tasks:
+        out.append((name, False, prompt))
+
+    return out

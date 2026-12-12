@@ -33,6 +33,7 @@ from prompt_bank_ext import (
     SQL_TASKS,
     TOOL_TASKS,
     build_long_context_prompts,
+    build_longctx_supp_prompts,
 )
 
 
@@ -145,10 +146,11 @@ def main():
     ap.add_argument("--spec-mode", default="dflash2")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--skip-embed-head", action="store_true")
+    ap.add_argument("--mode", choices=["coding", "longctx"], default="coding", help="Prompt bank mode")
     ap.add_argument("--dry-run", action="store_true", help="Print prompt bank stats and exit.")
     args = ap.parse_args()
 
-    all_prompts = list(CODING_PROMPTS)
+    all_prompts = list(build_longctx_supp_prompts()) if args.mode == "longctx" else list(CODING_PROMPTS)
     rng = random.Random(args.seed)
     rng.shuffle(all_prompts)
     prompts = all_prompts[: min(args.num_prompts, len(all_prompts))]
