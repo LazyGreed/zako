@@ -324,22 +324,30 @@ __global__ void __launch_bounds__(256, 4) k_moe_dn_lamq_sm86(
     const int rel_wi = (lane * 24) >> 5;
     const int off3   = (lane * 24) & 31;
 
+    const int n4_single = n4_pair >> 1; // 12 (rtr3) or 16 (rtr4)
+    const int cur_n4 = (rows_per_warp > 0 && row_base < 2048)
+                       ? ((rows_per_warp > 1 && row_base + 1 < 2048) ? n4_pair : n4_single)
+                       : 0;
     const uint4* src0 = reinterpret_cast<const uint4*>(codes + (size_t)row_base * wpr);
-    uint4 p_cur = (rows_per_warp > 0 && lane < n4_pair) ? __ldg(src0 + lane) : make_uint4(0, 0, 0, 0);
+    uint4 p_cur = (lane < cur_n4) ? __ldg(src0 + lane) : make_uint4(0, 0, 0, 0);
 
     for (int rr = 0; rr < rows_per_warp; rr += 2) {
         if (lane < n4_pair) my_row4[lane] = p_cur;
         if (lane == 0) my_row[2 * wpr] = 0u;
         __syncwarp();
 
-        if (rr + 2 < rows_per_warp) {
-            const uint4* src_nxt = reinterpret_cast<const uint4*>(codes + (size_t)(row_base + rr + 2) * wpr);
-            if (lane < n4_pair) p_cur = __ldg(src_nxt + lane);
+        if (rr + 2 < rows_per_warp && row_base + rr + 2 < 2048) {
+            const int nxt_r = row_base + rr + 2;
+            const int nxt_n4 = (rr + 3 < rows_per_warp && nxt_r + 1 < 2048) ? n4_pair : n4_single;
+            const uint4* src_nxt = reinterpret_cast<const uint4*>(codes + (size_t)nxt_r * wpr);
+            p_cur = (lane < nxt_n4) ? __ldg(src_nxt + lane) : make_uint4(0, 0, 0, 0);
         }
 
         #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
+            if (rr + sub >= rows_per_warp) break;
             const int r = row_base + rr + sub;
+            if (r >= 2048) break;
             const uint32_t* rptr = my_row + sub * wpr;
             float acc = 0.0f;
             if (dn_k == 3) {
@@ -478,7 +486,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_lamq_grouped_sm86(
     const uint8_t* blob = exp_ptrs[eid];
     if (!blob) return;
 
-    const int cnt = grp_counts[g];
+    const int cnt = (grp_counts[g] > 128) ? 128 : grp_counts[g];
     const auto* hdr = reinterpret_cast<const lamq::LamqBlobHeader*>(blob);
     const int gu_k = (int)hdr->gu_k;
     const int wpr  = (gu_k == 3) ? 192 : 256;
@@ -488,8 +496,8 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_lamq_grouped_sm86(
 
     __shared__ float    s_lut[4096];
     __shared__ uint32_t s_rows[8][260]; // 100% 128B-aligned uint4 staging (zero rtr3 sector overfetch)
-    __shared__ int      s_slots[64];
-    __shared__ int      s_toks[64];
+    __shared__ int      s_slots[128];
+    __shared__ int      s_toks[128];
     d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
         int sl = grp_slots[g * 128 + threadIdx.x];
@@ -520,16 +528,17 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_lamq_grouped_sm86(
         const float4* xp3 = (kcnt > 3) ? (xr_gu_f4 + (size_t)s_toks[k0 + 3] * 512) : xp0;
 
         const uint4* src0 = reinterpret_cast<const uint4*>(codes + (size_t)row_base * wpr);
-        uint4 p0 = (rows_per_warp > 0) ? __ldg(src0 + lane) : make_uint4(0, 0, 0, 0);
-        uint4 p1 = (rows_per_warp > 0 && (gu_k == 4 || lane < 16)) ? __ldg(src0 + 32 + lane) : make_uint4(0, 0, 0, 0);
+        uint4 p0 = (rows_per_warp > 0 && row_base < 1024) ? __ldg(src0 + lane) : make_uint4(0, 0, 0, 0);
+        uint4 p1 = (rows_per_warp > 0 && row_base < 1024 && (gu_k == 4 || lane < 16)) ? __ldg(src0 + 32 + lane) : make_uint4(0, 0, 0, 0);
 
         for (int rr = 0; rr < rows_per_warp; ++rr) {
             const int r = row_base + rr;
+            if (r >= 1024) break;
             my_row4[lane] = p0;
             if (gu_k == 4 || lane < 16) my_row4[32 + lane] = p1;
             __syncwarp();
 
-            if (rr + 1 < rows_per_warp) {
+            if (rr + 1 < rows_per_warp && r + 1 < 1024) {
                 const uint4* src_nxt = reinterpret_cast<const uint4*>(codes + (size_t)(r + 1) * wpr);
                 p0 = __ldg(src_nxt + lane);
                 if (gu_k == 4 || lane < 16) p1 = __ldg(src_nxt + 32 + lane);
@@ -695,7 +704,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_dn_lamq_grouped_sm86(
     const uint8_t* blob = exp_ptrs[eid];
     if (!blob) return;
 
-    const int cnt = grp_counts[g];
+    const int cnt = (grp_counts[g] > 128) ? 128 : grp_counts[g];
     const auto* hdr = reinterpret_cast<const lamq::LamqBlobHeader*>(blob);
     const int dn_k = (int)hdr->dn_k;
     const int wpr  = (dn_k == 3) ? 48 : 64;
@@ -705,7 +714,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_dn_lamq_grouped_sm86(
 
     __shared__ float    s_lut[4096];
     __shared__ uint32_t s_rows[8][132]; // 2 rows per warp
-    __shared__ int      s_slots[64];
+    __shared__ int      s_slots[128];
     d_load_smem_f4<4096>(s_lut, g_lut);
     if (threadIdx.x < cnt) {
         s_slots[threadIdx.x] = grp_slots[g * 128 + threadIdx.x];
@@ -733,22 +742,30 @@ __global__ void __launch_bounds__(256, 4) k_moe_dn_lamq_grouped_sm86(
         const float4* xp2 = (kcnt > 2) ? (xr_dn_f4 + (size_t)s_slots[k0 + 2] * 128) : xp0;
         const float4* xp3 = (kcnt > 3) ? (xr_dn_f4 + (size_t)s_slots[k0 + 3] * 128) : xp0;
 
+        const int n4_single = n4_pair >> 1; // 12 (rtr3) or 16 (rtr4)
+        const int cur_n4 = (rows_per_warp > 0 && row_base < 2048)
+                           ? ((rows_per_warp > 1 && row_base + 1 < 2048) ? n4_pair : n4_single)
+                           : 0;
         const uint4* src0 = reinterpret_cast<const uint4*>(codes + (size_t)row_base * wpr);
-        uint4 p_cur = (rows_per_warp > 0 && lane < n4_pair) ? __ldg(src0 + lane) : make_uint4(0, 0, 0, 0);
+        uint4 p_cur = (lane < cur_n4) ? __ldg(src0 + lane) : make_uint4(0, 0, 0, 0);
 
         for (int rr = 0; rr < rows_per_warp; rr += 2) {
             if (lane < n4_pair) my_row4[lane] = p_cur;
             if (lane == 0) my_row[2 * wpr] = 0u;
             __syncwarp();
 
-            if (rr + 2 < rows_per_warp) {
-                const uint4* src_nxt = reinterpret_cast<const uint4*>(codes + (size_t)(row_base + rr + 2) * wpr);
-                if (lane < n4_pair) p_cur = __ldg(src_nxt + lane);
+            if (rr + 2 < rows_per_warp && row_base + rr + 2 < 2048) {
+                const int nxt_r = row_base + rr + 2;
+                const int nxt_n4 = (rr + 3 < rows_per_warp && nxt_r + 1 < 2048) ? n4_pair : n4_single;
+                const uint4* src_nxt = reinterpret_cast<const uint4*>(codes + (size_t)nxt_r * wpr);
+                p_cur = (lane < nxt_n4) ? __ldg(src_nxt + lane) : make_uint4(0, 0, 0, 0);
             }
 
             #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
+                if (rr + sub >= rows_per_warp) break;
                 const int r = row_base + rr + sub;
+                if (r >= 2048) break;
                 const uint32_t* rptr = my_row + sub * wpr;
                 const float sc = __half2float(__ldg(scales + r));
 
