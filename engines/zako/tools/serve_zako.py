@@ -1167,13 +1167,37 @@ class EngineWorker:
                     if proc.stdin is not None:
                         proc.stdin.write("QUIT\n")
                         proc.stdin.flush()
-                    proc.wait(timeout=1.0)
                 except Exception:
-                    proc.kill()
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
                     try:
-                        proc.wait(timeout=2)
+                        proc.terminate()
                     except Exception:
                         pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
             for s in (proc.stdin, proc.stdout):
                 if s is not None:
                     try:
@@ -1476,6 +1500,8 @@ class ServerContext:
         resolved_track: Optional[str] = None,
         resolved_family: Optional[str] = None,
         resolved_weight_format: Optional[str] = None,
+        idle_timeout_sec: float = 0.0,
+        lazy_load: bool = False,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -1499,6 +1525,11 @@ class ServerContext:
         )
         self.max_seq = int(max_seq) if max_seq is not None and int(max_seq) > 0 else None
         self.context_safety_margin = max(0, int(context_safety_margin))
+        self.idle_timeout_sec = max(0.0, float(idle_timeout_sec or 0.0))
+        self.lazy_load = bool(lazy_load)
+
+        # Lock ordering invariant: whenever both locks are needed, ALWAYS acquire
+        # _lifecycle_lock before _req_lock (never _req_lock -> _lifecycle_lock).
         self._req_lock = threading.Lock()
         self._req_cond = threading.Condition(self._req_lock)
         self._active_requests = 0
@@ -1506,6 +1537,19 @@ class ServerContext:
         self._requests_total = 0
         self._requests_cancelled = 0
         self._shutting_down = False
+
+        # Dynamic allocation / scale-to-zero lifecycle state
+        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_cond = threading.Condition(self._lifecycle_lock)
+        initially_ready = worker.is_ready() if hasattr(worker, "is_ready") else True
+        self.engine_state: str = "loaded" if initially_ready else "unloaded"
+        self._unloading: bool = False
+        self._intentionally_unloaded: bool = self.lazy_load and not initially_ready
+        self.last_activity_monotonic: float = time.monotonic()
+        self.load_count: int = 1 if initially_ready else 0
+        self.unload_count: int = 0
+        self._watchdog_stop_ev = threading.Event()
+        self._watchdog_thread: Optional[threading.Thread] = None
 
         # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
         def tok_id(tok_str: str, fallback: int) -> int:
@@ -1520,6 +1564,108 @@ class ServerContext:
         self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
         self.stop_ids = sorted({self.id_im_end, self.id_eos})
 
+        if self.idle_timeout_sec > 0.0:
+            self._watchdog_thread = threading.Thread(
+                target=self._idle_watchdog_loop,
+                name="zako-idle-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    @property
+    def active_requests(self) -> int:
+        with self._req_lock:
+            return self._active_requests
+
+    def ensure_engine_loaded(self) -> None:
+        """Single-flight cold-start: spawns engine subprocess if unloaded, or waits if loading."""
+        with self._lifecycle_cond:
+            while self.engine_state == "loading" or self._unloading:
+                if self._shutting_down:
+                    raise ServiceUnavailableError("Server is shutting down")
+                self._lifecycle_cond.wait(timeout=0.5)
+            if self._shutting_down:
+                raise ServiceUnavailableError("Server is shutting down")
+            worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
+            if self.engine_state == "loaded" and worker_ready:
+                self.last_activity_monotonic = time.monotonic()
+                return
+            self.engine_state = "loading"
+            self._intentionally_unloaded = False
+
+        try:
+            self.worker.start()
+        except Exception:
+            with self._lifecycle_cond:
+                self.engine_state = "unloaded"
+                self._lifecycle_cond.notify_all()
+            raise
+
+        with self._lifecycle_cond:
+            self.engine_state = "loaded"
+            self.load_count += 1
+            self.last_activity_monotonic = time.monotonic()
+            self._lifecycle_cond.notify_all()
+
+    def unload_engine(self, reason: str = "manual") -> Tuple[bool, str]:
+        """Cleanly unload engine subprocess if idle. Returns (ok, status_or_reason)."""
+        with self._lifecycle_cond:
+            if self.engine_state == "loading":
+                return False, "Engine is currently loading"
+            if self._unloading:
+                return False, "Engine is currently unloading"
+            with self._req_lock:
+                busy = (self._active_requests > 0 or self._queued_requests > 0)
+            if busy:
+                return False, "Engine has active requests"
+            worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else False
+            if self.engine_state == "unloaded" and not worker_ready:
+                self._intentionally_unloaded = True
+                return True, "already_unloaded"
+            self._unloading = True
+
+        try:
+            print(f"[serve] Unloading engine (reason={reason})...", flush=True)
+            self.worker.stop()
+        finally:
+            with self._lifecycle_cond:
+                self._unloading = False
+                self.engine_state = "unloaded"
+                self.unload_count += 1
+                self._intentionally_unloaded = True
+                self._lifecycle_cond.notify_all()
+        return True, "unloaded"
+
+    def _idle_watchdog_loop(self) -> None:
+        poll_interval = min(1.0, max(0.05, self.idle_timeout_sec / 4.0))
+        while not self._watchdog_stop_ev.wait(timeout=poll_interval):
+            should_unload = False
+            with self._lifecycle_cond:
+                if self._shutting_down:
+                    return
+                if self.engine_state == "loaded" and not self._unloading:
+                    with self._req_lock:
+                        busy = (self._active_requests > 0 or self._queued_requests > 0)
+                    if not busy:
+                        idle_for = time.monotonic() - self.last_activity_monotonic
+                        if idle_for >= self.idle_timeout_sec:
+                            self._unloading = True
+                            should_unload = True
+            if should_unload:
+                try:
+                    print(
+                        f"[serve] Idle timeout ({self.idle_timeout_sec:.2f}s) reached; unloading engine...",
+                        flush=True,
+                    )
+                    self.worker.stop()
+                finally:
+                    with self._lifecycle_cond:
+                        self._unloading = False
+                        self.engine_state = "unloaded"
+                        self.unload_count += 1
+                        self._intentionally_unloaded = True
+                        self._lifecycle_cond.notify_all()
+
     def acquire_slot(self, timeout_s: Optional[float] = None) -> None:
         with self._req_cond:
             if self._shutting_down:
@@ -1527,40 +1673,58 @@ class ServerContext:
             if self._active_requests < self.max_concurrent:
                 self._active_requests += 1
                 self._requests_total += 1
-                return
-            if self._queued_requests >= self.max_queue:
-                raise ServerOverloadedError(
-                    f"Server overloaded: {self._active_requests} active, "
-                    f"{self._queued_requests}/{self.max_queue} queued requests"
-                )
-            self._queued_requests += 1
-            try:
-                deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
-                while self._active_requests >= self.max_concurrent:
-                    if self._shutting_down:
-                        raise ServiceUnavailableError("Server is shutting down")
-                    if deadline is not None:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            raise ServerOverloadedError("Request timed out waiting in queue")
-                        self._req_cond.wait(timeout=rem)
-                    else:
-                        self._req_cond.wait(timeout=0.5)
-                self._active_requests += 1
-                self._requests_total += 1
-            finally:
-                self._queued_requests -= 1
+            else:
+                if self._queued_requests >= self.max_queue:
+                    raise ServerOverloadedError(
+                        f"Server overloaded: {self._active_requests} active, "
+                        f"{self._queued_requests}/{self.max_queue} queued requests"
+                    )
+                self._queued_requests += 1
+                try:
+                    deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
+                    while self._active_requests >= self.max_concurrent:
+                        if self._shutting_down:
+                            raise ServiceUnavailableError("Server is shutting down")
+                        if deadline is not None:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                raise ServerOverloadedError("Request timed out waiting in queue")
+                            self._req_cond.wait(timeout=rem)
+                        else:
+                            self._req_cond.wait(timeout=0.5)
+                    self._active_requests += 1
+                    self._requests_total += 1
+                finally:
+                    self._queued_requests -= 1
+
+        try:
+            self.ensure_engine_loaded()
+        except Exception:
+            with self._req_cond:
+                if self._active_requests > 0:
+                    self._active_requests -= 1
+                self._req_cond.notify()
+            raise
 
     def release_slot(self) -> None:
+        with self._lifecycle_lock:
+            self.last_activity_monotonic = time.monotonic()
         with self._req_cond:
             if self._active_requests > 0:
                 self._active_requests -= 1
             self._req_cond.notify()
 
     def begin_shutdown(self) -> None:
+        self._watchdog_stop_ev.set()
+        with self._lifecycle_cond:
+            self._shutting_down = True
+            self._lifecycle_cond.notify_all()
         with self._req_cond:
             self._shutting_down = True
             self._req_cond.notify_all()
+        wt = self._watchdog_thread
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=2.0)
 
     def record_cancelled(self) -> None:
         with self._req_lock:
@@ -1579,23 +1743,82 @@ class ServerContext:
                 "max_queue": self.max_queue,
             }
 
-    def health_snapshot(self) -> Tuple[int, Dict[str, Any]]:
+    def lifecycle_snapshot(self) -> Dict[str, Any]:
+        with self._lifecycle_lock:
+            state = self.engine_state
+            load_count = self.load_count
+            unload_count = self.unload_count
+            last_act = self.last_activity_monotonic
+            intentionally_unloaded = self._intentionally_unloaded
+        qstats = self.queue_stats()
         worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
-        backend_status = (
-            self.worker.backend_status()
-            if hasattr(self.worker, "backend_status")
-            else ("ready" if worker_ready else "stopped")
-        )
-        ready = bool(worker_ready) and not self._shutting_down
+        effective_state = state
+        if state == "loaded" and not worker_ready:
+            effective_state = "unloaded"
+        idle_seconds = 0.0 if qstats["active_requests"] > 0 else round(max(0.0, time.monotonic() - last_act), 3)
+        return {
+            "engine_state": effective_state,
+            "engine_loaded": effective_state == "loaded" and bool(worker_ready),
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "lazy_load": self.lazy_load,
+            "idle_seconds": idle_seconds,
+            "load_count": load_count,
+            "unload_count": unload_count,
+            "active_requests": qstats["active_requests"],
+            "_worker_ready": bool(worker_ready),
+            "_intentionally_unloaded": intentionally_unloaded,
+            "_qstats": qstats,
+        }
+
+    def health_snapshot(self) -> Tuple[int, Dict[str, Any]]:
+        lc = self.lifecycle_snapshot()
+        worker_ready = lc["_worker_ready"]
+        intentionally_unloaded = lc["_intentionally_unloaded"]
+        qstats = lc["_qstats"]
+        engine_state = lc["engine_state"]
+        engine_loaded = lc["engine_loaded"]
+        dynamic_mode = self.lazy_load or self.idle_timeout_sec > 0.0 or intentionally_unloaded
+
+        if self._shutting_down:
+            ready = False
+            backend_status = "shutting_down"
+        elif engine_state == "loading":
+            ready = True
+            backend_status = "loading"
+        elif worker_ready:
+            ready = True
+            backend_status = (
+                self.worker.backend_status()
+                if hasattr(self.worker, "backend_status")
+                else "ready"
+            )
+        elif dynamic_mode:
+            ready = True
+            backend_status = "unloaded"
+        else:
+            ready = False
+            backend_status = (
+                self.worker.backend_status()
+                if hasattr(self.worker, "backend_status")
+                else "stopped"
+            )
+
         payload: Dict[str, Any] = {
             "status": "ok" if ready else "unavailable",
             "ready": ready,
+            "engine_loaded": engine_loaded,
+            "engine_state": engine_state,
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "lazy_load": self.lazy_load,
+            "idle_seconds": lc["idle_seconds"],
+            "load_count": lc["load_count"],
+            "unload_count": lc["unload_count"],
             "model": self.model_id,
             "backend": self.backend_desc,
-            "backend_status": "shutting_down" if self._shutting_down else backend_status,
+            "backend_status": backend_status,
             "rss_mib": _current_rss_mib(),
             "engine_restarts": int(getattr(self.worker, "restarts", 0)),
-            **self.queue_stats(),
+            **qstats,
             "max_seq": self.max_seq,
         }
         return (200 if ready else 503), payload
@@ -2119,6 +2342,66 @@ def make_handler(ctx: ServerContext):
 
         def _do_post_inner(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path in ("/v1/engine/unload", "/engine/unload"):
+                raw_clen = self.headers.get("Content-Length")
+                if raw_clen:
+                    try:
+                        clen = int(raw_clen)
+                        if clen > 0:
+                            self.rfile.read(clen)
+                    except Exception:
+                        pass
+                ok, status_msg = ctx.unload_engine(reason="api")
+                lc = ctx.lifecycle_snapshot()
+                if not ok:
+                    self._send_json(409, {
+                        "error": {
+                            "message": status_msg,
+                            "type": "conflict_error",
+                            "code": "engine_busy",
+                        },
+                        "engine_state": lc["engine_state"],
+                        "engine_loaded": lc["engine_loaded"],
+                        "active_requests": lc["active_requests"],
+                        "load_count": lc["load_count"],
+                        "unload_count": lc["unload_count"],
+                    })
+                    return
+                self._send_json(200, {
+                    "status": status_msg,
+                    "engine_state": lc["engine_state"],
+                    "engine_loaded": lc["engine_loaded"],
+                    "active_requests": lc["active_requests"],
+                    "load_count": lc["load_count"],
+                    "unload_count": lc["unload_count"],
+                })
+                return
+
+            if path in ("/v1/engine/load", "/engine/load"):
+                raw_clen = self.headers.get("Content-Length")
+                if raw_clen:
+                    try:
+                        clen = int(raw_clen)
+                        if clen > 0:
+                            self.rfile.read(clen)
+                    except Exception:
+                        pass
+                try:
+                    ctx.ensure_engine_loaded()
+                except ServiceUnavailableError as e:
+                    self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
+                    return
+                lc = ctx.lifecycle_snapshot()
+                self._send_json(200, {
+                    "status": "loaded",
+                    "engine_state": lc["engine_state"],
+                    "engine_loaded": lc["engine_loaded"],
+                    "active_requests": lc["active_requests"],
+                    "load_count": lc["load_count"],
+                    "unload_count": lc["unload_count"],
+                })
+                return
+
             is_chat = path in ("/v1/chat/completions", "/chat/completions")
             is_text = path in ("/v1/completions", "/completions")
             if not is_chat and not is_text:
@@ -2872,6 +3155,24 @@ def main() -> None:
     ap.add_argument("--model-id", default=None, help="Served OpenAI model ID (default: resolved registry model ID or qwen4-35b-a3b)")
     ap.add_argument("--open", action="store_true", help="Open local browser chat UI automatically")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin or --serve-batch)")
+    _env_idle_raw = (os.environ.get("ZAKO_IDLE_TIMEOUT") or "").strip()
+    try:
+        _default_idle_timeout = float(_env_idle_raw) if _env_idle_raw else 0.0
+    except ValueError:
+        _default_idle_timeout = 0.0
+    _default_lazy_load = (os.environ.get("ZAKO_LAZY_LOAD") or "").strip().lower() in ("1", "true", "yes", "on")
+    ap.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=_default_idle_timeout,
+        help="Auto-unload engine subprocess after N idle seconds with 0 active requests (env ZAKO_IDLE_TIMEOUT, default: 0.0 = disabled)",
+    )
+    ap.add_argument(
+        "--lazy-load",
+        action="store_true",
+        default=_default_lazy_load,
+        help="Start HTTP server without spawning engine subprocess; spawn on first inference request (env ZAKO_LAZY_LOAD=1)",
+    )
     args = ap.parse_args()
 
     models_dir = Path(args.models_dir)
@@ -2978,7 +3279,8 @@ def main() -> None:
     args.reasoning_effort = effective_reasoning
 
     effective_max_seq = args.max_seq or _extract_max_seq_from_cmd(cmd)
-    worker = EngineWorker(cmd, default_mode=args.mode)
+    idle_timeout_sec = max(0.0, float(args.idle_timeout or 0.0))
+    worker = EngineWorker(cmd, default_mode=args.mode, auto_start=not args.lazy_load)
     ctx = ServerContext(
         worker=worker,
         tokenizer=tokenizer,
@@ -3000,6 +3302,8 @@ def main() -> None:
         resolved_track=resolved_track,
         resolved_family=resolved_spec.family if resolved_spec else None,
         resolved_weight_format=resolved_spec.weight_format if resolved_spec else None,
+        idle_timeout_sec=idle_timeout_sec,
+        lazy_load=bool(args.lazy_load),
     )
 
     httpd = ZakoHTTPServer((args.host, args.port), make_handler(ctx))
@@ -3020,7 +3324,8 @@ def main() -> None:
         f"  API / v1 : {base_url}\n"
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
-        f"  Mode     : {args.mode} · reasoning={args.reasoning_effort}\n",
+        f"  Mode     : {args.mode} · reasoning={args.reasoning_effort}\n"
+        f"  Lifecycle: lazy_load={bool(args.lazy_load)} · idle_timeout={idle_timeout_sec:g}s\n",
         flush=True,
     )
     if args.open:

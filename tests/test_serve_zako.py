@@ -83,8 +83,11 @@ MOCK_ENGINE_SCRIPT = r"""
 import os, sys, time
 
 log_path = os.environ.get("MOCK_GEN_LOG")
+startup_delay = float(os.environ.get("MOCK_STARTUP_DELAY", "0.0"))
 slow_delay = float(os.environ.get("MOCK_SLOW_DELAY", "0.0"))
 token_delay = float(os.environ.get("MOCK_TOKEN_DELAY", "0.0"))
+if startup_delay > 0:
+    time.sleep(startup_delay)
 print("READY", flush=True)
 
 for raw in sys.stdin:
@@ -93,6 +96,19 @@ for raw in sys.stdin:
         continue
     if line == "QUIT":
         break
+    if line.startswith("ADD "):
+        parts = line.split()
+        rid = parts[1]
+        max_new = int(parts[2])
+        if slow_delay > 0:
+            time.sleep(slow_delay)
+        seq = [10, 11, 12, 13][:max_new]
+        for tid in seq:
+            print(f"TOK {rid} {tid}", flush=True)
+            if token_delay > 0:
+                time.sleep(token_delay)
+        print(f"DONE {rid} {len(seq)} 500.0 100.0 1.00", flush=True)
+        continue
     if line.startswith("GEN "):
         if log_path:
             with open(log_path, "a", encoding="utf-8") as lf:
@@ -130,10 +146,16 @@ def _start_test_server(
     context_safety_margin: int = 4,
     slow_delay: float = 0.0,
     token_delay: float = 0.0,
+    startup_delay: float = 0.0,
     log_path: Optional[str] = None,
     sampling_preset: str = "qwen4",
+    idle_timeout_sec: float = 0.0,
+    lazy_load: bool = False,
+    batch_mode: bool = False,
 ) -> Tuple[srv.ZakoHTTPServer, srv.ServerContext, threading.Thread, int]:
     env_prefix = []
+    if startup_delay > 0:
+        env_prefix.append(f"os.environ['MOCK_STARTUP_DELAY']={str(startup_delay)!r}")
     if slow_delay > 0:
         env_prefix.append(f"os.environ['MOCK_SLOW_DELAY']={str(slow_delay)!r}")
     if token_delay > 0:
@@ -141,11 +163,15 @@ def _start_test_server(
     if log_path:
         env_prefix.append(f"os.environ['MOCK_GEN_LOG']={log_path!r}")
     script = "import os\n" + "\n".join(env_prefix) + "\n" + MOCK_ENGINE_SCRIPT
+    cmd = [sys.executable, "-u", "-c", script]
+    if batch_mode:
+        cmd.append("--serve-batch")
     worker = srv.EngineWorker(
-        [sys.executable, "-u", "-c", script],
+        cmd,
         default_mode="nospec",
         startup_timeout_s=5.0,
         request_timeout_s=15.0,
+        auto_start=not lazy_load,
     )
     ctx = srv.ServerContext(
         worker=worker,
@@ -158,6 +184,8 @@ def _start_test_server(
         max_queue=max_queue,
         max_seq=max_seq,
         context_safety_margin=context_safety_margin,
+        idle_timeout_sec=idle_timeout_sec,
+        lazy_load=lazy_load,
     )
     httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx))
     port = httpd.server_address[1]
@@ -1119,6 +1147,255 @@ class TestEngineSubprocessEnv(unittest.TestCase):
         self.assertEqual(parts[0], "/custom/lib")
         self.assertEqual(len(parts), len(set(parts)))
 
+
+
+class TestServeZakoIdleUnload(unittest.TestCase):
+    def _wait_until(self, pred, timeout: float = 3.0, interval: float = 0.03) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(interval)
+        return bool(pred())
+
+    def test_lazy_load_health_and_models_do_not_spawn(self):
+        httpd, ctx, t, port = _start_test_server(lazy_load=True, idle_timeout_sec=0.0)
+        try:
+            self.assertIsNone(ctx.worker.proc)
+            code, _, health = _http_json(port, "GET", "/health")
+            self.assertEqual(code, 200)
+            self.assertTrue(health["ready"])
+            self.assertFalse(health["engine_loaded"])
+            self.assertEqual(health["engine_state"], "unloaded")
+            self.assertTrue(health["lazy_load"])
+            self.assertEqual(health["idle_timeout_sec"], 0.0)
+            self.assertEqual(health["load_count"], 0)
+            self.assertEqual(health["unload_count"], 0)
+            self.assertEqual(health["active_requests"], 0)
+            self.assertIsNone(ctx.worker.proc)
+
+            code_m, _, models = _http_json(port, "GET", "/v1/models")
+            self.assertEqual(code_m, 200)
+            self.assertEqual(models["data"][0]["id"], "zako-test-model")
+            self.assertIsNone(ctx.worker.proc)
+            self.assertEqual(ctx.load_count, 0)
+
+            code_c, _, resp = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "zako-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 4,
+            })
+            self.assertEqual(code_c, 200)
+            self.assertEqual(resp["choices"][0]["message"]["content"], "Hello world!")
+
+            code_h2, _, health2 = _http_json(port, "GET", "/health")
+            self.assertEqual(code_h2, 200)
+            self.assertTrue(health2["ready"])
+            self.assertTrue(health2["engine_loaded"])
+            self.assertEqual(health2["engine_state"], "loaded")
+            self.assertEqual(health2["load_count"], 1)
+            self.assertEqual(health2["unload_count"], 0)
+            self.assertIsNotNone(ctx.worker.proc)
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_idle_timeout_auto_unloads_and_reloads_seamlessly(self):
+        import os
+
+        httpd, ctx, t, port = _start_test_server(lazy_load=True, idle_timeout_sec=0.4)
+        try:
+            code, _, resp = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "zako-test-model",
+                "messages": [{"role": "user", "content": "first"}],
+                "max_tokens": 4,
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(resp["choices"][0]["message"]["content"], "Hello world!")
+            self.assertEqual(ctx.load_count, 1)
+            self.assertEqual(ctx.engine_state, "loaded")
+            self.assertIsNotNone(ctx.worker.proc)
+            first_pid = ctx.worker.proc.pid
+
+            unloaded = self._wait_until(
+                lambda: ctx.engine_state == "unloaded" and ctx.unload_count >= 1 and ctx.worker.proc is None,
+                timeout=3.0,
+            )
+            self.assertTrue(unloaded, f"Engine did not auto-unload: state={ctx.engine_state} unloads={ctx.unload_count}")
+
+            # Verify subprocess is terminated and reaped (no orphan/zombie)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(first_pid, 0)
+
+            code_h, _, health = _http_json(port, "GET", "/health")
+            self.assertEqual(code_h, 200)
+            self.assertTrue(health["ready"])
+            self.assertFalse(health["engine_loaded"])
+            self.assertEqual(health["engine_state"], "unloaded")
+            self.assertGreaterEqual(health["unload_count"], 1)
+            self.assertEqual(health["load_count"], 1)
+
+            # Next request transparently reloads engine
+            code2, _, resp2 = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "zako-test-model",
+                "messages": [{"role": "user", "content": "second"}],
+                "max_tokens": 4,
+            })
+            self.assertEqual(code2, 200)
+            self.assertEqual(resp2["choices"][0]["message"]["content"], "Hello world!")
+            self.assertEqual(ctx.load_count, 2)
+            self.assertEqual(ctx.engine_state, "loaded")
+            self.assertIsNotNone(ctx.worker.proc)
+            self.assertNotEqual(ctx.worker.proc.pid, first_pid)
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_concurrent_cold_start_single_flight_and_inflight_blocks_unload(self):
+        # Part 1: Concurrent requests on unloaded batch server trigger single-flight (load_count == 1)
+        httpd, ctx, t, port = _start_test_server(
+            lazy_load=True,
+            idle_timeout_sec=0.6,
+            startup_delay=0.2,
+            batch_mode=True,
+        )
+        try:
+            results: List[Tuple[int, Dict[str, Any]]] = []
+            res_lock = threading.Lock()
+            barrier = threading.Barrier(4)
+
+            def _worker_req(idx: int) -> None:
+                barrier.wait(timeout=5.0)
+                code, _, data = _http_json(port, "POST", "/v1/chat/completions", {
+                    "model": "zako-test-model",
+                    "messages": [{"role": "user", "content": f"hello {idx}"}],
+                    "max_tokens": 4,
+                })
+                with res_lock:
+                    results.append((code, data))
+
+            threads = [threading.Thread(target=_worker_req, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10.0)
+
+            self.assertEqual(len(results), 4)
+            for code, data in results:
+                self.assertEqual(code, 200)
+                self.assertEqual(data["choices"][0]["message"]["content"], "Hello world!")
+            self.assertEqual(ctx.load_count, 1)
+            self.assertEqual(ctx.engine_state, "loaded")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+        # Part 2: Active in-flight request prevents idle unload until finished
+        httpd2, ctx2, t2, port2 = _start_test_server(
+            lazy_load=False,
+            idle_timeout_sec=0.3,
+            slow_delay=0.75,
+        )
+        try:
+            req_done: List[int] = []
+
+            def _slow_req() -> None:
+                code, _, _ = _http_json(port2, "POST", "/v1/chat/completions", {
+                    "model": "zako-test-model",
+                    "messages": [{"role": "user", "content": "slow"}],
+                    "max_tokens": 4,
+                })
+                req_done.append(code)
+
+            th = threading.Thread(target=_slow_req)
+            th.start()
+            self.assertTrue(self._wait_until(lambda: ctx2.active_requests == 1, timeout=2.0))
+            time.sleep(0.5)  # Exceeds idle_timeout_sec=0.3 while still in-flight
+            code_h, _, health = _http_json(port2, "GET", "/health")
+            self.assertEqual(code_h, 200)
+            self.assertEqual(health["active_requests"], 1)
+            self.assertEqual(health["engine_state"], "loaded")
+            self.assertEqual(health["unload_count"], 0)
+            self.assertEqual(health["idle_seconds"], 0.0)
+
+            th.join(timeout=5.0)
+            self.assertEqual(req_done, [200])
+
+            # Now idle -> should auto-unload
+            unloaded = self._wait_until(
+                lambda: ctx2.engine_state == "unloaded" and ctx2.unload_count == 1,
+                timeout=3.0,
+            )
+            self.assertTrue(unloaded)
+        finally:
+            _stop_test_server(httpd2, ctx2, t2)
+
+    def test_manual_unload_and_load_endpoints(self):
+        import os
+
+        httpd, ctx, t, port = _start_test_server(
+            lazy_load=False,
+            idle_timeout_sec=0.0,
+            slow_delay=0.5,
+        )
+        try:
+            req_done: List[int] = []
+
+            def _busy_req() -> None:
+                code, _, _ = _http_json(port, "POST", "/v1/chat/completions", {
+                    "model": "zako-test-model",
+                    "messages": [{"role": "user", "content": "busy"}],
+                    "max_tokens": 4,
+                })
+                req_done.append(code)
+
+            th = threading.Thread(target=_busy_req)
+            th.start()
+            self.assertTrue(self._wait_until(lambda: ctx.active_requests == 1, timeout=2.0))
+
+            # Unload while busy -> 409 Conflict
+            code_busy, _, body_busy = _http_json(port, "POST", "/v1/engine/unload")
+            self.assertEqual(code_busy, 409)
+            self.assertEqual(body_busy["engine_state"], "loaded")
+            self.assertEqual(body_busy["unload_count"], 0)
+
+            th.join(timeout=5.0)
+            self.assertEqual(req_done, [200])
+            self.assertIsNotNone(ctx.worker.proc)
+            pid1 = ctx.worker.proc.pid
+
+            # Unload while idle -> 200 OK
+            code_u, _, body_u = _http_json(port, "POST", "/v1/engine/unload")
+            self.assertEqual(code_u, 200)
+            self.assertEqual(body_u["engine_state"], "unloaded")
+            self.assertFalse(body_u["engine_loaded"])
+            self.assertEqual(body_u["unload_count"], 1)
+            self.assertIsNone(ctx.worker.proc)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid1, 0)
+
+            # /health stays 200 OK ready=True after intentional unload
+            code_h, _, health = _http_json(port, "GET", "/health")
+            self.assertEqual(code_h, 200)
+            self.assertTrue(health["ready"])
+            self.assertFalse(health["engine_loaded"])
+            self.assertEqual(health["engine_state"], "unloaded")
+
+            # POST /v1/engine/load warms engine on demand
+            code_l, _, body_l = _http_json(port, "POST", "/v1/engine/load")
+            self.assertEqual(code_l, 200)
+            self.assertEqual(body_l["engine_state"], "loaded")
+            self.assertTrue(body_l["engine_loaded"])
+            self.assertEqual(body_l["load_count"], 2)
+            self.assertIsNotNone(ctx.worker.proc)
+
+            # /v1/completions works cleanly after reload
+            code_txt, _, resp_txt = _http_json(port, "POST", "/v1/completions", {
+                "model": "zako-test-model",
+                "prompt": "hi",
+                "max_tokens": 4,
+            })
+            self.assertEqual(code_txt, 200)
+            self.assertEqual(resp_txt["choices"][0]["text"], "Hello world!")
+        finally:
+            _stop_test_server(httpd, ctx, t)
 
 if __name__ == "__main__":
     unittest.main()
