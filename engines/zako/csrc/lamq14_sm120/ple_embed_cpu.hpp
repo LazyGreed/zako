@@ -10,6 +10,13 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <stdexcept>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include "safetensors_mmap.hpp"
 #include "json_lite.hpp"
 
@@ -211,7 +218,131 @@ class FlashPLENgramCPU {
     int dim = 128;
     int block_rows = 4096;
     int n_buckets = 0;
-    static constexpr int PLE_CACHE_SZ = 65536;
+    static constexpr int PLE_CACHE_SZ = 262144;
+
+    static inline uint32_t count_bucket_eq(const uint8_t* ptr, int64_t start, int64_t end, uint8_t kb) {
+        uint32_t prev = 0;
+        int64_t k = start;
+#ifdef __AVX2__
+        __m256i vkb = _mm256_set1_epi8((char)kb);
+        for (; k + 32 <= end; k += 32) {
+            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + k));
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vkb));
+            prev += (uint32_t)__builtin_popcount(mask);
+        }
+#endif
+        for (; k < end; ++k) prev += (ptr[k] == kb);
+        return prev;
+    }
+
+    struct PLEMissJob {
+        int64_t r_id;
+        size_t cslot;
+        uint16_t* dst;
+    };
+
+    struct PLEWorkerPool {
+        int n_threads = 0;
+        std::vector<std::thread> workers;
+        std::mutex mtx;
+        std::condition_variable cv_start, cv_done;
+        bool stop = false;
+        uint64_t epoch = 0;
+        int remaining = 0;
+        const FlashPLENgramCPU* owner = nullptr;
+        const PLEMissJob* jobs = nullptr;
+        int n_jobs = 0;
+        std::atomic<int> next_idx{0};
+
+        void ensure_init(int num_t = 8) {
+            if (n_threads > 0) return;
+            n_threads = std::max(1, std::min(num_t, 8));
+            workers.reserve(n_threads);
+            for (int w = 0; w < n_threads; ++w) {
+                workers.emplace_back([this]() {
+                    uint64_t my_epoch = 0;
+                    std::vector<uint8_t> raw_buf(256);
+                    std::vector<float> tmp(256);
+                    while (true) {
+                        {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cv_start.wait(lk, [&]() { return stop || epoch != my_epoch; });
+                            if (stop) return;
+                            my_epoch = epoch;
+                        }
+                        const FlashPLENgramCPU* self = owner;
+                        const PLEMissJob* jarr = jobs;
+                        int nj = n_jobs;
+                        while (true) {
+                            int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= nj) break;
+                            self->decode_single_row(jarr[idx].r_id, jarr[idx].dst, raw_buf, tmp);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            if (--remaining == 0) cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+
+        void run(const FlashPLENgramCPU* self, const PLEMissJob* jarr, int nj) {
+            ensure_init(8);
+            owner = self;
+            jobs = jarr;
+            n_jobs = nj;
+            next_idx.store(0, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                remaining = n_threads;
+                ++epoch;
+            }
+            cv_start.notify_all();
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]() { return remaining == 0; });
+        }
+
+        ~PLEWorkerPool() {
+            if (n_threads <= 0) return;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop = true;
+            }
+            cv_start.notify_all();
+            for (auto& t : workers) if (t.joinable()) t.join();
+        }
+    };
+    mutable PLEWorkerPool pool;
+
+    inline void decode_single_row(int64_t r_id, uint16_t* dst, std::vector<uint8_t>& raw_buf, std::vector<float>& tmp) const {
+        int64_t bi = r_id >> 12;
+        int kb = (int)bucket_ids[r_id];
+        int64_t start = bi << 12;
+        uint32_t prev = count_bucket_eq(bucket_ids, start, r_id, (uint8_t)kb);
+        int64_t loc = (int64_t)block_prefix[bi * n_buckets + kb] + prev;
+
+        const PLEBucket& b = buckets[kb];
+        if (b.fmt == "mean") {
+            for (int c = 0; c < dim; ++c) dst[c] = f32_to_bf16_cpu(b.mean[c]);
+        } else if (b.fmt == "zero") {
+            std::memset(dst, 0, dim * 2);
+        } else {
+            if ((int)raw_buf.size() < b.row_bytes) raw_buf.resize(b.row_bytes);
+            if ((int)tmp.size() < dim) tmp.resize(dim);
+            ssize_t got = ::pread(bin_fd, raw_buf.data(), b.row_bytes, b.byte_offset + loc * b.row_bytes);
+            if (got != b.row_bytes) throw std::runtime_error("pread ple_ngram.bin short read");
+            if (b.fmt == "fp16") {
+                std::memcpy(dst, raw_buf.data(), dim * 2);
+            } else {
+                uint16_t sc_h;
+                std::memcpy(&sc_h, raw_buf.data() + b.row_bytes - 2, 2);
+                float sc = fp16_to_f32_cpu(sc_h);
+                decode_row_cpu(b.fmt, raw_buf.data(), sc, b.lut, b.s_in.data(), tmp.data(), dim);
+                for (int c = 0; c < dim; ++c) dst[c] = f32_to_bf16_cpu(tmp[c]);
+            }
+        }
+    }
     mutable std::vector<int64_t> ple_cache_keys;
     mutable std::vector<uint16_t> ple_cache_vals;
 
@@ -337,8 +468,8 @@ public:
             if (hist[p] == eos_id) last_eos = p;
         }
 
-        std::vector<uint8_t> raw_buf(256);
-        std::vector<float> tmp(dim);
+        std::vector<PLEMissJob> misses;
+        misses.reserve((size_t)T * 16);
 
         for (int t = 0; t < T; ++t) {
             int p = 2 + t;
@@ -353,43 +484,29 @@ public:
             for (int h = 0; h < 16; ++h) {
                 int64_t mixed = (h < 8) ? m2 : m3;
                 int64_t r_id = py_mod(mixed, vsizes[h]) + offsets[h];
-
                 uint16_t* dst = out_bf16 + ((size_t)t * 16 + h) * dim;
                 size_t cslot = (size_t)((uint64_t)r_id * 11400714819323198485ULL) & (PLE_CACHE_SZ - 1);
                 if (ple_cache_keys[cslot] == r_id) {
                     std::memcpy(dst, ple_cache_vals.data() + cslot * dim, dim * 2);
-                    continue;
-                }
-                int64_t bi = r_id >> 12;
-                int kb = (int)bucket_ids[r_id];
-                int64_t start = bi << 12;
-                uint32_t prev = 0;
-                for (int64_t k = start; k < r_id; ++k) prev += (bucket_ids[k] == (uint8_t)kb);
-                int64_t loc = (int64_t)block_prefix[bi * n_buckets + kb] + prev;
-
-                const PLEBucket& b = buckets[kb];
-                if (b.fmt == "mean") {
-                    for (int c = 0; c < dim; ++c) dst[c] = f32_to_bf16_cpu(b.mean[c]);
-                } else if (b.fmt == "zero") {
-                    std::memset(dst, 0, dim * 2);
                 } else {
-                    if ((int)raw_buf.size() < b.row_bytes) raw_buf.resize(b.row_bytes);
-                    ssize_t got = ::pread(bin_fd, raw_buf.data(), b.row_bytes, b.byte_offset + loc * b.row_bytes);
-                    if (got != b.row_bytes) throw std::runtime_error("pread ple_ngram.bin short read");
-                    if (b.fmt == "fp16") {
-                        // bf16 raw
-                        std::memcpy(dst, raw_buf.data(), dim * 2);
-                    } else {
-                        uint16_t sc_h;
-                        std::memcpy(&sc_h, raw_buf.data() + b.row_bytes - 2, 2);
-                        float sc = fp16_to_f32_cpu(sc_h);
-                        decode_row_cpu(b.fmt, raw_buf.data(), sc, b.lut, b.s_in.data(), tmp.data(), dim);
-                        for (int c = 0; c < dim; ++c) dst[c] = f32_to_bf16_cpu(tmp[c]);
-                    }
+                    misses.push_back({r_id, cslot, dst});
                 }
-                ple_cache_keys[cslot] = r_id;
-                std::memcpy(ple_cache_vals.data() + cslot * dim, dst, dim * 2);
             }
+        }
+
+        int n_miss = (int)misses.size();
+        if (n_miss >= 8) {
+            pool.run(this, misses.data(), n_miss);
+        } else if (n_miss > 0) {
+            std::vector<uint8_t> raw_buf(256);
+            std::vector<float> tmp(dim);
+            for (int i = 0; i < n_miss; ++i) {
+                decode_single_row(misses[i].r_id, misses[i].dst, raw_buf, tmp);
+            }
+        }
+        for (int i = 0; i < n_miss; ++i) {
+            ple_cache_keys[misses[i].cslot] = misses[i].r_id;
+            std::memcpy(ple_cache_vals.data() + misses[i].cslot * dim, misses[i].dst, dim * 2);
         }
     }
 };
