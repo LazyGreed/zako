@@ -1,0 +1,177 @@
+{
+  "schema_version": "1.0",
+  "evaluated_at_utc": "2026-12-12T13:37:02Z",
+  "base_commit": "e48e95ef388dd4a7a825ebc5a5db402009d9244a",
+  "branch": "wave13/sm86-v010-cert",
+  "profile": "rtx3050",
+  "gpu": "NVIDIA GeForce RTX 3050 6GB Laptop GPU (sm_86)",
+  "caps": {
+    "max_cpu_threads": 8,
+    "ram_cap_mib": 10000,
+    "vram_cap_mib": 5050
+  },
+  "unified_auto_dispatch_smoke": {
+    "passed": true,
+    "track_detected": "core",
+    "model_id": "qwen4-35b-a3b-cyber-q4km",
+    "weight_format": "q4iq_core",
+    "max_seq": 262144,
+    "peak_vram_mib": 5014,
+    "orphan_processes": 0
+  },
+  "heldout_coding_12": {
+    "summary_by_mode": {
+      "nospec": {
+        "passed": 9,
+        "total": 12,
+        "pass_rate": 0.75,
+        "mean_decode_tps": 24.93,
+        "mean_avg_accept": 1.0
+      },
+      "hybrid": {
+        "passed": 9,
+        "total": 12,
+        "pass_rate": 0.75,
+        "mean_decode_tps": 47.81,
+        "mean_avg_accept": 4.995
+      }
+    },
+    "hardware_telemetry": {
+      "peak_rss_mib": 9701.7,
+      "peak_vram_mib": 5024.0
+    },
+    "passed": true
+  },
+  "quality_pass_at_1_20": {
+    "summary_by_mode": {
+      "hybrid": {
+        "passed": 18,
+        "total": 20,
+        "pass_at_1": 0.9,
+        "delta_vs_nospec": null,
+        "quality_preserved": true,
+        "mean_decode_tps": 57.08
+      }
+    },
+    "passed": true
+  },
+  "soak_serve": {
+    "passed": true,
+    "duration_s": 27.609,
+    "counts": {
+      "total_requests": 28,
+      "sync_ok": 10,
+      "sse_ok": 6,
+      "completed_ok": 16,
+      "expected_cancels": 12,
+      "observed_cancels": 12,
+      "http_429": 0,
+      "burst_total": 0,
+      "burst_200": 0,
+      "burst_429": 0,
+      "burst_errors": 0,
+      "unexpected_errors": 0
+    },
+    "rss_baseline_mib": 166.51,
+    "rss_peak_mib": 166.82,
+    "rss_final_mib": 166.78,
+    "rss_drift_mib": 0.31,
+    "engine_restarts": 0,
+    "requests_active_end": 0,
+    "checks": {
+      "server_ready_end": true,
+      "zero_stuck_slots": true,
+      "exact_cancel_accounting": true,
+      "zero_engine_restarts": true,
+      "rss_drift_ok": true,
+      "all_completed_valid": true,
+      "burst_429_ok": true,
+      "health_polls_ok": true
+    }
+  },
+  "full_256k_32k": {
+    "all_passed": true,
+    "needle_256k": {
+      "passed": true,
+      "prompt_len": 250000,
+      "needle_pos": 154948,
+      "needle_depth": 0.6198,
+      "expected_needle": "ZAKO-BLACKWELL-7394-OMEGA",
+      "exact_match": true,
+      "output_text": "ZAKO-BLACKWELL-7394-OMEGA",
+      "gen_len": 16,
+      "ttft_s": 428.8537,
+      "prefill_tps": 582.95,
+      "decode_tps": 30.21,
+      "decode_tps_wall": 30.21,
+      "avg_acc": null,
+      "peak_ram_mib": 9712.5,
+      "peak_vram_mib": 5022.0,
+      "ram_cap_pass": true,
+      "vram_cap_pass": true,
+      "engine_done": {
+        "raw": "DONE 16 583.0 30.3 3.750"
+      }
+    },
+    "gen_32k": {
+      "passed": true,
+      "prompt_len": 83,
+      "target_gen_len": 32768,
+      "actual_gen_len": 32768,
+      "invalid_token_count": 0,
+      "has_nan_or_cuda_err": false,
+      "ttft_s": 0.6849,
+      "decode_wall_s": 1100.1742,
+      "decode_tps": 29.78,
+      "decode_tps_wall": 29.78,
+      "avg_acc": null,
+      "quartiles": {
+        "0-8K": {
+          "tokens": 8191,
+          "elapsed_s": 297.447,
+          "decode_tps": 27.54
+        },
+        "8K-16K": {
+          "tokens": 8192,
+          "elapsed_s": 272.4,
+          "decode_tps": 30.07
+        },
+        "16K-24K": {
+          "tokens": 8192,
+          "elapsed_s": 268.557,
+          "decode_tps": 30.5
+        },
+        "24K-32K": {
+          "tokens": 8192,
+          "elapsed_s": 261.766,
+          "decode_tps": 31.3
+        }
+      },
+      "peak_ram_mib": 9711.6,
+      "peak_vram_mib": 5022.0,
+      "ram_cap_pass": true,
+      "vram_cap_pass": true,
+      "sample_head": "I will generate the manual in sequential batches to ensure depth and continuity. Here is the beginning of the manual, covering the foundational architecture and memory subsystems (Chapters 1\u201310). Subsequent chapters will follow immediately.",
+      "sample_mid": ";\n  }\n};\n```\n\n**Rules:**\n- Warm up \u2265 10 iterations before timing (JIT, L2 cold, clock ramp).\n- Time \u2265 100 iterations so total \u2265 10 ms (event resolution is ~0.5 \u00b5s).\n- Lock clocks: `nvidia-smi -lgc <min,max>` otherwise DVFS adds 10\u201320% noise",
+      "sample_tail": "28` registers \u2014 **too many.** Distribute `acc` across threads: each thread owns `d/blockDim` output elements.\n\n```cpp\n// each thread owns D_PER_THREAD = d / blockDim.x output dims\n// but then each thread must read ALL of V for its dims \u2014 th",
+      "engine_done": {
+        "raw": "DONE 32768 121.2 29.8 2.392"
+      }
+    }
+  },
+  "cert_status": {
+    "passed": true,
+    "failures": [],
+    "v010_gates": {
+      "required": true,
+      "gates": {
+        "full_256k": true,
+        "heldout": true,
+        "quality": true,
+        "soak": true,
+        "spec_distribution": true,
+        "manifest": true
+      }
+    }
+  }
+}
