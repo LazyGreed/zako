@@ -1,4 +1,5 @@
 #pragma once
+#include "lamq_alloc_ledger.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1584,7 +1585,7 @@ struct DFlash2SM120 {
 
     static void* alloc_copy_gpu(const void* src, size_t nbytes) {
         void* p = nullptr;
-        cudaError_t e = cudaMalloc(&p, nbytes);
+        cudaError_t e = lamq_cuda_malloc(&p, nbytes, AllocCat::VRAM_DFLASH);
         if (e != cudaSuccess) { fprintf(stderr, "[DFlash2] cudaMalloc(%zu) failed: %s\n", nbytes, cudaGetErrorString(e)); exit(1); }
         if (src && nbytes > 0) cudaMemcpy(p, src, nbytes, cudaMemcpyHostToDevice);
         return p;
@@ -1592,7 +1593,7 @@ struct DFlash2SM120 {
 
     static void* alloc_zero_gpu(size_t nbytes) {
         void* p = nullptr;
-        cudaError_t e = cudaMalloc(&p, nbytes);
+        cudaError_t e = lamq_cuda_malloc(&p, nbytes, AllocCat::VRAM_DFLASH);
         if (e != cudaSuccess) { fprintf(stderr, "[DFlash2] cudaMalloc(%zu) failed: %s\n", nbytes, cudaGetErrorString(e)); exit(1); }
         cudaMemset(p, 0, nbytes);
         return p;
@@ -1636,8 +1637,8 @@ struct DFlash2SM120 {
         {
             const auto& tp = r.get("sel.pred_cb");
             const auto& ts = r.get("sel.succ_cb");
-            cudaHostAlloc(&h_pred_cb, (size_t)tp.nbytes, cudaHostAllocMapped);
-            cudaHostAlloc(&h_succ_cb, (size_t)ts.nbytes, cudaHostAllocMapped);
+            lamq_cuda_host_alloc((void**)&h_pred_cb, (size_t)tp.nbytes, cudaHostAllocMapped, AllocCat::HOST_DFLASH);
+            lamq_cuda_host_alloc((void**)&h_succ_cb, (size_t)ts.nbytes, cudaHostAllocMapped, AllocCat::HOST_DFLASH);
             std::memcpy(h_pred_cb, r.ptr("sel.pred_cb"), (size_t)tp.nbytes);
             std::memcpy(h_succ_cb, r.ptr("sel.succ_cb"), (size_t)ts.nbytes);
             cudaHostGetDevicePointer(&d_pred_cb, h_pred_cb, 0);
@@ -1671,9 +1672,9 @@ struct DFlash2SM120 {
         d_out_block  = (int64_t*)alloc_zero_gpu(8 * 8);
         d_ctx_len    = (int*)alloc_zero_gpu(4);
 
-        cudaHostAlloc(&h_anchor_tok_pin, 8, cudaHostAllocDefault);
-        cudaHostAlloc(&h_out_block_pin, 8 * 8, cudaHostAllocDefault);
-        cudaHostAlloc(&h_ctx_len_pin, 4, cudaHostAllocDefault);
+        lamq_cuda_host_alloc((void**)&h_anchor_tok_pin, 8, cudaHostAllocDefault, AllocCat::HOST_DFLASH);
+        lamq_cuda_host_alloc((void**)&h_out_block_pin, 8 * 8, cudaHostAllocDefault, AllocCat::HOST_DFLASH);
+        lamq_cuda_host_alloc((void**)&h_ctx_len_pin, 4, cudaHostAllocDefault, AllocCat::HOST_DFLASH);
 
         enabled = true;
         ctx_len = 0;

@@ -31,6 +31,7 @@
 #include "lamq_moe_ptr_sm120.cuh"
 #include "qwen4_ops_sm120.cuh"
 #include "ple_embed_cpu.hpp"
+#include "lamq_alloc_ledger.hpp"
 #include "lamq_dflash2_sm120.cuh"
 #include "../core/engine_contracts.hpp"
 
@@ -69,16 +70,16 @@ static std::vector<int8_t> unpack_signs(const uint8_t* bits, int cnt, int n) {
     return out;
 }
 
-static void* gpu_alloc_copy(const void* src, size_t nbytes) {
+static void* gpu_alloc_copy(const void* src, size_t nbytes, AllocCat cat = AllocCat::VRAM_DENSE) {
     void* p = nullptr;
-    CUDA_CHECK(cudaMalloc(&p, nbytes));
+    CUDA_CHECK(lamq_cuda_malloc(&p, nbytes, cat));
     if (src && nbytes > 0) CUDA_CHECK(cudaMemcpy(p, src, nbytes, cudaMemcpyHostToDevice));
     return p;
 }
 
-static void* gpu_alloc_zero(size_t nbytes) {
+static void* gpu_alloc_zero(size_t nbytes, AllocCat cat = AllocCat::VRAM_SCRATCH) {
     void* p = nullptr;
-    CUDA_CHECK(cudaMalloc(&p, nbytes));
+    CUDA_CHECK(lamq_cuda_malloc(&p, nbytes, cat));
     CUDA_CHECK(cudaMemset(p, 0, nbytes));
     return p;
 }
@@ -287,16 +288,16 @@ struct EngineCache {
         size_t sc_u_bytes = (size_t)2 * kv_uva_cap * 8 * 2;
         for (int fi = 0; fi < 10; ++fi) {
             if (kv_vram_cap > 0) {
-                k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes);
-                k_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes);
-                v_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes);
-                v_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes);
+                k_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes, AllocCat::VRAM_KV);
+                k_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes, AllocCat::VRAM_KV);
+                v_q8[fi] = (int8_t*)gpu_alloc_zero(kv_v_bytes, AllocCat::VRAM_KV);
+                v_sc[fi] = (__half*)gpu_alloc_zero(sc_v_bytes, AllocCat::VRAM_KV);
             }
             if (kv_uva_cap > 0) {
-                CUDA_CHECK(cudaHostAlloc(&k_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&k_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&v_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&v_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&k_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&k_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&v_q8_uva[fi], kv_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&v_sc_uva[fi], sc_u_bytes, cudaHostAllocMapped, AllocCat::HOST_KV_UVA));
                 std::memset(k_q8_uva[fi], 0, kv_u_bytes);
                 std::memset(k_sc_uva[fi], 0, sc_u_bytes);
                 std::memset(v_q8_uva[fi], 0, kv_u_bytes);
@@ -460,7 +461,22 @@ public:
     bool has_routing_profile = false;
     uint32_t routing_profile[40][256] = {};
     float exp_ewma[40][256] = {};
+    float spec_verified_ewma[40][256] = {};
     bool ewma_initialized = false;
+    bool preserve_exp_counts = false;
+    float last_post_swap_miss_rate = -1.0f;
+    float last_live_miss_rate = -1.0f;
+    uint64_t joint_miss_samples = 0;
+
+    ~BlackwellLAMQEngine() {
+        if (lamq_alloc_ledger().vram_allocs > 0) {
+            if (joint_miss_samples > 0) {
+                fprintf(stderr, "[JOINT_SCHED shutdown] miss_samples=%llu last_post_swap_miss=%.3f last_live_miss=%.3f\n",
+                        (unsigned long long)joint_miss_samples, last_post_swap_miss_rate, last_live_miss_rate);
+            }
+            lamq_alloc_ledger().print_summary("shutdown");
+        }
+    }
 
     // P1: Bounded cross-request two-tier prefix cache (0 VRAM, <= 1024 MiB Host RAM)
     struct PrefixCache {
@@ -662,8 +678,8 @@ public:
                     vram_c = (uint8_t*)gpu_alloc_copy(vc_tmp.data(), vc_tmp.size());
                     vram_s = (uint8_t*)gpu_alloc_copy(vs_tmp.data(), vs_tmp.size());
                 } else {
-                    vram_c = (uint8_t*)gpu_alloc_copy(c_src, (size_t)n_vram * e_code_bytes);
-                    vram_s = (uint8_t*)gpu_alloc_copy(s_src, (size_t)n_vram * e_scale_bytes);
+                    vram_c = (uint8_t*)gpu_alloc_copy(c_src, (size_t)n_vram * e_code_bytes, AllocCat::VRAM_MOE);
+                    vram_s = (uint8_t*)gpu_alloc_copy(s_src, (size_t)n_vram * e_scale_bytes, AllocCat::VRAM_MOE);
                 }
                 out.vram_slabs.push_back(vram_c);
                 out.vram_slabs.push_back(vram_s);
@@ -673,8 +689,8 @@ public:
             uint8_t* uva_c_dev = nullptr;
             uint8_t* uva_s_dev = nullptr;
             if (n_uva > 0) {
-                CUDA_CHECK(cudaHostAlloc(&uva_c, (size_t)n_uva * e_code_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&uva_s, (size_t)n_uva * e_scale_bytes, cudaHostAllocMapped));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&uva_c, (size_t)n_uva * e_code_bytes, cudaHostAllocMapped, AllocCat::HOST_MOE_UVA));
+                CUDA_CHECK(lamq_cuda_host_alloc((void**)&uva_s, (size_t)n_uva * e_scale_bytes, cudaHostAllocMapped, AllocCat::HOST_MOE_UVA));
                 if (reorder) {
                     for (int ui = 0; ui < n_uva; ++ui) {
                         int src_i = order[n_vram + ui];
@@ -762,6 +778,7 @@ public:
                     vram_target_mib, max_allowed_target, total_vram_mib);
             vram_target_mib = max_allowed_target;
         }
+        lamq_alloc_ledger().configure_caps(vram_target_mib);
         spec_enabled = enable_spec || !dflash_path.empty();
         CUBLAS_CHECK(cublasCreate(&cublas));
         CUDA_CHECK(cudaStreamCreate(&stream));
@@ -780,15 +797,15 @@ public:
             CUDA_CHECK(cudaEventCreateWithFlags(&dq_ev[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&gm_ev[b], cudaEventDisableTiming));
         }
-        CUDA_CHECK(cudaMalloc(&d_f32_a2, 16384 * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_bf16_c2, 4096 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_bf16_d2, 8192 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaHostAlloc(&h_swap_c, 32 * 1024 * 1024, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_swap_s, 131072, cudaHostAllocDefault));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_f32_a2, 16384 * sizeof(float), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_bf16_c2, 4096 * sizeof(__nv_bfloat16), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_bf16_d2, 8192 * sizeof(__nv_bfloat16), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_swap_c, 32 * 1024 * 1024, cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_swap_s, 131072, cudaHostAllocDefault, AllocCat::HOST_MISC));
         pf_chunk = (!spec_enabled && max_seq > 8192) ? 4096 : ((max_seq >= 262144) ? 512 : ((max_seq > 8192) ? 1024 : ((max_seq > 4096) ? 512 : 128)));
-        CUDA_CHECK(cudaMalloc(&d_moe_tasks, (size_t)pf_chunk * K_TOP * sizeof(MoEGroupTask)));
-        CUDA_CHECK(cudaMalloc(&d_moe_sorted_tk, (size_t)pf_chunk * K_TOP * sizeof(int)));
-        CUDA_CHECK(cudaHostAlloc(&h_topk_pin, (size_t)pf_chunk * K_TOP * sizeof(int), cudaHostAllocDefault));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_moe_tasks, (size_t)pf_chunk * K_TOP * sizeof(MoEGroupTask), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_moe_sorted_tk, (size_t)pf_chunk * K_TOP * sizeof(int), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_topk_pin, (size_t)pf_chunk * K_TOP * sizeof(int), cudaHostAllocDefault, AllocCat::HOST_MISC));
         CUBLAS_CHECK(cublasSetStream(cublas, stream));
 
         // 1. LUTs
@@ -922,15 +939,15 @@ public:
         swap_tmp_c.resize(2 * 1024 * 1024);
         swap_tmp_s.resize(16 * 1024);
 
-        CUDA_CHECK(cudaHostAlloc(&h_x_emb_pin, (size_t)std::max(pf_chunk, MAX_VERIFY_T) * H * 2, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_ple_emb_pin, (size_t)std::max(pf_chunk, MAX_VERIFY_T) * H * 2, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_x_emb_alt, (size_t)pf_chunk * H * 2, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_ple_emb_alt, (size_t)pf_chunk * H * 2, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_pos_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_out_tok_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_logits_pin, (size_t)VOCAB * sizeof(float), cudaHostAllocDefault));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_x_emb_pin, (size_t)std::max(pf_chunk, MAX_VERIFY_T) * H * 2, cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_ple_emb_pin, (size_t)std::max(pf_chunk, MAX_VERIFY_T) * H * 2, cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_x_emb_alt, (size_t)pf_chunk * H * 2, cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_ple_emb_alt, (size_t)pf_chunk * H * 2, cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_pos_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_out_tok_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_logits_pin, (size_t)VOCAB * sizeof(float), cudaHostAllocDefault, AllocCat::HOST_MISC));
         if (spec_enabled) {
-            CUDA_CHECK(cudaHostAlloc(&h_logits_spec_pin, (size_t)16 * VOCAB * sizeof(float), cudaHostAllocDefault));
+            CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_logits_spec_pin, (size_t)16 * VOCAB * sizeof(float), cudaHostAllocDefault, AllocCat::HOST_MISC));
         }
 
         // 7. Pass 1: load ALL dense linears & steering for all 40 layers into VRAM first!
@@ -1047,6 +1064,7 @@ public:
             }
             ewma_initialized = true;
         }
+        lamq_alloc_ledger().print_summary("startup");
         fprintf(stderr, "[zako-lamq] Loaded 40L in %.2fs | VRAM=%.1f MiB (dense=%.1f, target=%.1f) | RSS=%.2f GiB | MoE sides: %d VRAM / %d UVA (%.1f%% VRAM)\n",
                 dt, get_vram_used_mib(), vram_after_dense, vram_target_mib, rss_now,
                 total_experts_vram, total_experts_uva,
@@ -2501,8 +2519,13 @@ public:
         };
 
         for (int li = 0; li < 40; ++li) {
-            queue_side(layers[li].gu, counts[li], exp_ewma[li]);
-            queue_side(layers[li].dn, counts[li], exp_ewma[li]);
+            float joint_prio[256];
+            for (int e = 0; e < 256; ++e) {
+                joint_prio[e] = exp_ewma[li][e] + 0.25f * spec_verified_ewma[li][e];
+                spec_verified_ewma[li][e] *= 0.85f;
+            }
+            queue_side(layers[li].gu, counts[li], joint_prio);
+            queue_side(layers[li].dn, counts[li], joint_prio);
         }
         flush_batch();
         finish_slot(0);
@@ -2518,7 +2541,55 @@ public:
             CUDA_CHECK(cudaMemcpyAsync(s->d_scales_ptrs, s->h_scales_dev_ptr, 256 * sizeof(void*), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(s->d_uva_mask, s->h_uva_mask, sizeof(s->h_uva_mask), cudaMemcpyHostToDevice, stream));
         }
+        uint64_t post_v = 0, post_tot = 0;
+        for (int li = 0; li < 40; ++li) {
+            for (int e = 0; e < 256; ++e) {
+                uint32_t c = counts[li][e];
+                if (!c) continue;
+                post_tot += 2ull * c;
+                if (layers[li].gu.h_in_vram[e]) post_v += c;
+                if (layers[li].dn.h_in_vram[e]) post_v += c;
+            }
+        }
+        if (post_tot > 0) {
+            last_post_swap_miss_rate = std::max(0.0f, std::min(1.0f, 1.0f - (float)((double)post_v / (double)post_tot)));
+        }
         return total_swaps;
+    }
+
+    // Wave 12: Live MoE VRAM hit/miss sampling (0 extra VRAM, amortized over verified spec blocks)
+    float sample_live_moe_miss_rate(int n_acc, int T, bool reset_counts) {
+        uint32_t counts[40][256];
+        CUDA_CHECK(cudaMemcpy(counts, d_exp_counts, sizeof(counts), cudaMemcpyDeviceToHost));
+        if (reset_counts) {
+            CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, sizeof(counts), stream));
+        }
+        uint64_t v_hits = 0, tot_hits = 0;
+        float acc_w = (float)std::max(1, n_acc) / (float)std::max(1, T);
+        float alpha = 0.20f * acc_w;
+        for (int li = 0; li < 40; ++li) {
+            double lsum = 0.0;
+            for (int e = 0; e < 256; ++e) {
+                uint32_t c = counts[li][e];
+                if (!c) continue;
+                lsum += (double)c;
+                tot_hits += 2ull * c;
+                if (layers[li].gu.h_in_vram[e]) v_hits += c;
+                if (layers[li].dn.h_in_vram[e]) v_hits += c;
+            }
+            if (lsum > 0.0) {
+                float inv_l = (float)(alpha / lsum);
+                float keep = 1.0f - alpha;
+                for (int e = 0; e < 256; ++e) {
+                    spec_verified_ewma[li][e] = spec_verified_ewma[li][e] * keep + (float)counts[li][e] * inv_l;
+                }
+            }
+        }
+        if (tot_hits == 0) return -1.0f;
+        float miss = std::max(0.0f, std::min(1.0f, 1.0f - (float)((double)v_hits / (double)tot_hits)));
+        last_live_miss_rate = miss;
+        joint_miss_samples++;
+        return miss;
     }
 
     void print_moe_hit_stats(const char* tag) {
@@ -3302,7 +3373,9 @@ public:
                 cost_model.ar_hysteresis = 1.00f;
                 cost_model.ar_probe_interval = 6;
             }
-            float est_miss = std::max(0.08f, (float)(1.0 - vram_frac) * 0.50f);
+            float est_miss = (last_post_swap_miss_rate >= 0.0f)
+                ? std::max(0.02f, std::min(0.95f, last_post_swap_miss_rate))
+                : std::max(0.08f, (float)(1.0 - vram_frac) * 0.50f);
             cost_model.expert_miss_rate_ema = est_miss;
             cost_model.base_miss_rate = est_miss;
         }
@@ -3597,10 +3670,16 @@ public:
             st.commit_ms += step_com_ms;
 
             double step_ms = std::chrono::duration<double>(tc1 - td0).count() * 1000.0;
+            float live_miss = -1.0f;
+            if (((st.steps & 7) == 7) && !preserve_exp_counts) {
+                live_miss = sample_live_moe_miss_rate(n_acc, T, true);
+            } else if (last_live_miss_rate >= 0.0f) {
+                live_miss = last_live_miss_rate;
+            }
             if (used_lookup) {
                 cost_model.observe_lookup(T, n_acc, (float)step_ms);
             } else {
-                cost_model.observe_dflash(T, n_acc, (float)step_ms, -1.0f);
+                cost_model.observe_dflash(T, n_acc, (float)step_ms, live_miss);
             }
 
             // 6. Emit accepted draft[1..n_acc-1] + bonus/corrected next_tok
@@ -3987,6 +4066,7 @@ int main(int argc, char** argv) {
     }
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback);
     if (!dump_dflash_train_path.empty()) eng.open_dflash_dump(dump_dflash_train_path);
+    eng.preserve_exp_counts = !save_routing_profile_path.empty();
 
     auto parse_i64_csv = [](const std::string& csv) {
         std::vector<int64_t> res;
