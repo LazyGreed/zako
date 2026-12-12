@@ -237,7 +237,10 @@ def format_prompt(tok, text: str) -> list:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--max-seq", type=int, default=16384)
+    ap.add_argument("--profile", choices=["256k", "16k"], default="256k",
+                    help="Context window profile (default: 256k -> 262144; 16k -> 16384)")
+    ap.add_argument("--max-seq", type=int, default=None,
+                    help="Override context window length (defaults to profile: 262144 for 256k, 16384 for 16k)")
     ap.add_argument("--max-new", type=int, default=96)
     ap.add_argument("--modes", default="nospec,dflash2,lookup,hybrid")
     ap.add_argument("--track", choices=["core", "lamq14"], default="core")
@@ -246,6 +249,8 @@ def main():
     ap.add_argument("--out", default="docs/p2_sm86_results.json")
     ap.add_argument("--dry-run-tok", action="store_true")
     args = ap.parse_args()
+    if args.max_seq is None:
+        args.max_seq = 262144 if args.profile == "256k" else 16384
 
     tok = PureQwen4Tokenizer(Path("models/LookAtMyQuant-5.3-13.5GB/tokenizer.json"))
     if args.dry_run_tok:

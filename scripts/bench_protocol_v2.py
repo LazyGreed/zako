@@ -444,6 +444,19 @@ def evaluate_release_gate(
                 failures.append(f"occupied_sweep[{o_name}]: needle_pass failed")
             _check_budget_entry(f"occupied_sweep[{o_name}]", o_data, budget, failures)
 
+    # 6. 256K/32K coding-harness stress gate (optional)
+    h256 = results.get("harness_256k")
+    if isinstance(h256, dict):
+        if h256.get("passed") is not True:
+            failures.append("harness_256k: passed flag is not True")
+        if int(h256.get("max_seq") or 0) < 262144:
+            failures.append(f"harness_256k: max_seq={h256.get('max_seq')} < 262144")
+        if int(h256.get("orphan_processes") or 0) != 0:
+            failures.append(f"harness_256k: orphan_processes={h256.get('orphan_processes')} != 0")
+        tel = h256.get("telemetry")
+        if isinstance(tel, dict):
+            _check_budget_entry("harness_256k", tel, budget, failures)
+
     return {
         "passed": len(failures) == 0,
         "profile": budget.name,
