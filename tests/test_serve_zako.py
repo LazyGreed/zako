@@ -617,5 +617,119 @@ class TestServeZakoProduction(unittest.TestCase):
             _stop_test_server(httpd, ctx, t)
 
 
+
+class TestDflashOverridePrecedence(unittest.TestCase):
+    def _make_fake_layout(self, root: Path):
+        repo_root = root / "engines" / "zako"
+        models_dir = root / "models"
+        repo_root.mkdir(parents=True)
+        for bin_name in ("zako-lamq14", "qwen4_fast", "zako-core"):
+            (repo_root / bin_name).write_text("#!/bin/sh\n", encoding="utf-8")
+        (models_dir / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB").mkdir(parents=True)
+        (models_dir / "DFlash2").mkdir(parents=True)
+        (models_dir / "DFlash2" / "dflash2_q4.q4iq").write_bytes(b"df")
+        (models_dir / "nvfp4").mkdir(parents=True)
+        (models_dir / "nvfp4" / "qwen4_gpu.q4b").write_bytes(b"w")
+        (models_dir / "iq3_xxs").mkdir(parents=True)
+        (models_dir / "iq3_xxs" / "qwen4_iq.q4iq").write_bytes(b"w")
+        return repo_root, models_dir
+
+    @staticmethod
+    def _extract_flag(cmd, flag):
+        idx = cmd.index(flag)
+        return cmd[idx + 1]
+
+    def test_serve_zako_explicit_dflash_override_all_tracks(self):
+        from unittest import mock
+
+        custom_df = "/tmp/custom_coding_dflash2.q4iq"
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, models_dir = self._make_fake_layout(Path(td))
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("RTX 3050", 6144.0, 8)):
+                for track in ("core", "iq3_xxs", "nvfp4", "lamq14"):
+                    cmd, _ = srv.build_default_engine_cmd(
+                        repo_root=repo_root,
+                        models_dir=models_dir,
+                        track=track,
+                        prec_flag="--fp6",
+                        max_seq=262144,
+                        kv_mode="int4",
+                        expert_profile=None,
+                        spec_mode="hybrid",
+                        dflash_path=custom_df,
+                    )
+                    self.assertEqual(self._extract_flag(cmd, "--dflash"), custom_df, f"track={track}")
+
+                # Explicit override also wins under track="auto"
+                cmd_auto, _ = srv.build_default_engine_cmd(
+                    repo_root=repo_root,
+                    models_dir=models_dir,
+                    track="auto",
+                    prec_flag="--fp6",
+                    max_seq=262144,
+                    kv_mode="int4",
+                    expert_profile=None,
+                    spec_mode="hybrid",
+                    dflash_path=custom_df,
+                )
+                self.assertEqual(self._extract_flag(cmd_auto, "--dflash"), custom_df)
+
+    def test_serve_zako_default_dflash_fallback_all_tracks(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, models_dir = self._make_fake_layout(Path(td))
+            expected = {
+                "core": str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
+                "iq3_xxs": str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
+                "nvfp4": str(models_dir / "nvfp4" / "dflash2.q4b"),
+                "lamq14": str(models_dir / "DFlash2" / "dflash2_q4.q4iq"),
+            }
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("RTX 3050", 6144.0, 8)):
+                for track, exp_df in expected.items():
+                    for empty_val in (None, "", "   "):
+                        cmd, _ = srv.build_default_engine_cmd(
+                            repo_root=repo_root,
+                            models_dir=models_dir,
+                            track=track,
+                            prec_flag="--fp6",
+                            max_seq=262144,
+                            kv_mode="int4",
+                            expert_profile=None,
+                            spec_mode="hybrid",
+                            dflash_path=empty_val,
+                        )
+                        self.assertEqual(self._extract_flag(cmd, "--dflash"), exp_df, f"track={track} val={empty_val!r}")
+
+    def test_bench_p2_matrix_dflash_precedence(self):
+        import importlib.util
+
+        bench_path = Path(__file__).resolve().parents[1] / "scripts" / "bench_p2_matrix.py"
+        spec = importlib.util.spec_from_file_location("bench_p2_matrix", bench_path)
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+
+        for track, default_df in (
+            ("core", "models/Cyber-Q4_K_M/dflash2_q4.q4iq"),
+            ("lamq14", "models/DFlash2/dflash2_q4.q4iq"),
+        ):
+            # 1. Track default when neither CLI nor env is set
+            cmd_def = bench.build_bench_engine_cmd(track, 262144, cli_dflash=None, env={})
+            self.assertEqual(self._extract_flag(cmd_def, "--dflash"), default_df)
+
+            # 2. DFLASH env var overrides track default
+            cmd_env = bench.build_bench_engine_cmd(track, 262144, cli_dflash=None, env={"DFLASH": "/env/df.q4iq"})
+            self.assertEqual(self._extract_flag(cmd_env, "--dflash"), "/env/df.q4iq")
+
+            # 3. Explicit --dflash CLI overrides both DFLASH env var and track default
+            cmd_cli = bench.build_bench_engine_cmd(track, 262144, cli_dflash="/cli/df.q4iq", env={"DFLASH": "/env/df.q4iq"})
+            self.assertEqual(self._extract_flag(cmd_cli, "--dflash"), "/cli/df.q4iq")
+
+            # 4. Blank CLI falls back to DFLASH env; blank env falls back to default
+            cmd_blank_cli = bench.build_bench_engine_cmd(track, 262144, cli_dflash="   ", env={"DFLASH": "/env/df.q4iq"})
+            self.assertEqual(self._extract_flag(cmd_blank_cli, "--dflash"), "/env/df.q4iq")
+            cmd_blank_both = bench.build_bench_engine_cmd(track, 262144, cli_dflash="", env={"DFLASH": "  "})
+            self.assertEqual(self._extract_flag(cmd_blank_both, "--dflash"), default_df)
+
 if __name__ == "__main__":
     unittest.main()

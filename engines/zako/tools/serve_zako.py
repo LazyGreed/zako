@@ -123,7 +123,7 @@ def build_default_engine_cmd(
         eff_spec = "dflash2" if spec_mode == "dflash" else spec_mode
         if eff_spec == "hybrid-copy":
             eff_spec = "hybrid"
-        df = dflash_path
+        df = dflash_path.strip() if isinstance(dflash_path, str) and dflash_path.strip() else None
         if not df:
             for cand in (
                 models_dir / "DFlash2" / "dflash2_q4.q4iq",
@@ -151,10 +151,11 @@ def build_default_engine_cmd(
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
         seq = max_seq or 262144
         kv = kv_mode or "fp8"
+        df = dflash_path.strip() if isinstance(dflash_path, str) and dflash_path.strip() else str(models_dir / "nvfp4" / "dflash2.q4b")
         cmd = [
             str(binary),
             "--model", str(models_dir / "nvfp4" / "qwen4_gpu.q4b"),
-            "--dflash", str(models_dir / "nvfp4" / "dflash2.q4b"),
+            "--dflash", df,
             "--ple-dir", str(models_dir / "nvfp4" / "ple_fp8"),
             prec_flag,
             "--max-seq", str(seq),
@@ -175,11 +176,12 @@ def build_default_engine_cmd(
     else:
         kv = "int8"
 
+    df = dflash_path.strip() if isinstance(dflash_path, str) and dflash_path.strip() else str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq")
     cmd = [
         str(binary),
         "--model", str(models_dir / "iq3_xxs" / "qwen4_iq.q4iq"),
         "--ple-gguf", str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
-        "--dflash", str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
+        "--dflash", df,
         "--max-seq", str(seq),
         "--kv", kv,
         "--serve-stdin",
@@ -2233,7 +2235,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=str(repo_root / "models"), help="Directory containing downloaded weights & tokenizer-compat")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
-    ap.add_argument("--track", choices=["auto", "lamq14", "nvfp4", "iq3_xxs"], default="auto", help="Weight/backend track")
+    ap.add_argument("--track", choices=["auto", "core", "lamq14", "nvfp4", "iq3_xxs"], default="auto", help="Weight/backend track")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
