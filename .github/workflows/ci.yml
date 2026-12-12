@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-tests-and-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run C++ contract and hardware detection tests
+        run: make -C engines/zako test
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -p "test_*.py"
+
+      - name: Check Markdown relative links and pre-release labels
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          docs = [root / "README.md"] + sorted((root / "docs").glob("*.md"))
+          broken = []
+          stale_v1 = []
+
+          link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+          for doc in docs:
+              text = doc.read_text(encoding="utf-8")
+              if re.search(r"\bv?1\.0\.0\b", text):
+                  stale_v1.append(str(doc))
+              for target in link_re.findall(text):
+                  target = target.strip()
+                  if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  rel = target.split("#", 1)[0]
+                  if not rel:
+                      continue
+                  resolved = (doc.parent / rel).resolve()
+                  if not resolved.exists():
+                      broken.append(f"{doc} -> {target}")
+
+          if stale_v1:
+              print("ERROR: stale v1.0.0 labels found in:", stale_v1)
+              sys.exit(1)
+          if broken:
+              print("ERROR: broken relative markdown links:")
+              for b in broken:
+                  print("  -", b)
+              sys.exit(1)
+          print(f"OK: checked {len(docs)} markdown files, 0 broken links, 0 v1.0.0 remnants.")
+          PY

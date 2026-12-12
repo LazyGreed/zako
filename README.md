@@ -4,12 +4,12 @@
 
 **Native C++17/CUDA inference engine for Qwen4-35B-A3B at 256K context / 32K output on 6–16 GB consumer GPUs.**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-111111?style=flat-square)](https://github.com/LazyGreed/zako/releases/tag/v1.0.0)
-[![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a-76B900?style=flat-square)](#quickstart)
+[![Status](https://img.shields.io/badge/status-v0.1.0--dev%20(pre--release%20research)-D97706?style=flat-square)](#v010-gates)
+[![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20GB10%20profile-76B900?style=flat-square)](#quickstart)
 [![Context](https://img.shields.io/badge/context-256K%20%2F%2032K-2563EB?style=flat-square)](#benchmarks)
 [![API](https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-0F766E?style=flat-square)](#serving)
 
-[Benchmarks](#benchmarks) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Serving](#serving) · [Limits](#limits) · [Docs](#documentation)
+[Benchmarks](#benchmarks) · [v0.1.0 Gates](#v010-gates) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Serving](#serving) · [Limits](#limits) · [Docs](#documentation)
 
 </div>
 
@@ -17,7 +17,11 @@
 
 ## Benchmarks
 
-All numbers below are machine-verified at `262,144` context and `32,768` max output under strict desktop/laptop resource caps. Raw telemetry and per-case logs live in the release certificates:
+> **Status:** `v0.1.0-dev` (pre-release research). No production release is tagged until all open `v0.1.0` gates pass.
+
+### Measured Results
+
+All numbers below are machine-verified at `max_seq = 262,144` and `max_new = 32,768` configuration under strict desktop/laptop resource caps. Raw telemetry and per-case logs live in the pre-release verification snapshots:
 - **RTX 5070 Ti 16 GB (`sm_120a`):** [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) (`b868f5b`, `zako-lamq14` + M4 `v3` drafter)
 - **RTX 3050 Laptop 6 GB (`sm_86`):** [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) (`b12f7ac`, `zako-core`)
 
@@ -40,6 +44,19 @@ All numbers below are machine-verified at `262,144` context and `32,768` max out
 | CPU thread cap / Orphan processes | `<= 12` threads / `0` | `<= 8` threads / `0` |
 
 Full 9-workload breakdown (`novel_code`, `code_edit`, `tool_call`, `reasoning`, `long_needle`, `bug_fix`, `multi_tool_json`, `sql_analytics`, `synthetic_lookup_ceiling`) and reproduction commands are in [`docs/04-benchmarks.md`](docs/04-benchmarks.md).
+
+### Theoretical Ceilings
+
+- **200 practical tok/s target:** Engineering target for both `sm_86` and `sm_120a` profiles without violating VRAM/RAM/thread caps or fidelity; **not yet reached** (current measured practical 8-workload means: `108.96 tok/s` on `sm_120a`, `39.17 tok/s` on `sm_86`).
+- **PCIe / NVMe bandwidth ceiling:** Practical non-repetitive decode is bounded by PCIe Gen4/Gen5 UVA and NVMe expert fetch bandwidth (`~12.5 GB/s` on RTX 3050 laptop PCIe Gen4 x8; `~40%` UVA experts on RTX 5070 Ti under `<= 70%` VRAM). Synthetic periodic lookup ceilings (`81.4–234.8 tok/s` in the 9-workload matrix; up to `998.84 tok/s` on `DEF32768`) apply only to repetitive spans.
+
+## v0.1.0 Gates
+
+**Unverified / Open `v0.1.0` Gates** (required before tagging `v0.1.0`):
+- **True 256K context + 32K generation validation:** End-to-end live-GPU validation at full 256K populated context and 32K generated output (current harness validates up to 61,203-tok prefill and 2,250-tok decode under `max_seq=262144`).
+- **Dynamic expert residency & joint scheduling:** Online hot-set migration, acceptance-aware prefetching, and joint speculation + residency scheduling.
+- **GB10 unified-memory backend:** Hardware profile & zero-copy unified-memory policy are defined in [`hw_detect.hpp`](engines/zako/csrc/include/hw_detect.hpp); native GB10 (`sm_121`) kernel/runtime execution is unverified on hardware.
+- **Held-out coding & quality evals:** Full HumanEval+, LiveCodeBench v6, and independent baseline quality/throughput comparisons.
 
 ## Architecture
 
@@ -161,8 +178,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | [`docs/03-blackwell-sm120-research.md`](docs/03-blackwell-sm120-research.md) | RTX 5070 Ti 16 GB (`sm_120a`) Waves 5–10, union-KV prefill staging, M4 `v3` drafter, rejected ideas |
 | [`docs/04-benchmarks.md`](docs/04-benchmarks.md) | Complete 9-workload matrices, 256K harness results, SHA-256 hashes, and reproduction commands |
 | [`docs/LAMQ14_P0_P1_P2_REPORT.md`](docs/LAMQ14_P0_P1_P2_REPORT.md) | Historical P0/P1/P2 baseline (`37f31b0`) vs Wave 10 (`b868f5b`) delta and prefix-cache telemetry |
-| [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) | Machine-verified Wave 10 `v1.0.0` 256K/32K release certificate (`sm_120a`) |
-| [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) | Machine-verified Wave 8 `v1.0.0` 256K/32K release certificate (`sm_86`) |
+| [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) | Machine-verified Wave 10 `v0.1.0-dev` (pre-release research) 256K/32K snapshot (`sm_120a`) |
+| [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) | Machine-verified Wave 8 `v0.1.0-dev` (pre-release research) 256K/32K snapshot (`sm_86`) |
 | [`techniques/README.md`](techniques/README.md) | Index of individual kernel and systems technique notes |
 
 ## License

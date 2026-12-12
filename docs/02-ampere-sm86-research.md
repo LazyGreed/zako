@@ -1,4 +1,4 @@
-# Ampere `sm_86` Research Notes (RTX 3050 6 GB)
+# Ampere `sm_86` Research Notes (RTX 3050 6 GB · `v0.1.0-dev` Pre-Release Research)
 
 Empirical notes on running Qwen4-35B-A3B (`LookAtMyQuant-5.3-13.5GB` and `Cyber Q4_K_M`) at `262,144` context and `32,768` max output on an NVIDIA RTX 3050 Laptop 6 GB (`sm_86`, 20 SMs, `5.69 GiB` usable VRAM, `168 GB/s` GDDR6, `~12.5 GB/s` PCIe Gen4 x8) under hard caps (`<= 5,050 MiB` VRAM, `<= 10,000 MiB` host RSS, `<= 8` CPU threads).
 
@@ -20,7 +20,7 @@ Each routed LAMQ expert (`rtr3`/`rtr4` rotated trellis) is `~1.35 MiB`. At `B = 
 | Wave 10 | `826f059` | `LAMQ_CHUNK_B=1024`, in-place `d_lamq_dn_y` (`-64 MiB`), FP16-TC + Chunk-64 WY GDN prefill | `777.8 tok/s` 131K prefill · `147.2` 131K decode |
 | Wave 11 | `826f059`+ | `163,840` context, `LAMQ_CHUNK_B=2048` (`uint8_t s_ids[16384]`), `T=256` sustained | `794.4 tok/s` 128K prefill · `322.8` 32K out |
 | 256K Core | `99d4956`..`45e90d0` | Zero-copy UVA `int4` KV (`262,144` ctx), `32,768` output, frequency-guided placement, zero-VRAM union-KV staging | Full 256K/32K inside `5,024 MiB` VRAM |
-| Wave 6–8 (`v1.0.0`) | `173b73a`..`3bbded8` | Two-pass async NVMe-GPU overlap (`+18.4%` practical), 128B `uint4` SMEM-pipelined MoE, dual-stream shared expert overlap, `AdaptiveSpecCostModel` | **39.17 tok/s** prac-8 mean (`1.60×`), **6/6** 256K harness |
+| Wave 6–8 (`v0.1.0-dev`) | `173b73a`..`3bbded8` | Two-pass async NVMe-GPU overlap (`+18.4%` practical), 128B `uint4` SMEM-pipelined MoE, dual-stream shared expert overlap, `AdaptiveSpecCostModel` | **39.17 tok/s** prac-8 mean (`1.60×`), **6/6** 256K harness |
 
 ## 3. Key Kernel Fixes & Systems Wins
 
@@ -35,7 +35,7 @@ Unrolling the TF32 MMA epilogue and holding the 4,096-entry rotated trellis LUT 
 - **Zero-Copy UVA `int4` KV + Union-KV Staging:** Extends context to `262,144` tokens without exceeding the `5,050 MiB` VRAM cap (`5,024 MiB` peak measured across the entire release suite).
 - **Two-Pass Async NVMe-GPU Overlap:** Issues `O_DIRECT` cold-expert reads directly into destination staging buffers overlapped with GPU shared-expert and hot-expert compute (`+18.4%` practical decode).
 
-## 4. Certified `v1.0.0` 256K/32K Results (`docs/release_cert_256k_sm86.json`)
+## 4. Measured `v0.1.0-dev` (Pre-Release Research) 256K/32K Results (`docs/release_cert_256k_sm86.json`)
 
 Measured at `max_seq = 262,144`, `kv = int4`, `Peak VRAM = 5,024.0 MiB` (`<= 5,050 MiB`), `Peak Matrix RSS = 9,727.4 MiB` (`<= 10,000 MiB`), `0` regressions vs `NOSPEC`:
 
@@ -55,8 +55,11 @@ Measured at `max_seq = 262,144`, `kv = int4`, `Peak VRAM = 5,024.0 MiB` (`<= 5,0
 - **256K Harness (`6/6` pass):** `61,203`-tok prefill at `570.8 tok/s` (`107.22s` TTFT, needle pass), `2,250`-tok sustained decode at `48.98 tok/s` (`47.95` e2e), prefix-cache repeat `2.187s -> 0.105s` TTFT (`0` diffs).
 - **Parity & Dist-Eq:** `0/32` greedy diffs, `0/32` rollback diffs (`avg_accept=4.429`), sampled dist-eq PASS (`HYBRID` pooled `TVD=0.0625`, `p=1.00`).
 
-## 5. Honest Ceilings & Negative Findings
+## 5. Theoretical Ceilings, Negative Findings & Open `v0.1.0` Gates
 
 - **Practical vs. Synthetic Ceiling:** With `~11%` of routed experts in VRAM and `12.5 GB/s` PCIe Gen4 x8, practical non-repetitive decode is `26.7–48.7 tok/s` (`39.17` mean). Synthetic `81.4–338.9 tok/s` numbers require repetitive spans that sustain large n-gram verify widths (`B=64..256`).
 - **Naive lookup gating on short JSON (`tool_call`):** Before `AdaptiveSpecCostModel` cold-MoE lookup gating (`4c0bfca`), a 6-token JSON schema match triggered a lookup verify that read `~700 MiB` of cold experts and regressed `tool_call` (`18.5` vs `20.1 tok/s`). Gating lookup by cold-MoE cost fixed this (`36.5` vs `24.3 tok/s`, `1.50×`).
 - **Insufficient RAM headroom (`ram_pad = 576 MiB`):** Allowed `10,082.9 MiB` RSS under `verify-rollback`; rejected and replaced with `832 MiB` (`<= 9,962.1 MiB` peak verified across the full suite).
+
+- **Theoretical Ceiling vs. Target:** The `200 tok/s` practical target is an unreached engineering goal; RTX 3050 6 GB is physically bounded by `12.5 GB/s` PCIe Gen4 x8 and NVMe cold-expert bandwidth unless dynamic expert residency eliminates off-GPU misses.
+- **Unverified / Open `v0.1.0` Gates:** True 256K populated context + 32K output validation, dynamic expert residency, and held-out coding/quality evals remain open.
