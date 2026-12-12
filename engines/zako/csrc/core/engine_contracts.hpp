@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
+#include <algorithm>
 
 namespace bw_contract {
 
@@ -168,6 +170,108 @@ struct MemoryBudgetContract {
             return false;
         }
         return true;
+    }
+};
+
+
+// Hard in-engine VRAM & pinned host RAM allocation ledger with cap enforcement.
+struct AllocationLedger {
+    struct Entry {
+        void*       ptr     = nullptr;
+        size_t      bytes   = 0;
+        bool        is_vram = true;
+        const char* tag     = "unnamed";
+    };
+
+    size_t vram_bytes        = 0;
+    size_t vram_peak_bytes   = 0;
+    size_t vram_cap_bytes    = (size_t)MemoryBudgetContract::MAX_VRAM_CAP_MB_HARD << 20;
+    size_t pinned_bytes      = 0;
+    size_t pinned_peak_bytes = 0;
+    size_t ram_cap_bytes     = (size_t)MemoryBudgetContract::MAX_RAM_CAP_MB_HARD << 20;
+    size_t vram_allocs       = 0;
+    size_t pinned_allocs     = 0;
+    std::vector<Entry> active;
+
+    void configure_caps(int vram_cap_mb, int ram_cap_mb) {
+        if (vram_cap_mb > 0) vram_cap_bytes = (size_t)vram_cap_mb << 20;
+        if (ram_cap_mb  > 0) ram_cap_bytes  = (size_t)ram_cap_mb  << 20;
+    }
+
+    bool check_before_alloc(size_t bytes, bool is_vram, const char* tag,
+                            char* err_buf = nullptr, size_t err_cap = 0) const {
+        if (is_vram) {
+            if (vram_cap_bytes > 0 && vram_bytes + bytes > vram_cap_bytes) {
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap,
+                             "[alloc_ledger] HARD VRAM CAP EXCEEDED on '%s' (+%.2f MiB): "
+                             "tracked=%.2f MiB -> %.2f MiB > cap=%.1f MiB",
+                             tag ? tag : "unnamed", bytes / 1048576.0,
+                             vram_bytes / 1048576.0, (vram_bytes + bytes) / 1048576.0,
+                             vram_cap_bytes / 1048576.0);
+                }
+                return false;
+            }
+        } else {
+            if (ram_cap_bytes > 0 && pinned_bytes + bytes > ram_cap_bytes) {
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap,
+                             "[alloc_ledger] HARD PINNED RAM CAP EXCEEDED on '%s' (+%.2f MiB): "
+                             "tracked=%.2f MiB -> %.2f MiB > cap=%.1f MiB",
+                             tag ? tag : "unnamed", bytes / 1048576.0,
+                             pinned_bytes / 1048576.0, (pinned_bytes + bytes) / 1048576.0,
+                             ram_cap_bytes / 1048576.0);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void record_alloc(void* ptr, size_t bytes, bool is_vram, const char* tag) {
+        if (!ptr || bytes == 0) return;
+        active.push_back(Entry{ptr, bytes, is_vram, tag ? tag : "unnamed"});
+        if (is_vram) {
+            vram_bytes += bytes;
+            if (vram_bytes > vram_peak_bytes) vram_peak_bytes = vram_bytes;
+            vram_allocs++;
+        } else {
+            pinned_bytes += bytes;
+            if (pinned_bytes > pinned_peak_bytes) pinned_peak_bytes = pinned_bytes;
+            pinned_allocs++;
+        }
+    }
+
+    void record_free(void* ptr, bool is_vram) {
+        if (!ptr) return;
+        for (size_t i = active.size(); i > 0; --i) {
+            const auto& e = active[i - 1];
+            if (e.ptr == ptr && e.is_vram == is_vram) {
+                if (is_vram) {
+                    vram_bytes = (vram_bytes >= e.bytes) ? (vram_bytes - e.bytes) : 0;
+                } else {
+                    pinned_bytes = (pinned_bytes >= e.bytes) ? (pinned_bytes - e.bytes) : 0;
+                }
+                active.erase(active.begin() + (ptrdiff_t)(i - 1));
+                return;
+            }
+        }
+    }
+
+    void print_summary(FILE* out = stderr) const {
+        if (!out) out = stderr;
+        fprintf(out,
+                "[alloc_ledger] VRAM: %.1f / %.1f MiB (peak %.1f MiB, %zu allocs) | "
+                "Pinned RAM: %.1f / %.1f MiB (peak %.1f MiB, %zu allocs)\n",
+                vram_bytes / 1048576.0, vram_cap_bytes / 1048576.0, vram_peak_bytes / 1048576.0, vram_allocs,
+                pinned_bytes / 1048576.0, ram_cap_bytes / 1048576.0, pinned_peak_bytes / 1048576.0, pinned_allocs);
+        std::vector<Entry> top = active;
+        std::sort(top.begin(), top.end(), [](const Entry& a, const Entry& b) { return a.bytes > b.bytes; });
+        size_t n_show = std::min<size_t>(6, top.size());
+        for (size_t i = 0; i < n_show; ++i) {
+            fprintf(out, "  [alloc_ledger] top[%zu] %-6s %7.1f MiB  %s\n",
+                    i, top[i].is_vram ? "VRAM" : "PINNED", top[i].bytes / 1048576.0, top[i].tag);
+        }
     }
 };
 
