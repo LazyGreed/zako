@@ -61,6 +61,9 @@ __global__ void k_mirror_bf16_to_f32(const __nv_bfloat16* __restrict__ src, floa
         d[c] = __bfloat162float(s[c]);
     }
 }
+__global__ void k_qsa_tile_pos_offset(const int* __restrict__ base_pos, int offset, int* __restrict__ out_pos) {
+    out_pos[0] = base_pos[0] + offset;
+}
 #include "engine_contracts.hpp"
 
 using namespace q4iq;
@@ -2087,9 +2090,9 @@ struct Qwen4IQEngine {
                 d_kv_stage_glist = reinterpret_cast<int*>(d_phase_arena + off);     off += al256((size_t)cap_g * sizeof(int));
                 d_kv_stage_topk  = reinterpret_cast<int*>(d_phase_arena + off);     off += al256((size_t)kv_stage_max_qt * 512 * sizeof(int));
                 vram_alloc(&d_kv_stage_gmap, (size_t)max_groups * sizeof(int), "d_kv_stage_gmap");
-                vram_alloc(&d_kv_stage_num_u, sizeof(int), "d_kv_stage_num_u");
+                vram_alloc(&d_kv_stage_num_u, 2 * sizeof(int), "d_kv_stage_num_u");
                 CUDA_CHECK(cudaMemset(d_kv_stage_gmap,  0xFF, (size_t)max_groups * sizeof(int)));
-                CUDA_CHECK(cudaMemset(d_kv_stage_num_u, 0,    sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_kv_stage_num_u, 0,    2 * sizeof(int)));
             }
 
             // Carve Phase 3 (MoE)
@@ -3331,7 +3334,11 @@ struct Qwen4IQEngine {
                     int qt = (B <= kv_stage_max_qt) ? B : kv_stage_max_qt;
                     for (int q0 = 0; q0 < B; q0 += qt) {
                         int qb = std::min(qt, B - q0);
-                        const int* tile_pos_ptr = (q0 == 0) ? pos_ptr : nullptr;
+                        const int* tile_pos_ptr = pos_ptr;
+                        if (pos_ptr != nullptr && q0 > 0) {
+                            k_qsa_tile_pos_offset<<<1, 1, 0, stream>>>(pos_ptr, q0, d_kv_stage_num_u + 1);
+                            tile_pos_ptr = d_kv_stage_num_u + 1;
+                        }
                         k_qsa_union_mark_iq<<<qb, 256, 0, stream>>>(
                             d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u,
                             tile_pos_ptr, pos_imm + q0, max_groups);
