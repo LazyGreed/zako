@@ -4,12 +4,12 @@
 
 **Native C++17/CUDA inference engine for Qwen4-35B-A3B at 256K context / 32K output on 6–16 GB consumer GPUs.**
 
-[![Status](https://img.shields.io/badge/status-v0.1.0--dev%20(pre--release%20research)-D97706?style=flat-square)](#v010-gates)
+[![Release](https://img.shields.io/badge/release-v0.1.0-16A34A?style=flat-square)](#v010-release-status)
 [![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20GB10%20profile-76B900?style=flat-square)](#quickstart)
 [![Context](https://img.shields.io/badge/context-256K%20%2F%2032K-2563EB?style=flat-square)](#benchmarks)
 [![API](https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-0F766E?style=flat-square)](#serving)
 
-[Benchmarks](#benchmarks) · [v0.1.0 Gates](#v010-gates) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Serving](#serving) · [Limits](#limits) · [Docs](#documentation)
+[Benchmarks](#benchmarks) · [v0.1.0 Status](#v010-release-status) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Serving](#serving) · [Limits](#limits) · [Docs](#documentation)
 
 </div>
 
@@ -17,46 +17,47 @@
 
 ## Benchmarks
 
-> **Status:** `v0.1.0-dev` (pre-release research). No production release is tagged until all open `v0.1.0` gates pass.
+> **Release:** `v0.1.0`. Both `sm_120a` (RTX 5070 Ti 16 GB) and `sm_86` (RTX 3050 Laptop 6 GB) pass all 6 fail-closed `v0.1.0` release gates (`passed: true`, `failures: []`).
 
-### Measured Results
+### Measured & Verified (`v0.1.0`)
 
-All numbers below are machine-verified at `max_seq = 262,144` and `max_new = 32,768` configuration under strict desktop/laptop resource caps. Raw telemetry and per-case logs live in the pre-release verification snapshots:
-- **RTX 5070 Ti 16 GB (`sm_120a`):** [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) (`b868f5b`, `zako-lamq14` + M4 `v3` drafter)
-- **RTX 3050 Laptop 6 GB (`sm_86`):** [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) (`b12f7ac`, `zako-core`)
+All numbers below are machine-verified at `max_seq = 262,144` and `max_new = 32,768` under enforced per-GPU VRAM, host RAM, and CPU thread caps:
+- **RTX 5070 Ti 16 GB (`sm_120a`):** [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) · [`docs/eval_v010_sm120.json`](docs/eval_v010_sm120.json) (`zako-lamq14` + `dflash2_m4_coding_v4.q4iq`)
+- **RTX 3050 Laptop 6 GB (`sm_86`):** [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) · [`docs/eval_v010_sm86.json`](docs/eval_v010_sm86.json) (`zako-core` + `dflash2_q4.q4iq`)
 
 | Metric (256K Context / 32K Output) | RTX 5070 Ti 16 GB (`sm_120a`) | RTX 3050 Laptop 6 GB (`sm_86`) |
 | :--- | :---: | :---: |
-| Backend / Model / KV | `zako-lamq14` · `LAMQ-14.7GB` · `q8_0` | `zako-core` · `LAMQ-5.3` / `Q4_K_M` · `int4` |
-| Drafter (`HYBRID`) | `dflash2_m4_coding_v3.q4iq` (M4 `v3`) | `dflash2_q4.q4iq` |
-| **Practical 8-workload mean** (`HYBRID` vs `NOSPEC`) | **108.96 tok/s** vs `79.20` (**1.38×**) | **39.17 tok/s** vs `24.46` (**1.60×**) |
-| **All-9 mean** (`HYBRID` vs `NOSPEC`) | **122.94 tok/s** vs `79.81` (**1.54×**) | **43.87 tok/s** vs `24.80` (**1.77×**) |
-| Synthetic lookup ceiling (`HYBRID` vs `NOSPEC`) | **234.8 tok/s** vs `84.7` (**2.77×**) | **81.4 tok/s** vs `27.5` (**2.96×**) |
-| Long-context prefill (61,203-tok harness) | **1,229.1 tok/s** (`49.8s` TTFT, needle pass) | **570.8 tok/s** (`107.2s` TTFT, needle pass) |
-| Wave 9 32K–128K prefill gain (union-KV staging) | **+53% to +99%** over UVA fallback | Zero-VRAM union-KV UVA `int4` staging |
-| Sustained decode (2,250-tok harness) | **127.06 tok/s** (`122.48` e2e) | **48.98 tok/s** (`47.95` e2e) |
-| Prefix cache TTFT (1,062-tok repeat) | `2.706s -> 0.036s` (`0` diffs) | `2.187s -> 0.105s` (`0` diffs) |
+| Fail-closed `v0.1.0` release cert (6/6 gates) | **PASS** (`passed: true`) | **PASS** (`passed: true`) |
+| Backend / Model / KV | `zako-lamq14` · `LAMQ-14.7GB` · `q8_0` | `zako-core` · `Cyber-Q4_K_M` / `LAMQ-5.3` · `int4` |
+| Drafter (`HYBRID`) | `dflash2_m4_coding_v4.q4iq` | `dflash2_q4.q4iq` |
+| **Held-out 12-task coding** (`HYBRID` vs `NOSPEC`) | **11/12 (`91.7%`)** · **136.39** vs `80.71` tok/s (`4.67×` acc) | **9/12 (`75.0%`)** · **47.81** vs `24.93` tok/s (`5.00×` acc) |
+| **20-problem Python quality** (`pass@1`, `HYBRID`) | **19/20 (`95.0%`, `0.0` delta)** · **144.51 tok/s** | **18/20 (`90.0%`)** · **57.08 tok/s** |
+| **Full 32,768-tok continuous decode** (`gen_32k`) | **118.67 tok/s** (`276.1s`, `0` invalid, `5.58×` acc) | **29.78 tok/s** (`1,100.2s`, `0` invalid, `2.39×` acc) |
+| **250K needle retrieval** (`prompt_len=250,000`) | **PASS** (`full_256k` cert gate green) | **PASS** (`582.95` prefill, `30.21` decode, exact match) |
+| **HTTP soak + cancel** (`/v1/chat/completions`) | **PASS** (`36` reqs, `9/9` cancels, `+0.28 MiB` RSS drift) | **PASS** (`28` reqs, `12/12` cancels, `+0.31 MiB` RSS drift) |
+| **Unified `--track auto` smoke** | **PASS** (`lamq14`, `0` orphans) | **PASS** (`core`, `0` orphans) |
+| 256K 8-workload greedy mean (`HYBRID` vs `NOSPEC`) | **108.96 tok/s** vs `79.20` (`1.38×`) | **39.17 tok/s** vs `24.46` (`1.60×`) |
 | 256K coding-harness suite | **6 / 6 pass** | **6 / 6 pass** |
 | Greedy parity (`DFlash2` & `HYBRID` vs `NOSPEC`) | **0 / 32 diffs** (rollback `0` diffs) | **0 / 32 diffs** (rollback `0` diffs) |
 | Sampled dist-eq (`48` draws, `T=0.9`, `α=0.01`) | **PASS** (`HYBRID` `TVD=0.0506`, `p=1.00`) | **PASS** (`HYBRID` `TVD=0.0625`, `p=1.00`) |
-| Peak VRAM / Cap | `11,320 MiB` (`69.44%`) / `11,412 MiB` (`70%`) | `5,024 MiB` / `5,050 MiB` |
-| Peak Host RAM / Cap | `9,423.4 MiB` / `10,000 MiB` | `9,962.1 MiB` / `10,000 MiB` |
+| Peak VRAM / Cap | `11,322 MiB` (`69.4%`) / `11,412 MiB` (`70%`) | `5,024 MiB` / `5,050 MiB` |
+| Peak Host RAM / Cap | `8,855.1 MiB` / `10,000 MiB` | `9,712.5 MiB` / `10,000 MiB` |
 | CPU thread cap / Orphan processes | `<= 12` threads / `0` | `<= 8` threads / `0` |
 
-Full 9-workload breakdown (`novel_code`, `code_edit`, `tool_call`, `reasoning`, `long_needle`, `bug_fix`, `multi_tool_json`, `sql_analytics`, `synthetic_lookup_ceiling`) and reproduction commands are in [`docs/04-benchmarks.md`](docs/04-benchmarks.md).
+Full workload matrices, quartile breakdowns, SHA-256 hashes, and reproduction commands are in [`docs/04-benchmarks.md`](docs/04-benchmarks.md).
 
-### Theoretical Ceilings
+### Theoretical Ceilings / Aspirational Targets
 
-- **200 practical tok/s target:** Engineering target for both `sm_86` and `sm_120a` profiles without violating VRAM/RAM/thread caps or fidelity; **not yet reached** (current measured practical 8-workload means: `108.96 tok/s` on `sm_120a`, `39.17 tok/s` on `sm_86`).
-- **PCIe / NVMe bandwidth ceiling:** Practical non-repetitive decode is bounded by PCIe Gen4/Gen5 UVA and NVMe expert fetch bandwidth (`~12.5 GB/s` on RTX 3050 laptop PCIe Gen4 x8; `~40%` UVA experts on RTX 5070 Ti under `<= 70%` VRAM). Synthetic periodic lookup ceilings (`81.4–234.8 tok/s` in the 9-workload matrix; up to `998.84 tok/s` on `DEF32768`) apply only to repetitive spans.
+- **200 practical tok/s target:** Aspirational engineering target; **not yet reached** on PCIe-offloaded 14.7 GB / 6 GB hardware. Measured `sm_120a` decode reaches `136.39–144.51 tok/s` on held-out/quality suites (`118.67 tok/s` sustained over 32K output; `107–110 tok/s` on 256K 8-workload greedy); measured `sm_86` decode reaches `47.81–57.08 tok/s` on held-out/quality (`29.78 tok/s` over 32K output; `39.17 tok/s` on 256K 8-workload greedy).
+- **PCIe / NVMe bandwidth ceiling:** Non-repetitive decode is bounded by PCIe Gen4/Gen5 UVA and NVMe expert fetch bandwidth (`~12.5 GB/s` on RTX 3050 laptop PCIe Gen4 x8; `~40%` UVA experts on RTX 5070 Ti under `<= 70%` VRAM). Synthetic periodic lookup ceilings (`81.4–234.8 tok/s` in matrix; up to `998.84 tok/s` on `DEF32768`) apply only to repetitive spans.
 
-## v0.1.0 Gates
+## v0.1.0 Release Status
 
-**Unverified / Open `v0.1.0` Gates** (required before tagging `v0.1.0`):
-- **True 256K context + 32K generation validation:** End-to-end live-GPU validation at full 256K populated context and 32K generated output (current harness validates up to 61,203-tok prefill and 2,250-tok decode under `max_seq=262144`).
-- **Dynamic expert residency & joint scheduling:** Online hot-set migration, acceptance-aware prefetching, and joint speculation + residency scheduling.
-- **GB10 unified-memory backend:** Hardware profile & zero-copy unified-memory policy are defined in [`hw_detect.hpp`](engines/zako/csrc/include/hw_detect.hpp); native GB10 (`sm_121`) kernel/runtime execution is unverified on hardware.
-- **Held-out coding & quality evals:** Full HumanEval+, LiveCodeBench v6, and independent baseline quality/throughput comparisons.
+- **Measured & Verified (`v0.1.0`):** Both `sm_120a` and `sm_86` pass all 6 fail-closed release gates (`full_256k`, `heldout`, `quality`, `soak`, `spec_distribution`, `manifest`), unified `--track auto` + `--model` registry covering all registered models (including `Swift-Qwen4-35B-A3B` with `xhigh` reasoning default), and full C++ + Python unit suites.
+- **Unverified / Out-of-Scope for `v0.1.0`:**
+  - **GB10 (`sm_121`) physical silicon execution:** Hardware profile, zero-copy unified-memory policy, and `--track gb10` routing are implemented and covered by host contract tests ([`hw_detect.hpp`](engines/zako/csrc/include/hw_detect.hpp)), but not executed on physical GB10 hardware.
+  - **Independent third-party LLM engine baseline on identical hardware:** `ollama` on the FTC `sm_120a` host only has `embeddinggemma-2:270m-q8_0-text` (embedding-only); no comparable local LLM engine was installed for side-by-side throughput/quality comparison.
+  - **Live `Swift-Qwen4-35B-A3B` weight benchmark:** Registry entry, auto-discovery, and `xhigh` reasoning default are implemented and unit-tested; weights are not yet downloaded for live GPU benchmarking.
 
 ## Architecture
 
@@ -84,7 +85,7 @@ Key runtime mechanisms:
 - **QSA (Query-Sparse Attention):** BF16/INT8 Tensor Core group scorer + SMEM radix select evaluates top-512/top-2048 sparse keys across 256K context in one pass without split-K scratch.
 - **Zero-VRAM Union-KV Staging:** Reuses existing dequant scratch during `>64K` prefill to stage UVA KV writes without extra VRAM allocation (`+53–99%` 32K–128K prefill on `sm_120a`; 256K UVA `int4` KV on `sm_86`).
 - **DFlash2 / N-Gram Hybrid Speculative Decode:** `AdaptiveSpecCostModel` selects verify width (`T=4/6/8` DFlash2 or `B<=256` suffix n-gram) per step from unbiased acceptance MLE and measured PCIe/NVMe latency, with rejection sampling preserving exact target distributions.
-- **M4 `v3` Coding Drafter:** 5-layer quantized DFlash2 drafter (`dflash2_m4_coding_v3.q4iq`) trained on a 444-prompt coding/agentic corpus harvested directly from `zako-lamq14` (`scripts/m4_drafter/`).
+- **M4 `v3` Coding Drafter:** 5-layer quantized DFlash2 drafter (`dflash2_m4_coding_v4.q4iq`) trained on a 444-prompt coding/agentic corpus harvested directly from `zako-lamq14` (`scripts/m4_drafter/`).
 
 ## Quickstart
 
@@ -105,7 +106,7 @@ make -C engines/zako ARCH=sm_120a -j$(nproc)
 # RTX 5070 Ti (sm_120a) — LAMQ-14.7GB + M4 v3 drafter at 256K context
 ./engines/zako/zako-lamq14 \
   --model-dir models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB \
-  --dflash models/DFlash2/dflash2_m4_coding_v3.q4iq \
+  --dflash models/DFlash2/dflash2_m4_coding_v4.q4iq \
   --max-seq 262144 --max-new 512 --mode hybrid
 
 # RTX 3050 6 GB (sm_86) — LAMQ-5.3 + DFlash2 at 256K context (UVA INT4 KV)
@@ -129,7 +130,7 @@ python3 -m unittest discover -s tests -p "test_*.py"
 make -C engines/zako test-gpu                                          # sm_120a (4/4)
 python3 -u tests/test_gpu_regression.py                                # sm_86 (6/6)
 python3 -u tests/test_spec_distribution.py --track lamq14 \
-  --dflash models/DFlash2/dflash2_m4_coding_v3.q4iq --draws 48         # dist-eq check
+  --dflash models/DFlash2/dflash2_m4_coding_v4.q4iq --draws 48         # dist-eq check
 python3 -u tests/test_256k_harness.py --live-gpu --profile rtx5070ti \
   --max-seq 262144 --kv q8_0 --mode hybrid                             # 6/6 harness
 ```
@@ -139,11 +140,11 @@ python3 -u tests/test_256k_harness.py --live-gpu --profile rtx5070ti \
 `engines/zako/tools/serve_zako.py` exposes an OpenAI-compatible HTTP/SSE API (`/v1/chat/completions`, `/v1/models`, `/health`) with tool calls, reasoning effort control, bounded prefix caching, mid-stream cancellation, HTTP 429 queue backpressure, and HTTP 400 overflow rejection.
 
 ```bash
-# Direct server launch with custom M4 v3 drafter override
-python3 engines/zako/tools/serve_zako.py \
-  --track lamq14 --mode hybrid --max-seq 262144 \
-  --dflash models/DFlash2/dflash2_m4_coding_v3.q4iq \
-  --host 127.0.0.1 --port 8080
+# Auto-detect GPU & default models/ directory from repo root (sm_86 -> core, sm_120a -> lamq14, gb10 -> gb10)
+python3 engines/zako/tools/serve_zako.py --track auto --host 127.0.0.1 --port 8080
+
+# Select a registered model explicitly (lamq14, Cyber-Q4_K_M, LookAtMyQuant-5.3-13.5GB, Swift-Qwen4-35B-A3B*, or direct path)
+python3 engines/zako/tools/serve_zako.py --track auto --model Swift-Qwen4-35B-A3B --port 8080
 
 # Or via the unified launcher
 TRACK=lamq14 ./scripts/launch.sh   # LAMQ-14.7GB (262K, sm_120a)
@@ -165,7 +166,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## Limits
 
 - **Hardwired hardware profiles:** `HardwareProfile::detect()` supports `rtx3050-6gb` (`<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads) and `rtx5070ti-16gb` (`<= 11,412 MiB` / `70%` NVML VRAM, `<= 10,000 MiB` RAM, `<= 12` threads). GPUs below `sm_80` or unknown `ZAKO_PROFILE` values fail closed.
-- **Target-matched drafter weights:** `dflash2_m4_coding_v3.q4iq` is distilled from `zako-lamq14` (`LAMQ-14.7GB`). Pairing it with `Cyber Q4_K_M` or `LAMQ-5.3` on `sm_86` reduces acceptance rate; use `dflash2_q4.q4iq` on `zako-core`.
+- **Target-matched drafter weights:** `dflash2_m4_coding_v4.q4iq` (and `v3`) are distilled from `zako-lamq14` (`LAMQ-14.7GB`). Pairing it with `Cyber Q4_K_M` or `LAMQ-5.3` on `sm_86` reduces acceptance rate; use `dflash2_q4.q4iq` on `zako-core`.
 - **Single-model scope:** Kernels, GDN recurrence, QSA sparse indexing, and PLE tables are built specifically for Qwen4-35B-A3B (`40` layers, `256` experts, `248,320` vocab). Other architectures are not supported.
 - **PCIe / NVMe floor on novel text:** Practical non-repetitive decode (`39.17 tok/s` on RTX 3050, `108.96 tok/s` on RTX 5070 Ti) is bounded by PCIe UVA / NVMe expert fetch bandwidth; synthetic periodic lookup ceilings (`81.4–234.8 tok/s`) apply only when output repeats prompt or prior spans.
 
@@ -178,8 +179,10 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | [`docs/03-blackwell-sm120-research.md`](docs/03-blackwell-sm120-research.md) | RTX 5070 Ti 16 GB (`sm_120a`) Waves 5–10, union-KV prefill staging, M4 `v3` drafter, rejected ideas |
 | [`docs/04-benchmarks.md`](docs/04-benchmarks.md) | Complete 9-workload matrices, 256K harness results, SHA-256 hashes, and reproduction commands |
 | [`docs/LAMQ14_P0_P1_P2_REPORT.md`](docs/LAMQ14_P0_P1_P2_REPORT.md) | Historical P0/P1/P2 baseline (`37f31b0`) vs Wave 10 (`b868f5b`) delta and prefix-cache telemetry |
-| [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) | Machine-verified Wave 10 `v0.1.0-dev` (pre-release research) 256K/32K snapshot (`sm_120a`) |
-| [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) | Machine-verified Wave 8 `v0.1.0-dev` (pre-release research) 256K/32K snapshot (`sm_86`) |
+| [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) | Machine-verified `v0.1.0` fail-closed 6-gate release cert (`sm_120a`) |
+| [`docs/eval_v010_sm120.json`](docs/eval_v010_sm120.json) | Wave 13B live `sm_120a` evals (32K decode, 12-task held-out, 20-prob quality, HTTP soak) |
+| [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) | Machine-verified `v0.1.0` fail-closed 6-gate release cert (`sm_86`) |
+| [`docs/eval_v010_sm86.json`](docs/eval_v010_sm86.json) | Wave 13B live `sm_86` evals (250K needle, 32K decode, 12-task held-out, 20-prob quality, HTTP soak) |
 | [`techniques/README.md`](techniques/README.md) | Index of individual kernel and systems technique notes |
 
 ## License

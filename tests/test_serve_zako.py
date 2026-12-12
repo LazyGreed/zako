@@ -1068,6 +1068,50 @@ class TestUnifiedRegistryServeWiring(unittest.TestCase):
             _stop_test_server(httpd, ctx, t)
 
 
+
+
+class TestDefaultModelsDirResolution(unittest.TestCase):
+    def test_prefers_repo_root_models_over_engine_models(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eng = root / "engines" / "zako"
+            eng.mkdir(parents=True)
+            root_models = root / "models"
+            eng_models = eng / "models"
+            root_models.mkdir()
+            eng_models.mkdir()
+            self.assertEqual(
+                srv.resolve_default_models_dir(eng),
+                root_models.resolve(),
+            )
+
+    def test_falls_back_to_engine_models_when_repo_root_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eng = root / "engines" / "zako"
+            eng.mkdir(parents=True)
+            eng_models = eng / "models"
+            eng_models.mkdir()
+            self.assertEqual(
+                srv.resolve_default_models_dir(eng),
+                eng_models.resolve(),
+            )
+
+    def test_defaults_to_repo_root_models_when_neither_exists(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eng = root / "engines" / "zako"
+            eng.mkdir(parents=True)
+            self.assertEqual(
+                srv.resolve_default_models_dir(eng),
+                (root / "models").resolve(),
+            )
+
+    def test_live_default_resolves_to_repo_root_models(self):
+        expected = (Path(__file__).resolve().parent.parent / "models").resolve()
+        self.assertEqual(srv.resolve_default_models_dir(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
 

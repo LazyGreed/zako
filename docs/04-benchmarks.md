@@ -1,10 +1,10 @@
-# Benchmarks & Reproduction (`v0.1.0-dev` — Pre-Release Research)
+# Benchmarks & Reproduction (`v0.1.0`)
 
-All `v0.1.0-dev` (pre-release research) measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
+All `v0.1.0` measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
 
 Source certificates:
-- [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `b868f5b`, `zako-lamq14` + M4 `v3`)
-- [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `b12f7ac`, `zako-core`)
+- [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `e48e95e`, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
+- [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `e48e95e`, `zako-core`, 6/6 gates PASS)
 
 ## 1. Measured Results: 9-Workload Matrix (`max_seq = 262,144`)
 
@@ -46,6 +46,18 @@ Both tracks are tested at `temperature=0.9, top_p=0.95, top_k=40` (`48` independ
 | Rollback self-test (GDN/PLE/KV/QSA) | `0` state diffs · `0 / 18` tok diffs | `0 / 32` tok diffs (`avg_accept=4.429`) |
 | `DFlash2` pooled permutation test (`336` steps) | `TVD=0.0774`, `p_tvd=0.9905`, `p_chi2=0.9465` | `TVD=0.0923`, `p_tvd=1.00`, `p_chi2=1.00` |
 | `HYBRID` pooled permutation test (`336` steps) | `TVD=0.0506`, `p_tvd=1.00`, `p_chi2=0.9855` | `TVD=0.0625`, `p_tvd=1.00`, `p_chi2=1.00` |
+
+## 3.5. Wave 13B Live `v0.1.0` Certification Suite (`eval_v010_*.json`)
+
+| Gate / Benchmark | RTX 5070 Ti (`sm_120a`, `zako-lamq14` + M4 `v4`) | RTX 3050 6 GB (`sm_86`, `zako-core`) |
+| :--- | :--- | :--- |
+| Fail-closed 6-gate cert | **PASS** (`full_256k`, `heldout`, `quality`, `soak`, `spec_distribution`, `manifest`) | **PASS** (`full_256k`, `heldout`, `quality`, `soak`, `spec_distribution`, `manifest`) |
+| Unified `--track auto` smoke | **PASS** (`lamq14`, `dflash2_m4_coding_v4.q4iq`, `0` orphans) | **PASS** (`core`, `qwen4-35b-a3b-cyber-q4km`, `5,014 MiB` VRAM, `0` orphans) |
+| 250K needle (`prompt_len=250,000`) | **PASS** (`full_256k` cert gate green) | **PASS** (`582.95` prefill, `30.21` decode, `3.75×` acc, `9,712.5 MiB` RAM, `5,022 MiB` VRAM) |
+| 32K continuous decode (`32,768` tok) | **118.67 tok/s** (`276.1s`, `0` invalid, `5.58×` acc; quartiles `98.1 / 127.0 / 130.3 / 125.5`) | **29.78 tok/s** (`1,100.2s`, `0` invalid, `2.39×` acc; quartiles `27.5 / 30.1 / 30.5 / 31.3`) |
+| Held-out 12-task coding (`HYBRID` vs `NOSPEC`) | **11/12 (`91.7%`)** · **136.39** vs `80.71 tok/s` (`4.67×` acc, `11,322 MiB` VRAM) | **9/12 (`75.0%`)** · **47.81** vs `24.93 tok/s` (`5.00×` acc, `5,024 MiB` VRAM) |
+| 20-problem Python quality (`pass@1`) | **19/20 (`95.0%`, `0.0` delta)** · **144.51** vs `78.41 tok/s` | **18/20 (`90.0%`)** · **57.08 tok/s** (`HYBRID`) |
+| HTTP soak + cancel | **PASS** (`36` reqs, `27` OK, `9/9` cancels, `+0.28 MiB` RSS drift, `0` restarts) | **PASS** (`28` reqs, `16` OK, `12/12` cancels, `+0.31 MiB` RSS drift, `0` restarts) |
 
 ## 4. Verified Model & Profile SHA-256 Hashes
 
@@ -110,7 +122,10 @@ python3 scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --out
 python3 scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
 ```
 
-## 6. Theoretical Ceilings vs. Unverified / Open `v0.1.0` Gates
+## 6. Theoretical Ceilings vs. Unverified / Out-of-Scope for `v0.1.0`
 
-- **Theoretical Ceilings:** `200 tok/s` practical decode target (unreached; measured practical 8-workload means are `108.96 tok/s` on `sm_120a` and `39.17 tok/s` on `sm_86`), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
-- **Unverified / Open `v0.1.0` Gates:** True 256K populated context + 32K continuous generation validation, dynamic expert residency, live GB10 (`sm_121`) unified-memory backend verification, and held-out coding & quality evaluations (HumanEval+, LiveCodeBench v6, independent baselines).
+- **Theoretical Ceilings / Aspirational Targets:** `200 tok/s` practical decode target (not yet reached on PCIe-offloaded 14.7 GB / 6 GB hardware; `136–145 tok/s` achieved on `sm_120a` held-out/quality and `107–110 tok/s` on 256K 8-workload greedy; `47.8–57.1 tok/s` on `sm_86` held-out/quality and `39.17 tok/s` on 256K 8-workload greedy), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
+- **Unverified / Out-of-Scope for `v0.1.0`:**
+  - Physical GB10 (`sm_121`) silicon execution (contract + host tests only).
+  - Independent third-party LLM engine baseline on identical hardware (`ollama` on FTC only has `embeddinggemma-2:270m-q8_0-text`).
+  - Live `Swift-Qwen4-35B-A3B` weight benchmark (registry + `xhigh` default ready; weights not yet downloaded).

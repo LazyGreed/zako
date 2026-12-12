@@ -2823,12 +2823,25 @@ def make_handler(ctx: ServerContext):
     return OpenAIHandler
 
 
+def resolve_default_models_dir(engine_dir: Optional[Path] = None) -> Path:
+    """Resolve default --models-dir, preferring <repo_root>/models over <engine_dir>/models."""
+    eng = (engine_dir or Path(__file__).resolve().parent.parent).resolve()
+    git_root_models = eng.parent.parent / "models"
+    engine_models = eng / "models"
+    if git_root_models.is_dir():
+        return git_root_models
+    if engine_models.is_dir():
+        return engine_models
+    return git_root_models
+
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
+    default_models_dir = resolve_default_models_dir(repo_root)
     ap = argparse.ArgumentParser(description="qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
-    ap.add_argument("--models-dir", default=str(repo_root / "models"), help="Directory containing downloaded weights & tokenizer-compat")
+    ap.add_argument("--models-dir", default=str(default_models_dir), help="Directory containing downloaded weights & tokenizer-compat (default: <repo_root>/models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
     ap.add_argument("--track", choices=["auto", "core", "lamq14", "gb10", "nvfp4", "iq3_xxs"], default="auto", help="Weight/backend track (default: auto-detects sm_86->core, sm_120a->lamq14, gb10->gb10)")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
