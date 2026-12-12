@@ -1,0 +1,283 @@
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "alloc_ledger.hpp"
+#include "gb10_backend.hpp"
+#include "serve_protocol.hpp"
+
+using namespace bw_contract;
+
+static constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+static constexpr uint64_t kGiB = 1024ULL * kMiB;
+
+static void test_alloc_ledger_caps_and_watermarks() {
+    AllocationLedger ledger;
+    ledger.set_tier_cap_mb(MemoryTier::VRAM, 5050);
+    ledger.set_tier_cap_mb(MemoryTier::HOST_RAM, 10000);
+    ledger.set_tier_cap_mb(MemoryTier::PINNED_UVA, 4096);
+
+    assert(ledger.try_reserve(MemoryTier::VRAM, 2000 * kMiB) == AllocError::OK);
+    assert(ledger.try_reserve(MemoryTier::VRAM, 5051 * kMiB) == AllocError::OVER_CAP);
+    assert(ledger.try_reserve(MemoryTier::VRAM, 0) == AllocError::INVALID_SIZE);
+
+    assert(ledger.record_alloc(MemoryTier::VRAM, "", 100 * kMiB) == AllocError::INVALID_TAG);
+    assert(ledger.record_alloc(MemoryTier::VRAM, "dense", 0) == AllocError::INVALID_SIZE);
+
+    assert(ledger.record_alloc(MemoryTier::VRAM, "dense_weights", 2000 * kMiB) == AllocError::OK);
+    assert(ledger.record_alloc(MemoryTier::VRAM, "hot_experts", 2500 * kMiB) == AllocError::OK);
+    assert(ledger.live_bytes(MemoryTier::VRAM) == 4500 * kMiB);
+    assert(ledger.peak_bytes(MemoryTier::VRAM) == 4500 * kMiB);
+    assert(ledger.headroom_bytes(MemoryTier::VRAM) == 550 * kMiB);
+
+    // Over-cap VRAM allocation must be rejected cleanly without changing live/peak.
+    assert(ledger.record_alloc(MemoryTier::VRAM, "kv_cache", 600 * kMiB) == AllocError::OVER_CAP);
+    assert(ledger.live_bytes(MemoryTier::VRAM) == 4500 * kMiB);
+    assert(ledger.peak_bytes(MemoryTier::VRAM) == 4500 * kMiB);
+    assert(ledger.tier_stats(MemoryTier::VRAM).rejected == 1);
+
+    // HOST_RAM cap enforcement.
+    assert(ledger.record_alloc(MemoryTier::HOST_RAM, "cold_experts", 9000 * kMiB) == AllocError::OK);
+    assert(ledger.record_alloc(MemoryTier::HOST_RAM, "extra_ram", 1001 * kMiB) == AllocError::OVER_CAP);
+    assert(ledger.tier_stats(MemoryTier::HOST_RAM).rejected == 1);
+
+    // Release accounting preserves peak watermarks and detects underflow/double-free.
+    assert(ledger.record_free(MemoryTier::VRAM, "hot_experts", 2600 * kMiB) == AllocError::UNDERFLOW);
+    assert(ledger.record_free(MemoryTier::VRAM, "hot_experts", 1000 * kMiB) == AllocError::OK);
+    assert(ledger.live_bytes(MemoryTier::VRAM) == 3500 * kMiB);
+    assert(ledger.peak_bytes(MemoryTier::VRAM) == 4500 * kMiB);
+    assert(ledger.tag_stats(MemoryTier::VRAM, "hot_experts").live_bytes == 1500 * kMiB);
+    assert(ledger.tag_stats(MemoryTier::VRAM, "hot_experts").peak_bytes == 2500 * kMiB);
+
+    assert(ledger.release_tag(MemoryTier::VRAM, "hot_experts") == AllocError::OK);
+    assert(ledger.release_tag(MemoryTier::VRAM, "hot_experts") == AllocError::DOUBLE_FREE);
+    assert(ledger.record_free(MemoryTier::VRAM, "nonexistent", 10) == AllocError::DOUBLE_FREE);
+    assert(ledger.live_bytes(MemoryTier::VRAM) == 2000 * kMiB);
+    assert(ledger.peak_bytes(MemoryTier::VRAM) == 4500 * kMiB);
+
+    // JSON and text telemetry formatting.
+    const std::string json = ledger.format_json(true);
+    assert(json.find("\"total_live_mb\":") != std::string::npos);
+    assert(json.find("\"vram\":") != std::string::npos);
+    assert(json.find("\"dense_weights\":") != std::string::npos);
+    assert(json.find("\"rejected\":1") != std::string::npos);
+
+    const std::string text = ledger.format_text();
+    assert(text.find("alloc_ledger") != std::string::npos);
+    assert(text.find("vram=") != std::string::npos);
+    assert(text.find("host_ram=") != std::string::npos);
+}
+
+static void test_gb10_vs_discrete_placement() {
+    // 1) GB10 Grace-Blackwell sm_121 (128 GiB coherent unified memory).
+    GpuProperties gb10{};
+    gb10.sm_major                  = 12;
+    gb10.sm_minor                  = 1;
+    gb10.total_vram_bytes          = 128ULL * kGiB;
+    gb10.total_ram_bytes           = 128ULL * kGiB;
+    gb10.integrated                = true;
+    gb10.concurrent_managed_access = true;
+    gb10.pageable_memory_access    = true;
+
+    const HardwareCapabilityPlan gb10_hw = build_hardware_capability_plan(gb10);
+    assert(gb10_hw.profile == BackendProfile::GB10_UNIFIED_MEMORY);
+    assert(gb10_hw.use_unified_memory);
+    assert(gb10_hw.skip_pcie_staging);
+    assert(gb10_hw.kv_tier == KvTierDefault::Q8_0_UNIFIED_ZERO_COPY);
+
+    // 35B MoE model (~20 GiB experts + 2 GiB dense + 4 GiB KV + 256 MiB scratch) fits 100% zero-copy!
+    const UnifiedPlacementPlan gb10_place = build_unified_placement_plan(
+        gb10_hw, 20ULL * kGiB, 4ULL * kGiB, 2ULL * kGiB, 256ULL * kMiB);
+    assert(gb10_place.zero_copy_resident);
+    assert(!gb10_place.split_experts_vram_uva);
+    assert(gb10_place.pcie_staging_bytes == 0);
+    assert(gb10_place.expert_placement_tier == MemoryTier::UNIFIED_MANAGED);
+    assert(gb10_place.kv_placement_tier == MemoryTier::UNIFIED_MANAGED);
+    assert(gb10_place.fits_within_cap);
+    assert(gb10_place.resident_expert_bytes == 20ULL * kGiB);
+    assert(gb10_place.overflow_expert_bytes == 0);
+    assert(std::fabs(gb10_place.expert_resident_fraction - 1.0) < 1e-9);
+
+    // Over-cap GB10 request (> 75% of 128 GiB = 96 GiB) must report fits_within_cap == false.
+    const UnifiedPlacementPlan gb10_over = build_unified_placement_plan(
+        gb10_hw, 100ULL * kGiB, 4ULL * kGiB, 2ULL * kGiB, 256ULL * kMiB);
+    assert(gb10_over.zero_copy_resident);
+    assert(!gb10_over.fits_within_cap);
+    assert(gb10_over.resident_expert_bytes < 100ULL * kGiB);
+    assert(gb10_over.overflow_expert_bytes > 0);
+
+    // 2) Discrete Ampere sm_86 (RTX 3050 6GB + 16GB RAM).
+    GpuProperties amp{};
+    amp.sm_major         = 8;
+    amp.sm_minor         = 6;
+    amp.total_vram_bytes = 6ULL * kGiB;
+    amp.total_ram_bytes  = 16ULL * kGiB;
+    const HardwareCapabilityPlan amp_hw = build_hardware_capability_plan(amp);
+    assert(amp_hw.profile == BackendProfile::AMPERE_SM86_DISCRETE);
+
+    const UnifiedPlacementPlan amp_place = build_unified_placement_plan(
+        amp_hw, 8ULL * kGiB, 512ULL * kMiB, 1ULL * kGiB, 256ULL * kMiB);
+    assert(!amp_place.zero_copy_resident);
+    assert(amp_place.split_experts_vram_uva);
+    assert(amp_place.pcie_staging_bytes > 0);
+    assert(amp_place.expert_placement_tier == MemoryTier::VRAM);
+    assert(amp_place.overflow_expert_bytes > 0);
+    assert(amp_place.expert_resident_fraction < 1.0);
+
+    // 3) Discrete Blackwell sm_120 (RTX 5070 Ti 16GB + 32GB RAM).
+    GpuProperties bw{};
+    bw.sm_major         = 12;
+    bw.sm_minor         = 0;
+    bw.total_vram_bytes = 16ULL * kGiB;
+    bw.total_ram_bytes  = 32ULL * kGiB;
+    const HardwareCapabilityPlan bw_hw = build_hardware_capability_plan(bw);
+    assert(bw_hw.profile == BackendProfile::BLACKWELL_SM120_DISCRETE);
+
+    const UnifiedPlacementPlan bw_place = build_unified_placement_plan(
+        bw_hw, 12ULL * kGiB, 2ULL * kGiB, 2ULL * kGiB, 256ULL * kMiB);
+    assert(!bw_place.zero_copy_resident);
+    assert(bw_place.split_experts_vram_uva);
+    assert(bw_place.pcie_staging_bytes > 0);
+    assert(bw_place.fits_within_cap);
+    assert(bw_place.resident_expert_bytes > amp_place.resident_expert_bytes);
+}
+
+static void test_unified_memory_allocator_host_mock() {
+    GpuProperties gb10{};
+    gb10.sm_major               = 12;
+    gb10.sm_minor               = 1;
+    gb10.total_vram_bytes       = 16ULL * kGiB;
+    gb10.total_ram_bytes        = 16ULL * kGiB;
+    gb10.integrated             = true;
+    gb10.pageable_memory_access = true;
+
+    AllocationLedger ledger;
+    ledger.configure_from_plan(build_hardware_capability_plan(gb10));
+    // Tighten cap to 8 MiB for lightweight host CI allocation test (<500 MiB RAM).
+    ledger.set_tier_cap_mb(MemoryTier::UNIFIED_MANAGED, 8);
+    ledger.set_unified_pool_cap_mb(8);
+
+    UnifiedMemoryAllocator alloc(ledger, 0);
+    UnifiedBuffer experts_buf{};
+    assert(alloc.allocate("gb10_experts", 4 * kMiB, experts_buf, true, true) == AllocError::OK);
+    assert(experts_buf.ptr != nullptr);
+    assert(experts_buf.is_managed);
+    assert(experts_buf.advised_gpu);
+    assert(experts_buf.advised_cpu);
+    assert(ledger.live_bytes(MemoryTier::UNIFIED_MANAGED) == 4 * kMiB);
+
+    // Touch buffer to prove real host allocation works cleanly.
+    std::memset(experts_buf.ptr, 0x5A, 4096);
+    assert(static_cast<unsigned char*>(experts_buf.ptr)[0] == 0x5A);
+
+    assert(alloc.advise(experts_buf, MemAdviseHint::SET_READ_MOSTLY));
+    assert(experts_buf.read_mostly);
+    assert(alloc.prefetch_to_gpu(experts_buf));
+    assert(alloc.prefetch_to_cpu(experts_buf));
+    assert(alloc.prefetch_gpu_calls() == 1);
+    assert(alloc.prefetch_cpu_calls() == 1);
+
+    // Exceeding 8 MiB unified cap must fail BEFORE allocation.
+    UnifiedBuffer over_buf{};
+    assert(alloc.allocate("gb10_kv_overflow", 5 * kMiB, over_buf) == AllocError::OVER_CAP);
+    assert(over_buf.ptr == nullptr);
+    assert(ledger.live_bytes(MemoryTier::UNIFIED_MANAGED) == 4 * kMiB);
+    assert(ledger.tier_stats(MemoryTier::UNIFIED_MANAGED).rejected == 1);
+
+    // Freeing releases live bytes while preserving peak watermark.
+    assert(alloc.free(experts_buf) == AllocError::OK);
+    assert(experts_buf.ptr == nullptr);
+    assert(alloc.free(experts_buf) == AllocError::DOUBLE_FREE);
+    assert(ledger.live_bytes(MemoryTier::UNIFIED_MANAGED) == 0);
+    assert(ledger.peak_bytes(MemoryTier::UNIFIED_MANAGED) == 4 * kMiB);
+}
+
+static void test_serve_protocol_parsing() {
+    ServeRequest req{};
+
+    // Empty / whitespace / CRLF lines.
+    assert(parse_serve_stdin_line("   \r\n", req) == ServeParseError::OK);
+    assert(req.kind == ServeCommandKind::EMPTY);
+
+    // QUIT.
+    assert(parse_serve_stdin_line("QUIT\r\n", req) == ServeParseError::OK);
+    assert(req.kind == ServeCommandKind::QUIT);
+
+    // PING with and without payload.
+    assert(parse_serve_stdin_line("PING", req) == ServeParseError::OK);
+    assert(req.kind == ServeCommandKind::PING);
+    assert(req.ping_payload.empty());
+
+    assert(parse_serve_stdin_line("PING health-42\r\n", req) == ServeParseError::OK);
+    assert(req.kind == ServeCommandKind::PING);
+    assert(req.ping_payload == "health-42");
+
+    // FREEZE_RESIDENCY.
+    assert(parse_serve_stdin_line("FREEZE_RESIDENCY 1", req) == ServeParseError::OK);
+    assert(req.kind == ServeCommandKind::FREEZE_RESIDENCY && req.freeze_residency);
+    assert(parse_serve_stdin_line("FREEZE_RESIDENCY 0", req) == ServeParseError::OK);
+    assert(req.kind == ServeCommandKind::FREEZE_RESIDENCY && !req.freeze_residency);
+    assert(parse_serve_stdin_line("FREEZE_RESIDENCY maybe", req) == ServeParseError::MALFORMED_FREEZE);
+
+    // Full GEN with default stops and all sampling fields.
+    assert(parse_serve_stdin_line(
+        "GEN hybrid 256 - 151644,872,198,271 temp=0.7 top_p=0.95 top_k=40 min_p=0.05 pres=0.1 freq=0.2 rep=1.15 seed=123456789 structured=1\r\n",
+        req) == ServeParseError::OK);
+    assert(req.kind == ServeCommandKind::GEN);
+    assert(req.mode == "hybrid");
+    assert(req.max_new == 256);
+    assert(req.use_default_stops);
+    assert(req.stop_ids.empty());
+    assert(req.prompt_ids.size() == 4);
+    assert(req.prompt_ids[0] == 151644 && req.prompt_ids[3] == 271);
+    assert(std::fabs(req.sampling.temperature - 0.7f) < 1e-5f);
+    assert(std::fabs(req.sampling.top_p - 0.95f) < 1e-5f);
+    assert(req.sampling.top_k == 40);
+    assert(std::fabs(req.sampling.min_p - 0.05f) < 1e-5f);
+    assert(std::fabs(req.sampling.presence_penalty - 0.1f) < 1e-5f);
+    assert(std::fabs(req.sampling.frequency_penalty - 0.2f) < 1e-5f);
+    assert(std::fabs(req.sampling.repetition_penalty - 1.15f) < 1e-5f);
+    assert(req.sampling.seed == 123456789ULL);
+    assert(req.sampling.structured);
+
+    // Custom stop CSV.
+    assert(parse_serve_stdin_line("GEN nospec 64 151645,151643 10,20,30", req) == ServeParseError::OK);
+    assert(!req.use_default_stops);
+    assert(req.stop_ids.size() == 2 && req.stop_ids[0] == 151645 && req.stop_ids[1] == 151643);
+    assert(req.prompt_ids.size() == 3 && req.prompt_ids[2] == 30);
+
+    // Edge cases & error rejections.
+    assert(parse_serve_stdin_line("NOPE 1 2 3", req) == ServeParseError::UNKNOWN_COMMAND);
+    assert(parse_serve_stdin_line("GEN nospec 64 -", req) == ServeParseError::MALFORMED_GEN);
+    assert(parse_serve_stdin_line("GEN nospec 0 - 1,2", req) == ServeParseError::INVALID_MAX_NEW);
+    assert(parse_serve_stdin_line("GEN nospec -10 - 1,2", req) == ServeParseError::INVALID_MAX_NEW);
+    assert(parse_serve_stdin_line("GEN nospec abc - 1,2", req) == ServeParseError::INVALID_MAX_NEW);
+    assert(parse_serve_stdin_line("GEN nospec 16 1,,2 10,20", req) == ServeParseError::INVALID_STOPS_CSV);
+    assert(parse_serve_stdin_line("GEN nospec 16 - 10,,20", req) == ServeParseError::INVALID_PROMPT_CSV);
+    assert(parse_serve_stdin_line("GEN nospec 16 - 10,abc", req) == ServeParseError::INVALID_PROMPT_CSV);
+    assert(parse_serve_stdin_line("GEN nospec 16 - -5,10", req) == ServeParseError::INVALID_PROMPT_CSV);
+    assert(parse_serve_stdin_line("GEN nospec 16 - 10,20 temp=nan", req) == ServeParseError::INVALID_KV_PARAM);
+    assert(parse_serve_stdin_line("GEN nospec 16 - 10,20 top_p=1.5", req) == ServeParseError::INVALID_KV_PARAM);
+    assert(parse_serve_stdin_line("GEN nospec 16 - 10,20 badparam", req) == ServeParseError::INVALID_KV_PARAM);
+    assert(parse_serve_stdin_line("GEN nospec 16 - 10,20 unknown=5", req) == ServeParseError::INVALID_KV_PARAM);
+
+    // Spec mode normalization.
+    std::string norm;
+    assert(normalize_spec_mode("auto", "hybrid", norm) && norm == "hybrid");
+    assert(normalize_spec_mode("dflash", "nospec", norm) && norm == "dflash2");
+    assert(normalize_spec_mode("hybrid-copy", "nospec", norm) && norm == "hybrid-copy");
+    assert(!normalize_spec_mode("bogus_mode", "nospec", norm));
+}
+
+int main() {
+    test_alloc_ledger_caps_and_watermarks();
+    test_gb10_vs_discrete_placement();
+    test_unified_memory_allocator_host_mock();
+    test_serve_protocol_parsing();
+    std::printf("ALL GB10, ALLOC_LEDGER & SERVE_PROTOCOL TESTS PASSED!\n");
+    return 0;
+}
