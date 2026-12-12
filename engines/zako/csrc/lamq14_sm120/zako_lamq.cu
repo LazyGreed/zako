@@ -449,12 +449,14 @@ public:
     __nv_bfloat16* d_ver_gdn_ab[30] = {};
     cudaGraphExec_t graph_ver_t4 = nullptr;
     cudaGraphExec_t graph_ver_t8 = nullptr;
+    cudaGraphExec_t graph_ver_t12 = nullptr;
     cudaGraphExec_t graph_ver_t16 = nullptr;
     cudaGraphExec_t graph_ver_t32 = nullptr;
     cudaGraphExec_t graph_ver_t64 = nullptr;
     cudaGraphExec_t graph_ver_t128 = nullptr;
     cudaGraphExec_t graph_df_draft = nullptr;
     cudaGraphExec_t graph_df_draft_t4 = nullptr;
+    cudaGraphExec_t graph_df_draft_n4 = nullptr;
     cudaGraphExec_t graph_commit[MAX_COMMIT_GRAPH] = {};
 
     // P1: Predictive MoE residency profile (40 layers x 256 experts activation frequencies)
@@ -562,6 +564,8 @@ public:
     float hw_ar_ms[2] = {0.0f, 0.0f};
     float hw_df4_ms[2] = {0.0f, 0.0f};
     float hw_df8_ms[2] = {0.0f, 0.0f};
+    float hw_df12_ms[2] = {0.0f, 0.0f};
+    float hw_df16_ms[2] = {0.0f, 0.0f};
     float hw_lkp_base_ms[2] = {0.0f, 0.0f};
 
     DenseLinearGPU load_dense(
@@ -797,9 +801,9 @@ public:
             CUDA_CHECK(cudaEventCreateWithFlags(&dq_ev[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&gm_ev[b], cudaEventDisableTiming));
         }
-        CUDA_CHECK(lamq_cuda_malloc((void**)&d_f32_a2, 16384 * sizeof(float), AllocCat::VRAM_SCRATCH));
-        CUDA_CHECK(lamq_cuda_malloc((void**)&d_bf16_c2, 4096 * sizeof(__nv_bfloat16), AllocCat::VRAM_SCRATCH));
-        CUDA_CHECK(lamq_cuda_malloc((void**)&d_bf16_d2, 8192 * sizeof(__nv_bfloat16), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_f32_a2, 32768 * sizeof(float), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_bf16_c2, 8192 * sizeof(__nv_bfloat16), AllocCat::VRAM_SCRATCH));
+        CUDA_CHECK(lamq_cuda_malloc((void**)&d_bf16_d2, 10240 * sizeof(__nv_bfloat16), AllocCat::VRAM_SCRATCH));
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_swap_c, 32 * 1024 * 1024, cudaHostAllocDefault, AllocCat::HOST_MISC));
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_swap_s, 131072, cudaHostAllocDefault, AllocCat::HOST_MISC));
         pf_chunk = (!spec_enabled && max_seq > 8192) ? 4096 : ((max_seq >= 262144) ? 256 : ((max_seq > 8192) ? 1024 : ((max_seq > 4096) ? 512 : 128)));
@@ -1383,7 +1387,7 @@ public:
         }
         // Wave 10B: Fused multi-token HC for T > 8 (Prefill & Verify T=16..128):
         // 1-pass RMSNorm + FWHT8192 -> d_h_norm + d_bf16_a, plus direct-BF16 up_q!
-        if (T >= 16 && !hc.is_bf16_weights && hc.down_q.fmt != FMT_NVFP4R) {
+        if (T > 8 && !hc.is_bf16_weights && hc.down_q.fmt != FMT_NVFP4R) {
             qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel<<<T, 512, 0, stream>>>(
                 h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_bf16_a, EPS);
             run_dense_tc<float>(hc.down_q, d_h_norm, d_f32_b, T, true);
@@ -1460,17 +1464,27 @@ public:
         else run_lm_head_batched_impl<16>(d_h_src, d_logits_out, T);
     }
 
-    // Wave 7D: Tiled BF16 Tensor-Core LM Head + Argmax for T >= 16 (reads LM head ONCE, 0 extra VRAM!)
+    static int get_lm_tile_m() {
+        static int tile_m = []() {
+            const char* e = std::getenv("ZAKO_LM_TILE");
+            int v = e ? std::atoi(e) : 8192;
+            if (v < 512) v = 512;
+            if (v > 8192) v = 8192;
+            return v;
+        }();
+        return tile_m;
+    }
+
+    // Wave 7D + 15A: L2-hot Tiled BF16 Tensor-Core LM Head + Argmax (TILE_M=2048 -> 8 MiB L2-resident, 0 d_logits traffic!)
     void run_lm_head_argmax_tc(const __nv_bfloat16* d_h_src, int* d_out_tok_dst, int T) {
         qwen4_argmax_init_kernel<<<1, 128, 0, stream>>>(d_arg_v, d_out_tok_dst, T);
-        const int TILE_M = 8192;
+        const int TILE_M = get_lm_tile_m();
         float alpha = 1.0f, beta = 0.0f;
+        float* d_tile = d_moe_dn;
         for (const auto& b : lm_head) {
             const __nv_bfloat16* x_bf16 = d_h_src;
             if (b.lin.fmt != FMT_FP16) {
-                launch_fwht_rht_bf16_in(d_h_src, b.lin.d_s_in, d_f32_a, T, H, stream);
-                int64_t xn = (int64_t)T * H;
-                cast_f32_to_bf16_kernel<<<(xn + 255) / 256, 256, 0, stream>>>(d_f32_a, d_bf16_a, xn);
+                launch_fwht_rht_bf16_in_bf16(d_h_src, b.lin.d_s_in, d_bf16_a, T, H, stream);
                 x_bf16 = d_bf16_a;
             }
             for (int r0 = 0; r0 < b.lin.M; r0 += TILE_M) {
@@ -1504,20 +1518,70 @@ public:
                     cm, T, H, &alpha,
                     w_ptr, CUDA_R_16BF, H,
                     x_bf16, CUDA_R_16BF, H,
-                    &beta, d_logits, CUDA_R_32F, cm,
+                    &beta, d_tile, CUDA_R_32F, cm,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                qwen4_argmax_chunk_update_kernel<<<T, 256, 0, stream>>>(d_logits, b.d_rows + r0, cm, d_arg_v, d_out_tok_dst);
+                qwen4_argmax_chunk_update_kernel<<<T, 256, 0, stream>>>(d_tile, b.d_rows + r0, cm, d_arg_v, d_out_tok_dst);
             }
         }
     }
 
-    // Wave 14A: Tiled BF16 Tensor-Core LM Head -> d_logits_out[T, VOCAB] (+ optional fused argmax -> d_out_tok_dst)!
-    // Uses d_moe_dn (32 MiB, dead during LM Head & DFlash2 draft) as L2-hot [T, TILE_M] cuBLAS scratch tile.
+    // Wave 15A: L2-hot Tiled BF16 Tensor-Core LM Head + Fused Top-16 for Greedy DFlash2 Draft (zero d_logits VRAM traffic!)
+    void run_lm_head_topk16_tc(const __nv_bfloat16* d_h_src, float* d_top16_v, int64_t* d_top16_i, int T) {
+        df_topk16_init_sm120_kernel<<<(T * 16 + 127) / 128, 128, 0, stream>>>(d_top16_v, d_top16_i, T);
+        const int TILE_M = get_lm_tile_m();
+        float alpha = 1.0f, beta = 0.0f;
+        float* d_tile = d_moe_dn;
+        for (const auto& b : lm_head) {
+            const __nv_bfloat16* x_bf16 = d_h_src;
+            if (b.lin.fmt != FMT_FP16) {
+                launch_fwht_rht_bf16_in_bf16(d_h_src, b.lin.d_s_in, d_bf16_a, T, H, stream);
+                x_bf16 = d_bf16_a;
+            }
+            for (int r0 = 0; r0 < b.lin.M; r0 += TILE_M) {
+                int cm = std::min(TILE_M, b.lin.M - r0);
+                const __nv_bfloat16* w_ptr = d_w_dequant;
+                int64_t mn = (int64_t)cm * H;
+                if (b.lin.fmt == FMT_FP16) {
+                    w_ptr = b.lin.d_dense + (int64_t)r0 * H;
+                } else if (b.lin.fmt == FMT_LM8) {
+                    dequant_lm8_to_bf16_kernel<<<((mn >> 3) + 255) / 256, 256, 0, stream>>>(
+                        (const uint8_t*)b.lin.d_codes + (int64_t)r0 * H, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_LM6) {
+                    int64_t bpr = (H >> 2) * 3;
+                    dequant_lm6_to_bf16_kernel<<<((mn >> 2) + 255) / 256, 256, 0, stream>>>(
+                        (const uint8_t*)b.lin.d_codes + (int64_t)r0 * bpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_RTR2) {
+                    int64_t wpr = (H * 2) >> 5;
+                    dequant_rtr_to_bf16_kernel<2><<<(cm + 31) / 32, 256, 0, stream>>>(
+                        (const uint32_t*)b.lin.d_codes + (int64_t)r0 * wpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_RTR3) {
+                    int64_t wpr = (H * 3) >> 5;
+                    dequant_rtr_to_bf16_kernel<3><<<(cm + 31) / 32, 256, 0, stream>>>(
+                        (const uint32_t*)b.lin.d_codes + (int64_t)r0 * wpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_RTR4) {
+                    int64_t wpr = (H * 4) >> 5;
+                    dequant_rtr_to_bf16_kernel<4><<<(cm + 31) / 32, 256, 0, stream>>>(
+                        (const uint32_t*)b.lin.d_codes + (int64_t)r0 * wpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                }
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    cm, T, H, &alpha,
+                    w_ptr, CUDA_R_16BF, H,
+                    x_bf16, CUDA_R_16BF, H,
+                    &beta, d_tile, CUDA_R_32F, cm,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                df_logits_tile_topk16_update_sm120_kernel<<<T, 256, 0, stream>>>(
+                    d_tile, b.d_rows + r0, cm, d_top16_v, d_top16_i);
+            }
+        }
+    }
+
+    // Wave 14A + 15A: L2-hot Tiled BF16 Tensor-Core LM Head -> d_logits_out[T, VOCAB] (for sampled verify/draft)
     void run_lm_head_scatter_tc(const __nv_bfloat16* d_h_src, float* d_logits_out, int* d_out_tok_dst, int T) {
         if (d_out_tok_dst) {
             qwen4_argmax_init_kernel<<<1, 128, 0, stream>>>(d_arg_v, d_out_tok_dst, T);
         }
-        const int TILE_M = 8192;
+        const int TILE_M = get_lm_tile_m();
         float alpha = 1.0f, beta = 0.0f;
         float* d_tile = d_moe_dn;
         for (const auto& b : lm_head) {
@@ -1568,7 +1632,7 @@ public:
         }
     }
 
-    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false) {
+    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false, bool need_logits = false) {
         enum ProfCat { PC_HC=0, PC_GDN, PC_FA, PC_SH, PC_RTR, PC_MSORT, PC_MGU, PC_MMID, PC_MDN, PC_MPOST, PC_LM, PC_N };
         struct ProfSpan { int cat; cudaEvent_t e0, e1; };
         std::vector<ProfSpan> prof_spans;
@@ -1672,11 +1736,12 @@ public:
                     int gi = gdn_idx_of[li];
                     __nv_bfloat16* d_va = d_ver_gdn_ab[gi];
                     __nv_bfloat16* d_vb = d_ver_gdn_ab[gi] + (size_t)MAX_VERIFY_T * 32;
-                    if (T >= 2 && T <= 8) {
+                    if (T >= 2 && T <= 16) {
                         // Dual-stream GDN verify: overlap z + a + b on stream2 behind qkv + conv1d on stream!
                         CUDA_CHECK(cudaEventRecord(ev1, stream));
                         CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
-                        dispatch_dense_batched<__nv_bfloat16, 8>(L.gdn_z, d_h_in, d_bf16_c, T, stream2, d_f32_a2);
+                        if (T <= 8) dispatch_dense_batched<__nv_bfloat16, 8>(L.gdn_z, d_h_in, d_bf16_c, T, stream2, d_f32_a2);
+                        else        dispatch_dense_batched<__nv_bfloat16, 16>(L.gdn_z, d_h_in, d_bf16_c, T, stream2, d_f32_a2);
                         lamq_bf16_gemm_t_smallm_sm120_kernel<__nv_bfloat16><<<dim3(32, T), 256, 0, stream2>>>(d_h_in, L.d_in_proj_a, d_va, 32, H);
                         lamq_bf16_gemm_t_smallm_sm120_kernel<__nv_bfloat16><<<dim3(32, T), 256, 0, stream2>>>(d_h_in, L.d_in_proj_b, d_vb, 32, H);
                         CUDA_CHECK(cudaEventRecord(ev2, stream2));
@@ -1761,14 +1826,20 @@ public:
                     qwen4_indexer_compress_sm120_kernel<<<1, 128, 0, stream>>>(
                         d_bf16_d2, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, pos_dev, start_pos,
                         cache.qsa_k_raw[fi], cache.qsa_k_cmp[fi], 1, 128, EPS);
-                } else if (is_verify && T >= 2 && T <= 8) {
+                } else if (is_verify && T >= 2 && T <= 16) {
                     ps_cur = prof_begin(PC_FA);
                     // Dual-stream FA verify: overlap k_proj + v_proj + idx_qk on stream2 behind q_proj + q_norm_rope on stream!
                     CUDA_CHECK(cudaEventRecord(ev1, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
-                    dispatch_dense_batched<__nv_bfloat16, 8>(L.k_proj, d_h_in, d_k_raw, T, stream2, d_f32_a2);
-                    dispatch_dense_batched<__nv_bfloat16, 8>(L.v_proj, d_h_in, d_v_raw, T, stream2, d_f32_a2);
-                    lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 8><<<(640 + 3) / 4, 128, 0, stream2>>>(d_h_in, L.d_idx_qk_w, d_bf16_d2, 640, H, T, nullptr, 640);
+                    if (T <= 8) {
+                        dispatch_dense_batched<__nv_bfloat16, 8>(L.k_proj, d_h_in, d_k_raw, T, stream2, d_f32_a2);
+                        dispatch_dense_batched<__nv_bfloat16, 8>(L.v_proj, d_h_in, d_v_raw, T, stream2, d_f32_a2);
+                        lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 8><<<(640 + 3) / 4, 128, 0, stream2>>>(d_h_in, L.d_idx_qk_w, d_bf16_d2, 640, H, T, nullptr, 640);
+                    } else {
+                        dispatch_dense_batched<__nv_bfloat16, 16>(L.k_proj, d_h_in, d_k_raw, T, stream2, d_f32_a2);
+                        dispatch_dense_batched<__nv_bfloat16, 16>(L.v_proj, d_h_in, d_v_raw, T, stream2, d_f32_a2);
+                        lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 16><<<(640 + 3) / 4, 128, 0, stream2>>>(d_h_in, L.d_idx_qk_w, d_bf16_d2, 640, H, T, nullptr, 640);
+                    }
                     CUDA_CHECK(cudaEventRecord(ev2, stream2));
 
                     run_dense_bf16out(L.q_proj, d_h_in, d_bf16_b, T);
@@ -1990,15 +2061,22 @@ public:
                         d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, 1, C, H);
                 }
             } else {
-                bool sh_overlapped = (is_verify && T >= 2 && T <= 8);
+                bool sh_overlapped = (is_verify && T >= 2 && T <= 16);
                 if (sh_overlapped) {
                     // Fork stream2 for Shared Expert (overlapped behind Router + MoE!)
                     CUDA_CHECK(cudaEventRecord(ev1, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
-                    dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_gate, d_h_in, d_bf16_c2, T, stream2, d_f32_a2);
-                    dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_up, d_h_in, d_bf16_d2, T, stream2, d_f32_a2);
-                    qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
-                    dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                    if (T <= 8) {
+                        dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_gate, d_h_in, d_bf16_c2, T, stream2, d_f32_a2);
+                        dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_up, d_h_in, d_bf16_d2, T, stream2, d_f32_a2);
+                        qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
+                        dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                    } else {
+                        dispatch_dense_batched<__nv_bfloat16, 16>(L.sh_gate, d_h_in, d_bf16_c2, T, stream2, d_f32_a2);
+                        dispatch_dense_batched<__nv_bfloat16, 16>(L.sh_up, d_h_in, d_bf16_d2, T, stream2, d_f32_a2);
+                        qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
+                        dispatch_dense_batched<float, 16>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                    }
                     CUDA_CHECK(cudaEventRecord(ev2, stream2));
                 } else {
                     ps_cur = prof_begin(PC_SH);
@@ -2328,7 +2406,7 @@ public:
             ps_cur = prof_begin(PC_LM);
             run_hc(final_mixer, d_h, d_h_in, nullptr, T);
             static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 4;
-            if (T >= 16) {
+            if (!need_logits && T >= lm_tc_min_t) {
                 run_lm_head_argmax_tc(d_h_in, d_out_tok, T);
             } else if (T >= lm_tc_min_t) {
                 run_lm_head_scatter_tc(d_h_in, d_logits, d_out_tok, T);
@@ -3117,6 +3195,13 @@ public:
     }
 
     void commit_verify_body(int n_acc, const int* d_base_pos) {
+        if (dflash.enabled) {
+            // Wave 15A: Overlap DFlash2 ctx commit on stream2 behind PLE + 30 GDN commit kernels on stream!
+            CUDA_CHECK(cudaEventRecord(ev1, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
+            dflash.commit_ctx(n_acc, d_base_pos, 0, stream2, 0);
+            CUDA_CHECK(cudaEventRecord(ev2, stream2));
+        }
         qwen4_ple_conv_commit_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
             cache.ple_conv, d_ver_ple_gv_norm, n_acc, CH);
         for (int li = 0; li < 40; ++li) {
@@ -3132,7 +3217,7 @@ public:
                 L.d_A_exp_neg, L.d_dt_bias, cache.gdn_rec[li], n_acc);
         }
         if (dflash.enabled) {
-            dflash.commit_ctx(n_acc, d_base_pos, 0, stream, 0);
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
         }
     }
 
@@ -3166,6 +3251,15 @@ public:
             CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)8 * 4, cudaMemcpyHostToDevice, stream));
             run_body(8, 0, d_pos_t1, true, true);
             CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)8 * 4, cudaMemcpyDeviceToHost, stream));
+        });
+
+        // 1b. Verify T=12 graph (Wave 15A: 2-hop chained DFlash2 & fused suffix+DFlash2!)
+        graph_ver_t12 = cap([&]() {
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)12 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)12 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)12 * 4, cudaMemcpyHostToDevice, stream));
+            run_body(12, 0, d_pos_t1, true, true);
+            CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)12 * 4, cudaMemcpyDeviceToHost, stream));
         });
 
         // 2. Verify T=16 graph
@@ -3206,30 +3300,29 @@ public:
             });
         }
 
-        // 3. DFlash2 Draft graph (if loaded)
+        // 3. DFlash2 Greedy Draft graphs (Wave 15A: fused L2-hot tile Top-16, zero d_logits traffic, pos_offset support!)
         if (dflash.enabled) {
-            graph_df_draft = cap([&]() {
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_tok, dflash.h_anchor_tok_pin, 8, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_ctx_len, dflash.h_ctx_len_pin, 4, cudaMemcpyHostToDevice, stream));
-                dflash.run_transformer(dflash.d_ctx_len, 0, stream);
-                static int df_lm_tc = std::getenv("ZAKO_TC_LM") ? (std::atoi(std::getenv("ZAKO_TC_LM")) <= 7) : 1;
-                if (df_lm_tc) run_lm_head_scatter_tc(dflash.d_xn + H, d_logits, nullptr, 7);
-                else run_lm_head_batched(dflash.d_xn + H, d_logits, 7);
-                dflash.finish_draft(d_logits, VOCAB, stream);
-                CUDA_CHECK(cudaMemcpyAsync(dflash.h_out_block_pin, dflash.d_out_block, 8 * 8, cudaMemcpyDeviceToHost, stream));
-            });
-            graph_df_draft_t4 = cap([&]() {
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_tok, dflash.h_anchor_tok_pin, 8, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_ctx_len, dflash.h_ctx_len_pin, 4, cudaMemcpyHostToDevice, stream));
-                dflash.run_transformer(dflash.d_ctx_len, 0, stream);
-                static int df_lm_tc3 = std::getenv("ZAKO_TC_LM") ? (std::atoi(std::getenv("ZAKO_TC_LM")) <= 3) : 1;
-                if (df_lm_tc3) run_lm_head_scatter_tc(dflash.d_xn + H, d_logits, nullptr, 3);
-                else run_lm_head_batched(dflash.d_xn + H, d_logits, 3);
-                dflash.finish_draft(d_logits, VOCAB, stream);
-                CUDA_CHECK(cudaMemcpyAsync(dflash.h_out_block_pin, dflash.d_out_block, 8 * 8, cudaMemcpyDeviceToHost, stream));
-            });
+            auto cap_df_greedy = [&](int n_draft) -> cudaGraphExec_t {
+                return cap([&]() {
+                    CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_emb, dflash.h_anchor_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_tok, dflash.h_anchor_tok_pin, 8, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dflash.d_ctx_len, dflash.h_ctx_len_pin, 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dflash.d_pos_off, dflash.h_pos_off_pin, 4, cudaMemcpyHostToDevice, stream));
+                    dflash.run_transformer(dflash.d_ctx_len, 0, stream, dflash.d_pos_off, 0);
+                    static int df_lm_tc = std::getenv("ZAKO_TC_LM") ? (std::atoi(std::getenv("ZAKO_TC_LM")) <= 7) : 1;
+                    if (df_lm_tc) {
+                        run_lm_head_topk16_tc(dflash.d_xn + H, dflash.d_top16_v, dflash.d_top16_i, n_draft);
+                        dflash.finish_draft_from_top16(n_draft, stream);
+                    } else {
+                        run_lm_head_batched(dflash.d_xn + H, d_logits, n_draft);
+                        dflash.finish_draft(d_logits, VOCAB, stream, n_draft);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(dflash.h_out_block_pin, dflash.d_out_block, 8 * 8, cudaMemcpyDeviceToHost, stream));
+                });
+            };
+            graph_df_draft    = cap_df_greedy(7);
+            graph_df_draft_n4 = cap_df_greedy(4);
+            graph_df_draft_t4 = cap_df_greedy(3);
         }
 
         // 4. Commit graphs for n_acc = 1..16
@@ -3353,7 +3446,8 @@ public:
         if (max_T >= 128 && best_ctx >= 6 && (avail >= 64 || is_periodic || streak >= 1) && rem_new >= 64) target_T = 128;
         else if (max_T >= 64 && best_ctx >= 6 && (avail >= 32 || is_periodic || streak >= 1) && rem_new >= 32) target_T = 64;
         else if (max_T >= 32 && best_ctx >= 5 && (avail >= 16 || is_periodic || streak >= 1) && rem_new >= 16) target_T = 32;
-        else if (max_T >= 16 && (avail >= 8 || is_periodic) && rem_new >= 8) target_T = 16;
+        else if (max_T >= 16 && (avail >= 11 || is_periodic || (avail >= 8 && streak >= 1)) && rem_new >= 10) target_T = 16;
+        else if (max_T >= 12 && avail >= 8 && rem_new >= 8) target_T = 12;
         out_draft[0] = cur_tok;
         for (int k = 1; k < target_T; ++k) {
             out_draft[k] = (k <= avail) ? hist[best_i + k] : out_draft[k - avail];
@@ -3411,9 +3505,23 @@ public:
         int64_t draft[MAX_VERIFY_T];
         int lookup_streak = 0;
         int ar_probe_fail_streak = 0;
+        int prev_df_acc = 0;
+        bool commit_pending = false;
         bool spec_adapted = false;
+        static int env_chain_t = std::getenv("ZAKO_CHAIN_T") ? std::atoi(std::getenv("ZAKO_CHAIN_T")) : 8; // 8=default(1-hop+T16 lookup), 12=max12, 16=max16
+        static int env_fuse_ngram = std::getenv("ZAKO_FUSE_NGRAM") ? std::atoi(std::getenv("ZAKO_FUSE_NGRAM")) : 1;
         bw_contract::AdaptiveSpecCostModel cost_model;
-        cost_model.init_for_profile(bw_contract::HardwareProfile::rtx5070ti_16gb(), /*is_lamq=*/true, /*sampled=*/need_sample);
+        if (!need_sample && env_chain_t != 8) {
+            const int cw4[4] = {4, 8, 12, 16};
+            const int cw3[3] = {4, 8, 12};
+            if (env_chain_t == 12) {
+                cost_model.init_for_profile(bw_contract::HardwareProfile::rtx5070ti_16gb(), /*is_lamq=*/true, /*sampled=*/false, cw3, 3);
+            } else {
+                cost_model.init_for_profile(bw_contract::HardwareProfile::rtx5070ti_16gb(), /*is_lamq=*/true, /*sampled=*/false, cw4, 4);
+            }
+        } else {
+            cost_model.init_for_profile(bw_contract::HardwareProfile::rtx5070ti_16gb(), /*is_lamq=*/true, /*sampled=*/need_sample);
+        }
         {
             int si = need_sample ? 1 : 0;
             double vram_frac = (double)total_experts_vram / std::max(1, total_experts_vram + total_experts_uva);
@@ -3425,7 +3533,13 @@ public:
             if (hw_lat_init[si]) {
                 cost_model.ar_ms = hw_ar_ms[si] + ctx_ar_add + 0.5f * kv_uva_add;
                 cost_model.df_ms[1] = hw_df8_ms[si] + ctx_ar_add + kv_uva_add;
-                cost_model.df_ms[0] = std::max(hw_df4_ms[si] + ctx_ar_add + 0.7f * kv_uva_add, cost_model.df_ms[1] * 0.84f);
+                cost_model.df_ms[0] = std::max(hw_df4_ms[si] + ctx_ar_add + 0.7f * kv_uva_add, cost_model.df_ms[1] * 0.82f);
+                if (cost_model.num_widths >= 3) {
+                    cost_model.df_ms[2] = (hw_df12_ms[si] > 1.0f ? hw_df12_ms[si] : hw_df8_ms[si] * 1.24f) + ctx_ar_add + 1.2f * kv_uva_add;
+                }
+                if (cost_model.num_widths >= 4) {
+                    cost_model.df_ms[3] = (hw_df16_ms[si] > 1.0f ? hw_df16_ms[si] : hw_df8_ms[si] * 1.42f) + ctx_ar_add + 1.4f * kv_uva_add;
+                }
                 cost_model.lookup_ms_base = hw_lkp_base_ms[si] + ctx_ar_add + kv_uva_add;
             } else if (need_sample) {
                 // Sampled decode uses CUDA-Graph AR (~12-13ms); do not inflate ar_ms prior or low-accept spec will never cut off.
@@ -3435,10 +3549,14 @@ public:
             } else if (uva_excess > 0.05f) {
                 cost_model.ar_ms = cost_model.ar_ms * (1.0f + 0.70f * uva_excess) + ctx_ar_add;
                 cost_model.df_ms[1] = cost_model.df_ms[1] * 0.88f * (1.0f + 1.10f * uva_excess) + ctx_ar_add;
-                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * 0.88f * (1.0f + 1.50f * uva_excess) + ctx_ar_add, cost_model.df_ms[1] * 0.84f);
+                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * 0.88f * (1.0f + 1.50f * uva_excess) + ctx_ar_add, cost_model.df_ms[1] * 0.82f);
+                if (cost_model.num_widths >= 3) cost_model.df_ms[2] = cost_model.df_ms[1] * 1.24f;
+                if (cost_model.num_widths >= 4) cost_model.df_ms[3] = cost_model.df_ms[1] * 1.42f;
             } else {
                 cost_model.df_ms[1] = cost_model.df_ms[1] * 0.88f + ctx_ar_add;
-                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * 0.88f + ctx_ar_add, cost_model.df_ms[1] * 0.84f);
+                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * 0.88f + ctx_ar_add, cost_model.df_ms[1] * 0.82f);
+                if (cost_model.num_widths >= 3) cost_model.df_ms[2] = cost_model.df_ms[1] * 1.24f;
+                if (cost_model.num_widths >= 4) cost_model.df_ms[3] = cost_model.df_ms[1] * 1.42f;
             }
             if (need_sample) {
                 cost_model.ar_hysteresis = 1.03f;
@@ -3491,6 +3609,7 @@ public:
             int rem_ctx = cache.max_seq - cache.seen_tokens;
             int max_T_allowed = std::min(need_sample ? 8 : MAX_VERIFY_T, rem_ctx);
             if (max_T_allowed < 4) {
+                if (commit_pending) { CUDA_CHECK(cudaStreamSynchronize(stream)); commit_pending = false; }
                 int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
                 if (nt < 0) break;
                 out.push_back(nt);
@@ -3511,16 +3630,25 @@ public:
             int T = 0;
             bool used_lookup = false;
             bool draft_has_q = false;
-            bool tok0_overlapped = false;
+            int emb_done_cnt = 0;
             int64_t ple_p1_ov = 0, ple_p2_ov = 0;
             int lookup_ctx = 0, lookup_avail = 0;
             bool lookup_periodic = false;
+            int partial_ngram_L = 0;
             if (use_lookup) {
                 T = lookup_ngram_draft(hist, ngram_idx, cur_tok, draft, max_T_allowed, lookup_streak, rem_new,
                                        &lookup_ctx, &lookup_avail, &lookup_periodic);
                 if (T > max_T_allowed) T = 0;
                 if (T > 0) {
-                    if (cost_model.allow_lookup(rem_new, (int)out.size(), lookup_ctx, lookup_avail, lookup_periodic, structured_out)) {
+                    // Wave 15A: Pure suffix/n-gram when full match (avail >= 7) or periodic; partial (2..6) fuses with DFlash2!
+                    bool is_partial_for_fuse = (!need_sample && env_fuse_ngram && use_dflash &&
+                                                !lookup_periodic && lookup_avail >= 2 && lookup_avail <= 6 &&
+                                                lookup_ctx >= 4 && max_T_allowed >= 8);
+                    if (is_partial_for_fuse) {
+                        partial_ngram_L = lookup_avail;
+                        T = 0;
+                        used_lookup = false;
+                    } else if (cost_model.allow_lookup(rem_new, (int)out.size(), lookup_ctx, lookup_avail, lookup_periodic, structured_out)) {
                         used_lookup = true;
                     } else {
                         T = 0;
@@ -3537,6 +3665,7 @@ public:
                 (lookup_avail > 0) ? lookup_avail : T);
 
             if (step_dec.action == bw_contract::SpecAction::NOSPEC_AR) {
+                if (commit_pending) { CUDA_CHECK(cudaStreamSynchronize(stream)); commit_pending = false; }
                 T = 0;
                 used_lookup = false;
                 auto tar0 = std::chrono::steady_clock::now();
@@ -3550,6 +3679,7 @@ public:
                 double ar_step_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count() * 1000.0;
                 cost_model.observe_ar((float)ar_step_ms);
                 lookup_streak = 0;
+                prev_df_acc = 0;
                 out.push_back(nt);
                 hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
                 token_counts[nt]++;
@@ -3564,40 +3694,122 @@ public:
                 T = 0;
                 used_lookup = false;
                 static int env_df_t = std::getenv("ZAKO_DF_T") ? std::atoi(std::getenv("ZAKO_DF_T")) : 0;
-                int want_T = (env_df_t == 4 || env_df_t == 8) ? env_df_t : ((step_dec.verify_width >= 8 && max_T_allowed >= 8) ? 8 : 4);
-                if (want_T > max_T_allowed) want_T = 4;
-                int64_t anchor = cur_tok;
-                embed_cpu.lookup_bf16(&anchor, 1, h_x_emb_pin);
-                *dflash.h_anchor_tok_pin = anchor;
-                *dflash.h_ctx_len_pin = cache.seen_tokens;
-                CUDA_CHECK(cudaGraphLaunch((want_T == 4) ? graph_df_draft_t4 : graph_df_draft, stream));
-                // Wave 11: Overlap token-0 PLE lookup on CPU while GPU executes 5L DFlash2 draft!
-                ple_cpu.get_ctx(ple_p1_ov, ple_p2_ov);
-                ple_cpu.lookup_bf16(&anchor, 1, h_ple_emb_pin);
-                tok0_overlapped = true;
-                if (need_sample) {
-                    int n_draft = want_T - 1;
-                    CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)n_draft * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                if (!need_sample && partial_ngram_L >= 2 && env_df_t == 0) {
+                    // Wave 15A (Lever 4A): Fused Suffix/N-gram (L tokens) + DFlash2 extension in ONE verify pass!
+                    int L = partial_ngram_L;
+                    int want_T = (env_chain_t >= 12 && max_T_allowed >= 12 && L >= 4 && rem_new >= 10) ? 12 : 8;
+                    int need_df = want_T - 1 - L; // 1..7 tokens needed from DFlash2
+                    int64_t anchor_ext = draft[L];
+                    embed_cpu.lookup_bf16(&anchor_ext, 1, dflash.h_anchor_emb_pin);
+                    *dflash.h_anchor_tok_pin = anchor_ext;
+                    *dflash.h_ctx_len_pin = cache.seen_tokens;
+                    *dflash.h_pos_off_pin = L;
+                    cudaGraphExec_t dg = (need_df <= 3) ? graph_df_draft_t4 : ((need_df <= 4) ? graph_df_draft_n4 : graph_df_draft);
+                    CUDA_CHECK(cudaGraphLaunch(dg, stream));
+                    // Overlap CPU embed + PLE lookup for draft[0..L] while GPU runs DFlash2 extension!
+                    ple_cpu.get_ctx(ple_p1_ov, ple_p2_ov);
+                    ple_cpu.lookup_bf16_overlapped(draft, L + 1, h_ple_emb_pin, [&]() {
+                        embed_cpu.lookup_bf16(draft, L + 1, h_x_emb_pin);
+                    });
+                    emb_done_cnt = L + 1;
                     CUDA_CHECK(cudaStreamSynchronize(stream));
-                    draft[0] = cur_tok;
-                    auto draft_counts = token_counts;
-                    for (int k = 0; k < n_draft; ++k) {
-                        build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k]);
-                        int dk = sample_from_dist(draft_dists[k], rng);
-                        draft[k + 1] = dk;
-                        draft_counts[dk]++;
-                    }
-                    draft_has_q = true;
+                    commit_pending = false;
+                    for (int k = 1; k <= need_df; ++k) draft[L + k] = dflash.h_out_block_pin[k];
                     T = want_T;
+                    st.dflash_steps++;
                 } else {
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    for (int k = 0; k < want_T; ++k) draft[k] = dflash.h_out_block_pin[k];
-                    T = want_T;
+                    int want_T = 8;
+                    if (env_df_t == 4 || env_df_t == 8 || env_df_t == 12 || env_df_t == 16) {
+                        want_T = env_df_t;
+                    } else if (need_sample) {
+                        want_T = (step_dec.verify_width >= 8 && max_T_allowed >= 8) ? 8 : 4;
+                    } else {
+                        want_T = step_dec.verify_width;
+                        // Confidence-gate 2-hop chained DFlash2 (T=12 or T=16): require high streak or high acceptance EMA!
+                        if (want_T >= 12) {
+                            bool conf_ok = (prev_df_acc >= 6) || (cost_model.p_accept_ema >= 0.85f);
+                            if (!conf_ok || rem_new < 10 || env_chain_t == 8) want_T = 8;
+                            else if (want_T >= 16 && (max_T_allowed < 16 || rem_new < 14 || env_chain_t == 12)) want_T = 12;
+                        }
+                    }
+                    if (want_T > max_T_allowed) want_T = (max_T_allowed >= 8) ? 8 : 4;
+
+                    int64_t anchor = cur_tok;
+                    embed_cpu.lookup_bf16(&anchor, 1, h_x_emb_pin);
+                    std::memcpy(dflash.h_anchor_emb_pin, h_x_emb_pin, (size_t)H * 2);
+                    *dflash.h_anchor_tok_pin = anchor;
+                    *dflash.h_ctx_len_pin = cache.seen_tokens;
+                    *dflash.h_pos_off_pin = 0;
+
+                    if (need_sample) {
+                        int n_draft = want_T - 1;
+                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_emb, dflash.h_anchor_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_tok, dflash.h_anchor_tok_pin, 8, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_ctx_len, dflash.h_ctx_len_pin, 4, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_pos_off, dflash.h_pos_off_pin, 4, cudaMemcpyHostToDevice, stream));
+                        dflash.run_transformer(dflash.d_ctx_len, 0, stream, dflash.d_pos_off, 0);
+                        run_lm_head_scatter_tc(dflash.d_xn + H, d_logits, nullptr, n_draft);
+                        CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)n_draft * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        ple_cpu.get_ctx(ple_p1_ov, ple_p2_ov);
+                        ple_cpu.lookup_bf16(&anchor, 1, h_ple_emb_pin);
+                        emb_done_cnt = 1;
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        commit_pending = false;
+                        draft[0] = cur_tok;
+                        auto draft_counts = token_counts;
+                        for (int k = 0; k < n_draft; ++k) {
+                            build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k]);
+                            int dk = sample_from_dist(draft_dists[k], rng);
+                            draft[k + 1] = dk;
+                            draft_counts[dk]++;
+                        }
+                        draft_has_q = true;
+                        T = want_T;
+                    } else if (want_T <= 8) {
+                        CUDA_CHECK(cudaGraphLaunch((want_T == 4) ? graph_df_draft_t4 : graph_df_draft, stream));
+                        ple_cpu.get_ctx(ple_p1_ov, ple_p2_ov);
+                        ple_cpu.lookup_bf16(&anchor, 1, h_ple_emb_pin);
+                        emb_done_cnt = 1;
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        commit_pending = false;
+                        for (int k = 0; k < want_T; ++k) draft[k] = dflash.h_out_block_pin[k];
+                        T = want_T;
+                    } else {
+                        // Wave 15A (Lever 4B): 2-Hop Chained DFlash2 (T=12 or T=16) with CPU embed/PLE overlap during Hop 2!
+                        CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                        ple_cpu.get_ctx(ple_p1_ov, ple_p2_ov);
+                        ple_cpu.lookup_bf16(&anchor, 1, h_ple_emb_pin);
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        commit_pending = false;
+                        for (int k = 0; k < 8; ++k) draft[k] = dflash.h_out_block_pin[k];
+
+                        // Hop 2 anchored at draft[7] with exact RoPE pos_offset = 7
+                        int64_t anchor2 = draft[7];
+                        embed_cpu.lookup_bf16(&anchor2, 1, dflash.h_anchor_emb_pin);
+                        *dflash.h_anchor_tok_pin = anchor2;
+                        *dflash.h_ctx_len_pin = cache.seen_tokens;
+                        *dflash.h_pos_off_pin = 7;
+                        CUDA_CHECK(cudaGraphLaunch((want_T == 12) ? graph_df_draft_n4 : graph_df_draft, stream));
+                        // Overlap CPU embed + PLE lookup for draft[1..7] while GPU executes Hop 2!
+                        ple_cpu.lookup_bf16_overlapped(draft + 1, 7, h_ple_emb_pin + H, [&]() {
+                            embed_cpu.lookup_bf16(draft + 1, 7, h_x_emb_pin + H);
+                        });
+                        emb_done_cnt = 8;
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        if (want_T == 12) {
+                            for (int k = 1; k <= 4; ++k) draft[7 + k] = dflash.h_out_block_pin[k];
+                        } else {
+                            for (int k = 1; k <= 7; ++k) draft[7 + k] = dflash.h_out_block_pin[k];
+                            draft[15] = draft[14];
+                        }
+                        T = want_T;
+                    }
+                    st.dflash_steps++;
                 }
-                st.dflash_steps++;
             } else if (used_lookup && T > 0) {
                 st.lookup_hits++;
             } else {
+                if (commit_pending) { CUDA_CHECK(cudaStreamSynchronize(stream)); commit_pending = false; }
                 T = 0;
                 used_lookup = false;
                 auto tar0 = std::chrono::steady_clock::now();
@@ -3611,6 +3823,7 @@ public:
                 double ar_step_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count() * 1000.0;
                 cost_model.observe_ar((float)ar_step_ms);
                 lookup_streak = 0;
+                prev_df_acc = 0;
                 out.push_back(nt);
                 hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
                 token_counts[nt]++;
@@ -3626,15 +3839,16 @@ public:
             double step_draft_ms = std::chrono::duration<double>(td1 - td0).count() * 1000.0;
             st.draft_ms += step_draft_ms;
 
-            // 2. Embed + PLE lookup for T draft tokens (save PLE ctx for exact rollback!)
+            // 2. Embed + PLE lookup for remaining draft tokens (save PLE ctx for exact rollback!)
             auto te0 = std::chrono::steady_clock::now();
             int64_t ple_p1 = 0, ple_p2 = 0;
-            if (tok0_overlapped) {
+            if (emb_done_cnt > 0) {
                 ple_p1 = ple_p1_ov;
                 ple_p2 = ple_p2_ov;
-                if (T > 1) {
-                    ple_cpu.lookup_bf16_overlapped(draft + 1, T - 1, h_ple_emb_pin + H, [&]() {
-                        embed_cpu.lookup_bf16(draft + 1, T - 1, h_x_emb_pin + H);
+                if (T > emb_done_cnt) {
+                    int rem_e = T - emb_done_cnt;
+                    ple_cpu.lookup_bf16_overlapped(draft + emb_done_cnt, rem_e, h_ple_emb_pin + (size_t)emb_done_cnt * H, [&]() {
+                        embed_cpu.lookup_bf16(draft + emb_done_cnt, rem_e, h_x_emb_pin + (size_t)emb_done_cnt * H);
                     });
                 }
             } else {
@@ -3643,26 +3857,30 @@ public:
                     embed_cpu.lookup_bf16(draft, T, h_x_emb_pin);
                 });
             }
+            if (commit_pending) { CUDA_CHECK(cudaStreamSynchronize(stream)); commit_pending = false; }
             for (int t = 0; t < T; ++t) h_pos_pin[t] = cache.seen_tokens + t;
             auto te1 = std::chrono::steady_clock::now();
             double step_emb_ms = std::chrono::duration<double>(te1 - te0).count() * 1000.0;
             st.emb_ms += step_emb_ms;
 
-            // 3. CUDA-Graphed Batched Verify
+            // 3. CUDA-Graphed Batched Verify (greedy skips d_logits scatter; sampled uses need_logits=true)
             auto tv0 = std::chrono::steady_clock::now();
             static bool prof_ver_env = (std::getenv("ZAKO_PROF_VER") != nullptr);
-            if (prof_ver_env && (T == 4 || T == 8 || T == 64 || T == 128)) {
+            if (need_sample) {
                 CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
-                run_body(T, 0, d_pos_t1, true, true, true);
+                run_body(T, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
+                CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            } else if (prof_ver_env && (T == 4 || T == 8 || T == 12 || T == 16 || T == 64 || T == 128)) {
+                CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
+                run_body(T, 0, d_pos_t1, true, true, true, /*need_logits=*/false);
                 CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)T * 4, cudaMemcpyDeviceToHost, stream));
             } else {
-                cudaGraphExec_t vg = (T == 128) ? graph_ver_t128 : (T == 64) ? graph_ver_t64 : (T == 32) ? graph_ver_t32 : (T == 16) ? graph_ver_t16 : (T == 4) ? graph_ver_t4 : graph_ver_t8;
+                cudaGraphExec_t vg = (T == 128) ? graph_ver_t128 : (T == 64) ? graph_ver_t64 : (T == 32) ? graph_ver_t32 : (T == 16) ? graph_ver_t16 : (T == 12) ? graph_ver_t12 : (T == 4) ? graph_ver_t4 : graph_ver_t8;
                 CUDA_CHECK(cudaGraphLaunch(vg, stream));
-            }
-            if (need_sample) {
-                CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
             auto tv1 = std::chrono::steady_clock::now();
@@ -3736,8 +3954,8 @@ public:
                 CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, 4, cudaMemcpyHostToDevice, stream));
                 commit_verify_body(n_acc, d_pos_t1);
             }
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            if (dump_dflash_fp) dump_dflash_tokens(draft, n_acc, 0);
+            if (dump_dflash_fp) { CUDA_CHECK(cudaStreamSynchronize(stream)); dump_dflash_tokens(draft, n_acc, 0); }
+            else { commit_pending = true; }
             if (used_lookup && n_acc >= T) lookup_streak++;
             else lookup_streak = 0;
             cache.seen_tokens += n_acc;
@@ -3767,8 +3985,10 @@ public:
             }
             if (used_lookup) {
                 cost_model.observe_lookup(T, n_acc, (float)step_ms);
+                prev_df_acc = std::max(prev_df_acc, n_acc);
             } else {
                 cost_model.observe_dflash(T, n_acc, (float)step_ms, live_miss);
+                prev_df_acc = n_acc;
             }
 
             // 6. Emit accepted draft[1..n_acc-1] + bonus/corrected next_tok
@@ -3808,6 +4028,7 @@ public:
                 }
             }
         }
+        if (commit_pending) { CUDA_CHECK(cudaStreamSynchronize(stream)); commit_pending = false; }
         if (dump_dflash_fp) dump_dflash_seq_end(cur_tok);
         if (prompt_ids.size() <= 4096) {
             int si = need_sample ? 1 : 0;
@@ -3815,12 +4036,16 @@ public:
                 hw_ar_ms[si] = cost_model.ar_ms;
                 hw_df4_ms[si] = cost_model.df_ms[0];
                 hw_df8_ms[si] = cost_model.df_ms[1];
+                if (cost_model.num_widths >= 3) hw_df12_ms[si] = cost_model.df_ms[2];
+                if (cost_model.num_widths >= 4) hw_df16_ms[si] = cost_model.df_ms[3];
                 hw_lkp_base_ms[si] = cost_model.lookup_ms_base;
                 hw_lat_init[si] = true;
             } else {
                 if (cost_model.ar_steps_total > 0) hw_ar_ms[si] = 0.65f * hw_ar_ms[si] + 0.35f * cost_model.ar_ms;
                 if (cost_model.df_width_obs[0] > 0) hw_df4_ms[si] = 0.65f * hw_df4_ms[si] + 0.35f * cost_model.df_ms[0];
                 if (cost_model.df_width_obs[1] > 0) hw_df8_ms[si] = 0.65f * hw_df8_ms[si] + 0.35f * cost_model.df_ms[1];
+                if (cost_model.num_widths >= 3 && cost_model.df_width_obs[2] > 0) hw_df12_ms[si] = 0.65f * hw_df12_ms[si] + 0.35f * cost_model.df_ms[2];
+                if (cost_model.num_widths >= 4 && cost_model.df_width_obs[3] > 0) hw_df16_ms[si] = 0.65f * hw_df16_ms[si] + 0.35f * cost_model.df_ms[3];
                 if (cost_model.lookup_steps_total > 0) hw_lkp_base_ms[si] = 0.65f * hw_lkp_base_ms[si] + 0.35f * cost_model.lookup_ms_base;
             }
         }
