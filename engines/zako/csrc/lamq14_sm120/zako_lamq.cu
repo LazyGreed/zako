@@ -462,7 +462,7 @@ public:
     float exp_ewma[40][256] = {};
     bool ewma_initialized = false;
 
-    // P1: Bounded cross-request prefix cache (0 VRAM, <= 512 MiB Host RAM)
+    // P1: Bounded cross-request two-tier prefix cache (0 VRAM, <= 1024 MiB Host RAM)
     struct PrefixCache {
         bool valid = false;
         int prefix_len = 0;
@@ -2677,11 +2677,15 @@ public:
         return sample_from_dist(dist, rng);
     }
 
+    bool prefix_cache_fits(int plen) const {
+        if (plen < 64 || plen > cache.max_seq) return false;
+        // Strict <= 1024 MiB host RAM budget (GDN ~62 MiB + DFlash ~10 MiB + KV/QSA ~11.5 KiB/tok -> up to ~86K tokens)
+        size_t est_bytes = (size_t)72 * 1024 * 1024 + (size_t)plen * 11520;
+        return est_bytes <= (size_t)1024 * 1024 * 1024;
+    }
+
     void save_prefix_snapshot(const int64_t* toks, int plen) {
-        if (!prefix_cache_enabled || plen < 64 || plen > cache.kv_vram_cap) return;
-        // Strict <= 512 MiB host RAM budget (GDN ~62 MiB + KV ~10.5 KiB/tok + DFlash ~10 MiB)
-        size_t est_bytes = (size_t)65 * 1024 * 1024 + (size_t)plen * 11000;
-        if (est_bytes > (size_t)512 * 1024 * 1024) return;
+        if (!prefix_cache_enabled || !prefix_cache_fits(plen)) return;
         CUDA_CHECK(cudaStreamSynchronize(stream));
         prefix_cache.valid = false;
         prefix_cache.prefix_len = plen;
@@ -2701,6 +2705,8 @@ public:
             CUDA_CHECK(cudaMemcpy(prefix_cache.gdn_rec[g].data(), cache.gdn_rec[g], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
         }
         int n_grp = (plen + 3) / 4;
+        int vram_len = std::min(plen, cache.kv_vram_cap);
+        int uva_len  = std::max(0, plen - cache.kv_vram_cap);
         for (int f = 0; f < 10; ++f) {
             prefix_cache.k_q8[f].resize((size_t)2 * plen * 256);
             prefix_cache.v_q8[f].resize((size_t)2 * plen * 256);
@@ -2709,14 +2715,26 @@ public:
             prefix_cache.qsa_k_raw[f].resize(128 * 128);
             prefix_cache.qsa_k_cmp[f].resize((size_t)n_grp * 128);
             for (int h = 0; h < 2; ++h) {
-                CUDA_CHECK(cudaMemcpy(prefix_cache.k_q8[f].data() + (size_t)h * plen * 256,
-                    cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)plen * 256, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(prefix_cache.v_q8[f].data() + (size_t)h * plen * 256,
-                    cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)plen * 256, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(prefix_cache.k_sc[f].data() + (size_t)h * plen * 8,
-                    cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(prefix_cache.v_sc[f].data() + (size_t)h * plen * 8,
-                    cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                if (vram_len > 0) {
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.k_q8[f].data() + (size_t)h * plen * 256,
+                        cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)vram_len * 256, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.v_q8[f].data() + (size_t)h * plen * 256,
+                        cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)vram_len * 256, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.k_sc[f].data() + (size_t)h * plen * 8,
+                        cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.v_sc[f].data() + (size_t)h * plen * 8,
+                        cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                }
+                if (uva_len > 0) {
+                    std::memcpy(prefix_cache.k_q8[f].data() + ((size_t)h * plen + vram_len) * 256,
+                        cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256, (size_t)uva_len * 256);
+                    std::memcpy(prefix_cache.v_q8[f].data() + ((size_t)h * plen + vram_len) * 256,
+                        cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256, (size_t)uva_len * 256);
+                    std::memcpy(prefix_cache.k_sc[f].data() + ((size_t)h * plen + vram_len) * 8,
+                        cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8, (size_t)uva_len * 8 * sizeof(__half));
+                    std::memcpy(prefix_cache.v_sc[f].data() + ((size_t)h * plen + vram_len) * 8,
+                        cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8, (size_t)uva_len * 8 * sizeof(__half));
+                }
             }
             CUDA_CHECK(cudaMemcpy(prefix_cache.qsa_k_raw[f].data(), cache.qsa_k_raw[f], 128 * 128 * 2, cudaMemcpyDeviceToHost));
             if (n_grp > 0) {
@@ -2739,6 +2757,9 @@ public:
 
     void restore_prefix_snapshot() {
         int plen = prefix_cache.prefix_len;
+        int vram_len = std::min(plen, cache.kv_vram_cap);
+        int uva_len  = std::max(0, plen - cache.kv_vram_cap);
+        if (uva_len > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
         ple_cpu.set_ctx(prefix_cache.ple_p1, prefix_cache.ple_p2);
         CUDA_CHECK(cudaMemcpyAsync(cache.ple_conv, prefix_cache.ple_conv.data(), 9 * CH * 2, cudaMemcpyHostToDevice, stream));
         for (int g = 0; g < 40; ++g) {
@@ -2749,14 +2770,26 @@ public:
         int n_grp = (plen + 3) / 4;
         for (int f = 0; f < 10; ++f) {
             for (int h = 0; h < 2; ++h) {
-                CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
-                    prefix_cache.k_q8[f].data() + (size_t)h * plen * 256, (size_t)plen * 256, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
-                    prefix_cache.v_q8[f].data() + (size_t)h * plen * 256, (size_t)plen * 256, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
-                    prefix_cache.k_sc[f].data() + (size_t)h * plen * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
-                    prefix_cache.v_sc[f].data() + (size_t)h * plen * 8, (size_t)plen * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                if (vram_len > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
+                        prefix_cache.k_q8[f].data() + (size_t)h * plen * 256, (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
+                        prefix_cache.v_q8[f].data() + (size_t)h * plen * 256, (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                        prefix_cache.k_sc[f].data() + (size_t)h * plen * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                        prefix_cache.v_sc[f].data() + (size_t)h * plen * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                }
+                if (uva_len > 0) {
+                    std::memcpy(cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256,
+                        prefix_cache.k_q8[f].data() + ((size_t)h * plen + vram_len) * 256, (size_t)uva_len * 256);
+                    std::memcpy(cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256,
+                        prefix_cache.v_q8[f].data() + ((size_t)h * plen + vram_len) * 256, (size_t)uva_len * 256);
+                    std::memcpy(cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
+                        prefix_cache.k_sc[f].data() + ((size_t)h * plen + vram_len) * 8, (size_t)uva_len * 8 * sizeof(__half));
+                    std::memcpy(cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
+                        prefix_cache.v_sc[f].data() + ((size_t)h * plen + vram_len) * 8, (size_t)uva_len * 8 * sizeof(__half));
+                }
             }
             CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_raw[f], prefix_cache.qsa_k_raw[f].data(), 128 * 128 * 2, cudaMemcpyHostToDevice, stream));
             if (n_grp > 0) {
@@ -2801,10 +2834,12 @@ public:
         }
         CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
 
-        bool want_snapshot = prefix_cache_enabled && !cache_hit && (total - 1 >= 64) && (total - 1 <= cache.kv_vram_cap);
-        int snap_boundary = want_snapshot ? (total - 1) : total;
+        bool want_snapshot = prefix_cache_enabled && prefix_cache_fits(total - 1) && (!cache_hit || (total - 1 - prefix_cache.prefix_len) >= 2048);
+        int snap_boundary = want_snapshot
+            ? ((total - 1 >= MAX_CHUNK) ? (((total - 1) / MAX_CHUNK) * MAX_CHUNK) : (total - 1))
+            : total;
         if (dump_dflash_fp) dump_dflash_seq_start();
-        int df_win_start = dump_dflash_fp ? 0 : std::max(0, total - DF_SLIDING_WIN);
+        int df_win_start = dump_dflash_fp ? 0 : ((std::max(0, total - DF_SLIDING_WIN) / MAX_CHUNK) * MAX_CHUNK);
 
         // Wave 10: Double-buffered async CPU embed/PLE thread overlapping 100% with GPU run_body
         std::vector<std::pair<int,int>> chunks;
@@ -2894,7 +2929,7 @@ public:
         CUDA_CHECK(cudaStreamSynchronize(stream));
         double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf_all0).count();
         if (h2d_ev[0]) { cudaEventDestroy(h2d_ev[0]); cudaEventDestroy(h2d_ev[1]); }
-        if (total >= 256) fprintf(stderr, "[PREFILL %d] cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n", total, pf_cpu_s, pf_wall_s, (double)total / std::max(1e-6, pf_wall_s));
+        if (total >= 256) fprintf(stderr, "[PREFILL %d] cache_hit=%d start=%d cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n", total, (int)cache_hit, start_off, pf_cpu_s, pf_wall_s, (double)total / std::max(1e-6, pf_wall_s));
         return sample_next_token(sp, token_counts, rng);
     }
 
@@ -3233,29 +3268,40 @@ public:
         bool need_sample = !sp.is_greedy_unpenalized();
         int64_t draft[MAX_VERIFY_T];
         int lookup_streak = 0;
-        bool adapted_once = false;
-        int last_adapt_emitted = 0;
+        int ar_probe_fail_streak = 0;
         bw_contract::AdaptiveSpecCostModel cost_model;
         cost_model.init_for_profile(bw_contract::HardwareProfile::rtx5070ti_16gb(), /*is_lamq=*/true, /*sampled=*/need_sample);
         {
             int si = need_sample ? 1 : 0;
             double vram_frac = (double)total_experts_vram / std::max(1, total_experts_vram + total_experts_uva);
             float uva_excess = (float)std::max(0.0, 0.95 - vram_frac);
-            // Context-length adjustment for FA/KV scan latency so long-context prompts don't inherit optimistic short-context AR priors.
+            // Context-length adjustment for FA/KV scan latency (including >16K UVA KV spill).
             float ctx_ar_add = std::min(7.0f, (float)std::max(0, cache.seen_tokens - 2048) * 0.00011f);
+            float kv_uva_add = (cache.seen_tokens > cache.kv_vram_cap)
+                ? std::min(8.0f, (float)(cache.seen_tokens - cache.kv_vram_cap) * 0.00018f) : 0.0f;
             if (hw_lat_init[si]) {
-                cost_model.ar_ms = hw_ar_ms[si] + ctx_ar_add;
-                cost_model.df_ms[1] = hw_df8_ms[si] + ctx_ar_add;
-                cost_model.df_ms[0] = std::max(hw_df4_ms[si] + ctx_ar_add, cost_model.df_ms[1] * 0.84f);
-                cost_model.lookup_ms_base = hw_lkp_base_ms[si] + ctx_ar_add;
+                cost_model.ar_ms = hw_ar_ms[si] + ctx_ar_add + 0.5f * kv_uva_add;
+                cost_model.df_ms[1] = hw_df8_ms[si] + ctx_ar_add + kv_uva_add;
+                cost_model.df_ms[0] = std::max(hw_df4_ms[si] + ctx_ar_add + 0.7f * kv_uva_add, cost_model.df_ms[1] * 0.84f);
+                cost_model.lookup_ms_base = hw_lkp_base_ms[si] + ctx_ar_add + kv_uva_add;
+            } else if (need_sample) {
+                // Sampled decode uses CUDA-Graph AR (~12-13ms); do not inflate ar_ms prior or low-accept spec will never cut off.
+                cost_model.ar_ms = 12.5f + ctx_ar_add + 0.5f * kv_uva_add;
+                cost_model.df_ms[1] = cost_model.df_ms[1] + ctx_ar_add + kv_uva_add;
+                cost_model.df_ms[0] = std::max(cost_model.df_ms[0] + ctx_ar_add + 0.7f * kv_uva_add, cost_model.df_ms[1] * 0.84f);
             } else if (uva_excess > 0.05f) {
                 cost_model.ar_ms = cost_model.ar_ms * (1.0f + 0.70f * uva_excess) + ctx_ar_add;
                 cost_model.df_ms[1] = cost_model.df_ms[1] * (1.0f + 1.10f * uva_excess) + ctx_ar_add;
                 cost_model.df_ms[0] = std::max(cost_model.df_ms[0] * (1.0f + 1.50f * uva_excess) + ctx_ar_add, cost_model.df_ms[1] * 0.84f);
             }
-            // Prevent transient UVA/WSL jitter spikes from triggering 8-step NOSPEC_AR fallback on high-accept workloads.
-            cost_model.ar_hysteresis = 1.00f;
-            cost_model.ar_probe_interval = 6;
+            if (need_sample) {
+                cost_model.ar_hysteresis = 1.03f;
+                cost_model.ar_probe_interval = 16;
+            } else {
+                // Prevent transient UVA/WSL jitter spikes from triggering 8-step NOSPEC_AR fallback on high-accept greedy workloads.
+                cost_model.ar_hysteresis = 1.00f;
+                cost_model.ar_probe_interval = 6;
+            }
             float est_miss = std::max(0.08f, (float)(1.0 - vram_frac) * 0.50f);
             cost_model.expert_miss_rate_ema = est_miss;
             cost_model.base_miss_rate = est_miss;
@@ -3267,13 +3313,37 @@ public:
         p_dist.reserve(256);
         resid.reserve(256);
 
+        if (need_sample && (int)out.size() < n_gen && cache.seen_tokens < cache.max_seq && !is_stop(cur_tok) && (n_gen - (int)out.size()) >= 8) {
+            auto tar0 = std::chrono::steady_clock::now();
+            int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
+            if (nt >= 0) {
+                if (dflash.enabled) {
+                    dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
+                    dflash.ctx_len = cache.seen_tokens;
+                    if (dump_dflash_fp) { int64_t ct = cur_tok; dump_dflash_tokens(&ct, 1, 0); }
+                }
+                double ar_step_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count() * 1000.0;
+                cost_model.ar_ms = std::max(1.0f, std::min(500.0f, (float)ar_step_ms));
+                cost_model.ar_steps_total = 1;
+                out.push_back(nt);
+                hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
+                token_counts[nt]++;
+                if (on_tokens) on_tokens(&nt, 1);
+                cur_tok = nt;
+                st.steps++;
+                st.total_emitted++;
+                st.ar_steps++;
+                st.ar_ms += ar_step_ms;
+            }
+        }
+
         while ((int)out.size() < n_gen && cache.seen_tokens < cache.max_seq) {
             if (is_stop(cur_tok)) break;
 
             int rem_ctx = cache.max_seq - cache.seen_tokens;
             int max_T_allowed = std::min(need_sample ? 8 : MAX_VERIFY_T, rem_ctx);
             if (max_T_allowed < 4) {
-                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
                 if (nt < 0) break;
                 out.push_back(nt);
                 hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
@@ -3322,7 +3392,7 @@ public:
                 T = 0;
                 used_lookup = false;
                 auto tar0 = std::chrono::steady_clock::now();
-                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
                 if (nt < 0) break;
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
@@ -3341,14 +3411,6 @@ public:
                 st.total_emitted++;
                 st.ar_steps++;
                 st.ar_ms += ar_step_ms;
-                if (!adapted_once && st.total_emitted >= 128) {
-                    adapted_once = true;
-                    adapt_hot_experts(16, 2, 0.50f, 1.15f);
-                    last_adapt_emitted = st.total_emitted;
-                } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 512) {
-                    adapt_hot_experts(16, 2, 0.50f, 1.15f);
-                    last_adapt_emitted = st.total_emitted;
-                }
                 continue;
             } else if (step_dec.action == bw_contract::SpecAction::DFLASH2 && use_dflash && max_T_allowed >= 4) {
                 T = 0;
@@ -3391,7 +3453,7 @@ public:
                 T = 0;
                 used_lookup = false;
                 auto tar0 = std::chrono::steady_clock::now();
-                int nt = decode_step(cur_tok, sp, token_counts, rng, !need_sample && graph_ready);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
                 if (nt < 0) break;
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
@@ -3563,13 +3625,19 @@ public:
             }
             if (on_tokens && n_emit > 0) on_tokens(emit_buf, n_emit);
 
-            if (!adapted_once && st.total_emitted >= 128) {
-                adapted_once = true;
-                adapt_hot_experts(16, 2, 0.50f, 1.15f);
-                last_adapt_emitted = st.total_emitted;
-            } else if (adapted_once && (st.total_emitted - last_adapt_emitted) >= 512) {
-                adapt_hot_experts(16, 2, 0.50f, 1.15f);
-                last_adapt_emitted = st.total_emitted;
+            if (need_sample && !used_lookup) {
+                float ar_tps = 1000.0f / std::max(1.0f, cost_model.ar_ms);
+                float best_df_tps = 0.0f;
+                for (int wi = 0; wi < cost_model.num_widths; ++wi) {
+                    best_df_tps = std::max(best_df_tps, cost_model.predict_dflash_tps(wi));
+                }
+                if (best_df_tps < ar_tps * cost_model.ar_hysteresis) {
+                    ar_probe_fail_streak++;
+                    cost_model.ar_probe_interval = std::min(64, 16 << std::min(2, ar_probe_fail_streak));
+                } else {
+                    ar_probe_fail_streak = 0;
+                    cost_model.ar_probe_interval = 16;
+                }
             }
         }
         if (dump_dflash_fp) dump_dflash_seq_end(cur_tok);
