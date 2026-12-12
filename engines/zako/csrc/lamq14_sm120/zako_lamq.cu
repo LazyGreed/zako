@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <unistd.h>
+#include <poll.h>
 
 #include "safetensors_mmap.hpp"
 #include "json_lite.hpp"
@@ -42,6 +43,53 @@
         exit(1); \
     } \
 } while (0)
+
+static constexpr int SAMPLE_CAND_CAP = 2048;
+
+__global__ void qwen4_filter_logits_kernel(
+    const float* __restrict__ logits,
+    int vocab,
+    float cut_delta,
+    float* __restrict__ out_vals,
+    int* __restrict__ out_ids,
+    int* __restrict__ out_cnt
+) {
+    int row = blockIdx.x;
+    const float* row_l = logits + (size_t)row * vocab;
+    int tid = threadIdx.x;
+    float local_max = -1e30f;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        float v = row_l[i];
+        if (v > local_max) local_max = v;
+    }
+    __shared__ float s_max[256];
+    s_max[tid] = local_max;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && s_max[tid + s] > s_max[tid]) s_max[tid] = s_max[tid + s];
+        __syncthreads();
+    }
+    float cut = s_max[0] - cut_delta;
+    __shared__ int s_cnt;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+    float* dst_v = out_vals + (size_t)row * SAMPLE_CAND_CAP;
+    int* dst_i = out_ids + (size_t)row * SAMPLE_CAND_CAP;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        float v = row_l[i];
+        if (v >= cut) {
+            int pos = atomicAdd(&s_cnt, 1);
+            if (pos < SAMPLE_CAND_CAP) {
+                dst_v[pos] = v;
+                dst_i[pos] = i;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        out_cnt[row] = (s_cnt <= SAMPLE_CAND_CAP) ? s_cnt : -1;
+    }
+}
 
 #define CUBLAS_CHECK(call) do { \
     cublasStatus_t st = (call); \
@@ -426,6 +474,12 @@ public:
     int* h_out_tok_pin = nullptr;
     float* h_logits_pin = nullptr;
     float* h_logits_spec_pin = nullptr; // [16 * VOCAB] for distribution-preserving speculative sampling
+    float* d_scand_v = nullptr;         // [MAX_VERIFY_T, SAMPLE_CAND_CAP] GPU filtered logits
+    int*   d_scand_i = nullptr;         // [MAX_VERIFY_T, SAMPLE_CAND_CAP] GPU filtered token IDs
+    int*   d_scand_cnt = nullptr;       // [MAX_VERIFY_T] candidate counts (-1 on overflow)
+    float* h_scand_v_pin = nullptr;
+    int*   h_scand_i_pin = nullptr;
+    int*   h_scand_cnt_pin = nullptr;
 
     // CUDA Graph for T=1 decode
     cudaGraph_t decode_graph = nullptr;
@@ -457,6 +511,9 @@ public:
     cudaGraphExec_t graph_df_draft = nullptr;
     cudaGraphExec_t graph_df_draft_t4 = nullptr;
     cudaGraphExec_t graph_df_draft_n4 = nullptr;
+    cudaGraphExec_t graph_ver_t4_logits = nullptr;
+    cudaGraphExec_t graph_ver_t8_logits = nullptr;
+    bool spec_sample_graphs_ready = false;
     cudaGraphExec_t graph_commit[MAX_COMMIT_GRAPH] = {};
 
     // P1: Predictive MoE residency profile (40 layers x 256 experts activation frequencies)
@@ -920,6 +977,9 @@ public:
         d_lm_tmp     = (float*)gpu_alloc_zero((size_t)120000 * 4);
         d_arg_v      = (float*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 256 * 4);
         d_arg_i      = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 256 * 4);
+        d_scand_v    = (float*)gpu_alloc_zero((size_t)MAX_VERIFY_T * SAMPLE_CAND_CAP * 4);
+        d_scand_i    = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * SAMPLE_CAND_CAP * 4);
+        d_scand_cnt  = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 4);
         d_out_tok    = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 4);
         d_pos_t1     = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 4);
         d_exp_counts = (uint32_t*)gpu_alloc_zero(40 * 256 * 4);
@@ -950,6 +1010,9 @@ public:
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_pos_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault, AllocCat::HOST_MISC));
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_out_tok_pin, (size_t)MAX_VERIFY_T * 4, cudaHostAllocDefault, AllocCat::HOST_MISC));
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_logits_pin, (size_t)VOCAB * sizeof(float), cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_scand_v_pin, (size_t)MAX_VERIFY_T * SAMPLE_CAND_CAP * sizeof(float), cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_scand_i_pin, (size_t)MAX_VERIFY_T * SAMPLE_CAND_CAP * sizeof(int), cudaHostAllocDefault, AllocCat::HOST_MISC));
+        CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_scand_cnt_pin, (size_t)MAX_VERIFY_T * sizeof(int), cudaHostAllocDefault, AllocCat::HOST_MISC));
         if (spec_enabled) {
             CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_logits_spec_pin, (size_t)16 * VOCAB * sizeof(float), cudaHostAllocDefault, AllocCat::HOST_MISC));
         }
@@ -2761,9 +2824,12 @@ public:
         uint64_t seed = 42;
         bool stop_on_eos = false;
 
+        bool has_penalties() const {
+            return (presence_penalty != 0.0f) || (frequency_penalty != 0.0f) ||
+                   (std::fabs(repetition_penalty - 1.0f) > 1e-6f);
+        }
         bool is_greedy_unpenalized() const {
-            return (temperature <= 1e-6f) && (presence_penalty == 0.0f) &&
-                   (frequency_penalty == 0.0f) && (std::fabs(repetition_penalty - 1.0f) <= 1e-6f);
+            return (temperature <= 1e-6f) && !has_penalties();
         }
     };
 
@@ -2854,6 +2920,87 @@ public:
         }
     }
 
+
+    static void build_target_dist_from_cands(
+        const float* vals,
+        const int* ids,
+        int cnt,
+        const SamplingParams& sp,
+        std::vector<CandProb>& out_dist
+    ) {
+        out_dist.clear();
+        struct Cand { float v; int id; };
+        std::vector<Cand> cands;
+        cands.reserve((size_t)std::max(1, cnt));
+        for (int i = 0; i < cnt; ++i) cands.push_back({vals[i], ids[i]});
+        int k = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : 256;
+        if ((int)cands.size() > k) {
+            std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
+                             [](const Cand& a, const Cand& b){ return a.v > b.v; });
+            cands.resize(k);
+        } else if (cands.empty()) {
+            cands.push_back({0.0f, 0});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b){ return a.v > b.v; });
+        float inv_t = 1.0f / sp.temperature;
+        float max_v = cands[0].v;
+        std::vector<double> probs(cands.size());
+        double sum_p = 0.0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            probs[i] = std::exp((double)(cands[i].v - max_v) * inv_t);
+            sum_p += probs[i];
+        }
+        for (double& x : probs) x /= sum_p;
+        size_t keep = cands.size();
+        if (sp.min_p > 0.0f) {
+            double thresh = (double)sp.min_p * probs[0];
+            keep = 1;
+            while (keep < cands.size() && probs[keep] >= thresh) ++keep;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            size_t np = 0;
+            for (; np < keep; ++np) {
+                cum += probs[np];
+                if (cum >= (double)sp.top_p) { ++np; break; }
+            }
+            keep = std::max<size_t>(1, np);
+        }
+        double total = 0.0;
+        for (size_t i = 0; i < keep; ++i) total += probs[i];
+        out_dist.reserve(keep);
+        for (size_t i = 0; i < keep; ++i) {
+            out_dist.push_back({cands[i].id, probs[i] / total});
+        }
+    }
+
+    void launch_filter_logits_gpu(int n_rows, float temperature) {
+        qwen4_filter_logits_kernel<<<n_rows, 256, 0, stream>>>(
+            d_logits, VOCAB, 20.0f * temperature, d_scand_v, d_scand_i, d_scand_cnt);
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_cnt_pin, d_scand_cnt, (size_t)n_rows * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, (size_t)n_rows * SAMPLE_CAND_CAP * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, (size_t)n_rows * SAMPLE_CAND_CAP * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    }
+
+    void build_dist_from_gpu_row(
+        int row,
+        const SamplingParams& sp,
+        const std::unordered_map<int, int>& token_counts,
+        std::vector<CandProb>& out_dist
+    ) {
+        int cnt = h_scand_cnt_pin[row];
+        if (cnt > 0 && cnt <= SAMPLE_CAND_CAP) {
+            build_target_dist_from_cands(
+                h_scand_v_pin + (size_t)row * SAMPLE_CAND_CAP,
+                h_scand_i_pin + (size_t)row * SAMPLE_CAND_CAP,
+                cnt, sp, out_dist);
+            return;
+        }
+        // Exact overflow fallback: copy only this single row D2H
+        CUDA_CHECK(cudaMemcpy(h_logits_pin, d_logits + (size_t)row * VOCAB, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
+        build_target_dist(h_logits_pin, sp, token_counts, out_dist);
+    }
+
     static int sample_from_dist(const std::vector<CandProb>& dist, std::mt19937_64& rng) {
         double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
         double acc = 0.0;
@@ -2877,10 +3024,16 @@ public:
             CUDA_CHECK(cudaStreamSynchronize(stream));
             return *h_out_tok_pin;
         }
-        CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
         std::vector<CandProb> dist;
-        build_target_dist(h_logits_pin, sp, token_counts, dist);
+        if (!sp.has_penalties() && sp.temperature > 1e-6f) {
+            launch_filter_logits_gpu(1, sp.temperature);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            build_dist_from_gpu_row(0, sp, token_counts, dist);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            build_target_dist(h_logits_pin, sp, token_counts, dist);
+        }
         return sample_from_dist(dist, rng);
     }
 
@@ -3169,6 +3322,7 @@ public:
 
         int out_tok;
         bool need_sample = !sp.is_greedy_unpenalized();
+        if (need_sample && !spec_sample_graphs_ready) capture_spec_sample_graphs();
         if (use_graph) {
             if (!graph_ready) capture_decode_graph();
             CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
@@ -3355,6 +3509,35 @@ public:
                 dflash.enabled ? ", DFlash2 draft" : "", MAX_COMMIT_GRAPH);
     }
 
+    void capture_spec_sample_graphs() {
+        if (spec_sample_graphs_ready) return;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto cap = [&](auto fn) -> cudaGraphExec_t {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            fn();
+            CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+            return ex;
+        };
+        graph_ver_t4_logits = cap([&]() {
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)4 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)4 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)4 * 4, cudaMemcpyHostToDevice, stream));
+            run_body(4, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
+        });
+        graph_ver_t8_logits = cap([&]() {
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)8 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)8 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)8 * 4, cudaMemcpyHostToDevice, stream));
+            run_body(8, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
+        });
+        spec_sample_graphs_ready = true;
+        fprintf(stderr, "[zako-lamq] Captured Sampled CUDA Graphs: T=4/8 logits verify (DFlash2 reuses fused Top-16 graph)\n");
+    }
+
     // O(1) Generation-Stamped 4-Gram Hash Index (eliminates O(N) linear scan at 256K ctx + 32K output!)
     struct NgramIndex {
         static constexpr int BUCKETS = 1 << 18; // 262,144 buckets (~2 MiB, O(1) generation reset)
@@ -3483,7 +3666,8 @@ public:
         std::vector<int>& out,
         SpecStats& st,
         std::function<void(const int*, int)> on_tokens = nullptr,
-        bool force_structured = false
+        bool force_structured = false,
+        std::function<bool()> cancel_cb = nullptr
     ) {
         if (!spec_graphs_ready) capture_spec_graphs();
         if (!graph_ready) capture_decode_graph();
@@ -3605,6 +3789,7 @@ public:
 
         while ((int)out.size() < n_gen && cache.seen_tokens < cache.max_seq) {
             if (is_stop(cur_tok)) break;
+            if (cancel_cb && cancel_cb()) break;
 
             int rem_ctx = cache.max_seq - cache.seen_tokens;
             int max_T_allowed = std::min(need_sample ? 8 : MAX_VERIFY_T, rem_ctx);
@@ -3743,25 +3928,58 @@ public:
 
                     if (need_sample) {
                         int n_draft = want_T - 1;
-                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_emb, dflash.h_anchor_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_tok, dflash.h_anchor_tok_pin, 8, cudaMemcpyHostToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_ctx_len, dflash.h_ctx_len_pin, 4, cudaMemcpyHostToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(dflash.d_pos_off, dflash.h_pos_off_pin, 4, cudaMemcpyHostToDevice, stream));
-                        dflash.run_transformer(dflash.d_ctx_len, 0, stream, dflash.d_pos_off, 0);
-                        run_lm_head_scatter_tc(dflash.d_xn + H, d_logits, nullptr, n_draft);
-                        CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)n_draft * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        static int df_lm_tc_s = std::getenv("ZAKO_TC_LM") ? (std::atoi(std::getenv("ZAKO_TC_LM")) <= 7) : 1;
+                        const bool use_top16_draft = (df_lm_tc_s && !sp.has_penalties() && sp.temperature > 1e-6f && (want_T == 4 || want_T == 8));
+                        if (use_top16_draft) {
+                            // Leviathan rejection sampling is exact for ANY proposal q(x): reuse 4.1ms fused L2-hot Top-16 DFlash2 graph!
+                            CUDA_CHECK(cudaGraphLaunch((want_T == 4) ? graph_df_draft_t4 : graph_df_draft, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, dflash.d_top16_v, (size_t)n_draft * 16 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, dflash.d_top16_i, (size_t)n_draft * 16 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_emb, dflash.h_anchor_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(dflash.d_anchor_tok, dflash.h_anchor_tok_pin, 8, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(dflash.d_ctx_len, dflash.h_ctx_len_pin, 4, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(dflash.d_pos_off, dflash.h_pos_off_pin, 4, cudaMemcpyHostToDevice, stream));
+                            dflash.run_transformer(dflash.d_ctx_len, 0, stream, dflash.d_pos_off, 0);
+                            run_lm_head_scatter_tc(dflash.d_xn + H, d_logits, nullptr, n_draft);
+                            CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)n_draft * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        }
                         ple_cpu.get_ctx(ple_p1_ov, ple_p2_ov);
                         ple_cpu.lookup_bf16(&anchor, 1, h_ple_emb_pin);
                         emb_done_cnt = 1;
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         commit_pending = false;
                         draft[0] = cur_tok;
-                        auto draft_counts = token_counts;
-                        for (int k = 0; k < n_draft; ++k) {
-                            build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k]);
-                            int dk = sample_from_dist(draft_dists[k], rng);
-                            draft[k + 1] = dk;
-                            draft_counts[dk]++;
+                        if (use_top16_draft) {
+                            const int64_t* top16_i64 = reinterpret_cast<const int64_t*>(h_scand_i_pin);
+                            int top16_i32[16];
+                            for (int k = 0; k < n_draft; ++k) {
+                                int cnt = 0;
+                                float top16_v[16];
+                                for (int j = 0; j < 16; ++j) {
+                                    int64_t tid = top16_i64[k * 16 + j];
+                                    if (tid >= 0 && tid < VOCAB) {
+                                        top16_v[cnt] = h_scand_v_pin[k * 16 + j];
+                                        top16_i32[cnt] = (int)tid;
+                                        cnt++;
+                                    }
+                                }
+                                if (cnt > 0) {
+                                    build_target_dist_from_cands(top16_v, top16_i32, cnt, sp, draft_dists[k]);
+                                    draft[k + 1] = sample_from_dist(draft_dists[k], rng);
+                                } else {
+                                    draft[k + 1] = dflash.h_out_block_pin[k + 1];
+                                    draft_dists[k].assign(1, {(int)draft[k + 1], 1.0});
+                                }
+                            }
+                        } else {
+                            auto draft_counts = token_counts;
+                            for (int k = 0; k < n_draft; ++k) {
+                                build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k]);
+                                int dk = sample_from_dist(draft_dists[k], rng);
+                                draft[k + 1] = dk;
+                                draft_counts[dk]++;
+                            }
                         }
                         draft_has_q = true;
                         T = want_T;
@@ -3867,11 +4085,20 @@ public:
             auto tv0 = std::chrono::steady_clock::now();
             static bool prof_ver_env = (std::getenv("ZAKO_PROF_VER") != nullptr);
             if (need_sample) {
-                CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
-                run_body(T, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
-                CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                if (spec_sample_graphs_ready && (T == 4 || T == 8)) {
+                    CUDA_CHECK(cudaGraphLaunch((T == 4) ? graph_ver_t4_logits : graph_ver_t8_logits, stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
+                    run_body(T, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
+                }
+                const bool gpu_fast_ver = (!sp.has_penalties() && sp.temperature > 1e-6f);
+                if (gpu_fast_ver) {
+                    launch_filter_logits_gpu(T, sp.temperature);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                }
             } else if (prof_ver_env && (T == 4 || T == 8 || T == 12 || T == 16 || T == 64 || T == 128)) {
                 CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
@@ -3897,9 +4124,11 @@ public:
                     n_acc++;
                 }
             } else {
+                const bool gpu_fast_ver = (!sp.has_penalties() && sp.temperature > 1e-6f);
                 bool rejected = false;
                 for (int t = 0; t < T - 1; ++t) {
-                    build_target_dist(h_logits_spec_pin + (size_t)t * VOCAB, sp, token_counts, p_dist);
+                    if (gpu_fast_ver) build_dist_from_gpu_row(t, sp, token_counts, p_dist);
+                    else build_target_dist(h_logits_spec_pin + (size_t)t * VOCAB, sp, token_counts, p_dist);
                     int x = (int)draft[t + 1];
                     double px = lookup_prob(p_dist, x);
                     double qx = draft_has_q ? lookup_prob(draft_dists[t], x) : 1.0;
@@ -3931,7 +4160,8 @@ public:
                     }
                 }
                 if (!rejected) {
-                    build_target_dist(h_logits_spec_pin + (size_t)(T - 1) * VOCAB, sp, token_counts, p_dist);
+                    if (gpu_fast_ver) build_dist_from_gpu_row(T - 1, sp, token_counts, p_dist);
+                    else build_target_dist(h_logits_spec_pin + (size_t)(T - 1) * VOCAB, sp, token_counts, p_dist);
                     next_tok = sample_from_dist(p_dist, rng);
                     token_counts[next_tok]++;
                 }
@@ -4410,6 +4640,7 @@ int main(int argc, char** argv) {
         while (std::getline(std::cin, line)) {
             if (line.empty()) continue;
             if (line == "QUIT") break;
+            if (line == "CANCEL" || line == "CANCEL\r") continue;
             std::istringstream iss(line);
             std::string cmd, req_mode, stops_csv, prompt_csv;
             int req_max_new = max_tokens;
@@ -4492,6 +4723,21 @@ int main(int argc, char** argv) {
                 return false;
             };
 
+            auto check_stdin_cancel = [&]() -> bool {
+                struct pollfd pfd;
+                pfd.fd = STDIN_FILENO;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                    int ch = std::cin.peek();
+                    if (ch == 'C') {
+                        std::string cline;
+                        std::getline(std::cin, cline);
+                        if (cline == "CANCEL" || cline == "CANCEL\r") return true;
+                    }
+                }
+                return false;
+            };
             auto td0 = std::chrono::steady_clock::now();
             double avg_acc = 1.0;
             if (!is_stop_id(tok) && n_gen > 1) {
@@ -4503,10 +4749,11 @@ int main(int argc, char** argv) {
                         printf("\n");
                         fflush(stdout);
                     };
-                    eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks, req_structured);
+                    eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks, req_structured, check_stdin_cancel);
                     avg_acc = (double)sst.total_emitted / std::max(1, sst.steps);
                 } else {
                     for (int s = 1; s < n_gen; ++s) {
+                        if (check_stdin_cancel()) break;
                         tok = eng.decode_step(tok, sp, token_counts, rng, use_graph);
                         if (tok < 0) break;
                         out.push_back(tok);

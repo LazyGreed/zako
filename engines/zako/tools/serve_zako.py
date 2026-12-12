@@ -1323,8 +1323,26 @@ class EngineWorker:
                         self.stop()
                         raise TimeoutError("Single-user generation exceeded deadline; worker restarted")
                     if line is None:
+                        # Cooperative CANCEL keeps warm engine + prefix KV cache intact!
+                        cancelled_clean = False
+                        if self.proc is not None and self.proc.poll() is None and self.proc.stdin is not None:
+                            try:
+                                self.proc.stdin.write("CANCEL\n")
+                                self.proc.stdin.flush()
+                                c_deadline = time.monotonic() + 2.0
+                                while True:
+                                    cline = self._read_line_fd(stdout_fd, c_deadline, None)
+                                    if not cline:
+                                        break
+                                    cs = cline.strip()
+                                    if cs.startswith("DONE ") or cs.startswith("ERR "):
+                                        cancelled_clean = True
+                                        break
+                            except Exception:
+                                cancelled_clean = False
                         turn_finished = True
-                        self.stop()
+                        if not cancelled_clean:
+                            self.stop()
                         return
                     if line == "":
                         turn_finished = True
@@ -1355,10 +1373,14 @@ class EngineWorker:
                 # If caller exited early (e.g. client disconnect / GeneratorExit), drain remaining
                 # engine output up to DONE/ERR before releasing self.lock so --serve-stdin stays synced.
                 if not turn_finished and self.proc is not None and self.proc.poll() is None:
-                    if cancel_event is not None and cancel_event.is_set():
-                        self.stop()
-                    else:
-                        drain_deadline = min(deadline, time.monotonic() + 30.0)
+                    if self.proc.stdin is not None:
+                        try:
+                            self.proc.stdin.write("CANCEL\n")
+                            self.proc.stdin.flush()
+                        except Exception:
+                            pass
+                    drain_deadline = min(deadline, time.monotonic() + 2.0)
+                    if True:
                         try:
                             while True:
                                 dline = self._read_line_fd(stdout_fd, drain_deadline, None)
@@ -2604,15 +2626,16 @@ def make_handler(ctx: ServerContext):
             emitted_tok_count = 0
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
 
+            cancel_ev = threading.Event()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, cancel_event=cancel_ev, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
                     emitted_tok_count += len(payload)
                     if not client_alive or stop_flt.triggered:
-                        # Drain remaining engine tokens cleanly so --serve-stdin stays synced
-                        continue
+                        cancel_ev.set()
+                        break
                     for tid in payload:
                         if tid in ctx.stop_ids:
                             hit_eos_token = True
@@ -2822,15 +2845,16 @@ def make_handler(ctx: ServerContext):
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
 
+            cancel_ev = threading.Event()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, cancel_event=cancel_ev, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
                     emitted_tok_count += len(payload)
                     if not client_alive or stop_flt.triggered:
-                        # Drain remaining engine tokens cleanly so --serve-stdin stays synced
-                        continue
+                        cancel_ev.set()
+                        break
                     for tid in payload:
                         if not client_alive or stop_flt.triggered:
                             break
