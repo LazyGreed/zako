@@ -1,80 +1,66 @@
 #!/usr/bin/env python3
-"""Harvest on-policy coding & agentic trajectories + exact target hidden-state taps from zako-lamq14.
+"""Harvest scaled on-policy coding & agentic trajectories + exact target hidden-state taps from zako-lamq14.
 
-Uses opt-in `--dump-dflash-train <path>` (zero overhead when off) and `--dump-embed-head <dir>`
-to capture:
+Uses opt-in `--dump-dflash-train <path>` (zero overhead when off, stream-writes DFTRv001 records
+directly to disk so host RAM stays low) and `--dump-embed-head <dir>` to capture:
   1. Target `embed_tokens.bf16` [248320, 2048] and `lm_head.bf16` [248320, 2048] (once, CPU-only).
   2. Binary `DFTRv001` trajectory file containing exact committed token IDs and 5-layer target
-     hidden taps (`layers 20,24,28,32,36`, `[T, 10240]` BF16) for diverse coding/agentic prompts.
+     hidden taps (`layers 20,24,28,32,36`, `[T, 10240]` BF16) for 300-400+ diverse coding/agentic prompts.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bench_p2_matrix import PureQwen4Tokenizer
+from prompt_bank import CORE_PROMPTS, CPP_CUDA_TASKS, PY_TASKS, RUST_TASKS, TS_GO_TASKS
+from prompt_bank_ext import (
+    DIFF_EDIT_SPECS,
+    MULTITURN_TASKS,
+    REASONING_TASKS,
+    SQL_TASKS,
+    TOOL_TASKS,
+    build_long_context_prompts,
+)
 
-# Diverse coding, bug-fix, refactoring, diff, SQL, tool-call JSON, and systems prompts
-# (distinct from bench_workloads.py / bench_p2_matrix.py evaluation prompts).
-CODING_PROMPTS: List[Tuple[str, bool, str]] = [
-    ("py_bugfix_retry", False,
-     "Fix the bug in this Python exponential backoff retry decorator so it preserves function metadata, handles jitter properly, and only retries specified exceptions. Return the corrected code only:\n```python\nimport time, random\ndef retry(tries=3, delay=1.0):\n    def deco(fn):\n        def wrap(*a, **kw):\n            for i in range(tries):\n                try:\n                    return fn(*a, **kw)\n                except Exception:\n                    time.sleep(delay * i)\n        return wrap\n    return deco\n```"),
-    ("py_async_pool", False,
-     "Write a clean Python 3.12 asyncio worker pool class `BoundedTaskPool` with `max_concurrency`, graceful shutdown via async context manager, per-task timeout, and structured error collection."),
-    ("py_diff_refactor", False,
-     "Produce a unified diff (`--- a/cache.py` / `+++ b/cache.py`) refactoring this dict-based TTL cache to use `collections.OrderedDict` with O(1) LRU eviction and monotonic clock:\n```python\nimport time\nclass TTLCache:\n    def __init__(self, cap=64, ttl=60):\n        self.cap, self.ttl, self.d = cap, ttl, {}\n    def get(self, k):\n        v = self.d.get(k)\n        if v and time.time() - v[1] < self.ttl: return v[0]\n        return None\n    def set(self, k, val):\n        if len(self.d) >= self.cap: self.d.pop(next(iter(self.d)))\n        self.d[k] = (val, time.time())\n```"),
-    ("rust_arena_graph", False,
-     "Implement a compact index-based directed graph in safe Rust (`struct DiGraph<T>`) with topological sort (Kahn's algorithm) returning `Result<Vec<usize>, CycleError>`, plus unit tests."),
-    ("rust_cli_parser", False,
-     "Write a zero-dependency Rust CLI argument parser for a build tool supporting `--jobs <n>`, `--release`, `--target <triple>`, and positional files, returning a typed `Config` struct with clear error messages."),
-    ("cpp_ring_log", False,
-     "Write a thread-safe C++17 bounded MPMC log queue using `std::mutex`, `std::condition_variable`, and a fixed-size circular buffer with `try_push`, `pop_batch`, and clean `shutdown()`."),
-    ("cuda_rmsnorm", False,
-     "Write a concise CUDA C++ warp-reduced RMSNorm kernel for `bf16` inputs `[B, H]` (`H=2048`, 256 threads/block) using `__shfl_xor_sync` and shared memory reduction."),
-    ("sql_window_cohort", False,
-     "Write a PostgreSQL query computing monthly user retention cohorts (month 0..6 retention rates as percentages) from `users(id, created_at)` and `events(user_id, occurred_at)` using CTEs and window functions."),
-    ("sql_upsert_ledger", False,
-     "Write a PostgreSQL transactional double-entry ledger schema (`accounts`, `journal_entries`, `postings`) with a `CHECK` constraint and PL/pgSQL function `transfer_funds(from_id, to_id, amount_cents)` preventing overdrafts with `SELECT ... FOR UPDATE`."),
-    ("json_tool_call_1", False,
-     "You have tools `search_code(query, path)`, `read_file(path, start_line, end_line)`, and `apply_patch(path, unified_diff)`. The user asks: 'Find where timeout_ms is parsed in src/config.rs and increase default from 5000 to 15000.' Output a JSON array of the exact sequential tool calls you would make, with realistic arguments."),
-    ("json_tool_call_2", False,
-     "Output a strict JSON OpenAPI 3.1 schema snippet for an endpoint `POST /v1/jobs/batch` accepting `{priority: 'low'|'normal'|'high', items: [{id, payload, max_retries}]}` and returning `202 Accepted` with `{batch_id, accepted_count, rejected}`."),
-    ("ts_state_machine", False,
-     "Write a strongly-typed TypeScript finite state machine for a WebSocket client (`disconnected | connecting | open | reconnecting | closed`) with exponential backoff, heartbeat ping/pong timeout, and typed event listeners."),
-    ("go_http_ratelimit", False,
-     "Implement an HTTP middleware in Go using a per-IP token bucket rate limiter with background stale-entry eviction and `Retry-After` response headers."),
-    ("py_sqlite_mig", False,
-     "Write a self-contained Python `sqlite3` schema migration runner that tracks applied versions in `schema_migrations`, executes each migration inside a transaction, and validates SHA-256 checksums against previously applied scripts."),
-    ("py_parser_expr", False,
-     "Write a recursive-descent arithmetic expression parser and evaluator in Python supporting `+ - * / **`, unary minus, parentheses, and variables dict, with clean syntax error positions."),
-    ("bash_ci_script", False,
-     "Write a hardened Bash CI script (`set -euo pipefail`) that builds a Docker image tagged with git short SHA, runs pytest inside the container with a 120s timeout, extracts junit XML, and cleans up dangling containers on EXIT trap."),
-    ("py_ast_linter", False,
-     "Write a Python `ast.NodeVisitor` linter that flags mutable default arguments (`list`, `dict`, `set`), bare `except:`, and `subprocess` calls with `shell=True`, outputting JSON diagnostics with line and column numbers."),
-    ("rust_serde_config", False,
-     "Write a Rust module using `serde` and `thiserror` to load, validate, and merge layered TOML + environment variable configuration for a microservice (host, port, db_url, pool_size, log_level)."),
-    ("cpp_simd_dot", False,
-     "Write a C++17 AVX2+FMA dot product function `float dot_f32_avx2(const float* a, const float* b, size_t n)` with 4x unrolled accumulators and clean scalar tail handling."),
-    ("py_graph_dijkstra", True,
-     "Given a weighted directed graph with non-negative edge weights, explain briefly why Dijkstra's algorithm fails with negative edges, then implement Dijkstra with path reconstruction and early-exit target optimization in Python."),
-    ("py_patch_bug", False,
-     "Find and fix the subtle concurrency and off-by-one bugs in this Python token-bucket rate limiter, then provide a pytest test verifying burst and refill behavior:\n```python\nimport time\nclass Bucket:\n    def __init__(self, rate, cap):\n        self.rate, self.cap, self.tok, self.t = rate, cap, cap, time.time()\n    def allow(self, n=1):\n        now = time.time()\n        self.tok = min(self.cap, self.tok + (now - self.t) * self.rate)\n        if self.tok > n:\n            self.tok -= n\n            return True\n        return False\n```"),
-    ("ts_react_hook", False,
-     "Write a production-ready React TypeScript custom hook `useDebouncedSearch<T>(fetcher, delayMs)` that cancels stale in-flight requests via `AbortController`, handles loading/error states, and avoids race conditions."),
-    ("py_binary_format", False,
-     "Write a Python `struct`-based encoder and decoder for a framed binary RPC protocol (`magic:4s, version:H, flags:H, seq:I, payload_len:I, crc32:I, payload`) supporting streaming chunked reads from a socket/buffer."),
-    ("sql_query_opt", False,
-     "Optimize this slow PostgreSQL query and propose the exact composite/partial indexes needed, explaining why:\n```sql\nSELECT o.id, o.total_cents, u.email\nFROM orders o JOIN users u ON u.id = o.user_id\nWHERE LOWER(o.status) = 'paid' AND o.created_at >= NOW() - INTERVAL '30 days'\nORDER BY o.created_at DESC LIMIT 50;\n```"),
-]
+
+def build_coding_prompts() -> List[Tuple[str, bool, str]]:
+    raw: List[Tuple[str, bool, str]] = list(CORE_PROMPTS)
+    for name, text in PY_TASKS + RUST_TASKS + CPP_CUDA_TASKS + TS_GO_TASKS + SQL_TASKS + TOOL_TASKS + MULTITURN_TASKS:
+        raw.append((name, False, text))
+    for name, fname, instr, snippet in DIFF_EDIT_SPECS:
+        raw.append((
+            name,
+            False,
+            f"Produce a unified diff (`--- {fname}` / `+++ {fname}`) that applies this fix: {instr}.\n{snippet}",
+        ))
+    for name, text in REASONING_TASKS:
+        raw.append((name, True, text))
+    raw.extend(build_long_context_prompts())
+
+    seen = set()
+    unique: List[Tuple[str, bool, str]] = []
+    for name, thinking, text in raw:
+        h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if h not in seen:
+            seen.add(h)
+            unique.append((name, thinking, text))
+    return unique
+
+
+CODING_PROMPTS: List[Tuple[str, bool, str]] = build_coding_prompts()
 
 
 def format_prompt(tok: PureQwen4Tokenizer, text: str, thinking: bool = False) -> List[int]:
@@ -83,6 +69,29 @@ def format_prompt(tok: PureQwen4Tokenizer, text: str, thinking: bool = False) ->
     else:
         s = f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     return tok.encode(s)
+
+
+def get_rss_mib(pid: int) -> float:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return -1.0
+
+
+def get_nvml_mib() -> int:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            env={**os.environ, "PATH": "/usr/lib/wsl/lib:/usr/local/cuda/bin:" + os.environ.get("PATH", "")},
+            text=True,
+        ).strip().splitlines()[0]
+        return int(out.strip())
+    except Exception:
+        return -1
 
 
 def parse_dftr_stats(path: Path) -> dict:
@@ -123,19 +132,45 @@ def parse_dftr_stats(path: Path) -> dict:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Harvest on-policy coding trajectories + target hidden taps for M4 DFlash2.")
+    ap = argparse.ArgumentParser(description="Harvest scaled on-policy coding trajectories + target hidden taps for M4 DFlash2.")
     ap.add_argument("--bin", default=str(ROOT / "engines/zako/zako-lamq14"))
     ap.add_argument("--model-dir", default=str(ROOT / "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB"))
     ap.add_argument("--dflash", default=str(ROOT / "models/DFlash2/dflash2_q4.q4iq"))
-    ap.add_argument("--out-dftr", default="/tmp/m4_coding_train.dftr")
+    ap.add_argument("--out-dftr", default="/tmp/m4_coding_scaled.dftr")
     ap.add_argument("--io-dir", default="/tmp/m4_target_io")
-    ap.add_argument("--num-prompts", type=int, default=24)
-    ap.add_argument("--max-new-tokens", type=int, default=384)
+    ap.add_argument("--num-prompts", type=int, default=360)
+    ap.add_argument("--max-tokens", "--max-new-tokens", dest="max_new_tokens", type=int, default=320)
     ap.add_argument("--max-seq", type=int, default=4096)
     ap.add_argument("--vram-target-mib", type=int, default=10800)
     ap.add_argument("--spec-mode", default="dflash2")
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--skip-embed-head", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="Print prompt bank stats and exit.")
     args = ap.parse_args()
+
+    all_prompts = list(CODING_PROMPTS)
+    rng = random.Random(args.seed)
+    rng.shuffle(all_prompts)
+    prompts = all_prompts[: min(args.num_prompts, len(all_prompts))]
+
+    if args.dry_run:
+        tok = PureQwen4Tokenizer(Path(args.model_dir) / "tokenizer.json")
+        n_think = sum(1 for _, th, _ in prompts if th)
+        plen = [len(format_prompt(tok, txt, thinking=th)) for _, th, txt in prompts]
+        cats: Dict[str, int] = {}
+        for name, _, _ in prompts:
+            c = name.split("_")[0]
+            cats[c] = cats.get(c, 0) + 1
+        print(json.dumps({
+            "bank_total_unique": len(CODING_PROMPTS),
+            "selected": len(prompts),
+            "thinking_prompts": n_think,
+            "prompt_toks_sum": sum(plen),
+            "prompt_toks_avg": round(sum(plen) / max(1, len(plen)), 1),
+            "prompt_toks_max": max(plen) if plen else 0,
+            "categories": dict(sorted(cats.items())),
+        }, indent=2))
+        return
 
     io_dir = Path(args.io_dir)
     io_dir.mkdir(parents=True, exist_ok=True)
@@ -151,10 +186,10 @@ def main():
         print(f"[harvest] Dumped embed/head in {time.time() - t0:.1f}s", flush=True)
 
     tok = PureQwen4Tokenizer(Path(args.model_dir) / "tokenizer.json")
-    prompts = CODING_PROMPTS[: args.num_prompts]
     out_dftr = Path(args.out_dftr)
     out_dftr.parent.mkdir(parents=True, exist_ok=True)
 
+    # Stream-write DFTRv001 directly to disk inside zako-lamq14 (constant host RAM)
     cmd = [
         args.bin,
         "--model-dir", args.model_dir,
@@ -165,7 +200,7 @@ def main():
         "--no-prefix-cache",
         "--serve-stdin",
     ]
-    print(f"[harvest] Launching engine for {len(prompts)} coding prompts (max_new={args.max_new_tokens})...", flush=True)
+    print(f"[harvest] Launching engine for {len(prompts)}/{len(CODING_PROMPTS)} unique coding prompts (max_new={args.max_new_tokens})...", flush=True)
     t_all = time.time()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     ready = proc.stdout.readline().strip()
@@ -173,9 +208,14 @@ def main():
         err = proc.stderr.read()
         raise RuntimeError(f"Engine failed to start: ready={ready!r}\n{err}")
 
+    total_prompt = 0
     total_gen = 0
+    peak_vram = 0
+    peak_rss = 0.0
     for idx, (name, thinking, text) in enumerate(prompts):
         pids = format_prompt(tok, text, thinking=thinking)
+        if len(pids) + args.max_new_tokens + 16 > args.max_seq:
+            pids = pids[: max(64, args.max_seq - args.max_new_tokens - 16)]
         csv = ",".join(str(x) for x in pids)
         req = f"GEN {args.spec_mode} {args.max_new_tokens} 248046,248044 {csv} temp=0.0\n"
         t0 = time.time()
@@ -195,8 +235,21 @@ def main():
             elif not line:
                 raise RuntimeError(f"EOF on prompt {name}")
         dt = time.time() - t0
+        total_prompt += len(pids)
         total_gen += len(gen_toks)
-        print(f"  [{idx+1:2d}/{len(prompts)}] {name:20s} prompt={len(pids):3d} gen={len(gen_toks):3d} ({len(gen_toks)/max(dt,1e-3):5.1f} tok/s) | {done_line}", flush=True)
+        if (idx + 1) % 10 == 0 or idx == 0 or (idx + 1) == len(prompts):
+            v = get_nvml_mib()
+            r = get_rss_mib(proc.pid)
+            peak_vram = max(peak_vram, v)
+            peak_rss = max(peak_rss, r)
+            elapsed = time.time() - t_all
+            rate = (total_prompt + total_gen) / max(elapsed, 1e-3)
+            print(
+                f"  [{idx+1:3d}/{len(prompts)}] {name:24s} p={len(pids):3d} g={len(gen_toks):3d} "
+                f"({len(gen_toks)/max(dt,1e-3):5.1f} tok/s) | cum={total_prompt+total_gen:,} tok "
+                f"({rate:.1f} tok/s) VRAM={v}MiB RSS={r:.0f}MiB ({elapsed:.0f}s)",
+                flush=True,
+            )
 
     proc.stdin.write("QUIT\n")
     proc.stdin.flush()
@@ -204,6 +257,8 @@ def main():
 
     stats = parse_dftr_stats(out_dftr)
     stats["elapsed_s"] = round(time.time() - t_all, 1)
+    stats["peak_vram_mib"] = peak_vram
+    stats["peak_rss_mib"] = round(peak_rss, 1)
     print("[harvest] COMPLETE:", json.dumps(stats), flush=True)
 
 
