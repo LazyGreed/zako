@@ -1,4 +1,4 @@
-# Blackwell `sm_120a` Research Notes (RTX 5070 Ti 16 GB)
+# Blackwell `sm_120a` Research Notes (RTX 5070 Ti 16 GB · `v0.1.0-dev` Pre-Release Research)
 
 Empirical notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB`) at `262,144` context and `32,768` max output on an NVIDIA RTX 5070 Ti (`sm_120a`, 70 SMs, `16,303 MiB` GDDR7, `~896 GB/s`, PCIe Gen4 x16) paired with an Intel Core i7-14700F (`<= 12` threads) under strict workstation caps (`<= 11,412 MiB` / `70%` NVML VRAM, `<= 10,000 MiB` host RSS).
 
@@ -11,7 +11,7 @@ Empirical notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB`) at `262,144` c
 | Wave 12 + P0–P2 | `5127f8a`..`37f31b0` | Two-Tier VRAM+UVA Q8 KV, `nth_element` sampled CUDA Graph, predictive routing (`lamq14_routing.bin`, `95.6%` HIT), `<= 512 MiB` prefix cache | `81.65` greedy / `63.39` sampled 5-task avg · `26.93×` multi-turn TTFT |
 | M2–M3 + 256K | `3b8dd98`..`b16fb30` | `AdaptiveSpecCostModel`, dual-stream verify overlap, fused batched HC (`T=2..8`), 0-VRAM FP64 RoPE, 64K KV tier split, `O(1)` 4-gram index | Native 256K/32K inside `<= 70%` VRAM |
 | Wave 5–6 (256K) | `0f0bfd4`..`65da033` | SMEM-tiled LM8 GEMM, loop-invariant MoE RTR, 256K cost-model priors (`+11.2%` Wave 5, `+5.7%` all-9 / `+10.7%` `gen_2048` Wave 6) | Faster 256K decode + sustained gen |
-| **Wave 8–10 (`v1.0.0`)** | **`681e7ba`..`f142f2c`** | **Zero-VRAM union-KV prefill staging (`+53–99%` 32K–128K prefill) + M4 `v3` coding drafter (444-prompt full-BF16/FP32-master trainer)** | **108.96 tok/s** prac-8 mean · **122.94** all-9 · **6/6** 256K harness |
+| **Wave 8–10 (`v0.1.0-dev`)** | **`681e7ba`..`f142f2c`** | **Zero-VRAM union-KV prefill staging (`+53–99%` 32K–128K prefill) + M4 `v3` coding drafter (444-prompt full-BF16/FP32-master trainer)** | **108.96 tok/s** prac-8 mean · **122.94** all-9 · **6/6** 256K harness |
 
 ## 2. Core Mechanisms (`sm_120a`)
 
@@ -21,7 +21,7 @@ Empirical notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB`) at `262,144` c
 4. **M4 `v3` Coding Drafter (`scripts/m4_drafter/`):** Trained on 444 coding/agentic prompts harvested directly from `zako-lamq14` using a full-BF16 / FP32-master streaming trainer (`681e7ba`). Exported as `models/DFlash2/dflash2_m4_coding_v3.q4iq`, lifting practical 8-workload mean to **108.96 tok/s** (`1.38×` vs `NOSPEC`, `0` regressions).
 5. **Fast Sampled Decode & Prefix Cache (`zako_lamq.cu`):** 2-pass max + `max - 20*T` filter + `std::nth_element` cuts target sampling setup from `~3.5 ms` to `~0.12 ms` and keeps CUDA Graphs active during sampled decode. Cross-request prefix snapshots fit inside `<= 512 MiB` host RAM and `0` VRAM.
 
-## 3. Certified `v1.0.0` 256K/32K Results (`docs/release_cert_256k_sm120.json`)
+## 3. Measured `v0.1.0-dev` (Pre-Release Research) 256K/32K Results (`docs/release_cert_256k_sm120.json`)
 
 Measured at `max_seq = 262,144`, `kv = q8_0`, `dflash = dflash2_m4_coding_v3.q4iq`, `Peak VRAM = 11,320.0 MiB` (`69.44% <= 70%`), `Peak Matrix RSS = 8,121.3 MiB` (`Peak Harness RSS = 9,423.4 MiB <= 10,000 MiB`):
 
@@ -50,3 +50,8 @@ Measured at `max_seq = 262,144`, `kv = q8_0`, `dflash = dflash2_m4_coding_v3.q4i
 - **Persistent-CTA MoE:** `-10 tok/s` (tail latency across imbalanced expert buckets).
 
 For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`LAMQ14_P0_P1_P2_REPORT.md`](LAMQ14_P0_P1_P2_REPORT.md).
+
+## 5. Theoretical Ceilings & Open `v0.1.0` Gates
+
+- **Theoretical Ceilings:** `200 tok/s` practical decode is an unreached engineering target (current measured practical 8-workload mean: `108.96 tok/s`); PCIe UVA bandwidth on `~40%` off-GPU experts caps non-repetitive throughput under `<= 70%` VRAM.
+- **Unverified / Open `v0.1.0` Gates:** True 256K populated context + 32K generation validation, dynamic expert residency with acceptance-aware prefetching, GB10 (`sm_121`) unified-memory execution, and held-out coding/quality benchmarks.

@@ -1,6 +1,6 @@
-# Blackwell `zako-lamq14` — P0/P1/P2 Baseline & Wave 10 Delta
+# Blackwell `zako-lamq14` — P0/P1/P2 Baseline & Wave 10 Delta (`v0.1.0-dev` Pre-Release Research)
 
-Historical verification report for the P0/P1/P2 optimization milestone (`5127f8a` -> `37f31b0`) on RTX 5070 Ti 16 GB (`sm_120a`), plus its progression to the `v1.0.0` Wave 10 256K/32K release (`b868f5b`, certified in [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json)).
+Historical verification report for the P0/P1/P2 optimization milestone (`5127f8a` -> `37f31b0`) on RTX 5070 Ti 16 GB (`sm_120a`), plus its progression to the `v0.1.0-dev` (pre-release research) Wave 10 256K/32K snapshot (`b868f5b`, certified in [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json)).
 
 ## 1. Hardware & Provenance
 
@@ -9,7 +9,7 @@ Historical verification report for the P0/P1/P2 optimization milestone (`5127f8a
 - **SHA-256 Hashes:**
   - `models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB/config.json`: `14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba`
   - `models/DFlash2/dflash2_q4.q4iq` (P1/P2 baseline): `315ed661c82d1be9ca05885bb631689ac075f2e732137939a26d355168d4d208`
-  - `models/DFlash2/dflash2_m4_coding_v3.q4iq` (Wave 10 `v1.0.0`): `cf1938ccf5beae0afb35ef5c05c67d1e2a80383951cbce53234c9d551727bbc0`
+  - `models/DFlash2/dflash2_m4_coding_v3.q4iq` (Wave 10 `v0.1.0-dev`): `cf1938ccf5beae0afb35ef5c05c67d1e2a80383951cbce53234c9d551727bbc0`
   - `profiles/lamq14_routing.bin`: `6d5543b3ede7594a4947b7aabb4415fbaebfe71e5ccf1248b005ee60c6cb9873`
 
 ## 2. P0 Correctness & Wave 10 Status
@@ -35,7 +35,7 @@ Measured on `benchmarks/bench_lamq14_practical.py` (`Peak RSS = 5.40 GiB`, `Peak
 
 P1 mechanisms: `nth_element` fast sampled decode (`~3.5 ms -> ~0.12 ms`) with CUDA Graphs re-enabled, adaptive `T=4/8` (`graph_df_draft_t4`), predictive routing residency (`95.6%` MoE HIT), and bounded `<= 512 MiB` prefix cache.
 
-**Wave 10 (`v1.0.0`, `b868f5b`) delta:** Adding `AdaptiveSpecCostModel`, SMEM-tiled LM8 GEMM, loop-invariant MoE RTR, Zero-VRAM union-KV prefill staging (`+53–99%` 32K–128K prefill), and the M4 `v3` coding drafter lifted 256K practical 8-workload mean from `81.65` (P1 5-task) to **108.96 tok/s** (`122.94` all-9 mean, `0` regressions, `11,320 MiB` peak VRAM).
+**Wave 10 (`v0.1.0-dev`, `b868f5b`) measured delta:** Adding `AdaptiveSpecCostModel`, SMEM-tiled LM8 GEMM, loop-invariant MoE RTR, Zero-VRAM union-KV prefill staging (`+53–99%` 32K–128K prefill), and the M4 `v3` coding drafter lifted 256K practical 8-workload mean from `81.65` (P1 5-task) to **108.96 tok/s** (`122.94` all-9 mean, `0` regressions, `11,320 MiB` peak VRAM).
 
 ## 4. Multi-Turn Prefix Cache (`benchmarks/results_lamq14_prefix_cache.json`)
 
@@ -49,7 +49,7 @@ Prompt lengths: Turn 1 = `8,677` tok, Turn 2 = `8,721` tok (`8,677` shared prefi
 
 *\*In the `37f31b0` study, restoring at `prompt_len - 1` evaluated the final prompt token at `T=1` instead of `T=16`, causing a 1-ULP BF16 tie-flip at token 0; Wave 10's 256K harness `turn1_exact_repeat` (`1,062` tok) passed with `0` diffs (`2.706s -> 0.036s` TTFT).*
 
-## 5. Rejected Experiment & Ceilings
+## 5. Rejected Experiment, Theoretical Ceilings & Open `v0.1.0` Gates
 
 - **NVFP4 (`E2M1`) Requantization (Rejected):** Adding NVFP4 on top of `RTR3`/`RTR4` trellis weights degrades accuracy without improving GDDR7/PCIe bandwidth-bound `T=1..8` decode.
 - **Ceilings:** Synthetic periodic lookup hits `891.21–998.84 tok/s` (`DEF32768`, 256K/131K). Practical non-repetitive decode under `<= 70%` VRAM (`~40%` experts in UVA) reaches `78.5–173.1 tok/s` (`108.96` 8-workload mean in Wave 10).

@@ -69,8 +69,9 @@ lamq14: zako zako-lamq14
 
 test:
 	$(CXX) -O2 -std=c++17 -I csrc/core ../../tests/test_contracts.cpp -o /tmp/zako_test_contracts && /tmp/zako_test_contracts
+	$(CXX) -O2 -std=c++17 -I csrc/include -I csrc/core ../../tests/test_hw_detect.cpp -o /tmp/zako_test_hw_detect && /tmp/zako_test_hw_detect
 	$(CXX) -O2 -std=c++17 -march=native -mavx2 -mfma -mf16c $(VNNI_FLAG) -pthread -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
-	@rm -f /tmp/zako_test_contracts /tmp/zako_test_cold_moe
+	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe
 
 test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh

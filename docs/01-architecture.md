@@ -1,4 +1,4 @@
-# Architecture
+# Architecture (`v0.1.0-dev` — Pre-Release Research)
 
 `zako` splits Qwen4-35B-A3B inference into two GPU-tuned native binaries behind one CLI dispatcher (`zako`) and one OpenAI-compatible HTTP/SSE server (`serve_zako.py`). Both tracks share hardware budget contracts, quantization math, speculative verification, and rollback self-tests.
 
@@ -19,7 +19,7 @@
 +-------------------------------------+ +---------------------------------+
 ```
 
-## 1. Hardware Contracts (`engine_contracts.hpp`)
+## 1. Hardware Contracts (`engine_contracts.hpp` & `hw_detect.hpp`)
 
 `HardwareProfile::detect(vram_total_mb, getenv("ZAKO_PROFILE"))` resolves the active profile before allocating GPU or host buffers. Unsupported compute capabilities (`< sm_80`), unknown `ZAKO_PROFILE` overrides, and context overflows fail closed.
 
@@ -59,3 +59,8 @@ Both backends run a single verification pipeline that merges two drafters under 
 
 - **Bounded Prefix Cache (`<= 512 MiB` Host RAM, `0` VRAM):** Snapshots full GDN/PLE/KV/QSA/DFlash state at `prompt_len - 1`. Verified `0` token diffs on exact repeats in the 256K harness (`2.706s -> 0.036s` TTFT on `sm_120a`; `2.187s -> 0.105s` on `sm_86`).
 - **Unified Server (`engines/zako/tools/serve_zako.py`):** Serves `/v1/chat/completions` with streaming SSE, tool-call JSON parsing, `reasoning_effort`, `--dflash` overrides, mid-stream disconnect recovery, bounded `--max-queue` HTTP `429` backpressure, and HTTP `400 context_length_exceeded` validation.
+
+## 5. Hardware Capability Detection & Open `v0.1.0` Architecture Gates
+
+- **Measured / Implemented:** [`engines/zako/csrc/include/hw_detect.hpp`](../engines/zako/csrc/include/hw_detect.hpp) classifies GPUs into `AMPERE_SM86_DISCRETE`, `BLACKWELL_SM120_DISCRETE`, `GB10_UNIFIED_MEMORY`, and `GENERIC_CUDA`, disabling discrete PCIe staging when unified memory is available (`integrated || (pageable_memory_access && sm >= 120)`).
+- **Unverified / Open `v0.1.0` Gates:** Live GB10 (`sm_121`) backend execution, dynamic runtime expert residency migration, and true full-256K/32K end-to-end validation remain open before `v0.1.0`.

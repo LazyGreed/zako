@@ -409,6 +409,27 @@ class IncrementalDecoder:
         return text
 
 
+def _current_rss_mib() -> float:
+    """Return live process RSS in MiB (Linux /proc/self/status with getrusage fallback)."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / 1024.0, 2)
+    except OSError:
+        pass
+    try:
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports KiB, macOS reports bytes
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        return round(ru / divisor, 2)
+    except Exception:
+        return 0.0
+
+
 class EngineWorker:
     """Thread-safe manager around `--serve-stdin` or concurrent `--serve-batch` CUDA engine.
     Enforces explicit lifecycle, bounded queues, request deadlines, and cancellation."""
@@ -437,6 +458,8 @@ class EngineWorker:
         self._stop_ev = threading.Event()
         self._reader_thread: Optional[threading.Thread] = None
         self._stdout_buf = bytearray()
+        self._start_count = 0
+        self.restarts = 0
         if auto_start:
             self.start()
 
@@ -587,6 +610,9 @@ class EngineWorker:
                 raise RuntimeError(f"Engine exited before READY (rc={rc})")
             s = line.strip()
             if s == "READY" or s.startswith("READY "):
+                if self._start_count > 0:
+                    self.restarts += 1
+                self._start_count += 1
                 print(f"[serve] Engine {s} (batch_mode={self.batch_mode}).", flush=True)
                 if self.batch_mode:
                     self._reader_thread = threading.Thread(target=self._batch_reader_loop, daemon=True)
@@ -934,6 +960,8 @@ class ServerContext:
         self._req_cond = threading.Condition(self._req_lock)
         self._active_requests = 0
         self._queued_requests = 0
+        self._requests_total = 0
+        self._requests_cancelled = 0
         self._shutting_down = False
 
         # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
@@ -955,6 +983,7 @@ class ServerContext:
                 raise ServiceUnavailableError("Server is shutting down")
             if self._active_requests < self.max_concurrent:
                 self._active_requests += 1
+                self._requests_total += 1
                 return
             if self._queued_requests >= self.max_queue:
                 raise ServerOverloadedError(
@@ -975,6 +1004,7 @@ class ServerContext:
                     else:
                         self._req_cond.wait(timeout=0.5)
                 self._active_requests += 1
+                self._requests_total += 1
             finally:
                 self._queued_requests -= 1
 
@@ -989,11 +1019,19 @@ class ServerContext:
             self._shutting_down = True
             self._req_cond.notify_all()
 
+    def record_cancelled(self) -> None:
+        with self._req_lock:
+            self._requests_cancelled += 1
+
     def queue_stats(self) -> Dict[str, int]:
         with self._req_lock:
             return {
                 "active_requests": self._active_requests,
                 "queued_requests": self._queued_requests,
+                "requests_active": self._active_requests,
+                "queue_depth": self._queued_requests,
+                "requests_total": self._requests_total,
+                "requests_cancelled": self._requests_cancelled,
                 "max_concurrent": self.max_concurrent,
                 "max_queue": self.max_queue,
             }
@@ -1012,6 +1050,8 @@ class ServerContext:
             "model": self.model_id,
             "backend": self.backend_desc,
             "backend_status": "shutting_down" if self._shutting_down else backend_status,
+            "rss_mib": _current_rss_mib(),
+            "engine_restarts": int(getattr(self.worker, "restarts", 0)),
             **self.queue_stats(),
             "max_seq": self.max_seq,
         }
@@ -1805,7 +1845,9 @@ def make_handler(ctx: ServerContext):
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    pass
+                    client_alive = False
+            if not client_alive:
+                ctx.record_cancelled()
 
         def _handle_text_non_stream(
             self,
@@ -1910,6 +1952,7 @@ def make_handler(ctx: ServerContext):
                 self.send_header("Connection", "close")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                ctx.record_cancelled()
                 return
             self.close_connection = True
 
@@ -2083,7 +2126,9 @@ def make_handler(ctx: ServerContext):
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                        pass
+                        client_alive = False
+                if not client_alive:
+                    ctx.record_cancelled()
 
                 sys.stderr.write(
                     f"[gen] stream prompt={prompt_tok_count} comp={comp_tokens} "

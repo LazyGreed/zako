@@ -1,12 +1,12 @@
-# Benchmarks & Reproduction
+# Benchmarks & Reproduction (`v0.1.0-dev` — Pre-Release Research)
 
-All `v1.0.0` release numbers are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
+All `v0.1.0-dev` (pre-release research) measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
 
 Source certificates:
 - [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `b868f5b`, `zako-lamq14` + M4 `v3`)
 - [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `b12f7ac`, `zako-core`)
 
-## 1. Certified 9-Workload Matrix (`max_seq = 262,144`)
+## 1. Measured Results: 9-Workload Matrix (`max_seq = 262,144`)
 
 | Workload | In / Out | RTX 5070 Ti `NOSPEC` | RTX 5070 Ti `HYBRID` | 5070 Ti Gain | RTX 3050 `NOSPEC` | RTX 3050 `HYBRID` | 3050 Gain |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -109,3 +109,8 @@ python3 -u tests/test_256k_harness.py \
 python3 scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --output /tmp/he_zako.jsonl
 python3 scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
 ```
+
+## 6. Theoretical Ceilings vs. Unverified / Open `v0.1.0` Gates
+
+- **Theoretical Ceilings:** `200 tok/s` practical decode target (unreached; measured practical 8-workload means are `108.96 tok/s` on `sm_120a` and `39.17 tok/s` on `sm_86`), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
+- **Unverified / Open `v0.1.0` Gates:** True 256K populated context + 32K continuous generation validation, dynamic expert residency, live GB10 (`sm_121`) unified-memory backend verification, and held-out coding & quality evaluations (HumanEval+, LiveCodeBench v6, independent baselines).

@@ -211,6 +211,13 @@ class TestServeZakoProduction(unittest.TestCase):
             self.assertEqual(health["backend_status"], "ready")
             self.assertEqual(health["active_requests"], 0)
             self.assertEqual(health["queued_requests"], 0)
+            self.assertEqual(health["requests_active"], 0)
+            self.assertEqual(health["queue_depth"], 0)
+            self.assertEqual(health["requests_total"], 0)
+            self.assertEqual(health["requests_cancelled"], 0)
+            self.assertEqual(health["engine_restarts"], 0)
+            self.assertIsInstance(health["rss_mib"], (int, float))
+            self.assertGreater(health["rss_mib"], 0.0)
             self.assertEqual(health["max_queue"], 4)
             self.assertEqual(health["max_seq"], 128)
             self.assertEqual(health["model"], "zako-test-model")
@@ -469,6 +476,100 @@ class TestServeZakoProduction(unittest.TestCase):
             _, _, health = _http_json(port, "GET", "/health")
             self.assertEqual(health["active_requests"], 0)
             self.assertEqual(health["queued_requests"], 0)
+            self.assertEqual(health["requests_active"], 0)
+            self.assertEqual(health["queue_depth"], 0)
+            self.assertGreaterEqual(health["requests_cancelled"], 1)
+            self.assertGreaterEqual(health["requests_total"], 2)
+            self.assertGreater(health["rss_mib"], 0.0)
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_rapid_multi_request_soak_mixed_cancels_and_completions(self):
+        httpd, ctx, t, port = _start_test_server(token_delay=0.008, max_queue=32)
+        try:
+            total_ops = 20
+            expected_cancels = 0
+            completed_ok = 0
+
+            def _do_cancel() -> None:
+                s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    payload = json.dumps({
+                        "messages": [{"role": "user", "content": "SLOW"}],
+                        "stream": True,
+                        "temperature": 0.0,
+                    }).encode("utf-8")
+                    req = (
+                        f"POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("utf-8") + payload
+                    s.sendall(req)
+                    chunk = s.recv(4096)
+                    self.assertIn(b"200 OK", chunk)
+                finally:
+                    s.close()
+
+            def _do_complete() -> int:
+                code, _, resp = _http_json(port, "POST", "/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "temperature": 0.0,
+                })
+                self.assertEqual(code, 200)
+                self.assertEqual(resp["choices"][0]["message"]["content"], "Hello world!")
+                return code
+
+            # 12 sequential mixed ops (every 3rd is a mid-stream cancel) + 8 concurrent completions
+            for i in range(12):
+                if i % 3 == 0:
+                    _do_cancel()
+                    expected_cancels += 1
+                else:
+                    _do_complete()
+                    completed_ok += 1
+
+            # 8 concurrent completion requests in parallel
+            results: list[int] = []
+            errs: list[Exception] = []
+            lock = threading.Lock()
+
+            def _worker() -> None:
+                try:
+                    c = _do_complete()
+                    with lock:
+                        results.append(c)
+                except Exception as e:
+                    with lock:
+                        errs.append(e)
+
+            threads = [threading.Thread(target=_worker) for _ in range(8)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=20.0)
+
+            self.assertEqual(errs, [])
+            self.assertEqual(len(results), 8)
+            completed_ok += len(results)
+            self.assertEqual(expected_cancels + completed_ok, total_ops)
+
+            # Poll briefly for any drained cancelled handler to finish releasing its slot
+            health = {}
+            for _ in range(50):
+                _, _, health = _http_json(port, "GET", "/health")
+                if health.get("requests_active") == 0 and health.get("queue_depth") == 0:
+                    break
+                time.sleep(0.02)
+
+            self.assertTrue(ctx.worker.is_ready())
+            self.assertEqual(health["requests_active"], 0)
+            self.assertEqual(health["queue_depth"], 0)
+            self.assertEqual(health["requests_total"], total_ops)
+            self.assertGreaterEqual(health["requests_cancelled"], expected_cancels)
+            self.assertEqual(health["engine_restarts"], 0)
+            self.assertGreater(health["rss_mib"], 0.0)
         finally:
             _stop_test_server(httpd, ctx, t)
 
