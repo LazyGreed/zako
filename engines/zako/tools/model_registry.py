@@ -375,12 +375,40 @@ def _find_non_dflash_files(directory: Path, suffix: str) -> List[Path]:
     return out
 
 
+def _find_ple_gguf_files(directory: Path) -> List[Path]:
+    """Find candidate PLE/engram GGUF files (*.gguf and *engram*.gguf*) excluding dflash."""
+    out: List[Path] = []
+    try:
+        for child in sorted(directory.iterdir()):
+            if not child.is_file() or _is_dflash_name(child.name):
+                continue
+            low = child.name.lower()
+            if child.suffix.lower() == ".gguf" or ("engram" in low and ".gguf" in low):
+                out.append(child)
+    except OSError:
+        return []
+    return out
+
+
+def _pick_primary_q4iq(q4iq_files: Sequence[Path], is_swift: bool = False) -> Path:
+    if is_swift:
+        for f in q4iq_files:
+            if "swift" in f.name.lower():
+                return f
+    return q4iq_files[0]
+
+
 def _pick_ple_gguf(gguf_files: Sequence[Path]) -> Optional[str]:
     if not gguf_files:
         return None
-    # Prefer ngram / PLE-named GGUF if multiple exist.
+    # 1. Prefer explicit engram / ngram / PLE-named GGUF (*engram*.gguf*, *ngram*, *ple*).
     for f in gguf_files:
-        if "ngram" in f.name.lower() or "ple" in f.name.lower():
+        low = f.name.lower()
+        if "engram" in low or "ngram" in low or "ple" in low:
+            return str(f)
+    # 2. Prefer split-GGUF shard 2 (*-00002-of-00002.gguf) where PLE/engram tables live.
+    for f in gguf_files:
+        if f.name.lower().endswith("-00002-of-00002.gguf"):
             return str(f)
     return str(gguf_files[0])
 
@@ -407,6 +435,8 @@ def _classify_swift_gguf_id(name: str) -> str:
     low = name.lower()
     if "gsq" in low or "rco" in low:
         return "swift-qwen4-35b-a3b-gsq-rco"
+    if "q5_k_m" in low or "q5km" in low:
+        return "swift-qwen4-35b-a3b-q5km"
     if "q4_k_m" in low or "q4km" in low:
         return "swift-qwen4-35b-a3b-q4km"
     return "swift-qwen4-35b-a3b-gguf"
@@ -418,8 +448,8 @@ def _model_rank_key(spec: ModelSpec, gpu_profile: str) -> Tuple[int, int, str]:
     is_swift = spec.family == FAMILY_SWIFT
     fmt = spec.weight_format
 
-    if prof in {"sm_120a", "gb10"}:
-        # Blackwell / GB10: LAMQ14 / Swift-LAMQ14 first, then nvfp4, core q4iq, gguf, iq3_xxs.
+    if prof == "sm_120a":
+        # Blackwell sm_120a: LAMQ14 / Swift-LAMQ14 first, then nvfp4, core q4iq, gguf, iq3_xxs.
         if fmt == "lamq14":
             tier = 0 if not is_swift else 1
         elif fmt == "nvfp4":
@@ -432,6 +462,20 @@ def _model_rank_key(spec: ModelSpec, gpu_profile: str) -> Tuple[int, int, str]:
             tier = 6
         else:
             tier = 7
+    elif prof == "gb10":
+        # GB10 (sm_121): LAMQ14 / Swift-LAMQ14 when present, else Swift .q4iq core first.
+        if fmt == "lamq14":
+            tier = 0 if not is_swift else 1
+        elif fmt == "q4iq_core":
+            tier = 2 if is_swift else 3
+        elif fmt == "nvfp4":
+            tier = 4
+        elif fmt == "gguf":
+            tier = 5 if is_swift else 6
+        elif fmt == "iq3_xxs":
+            tier = 7
+        else:
+            tier = 8
     elif prof == "sm_86":
         # Ampere 6GB (RTX 3050): core Q4_K_M / Swift-Q4_K_M first, then Swift GGUF, iq3_xxs, lamq14, nvfp4.
         if fmt == "q4iq_core":
@@ -533,7 +577,7 @@ def discover_models(
             continue
 
         q4iq_files = _find_non_dflash_files(entry, ".q4iq")
-        gguf_files = _find_non_dflash_files(entry, ".gguf")
+        gguf_files = _find_ple_gguf_files(entry)
         q4b_files = _find_non_dflash_files(entry, ".q4b")
 
         # --- 1. Swift-Qwen4-35B-A3B* directories ---
@@ -552,6 +596,7 @@ def discover_models(
                     )
                 )
             elif q4iq_files:
+                primary_q4iq = _pick_primary_q4iq(q4iq_files, is_swift=True)
                 mid = _make_unique_model_id("swift-qwen4-35b-a3b-q4iq", used_ids, name)
                 specs.append(
                     ModelSpec(
@@ -560,7 +605,7 @@ def discover_models(
                         weight_format="q4iq_core",
                         recommended_track="core",
                         model_dir=str(entry),
-                        model_file=str(q4iq_files[0]),
+                        model_file=str(primary_q4iq),
                         ple_gguf=_pick_ple_gguf(gguf_files),
                         tokenizer_dir=_find_tokenizer_dir(entry, root, FAMILY_SWIFT),
                         recommended_reasoning_effort=REASONING_EFFORT_SWIFT,
@@ -577,7 +622,7 @@ def discover_models(
                         recommended_track="core",
                         model_dir=str(entry),
                         model_file=str(gguf_files[0]),
-                        ple_gguf=str(gguf_files[0]),
+                        ple_gguf=_pick_ple_gguf(gguf_files),
                         tokenizer_dir=_find_tokenizer_dir(entry, root, FAMILY_SWIFT),
                         recommended_reasoning_effort=REASONING_EFFORT_SWIFT,
                     )

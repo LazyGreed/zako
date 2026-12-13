@@ -13,7 +13,26 @@ namespace bw_contract {
 enum class HardwareTier {
     RTX3050_6GB,
     RTX5070TI_16GB,
+    GB10_30GB,
 };
+
+// Case-insensitive substring helper for ZAKO_PROFILE parsing.
+inline bool contains_ci(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    auto to_lower = [](unsigned char c) -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    for (const char* h = haystack; *h; ++h) {
+        const char* p = h;
+        const char* q = needle;
+        while (*p && *q && to_lower(static_cast<unsigned char>(*p)) == to_lower(static_cast<unsigned char>(*q))) {
+            ++p;
+            ++q;
+        }
+        if (*q == '\0') return true;
+    }
+    return false;
+}
 
 // Single source of truth for per-GPU hardware budget contracts & verify priors.
 struct HardwareProfile {
@@ -23,6 +42,7 @@ struct HardwareProfile {
     int          max_ram_cap_mb     = 10000; // < 10 GiB (10240 MiB)
     int          max_vram_cap_mb    = 5050;  // < 5 GiB (5120 MiB)
     int          default_vram_mb    = 5050;
+    bool         unified_memory     = false;
     static constexpr int DEFAULT_MAX_SEQ = 262144;
     static constexpr int DEFAULT_MAX_NEW = 32768;
     float        cyber_lat_ms[4]    = {115.0f, 175.0f, 240.0f, 300.0f};
@@ -40,6 +60,7 @@ struct HardwareProfile {
         p.max_ram_cap_mb  = 10000; // < 10 GiB (10240 MiB)
         p.max_vram_cap_mb = 11412; // <= 70% of 16,303 MiB
         p.default_vram_mb = 10850;
+        p.unified_memory  = false;
         p.cyber_lat_ms[0] = 20.0f; p.cyber_lat_ms[1] = 24.0f;
         p.cyber_lat_ms[2] = 27.0f; p.cyber_lat_ms[3] = 30.0f;
         p.lamq_lat_ms[0]  = 16.0f; p.lamq_lat_ms[1]  = 19.0f;
@@ -47,16 +68,54 @@ struct HardwareProfile {
         return p;
     }
 
-    static HardwareProfile detect(size_t gpu_total_vram_mb, const char* env_override = nullptr) {
+    static HardwareProfile gb10_30gb() {
+        HardwareProfile p;
+        p.tier            = HardwareTier::GB10_30GB;
+        p.name            = "gb10-30gb";
+        p.max_cpu_threads = 8;
+        p.max_ram_cap_mb  = 30720; // <= 30 GiB combined unified pool
+        p.max_vram_cap_mb = 30720; // <= 30 GiB combined unified pool
+        p.default_vram_mb = 28672; // 28 GiB default target
+        p.unified_memory  = true;
+        p.cyber_lat_ms[0] = 22.0f; p.cyber_lat_ms[1] = 26.0f;
+        p.cyber_lat_ms[2] = 30.0f; p.cyber_lat_ms[3] = 34.0f;
+        p.lamq_lat_ms[0]  = 18.0f; p.lamq_lat_ms[1]  = 21.0f;
+        p.lamq_lat_ms[2]  = 24.0f; p.lamq_lat_ms[3]  = 27.0f;
+        return p;
+    }
+
+    static bool is_gb10_override(const char* env_override) {
+        return contains_ci(env_override, "gb10") ||
+               contains_ci(env_override, "dgx") ||
+               contains_ci(env_override, "spark") ||
+               contains_ci(env_override, "sm_121") ||
+               contains_ci(env_override, "sm121") ||
+               contains_ci(env_override, "30gb");
+    }
+
+    static HardwareProfile detect(
+        size_t gpu_total_vram_mb,
+        const char* env_override = nullptr,
+        int sm_major = 0,
+        int sm_minor = 0,
+        bool integrated = false
+    ) {
         if (env_override && env_override[0] != '\0') {
-            if (std::strstr(env_override, "5070") || std::strstr(env_override, "blackwell") ||
-                std::strstr(env_override, "16gb")) {
+            if (is_gb10_override(env_override)) {
+                return gb10_30gb();
+            }
+            if (contains_ci(env_override, "5070") || contains_ci(env_override, "blackwell") ||
+                contains_ci(env_override, "16gb")) {
                 return rtx5070ti_16gb();
             }
-            if (std::strstr(env_override, "3050") || std::strstr(env_override, "ampere") ||
-                std::strstr(env_override, "6gb")) {
+            if (contains_ci(env_override, "3050") || contains_ci(env_override, "ampere") ||
+                contains_ci(env_override, "6gb")) {
                 return rtx3050_6gb();
             }
+        }
+        const int sm = sm_major * 10 + sm_minor;
+        if (sm >= 121 || integrated) {
+            return gb10_30gb();
         }
         return (gpu_total_vram_mb >= 12288) ? rtx5070ti_16gb() : rtx3050_6gb();
     }
@@ -64,15 +123,17 @@ struct HardwareProfile {
     // Explicit hardware validation: reject unsupported compute capability, VRAM, or unknown ZAKO_PROFILE.
     static bool validate_hardware(
         int sm_major, int sm_minor, size_t gpu_total_vram_mb,
-        const char* env_override, char* err_buf, size_t err_cap
+        const char* env_override, char* err_buf, size_t err_cap,
+        bool integrated = false, size_t host_total_ram_mb = 0
     ) {
         if (env_override && env_override[0] != '\0') {
-            bool known = std::strstr(env_override, "5070") || std::strstr(env_override, "blackwell") ||
-                         std::strstr(env_override, "16gb") || std::strstr(env_override, "3050") ||
-                         std::strstr(env_override, "ampere") || std::strstr(env_override, "6gb");
+            bool known = is_gb10_override(env_override) ||
+                         contains_ci(env_override, "5070") || contains_ci(env_override, "blackwell") ||
+                         contains_ci(env_override, "16gb") || contains_ci(env_override, "3050") ||
+                         contains_ci(env_override, "ampere") || contains_ci(env_override, "6gb");
             if (!known) {
                 if (err_buf && err_cap > 0)
-                    snprintf(err_buf, err_cap, "Unsupported ZAKO_PROFILE='%s' (expected rtx3050|rtx5070ti)", env_override);
+                    snprintf(err_buf, err_cap, "Unsupported ZAKO_PROFILE='%s' (expected rtx3050|rtx5070ti|gb10)", env_override);
                 return false;
             }
         }
@@ -81,9 +142,14 @@ struct HardwareProfile {
                 snprintf(err_buf, err_cap, "Unsupported GPU compute capability sm_%d%d (minimum sm_80 required)", sm_major, sm_minor);
             return false;
         }
-        if (gpu_total_vram_mb < 5120) {
+        const bool is_unified = integrated || (sm_major * 10 + sm_minor >= 121) ||
+                                (env_override && is_gb10_override(env_override));
+        const size_t effective_vram_mb = is_unified
+            ? std::max(gpu_total_vram_mb, host_total_ram_mb)
+            : gpu_total_vram_mb;
+        if (effective_vram_mb < 5120) {
             if (err_buf && err_cap > 0)
-                snprintf(err_buf, err_cap, "Unsupported GPU VRAM %zu MiB (minimum 5120 MiB required)", gpu_total_vram_mb);
+                snprintf(err_buf, err_cap, "Unsupported GPU VRAM %zu MiB (minimum 5120 MiB required)", effective_vram_mb);
             return false;
         }
         return true;
@@ -189,17 +255,37 @@ struct AllocationLedger {
     size_t pinned_bytes      = 0;
     size_t pinned_peak_bytes = 0;
     size_t ram_cap_bytes     = (size_t)MemoryBudgetContract::MAX_RAM_CAP_MB_HARD << 20;
+    bool   unified_memory    = false;
+    size_t unified_cap_bytes = 0;
     size_t vram_allocs       = 0;
     size_t pinned_allocs     = 0;
     std::vector<Entry> active;
 
-    void configure_caps(int vram_cap_mb, int ram_cap_mb) {
+    void configure_caps(int vram_cap_mb, int ram_cap_mb, bool unified = false) {
         if (vram_cap_mb > 0) vram_cap_bytes = (size_t)vram_cap_mb << 20;
         if (ram_cap_mb  > 0) ram_cap_bytes  = (size_t)ram_cap_mb  << 20;
+        unified_memory = unified;
+        unified_cap_bytes = unified ? std::min(vram_cap_bytes, ram_cap_bytes) : 0;
     }
+
+    size_t combined_bytes() const { return vram_bytes + pinned_bytes; }
 
     bool check_before_alloc(size_t bytes, bool is_vram, const char* tag,
                             char* err_buf = nullptr, size_t err_cap = 0) const {
+        if (unified_memory && unified_cap_bytes > 0) {
+            const size_t cur_combined = vram_bytes + pinned_bytes;
+            if (bytes > unified_cap_bytes || cur_combined + bytes > unified_cap_bytes) {
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap,
+                             "[alloc_ledger] HARD UNIFIED CAP EXCEEDED on '%s' (+%.2f MiB): "
+                             "combined=%.2f MiB -> %.2f MiB > cap=%.1f MiB",
+                             tag ? tag : "unnamed", bytes / 1048576.0,
+                             cur_combined / 1048576.0, (cur_combined + bytes) / 1048576.0,
+                             unified_cap_bytes / 1048576.0);
+                }
+                return false;
+            }
+        }
         if (is_vram) {
             if (vram_cap_bytes > 0 && vram_bytes + bytes > vram_cap_bytes) {
                 if (err_buf && err_cap > 0) {
@@ -474,7 +560,19 @@ struct AdaptiveSpecCostModel {
         df_acc_ema = df_tested_ema * p_accept_ema;
         lookup_acc_ema = 4.0f;
 
-        if (p.tier == HardwareTier::RTX5070TI_16GB) {
+        if (p.tier == HardwareTier::GB10_30GB) {
+            num_widths = 2;
+            widths[0] = 4; widths[1] = 8; widths[2] = 0; widths[3] = 0;
+            ar_ms = sampled ? 16.5f : 11.5f;
+            df_ms[0] = sampled ? 32.0f : 24.0f;
+            df_ms[1] = sampled ? 44.0f : 33.0f;
+            df_ms[2] = df_ms[3] = 0.0f;
+            lookup_ms_base = sampled ? 25.0f : 18.0f;
+            lookup_ms_per_tok = 0.8f;
+            expert_miss_rate_ema = 0.0f;
+            base_miss_rate = 0.0f;
+            miss_traffic_beta = 0.25f;
+        } else if (p.tier == HardwareTier::RTX5070TI_16GB) {
             num_widths = 2;
             widths[0] = 4; widths[1] = 8; widths[2] = 0; widths[3] = 0;
             ar_ms = sampled ? 15.5f : 10.5f;
@@ -696,5 +794,176 @@ struct AdaptiveSpecCostModel {
         }
     }
 };
+
+// Pure host IEEE-754 binary16 -> binary32 decoder (zero CUDA dependency for host unit tests).
+inline float fp16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t frac = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (frac == 0) {
+            bits = sign;
+        } else {
+            // Subnormal binary16 -> normalized binary32
+            uint32_t f = frac;
+            int32_t e = -14;
+            while ((f & 0x0400u) == 0) {
+                f <<= 1;
+                --e;
+            }
+            f &= 0x03FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (f << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (frac << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+// Explicit GGML PLE block layouts & codec value object for O_DIRECT streaming (IQ4_NL + Q5_1).
+struct PleCodec {
+    static constexpr uint32_t TYPE_Q5_1   = 7;
+    static constexpr uint32_t TYPE_IQ4_NL = 20;
+    static constexpr int      HEAD_DIM    = 128;
+    static constexpr int      BLOCK_ELEMS = 32;
+    static constexpr int      BLOCKS_PER_ROW = HEAD_DIM / BLOCK_ELEMS; // 4
+    static constexpr size_t   IQ4_NL_BLOCK_BYTES = 18;
+    static constexpr size_t   Q5_1_BLOCK_BYTES   = 24;
+    static constexpr size_t   MAX_ROW_BYTES      = BLOCKS_PER_ROW * Q5_1_BLOCK_BYTES; // 96 B
+
+    uint32_t gtype       = TYPE_IQ4_NL;
+    size_t   block_elems = BLOCK_ELEMS;
+    size_t   block_bytes = IQ4_NL_BLOCK_BYTES;
+    size_t   row_bytes   = BLOCKS_PER_ROW * IQ4_NL_BLOCK_BYTES; // 72 B
+
+    static PleCodec iq4_nl() {
+        return PleCodec{TYPE_IQ4_NL, BLOCK_ELEMS, IQ4_NL_BLOCK_BYTES, BLOCKS_PER_ROW * IQ4_NL_BLOCK_BYTES};
+    }
+
+    static PleCodec q5_1() {
+        return PleCodec{TYPE_Q5_1, BLOCK_ELEMS, Q5_1_BLOCK_BYTES, BLOCKS_PER_ROW * Q5_1_BLOCK_BYTES};
+    }
+
+    static PleCodec from_ggml_type(uint32_t ggml_type) {
+        if (ggml_type == TYPE_IQ4_NL) return iq4_nl();
+        if (ggml_type == TYPE_Q5_1)   return q5_1();
+        return PleCodec{ggml_type, 0, 0, 0};
+    }
+
+    bool is_valid() const {
+        return (gtype == TYPE_IQ4_NL || gtype == TYPE_Q5_1) &&
+               block_elems == BLOCK_ELEMS &&
+               row_bytes > 0 && row_bytes <= MAX_ROW_BYTES;
+    }
+
+    const char* type_name() const {
+        if (gtype == TYPE_IQ4_NL) return "IQ4_NL";
+        if (gtype == TYPE_Q5_1)   return "Q5_1";
+        return "UNKNOWN";
+    }
+
+    static void dequant_block_iq4_nl(const uint8_t* src, float* dst) {
+        static constexpr int8_t k_iq4nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, src, sizeof(d_bits));
+        const float d = fp16_bits_to_f32(d_bits);
+        const uint8_t* qs = src + 2;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t bq = qs[j];
+            dst[j]      = d * static_cast<float>(k_iq4nl[bq & 0x0Fu]);
+            dst[j + 16] = d * static_cast<float>(k_iq4nl[bq >> 4]);
+        }
+    }
+
+    // Exact GGML block_q5_1 layout: fp16 d (2B), fp16 m (2B), uint32 qh (4B), uint8 qs[16] (16B) = 24B.
+    // Lower 16 elems: x[j]      = d * ((qs[j] & 0x0F) | (((qh >> j) & 1) << 4)) + m
+    // Upper 16 elems: x[j + 16] = d * ((qs[j] >> 4)   | (((qh >> (j + 16)) & 1) << 4)) + m
+    static void dequant_block_q5_1(const uint8_t* src, float* dst) {
+        uint16_t d_bits = 0, m_bits = 0;
+        uint32_t qh = 0;
+        std::memcpy(&d_bits, src + 0, sizeof(d_bits));
+        std::memcpy(&m_bits, src + 2, sizeof(m_bits));
+        std::memcpy(&qh,     src + 4, sizeof(qh));
+        const float d = fp16_bits_to_f32(d_bits);
+        const float m = fp16_bits_to_f32(m_bits);
+        const uint8_t* qs = src + 8;
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t h0 = ((qh >> j) & 1u) << 4;
+            const uint32_t h1 = ((qh >> (j + 16)) & 1u) << 4;
+            const uint32_t q0 = (static_cast<uint32_t>(qs[j]) & 0x0Fu) | h0;
+            const uint32_t q1 = (static_cast<uint32_t>(qs[j]) >> 4)    | h1;
+            dst[j]      = d * static_cast<float>(q0) + m;
+            dst[j + 16] = d * static_cast<float>(q1) + m;
+        }
+    }
+
+    void dequant_row_f32(const uint8_t* src_row, float* dst_row) const {
+        if (gtype == TYPE_Q5_1) {
+            for (int blk = 0; blk < BLOCKS_PER_ROW; ++blk) {
+                dequant_block_q5_1(src_row + blk * Q5_1_BLOCK_BYTES, dst_row + blk * BLOCK_ELEMS);
+            }
+        } else {
+            for (int blk = 0; blk < BLOCKS_PER_ROW; ++blk) {
+                dequant_block_iq4_nl(src_row + blk * IQ4_NL_BLOCK_BYTES, dst_row + blk * BLOCK_ELEMS);
+            }
+        }
+    }
+};
+
+// Pure-host GGML block_q5_K (256 elems = 176 B) dequantization for quantized embed_tokens rows.
+inline void dequant_block_q5_k(const uint8_t* src, float* dst) {
+    uint16_t d_bits = 0, dmin_bits = 0;
+    std::memcpy(&d_bits,    src + 0, 2);
+    std::memcpy(&dmin_bits, src + 2, 2);
+    const float d    = fp16_bits_to_f32(d_bits);
+    const float dmin = fp16_bits_to_f32(dmin_bits);
+    const uint8_t* scales = src + 4;
+    const uint8_t* qh     = src + 16;
+    const uint8_t* qs     = src + 48;
+
+    auto get_sc_min = [&](int j, uint8_t& sc, uint8_t& mn) {
+        if (j < 4) {
+            sc = scales[j] & 63u;
+            mn = scales[j + 4] & 63u;
+        } else {
+            sc = (scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4);
+            mn = (scales[j + 4] >> 4)    | ((scales[j]     >> 6) << 4);
+        }
+    };
+
+    uint8_t u1 = 1u, u2 = 2u;
+    int is = 0;
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc0, m0, sc1, m1;
+        get_sc_min(is + 0, sc0, m0);
+        get_sc_min(is + 1, sc1, m1);
+        const float d1 = d * static_cast<float>(sc0), dm1 = dmin * static_cast<float>(m0);
+        const float d2 = d * static_cast<float>(sc1), dm2 = dmin * static_cast<float>(m1);
+        const uint8_t* ql = qs + (j >> 1);
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t h1 = (qh[l] & u1) ? 16u : 0u;
+            const uint8_t h2 = (qh[l] & u2) ? 16u : 0u;
+            dst[j + l]      = d1 * static_cast<float>((ql[l] & 0x0Fu) + h1) - dm1;
+            dst[j + 32 + l] = d2 * static_cast<float>((ql[l] >> 4)    + h2) - dm2;
+        }
+        is += 2;
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+}
+
+inline void dequant_q5_k_row_f32(const uint8_t* src_row, int n_elems, float* dst_row) {
+    const int n_blks = n_elems / 256;
+    for (int b = 0; b < n_blks; ++b) {
+        dequant_block_q5_k(src_row + b * 176, dst_row + b * 256);
+    }
+}
 
 } // namespace bw_contract

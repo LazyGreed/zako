@@ -1,10 +1,12 @@
 NVCC ?= $(shell command -v nvcc 2>/dev/null || ([ -x /opt/cuda/bin/nvcc ] && echo /opt/cuda/bin/nvcc) || echo /usr/local/cuda/bin/nvcc)
 CXX  ?= g++
 
-# Auto-detect GPU compute capability (e.g. 8.6 -> sm_86, 12.0 -> sm_120a); override with ARCH=sm_86|sm_120a
+# Auto-detect GPU compute capability (e.g. 8.6 -> sm_86, 12.0 -> sm_120a, 12.1 -> sm_121a); override with ARCH=sm_86|sm_120a|sm_121a
 DETECTED_CC := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]')
 ifeq ($(DETECTED_CC),12.0)
   DEFAULT_ARCH := sm_120a
+else ifeq ($(DETECTED_CC),12.1)
+  DEFAULT_ARCH := sm_121a
 else ifneq ($(DETECTED_CC),)
   DEFAULT_ARCH := sm_$(subst .,,$(DETECTED_CC))
 else
@@ -12,11 +14,17 @@ else
 endif
 ARCH ?= $(DEFAULT_ARCH)
 
-# Detect AVX-VNNI support on host CPU cleanly
-HAS_AVXVNNI := $(shell grep -qw avx_vnni /proc/cpuinfo 2>/dev/null && echo 1 || echo 0)
-VNNI_FLAG   := $(if $(filter 1,$(HAS_AVXVNNI)),-mavxvnni,)
-
-CXXFLAGS_CORE   ?= -O3 -std=c++17 -march=native -mavx2 -mfma -mf16c $(VNNI_FLAG) -pthread
+# Detect host CPU architecture and x86_64 AVX-VNNI support cleanly
+HOST_ARCH := $(shell uname -m)
+ifeq ($(HOST_ARCH),x86_64)
+  HAS_AVXVNNI := $(shell grep -qw avx_vnni /proc/cpuinfo 2>/dev/null && echo 1 || echo 0)
+  VNNI_FLAG   := $(if $(filter 1,$(HAS_AVXVNNI)),-mavxvnni,)
+  CXXFLAGS_CORE ?= -O3 -std=c++17 -march=native -mavx2 -mfma -mf16c $(VNNI_FLAG) -pthread
+else
+  HAS_AVXVNNI := 0
+  VNNI_FLAG   :=
+  CXXFLAGS_CORE ?= -O3 -std=c++17 -march=native -pthread
+endif
 CXXFLAGS_LAMQ14 ?= -O3 -std=c++17 -march=native -pthread
 
 CORE_DEPS := csrc/core/engine_iq.cu \
@@ -42,9 +50,9 @@ LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
                csrc/lamq14_sm120/safetensors_mmap.hpp \
                csrc/lamq14_sm120/json_lite.hpp
 
-# Build zako-lamq14 automatically on Blackwell (sm_120*)
+# Build zako-lamq14 automatically on Blackwell (sm_120*, sm_121*)
 TARGETS := zako zako-core
-ifneq ($(filter sm_120%,$(ARCH)),)
+ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
   TARGETS += zako-lamq14
 endif
 
@@ -53,7 +61,7 @@ endif
 all: $(TARGETS)
 
 info:
-	@echo "DETECTED_CC=$(DETECTED_CC) ARCH=$(ARCH) HAS_AVXVNNI=$(HAS_AVXVNNI) TARGETS=$(TARGETS)"
+	@echo "HOST_ARCH=$(HOST_ARCH) DETECTED_CC=$(DETECTED_CC) ARCH=$(ARCH) HAS_AVXVNNI=$(HAS_AVXVNNI) TARGETS=$(TARGETS)"
 
 zako: csrc/zako_main.cpp
 	$(CXX) -O3 -std=c++17 -o $@ $<
@@ -70,7 +78,7 @@ lamq14: zako zako-lamq14
 test:
 	$(CXX) -O2 -std=c++17 -I csrc/core ../../tests/test_contracts.cpp -o /tmp/zako_test_contracts && /tmp/zako_test_contracts
 	$(CXX) -O2 -std=c++17 -I csrc/include -I csrc/core ../../tests/test_hw_detect.cpp -o /tmp/zako_test_hw_detect && /tmp/zako_test_hw_detect
-	$(CXX) -O2 -std=c++17 -march=native -mavx2 -mfma -mf16c $(VNNI_FLAG) -pthread -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
+	$(CXX) $(CXXFLAGS_CORE) -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core tests/test_gb10_and_ledger.cpp -o /tmp/zako_test_gb10_and_ledger && /tmp/zako_test_gb10_and_ledger
 	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger
 

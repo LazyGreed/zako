@@ -1,5 +1,9 @@
 #pragma once
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+#include <arm_neon.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -24,28 +28,61 @@ static inline void cpu_fwht_pow2(float* x, int n) {
         x[i+0] = c0+c4; x[i+1] = c1+c5; x[i+2] = c2+c6; x[i+3] = c3+c7;
         x[i+4] = c0-c4; x[i+5] = c1-c5; x[i+6] = c2-c6; x[i+7] = c3-c7;
     }
-    // Stages h >= 8 in AVX2
+    // Stages h >= 8
     for (int h = 8; h < n; h <<= 1) {
         int step = h << 1;
         for (int i = 0; i < n; i += step) {
+#if defined(__x86_64__) || defined(_M_X64)
             for (int j = 0; j < h; j += 8) {
                 __m256 va = _mm256_loadu_ps(x + i + j);
                 __m256 vb = _mm256_loadu_ps(x + i + j + h);
                 _mm256_storeu_ps(x + i + j,     _mm256_add_ps(va, vb));
                 _mm256_storeu_ps(x + i + j + h, _mm256_sub_ps(va, vb));
             }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+            for (int j = 0; j < h; j += 4) {
+                float32x4_t va = vld1q_f32(x + i + j);
+                float32x4_t vb = vld1q_f32(x + i + j + h);
+                vst1q_f32(x + i + j,     vaddq_f32(va, vb));
+                vst1q_f32(x + i + j + h, vsubq_f32(va, vb));
+            }
+#else
+            for (int j = 0; j < h; ++j) {
+                float va = x[i + j], vb = x[i + j + h];
+                x[i + j]     = va + vb;
+                x[i + j + h] = va - vb;
+            }
+#endif
         }
     }
-    const __m256 inv = _mm256_set1_ps(1.0f / std::sqrt((float)n));
+    const float inv_s = 1.0f / std::sqrt((float)n);
+#if defined(__x86_64__) || defined(_M_X64)
+    const __m256 inv = _mm256_set1_ps(inv_s);
     for (int i = 0; i < n; i += 8) {
         _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
     }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+    const float32x4_t inv = vdupq_n_f32(inv_s);
+    for (int i = 0; i < n; i += 4) {
+        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), inv));
+    }
+#else
+    for (int i = 0; i < n; ++i) x[i] *= inv_s;
+#endif
 }
 
 static inline void cpu_rht_in_signs_f32(const float* x, const float* s_in, float* out, int n) {
+#if defined(__x86_64__) || defined(_M_X64)
     for (int i = 0; i < n; i += 8) {
         _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(s_in + i)));
     }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+    for (int i = 0; i < n; i += 4) {
+        vst1q_f32(out + i, vmulq_f32(vld1q_f32(x + i), vld1q_f32(s_in + i)));
+    }
+#else
+    for (int i = 0; i < n; ++i) out[i] = x[i] * s_in[i];
+#endif
     cpu_fwht_pow2(out, n);
 }
 
@@ -81,6 +118,7 @@ static inline float cpu_dot_rtr_row_rev(
     const float* __restrict__ lut,
     int n
 ) {
+#if defined(__x86_64__) || defined(_M_X64)
     __m256 acc = _mm256_setzero_ps();
     alignas(32) int32_t idx8[8];
     if constexpr (K_BITS == 4) {
@@ -132,6 +170,68 @@ static inline float cpu_dot_rtr_row_rev(
     __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
     __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
     return _mm_cvtss_f32(s1);
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    if constexpr (K_BITS == 4) {
+        for (int p = 0; p < n; p += 8) {
+            const int wi = p >> 3;
+            const uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < wpr) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+            const float w_lo[4] = {
+                lut[(w01 >>  0) & 4095u], lut[(w01 >>  4) & 4095u],
+                lut[(w01 >>  8) & 4095u], lut[(w01 >> 12) & 4095u]
+            };
+            const float w_hi[4] = {
+                lut[(w01 >> 16) & 4095u], lut[(w01 >> 20) & 4095u],
+                lut[(w01 >> 24) & 4095u], lut[(w01 >> 28) & 4095u]
+            };
+            acc0 = vfmaq_f32(acc0, vld1q_f32(w_lo), vld1q_f32(x_rev + p));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(w_hi), vld1q_f32(x_rev + p + 4));
+        }
+    } else {
+        for (int p = 0; p < n; p += 8) {
+            const int bp = p * 3;
+            const int wi = bp >> 5;
+            const int off = bp & 31;
+            const uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < wpr) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+            const uint64_t bits = w01 >> off;
+            const float w_lo[4] = {
+                lut[(bits >>  0) & 4095u], lut[(bits >>  3) & 4095u],
+                lut[(bits >>  6) & 4095u], lut[(bits >>  9) & 4095u]
+            };
+            const float w_hi[4] = {
+                lut[(bits >> 12) & 4095u], lut[(bits >> 15) & 4095u],
+                lut[(bits >> 18) & 4095u], lut[(bits >> 21) & 4095u]
+            };
+            acc0 = vfmaq_f32(acc0, vld1q_f32(w_lo), vld1q_f32(x_rev + p));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(w_hi), vld1q_f32(x_rev + p + 4));
+        }
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float acc = 0.0f;
+    if constexpr (K_BITS == 4) {
+        for (int p = 0; p < n; p += 8) {
+            const int wi = p >> 3;
+            const uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < wpr) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+            for (int k = 0; k < 8; ++k) {
+                acc = std::fmaf(lut[(w01 >> (k * 4)) & 4095u], x_rev[p + k], acc);
+            }
+        }
+    } else {
+        for (int p = 0; p < n; p += 8) {
+            const int bp = p * 3;
+            const int wi = bp >> 5;
+            const int off = bp & 31;
+            const uint64_t w01 = (uint64_t)row_u32[wi] | ((wi + 1 < wpr) ? ((uint64_t)row_u32[wi + 1] << 32) : 0ULL);
+            const uint64_t bits = w01 >> off;
+            for (int k = 0; k < 8; ++k) {
+                acc = std::fmaf(lut[(bits >> (k * 3)) & 4095u], x_rev[p + k], acc);
+            }
+        }
+    }
+    return acc;
+#endif
 }
 
 // Evaluate a single LAMQ expert for M tokens (M <= 16) given pre-rotated & reversed xr_gu_rev[t][2048].
@@ -206,10 +306,19 @@ static inline void cpu_eval_lamq_expert_single(
 
         // 5. Scale by router weight -> h_cold_packed[pi]
         float* dst = h_cold_packed + (size_t)pi * 2048;
+#if defined(__x86_64__) || defined(_M_X64)
         __m256 vw = _mm256_set1_ps(w);
         for (int r = 0; r < 2048; r += 8) {
             _mm256_storeu_ps(dst + r, _mm256_mul_ps(_mm256_loadu_ps(dn_y + r), vw));
         }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+        float32x4_t vw = vdupq_n_f32(w);
+        for (int r = 0; r < 2048; r += 4) {
+            vst1q_f32(dst + r, vmulq_f32(vld1q_f32(dn_y + r), vw));
+        }
+#else
+        for (int r = 0; r < 2048; ++r) dst[r] = dn_y[r] * w;
+#endif
     }
 }
 

@@ -13,6 +13,20 @@
 | `POST /v1/engine/load` | Explicitly warms/spawns the engine subprocess (single-flight). |
 | `POST /v1/engine/unload` | Gracefully stops the engine (`QUIT -> SIGTERM -> SIGKILL`) to free VRAM/RAM. Returns `409 Conflict` if a request is active. |
 
+## DGX Spark (`gb10-30gb` / `sm_121`) Quickstart
+
+On DGX Spark (`NVIDIA GB10`, `sm_121`, `aarch64` Grace CPU), `--track auto` or `--track gb10` launches `zako-core` with `ZAKO_PROFILE=gb10` (`<= 30 GiB` / `30,720 MiB` combined unified VRAM+RAM cap, `<= 8` CPU threads, `256K` context, `32K` max output, `int8` KV `2.66 GiB`, zero discrete PCIe staging). Serving `Swift-Qwen4-35B-A3B` `Q5_K_M` (`swift_q5km.q4iq` `~24.2 GiB` GPU-resident + `14.31 GiB` `Q5_1` PLE streamed via `O_DIRECT` NVMe) auto-defaults to `reasoning_effort=xhigh` with full `off`/`low`/`high`/`xhigh` per-request override support:
+
+```bash
+python3 engines/zako/tools/serve_zako.py \
+  --track auto \
+  --model Swift-Qwen4-35B-A3B \
+  --host 127.0.0.1 --port 8989 \
+  --lazy-load --idle-timeout 300
+```
+
+> **Verification status:** ARM64 `aarch64` build, `gb10-30gb` contracts, `Q5_1` PLE codec, and serving/registry unit tests are verified on DGX CPU; live physical GB10 GPU benchmark/certification is pending GPU availability.
+
 ## Dynamic Scale-to-Zero (`--lazy-load` & `--idle-timeout`)
 
 To keep GPU VRAM and host RAM completely free when idle and only load the engine on demand:
@@ -51,12 +65,12 @@ python3 engines/zako/tools/serve_zako.py \
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--track` | `auto` | `auto`, `core`, `lamq14`, `gb10`, `nvfp4`, `iq3_xxs` |
+| `--track` | `auto` | `auto`, `core`, `lamq14`, `gb10` (`zako-core` + `ZAKO_PROFILE=gb10`), `nvfp4`, `iq3_xxs` |
 | `--model` | `None` | Registered model ID/alias or direct weight path |
 | `--models-dir` | `<repo_root>/models` | Root directory for weights and tokenizer |
 | `--max-seq` | Track default (`262144`) | Context window limit |
 | `--max-tokens` | `32768` | Default `max_tokens` when omitted (auto-clamped with 16-tok safety margin) |
-| `--kv` | `int8` | KV cache precision (`bf16`, `fp8`, `int8`, `int4`) |
+| `--kv` | `int8` | KV cache precision (`bf16`, `fp8`, `int8` [`2.66 GiB` at `256K` on `gb10-30gb`], `int4`) |
 | `--mode` | `hybrid` | Speculative mode (`hybrid`, `hybrid-copy`, `dflash2`, `lookup`, `nospec`) |
 | `--dflash` | Auto-matched | Path to packed DFlash2 `.q4iq` drafter |
 | `--reasoning-effort` | Auto (`high` / `xhigh`) | Server fallback reasoning effort |
@@ -67,7 +81,7 @@ python3 engines/zako/tools/serve_zako.py \
 
 ## Client Setup: `pi` (`~/.pi/agent/models.json`)
 
-By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. Use `contextWindow: 262144`, `maxTokens: 32768`, and `thinkingLevelMap` to unlock `xhigh` per request:
+By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. Use `contextWindow: 262144`, `maxTokens: 32768`, and `thinkingLevelMap` to unlock `low`/`high`/`xhigh` (alongside built-in `off`) per request on both `sm_120a` (`lamq14`) and DGX Spark (`Swift-Qwen4-35B-A3B` `Q5_K_M`):
 
 ```json
 {
@@ -78,12 +92,26 @@ By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLeve
       "api": "openai-completions",
       "models": [
         {
+          "id": "swift-qwen4-35b-a3b-q5km",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 262144,
+          "maxTokens": 32768,
+          "thinkingLevelMap": {
+            "off": "off",
+            "low": "low",
+            "high": "high",
+            "xhigh": "xhigh"
+          }
+        },
+        {
           "id": "qwen4-35b-a3b-lamq-14",
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 262144,
           "maxTokens": 32768,
           "thinkingLevelMap": {
+            "off": "off",
             "low": "low",
             "high": "high",
             "xhigh": "xhigh"

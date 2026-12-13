@@ -56,21 +56,31 @@ inline UnifiedPlacementPlan build_unified_placement_plan(
     if (hw_plan.profile == BackendProfile::GB10_UNIFIED_MEMORY &&
         hw_plan.use_unified_memory && hw_plan.skip_pcie_staging) {
         // GB10 (sm_121) coherent unified memory: zero-copy placement, zero PCIe staging buffers,
-        // no discrete VRAM/UVA expert split — single unified-pool cap governs all resident memory.
+        // no discrete VRAM/UVA expert split — single unified-pool cap (<= 30 GiB default) governs all resident memory.
+        constexpr uint64_t kGb10MaxUnifiedCapBytes = 30720ULL * kMiB;
+        const uint64_t plan_unified_bytes = (ram_cap_bytes > 0)
+            ? std::min(vram_cap_bytes, ram_cap_bytes)
+            : vram_cap_bytes;
+        const uint64_t unified_cap_bytes = std::min(plan_unified_bytes, kGb10MaxUnifiedCapBytes);
+
         plan.zero_copy_resident     = true;
         plan.split_experts_vram_uva = false;
         plan.expert_placement_tier  = MemoryTier::UNIFIED_MANAGED;
         plan.kv_placement_tier      = MemoryTier::UNIFIED_MANAGED;
-        plan.unified_pool_cap_bytes = vram_cap_bytes;
+        plan.unified_pool_cap_bytes = unified_cap_bytes;
         plan.pcie_staging_bytes     = 0;
 
-        const uint64_t fixed_bytes = dense_weight_bytes + kv_cache_bytes + scratch_bytes;
+        const bool fixed_overflow = (dense_weight_bytes > UINT64_MAX - kv_cache_bytes) ||
+                                    (dense_weight_bytes + kv_cache_bytes > UINT64_MAX - scratch_bytes);
+        const uint64_t fixed_bytes = fixed_overflow ? UINT64_MAX : (dense_weight_bytes + kv_cache_bytes + scratch_bytes);
         const uint64_t avail_for_experts =
-            (fixed_bytes < vram_cap_bytes) ? (vram_cap_bytes - fixed_bytes) : 0ULL;
+            (fixed_bytes < unified_cap_bytes) ? (unified_cap_bytes - fixed_bytes) : 0ULL;
 
         plan.resident_expert_bytes = std::min(total_expert_bytes, avail_for_experts);
         plan.overflow_expert_bytes = total_expert_bytes - plan.resident_expert_bytes;
-        plan.fits_within_cap       = (fixed_bytes + total_expert_bytes <= vram_cap_bytes);
+        plan.fits_within_cap       = (!fixed_overflow) &&
+                                     (fixed_bytes <= unified_cap_bytes) &&
+                                     (total_expert_bytes <= unified_cap_bytes - fixed_bytes);
         plan.expert_resident_fraction = (total_expert_bytes > 0)
             ? (static_cast<double>(plan.resident_expert_bytes) / static_cast<double>(total_expert_bytes))
             : 1.0;

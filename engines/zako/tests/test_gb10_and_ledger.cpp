@@ -88,9 +88,13 @@ static void test_gb10_vs_discrete_placement() {
     assert(gb10_hw.profile == BackendProfile::GB10_UNIFIED_MEMORY);
     assert(gb10_hw.use_unified_memory);
     assert(gb10_hw.skip_pcie_staging);
+    assert(gb10_hw.vram_cap_mb == 30720);
+    assert(gb10_hw.ram_cap_mb == 30720);
+    assert(gb10_hw.default_vram_mb == 28672);
+    assert(gb10_hw.max_cpu_threads == 8);
     assert(gb10_hw.kv_tier == KvTierDefault::Q8_0_UNIFIED_ZERO_COPY);
 
-    // 35B MoE model (~20 GiB experts + 2 GiB dense + 4 GiB KV + 256 MiB scratch) fits 100% zero-copy!
+    // 35B MoE model (~20 GiB experts + 2 GiB dense + 4 GiB KV + 256 MiB scratch = 26.25 GiB) fits 100% zero-copy within 30 GiB cap!
     const UnifiedPlacementPlan gb10_place = build_unified_placement_plan(
         gb10_hw, 20ULL * kGiB, 4ULL * kGiB, 2ULL * kGiB, 256ULL * kMiB);
     assert(gb10_place.zero_copy_resident);
@@ -98,17 +102,18 @@ static void test_gb10_vs_discrete_placement() {
     assert(gb10_place.pcie_staging_bytes == 0);
     assert(gb10_place.expert_placement_tier == MemoryTier::UNIFIED_MANAGED);
     assert(gb10_place.kv_placement_tier == MemoryTier::UNIFIED_MANAGED);
+    assert(gb10_place.unified_pool_cap_bytes == 30720ULL * kMiB);
     assert(gb10_place.fits_within_cap);
     assert(gb10_place.resident_expert_bytes == 20ULL * kGiB);
     assert(gb10_place.overflow_expert_bytes == 0);
     assert(std::fabs(gb10_place.expert_resident_fraction - 1.0) < 1e-9);
 
-    // Over-cap GB10 request (> 75% of 128 GiB = 96 GiB) must report fits_within_cap == false.
+    // Over-cap GB10 request (> 30 GiB combined unified cap: 28 + 4 + 2 + 0.25 = 34.25 GiB) must fail closed!
     const UnifiedPlacementPlan gb10_over = build_unified_placement_plan(
-        gb10_hw, 100ULL * kGiB, 4ULL * kGiB, 2ULL * kGiB, 256ULL * kMiB);
+        gb10_hw, 28ULL * kGiB, 4ULL * kGiB, 2ULL * kGiB, 256ULL * kMiB);
     assert(gb10_over.zero_copy_resident);
     assert(!gb10_over.fits_within_cap);
-    assert(gb10_over.resident_expert_bytes < 100ULL * kGiB);
+    assert(gb10_over.resident_expert_bytes < 28ULL * kGiB);
     assert(gb10_over.overflow_expert_bytes > 0);
 
     // 2) Discrete Ampere sm_86 (RTX 3050 6GB + 16GB RAM).

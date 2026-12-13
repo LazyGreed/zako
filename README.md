@@ -2,10 +2,10 @@
 
 # `zako`
 
-**Native C++17/CUDA inference engine for Qwen4-35B-A3B at 256K context / 32K output on 6–16 GB consumer GPUs.**
+**Native C++17/CUDA inference engine for Qwen4-35B-A3B at 256K context / 32K output on 6–16 GB consumer GPUs and DGX Spark (GB10).**
 
 [![Release](https://img.shields.io/badge/release-v0.1.0-16A34A?style=flat-square)](#v010-release-status)
-[![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20GB10%20profile-76B900?style=flat-square)](#quickstart)
+[![CUDA](https://img.shields.io/badge/CUDA-sm__86%20%7C%20sm__120a%20%7C%20sm__121%20(GB10)-76B900?style=flat-square)](#quickstart)
 [![Context](https://img.shields.io/badge/context-256K%20%2F%2032K-2563EB?style=flat-square)](#benchmarks)
 [![API](https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-0F766E?style=flat-square)](#serving)
 [![License](https://img.shields.io/badge/license-GPLv3-blue?style=flat-square)](#license)
@@ -58,32 +58,33 @@ Full workload matrices, quartile breakdowns, SHA-256 hashes, and reproduction co
 
 ## v0.1.0 Release Status
 
-- **Measured & Verified:** Both `sm_120a` and `sm_86` pass all 6 fail-closed release gates (`full_256k`, `heldout`, `quality`, `soak`, `spec_distribution`, `manifest`), unified `--track auto` + `--model` registry covering all registered models (including `Swift-Qwen4-35B-A3B` with `xhigh` reasoning default), scale-to-zero idle-unload serving (`--lazy-load`, `--idle-timeout`), and full C++ + Python unit suites.
-- **Unverified / Post-`v0.1.0`:**
-  - **GB10 (`sm_121`) physical silicon execution:** Hardware profile, zero-copy unified-memory policy, and `--track gb10` routing are implemented and covered by host contract tests ([`hw_detect.hpp`](engines/zako/csrc/include/hw_detect.hpp)), but not executed on physical GB10 hardware.
+- **Measured & Verified (Live GPU — `sm_120a`, `sm_86`):** Both `sm_120a` and `sm_86` pass all 6 fail-closed release gates (`full_256k`, `heldout`, `quality`, `soak`, `spec_distribution`, `manifest`), unified `--track auto` + `--model` registry covering all registered models (including `Swift-Qwen4-35B-A3B` with `xhigh` reasoning default), scale-to-zero idle-unload serving (`--lazy-load`, `--idle-timeout`), and full C++ + Python unit suites.
+- **Implemented & Verified on DGX CPU (`NVIDIA GB10`, `sm_121`, `aarch64` Grace CPU):** ARM64 `aarch64` build support, `gb10-30gb` unified-memory contracts (`<= 30 GiB` / `30,720 MiB` combined VRAM+RAM cap, `<= 8` CPU threads, `256K` context / `32K` max output, `int8` KV `2.66 GiB`, zero discrete PCIe staging), `Q5_1` PLE NVMe streaming codec (auto-detected alongside `IQ4_NL`), `Swift-Qwen4-35B-A3B` `Q5_K_M` (`ukisai/Swift-Qwen4-35B-A3B-GGUF`) registry/serving (`--track auto` / `--track gb10` -> `zako-core` with `ZAKO_PROFILE=gb10`), and C++/Python contract and serving unit tests ([`hw_detect.hpp`](engines/zako/csrc/include/hw_detect.hpp)).
+- **Pending / Post-`v0.1.0`:**
+  - **Live physical GB10 (`sm_121`) GPU benchmark & certification:** Pending physical GB10 GPU availability (CPU build, contracts, `Q5_1` PLE codec, and serving/registry unit tests are verified on DGX CPU).
   - **Independent third-party LLM engine baseline on identical hardware:** No comparable local LLM engine was installed alongside `zako` on the `sm_120a` host for side-by-side throughput/quality comparison.
-  - **Live `Swift-Qwen4-35B-A3B` weight benchmark:** Registry entry, auto-discovery, and `xhigh` reasoning default are implemented and unit-tested; weights are not yet benchmarked live on GPU.
 
 ## Architecture
 
-Qwen4-35B-A3B has 40 layers (30 Gated DeltaNet + 10 Sparse Full Attention QSA-Top2048), 10,240 routed MoE experts (`256`/layer, top-8 active), and a `10.73 GiB` Per-Layer Embedding (PLE) table. `zako` maps weights and KV across three memory tiers to stay inside strict VRAM and RSS caps:
+Qwen4-35B-A3B has 40 layers (30 Gated DeltaNet + 10 Sparse Full Attention QSA-Top2048), 10,240 routed MoE experts (`256`/layer, top-8 active), and a Per-Layer Embedding (PLE) table (`10.73 GiB` `IQ4_NL` or `14.31 GiB` `Q5_1` for `Swift-Qwen4-35B-A3B` `Q5_K_M`, auto-detected). `zako` maps weights and KV across three memory tiers on discrete GPUs—and collapses Tier 1+2 into coherent unified memory with zero discrete PCIe staging on DGX Spark (`gb10-30gb`):
 
-| Tier | Medium | Contents (`zako-core` `sm_86` / `zako-lamq14` `sm_120a`) | Access Path |
+| Tier | Medium | Contents (`sm_86` / `sm_120a` discrete; `gb10-30gb` unified) | Access Path |
 | :--- | :--- | :--- | :--- |
-| **Tier 1** | **GPU VRAM** | Dense weights, DFlash2 drafter, hot routed MoE experts (`70.2%` on `sm_120a`), hot KV + QSA indexer | GDDR6 / GDDR7 direct (`<= 5,050` / `<= 11,412 MiB`) |
-| **Tier 2** | **Pinned UVA RAM** | Warm routed MoE experts, 256K overflow KV tier (`int4` on `sm_86`, `q8_0` on `sm_120a`), bounded `<= 512 MiB` prefix cache | Zero-copy PCIe UVA (`<= 10,000 MiB` total RSS) |
-| **Tier 3** | **Direct NVMe SSD** | `embed_tokens`, `10.73 GiB` PLE table, cold routed MoE experts (`zako-core` `sm_86`) | `O_DIRECT` / `pread` bypassing page cache |
+| **Tier 1** | **GPU VRAM / Unified** | Dense weights, DFlash2 drafter, hot MoE experts (`70.2%` on `sm_120a`; 100% GPU-resident `~24.2 GiB` `swift_q5km.q4iq` + `2.66 GiB` `int8` KV on `gb10-30gb`), hot KV + QSA indexer | GDDR6 / GDDR7 (`<= 5,050` / `<= 11,412 MiB`) or GB10 unified (`<= 30,720 MiB` combined VRAM+RAM) |
+| **Tier 2** | **Pinned UVA RAM** | Discrete GPUs only: warm routed MoE experts, 256K overflow KV (`int4` on `sm_86`, `q8_0` on `sm_120a`), bounded `<= 512 MiB` prefix cache (**bypassed on `gb10-30gb`**) | Zero-copy PCIe UVA (`<= 10,000 MiB` RSS); zero discrete PCIe staging on GB10 |
+| **Tier 3** | **Direct NVMe SSD** | `embed_tokens`, PLE table (`10.73 GiB` `IQ4_NL` or `14.31 GiB` `Q5_1`, `~0 GiB` RAM), cold routed MoE experts (`zako-core` `sm_86`) | `O_DIRECT` / `pread` bypassing page cache |
 
 ```text
                     zako (engines/zako/csrc/zako_main.cpp)
                 CLI dispatcher -> execv(zako-core | zako-lamq14)
                      |                                     |
                      v                                     v
-       zako-core [sm_86 & sm_120a]            zako-lamq14 [sm_120a only]
-       - Cyber Q4_K_M & LAMQ-5.3-13.5GB       - LAMQ-14.7GB safetensors-mmap
-       - 256K zero-copy UVA INT4 KV           - 256K Two-Tier VRAM+UVA Q8 KV
-       - AVX-VNNI cold MoE + O_DIRECT NVMe    - Dual-stream batched MoE dequant
-       - Shared engine_contracts.hpp + AdaptiveSpecCostModel + serve_zako.py
+     zako-core [sm_86, sm_120a, sm_121]        zako-lamq14 [sm_120a only]
+     - Cyber Q4_K_M, LAMQ-5.3, Swift Q5_K_M    - LAMQ-14.7GB safetensors-mmap
+     - 256K UVA INT4 KV / GB10 int8 KV (2.66G) - 256K Two-Tier VRAM+UVA Q8 KV
+     - O_DIRECT NVMe PLE (IQ4_NL & Q5_1)       - Dual-stream batched MoE dequant
+     - x86_64 AVX-VNNI & aarch64 Grace builds  - Shared engine_contracts.hpp
+     - Shared AdaptiveSpecCostModel + serve_zako.py
 ```
 
 Key runtime mechanisms:
@@ -97,12 +98,13 @@ Key runtime mechanisms:
 ### Build
 
 ```bash
-# Auto-detect host GPU (sm_86 -> zako + zako-core; sm_120a -> adds zako-lamq14)
+# Auto-detect host GPU (sm_86/sm_121 -> zako + zako-core; sm_120a -> adds zako-lamq14)
 make -C engines/zako -j$(nproc)
 
-# Explicit target overrides
+# Explicit target overrides (supports x86_64 and ARM64 aarch64 Grace CPU)
 make -C engines/zako ARCH=sm_86 -j$(nproc)
 make -C engines/zako ARCH=sm_120a -j$(nproc)
+make -C engines/zako ARCH=sm_121 -j$(nproc)   # DGX Spark (NVIDIA GB10, aarch64)
 ```
 
 ### CLI Inference
@@ -122,6 +124,12 @@ make -C engines/zako ARCH=sm_120a -j$(nproc)
   --lamq-experts models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin \
   --dflash models/Cyber-Q4_K_M/dflash2_q4.q4iq \
   --kv int4 --max-seq 262144 --max-new 256 --mode hybrid
+
+# DGX Spark (NVIDIA GB10, sm_121, aarch64) — Swift-Qwen4-35B-A3B Q5_K_M (~24.2 GiB GPU-resident) + Q5_1 PLE via O_DIRECT NVMe
+ZAKO_PROFILE=gb10 ./engines/zako/zako-core \
+  --model models/Swift-Qwen4-35B-A3B/swift_q5km.q4iq \
+  --ple-gguf models/Swift-Qwen4-35B-A3B/Swift-Qwen4-35B-A3B-Q5_K_M.gguf \
+  --kv int8 --max-seq 262144 --max-new 32768 --mode hybrid
 ```
 
 ### Verification & Release Gates
@@ -151,7 +159,9 @@ python3 engines/zako/tools/serve_zako.py \
   --lazy-load --idle-timeout 300
 
 # Select a registered model explicitly (Swift-Qwen4-35B-A3B auto-defaults to reasoning=xhigh)
+# On DGX Spark (GB10), --track auto or --track gb10 launches zako-core with ZAKO_PROFILE=gb10
 python3 engines/zako/tools/serve_zako.py --track auto --model Swift-Qwen4-35B-A3B --port 8080
+python3 engines/zako/tools/serve_zako.py --track gb10 --model Swift-Qwen4-35B-A3B --port 8080
 
 # Or via the unified launcher
 TRACK=lamq14 ./scripts/launch.sh   # LAMQ-14.7GB (262K, sm_120a)
@@ -173,7 +183,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## Limits
 
-- **Hardwired hardware profiles:** `HardwareProfile::detect()` supports `rtx3050-6gb` (`<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads) and `rtx5070ti-16gb` (`<= 11,412 MiB` / `70%` NVML VRAM, `<= 10,000 MiB` RAM, `<= 12` threads). GPUs below `sm_80` or unknown `ZAKO_PROFILE` values fail closed.
+- **Hardwired hardware profiles:** `HardwareProfile::detect()` supports `rtx3050-6gb` (`<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads), `rtx5070ti-16gb` (`<= 11,412 MiB` / `70%` NVML VRAM, `<= 10,000 MiB` RAM, `<= 12` threads), and `gb10-30gb` (`<= 30,720 MiB` / `30 GiB` combined unified VRAM+RAM cap, `<= 8` threads, `int8` KV `2.66 GiB`, zero discrete PCIe staging). GPUs below `sm_80` or unknown `ZAKO_PROFILE` values fail closed.
 - **Target-matched drafter weights:** `dflash2_m4_coding_v4.q4iq` (and `v3`) are distilled from `zako-lamq14` (`LAMQ-14.7GB`). Pairing it with `Cyber Q4_K_M` or `LAMQ-5.3` on `sm_86` reduces acceptance rate; use `dflash2_q4.q4iq` on `zako-core`.
 - **Single-model scope:** Kernels, GDN recurrence, QSA sparse indexing, and PLE tables are built specifically for Qwen4-35B-A3B (`40` layers, `256` experts, `248,320` vocab). Other architectures are not supported.
 - **PCIe / NVMe floor on novel text:** Practical non-repetitive decode (`49.24 tok/s` on RTX 3050, `116.47 tok/s` on RTX 5070 Ti at 256K greedy; `137.7–155.9 tok/s` on `sm_120a` coding/quality suites) is bounded by PCIe UVA / NVMe expert fetch bandwidth; synthetic periodic lookup ceilings (`81.4–262.9 tok/s`) apply only when output repeats prompt or prior spans.
@@ -197,4 +207,6 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## License
 
-GNU General Public License v3.0 (GPL-3.0) — see [`LICENSE`](LICENSE).
+- **Engine code:** GNU General Public License v3.0 ([`LICENSE`](LICENSE)) with an explicit GPLv3 Section 7 CUDA/cuBLAS linking exception ([`LICENSE-CUDA-EXCEPTION`](LICENSE-CUDA-EXCEPTION)) permitting linking and distribution with the NVIDIA CUDA Runtime, CUDA Driver API, and cuBLAS libraries.
+- **Third-party notices:** Preserved upstream copyright and MIT license notices for reused GGML quantization tables/block layouts, plus format/architecture attributions, are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- **Model weights & checkpoints:** Model weights, tokenizers, and drafter checkpoints retain their respective upstream licenses (e.g., Apache-2.0 for Qwen4-35B-A3B and `ukisai/Swift-Qwen4-35B-A3B`) and are not covered by `zako`'s GPL-3.0 code license.

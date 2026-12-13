@@ -136,13 +136,17 @@ inline HardwareCapabilityPlan build_hardware_capability_plan(const GpuProperties
         }
         case BackendProfile::GB10_UNIFIED_MEMORY: {
             // Unified memory (e.g., GB10 Grace-Blackwell sm_121): zero-copy access skips discrete PCIe staging.
+            // Hard shared-host contract: <= 30,720 MiB (30 GiB) combined unified pool, <= 8 CPU threads.
+            static constexpr int kGb10MaxUnifiedCapMb  = 30720; // 30 GiB hard cap
+            static constexpr int kGb10DefaultUnifiedMb = 28672; // 28 GiB default target
             const int unified_mib   = std::max(vram_mib, ram_mib);
-            const int safe_unified  = std::max(4096, (unified_mib * 75) / 100);
-            plan.max_cpu_threads    = 16;
+            const int pct75_mib     = std::max(4096, (unified_mib * 75) / 100);
+            const int safe_unified  = std::min(kGb10MaxUnifiedCapMb, pct75_mib);
+            plan.max_cpu_threads    = 8;
             plan.use_unified_memory = true;
             plan.skip_pcie_staging  = true;
             plan.vram_cap_mb        = safe_unified;
-            plan.default_vram_mb    = std::max(4096, (safe_unified * 95) / 100);
+            plan.default_vram_mb    = std::min(kGb10DefaultUnifiedMb, std::max(4096, (safe_unified * 95) / 100));
             plan.ram_cap_mb         = safe_unified;
             plan.kv_tier            = KvTierDefault::Q8_0_UNIFIED_ZERO_COPY;
             break;

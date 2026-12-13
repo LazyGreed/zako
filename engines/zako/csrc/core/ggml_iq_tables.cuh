@@ -1,6 +1,6 @@
 #pragma once
 // Canonical GGML I-quant codebook tables adapted from ggml-org/llama.cpp (ggml/src/ggml-common.h).
-// MIT License - Copyright (c) 2023-2026 The ggml authors.
+// Upstream Copyright (c) 2023-2026 The ggml authors (MIT License; full notice in THIRD_PARTY_NOTICES.md).
 // Stored in global __device__ const memory (L1/L2 cached, NOT __constant__) so divergent warp
 // lanes index distinct codebook entries in parallel without constant-cache serialization.
 #include <cstdint>

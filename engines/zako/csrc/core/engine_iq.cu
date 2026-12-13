@@ -210,8 +210,8 @@ struct DFlashLayerIQ {
     GMat qkv, o, gu, dn;
 };
 
-// Parse GGUF header of ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf to locate raw IQ4_NL tensor offset!
-static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t& out_nbytes) {
+// Parse GGUF header of PLE table (IQ4_NL or Q5_1) to locate raw tensor offset, byte size, and GGML type!
+static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t& out_nbytes, uint32_t* out_gtype = nullptr) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) { fprintf(stderr, "Cannot open PLE GGUF %s\n", path.c_str()); std::exit(1); }
     auto rd_u32 = [&]() { uint32_t v=0; if (fread(&v,4,1,f)!=1) exit(1); return v; };
@@ -263,7 +263,15 @@ static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t&
     uint64_t cur = (uint64_t)ftello(f);
     uint64_t data_start = (cur + align - 1) & ~(align - 1);
     fclose(f);
-    out_nbytes = (numel / ggml_blck_size(tt)) * ggml_type_size(tt);
+    if (out_gtype) *out_gtype = tt;
+    const bw_contract::PleCodec ple_codec = bw_contract::PleCodec::from_ggml_type(tt);
+    const size_t blk_sz = ple_codec.is_valid() ? ple_codec.block_elems : ggml_blck_size(tt);
+    const size_t typ_sz = ple_codec.is_valid() ? ple_codec.block_bytes : ggml_type_size(tt);
+    if (blk_sz == 0 || typ_sz == 0) {
+        fprintf(stderr, "Unsupported PLE GGUF tensor type %u in %s\n", tt, path.c_str());
+        std::exit(1);
+    }
+    out_nbytes = (numel / blk_sz) * typ_sz;
     return data_start + toff;
 }
 
@@ -470,7 +478,7 @@ struct Qwen4IQEngine {
     // Zero-copy UVA PLE IQ4_NL table (11.52 GB host pinned RAM)
     uint8_t* h_ple_uva      = nullptr;
     const block_iq4_nl* d_ple_tbl = nullptr;
-    // Wave 65: Hard <= 15 GiB Host RAM cap via on-demand pread() PLE + 20 MiB hot-row cache
+    // Wave 65: Hard <= 15 GiB Host RAM cap via on-demand pread() PLE + hot-row cache (IQ4_NL & Q5_1)
     int      ram_cap_mb     = bw_contract::MemoryBudgetContract::MAX_RAM_CAP_MB_HARD;
     bool     ple_on_demand  = true;
     int      ple_fd         = -1;
@@ -478,6 +486,7 @@ struct Qwen4IQEngine {
     bool     embed_direct_io = false;
     uint64_t ple_file_off   = 0;
     uint64_t ple_file_bytes = 0;
+    bw_contract::PleCodec ple_codec = bw_contract::PleCodec::iq4_nl();
     // Wave 66: Built-in per-layer critical-path profiler (BW_PROFILE_LAYERS=1)
     int      profile_layers = 0;
     FILE*    route_trace_fp = nullptr;
@@ -531,9 +540,9 @@ struct Qwen4IQEngine {
     uint8_t* nvme_dio_tmp   = nullptr;
     size_t   nvme_dio_cap   = 0;
     uint64_t nvme_exp_misses = 0;
-    static constexpr size_t PLE_CACHE_BITS  = 21; // Wave 85: 2,097,152 slots * 80 B = 160.0 MiB
+    static constexpr size_t PLE_CACHE_BITS  = 21; // Wave 85: 2,097,152 slots * 104 B = 208.0 MiB (fits IQ4_NL & Q5_1)
     static constexpr size_t PLE_CACHE_SLOTS = (1ULL << PLE_CACHE_BITS);
-    struct PleCacheEntry { int64_t row; block_iq4_nl blks[4]; };
+    struct PleCacheEntry { int64_t row; uint8_t raw[bw_contract::PleCodec::MAX_ROW_BYTES]; };
     std::vector<PleCacheEntry> ple_cache;
     uint64_t ple_cache_misses = 0;
     int64_t*       h_ple_tok_tmp   = nullptr;
@@ -929,28 +938,48 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemGetInfo(&_fb, &_tb));
             cudaDeviceProp _prop{};
             CUDA_CHECK(cudaGetDeviceProperties(&_prop, 0));
+            const bool _is_integrated = (_prop.integrated != 0);
+            size_t _host_ram_mb = 0;
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+            {
+                long _pages = sysconf(_SC_PHYS_PAGES);
+                long _pgsz  = sysconf(_SC_PAGE_SIZE);
+                if (_pages > 0 && _pgsz > 0) {
+                    _host_ram_mb = (static_cast<size_t>(_pages) * static_cast<size_t>(_pgsz)) >> 20;
+                }
+            }
+#endif
             char _hw_err[256] = {};
-            if (!bw_contract::HardwareProfile::validate_hardware(_prop.major, _prop.minor, _tb >> 20, std::getenv("ZAKO_PROFILE"), _hw_err, sizeof(_hw_err))) {
+            const char* _zprof = std::getenv("ZAKO_PROFILE");
+            if (!bw_contract::HardwareProfile::validate_hardware(
+                    _prop.major, _prop.minor, _tb >> 20, _zprof, _hw_err, sizeof(_hw_err),
+                    _is_integrated, _host_ram_mb)) {
                 fprintf(stderr, "ERROR: %s\n", _hw_err);
                 std::exit(2);
             }
-            hw_profile = bw_contract::HardwareProfile::detect(_tb >> 20, std::getenv("ZAKO_PROFILE"));
+            hw_profile = bw_contract::HardwareProfile::detect(
+                _tb >> 20, _zprof, _prop.major, _prop.minor, _is_integrated);
             cpu_cold_threads = hw_profile.max_cpu_threads;
-            alloc_ledger.configure_caps(hw_profile.max_vram_cap_mb, hw_profile.max_ram_cap_mb);
+            alloc_ledger.configure_caps(hw_profile.max_vram_cap_mb, hw_profile.max_ram_cap_mb, hw_profile.unified_memory);
             ram_cap_mb = hw_profile.max_ram_cap_mb;
-            printf("[zako] HardwareProfile=%s (VRAM=%zu MiB, caps: <=%d threads, <=%d MiB RAM, <=%d MiB VRAM)\n",
-                   hw_profile.name, _tb >> 20, hw_profile.max_cpu_threads,
+            if (hw_profile.unified_memory) {
+                use_async_pf_stage = false;
+                kv_in_uva = false;
+            }
+            printf("[zako] HardwareProfile=%s (sm_%d%d, integrated=%d, VRAM=%zu MiB, unified=%d, caps: <=%d threads, <=%d MiB RAM, <=%d MiB VRAM)\n",
+                   hw_profile.name, _prop.major, _prop.minor, _is_integrated ? 1 : 0, _tb >> 20,
+                   hw_profile.unified_memory ? 1 : 0, hw_profile.max_cpu_threads,
                    hw_profile.max_ram_cap_mb, hw_profile.max_vram_cap_mb);
         }
         if (const char* e = std::getenv("BW_RAM_CAP_MB")) {
             int req_ram = atoi(e);
             if (req_ram >= 2048) ram_cap_mb = std::min(req_ram, hw_profile.max_ram_cap_mb);
         }
-        ple_on_demand = (ram_cap_mb <= 22000);
-        embed_on_demand = ple_on_demand;
+        ple_on_demand = (ram_cap_mb <= 22000) || hw_profile.unified_memory;
+        embed_on_demand = (ram_cap_mb <= 22000) && !hw_profile.unified_memory;
         if (const char* e = std::getenv("BW_EMBED_ON_DEMAND")) embed_on_demand = (atoi(e) != 0);
         if (const char* e = std::getenv("BW_PLE_ON_DEMAND")) {
-            if (ram_cap_mb > 22000) ple_on_demand = (atoi(e) != 0);
+            if (ram_cap_mb > 22000 && !hw_profile.unified_memory) ple_on_demand = (atoi(e) != 0);
         }
         if (const char* e = std::getenv("BW_STAGE_DECODE_CACHE")) use_stage_decode_cache = (atoi(e) != 0);
         if (const char* e = std::getenv("BW_NVME_OVERLAP")) use_nvme_overlap = (atoi(e) != 0);
@@ -1018,7 +1047,11 @@ struct Qwen4IQEngine {
         // Decide VRAM tier: 24GB+ gets full s8tc_packed + T=64 hybrid + pf_chunk=1024 + Q4_0 DF2 LM-head;
         // 16GB gets s8tc_packed + T=16 + pf_chunk=512; 12GB keeps exact 11.63 GiB footprint!
         size_t eff_total_b = (force_vram_mb > 0) ? ((size_t)force_vram_mb << 20) : total_b;
-        bool embed_in_uva = (eff_total_b < (20ULL << 30));
+        if (hw_profile.unified_memory) {
+            eff_total_b = std::min(eff_total_b, (size_t)hw_profile.max_vram_cap_mb << 20);
+        }
+        const uint32_t embed_src_gtype = mf.entry("embed_tokens").ggml_type;
+        bool embed_in_uva = hw_profile.unified_memory || (eff_total_b < (20ULL << 30)) || (embed_src_gtype != GGML_TYPE_BF16);
         use_s8tc_packed   = true; // Ampere sm_86: in-place INT8-TC dense weights -> 0-DIFF parity + faster verify!
         if (eff_total_b >= (20ULL << 30))      max_verify_T = (req_max_seq <= 262144) ? 128 : 64;
         else if (eff_total_b >= (14ULL << 30)) max_verify_T = (!lamq_meta_path.empty() ? 128 : 64);
@@ -1070,6 +1103,15 @@ struct Qwen4IQEngine {
                 const auto& e = mf.entry(name);
                 if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
                 mf.read_tensor_host(name, hbuf.data());
+                if (name == "ple.conv1d" && e.ggml_type == GGML_TYPE_F16) {
+                    const size_t n_f16 = e.nbytes / sizeof(uint16_t);
+                    std::vector<__nv_bfloat16> bf_tmp(n_f16);
+                    const uint16_t* src16 = reinterpret_cast<const uint16_t*>(hbuf.data());
+                    for (size_t i = 0; i < n_f16; ++i) {
+                        bf_tmp[i] = __float2bfloat16(bw_contract::fp16_bits_to_f32(src16[i]));
+                    }
+                    memcpy(hbuf.data(), bf_tmp.data(), e.nbytes);
+                }
                 CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
                 dev_ptrs[name] = d_dense_slab + cur;
                 is_packed[name] = false;
@@ -1127,15 +1169,7 @@ struct Qwen4IQEngine {
                 std::vector<uint8_t> raw(embed_row_bytes);
                 ssize_t got = pread_exact(embed_fd, raw.data(), embed_row_bytes, embed_file_off + (uint64_t)DF_MASK_TOKEN_ID * embed_row_bytes, embed_direct_io);
                 if (got == (ssize_t)embed_row_bytes) {
-                    if (embed_gtype == GGML_TYPE_Q8_0) {
-                        const block_q8_0* blks = reinterpret_cast<const block_q8_0*>(raw.data());
-                        for (int bi = 0; bi < HIDDEN_SIZE / 32; ++bi) {
-                            float d = __half2float(blks[bi].d);
-                            for (int j = 0; j < 32; ++j) mrow[bi * 32 + j] = __float2bfloat16((float)blks[bi].qs[j] * d);
-                        }
-                    } else {
-                        memcpy(mrow.data(), raw.data(), HIDDEN_SIZE * sizeof(__nv_bfloat16));
-                    }
+                    dequant_embed_row_to_bf16(raw.data(), embed_gtype, HIDDEN_SIZE, mrow.data());
                 }
                 for (int k = 0; k < 7; ++k) {
                     CUDA_CHECK(cudaMemcpy(d_df_mask7 + k * HIDDEN_SIZE, mrow.data(), HIDDEN_SIZE * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
@@ -1146,25 +1180,22 @@ struct Qwen4IQEngine {
                    (EMB_CACHE_SLOTS * sizeof(EmbCacheEntry)) / 1048576.0);
         } else if (embed_in_uva) {
             const auto& e = mf.entry("embed_tokens");
-            if (e.ggml_type == GGML_TYPE_Q8_0) {
-                size_t numel = (size_t)e.shape[0] * (size_t)e.shape[1];
-                size_t bf16_bytes = numel * sizeof(__nv_bfloat16);
-                std::vector<uint8_t> q8_raw(e.nbytes);
-                mf.read_tensor_host("embed_tokens", q8_raw.data());
+            if (e.ggml_type == GGML_TYPE_Q8_0 || e.ggml_type == GGML_TYPE_Q5_K || e.ggml_type == GGML_TYPE_F16) {
+                size_t n_rows = (size_t)e.shape[0];
+                size_t row_cols = (size_t)e.shape[1];
+                size_t row_src_b = (n_rows > 0) ? (e.nbytes / n_rows) : 0;
+                size_t bf16_bytes = n_rows * row_cols * sizeof(__nv_bfloat16);
+                std::vector<uint8_t> raw_all(e.nbytes);
+                mf.read_tensor_host("embed_tokens", raw_all.data());
                 pinned_alloc(&h_embed_uva, bf16_bytes, cudaHostAllocMapped, "h_embed_uva");
                 __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(h_embed_uva);
-                const block_q8_0* blks = reinterpret_cast<const block_q8_0*>(q8_raw.data());
-                size_t n_blks = numel / 32;
-                for (size_t bi = 0; bi < n_blks; ++bi) {
-                    float d = __half2float(blks[bi].d);
-                    for (int j = 0; j < 32; ++j) {
-                        dst[bi * 32 + j] = __float2bfloat16((float)blks[bi].qs[j] * d);
-                    }
+                for (size_t r = 0; r < n_rows; ++r) {
+                    dequant_embed_row_to_bf16(raw_all.data() + r * row_src_b, e.ggml_type, (int)row_cols, dst + r * row_cols);
                 }
                 void* dev_p = nullptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_embed_uva, 0));
                 d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_p);
-                printf("  embed_tokens (Q8_0 -> %.2f GiB BF16) -> zero-copy UVA pinned RAM (saves VRAM!)\n", bf16_bytes / 1073741824.0);
+                printf("  embed_tokens (gtype=%u -> %.2f GiB BF16) -> zero-copy UVA pinned RAM (saves VRAM!)\n", e.ggml_type, bf16_bytes / 1073741824.0);
             } else {
                 pinned_alloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped, "h_embed_uva");
                 mf.read_tensor_host("embed_tokens", h_embed_uva);
@@ -1368,11 +1399,21 @@ struct Qwen4IQEngine {
             printf("Loaded refusal control vector (%s, scale=%.2f)\n", cvec_path.c_str(), cvec_scale_mult);
         }
 
-        // 4. PLE IQ4_NL table: Wave 65 hard RAM cap (<=15 GiB) uses on-demand pread() + 20 MiB hot-row cache!
+        // 4. PLE table (IQ4_NL or Q5_1): on-demand O_DIRECT pread() + hot-row cache (~0 GiB RAM!)
         {
             double tp = now_sec();
             uint64_t ple_bytes = 0;
-            uint64_t ple_off = find_gguf_first_tensor_offset(ple_gguf_path, ple_bytes);
+            uint32_t ple_gtype = bw_contract::PleCodec::TYPE_IQ4_NL;
+            uint64_t ple_off = find_gguf_first_tensor_offset(ple_gguf_path, ple_bytes, &ple_gtype);
+            ple_codec = bw_contract::PleCodec::from_ggml_type(ple_gtype);
+            if (!ple_codec.is_valid()) {
+                fprintf(stderr, "Unsupported PLE tensor GGML type %u in %s (expected IQ4_NL=20 or Q5_1=7)\n",
+                        ple_gtype, ple_gguf_path.c_str());
+                std::exit(1);
+            }
+            if (!ple_on_demand && ple_codec.gtype != bw_contract::PleCodec::TYPE_IQ4_NL) {
+                ple_on_demand = true; // Q5_1 streams on-demand via O_DIRECT
+            }
             ple_file_off = ple_off;
             ple_file_bytes = ple_bytes;
             if (ple_on_demand) {
@@ -1389,9 +1430,10 @@ struct Qwen4IQEngine {
                 pinned_alloc(&h_ple_emb_tmp, ple_pipe_cap * PLE_IN_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault, "h_ple_emb_tmp");
                 pinned_alloc(&h_ple_emb_pf_alt, ple_pipe_cap * PLE_IN_DIM * sizeof(__nv_bfloat16), cudaHostAllocDefault, "h_ple_emb_pf_alt");
                 d_ple_tbl = nullptr;
-                printf("PLE IQ4_NL table (%.2f GiB) -> on-demand %s + %.1f MiB hot-row cache (BW_RAM_CAP_MB=%d, saves 10.73 GiB RAM!)\n",
-                       ple_bytes / 1073741824.0, ple_direct_io ? "O_DIRECT" : "pread()", (PLE_CACHE_SLOTS * sizeof(PleCacheEntry)) / 1048576.0, ram_cap_mb); if (false) printf("%.2f %.1f %d",
-                       ple_bytes / 1073741824.0, (PLE_CACHE_SLOTS * sizeof(PleCacheEntry)) / 1048576.0, ram_cap_mb);
+                printf("PLE %s table (%.2f GiB, %zu B/row) -> on-demand %s + %.1f MiB hot-row cache (BW_RAM_CAP_MB=%d, ~0 GiB RAM!)\n",
+                       ple_codec.type_name(), ple_bytes / 1073741824.0, ple_codec.row_bytes,
+                       ple_direct_io ? "O_DIRECT" : "pread()",
+                       (PLE_CACHE_SLOTS * sizeof(PleCacheEntry)) / 1048576.0, ram_cap_mb);
             } else {
                 pinned_alloc(&h_ple_uva, ple_bytes, cudaHostAllocMapped, "h_ple_uva");
                 FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
@@ -1418,6 +1460,9 @@ struct Qwen4IQEngine {
         max_groups = (max_seq + 3) / 4;
         if (req_kv_mode >= 0) {
             kv_mode = req_kv_mode;
+        } else if (hw_profile.unified_memory) {
+            // GB10 30 GiB unified memory: default INT8 KV (2.66 GiB @ 256K)
+            kv_mode = (max_seq <= 524544) ? 1 : 2;
         } else {
             // Auto: pick BF16 <= 64K if >=20GB, else INT8 if fits with 100% experts (or <=128K on 12GB), else INT4!
             if (eff_total_b >= (20ULL << 30)) {
@@ -1436,8 +1481,10 @@ struct Qwen4IQEngine {
                                              : (2ULL * 128ULL * sizeof(uint8_t));
             size_t sc_row_b = (kv_mode == 0) ? 0ULL : (2ULL * 8ULL * sizeof(half));
             size_t total_kv_b = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)max_seq * (kv_row_b + sc_row_b);
-            kv_in_uva = (eff_total_b < (10ULL << 30)) && (total_kv_b >= (512ULL << 20));
-            if (const char* e = std::getenv("ZAKO_KV_UVA")) kv_in_uva = (atoi(e) != 0);
+            kv_in_uva = (!hw_profile.unified_memory) && (eff_total_b < (10ULL << 30)) && (total_kv_b >= (512ULL << 20));
+            if (!hw_profile.unified_memory) {
+                if (const char* e = std::getenv("ZAKO_KV_UVA")) kv_in_uva = (atoi(e) != 0);
+            }
             if (kv_in_uva) {
                 const char* km = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4");
                 printf("  KV cache (%s, max_seq=%d, %.1f MiB) -> zero-copy pinned UVA RAM (frees %.1f MiB VRAM for hot experts!)\n",
@@ -1464,12 +1511,13 @@ struct Qwen4IQEngine {
                 if (req_v >= 1024) hard_vcap_mb = std::min(req_v, hw_profile.max_vram_cap_mb);
             }
             size_t cap_b = (size_t)hard_vcap_mb << 20;
-            size_t used_now = total_b - free_b;
+            // On unified memory (GB10), measure our own combined allocations rather than system-wide used RAM.
+            size_t used_now = hw_profile.unified_memory ? alloc_ledger.combined_bytes() : (total_b - free_b);
             // Reserve 256 MiB (200 MiB on 6GB sm_86 when max_verify_T<=16 skips T=32..256 CUDA graphs) so NVML peak VRAM <= 5050 MiB!
             size_t vram_pad = (eff_total_b < (10ULL << 30) && max_verify_T <= 16) ? (200ULL << 20) : (256ULL << 20);
             size_t cap_avail = (cap_b > used_now + vram_pad) ? (cap_b - used_now - vram_pad) : 0;
             if (cap_avail < avail_for_exp) avail_for_exp = cap_avail;
-            // Keep use_async_pf_stage=true: stages Tier-3/Tier-4 cold experts during prefill and doubles as dynamic decode VRAM cache!
+            // Keep use_async_pf_stage=true on discrete GPUs; disabled on unified-memory GB10.
         }
 
         // Native LAMQ metadata & switchable router loading
@@ -1647,9 +1695,13 @@ struct Qwen4IQEngine {
             fclose(sf);
         }
         size_t ram_cap_bytes = (size_t)ram_cap_mb << 20;
-        // Reserve current RSS + NVMe aligned cache + 480 MiB runtime/CUDA host headroom so total RSS stays strictly < ram_cap_mb
+        // Reserve current RSS + NVMe aligned cache + 480 MiB runtime/CUDA host headroom so total RSS stays strictly < ram_cap_mb.
+        // On unified memory (GB10), avoid double-counting unified VRAM+RAM against the single 30 GiB cap.
         size_t ram_pad = use_lamq ? (832ULL << 20) : (640ULL << 20);
-        size_t host_reserve_bytes = cur_rss_bytes + nvme_cache_est + ram_pad;
+        size_t base_host_bytes = hw_profile.unified_memory
+            ? std::max(cur_rss_bytes, alloc_ledger.combined_bytes())
+            : cur_rss_bytes;
+        size_t host_reserve_bytes = base_host_bytes + nvme_cache_est + ram_pad;
         size_t uva_budget_bytes = (ram_cap_bytes > host_reserve_bytes) ? (ram_cap_bytes - host_reserve_bytes) : 0;
         int nvme_quota = 0;
         int forced_nvme_start = (nvme_cold_pct >= 0) ? (total_exp_all - (total_exp_all * nvme_cold_pct) / 100) : total_exp_all;
@@ -1660,7 +1712,10 @@ struct Qwen4IQEngine {
                 in_vram[le.first * 256 + le.second] = true;
                 vram_exp_bytes += bsz;
                 vram_experts++;
-            } else if ((nvme_cold_pct >= 0 && ord_idx >= forced_nvme_start) || (uva_exp_bytes + bsz > uva_budget_bytes)) {
+            } else if ((nvme_cold_pct >= 0 && ord_idx >= forced_nvme_start) ||
+                       (hw_profile.unified_memory
+                            ? (vram_exp_bytes + uva_exp_bytes + bsz > uva_budget_bytes)
+                            : (uva_exp_bytes + bsz > uva_budget_bytes))) {
                 is_nvme_all[le.first * 256 + le.second] = true;
                 nvme_quota++;
             } else {
@@ -2367,6 +2422,25 @@ struct Qwen4IQEngine {
     // ========================================================================
     // Core Target Forward Pass (B=1, B=8 verify, B<=256 prefill, or B<=16 multi-slot!)
     // ========================================================================
+    static void dequant_embed_row_to_bf16(const uint8_t* raw, uint32_t gtype, int n_elems, __nv_bfloat16* dst) {
+        if (gtype == GGML_TYPE_Q8_0) {
+            const block_q8_0* blks = reinterpret_cast<const block_q8_0*>(raw);
+            for (int bi = 0; bi < n_elems / 32; ++bi) {
+                float d = __half2float(blks[bi].d);
+                for (int j = 0; j < 32; ++j) dst[bi * 32 + j] = __float2bfloat16((float)blks[bi].qs[j] * d);
+            }
+        } else if (gtype == GGML_TYPE_Q5_K) {
+            float tmp[HIDDEN_SIZE];
+            bw_contract::dequant_q5_k_row_f32(raw, n_elems, tmp);
+            for (int i = 0; i < n_elems; ++i) dst[i] = __float2bfloat16(tmp[i]);
+        } else if (gtype == GGML_TYPE_F16) {
+            const uint16_t* src16 = reinterpret_cast<const uint16_t*>(raw);
+            for (int i = 0; i < n_elems; ++i) dst[i] = __float2bfloat16(bw_contract::fp16_bits_to_f32(src16[i]));
+        } else {
+            memcpy(dst, raw, (size_t)n_elems * sizeof(__nv_bfloat16));
+        }
+    }
+
     // Wave 65B: CPU on-demand embed_tokens lookup (16 MiB direct-mapped hot-token cache)
     const __nv_bfloat16* cpu_get_embed_row(int64_t tok) {
         size_t ci = (size_t)(((uint64_t)tok * 11400714819323198485ULL) >> (64 - EMB_CACHE_BITS)) & (EMB_CACHE_SLOTS - 1);
@@ -2376,15 +2450,7 @@ struct Qwen4IQEngine {
             uint8_t raw[8192];
             ssize_t got = pread_exact(embed_fd, raw, embed_row_bytes, embed_file_off + (uint64_t)tok * embed_row_bytes, embed_direct_io);
             if (got == (ssize_t)embed_row_bytes) {
-                if (embed_gtype == GGML_TYPE_Q8_0) {
-                    const block_q8_0* blks = reinterpret_cast<const block_q8_0*>(raw);
-                    for (int bi = 0; bi < HIDDEN_SIZE / 32; ++bi) {
-                        float d = __half2float(blks[bi].d);
-                        for (int j = 0; j < 32; ++j) ent.vals[bi * 32 + j] = __float2bfloat16((float)blks[bi].qs[j] * d);
-                    }
-                } else {
-                    memcpy(ent.vals, raw, HIDDEN_SIZE * sizeof(__nv_bfloat16));
-                }
+                dequant_embed_row_to_bf16(raw, embed_gtype, HIDDEN_SIZE, ent.vals);
             } else {
                 memset(ent.vals, 0, sizeof(ent.vals));
             }
@@ -2465,11 +2531,9 @@ struct Qwen4IQEngine {
         } jctx{this, B, is_multi_slot, 0};
 
         auto worker = [](int h, void* pctx) {
-            static constexpr int8_t k_iq4nl[16] = {
-                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-            };
             auto* ctx = reinterpret_cast<PleJobCtx*>(pctx);
             SelfT* s = ctx->self;
+            const size_t row_bytes = s->ple_codec.row_bytes;
             constexpr size_t BANK_BITS = PLE_CACHE_BITS - 4; // 16,384 slots per head bank
             constexpr size_t BANK_SIZE = (1ULL << BANK_BITS);
             constexpr size_t BANK_MASK = BANK_SIZE - 1;
@@ -2477,6 +2541,7 @@ struct Qwen4IQEngine {
             int64_t vs = s->h_ple_vsz[h];
             int64_t off_h = s->h_ple_offs[h];
             uint64_t local_misses = 0;
+            float row_f32[PLE_HEAD_DIM];
 
             for (int b = 0; b < ctx->B; ++b) {
                 int64_t t0 = s->h_ple_tok_tmp[b];
@@ -2499,23 +2564,18 @@ struct Qwen4IQEngine {
                 size_t ci = (size_t)(((uint64_t)row * 11400714819323198485ULL) >> (64 - BANK_BITS)) & BANK_MASK;
                 PleCacheEntry& ent = bank[ci];
                 if (ent.row != row) {
-                    off_t foff = (off_t)(s->ple_file_off + (uint64_t)row * 4 * sizeof(block_iq4_nl));
-                    ssize_t got = pread_exact(s->ple_fd, ent.blks, 4 * sizeof(block_iq4_nl), (uint64_t)foff, s->ple_direct_io);
-                    if (got != (ssize_t)(4 * sizeof(block_iq4_nl))) {
-                        memset(ent.blks, 0, sizeof(ent.blks));
+                    off_t foff = (off_t)(s->ple_file_off + (uint64_t)row * row_bytes);
+                    ssize_t got = pread_exact(s->ple_fd, ent.raw, row_bytes, (uint64_t)foff, s->ple_direct_io);
+                    if (got != (ssize_t)row_bytes) {
+                        memset(ent.raw, 0, row_bytes);
                     }
                     ent.row = row;
                     local_misses++;
                 }
                 __nv_bfloat16* out_h = s->h_ple_emb_tmp + (size_t)b * PLE_IN_DIM + h * PLE_HEAD_DIM;
-                for (int blk = 0; blk < 4; ++blk) {
-                    const block_iq4_nl& bp = ent.blks[blk];
-                    float scale = __half2float(bp.d);
-                    for (int j = 0; j < 16; ++j) {
-                        uint8_t bq = bp.qs[j];
-                        out_h[blk * 32 + j]      = __float2bfloat16(scale * (float)k_iq4nl[bq & 0xF]);
-                        out_h[blk * 32 + j + 16] = __float2bfloat16(scale * (float)k_iq4nl[bq >> 4]);
-                    }
+                s->ple_codec.dequant_row_f32(ent.raw, row_f32);
+                for (int i = 0; i < PLE_HEAD_DIM; ++i) {
+                    out_h[i] = __float2bfloat16(row_f32[i]);
                 }
             }
             if (local_misses > 0) ctx->misses.fetch_add(local_misses, std::memory_order_relaxed);
@@ -2586,11 +2646,9 @@ struct Qwen4IQEngine {
         } jctx{this, toks, B, prev0, prev1, out_ple, 0};
 
         auto worker = [](int h, void* pctx) {
-            static constexpr int8_t k_iq4nl[16] = {
-                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-            };
             auto* ctx = reinterpret_cast<PleRangeCtx*>(pctx);
             SelfT* s = ctx->self;
+            const size_t row_bytes = s->ple_codec.row_bytes;
             constexpr size_t BANK_BITS = PLE_CACHE_BITS - 4;
             constexpr size_t BANK_SIZE = (1ULL << BANK_BITS);
             constexpr size_t BANK_MASK = BANK_SIZE - 1;
@@ -2598,6 +2656,7 @@ struct Qwen4IQEngine {
             int64_t vs = s->h_ple_vsz[h];
             int64_t off_h = s->h_ple_offs[h];
             uint64_t local_misses = 0;
+            float row_f32[PLE_HEAD_DIM];
 
             for (int b = 0; b < ctx->B; ++b) {
                 int64_t t0 = ctx->toks[b];
@@ -2613,23 +2672,18 @@ struct Qwen4IQEngine {
                 size_t ci = (size_t)(((uint64_t)row * 11400714819323198485ULL) >> (64 - BANK_BITS)) & BANK_MASK;
                 PleCacheEntry& ent = bank[ci];
                 if (ent.row != row) {
-                    off_t foff = (off_t)(s->ple_file_off + (uint64_t)row * 4 * sizeof(block_iq4_nl));
-                    ssize_t got = pread_exact(s->ple_fd, ent.blks, 4 * sizeof(block_iq4_nl), (uint64_t)foff, s->ple_direct_io);
-                    if (got != (ssize_t)(4 * sizeof(block_iq4_nl))) {
-                        memset(ent.blks, 0, sizeof(ent.blks));
+                    off_t foff = (off_t)(s->ple_file_off + (uint64_t)row * row_bytes);
+                    ssize_t got = pread_exact(s->ple_fd, ent.raw, row_bytes, (uint64_t)foff, s->ple_direct_io);
+                    if (got != (ssize_t)row_bytes) {
+                        memset(ent.raw, 0, row_bytes);
                     }
                     ent.row = row;
                     local_misses++;
                 }
                 __nv_bfloat16* out_h = ctx->out_ple + (size_t)b * PLE_IN_DIM + h * PLE_HEAD_DIM;
-                for (int blk = 0; blk < 4; ++blk) {
-                    const block_iq4_nl& bp = ent.blks[blk];
-                    float scale = __half2float(bp.d);
-                    for (int j = 0; j < 16; ++j) {
-                        uint8_t bq = bp.qs[j];
-                        out_h[blk * 32 + j]      = __float2bfloat16(scale * (float)k_iq4nl[bq & 0xF]);
-                        out_h[blk * 32 + j + 16] = __float2bfloat16(scale * (float)k_iq4nl[bq >> 4]);
-                    }
+                s->ple_codec.dequant_row_f32(ent.raw, row_f32);
+                for (int i = 0; i < PLE_HEAD_DIM; ++i) {
+                    out_h[i] = __float2bfloat16(row_f32[i]);
                 }
             }
             if (local_misses > 0) ctx->misses.fetch_add(local_misses, std::memory_order_relaxed);
@@ -6457,7 +6511,7 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
-    int max_seq = 262144, max_new = 128, kv_mode = 2, vram_res = 256, force_vram = 0, df_vocab = VOCAB_SIZE;
+    int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 256, force_vram = 0, df_vocab = VOCAB_SIZE;
     Qwen4IQEngine::SamplingParams cli_sp;
     float cvec_scale = 1.0f;
     bool profile_step = false;

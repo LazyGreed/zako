@@ -143,6 +143,42 @@ class TestModelRegistryDiscovery(unittest.TestCase):
         self.assertEqual(by_id["swift-qwen4-35b-a3b-q4km"].weight_format, "gguf")
         self.assertEqual(by_id["swift-qwen4-35b-a3b-gsq-rco"].weight_format, "gguf")
 
+    def test_swift_q5km_q4iq_ple_auto_matching_and_xhigh_default(self) -> None:
+        # 1. Swift-Qwen4-35B-A3B-Q5_K_M with .q4iq + split GGUF shards -> picks 00002-of-00002.gguf for PLE
+        s_dir = self.models_dir / "Swift-Qwen4-35B-A3B-Q5_K_M"
+        _touch(s_dir / "swift_q5km.q4iq")
+        _touch(s_dir / "Swift-Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf")
+        _touch(s_dir / "Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf")
+
+        models = mr.discover_models(self.models_dir, "gb10")
+        self.assertEqual(len(models), 1)
+        spec = models[0]
+        self.assertEqual(spec.family, "swift-qwen4-35b-a3b")
+        self.assertEqual(spec.weight_format, "q4iq_core")
+        self.assertEqual(spec.recommended_track, "core")
+        self.assertEqual(spec.recommended_reasoning_effort, "xhigh")
+        self.assertEqual(spec.model_file, str(s_dir / "swift_q5km.q4iq"))
+        self.assertEqual(
+            spec.ple_gguf,
+            str(s_dir / "Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf"),
+        )
+
+        # 2. Explicit *engram*.gguf* takes priority over *-00002-of-00002.gguf
+        engram = _touch(s_dir / "swift_engram_ple.gguf.part")
+        models_eng = mr.discover_models(self.models_dir, "gb10")
+        self.assertEqual(models_eng[0].ple_gguf, str(engram))
+
+        # 3. Swift Q5_K_M GGUF-only dir (no .q4iq yet) -> classified as q5km with 00002 PLE and xhigh
+        s_gguf_only = self.models_dir / "Swift-Qwen4-35B-A3B-Q5_K_M-GGUF"
+        _touch(s_gguf_only / "Swift-Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf")
+        _touch(s_gguf_only / "Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf")
+        by_dir = {Path(m.model_dir).name: m for m in mr.discover_models(self.models_dir, "gb10") if m.model_dir}
+        gg = by_dir["Swift-Qwen4-35B-A3B-Q5_K_M-GGUF"]
+        self.assertEqual(gg.model_id, "swift-qwen4-35b-a3b-q5km")
+        self.assertEqual(gg.family, "swift-qwen4-35b-a3b")
+        self.assertEqual(gg.recommended_reasoning_effort, "xhigh")
+        self.assertTrue(gg.ple_gguf.endswith("-00002-of-00002.gguf"))
+
     def test_iq3_xxs_and_nvfp4_packs(self) -> None:
         iq_dir = self.models_dir / "iq3_xxs"
         _touch(iq_dir / "qwen4_iq.q4iq")
@@ -322,6 +358,31 @@ class TestHardwareSelectionAndCLI(unittest.TestCase):
             mr.select_default_model(no_cyber, "sm_86").model_id,
             "swift-qwen4-35b-a3b-q4km",
         )
+
+    def test_gb10_prefers_swift_q4iq_when_no_lamq14_without_breaking_sm120a_or_sm86(self) -> None:
+        _touch(self.models_dir / "Swift-Qwen4-35B-A3B-Q5_K_M" / "swift_q5km.q4iq")
+        _touch(
+            self.models_dir / "Swift-Qwen4-35B-A3B-Q5_K_M" / "Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf"
+        )
+        all_models = mr.discover_models(self.models_dir, "auto")
+        no_lamq = [m for m in all_models if m.weight_format != "lamq14"]
+
+        # gb10 without LAMQ14 -> prefers Swift .q4iq over stock core and nvfp4
+        sel_gb10 = mr.select_default_model(no_lamq, "gb10")
+        self.assertIsNotNone(sel_gb10)
+        self.assertEqual(sel_gb10.family, "swift-qwen4-35b-a3b")
+        self.assertEqual(sel_gb10.weight_format, "q4iq_core")
+        self.assertTrue(sel_gb10.model_file.endswith("swift_q5km.q4iq"))
+
+        # sm_120a without LAMQ14 -> still prefers nvfp4 over q4iq_core
+        sel_120 = mr.select_default_model(no_lamq, "sm_120a")
+        self.assertIsNotNone(sel_120)
+        self.assertEqual(sel_120.model_id, "qwen4-35b-a3b-nvfp4")
+
+        # sm_86 -> still prefers stock Cyber-Q4_K_M
+        sel_86 = mr.select_default_model(no_lamq, "sm_86")
+        self.assertIsNotNone(sel_86)
+        self.assertEqual(sel_86.model_id, "qwen4-35b-a3b-cyber-q4km")
 
     def test_cli_json_output_and_env_override(self) -> None:
         buf = io.StringIO()

@@ -73,8 +73,10 @@ int main() {
         assert(std::strcmp(plan.profile_name, "gb10-unified-memory") == 0);
         assert(plan.use_unified_memory);
         assert(plan.skip_pcie_staging);
-        assert(plan.vram_cap_mb == 98304); // 75% of 128 GiB
-        assert(plan.ram_cap_mb == 98304);
+        assert(plan.vram_cap_mb == 30720); // Capped at 30 GiB unified pool
+        assert(plan.ram_cap_mb == 30720);
+        assert(plan.default_vram_mb == 28672);
+        assert(plan.max_cpu_threads == 8);
         assert(plan.kv_tier == KvTierDefault::Q8_0_UNIFIED_ZERO_COPY);
     }
 

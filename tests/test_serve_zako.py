@@ -1147,6 +1147,374 @@ class TestEngineSubprocessEnv(unittest.TestCase):
         self.assertEqual(parts[0], "/custom/lib")
         self.assertEqual(len(parts), len(set(parts)))
 
+    def test_gb10_profile_and_cpu_thread_cap(self):
+        # Unset -> ZAKO_PROFILE=gb10 and OMP_NUM_THREADS=8
+        env = srv._engine_subprocess_env({}, gpu_profile="gb10")
+        self.assertEqual(env["ZAKO_PROFILE"], "gb10")
+        self.assertEqual(env["OMP_NUM_THREADS"], "8")
+
+        # Oversized / invalid / non-positive values -> clamped to 8
+        for raw in ("20", "16", "0", "-4", "not-a-number"):
+            env_clamped = srv._engine_subprocess_env({"OMP_NUM_THREADS": raw}, gpu_profile="gb10")
+            self.assertEqual(env_clamped["OMP_NUM_THREADS"], "8", raw)
+
+        # Valid values <= 8 are respected
+        for raw in ("1", "4", "8"):
+            env_ok = srv._engine_subprocess_env({"OMP_NUM_THREADS": raw}, gpu_profile="gb10")
+            self.assertEqual(env_ok["OMP_NUM_THREADS"], raw, raw)
+
+    def test_engine_worker_passes_gb10_env_to_subprocess(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            dump_path = Path(td) / "worker_env.json"
+            probe_script = (
+                "import json, os, sys\n"
+                f"open({str(dump_path)!r}, 'w').write(json.dumps({{"
+                "'ZAKO_PROFILE': os.environ.get('ZAKO_PROFILE'), "
+                "'OMP_NUM_THREADS': os.environ.get('OMP_NUM_THREADS')"
+                "}))\n"
+                "print('READY', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    if line.strip() == 'QUIT': break\n"
+            )
+            with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "20"}, clear=False):
+                os.environ.pop("ZAKO_PROFILE", None)
+                worker = srv.EngineWorker(
+                    [sys.executable, "-u", "-c", probe_script],
+                    default_mode="nospec",
+                    startup_timeout_s=5.0,
+                    gpu_profile="gb10",
+                )
+                try:
+                    recorded = json.loads(dump_path.read_text(encoding="utf-8"))
+                    self.assertEqual(recorded["ZAKO_PROFILE"], "gb10")
+                    self.assertEqual(int(recorded["OMP_NUM_THREADS"]), 8)
+                finally:
+                    worker.stop()
+
+
+class TestGB10SwiftQ4IQRouting(unittest.TestCase):
+    @staticmethod
+    def _flag(cmd, flag):
+        idx = cmd.index(flag)
+        return cmd[idx + 1]
+
+    def _make_gb10_swift_layout(self, root: Path, include_lamq14: bool = False):
+        repo_root = root / "engines" / "zako"
+        models_dir = root / "models"
+        repo_root.mkdir(parents=True)
+        for bin_name in ("zako-core", "zako-lamq14", "zako-gb10"):
+            (repo_root / bin_name).write_text("#!/bin/sh\n", encoding="utf-8")
+
+        swift_dir = models_dir / "Swift-Qwen4-35B-A3B-Q5_K_M"
+        swift_dir.mkdir(parents=True)
+        (swift_dir / "swift_q5km.q4iq").write_bytes(b"q4iq")
+        (swift_dir / "Swift-Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf").write_bytes(b"g1")
+        (swift_dir / "Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf").write_bytes(b"g2")
+        (swift_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+        if include_lamq14:
+            lamq_dir = models_dir / "Qwen4-35B-A3B-LookAtMyQuant-14.7GB"
+            lamq_dir.mkdir(parents=True)
+            (lamq_dir / "manifest.json").write_text("{}", encoding="utf-8")
+            (lamq_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+        return repo_root, models_dir, swift_dir
+
+    def test_gb10_track_auto_and_gb10_spawn_zako_core_for_swift_q4iq(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, models_dir, swift_dir = self._make_gb10_swift_layout(Path(td), include_lamq14=False)
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
+                for track in ("auto", "gb10"):
+                    spec, resolved_track, prof, _ = srv.resolve_model_selection(
+                        models_dir, model_arg=None, track=track, env={}
+                    )
+                    self.assertIsNotNone(spec, track)
+                    self.assertEqual(prof, "gb10", track)
+                    self.assertEqual(resolved_track, "core", track)
+                    self.assertEqual(spec.family, "swift-qwen4-35b-a3b", track)
+                    self.assertEqual(spec.recommended_reasoning_effort, "xhigh", track)
+
+                    cmd, desc = srv.build_default_engine_cmd(
+                        repo_root=repo_root,
+                        models_dir=models_dir,
+                        track=track,
+                        prec_flag="--fp6",
+                        max_seq=262144,
+                        kv_mode="auto",
+                        expert_profile=None,
+                        max_tokens=32768,
+                        env={},
+                    )
+                    self.assertTrue(cmd[0].endswith("zako-core"), f"track={track} cmd={cmd}")
+                    self.assertNotIn("zako-lamq14", cmd[0])
+                    self.assertEqual(self._flag(cmd, "--model"), str(swift_dir / "swift_q5km.q4iq"))
+                    self.assertEqual(
+                        self._flag(cmd, "--ple-gguf"),
+                        str(swift_dir / "Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf"),
+                    )
+                    self.assertEqual(self._flag(cmd, "--max-seq"), "262144")
+                    self.assertEqual(self._flag(cmd, "--max-new"), "32768")
+                    self.assertEqual(self._flag(cmd, "--kv"), "int8")
+                    self.assertIn("profile=gb10", desc)
+                    self.assertIn("sm_121", desc)
+
+    def test_gb10_preserves_lamq14_when_present_and_routes_explicit_swift_to_core(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, models_dir, swift_dir = self._make_gb10_swift_layout(Path(td), include_lamq14=True)
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
+                # Default on GB10 with LAMQ14 present -> zako-gb10 / zako-lamq14
+                cmd_lamq, desc_lamq = srv.build_default_engine_cmd(
+                    repo_root=repo_root,
+                    models_dir=models_dir,
+                    track="gb10",
+                    prec_flag="--fp6",
+                    max_seq=262144,
+                    kv_mode="int8",
+                    expert_profile=None,
+                    env={},
+                )
+                self.assertTrue(
+                    cmd_lamq[0].endswith("zako-gb10") or cmd_lamq[0].endswith("zako-lamq14"),
+                    cmd_lamq,
+                )
+                self.assertIn("gb10 (", desc_lamq)
+
+                # Explicit Swift .q4iq model on GB10 -> zako-core
+                cmd_sw, desc_sw = srv.build_default_engine_cmd(
+                    repo_root=repo_root,
+                    models_dir=models_dir,
+                    track="gb10",
+                    prec_flag="--fp6",
+                    max_seq=262144,
+                    kv_mode="auto",
+                    expert_profile=None,
+                    model="Swift-Qwen4-35B-A3B-Q5_K_M",
+                    max_tokens=32768,
+                    env={},
+                )
+                self.assertTrue(cmd_sw[0].endswith("zako-core"), cmd_sw)
+                self.assertEqual(self._flag(cmd_sw, "--model"), str(swift_dir / "swift_q5km.q4iq"))
+                self.assertEqual(self._flag(cmd_sw, "--kv"), "int8")
+                self.assertEqual(self._flag(cmd_sw, "--max-new"), "32768")
+                self.assertIn("profile=gb10", desc_sw)
+
+
+class TestReasoningEffortAndThinkParsing(unittest.TestCase):
+    def _make_swift_ctx(self, tokenizer=None, default_effort: str = "xhigh") -> srv.ServerContext:
+        dummy_worker = srv.EngineWorker(
+            [sys.executable, "-u", "-c", "print('READY', flush=True)"],
+            auto_start=False,
+        )
+        return srv.ServerContext(
+            worker=dummy_worker,
+            tokenizer=tokenizer or FakeTokenizer(),
+            model_id="swift-qwen4-35b-a3b-q5km",
+            default_reasoning_effort=default_effort,
+            default_max_tokens=32768,
+            backend_desc="core (profile=gb10, sm_121)",
+        )
+
+    def test_all_four_reasoning_modes_and_request_param_variants(self):
+        ctx = self._make_swift_ctx(default_effort="xhigh")
+
+        # 1. Direct reasoning_effort
+        for mode in ("off", "low", "high", "xhigh"):
+            effort, enable_thinking, _ = ctx.resolve_thinking_config({"reasoning_effort": mode})
+            self.assertEqual(effort, mode)
+            self.assertIsNone(enable_thinking)
+
+        # 2. Aliases (none/disabled -> off, minimal -> low, medium -> high, max -> xhigh)
+        self.assertEqual(ctx.resolve_thinking_config({"reasoning_effort": "none"})[0], "off")
+        self.assertEqual(ctx.resolve_thinking_config({"reasoning_effort": "disabled"})[0], "off")
+        self.assertEqual(ctx.resolve_thinking_config({"reasoning_effort": "minimal"})[0], "low")
+        self.assertEqual(ctx.resolve_thinking_config({"reasoning_effort": "medium"})[0], "high")
+        self.assertEqual(ctx.resolve_thinking_config({"reasoning_effort": "max"})[0], "xhigh")
+
+        # 3. Nested reasoning.effort
+        for mode in ("off", "low", "high", "xhigh"):
+            self.assertEqual(ctx.resolve_thinking_config({"reasoning": {"effort": mode}})[0], mode)
+
+        # 4. chat_template_kwargs.reasoning_effort and enable_thinking
+        for mode in ("off", "low", "high", "xhigh"):
+            self.assertEqual(
+                ctx.resolve_thinking_config({"chat_template_kwargs": {"reasoning_effort": mode}})[0],
+                mode,
+            )
+        self.assertEqual(
+            ctx.resolve_thinking_config({"chat_template_kwargs": {"enable_thinking": False}})[1],
+            False,
+        )
+        self.assertEqual(
+            ctx.resolve_thinking_config({"chat_template_kwargs": {"enable_thinking": True}})[1],
+            True,
+        )
+
+        # 5. Top-level enable_thinking and thinking.type
+        self.assertEqual(ctx.resolve_thinking_config({"enable_thinking": False})[1], False)
+        self.assertEqual(ctx.resolve_thinking_config({"enable_thinking": True})[1], True)
+        self.assertEqual(ctx.resolve_thinking_config({"thinking": {"type": "disabled"}})[1], False)
+        self.assertEqual(ctx.resolve_thinking_config({"thinking": {"type": "enabled"}})[1], True)
+
+    def test_encode_chat_preserves_swift_xhigh_default_and_overrides(self):
+        recorded: List[Dict[str, Any]] = []
+
+        class RecordingTokenizer(FakeTokenizer):
+            def apply_chat_template(self, messages, **kwargs):
+                recorded.append(dict(kwargs))
+                return super().apply_chat_template(messages, **kwargs)
+
+        ctx = self._make_swift_ctx(tokenizer=RecordingTokenizer(), default_effort="xhigh")
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # Default (empty body) -> Swift xhigh
+        _, starts = ctx.encode_chat(msgs, None, {})
+        self.assertTrue(starts)
+        self.assertEqual(recorded[-1]["reasoning_effort"], "xhigh")
+
+        # enable_thinking=True without explicit effort -> inherits Swift xhigh default
+        _, starts = ctx.encode_chat(msgs, None, {"enable_thinking": True})
+        self.assertTrue(starts)
+        self.assertEqual(recorded[-1]["enable_thinking"], True)
+        self.assertEqual(recorded[-1]["reasoning_effort"], "xhigh")
+
+        # thinking.type=enabled -> inherits Swift xhigh default
+        _, starts = ctx.encode_chat(msgs, None, {"thinking": {"type": "enabled"}})
+        self.assertTrue(starts)
+        self.assertEqual(recorded[-1]["reasoning_effort"], "xhigh")
+
+        # Explicit off / low / high / xhigh via all supported request keys
+        for body_key, mode in (
+            ({"reasoning_effort": "off"}, "off"),
+            ({"reasoning": {"effort": "low"}}, "low"),
+            ({"chat_template_kwargs": {"reasoning_effort": "high"}}, "high"),
+            ({"reasoning_effort": "xhigh"}, "xhigh"),
+            ({"thinking": {"type": "disabled"}}, "off"),
+            ({"enable_thinking": False}, "off"),
+        ):
+            _, starts = ctx.encode_chat(msgs, None, body_key)
+            if mode == "off":
+                self.assertFalse(starts, body_key)
+                self.assertEqual(recorded[-1]["enable_thinking"], False, body_key)
+                self.assertNotIn("reasoning_effort", recorded[-1], body_key)
+            else:
+                self.assertTrue(starts, body_key)
+                self.assertEqual(recorded[-1]["reasoning_effort"], mode, body_key)
+
+    def test_qwen4_think_block_parsing_sync_and_stream(self):
+        class ThinkTokenizer(FakeTokenizer):
+            ID_TO_STR = {
+                **FakeTokenizer.ID_TO_STR,
+                30: "plan",
+                31: " step",
+                32: "\n\n",
+                33: "Answer",
+            }
+
+        think_engine_script = (
+            "import sys\n"
+            "print('READY', flush=True)\n"
+            "for raw in sys.stdin:\n"
+            "    line = raw.strip()\n"
+            "    if not line: continue\n"
+            "    if line == 'QUIT': break\n"
+            "    if line.startswith('GEN '):\n"
+            "        parts = line.split()\n"
+            "        prompt_ids = [int(x) for x in parts[4].split(',') if x]\n"
+            "        if 19 in prompt_ids:\n"
+            f"            seq = [{srv.TOK_THINK_START}, {srv.TOK_THINK_END}, 32, 33, {srv.STOP_TOKEN_IM_END}]\n"
+            "        else:\n"
+            f"            seq = [{srv.TOK_THINK_START}, 30, 31, {srv.TOK_THINK_END}, 32, 33, {srv.STOP_TOKEN_IM_END}]\n"
+            "        for tid in seq:\n"
+            "            print(f'T {tid}', flush=True)\n"
+            "        print(f'DONE {len(seq)} 500.0 100.0 1.00', flush=True)\n"
+        )
+
+        worker = srv.EngineWorker(
+            [sys.executable, "-u", "-c", think_engine_script],
+            default_mode="nospec",
+            startup_timeout_s=5.0,
+            request_timeout_s=10.0,
+        )
+        ctx = srv.ServerContext(
+            worker=worker,
+            tokenizer=ThinkTokenizer(),
+            model_id="swift-qwen4-35b-a3b-q5km",
+            default_reasoning_effort="xhigh",
+            default_max_tokens=32,
+            backend_desc="core (profile=gb10, sm_121)",
+        )
+        httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx))
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Non-streaming: <think>plan step</think>\n\nAnswer
+            code, _, resp = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "swift-qwen4-35b-a3b-q5km",
+                "messages": [{"role": "user", "content": "solve"}],
+                "reasoning_effort": "xhigh",
+                "max_tokens": 16,
+            })
+            self.assertEqual(code, 200)
+            msg = resp["choices"][0]["message"]
+            self.assertEqual(msg["reasoning_content"], "plan step")
+            self.assertEqual(msg["content"], "Answer")
+
+            # Non-streaming empty think block: <think></think>\n\nAnswer -> strips leading \n
+            code_e, _, resp_e = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "swift-qwen4-35b-a3b-q5km",
+                "messages": [{"role": "user", "content": "REQ2"}],
+                "reasoning_effort": "off",
+                "max_tokens": 16,
+            })
+            self.assertEqual(code_e, 200)
+            msg_e = resp_e["choices"][0]["message"]
+            self.assertNotIn("reasoning_content", msg_e)
+            self.assertEqual(msg_e["content"], "Answer")
+
+            # Streaming: <think>plan step</think>\n\nAnswer
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            try:
+                body = json.dumps({
+                    "model": "swift-qwen4-35b-a3b-q5km",
+                    "messages": [{"role": "user", "content": "solve"}],
+                    "reasoning_effort": "high",
+                    "stream": True,
+                    "max_tokens": 16,
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                self.assertEqual(r.status, 200)
+                raw = r.read().decode("utf-8")
+            finally:
+                conn.close()
+
+            reasoning_chunks: List[str] = []
+            content_chunks: List[str] = []
+            for line in raw.splitlines():
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:].strip()
+                if payload == "[DONE]":
+                    break
+                obj = json.loads(payload)
+                delta = obj["choices"][0].get("delta") or {}
+                if delta.get("reasoning_content"):
+                    reasoning_chunks.append(delta["reasoning_content"])
+                if delta.get("content"):
+                    content_chunks.append(delta["content"])
+            self.assertEqual("".join(reasoning_chunks), "plan step")
+            self.assertEqual("".join(content_chunks), "Answer")
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
 
 
 class TestServeZakoIdleUnload(unittest.TestCase):

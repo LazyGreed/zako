@@ -43,6 +43,8 @@ TOK_THINK_START = 248068        # <think>
 TOK_THINK_END = 248069          # </think>
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
+DEFAULT_MAX_TOKENS = 32768
+GB10_MAX_CPU_THREADS = 8
 
 _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
@@ -164,7 +166,7 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
                 recommended_reasoning_effort=effort,
             )
         q4iq_files = _model_registry._find_non_dflash_files(path, ".q4iq")
-        gguf_files = _model_registry._find_non_dflash_files(path, ".gguf")
+        gguf_files = _model_registry._find_ple_gguf_files(path)
         q4b_files = _model_registry._find_non_dflash_files(path, ".q4b")
         if "nvfp4" in low and q4b_files:
             return _model_registry.ModelSpec(
@@ -190,6 +192,7 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
                 recommended_reasoning_effort=effort,
             )
         if q4iq_files:
+            primary_q4iq = _model_registry._pick_primary_q4iq(q4iq_files, is_swift=is_swift)
             mid = "swift-qwen4-35b-a3b-q4iq" if is_swift else (
                 "qwen4-35b-a3b-cyber-q4km" if ("cyber" in low or "q4_k_m" in low or "q4km" in low) else "qwen4-35b-a3b-core"
             )
@@ -199,7 +202,7 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
                 weight_format="q4iq_core",
                 recommended_track="core",
                 model_dir=str(path),
-                model_file=str(q4iq_files[0]),
+                model_file=str(primary_q4iq),
                 ple_gguf=_model_registry._pick_ple_gguf(gguf_files),
                 lamq_hot_dir=None if is_swift else lamq_hot_str,
                 tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
@@ -214,7 +217,7 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
                 recommended_track="core",
                 model_dir=str(path),
                 model_file=str(gguf_files[0]),
-                ple_gguf=str(gguf_files[0]),
+                ple_gguf=_model_registry._pick_ple_gguf(gguf_files),
                 tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
                 recommended_reasoning_effort=effort,
             )
@@ -247,7 +250,7 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
         )
     if ext == ".q4iq":
         is_iq3 = "iq3_xxs" in low or "iq3-xxs" in low or "iq3_xxs" in path.parent.name.lower()
-        gguf_files = _model_registry._find_non_dflash_files(path.parent, ".gguf") if path.parent.is_dir() else []
+        gguf_files = _model_registry._find_ple_gguf_files(path.parent) if path.parent.is_dir() else []
         if is_iq3:
             return _model_registry.ModelSpec(
                 model_id="qwen4-35b-a3b-iq3-xxs",
@@ -423,9 +426,16 @@ def resolve_model_selection(
     else:
         if track == "auto":
             spec = _model_registry.select_default_model(discovered, prof)
-        elif track in ("lamq14", "gb10"):
+        elif track == "lamq14":
             cands = [s for s in discovered if s.weight_format == "lamq14"]
             spec = _model_registry.select_default_model(cands, prof) if cands else None
+        elif track == "gb10":
+            lamq_cands = [s for s in discovered if s.weight_format == "lamq14"]
+            if lamq_cands:
+                spec = _model_registry.select_default_model(lamq_cands, "gb10")
+            else:
+                core_cands = [s for s in discovered if s.weight_format in ("q4iq_core", "gguf")]
+                spec = _model_registry.select_default_model(core_cands, "gb10") if core_cands else None
         elif track == "core":
             cands = [s for s in discovered if s.weight_format in ("q4iq_core", "gguf")]
             spec = _model_registry.select_default_model(cands, prof) if cands else None
@@ -437,14 +447,24 @@ def resolve_model_selection(
             spec = _model_registry.select_default_model(cands, prof) if cands else None
 
     # Determine resolved track
-    if track != "auto":
+    if track == "gb10":
+        if spec is not None and spec.weight_format in ("q4iq_core", "gguf"):
+            resolved_track = "core"
+        else:
+            resolved_track = "gb10"
+    elif track != "auto":
         resolved_track = track
     elif explicit_model and spec is not None:
         if prof == "gb10" and spec.recommended_track == "lamq14":
             resolved_track = "gb10"
         else:
             resolved_track = spec.recommended_track
-    elif prof in ("sm_86", "sm_120a", "gb10"):
+    elif prof == "gb10":
+        if spec is not None and spec.weight_format in ("q4iq_core", "gguf"):
+            resolved_track = "core"
+        else:
+            resolved_track = "gb10"
+    elif prof in ("sm_86", "sm_120a"):
         resolved_track = track_for_gpu_profile(prof)
     elif spec is not None:
         resolved_track = spec.recommended_track
@@ -482,10 +502,12 @@ def build_default_engine_cmd(
     router_mode: str = "stock",
     max_slots: int = 1,
     env: Optional[Dict[str, str]] = None,
+    max_tokens: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and hardware-specific backend (core / lamq14 / gb10 / nvfp4 / iq3_xxs)."""
     gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
     gpu_profile = detect_gpu_profile((gpu_name, vram_mb, cc_major))
+    is_gb10_profile = (gpu_profile == "gb10" or track == "gb10")
     lamq14_bin = _exe(repo_root / "zako-lamq14")
     gb10_bin = _exe(repo_root / "zako-gb10") if _exe(repo_root / "zako-gb10").exists() else lamq14_bin
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
@@ -515,6 +537,8 @@ def build_default_engine_cmd(
     lamq_dir = next((p for p in lamq_dir_cands if p is not None and p.exists()), None)
 
     effective_track = resolved_track
+    if effective_track == "gb10" and resolved_spec is not None and resolved_spec.weight_format in ("q4iq_core", "gguf") and resolved_spec.model_file:
+        effective_track = "core"
     if track == "auto" and not model:
         nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
         iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
@@ -522,6 +546,8 @@ def build_default_engine_cmd(
             effective_track = "gb10"
         elif effective_track == "lamq14" and lamq14_bin.exists() and lamq_dir is not None:
             effective_track = "lamq14"
+        elif effective_track == "core" and resolved_spec is not None and resolved_spec.weight_format in ("q4iq_core", "gguf") and iq_bin.exists():
+            effective_track = "core"
         elif cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
             effective_track = "nvfp4"
         elif resolved_spec is not None and resolved_spec.weight_format in ("q4iq_core", "gguf") and iq_bin.exists():
@@ -584,7 +610,7 @@ def build_default_engine_cmd(
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
         seq = max_seq or 262144
-        kv = kv_mode or "fp8"
+        kv = kv_mode if (kv_mode and kv_mode != "auto") else "fp8"
         model_file = (
             resolved_spec.model_file
             if (resolved_spec and resolved_spec.weight_format == "nvfp4" and resolved_spec.model_file)
@@ -615,8 +641,10 @@ def build_default_engine_cmd(
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run `make -C engines/zako core`.")
         seq = max_seq or 262144
-        if kv_mode:
+        if kv_mode and kv_mode != "auto":
             kv = kv_mode
+        elif is_gb10_profile:
+            kv = "int8"
         elif vram_mb >= 22000:
             kv = "bf16"
         else:
@@ -646,6 +674,9 @@ def build_default_engine_cmd(
         if eff_lamq_experts and router_mode:
             cmd.extend(["--router-mode", router_mode])
         cmd.extend(["--max-seq", str(seq), "--kv", kv])
+        if is_gb10_profile:
+            eff_max_new = max_tokens or DEFAULT_MAX_TOKENS
+            cmd.extend(["--max-new", str(eff_max_new)])
         prof = expert_profile
         if not prof and 0 < vram_mb < 15000:
             cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -660,7 +691,14 @@ def build_default_engine_cmd(
             cmd.extend(["--serve-batch", "--max-slots", str(max_slots)])
         else:
             cmd.append("--serve-stdin")
-        desc = f"core ({resolved_spec.model_id}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+        if is_gb10_profile:
+            desc = (
+                f"core ({resolved_spec.model_id}, profile=gb10, sm_121, kv={kv}, "
+                f"max_seq={seq}, max_tokens={max_tokens or DEFAULT_MAX_TOKENS}, "
+                f"gpu={gpu_name or 'GB10'})"
+            )
+        else:
+            desc = f"core ({resolved_spec.model_id}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
         return cmd, desc
 
     # Legacy iq3_xxs / fallback core path
@@ -944,9 +982,19 @@ def _current_rss_mib() -> float:
         return 0.0
 
 
-def _engine_subprocess_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Return subprocess env with standard CUDA lib64 dirs appended to LD_LIBRARY_PATH."""
+def _engine_subprocess_env(
+    base_env: Optional[Dict[str, str]] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+    gpu_profile: Optional[str] = None,
+    max_cpu_threads: Optional[int] = None,
+) -> Dict[str, str]:
+    """Return subprocess env with CUDA lib64 dirs, profile defaults, and CPU thread cap."""
     env = dict(os.environ if base_env is None else base_env)
+    if extra_env:
+        for k, v in extra_env.items():
+            if v is not None:
+                env[str(k)] = str(v)
+
     existing = [x for x in env.get("LD_LIBRARY_PATH", "").split(":") if x]
     candidates = [
         "/usr/local/cuda/lib64",
@@ -961,6 +1009,27 @@ def _engine_subprocess_env(base_env: Optional[Dict[str, str]] = None) -> Dict[st
             existing.append(c)
     if existing:
         env["LD_LIBRARY_PATH"] = ":".join(existing)
+
+    norm_prof = _model_registry.normalize_gpu_profile(gpu_profile) if gpu_profile else ""
+    eff_thread_cap = max_cpu_threads
+    if norm_prof == "gb10":
+        if not (env.get("ZAKO_PROFILE") or "").strip():
+            env["ZAKO_PROFILE"] = "gb10"
+        eff_thread_cap = (
+            min(eff_thread_cap, GB10_MAX_CPU_THREADS)
+            if eff_thread_cap is not None
+            else GB10_MAX_CPU_THREADS
+        )
+
+    if eff_thread_cap is not None and eff_thread_cap > 0:
+        raw_omp = (env.get("OMP_NUM_THREADS") or "").strip()
+        try:
+            cur_omp = int(raw_omp) if raw_omp else 0
+        except ValueError:
+            cur_omp = 0
+        if cur_omp <= 0 or cur_omp > eff_thread_cap:
+            env["OMP_NUM_THREADS"] = str(eff_thread_cap)
+
     return env
 
 
@@ -977,6 +1046,9 @@ class EngineWorker:
         max_queue_size: int = 4096,
         max_inflight: int = 64,
         auto_start: bool = True,
+        extra_env: Optional[Dict[str, str]] = None,
+        gpu_profile: Optional[str] = None,
+        max_cpu_threads: Optional[int] = None,
     ):
         self.cmd = cmd
         self.default_mode = default_mode
@@ -985,6 +1057,9 @@ class EngineWorker:
         self.request_timeout_s = request_timeout_s
         self.max_queue_size = max_queue_size
         self.max_inflight = max_inflight
+        self.extra_env = dict(extra_env) if extra_env else None
+        self.gpu_profile = gpu_profile
+        self.max_cpu_threads = max_cpu_threads
         self.proc: Optional[subprocess.Popen[str]] = None
         self.lock = threading.Lock()
         self._q_lock = threading.Lock()
@@ -1125,7 +1200,11 @@ class EngineWorker:
             stderr=sys.stderr,
             text=True,
             bufsize=1,
-            env=_engine_subprocess_env(),
+            env=_engine_subprocess_env(
+                extra_env=self.extra_env,
+                gpu_profile=self.gpu_profile,
+                max_cpu_threads=self.max_cpu_threads,
+            ),
         )
         assert self.proc.stdout is not None
         stdout_fd = self.proc.stdout.fileno()
@@ -1970,6 +2049,8 @@ class ServerContext:
             starts_in_think = True
         elif enable_thinking is True:
             kwargs["enable_thinking"] = True
+            if self.default_reasoning_effort in ("xhigh", "high", "low"):
+                kwargs["reasoning_effort"] = self.default_reasoning_effort
             starts_in_think = True
         else:
             if self.default_reasoning_effort == "off":
@@ -2039,6 +2120,7 @@ class LightweightQwen4Tokenizer:
             add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
+            **_extra,
         )
         if not tokenize:
             return rendered
@@ -3014,6 +3096,7 @@ def make_handler(ctx: ServerContext):
         ) -> None:
             in_think = starts_in_think
             in_tool = False
+            saw_think_end = False
             think_ids: List[int] = []
             content_ids: List[int] = []
             tool_blocks: List[List[int]] = []
@@ -3045,6 +3128,7 @@ def make_handler(ctx: ServerContext):
                             continue
                         if tid == ctx.id_think_end and in_think:
                             in_think = False
+                            saw_think_end = True
                             continue
                         if tid == ctx.id_tc_start:
                             in_tool = True
@@ -3067,7 +3151,7 @@ def make_handler(ctx: ServerContext):
 
             reasoning_text = ctx.tokenizer.decode(think_ids, skip_special_tokens=False).strip() if think_ids else ""
             content_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else ""
-            if reasoning_text:
+            if reasoning_text or saw_think_end:
                 content_text = content_text.lstrip("\n")
 
             hit_stop_string = False
@@ -3202,9 +3286,10 @@ def main() -> None:
     models_dir = Path(args.models_dir)
     resolved_spec: Optional[_model_registry.ModelSpec] = None
     resolved_track: Optional[str] = None
+    detected_gpu_prof: Optional[str] = None
     if not args.engine_cmd and not (args.engine and args.model):
         try:
-            resolved_spec, resolved_track, _gpu_prof, _resolved_df = resolve_model_selection(
+            resolved_spec, resolved_track, detected_gpu_prof, _resolved_df = resolve_model_selection(
                 models_dir=models_dir,
                 model_arg=args.model,
                 track=args.track,
@@ -3279,12 +3364,21 @@ def main() -> None:
             lamq_meta=args.lamq_meta,
             router_mode=args.router_mode,
             max_slots=args.max_slots,
+            max_tokens=args.max_tokens,
         )
 
     effective_reasoning = (
         args.reasoning_effort
         if args.reasoning_effort is not None
-        else (resolved_spec.recommended_reasoning_effort if resolved_spec else "high")
+        else (
+            resolved_spec.recommended_reasoning_effort
+            if resolved_spec
+            else (
+                _model_registry.REASONING_EFFORT_SWIFT
+                if (args.model and _model_registry._is_swift_name(args.model))
+                else "high"
+            )
+        )
     )
     effective_model_id = (
         args.model_id
@@ -3304,7 +3398,17 @@ def main() -> None:
 
     effective_max_seq = args.max_seq or _extract_max_seq_from_cmd(cmd)
     idle_timeout_sec = max(0.0, float(args.idle_timeout or 0.0))
-    worker = EngineWorker(cmd, default_mode=args.mode, auto_start=not args.lazy_load)
+    effective_gpu_profile = (
+        "gb10"
+        if (args.track == "gb10" or detected_gpu_prof == "gb10" or resolved_track == "gb10")
+        else detected_gpu_prof
+    )
+    worker = EngineWorker(
+        cmd,
+        default_mode=args.mode,
+        auto_start=not args.lazy_load,
+        gpu_profile=effective_gpu_profile,
+    )
     ctx = ServerContext(
         worker=worker,
         tokenizer=tokenizer,

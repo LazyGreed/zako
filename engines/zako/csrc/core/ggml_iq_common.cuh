@@ -2,8 +2,9 @@
 // Canonical GGML block layouts, multi-token __dp4a() Q8_1 dot-products, and FP16 dequantizers
 // for Qwen4-35B-A3B GSQ-RCO / GGUF weights on Ampere (sm_86), Ada (sm_89), and Blackwell (sm_120).
 //
-// Block structures and codebook arithmetic follow ggml-org/llama.cpp (MIT License,
-// Copyright (c) 2023-2026 The ggml authors).
+// Block structures, kvalues_iq4nl constants, and K-quant scale-unpacking arithmetic adapted from
+// ggml-org/llama.cpp (Upstream Copyright (c) 2023-2026 The ggml authors; MIT License; full
+// notice in THIRD_PARTY_NOTICES.md).
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>

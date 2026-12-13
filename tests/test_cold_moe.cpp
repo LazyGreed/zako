@@ -5,12 +5,11 @@
 #include <cstring>
 #include <vector>
 #include "cpu_cold_moe.hpp"
+#include "cpu_cold_lamq.hpp"
 using namespace q4iq;
 
 static uint16_t f32_to_fp16(float f) {
-    __m128 v = _mm_set_ss(f);
-    __m128i h = _mm_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
-    return (uint16_t)_mm_extract_epi16(h, 0);
+    return cpu_f32_to_fp16(f);
 }
 
 int main() {
@@ -126,6 +125,42 @@ int main() {
             }
         }
     }
-    std::printf("ALL COLD MOE REGRESSION TESTS PASSED (MT=1..4 bit-exact + zero-barrier mode==1 20x stress)\n");
+    // 3. LAMQ FWHT involution & RTR3/RTR4 dot product parity
+    {
+        constexpr int N = 512;
+        alignas(32) float orig[N], buf[N];
+        for (int i = 0; i < N; ++i) {
+            orig[i] = ((float)((int)next_u8() - 128)) * 0.03125f;
+            buf[i] = orig[i];
+        }
+        cpu_fwht_pow2(buf, N);
+        cpu_fwht_pow2(buf, N);
+        for (int i = 0; i < N; ++i) {
+            assert(std::fabs(buf[i] - orig[i]) < 1e-4f);
+        }
+
+        std::vector<float> lut(4096);
+        for (int i = 0; i < 4096; ++i) lut[i] = ((float)(i - 2048)) * 0.001f;
+        std::vector<uint32_t> row4(64), row3(48);
+        for (auto& w : row4) w = ((uint32_t)next_u8() << 24) | ((uint32_t)next_u8() << 16) | ((uint32_t)next_u8() << 8) | next_u8();
+        for (auto& w : row3) w = ((uint32_t)next_u8() << 24) | ((uint32_t)next_u8() << 16) | ((uint32_t)next_u8() << 8) | next_u8();
+
+        double ref4 = 0.0, ref3 = 0.0;
+        for (int p = 0; p < N; ++p) {
+            int bp4 = p * 4, wi4 = bp4 >> 5, off4 = bp4 & 31;
+            uint64_t w01_4 = (uint64_t)row4[wi4] | ((wi4 + 1 < 64) ? ((uint64_t)row4[wi4 + 1] << 32) : 0ULL);
+            ref4 += (double)lut[(w01_4 >> off4) & 4095u] * (double)orig[p];
+
+            int bp3 = p * 3, wi3 = bp3 >> 5, off3 = bp3 & 31;
+            uint64_t w01_3 = (uint64_t)row3[wi3] | ((wi3 + 1 < 48) ? ((uint64_t)row3[wi3 + 1] << 32) : 0ULL);
+            ref3 += (double)lut[(w01_3 >> off3) & 4095u] * (double)orig[p];
+        }
+        float got4 = cpu_dot_rtr_row_rev<4>(row4.data(), 64, orig, lut.data(), N);
+        float got3 = cpu_dot_rtr_row_rev<3>(row3.data(), 48, orig, lut.data(), N);
+        assert(std::fabs(got4 - (float)ref4) < 1e-3f);
+        assert(std::fabs(got3 - (float)ref3) < 1e-3f);
+    }
+
+    std::printf("ALL COLD MOE REGRESSION TESTS PASSED (MT=1..4 bit-exact + zero-barrier mode==1 20x stress + LAMQ FWHT/RTR3/RTR4)\n");
     return 0;
 }

@@ -1,0 +1,70 @@
+# Third-Party Notices
+
+This repository incorporates or adapts third-party lookup tables and binary
+layout definitions under their respective upstream licenses, and implements
+clean-room support for third-party quantization and speculative decoding
+formats.
+
+## 1. `ggml` / `llama.cpp` (MIT License)
+
+The following files in `zako` adapt quantization codebook tables, GGUF v3
+binary block structs, and dequantization scale-unpacking routines from
+`ggml-org/llama.cpp` (`ggml/src/ggml-common.h` and GGML CUDA quantization
+headers):
+
+- `engines/zako/csrc/core/ggml_iq_tables.cuh` — GGML I-quant codebook tables
+  (`kmask_iq2xs`, `ksigns_iq2xs`, `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`,
+  `iq3xxs_grid`, `iq3s_grid`, `kvalues_iq4nl`, `iq1s_grid_gpu`).
+- `engines/zako/csrc/core/ggml_iq_common.cuh` — GGML/GGUF block struct layouts
+  (`block_q4_0`, `block_q8_0`, `block_q8_1`, `block_q4_K`, `block_q5_K`,
+  `block_q6_K`, `block_iq4_nl`, `block_iq4_xs`, `block_iq3_s`, `block_iq3_xxs`,
+  `block_iq2_s`, `block_iq2_xs`, `block_iq2_xxs`, `block_iq1_s`, `block_iq1_m`),
+  `kvalues_iq4nl` table constants, and K-quant scale unpacking
+  (`get_scale_min_k4`).
+
+Upstream copyright and MIT license notice:
+
+```text
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## 2. Format & Architecture Attributions
+
+No upstream source code is copied for the following components; `zako` provides
+clean-room C++17/CUDA implementations compatible with their published formats
+and algorithms:
+
+- **LookAtMyQuant (LAMQ) / Rotated Trellis (`RTR3` / `RTR4`) Layouts:**
+  `zako` includes loaders and CUDA/CPU dequantization kernels compatible with
+  LookAtMyQuant (`LAMQ-14.7GB`, `LAMQ-5.3-13.5GB`) `rtr3`/`rtr4` rotated
+  trellis expert layouts and switchable router metadata.
+- **DFlash2 Speculative Decoding Architecture:**
+  `zako` implements a 5-layer quantized block drafter and hybrid speculative
+  verification loop based on the DFlash2 speculative decoding architecture.
+
+## 3. Model Weights, Tokenizers, and Drafter Checkpoints
+
+Model weights, tokenizers, quantized packs, and drafter checkpoints are
+distributed separately and retain their respective upstream licenses (for
+example, Apache-2.0 for Qwen4-35B-A3B and `ukisai/Swift-Qwen4-35B-A3B`). They
+are not covered by `zako`'s GPL-3.0 code license.
