@@ -265,3 +265,30 @@ Wave 17 lands two spill-free (`STACK:0 LOCAL:0`) `sm_120a` upgrades on top of `e
   - **64K Prefill + Prefix Cache (`max-seq 65536`, `+DFlash2`)**: Cold `64,475`-token prefill `38.461 s` (`1,676.4 tok/s`, decode `63.83 tok/s`, `2.953x` accept); prefix-cached `64,468`-token follow-up (`cache_hit=1, start=64384`) `0.214 s` (**`300,954.2 tok/s`** effective, `180x` speedup, decode `74.31 tok/s`, `3.654x` accept); Peak VRAM `11,066.4 MiB` (`<= 11,412 MiB`), Peak RSS `7,787.3 MiB` (`<= 10,000 MiB`).
   - **Live `zako serve` (`127.0.0.1:18081`)**: Verified `/health` ready (`lamq14`), SSE streaming with `reasoning_content` + `content` + `[DONE]` (`141.6 tok/s`, `5.33x` accept, `399`), tool-call JSON (`get_weather({"city": "Phnom Penh"})`, `finish=tool_calls`), and mid-stream client disconnect `CANCEL` with preserved KV prefix cache (`cache_hit=1, start=256`, `0.131 s`, Peak VRAM `11,064.4 MiB`, Peak RSS `6,182.2 MiB`).
 - **Hardware Caps Verified**: `0` register spills (`STACK:0 LOCAL:0`) on all new/modified kernels, `4/4 test-gpu` PASS (`0-DIFF` greedy parity & rollback integrity), Peak VRAM `<= 11,082.4 MiB` (`<= 11,412 MiB` cap), Peak RSS `<= 7,787.3 MiB` (`<= 10,000 MiB` cap).
+
+### Wave 18 (`sm_120a`): Eliminating the `+DFlash2` Prefill Tax (Streaming TC Tap Accumulation, Batched TC KV Commit & `0-MiB` `d_logits` Aliasing)
+
+Wave 18 eliminates the `+DFlash2` prefill bottleneck on top of `930b98a` (`df21a1f` for `lamq14`) with **0.0 MiB extra VRAM** (`dflash=172.9 MiB`, `MoE=58.3% VRAM` unchanged), **zero decode regression**, `STACK:0 LOCAL:0` on all new/modified kernels, `0-DIFF` greedy parity, and `4/4 test-gpu` PASS:
+
+- **Exact Root Causes of the `+DFlash2` Prefill Tax**:
+  1. **`MAX_CHUNK = 128` Clamp on the Last `2,048` Tokens (`zako_lamq.cu:prefill`)**: Because `dflash.d_taps` (`[128, 10240]`, `2.5 MiB`) only held 128 tokens, `prefill()` clamped `step_cap = MAX_CHUNK (128)` for every token in `[total - 2048, total)` — forcing `8×` (`1K`) or `16×` (`4K/16K/64K`) extra MoE UVA PCIe & dense weight passes (`~0.73 s` on 1K, `~1.38–1.46 s` on ≥4K).
+  2. **Scalar-FMA `T = 16` Loop in `dflash.commit_ctx()` (`lamq_dflash2_sm120.cuh`)**: Stepped `off += 16` (128 iterations for 2,048 tokens), re-dequantizing `d_fc` (`[2048, 10240]` Q4_0) and all 5 `layers[l].qkv` K/V blocks (`[512, 2048]` Q4_0) 128× via scalar-FMA instead of Blackwell BF16 Tensor Cores.
+  3. **Conservative `pf_chunk` Sizing Under `spec_enabled` (`zako_lamq.cu`)**: `pf_chunk` dropped to `128` (`max_seq <= 4096`) and `512` (`4096 < max_seq <= 8192`) when `spec_enabled` was set.
+- **Landed (`lamq_dflash2_sm120.cuh`, `zako_lamq.cu`)**:
+  1. **Streaming BF16 Tensor-Core Tap Accumulation (`accumulate_tap_tc`)**: Added `df_dequant_q4_0_slice_bf16_sm120_kernel` (`REG:18 STACK:0 LOCAL:0`) to dequantize each `[2048, 2048]` Q4_0 slice of `d_fc` into reusable `d_w_dequant` (`32 MiB`) and accumulate via `cublasGemmEx` (`beta = tap_idx ? 1.0f : 0.0f`) at target layers `20, 24, 28, 32, 36` directly into `d_df_ctx_f32` — eliminating `MAX_CHUNK = 128` clamping during prefill (while preserving `d_taps` / `commit_ctx` for `T <= 16` CUDA graphs and `--dump-dflash-train`).
+  2. **Batched BF16 Tensor-Core KV Prefill Commit (`commit_ctx_from_f32_tc`)**: Added `df_plain_rmsnorm_f32_to_bf16_sm120_kernel` (`REG:33 STACK:0 LOCAL:0`), followed by 5-layer `d_w_dequant` dequant + `cublasGemmEx` K/V projection (`2 MiB W + 2 MiB KV` inside `d_w_dequant`) + `df_store_ctx_kv_sm120_kernel` (`REG:26 STACK:0 LOCAL:0`).
+  3. **`0-MiB` `d_logits` Aliasing & Tunable `pf_chunk`**: Committed `commit_ctx_from_f32_tc()` inside `run_body()` immediately after layer 39 (before `lm_head`), allowing `d_df_ctx_f32` (`<= 8.0 MiB` at `pf_chunk=1024`) to alias `d_logits` (`15.16 MiB`) with **0.0 MiB** extra VRAM — preserving exact `58.3%` MoE VRAM residency (`11,932` sides) and zero decode regression. Raised default `pf_chunk` to `1024` for `1024 <= max_seq < 262144` and added `ZAKO_PF_CHUNK` (`128..4096`, step 128; e.g. `ZAKO_PF_CHUNK=4096` pushes `16K +DFlash2` to **`3,303.58 tok/s`** for prefill-heavy workloads).
+
+| Benchmark (`OMP_NUM_THREADS=12`, `--vram-target-mib 11000`, `--serve-stdin` unless noted) | `930b98a` (`df21a1f`) | Wave 18 (default `pf=1024`) | Delta |
+|---|---:|---:|---:|
+| Prefill 1K (`+DFlash2`, `max-seq 20480`, diverse) | 740.43 tok/s (1.383s) | **1,503.20 tok/s (0.682s)** | **+103.0%** |
+| Prefill 4K (`+DFlash2`, `max-seq 20480`, diverse) | 1,380.74 tok/s (2.968s) | **2,316.47 tok/s (1.770s)** | **+67.8%** |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`, diverse) | 2,163.51 tok/s (7.576s) | **2,536.51 tok/s (6.463s)** (`3,303.58` w/ `ZAKO_PF_CHUNK=4096`) | **+17.2%** (`-1.3%` vs same-`pf` no-DF) |
+| Prefill 16K (no DFlash2, CLI `T=4096`, diverse) | 3,009.87 tok/s (5.443s) | **3,056.82 tok/s (5.360s)** | **+1.6%** |
+| Prefill 64K Cold (`+DFlash2`, `64,475` tok, `max-seq 65536`) | 1,676.4 tok/s (38.461s) | **1,884.3 tok/s (34.217s)** (decode `98.35`, `3.875x`) | **+12.4%** (`-4.24s`) |
+| Prefill 64K Cached (`+DFlash2`, `64,468` tok, `start=64384`) | 300,954.2 tok/s (0.214s) | **409,453.9 tok/s (0.157s)** (decode `107.09`, `3.875x`) | **+36.1%** (`-26.6%` lat) |
+| Decode `NOSPEC` (`T=0`, 256 tok, warmed) | 83.55 tok/s | **83.57 tok/s** (`0-DIFF` 256/256) | **+0.02%** |
+| Decode `HYBRID` (`T=0`, 256 tok, warmed) | 336.54 tok/s (`12.143x`) | **337.06 tok/s (`12.143x`)** (`0-DIFF` 256/256) | **+0.15%** |
+| Decode `HYBRID` (`T=1.0, top_p=0.95, top_k=20, min_p=0.0`) | 233.37 tok/s (`6.538x`) | **234.53 tok/s (`6.538x`)** | **+0.50%** |
+
+- **Hardware Caps Verified**: `STACK:0 LOCAL:0` on all new/modified kernels (`df_dequant_q4_0_slice_bf16_sm120_kernel` 18 regs, `df_plain_rmsnorm_f32_to_bf16_sm120_kernel` 33 regs, `df_store_ctx_kv_sm120_kernel` 26 regs), `4/4 test-gpu` PASS (`0-DIFF`), Peak VRAM `11,082.4 MiB` (decode) / `11,066.4 MiB` (64K) (`<= 11,412 MiB` cap, `0.0 MiB` delta), Peak RSS `7,896.1 MiB` (64K) / `6,848.3 MiB` (16K) (`<= 10,000 MiB` cap).

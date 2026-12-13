@@ -614,6 +614,7 @@ public:
     float* d_qsa_po = nullptr;             // [MAX_CHUNK, 16, QSA_SPLITS, 256]
     // LM head scratch
     float* d_logits = nullptr;             // [VOCAB]
+    float* d_df_ctx_f32 = nullptr;         // [min(pf_chunk, 2048), H] (aliases d_logits when <=1940, 0 extra VRAM)
     float* d_lm_tmp = nullptr;             // [120000]
     float* d_arg_v = nullptr;              // [256]
     int* d_arg_i = nullptr;                // [256]
@@ -1022,7 +1023,11 @@ public:
         CUDA_CHECK(lamq_cuda_malloc((void**)&d_bf16_d2, 10240 * sizeof(__nv_bfloat16), AllocCat::VRAM_SCRATCH));
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_swap_c, 32 * 1024 * 1024, cudaHostAllocDefault, AllocCat::HOST_MISC));
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_swap_s, 131072, cudaHostAllocDefault, AllocCat::HOST_MISC));
-        pf_chunk = (!spec_enabled && max_seq > 8192) ? 4096 : ((max_seq >= 262144) ? 256 : ((max_seq > 8192) ? 1024 : ((max_seq > 4096) ? 512 : 128)));
+        pf_chunk = (!spec_enabled && max_seq > 8192) ? 4096 : ((max_seq >= 262144) ? 256 : ((max_seq >= 1024) ? 1024 : 128));
+        if (const char* env_pfc = std::getenv("ZAKO_PF_CHUNK")) {
+            int req = std::atoi(env_pfc);
+            if (req >= 128 && req <= 4096 && (req % 128) == 0) pf_chunk = req;
+        }
         CUDA_CHECK(lamq_cuda_malloc((void**)&d_moe_tasks, (size_t)pf_chunk * K_TOP * sizeof(MoEGroupTask), AllocCat::VRAM_SCRATCH));
         CUDA_CHECK(lamq_cuda_malloc((void**)&d_moe_sorted_tk, (size_t)pf_chunk * K_TOP * sizeof(int), AllocCat::VRAM_SCRATCH));
         CUDA_CHECK(lamq_cuda_host_alloc((void**)&h_topk_pin, (size_t)pf_chunk * K_TOP * sizeof(int), cudaHostAllocDefault, AllocCat::HOST_MISC));
@@ -1161,6 +1166,11 @@ public:
             std::vector<uint16_t> mask_emb(H);
             embed_cpu.lookup_bf16(&mask_id, 1, mask_emb.data());
             dflash.load(dflash_path, mask_emb.data());
+            if ((size_t)std::min(pf_chunk, DF_SLIDING_WIN) * H <= (size_t)logits_rows * VOCAB) {
+                d_df_ctx_f32 = d_logits;
+            } else {
+                d_df_ctx_f32 = (float*)gpu_alloc_zero((size_t)DF_SLIDING_WIN * H * sizeof(float));
+            }
         }
         swap_tmp_c.resize(2 * 1024 * 1024);
         swap_tmp_s.resize(16 * 1024);
@@ -1926,7 +1936,7 @@ public:
         }
     }
 
-    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false, int need_logits = 0) {
+    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false, int need_logits = 0, int df_tap_skip = -1, int df_tap_n = 0) {
         enum ProfCat { PC_HC=0, PC_GDN, PC_FA, PC_SH, PC_RTR, PC_MSORT, PC_MGU, PC_MMID, PC_MDN, PC_MPOST, PC_LM, PC_N };
         struct ProfSpan { int cat; cudaEvent_t e0, e1; };
         std::vector<ProfSpan> prof_spans;
@@ -2013,10 +2023,14 @@ public:
                 run_hc(L.attn_hc, d_h, d_h_in, d_inj, T);
                 prof_end(ps_cur);
             }
-            if (dflash.enabled && T <= MAX_CHUNK && li >= 20 && li <= 36 && ((li - 20) % 4 == 0)) {
+            if (dflash.enabled && li >= 20 && li <= 36 && ((li - 20) % 4 == 0)) {
                 int tap_idx = (li - 20) / 4;
-                int64_t tot = (int64_t)T * H;
-                qwen4_capture_df_tap_kernel<<<(int)((tot + 255) / 256), 256, 0, stream>>>(d_h_in, dflash.d_taps, T, tap_idx);
+                if (df_tap_n > 0) {
+                    dflash.accumulate_tap_tc(cublas, d_h_in + (size_t)df_tap_skip * H, df_tap_n, tap_idx, d_df_ctx_f32, d_w_dequant, stream);
+                } else if (T <= MAX_CHUNK) {
+                    int64_t tot = (int64_t)T * H;
+                    qwen4_capture_df_tap_kernel<<<(int)((tot + 255) / 256), 256, 0, stream>>>(d_h_in, dflash.d_taps, T, tap_idx);
+                }
             }
             if (debug_norms && li == 0 && pos_dev == nullptr) { dbg_norm_bf16("L0 attn_hc h_in", d_h_in + (size_t)(T-1)*H, H); dbg_norm_bf16("L0 attn_hc inj", d_inj + (size_t)(T-1)*C, C); }
 
@@ -2849,6 +2863,11 @@ public:
             }
         }
 
+        if (df_tap_n > 0) {
+            dflash.commit_ctx_from_f32_tc(cublas, df_tap_n, start_pos + df_tap_skip,
+                                          d_df_ctx_f32, d_h_in, d_w_dequant, stream);
+        }
+
         if (!compute_logits) {
             if (prof_ver) {
                 double p[PC_N], tot = 0; prof_finish(p, tot);
@@ -3636,13 +3655,14 @@ public:
             ? ((total - 1 >= MAX_CHUNK) ? (((total - 1) / MAX_CHUNK) * MAX_CHUNK) : (total - 1))
             : total;
         if (dump_dflash_fp) dump_dflash_seq_start();
-        int df_win_start = dump_dflash_fp ? 0 : ((std::max(0, total - DF_SLIDING_WIN) / MAX_CHUNK) * MAX_CHUNK);
+        int df_win_start = dump_dflash_fp ? 0 : std::max(0, total - DF_SLIDING_WIN);
 
         // Wave 10: Double-buffered async CPU embed/PLE thread overlapping 100% with GPU run_body
+        // Wave 18: Streaming TC DFlash2 tap accumulation removes MAX_CHUNK=128 clamp for non-dump prefill!
         std::vector<std::pair<int,int>> chunks;
         for (int off = start_off; off < total; ) {
             int step_cap = pf_chunk;
-            if (dflash.enabled) {
+            if (dflash.enabled && dump_dflash_fp) {
                 if (off >= df_win_start) step_cap = MAX_CHUNK;
                 else if (off + step_cap > df_win_start) step_cap = df_win_start - off;
             }
@@ -3714,8 +3734,13 @@ public:
                 });
             }
             static bool prof_pf = (std::getenv("ZAKO_PROF_PF") != nullptr);
-            run_body(chunk, cache.seen_tokens, nullptr, is_last, false, prof_pf && ci == 0);
-            if (dflash.enabled && (off + chunk > df_win_start)) {
+            bool use_df_tc = (dflash.enabled && !dump_dflash_fp && (off + chunk > df_win_start));
+            int df_tap_skip = use_df_tc ? std::max(0, df_win_start - off) : -1;
+            int df_tap_n    = use_df_tc ? (chunk - df_tap_skip) : 0;
+            run_body(chunk, cache.seen_tokens, nullptr, is_last, false, prof_pf && ci == 0, 0, df_tap_skip, df_tap_n);
+            if (use_df_tc) {
+                // Committed inside run_body() before lm_head (d_df_ctx_f32 aliases d_logits with 0 extra VRAM)
+            } else if (dflash.enabled && (off + chunk > df_win_start)) {
                 dflash.commit_ctx(chunk, nullptr, cache.seen_tokens, stream, 0);
                 if (dump_dflash_fp) dump_dflash_tokens(prompt_ids.data() + off, chunk, 1);
             }

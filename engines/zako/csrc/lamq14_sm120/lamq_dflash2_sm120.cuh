@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -933,6 +934,67 @@ __global__ void qwen4_capture_df_tap_kernel(
     df_taps[(int64_t)t * (5 * DF_HIDDEN) + tap_idx * DF_HIDDEN + h] = h_in[idx];
 }
 
+// Wave 18: Coalesced Q4_0 -> BF16 dequantization for a [M, nb_slice * 32] submatrix of W_q4 [total_M, nb_total * 18]
+// 16 threads per 32-element Q4_0 block (16 blocks per 256-thread CTA); STACK:0 LOCAL:0
+__global__ void df_dequant_q4_0_slice_bf16_sm120_kernel(
+    const uint8_t* __restrict__ W_q4,
+    __nv_bfloat16* __restrict__ out_bf16, // [M, nb_slice * 32]
+    int M, int row_offset, int nb_total, int nb_start, int nb_slice
+) {
+    int blk_linear = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
+    int j = threadIdx.x & 15;
+    int total_blks = M * nb_slice;
+    if (blk_linear >= total_blks) return;
+    int r = blk_linear / nb_slice;
+    int bs = blk_linear - r * nb_slice;
+    const uint8_t* bp = W_q4 + ((size_t)(r + row_offset) * nb_total + (nb_start + bs)) * 18;
+    uint16_t d_bits = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+    float d = __half2float(__ushort_as_half(d_bits));
+    uint8_t q = bp[2 + j];
+    float v_lo = (float)((int)(q & 0x0Fu) - 8) * d;
+    float v_hi = (float)((int)(q >> 4) - 8) * d;
+    size_t dst_off = ((size_t)r * nb_slice + bs) * 32;
+    out_bf16[dst_off + j]      = __float2bfloat16(v_lo);
+    out_bf16[dst_off + 16 + j] = __float2bfloat16(v_hi);
+}
+
+// Wave 18: Plain RMSNorm from FP32 accumulated ctx_h -> BF16 [T, 2048]; STACK:0 LOCAL:0
+__global__ void df_plain_rmsnorm_f32_to_bf16_sm120_kernel(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x; // 0..255 -> 8 elems each
+    const float* xb = x + (size_t)b * DF_HIDDEN;
+    __nv_bfloat16* ob = out + (size_t)b * DF_HIDDEN;
+
+    float v[8];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int d = tid * 8 + j;
+        v[j] = xb[d];
+        sq = fmaf(v[j], v[j], sq);
+    }
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, s);
+    __shared__ float sm[8];
+    if ((tid & 31) == 0) sm[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7];
+        sm[0] = rsqrtf(tot * (1.0f / (float)DF_HIDDEN) + DF_RMS_EPS);
+    }
+    __syncthreads();
+    float inv = sm[0];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int d = tid * 8 + j;
+        ob[d] = __float2bfloat16(v[j] * inv * __bfloat162float(w[d]));
+    }
+}
+
 // Q4_0 x BF16 -> BF16 batched GEMM (T <= MAX_T, 4 warps/block, 1 row/warp)
 // Supports row_offset for slicing K+V rows (2048..2560) out of QKV!
 template <int MAX_T, int SMEM_U4 = 360>
@@ -1847,8 +1909,8 @@ struct DFlash2SM120 {
         d_anchor_emb = (__nv_bfloat16*)alloc_zero_gpu(DF_HIDDEN * 2);
 
         // Scratch
-        d_taps   = (__nv_bfloat16*)alloc_zero_gpu((size_t)128 * 5 * DF_HIDDEN * 2);
-        d_ctx_h  = (__nv_bfloat16*)alloc_zero_gpu((size_t)128 * DF_HIDDEN * 2);
+        d_taps      = (__nv_bfloat16*)alloc_zero_gpu((size_t)128 * 5 * DF_HIDDEN * 2);
+        d_ctx_h     = (__nv_bfloat16*)alloc_zero_gpu((size_t)128 * DF_HIDDEN * 2);
         d_ctx_kv = (__nv_bfloat16*)alloc_zero_gpu((size_t)128 * 512 * 2);
         d_x      = (__nv_bfloat16*)alloc_zero_gpu((size_t)8 * DF_HIDDEN * 2);
         d_xn     = (__nv_bfloat16*)alloc_zero_gpu((size_t)8 * DF_HIDDEN * 2);
@@ -1927,6 +1989,61 @@ struct DFlash2SM120 {
             }
         }
         if (d_base_pos == nullptr) ctx_len = base_pos_imm + n_tok;
+    }
+
+    // Wave 18: Streaming BF16 Tensor Core tap accumulation during prefill (eliminates MAX_CHUNK=128 clamp!)
+    // Projects d_h_slice[n_tap, 2048] @ d_fc_slice[tap_idx]^T into d_ctx_h_f32[n_tap, 2048] (n_tap <= DF_SLIDING_WIN)
+    void accumulate_tap_tc(cublasHandle_t cublas, const __nv_bfloat16* d_h_slice, int n_tap, int tap_idx,
+                           float* d_ctx_h_f32, __nv_bfloat16* d_w_dequant, cudaStream_t stream) {
+        if (!enabled || n_tap <= 0) return;
+        const int nb_total = (5 * DF_HIDDEN) / 32; // 320
+        const int nb_slice = DF_HIDDEN / 32;       // 64
+        const int total_blks = DF_HIDDEN * nb_slice;
+        const int grid = (total_blks * 16 + 255) / 256;
+        df_dequant_q4_0_slice_bf16_sm120_kernel<<<grid, 256, 0, stream>>>(
+            d_fc, d_w_dequant, DF_HIDDEN, 0, nb_total, tap_idx * nb_slice, nb_slice);
+        float alpha = 1.0f;
+        float beta = (tap_idx == 0) ? 0.0f : 1.0f;
+        cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            DF_HIDDEN, n_tap, DF_HIDDEN,
+            &alpha,
+            d_w_dequant, CUDA_R_16BF, DF_HIDDEN,
+            d_h_slice, CUDA_R_16BF, DF_HIDDEN,
+            &beta,
+            d_ctx_h_f32, CUDA_R_32F, DF_HIDDEN,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+
+    // Wave 18: Batched BF16 Tensor Core DFlash2 KV prefill commit from accumulated d_ctx_h_f32[n_tap, 2048]
+    // Reuses d_ctx_h_bf16_scratch[n_tap, 2048] and d_w_dequant (32 MiB: 2 MiB W + 2 MiB KV = 4 MiB) with 0 extra VRAM!
+    void commit_ctx_from_f32_tc(cublasHandle_t cublas, int n_tap, int base_pos_imm,
+                                const float* d_ctx_h_f32, __nv_bfloat16* d_ctx_h_bf16_scratch, __nv_bfloat16* d_w_dequant,
+                                cudaStream_t stream) {
+        if (!enabled || n_tap <= 0) return;
+        df_plain_rmsnorm_f32_to_bf16_sm120_kernel<<<n_tap, 256, 0, stream>>>(
+            d_ctx_h_f32, d_hnorm, d_ctx_h_bf16_scratch);
+        __nv_bfloat16* d_ctx_kv_scratch = d_w_dequant + (size_t)512 * DF_HIDDEN; // offset 2 MiB inside 32 MiB d_w_dequant
+        const int nb_kv = DF_HIDDEN / 32; // 64
+        const int grid_kv = (512 * nb_kv * 16 + 255) / 256;
+        float alpha = 1.0f, beta = 0.0f;
+        for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+            df_dequant_q4_0_slice_bf16_sm120_kernel<<<grid_kv, 256, 0, stream>>>(
+                layers[l].qkv, d_w_dequant, 512, 2048, nb_kv, 0, nb_kv);
+            cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                512, n_tap, DF_HIDDEN,
+                &alpha,
+                d_w_dequant, CUDA_R_16BF, DF_HIDDEN,
+                d_ctx_h_bf16_scratch, CUDA_R_16BF, DF_HIDDEN,
+                &beta,
+                d_ctx_kv_scratch, CUDA_R_16BF, 512,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            df_store_ctx_kv_sm120_kernel<<<dim3(n_tap, 2), 128, 0, stream>>>(
+                d_ctx_kv_scratch, layers[l].k_norm, d_k_cache[l], d_v_cache[l],
+                nullptr, base_pos_imm);
+        }
+        ctx_len = base_pos_imm + n_tap;
     }
 
     // Run 5-layer DFlash2 transformer on [anchor_emb, mask_emb x (cur_T - 1)] -> normalized hidden d_xn[cur_T, 2048]
