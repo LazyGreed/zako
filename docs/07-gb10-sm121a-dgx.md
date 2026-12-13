@@ -207,3 +207,55 @@ Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 <bin> --model models/Swift-Qwen4-3
 - **Peak `alloc_ledger`**: VRAM **`28,133.6 / 30,720.0 MiB`** + Pinned RAM **`1,003.4 / 30,720.0 MiB`** = **`29,137.0 MiB`** combined (`<= 30,720 MiB`, `1,583.0 MiB` headroom; **`10,240 / 10,240` = 100% VRAM experts**).
 - **Host RSS**: **`1.46 / 30.00 GiB`**, `OMP_NUM_THREADS=8`, `max_seq=262144`.
 - **Build & C++ CPU Tests**: `make -C engines/zako core ARCH=sm_121a -j8` clean; `make -C engines/zako test` **4/4 PASS** (`test_contracts`, `test_hw_detect`, `test_cold_moe`, `test_gb10_and_ledger`).
+
+## Round 5: DFlash2 Bring-Up, PLE-Split Graph + Prefill Fusion, and Priority Bugfixes (vs `cf144dd`)
+
+### Changes Landed (`engines/zako/csrc/core/` only, `gpu_sm_major >= 12` guarded where GB10/Blackwell-specific)
+1. **Priority Bugfix 1 (`engine_iq.cu`, `--serve-stdin` `CANCEL`):** Added cooperative stdin cancellation (`std::cin.rdbuf()->in_avail() > 0 || poll(STDIN_FILENO)`) to `generate_nospec` and `generate_spec` matching `serve_zako.py` / `zako_lamq.cu`. Aborts generation cleanly without wiping KV cache, and drains/ignores stray `CANCEL` lines between requests so racing `DONE` responses never desync the next request.
+2. **Priority Bugfix 2 (`engine_iq.cu`, `run_layer`):** Added `exact_path &&` guard to the dual `attn.k`+`attn.v` fusion branch so `exact_path == false` fallback at `B <= 128` is respected.
+3. **DFlash2 Bring-Up (`models/DFlash2/dflash2_q4.q4iq`):** Packed `RadixArk/Qwen4-35B-A3B-Dflash2/model.safetensors` (`790 MB`) into `403 MiB` Q4IQ (`66` tensors) via `engines/zako/tools/pack_q4km.py`. Fits within the `30,720 MiB` cap (`29,873.1 MiB` combined `alloc_ledger`, `846.9 MiB` headroom; `10,042/10,240` VRAM experts + `198` unified UVA experts).
+4. **Opt 1 — DFlash2 PLE-Split Verify Graphs + `T=6` Graph + `draft_blk` Parity Fix (`engine_iq.cu`):**
+   - Expanded `TV_PLE_B` from `{4, 8, 16, 32}` to `{4, 6, 8, 16, 32}` (`TV_PLE_N = 5`) so adaptive `T=6` verify runs inside CUDA graph (`21.67 ms` no-df / `22.09 ms` df).
+   - Enabled `graph_tv_ple_l0/tail` for DFlash2 verify on GB10 unified memory (`!hw_profile.unified_memory` gate for CPU cold-MoE fallback).
+   - Fixed `host_ple_prev` / `draft_blk` corruption bug on `ple_on_demand` by copying `d_df_block` into `draft_blk`, eliminating greedy divergence across all 4 prompts (`128/128 0-DIFF` in both `dflash` and `hybrid`). Added `--mode dflash` CLI alias.
+5. **Opt 2 — Fused BF16 MoE-Reduce8 + Shared Expert + 4-Stream HC Combine + RMSNorm (`kernels_iq_w4.cuh`, `engine_iq.cu`, `gpu_sm_major >= 12`):** Single-pass `k_moe_reduce8_bf16_hc_combine_norm_pf` (`<<<B, 256>>>`) with bit-exact BF16 rounding, eliminating `d_block_out` write + 4x read (`comb`: `37.09 -> 30.96 ms`, `-16.5%` on `B=2044`).
+6. **Opt 3 — Cooperative `QT=4` FP16-TC Dense Causal GQA8 Prefill Attention (`kernels_iq_w4.cuh`, `engine_iq.cu`, `gpu_sm_major >= 12`):** `k_qsa_gqa8_f16tc_qt_iq<KV_MODE, 4>` shares `sK[16][264]` & `sV[16][264]` in SMEM across 4 query tokens (4x fewer INT8 KV DRAM reads/dequantizations, identical per-token MMA & softmax math; `qsa_attn`: `40.19 -> 26.12 ms`, `-35.0%` on `B=2044`).
+
+### Rejected Experiment
+- **`BW_CPU_COLD_MOE=0` fixed `T=4` / `T=8`:** Disabling `use_cpu_cold_moe` turned off `cold_adaptive`, locking DFlash2 to fixed `T=4` (`105.3 tok/s` P0) or fixed `T=8` (`68.6 / 65.5 tok/s` P1/P3, regressed by ~50 unique experts/step on 273 GB/s LPDDR5X). Keeping `cold_adaptive` ON with GB10 PLE-split graphs won across all prompts.
+
+### Verification (`ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 --kv int8 --max-seq 262144 --max-new 128 --temp 0.0`, no `--ple-gguf`)
+- **CPU Tests (`make -C engines/zako test`):** **4/4 PASS** (`test_contracts`, `test_hw_detect`, `test_cold_moe`, `test_gb10_and_ledger`).
+- **Live `--serve-stdin` `CANCEL` Test:** **PASS** (mid-gen `CANCEL` aborted cleanly at 6 tok -> `DONE 6 151.6 51.9 1.000`; stray `CANCEL` between requests ignored cleanly -> next 8-tok `GEN` returned `DONE 8 161.6 50.8 1.000`).
+- **Peak Memory (`alloc_ledger`):**
+  - No DFlash2 (`nospec`/`lookup`): **`29,137.0 MiB`** (`28,133.6` VRAM + `1,003.4` Pinned RAM; `1,583.0 MiB` headroom `<= 30,720 MiB`).
+  - With DFlash2 (`dflash`/`hybrid`): **`29,873.1 MiB`** (`28,192.5` VRAM + `1,680.6` Pinned RAM; `846.9 MiB` headroom `<= 30,720 MiB`).
+- **`BW_PROFILE_LAYERS=2` (`B=2044` Prefill):** Total `552.55 -> 523.22 ms` (`-29.33 ms`, **`-5.3%`**); `attn` `274.63 -> 256.58 ms` (`qsa_attn` `40.19 -> 26.12 ms`, **`-35.0%`**); `gpu_moe` `227.78 -> 223.39 ms`; `comb` `37.09 -> 30.96 ms` (**`-16.5%`**).
+- **`--profile-step` Graph Latencies (`cf144dd` -> New, no-df / df):**
+  - `T=1`: `18.503 / 18.257 ms` -> **`18.207 / 18.233 ms`**
+  - `T=4`: `20.303 / 20.762 ms` -> **`20.338 / 20.294 ms`**
+  - `T=6`: eager -> **`21.665 / 22.094 ms`** (new graph)
+  - `T=8`: `22.806 / 22.881 ms` -> **`22.992 / 22.602 ms`**
+  - `T=16`: `27.506 / 27.458 ms` -> **`27.283 / 27.526 ms`**
+  - `T=32`: `37.404 / 37.277 ms` -> **`36.858 / 37.158 ms`**
+  - `DFlash2 draft`: `2.981 ms` -> **`2.898 ms`**
+
+### Same-Session Live A/B vs `cf144dd`
+| Prompt | Mode | Base `cf144dd` (tok/s \| pf \| TTFT) | New (tok/s \| pf \| TTFT) | Parity vs Base `nospec` |
+|---|---|---|---|---|
+| **P0** (28 tok, Python) | `nospec` | 53.3 \| 347.9 \| 0.080s | **53.6** \| 360.1 \| 0.078s | 128/128 0-DIFF |
+| **P0** | `lookup` | 56.1 (acc 1.058) \| 362.9 \| 0.077s | **55.9** (acc 1.058) \| 347.3 \| 0.081s | 128/128 0-DIFF |
+| **P0** | `dflash` | N/A | **121.5** (acc 4.097, **2.27x**) \| 325.2 \| 0.086s | 128/128 0-DIFF |
+| **P0** | `hybrid` | 91.4 (DIVERGED @90) | **122.3** (acc 4.097, **+33.8%**, **2.28x**) \| 356.0 \| 0.079s | 128/128 0-DIFF |
+| **P1** (33 tok, CUDA) | `nospec` | 52.8 \| 414.4 \| 0.080s | **53.2** \| 422.5 \| 0.078s | 128/128 0-DIFF |
+| **P1** | `lookup` | 56.8 (acc 1.124, tie @35) \| 424.3 \| 0.078s | **56.7** (acc 1.124) \| 422.9 \| 0.078s | 128/128 vs base `lookup` |
+| **P1** | `dflash` | N/A | **75.8** (acc 1.954, **1.42x**) \| 412.0 \| 0.080s | 128/128 0-DIFF |
+| **P1** | `hybrid` | 87.7 (DIVERGED @35) | **78.7** (acc 2.190, **1.48x**) \| 389.0 \| 0.085s | 128/128 0-DIFF |
+| **P2** (478 tok, C++ Edit) | `nospec` | 52.9 \| 1,216.4 \| 0.393s | **52.9** \| 1,259.0 \| 0.380s | 128/128 0-DIFF |
+| **P2** | `lookup` | 54.4 (acc 1.124) \| 1,172.3 \| 0.408s | **54.7** (acc 1.124) \| 1,120.2 \| 0.427s | 128/128 0-DIFF |
+| **P2** | `dflash` | N/A | **111.6** (acc 3.735, **2.11x**) \| 1,154.4 \| 0.414s | 128/128 0-DIFF |
+| **P2** | `hybrid` | 96.7 (DIVERGED @9) | **111.1** (acc 3.735, **+14.9%**, **2.10x**) \| 1,188.0 \| 0.402s | 128/128 0-DIFF |
+| **P3** (2044 tok, Tech) | `nospec` | 51.8 \| 3,389.2 \| 0.603s | **51.9** \| **3,499.0** (**+3.2%**) \| **0.584s** | 128/128 0-DIFF |
+| **P3** | `lookup` | 51.5 (acc 1.000) \| 3,420.4 \| 0.598s | **51.2** (acc 1.000) \| **3,584.0** (**+4.8%**) \| **0.570s** | 128/128 0-DIFF |
+| **P3** | `dflash` | N/A | **72.9** (acc 2.396, **1.40x**) \| 3,372.0 \| 0.606s | 128/128 0-DIFF |
+| **P3** | `hybrid` | 67.9 (DIVERGED @86) | **72.8** (acc 2.396, **+7.2%**, **1.40x**) \| 3,367.6 \| 0.607s | 128/128 0-DIFF |

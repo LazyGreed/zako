@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <unistd.h>
+#include <poll.h>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -724,8 +725,8 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_t1_ple_l0        = nullptr;
     cudaGraphExec_t graph_t1_ple_tail_dense  = nullptr;
     cudaGraphExec_t graph_t1_ple_tail_sparse = nullptr;
-    static constexpr int TV_PLE_N = 4;
-    static constexpr int TV_PLE_B[TV_PLE_N] = {4, 8, 16, 32};
+    static constexpr int TV_PLE_N = 5;
+    static constexpr int TV_PLE_B[TV_PLE_N] = {4, 6, 8, 16, 32};
     cudaGraphExec_t graph_tv_ple_l0[TV_PLE_N]{};
     cudaGraphExec_t graph_tv_ple_tail_dense[TV_PLE_N]{};
     cudaGraphExec_t graph_tv_ple_tail_sparse[TV_PLE_N]{};
@@ -3397,7 +3398,7 @@ struct Qwen4IQEngine {
         } else {
             int qi = l >> 2;
             matmul_iq(lw.attn_q,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_q_raw, B, false, false, exact_path);
-            if (B <= 128 && lw.attn_k.is_s8tc && lw.attn_v.is_s8tc &&
+            if (exact_path && B <= 128 && lw.attn_k.is_s8tc && lw.attn_v.is_s8tc &&
                 lw.attn_k.gtype == lw.attn_v.gtype && lw.attn_k.N == lw.attn_v.N && lw.attn_k.K == lw.attn_v.K &&
                 need_dense_q8 && d_q8_2048 != nullptr) {
                 int kv_dual_g = ((lw.attn_k.N + 15) / 16) * 2;
@@ -3581,9 +3582,15 @@ struct Qwen4IQEngine {
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
                 } else if (kv_mode == 1) {
-                    k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
+                    if (gpu_sm_major >= 12 && !is_verify && !use_sparse && topk_arg == nullptr && n_splits == 1 && B >= 64) {
+                        k_qsa_gqa8_f16tc_qt_iq<1, 4><<<dim3((B + 3) / 4, 2, 1), 128, 0, stream>>>(
+                            d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, B, kv_pt_arg);
+                    } else {
+                        k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
+                    }
                 } else {
                     k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -4383,14 +4390,20 @@ struct Qwen4IQEngine {
             const float* cvec_v  = (has_cvec && h_cvec_scales[l] != 0.0f) ? (d_cvec_dirs + (size_t)l * HIDDEN_SIZE) : nullptr;
             float cvec_s         = (cvec_v != nullptr) ? (h_cvec_scales[l] * cvec_scale_mult) : 0.0f;
             if (!is_verify && B > 64) {
-                if (!use_lamq && gtype_supports_moe_s8tc(lw.dn_type)) {
-                    k_moe_reduce8_shared_bf16_iq<<<B, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(d_moe_part8), d_sh_out, d_sh_gate_f32, d_block_out);
+                if (gpu_sm_major >= 12 && !use_lamq && gtype_supports_moe_s8tc(lw.dn_type)) {
+                    k_moe_reduce8_bf16_hc_combine_norm_pf<<<B, 256, 0, stream>>>(
+                        d_hyper, reinterpret_cast<const __nv_bfloat16*>(d_moe_part8),
+                        d_sh_out, d_sh_gate_f32, d_inj_w, cvec_v, cvec_s, next_nw, d_normed);
                 } else {
-                    k_moe_reduce8_shared_iq<<<B, 256, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out);
+                    if (!use_lamq && gtype_supports_moe_s8tc(lw.dn_type)) {
+                        k_moe_reduce8_shared_bf16_iq<<<B, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(d_moe_part8), d_sh_out, d_sh_gate_f32, d_block_out);
+                    } else {
+                        k_moe_reduce8_shared_iq<<<B, 256, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out);
+                    }
+                    k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
+                        cvec_v, cvec_s, next_nw, d_normed, nullptr);
                 }
-                k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
-                    d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
-                    cvec_v, cvec_s, next_nw, d_normed, nullptr);
             } else {
                 k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
                     d_hyper, nullptr, d_moe_part8, d_sh_out, d_sh_gate_f32, d_inj_w,
@@ -5951,7 +5964,8 @@ struct Qwen4IQEngine {
         const std::vector<int64_t>& prompt_ids, int max_new,
         const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
         bool stream_tokens = false,
-        const SamplingParams& sp = SamplingParams{}
+        const SamplingParams& sp = SamplingParams{},
+        const std::function<bool()>& check_cancel = nullptr
     ) {
         const bool use_sample = !sp.is_greedy();
         bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
@@ -5992,6 +6006,7 @@ struct Qwen4IQEngine {
         };
         double td0 = now_sec();
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+            if (check_cancel && check_cancel()) break;
             int64_t cur_tok = tok;
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &cur_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -6071,7 +6086,8 @@ struct Qwen4IQEngine {
         double& pf_sec, double& dec_sec, double& avg_accept,
         bool stream_tokens = false, bool strict_hybrid_copy = false,
         const SamplingParams& sp = SamplingParams{},
-        bool allow_dflash = true
+        bool allow_dflash = true,
+        const std::function<bool()>& check_cancel = nullptr
     ) {
         const bool use_sample = !sp.is_greedy();
         bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
@@ -6161,6 +6177,7 @@ struct Qwen4IQEngine {
         double   rf_ms[129]{};
 
         while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
+            if (check_cancel && check_cancel()) break;
             double step_t0 = (cold_adaptive || profile_roofline) ? now_sec() : 0.0;
             int used_B = 0;
             int T = 8;
@@ -6319,7 +6336,7 @@ struct Qwen4IQEngine {
                 h_io->in.pos = cur_pos;
                 CUDA_CHECK(cudaMemcpyAsync(d_pos, &h_io->in.pos, sizeof(int), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, draft_blk, (size_t)T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-                int tv_idx = (T == 4) ? 0 : ((T == 8) ? 1 : ((T == 16) ? 2 : ((T == 32) ? 3 : -1)));
+                int tv_idx = (T == 4) ? 0 : ((T == 6) ? 1 : ((T == 8) ? 2 : ((T == 16) ? 3 : ((T == 32) ? 4 : -1))));
                 if (ple_on_demand && profile_layers == 0 && cur_kv_base == 0 && tv_idx >= 0 &&
                     graph_tv_ple_l0[tv_idx] && graph_tv_ple_tail_dense[tv_idx]) {
                     for (int k = 0; k < T; ++k) h_ple_tok_tmp[k] = draft_blk[k];
@@ -6376,12 +6393,33 @@ struct Qwen4IQEngine {
                 if (ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
                     if (embed_on_demand) cpu_df_embed_anchor_to_device(anchor);
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
-                    if (cold_adaptive && use_conf_spec) {
+                    if (ple_on_demand) {
+                        int max_copy_vt = (cold_adaptive && use_conf_spec) ? 8 : vt;
+                        CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, (size_t)max_copy_vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        if (cold_adaptive && use_conf_spec) {
+                            vt = conf_policy.select_verify_width(h_io->df_probs);
+                        }
+                    } else if (cold_adaptive && use_conf_spec) {
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         vt = conf_policy.select_verify_width(h_io->df_probs);
                     }
                     CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, vt * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                    forward_target_body(vt, true, sparse, d_pos, 0, true);
+                    int tv_idx = (vt == 4) ? 0 : ((vt == 6) ? 1 : ((vt == 8) ? 2 : ((vt == 16) ? 3 : ((vt == 32) ? 4 : -1))));
+                    if (ple_on_demand && profile_layers == 0 && cur_kv_base == 0 &&
+                        !(use_cpu_cold_moe && vram_experts < total_experts && !hw_profile.unified_memory) &&
+                        tv_idx >= 0 && graph_tv_ple_l0[tv_idx] && graph_tv_ple_tail_dense[tv_idx]) {
+                        for (int k = 0; k < vt; ++k) h_ple_tok_tmp[k] = draft_blk[k];
+                        h_ple_prev_tmp[0] = host_ple_prev[0];
+                        h_ple_prev_tmp[1] = host_ple_prev[1];
+                        CUDA_CHECK(cudaGraphLaunch(graph_tv_ple_l0[tv_idx], stream));
+                        cpu_ple_compute_host(vt, false);
+                        cpu_ple_commit_h2d(vt);
+                        cudaGraphExec_t gt = sparse ? graph_tv_ple_tail_sparse[tv_idx] : graph_tv_ple_tail_dense[tv_idx];
+                        CUDA_CHECK(cudaGraphLaunch(gt, stream));
+                    } else {
+                        forward_target_body(vt, true, sparse, d_pos, 0, true);
+                    }
                     if (!use_sample) {
                         k_df_pack_step_res<<<1, 32, 0, stream>>>(d_out_ids, d_df_block, d_step_out, vt);
                     }
@@ -7253,6 +7291,7 @@ int main(int argc, char** argv) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (line == "QUIT") break;
+            if (line == "CANCEL") continue;
             if (line.rfind("FREEZE_RESIDENCY ", 0) == 0) {
                 bool fr = (atoi(line.c_str() + 17) != 0);
                 eng.use_dynamic_residency = !fr;
@@ -7306,16 +7345,36 @@ int main(int argc, char** argv) {
                     else if (k == "seed")  sp.seed               = std::stoull(v);
                 } catch (...) {}
             }
+            auto check_stdin_cancel = [&]() -> bool {
+                bool has_data = (std::cin.rdbuf()->in_avail() > 0);
+                if (!has_data) {
+                    struct pollfd pfd;
+                    pfd.fd = STDIN_FILENO;
+                    pfd.events = POLLIN;
+                    pfd.revents = 0;
+                    has_data = (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN));
+                }
+                if (has_data) {
+                    int ch = std::cin.peek();
+                    if (ch == 'C') {
+                        std::string cline;
+                        std::getline(std::cin, cline);
+                        if (!cline.empty() && cline.back() == '\r') cline.pop_back();
+                        if (cline == "CANCEL") return true;
+                    }
+                }
+                return false;
+            };
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
             if (req_mode == "nospec" || (req_mode != "lookup" && !eng.has_dflash)) {
-                out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, true, sp);
+                out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, true, sp, check_stdin_cancel);
             } else if (req_mode == "lookup") {
-                out = eng.generate_spec(req_prompt, req_max_new, req_stops, true, pf_s, dec_s, avg_acc, true, false, sp, false);
+                out = eng.generate_spec(req_prompt, req_max_new, req_stops, true, pf_s, dec_s, avg_acc, true, false, sp, false, check_stdin_cancel);
             } else {
                 bool use_pl = (req_mode == "hybrid");
                 bool strict_hc = (req_mode == "hybrid-copy") || (std::getenv("QWEN4_HYBRID_COPY") != nullptr);
-                out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true, strict_hc, sp, true);
+                out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true, strict_hc, sp, true, check_stdin_cancel);
             }
             double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
@@ -7382,7 +7441,7 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < df_out.size(); ++k) printf("%s%lld", k ? "," : "", (long long)df_out[k]);
             printf("\n");
         }
-        if ((mode == "dflash2" || mode == "hybrid" || mode == "hybrid-copy" || mode == "both" || mode == "hybrid-both" || mode == "hybrid-copy-both") && eng.has_dflash) {
+        if ((mode == "dflash" || mode == "dflash2" || mode == "hybrid" || mode == "hybrid-copy" || mode == "both" || mode == "hybrid-both" || mode == "hybrid-copy-both") && eng.has_dflash) {
             double pf_s = 0, dec_s = 0, avg_acc = 1.0;
             bool use_pl = (mode == "hybrid" || mode == "hybrid-both");
             bool strict_hc = (mode == "hybrid-copy" || mode == "hybrid-copy-both");
