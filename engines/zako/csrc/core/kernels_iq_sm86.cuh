@@ -4335,6 +4335,8 @@ __global__ void __launch_bounds__(256) k_mirror_cold_d2h(
         case GGML_TYPE_Q4_0:    MACRO_CALL(GGML_TYPE_Q4_0);    break; \
         case GGML_TYPE_IQ4_NL:  MACRO_CALL(GGML_TYPE_IQ4_NL);  break; \
         case GGML_TYPE_Q4_K:    MACRO_CALL(GGML_TYPE_Q4_K);    break; \
+        case GGML_TYPE_Q5_K:    MACRO_CALL(GGML_TYPE_Q5_K);    break; \
+        case GGML_TYPE_Q6_K:    MACRO_CALL(GGML_TYPE_Q6_K);    break; \
         default: break; \
     }
 

@@ -210,6 +210,61 @@ struct DFlashLayerIQ {
     GMat qkv, o, gu, dn;
 };
 
+// Lightweight GGUF v3 header probe: returns true iff the file contains a tensor with exact name `target_name`.
+static bool gguf_has_tensor(const std::string& path, const std::string& target_name) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    bool ok = true;
+    auto rd_u32 = [&]() -> uint32_t { uint32_t v = 0; if (!ok || fread(&v, 4, 1, f) != 1) { ok = false; return 0; } return v; };
+    auto rd_u64 = [&]() -> uint64_t { uint64_t v = 0; if (!ok || fread(&v, 8, 1, f) != 1) { ok = false; return 0; } return v; };
+    auto skip_str = [&]() { uint64_t l = rd_u64(); if (ok && fseeko(f, (int64_t)l, SEEK_CUR) != 0) ok = false; };
+    std::function<void(uint32_t)> skip_val = [&](uint32_t vt) {
+        if (!ok) return;
+        if      (vt == 0 || vt == 1 || vt == 7)  { if (fseeko(f, 1, SEEK_CUR) != 0) ok = false; }
+        else if (vt == 2 || vt == 3)             { if (fseeko(f, 2, SEEK_CUR) != 0) ok = false; }
+        else if (vt == 4 || vt == 5 || vt == 6)  { if (fseeko(f, 4, SEEK_CUR) != 0) ok = false; }
+        else if (vt == 10 || vt == 11 || vt == 12) { if (fseeko(f, 8, SEEK_CUR) != 0) ok = false; }
+        else if (vt == 8) skip_str();
+        else if (vt == 9) {
+            uint32_t et = rd_u32();
+            uint64_t n = rd_u64();
+            if (!ok) return;
+            if (et == 0 || et == 1 || et == 7)       { if (fseeko(f, (int64_t)n * 1, SEEK_CUR) != 0) ok = false; }
+            else if (et == 2 || et == 3)             { if (fseeko(f, (int64_t)n * 2, SEEK_CUR) != 0) ok = false; }
+            else if (et == 4 || et == 5 || et == 6)  { if (fseeko(f, (int64_t)n * 4, SEEK_CUR) != 0) ok = false; }
+            else if (et == 10 || et == 11 || et == 12) { if (fseeko(f, (int64_t)n * 8, SEEK_CUR) != 0) ok = false; }
+            else { for (uint64_t i = 0; i < n && ok; ++i) skip_val(et); }
+        } else {
+            ok = false;
+        }
+    };
+    char magic[4];
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) { fclose(f); return false; }
+    (void)rd_u32(); // version
+    uint64_t nt = rd_u64(), nkv = rd_u64();
+    for (uint64_t i = 0; i < nkv && ok; ++i) {
+        skip_str();
+        uint32_t vt = rd_u32();
+        skip_val(vt);
+    }
+    bool found = false;
+    for (uint64_t i = 0; i < nt && ok; ++i) {
+        uint64_t nl = rd_u64();
+        if (!ok) break;
+        if (nl == target_name.size()) {
+            std::string tname(nl, '\0');
+            if (fread(&tname[0], 1, nl, f) != nl) { ok = false; break; }
+            if (tname == target_name) { found = true; break; }
+        } else {
+            if (fseeko(f, (int64_t)nl, SEEK_CUR) != 0) { ok = false; break; }
+        }
+        uint32_t nd = rd_u32();
+        if (!ok || fseeko(f, (int64_t)nd * 8 + 12, SEEK_CUR) != 0) { ok = false; break; }
+    }
+    fclose(f);
+    return ok && found;
+}
+
 // Parse GGUF header of PLE table (IQ4_NL or Q5_1) to locate raw tensor offset, byte size, and GGML type!
 static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t& out_nbytes, uint32_t* out_gtype = nullptr) {
     FILE* f = fopen(path.c_str(), "rb");
@@ -1701,7 +1756,11 @@ struct Qwen4IQEngine {
         size_t base_host_bytes = hw_profile.unified_memory
             ? std::max(cur_rss_bytes, alloc_ledger.combined_bytes())
             : cur_rss_bytes;
-        size_t host_reserve_bytes = base_host_bytes + nvme_cache_est + ram_pad;
+        size_t non_vram_exp_need = (total_exp_bytes_all > eff_avail_exp) ? (total_exp_bytes_all - eff_avail_exp) : 0;
+        size_t fit_without_nvme_need = hw_profile.unified_memory ? total_exp_bytes_all : non_vram_exp_need;
+        bool need_nvme = (nvme_cold_pct > 0) ||
+                         (base_host_bytes + ram_pad + fit_without_nvme_need > ram_cap_bytes);
+        size_t host_reserve_bytes = base_host_bytes + (need_nvme ? nvme_cache_est : 0ULL) + ram_pad;
         size_t uva_budget_bytes = (ram_cap_bytes > host_reserve_bytes) ? (ram_cap_bytes - host_reserve_bytes) : 0;
         int nvme_quota = 0;
         int forced_nvme_start = (nvme_cold_pct >= 0) ? (total_exp_all - (total_exp_all * nvme_cold_pct) / 100) : total_exp_all;
@@ -6602,24 +6661,34 @@ int main(int argc, char** argv) {
     eng.lamq_experts_path = lamq_experts;
     eng.lamq_meta_path    = lamq_meta;
     eng.lamq_router_mode  = router_mode;
-    // Auto-discover sibling PLE GGUF next to --model when default --ple-gguf path is absent
+    // Auto-discover sibling PLE GGUF next to --model when default --ple-gguf path is absent:
+    // scan .gguf headers in the model directory and pick the shard containing per_layer_token_embd.weight.
     if (access(ple_path.c_str(), R_OK) != 0) {
         namespace fs = std::filesystem;
         std::error_code ec;
         fs::path mdir = fs::path(model_path).parent_path();
         if (!mdir.empty() && fs::exists(mdir, ec)) {
-            std::string best_gguf;
-            uintmax_t best_sz = 0;
+            std::vector<fs::path> gguf_cands;
             for (const auto& ent : fs::directory_iterator(mdir, ec)) {
                 if (!ent.is_regular_file(ec)) continue;
                 auto ep = ent.path();
-                if (ep.extension() == ".gguf") {
-                    uintmax_t sz = ent.file_size(ec);
-                    if (sz > best_sz) { best_sz = sz; best_gguf = ep.string(); }
-                }
+                if (ep.extension() == ".gguf") gguf_cands.push_back(ep);
             }
-            if (!best_gguf.empty()) {
-                ple_path = best_gguf;
+            std::sort(gguf_cands.begin(), gguf_cands.end());
+            std::string matched_ple_gguf;
+            std::string largest_gguf;
+            uintmax_t best_sz = 0;
+            for (const auto& ep : gguf_cands) {
+                std::string sp = ep.string();
+                if (matched_ple_gguf.empty() && gguf_has_tensor(sp, "per_layer_token_embd.weight")) {
+                    matched_ple_gguf = sp;
+                }
+                uintmax_t sz = fs::file_size(ep, ec);
+                if (!ec && sz > best_sz) { best_sz = sz; largest_gguf = sp; }
+            }
+            std::string chosen = !matched_ple_gguf.empty() ? matched_ple_gguf : largest_gguf;
+            if (!chosen.empty()) {
+                ple_path = chosen;
                 fprintf(stderr, "[zako-core] Auto-discovered PLE GGUF: %s\n", ple_path.c_str());
             }
         }
