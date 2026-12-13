@@ -292,24 +292,24 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     } else if constexpr (GTYPE == GGML_TYPE_Q5_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q5_K*>(tile_ptr);
-        uint2 ql = t->ql[lane];
-        uint32_t qh16 = (uint32_t)t->qh[lane];
+        uint2 ql = __ldg(&t->ql[lane]);
+        uint32_t qh16 = (uint32_t)__ldg(&t->qh[lane]);
         uint32_t q32 = __byte_perm(qh16, qh16 >> 4, 0x5140u);
         a0 = ((ql.x >> 0) & 0x0F0F0F0Fu) | ((q32 << 4) & 0x10101010u);
         a2 = ((ql.x >> 4) & 0x0F0F0F0Fu) | ((q32 << 3) & 0x10101010u);
         a1 = ((ql.y >> 0) & 0x0F0F0F0Fu) | ((q32 << 2) & 0x10101010u);
         a3 = ((ql.y >> 4) & 0x0F0F0F0Fu) | ((q32 << 1) & 0x10101010u);
-        float2 f0 = t->dm[gid], f1 = t->dm[gid + 8];
+        float2 f0 = __ldg(&t->dm[gid]), f1 = __ldg(&t->dm[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     } else if constexpr (GTYPE == GGML_TYPE_Q6_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q6_K*>(tile_ptr);
-        uint2 ql = t->ql[lane];
-        uint32_t qh = t->qh[lane];
+        uint2 ql = __ldg(&t->ql[lane]);
+        uint32_t qh = __ldg(&t->qh[lane]);
         a0 = (uint32_t)__vsub4((int)(((ql.x >> 0) & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u)), 0x20202020);
         a2 = (uint32_t)__vsub4((int)(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u)), 0x20202020);
         a1 = (uint32_t)__vsub4((int)(((ql.y >> 0) & 0x0F0F0F0Fu) | ((qh >> 0) & 0x30303030u)), 0x20202020);
         a3 = (uint32_t)__vsub4((int)(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u)), 0x20202020);
-        float2 f0 = t->sc[gid], f1 = t->sc[gid + 8];
+        float2 f0 = __ldg(&t->sc[gid]), f1 = __ldg(&t->sc[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     }
 }
@@ -1165,11 +1165,16 @@ __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(
 // ============================================================================
 template<int GTYPE>
 __host__ __device__ constexpr bool iq_is_dual_scale() {
-    return (GTYPE == GGML_TYPE_IQ2_S || GTYPE == GGML_TYPE_IQ2_XS || GTYPE == GGML_TYPE_IQ1_M);
+    return (GTYPE == GGML_TYPE_IQ2_S || GTYPE == GGML_TYPE_IQ2_XS || GTYPE == GGML_TYPE_IQ1_M || GTYPE == GGML_TYPE_Q6_K);
+}
+
+template<int GTYPE>
+__host__ __device__ constexpr bool iq_has_min_offset() {
+    return (GTYPE == GGML_TYPE_Q4_K || GTYPE == GGML_TYPE_Q5_K);
 }
 
 __host__ __device__ inline bool gtype_supports_moe_s8tc(uint32_t gtype) {
-    return gtype == GGML_TYPE_Q4_K;
+    return gtype == GGML_TYPE_Q4_K || gtype == GGML_TYPE_Q5_K || gtype == GGML_TYPE_Q6_K;
 }
 
 template<int GTYPE>
@@ -1202,6 +1207,54 @@ __device__ __forceinline__ void unpack32_s8_iq(
         out8[5] = (int)((qb.y >> shift) & 0x0F0F0F0Fu);
         out8[6] = (int)((qb.z >> shift) & 0x0F0F0F0Fu);
         out8[7] = (int)((qb.w >> shift) & 0x0F0F0F0Fu);
+    } else if constexpr (GTYPE == GGML_TYPE_Q5_K) {
+        const block_q5_K* b = reinterpret_cast<const block_q5_K*>(row_ptr) + kbx;
+        const int chunk = sub8 >> 1;
+        const int shift = (sub8 & 1) * 4;
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(b));
+        half2 dm_h2;
+        memcpy(&dm_h2, &hdr.x, 4);
+        uint8_t scales_reg[12];
+        memcpy(scales_reg, &hdr.y, 12);
+        uint8_t sc, m;
+        get_scale_min_k4(sub8, scales_reg, sc, m);
+        const float2 dm = __half22float2(dm_h2);
+        sc0 = dm.x * (float)sc;
+        sc1 = -dm.y * (float)m;
+        const uint4* ql128 = reinterpret_cast<const uint4*>(b->qs + chunk * 32);
+        const uint4* qh128 = reinterpret_cast<const uint4*>(b->qh);
+        const uint4 qla = __ldg(ql128);
+        const uint4 qlb = __ldg(ql128 + 1);
+        const uint4 qha = __ldg(qh128);
+        const uint4 qhb = __ldg(qh128 + 1);
+        out8[0] = (int)(((qla.x >> shift) & 0x0F0F0F0Fu) | (((qha.x >> sub8) << 4) & 0x10101010u));
+        out8[1] = (int)(((qla.y >> shift) & 0x0F0F0F0Fu) | (((qha.y >> sub8) << 4) & 0x10101010u));
+        out8[2] = (int)(((qla.z >> shift) & 0x0F0F0F0Fu) | (((qha.z >> sub8) << 4) & 0x10101010u));
+        out8[3] = (int)(((qla.w >> shift) & 0x0F0F0F0Fu) | (((qha.w >> sub8) << 4) & 0x10101010u));
+        out8[4] = (int)(((qlb.x >> shift) & 0x0F0F0F0Fu) | (((qhb.x >> sub8) << 4) & 0x10101010u));
+        out8[5] = (int)(((qlb.y >> shift) & 0x0F0F0F0Fu) | (((qhb.y >> sub8) << 4) & 0x10101010u));
+        out8[6] = (int)(((qlb.z >> shift) & 0x0F0F0F0Fu) | (((qhb.z >> sub8) << 4) & 0x10101010u));
+        out8[7] = (int)(((qlb.w >> shift) & 0x0F0F0F0Fu) | (((qhb.w >> sub8) << 4) & 0x10101010u));
+    } else if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+        const block_q6_K* b = reinterpret_cast<const block_q6_K*>(row_ptr) + kbx;
+        const int ip = sub8 >> 2;
+        const int qg = sub8 & 3;
+        const int ql_off = 64 * ip + 32 * (qg & 1);
+        const int ql_sh  = (qg >= 2) ? 4 : 0;
+        const int qh_off = 32 * ip;
+        const int qh_sh  = 2 * qg;
+        const float d6   = __half2float(__ldg(&b->d));
+        sc0 = d6 * (float)__ldg(&b->scales[2 * sub8 + 0]);
+        sc1 = d6 * (float)__ldg(&b->scales[2 * sub8 + 1]);
+        uint32_t ql_arr[8], qh_arr[8];
+        load_8_u32_b2_ldg(b->ql + ql_off, ql_arr);
+        load_8_u32_b2_ldg(b->qh + qh_off, qh_arr);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int lo = (int)((ql_arr[i] >> ql_sh) & 0x0F0F0F0Fu);
+            int hi = (int)(((qh_arr[i] >> qh_sh) << 4) & 0x30303030u);
+            out8[i] = __vsub4(lo | hi, 0x20202020);
+        }
     } else if constexpr (GTYPE == GGML_TYPE_IQ3_S) {
         const block_iq3_s* b = reinterpret_cast<const block_iq3_s*>(row_ptr) + kbx;
         int iqs = sub8 * 2;
@@ -1650,6 +1703,8 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_v2(
 #define DISPATCH_MOE_S8TC_TYPE(GTYPE_VAR, MACRO_CALL) \
     switch (GTYPE_VAR) { \
         case GGML_TYPE_Q4_K:    MACRO_CALL(GGML_TYPE_Q4_K);    break; \
+        case GGML_TYPE_Q5_K:    MACRO_CALL(GGML_TYPE_Q5_K);    break; \
+        case GGML_TYPE_Q6_K:    MACRO_CALL(GGML_TYPE_Q6_K);    break; \
         default: break; \
     }
 
@@ -2597,7 +2652,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
                 int tg = tb0 + gid, t0 = tb0 + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
                 float dx0 = sXd[t0][s8], dx1 = sXd[t1][s8];
-                if constexpr (GU_TYPE == GGML_TYPE_Q4_K) {
+                if constexpr (iq_has_min_offset<GU_TYPE>()) {
                     float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
                     float xs0 = sXs[t0][s8], xs1 = sXs[t1][s8];
                     int d0=0,d1=0,d2=0,d3=0;
@@ -2622,7 +2677,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
                 int tg = tb0 + 8 + gid, t0 = tb0 + 8 + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
                 float dx0 = sXd[t0][s8], dx1 = sXd[t1][s8];
-                if constexpr (GU_TYPE == GGML_TYPE_Q4_K) {
+                if constexpr (iq_has_min_offset<GU_TYPE>()) {
                     float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
                     float xs0 = sXs[t0][s8], xs1 = sXs[t1][s8];
                     int d0=0,d1=0,d2=0,d3=0;
@@ -2655,7 +2710,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
             #pragma unroll
             for (int j = 0; j < 8; ++j) sW[u_row][off + j] = w8[j];
             sSc0[u_row][u_sub8] = c0;
-            if constexpr (iq_is_dual_scale<GU_TYPE>() || GU_TYPE == GGML_TYPE_Q4_K) sSc1[u_row][u_sub8] = c1;
+            if constexpr (iq_is_dual_scale<GU_TYPE>() || iq_has_min_offset<GU_TYPE>()) sSc1[u_row][u_sub8] = c1;
         }
         __syncthreads();
         mma_pass(do_a0, do_a1, ag00,ag01,ag02,ag03, ag10,ag11,ag12,ag13);
@@ -2675,7 +2730,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
             #pragma unroll
             for (int j = 0; j < 8; ++j) sW[u_row][off + j] = w8[j];
             sSc0[u_row][u_sub8] = c0;
-            if constexpr (iq_is_dual_scale<GU_TYPE>() || GU_TYPE == GGML_TYPE_Q4_K) sSc1[u_row][u_sub8] = c1;
+            if constexpr (iq_is_dual_scale<GU_TYPE>() || iq_has_min_offset<GU_TYPE>()) sSc1[u_row][u_sub8] = c1;
         }
         __syncthreads();
 
@@ -2798,7 +2853,7 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
                 int tg = tb0 + gid, t0 = tb0 + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
                 float dx0 = sXd[t0][s8], dx1 = sXd[t1][s8];
-                if constexpr (DN_TYPE == GGML_TYPE_Q4_K) {
+                if constexpr (iq_has_min_offset<DN_TYPE>()) {
                     float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
                     float xs0 = sXs[t0][s8], xs1 = sXs[t1][s8];
                     int d0=0,d1=0,d2=0,d3=0;
@@ -2823,7 +2878,7 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
                 int tg = tb0 + 8 + gid, t0 = tb0 + 8 + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
                 float dx0 = sXd[t0][s8], dx1 = sXd[t1][s8];
-                if constexpr (DN_TYPE == GGML_TYPE_Q4_K) {
+                if constexpr (iq_has_min_offset<DN_TYPE>()) {
                     float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
                     float xs0 = sXs[t0][s8], xs1 = sXs[t1][s8];
                     int d0=0,d1=0,d2=0,d3=0;
@@ -2856,7 +2911,7 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
             #pragma unroll
             for (int j = 0; j < 8; ++j) sW[u_row][off + j] = w8[j];
             sSc0[u_row][u_sub8] = c0;
-            if constexpr (iq_is_dual_scale<DN_TYPE>() || DN_TYPE == GGML_TYPE_Q4_K) sSc1[u_row][u_sub8] = c1;
+            if constexpr (iq_is_dual_scale<DN_TYPE>() || iq_has_min_offset<DN_TYPE>()) sSc1[u_row][u_sub8] = c1;
         }
         __syncthreads();
         mma_pass(do_a0, do_a1, a00,a01,a02,a03, a10,a11,a12,a13);

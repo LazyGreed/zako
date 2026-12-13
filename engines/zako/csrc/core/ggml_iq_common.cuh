@@ -145,6 +145,26 @@ __device__ __forceinline__ int get_int_b2(const void* x, int i32) {
     return (int)x16[2 * i32] | ((int)x16[2 * i32 + 1] << 16);
 }
 
+// Fast 32-byte (8 x uint32) __ldg loader for 2-byte aligned Q6_K payloads:
+// 8x 32-bit __ldg when 4B-aligned, or 9x 32-bit __ldg + __funnelshift_r when 2B-aligned
+// (replaces 16x uncached 16-bit loads in dot256_sub8_q6_K / unpack32_s8_iq!).
+__device__ __forceinline__ void load_8_u32_b2_ldg(const uint8_t* __restrict__ p, uint32_t out[8]) {
+    if ((((uintptr_t)p) & 2u) == 0u) {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = __ldg(p32 + i);
+    } else {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p - 2);
+        uint32_t w0 = __ldg(p32);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t w1 = __ldg(p32 + i + 1);
+            out[i] = __funnelshift_r(w0, w1, 16);
+            w0 = w1;
+        }
+    }
+}
+
 __device__ __forceinline__ int get_int_b4(const void* x, int i32) {
     return reinterpret_cast<const int*>(x)[i32];
 }
@@ -392,6 +412,7 @@ __device__ __forceinline__ void dot256_sub8_q4_K(
 }
 
 // 6. Q5_K (1 super-block of 256 = 4 chunks of 64; sub8 = chunk*2 + is_hi_nib)
+//    Blackwell 128-bit coalesced __ldg loads (sizeof(block_q5_K) = 176 = 11 * 16B aligned!)
 template<int B_TOK>
 __device__ __forceinline__ void dot256_sub8_q5_K(
     const void* __restrict__ row_ptr, int kbx, int sub8,
@@ -401,21 +422,33 @@ __device__ __forceinline__ void dot256_sub8_q5_K(
     const block_q5_K* b = reinterpret_cast<const block_q5_K*>(row_ptr) + kbx;
     const int chunk = sub8 >> 1;
     const int shift = (sub8 & 1) * 4;
+    const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(b));
+    half2 dm_h2;
+    memcpy(&dm_h2, &hdr.x, 4);
+    uint8_t scales_reg[12];
+    memcpy(scales_reg, &hdr.y, 12);
     uint8_t sc, m;
-    get_scale_min_k4(sub8, b->scales, sc, m);
-    const float2 dm = __half22float2(b->dm);
+    get_scale_min_k4(sub8, scales_reg, sc, m);
+    const float2 dm = __half22float2(dm_h2);
     const float d_sc = dm.x * (float)sc;
     const float d_m  = dm.y * (float)m;
 
-    const uint32_t* ql = reinterpret_cast<const uint32_t*>(b->qs + chunk * 32);
-    const uint32_t* qh = reinterpret_cast<const uint32_t*>(b->qh);
+    const uint4* ql128 = reinterpret_cast<const uint4*>(b->qs + chunk * 32);
+    const uint4* qh128 = reinterpret_cast<const uint4*>(b->qh);
+    const uint4 qla = __ldg(ql128);
+    const uint4 qlb = __ldg(ql128 + 1);
+    const uint4 qha = __ldg(qh128);
+    const uint4 qhb = __ldg(qh128 + 1);
     int v[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        uint32_t lo = (ql[i] >> shift) & 0x0F0F0F0Fu;
-        uint32_t hi_bit = ((qh[i] >> sub8) << 4) & 0x10101010u;
-        v[i] = (int)(lo | hi_bit);
-    }
+    v[0] = (int)(((qla.x >> shift) & 0x0F0F0F0Fu) | (((qha.x >> sub8) << 4) & 0x10101010u));
+    v[1] = (int)(((qla.y >> shift) & 0x0F0F0F0Fu) | (((qha.y >> sub8) << 4) & 0x10101010u));
+    v[2] = (int)(((qla.z >> shift) & 0x0F0F0F0Fu) | (((qha.z >> sub8) << 4) & 0x10101010u));
+    v[3] = (int)(((qla.w >> shift) & 0x0F0F0F0Fu) | (((qha.w >> sub8) << 4) & 0x10101010u));
+    v[4] = (int)(((qlb.x >> shift) & 0x0F0F0F0Fu) | (((qhb.x >> sub8) << 4) & 0x10101010u));
+    v[5] = (int)(((qlb.y >> shift) & 0x0F0F0F0Fu) | (((qhb.y >> sub8) << 4) & 0x10101010u));
+    v[6] = (int)(((qlb.z >> shift) & 0x0F0F0F0Fu) | (((qhb.z >> sub8) << 4) & 0x10101010u));
+    v[7] = (int)(((qlb.w >> shift) & 0x0F0F0F0Fu) | (((qhb.w >> sub8) << 4) & 0x10101010u));
+
     #pragma unroll
     for (int t = 0; t < B_TOK; ++t) {
         const block_q8_1* bx = x_q8 + t * x_stride_blk + kbx * 8 + sub8;
@@ -430,6 +463,7 @@ __device__ __forceinline__ void dot256_sub8_q5_K(
 }
 
 // 7. Q6_K (1 super-block of 256 = 2 halves of 128; each half has 4 groups of 32 = sub8 0..3 & 4..7)
+//    Vectorized 32-bit __ldg + __funnelshift_r loads (replaces 32x 16-bit loads!)
 template<int B_TOK>
 __device__ __forceinline__ void dot256_sub8_q6_K(
     const void* __restrict__ row_ptr, int kbx, int sub8,
@@ -443,18 +477,18 @@ __device__ __forceinline__ void dot256_sub8_q6_K(
     const int ql_sh  = (qg >= 2) ? 4 : 0;
     const int qh_off = 32 * ip;
     const int qh_sh  = 2 * qg;
-    const float d6   = __half2float(b->d);
-    const float sc0  = d6 * (float)b->scales[2 * sub8 + 0];
-    const float sc1  = d6 * (float)b->scales[2 * sub8 + 1];
+    const float d6   = __half2float(__ldg(&b->d));
+    const float sc0  = d6 * (float)__ldg(&b->scales[2 * sub8 + 0]);
+    const float sc1  = d6 * (float)__ldg(&b->scales[2 * sub8 + 1]);
 
+    uint32_t ql_arr[8], qh_arr[8];
+    load_8_u32_b2_ldg(b->ql + ql_off, ql_arr);
+    load_8_u32_b2_ldg(b->qh + qh_off, qh_arr);
     int v[8];
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        int ql_w = get_int_b2(b->ql + ql_off, i);
-        int qh_w = get_int_b2(b->qh + qh_off, i);
-        int lo   = (ql_w >> ql_sh) & 0x0F0F0F0F;
-        int hi   = ((qh_w >> qh_sh) << 4) & 0x30303030;
-        // Signed (q - 32) directly in int8 via __vsub4!
+        int lo = (int)((ql_arr[i] >> ql_sh) & 0x0F0F0F0Fu);
+        int hi = (int)(((qh_arr[i] >> qh_sh) << 4) & 0x30303030u);
         v[i] = __vsub4(lo | hi, 0x20202020);
     }
     #pragma unroll
