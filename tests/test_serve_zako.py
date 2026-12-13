@@ -1954,5 +1954,198 @@ class TestQwen4SamplingDefaultsAndThinkTemp(unittest.TestCase):
         self.assertIn("think_temp=1", sent_lines[-1])
         self.assertIn("in_think=1", sent_lines[-1])
 
+
+
+class TestPrefixCacheAndService(unittest.TestCase):
+    def test_parse_done_kv_extras_variants(self) -> None:
+        self.assertEqual(srv._parse_done_kv_extras(["DONE", "4", "100.0", "25.0", "1.5"], 1), {})
+        e1 = srv._parse_done_kv_extras(["DONE", "4", "100.0", "25.0", "1.5", "start=64", "cache_hit=1"], 1)
+        self.assertEqual(e1["cached_tokens"], 64)
+        self.assertTrue(e1["cache_hit"])
+
+        e2 = srv._parse_done_kv_extras(["DONE", "4", "100.0", "25.0", "1.5", "cache_hit=48"], 1)
+        self.assertEqual(e2["cached_tokens"], 48)
+        self.assertTrue(e2["cache_hit"])
+
+        e3 = srv._parse_done_kv_extras(["DONE", "4", "100.0", "25.0", "1.5", "cached_tokens=128"], 1)
+        self.assertEqual(e3["cached_tokens"], 128)
+        self.assertTrue(e3["cache_hit"])
+
+        e4 = srv._parse_done_kv_extras(["DONE", "4", "100.0", "25.0", "1.5", "cache_hit=0"], 1)
+        self.assertEqual(e4["cached_tokens"], 0)
+        self.assertFalse(e4["cache_hit"])
+
+    def test_prefix_cache_tracker_multi_session_lru_and_restart_invalidation(self) -> None:
+        tracker = srv.PrefixCacheTracker(max_entries=2, min_prefix_tokens=1, enabled=True)
+
+        # Session A cold miss
+        self.assertEqual(tracker.observe([1, 2, 3, 4]), 0)
+        # Session B cold miss
+        self.assertEqual(tracker.observe([10, 20, 30]), 0)
+        # Session A turn 2 hits shared prefix and refreshes A as MRU
+        self.assertEqual(tracker.observe([1, 2, 3, 4, 5, 6]), 4)
+        # Session C inserts and evicts Session B (LRU), keeping Session A
+        self.assertEqual(tracker.observe([100, 200]), 0)
+        snap = tracker.snapshot()
+        self.assertEqual(snap["hits"], 1)
+        self.assertEqual(snap["misses"], 3)
+        self.assertEqual(snap["cached_tokens_total"], 4)
+        self.assertEqual(snap["entries"], 2)
+        self.assertEqual(snap["max_entries"], 2)
+        self.assertGreaterEqual(snap["evictions"], 1)
+
+        # Session B was evicted -> miss
+        self.assertEqual(tracker.observe([10, 20, 30, 40]), 0)
+
+        # Authoritative engine_cached_tokens overrides local estimate and clamps to prompt length
+        self.assertEqual(tracker.observe([10, 20, 30, 40, 50], engine_cached_tokens=99), 5)
+        self.assertEqual(tracker.snapshot()["last_cached_tokens"], 5)
+
+        # Engine restart invalidates cached LRU entries
+        self.assertEqual(tracker.observe([10, 20, 30, 40, 50], worker_restarts=1), 0)
+
+    def test_chat_and_completions_usage_cached_tokens_sync_and_sse(self) -> None:
+        httpd, ctx, t, port = _start_test_server(max_queue=4, max_seq=256)
+        try:
+            # 1) Chat non-streaming Turn 1 (cold) -> cached_tokens == 0
+            sys_msg = {"role": "system", "content": "You are a helpful coding assistant."}
+            c1, _, r1 = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "zako-test-model",
+                "messages": [sys_msg, {"role": "user", "content": "hello world"}],
+                "max_tokens": 4,
+            })
+            self.assertEqual(c1, 200)
+            self.assertIn("prompt_tokens_details", r1["usage"])
+            self.assertEqual(r1["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+
+            # 2) Chat non-streaming Turn 2 (shared prefix) -> cached_tokens > 0
+            c2, _, r2 = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "zako-test-model",
+                "messages": [
+                    sys_msg,
+                    {"role": "user", "content": "hello world"},
+                    {"role": "assistant", "content": "hi"},
+                    {"role": "user", "content": "follow up"},
+                ],
+                "max_tokens": 4,
+            })
+            self.assertEqual(c2, 200)
+            self.assertGreater(r2["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+            self.assertLessEqual(
+                r2["usage"]["prompt_tokens_details"]["cached_tokens"],
+                r2["usage"]["prompt_tokens"],
+            )
+
+            # 3) Chat streaming SSE with include_usage=True on shared prefix -> cached_tokens > 0
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "zako-test-model",
+                        "messages": [sys_msg, {"role": "user", "content": "hello world"}],
+                        "max_tokens": 4,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                raw = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+            events = [
+                json.loads(line[6:])
+                for line in raw.splitlines()
+                if line.startswith("data: ") and line[6:].strip() != "[DONE]"
+            ]
+            self.assertIn("usage", events[-1])
+            self.assertGreater(events[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+
+            # 4) /v1/completions non-streaming + SSE include_usage
+            ct1, _, rt1 = _http_json(port, "POST", "/v1/completions", {
+                "model": "zako-test-model",
+                "prompt": "unique completion prefix alpha beta gamma",
+                "max_tokens": 3,
+            })
+            self.assertEqual(ct1, 200)
+            self.assertIn("prompt_tokens_details", rt1["usage"])
+
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            try:
+                conn2.request(
+                    "POST",
+                    "/v1/completions",
+                    body=json.dumps({
+                        "model": "zako-test-model",
+                        "prompt": "unique completion prefix alpha beta gamma delta",
+                        "max_tokens": 3,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp2 = conn2.getresponse()
+                self.assertEqual(resp2.status, 200)
+                raw2 = resp2.read().decode("utf-8")
+            finally:
+                conn2.close()
+            events2 = [
+                json.loads(line[6:])
+                for line in raw2.splitlines()
+                if line.startswith("data: ") and line[6:].strip() != "[DONE]"
+            ]
+            self.assertIn("usage", events2[-1])
+            self.assertGreater(events2[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+
+            # 5) /health exposes prefix_cache counters
+            ch, _, health = _http_json(port, "GET", "/health")
+            self.assertEqual(ch, 200)
+            pc = health["prefix_cache"]
+            self.assertTrue(pc["enabled"])
+            self.assertGreaterEqual(pc["hits"], 3)
+            self.assertGreaterEqual(pc["misses"], 1)
+            self.assertGreater(pc["cached_tokens_total"], 0)
+            self.assertGreater(pc["hit_rate"], 0.0)
+            self.assertGreaterEqual(pc["entries"], 1)
+        finally:
+            _stop_test_server(httpd, ctx, t)
+
+    def test_worker_done_line_parses_engine_cached_tokens(self) -> None:
+        worker = srv.EngineWorker.__new__(srv.EngineWorker)
+        worker.cmd = ["zako-core", "--serve-stdin"]
+        worker.default_mode = "hybrid"
+        worker.batch_mode = False
+        worker.lock = threading.Lock()
+        worker.restarts = 0
+        worker.request_timeout_s = 30.0
+        worker._stdout_buf = bytearray()
+        worker.proc = unittest.mock.MagicMock()
+        worker.proc.poll.return_value = None
+        worker.proc.stdin = unittest.mock.MagicMock()
+        worker.proc.stdout = unittest.mock.MagicMock()
+        worker.proc.stdout.fileno.return_value = 999
+        worker._read_line_fd = unittest.mock.MagicMock(
+            side_effect=["T 42", "DONE 1 120.0 35.0 2.5 start=64 cache_hit=1"]
+        )
+        events = list(worker.stream_tokens([1] * 80, 4, []))
+        self.assertEqual(events[-1][0], "done")
+        self.assertEqual(events[-1][1]["cached_tokens"], 64)
+        self.assertTrue(events[-1][1]["cache_hit"])
+
+    def test_systemd_user_service_template_present(self) -> None:
+        svc = Path(__file__).resolve().parent.parent / "deploy" / "zako-serve.service"
+        self.assertTrue(svc.is_file(), f"missing {svc}")
+        txt = svc.read_text(encoding="utf-8")
+        self.assertIn("[Unit]", txt)
+        self.assertIn("[Service]", txt)
+        self.assertIn("[Install]", txt)
+        self.assertIn("ZAKO_PROFILE", txt)
+        self.assertIn("OMP_NUM_THREADS", txt)
+        self.assertIn("uv run", txt)
+        self.assertIn("Restart=on-failure", txt)
+
 if __name__ == "__main__":
     unittest.main()

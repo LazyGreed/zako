@@ -1,0 +1,49 @@
+# Zako OpenAI-compatible HTTP/SSE server — systemd user service template
+#
+# Quick setup:
+#   mkdir -p ~/.config/systemd/user ~/.config/zako
+#   cp deploy/zako-serve.service ~/.config/systemd/user/zako-serve.service
+#   # Optional overrides (ZAKO_PROFILE, OMP_NUM_THREADS, ZAKO_PORT, ZAKO_EXTRA_ARGS):
+#   #   cat <<'EOF' > ~/.config/zako/serve.env
+#   #   ZAKO_PROFILE=rtx3050-6gb
+#   #   OMP_NUM_THREADS=8
+#   #   ZAKO_PORT=8080
+#   #   ZAKO_EXTRA_ARGS=--mode hybrid --kv int8 --idle-timeout 600 --lazy-load
+#   #   EOF
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now zako-serve.service
+#   journalctl --user -u zako-serve.service -f
+
+[Unit]
+Description=Zako Native LLM Inference Server (OpenAI-compatible API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gemini-workspace/zako
+
+# Default hardware & runtime parameters (override in ~/.config/zako/serve.env)
+Environment=ZAKO_PROFILE=auto
+Environment=OMP_NUM_THREADS=8
+Environment=ZAKO_HOST=127.0.0.1
+Environment=ZAKO_PORT=8080
+Environment=ZAKO_PREFIX_CACHE=1
+Environment=ZAKO_PREFIX_CACHE_SESSIONS=8
+Environment=ZAKO_EXTRA_ARGS=
+EnvironmentFile=-%h/.config/zako/serve.env
+
+ExecStart=/usr/bin/uv run --project %h/gemini-workspace/zako python3 engines/zako/tools/serve_zako.py --host ${ZAKO_HOST} --port ${ZAKO_PORT} ${ZAKO_EXTRA_ARGS}
+
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=120
+StartLimitBurst=5
+TimeoutStartSec=120
+TimeoutStopSec=30
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

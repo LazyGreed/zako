@@ -31,6 +31,7 @@ import time
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -1033,6 +1034,177 @@ def _engine_subprocess_env(
     return env
 
 
+
+def _parse_done_kv_extras(parts: List[str], start_idx: int) -> Dict[str, Any]:
+    """Parse optional trailing key=value telemetry on engine DONE lines.
+
+    Supports engine-reported prefix-cache fields such as `cached_tokens=<n>`,
+    `cached=<n>`, `start=<n>`, `start_p=<n>`, `cache_hit=<n|0|1|true|false>`,
+    and `prefix_cached=<n>`.
+    """
+    extras: Dict[str, str] = {}
+    for tok in parts[start_idx:]:
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        extras[k.strip().lower()] = v.strip()
+    if not extras:
+        return {}
+
+    out: Dict[str, Any] = {}
+    cached_val: Optional[int] = None
+    for key in ("cached_tokens", "cached", "prefix_cached", "prefix_hit_tokens", "start", "start_p"):
+        if key in extras:
+            try:
+                cached_val = max(0, int(extras[key]))
+                break
+            except ValueError:
+                pass
+
+    if "cache_hit" in extras:
+        raw_hit = extras["cache_hit"].lower()
+        if raw_hit in ("true", "yes"):
+            out["cache_hit"] = True
+        elif raw_hit in ("false", "no"):
+            out["cache_hit"] = False
+            if cached_val is None:
+                cached_val = 0
+        else:
+            try:
+                hit_int = int(raw_hit)
+                out["cache_hit"] = hit_int > 0
+                if cached_val is None:
+                    cached_val = max(0, hit_int)
+            except ValueError:
+                pass
+
+    if cached_val is not None:
+        out["cached_tokens"] = cached_val
+        if "cache_hit" not in out:
+            out["cache_hit"] = cached_val > 0
+    return out
+
+
+def build_usage_payload(
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int = 0,
+) -> Dict[str, Any]:
+    """Build OpenAI-compatible usage payload including prompt_tokens_details.cached_tokens."""
+    pt = max(0, int(prompt_tokens))
+    ct = max(0, int(completion_tokens))
+    cached = max(0, min(int(cached_tokens), pt))
+    return {
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": pt + ct,
+        "prompt_tokens_details": {
+            "cached_tokens": cached,
+        },
+    }
+
+
+class PrefixCacheTracker:
+    """Thread-safe multi-session LRU tracker for prompt prefix-cache telemetry.
+
+    When the engine reports an explicit prefix-cache hit count on DONE
+    (`cached_tokens=`, `start=`, `cache_hit=`), that value is authoritative.
+    Otherwise, computes the longest shared prompt prefix against tracked LRU
+    entries so multi-turn and multi-session clients see accurate cached-token
+    accounting and `/health` exposes hit/miss/eviction metrics.
+    """
+
+    def __init__(self, max_entries: int = 8, min_prefix_tokens: int = 1, enabled: bool = True):
+        self.max_entries = max(0, int(max_entries))
+        self.min_prefix_tokens = max(1, int(min_prefix_tokens))
+        self.enabled = bool(enabled) and self.max_entries > 0
+        self._lock = threading.Lock()
+        self._entries: "OrderedDict[Tuple[int, ...], float]" = OrderedDict()
+        self._hits: int = 0
+        self._misses: int = 0
+        self._cached_tokens_total: int = 0
+        self._last_cached_tokens: int = 0
+        self._evictions: int = 0
+        self._seen_restarts: int = 0
+
+    @staticmethod
+    def _lcp_len(a: Tuple[int, ...], b: List[int]) -> int:
+        n = min(len(a), len(b))
+        i = 0
+        while i < n and a[i] == b[i]:
+            i += 1
+        return i
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def observe(
+        self,
+        prompt_ids: List[int],
+        engine_cached_tokens: Optional[int] = None,
+        worker_restarts: int = 0,
+    ) -> int:
+        pt = len(prompt_ids)
+        with self._lock:
+            if worker_restarts != self._seen_restarts:
+                self._entries.clear()
+                self._seen_restarts = int(worker_restarts)
+
+            best_key: Optional[Tuple[int, ...]] = None
+            best_lcp = 0
+            if self.enabled and pt > 0:
+                for key in self._entries.keys():
+                    lcp = self._lcp_len(key, prompt_ids)
+                    if lcp >= self.min_prefix_tokens and lcp > best_lcp:
+                        best_lcp = lcp
+                        best_key = key
+
+            if engine_cached_tokens is not None:
+                cached = max(0, min(int(engine_cached_tokens), pt))
+            elif self.enabled:
+                cached = best_lcp
+            else:
+                cached = 0
+
+            if best_key is not None:
+                self._entries.move_to_end(best_key)
+
+            if self.enabled and pt > 0:
+                new_key = tuple(prompt_ids)
+                if new_key in self._entries:
+                    self._entries.move_to_end(new_key)
+                    self._entries[new_key] = time.monotonic()
+                else:
+                    self._entries[new_key] = time.monotonic()
+                    while len(self._entries) > self.max_entries:
+                        self._entries.popitem(last=False)
+                        self._evictions += 1
+
+            if cached > 0:
+                self._hits += 1
+                self._cached_tokens_total += cached
+            else:
+                self._misses += 1
+            self._last_cached_tokens = cached
+            return cached
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            total = self._hits + self._misses
+            return {
+                "enabled": self.enabled,
+                "hits": self._hits,
+                "misses": self._misses,
+                "hit_rate": round(self._hits / total, 4) if total > 0 else 0.0,
+                "cached_tokens_total": self._cached_tokens_total,
+                "last_cached_tokens": self._last_cached_tokens,
+                "entries": len(self._entries),
+                "max_entries": self.max_entries,
+                "evictions": self._evictions,
+            }
+
+
 class EngineWorker:
     """Thread-safe manager around `--serve-stdin` or concurrent `--serve-batch` CUDA engine.
     Enforces explicit lifecycle, bounded queues, request deadlines, and cancellation."""
@@ -1169,12 +1341,13 @@ class EngineWorker:
                     self._enqueue_bounded(q, ("tokens", [tid]))
             elif tag == "DONE" and len(parts) >= 2:
                 rid = parts[1]
-                stats = {
-                    "completion_tokens": int(parts[2]) if len(parts) > 2 else 0,
-                    "prefill_tps": float(parts[3]) if len(parts) > 3 else 0.0,
-                    "decode_tps": float(parts[4]) if len(parts) > 4 else 0.0,
+                stats: Dict[str, Any] = {
+                    "completion_tokens": int(parts[2]) if len(parts) > 2 and "=" not in parts[2] else 0,
+                    "prefill_tps": float(parts[3]) if len(parts) > 3 and "=" not in parts[3] else 0.0,
+                    "decode_tps": float(parts[4]) if len(parts) > 4 and "=" not in parts[4] else 0.0,
                     "avg_accept": 1.0,
                 }
+                stats.update(_parse_done_kv_extras(parts, 2))
                 with self._q_lock:
                     q = self._queues.pop(rid, None)
                 if q is not None:
@@ -1452,12 +1625,13 @@ class EngineWorker:
                     elif s.startswith("DONE "):
                         turn_finished = True
                         parts = s.split()
-                        stats = {
-                            "completion_tokens": int(parts[1]) if len(parts) > 1 else 0,
-                            "prefill_tps": float(parts[2]) if len(parts) > 2 else 0.0,
-                            "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
-                            "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
+                        stats: Dict[str, Any] = {
+                            "completion_tokens": int(parts[1]) if len(parts) > 1 and "=" not in parts[1] else 0,
+                            "prefill_tps": float(parts[2]) if len(parts) > 2 and "=" not in parts[2] else 0.0,
+                            "decode_tps": float(parts[3]) if len(parts) > 3 and "=" not in parts[3] else 0.0,
+                            "avg_accept": float(parts[4]) if len(parts) > 4 and "=" not in parts[4] else 1.0,
                         }
+                        stats.update(_parse_done_kv_extras(parts, 1))
                         yield ("done", stats)
                         return
                     elif s.startswith("ERR "):
@@ -1646,6 +1820,19 @@ class ServerContext:
         self._watchdog_stop_ev = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
 
+        # Multi-session prompt prefix-cache telemetry & LRU tracker
+        _pc_enabled = (os.environ.get("ZAKO_PREFIX_CACHE") or "1").strip().lower() not in ("0", "false", "no", "off")
+        _pc_sessions_raw = (os.environ.get("ZAKO_PREFIX_CACHE_SESSIONS") or "8").strip()
+        try:
+            _pc_sessions = max(0, int(_pc_sessions_raw))
+        except ValueError:
+            _pc_sessions = 8
+        self.prefix_cache = PrefixCacheTracker(
+            max_entries=_pc_sessions,
+            min_prefix_tokens=1,
+            enabled=_pc_enabled,
+        )
+
         # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
         def tok_id(tok_str: str, fallback: int) -> int:
             v = tokenizer.convert_tokens_to_ids(tok_str)
@@ -1722,6 +1909,7 @@ class ServerContext:
         try:
             print(f"[serve] Unloading engine (reason={reason})...", flush=True)
             self.worker.stop()
+            self.prefix_cache.invalidate()
         finally:
             with self._lifecycle_cond:
                 self._unloading = False
@@ -1753,6 +1941,7 @@ class ServerContext:
                         flush=True,
                     )
                     self.worker.stop()
+                    self.prefix_cache.invalidate()
                 finally:
                     with self._lifecycle_cond:
                         self._unloading = False
@@ -1913,10 +2102,20 @@ class ServerContext:
             "backend_status": backend_status,
             "rss_mib": _current_rss_mib(),
             "engine_restarts": int(getattr(self.worker, "restarts", 0)),
+            "prefix_cache": self.prefix_cache.snapshot(),
             **qstats,
             "max_seq": self.max_seq,
         }
         return (200 if ready else 503), payload
+
+    def record_prefix_cache(self, prompt_ids: List[int], stats: Dict[str, Any]) -> int:
+        engine_cached = stats.get("cached_tokens") if isinstance(stats, dict) else None
+        restarts = int(getattr(self.worker, "restarts", 0))
+        return self.prefix_cache.observe(
+            prompt_ids,
+            engine_cached_tokens=engine_cached,
+            worker_restarts=restarts,
+        )
 
     def validate_prompt_bounds(self, prompt_len: int, max_tokens: int) -> int:
         if prompt_len <= 0:
@@ -2767,6 +2966,7 @@ def make_handler(ctx: ServerContext):
                     })
 
             comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
+            cached_tokens = ctx.record_prefix_cache(prompt_ids, stats) if (client_alive or stats) else 0
             finish_reason = "stop" if (hit_eos_token or stop_flt.triggered or comp_tokens < max_tokens) else "length"
             if client_alive:
                 final_chunk: Dict[str, Any] = {
@@ -2784,11 +2984,7 @@ def make_handler(ctx: ServerContext):
                     "created": created,
                     "model": model_name,
                     "choices": [],
-                    "usage": {
-                        "prompt_tokens": prompt_tok_count,
-                        "completion_tokens": comp_tokens,
-                        "total_tokens": prompt_tok_count + comp_tokens,
-                    },
+                    "usage": build_usage_payload(prompt_tok_count, comp_tokens, cached_tokens),
                 })
             if client_alive:
                 try:
@@ -2847,6 +3043,7 @@ def make_handler(ctx: ServerContext):
                 hit_stop_string = True
 
             comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
+            cached_tokens = ctx.record_prefix_cache(prompt_ids, stats)
             finish_reason = "stop" if (hit_eos_token or hit_stop_string or comp_tokens < max_tokens) else "length"
 
             self._send_json(200, {
@@ -2860,11 +3057,7 @@ def make_handler(ctx: ServerContext):
                     "logprobs": None,
                     "finish_reason": finish_reason,
                 }],
-                "usage": {
-                    "prompt_tokens": prompt_tok_count,
-                    "completion_tokens": comp_tokens,
-                    "total_tokens": prompt_tok_count + comp_tokens,
-                },
+                "usage": build_usage_payload(prompt_tok_count, comp_tokens, cached_tokens),
                 "timings": {
                     "prefill_tokens_per_second": stats.get("prefill_tps", 0.0),
                     "decode_tokens_per_second": stats.get("decode_tps", 0.0),
@@ -3059,6 +3252,7 @@ def make_handler(ctx: ServerContext):
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                     }
                     client_alive = self._send_sse(final_chunk)
+                cached_tokens = ctx.record_prefix_cache(prompt_ids, stats) if (client_alive or stats) else 0
                 if client_alive and include_usage:
                     client_alive = self._send_sse({
                         "id": req_id,
@@ -3066,11 +3260,7 @@ def make_handler(ctx: ServerContext):
                         "created": created,
                         "model": model_name,
                         "choices": [],
-                        "usage": {
-                            "prompt_tokens": prompt_tok_count,
-                            "completion_tokens": comp_tokens,
-                            "total_tokens": prompt_tok_count + comp_tokens,
-                        },
+                        "usage": build_usage_payload(prompt_tok_count, comp_tokens, cached_tokens),
                     })
                 if client_alive:
                     try:
@@ -3199,17 +3389,14 @@ def make_handler(ctx: ServerContext):
             if tool_calls:
                 msg["tool_calls"] = tool_calls
 
+            cached_tokens = ctx.record_prefix_cache(prompt_ids, stats)
             resp = {
                 "id": req_id,
                 "object": "chat.completion",
                 "created": created,
                 "model": model_name,
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
-                "usage": {
-                    "prompt_tokens": prompt_tok_count,
-                    "completion_tokens": comp_tokens,
-                    "total_tokens": prompt_tok_count + comp_tokens,
-                },
+                "usage": build_usage_payload(prompt_tok_count, comp_tokens, cached_tokens),
                 "timings": {
                     "prefill_tokens_per_second": stats.get("prefill_tps", 0.0),
                     "decode_tokens_per_second": stats.get("decode_tps", 0.0),
