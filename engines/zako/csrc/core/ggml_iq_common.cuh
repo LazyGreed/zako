@@ -204,6 +204,20 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_
     }
 }
 
+// Register-only K4/K5 scale+min extractor from uint32 words (hdr.y, hdr.z, hdr.w) — ZERO stack spill!
+__device__ __forceinline__ void get_scale_min_k4_u32(int j, uint32_t u0, uint32_t u1, uint32_t u2, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        int sh = j << 3;
+        d = (uint8_t)((u0 >> sh) & 63u);
+        m = (uint8_t)((u1 >> sh) & 63u);
+    } else {
+        int sh = (j - 4) << 3;
+        uint32_t b2 = (u2 >> sh) & 0xFFu;
+        d = (uint8_t)((b2 & 0xFu) | ((((u0 >> sh) >> 6) & 3u) << 4));
+        m = (uint8_t)((b2 >> 4)   | ((((u1 >> sh) >> 6) & 3u) << 4));
+    }
+}
+
 // ============================================================================
 // Activation Quantizer: BF16 [B, K] -> block_q8_1 [B, K/32]
 // Grid: (B, K/256), Block: (256) -> 8 warps? No: 1 warp = 32 threads = 1 block_q8_1!
@@ -376,10 +390,8 @@ __device__ __forceinline__ void dot256_sub8_q4_K(
     const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(b));
     half2 dm_h2;
     memcpy(&dm_h2, &hdr.x, 4);
-    uint8_t scales_reg[12];
-    memcpy(scales_reg, &hdr.y, 12);
     uint8_t sc, m;
-    get_scale_min_k4(sub8, scales_reg, sc, m);
+    get_scale_min_k4_u32(sub8, hdr.y, hdr.z, hdr.w, sc, m);
     const float2 dm = __half22float2(dm_h2);
     const float d_sc = dm.x * (float)sc;
     const float d_m  = dm.y * (float)m;
@@ -425,10 +437,8 @@ __device__ __forceinline__ void dot256_sub8_q5_K(
     const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(b));
     half2 dm_h2;
     memcpy(&dm_h2, &hdr.x, 4);
-    uint8_t scales_reg[12];
-    memcpy(scales_reg, &hdr.y, 12);
     uint8_t sc, m;
-    get_scale_min_k4(sub8, scales_reg, sc, m);
+    get_scale_min_k4_u32(sub8, hdr.y, hdr.z, hdr.w, sc, m);
     const float2 dm = __half22float2(dm_h2);
     const float d_sc = dm.x * (float)sc;
     const float d_m  = dm.y * (float)m;
@@ -460,6 +470,49 @@ __device__ __forceinline__ void dot256_sub8_q5_K(
         float2 ds8 = __half22float2(bx->ds);
         acc[t] += d_sc * ds8.x * (float)sumi - d_m * ds8.y;
     }
+}
+
+// Fused Q5_K gate+up dot256_sub8 for B=1 MoE: loads x_q8 block ONCE for both gate & up rows!
+__device__ __forceinline__ void dot256_sub8_q5_K_gu_b1(
+    const void* __restrict__ gp_ptr, const void* __restrict__ up_ptr,
+    int kbx, int sub8, const block_q8_1* __restrict__ x_q8,
+    float& acc_g, float& acc_u
+) {
+    const int chunk = sub8 >> 1;
+    const int shift = (sub8 & 1) * 4;
+    const block_q8_1* bx = x_q8 + kbx * 8 + sub8;
+    int xq[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) xq[i] = get_int_b4(bx->qs, i);
+    const float2 ds8 = __half22float2(bx->ds);
+
+    auto do_row = [&](const void* row_ptr, float& acc) {
+        const block_q5_K* b = reinterpret_cast<const block_q5_K*>(row_ptr) + kbx;
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(b));
+        half2 dm_h2;
+        memcpy(&dm_h2, &hdr.x, 4);
+        uint8_t sc, m;
+        get_scale_min_k4_u32(sub8, hdr.y, hdr.z, hdr.w, sc, m);
+        const float2 dm = __half22float2(dm_h2);
+        const uint4* ql128 = reinterpret_cast<const uint4*>(b->qs + chunk * 32);
+        const uint4* qh128 = reinterpret_cast<const uint4*>(b->qh);
+        const uint4 qla = __ldg(ql128);
+        const uint4 qlb = __ldg(ql128 + 1);
+        const uint4 qha = __ldg(qh128);
+        const uint4 qhb = __ldg(qh128 + 1);
+        int sumi = 0;
+        sumi = __dp4a((int)(((qla.x >> shift) & 0x0F0F0F0Fu) | (((qha.x >> sub8) << 4) & 0x10101010u)), xq[0], sumi);
+        sumi = __dp4a((int)(((qla.y >> shift) & 0x0F0F0F0Fu) | (((qha.y >> sub8) << 4) & 0x10101010u)), xq[1], sumi);
+        sumi = __dp4a((int)(((qla.z >> shift) & 0x0F0F0F0Fu) | (((qha.z >> sub8) << 4) & 0x10101010u)), xq[2], sumi);
+        sumi = __dp4a((int)(((qla.w >> shift) & 0x0F0F0F0Fu) | (((qha.w >> sub8) << 4) & 0x10101010u)), xq[3], sumi);
+        sumi = __dp4a((int)(((qlb.x >> shift) & 0x0F0F0F0Fu) | (((qhb.x >> sub8) << 4) & 0x10101010u)), xq[4], sumi);
+        sumi = __dp4a((int)(((qlb.y >> shift) & 0x0F0F0F0Fu) | (((qhb.y >> sub8) << 4) & 0x10101010u)), xq[5], sumi);
+        sumi = __dp4a((int)(((qlb.z >> shift) & 0x0F0F0F0Fu) | (((qhb.z >> sub8) << 4) & 0x10101010u)), xq[6], sumi);
+        sumi = __dp4a((int)(((qlb.w >> shift) & 0x0F0F0F0Fu) | (((qhb.w >> sub8) << 4) & 0x10101010u)), xq[7], sumi);
+        acc += (dm.x * (float)sc) * ds8.x * (float)sumi - (dm.y * (float)m) * ds8.y;
+    };
+    do_row(gp_ptr, acc_g);
+    do_row(up_ptr, acc_u);
 }
 
 // 7. Q6_K (1 super-block of 256 = 2 halves of 128; each half has 4 groups of 32 = sub8 0..3 & 4..7)

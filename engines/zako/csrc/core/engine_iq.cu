@@ -372,6 +372,7 @@ struct Qwen4IQEngine {
     float cvec_scale_mult = 1.0f;
     int df_vocab_limit = VOCAB_SIZE;
     int gpu_sm_count = 0;
+    int gpu_sm_major = 0;
 
     // Weight storage slabs
     uint8_t* d_dense_slab   = nullptr;
@@ -832,9 +833,15 @@ struct Qwen4IQEngine {
             if (B == 1) {
                 #define CALL_S8P_B1(GT) do { \
                     if (W.K == 256) { \
-                        int g = (n_tiles + 3) / 4; \
-                        if (out_f32) k_s8tc_packed_64r_b1<GT, true>     <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
-                        else         k_s8tc_packed_64r_b1<GT, false>    <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        if (gpu_sm_major >= 12) { \
+                            int g = (n_tiles + 1) / 2; \
+                            if (out_f32) k_s8tc_packed_32r_b1<GT, true> <<<g, 64, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                            else         k_s8tc_packed_32r_b1<GT, false><<<g, 64, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        } else { \
+                            int g = (n_tiles + 3) / 4; \
+                            if (out_f32) k_s8tc_packed_64r_b1<GT, true> <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                            else         k_s8tc_packed_64r_b1<GT, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        } \
                     } else if ((W.N <= 512 && W.K >= 4096) || (W.N <= 128 && W.K >= 1024)) { \
                         if (out_f32) k_s8tc_packed_16r_sk8_b1<GT, true> <<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
                         else         k_s8tc_packed_16r_sk8_b1<GT, false><<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
@@ -920,7 +927,7 @@ struct Qwen4IQEngine {
         // Wave 4.6 Prefill (B > 64, or unpacked > 8):
         //   - out_f32==false & s8tc & K<=4096 -> 114-TFLOPS FP16-TC (CUBLAS_COMPUTE_16F, 1.8x faster on RTX 3090!)
         //   - out_f32==true (hc_down_inj, router, gdn.ba) or K>4096 -> exact FP32-accum BF16-TC (CUBLAS_COMPUTE_32F)!
-        if (!out_f32 && W.is_s8tc && W.K <= 4096 && d_pf_A_f16 != nullptr) {
+        if ((gpu_sm_major < 12 || B < 512) && !out_f32 && W.is_s8tc && W.K <= 4096 && d_pf_A_f16 != nullptr) {
             size_t n_a = (size_t)B * W.K;
             k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(X_bf16, d_pf_A_f16, n_a);
             int n_tiles = (W.N + 15) >> 4;
@@ -1119,6 +1126,7 @@ struct Qwen4IQEngine {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
         gpu_sm_count = prop.multiProcessorCount;
+        gpu_sm_major = prop.major;
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         double total_gib = (double)total_b / (1024.0 * 1024.0 * 1024.0);
@@ -1589,7 +1597,9 @@ struct Qwen4IQEngine {
             avail_for_exp = (free_b > res_b) ? (free_b - res_b) : 0;
         }
         {
-            int hard_vcap_mb = hw_profile.default_vram_mb;
+            int hard_vcap_mb = hw_profile.unified_memory
+                ? std::max(hw_profile.default_vram_mb, hw_profile.max_vram_cap_mb - 1024)
+                : hw_profile.default_vram_mb;
             if (const char* e = std::getenv("BW_VRAM_CAP_MB")) {
                 int req_v = atoi(e);
                 if (req_v >= 1024) hard_vcap_mb = std::min(req_v, hw_profile.max_vram_cap_mb);

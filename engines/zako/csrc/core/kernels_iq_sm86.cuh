@@ -908,8 +908,12 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_t1(
         float ag[1] = {0.0f}, au[1] = {0.0f};
         #pragma unroll
         for (int kbx = sb0; kbx < 8; kbx += 4) {
-            dot256_sub8_typed<GU_TYPE, 1>(gp, kbx, sub8, s_x, 64, ag);
-            dot256_sub8_typed<GU_TYPE, 1>(up, kbx, sub8, s_x, 64, au);
+            if constexpr (GU_TYPE == GGML_TYPE_Q5_K) {
+                dot256_sub8_q5_K_gu_b1(gp, up, kbx, sub8, s_x, ag[0], au[0]);
+            } else {
+                dot256_sub8_typed<GU_TYPE, 1>(gp, kbx, sub8, s_x, 64, ag);
+                dot256_sub8_typed<GU_TYPE, 1>(up, kbx, sub8, s_x, 64, au);
+            }
         }
         float g = warp_reduce_sum(ag[0]);
         float u = warp_reduce_sum(au[0]);

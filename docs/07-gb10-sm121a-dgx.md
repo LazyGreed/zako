@@ -109,3 +109,48 @@ Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core --model m
 - **Peak `alloc_ledger`**: VRAM **`27,411.4 / 30,720.0 MiB`** + Pinned RAM **`1,725.7 / 30,720.0 MiB`** = **`29,137.1 MiB`** combined (`-90.0 MiB` vs `29,227.1 MiB` in `03b4ea8`, strictly `<= 30,720 MiB`).
 - **Host RSS**: **`2.16–2.17 / 30.00 GiB`** (`d_dense_s8tc 2,162.9 MiB`, `d_exp_vram 21,757.7 MiB`, `9,911 / 10,240` experts = `96.8%` VRAM).
 - **Build & C++ CPU Tests**: `make -C engines/zako core ARCH=sm_121a -j8` clean; `make -C engines/zako test` **4/4 PASS** (`test_contracts`, `test_hw_detect`, `test_cold_moe`, `test_gb10_and_ledger`).
+
+---
+
+## Round 3: Native `sm_121a` BF16-TC Prefill, 100% Expert VRAM Residency & Zero-Stack `Q4_K`/`Q5_K` (vs `690f660`)
+
+### Landed Optimizations (`engines/zako/csrc/core/`)
+
+1. **Native Blackwell `sm_121a` BF16-TC Prefill (`gpu_sm_major >= 12 && B >= 512`) (`engine_iq.cu`)**:
+   - Cached `gpu_sm_major = prop.major` at engine init and gated the Ampere FP16-TC conversion path (`k_bf16_to_half` + `cublasGemmEx(16F)` + `k_half_to_bf16_inplace`) on `gpu_sm_major < 12 || B < 512`.
+   - Eliminates `46.5 ms` of FP16/BF16 conversion overhead at `B=2048` and unlocks native Blackwell TMA kernels (`nvjet_sm121_tst_mma_128x208x64_2_32x104x64_tmaAB_bz_TNNN`), cutting `B=2048` `attn` from `328.36 -> 273.88 ms` (`-54.48 ms`).
+2. **100% Expert VRAM Residency on GB10 Unified Memory (`10,240 / 10,240` Experts) (`engine_iq.cu`)**:
+   - On `hw_profile.unified_memory` (GB10), allows expert VRAM placement up to `max_vram_cap_mb - 1024 MiB` (`29,696 MiB`), moving the remaining `329` experts (`722.3 MiB`) from `h_exp_uva` into `d_exp_vram` (`22,480.0 MiB` total).
+   - Uses **0 extra combined VRAM+RAM** (`29,137.0 MiB <= 30,720 MiB`), drops Host RSS from `2.16 -> 1.46 GiB`, and eliminates UVA pinned-RAM expert reads and async prefill staging (`uva_exp=0.0 MiB`).
+3. **Zero-Stack Register-Only `get_scale_min_k4_u32` & Fused `B=1` `Q5_K` Gate+Up Dot (`ggml_iq_common.cuh`, `kernels_iq_w4.cuh`, `kernels_iq_sm86.cuh`)**:
+   - Replaced all 4 `uint8_t scales_reg[12]; memcpy(...); get_scale_min_k4(...)` local-memory stack spills (`STACK:16` per thread) in `dot256_sub8_q4_K`, `dot256_sub8_q5_K`, and `pf_wl` S8TC unpack with pure register-only bit extraction (`get_scale_min_k4_u32`).
+   - Added `dot256_sub8_q5_K_gu_b1` to share the `x_q8` block load across both gate and up rows in `k_moe_gu_silu_q8_t1<Q5_K>` (`STACK:16 -> STACK:0`, `REG:58`), cutting `B=2048` `gpu_moe` from `244.01 -> 229.83 ms` (`-14.18 ms`).
+4. **75% Fewer Redundant Scale Loads in `mma_packed_tile_step_b1` (`kernels_iq_w4.cuh`)**:
+   - Guarded `Q8_0` and `Q6_K` scale/metadata `__ldg` loads and FP32 conversions with `if (gth == 0)` (only lane `gth == 0` consumes scales), cutting `k_s8tc_packed_16r_sk4_b1<Q6_K>` (`gdn.qkvz`) from `3.44 -> 3.25 ms` (`203.5 GB/s`).
+5. **48-SM Wave-Balanced `k_s8tc_packed_32r_b1` for `hc_up` (`W.K == 256`) & `__ldg` Router Loads (`kernels_iq_w4.cuh`, `engine_iq.cu`)**:
+   - Routed `B=1` `W.K == 256` (`hc_up`) on `sm_121a` to 64-thread `k_s8tc_packed_32r_b1` (`256` blocks vs `128` on 48 SMs), and added `__ldg` read-only cache loads to `k_f32_mmv_1row_256` (cutting `B=1` `router` from `0.93 -> 0.82 ms`, `-11.8%`).
+
+### Rejected & Reverted Experiments
+
+- **16-warp (512-thread) `k_moe_gu_silu_q8_t1` + 4-row `dim3(8,64)` `k_moe_down_t1`**: Regressed `T=1` graph by `+0.13 ms` due to lower block occupancy and barrier overhead on 48 SMs.
+- **8-way split-K `k_s8tc_packed_16r_sk8x4_part_b1` for `hc_down_inj`**: Neutral/slight regression vs `sk4x8_part_b1`.
+- **`k_s8tc_packed_32r_b1` for `W.N >= 4096` (`gdn.qkvz` / `q_proj`) & SMEM `X_q8` in `k_lmhead_packed_argmax_b1`**: Neutral (`+1–10 us`); `X_q8` (2.3 KB) is already L1-resident and `lm_head` already saturates GB10 LPDDR5X at `211 GB/s`.
+
+### Same-Session Live GB10 A/B Benchmarks (vs `690f660`)
+
+Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 <bin> --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq --kv int8 --max-seq 262144 --max-new 64 --mode nospec --profile-step` (no `--ple-gguf`).
+
+| Prompt / Metric | Baseline (`690f660`) | Round 3 (`sm_121a`) | Delta |
+| --- | --- | --- | --- |
+| **`T=1 PLE-split (graph)`** | `18.282 ms` (run 1: `18.569 ms`) | **`18.190 ms`** (best: **`18.155 ms`**) | **`-0.092` to `-0.414 ms`** |
+| **Prompt 0 (29 tok, Python) Decode / Prefill** | `53.4 tok/s` / `308.9 tok/s` (`0.094s`) | **`53.6 tok/s`** / **`320.5 tok/s`** (`0.090s`) | `+0.4%` dec / **`+3.8%` pf** (**64/64 bit-exact**) |
+| **Prompt 1 (212 tok, CUDA) Decode / Prefill** | `53.2 tok/s` / `808.2 tok/s` (`0.262s`) | `53.0–53.8 tok/s` / **`882.0 tok/s`** (`0.240s`) | **`+9.1%` pf** (`-22 ms` TTFT, **64/64 bit-exact**) |
+| **Prompt 2 (2048 tok, Tech) Decode / Prefill** | `51.9 tok/s` / `2,954.0 tok/s` (`0.693s`) | `51.0–51.9 tok/s` / **`3,286.8 tok/s`** (`0.623s`) | **`+11.3%` pf** (`-70 ms` TTFT, 100% coherent) |
+| **`BW_PROFILE_LAYERS=2` `B=2048` Prefill** | `635.26 ms` (`attn=328.36`, `gpu_moe=244.01`, `router=5.85`) | **`565.23 ms`** (`attn=273.88`, `gpu_moe=229.83`, `router=5.14`) | **`-70.03 ms` (-11.0%)** |
+| **`BW_PROFILE_LAYERS=2` `B=1` Eager Steady** | `20.71 ms` (`attn=10.54`, `router=0.93`, `gpu_moe=5.92`) | **`20.55 ms`** (`attn=10.47`, `router=0.82`, `gpu_moe=5.92`) | **`-0.16 ms`** (`router -11.8%`) |
+
+### Peak Memory & Verification
+
+- **Peak `alloc_ledger`**: VRAM **`28,133.6 / 30,720.0 MiB`** + Pinned RAM **`1,003.4 / 30,720.0 MiB`** = **`29,137.0 MiB`** combined (`<= 30,720 MiB`, `1,583.0 MiB` headroom; **`10,240 / 10,240` = 100% VRAM experts**, `0.0 MiB` UVA).
+- **Host RSS**: **`1.46 / 30.00 GiB`** (down from `2.16 GiB`, `-0.70 GiB`), `OMP_NUM_THREADS=8`.
+- **Build & C++ CPU Tests**: `make -C engines/zako core ARCH=sm_121a -j8` clean; `make -C engines/zako test` **4/4 PASS** (`test_contracts`, `test_hw_detect`, `test_cold_moe`, `test_gb10_and_ledger`).

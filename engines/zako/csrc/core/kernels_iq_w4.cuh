@@ -539,8 +539,8 @@ __device__ __forceinline__ void mma_packed_tile_step(
 
 // Branch-free, 100% bit-exact B=1 Tensor Core MMA tile step on s8tc_packed tiles!
 // Uses dedicated Blackwell sm_121a MMA pipe in parallel with unpack ALU, zero active_B branches,
-// and only 2 accumulators (gth == 0 holds the sole B=1 column).
-template<int GTYPE>
+// only 2 accumulators (gth == 0 holds the sole B=1 column), and gth == 0 guarded scale loads.
+template<int GTYPE, bool X_IN_SMEM = false>
 __device__ __forceinline__ void mma_packed_tile_step_b1(
     const void* __restrict__ tile_ptr,
     const block_q8_1* __restrict__ X_q8, int blk,
@@ -548,16 +548,49 @@ __device__ __forceinline__ void mma_packed_tile_step_b1(
     float& acc0, float& acc2
 ) {
     uint32_t a0, a1, a2, a3;
-    float dw0, dm0, dw1, dm1;
-    unpack_s8tc_tile<GTYPE>(tile_ptr, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+    float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
+    if constexpr (GTYPE == GGML_TYPE_Q8_0) {
+        const auto* t = reinterpret_cast<const s8tc_tile_q8_0*>(tile_ptr);
+        uint4 q = __ldg(&t->q[lane]);
+        a0 = q.x; a1 = q.y; a2 = q.z; a3 = q.w;
+        if (gth == 0) {
+            dw0 = __half2float(__ldg(&t->d[gid]));
+            dw1 = __half2float(__ldg(&t->d[gid + 8]));
+        }
+    } else if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+        const auto* t = reinterpret_cast<const s8tc_tile_q6_K*>(tile_ptr);
+        uint2 ql = __ldg(&t->ql[lane]);
+        uint32_t qh = __ldg(&t->qh[lane]);
+        a0 = (uint32_t)__vsub4((int)(((ql.x >> 0) & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u)), 0x20202020);
+        a2 = (uint32_t)__vsub4((int)(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u)), 0x20202020);
+        a1 = (uint32_t)__vsub4((int)(((ql.y >> 0) & 0x0F0F0F0Fu) | ((qh >> 0) & 0x30303030u)), 0x20202020);
+        a3 = (uint32_t)__vsub4((int)(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u)), 0x20202020);
+        if (gth == 0) {
+            float df0 = __half2float(__ldg(&t->d[gid]));
+            float df1 = __half2float(__ldg(&t->d[gid + 8]));
+            int16_t sc0 = __ldg(reinterpret_cast<const int16_t*>(t->sc) + gid);
+            int16_t sc1 = __ldg(reinterpret_cast<const int16_t*>(t->sc) + gid + 8);
+            dw0 = df0 * (float)(int8_t)(sc0 & 0xFF);
+            dm0 = df0 * (float)(int8_t)(sc0 >> 8);
+            dw1 = df1 * (float)(int8_t)(sc1 & 0xFF);
+            dm1 = df1 * (float)(int8_t)(sc1 >> 8);
+        }
+    } else {
+        unpack_s8tc_tile<GTYPE>(tile_ptr, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+    }
 
     const block_q8_1* bx = X_q8 + blk;
     uint32_t b0 = 0u, b1 = 0u;
     if (gid == 0) {
-        b0 = (uint32_t)__ldg(reinterpret_cast<const int*>(bx->qs) + gth);
-        b1 = (uint32_t)__ldg(reinterpret_cast<const int*>(bx->qs) + gth + 4);
+        if constexpr (X_IN_SMEM) {
+            b0 = reinterpret_cast<const uint32_t*>(bx->qs)[gth];
+            b1 = reinterpret_cast<const uint32_t*>(bx->qs)[gth + 4];
+        } else {
+            b0 = (uint32_t)__ldg(reinterpret_cast<const int*>(bx->qs) + gth);
+            b1 = (uint32_t)__ldg(reinterpret_cast<const int*>(bx->qs) + gth + 4);
+        }
     }
-    float2 ds0 = (gth == 0) ? __half22float2(__ldg(&bx->ds)) : make_float2(0.0f, 0.0f);
+    float2 ds0 = (gth == 0) ? __half22float2(X_IN_SMEM ? bx->ds : __ldg(&bx->ds)) : make_float2(0.0f, 0.0f);
 
     if constexpr (GTYPE == GGML_TYPE_Q6_K) {
         int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -579,6 +612,40 @@ __device__ __forceinline__ void mma_packed_tile_step_b1(
                 acc0 += dw0 * ds0.x * (float)s0;
                 acc2 += dw1 * ds0.x * (float)s2;
             }
+        }
+    }
+}
+
+template<int GTYPE, bool OUT_F32 = false>
+__global__ void __launch_bounds__(64) k_s8tc_packed_32r_b1(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    void* __restrict__ Y,
+    int N, int K
+) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int tile_idx = blockIdx.x * 2 + wid;
+    int row0 = tile_idx * 16;
+    if (row0 >= N) return;
+    int n_blks = K >> 5;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+    float acc0 = 0.0f, acc2 = 0.0f;
+    #pragma unroll 2
+    for (int blk = 0; blk < n_blks; ++blk) {
+        mma_packed_tile_step_b1<GTYPE>(tp + (size_t)blk * TB, X_q8, blk, lane, gid, gth, acc0, acc2);
+    }
+    if (gth == 0) {
+        int r0 = row0 + gid, r1 = r0 + 8;
+        if constexpr (OUT_F32) {
+            float* yf = reinterpret_cast<float*>(Y);
+            if (r0 < N) yf[r0] = acc0;
+            if (r1 < N) yf[r1] = acc2;
+        } else {
+            __nv_bfloat16* yb = reinterpret_cast<__nv_bfloat16*>(Y);
+            if (r0 < N) yb[r0] = __float2bfloat16(acc0);
+            if (r1 < N) yb[r1] = __float2bfloat16(acc2);
         }
     }
 }
@@ -741,6 +808,7 @@ __global__ void __launch_bounds__(128) k_lmhead_packed_argmax_b1(
         if (lane == 0) { part_val[blockIdx.x] = v; part_idx[blockIdx.x] = idx; }
     }
 }
+
 
 template<int GTYPE>
 __global__ void __launch_bounds__(256) k_s8tc_packed_16r_sk4x8_part_b1(
@@ -1251,11 +1319,11 @@ __global__ void __launch_bounds__(256) k_f32_mmv_1row_256(
     for (int t = 0; t < B_CHUNK; ++t) acc[t] = 0.0f;
 
     for (int kv = tid; kv < k_vec; kv += 256) {
-        float4 wv = wp[kv];
+        float4 wv = __ldg(&wp[kv]);
         #pragma unroll
         for (int t = 0; t < B_CHUNK; ++t) {
             if (t < loc_B) {
-                uint2 xv = reinterpret_cast<const uint2*>(X + (size_t)(b0 + t) * K)[kv];
+                uint2 xv = __ldg(reinterpret_cast<const uint2*>(X + (size_t)(b0 + t) * K) + kv);
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
                 float2 x0 = __bfloat1622float2(x2[0]);
                 float2 x1 = __bfloat1622float2(x2[1]);
@@ -1503,10 +1571,8 @@ __device__ __forceinline__ void unpack32_s8_iq(
         const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(b));
         half2 dm_h2;
         memcpy(&dm_h2, &hdr.x, 4);
-        uint8_t scales_reg[12];
-        memcpy(scales_reg, &hdr.y, 12);
         uint8_t sc, m;
-        get_scale_min_k4(sub8, scales_reg, sc, m);
+        get_scale_min_k4_u32(sub8, hdr.y, hdr.z, hdr.w, sc, m);
         const float2 dm = __half22float2(dm_h2);
         sc0 = dm.x * (float)sc;
         sc1 = -dm.y * (float)m;
@@ -1528,10 +1594,8 @@ __device__ __forceinline__ void unpack32_s8_iq(
         const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(b));
         half2 dm_h2;
         memcpy(&dm_h2, &hdr.x, 4);
-        uint8_t scales_reg[12];
-        memcpy(scales_reg, &hdr.y, 12);
         uint8_t sc, m;
-        get_scale_min_k4(sub8, scales_reg, sc, m);
+        get_scale_min_k4_u32(sub8, hdr.y, hdr.z, hdr.w, sc, m);
         const float2 dm = __half22float2(dm_h2);
         sc0 = dm.x * (float)sc;
         sc1 = -dm.y * (float)m;
@@ -2633,6 +2697,7 @@ __global__ void __launch_bounds__(256) k_s8tc_packed_16r_sk4x8_part(
 
 // Fused 4-part Split-K Reduce + HC Down SiLU + Q8_1 + Inject Weights (0 extra kernel launches!)
 // Grid: (B), Block: (256)
+
 __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj_sk4(
     const float* __restrict__ part4,      // [4, B, 260]
     __nv_bfloat16* __restrict__ down_bf,  // [B, 256]
