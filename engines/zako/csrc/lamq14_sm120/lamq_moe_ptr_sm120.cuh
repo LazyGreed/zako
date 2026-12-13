@@ -1959,4 +1959,174 @@ __global__ void qwen4_scatter_logits_chunk_kernel(
     }
 }
 
+// Wave 17: Custom Blackwell sm_120a Grouped BF16 Tensor-Core MoE Prefill GEMM
+// Replaces B4/B8D per-expert cublasGemmEx calls with a single 3-stage cp.async + mma.sync.m16n8k16 launch.
+// Computes Y_k[n, m] = dot(X_k[n, :], W_k[m, :]) for k in [0, args.n_exps), with coalesced float2 stores.
+struct MoEGroupedGemmArgs {
+    int n_exps;
+    int total_n_tiles;
+    int st[8];
+    int c[8];
+    int tile_off[9];
+};
+
+template<int M_OUT, int K_DIM, int BM_OUT, int BN_TOK, int STAGES>
+__global__ __launch_bounds__((BM_OUT / 32) * 64, (BM_OUT == 64) ? 4 : 3) void lamq_moe_grouped_bf16_gemm_sm120_kernel(
+    const __nv_bfloat16* __restrict__ w_base, // [n_exps, M_OUT, K_DIM]
+    size_t w_stride,
+    const __nv_bfloat16* __restrict__ x_base, // [n_big, K_DIM]
+    float* __restrict__ y_base,               // [n_big, M_OUT]
+    MoEGroupedGemmArgs args
+) {
+    static constexpr int BK = 32;
+    static constexpr int WARPS_M = BM_OUT / 32; // 2 (BM=64 -> 128 thr) or 4 (BM=128 -> 256 thr)
+    static constexpr int N_THREADS = WARPS_M * 64;
+    static constexpr int N_TILES = BN_TOK / 32; // 2 for BN_TOK=64, 1 for BN_TOK=32
+
+    const int nt_global = (int)blockIdx.y;
+    if (nt_global >= args.total_n_tiles) return;
+    // Constant-indexed selection keeps args in constant memory -> STACK:0 LOCAL:0!
+    int k_exp = 0, st_k = args.st[0], N_k = args.c[0], t_off = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i < args.n_exps && nt_global >= args.tile_off[i] && nt_global < args.tile_off[i + 1]) {
+            k_exp = i;
+            st_k = args.st[i];
+            N_k = args.c[i];
+            t_off = args.tile_off[i];
+        }
+    }
+    const int n_base = (nt_global - t_off) * BN_TOK;
+    const int m_base = (int)blockIdx.x * BM_OUT;
+
+    const __nv_bfloat16* W_k = w_base + (size_t)k_exp * w_stride;
+    const __nv_bfloat16* X_k = x_base + (size_t)st_k * K_DIM;
+    float* Y_k = y_base + (size_t)st_k * M_OUT;
+
+    // XOR-swizzled SMEM (stride 32 BF16 = 64B, swz = c4 ^ ((row >> 1) & 3)): 0 bank conflicts + 20% less SMEM!
+    __shared__ __align__(16) __nv_bfloat16 s_x[STAGES][BN_TOK][BK];
+    __shared__ __align__(16) __nv_bfloat16 s_w[STAGES][BM_OUT][BK];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wn = warp / WARPS_M; // 0..1
+    const int wm = warp % WARPS_M; // 0..WARPS_M-1
+    const int groupID = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int l_row = tid >> 2;         // 0..(N_THREADS/4 - 1)
+    const int l_c4 = tid & 3;           // 0..3 (8-BF16 chunk)
+    const int l_col = l_c4 << 3;        // 0, 8, 16, 24
+    static constexpr int ROW_STEP = N_THREADS >> 2; // 32 (128 thr) or 64 (256 thr)
+
+    float acc[N_TILES][4][4];
+    #pragma unroll
+    for (int ni = 0; ni < N_TILES; ++ni)
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+            acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.0f;
+
+    auto issue_stage = [&](int stage, int k_off) {
+        #pragma unroll
+        for (int rb = 0; rb < BN_TOK; rb += ROW_STEP) {
+            int sr = rb + l_row;
+            if (sr < BN_TOK) {
+                int g_n = n_base + sr;
+                int r_safe = (g_n < N_k) ? g_n : 0;
+                int src_bytes = (g_n < N_k) ? 16 : 0;
+                int swz_col = (l_c4 ^ ((sr >> 1) & 3)) << 3;
+                uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&s_x[stage][sr][swz_col]));
+                const void* src = &X_k[(size_t)r_safe * K_DIM + k_off + l_col];
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                             :: "r"(dst), "l"(src), "r"(src_bytes));
+            }
+        }
+        #pragma unroll
+        for (int rb = 0; rb < BM_OUT; rb += ROW_STEP) {
+            int sr = rb + l_row;
+            int g_m = m_base + sr;
+            int swz_col = (l_c4 ^ ((sr >> 1) & 3)) << 3;
+            uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w[stage][sr][swz_col]));
+            const void* src = &W_k[(size_t)g_m * K_DIM + k_off + l_col];
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         :: "r"(dst), "l"(src));
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    constexpr int NUM_K = K_DIM / BK;
+    #pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        issue_stage(s, s * BK);
+    }
+
+    for (int kt = 0; kt < NUM_K; ++kt) {
+        int cur = kt % STAGES;
+        int next_kt = kt + (STAGES - 1);
+        if (next_kt < NUM_K) {
+            issue_stage(next_kt % STAGES, next_kt * BK);
+            asm volatile("cp.async.wait_group %0;\n" :: "n"(STAGES - 1));
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            uint32_t b0[4], b1[4];
+            #pragma unroll
+            for (int mp = 0; mp < 2; ++mp) {
+                int mr = wm * 32 + mp * 16 + ((lane >> 4) << 3) + (lane & 7);
+                int mc4 = (ks >> 3) + ((lane >> 3) & 1);
+                int swz_mc = (mc4 ^ ((mr >> 1) & 3)) << 3;
+                uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w[cur][mr][swz_mc]));
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                    : "=r"(b0[mp * 2]), "=r"(b1[mp * 2]), "=r"(b0[mp * 2 + 1]), "=r"(b1[mp * 2 + 1])
+                    : "r"(s_addr)
+                );
+            }
+            #pragma unroll
+            for (int ni = 0; ni < N_TILES; ++ni) {
+                int xr = wn * (N_TILES * 16) + ni * 16 + (lane & 15);
+                int xc4 = (ks >> 3) + (lane >> 4);
+                int swz_xc = (xc4 ^ ((xr >> 1) & 3)) << 3;
+                uint32_t a0, a1, a2, a3;
+                uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_x[cur][xr][swz_xc]));
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                    : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                    : "r"(s_addr)
+                );
+                #pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[ni][mi][0]), "+f"(acc[ni][mi][1]), "+f"(acc[ni][mi][2]), "+f"(acc[ni][mi][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[mi]), "r"(b1[mi])
+                    );
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int ni = 0; ni < N_TILES; ++ni) {
+        int r0 = n_base + wn * (N_TILES * 16) + ni * 16 + groupID;
+        int r1 = r0 + 8;
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            int c_col = m_base + wm * 32 + mi * 8 + 2 * tid_in_group;
+            if (r0 < N_k) {
+                *reinterpret_cast<float2*>(&Y_k[(size_t)r0 * M_OUT + c_col]) = make_float2(acc[ni][mi][0], acc[ni][mi][1]);
+            }
+            if (r1 < N_k) {
+                *reinterpret_cast<float2*>(&Y_k[(size_t)r1 * M_OUT + c_col]) = make_float2(acc[ni][mi][2], acc[ni][mi][3]);
+            }
+        }
+    }
+}
+
 } // namespace lamq

@@ -241,3 +241,27 @@ Wave 16G lands 3 priority correctness fixes alongside 3 spill-free `sm_120a` opt
 | Decode `HYBRID` (4-task coding mean, 4/4 pass) | 149.53 tok/s | **153.46 tok/s** | **+2.63%** |
 
 - **Hardware Caps Verified**: Peak VRAM `11,064.4 MiB` (`11,058.4 MiB` in `test-gpu`, cap `<= 11,412 MiB`, `0.0 MiB` delta vs `cf144dd`), Peak RSS `6,543.9 MiB` coding / `7,056.3 MiB` (`6.89 GiB`) 16K prefill (cap `<= 10,000 MiB`), `12` threads, `4/4 test-gpu` PASS (`0-DIFF`).
+
+### Wave 17 (`sm_120a`): Fused Top-32 Sampled Speculative Verify (`T > 0`), Custom Blackwell Grouped-GEMM MoE Prefill (`3,084.54 tok/s`), 64K Long-Context & Live `zako serve` Verification
+
+Wave 17 lands two spill-free (`STACK:0 LOCAL:0`) `sm_120a` upgrades on top of `e8284f1`, pushing 16K prefill (no DFlash2) past the `3,000+ tok/s` barrier while accelerating distribution-exact rejection-sampled speculative decoding (`T > 0`) and verifying 64K long-context + live `zako serve` SSE/reasoning/tool-call/CANCEL paths:
+
+- **Landed**:
+  1. **Fused L2-Hot Tile Top-32 Sampled Verify Graph & Eager Calibration (`zako_lamq.cu`)**: Added `qwen4_topk32_init_sm120_kernel` and `qwen4_logits_tile_topk32_update_sm120_kernel` (`STACK:0 LOCAL:0`, exact lower-index-wins tie-break), `run_lm_head_topk32_tc`, and `graph_ver_t4_topk32` / `graph_ver_t8_topk32` (reusing `d_scand_v`/`d_scand_i` with `0 MiB` extra VRAM) to bypass full `[T, VOCAB]` `d_logits` scatter during exact Leviathan rejection sampling (`top_k <= 32`, supporting `temp=1.0, top_p=0.95, top_k=20, min_p=0.0` and `think_temperature` phase-split across `</think>` `248069`). Added eager `capture_spec_sample_graphs()` in `run_spec_decode()` so step-0 AR calibration is not poisoned by CUDA Graph capture latency (`30.99 -> 13.84 ms`), and calibrated sampled `ar_hysteresis=0.96f, ar_probe_interval=6`. Cuts sampled verify latency from `28.9 -> 24.7 ms`, delivering `81.88–99.08 tok/s` (`temp=1.0, top_p=0.95, top_k=20, min_p=0.0`) and `79.38–83.34 tok/s` (`think_temp=1.0, temp=0.7`) with coherent `</think>` phase-split output.
+  2. **Custom Blackwell `sm_120a` Grouped BF16 Tensor-Core MoE Prefill GEMM (`lamq_moe_ptr_sm120.cuh`, `zako_lamq.cu`)**: Implemented `lamq_moe_grouped_bf16_gemm_sm120_kernel<M_OUT, K_DIM, BM_OUT, BN_TOK, STAGES>` using 3-stage/2-stage `cp.async.cg.shared.global`, XOR-swizzled bank-conflict-free SMEM (`c4 ^ ((row >> 1) & 3)`), `ldmatrix.sync.aligned.m8n8.x4.shared.b16`, `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, coalesced `float2` stores, and compile-time-indexed `MoEGroupedGemmArgs` in constant memory (`REG:62–91 STACK:0 LOCAL:0` across all 4 instantiations). Replaces the `B4` (GU) and `B8D` (DN) per-expert `cublasGemmEx` loops with a single grouped launch per batch (`20,480 -> 3,840` launches per 4K chunk), saturating all 70 SMs while preserving `stream2` async PCIe UVA dequant overlap.
+
+| Benchmark (`OMP_NUM_THREADS=12`, `--vram-target-mib 11000`) | `e8284f1` (Wave 16G) | Wave 17 | Delta |
+|---|---:|---:|---:|
+| Prefill 1K (`+DFlash2`, `max-seq 16384`, diverse) | 609.01 tok/s | **655.41 tok/s** | **+7.62%** |
+| Prefill 4K (`+DFlash2`, `max-seq 16384`, diverse) | 1,031.66 tok/s | **1,129.50 tok/s** | **+9.48%** |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`, diverse) | 1,698.57 tok/s | **1,857.75 tok/s** | **+9.37%** |
+| Prefill 16K (no DFlash2, `T=4096`, diverse / homo) | 2,891.42 / 3,483.83 tok/s | **3,084.54 / 3,544.02 tok/s** | **+6.68% / +1.73%** |
+| Decode `NOSPEC` (`T=0`, 256 tok) | 81.52 tok/s | **82.68 tok/s** | **+1.42%** |
+| Decode `HYBRID` (`T=0`, 256 tok) | 86.60 tok/s | **86.06 tok/s** | -0.62% |
+| Decode `HYBRID` (`T=1.0, top_p=0.95, top_k=20, min_p=0.0`) | 79.04 tok/s | **81.88 tok/s** (ringbuf) / **99.08 tok/s** (fib) | **+3.59%** |
+| Decode `HYBRID` (`think_temp=1.0, temp=0.7, top_p=0.95, top_k=20`) | — | **79.38 tok/s** (`</think>` phase-split) / **83.34 tok/s** (fib) | verified |
+
+- **64K Long-Context + Live `zako serve` Smoke (`--vram-target-mib 11000`)**:
+  - **64K Prefill + Prefix Cache (`max-seq 65536`, `+DFlash2`)**: Cold `64,475`-token prefill `38.461 s` (`1,676.4 tok/s`, decode `63.83 tok/s`, `2.953x` accept); prefix-cached `64,468`-token follow-up (`cache_hit=1, start=64384`) `0.214 s` (**`300,954.2 tok/s`** effective, `180x` speedup, decode `74.31 tok/s`, `3.654x` accept); Peak VRAM `11,066.4 MiB` (`<= 11,412 MiB`), Peak RSS `7,787.3 MiB` (`<= 10,000 MiB`).
+  - **Live `zako serve` (`127.0.0.1:18081`)**: Verified `/health` ready (`lamq14`), SSE streaming with `reasoning_content` + `content` + `[DONE]` (`141.6 tok/s`, `5.33x` accept, `399`), tool-call JSON (`get_weather({"city": "Phnom Penh"})`, `finish=tool_calls`), and mid-stream client disconnect `CANCEL` with preserved KV prefix cache (`cache_hit=1, start=256`, `0.131 s`, Peak VRAM `11,064.4 MiB`, Peak RSS `6,182.2 MiB`).
+- **Hardware Caps Verified**: `0` register spills (`STACK:0 LOCAL:0`) on all new/modified kernels, `4/4 test-gpu` PASS (`0-DIFF` greedy parity & rollback integrity), Peak VRAM `<= 11,082.4 MiB` (`<= 11,412 MiB` cap), Peak RSS `<= 7,787.3 MiB` (`<= 10,000 MiB` cap).

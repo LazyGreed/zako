@@ -46,6 +46,159 @@
 
 static constexpr int SAMPLE_CAND_CAP = 2048;
 
+__global__ void qwen4_topk32_init_sm120_kernel(
+    float* __restrict__ top_v,
+    int* __restrict__ top_i,
+    int T
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < T * 32) {
+        top_v[idx] = -1e30f;
+        top_i[idx] = 0;
+    }
+}
+
+// Exact Fused L2-hot Tile Top-32 Update directly from cuBLAS [cm, T] tile (zero d_logits scatter!)
+// Grid: (T), Block: (256)
+__global__ void qwen4_logits_tile_topk32_update_sm120_kernel(
+    const float* __restrict__ d_tile, // [cm, T] col-major
+    const int* __restrict__ d_rows,   // [cm] vocab row IDs
+    int cm,
+    float* __restrict__ top_v,        // [T, 32] sorted descending
+    int* __restrict__ top_i           // [T, 32]
+) {
+    int s = blockIdx.x;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    const float* col = d_tile + (size_t)s * cm;
+
+    __shared__ float s_top_v[32];
+    __shared__ int   s_top_i[32];
+    __shared__ float s_cand_v[2048];
+    __shared__ int   s_cand_i[2048];
+    __shared__ int   s_cnt;
+    __shared__ int   s_done;
+    __shared__ float s_wv[8];
+    __shared__ int   s_wi[8];
+    __shared__ int   s_wp[8];
+
+    if (tid < 32) {
+        s_top_v[tid] = top_v[s * 32 + tid];
+        s_top_i[tid] = top_i[s * 32 + tid];
+    }
+    __syncthreads();
+
+    for (int base = 0; base < cm; base += 2048) {
+        int c_len = (cm - base < 2048) ? (cm - base) : 2048;
+        int c_len_pad = (c_len + 255) & ~255;
+        if (tid == 0) s_cnt = 0;
+        __syncthreads();
+
+        float thresh = s_top_v[31];
+        for (int r = tid; r < c_len_pad; r += 256) {
+            float v = (r < c_len) ? col[base + r] : -1e30f;
+            bool pass = (r < c_len) && (v > thresh || (v == thresh && thresh > -1e29f));
+            uint32_t mask = __ballot_sync(0xffffffffu, pass);
+            if (mask) {
+                int warp_base = 0;
+                if (lane == 0) warp_base = atomicAdd(&s_cnt, __popc(mask));
+                warp_base = __shfl_sync(0xffffffffu, warp_base, 0);
+                if (pass) {
+                    int p = warp_base + __popc(mask & ((1u << lane) - 1u));
+                    s_cand_v[p] = v;
+                    s_cand_i[p] = d_rows[base + r];
+                }
+            }
+        }
+        __syncthreads();
+
+        int cnt = s_cnt;
+        if (cnt > 0) {
+            if (cnt <= 48) {
+                if (tid == 0) {
+                    for (int j = 0; j < cnt; ++j) {
+                        float v = s_cand_v[j];
+                        int id = s_cand_i[j];
+                        if (v > s_top_v[31] || (v == s_top_v[31] && id < s_top_i[31])) {
+                            int k = 31;
+                            while (k > 0 && (v > s_top_v[k - 1] || (v == s_top_v[k - 1] && id < s_top_i[k - 1]))) {
+                                s_top_v[k] = s_top_v[k - 1];
+                                s_top_i[k] = s_top_i[k - 1];
+                                --k;
+                            }
+                            s_top_v[k] = v;
+                            s_top_i[k] = id;
+                        }
+                    }
+                }
+                __syncthreads();
+            } else {
+                if (tid == 0) s_done = 0;
+                int n_pass = (cnt < 32) ? cnt : 32;
+                for (int p = 0; p < n_pass; ++p) {
+                    float bv = -1e30f;
+                    int bi = 0x7fffffff;
+                    int bp = -1;
+                    for (int j = tid; j < cnt; j += 256) {
+                        float v = s_cand_v[j];
+                        int id = s_cand_i[j];
+                        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; bp = j; }
+                    }
+                    #pragma unroll
+                    for (int st = 16; st > 0; st >>= 1) {
+                        float ov = __shfl_down_sync(0xffffffffu, bv, st);
+                        int oi = __shfl_down_sync(0xffffffffu, bi, st);
+                        int op = __shfl_down_sync(0xffffffffu, bp, st);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+                    }
+                    if (lane == 0) {
+                        s_wv[wid] = bv;
+                        s_wi[wid] = bi;
+                        s_wp[wid] = bp;
+                    }
+                    __syncthreads();
+                    if (wid == 0) {
+                        float wv = (lane < 8) ? s_wv[lane] : -1e30f;
+                        int wi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
+                        int wp = (lane < 8) ? s_wp[lane] : -1;
+                        #pragma unroll
+                        for (int st = 4; st > 0; st >>= 1) {
+                            float ov = __shfl_down_sync(0xffffffffu, wv, st);
+                            int oi = __shfl_down_sync(0xffffffffu, wi, st);
+                            int op = __shfl_down_sync(0xffffffffu, wp, st);
+                            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; wp = op; }
+                        }
+                        if (lane == 0) {
+                            if (wp >= 0 && (wv > s_top_v[31] || (wv == s_top_v[31] && wi < s_top_i[31]))) {
+                                int k = 31;
+                                while (k > 0 && (wv > s_top_v[k - 1] || (wv == s_top_v[k - 1] && wi < s_top_i[k - 1]))) {
+                                    s_top_v[k] = s_top_v[k - 1];
+                                    s_top_i[k] = s_top_i[k - 1];
+                                    --k;
+                                }
+                                s_top_v[k] = wv;
+                                s_top_i[k] = wi;
+                                s_cand_v[wp] = -1e30f;
+                                s_cand_i[wp] = 0x7fffffff;
+                            } else {
+                                s_done = 1;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    if (s_done) break;
+                }
+            }
+        }
+    }
+
+    if (tid < 32) {
+        top_v[s * 32 + tid] = s_top_v[tid];
+        top_i[s * 32 + tid] = s_top_i[tid];
+    }
+}
+
 __global__ void qwen4_filter_logits_kernel(
     const float* __restrict__ logits,
     int vocab,
@@ -517,6 +670,8 @@ public:
     cudaGraphExec_t graph_df_draft_n4 = nullptr;
     cudaGraphExec_t graph_ver_t4_logits = nullptr;
     cudaGraphExec_t graph_ver_t8_logits = nullptr;
+    cudaGraphExec_t graph_ver_t4_topk32 = nullptr;
+    cudaGraphExec_t graph_ver_t8_topk32 = nullptr;
     bool spec_sample_graphs_ready = false;
     cudaGraphExec_t graph_commit[MAX_COMMIT_GRAPH] = {};
 
@@ -1658,6 +1813,57 @@ public:
         }
     }
 
+    // Exact Fused L2-hot Tiled BF16 Tensor-Core LM Head + Top-32 for Sampled Verify (zero d_logits scatter!)
+    void run_lm_head_topk32_tc(const __nv_bfloat16* d_h_src, float* d_top32_v, int* d_top32_i, int T) {
+        qwen4_topk32_init_sm120_kernel<<<(T * 32 + 127) / 128, 128, 0, stream>>>(d_top32_v, d_top32_i, T);
+        const int TILE_M = get_lm_tile_m();
+        float alpha = 1.0f, beta = 0.0f;
+        float* d_tile = d_moe_dn;
+        for (const auto& b : lm_head) {
+            const __nv_bfloat16* x_bf16 = d_h_src;
+            if (b.lin.fmt != FMT_FP16) {
+                launch_fwht_rht_bf16_in_bf16(d_h_src, b.lin.d_s_in, d_bf16_a, T, H, stream);
+                x_bf16 = d_bf16_a;
+            }
+            for (int r0 = 0; r0 < b.lin.M; r0 += TILE_M) {
+                int cm = std::min(TILE_M, b.lin.M - r0);
+                const __nv_bfloat16* w_ptr = d_w_dequant;
+                int64_t mn = (int64_t)cm * H;
+                if (b.lin.fmt == FMT_FP16) {
+                    w_ptr = b.lin.d_dense + (int64_t)r0 * H;
+                } else if (b.lin.fmt == FMT_LM8) {
+                    dequant_lm8_to_bf16_kernel<<<((mn >> 3) + 255) / 256, 256, 0, stream>>>(
+                        (const uint8_t*)b.lin.d_codes + (int64_t)r0 * H, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_LM6) {
+                    int64_t bpr = (H >> 2) * 3;
+                    dequant_lm6_to_bf16_kernel<<<((mn >> 2) + 255) / 256, 256, 0, stream>>>(
+                        (const uint8_t*)b.lin.d_codes + (int64_t)r0 * bpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_RTR2) {
+                    int64_t wpr = (H * 2) >> 5;
+                    dequant_rtr_to_bf16_kernel<2><<<(cm + 31) / 32, 256, 0, stream>>>(
+                        (const uint32_t*)b.lin.d_codes + (int64_t)r0 * wpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_RTR3) {
+                    int64_t wpr = (H * 3) >> 5;
+                    dequant_rtr_to_bf16_kernel<3><<<(cm + 31) / 32, 256, 0, stream>>>(
+                        (const uint32_t*)b.lin.d_codes + (int64_t)r0 * wpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                } else if (b.lin.fmt == FMT_RTR4) {
+                    int64_t wpr = (H * 4) >> 5;
+                    dequant_rtr_to_bf16_kernel<4><<<(cm + 31) / 32, 256, 0, stream>>>(
+                        (const uint32_t*)b.lin.d_codes + (int64_t)r0 * wpr, b.lin.d_scales + r0, b.lin.d_lut, d_w_dequant, cm, H);
+                }
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    cm, T, H, &alpha,
+                    w_ptr, CUDA_R_16BF, H,
+                    x_bf16, CUDA_R_16BF, H,
+                    &beta, d_tile, CUDA_R_32F, cm,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                qwen4_logits_tile_topk32_update_sm120_kernel<<<T, 256, 0, stream>>>(
+                    d_tile, b.d_rows + r0, cm, d_top32_v, d_top32_i);
+            }
+        }
+    }
+
     // Wave 14A + 15A + 16B: L2-hot Tiled BF16 Tensor-Core LM Head -> d_logits_out[T, VOCAB] (for sampled verify/draft)
     void run_lm_head_scatter_tc(const __nv_bfloat16* d_h_src, float* d_logits_out, int* d_out_tok_dst, int T) {
         unsigned long long* d_best_kv = reinterpret_cast<unsigned long long*>(d_arg_v);
@@ -1720,7 +1926,7 @@ public:
         }
     }
 
-    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false, bool need_logits = false) {
+    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false, int need_logits = 0) {
         enum ProfCat { PC_HC=0, PC_GDN, PC_FA, PC_SH, PC_RTR, PC_MSORT, PC_MGU, PC_MMID, PC_MDN, PC_MPOST, PC_LM, PC_N };
         struct ProfSpan { int cat; cudaEvent_t e0, e1; };
         std::vector<ProfSpan> prof_spans;
@@ -2437,17 +2643,43 @@ public:
                                 }
                                 CUDA_CHECK(cudaStreamWaitEvent(stream, dq_ev[cur], 0));
                                 __nv_bfloat16* base = d_w_dequant + (size_t)cur * B4 * GU_STRIDE;
-                                for (size_t k = 0; k < B4 && g0 + k < nb_gu; ++k) {
-                                    const auto& be = big_exps[g0 + k];
-                                    CUBLAS_CHECK(cublasGemmEx(
-                                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                        2 * I_MOE, be.c, H,
-                                        &alpha,
-                                        base + k * GU_STRIDE, CUDA_R_16BF, H,
-                                        d_moe_x_bf16 + (size_t)be.st * H, CUDA_R_16BF, H,
-                                        &beta,
-                                        d_moe_y_f32 + (size_t)be.st * (2 * I_MOE), CUDA_R_32F, 2 * I_MOE,
-                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                static bool env_grouped_moe = !(std::getenv("ZAKO_GROUPED_MOE") && std::atoi(std::getenv("ZAKO_GROUPED_MOE")) == 0);
+                                if (env_grouped_moe) {
+                                    MoEGroupedGemmArgs gargs{};
+                                    int max_c = 0;
+                                    for (size_t k = 0; k < B4 && g0 + k < nb_gu; ++k) {
+                                        const auto& be = big_exps[g0 + k];
+                                        gargs.st[k] = be.st;
+                                        gargs.c[k] = be.c;
+                                        if (be.c > max_c) max_c = be.c;
+                                        gargs.n_exps = (int)(k + 1);
+                                    }
+                                    int bn = (max_c <= 32) ? 32 : 64;
+                                    gargs.tile_off[0] = 0;
+                                    for (int k = 0; k < gargs.n_exps; ++k) {
+                                        gargs.tile_off[k + 1] = gargs.tile_off[k] + (gargs.c[k] + bn - 1) / bn;
+                                    }
+                                    gargs.total_n_tiles = gargs.tile_off[gargs.n_exps];
+                                    if (bn == 32) {
+                                        lamq_moe_grouped_bf16_gemm_sm120_kernel<2 * I_MOE, H, 64, 32, 3><<<dim3((2 * I_MOE) / 64, gargs.total_n_tiles), 128, 0, stream>>>(
+                                            base, GU_STRIDE, d_moe_x_bf16, d_moe_y_f32, gargs);
+                                    } else {
+                                        lamq_moe_grouped_bf16_gemm_sm120_kernel<2 * I_MOE, H, 64, 64, 3><<<dim3((2 * I_MOE) / 64, gargs.total_n_tiles), 128, 0, stream>>>(
+                                            base, GU_STRIDE, d_moe_x_bf16, d_moe_y_f32, gargs);
+                                    }
+                                } else {
+                                    for (size_t k = 0; k < B4 && g0 + k < nb_gu; ++k) {
+                                        const auto& be = big_exps[g0 + k];
+                                        CUBLAS_CHECK(cublasGemmEx(
+                                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                            2 * I_MOE, be.c, H,
+                                            &alpha,
+                                            base + k * GU_STRIDE, CUDA_R_16BF, H,
+                                            d_moe_x_bf16 + (size_t)be.st * H, CUDA_R_16BF, H,
+                                            &beta,
+                                            d_moe_y_f32 + (size_t)be.st * (2 * I_MOE), CUDA_R_32F, 2 * I_MOE,
+                                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    }
                                 }
                                 CUDA_CHECK(cudaEventRecord(gm_ev[cur], stream));
                             }
@@ -2505,17 +2737,43 @@ public:
                                 }
                                 CUDA_CHECK(cudaStreamWaitEvent(stream, dq_ev[cur], 0));
                                 __nv_bfloat16* base = d_w_dequant + (size_t)cur * B8D * DN_STRIDE;
-                                for (size_t k = 0; k < B8D && g0 + k < nb_dn; ++k) {
-                                    const auto& be = big_exps[g0 + k];
-                                    CUBLAS_CHECK(cublasGemmEx(
-                                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                        H, be.c, I_MOE,
-                                        &alpha,
-                                        base + k * DN_STRIDE, CUDA_R_16BF, I_MOE,
-                                        d_moe_x_bf16 + (size_t)be.st * I_MOE, CUDA_R_16BF, I_MOE,
-                                        &beta,
-                                        d_moe_y_f32 + (size_t)be.st * H, CUDA_R_32F, H,
-                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                static bool env_grouped_moe_dn = !(std::getenv("ZAKO_GROUPED_MOE") && std::atoi(std::getenv("ZAKO_GROUPED_MOE")) == 0);
+                                if (env_grouped_moe_dn) {
+                                    MoEGroupedGemmArgs gargs{};
+                                    int max_c = 0;
+                                    for (size_t k = 0; k < B8D && g0 + k < nb_dn; ++k) {
+                                        const auto& be = big_exps[g0 + k];
+                                        gargs.st[k] = be.st;
+                                        gargs.c[k] = be.c;
+                                        if (be.c > max_c) max_c = be.c;
+                                        gargs.n_exps = (int)(k + 1);
+                                    }
+                                    int bn = (max_c <= 32) ? 32 : 64;
+                                    gargs.tile_off[0] = 0;
+                                    for (int k = 0; k < gargs.n_exps; ++k) {
+                                        gargs.tile_off[k + 1] = gargs.tile_off[k] + (gargs.c[k] + bn - 1) / bn;
+                                    }
+                                    gargs.total_n_tiles = gargs.tile_off[gargs.n_exps];
+                                    if (bn == 32) {
+                                        lamq_moe_grouped_bf16_gemm_sm120_kernel<H, I_MOE, 128, 32, 2><<<dim3(H / 128, gargs.total_n_tiles), 256, 0, stream>>>(
+                                            base, DN_STRIDE, d_moe_x_bf16, d_moe_y_f32, gargs);
+                                    } else {
+                                        lamq_moe_grouped_bf16_gemm_sm120_kernel<H, I_MOE, 128, 64, 2><<<dim3(H / 128, gargs.total_n_tiles), 256, 0, stream>>>(
+                                            base, DN_STRIDE, d_moe_x_bf16, d_moe_y_f32, gargs);
+                                    }
+                                } else {
+                                    for (size_t k = 0; k < B8D && g0 + k < nb_dn; ++k) {
+                                        const auto& be = big_exps[g0 + k];
+                                        CUBLAS_CHECK(cublasGemmEx(
+                                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                            H, be.c, I_MOE,
+                                            &alpha,
+                                            base + k * DN_STRIDE, CUDA_R_16BF, I_MOE,
+                                            d_moe_x_bf16 + (size_t)be.st * I_MOE, CUDA_R_16BF, I_MOE,
+                                            &beta,
+                                            d_moe_y_f32 + (size_t)be.st * H, CUDA_R_32F, H,
+                                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    }
                                 }
                                 CUDA_CHECK(cudaEventRecord(gm_ev[cur], stream));
                             }
@@ -2606,10 +2864,12 @@ public:
             ps_cur = prof_begin(PC_LM);
             run_hc(final_mixer, d_h, d_h_in, nullptr, T);
             static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 4;
-            if (!need_logits && T >= lm_tc_min_t) {
+            if (need_logits == 0 && T >= lm_tc_min_t) {
                 run_lm_head_argmax_tc(d_h_in, d_out_tok, T);
+            } else if (need_logits == 2 && T >= lm_tc_min_t) {
+                run_lm_head_topk32_tc(d_h_in, d_scand_v, d_scand_i, T);
             } else if (T >= lm_tc_min_t) {
-                run_lm_head_scatter_tc(d_h_in, d_logits, d_out_tok, T);
+                run_lm_head_scatter_tc(d_h_in, d_logits, nullptr, T);
             } else {
                 run_lm_head_batched(d_h_in, d_logits, T);
                 qwen4_argmax_stage1_batched_kernel<<<dim3(256, T), 256, 0, stream>>>(d_logits, d_arg_v, d_arg_i, VOCAB);
@@ -3707,16 +3967,32 @@ public:
             CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)4 * H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)4 * H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)4 * 4, cudaMemcpyHostToDevice, stream));
-            run_body(4, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
+            run_body(4, 0, d_pos_t1, true, true, false, /*need_logits=*/1);
         });
         graph_ver_t8_logits = cap([&]() {
             CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)8 * H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)8 * H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)8 * 4, cudaMemcpyHostToDevice, stream));
-            run_body(8, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
+            run_body(8, 0, d_pos_t1, true, true, false, /*need_logits=*/1);
+        });
+        graph_ver_t4_topk32 = cap([&]() {
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)4 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)4 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)4 * 4, cudaMemcpyHostToDevice, stream));
+            run_body(4, 0, d_pos_t1, true, true, false, /*need_logits=*/2);
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, (size_t)4 * 32 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, (size_t)4 * 32 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        });
+        graph_ver_t8_topk32 = cap([&]() {
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)8 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)8 * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)8 * 4, cudaMemcpyHostToDevice, stream));
+            run_body(8, 0, d_pos_t1, true, true, false, /*need_logits=*/2);
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, (size_t)8 * 32 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, (size_t)8 * 32 * sizeof(int), cudaMemcpyDeviceToHost, stream));
         });
         spec_sample_graphs_ready = true;
-        fprintf(stderr, "[zako-lamq] Captured Sampled CUDA Graphs: T=4/8 logits verify (DFlash2 reuses fused Top-16 graph)\n");
+        fprintf(stderr, "[zako-lamq] Captured Sampled CUDA Graphs: T=4/8 Top-32 & logits verify (DFlash2 reuses fused Top-16 graph)\n");
     }
 
     // O(1) Generation-Stamped 4-Gram Hash Index (eliminates O(N) linear scan at 256K ctx + 32K output!)
@@ -3852,6 +4128,7 @@ public:
     ) {
         if (!spec_graphs_ready) capture_spec_graphs();
         if (!graph_ready) capture_decode_graph();
+        if (!sp.is_greedy_unpenalized() && !spec_sample_graphs_ready) capture_spec_sample_graphs();
         auto is_stop = [&](int t) {
             if (!stop_ids.empty()) {
                 for (int sid : stop_ids) if (t == sid) return true;
@@ -3929,8 +4206,9 @@ public:
                 if (cost_model.num_widths >= 4) cost_model.df_ms[3] = cost_model.df_ms[1] * 1.42f;
             }
             if (need_sample) {
-                cost_model.ar_hysteresis = 1.03f;
-                cost_model.ar_probe_interval = 16;
+                // Wave 17: calibrated for fused Top-32 verify graph (~24-25ms) so sampled DFlash2 does not prematurely abort to AR.
+                cost_model.ar_hysteresis = 0.96f;
+                cost_model.ar_probe_interval = 6;
             } else {
                 // Wave 14A: calibrated for faster T=8 verify + emb/PLE overlap so greedy does not prematurely abort to AR.
                 cost_model.ar_hysteresis = 0.98f;
@@ -4278,26 +4556,32 @@ public:
             // 3. CUDA-Graphed Batched Verify (greedy skips d_logits scatter; sampled uses need_logits=true)
             auto tv0 = std::chrono::steady_clock::now();
             static bool prof_ver_env = (std::getenv("ZAKO_PROF_VER") != nullptr);
+            const bool gpu_topk32_ver = (need_sample && !sp.has_penalties() && sp.top_k > 0 && sp.top_k <= 32 &&
+                                         spec_sample_graphs_ready && (T == 4 || T == 8));
             if (need_sample) {
-                if (spec_sample_graphs_ready && (T == 4 || T == 8)) {
-                    CUDA_CHECK(cudaGraphLaunch((T == 4) ? graph_ver_t4_logits : graph_ver_t8_logits, stream));
+                if (gpu_topk32_ver) {
+                    CUDA_CHECK(cudaGraphLaunch((T == 4) ? graph_ver_t4_topk32 : graph_ver_t8_topk32, stream));
                 } else {
-                    CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
-                    run_body(T, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
-                }
-                const bool gpu_fast_ver = (!sp.has_penalties() && filter_temp > 1e-6f);
-                if (gpu_fast_ver) {
-                    launch_filter_logits_gpu(T, filter_temp);
-                } else {
-                    CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    if (spec_sample_graphs_ready && (T == 4 || T == 8)) {
+                        CUDA_CHECK(cudaGraphLaunch((T == 4) ? graph_ver_t4_logits : graph_ver_t8_logits, stream));
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
+                        run_body(T, 0, d_pos_t1, true, true, false, /*need_logits=*/1);
+                    }
+                    const bool gpu_fast_ver = (!sp.has_penalties() && filter_temp > 1e-6f);
+                    if (gpu_fast_ver) {
+                        launch_filter_logits_gpu(T, filter_temp);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    }
                 }
             } else if (prof_ver_env && (T == 4 || T == 8 || T == 12 || T == 16 || T == 64 || T == 128)) {
                 CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)T * H * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
-                run_body(T, 0, d_pos_t1, true, true, true, /*need_logits=*/false);
+                run_body(T, 0, d_pos_t1, true, true, true, /*need_logits=*/0);
                 CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)T * 4, cudaMemcpyDeviceToHost, stream));
             } else {
                 cudaGraphExec_t vg = (T == 128) ? graph_ver_t128 : (T == 64) ? graph_ver_t64 : (T == 32) ? graph_ver_t32 : (T == 16) ? graph_ver_t16 : (T == 12) ? graph_ver_t12 : (T == 4) ? graph_ver_t4 : graph_ver_t8;
@@ -4321,7 +4605,8 @@ public:
                 const bool gpu_fast_ver = (!sp.has_penalties() && filter_temp > 1e-6f);
                 bool rejected = false;
                 for (int t = 0; t < T - 1; ++t) {
-                    if (gpu_fast_ver) build_dist_from_gpu_row(t, sp, token_counts, p_dist, in_think);
+                    if (gpu_topk32_ver) build_target_dist_from_cands(h_scand_v_pin + (size_t)t * 32, h_scand_i_pin + (size_t)t * 32, 32, sp, p_dist, in_think);
+                    else if (gpu_fast_ver) build_dist_from_gpu_row(t, sp, token_counts, p_dist, in_think);
                     else build_target_dist(h_logits_spec_pin + (size_t)t * VOCAB, sp, token_counts, p_dist, in_think);
                     int x = (int)draft[t + 1];
                     double px = lookup_prob(p_dist, x);
@@ -4356,7 +4641,8 @@ public:
                     }
                 }
                 if (!rejected) {
-                    if (gpu_fast_ver) build_dist_from_gpu_row(T - 1, sp, token_counts, p_dist, in_think);
+                    if (gpu_topk32_ver) build_target_dist_from_cands(h_scand_v_pin + (size_t)(T - 1) * 32, h_scand_i_pin + (size_t)(T - 1) * 32, 32, sp, p_dist, in_think);
+                    else if (gpu_fast_ver) build_dist_from_gpu_row(T - 1, sp, token_counts, p_dist, in_think);
                     else build_target_dist(h_logits_spec_pin + (size_t)(T - 1) * VOCAB, sp, token_counts, p_dist, in_think);
                     next_tok = sample_from_dist(p_dist, rng);
                     token_counts[next_tok]++;
