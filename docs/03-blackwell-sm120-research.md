@@ -214,3 +214,30 @@ Wave 16F delivers a clean sweep across every prefill and decode benchmark on top
 | Decode `HYBRID` (4-task coding mean, 4/4 pass) | 145.53 tok/s | **150.50 tok/s** | **+3.42%** |
 
 - **Hardware Caps Verified**: Peak VRAM `11,064.4 MiB` (`11,058.4 MiB` in `test-gpu`, cap `<= 11,412 MiB`, `0.0 MiB` delta vs `84ee913`), Peak RSS `6,530.8 MiB` coding / `7,075.8 MiB` (`6.91 GiB`) 16K prefill (cap `<= 10,000 MiB`), `12` threads, `4/4 test-gpu` PASS (`0-DIFF`).
+
+### Wave 16G (`sm_120a`): Priority Bugfixes, 2-Row-Parallel `N_DIM=512` Batch Dequant, `need_hi` Dense `T=1` GEMV & 2D `TILE_T=4` GDN Conv1D Verify
+
+Wave 16G lands 3 priority correctness fixes alongside 3 spill-free `sm_120a` optimizations on top of `cf144dd`, delivering a strict zero-regression sweep across every prefill and decode benchmark (`4/4 test-gpu` PASS, `0-DIFF` parity, `STACK:0 LOCAL:0` on all modified kernels):
+
+- **Priority Bugfixes Landed**:
+  1. **HIGH — Fused `do_inj` Qwen4 Sigmoid (`lamq_fast_dense_sm120.cuh`)**: Fixed `qwen4_moe_fwht2048_reduce_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel` to round `sum` to BF16 (`float ir = __bfloat162float(__float2bfloat16(sum));`) and compute Qwen4's `2.0f / (1.0f + expf(-(ir * 0.25f)))` instead of `1.0f / (1.0f + expf(-sum))`. Audited all other `do_inj` / `inj_out` epilogues in `lamq_fast_dense_sm120.cuh` (lines 789, 902, 1051, 1127, 1326, 1816, 1926, 2669) — all already matched Qwen4's exact formula.
+  2. **LOW — Stale Expert-Count Residency Reset (`zako_lamq.cu`)**: Reset `exp_counts_pin_primed = false;` alongside `cudaMemsetAsync(d_exp_counts, 0, ...)` inside `prefill()` so prefix-cache hits never read stale expert counts during residency rebalancing.
+  3. **LOW — Buffered `CANCEL\n` Detection (`zako_lamq.cu`)**: Guarded `check_stdin_cancel` with `std::cin.rdbuf()->in_avail() > 0 || (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))` so `CANCEL\n` already buffered inside `std::cin` is never missed.
+- **Optimizations Landed**:
+  1. **2-Row-Parallel `uint4` Loads & Halved SMEM in `dequant_rtr_expert_bf16_batch_kernel<512>` (`lamq_moe_ptr_sm120.cuh`)**: Specialized `if constexpr (N_DIM == 512)` while preserving `32` rows/block (`64` blocks/expert), shrinking `s_row` SMEM (`SHARED: 25728 -> 21760 B`, `REG:40 STACK:0 LOCAL:0`) and loading 2 rows concurrently per warp (`sub = lane >> 4`, `l16 = lane & 15`, 2 `__syncwarp()` per 4 rows instead of 6), cutting `T=3968` prefill `dn` by `-4.15%` (`221.21 -> 212.02 ms`).
+  2. **Loop-Invariant Bit-Packing + `need_hi` + `__ldg` on `lamq_rtr_gemv_fast_kernel` (`lamq_fast_dense_sm120.cuh`)**: Hoisted `bp0`/`wi0`/`off0`/`need_hi = (off0 > 20u)`/`wi_step = KBITS` and switched `lut4`/`x4`/`src4`/`nsrc4`/`scales` to `__ldg` (`REG:39–40 STACK:0 LOCAL:0`).
+  3. **2D `TILE_T=4` Parallel `qwen4_gdn_conv1d_verify_sm120_kernel` (`qwen4_ops_sm120.cuh`, `zako_lamq.cu`)**: Upgraded launch grid from `(CH+255)/256` to `dim3((CH+255)/256, (T+3)/4)` (64 blocks at `T=8`, 128 blocks at `T=16`) with a single 8-byte `uint2` `__ldg` weight load (`REG:37 -> 29 STACK:0 LOCAL:0`).
+- **Rejected & Reverted**:
+  - `need_hi` single-word branch on `lamq_rtr_gemm_t_sm120_kernel` (`lamq_dflash2_sm120.cuh`): Introduced warp divergence in the high-register `MAX_T=8/16` inner loop and regressed `HYBRID` 4-task coding (`149.53 -> 147.28 tok/s`); reverted cleanly.
+  - 4-token tile-max softmax in `df_attn_sm120_kernel` (`lamq_dflash2_sm120.cuh`): Raised registers (`REG:40 -> 48`), added `0.02 ms` to draft time (`1.47 -> 1.49 ms`), and introduced a 1-ULP acceptance shift; reverted cleanly.
+
+| Benchmark (`OMP_NUM_THREADS=12`, `--vram-target-mib 11000`) | `cf144dd` (Wave 16F) | Wave 16G | Delta |
+|---|---:|---:|---:|
+| Prefill 1K (`+DFlash2`, `max-seq 16384`, diverse) | 587.57 tok/s | **597.47 tok/s** | **+1.68%** |
+| Prefill 4K (`+DFlash2`, `max-seq 16384`, diverse) | 1,003.65 tok/s | **1,025.33 tok/s** | **+2.16%** |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`, diverse / homo) | 1,691.49 / 1,473.17 tok/s | **1,709.90 / 1,492.03 tok/s** | **+1.09% / +1.28%** |
+| Prefill 16K (no DFlash2, `T=4096`, diverse / homo) | 2,883.82 / 2,842.69 tok/s | **2,916.55 / 2,868.24 tok/s** | **+1.13% / +0.90%** |
+| Decode `NOSPEC` (4-task coding mean, 4/4 pass) | 84.68 tok/s | **84.86 tok/s** | **+0.21%** |
+| Decode `HYBRID` (4-task coding mean, 4/4 pass) | 149.53 tok/s | **153.46 tok/s** | **+2.63%** |
+
+- **Hardware Caps Verified**: Peak VRAM `11,064.4 MiB` (`11,058.4 MiB` in `test-gpu`, cap `<= 11,412 MiB`, `0.0 MiB` delta vs `cf144dd`), Peak RSS `6,543.9 MiB` coding / `7,056.3 MiB` (`6.89 GiB`) 16K prefill (cap `<= 10,000 MiB`), `12` threads, `4/4 test-gpu` PASS (`0-DIFF`).

@@ -1859,7 +1859,7 @@ public:
                         CUDA_CHECK(cudaEventRecord(ev2, stream2));
 
                         run_dense_bf16out(L.gdn_qkv, d_h_in, d_ver_gdn_qkv[gi], T);
-                        qwen4_gdn_conv1d_verify_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                        qwen4_gdn_conv1d_verify_sm120_kernel<<<dim3((CH + 255) / 256, (T + 3) / 4), 256, 0, stream>>>(
                             cache.gdn_conv[li], d_ver_gdn_qkv[gi], L.d_conv_w, d_ver_gdn_conv[gi], T, CH);
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
                     } else {
@@ -1867,7 +1867,7 @@ public:
                         run_dense_bf16out(L.gdn_z, d_h_in, d_bf16_c, T);
                         run_bf16_linear(L.d_in_proj_a, d_h_in, d_va, 32, H, T);
                         run_bf16_linear(L.d_in_proj_b, d_h_in, d_vb, 32, H, T);
-                        qwen4_gdn_conv1d_verify_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                        qwen4_gdn_conv1d_verify_sm120_kernel<<<dim3((CH + 255) / 256, (T + 3) / 4), 256, 0, stream>>>(
                             cache.gdn_conv[li], d_ver_gdn_qkv[gi], L.d_conv_w, d_ver_gdn_conv[gi], T, CH);
                     }
                     qwen4_gdn_recurrence_reg_verify_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
@@ -3369,6 +3369,7 @@ public:
             dflash.reset(stream);
         }
         CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
+        exp_counts_pin_primed = false;
 
         bool want_snapshot = prefix_cache_enabled && prefix_cache_fits(total - 1) && (!cache_hit || (total - 1 - prefix_cache.prefix_len) >= 2048);
         int snap_boundary = want_snapshot
@@ -4928,7 +4929,7 @@ int main(int argc, char** argv) {
                 pfd.fd = STDIN_FILENO;
                 pfd.events = POLLIN;
                 pfd.revents = 0;
-                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                if (std::cin.rdbuf()->in_avail() > 0 || (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))) {
                     int ch = std::cin.peek();
                     if (ch == 'C') {
                         std::string cline;

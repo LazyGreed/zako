@@ -1198,7 +1198,8 @@ __global__ void dequant_rtr_expert_bf16_batch_kernel(
     __nv_bfloat16* w_out = w_out_base + (size_t)bi * stride_elems;
 
     __shared__ float s_lut[4096];
-    __shared__ uint32_t s_row[8][260]; // +4 sentinel/alignment words for branchless hi load
+    constexpr int S_ROW_W = (N_DIM == 512) ? 136 : 260;
+    __shared__ uint32_t s_row[8][S_ROW_W]; // N_DIM==512: 2x68 double-row slots (4.35KB); else 260 (8.32KB)
 
     const float* lut = (kbits == 3) ? lut_rtr3 : lut_rtr4;
     const float4* lut4 = reinterpret_cast<const float4*>(lut);
@@ -1214,6 +1215,98 @@ __global__ void dequant_rtr_expert_bf16_batch_kernel(
 
     int wpr = (N_DIM * kbits + 31) >> 5;
     int wpr4 = wpr >> 2; // <= 64 for N_DIM <= 2048 -> at most 2 uint4/lane
+
+    if constexpr (N_DIM == 512) {
+        // Wave 16G: 2-row-parallel uint4 load (sub=lane>>4, l16=lane&15 -> 75%-100% warp load utilization, 2 syncwarps/4 rows, 4.35KB s_row!)
+        int sub = lane >> 4; // 0 or 1
+        int l16 = lane & 15; // 0..15
+        uint32_t* slot0 = s_row[warp];
+        uint32_t* slot1 = s_row[warp] + 68;
+        uint32_t* my_slot = sub ? slot1 : slot0;
+        if (l16 == 0) my_slot[wpr] = 0u;
+        {
+            int r_load = row0 + sub;
+            if (r_load < M && l16 < wpr4) {
+                const uint4* src4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)r_load * wpr);
+                reinterpret_cast<uint4*>(my_slot)[l16] = __ldg(&src4[l16]);
+            }
+            __syncwarp();
+        }
+        constexpr int N8 = 64;
+        const uint32_t bp_lo0 = (uint32_t)(512 - 8 - (lane << 3)) * (uint32_t)kbits;
+        const uint32_t wi0 = bp_lo0 >> 5;
+        const uint32_t off0 = bp_lo0 & 31u;
+
+        #pragma unroll
+        for (int r = 0; r < 4; r += 2) {
+            uint4 nxt = {0, 0, 0, 0};
+            bool has_next = (r + 2 < 4) && (row0 + r + 2 < M);
+            if (has_next) {
+                int nr_load = row0 + r + 2 + sub;
+                if (nr_load < M && l16 < wpr4) {
+                    const uint4* nsrc4 = reinterpret_cast<const uint4*>(e_codes + (int64_t)nr_load * wpr);
+                    nxt = __ldg(&nsrc4[l16]);
+                }
+            }
+            #pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                int row = row0 + r + b;
+                if (row >= M) break;
+                const uint32_t* my_row = b ? slot1 : slot0;
+                float sc = __half2float(__ldg(&e_scales[row]));
+                uint4* dst4 = reinterpret_cast<uint4*>(w_out + (int64_t)row * 512);
+                uint32_t wi = wi0;
+                if (kbits == 3) {
+                    #pragma unroll 2
+                    for (int col8 = lane; col8 < N8; col8 += 32) {
+                        uint64_t win = (((uint64_t)my_row[wi + 1] << 32) | (uint64_t)my_row[wi]) >> off0;
+                        uint32_t st7 = (uint32_t)(win) & 0xFFFu;
+                        uint32_t st6 = (uint32_t)(win >> 3) & 0xFFFu;
+                        uint32_t st5 = (uint32_t)(win >> 6) & 0xFFFu;
+                        uint32_t st4 = (uint32_t)(win >> 9) & 0xFFFu;
+                        uint32_t st3 = (uint32_t)(win >> 12) & 0xFFFu;
+                        uint32_t st2 = (uint32_t)(win >> 15) & 0xFFFu;
+                        uint32_t st1 = (uint32_t)(win >> 18) & 0xFFFu;
+                        uint32_t st0 = (uint32_t)(win >> 21) & 0xFFFu;
+                        uint4 out4;
+                        out4.x = pack_bf16x2(s_lut[st0] * sc, s_lut[st1] * sc);
+                        out4.y = pack_bf16x2(s_lut[st2] * sc, s_lut[st3] * sc);
+                        out4.z = pack_bf16x2(s_lut[st4] * sc, s_lut[st5] * sc);
+                        out4.w = pack_bf16x2(s_lut[st6] * sc, s_lut[st7] * sc);
+                        dst4[col8] = out4;
+                        wi -= 24u;
+                    }
+                } else {
+                    #pragma unroll 2
+                    for (int col8 = lane; col8 < N8; col8 += 32) {
+                        uint64_t win = ((uint64_t)my_row[wi + 1] << 32) | (uint64_t)my_row[wi];
+                        uint32_t st7 = (uint32_t)(win) & 0xFFFu;
+                        uint32_t st6 = (uint32_t)(win >> 4) & 0xFFFu;
+                        uint32_t st5 = (uint32_t)(win >> 8) & 0xFFFu;
+                        uint32_t st4 = (uint32_t)(win >> 12) & 0xFFFu;
+                        uint32_t st3 = (uint32_t)(win >> 16) & 0xFFFu;
+                        uint32_t st2 = (uint32_t)(win >> 20) & 0xFFFu;
+                        uint32_t st1 = (uint32_t)(win >> 24) & 0xFFFu;
+                        uint32_t st0 = (uint32_t)(win >> 28) & 0xFFFu;
+                        uint4 out4;
+                        out4.x = pack_bf16x2(s_lut[st0] * sc, s_lut[st1] * sc);
+                        out4.y = pack_bf16x2(s_lut[st2] * sc, s_lut[st3] * sc);
+                        out4.z = pack_bf16x2(s_lut[st4] * sc, s_lut[st5] * sc);
+                        out4.w = pack_bf16x2(s_lut[st6] * sc, s_lut[st7] * sc);
+                        dst4[col8] = out4;
+                        wi -= 32u;
+                    }
+                }
+            }
+            if (has_next) {
+                __syncwarp();
+                if (l16 < wpr4) reinterpret_cast<uint4*>(my_slot)[l16] = nxt;
+                __syncwarp();
+            }
+        }
+        return;
+    }
+
     uint32_t* my_row = s_row[warp];
     uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
     if (lane == 0) my_row[wpr] = 0u;

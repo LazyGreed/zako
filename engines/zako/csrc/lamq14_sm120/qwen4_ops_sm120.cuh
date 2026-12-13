@@ -459,7 +459,8 @@ __global__ void qwen4_gdn_conv1d_prefill_2d_sm120_kernel(
     }
 }
 
-// Read-only GDN Conv1D for speculative verify (never mutates conv_state!)
+// Wave 16G: 2D-parallel Read-Only GDN Conv1D for speculative verify (TILE_T=4, single uint2 weight load, 0-DIFF!)
+// Grid: dim3((C + 255) / 256, (T + 3) / 4), Block: 256 -> 64 blocks at T=8, 128 blocks at T=16 (saturates all 70 SMs!)
 __global__ void qwen4_gdn_conv1d_verify_sm120_kernel(
     const __nv_bfloat16* __restrict__ conv_state, // [3, C] bf16 (READ-ONLY)
     const __nv_bfloat16* __restrict__ qkv,        // [T, C] bf16
@@ -467,20 +468,32 @@ __global__ void qwen4_gdn_conv1d_verify_sm120_kernel(
     __nv_bfloat16* __restrict__ conv_out,         // [T, C] bf16
     int T, int C
 ) {
+    constexpr int TILE_T = 4;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    float s0 = __bfloat162float(conv_state[0 * C + c]);
-    float s1 = __bfloat162float(conv_state[1 * C + c]);
-    float s2 = __bfloat162float(conv_state[2 * C + c]);
-    const __nv_bfloat16* wc = w + c * 4;
-    float w0 = __bfloat162float(wc[0]);
-    float w1 = __bfloat162float(wc[1]);
-    float w2 = __bfloat162float(wc[2]);
-    float w3 = __bfloat162float(wc[3]);
+    int t0 = blockIdx.y * TILE_T;
+    if (c >= C || t0 >= T) return;
+    int t_end = (t0 + TILE_T < T) ? (t0 + TILE_T) : T;
 
-    for (int t = 0; t < T; ++t) {
-        float x3 = __bfloat162float(qkv[(int64_t)t * C + c]);
-        float acc = s0 * w0 + s1 * w1 + s2 * w2 + x3 * w3;
+    uint2 w4 = __ldg(reinterpret_cast<const uint2*>(w + c * 4));
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w4);
+    float2 wf0 = __bfloat1622float2(w2[0]);
+    float2 wf1 = __bfloat1622float2(w2[1]);
+    float w0 = wf0.x, w1 = wf0.y, w2f = wf1.x, w3 = wf1.y;
+
+    float s0, s1, s2;
+    if (t0 == 0) {
+        s0 = __bfloat162float(__ldg(&conv_state[0 * C + c]));
+        s1 = __bfloat162float(__ldg(&conv_state[1 * C + c]));
+        s2 = __bfloat162float(__ldg(&conv_state[2 * C + c]));
+    } else {
+        s0 = (t0 >= 3) ? __bfloat162float(__ldg(&qkv[(int64_t)(t0 - 3) * C + c])) : __bfloat162float(__ldg(&conv_state[(t0) * C + c]));
+        s1 = (t0 >= 2) ? __bfloat162float(__ldg(&qkv[(int64_t)(t0 - 2) * C + c])) : __bfloat162float(__ldg(&conv_state[(t0 + 1) * C + c]));
+        s2 = __bfloat162float(__ldg(&qkv[(int64_t)(t0 - 1) * C + c]));
+    }
+
+    for (int t = t0; t < t_end; ++t) {
+        float x3 = __bfloat162float(__ldg(&qkv[(int64_t)t * C + c]));
+        float acc = s0 * w0 + s1 * w1 + s2 * w2f + x3 * w3;
         conv_out[(int64_t)t * C + c] = __float2bfloat16(silu_f32(acc));
         s0 = s1; s1 = s2; s2 = x3;
     }

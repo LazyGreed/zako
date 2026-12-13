@@ -251,14 +251,15 @@ __global__ void lamq_rtr_gemv_fast_kernel(
     __shared__ float s_x[2048];
     __shared__ uint32_t s_row[8][MAX_WPR + 4];
 
+    // Wave 16G: Loop-invariant RTR bit offset, word step, single-word fast path (off0 <= 20 skips ~70% of my_row[wi+1] LDS!) + __ldg
     const float4* lut4 = reinterpret_cast<const float4*>(lut);
     float4* slut4 = reinterpret_cast<float4*>(s_lut);
     #pragma unroll
-    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = lut4[i];
+    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = __ldg(&lut4[i]);
 
     const float4* x4 = reinterpret_cast<const float4*>(x_rot);
     float4* sx4 = reinterpret_cast<float4*>(s_x);
-    for (int i = threadIdx.x; i < (N >> 2); i += 256) sx4[i] = x4[i];
+    for (int i = threadIdx.x; i < (N >> 2); i += 256) sx4[i] = __ldg(&x4[i]);
     __syncthreads();
 
     int warp = threadIdx.x >> 5;
@@ -272,11 +273,17 @@ __global__ void lamq_rtr_gemv_fast_kernel(
     uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
     if (lane == 0) my_row[wpr] = 0u;
 
-    // Prologue: load row0 into smem via coalesced uint4 bursts
+    const uint32_t bp0 = (uint32_t)(N - 1 - lane) * (uint32_t)KBITS;
+    const uint32_t wi0 = bp0 >> 5;
+    const uint32_t off0 = bp0 & 31u;
+    const bool need_hi = (off0 > 20u);
+    constexpr uint32_t wi_step = (uint32_t)KBITS;
+
+    // Prologue: load row0 into smem via coalesced __ldg uint4 bursts
     {
         const uint4* src4 = reinterpret_cast<const uint4*>(codes + (int64_t)row0 * wpr);
-        if (lane < wpr4) my_row4[lane] = src4[lane];
-        if (lane + 32 < wpr4) my_row4[lane + 32] = src4[lane + 32];
+        if (lane < wpr4) my_row4[lane] = __ldg(&src4[lane]);
+        if (lane + 32 < wpr4) my_row4[lane + 32] = __ldg(&src4[lane + 32]);
         __syncwarp();
     }
 
@@ -289,22 +296,22 @@ __global__ void lamq_rtr_gemv_fast_kernel(
         bool has_next = (r + 1 < ROWS_PER_WARP) && (row + 1 < M);
         if (has_next) {
             const uint4* nsrc4 = reinterpret_cast<const uint4*>(codes + (int64_t)(row + 1) * wpr);
-            if (lane < wpr4) p0 = nsrc4[lane];
-            if (lane + 32 < wpr4) p1 = nsrc4[lane + 32];
+            if (lane < wpr4) p0 = __ldg(&nsrc4[lane]);
+            if (lane + 32 < wpr4) p1 = __ldg(&nsrc4[lane + 32]);
         }
 
         float acc = 0.0f;
+        uint32_t wi = wi0;
         #pragma unroll 8
         for (int col = lane; col < N; col += 32) {
-            uint32_t bp = (uint32_t)(N - 1 - col) * (uint32_t)KBITS;
-            uint32_t wi = bp >> 5;
-            uint32_t off = bp & 31u;
-            uint32_t st = __funnelshift_r(my_row[wi], my_row[wi + 1], off) & 0xFFFu;
+            uint32_t lo = my_row[wi];
+            uint32_t st = (need_hi ? __funnelshift_r(lo, my_row[wi + 1], off0) : (lo >> off0)) & 0xFFFu;
             acc = fmaf(s_lut[st], s_x[col], acc);
+            wi -= wi_step;
         }
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
-        if (lane == 0) store_out(y, d_rows ? d_rows[row] : row, acc * __half2float(scales[row]));
+        if (lane == 0) store_out(y, d_rows ? d_rows[row] : row, acc * __half2float(__ldg(&scales[row])));
         if (has_next) {
             __syncwarp();
             if (lane < wpr4) my_row4[lane] = p0;
@@ -3330,7 +3337,8 @@ __global__ void qwen4_moe_fwht2048_reduce_hc_combine_rmsnorm_fwht8192_bf16_batch
         float sum = 0.0f;
         #pragma unroll
         for (int w = 0; w < 16; ++w) sum += s_inj[tid][w];
-        inj_out[(int64_t)t * 4 + tid] = __float2bfloat16(1.0f / (1.0f + expf(-sum)));
+        float ir = __bfloat162float(__float2bfloat16(sum));
+        inj_out[(int64_t)t * 4 + tid] = __float2bfloat16(2.0f / (1.0f + expf(-(ir * 0.25f))));
     }
 
     #pragma unroll
