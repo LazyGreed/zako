@@ -55,9 +55,10 @@ static_assert(sizeof(s8tc_tile_q5_K) == 448, "s8tc_tile_q5_K size");
 struct alignas(16) s8tc_tile_q6_K {
     uint2    ql[32]; // 256 B: unsigned 0..15 nibbles
     uint32_t qh[32]; // 128 B: byte j holds [a0_j(0..1), a2_j(2..3), a1_j(4..5), a3_j(6..7)]
-    float2   sc[16]; // 128 B: exact FP32 (sc0, sc1) -> 512 B power-of-2 cache-aligned!
+    half     d[16];  //  32 B: exact block_q6_K::d per row
+    int8_t   sc[32]; //  32 B: exact block_q6_K::scales[2*sub8 + 0..1] (2 per row)
 };
-static_assert(sizeof(s8tc_tile_q6_K) == 512, "s8tc_tile_q6_K size");
+static_assert(sizeof(s8tc_tile_q6_K) == 448, "s8tc_tile_q6_K size");
 
 template<int GTYPE>
 __host__ __device__ constexpr size_t s8tc_tile_bytes() {
@@ -174,7 +175,29 @@ __global__ void __launch_bounds__(128) k_repack_to_s8tc(
                     | (((u1 >> 4) & 0x03030303u) << 4)
                     | (((u3 >> 4) & 0x03030303u) << 6);
         t->qh[lane] = qh;
-        if (gth == 0) { t->sc[gid] = make_float2(dw0, dm0); t->sc[gid + 8] = make_float2(dw1, dm1); }
+        if (gth == 0) {
+            int kbx = blk >> 3, sub8 = blk & 7;
+            if (rp0) {
+                const block_q6_K* b0 = reinterpret_cast<const block_q6_K*>(rp0) + kbx;
+                t->d[gid] = b0->d;
+                t->sc[2 * gid + 0] = b0->scales[2 * sub8 + 0];
+                t->sc[2 * gid + 1] = b0->scales[2 * sub8 + 1];
+            } else {
+                t->d[gid] = __float2half(0.0f);
+                t->sc[2 * gid + 0] = 0;
+                t->sc[2 * gid + 1] = 0;
+            }
+            if (rp1) {
+                const block_q6_K* b1 = reinterpret_cast<const block_q6_K*>(rp1) + kbx;
+                t->d[gid + 8] = b1->d;
+                t->sc[2 * (gid + 8) + 0] = b1->scales[2 * sub8 + 0];
+                t->sc[2 * (gid + 8) + 1] = b1->scales[2 * sub8 + 1];
+            } else {
+                t->d[gid + 8] = __float2half(0.0f);
+                t->sc[2 * (gid + 8) + 0] = 0;
+                t->sc[2 * (gid + 8) + 1] = 0;
+            }
+        }
     }
 }
 
@@ -263,32 +286,32 @@ __device__ __forceinline__ void unpack_s8tc_tile(
 ) {
     if constexpr (GTYPE == GGML_TYPE_Q8_0) {
         const auto* t = reinterpret_cast<const s8tc_tile_q8_0*>(tile_ptr);
-        uint4 q = t->q[lane];
+        uint4 q = __ldg(&t->q[lane]);
         a0 = q.x; a1 = q.y; a2 = q.z; a3 = q.w;
-        dw0 = __half2float(t->d[gid]); dw1 = __half2float(t->d[gid + 8]);
+        dw0 = __half2float(__ldg(&t->d[gid])); dw1 = __half2float(__ldg(&t->d[gid + 8]));
         dm0 = dm1 = 0.0f;
     } else if constexpr (GTYPE == GGML_TYPE_Q4_0) {
         const auto* t = reinterpret_cast<const s8tc_tile_q4_0*>(tile_ptr);
-        uint2 q = t->q[lane];
+        uint2 q = __ldg(&t->q[lane]);
         a0 = (q.x >> 0) & 0x0F0F0F0Fu; a2 = (q.x >> 4) & 0x0F0F0F0Fu;
         a1 = (q.y >> 0) & 0x0F0F0F0Fu; a3 = (q.y >> 4) & 0x0F0F0F0Fu;
-        dw0 = __half2float(t->d[gid]); dw1 = __half2float(t->d[gid + 8]);
+        dw0 = __half2float(__ldg(&t->d[gid])); dw1 = __half2float(__ldg(&t->d[gid + 8]));
         dm0 = 8.0f * dw0; dm1 = 8.0f * dw1;
     } else if constexpr (GTYPE == GGML_TYPE_IQ4_XS) {
         const auto* t = reinterpret_cast<const s8tc_tile_iq4_xs*>(tile_ptr);
-        uint2 q = t->q[lane];
+        uint2 q = __ldg(&t->q[lane]);
         int2 v0 = get_int_from_table_16((int)q.x);
         int2 v1 = get_int_from_table_16((int)q.y);
         a0 = (uint32_t)v0.x; a2 = (uint32_t)v0.y;
         a1 = (uint32_t)v1.x; a3 = (uint32_t)v1.y;
-        dw0 = t->d[gid]; dw1 = t->d[gid + 8];
+        dw0 = __ldg(&t->d[gid]); dw1 = __ldg(&t->d[gid + 8]);
         dm0 = dm1 = 0.0f;
     } else if constexpr (GTYPE == GGML_TYPE_Q4_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q4_K*>(tile_ptr);
-        uint2 q = t->q[lane];
+        uint2 q = __ldg(&t->q[lane]);
         a0 = (q.x >> 0) & 0x0F0F0F0Fu; a2 = (q.x >> 4) & 0x0F0F0F0Fu;
         a1 = (q.y >> 0) & 0x0F0F0F0Fu; a3 = (q.y >> 4) & 0x0F0F0F0Fu;
-        float2 f0 = t->dm[gid], f1 = t->dm[gid + 8];
+        float2 f0 = __ldg(&t->dm[gid]), f1 = __ldg(&t->dm[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     } else if constexpr (GTYPE == GGML_TYPE_Q5_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q5_K*>(tile_ptr);
@@ -309,8 +332,14 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         a2 = (uint32_t)__vsub4((int)(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u)), 0x20202020);
         a1 = (uint32_t)__vsub4((int)(((ql.y >> 0) & 0x0F0F0F0Fu) | ((qh >> 0) & 0x30303030u)), 0x20202020);
         a3 = (uint32_t)__vsub4((int)(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u)), 0x20202020);
-        float2 f0 = __ldg(&t->sc[gid]), f1 = __ldg(&t->sc[gid + 8]);
-        dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
+        float df0 = __half2float(__ldg(&t->d[gid]));
+        float df1 = __half2float(__ldg(&t->d[gid + 8]));
+        int16_t sc0 = __ldg(reinterpret_cast<const int16_t*>(t->sc) + gid);
+        int16_t sc1 = __ldg(reinterpret_cast<const int16_t*>(t->sc) + gid + 8);
+        dw0 = df0 * (float)(int8_t)(sc0 & 0xFF);
+        dm0 = df0 * (float)(int8_t)(sc0 >> 8);
+        dw1 = df1 * (float)(int8_t)(sc1 & 0xFF);
+        dm1 = df1 * (float)(int8_t)(sc1 >> 8);
     }
 }
 
@@ -508,7 +537,292 @@ __device__ __forceinline__ void mma_packed_tile_step(
     }
 }
 
-// 4 warps = 64 rows/block (best for K == 256 -> hc_up 4.75x faster! Grid.y supports arbitrary B = 1..128!)
+// Branch-free, 100% bit-exact B=1 Tensor Core MMA tile step on s8tc_packed tiles!
+// Uses dedicated Blackwell sm_121a MMA pipe in parallel with unpack ALU, zero active_B branches,
+// and only 2 accumulators (gth == 0 holds the sole B=1 column).
+template<int GTYPE>
+__device__ __forceinline__ void mma_packed_tile_step_b1(
+    const void* __restrict__ tile_ptr,
+    const block_q8_1* __restrict__ X_q8, int blk,
+    int lane, int gid, int gth,
+    float& acc0, float& acc2
+) {
+    uint32_t a0, a1, a2, a3;
+    float dw0, dm0, dw1, dm1;
+    unpack_s8tc_tile<GTYPE>(tile_ptr, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+
+    const block_q8_1* bx = X_q8 + blk;
+    uint32_t b0 = 0u, b1 = 0u;
+    if (gid == 0) {
+        b0 = (uint32_t)__ldg(reinterpret_cast<const int*>(bx->qs) + gth);
+        b1 = (uint32_t)__ldg(reinterpret_cast<const int*>(bx->qs) + gth + 4);
+    }
+    float2 ds0 = (gth == 0) ? __half22float2(__ldg(&bx->ds)) : make_float2(0.0f, 0.0f);
+
+    if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, 0u, 0u, b0, 0u);
+        int h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+        mma_m16n8k32_s8(h0, h1, h2, h3, 0u, 0u, a2, a3, 0u, b1);
+        if (gth == 0) {
+            acc0 += ds0.x * (dw0 * (float)s0 + dm0 * (float)h0);
+            acc2 += ds0.x * (dw1 * (float)s2 + dm1 * (float)h2);
+        }
+    } else {
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, a2, a3, b0, b1);
+        if (gth == 0) {
+            if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_Q4_K || GTYPE == GGML_TYPE_Q5_K) {
+                acc0 += dw0 * ds0.x * (float)s0 - dm0 * ds0.y;
+                acc2 += dw1 * ds0.x * (float)s2 - dm1 * ds0.y;
+            } else {
+                acc0 += dw0 * ds0.x * (float)s0;
+                acc2 += dw1 * ds0.x * (float)s2;
+            }
+        }
+    }
+}
+
+template<int GTYPE, bool OUT_F32 = false>
+__global__ void __launch_bounds__(128) k_s8tc_packed_64r_b1(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    void* __restrict__ Y,
+    int N, int K
+) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int tile_idx = blockIdx.x * 4 + wid;
+    int row0 = tile_idx * 16;
+    if (row0 >= N) return;
+    int n_blks = K >> 5;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+    float acc0 = 0.0f, acc2 = 0.0f;
+    for (int blk = 0; blk < n_blks; ++blk) {
+        mma_packed_tile_step_b1<GTYPE>(tp + (size_t)blk * TB, X_q8, blk, lane, gid, gth, acc0, acc2);
+    }
+    if (gth == 0) {
+        int r0 = row0 + gid, r1 = r0 + 8;
+        if constexpr (OUT_F32) {
+            float* yf = reinterpret_cast<float*>(Y);
+            if (r0 < N) yf[r0] = acc0;
+            if (r1 < N) yf[r1] = acc2;
+        } else {
+            __nv_bfloat16* yb = reinterpret_cast<__nv_bfloat16*>(Y);
+            if (r0 < N) yb[r0] = __float2bfloat16(acc0);
+            if (r1 < N) yb[r1] = __float2bfloat16(acc2);
+        }
+    }
+}
+
+template<int GTYPE, bool OUT_F32 = false>
+__global__ void __launch_bounds__(128) k_s8tc_packed_16r_sk4_b1(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    void* __restrict__ Y,
+    int N, int K
+) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int tile_idx = blockIdx.x;
+    int row0 = tile_idx * 16;
+    if (row0 >= N) return;
+    int n_blks = K >> 5;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+    float acc0 = 0.0f, acc2 = 0.0f;
+    for (int blk = wid; blk < n_blks; blk += 4) {
+        mma_packed_tile_step_b1<GTYPE>(tp + (size_t)blk * TB, X_q8, blk, lane, gid, gth, acc0, acc2);
+    }
+    __shared__ float sm[4][16];
+    if (gth == 0) {
+        sm[wid][gid    ] = acc0;
+        sm[wid][gid + 8] = acc2;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        int lr = threadIdx.x;
+        int gr = row0 + lr;
+        if (gr < N) {
+            float s = (sm[0][lr] + sm[1][lr]) + (sm[2][lr] + sm[3][lr]);
+            if constexpr (OUT_F32) reinterpret_cast<float*>(Y)[gr] = s;
+            else                   reinterpret_cast<__nv_bfloat16*>(Y)[gr] = __float2bfloat16(s);
+        }
+    }
+}
+
+template<int GTYPE, bool OUT_F32 = false>
+__global__ void __launch_bounds__(256) k_s8tc_packed_16r_sk8_b1(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    void* __restrict__ Y,
+    int N, int K
+) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int tile_idx = blockIdx.x;
+    int row0 = tile_idx * 16;
+    if (row0 >= N) return;
+    int n_blks = K >> 5;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+    float acc0 = 0.0f, acc2 = 0.0f;
+    for (int blk = wid; blk < n_blks; blk += 8) {
+        mma_packed_tile_step_b1<GTYPE>(tp + (size_t)blk * TB, X_q8, blk, lane, gid, gth, acc0, acc2);
+    }
+    __shared__ float sm[8][16];
+    if (gth == 0) {
+        sm[wid][gid    ] = acc0;
+        sm[wid][gid + 8] = acc2;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        int lr = threadIdx.x;
+        int gr = row0 + lr;
+        if (gr < N) {
+            float s = ((sm[0][lr] + sm[1][lr]) + (sm[2][lr] + sm[3][lr]))
+                    + ((sm[4][lr] + sm[5][lr]) + (sm[6][lr] + sm[7][lr]));
+            if constexpr (OUT_F32) reinterpret_cast<float*>(Y)[gr] = s;
+            else                   reinterpret_cast<__nv_bfloat16*>(Y)[gr] = __float2bfloat16(s);
+        }
+    }
+}
+
+template<int GTYPE>
+__global__ void __launch_bounds__(128) k_lmhead_packed_argmax_b1(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    float* __restrict__ part_val,
+    int*   __restrict__ part_idx
+) {
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid  = lane >> 2;
+    int gth  = lane & 3;
+    constexpr int n_blks = HIDDEN_SIZE >> 5;
+    constexpr int n_tiles = (VOCAB_SIZE + 15) >> 4;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+
+    float best_v = -1e30f;
+    int   best_i = 0;
+
+    for (int tile_idx = blockIdx.x * 4 + wid; tile_idx < n_tiles; tile_idx += gridDim.x * 4) {
+        int row0 = tile_idx * 16;
+        const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+        float acc0 = 0.0f, acc2 = 0.0f;
+        for (int blk = 0; blk < n_blks; ++blk) {
+            mma_packed_tile_step_b1<GTYPE>(tp + (size_t)blk * TB, X_q8, blk, lane, gid, gth, acc0, acc2);
+        }
+        if (gth == 0) {
+            int r0 = row0 + gid, r1 = r0 + 8;
+            if (r0 < VOCAB_SIZE && acc0 > best_v) { best_v = acc0; best_i = r0; }
+            if (r1 < VOCAB_SIZE && acc2 > best_v) { best_v = acc2; best_i = r1; }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        int   oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sv[4];
+    __shared__ int   si[4];
+    if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0 && lane < 4) {
+        float v = sv[lane]; int idx = si[lane];
+        for (int off = 2; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFu, v, off);
+            int   oi = __shfl_xor_sync(0xFu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) { part_val[blockIdx.x] = v; part_idx[blockIdx.x] = idx; }
+    }
+}
+
+template<int GTYPE>
+__global__ void __launch_bounds__(256) k_s8tc_packed_16r_sk4x8_part_b1(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    float* __restrict__ part_out,
+    int N, int K
+) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int tile_idx = blockIdx.x;
+    int sp = blockIdx.y;
+    int row0 = tile_idx * 16;
+    if (row0 >= N) return;
+    int n_blks = K >> 5;
+    int blks_per_sp = n_blks >> 2;
+    int blk_start = sp * blks_per_sp;
+    int blk_end = blk_start + blks_per_sp;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+    float acc0 = 0.0f, acc2 = 0.0f;
+    for (int blk = blk_start + wid; blk < blk_end; blk += 8) {
+        mma_packed_tile_step_b1<GTYPE>(tp + (size_t)blk * TB, X_q8, blk, lane, gid, gth, acc0, acc2);
+    }
+    __shared__ float sm[8][16];
+    if (gth == 0) {
+        sm[wid][gid    ] = acc0;
+        sm[wid][gid + 8] = acc2;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        int lr = threadIdx.x;
+        int gr = row0 + lr;
+        if (gr < N) {
+            float s = ((sm[0][lr] + sm[1][lr]) + (sm[2][lr] + sm[3][lr]))
+                    + ((sm[4][lr] + sm[5][lr]) + (sm[6][lr] + sm[7][lr]));
+            part_out[(size_t)sp * N + gr] = s;
+        }
+    }
+}
+
+template<int GTYPE>
+__global__ void __launch_bounds__(128) k_s8tc_packed_dual_16r_sk4_b1(
+    const uint8_t* __restrict__ W0_tiles,
+    const uint8_t* __restrict__ W1_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    __nv_bfloat16* __restrict__ Y0,
+    __nv_bfloat16* __restrict__ Y1,
+    int N, int K
+) {
+    int n_tiles = (N + 15) >> 4;
+    int is_w1 = (blockIdx.x >= n_tiles);
+    int tile_idx = is_w1 ? (blockIdx.x - n_tiles) : blockIdx.x;
+    int row0 = tile_idx * 16;
+    if (row0 >= N) return;
+    const uint8_t* W_tiles = is_w1 ? W1_tiles : W0_tiles;
+    __nv_bfloat16* Y = is_w1 ? Y1 : Y0;
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int n_blks = K >> 5;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+    float acc0 = 0.0f, acc2 = 0.0f;
+    for (int blk = wid; blk < n_blks; blk += 4) {
+        mma_packed_tile_step_b1<GTYPE>(tp + (size_t)blk * TB, X_q8, blk, lane, gid, gth, acc0, acc2);
+    }
+    __shared__ float sm[4][16];
+    if (gth == 0) {
+        sm[wid][gid    ] = acc0;
+        sm[wid][gid + 8] = acc2;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        int lr = threadIdx.x;
+        int gr = row0 + lr;
+        if (gr < N) {
+            float s = (sm[0][lr] + sm[1][lr]) + (sm[2][lr] + sm[3][lr]);
+            Y[gr] = __float2bfloat16(s);
+        }
+    }
+}
+
 template<int GTYPE, int BT, bool OUT_F32 = false>
 __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     const uint8_t* __restrict__ W_tiles,
@@ -2240,12 +2554,12 @@ __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     for (int k = wid * 16; k < K; k += 64) {
         int c0 = k + gth * 2, c1 = c0 + 8;
-        uint32_t a0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c0) : 0u;
-        uint32_t a1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c0) : 0u;
-        uint32_t a2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c1) : 0u;
-        uint32_t a3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c1) : 0u;
-        uint32_t bx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + c0) : 0u;
-        uint32_t bx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + c1) : 0u;
+        uint32_t a0 = v0 ? __ldg(reinterpret_cast<const uint32_t*>(rp0 + c0)) : 0u;
+        uint32_t a1 = v1 ? __ldg(reinterpret_cast<const uint32_t*>(rp1 + c0)) : 0u;
+        uint32_t a2 = v0 ? __ldg(reinterpret_cast<const uint32_t*>(rp0 + c1)) : 0u;
+        uint32_t a3 = v1 ? __ldg(reinterpret_cast<const uint32_t*>(rp1 + c1)) : 0u;
+        uint32_t bx0 = xp ? __ldg(reinterpret_cast<const uint32_t*>(xp + c0)) : 0u;
+        uint32_t bx1 = xp ? __ldg(reinterpret_cast<const uint32_t*>(xp + c1)) : 0u;
         mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
     }
     __shared__ float sm[4][16][8];

@@ -371,6 +371,7 @@ struct Qwen4IQEngine {
     bool has_cvec   = false;
     float cvec_scale_mult = 1.0f;
     int df_vocab_limit = VOCAB_SIZE;
+    int gpu_sm_count = 0;
 
     // Weight storage slabs
     uint8_t* d_dense_slab   = nullptr;
@@ -788,6 +789,12 @@ struct Qwen4IQEngine {
                     else         k_bf16_mmv_1row_256<8, false><<<g, 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
                 }
                 return;
+            } else if (B == 1 && W.N <= 1024 && (W.K & 7) == 0) {
+                // At B=1 small-N (e.g. attn.idx_qk 640x2048), 4-row uint4 MMV launches 160 blocks vs 40 TC blocks!
+                dim3 g((W.N + 3) / 4, 1);
+                if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                else         k_bf16_mmv_batched<1, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                return;
             } else if ((W.K & 15) == 0) {
                 // Native BF16 Tensor Core GEMV (100% 0-diff across B=1..128!)
                 dim3 g((W.N + 15) / 16, (B + 7) / 8);
@@ -822,6 +829,24 @@ struct Qwen4IQEngine {
         // Wave 4.7: Coalesced 16x32 Tile-Major INT8-TC (guaranteed 0-diff across B=1, 8, 16, 32, 64, 128!)
         if (W.is_s8tc && X_q8 != nullptr && use_exact) {
             int n_tiles = (W.N + 15) >> 4;
+            if (B == 1) {
+                #define CALL_S8P_B1(GT) do { \
+                    if (W.K == 256) { \
+                        int g = (n_tiles + 3) / 4; \
+                        if (out_f32) k_s8tc_packed_64r_b1<GT, true>     <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        else         k_s8tc_packed_64r_b1<GT, false>    <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    } else if ((W.N <= 512 && W.K >= 4096) || (W.N <= 128 && W.K >= 1024)) { \
+                        if (out_f32) k_s8tc_packed_16r_sk8_b1<GT, true> <<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        else         k_s8tc_packed_16r_sk8_b1<GT, false><<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    } else { \
+                        if (out_f32) k_s8tc_packed_16r_sk4_b1<GT, true> <<<n_tiles, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        else         k_s8tc_packed_16r_sk4_b1<GT, false><<<n_tiles, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    } \
+                } while (0)
+                DISPATCH_S8TC_TYPE(W.gtype, CALL_S8P_B1);
+                #undef CALL_S8P_B1
+                return;
+            }
             auto launch_packed = [&](auto bt_tag) {
                 constexpr int BT = decltype(bt_tag)::value;
                 int gy = (B + BT * 8 - 1) / (BT * 8);
@@ -1093,6 +1118,7 @@ struct Qwen4IQEngine {
 
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        gpu_sm_count = prop.multiProcessorCount;
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         double total_gib = (double)total_b / (1024.0 * 1024.0 * 1024.0);
@@ -3263,16 +3289,22 @@ struct Qwen4IQEngine {
     void run_layer_hc_down_inj(const GMat& W, int B, bool exact_path, bool need_dense_q8) {
         if (exact_path && B <= std::max(max_verify_T, 64) && W.is_s8tc && (W.K & 127) == 0 && d_hc_part4 != nullptr) {
             int n_tiles = (W.N + 15) >> 4;
-            auto launch_sk4 = [&](auto bt_tag) {
-                constexpr int BT = decltype(bt_tag)::value;
-                int gz = (B + BT * 8 - 1) / (BT * 8);
-                #define CALL_HC_SK4(GT) k_s8tc_packed_16r_sk4x8_part<GT, BT><<<dim3(n_tiles, 4, gz), 256, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B)
-                DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_SK4);
-                #undef CALL_HC_SK4
-            };
-            if      (B <= 8)  launch_sk4(std::integral_constant<int, 1>{});
-            else if (B <= 16) launch_sk4(std::integral_constant<int, 2>{});
-            else              launch_sk4(std::integral_constant<int, 4>{});
+            if (B == 1) {
+                #define CALL_HC_SK4_B1(GT) k_s8tc_packed_16r_sk4x8_part_b1<GT><<<dim3(n_tiles, 4), 256, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K)
+                DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_SK4_B1);
+                #undef CALL_HC_SK4_B1
+            } else {
+                auto launch_sk4 = [&](auto bt_tag) {
+                    constexpr int BT = decltype(bt_tag)::value;
+                    int gz = (B + BT * 8 - 1) / (BT * 8);
+                    #define CALL_HC_SK4(GT) k_s8tc_packed_16r_sk4x8_part<GT, BT><<<dim3(n_tiles, 4, gz), 256, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B)
+                    DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_SK4);
+                    #undef CALL_HC_SK4
+                };
+                if      (B <= 8)  launch_sk4(std::integral_constant<int, 1>{});
+                else if (B <= 16) launch_sk4(std::integral_constant<int, 2>{});
+                else              launch_sk4(std::integral_constant<int, 4>{});
+            }
             k_hc_down_silu_q8_inj_sk4<<<B, 256, 0, stream>>>(d_hc_part4, d_hc_down, d_q8_256, d_inj_w, B);
         } else {
             matmul_iq(W, d_normed, need_dense_q8 ? d_q8_8192 : nullptr, d_hc_down_inj_f32, B, true, false, exact_path);
@@ -3350,8 +3382,47 @@ struct Qwen4IQEngine {
         } else {
             int qi = l >> 2;
             matmul_iq(lw.attn_q,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_q_raw, B, false, false, exact_path);
-            matmul_iq(lw.attn_k,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_k_raw, B, false, false, exact_path);
-            matmul_iq(lw.attn_v,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_v_raw, B, false, false, exact_path);
+            if (B <= 128 && lw.attn_k.is_s8tc && lw.attn_v.is_s8tc &&
+                lw.attn_k.gtype == lw.attn_v.gtype && lw.attn_k.N == lw.attn_v.N && lw.attn_k.K == lw.attn_v.K &&
+                need_dense_q8 && d_q8_2048 != nullptr) {
+                int kv_dual_g = ((lw.attn_k.N + 15) / 16) * 2;
+                if (B == 1) {
+                    #define CALL_KV_DUAL_B1(GT) k_s8tc_packed_dual_16r_sk4_b1<GT><<<kv_dual_g, 128, 0, stream>>>(lw.attn_k.ptr, lw.attn_v.ptr, d_q8_2048, d_k_raw, d_v_raw, lw.attn_k.N, lw.attn_k.K)
+                    switch (lw.attn_k.gtype) {
+                        case GGML_TYPE_Q8_0:   CALL_KV_DUAL_B1(GGML_TYPE_Q8_0); break;
+                        case GGML_TYPE_IQ4_XS: CALL_KV_DUAL_B1(GGML_TYPE_IQ4_XS); break;
+                        case GGML_TYPE_Q4_0:   CALL_KV_DUAL_B1(GGML_TYPE_Q4_0); break;
+                        case GGML_TYPE_Q4_K:   CALL_KV_DUAL_B1(GGML_TYPE_Q4_K); break;
+                        case GGML_TYPE_Q5_K:   CALL_KV_DUAL_B1(GGML_TYPE_Q5_K); break;
+                        case GGML_TYPE_Q6_K:   CALL_KV_DUAL_B1(GGML_TYPE_Q6_K); break;
+                        default:
+                            matmul_iq(lw.attn_k, d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path);
+                            matmul_iq(lw.attn_v, d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path);
+                            break;
+                    }
+                    #undef CALL_KV_DUAL_B1
+                } else {
+                    int gy = (B + 31) / 32;
+                    constexpr int BT = 4;
+                    #define CALL_KV_DUAL(GT) k_s8tc_packed_dual_16r_sk4<GT, BT><<<dim3(kv_dual_g, gy), 128, 0, stream>>>(lw.attn_k.ptr, lw.attn_v.ptr, d_q8_2048, d_k_raw, d_v_raw, lw.attn_k.N, lw.attn_k.K, B)
+                    switch (lw.attn_k.gtype) {
+                        case GGML_TYPE_Q8_0:   CALL_KV_DUAL(GGML_TYPE_Q8_0); break;
+                        case GGML_TYPE_IQ4_XS: CALL_KV_DUAL(GGML_TYPE_IQ4_XS); break;
+                        case GGML_TYPE_Q4_0:   CALL_KV_DUAL(GGML_TYPE_Q4_0); break;
+                        case GGML_TYPE_Q4_K:   CALL_KV_DUAL(GGML_TYPE_Q4_K); break;
+                        case GGML_TYPE_Q5_K:   CALL_KV_DUAL(GGML_TYPE_Q5_K); break;
+                        case GGML_TYPE_Q6_K:   CALL_KV_DUAL(GGML_TYPE_Q6_K); break;
+                        default:
+                            matmul_iq(lw.attn_k, d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path);
+                            matmul_iq(lw.attn_v, d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path);
+                            break;
+                    }
+                    #undef CALL_KV_DUAL
+                }
+            } else {
+                matmul_iq(lw.attn_k,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_k_raw, B, false, false, exact_path);
+                matmul_iq(lw.attn_v,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_v_raw, B, false, false, exact_path);
+            }
             matmul_iq(lw.attn_idx_qk, d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_idx_qk, B, false, false, exact_path);
 
             const int* kv_pt_arg = nullptr;
@@ -3580,16 +3651,22 @@ struct Qwen4IQEngine {
         if (exact_path && lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc
             && lw.moe_sh_g.gtype == lw.moe_sh_u.gtype && lw.moe_sh_g.N == lw.moe_sh_u.N && lw.moe_sh_g.K == lw.moe_sh_u.K) {
             int dual_g = 2 * ((lw.moe_sh_g.N + 15) >> 4);
-            auto launch_sh_dual = [&](auto bt_tag) {
-                constexpr int BT = decltype(bt_tag)::value;
-                int gy = (B + BT * 8 - 1) / (BT * 8);
-                #define CALL_SH_DUAL(GT) k_s8tc_packed_dual_16r_sk4<GT, BT><<<dim3(dual_g, gy), 128, 0, stream>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
-                DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL);
-                #undef CALL_SH_DUAL
-            };
-            if      (B <= 8)  launch_sh_dual(std::integral_constant<int, 1>{});
-            else if (B <= 16) launch_sh_dual(std::integral_constant<int, 2>{});
-            else              launch_sh_dual(std::integral_constant<int, 4>{});
+            if (B == 1) {
+                #define CALL_SH_DUAL_B1(GT) k_s8tc_packed_dual_16r_sk4_b1<GT><<<dual_g, 128, 0, stream>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K)
+                DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL_B1);
+                #undef CALL_SH_DUAL_B1
+            } else {
+                auto launch_sh_dual = [&](auto bt_tag) {
+                    constexpr int BT = decltype(bt_tag)::value;
+                    int gy = (B + BT * 8 - 1) / (BT * 8);
+                    #define CALL_SH_DUAL(GT) k_s8tc_packed_dual_16r_sk4<GT, BT><<<dim3(dual_g, gy), 128, 0, stream>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
+                    DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL);
+                    #undef CALL_SH_DUAL
+                };
+                if      (B <= 8)  launch_sh_dual(std::integral_constant<int, 1>{});
+                else if (B <= 16) launch_sh_dual(std::integral_constant<int, 2>{});
+                else              launch_sh_dual(std::integral_constant<int, 4>{});
+            }
         } else {
             matmul_iq(lw.moe_sh_g, d_mixed, d_q8_2048, d_sh_g, B, false, false, exact_path);
             matmul_iq(lw.moe_sh_u, d_mixed, d_q8_2048, d_sh_u, B, false, false, exact_path);
@@ -6547,19 +6624,40 @@ void Qwen4IQEngine::launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, i
     compute_output_hc_hidden(norm_src, lm_B, d_q8_2048);
 
     // Wave 4.7: 873 GB/s coalesced INT8-TC LM-Head Argmax (100% 0-DIFF across T=1, 8, 16, 32, 64, 128!)
-    constexpr int lm_parts = 490; // 7 * 70 SMs on RTX 5070 Ti
+    // Pick SM-aligned lm_parts (<= 512) maximizing vocab tile load-balance efficiency
+    // (48-SM GB10: 432 = 9*48 gives 99.8% warp efficiency vs 89.8% at 480; 70-SM 5070 Ti: 490 = 7*70).
+    int lm_parts = 490;
+    if (gpu_sm_count > 0 && gpu_sm_count <= 512) {
+        constexpr int lm_tiles = (VOCAB_SIZE + 15) >> 4;
+        double best_eff = -1.0;
+        int best_p = (512 / gpu_sm_count) * gpu_sm_count;
+        for (int m = 512 / gpu_sm_count; m >= 4; --m) {
+            int p = m * gpu_sm_count;
+            int warps = p * 4;
+            int iters = (lm_tiles + warps - 1) / warps;
+            double eff = (double)lm_tiles / (double)(iters * warps);
+            if (eff > best_eff + 1e-6) { best_eff = eff; best_p = p; }
+        }
+        lm_parts = best_p;
+    }
     if (w_lm_head.is_s8tc) {
-        auto launch_lm_p = [&](auto bt_tag) {
-            constexpr int BT = decltype(bt_tag)::value;
-            int gy = (lm_B + BT * 8 - 1) / (BT * 8);
-            #define CALL_LMP(GT) k_lmhead_packed_argmax<GT, BT><<<dim3(lm_parts, gy), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B)
-            DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_LMP);
-            #undef CALL_LMP
-        };
-        if      (lm_B <= 8)  launch_lm_p(std::integral_constant<int, 1>{});
-        else if (lm_B <= 16) launch_lm_p(std::integral_constant<int, 2>{});
-        else if (lm_B <= 32) launch_lm_p(std::integral_constant<int, 4>{});
-        else                 launch_lm_p(std::integral_constant<int, 8>{});
+        if (lm_B == 1) {
+            #define CALL_LMP_B1(GT) k_lmhead_packed_argmax_b1<GT><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i)
+            DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_LMP_B1);
+            #undef CALL_LMP_B1
+        } else {
+            auto launch_lm_p = [&](auto bt_tag) {
+                constexpr int BT = decltype(bt_tag)::value;
+                int gy = (lm_B + BT * 8 - 1) / (BT * 8);
+                #define CALL_LMP(GT) k_lmhead_packed_argmax<GT, BT><<<dim3(lm_parts, gy), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B)
+                DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_LMP);
+                #undef CALL_LMP
+            };
+            if      (lm_B <= 8)  launch_lm_p(std::integral_constant<int, 1>{});
+            else if (lm_B <= 16) launch_lm_p(std::integral_constant<int, 2>{});
+            else if (lm_B <= 32) launch_lm_p(std::integral_constant<int, 4>{});
+            else                 launch_lm_p(std::integral_constant<int, 8>{});
+        }
     } else if (lm_B == 1) {
         switch (w_lm_head.gtype) {
             case GGML_TYPE_Q6_K:   k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q6_K,   1><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, 1); break;

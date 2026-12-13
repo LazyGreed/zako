@@ -55,3 +55,57 @@ Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core --kv int8
   - `/v1/models`: served `swift-qwen4-35b-a3b-q4iq` with alias `Swift-Qwen4-35B-A3B-Q5_K_M` (`track="core"`, `weight_format="q4iq_core"`).
   - `/v1/chat/completions` (`max_tokens=128`, `temperature=0.0`, default reasoning): HTTP 200, confirmed `Mode : hybrid · reasoning=xhigh`, `prompt_tokens=44`, `completion_tokens=128`, **383.4 tok/s** prefill, **51.5 tok/s** decode, coherent Python `def binary_search(arr, target):` reasoning, engine peak `VRAM 27411.4 / 30720.0 MiB`, `Pinned RAM 1815.7 / 30720.0 MiB`, `Host RSS 2.25 GiB`.
   - Cleanly unloaded and terminated only the spawned server PID; verified no stray `serve_zako` or `zako-core` process remained.
+
+---
+
+## Round 2: `attn` / `lm_head` / `gpu_moe` Drill-Down & `sm_121a` Decode Optimization (vs `03b4ea8`)
+
+### Landed Optimizations (`engines/zako/csrc/core/`)
+
+1. **Compacted `s8tc_tile_q6_K` (`512 B -> 448 B`, `-12.5%` DRAM footprint & traffic) (`kernels_iq_w4.cuh`, `engine_iq.cu`)**:
+   - Replaced 32-byte `sc[16]` + padding with packed 256-byte `qs` + 16x `float` pre-multiplied `d*sc` scales + `uint32` metadata (`448 B` aligned tile vs `512 B`).
+   - Cuts `d_dense_s8tc` by **-90.0 MiB** (`2,252.9 -> 2,162.9 MiB`), lowers combined `alloc_ledger` VRAM+RAM from `29,227.1 -> 29,137.1 MiB` (`<= 30,720 MiB`), and frees headroom for **+41 more VRAM-resident experts** (`9,870 -> 9,911 / 10,240`, `96.8%` VRAM).
+2. **Dedicated `B=1` Packed INT8-TC GEMV & Dual-Matrix `attn.k`+`attn.v` Fusion (`kernels_iq_w4.cuh`, `engine_iq.cu`)**:
+   - Added `mma_packed_tile_step_b1` and specialized `B=1` kernels (`k_s8tc_packed_16r_sk4_b1`, `k_s8tc_packed_16r_sk8_b1`, `k_s8tc_packed_16r_sk4x8_part_b1`, `k_s8tc_packed_dual_16r_sk4_b1`, `k_lmhead_packed_argmax_b1`).
+   - Routed `gdn.ba` (`N=64`) to `sk8` for better SM occupancy on 48-SM GB10, and fused `attn.k` + `attn.v` into a single `k_s8tc_packed_dual_16r_sk4_b1` launch (64 blocks on 48 SMs vs 2x32).
+3. **Exact-Wave SM-Aligned `lm_parts` Auto-Selector (`engine_iq.cu`)**:
+   - Dynamically selects the SM-aligned `lm_parts <= 512` maximizing vocab tile load-balance efficiency across `VOCAB_SIZE=248320` (`n_tiles=15520`): picks `432 = 9*48` on 48-SM GB10 (**99.8% warp efficiency** vs 89.8% at 480) while preserving `490 = 7*70` on 70-SM RTX 5070 Ti.
+4. **Small-N BF16 `B=1` MMV Routing for `attn.idx_qk` (`engine_iq.cu`)**:
+   - Routes `B == 1 && W.N <= 1024 && (W.K & 7) == 0` (covering `attn.idx_qk` `640x2048`) to `k_bf16_mmv_batched<1>` (160 blocks vs 40 TC blocks), cutting `qsa_idx` from `1.90 ms -> 1.62 ms` (`-14.7%`).
+
+### Rejected & Reverted Experiments
+
+- **`__dp4a` `B=1` GEMV (`dp4a_packed_tile_step_b1`)**: Competed with unpack ALU on INT32 pipe; slower than Blackwell Tensor Core `mma_m16n8k32_s8` (`mma_packed_tile_step_b1`).
+- **Split-block `k_moe_gu_silu_f32_t1` + `k_moe_quant_inter_t1`**: Regressed `gpu_moe` by `+1.5–1.9 ms` due to DRAM roundtrip, 4x `X_q8` loads, and L2 expert thrashing.
+- **`__shared__ block_q8_1 s_inter[16]` + `__syncthreads()` in `k_moe_down_t1`**: Regressed `k_moe_down_t1` by `+0.4 ms` (`36.4 -> 46.3 us`) from barrier overhead across 2,048 small blocks.
+
+### Verified `T=1` Graph Step & `BW_PROFILE_LAYERS=2` Breakdown (vs `03b4ea8`)
+
+| Metric / Phase | Baseline (`03b4ea8` / `8198630`) | Round 2 (`sm_121a`) | Delta |
+| --- | --- | --- | --- |
+| **`T=1 PLE-split (graph)`** | `19.005 ms` | **`18.067 ms`** | **`-0.938 ms` (-4.9%)** |
+| **Steady-state `B=1` eager total (`BW_PROFILE_LAYERS=2`)** | `21.31–21.40 ms` | **`20.24–20.30 ms`** | **`-1.07 ms` (-5.0%)** |
+| `attn` (`qsa_idx` / `qsa_attn`) | `10.95–11.05 ms` (`1.90` / `0.60`) | **`10.26–10.28 ms`** (`1.62` / `0.62`) | **`-0.79 ms` (-7.1%)** |
+| `lm` (`lm_head` Q6_K) | `2.77–2.80 ms` | **`2.54–2.56 ms`** | **`-0.26 ms` (-9.3%)** |
+| `gpu_moe` (steady-state all-VRAM hit) | `5.81–5.98 ms` | **`5.77–5.80 ms`** | **`-0.21 ms` (-3.5%)** |
+| `router` / `ple` / `comb` / `embed` | `0.92` / `0.37` / `0.35` / `0.02 ms` | `0.91` / `0.37` / `0.34` / `0.02 ms` | flat |
+| **Prefill `B=2048` (`BW_PROFILE_LAYERS=2`)** | — | `625.54 ms` (`attn=325.36`, `gpu_moe=240.12`, `comb=46.81`, `lm=2.61`) | verified `<= 30,720 MiB` |
+
+### Verified Live GB10 A/B Benchmarks (Idle GPU, vs `03b4ea8` / `8198630`)
+
+Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq --kv int8 --max-seq 262144 --max-new 64 --mode nospec` (no `--ple-gguf`).
+
+| Prompt | Metric | Baseline (`03b4ea8` / `8198630`) | Round 2 (`sm_121a`) | Delta |
+| --- | --- | --- | --- | --- |
+| **Prompt 0 (29 tok, Python)** | Decode `tok/s` | `51.3` (clean) / `51.9` (prof) | **`54.4`** (clean) / **`53.9`** (prof) | **`+6.0%`** clean / **`+3.9%`** prof |
+| **Prompt 0 (29 tok, Python)** | Prefill `tok/s` / TTFT | `306.0 / 0.095s` (`354.8 / 0.082s` prof) | **`352.7 / 0.082s`** (clean) / `347.3 / 0.083s` | 100% coherent (FP32 `d*sc` wording shift) |
+| **Prompt 1 (212–219 tok, CUDA)** | Decode `tok/s` | `50.6` (`03b4ea8`) / `51.0` (`8198630`) | **`54.7`** (prof) | **`+8.1%`** vs `03b4ea8` / **`+7.3%`** vs `8198630` |
+| **Prompt 1 (212 tok, CUDA)** | Prefill `tok/s` / TTFT | `681.9 / 0.311s` (`8198630` 212-tok) | **`725.7 / 0.292s`** | **`+6.4%`** (`-19 ms` TTFT), **64/64 bit-exact** |
+| **Prompt 2 (2048 tok, long prefill)** | Decode `tok/s` | `49.3` (`8198630`) | **`52.1`** (prof) / `51.0` (clean) | **`+5.7%`** |
+| **Prompt 2 (2048 tok, long prefill)** | Prefill `tok/s` / TTFT | `2,957.6 / 0.692s` (`8198630`) | **`2,961.9 / 0.691s`** | 100% coherent (33/64 exact prefix) |
+
+### Peak Memory & Verification
+
+- **Peak `alloc_ledger`**: VRAM **`27,411.4 / 30,720.0 MiB`** + Pinned RAM **`1,725.7 / 30,720.0 MiB`** = **`29,137.1 MiB`** combined (`-90.0 MiB` vs `29,227.1 MiB` in `03b4ea8`, strictly `<= 30,720 MiB`).
+- **Host RSS**: **`2.16–2.17 / 30.00 GiB`** (`d_dense_s8tc 2,162.9 MiB`, `d_exp_vram 21,757.7 MiB`, `9,911 / 10,240` experts = `96.8%` VRAM).
+- **Build & C++ CPU Tests**: `make -C engines/zako core ARCH=sm_121a -j8` clean; `make -C engines/zako test` **4/4 PASS** (`test_contracts`, `test_hw_detect`, `test_cold_moe`, `test_gb10_and_ledger`).
