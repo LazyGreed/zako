@@ -4067,6 +4067,129 @@ __global__ void __launch_bounds__(512) k_df_selector_greedy_iq(
     }
 }
 
+// 16-Warp Parallel DFlash2 Stochastic CandidateSelector (for T > 0 exact Leviathan rejection sampling)
+// Emits sampled block [anchor, d1..d7] and exact normalized top-16 draft distribution q(x) per step.
+// Grid: (1), Block: (512)
+__global__ void __launch_bounds__(512) k_df_selector_sample_iq(
+    const int64_t* __restrict__ anchor_tok_ptr, // [1]
+    const int64_t* __restrict__ cand_ids,       // [7, 16]
+    const float* __restrict__ unary_logits,     // [7, 16]
+    const __nv_bfloat16* __restrict__ h_proj,   // [7, 256]
+    const __nv_bfloat16* __restrict__ pred_cb,  // [248320, 256] (UVA)
+    const __nv_bfloat16* __restrict__ succ_cb,  // [248320, 256] (UVA)
+    float eff_temp,
+    int   top_k,
+    float top_p,
+    float min_p,
+    uint64_t rng_seed,
+    int64_t* __restrict__ out_block,            // [8] = [anchor, d1..d7]
+    float* __restrict__ out_probs,              // [7] confidence probs
+    int64_t* __restrict__ out_q_ids,            // [7, 16] sorted candidate IDs
+    float* __restrict__ out_q_probs             // [7, 16] exact normalized q(x)
+) {
+    int tid = threadIdx.x, c = tid >> 5, lane = tid & 31;
+    __shared__ int64_t s_cur;
+    __shared__ float s_sc[16];
+    alignas(16) __shared__ float s_ph[256];
+
+    if (tid == 0) { s_cur = anchor_tok_ptr[0]; out_block[0] = s_cur; }
+    __syncthreads();
+
+    const float inv_t = 1.0f / fmaxf(eff_temp, 1e-6f);
+    for (int s = 0; s < 7; ++s) {
+        int64_t pid = s_cur;
+        if (tid < 256) {
+            s_ph[tid] = __bfloat162float(pred_cb[(size_t)pid * 256 + tid])
+                      * __bfloat162float(h_proj[(size_t)s * 256 + tid]);
+        }
+        __syncthreads();
+
+        int64_t cid = cand_ids[s * 16 + c];
+        uint4 kv = reinterpret_cast<const uint4*>(succ_cb + (size_t)cid * 256)[lane];
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+        float4 ph0 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 0];
+        float4 ph1 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 1];
+        float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
+        float2 k2 = __bfloat1622float2(kp[2]), k3 = __bfloat1622float2(kp[3]);
+        float dot = fmaf(ph0.x, k0.x, fmaf(ph0.y, k0.y, fmaf(ph0.z, k1.x, fmaf(ph0.w, k1.y,
+                    fmaf(ph1.x, k2.x, fmaf(ph1.y, k2.y, fmaf(ph1.z, k3.x, ph1.w * k3.y)))))));
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) s_sc[c] = unary_logits[s * 16 + c] + dot;
+        __syncthreads();
+
+        if (tid == 0) {
+            int ord[16];
+            float val[16];
+            for (int k = 0; k < 16; ++k) { ord[k] = k; val[k] = s_sc[k]; }
+            // Insertion sort descending by score
+            for (int i = 1; i < 16; ++i) {
+                int ko = ord[i]; float kv_f = val[i];
+                int j = i - 1;
+                while (j >= 0 && val[j] < kv_f) {
+                    ord[j + 1] = ord[j]; val[j + 1] = val[j]; --j;
+                }
+                ord[j + 1] = ko; val[j + 1] = kv_f;
+            }
+            int n = (top_k > 0 && top_k < 16) ? top_k : 16;
+            float max_v = val[0];
+            float p[16];
+            float sum = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                p[i] = __expf((val[i] - max_v) * inv_t);
+                sum += p[i];
+            }
+            if (sum <= 0.0f) { p[0] = 1.0f; n = 1; }
+            else { float inv_s = 1.0f / sum; for (int i = 0; i < n; ++i) p[i] *= inv_s; }
+
+            if (min_p > 0.0f && min_p < 1.0f) {
+                float thresh = min_p * p[0];
+                int keep = 1;
+                while (keep < n && p[keep] >= thresh) ++keep;
+                if (keep < n) {
+                    n = keep;
+                    float ns = 0.0f;
+                    for (int i = 0; i < n; ++i) ns += p[i];
+                    if (ns > 0.0f) { float inv_s = 1.0f / ns; for (int i = 0; i < n; ++i) p[i] *= inv_s; }
+                }
+            }
+            if (top_p > 0.0f && top_p < 1.0f) {
+                float cum = 0.0f;
+                int cut = n;
+                for (int i = 0; i < n; ++i) {
+                    cum += p[i];
+                    if (cum >= top_p) { cut = i + 1; break; }
+                }
+                if (cut < 1) cut = 1;
+                n = cut;
+                float ns = 0.0f;
+                for (int i = 0; i < n; ++i) ns += p[i];
+                if (ns > 0.0f) { float inv_s = 1.0f / ns; for (int i = 0; i < n; ++i) p[i] *= inv_s; }
+            }
+            // Write normalized q(x) for exact rejection sampling on host
+            for (int i = 0; i < 16; ++i) {
+                out_q_ids[s * 16 + i]   = cand_ids[s * 16 + ord[i]];
+                out_q_probs[s * 16 + i] = (i < n) ? p[i] : 0.0f;
+            }
+            // SplitMix64 uniform [0, 1)
+            uint64_t z = rng_seed + (uint64_t)(s + 1) * 0x9E3779B97F4A7C15ULL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z = z ^ (z >> 31);
+            float u = (float)(z >> 40) * (1.0f / 16777216.0f);
+            int chosen = n - 1;
+            float acc = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                acc += p[i];
+                if (u < acc) { chosen = i; break; }
+            }
+            s_cur = cand_ids[s * 16 + ord[chosen]];
+            out_block[1 + s] = s_cur;
+            if (out_probs) out_probs[s] = p[chosen];
+        }
+        __syncthreads();
+    }
+}
+
 // Capture target hidden tap [B, 2048] -> df_taps_cat [B, 10240] at tap_slot (0..4)
 // Grid: (B, 8), Block: (256)
 __global__ void __launch_bounds__(256) k_df_capture_tap_iq(

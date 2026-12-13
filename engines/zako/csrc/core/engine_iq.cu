@@ -525,7 +525,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
     __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
     __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
-    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; };
+    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; };
     PinnedStepIO* h_io = nullptr;
     StepIn*  d_step_in  = nullptr;
     StepOut* d_step_out = nullptr;
@@ -718,6 +718,8 @@ struct Qwen4IQEngine {
     int   *d_df_part_i = nullptr;
     int64_t *d_df_top16_i = nullptr, *d_df_anchor = nullptr, *d_df_block = nullptr;
     float* d_df_probs = nullptr;
+    int64_t* d_df_q_ids = nullptr;
+    float* d_df_q_probs = nullptr;
 
     // CUDA Graphs (0 CPU launch overhead for T=1/8/16/32/64, DFlash2+Verify mega-graph, and commit[1..8]!)
     cudaGraphExec_t graph_t1_dense         = nullptr;
@@ -2118,6 +2120,8 @@ struct Qwen4IQEngine {
         pinned_alloc(&h_io, sizeof(PinnedStepIO), cudaHostAllocMapped, "h_io");
         CUDA_CHECK(cudaHostGetDevicePointer(&d_step_out, &h_io->out, 0));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_df_probs, h_io->df_probs, 0));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_df_q_ids, h_io->df_q_ids, 0));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_df_q_probs, h_io->df_q_probs, 0));
 
         vram_alloc(&d_hyper, (size_t)C * HC_DIM * sizeof(__nv_bfloat16), "d_hyper");
         vram_alloc(&d_normed, (size_t)C * HC_DIM * sizeof(__nv_bfloat16), "d_normed");
@@ -5808,6 +5812,8 @@ struct Qwen4IQEngine {
     }
 
     // P0: Exact full-vocab distribution-preserving sampler & Leviathan et al. (2023) speculative rejection sampler.
+    // Supports both stochastic drafters q(x) (accept w.p. min(1, p(x)/q(x)), residual (p - q)_+ / Z)
+    // and deterministic drafters (Dirac delta q(d)=1, e.g. prompt lookup).
     static std::pair<int64_t, bool> sample_from_full_logits(
         float* logits,
         int vocab_size,
@@ -5816,7 +5822,10 @@ struct Qwen4IQEngine {
         const SamplingParams& sp,
         std::mt19937_64& rng,
         int64_t draft_tok = -1,
-        bool in_think = false
+        bool in_think = false,
+        const int64_t* draft_q_ids = nullptr,
+        const float* draft_q_probs = nullptr,
+        int draft_q_n = 0
     ) {
         const bool has_pres = (sp.presence_penalty != 0.0f);
         const bool has_freq = (sp.frequency_penalty != 0.0f);
@@ -5940,15 +5949,48 @@ struct Qwen4IQEngine {
                     break;
                 }
             }
-            if (p_d >= 1.0 - 1e-12 || udist(rng) < p_d) {
-                return {draft_tok, true};
-            }
-            if (draft_idx >= 0) {
-                probs[draft_idx] = 0.0;
+            if (draft_q_ids != nullptr && draft_q_probs != nullptr && draft_q_n > 0) {
+                // General Leviathan et al. (2023) rejection sampling: accept w.p. min(1, p(x)/q(x)),
+                // on reject sample from exact normalized residual (p - q)_+ / Z.
+                double q_d = 0.0;
+                for (int j = 0; j < draft_q_n; ++j) {
+                    if (draft_q_ids[j] == draft_tok) {
+                        q_d = (double)draft_q_probs[j];
+                        break;
+                    }
+                }
+                double accept_p = (q_d > 1e-12) ? std::min(1.0, p_d / q_d) : 0.0;
+                if (accept_p >= 1.0 - 1e-12 || udist(rng) < accept_p) {
+                    return {draft_tok, true};
+                }
                 double rem_sum = 0.0;
-                for (size_t i = 0; i < n; ++i) rem_sum += probs[i];
+                for (size_t i = 0; i < n; ++i) {
+                    double q_i = 0.0;
+                    int64_t cid = (int64_t)cands[i].id;
+                    for (int j = 0; j < draft_q_n; ++j) {
+                        if (draft_q_ids[j] == cid) {
+                            q_i = (double)draft_q_probs[j];
+                            break;
+                        }
+                    }
+                    double diff = probs[i] - q_i;
+                    probs[i] = (diff > 0.0) ? diff : 0.0;
+                    rem_sum += probs[i];
+                }
                 if (rem_sum <= 1e-12) return {draft_tok, true};
                 for (size_t i = 0; i < n; ++i) probs[i] /= rem_sum;
+            } else {
+                // Deterministic drafter (Dirac delta q(d)=1): accept w.p. p(d), residual p(x)/(1-p(d)) for x != d.
+                if (p_d >= 1.0 - 1e-12 || udist(rng) < p_d) {
+                    return {draft_tok, true};
+                }
+                if (draft_idx >= 0) {
+                    probs[draft_idx] = 0.0;
+                    double rem_sum = 0.0;
+                    for (size_t i = 0; i < n; ++i) rem_sum += probs[i];
+                    if (rem_sum <= 1e-12) return {draft_tok, true};
+                    for (size_t i = 0; i < n; ++i) probs[i] /= rem_sum;
+                }
             }
         }
         double u = udist(rng);
@@ -6390,9 +6432,19 @@ struct Qwen4IQEngine {
                 h_io->in.anchor = anchor;
                 CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->in, sizeof(StepIn), cudaMemcpyHostToDevice, stream));
                 int vt = cold_adaptive ? cur_df_T : (use_lamq && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T);
-                if (ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
+                const float draft_temp = sp.effective_temperature(in_think);
+                const bool df_stochastic = use_sample && (draft_temp > 0.0f);
+                if (use_sample || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
                     if (embed_on_demand) cpu_df_embed_anchor_to_device(anchor);
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    if (df_stochastic) {
+                        uint64_t step_seed = rng();
+                        k_df_selector_sample_iq<<<1, 512, 0, stream>>>(
+                            d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj,
+                            d_df_pred_cb, d_df_succ_cb,
+                            draft_temp, sp.top_k, sp.top_p, sp.min_p, step_seed,
+                            d_df_block, d_df_probs, d_df_q_ids, d_df_q_probs);
+                    }
                     if (ple_on_demand) {
                         int max_copy_vt = (cold_adaptive && use_conf_spec) ? 8 : vt;
                         CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, (size_t)max_copy_vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
@@ -6435,9 +6487,13 @@ struct Qwen4IQEngine {
                     bool step_in_think = in_think;
                     for (int k = 0; k < vt; ++k) {
                         int64_t next_draft = (k + 1 < vt) ? h_df_blk[k + 1] : -1;
+                        const bool has_q = df_stochastic && (next_draft >= 0) && (k < 7);
                         auto [tok, accepted] = sample_from_full_logits(
                             h_full_logits.data() + (size_t)k * VOCAB_SIZE,
-                            VOCAB_SIZE, gen_counts, recent_set, sp, rng, next_draft, step_in_think);
+                            VOCAB_SIZE, gen_counts, recent_set, sp, rng, next_draft, step_in_think,
+                            has_q ? (h_io->df_q_ids + k * 16) : nullptr,
+                            has_q ? (h_io->df_q_probs + k * 16) : nullptr,
+                            has_q ? 16 : 0);
                         verify_ids[k] = tok;
                         gen_counts[tok]++;
                         recent_set.insert(tok);

@@ -259,3 +259,40 @@ Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 <bin> --model models/Swift-Qwen4-3
 | **P3** | `lookup` | 51.5 (acc 1.000) \| 3,420.4 \| 0.598s | **51.2** (acc 1.000) \| **3,584.0** (**+4.8%**) \| **0.570s** | 128/128 0-DIFF |
 | **P3** | `dflash` | N/A | **72.9** (acc 2.396, **1.40x**) \| 3,372.0 \| 0.606s | 128/128 0-DIFF |
 | **P3** | `hybrid` | 67.9 (DIVERGED @86) | **72.8** (acc 2.396, **+7.2%**, **1.40x**) \| 3,367.6 \| 0.607s | 128/128 0-DIFF |
+
+---
+
+## Round 6: Distribution-Exact Speculative Rejection Sampling (`T > 0`), Prefill MoE Profiling, 64K/128K Needle-in-a-Haystack & Live `zako serve` Stress
+
+### 1. Distribution-Exact Rejection-Sampled Speculative Decode (`T > 0`)
+- **`k_df_selector_sample_iq` (`engines/zako/csrc/core/kernels_iq_sm86.cuh`)**: Stochastic DFlash2 selector kernel extracting per-position top-16 filtered draft distribution $q(x)$ (temperature, `top_k`, `top_p`, `min_p`) and sampling draft tokens directly on GPU while writing `(df_q_ids[7*16], df_q_probs[7*16])` into `PinnedStepIO` (+1,344 B pinned, **0 extra VRAM**). Leaves `k_df_selector_greedy_iq` untouched so `temp == 0` stays bit-identical (`128/128 0-DIFF`).
+- **General Leviathan et al. (2023) Rejection Sampler (`engines/zako/csrc/core/engine_iq.cu`)**: Upgraded `sample_from_full_logits` to accept each draft token $d$ with probability $\min(1, p(d)/q(d))$ and on first reject sample from the exact residual distribution $(p - q)_+ / Z$, falling back cleanly to Dirac $q(d)=1$ when `draft_q_probs == nullptr` (`lookup` mode). Supports `think_temperature` phase-split across `</think>` (`248069`).
+- **Live Sampled `hybrid` Benchmarks (`models/DFlash2/dflash2_q4.q4iq`, `seed=42`, `--kv int8 --max-seq 262144`)**:
+  | Workload | Sampling Config | Base `e8284f1` (tok/s \| avg_acc) | New Exact Rejection (tok/s \| avg_acc) | Notes |
+  |---|---|---|---|---|
+  | **P0** (23 tok, Python) | `T=0.0` (greedy) | 145.8 \| 5.080 | **132.5–145.8** \| 4.536–5.080 | **128/128 0-DIFF PASS** (`nospec`/`hybrid`/`lookup`) |
+  | **P0** (23 tok, Python) | `T=1.0, top_p=0.95, top_k=20, min_p=0.0` | 116.1 \| 4.536 | **103.9** \| 3.848 | Coherent thinking; `lookup` `46.3 tok/s` |
+  | **Creative** (30 tok, Story) | `T=1.0, top_p=0.95, top_k=20, min_p=0.0` | 50.9 \| 1.427 | **75.5** \| 2.442 (**+48.3%**) | High-entropy stochastic draft lifts `avg_accept` +71% |
+  | **P0** (384 tok) | `think_temp=1.0, temp=0.7, top_p=0.95, top_k=20` | — | **105.9** \| 3.948 | Coherent thinking + phase-split verified live in `zako serve` |
+
+### 2. `sm_121a` Prefill MoE Profiling & A/B (`B=2044`)
+- **Baseline `nsys` & `cuobjdump` Profile (`e8284f1`, `B=2044`, `3,572 tok/s`, `gpu_moe=218.2–220.2 ms`)**:
+  - `k_moe_gu_silu_s8tc_pf_wl<13>` (`Q5_K`): `129.54 ms` (`3.24 ms/layer`, 23.2%, `80` regs, `22.3 KB` SMEM).
+  - `k_moe_down_s8tc_pf_wl<14, true>` (`Q6_K`, `BF16_OUT`): `77.07 ms` (`1.93 ms/layer`, 13.8%, `64` regs, `21.1 KB` SMEM, 4 blocks/SM).
+- **Two `gpu_sm_major >= 12` / `__CUDA_ARCH__ >= 1200` Designs Benchmarked & Cleanly Reverted (Zero-Regression Policy)**:
+  1. **128-tok `sk=1` Gate+Up + Expert-Persistent `K=512`-in-SMEM Down**: `gpu_moe = 224.67 ms` vs `222.71 ms` baseline (`+1.96 ms`; `gu=130.21 ms`, `dn=79.15 ms`) — occupancy dropped from 4 to 3 blocks/SM (`31.7–32.9 KB` SMEM, `79–80` regs) and Zipfian hot experts widened straggler tail.
+  2. **L2-Swizzled `dim3(16, wl_grid)` + Dual-Buffer `sXq[2]` Gate+Up + L2-Swizzled `dim3(64, wl_grid)` Down**: `0/29` bit-exact parity, `gpu_moe = 219.24 ms` vs `218.22 ms` baseline (`+1.02 ms`; `31 KB` SMEM -> 3 blocks/SM).
+  - Both cleanly reverted; `k_moe_gu_silu_s8tc_pf_wl` / `k_moe_down_s8tc_pf_wl` remain optimal under GB10's `273 GB/s` LPDDR5X & `30,720 MiB` cap (`3,572 tok/s` at `B=2044`, zero regressions).
+
+### 3. Long-Context 64K & 128K Needle-in-a-Haystack (`--kv int8 --max-seq 262144 --mode hybrid`)
+| Context | Needle Depth | Recovery | Prefill (`tok/s` \| TTFT) | Decode (`tok/s` \| avg_acc) | Peak `alloc_ledger` |
+|---|---|---|---|---|---|
+| **64K** (`65,513` tok) | ~50% (`32,727` tok) | **PASS** (`OBSIDIAN-MANGO-7392-KILO`) | **3,573.1 tok/s** \| `18.335s` | **91.0 tok/s** \| `3.250` | **29,873.1 MiB** (`<= 30,720 MiB`) |
+| **128K** (`131,036` tok) | ~50% (`65,487` tok) | **PASS** (`SAPPHIRE-DELTA-4815-ECHO`) | **3,513.7 tok/s** \| `37.293s` | **76.3 tok/s** \| `2.611` | **29,873.1 MiB** (`<= 30,720 MiB`) |
+
+### 4. Live `zako serve` Smoke (`127.0.0.1:18080`, `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8`, `--mode hybrid --sampling-preset qwen4 --think-temp 1.0 --default-temperature 0.7`)
+- **Startup**: Ready in `7.5s` (`max_seq=262144`, `kv=int8`, `alloc_ledger` `29,873.1 MiB`, `engine_restarts=0`).
+- **SSE + `reasoning_content` + Sampled `hybrid` (`think_temp=1.0 -> temp=0.7` across `</think>`)**: **PASS** (`68` SSE chunks in `0.63s`, both `reasoning_content` and final `content='17 × 23 = **391**...'` streamed cleanly).
+- **Tool-Call JSON**: **PASS** (`16` SSE chunks in `0.68s`, emitted valid `get_weather` tool call JSON with `{"city": "Phnom Penh"}`).
+- **Mid-Stream Client Disconnect `CANCEL` + Follow-Up**: **PASS** (client disconnected after `12` chunks / `0.23s`; subsequent shared-prefix request returned `AURORA-99` cleanly in `0.51s` with `engine_restarts=0`).
+- **CPU Tests (`make -C engines/zako test`)**: **4/4 PASS**.
