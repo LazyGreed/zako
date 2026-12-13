@@ -23,15 +23,23 @@
 | :--- | :--- | :--- | :--- |
 | **Target / Host** | `sm_86` · `x86_64` (AVX-VNNI) | `sm_120a` · `x86_64` (AVX-VNNI) | `sm_121a` · `aarch64` (Grace) |
 | **Engine Binary** | `zako-core` | `zako-lamq14` / `zako-core` | `zako-core` (`ZAKO_PROFILE=gb10`) |
-| **Memory Cap** | `<= 5,050 MiB` VRAM + `<= 10 GiB` RAM | `<= 11,412 MiB` VRAM + `<= 10 GiB` RAM | `<= 30 GiB` (`30,720 MiB`) unified |
-| **CPU Threads** | `<= 8` | `<= 12` | `<= 8` |
-| **Default Model** | `Cyber-Q4_K_M` / `LAMQ-5.3` | `LAMQ-14.7GB` | `Swift-Qwen4-35B-A3B` (`Q5_K_M`) |
-| **256K KV / PLE** | `int4` UVA KV · `IQ4_NL` NVMe PLE | `q8_0` 2-tier KV · `IQ4_NL` NVMe PLE | `int8` unified KV (`2.66 GiB`) · `Q5_1` NVMe PLE |
-| **Status** | `v0.1.0` Certified (6/6 gates) | `v0.1.0` Certified (6/6 gates) | Build & CPU suites verified · Live GPU cert pending |
+| **Memory Cap** | `<= 5,050 MiB` (`4.75/5.69 GiB`) + `<= 10 GiB` RAM | `<= 11,412 MiB` (`11 GiB` cap) + `<= 10 GiB` RAM | `<= 30,720 MiB` (`29,873 MiB` verified unified) |
+| **CPU Threads** | `<= 8` | `<= 12` | `<= 8` (`8` verified) |
+| **Default Model** | `Cyber-Q4_K_M` / `LAMQ-5.3` | `LAMQ-14.7GB` (Wave 16G) | `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2` (`403 MiB`) |
+| **256K KV / PLE** | `int4` UVA KV · `IQ4_NL` NVMe PLE | `q8_0` 2-tier KV · `IQ4_NL` NVMe PLE | `10,240/10,240` VRAM experts · `int8` unified KV · `Q5_1` NVMe PLE |
+| **Status** | `v0.1.0` Certified (6/6 gates · `e8284f1`) | `v0.1.0` Certified (6/6 gates · `e8284f1`) | `v0.1.0` Verified (`e8284f1`, `128/128 0-DIFF`) |
 
 ## Benchmarks
 
-Headline `HYBRID` (DFlash2 + suffix n-gram) throughput on `main` (Wave 14–15A, `0-DIFF` greedy verified at `256K` context / `32K` output):
+Verified `v0.1.0` (`e8284f1`) highlights across all three hardware profiles (`0-DIFF` greedy parity, hard memory/thread contracts):
+
+| Profile | Verified `e8284f1` Highlights |
+| :--- | :--- |
+| **RTX 3050 6 GB (`sm_86`)** | `Cyber-Q4_K_M` · `4.75/5.69 GiB` VRAM · **114–130 tok/s** prefill · `0-DIFF` `lookup` · cooperative `CANCEL` |
+| **RTX 5070 Ti 16 GB (`sm_120a`, Wave 16G)** | **1,710 tok/s** 16K `+DFlash2` · **2,917 tok/s** 16K no-DFlash2 · **84.9 tok/s** `NOSPEC` · **153.5 tok/s** `HYBRID` (`11 GiB` cap) / **168.4 tok/s** uncapped · `0` spills · `0-DIFF` |
+| **DGX Spark GB10 (`sm_121a`)** | `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2` (`403 MiB`) · `10,240/10,240` VRAM experts · `29,873 MiB <= 30,720 MiB` · **122.3 tok/s** `hybrid` (`2.28×`, `128/128 0-DIFF`) · **3,584 tok/s** 2K prefill · **53.6 tok/s** `nospec` · `8` threads |
+
+Headline `HYBRID` (DFlash2 + suffix n-gram) suite throughput on `main` (Wave 14–15A, `0-DIFF` greedy verified at `256K` context / `32K` output):
 
 | Benchmark | RTX 5070 Ti 16 GB (`sm_120a`) | RTX 3050 6 GB (`sm_86`) |
 | :--- | :---: | :---: |
@@ -145,7 +153,13 @@ make -C engines/zako test-gpu                                         # sm_120a 
 
 ## Serving
 
-[`serve_zako.py`](engines/zako/tools/serve_zako.py) provides an OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/v1/engine/load`, `/v1/engine/unload`) with tool calls, reasoning effort (`xhigh`/`high`/`low`/`off`, defaulting to `xhigh` for Swift), prefix caching, mid-stream cancel, `429` backpressure, and idle unload. Full guide: [`docs/06-serving-and-clients.md`](docs/06-serving-and-clients.md).
+[`serve_zako.py`](engines/zako/tools/serve_zako.py) provides an OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/v1/engine/load`, `/v1/engine/unload`) with tool calls, `reasoning_content`, reasoning effort (`xhigh`/`high`/`low`/`off`, defaulting to `xhigh` for Swift), prefix caching, cooperative mid-stream `CANCEL`, `429` backpressure, and idle unload. Full guide: [`docs/06-serving-and-clients.md`](docs/06-serving-and-clients.md).
+
+- **Qwen4 Sampling Defaults (`--sampling-preset qwen4`):**
+  - **Thinking ON:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0` (`1.0/0.95/20/0.0`).
+  - **Thinking OFF (`enable_thinking=false` / `reasoning_effort=off`):** `temperature=0.0` (exact `0-DIFF` greedy).
+  - **Phase-Split (`think_temperature`):** Optional `think_temperature` (e.g., `think_temperature=1.0` inside `<think>...</think>`, switching to `temperature=0.7` for the final answer after `</think>`).
+- **Cooperative `CANCEL`:** When an SSE client disconnects mid-stream, `serve_zako.py` sends a cooperative `CANCEL` command to the live engine over stdin—aborting the active generation cleanly without restarting the worker or wiping the warm KV prefix cache.
 
 ```bash
 # Auto-detect GPU & models/ with 5-minute scale-to-zero idle unload
@@ -171,7 +185,6 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## Limits & Scope
 
-- **GB10 (`sm_121a`) live GPU certification:** Build, `gb10-30gb` contracts, `Q5_1` PLE / `Q5_K` embed codecs, and CPU/serving tests are verified on DGX; live GPU throughput and soak gates are pending an idle GB10 slot.
 - **No third-party side-by-side baseline:** No external local LLM engine was benchmarked on the same `sm_120a` host.
 - **Speculative decode ceilings:** Synthetic periodic lookup peaks (`81.4–262.9 tok/s`) apply only when output repeats prompt or prior spans.
 
@@ -185,6 +198,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | [`docs/04-benchmarks.md`](docs/04-benchmarks.md) | Full 9-workload matrices, 256K harness results, SHA-256 hashes, reproduction commands |
 | [`docs/05-models-and-formats.md`](docs/05-models-and-formats.md) | `.q4iq` format, `pack_q4km.py` / `pack_lamq_experts.py`, model registry, weight licenses |
 | [`docs/06-serving-and-clients.md`](docs/06-serving-and-clients.md) | `serve_zako.py` CLI/API, scale-to-zero, reasoning effort, client setup |
+| [`docs/07-gb10-sm121a-dgx.md`](docs/07-gb10-sm121a-dgx.md) | DGX Spark GB10 (`sm_121a`) unified memory, `Q5_K_M` + `DFlash2` verification |
 | [`docs/LAMQ14_P0_P1_P2_REPORT.md`](docs/LAMQ14_P0_P1_P2_REPORT.md) | Historical P0/P1/P2 baseline vs Wave 10 delta and prefix-cache telemetry |
 | [`docs/release_cert_256k_sm120.json`](docs/release_cert_256k_sm120.json) · [`eval_v010_sm120.json`](docs/eval_v010_sm120.json) | Machine-verified `v0.1.0` `sm_120a` release cert and live evals |
 | [`docs/release_cert_256k_sm86.json`](docs/release_cert_256k_sm86.json) · [`eval_v010_sm86.json`](docs/eval_v010_sm86.json) | Machine-verified `v0.1.0` `sm_86` release cert and live evals |
