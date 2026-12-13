@@ -285,6 +285,87 @@ __global__ void qwen4_gdn_recurrence_t1_sm120_kernel(
     core_out[hv * 128 + j] = __float2bfloat16(normed * g_out);
 }
 
+// Wave 16E Opt 1: 4-Split Register-Resident GDN Recurrence T=1 (128 blocks saturating all 70 SMs, 0 dynamic SMEM!)
+// Grid: dim3(4, 32), Block: 128 -> updates S[32, 128, 128] in-place and outputs out_raw[4096] (BF16).
+// Followed by qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<1, 512>>> + run_dense_bf16out(..., x_already_rot=true).
+__global__ void qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel(
+    const __nv_bfloat16* __restrict__ conv_out, // [8192]
+    const __nv_bfloat16* __restrict__ b_p,      // [32]
+    const __nv_bfloat16* __restrict__ a_p,      // [32]
+    const float* __restrict__ A_exp_neg,        // [32]
+    const float* __restrict__ dt_bias,          // [32]
+    float* __restrict__ S,                      // [32, 128, 128] (IN-PLACE)
+    __nv_bfloat16* __restrict__ out_raw         // [4096]
+) {
+    int bx  = blockIdx.x;        // 0..3 (32 cols per block)
+    int hv  = blockIdx.y;        // 0..31
+    int hk  = hv >> 1;           // 0..15
+    int tid = threadIdx.x;       // 0..127
+    int c   = tid & 31;          // 0..31
+    int rg  = tid >> 5;          // 0..3
+    int j   = bx * 32 + c;       // 0..127
+
+    __shared__ float s_red2[2][4];
+    __shared__ float s_bg[2];
+    __shared__ float s_vp[4][33];
+    __shared__ float s_op[4][33];
+
+    float qv = __bfloat162float(conv_out[hk * 128 + tid]);
+    float kv = __bfloat162float(conv_out[2048 + hk * 128 + tid]);
+    if (tid == 0) {
+        s_bg[0] = sigmoid_f32(__bfloat162float(b_p[hv]));
+        s_bg[1] = expf(A_exp_neg[hv] * softplus_f32(__bfloat162float(a_p[hv]) + dt_bias[hv]));
+    }
+    float q2 = qv * qv, k2 = kv * kv;
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        q2 += __shfl_down_sync(0xffffffffu, q2, s);
+        k2 += __shfl_down_sync(0xffffffffu, k2, s);
+    }
+    if (c == 0) { s_red2[0][rg] = q2; s_red2[1][rg] = k2; }
+    __syncthreads();
+
+    float q_sum = s_red2[0][0] + s_red2[0][1] + s_red2[0][2] + s_red2[0][3];
+    float k_sum = s_red2[1][0] + s_red2[1][1] + s_red2[1][2] + s_red2[1][3];
+    float q_norm = qv * rsqrtf(q_sum + 1e-6f) * 0.08838834764831845f;
+    float k_norm = kv * rsqrtf(k_sum + 1e-6f);
+    float bt = s_bg[0];
+    float gt = s_bg[1];
+    float vt = __bfloat162float(conv_out[4096 + hv * 128 + j]);
+
+    float* Sh = S + (int64_t)hv * 128 * 128;
+    float s_reg[32];
+    int row0 = rg * 32;
+    float vp_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        float kr = __shfl_sync(0xffffffffu, k_norm, r);
+        float sij = Sh[(row0 + r) * 128 + j] * gt;
+        s_reg[r] = sij;
+        vp_part = fmaf(sij, kr, vp_part);
+    }
+    s_vp[rg][c] = vp_part;
+    __syncthreads();
+
+    float v_pred = s_vp[0][c] + s_vp[1][c] + s_vp[2][c] + s_vp[3][c];
+    float delta_j = (vt - v_pred) * bt;
+
+    float out_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        float kr = __shfl_sync(0xffffffffu, k_norm, r);
+        float qr = __shfl_sync(0xffffffffu, q_norm, r);
+        float sij = fmaf(kr, delta_j, s_reg[r]);
+        Sh[(row0 + r) * 128 + j] = sij;
+        out_part = fmaf(sij, qr, out_part);
+    }
+    s_op[rg][c] = out_part;
+    __syncthreads();
+    if (rg == 0) {
+        out_raw[hv * 128 + j] = __float2bfloat16(s_op[0][c] + s_op[1][c] + s_op[2][c] + s_op[3][c]);
+    }
+}
+
 // ============================================================================
 // 4. GDN Prefill (T > 1): batched conv1d + multi-step recurrence + gated RMSNorm
 // ============================================================================
@@ -621,7 +702,8 @@ __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
     int j    = bx * 32 + c;       // 0..127 (global col)
 
     __shared__ float s_red2[2][4];
-    __shared__ float s_bg[2];
+    __shared__ float s_bt[32];
+    __shared__ float s_gt[32];
     __shared__ float s_vp[4][33]; // +1 padding -> zero bank conflicts, split from s_op -> zero WAR hazard
     __shared__ float s_op[4][33];
 
@@ -636,14 +718,21 @@ __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
     float A_neg = A_exp_neg[hv];
     float dt_b  = dt_bias[hv];
 
+    float qv_cur = (T > 0) ? __bfloat162float(conv_out[hk * 128 + tid]) : 0.0f;
+    float kv_cur = (T > 0) ? __bfloat162float(conv_out[2048 + hk * 128 + tid]) : 0.0f;
+    float vt_cur = (T > 0) ? __bfloat162float(conv_out[4096 + hv * 128 + j]) : 0.0f;
+
     for (int t = 0; t < T; ++t) {
-        const __nv_bfloat16* ct = conv_out + (int64_t)t * 8192;
-        float qv = __bfloat162float(ct[hk * 128 + tid]);
-        float kv = __bfloat162float(ct[2048 + hk * 128 + tid]);
-        if (tid == 0) {
-            s_bg[0] = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
-            s_bg[1] = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
+        if ((t & 31) == 0 && rg == 0) {
+            int tt = t + c;
+            if (tt < T) {
+                s_bt[c] = sigmoid_f32(__bfloat162float(b_p[(int64_t)tt * 32 + hv]));
+                s_gt[c] = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)tt * 32 + hv]) + dt_b));
+            }
         }
+        float qv = qv_cur;
+        float kv = kv_cur;
+        float vt = vt_cur;
         float q2 = qv * qv, k2 = kv * kv;
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) {
@@ -658,9 +747,8 @@ __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
         // Each warp rg only needs rows [rg*32 .. rg*32+31], which are already in warp rg's lanes 0..31!
         float q_norm = qv * rsqrtf(q_sum + 1e-6f) * 0.08838834764831845f;
         float k_norm = kv * rsqrtf(k_sum + 1e-6f);
-        float bt = s_bg[0];
-        float gt = s_bg[1];
-        float vt = __bfloat162float(ct[4096 + hv * 128 + j]);
+        float bt = s_bt[t & 31];
+        float gt = s_gt[t & 31];
 
         float vp_part = 0.0f;
         #pragma unroll
@@ -674,6 +762,13 @@ __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
         __syncthreads();
         float v_pred = s_vp[0][c] + s_vp[1][c] + s_vp[2][c] + s_vp[3][c];
         float delta_j = (vt - v_pred) * bt;
+
+        if (t + 1 < T) {
+            const __nv_bfloat16* ctn = conv_out + (int64_t)(t + 1) * 8192;
+            qv_cur = __bfloat162float(ctn[hk * 128 + tid]);
+            kv_cur = __bfloat162float(ctn[2048 + hk * 128 + tid]);
+            vt_cur = __bfloat162float(ctn[4096 + hv * 128 + j]);
+        }
 
         float out_part = 0.0f;
         #pragma unroll
@@ -836,7 +931,8 @@ __global__ void qwen4_gdn_recurrence_reg_verify_sm120_kernel(
     int j    = bx * 32 + c;       // 0..127 (global col)
 
     __shared__ float s_red2[2][4];
-    __shared__ float s_bg[2];
+    __shared__ float s_bt[32];
+    __shared__ float s_gt[32];
     __shared__ float s_vp[4][33];
     __shared__ float s_op[4][33];
 
@@ -850,14 +946,21 @@ __global__ void qwen4_gdn_recurrence_reg_verify_sm120_kernel(
     float dt_b = dt_bias[hv];
     constexpr float scale = 0.08838834764831845f; // rsqrt(128)
 
+    float qv_cur = (T > 0) ? __bfloat162float(conv_out[hk * 128 + tid]) : 0.0f;
+    float kv_cur = (T > 0) ? __bfloat162float(conv_out[2048 + hk * 128 + tid]) : 0.0f;
+    float vt_cur = (T > 0) ? __bfloat162float(conv_out[4096 + hv * 128 + j]) : 0.0f;
+
     for (int t = 0; t < T; ++t) {
-        const __nv_bfloat16* ct = conv_out + (int64_t)t * 8192;
-        if (tid == 0) {
-            s_bg[0] = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
-            s_bg[1] = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
+        if ((t & 31) == 0 && rg == 0) {
+            int tt = t + c;
+            if (tt < T) {
+                s_bt[c] = sigmoid_f32(__bfloat162float(b_p[(int64_t)tt * 32 + hv]));
+                s_gt[c] = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)tt * 32 + hv]) + dt_b));
+            }
         }
-        float qv = __bfloat162float(ct[hk * 128 + tid]);
-        float kv = __bfloat162float(ct[2048 + hk * 128 + tid]);
+        float qv = qv_cur;
+        float kv = kv_cur;
+        float vt = vt_cur;
         float q2 = qv * qv, k2 = kv * kv;
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) {
@@ -871,34 +974,40 @@ __global__ void qwen4_gdn_recurrence_reg_verify_sm120_kernel(
         float k_sum = s_red2[1][0] + s_red2[1][1] + s_red2[1][2] + s_red2[1][3];
         float q_norm = qv * rsqrtf(q_sum + 1e-6f) * scale;
         float k_norm = kv * rsqrtf(k_sum + 1e-6f);
-        float bt = s_bg[0];
-        float gt = s_bg[1];
-        float vt = __bfloat162float(ct[4096 + hv * 128 + j]);
+        float bt = s_bt[t & 31];
+        float gt = s_gt[t & 31];
 
-        float vp = 0.0f;
+        float vp_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
             float kr = __shfl_sync(0xffffffffu, k_norm, r);
             float sij = s_reg[r] * gt;
             s_reg[r] = sij;
-            vp = fmaf(sij, kr, vp);
+            vp_part = fmaf(sij, kr, vp_part);
         }
-        s_vp[rg][c] = vp;
+        s_vp[rg][c] = vp_part;
         __syncthreads();
 
         float v_pred = s_vp[0][c] + s_vp[1][c] + s_vp[2][c] + s_vp[3][c];
         float delta_j = (vt - v_pred) * bt;
 
-        float op = 0.0f;
+        if (t + 1 < T) {
+            const __nv_bfloat16* ctn = conv_out + (int64_t)(t + 1) * 8192;
+            qv_cur = __bfloat162float(ctn[hk * 128 + tid]);
+            kv_cur = __bfloat162float(ctn[2048 + hk * 128 + tid]);
+            vt_cur = __bfloat162float(ctn[4096 + hv * 128 + j]);
+        }
+
+        float out_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
             float kr = __shfl_sync(0xffffffffu, k_norm, r);
             float qr = __shfl_sync(0xffffffffu, q_norm, r);
             float sij = fmaf(kr, delta_j, s_reg[r]);
             s_reg[r] = sij;
-            op = fmaf(sij, qr, op);
+            out_part = fmaf(sij, qr, out_part);
         }
-        s_op[rg][c] = op;
+        s_op[rg][c] = out_part;
         __syncthreads();
 
         if (rg == 0) {
@@ -928,7 +1037,8 @@ __global__ void qwen4_gdn_recurrence_reg_commit_sm120_kernel(
     int j    = bx * 32 + c;       // 0..127 (global col)
 
     __shared__ float s_red[4];
-    __shared__ float s_bg[2];
+    __shared__ float s_bt[32];
+    __shared__ float s_gt[32];
     __shared__ float s_vp[2][4][33];
 
     float* Sh = S + (int64_t)hv * 128 * 128;
@@ -940,13 +1050,19 @@ __global__ void qwen4_gdn_recurrence_reg_commit_sm120_kernel(
     float A_neg = A_exp_neg[hv];
     float dt_b = dt_bias[hv];
 
+    float kv_cur = (n_acc > 0) ? __bfloat162float(conv_out[2048 + hk * 128 + tid]) : 0.0f;
+    float vt_cur = (n_acc > 0) ? __bfloat162float(conv_out[4096 + hv * 128 + j]) : 0.0f;
+
     for (int t = 0; t < n_acc; ++t) {
-        const __nv_bfloat16* ct = conv_out + (int64_t)t * 8192;
-        if (tid == 0) {
-            s_bg[0] = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
-            s_bg[1] = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
+        if ((t & 31) == 0 && rg == 0) {
+            int tt = t + c;
+            if (tt < n_acc) {
+                s_bt[c] = sigmoid_f32(__bfloat162float(b_p[(int64_t)tt * 32 + hv]));
+                s_gt[c] = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)tt * 32 + hv]) + dt_b));
+            }
         }
-        float kv = __bfloat162float(ct[2048 + hk * 128 + tid]);
+        float kv = kv_cur;
+        float vt = vt_cur;
         float k2 = kv * kv;
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) k2 += __shfl_down_sync(0xffffffffu, k2, s);
@@ -955,29 +1071,36 @@ __global__ void qwen4_gdn_recurrence_reg_commit_sm120_kernel(
 
         float k_sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
         float k_norm = kv * rsqrtf(k_sum + 1e-6f);
-        float bt = s_bg[0];
-        float gt = s_bg[1];
-        float vt = __bfloat162float(ct[4096 + hv * 128 + j]);
+        float bt = s_bt[t & 31];
+        float gt = s_gt[t & 31];
 
         int buf = t & 1;
-        float vp = 0.0f;
+        float vp_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
             float kr = __shfl_sync(0xffffffffu, k_norm, r);
             float sij = s_reg[r] * gt;
             s_reg[r] = sij;
-            vp = fmaf(sij, kr, vp);
+            vp_part = fmaf(sij, kr, vp_part);
         }
-        s_vp[buf][rg][c] = vp;
+        s_vp[buf][rg][c] = vp_part;
         __syncthreads();
 
         float v_pred = s_vp[buf][0][c] + s_vp[buf][1][c] + s_vp[buf][2][c] + s_vp[buf][3][c];
         float delta_j = (vt - v_pred) * bt;
 
+        if (t + 1 < n_acc) {
+            const __nv_bfloat16* ctn = conv_out + (int64_t)(t + 1) * 8192;
+            kv_cur = __bfloat162float(ctn[2048 + hk * 128 + tid]);
+            vt_cur = __bfloat162float(ctn[4096 + hv * 128 + j]);
+        }
+
         #pragma unroll
-        for (int r = 0; r < 32; ++r) {
-            float kr = __shfl_sync(0xffffffffu, k_norm, r);
-            s_reg[r] = fmaf(kr, delta_j, s_reg[r]);
+        for (int r = 0; r < 32; r += 2) {
+            float kr0 = __shfl_sync(0xffffffffu, k_norm, r);
+            float kr1 = __shfl_sync(0xffffffffu, k_norm, r + 1);
+            s_reg[r] = fmaf(kr0, delta_j, s_reg[r]);
+            s_reg[r + 1] = fmaf(kr1, delta_j, s_reg[r + 1]);
         }
     }
 
@@ -2524,6 +2647,8 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
         }
         __syncthreads();
 
+        float scores[4];
+        float tile_m = m_max;
         for (int b = 0; b < nb; ++b) {
             int4 kv4 = s_k[b][l16];
             const int8_t* kb = reinterpret_cast<const int8_t*>(&kv4);
@@ -2535,19 +2660,24 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
             #pragma unroll
             for (int s = 8; s > 0; s >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, s, 16);
             float score = __shfl_sync(0xffffffffu, dot, 0, 16);
+            scores[b] = score;
+            tile_m = fmaxf(tile_m, score);
+        }
+        float exp_old = expf(m_max - tile_m);
+        l_sum *= exp_old;
+        m_max = tile_m;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) o_reg[j] *= exp_old;
 
-            float new_m = fmaxf(m_max, score);
-            float exp_old = expf(m_max - new_m);
-            float exp_cur = expf(score - new_m);
-            l_sum = l_sum * exp_old + exp_cur;
-            m_max = new_m;
-
+        for (int b = 0; b < nb; ++b) {
+            float exp_cur = expf(scores[b] - m_max);
+            l_sum += exp_cur;
             int4 vv4 = s_v[b][l16];
             const int8_t* vb = reinterpret_cast<const int8_t*>(&vv4);
             float vs_cur = s_vs[b][blk32] * exp_cur;
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                o_reg[j] = fmaf(o_reg[j], exp_old, (float)vb[j] * vs_cur);
+                o_reg[j] = fmaf((float)vb[j], vs_cur, o_reg[j]);
             }
         }
         __syncthreads();
@@ -2818,6 +2948,8 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
         }
         __syncthreads();
 
+        float scores[4];
+        float tile_m = m_max;
         for (int b = 0; b < nb; ++b) {
             int4 kv4 = s_k[b][l16];
             const int8_t* kb = reinterpret_cast<const int8_t*>(&kv4);
@@ -2829,19 +2961,24 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
             #pragma unroll
             for (int s = 8; s > 0; s >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, s, 16);
             float score = __shfl_sync(0xffffffffu, dot, 0, 16);
+            scores[b] = score;
+            tile_m = fmaxf(tile_m, score);
+        }
+        float exp_old = expf(m_max - tile_m);
+        l_sum *= exp_old;
+        m_max = tile_m;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) o_reg[j] *= exp_old;
 
-            float new_m = fmaxf(m_max, score);
-            float exp_old = expf(m_max - new_m);
-            float exp_cur = expf(score - new_m);
-            l_sum = l_sum * exp_old + exp_cur;
-            m_max = new_m;
-
+        for (int b = 0; b < nb; ++b) {
+            float exp_cur = expf(scores[b] - m_max);
+            l_sum += exp_cur;
             int4 vv4 = s_v[b][l16];
             const int8_t* vb = reinterpret_cast<const int8_t*>(&vv4);
             float vs_cur = s_vs[b][blk32] * exp_cur;
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                o_reg[j] = fmaf(o_reg[j], exp_old, (float)vb[j] * vs_cur);
+                o_reg[j] = fmaf((float)vb[j], vs_cur, o_reg[j]);
             }
         }
         __syncthreads();

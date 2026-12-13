@@ -166,3 +166,28 @@ For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`L
 | Prefill 16K (no DFlash2, `T=4096`) | 2,748.29 tok/s | **2,793.62 tok/s** | **+1.65%** |
 | Decode `NOSPEC` (4-task coding mean, 4/4 pass) | 83.37 tok/s | **83.62 tok/s** | **+0.30%** |
 | Decode `HYBRID` (4-task coding mean, 4/4 pass) | 159.10 tok/s | 152.57 tok/s | -4.10% |
+
+### Wave 16E (`sm_120a`): HYBRID Verify Recovery, 4-Split Register-Resident GDN `T=1`, 32-Token Prefetched GDN Recurrence & 4-Token Tile-Max QSA
+
+Wave 16E fixes the Wave 16D `-4.10%` `HYBRID` regression while pushing both `NOSPEC` decode and prefill higher with strict `0-DIFF` parity (`4/4 test-gpu` PASS, `0` spills on all modified kernels):
+
+- **Landed**:
+  1. **HYBRID `T=2..16` Verify Recovery (`zako_lamq.cu`)**: Restricted `is_verify` `qwen4_gdn_norm_gate_fwht4096_sm120_kernel` to `T > 16` and removed the `T=2..16` `qwen4_moe_reduce_hc_combine_rmsnorm_fwht8192_f32_batched_sm120_kernel` branch (whose `<<<T, 512>>>` grid starved 70 SMs at `T=8/16`), preserving all Wave 16D `T > 16` prefill fusions.
+  2. **4-Split Register-Resident GDN `T=1` + Fused Norm+Gate+FWHT4096 (`qwen4_ops_sm120.cuh`, `zako_lamq.cu`)**: Added `qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel<<<dim3(4, 32), 128, 0>>>` (128 blocks saturating all 70 SMs, `0` dynamic SMEM, `STACK:0 LOCAL:0`) paired with `qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<1, 512>>>` and `x_already_rot=true` in `run_dense_bf16out`, pushing `NOSPEC` past `85 tok/s`.
+  3. **32-Token `s_bt`/`s_gt` Precompute + Register Prefetch in GDN Prefill/Verify/Commit (`qwen4_ops_sm120.cuh`)**: Parallel warp-0 `s_bt[32]`/`s_gt[32]` precomputation every 32 tokens plus software-pipelined `(qv_cur, kv_cur, vt_cur)` prefetch; drops `prefill` register pressure from `160 -> 127` (`STACK:0 LOCAL:0`).
+  4. **4-Token Tile-Max Online Softmax in `qwen4_qsa_attend_gqa8_splitk` & `direct` (`qwen4_ops_sm120.cuh`)**: Rescales `l_sum` and `o_reg[0..15]` once per 4-token KV tile instead of per token (`8 -> 5` `expf` per 4 tokens, `REG:64 STACK:0 LOCAL:0`).
+- **Rejected & Reverted**:
+  - 2-rows/block `lamq_lm8_gemm_wide_u4_silu_batched_kernel` (`s_lut` lookups inside `t` loop increased SMEM traffic and regressed `T=2..16` HC).
+  - 2-accumulator ILP (`vp0/vp1`, `op0/op1`) in GDN recurrence (introduced 1-ULP rounding shift breaking sampled `dflash2` parity).
+  - `#pragma unroll 4` on `s_reg[32]` in `t1_4split` (caused `STACK:128` local spills).
+
+| Benchmark (`OMP_NUM_THREADS=12`, `--vram-target-mib 11000`) | `690f660` (Wave 16D) | Wave 16E | Delta |
+|---|---:|---:|---:|
+| Prefill 1K (`+DFlash2`, `max-seq 16384`, diverse) | 722.25 tok/s | **746.86 tok/s** | **+3.41%** |
+| Prefill 4K (`+DFlash2`, `max-seq 16384`, diverse) | 1,110.88 tok/s | **1,162.99 tok/s** | **+4.69%** |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`, diverse / homo) | 1,513.46 / 2,735.20 tok/s | 1,505.15 / **2,772.23 tok/s** | -0.55% / **+1.35%** |
+| Prefill 16K (no DFlash2, `T=4096`, diverse / homo) | 1,914.40 / 3,305.04 tok/s | **1,964.85 / 3,486.86 tok/s** | **+2.64% / +5.50%** |
+| Decode `NOSPEC` (4-task coding mean, 4/4 pass) | 83.72 tok/s | **85.90 tok/s** | **+2.60%** |
+| Decode `HYBRID` (4-task coding mean, 4/4 pass) | 149.17 tok/s | **155.87 tok/s** | **+4.49%** |
+
+- **Hardware Caps Verified**: Peak VRAM `11,006.4 MiB` (`11,058.4 MiB` in `test-gpu`, cap `<= 11,412 MiB`), Peak RSS `6,529.5 MiB` coding / `6,786.2 MiB` 16K prefill (cap `<= 10,000 MiB`), `12` threads, `4/4 test-gpu` PASS (`0-DIFF`).

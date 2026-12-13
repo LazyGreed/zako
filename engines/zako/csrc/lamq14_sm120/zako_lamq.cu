@@ -1332,9 +1332,9 @@ public:
         ));
     }
 
-    void run_dense_bf16out(const DenseLinearGPU& lin, const __nv_bfloat16* x, __nv_bfloat16* y_bf16, int T) {
+    void run_dense_bf16out(const DenseLinearGPU& lin, const __nv_bfloat16* x, __nv_bfloat16* y_bf16, int T, bool x_already_rot = false) {
         if (T == 1 && (lin.fmt == FMT_LM8 || lin.fmt == FMT_RTR4 || (lin.fmt == FMT_LM5 && (lin.N == 2048 || lin.N == 8192)))) {
-            launch_fwht_rht_bf16_in(x, lin.d_s_in, d_f32_a, 1, lin.N, stream);
+            if (!x_already_rot) launch_fwht_rht_bf16_in(x, lin.d_s_in, d_f32_a, 1, lin.N, stream);
             if (lin.fmt == FMT_LM8) {
                 if (lin.N == 256) lamq_lm8_gemv_n256_32r_kernel<__nv_bfloat16><<<(lin.M + 31) / 32, 128, 0, stream>>>(d_f32_a, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M);
                 else if (lin.M <= 256 && lin.N >= 4096) lamq_lm8_gemv_wide_u4_kernel<__nv_bfloat16><<<lin.M, 128, 0, stream>>>(d_f32_a, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M, lin.N);
@@ -1830,11 +1830,19 @@ public:
                     qwen4_gdn_conv1d_t1_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
                         cache.gdn_conv[li], d_bf16_b, L.d_conv_w, d_bf16_a, CH);
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
-                    qwen4_gdn_recurrence_t1_sm120_kernel<<<32, 128, 65536, stream>>>(
-                        d_bf16_a, d_bf16_c, d_b_p, d_a_p,
-                        L.d_A_exp_neg, L.d_dt_bias, L.d_gdn_norm_w,
-                        cache.gdn_rec[li], d_bf16_b, EPS);
-                    run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1);
+                    qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
+                        d_bf16_a, d_b_p, d_a_p,
+                        L.d_A_exp_neg, L.d_dt_bias,
+                        cache.gdn_rec[li], d_bf16_b);
+                    if (can_run_t1_on_stream2(L.gdn_out)) {
+                        qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<1, 512, 0, stream>>>(
+                            d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_f32_a, EPS);
+                        run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1, true);
+                    } else {
+                        qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, 1), 128, 0, stream>>>(
+                            d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, 1, EPS);
+                        run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1);
+                    }
                 } else if (is_verify) {
                     ps_cur = prof_begin(PC_GDN);
                     int gi = gdn_idx_of[li];
@@ -1866,16 +1874,10 @@ public:
                         d_ver_gdn_conv[gi], d_vb, d_va,
                         L.d_A_exp_neg, L.d_dt_bias,
                         cache.gdn_rec[li], d_bf16_b, T);
-                    if (L.gdn_out.fmt != FMT_NVFP4R) {
-                        if (T <= 8) {
-                            qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<T, 512, 0, stream>>>(
-                                d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_f32_a, EPS);
-                            dispatch_dense_batched<__nv_bfloat16, 8>(L.gdn_out, d_bf16_b, d_sub_out, T, stream, d_f32_a, true);
-                        } else {
-                            qwen4_gdn_norm_gate_fwht4096_sm120_kernel<__nv_bfloat16><<<T, 512, 0, stream>>>(
-                                d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_bf16_a, EPS);
-                            run_dense_tc<__nv_bfloat16>(L.gdn_out, d_bf16_b, d_sub_out, T, true);
-                        }
+                    if (T > 16 && L.gdn_out.fmt != FMT_NVFP4R) {
+                        qwen4_gdn_norm_gate_fwht4096_sm120_kernel<__nv_bfloat16><<<T, 512, 0, stream>>>(
+                            d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_bf16_a, EPS);
+                        run_dense_tc<__nv_bfloat16>(L.gdn_out, d_bf16_b, d_sub_out, T, true);
                     } else {
                         qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, T), 128, 0, stream>>>(
                             d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, T, EPS);
@@ -1895,11 +1897,19 @@ public:
                     if (T == 1) {
                         qwen4_gdn_conv1d_t1_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
                             cache.gdn_conv[li], d_bf16_b, L.d_conv_w, d_bf16_a, CH);
-                        qwen4_gdn_recurrence_t1_sm120_kernel<<<32, 128, 65536, stream>>>(
-                            d_bf16_a, d_bf16_c, d_b_p, d_a_p,
-                            L.d_A_exp_neg, L.d_dt_bias, L.d_gdn_norm_w,
-                            cache.gdn_rec[li], d_bf16_b, EPS);
-                        run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1);
+                        qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
+                            d_bf16_a, d_b_p, d_a_p,
+                            L.d_A_exp_neg, L.d_dt_bias,
+                            cache.gdn_rec[li], d_bf16_b);
+                        if (can_run_t1_on_stream2(L.gdn_out)) {
+                            qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<1, 512, 0, stream>>>(
+                                d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_f32_a, EPS);
+                            run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1, true);
+                        } else {
+                            qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, 1), 128, 0, stream>>>(
+                                d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, 1, EPS);
+                            run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1);
+                        }
                     }
                     else {
                         qwen4_gdn_conv1d_prefill_2d_sm120_kernel<<<dim3((CH + 255) / 256, (T + 15) / 16), 256, 0, stream>>>(
@@ -2325,20 +2335,8 @@ public:
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
                     }
                     if (enable_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_pf_done, 0));
-                    if (T >= 2 && T <= 16 && li + 1 < 40 && !layers[li + 1].has_ple && !debug_norms &&
-                        !layers[li + 1].attn_hc.is_bf16_weights &&
-                        (layers[li + 1].attn_hc.down_q.fmt == FMT_LM8 || layers[li + 1].attn_hc.down_q.fmt == FMT_LM5) &&
-                        (layers[li + 1].attn_hc.up_q.fmt == FMT_LM8 || layers[li + 1].attn_hc.up_q.fmt == FMT_LM5 || layers[li + 1].attn_hc.up_q.fmt == FMT_NVFP4R)) {
-                        const GatedResidualGPU& next_hc = layers[li + 1].attn_hc;
-                        qwen4_moe_reduce_hc_combine_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
-                            d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate,
-                            d_h, d_inj, next_hc.d_hc_norm, next_hc.down_q.d_s_in,
-                            d_h_norm, d_f32_a, EPS);
-                        attn_hc_precomputed = true;
-                    } else {
-                        qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
-                            d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, T, C, H);
-                    }
+                    qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
+                        d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, T, C, H);
                     prof_end(ps_cur);
                 } else if (T > 1) {
                     ps_cur = prof_begin(PC_MSORT);
