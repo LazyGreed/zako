@@ -1,0 +1,224 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+
+:root {
+  color-scheme: light;
+  --paper: #F7F7F2;
+  --paper-alt: #EFEFE8;
+  --ink: #17191B;
+  --cobalt: #485BFF;
+  --cobalt-deep: #3548D5;
+  --graphite: #656A67;
+  --rules: #DCDDD5;
+
+  /* Fumadocs semantic token overrides (Light — Living Notebook) */
+  --color-fd-background: var(--paper);
+  --color-fd-foreground: var(--ink);
+  --color-fd-muted: var(--paper-alt);
+  --color-fd-muted-foreground: var(--graphite);
+  --color-fd-popover: var(--paper);
+  --color-fd-popover-foreground: var(--ink);
+  --color-fd-card: var(--paper-alt);
+  --color-fd-card-foreground: var(--ink);
+  --color-fd-border: var(--rules);
+  --color-fd-primary: var(--cobalt);
+  --color-fd-primary-foreground: #F7F7F2;
+  --color-fd-secondary: var(--paper-alt);
+  --color-fd-secondary-foreground: var(--ink);
+  --color-fd-accent: var(--paper-alt);
+  --color-fd-accent-foreground: var(--ink);
+  --color-fd-ring: var(--cobalt);
+
+  --radius: 0px;
+  --container: 1440px;
+  --gutter: 20px;
+  --section-space: 64px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dark {
+  color-scheme: dark;
+  --paper: #111214;
+  --paper-alt: #181A1D;
+  --ink: #F2F2EC;
+  --cobalt: #7080FF;
+  --cobalt-deep: #93A0FF;
+  --graphite: #9BA09C;
+  --rules: #2A2D31;
+
+  /* Fumadocs semantic token overrides (Dark — Living Notebook) */
+  --color-fd-background: var(--paper);
+  --color-fd-foreground: var(--ink);
+  --color-fd-muted: var(--paper-alt);
+  --color-fd-muted-foreground: var(--graphite);
+  --color-fd-popover: var(--paper);
+  --color-fd-popover-foreground: var(--ink);
+  --color-fd-card: var(--paper-alt);
+  --color-fd-card-foreground: var(--ink);
+  --color-fd-border: var(--rules);
+  --color-fd-primary: var(--cobalt);
+  --color-fd-primary-foreground: #111214;
+  --color-fd-secondary: var(--paper-alt);
+  --color-fd-secondary-foreground: var(--ink);
+  --color-fd-accent: var(--paper-alt);
+  --color-fd-accent-foreground: var(--ink);
+  --color-fd-ring: var(--cobalt);
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-paper-alt: var(--paper-alt);
+  --color-ink: var(--ink);
+  --color-cobalt: var(--cobalt);
+  --color-cobalt-deep: var(--cobalt-deep);
+  --color-graphite: var(--graphite);
+  --color-rules: var(--rules);
+
+  --font-sans: var(--font-instrument-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: var(--font-instrument-serif), Georgia, "Times New Roman", serif;
+  --font-mono: var(--font-ibm-plex-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-none: 0px;
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-lg: 0px;
+  --radius-xl: 0px;
+}
+
+@media (min-width: 768px) {
+  :root {
+    --gutter: 32px;
+    --section-space: 112px;
+  }
+}
+@media (min-width: 1024px) {
+  :root {
+    --gutter: 48px;
+  }
+}
+@media (min-width: 1280px) {
+  :root {
+    --gutter: 72px;
+  }
+}
+
+html {
+  background-color: var(--paper);
+  color: var(--ink);
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--cobalt) 20%, transparent);
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: 2px;
+}
+
+.editorial-container {
+  width: 100%;
+  max-width: var(--container);
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+.editorial-headline {
+  text-wrap: balance;
+}
+
+.display-title {
+  font-size: clamp(2.5rem, 6.4vw, 5.5rem);
+  font-weight: 700;
+  letter-spacing: -0.045em;
+  line-height: 0.94;
+  text-wrap: balance;
+}
+
+.display-emphasis {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  color: var(--cobalt);
+}
+
+.index-label {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.5;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--graphite);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.technical-figure {
+  min-width: 0;
+  border: 1px solid var(--rules);
+  background: var(--paper);
+}
+
+.diagram-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--rules) 55%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--rules) 55%, transparent) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.scroll-region {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Enforce flat square-edged Living Notebook geometry across Fumadocs */
+[data-fd-docs] *,
+#nd-docs-layout *,
+#nd-page *,
+[role="dialog"] * {
+  border-radius: 0px !important;
+}
+
+#nd-docs-layout aside,
+#nd-docs-layout nav,
+#nd-docs-layout header {
+  background-color: var(--paper);
+  border-color: var(--rules);
+}
+
+#nd-page pre,
+#nd-page code {
+  font-family: var(--font-mono);
+}
+
+#nd-page table {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

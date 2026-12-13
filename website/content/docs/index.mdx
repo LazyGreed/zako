@@ -1,0 +1,87 @@
+---
+title: "Overview & Quickstart"
+description: "Native C++17 / CUDA inference engine for Qwen4-35B-A3B at 256K context across sm_86, sm_120a, and sm_121a."
+---
+
+`zako` (`v0.1.0`) runs **Qwen4-35B-A3B** directly in C++17 and CUDA — no PyTorch, no `llama.cpp`. Every hardware profile enforces hard VRAM, host RAM, and CPU thread limits in [`engine_contracts.hpp`](https://github.com/LazyGreed/zako/blob/main/engines/zako/csrc/core/engine_contracts.hpp) with exact `0-DIFF` greedy parity (`T=0`) and distribution-exact `T > 0` speculative decoding.
+
+## Verified Cross-GPU Performance
+
+| Hardware | Target | Model | Prefill | Decode (`T=0`) | Decode (`T>0`) | Peak Memory | Parity |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** | **`37.0 tok/s`** | `4.60 / 5.69 GiB` | `128/128 0-DIFF` |
+| **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11.08 / 11.41 GiB` | `0-DIFF` · `0` spills |
+| **DGX Spark GB10** | `sm_121a` | `Swift-Q5_K_M` + DFlash2 | **`4,248 tok/s`** *(2K)* | **`98–160 tok/s`** | **`76–106 tok/s`** | `29.9 / 30.0 GiB` | `128/128 0-DIFF` |
+
+- **Long context:** 256K (`262,144`) context and 32K (`32,768`) output verified across all profiles; NIAH retrieval passes at **24K** (`sm_86`), **64K** (`sm_120a`, `409.5K tok/s` prefix-cached), and **64K / 128K** (`sm_121a`, `3,514 tok/s` prefill).
+- **Full benchmark tables & certs:** See [Cross-GPU Benchmarks](/docs/benchmarks).
+
+## 1. Build
+
+```bash
+# RTX 3050 6 GB (Ampere sm_86)
+make -C engines/zako core ARCH=sm_86 -j$(nproc)
+
+# RTX 5070 Ti 16 GB (Blackwell sm_120a)
+make -C engines/zako lamq14 ARCH=sm_120a -j12
+
+# NVIDIA DGX Spark GB10 (Blackwell sm_121a, aarch64)
+make -C engines/zako core ARCH=sm_121a -j8
+```
+
+## 2. Serve (OpenAI HTTP/SSE)
+
+```bash
+# Auto-detect GPU & models/ (with 5-minute scale-to-zero idle unload)
+uv run python engines/zako/tools/serve_zako.py \
+  --track auto --host 127.0.0.1 --port 8080 --lazy-load --idle-timeout 300
+```
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Swift-Qwen4-35B-A3B-Q5_K_M",
+    "reasoning_effort": "xhigh",
+    "messages": [{"role": "user", "content": "Write a lock-free SPSC ring buffer in C++17."}],
+    "max_tokens": 512,
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'
+```
+
+## 3. Direct C++ CLI
+
+Pass `--dflash <path>` whenever using `--mode hybrid` or `--mode dflash` (use `--mode lookup` or `--mode nospec` without a drafter).
+
+```bash
+# DGX Spark GB10 — Swift-Qwen4-35B-A3B Q5_K_M + DFlash2 (hybrid)
+ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core \
+  --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq \
+  --ple-gguf models/Swift-Qwen4-35B-A3B-Q5_K_M/Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf \
+  --dflash models/DFlash2/dflash2_q4.q4iq \
+  --kv int8 --max-seq 262144 --max-new 256 --mode hybrid
+
+# RTX 5070 Ti 16 GB — LAMQ-14.7GB + DFlash2 (hybrid)
+OMP_NUM_THREADS=12 ./engines/zako/zako-lamq14 \
+  --model models/Qwen4-35B-A3B-LAMQ14/lamq14.q4iq \
+  --dflash models/DFlash2/dflash2_m4_coding_v4.q4iq \
+  --vram-target-mib 11000 --max-seq 262144 --max-new 256 --mode hybrid
+
+# RTX 3050 6 GB — Cyber-Q4_K_M + DFlash2 (hybrid)
+./engines/zako/zako-core \
+  --model models/Cyber-Q4_K_M/cyber_q4km.q4iq \
+  --dflash models/DFlash2/dflash2_q4.q4iq \
+  --kv int8 --max-seq 262144 --max-new 256 --mode hybrid
+```
+
+## Documentation Archive
+
+- [System Architecture](/docs/architecture) — Hardware contracts, memory tiers, `io_uring` PLE, QSA-Top2048, hybrid spec decode
+- [Ampere sm_86 Research](/docs/ampere-sm86) — RTX 3050 6 GB roofline, `128/128 0-DIFF`, DFlash2 in 6 GB, 24K NIAH
+- [Blackwell sm_120a Research](/docs/blackwell-sm120) — RTX 5070 Ti 16 GB Waves 5–18, Grouped-GEMM MoE, DFlash2 prefill
+- [DGX Spark GB10 sm_121a Research](/docs/gb10-sm121a-dgx) — Rounds 1–7, `4,248 tok/s` prefill, 64K/128K NIAH
+- [Cross-GPU Benchmarks](/docs/benchmarks) — Full benchmark tables, 256K harness, SHA-256 certs, repro commands
+- [Models & .q4iq Formats](/docs/models-and-formats) — Binary layout, packing scripts, model registry, drafter pairing
+- [Serving & OpenAI Clients](/docs/serving-and-clients) — `serve_zako.py`, `cached_tokens`, `CANCEL`, `systemd`, client setup
+- [LAMQ14 P0 / P1 / P2 Report](/docs/lamq14-report) — Historical baseline and prefix-cache validation report

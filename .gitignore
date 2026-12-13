@@ -22,3 +22,11 @@ models/
 logs/
 *.log
 /tmp/
+
+# Website (Next.js / Fumadocs)
+website/.next/
+website/node_modules/
+website/.source/
+website/.vercel/
+website/out/
+website/*.tsbuildinfo
