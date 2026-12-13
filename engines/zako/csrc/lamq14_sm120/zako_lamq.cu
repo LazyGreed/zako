@@ -2952,6 +2952,7 @@ public:
 
     struct SamplingParams {
         float temperature = 0.0f;
+        float think_temperature = -1.0f; // < 0 disables phase-split
         float top_p = 0.95f;
         int top_k = 20;
         float min_p = 0.0f;
@@ -2960,13 +2961,35 @@ public:
         float repetition_penalty = 1.0f;
         uint64_t seed = 42;
         bool stop_on_eos = false;
+        int start_in_think = -1;         // -1 auto-detect from prompt, 0 false, 1 true
+        int64_t think_start_id = 248068; // Qwen4 <think>
+        int64_t think_end_id = 248069;   // Qwen4 </think>
 
+        float effective_temperature(bool in_think) const {
+            return (in_think && think_temperature >= 0.0f) ? think_temperature : temperature;
+        }
+        bool detect_in_think_from_prompt(const std::vector<int64_t>& prompt_ids) const {
+            if (start_in_think >= 0) return start_in_think != 0;
+            bool in_think = false;
+            for (int64_t id : prompt_ids) {
+                if (id == think_start_id) in_think = true;
+                else if (id == think_end_id) in_think = false;
+            }
+            return in_think;
+        }
+        void update_think_state(bool& in_think, int64_t tok) const {
+            if (tok == think_start_id) in_think = true;
+            else if (tok == think_end_id) in_think = false;
+        }
         bool has_penalties() const {
             return (presence_penalty != 0.0f) || (frequency_penalty != 0.0f) ||
                    (std::fabs(repetition_penalty - 1.0f) > 1e-6f);
         }
         bool is_greedy_unpenalized() const {
-            return (temperature <= 1e-6f) && !has_penalties();
+            const float max_t = (think_temperature >= 0.0f)
+                ? std::max(temperature, think_temperature)
+                : temperature;
+            return (max_t <= 1e-6f) && !has_penalties();
         }
     };
 
@@ -2976,7 +2999,8 @@ public:
         float* logits,
         const SamplingParams& sp,
         const std::unordered_map<int, int>& token_counts,
-        std::vector<CandProb>& out_dist
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
     ) {
         out_dist.clear();
         if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
@@ -2993,7 +3017,8 @@ public:
                 logits[tid] = v;
             }
         }
-        if (sp.temperature <= 1e-6f) {
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 1e-6f) {
             int best_i = 0;
             float best_v = logits[0];
             for (int i = 1; i < VOCAB; ++i) {
@@ -3008,7 +3033,7 @@ public:
         for (int i = 0; i < VOCAB; ++i) {
             if (logits[i] > max_logit) max_logit = logits[i];
         }
-        float cut = max_logit - 20.0f * sp.temperature;
+        float cut = max_logit - 20.0f * eff_temp;
         std::vector<Cand> cands;
         cands.reserve(512);
         for (int i = 0; i < VOCAB; ++i) {
@@ -3024,7 +3049,7 @@ public:
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b){ return a.v > b.v; });
 
-        float inv_t = 1.0f / sp.temperature;
+        float inv_t = 1.0f / eff_temp;
         float max_v = cands[0].v;
         std::vector<double> probs(cands.size());
         double sum_p = 0.0;
@@ -3063,7 +3088,8 @@ public:
         const int* ids,
         int cnt,
         const SamplingParams& sp,
-        std::vector<CandProb>& out_dist
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
     ) {
         out_dist.clear();
         struct Cand { float v; int id; };
@@ -3079,7 +3105,12 @@ public:
             cands.push_back({0.0f, 0});
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b){ return a.v > b.v; });
-        float inv_t = 1.0f / sp.temperature;
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 1e-6f) {
+            out_dist.push_back({cands[0].id, 1.0});
+            return;
+        }
+        float inv_t = 1.0f / eff_temp;
         float max_v = cands[0].v;
         std::vector<double> probs(cands.size());
         double sum_p = 0.0;
@@ -3123,19 +3154,20 @@ public:
         int row,
         const SamplingParams& sp,
         const std::unordered_map<int, int>& token_counts,
-        std::vector<CandProb>& out_dist
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
     ) {
         int cnt = h_scand_cnt_pin[row];
         if (cnt > 0 && cnt <= SAMPLE_CAND_CAP) {
             build_target_dist_from_cands(
                 h_scand_v_pin + (size_t)row * SAMPLE_CAND_CAP,
                 h_scand_i_pin + (size_t)row * SAMPLE_CAND_CAP,
-                cnt, sp, out_dist);
+                cnt, sp, out_dist, in_think);
             return;
         }
         // Exact overflow fallback: copy only this single row D2H
         CUDA_CHECK(cudaMemcpy(h_logits_pin, d_logits + (size_t)row * VOCAB, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
-        build_target_dist(h_logits_pin, sp, token_counts, out_dist);
+        build_target_dist(h_logits_pin, sp, token_counts, out_dist, in_think);
     }
 
     static int sample_from_dist(const std::vector<CandProb>& dist, std::mt19937_64& rng) {
@@ -3155,21 +3187,22 @@ public:
         return 0.0;
     }
 
-    int sample_next_token(const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng) {
-        if (sp.is_greedy_unpenalized()) {
+    int sample_next_token(const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool in_think = false) {
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 1e-6f && !sp.has_penalties()) {
             CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             return *h_out_tok_pin;
         }
         std::vector<CandProb> dist;
-        if (!sp.has_penalties() && sp.temperature > 1e-6f) {
-            launch_filter_logits_gpu(1, sp.temperature);
+        if (!sp.has_penalties() && eff_temp > 1e-6f) {
+            launch_filter_logits_gpu(1, eff_temp);
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            build_dist_from_gpu_row(0, sp, token_counts, dist);
+            build_dist_from_gpu_row(0, sp, token_counts, dist, in_think);
         } else {
             CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            build_target_dist(h_logits_pin, sp, token_counts, dist);
+            build_target_dist(h_logits_pin, sp, token_counts, dist, in_think);
         }
         return sample_from_dist(dist, rng);
     }
@@ -3429,7 +3462,8 @@ public:
         double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf_all0).count();
         if (h2d_ev[0]) { cudaEventDestroy(h2d_ev[0]); cudaEventDestroy(h2d_ev[1]); }
         if (total >= 256) fprintf(stderr, "[PREFILL %d] cache_hit=%d start=%d cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n", total, (int)cache_hit, start_off, pf_cpu_s, pf_wall_s, (double)total / std::max(1e-6, pf_wall_s));
-        return sample_next_token(sp, token_counts, rng);
+        bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
+        return sample_next_token(sp, token_counts, rng, in_think);
     }
 
     void capture_decode_graph() {
@@ -3450,7 +3484,7 @@ public:
     double acc_emb_s = 0.0, acc_ple_s = 0.0, acc_gpu_s = 0.0;
     int acc_steps = 0;
 
-    int decode_step(int64_t tok_id, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool use_graph = true) {
+    int decode_step(int64_t tok_id, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool use_graph = true, bool in_think = false) {
         if (cache.seen_tokens >= cache.max_seq) return -1;
         auto t0 = std::chrono::steady_clock::now();
         ple_cpu.lookup_bf16_overlapped(&tok_id, 1, h_ple_emb_pin, [&]() {
@@ -3461,7 +3495,7 @@ public:
         *h_pos_pin = cache.seen_tokens;
 
         int out_tok;
-        bool need_sample = !sp.is_greedy_unpenalized();
+        bool need_sample = !(sp.effective_temperature(in_think) <= 1e-6f && !sp.has_penalties());
         if (need_sample && !spec_sample_graphs_ready) capture_spec_sample_graphs();
         if (use_graph) {
             if (!graph_ready) capture_decode_graph();
@@ -3470,14 +3504,14 @@ public:
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 out_tok = *h_out_tok_pin;
             } else {
-                out_tok = sample_next_token(sp, token_counts, rng);
+                out_tok = sample_next_token(sp, token_counts, rng, in_think);
             }
         } else {
             CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, 4, cudaMemcpyHostToDevice, stream));
             run_body(1, 0, d_pos_t1, true);
-            out_tok = sample_next_token(sp, token_counts, rng);
+            out_tok = sample_next_token(sp, token_counts, rng, in_think);
         }
         auto t3 = std::chrono::steady_clock::now();
         acc_emb_s += std::chrono::duration<double>(t1 - t0).count();
@@ -3826,6 +3860,11 @@ public:
         bool use_lookup = (spec_mode == "hybrid" || spec_mode == "lookup");
         bool use_dflash = (spec_mode == "hybrid" || spec_mode == "dflash2") && dflash.enabled;
         bool need_sample = !sp.is_greedy_unpenalized();
+        bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
+        sp.update_think_state(in_think, first_tok);
+        const float filter_temp = (sp.think_temperature >= 0.0f)
+            ? std::max(sp.temperature, sp.think_temperature)
+            : sp.temperature;
         int64_t draft[MAX_VERIFY_T];
         int lookup_streak = 0;
         int ar_probe_fail_streak = 0;
@@ -3905,8 +3944,9 @@ public:
 
         if (need_sample && (int)out.size() < n_gen && cache.seen_tokens < cache.max_seq && !is_stop(cur_tok) && (n_gen - (int)out.size()) >= 8) {
             auto tar0 = std::chrono::steady_clock::now();
-            int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
+            int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
             if (nt >= 0) {
+                sp.update_think_state(in_think, nt);
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
@@ -3935,8 +3975,9 @@ public:
             int max_T_allowed = std::min(need_sample ? 8 : MAX_VERIFY_T, rem_ctx);
             if (max_T_allowed < 4) {
                 if (commit_pending) { CUDA_CHECK(cudaStreamSynchronize(stream)); commit_pending = false; }
-                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
                 if (nt < 0) break;
+                sp.update_think_state(in_think, nt);
                 out.push_back(nt);
                 hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
                 token_counts[nt]++;
@@ -3994,8 +4035,9 @@ public:
                 T = 0;
                 used_lookup = false;
                 auto tar0 = std::chrono::steady_clock::now();
-                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
                 if (nt < 0) break;
+                sp.update_think_state(in_think, nt);
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
@@ -4069,7 +4111,7 @@ public:
                     if (need_sample) {
                         int n_draft = want_T - 1;
                         static int df_lm_tc_s = std::getenv("ZAKO_TC_LM") ? (std::atoi(std::getenv("ZAKO_TC_LM")) <= 7) : 1;
-                        const bool use_top16_draft = (df_lm_tc_s && !sp.has_penalties() && sp.temperature > 1e-6f && (want_T == 4 || want_T == 8));
+                        const bool use_top16_draft = (df_lm_tc_s && !sp.has_penalties() && filter_temp > 1e-6f && (want_T == 4 || want_T == 8));
                         if (use_top16_draft) {
                             // Leviathan rejection sampling is exact for ANY proposal q(x): reuse 4.1ms fused L2-hot Top-16 DFlash2 graph!
                             CUDA_CHECK(cudaGraphLaunch((want_T == 4) ? graph_df_draft_t4 : graph_df_draft, stream));
@@ -4093,6 +4135,7 @@ public:
                         if (use_top16_draft) {
                             const int64_t* top16_i64 = reinterpret_cast<const int64_t*>(h_scand_i_pin);
                             int top16_i32[16];
+                            bool draft_in_think = in_think;
                             for (int k = 0; k < n_draft; ++k) {
                                 int cnt = 0;
                                 float top16_v[16];
@@ -4105,20 +4148,23 @@ public:
                                     }
                                 }
                                 if (cnt > 0) {
-                                    build_target_dist_from_cands(top16_v, top16_i32, cnt, sp, draft_dists[k]);
+                                    build_target_dist_from_cands(top16_v, top16_i32, cnt, sp, draft_dists[k], draft_in_think);
                                     draft[k + 1] = sample_from_dist(draft_dists[k], rng);
                                 } else {
                                     draft[k + 1] = dflash.h_out_block_pin[k + 1];
                                     draft_dists[k].assign(1, {(int)draft[k + 1], 1.0});
                                 }
+                                sp.update_think_state(draft_in_think, draft[k + 1]);
                             }
                         } else {
                             auto draft_counts = token_counts;
+                            bool draft_in_think = in_think;
                             for (int k = 0; k < n_draft; ++k) {
-                                build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k]);
+                                build_target_dist(h_logits_spec_pin + (size_t)k * VOCAB, sp, draft_counts, draft_dists[k], draft_in_think);
                                 int dk = sample_from_dist(draft_dists[k], rng);
                                 draft[k + 1] = dk;
                                 draft_counts[dk]++;
+                                sp.update_think_state(draft_in_think, dk);
                             }
                         }
                         draft_has_q = true;
@@ -4171,8 +4217,9 @@ public:
                 T = 0;
                 used_lookup = false;
                 auto tar0 = std::chrono::steady_clock::now();
-                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready);
+                int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
                 if (nt < 0) break;
+                sp.update_think_state(in_think, nt);
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
@@ -4233,9 +4280,9 @@ public:
                     CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
                     run_body(T, 0, d_pos_t1, true, true, false, /*need_logits=*/true);
                 }
-                const bool gpu_fast_ver = (!sp.has_penalties() && sp.temperature > 1e-6f);
+                const bool gpu_fast_ver = (!sp.has_penalties() && filter_temp > 1e-6f);
                 if (gpu_fast_ver) {
-                    launch_filter_logits_gpu(T, sp.temperature);
+                    launch_filter_logits_gpu(T, filter_temp);
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 }
@@ -4264,11 +4311,11 @@ public:
                     n_acc++;
                 }
             } else {
-                const bool gpu_fast_ver = (!sp.has_penalties() && sp.temperature > 1e-6f);
+                const bool gpu_fast_ver = (!sp.has_penalties() && filter_temp > 1e-6f);
                 bool rejected = false;
                 for (int t = 0; t < T - 1; ++t) {
-                    if (gpu_fast_ver) build_dist_from_gpu_row(t, sp, token_counts, p_dist);
-                    else build_target_dist(h_logits_spec_pin + (size_t)t * VOCAB, sp, token_counts, p_dist);
+                    if (gpu_fast_ver) build_dist_from_gpu_row(t, sp, token_counts, p_dist, in_think);
+                    else build_target_dist(h_logits_spec_pin + (size_t)t * VOCAB, sp, token_counts, p_dist, in_think);
                     int x = (int)draft[t + 1];
                     double px = lookup_prob(p_dist, x);
                     double qx = draft_has_q ? lookup_prob(draft_dists[t], x) : 1.0;
@@ -4276,6 +4323,7 @@ public:
                     double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
                     if (u < alpha) {
                         token_counts[x]++;
+                        sp.update_think_state(in_think, x);
                         n_acc++;
                     } else {
                         resid.clear();
@@ -4295,15 +4343,17 @@ public:
                             next_tok = x;
                         }
                         token_counts[next_tok]++;
+                        sp.update_think_state(in_think, next_tok);
                         rejected = true;
                         break;
                     }
                 }
                 if (!rejected) {
-                    if (gpu_fast_ver) build_dist_from_gpu_row(T - 1, sp, token_counts, p_dist);
-                    else build_target_dist(h_logits_spec_pin + (size_t)(T - 1) * VOCAB, sp, token_counts, p_dist);
+                    if (gpu_fast_ver) build_dist_from_gpu_row(T - 1, sp, token_counts, p_dist, in_think);
+                    else build_target_dist(h_logits_spec_pin + (size_t)(T - 1) * VOCAB, sp, token_counts, p_dist, in_think);
                     next_tok = sample_from_dist(p_dist, rng);
                     token_counts[next_tok]++;
+                    sp.update_think_state(in_think, next_tok);
                 }
             }
 
@@ -4616,6 +4666,8 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-mode" && i + 1 < argc) adapt_mode = std::stoi(argv[++i]);
         else if (a == "--pace-ms" && i + 1 < argc) pace_ms = std::stod(argv[++i]);
         else if (a == "--temperature" && i + 1 < argc) default_sp.temperature = std::stof(argv[++i]);
+        else if (a == "--think-temp" && i + 1 < argc) default_sp.think_temperature = std::stof(argv[++i]);
+        else if (a == "--in-think" && i + 1 < argc) default_sp.start_in_think = std::stoi(argv[++i]);
         else if (a == "--top-p" && i + 1 < argc) default_sp.top_p = std::stof(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) default_sp.top_k = std::stoi(argv[++i]);
         else if (a == "--min-p" && i + 1 < argc) default_sp.min_p = std::stof(argv[++i]);
@@ -4814,6 +4866,8 @@ int main(int argc, char** argv) {
                 std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
                 try {
                     if (k == "temp") sp.temperature = std::stof(v);
+                    else if (k == "think_temp") sp.think_temperature = std::stof(v);
+                    else if (k == "in_think") sp.start_in_think = (v == "1" || v == "true") ? 1 : ((v == "0" || v == "false") ? 0 : std::stoi(v));
                     else if (k == "top_p") sp.top_p = std::stof(v);
                     else if (k == "top_k") sp.top_k = std::stoi(v);
                     else if (k == "min_p") sp.min_p = std::stof(v);
@@ -4892,10 +4946,13 @@ int main(int argc, char** argv) {
                     eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks, req_structured, check_stdin_cancel);
                     avg_acc = (double)sst.total_emitted / std::max(1, sst.steps);
                 } else {
+                    bool in_think = sp.detect_in_think_from_prompt(pids);
+                    sp.update_think_state(in_think, tok);
                     for (int s = 1; s < n_gen; ++s) {
                         if (check_stdin_cancel()) break;
-                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph);
+                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph, in_think);
                         if (tok < 0) break;
+                        sp.update_think_state(in_think, tok);
                         out.push_back(tok);
                         token_counts[tok]++;
                         printf("T %d\n", tok);
@@ -4962,9 +5019,12 @@ int main(int argc, char** argv) {
                     sst.commit_ms / std::max(1, sst.steps),
                     sst.ar_ms / std::max(1, sst.ar_steps));
         } else if (!(sp.stop_on_eos && is_eos(tok))) {
+            bool in_think = sp.detect_in_think_from_prompt(pids);
+            sp.update_think_state(in_think, tok);
             for (int s = 1; s < n_gen; ++s) {
-                tok = eng.decode_step(tok, sp, token_counts, rng, use_graph);
+                tok = eng.decode_step(tok, sp, token_counts, rng, use_graph, in_think);
                 if (tok < 0) break;
+                sp.update_think_state(in_think, tok);
                 out.push_back(tok);
                 token_counts[tok]++;
                 actual_steps++;
@@ -5021,6 +5081,8 @@ int main(int argc, char** argv) {
             double p_ms = req.has("pace_ms") ? req["pace_ms"].as_double() : pace_ms;
             auto sp = default_sp;
             if (req.has("temperature")) sp.temperature = (float)req["temperature"].as_double();
+            if (req.has("think_temperature")) sp.think_temperature = (float)req["think_temperature"].as_double();
+            if (req.has("in_think")) sp.start_in_think = req["in_think"].as_int();
             if (req.has("top_p")) sp.top_p = (float)req["top_p"].as_double();
             if (req.has("top_k")) sp.top_k = req["top_k"].as_int();
             if (req.has("min_p")) sp.min_p = (float)req["min_p"].as_double();
