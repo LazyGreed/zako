@@ -1541,6 +1541,39 @@ __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(
     reinterpret_cast<uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid] = ov;
 }
 
+// Deterministic BF16 8-slot prefill combiner (64 MiB vs 128 MiB at B=2048, zero atomicAdd!)
+__global__ void __launch_bounds__(256) k_moe_reduce8_shared_bf16_iq(
+    const __nv_bfloat16* __restrict__ moe_part8_bf16, // [B, 8, 2048] BF16
+    const __nv_bfloat16* __restrict__ sh_out,         // [B, 2048]
+    const float* __restrict__ sh_gate_raw,            // [B]
+    __nv_bfloat16* __restrict__ block_out             // [B, 2048]
+) {
+    int b = blockIdx.x, tid = threadIdx.x;
+    float sg = sigmoid_f32(sh_gate_raw[b]);
+    uint4 sv = reinterpret_cast<const uint4*>(sh_out + (size_t)b * HIDDEN_SIZE)[tid];
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    float mf[8] = {0,0,0,0,0,0,0,0};
+    #pragma unroll
+    for (int k = 0; k < TOP_K; ++k) {
+        uint4 mv = reinterpret_cast<const uint4*>(moe_part8_bf16 + ((size_t)b * TOP_K + k) * HIDDEN_SIZE)[tid];
+        const __nv_bfloat162* m2 = reinterpret_cast<const __nv_bfloat162*>(&mv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fm = __bfloat1622float2(m2[j]);
+            mf[2*j+0] += fm.x;
+            mf[2*j+1] += fm.y;
+        }
+    }
+    uint4 ov;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 fs = __bfloat1622float2(s2[j]);
+        o2[j] = __floats2bfloat162_rn(mf[2*j+0] + fs.x * sg, mf[2*j+1] + fs.y * sg);
+    }
+    reinterpret_cast<uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid] = ov;
+}
+
 // ============================================================================
 // 4. Direct-INT8-TC (142 TOPS!) Zero-Spill Prefill MoE for All 5 I-Quant Types
 //    (IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS -> 14,800 tok/s MoE at B=1024!)
@@ -3163,7 +3196,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
     }
 }
 
-template<int DN_TYPE>
+template<int DN_TYPE, bool BF16_OUT = false>
 __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ tile_exp,
@@ -3317,7 +3350,12 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
             float v = s_r[(0*32+t)*32+lane] + s_r[(1*32+t)*32+lane];
             int pos = start + tok_base + t;
             int tok = sorted_tok[pos], slot = sorted_slot[pos];
-            moe_part8[((size_t)tok * 8 + slot) * 2048 + blk * 32 + lane] = v * topk_w[(size_t)tok * 8 + slot];
+            float val = v * topk_w[(size_t)tok * 8 + slot];
+            if constexpr (BF16_OUT) {
+                reinterpret_cast<__nv_bfloat16*>(moe_part8)[((size_t)tok * 8 + slot) * 2048 + blk * 32 + lane] = __float2bfloat16(val);
+            } else {
+                moe_part8[((size_t)tok * 8 + slot) * 2048 + blk * 32 + lane] = val;
+            }
         }
     };
 

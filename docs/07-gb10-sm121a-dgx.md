@@ -154,3 +154,56 @@ Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 <bin> --model models/Swift-Qwen4-3
 - **Peak `alloc_ledger`**: VRAM **`28,133.6 / 30,720.0 MiB`** + Pinned RAM **`1,003.4 / 30,720.0 MiB`** = **`29,137.0 MiB`** combined (`<= 30,720 MiB`, `1,583.0 MiB` headroom; **`10,240 / 10,240` = 100% VRAM experts**, `0.0 MiB` UVA).
 - **Host RSS**: **`1.46 / 30.00 GiB`** (down from `2.16 GiB`, `-0.70 GiB`), `OMP_NUM_THREADS=8`.
 - **Build & C++ CPU Tests**: `make -C engines/zako core ARCH=sm_121a -j8` clean; `make -C engines/zako test` **4/4 PASS** (`test_contracts`, `test_hw_detect`, `test_cold_moe`, `test_gb10_and_ledger`).
+
+---
+
+## Round 4: Speculative `--mode lookup` PLE-Split Verify Graphs, `0-DIFF` Greedy Parity & Deterministic BF16 Prefill MoE (vs `84ee913`)
+
+### Speculative Modes on DGX
+
+- **`models/DFlash2`**: Not present on DGX (`gpu-node-1`); only `models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq` is installed.
+- **Active speculative mode**: `--mode lookup` (4-gram AIMD prompt lookup).
+
+### Landed Optimizations (`engines/zako/csrc/core/`)
+
+1. **Exact `0-DIFF` Greedy Parity on Speculative Verify (`engine_iq.cu`)**:
+   - Matched `CALL_S8P` (`B > 1`) split-K threshold to `CALL_S8P_B1`: `(W.N <= 512 && W.K >= 4096) || (W.N <= 128 && W.K >= 1024)` -> `k_s8tc_packed_16r_sk8`.
+   - Disabled `qsa_verify_f16tc` by default during verify (`is_verify`) unless `QWEN4_QSA_VERIFY_F16TC=1`, aligning verify GQA with `B=1` FP32 `nospec`. Eliminates greedy divergence on P0 (tok 67) and P1 (tok 21) -> **`128/128 0-DIFF`**.
+2. **Host `ple_prev` Tracking & `T=1` PLE-Split CUDA Graph on `lookup` Misses (`engine_iq.cu`)**:
+   - Tracked `host_ple_prev[2]` on host in both `generate_nospec()` and `generate_spec()`, removing `cpu_ple_stage_inputs()` D2H + `cudaStreamSynchronize` stall before Layer 0.
+   - Routed `lookup` non-hit fallback (`!got_lookup && !dflash`) through `graph_t1_ple_l0` + overlapped `cpu_ple_compute_host(1, false)` + `graph_t1_ple_tail_{dense|sparse}` (`already_committed = true`), lifting non-hit `--mode lookup` decode from `46.6–46.7 -> 53.1–53.7 tok/s` (`+13.9%` to `+15.0%`, matching `nospec` with zero penalty).
+3. **PLE-Split Verify CUDA Graphs for `T={4, 8, 16, 32}` & Adaptive `T=4` Probe (`engine_iq.cu`)**:
+   - Captured `graph_tv_ple_l0[4]`, `graph_tv_ple_tail_dense[4]`, `graph_tv_ple_tail_sparse[4]` for `TV_PLE_B = {4, 8, 16, 32}` (when `ple_on_demand && !embed_on_demand && !use_lamq && !any_cpu_cold_layer`) and exposed them in `--profile-step`.
+   - Added adaptive `T=4` verify probe when `!cold_adaptive && avail < 7 && !is_periodic && graph_tv_ple_l0[0]` and tightened `max_exp_grid = std::min(256, B * 8)` in `run_layer_routed_moe_canonical()`.
+   - Cuts `T=8` verify from `34.93 -> 22.606 ms` (`-35.3%`) and `T=16` verify from `42.88 -> 27.255 ms` (`-36.4%`).
+4. **Deterministic `BF16_OUT` Prefill MoE (`B > 64`) (`kernels_iq_w4.cuh`, `engine_iq.cu`)**:
+   - Added `template<int DN_TYPE, bool BF16_OUT = false>` to `k_moe_down_s8tc_pf_wl` and `k_moe_reduce8_shared_bf16_iq`, halving `d_moe_part8` DRAM traffic (`128 -> 64 MiB`/layer across 40 layers) with zero `atomicAdd` and 100% deterministic output (`B=2048` `comb`: `49.45 -> 37.07 ms`, `-25.0%`; `gpu_moe`: `232.41 -> 226.75 ms`).
+
+### Rejected & Reverted Experiments
+
+- **`RPHW=4` on `k_moe_down_grouped_mr` (`sm_121a`)**: Regressed `T=8` verify graph by `+0.65 ms` (`22.40 -> 23.05 ms`) and `B=16` `gpu_moe` by `+9.18 ms` (`22.19 -> 31.37 ms`) due to register pressure / occupancy drop; reverted to `RPHW=2`.
+- **`ATOMIC_SUM` (`atomicAdd` into `[B, 2048]` FP32) in `k_moe_down_s8tc_pf_wl`**: Cut `B=2048` prefill by `-29.46 ms` (`568.29 -> 538.83 ms`, `3,372.9 tok/s`), but FP32 `atomicAdd` is non-deterministic across runs; replaced with deterministic `BF16_OUT` (`3,349.5 tok/s`).
+
+### Same-Session Live GB10 A/B Benchmarks (vs `84ee913`)
+
+Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 <bin> --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq --kv int8 --max-seq 262144 --max-new 128 --temp 0.0` (no `--ple-gguf`).
+
+| Prompt / Metric | Baseline (`84ee913`) | Round 4 (`sm_121a`) | Delta / Parity |
+| --- | --- | --- | --- |
+| **`T=1` PLE-split (graph)** | `18.243 ms` | **`18.242 ms`** (best `18.168 ms`) | Neutral |
+| **`T=4 / 8 / 16 / 32` verify (graph)** | Eager only (`T=8: 34.93 ms`, `T=16: 42.88 ms`) | **`20.771 / 22.606 / 27.255 / 36.999 ms`** | **`-35.3%` (`T=8`), `-36.4%` (`T=16`)** |
+| **P0 (31 tok, Python) `nospec`** | `53.5 tok/s` (pf `339.3`, `0.091s`) | `53.5 tok/s` (pf `330.8`, `0.094s`) | Baseline match |
+| **P0 (31 tok, Python) `lookup`** | `46.7 tok/s` (`acc=1.008`, **DIVERGED @ 67**) | **`53.7 tok/s`** (`acc=1.016`, pf `375.3`, `0.083s`) | **`+15.0%`**, **`128/128 0-DIFF`** |
+| **P1 (47 tok, CUDA) `nospec`** | `53.3 tok/s` (pf `476.5`, `0.099s`) | `53.3 tok/s` (pf `475.0`, `0.099s`) | Baseline match |
+| **P1 (47 tok, CUDA) `lookup`** | `46.6 tok/s` (`acc=1.016`, **DIVERGED @ 21**) | **`53.1 tok/s`** (`acc=1.000`, pf `486.6`, `0.097s`) | **`+13.9%`**, **`128/128 0-DIFF`** |
+| **P2 (272 tok, C++ Edit) `nospec`** | `52.7 tok/s` (pf `923.9`, `0.294s`) | **`53.1 tok/s`** (pf `938.0`, `0.290s`) | `+0.8%` dec / `+1.5%` pf |
+| **P2 (272 tok, C++ Edit) `lookup`** | `139.1 tok/s` (`acc=5.080`, pf `890.3`, `0.306s`) | **`151.8 tok/s`** (`acc=5.080`, pf `938.8`, `0.290s`) | **`+9.1%`** (**`2.86x` vs `nospec`**), **`128/128 0-DIFF`** |
+| **P3 (2048 tok, Tech) `nospec`** | `51.6 tok/s` / pf `3,202.5` (`0.639s`) | `51.0 tok/s` / pf **`3,349.5`** (**`0.611s`**) | **`+4.6%` pf** (`-28 ms` TTFT) |
+| **P3 (2048 tok, Tech) `lookup`** | `196.9 tok/s` (`acc=17.0`, pf `3,155.7`, `0.649s`) | `188.7 tok/s` (`acc=17.0`, pf **`3,264.9`**, **`0.627s`**) | **`+3.5%` pf** (`-22 ms` TTFT; straddles `pos=2051` sparse switch) |
+| **`BW_PROFILE_LAYERS=2` `B=2048` Prefill** | `568.29 ms` (`gpu_moe=232.41`, `comb=49.45`) | **`552.10 ms`** (`gpu_moe=226.75`, `comb=37.07`) | **`-16.19 ms` (-2.8%)** (`comb -25.0%`) |
+
+### Peak Memory & Verification
+
+- **Peak `alloc_ledger`**: VRAM **`28,133.6 / 30,720.0 MiB`** + Pinned RAM **`1,003.4 / 30,720.0 MiB`** = **`29,137.0 MiB`** combined (`<= 30,720 MiB`, `1,583.0 MiB` headroom; **`10,240 / 10,240` = 100% VRAM experts**).
+- **Host RSS**: **`1.46 / 30.00 GiB`**, `OMP_NUM_THREADS=8`, `max_seq=262144`.
+- **Build & C++ CPU Tests**: `make -C engines/zako core ARCH=sm_121a -j8` clean; `make -C engines/zako test` **4/4 PASS** (`test_contracts`, `test_hw_detect`, `test_cold_moe`, `test_gb10_and_ledger`).
