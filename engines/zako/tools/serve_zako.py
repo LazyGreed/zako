@@ -822,13 +822,8 @@ def coerce_param_value(raw_val: str, schema: Optional[Dict[str, Any]]) -> Any:
     return val
 
 
-def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    """Parse a single Qwen4 <tool_call>...</tool_call> inner body into an OpenAI function call dict."""
-    text = body.strip()
-    if not text:
-        return None
-
-    # Build schema lookup by function name -> property schemas
+def _build_tool_prop_schemas(tools: Optional[List[Dict[str, Any]]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Build mapping of function name -> {param_name: param_schema} from OpenAI tools list."""
     prop_schemas: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for t in (tools or []):
         fn = t.get("function") if isinstance(t, dict) and "function" in t else t
@@ -836,6 +831,17 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
             params = fn.get("parameters") or {}
             props = params.get("properties") if isinstance(params, dict) else {}
             prop_schemas[fn["name"]] = props if isinstance(props, dict) else {}
+    return prop_schemas
+
+
+def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+    """Parse a single Qwen4 <tool_call>...</tool_call> inner body into an OpenAI function call dict."""
+    text = body.strip()
+    if not text:
+        return None
+
+    # Build schema lookup by function name -> property schemas
+    prop_schemas = _build_tool_prop_schemas(tools)
 
     # Primary Qwen4 format: <function=name><parameter=k>v</parameter></function>
     m_fn = re.search(r"<function=([^>\s]+)>([\s\S]*?)(?:</function>|$)", text)
@@ -872,6 +878,238 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
     except Exception:
         pass
     return None
+
+
+SSE_TOOL_KEEPALIVE_INTERVAL_S: float = 2.0
+
+_TYPED_NON_STRING_JSON_TYPES = frozenset(("integer", "number", "boolean", "array", "object"))
+_PARAM_CLOSE_TAG = "</parameter>"
+_PARAM_CLOSE_HOLD_BACK = (len(_PARAM_CLOSE_TAG) - 1) + 2  # max partial tag (11) + optional \r\n (2) = 13
+_RE_FN_OPEN = re.compile(r"<function=([^>\s]+)>")
+_RE_PARAM_OPEN = re.compile(r"<parameter=([^>\s]+)>")
+
+
+def _strip_single_leading_eol(s: str) -> str:
+    if s.startswith("\r\n"):
+        return s[2:]
+    if s.startswith("\n") or s.startswith("\r"):
+        return s[1:]
+    return s
+
+
+def _strip_single_trailing_eol(s: str) -> str:
+    if s.endswith("\r\n"):
+        return s[:-2]
+    if s.endswith("\n") or s.endswith("\r"):
+        return s[:-1]
+    return s
+
+
+class StreamingToolCallParser:
+    """Incremental parser for a single Qwen4 <tool_call>...</tool_call> block during SSE streaming.
+
+    Streams OpenAI ``tool_calls`` deltas incrementally for XML
+    ``<function=NAME><parameter=KEY>VAL</parameter>...</function>`` tool calls:
+    - Emits the opening ``{`` + function name as soon as ``<function=NAME>`` closes.
+    - Streams JSON-escaped character chunks for ``string`` (or untyped) parameters
+      while holding back only the 13-char tail needed to avoid splitting
+      ``</parameter>`` or stripping its optional surrounding newline.
+    - Buffers schema-typed non-string parameters (``integer``, ``number``,
+      ``boolean``, ``array``, ``object``) until ``</parameter>``, then coerces via
+      ``coerce_param_value`` and emits their JSON value immediately.
+    - Falls back cleanly to ``parse_qwen4_tool_call`` on ``finish()`` if the body
+      uses raw JSON (``{...}``) or an unexpected non-XML format.
+    """
+
+    _STATE_HEADER = 0
+    _STATE_IN_FUNCTION = 1
+    _STATE_IN_PARAM_STREAMING = 2
+    _STATE_IN_PARAM_BUFFERED = 3
+    _STATE_DONE_FUNCTION = 4
+    _STATE_RAW_JSON = 5
+
+    def __init__(
+        self,
+        index: int,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        call_id: Optional[str] = None,
+    ) -> None:
+        self.index = index
+        self.tools = tools
+        self.call_id = call_id or f"call_{uuid.uuid4().hex[:24]}"
+        self._prop_schemas = _build_tool_prop_schemas(tools)
+        self._state = self._STATE_HEADER
+        self._buf = ""
+        self.fn_name: Optional[str] = None
+        self._fn_props: Dict[str, Dict[str, Any]] = {}
+        self._param_count = 0
+        self._param_name = ""
+        self._param_schema: Optional[Dict[str, Any]] = None
+        self._param_prefix = ""
+        self._param_leading_pending = False
+        self._emitted_args: List[str] = []
+
+    def _make_arg_delta(self, arg_chunk: str) -> Dict[str, Any]:
+        self._emitted_args.append(arg_chunk)
+        return {
+            "tool_calls": [{
+                "index": self.index,
+                "function": {"arguments": arg_chunk},
+            }]
+        }
+
+    def feed(self, text: str) -> List[Dict[str, Any]]:
+        if not text:
+            return []
+        self._buf += text
+        deltas: List[Dict[str, Any]] = []
+
+        while True:
+            if self._state == self._STATE_HEADER:
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    break
+                if stripped.startswith("{"):
+                    self._state = self._STATE_RAW_JSON
+                    break
+                if stripped.startswith("<"):
+                    m = _RE_FN_OPEN.match(stripped)
+                    if m:
+                        self.fn_name = m.group(1).strip()
+                        self._fn_props = self._prop_schemas.get(self.fn_name, {})
+                        self._buf = stripped[m.end():]
+                        self._state = self._STATE_IN_FUNCTION
+                        self._emitted_args.append("{")
+                        deltas.append({
+                            "tool_calls": [{
+                                "index": self.index,
+                                "id": self.call_id,
+                                "type": "function",
+                                "function": {"name": self.fn_name, "arguments": "{"},
+                            }]
+                        })
+                        continue
+                    # Still accumulating "<function=NAME>"?
+                    if "<function=".startswith(stripped) or (
+                        stripped.startswith("<function=") and ">" not in stripped
+                    ):
+                        break
+                    # Some other tag/prefix -> fall back to parse_qwen4_tool_call on finish
+                    self._state = self._STATE_RAW_JSON
+                    break
+                # Non-XML, non-whitespace prefix -> fall back to parse_qwen4_tool_call on finish
+                self._state = self._STATE_RAW_JSON
+                break
+
+            if self._state == self._STATE_IN_FUNCTION:
+                m_param = _RE_PARAM_OPEN.search(self._buf)
+                fn_close_pos = self._buf.find("</function>")
+                if fn_close_pos != -1 and (m_param is None or fn_close_pos < m_param.start()):
+                    self._buf = self._buf[fn_close_pos + len("</function>"):]
+                    self._state = self._STATE_DONE_FUNCTION
+                    break
+                if m_param is not None:
+                    self._param_name = m_param.group(1).strip()
+                    self._param_schema = self._fn_props.get(self._param_name)
+                    ptype = (self._param_schema or {}).get("type")
+                    self._buf = self._buf[m_param.end():]
+                    prefix = ("," if self._param_count > 0 else "") + json.dumps(self._param_name, ensure_ascii=False) + ":"
+                    self._param_count += 1
+                    if ptype in _TYPED_NON_STRING_JSON_TYPES:
+                        self._param_prefix = prefix
+                        self._state = self._STATE_IN_PARAM_BUFFERED
+                    else:
+                        self._param_leading_pending = True
+                        deltas.append(self._make_arg_delta(prefix + '"'))
+                        self._state = self._STATE_IN_PARAM_STREAMING
+                    continue
+                break
+
+            if self._state == self._STATE_IN_PARAM_STREAMING:
+                if self._param_leading_pending:
+                    if not self._buf or self._buf == "\r":
+                        break
+                    self._buf = _strip_single_leading_eol(self._buf)
+                    self._param_leading_pending = False
+
+                close_pos = self._buf.find(_PARAM_CLOSE_TAG)
+                if close_pos != -1:
+                    val_tail = _strip_single_trailing_eol(self._buf[:close_pos])
+                    escaped = json.dumps(val_tail, ensure_ascii=False)[1:-1] if val_tail else ""
+                    deltas.append(self._make_arg_delta(escaped + '"'))
+                    self._buf = self._buf[close_pos + len(_PARAM_CLOSE_TAG):]
+                    self._state = self._STATE_IN_FUNCTION
+                    continue
+
+                if len(self._buf) > _PARAM_CLOSE_HOLD_BACK:
+                    safe_len = len(self._buf) - _PARAM_CLOSE_HOLD_BACK
+                    chunk = self._buf[:safe_len]
+                    self._buf = self._buf[safe_len:]
+                    escaped = json.dumps(chunk, ensure_ascii=False)[1:-1]
+                    if escaped:
+                        deltas.append(self._make_arg_delta(escaped))
+                break
+
+            if self._state == self._STATE_IN_PARAM_BUFFERED:
+                close_pos = self._buf.find(_PARAM_CLOSE_TAG)
+                if close_pos != -1:
+                    raw_val = _strip_single_trailing_eol(_strip_single_leading_eol(self._buf[:close_pos]))
+                    coerced = coerce_param_value(raw_val, self._param_schema)
+                    val_json = json.dumps(coerced, ensure_ascii=False)
+                    deltas.append(self._make_arg_delta(self._param_prefix + val_json))
+                    self._buf = self._buf[close_pos + len(_PARAM_CLOSE_TAG):]
+                    self._state = self._STATE_IN_FUNCTION
+                    continue
+                break
+
+            # _STATE_DONE_FUNCTION or _STATE_RAW_JSON: wait for finish()
+            break
+
+        return deltas
+
+    def finish(self) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Finalize the tool call on </tool_call> (or EOF). Returns (final_deltas, parsed_call)."""
+        deltas: List[Dict[str, Any]] = []
+        if self._state in (self._STATE_HEADER, self._STATE_RAW_JSON):
+            parsed = parse_qwen4_tool_call(self._buf, self.tools)
+            if not parsed:
+                return [], None
+            deltas.append({
+                "tool_calls": [{
+                    "index": self.index,
+                    "id": parsed["id"],
+                    "type": "function",
+                    "function": parsed["function"],
+                }]
+            })
+            return deltas, parsed
+
+        if self._state == self._STATE_IN_PARAM_STREAMING:
+            rem = _strip_single_leading_eol(self._buf) if self._param_leading_pending else self._buf
+            rem = _strip_single_trailing_eol(rem)
+            escaped = json.dumps(rem, ensure_ascii=False)[1:-1] if rem else ""
+            deltas.append(self._make_arg_delta(escaped + '"}'))
+            self._buf = ""
+            self._state = self._STATE_DONE_FUNCTION
+        elif self._state == self._STATE_IN_PARAM_BUFFERED:
+            raw_val = _strip_single_trailing_eol(_strip_single_leading_eol(self._buf))
+            coerced = coerce_param_value(raw_val, self._param_schema)
+            val_json = json.dumps(coerced, ensure_ascii=False)
+            deltas.append(self._make_arg_delta(self._param_prefix + val_json + "}"))
+            self._buf = ""
+            self._state = self._STATE_DONE_FUNCTION
+        else:
+            deltas.append(self._make_arg_delta("}"))
+
+        parsed = {
+            "id": self.call_id,
+            "type": "function",
+            "function": {
+                "name": self.fn_name or "",
+                "arguments": "".join(self._emitted_args),
+            },
+        }
+        return deltas, parsed
 
 
 def _build_byte_decoder_trans() -> Dict[int, str]:
@@ -3073,6 +3311,15 @@ def make_handler(ctx: ServerContext):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 return False
 
+        def _send_sse_comment(self, comment: str = "keepalive") -> bool:
+            chunk = f": {comment}\n\n".encode("utf-8")
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return False
+
         def _handle_stream(
             self,
             req_id: str,
@@ -3113,15 +3360,17 @@ def make_handler(ctx: ServerContext):
             just_left_think = False
             think_dec = IncrementalDecoder(ctx.tokenizer)
             content_dec = IncrementalDecoder(ctx.tokenizer)
+            tool_dec = IncrementalDecoder(ctx.tokenizer)
             stop_flt = _StopStringFilter(stop_strings)
-            tool_ids: List[int] = []
+            tool_parser: Optional[StreamingToolCallParser] = None
             tool_calls_out: List[Dict[str, Any]] = []
             hit_eos_token = False
             emitted_tok_count = 0
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
+            last_sse_write = time.monotonic()
 
             def emit_delta(delta: Dict[str, Any]) -> None:
-                nonlocal client_alive
+                nonlocal client_alive, last_sse_write
                 if not client_alive or not delta:
                     return
                 client_alive = self._send_sse({
@@ -3131,6 +3380,8 @@ def make_handler(ctx: ServerContext):
                     "model": model_name,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
+                if client_alive:
+                    last_sse_write = time.monotonic()
 
             cancel_ev = threading.Event()
             try:
@@ -3150,23 +3401,28 @@ def make_handler(ctx: ServerContext):
                             continue
                         if in_tool:
                             if tid == ctx.id_tc_end:
-                                tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
-                                tool_ids.clear()
+                                rem = tool_dec.flush()
+                                if rem and tool_parser is not None:
+                                    for d in tool_parser.feed(rem):
+                                        emit_delta(d)
+                                if tool_parser is not None:
+                                    final_deltas, parsed = tool_parser.finish()
+                                    for d in final_deltas:
+                                        emit_delta(d)
+                                    if parsed:
+                                        tool_calls_out.append(parsed)
+                                tool_parser = None
+                                tool_dec.reset()
                                 in_tool = False
-                                parsed = parse_qwen4_tool_call(tc_text, tools)
-                                if parsed:
-                                    idx = len(tool_calls_out)
-                                    tool_calls_out.append(parsed)
-                                    emit_delta({
-                                        "tool_calls": [{
-                                            "index": idx,
-                                            "id": parsed["id"],
-                                            "type": "function",
-                                            "function": parsed["function"],
-                                        }]
-                                    })
                             else:
-                                tool_ids.append(tid)
+                                piece = tool_dec.push(tid)
+                                if piece and tool_parser is not None:
+                                    for d in tool_parser.feed(piece):
+                                        emit_delta(d)
+                                if client_alive and (time.monotonic() - last_sse_write) >= SSE_TOOL_KEEPALIVE_INTERVAL_S:
+                                    client_alive = self._send_sse_comment("keepalive")
+                                    if client_alive:
+                                        last_sse_write = time.monotonic()
                             continue
 
                         if tid == ctx.id_think_start:
@@ -3191,7 +3447,8 @@ def make_handler(ctx: ServerContext):
                                 emit_delta({"content": tail})
                             content_dec.reset()
                             in_tool = True
-                            tool_ids.clear()
+                            tool_dec.reset()
+                            tool_parser = StreamingToolCallParser(index=len(tool_calls_out), tools=tools)
                             continue
 
                         if in_think:
@@ -3215,20 +3472,18 @@ def make_handler(ctx: ServerContext):
                         rem = think_dec.flush()
                         if rem:
                             emit_delta({"reasoning_content": rem})
-                    elif in_tool and tool_ids:
-                        tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
-                        parsed = parse_qwen4_tool_call(tc_text, tools)
+                    elif in_tool and tool_parser is not None:
+                        rem = tool_dec.flush()
+                        if rem:
+                            for d in tool_parser.feed(rem):
+                                emit_delta(d)
+                        final_deltas, parsed = tool_parser.finish()
+                        for d in final_deltas:
+                            emit_delta(d)
                         if parsed:
-                            idx = len(tool_calls_out)
                             tool_calls_out.append(parsed)
-                            emit_delta({
-                                "tool_calls": [{
-                                    "index": idx,
-                                    "id": parsed["id"],
-                                    "type": "function",
-                                    "function": parsed["function"],
-                                }]
-                            })
+                        tool_parser = None
+                        tool_dec.reset()
                     elif not stop_flt.triggered:
                         rem = content_dec.flush()
                         tail = (stop_flt.push(rem) if rem else "") + stop_flt.flush()

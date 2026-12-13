@@ -2147,5 +2147,313 @@ class TestPrefixCacheAndService(unittest.TestCase):
         self.assertIn("uv run", txt)
         self.assertIn("Restart=on-failure", txt)
 
+class TestStreamingToolCallParser(unittest.TestCase):
+    """Unit & SSE integration tests for incremental StreamingToolCallParser + keepalives."""
+
+    @staticmethod
+    def _collect_args(deltas: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+        """Reconstruct OpenAI streaming tool_calls deltas by index."""
+        acc: Dict[int, Dict[str, Any]] = {}
+        for d in deltas:
+            for tc in d.get("tool_calls", []):
+                idx = tc["index"]
+                if idx not in acc:
+                    acc[idx] = {
+                        "id": tc.get("id"),
+                        "type": tc.get("type"),
+                        "name": (tc.get("function") or {}).get("name", ""),
+                        "arguments": "",
+                        "chunk_count": 0,
+                    }
+                else:
+                    if tc.get("id") is not None:
+                        acc[idx]["id"] = tc["id"]
+                    if (tc.get("function") or {}).get("name"):
+                        acc[idx]["name"] += tc["function"]["name"]
+                arg_piece = (tc.get("function") or {}).get("arguments", "")
+                acc[idx]["arguments"] += arg_piece
+                acc[idx]["chunk_count"] += 1
+        return acc
+
+    def test_large_multichunk_write_file_streams_incrementally_and_matches_batch_parser(self) -> None:
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
+        }]
+        file_content = (
+            '#!/usr/bin/env python3\n'
+            '"""Quotes: "double" and \'single\', backslash: C:\\Users\\zako\\test."""\n'
+            'GREETING = "សួស្តី こんにちは 🚀"\n'
+            'def compute(x):\n'
+            '    return f"line1\\nline2\\t{x}"\n'
+            + "\n".join(f"row_{i} = \"val_{i}\"" for i in range(25))
+        )
+        body = (
+            "<function=write_file>\n"
+            "<parameter=path>\n/tmp/demo_module.py\n</parameter>\n"
+            f"<parameter=content>\n{file_content}\n</parameter>\n"
+            "</function>"
+        )
+        expected = srv.parse_qwen4_tool_call(body, tools)
+        assert expected is not None
+        expected_args = json.loads(expected["function"]["arguments"])
+
+        # Stream in 7-char chunks to split tags, escapes, newlines, and unicode boundaries
+        parser = srv.StreamingToolCallParser(index=0, tools=tools)
+        deltas: List[Dict[str, Any]] = []
+        for i in range(0, len(body), 7):
+            deltas.extend(parser.feed(body[i : i + 7]))
+        final_deltas, parsed = parser.finish()
+        deltas.extend(final_deltas)
+
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        acc = self._collect_args(deltas)
+        self.assertIn(0, acc)
+        # Must emit many incremental chunks mid-stream, not a single buffered blob
+        self.assertGreater(acc[0]["chunk_count"], 15)
+        self.assertEqual(acc[0]["name"], "write_file")
+        self.assertEqual(acc[0]["id"], parsed["id"])
+        self.assertEqual(acc[0]["arguments"], parsed["function"]["arguments"])
+        decoded = json.loads(acc[0]["arguments"])
+        self.assertEqual(decoded, expected_args)
+        self.assertEqual(decoded["path"], "/tmp/demo_module.py")
+        self.assertEqual(decoded["content"], file_content)
+
+        # Also verify 1-char-at-a-time streaming with CRLF around </parameter>
+        crlf_body = (
+            "<function=write_file>"
+            "<parameter=path>\r\n/tmp/a.txt\r\n</parameter>"
+            "<parameter=content>\r\nhello \"world\"\\path\r\nline2\r\n</parameter>"
+            "</function>"
+        )
+        p1 = srv.StreamingToolCallParser(index=0, tools=tools)
+        d1: List[Dict[str, Any]] = []
+        for ch in crlf_body:
+            d1.extend(p1.feed(ch))
+        fd1, parsed1 = p1.finish()
+        d1.extend(fd1)
+        assert parsed1 is not None
+        exp1 = srv.parse_qwen4_tool_call(crlf_body, tools)
+        assert exp1 is not None
+        self.assertEqual(json.loads(self._collect_args(d1)[0]["arguments"]), json.loads(exp1["function"]["arguments"]))
+
+    def test_typed_parameters_coerce_and_produce_valid_json(self) -> None:
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "run_query",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sql": {"type": "string"},
+                        "limit": {"type": "integer"},
+                        "threshold": {"type": "number"},
+                        "dry_run": {"type": "boolean"},
+                        "tags": {"type": "array"},
+                        "meta": {"type": "object"},
+                    },
+                },
+            },
+        }]
+        body = (
+            "<function=run_query>\n"
+            "<parameter=sql>\nSELECT * FROM items WHERE name = \"a\"\n</parameter>\n"
+            "<parameter=limit>\n42\n</parameter>\n"
+            "<parameter=threshold>\n0.875\n</parameter>\n"
+            "<parameter=dry_run>\ntrue\n</parameter>\n"
+            "<parameter=tags>\n[\"fast\", \"v1\", 3]\n</parameter>\n"
+            "<parameter=meta>\n{\"env\": \"prod\", \"retries\": 2}\n</parameter>\n"
+            "</function>"
+        )
+        expected = srv.parse_qwen4_tool_call(body, tools)
+        assert expected is not None
+
+        parser = srv.StreamingToolCallParser(index=0, tools=tools)
+        deltas: List[Dict[str, Any]] = []
+        for i in range(0, len(body), 5):
+            deltas.extend(parser.feed(body[i : i + 5]))
+        fd, parsed = parser.finish()
+        deltas.extend(fd)
+        assert parsed is not None
+
+        acc = self._collect_args(deltas)
+        decoded = json.loads(acc[0]["arguments"])
+        self.assertEqual(decoded, json.loads(expected["function"]["arguments"]))
+        self.assertIs(decoded["dry_run"], True)
+        self.assertEqual(decoded["limit"], 42)
+        self.assertAlmostEqual(decoded["threshold"], 0.875)
+        self.assertEqual(decoded["tags"], ["fast", "v1", 3])
+        self.assertEqual(decoded["meta"], {"env": "prod", "retries": 2})
+
+    def test_empty_arg_tool_call_produces_empty_json_object(self) -> None:
+        parser = srv.StreamingToolCallParser(index=0, tools=None)
+        deltas = parser.feed("<function=ping>")
+        deltas.extend(parser.feed("</function>"))
+        fd, parsed = parser.finish()
+        deltas.extend(fd)
+        assert parsed is not None
+        acc = self._collect_args(deltas)
+        self.assertEqual(acc[0]["name"], "ping")
+        self.assertEqual(acc[0]["arguments"], "{}")
+        self.assertEqual(json.loads(acc[0]["arguments"]), {})
+        self.assertEqual(parsed["function"]["arguments"], "{}")
+
+    def test_raw_json_fallback_parser(self) -> None:
+        body = '{"name":"get_weather","arguments":{"city":"Phnom Penh"}}'
+        parser = srv.StreamingToolCallParser(index=0, tools=None)
+        deltas: List[Dict[str, Any]] = []
+        for i in range(0, len(body), 6):
+            # Must not emit partial deltas while buffering raw JSON
+            self.assertEqual(parser.feed(body[i : i + 6]), [])
+        fd, parsed = parser.finish()
+        deltas.extend(fd)
+        assert parsed is not None
+        acc = self._collect_args(deltas)
+        self.assertEqual(acc[0]["name"], "get_weather")
+        self.assertEqual(json.loads(acc[0]["arguments"]), {"city": "Phnom Penh"})
+
+    def test_sse_streaming_multiple_tool_calls_raw_json_and_keepalive(self) -> None:
+        class PieceTokenizer:
+            SPECIALS = {
+                "<|im_end|>": srv.STOP_TOKEN_IM_END,
+                "<|endoftext|>": srv.STOP_TOKEN_EOS,
+                "<think>": srv.TOK_THINK_START,
+                "</think>": srv.TOK_THINK_END,
+                "<tool_call>": srv.TOK_TOOL_CALL_START,
+                "</tool_call>": srv.TOK_TOOL_CALL_END,
+            }
+
+            def __init__(self, pieces: Dict[int, str]) -> None:
+                self.pieces = pieces
+
+            def convert_tokens_to_ids(self, tok_str: str) -> int:
+                return self.SPECIALS.get(tok_str, -1)
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+                return [1, 2, 3]
+
+            def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
+                return "".join(self.pieces.get(tid, "") for tid in ids)
+
+            def apply_chat_template(self, messages: List[Dict[str, Any]], **kwargs: Any) -> List[int]:
+                return [1, 2, 3]
+
+        class ScriptedWorker:
+            def __init__(self, seq: List[Tuple[int, float]]) -> None:
+                self.seq = seq
+                self.batch_mode = False
+                self.restarts = 0
+
+            def is_ready(self) -> bool:
+                return True
+
+            def backend_status(self) -> str:
+                return "ready"
+
+            def stop(self) -> None:
+                pass
+
+            def stream_tokens(self, prompt_ids, max_new, stop_ids, **kwargs):
+                for tid, delay in self.seq:
+                    if delay > 0:
+                        time.sleep(delay)
+                    yield ("tokens", [tid])
+                yield ("done", {"completion_tokens": len(self.seq), "prefill_tps": 100.0, "decode_tps": 50.0})
+
+        # Scenario 1: Two <tool_call> blocks (1 XML multi-chunk + 1 raw JSON fallback with slow tokens -> keepalive)
+        pieces: Dict[int, str] = {
+            100: "<function=write_file>",
+            101: "<parameter=path>\n/tmp/x.py\n</parameter>",
+            102: "<parameter=content>\n",
+            103: "alpha_line_0123456789\n",
+            104: "beta_line_\"quoted\"_0123456789\n",
+            105: "gamma_line_end\n</parameter></function>",
+            # Raw JSON fallback tokens (slow to trigger SSE keepalive)
+            200: '{"name":"get_weather",',
+            201: '"arguments":',
+            202: '{"city":"Phnom Penh"}}',
+        }
+        seq: List[Tuple[int, float]] = [
+            (srv.TOK_TOOL_CALL_START, 0.0),
+            (100, 0.0),
+            (101, 0.0),
+            (102, 0.0),
+            (103, 0.0),
+            (104, 0.0),
+            (105, 0.0),
+            (srv.TOK_TOOL_CALL_END, 0.0),
+            (srv.TOK_TOOL_CALL_START, 0.0),
+            (200, 0.03),
+            (201, 0.04),
+            (202, 0.04),
+            (srv.TOK_TOOL_CALL_END, 0.0),
+            (srv.STOP_TOKEN_IM_END, 0.0),
+        ]
+        ctx = srv.ServerContext(
+            worker=ScriptedWorker(seq),
+            tokenizer=PieceTokenizer(pieces),
+            model_id="zako-stream-tc-test",
+            default_reasoning_effort="off",
+            default_max_tokens=64,
+            backend_desc="scripted",
+        )
+        httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx))
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with unittest.mock.patch.object(srv, "SSE_TOOL_KEEPALIVE_INTERVAL_S", 0.05):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+                body = json.dumps({
+                    "model": "zako-stream-tc-test",
+                    "messages": [{"role": "user", "content": "do two tools"}],
+                    "stream": True,
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                raw = resp.read().decode("utf-8")
+                conn.close()
+        finally:
+            ctx.begin_shutdown()
+            httpd.shutdown()
+            httpd.server_close()
+            t.join(timeout=3.0)
+
+        # Verify SSE keepalive comment was emitted while raw JSON was buffering
+        self.assertIn(": keepalive", raw)
+
+        data_lines = [ln[6:] for ln in raw.splitlines() if ln.startswith("data: ")]
+        self.assertEqual(data_lines[-1], "[DONE]")
+        events = [json.loads(x) for x in data_lines[:-1]]
+        deltas = [c["delta"] for ev in events for c in ev.get("choices", []) if c.get("delta")]
+        acc = self._collect_args(deltas)
+
+        self.assertEqual(sorted(acc.keys()), [0, 1])
+        self.assertNotEqual(acc[0]["id"], acc[1]["id"])
+        self.assertEqual(acc[0]["name"], "write_file")
+        self.assertGreater(acc[0]["chunk_count"], 3)
+        self.assertEqual(
+            json.loads(acc[0]["arguments"]),
+            {
+                "path": "/tmp/x.py",
+                "content": 'alpha_line_0123456789\nbeta_line_"quoted"_0123456789\ngamma_line_end',
+            },
+        )
+        self.assertEqual(acc[1]["name"], "get_weather")
+        self.assertEqual(json.loads(acc[1]["arguments"]), {"city": "Phnom Penh"})
+        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+
+
 if __name__ == "__main__":
     unittest.main()
