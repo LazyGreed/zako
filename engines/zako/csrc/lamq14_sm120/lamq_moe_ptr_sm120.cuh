@@ -701,7 +701,7 @@ __global__ void qwen4_moe_group_gpu_sm120_kernel(
 }
 
 template <int N_DIM, int X_DIV, int ROWS_PER_WARP = 4, bool SKIP_GE8 = false>
-__global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
+__global__ __launch_bounds__(256, 4) void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
     const float* __restrict__ x_rot,         // [T_x, N_DIM]
     const int* __restrict__ exp_ids,         // [num_tasks]
     const int* __restrict__ exp_off,         // [num_tasks + 1]
@@ -758,10 +758,11 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
     uint4* my_row4 = reinterpret_cast<uint4*>(my_row);
     if (lane == 0) my_row[wpr] = 0u;
 
-    // Wave 5: Loop-invariant bit offset and word index step (32*kbits is an exact multiple of 32!)
+    // Wave 5 + Wave 16B: Loop-invariant bit offset, word step, and single-word fast path (off0 <= 20 skips ~70% of my_row[wi+1] LDS!)
     const uint32_t bp0 = (uint32_t)(N_DIM - 1 - lane) * (uint32_t)kbits;
     const uint32_t wi0 = bp0 >> 5;
     const uint32_t off0 = bp0 & 31u;
+    const bool need_hi = (off0 > 20u);
     const uint32_t wi_step = (uint32_t)kbits;
 
     // Prologue: coalesced __ldg uint4 load of row 0
@@ -794,7 +795,9 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
             uint32_t wi = wi0;
             #pragma unroll 8
             for (int col = lane; col < N_DIM; col += 32) {
-                a0 = fmaf(s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu], __ldg(&xp0[col]), a0);
+                uint32_t lo = my_row[wi];
+                uint32_t st = (need_hi ? __funnelshift_r(lo, my_row[wi + 1], off0) : (lo >> off0)) & 0xFFFu;
+                a0 = fmaf(s_lut[st], __ldg(&xp0[col]), a0);
                 wi -= wi_step;
             }
             #pragma unroll
@@ -807,7 +810,9 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
             uint32_t wi = wi0;
             #pragma unroll 8
             for (int col = lane; col < N_DIM; col += 32) {
-                float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
+                uint32_t lo = my_row[wi];
+                uint32_t st = (need_hi ? __funnelshift_r(lo, my_row[wi + 1], off0) : (lo >> off0)) & 0xFFFu;
+                float w = s_lut[st];
                 a0 = fmaf(w, __ldg(&xp0[col]), a0);
                 a1 = fmaf(w, __ldg(&xp1[col]), a1);
                 wi -= wi_step;
@@ -829,7 +834,9 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
             uint32_t wi = wi0;
             #pragma unroll 8
             for (int col = lane; col < N_DIM; col += 32) {
-                float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
+                uint32_t lo = my_row[wi];
+                uint32_t st = (need_hi ? __funnelshift_r(lo, my_row[wi + 1], off0) : (lo >> off0)) & 0xFFFu;
+                float w = s_lut[st];
                 a0 = fmaf(w, __ldg(&xp0[col]), a0);
                 a1 = fmaf(w, __ldg(&xp1[col]), a1);
                 a2 = fmaf(w, __ldg(&xp2[col]), a2);
@@ -846,82 +853,42 @@ __global__ void lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel(
                 y[(int64_t)s_tk[1] * M + row] = a1 * sc;
                 y[(int64_t)s_tk[2] * M + row] = a2 * sc;
             }
-        } else if (cnt > 4) {
-            for (int j0 = 0; j0 < cnt; j0 += 8) {
+        } else {
+            // Wave 16B: 4-way loop for cnt >= 4 keeps register usage <= 64 (4 CTAs/SM instead of 3 CTAs/SM = +33% occupancy!)
+            for (int j0 = 0; j0 < cnt; j0 += 4) {
                 int j1 = (j0 + 1 < cnt) ? j0 + 1 : j0;
                 int j2 = (j0 + 2 < cnt) ? j0 + 2 : j0;
                 int j3 = (j0 + 3 < cnt) ? j0 + 3 : j0;
-                int j4 = (j0 + 4 < cnt) ? j0 + 4 : j0;
-                int j5 = (j0 + 5 < cnt) ? j0 + 5 : j0;
-                int j6 = (j0 + 6 < cnt) ? j0 + 6 : j0;
-                int j7 = (j0 + 7 < cnt) ? j0 + 7 : j0;
                 const float* xp0 = x_rot + (int64_t)s_xidx[j0] * N_DIM;
                 const float* xp1 = x_rot + (int64_t)s_xidx[j1] * N_DIM;
                 const float* xp2 = x_rot + (int64_t)s_xidx[j2] * N_DIM;
                 const float* xp3 = x_rot + (int64_t)s_xidx[j3] * N_DIM;
-                const float* xp4 = x_rot + (int64_t)s_xidx[j4] * N_DIM;
-                const float* xp5 = x_rot + (int64_t)s_xidx[j5] * N_DIM;
-                const float* xp6 = x_rot + (int64_t)s_xidx[j6] * N_DIM;
-                const float* xp7 = x_rot + (int64_t)s_xidx[j7] * N_DIM;
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
                 uint32_t wi = wi0;
                 #pragma unroll 4
                 for (int col = lane; col < N_DIM; col += 32) {
-                    float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
-                    a0 = fmaf(w, __ldg(&xp0[col]), a0); a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                    a2 = fmaf(w, __ldg(&xp2[col]), a2); a3 = fmaf(w, __ldg(&xp3[col]), a3);
-                    a4 = fmaf(w, __ldg(&xp4[col]), a4); a5 = fmaf(w, __ldg(&xp5[col]), a5);
-                    a6 = fmaf(w, __ldg(&xp6[col]), a6); a7 = fmaf(w, __ldg(&xp7[col]), a7);
+                    uint32_t lo = my_row[wi];
+                    uint32_t st = (need_hi ? __funnelshift_r(lo, my_row[wi + 1], off0) : (lo >> off0)) & 0xFFFu;
+                    float w = s_lut[st];
+                    a0 = fmaf(w, __ldg(&xp0[col]), a0);
+                    a1 = fmaf(w, __ldg(&xp1[col]), a1);
+                    a2 = fmaf(w, __ldg(&xp2[col]), a2);
+                    a3 = fmaf(w, __ldg(&xp3[col]), a3);
                     wi -= wi_step;
                 }
                 #pragma unroll
                 for (int s = 16; s > 0; s >>= 1) {
-                    a0 += __shfl_down_sync(0xffffffffu, a0, s); a1 += __shfl_down_sync(0xffffffffu, a1, s);
-                    a2 += __shfl_down_sync(0xffffffffu, a2, s); a3 += __shfl_down_sync(0xffffffffu, a3, s);
-                    a4 += __shfl_down_sync(0xffffffffu, a4, s); a5 += __shfl_down_sync(0xffffffffu, a5, s);
-                    a6 += __shfl_down_sync(0xffffffffu, a6, s); a7 += __shfl_down_sync(0xffffffffu, a7, s);
+                    a0 += __shfl_down_sync(0xffffffffu, a0, s);
+                    a1 += __shfl_down_sync(0xffffffffu, a1, s);
+                    a2 += __shfl_down_sync(0xffffffffu, a2, s);
+                    a3 += __shfl_down_sync(0xffffffffu, a3, s);
                 }
                 if (lane == 0) {
                     y[(int64_t)s_tk[j0] * M + row] = a0 * sc;
                     if (j0 + 1 < cnt) y[(int64_t)s_tk[j0 + 1] * M + row] = a1 * sc;
                     if (j0 + 2 < cnt) y[(int64_t)s_tk[j0 + 2] * M + row] = a2 * sc;
                     if (j0 + 3 < cnt) y[(int64_t)s_tk[j0 + 3] * M + row] = a3 * sc;
-                    if (j0 + 4 < cnt) y[(int64_t)s_tk[j0 + 4] * M + row] = a4 * sc;
-                    if (j0 + 5 < cnt) y[(int64_t)s_tk[j0 + 5] * M + row] = a5 * sc;
-                    if (j0 + 6 < cnt) y[(int64_t)s_tk[j0 + 6] * M + row] = a6 * sc;
-                    if (j0 + 7 < cnt) y[(int64_t)s_tk[j0 + 7] * M + row] = a7 * sc;
                 }
-            }
-        } else {
-            // cnt == 4
-            const float* xp0 = x_rot + (int64_t)s_xidx[0] * N_DIM;
-            const float* xp1 = x_rot + (int64_t)s_xidx[1] * N_DIM;
-            const float* xp2 = x_rot + (int64_t)s_xidx[2] * N_DIM;
-            const float* xp3 = x_rot + (int64_t)s_xidx[3] * N_DIM;
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            uint32_t wi = wi0;
-            #pragma unroll 4
-            for (int col = lane; col < N_DIM; col += 32) {
-                float w = s_lut[__funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu];
-                a0 = fmaf(w, __ldg(&xp0[col]), a0);
-                a1 = fmaf(w, __ldg(&xp1[col]), a1);
-                a2 = fmaf(w, __ldg(&xp2[col]), a2);
-                a3 = fmaf(w, __ldg(&xp3[col]), a3);
-                wi -= wi_step;
-            }
-            #pragma unroll
-            for (int s = 16; s > 0; s >>= 1) {
-                a0 += __shfl_down_sync(0xffffffffu, a0, s);
-                a1 += __shfl_down_sync(0xffffffffu, a1, s);
-                a2 += __shfl_down_sync(0xffffffffu, a2, s);
-                a3 += __shfl_down_sync(0xffffffffu, a3, s);
-            }
-            if (lane == 0) {
-                y[(int64_t)s_tk[0] * M + row] = a0 * sc;
-                y[(int64_t)s_tk[1] * M + row] = a1 * sc;
-                y[(int64_t)s_tk[2] * M + row] = a2 * sc;
-                y[(int64_t)s_tk[3] * M + row] = a3 * sc;
             }
         }
         if (has_next) {
@@ -1695,11 +1662,28 @@ __global__ void lamq_moe_prefetch_uva_l2_sm120_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t argmax_float_to_ordered_u32(float f) {
+    uint32_t u = __float_as_uint(f);
+    if (u == 0x80000000u) u = 0u; // normalize -0.0f to +0.0f
+    uint32_t mask = (uint32_t)(-(int32_t)(u >> 31)) | 0x80000000u;
+    return u ^ mask;
+}
+
+__device__ __forceinline__ float argmax_ordered_u32_to_float(uint32_t ov) {
+    uint32_t mask = ((ov >> 31) - 1u) | 0x80000000u;
+    return __uint_as_float(ov ^ mask);
+}
+
+__device__ __forceinline__ unsigned long long argmax_pack_kv(float v, int idx) {
+    return ((unsigned long long)argmax_float_to_ordered_u32(v) << 32) | (unsigned long long)(~((uint32_t)idx));
+}
+
 __global__ void qwen4_argmax_init_kernel(float* __restrict__ best_v, int* __restrict__ best_i, int T) {
     int t = threadIdx.x;
     if (t < T) { best_v[t] = -1e30f; best_i[t] = 0; }
 }
 
+// Wave 16B: Vectorized float4 + 1-pass warp-shuffle + single deferred rows[] lookup (0-DIFF, drop-in!)
 __global__ void qwen4_argmax_chunk_update_kernel(
     const float* __restrict__ logits, // [T, chunk]
     const int* __restrict__ rows,     // [chunk]
@@ -1709,24 +1693,159 @@ __global__ void qwen4_argmax_chunk_update_kernel(
 ) {
     int t = blockIdx.x;
     int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    const float* row = logits + (int64_t)t * chunk;
+
+    float mv = -1e30f;
+    int mp = 0x7fffffff;
+
+    if (((uintptr_t)row & 15u) == 0u) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        int n4 = chunk >> 2;
+        for (int i4 = tid; i4 < n4; i4 += 256) {
+            float4 v = __ldg(&row4[i4]);
+            int p = i4 << 2;
+            if (v.x > mv || (v.x == mv && p < mp))     { mv = v.x; mp = p; }
+            if (v.y > mv || (v.y == mv && p + 1 < mp)) { mv = v.y; mp = p + 1; }
+            if (v.z > mv || (v.z == mv && p + 2 < mp)) { mv = v.z; mp = p + 2; }
+            if (v.w > mv || (v.w == mv && p + 3 < mp)) { mv = v.w; mp = p + 3; }
+        }
+        int tail = (n4 << 2) + tid;
+        if (tail < chunk) {
+            float v = __ldg(&row[tail]);
+            if (v > mv || (v == mv && tail < mp)) { mv = v; mp = tail; }
+        }
+    } else {
+        for (int i = tid; i < chunk; i += 256) {
+            float v = __ldg(&row[i]);
+            if (v > mv || (v == mv && i < mp)) { mv = v; mp = i; }
+        }
+    }
+
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, mv, s);
+        int op = __shfl_down_sync(0xffffffffu, mp, s);
+        if (ov > mv || (ov == mv && op < mp)) { mv = ov; mp = op; }
+    }
+
+    __shared__ float sv[8];
+    __shared__ int sp[8];
+    if (lane == 0) { sv[warp] = mv; sp[warp] = mp; }
+    __syncthreads();
+
+    if (warp == 0) {
+        mv = (lane < 8) ? sv[lane] : -1e30f;
+        mp = (lane < 8) ? sp[lane] : 0x7fffffff;
+        #pragma unroll
+        for (int s = 4; s > 0; s >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, mv, s);
+            int op = __shfl_down_sync(0xffffffffu, mp, s);
+            if (ov > mv || (ov == mv && op < mp)) { mv = ov; mp = op; }
+        }
+        if (lane == 0 && mp < chunk && mv > best_v[t]) {
+            best_v[t] = mv;
+            best_i[t] = rows[mp];
+        }
+    }
+}
+
+// Wave 16B: Multi-CTA SPLIT_M Parallel Argmax (lifts SM utilization 4x-8x on T=4..8, lock-free 64-bit atomicMax!)
+// Exact lower-vocab-index-wins tie-break via packed (ordered_float_u32 << 32) | (~uint32_t(row_id)).
+__global__ void qwen4_argmax_init_par_sm120_kernel(
+    unsigned long long* __restrict__ best_kv, // [T]
+    int T
+) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < T) best_kv[t] = argmax_pack_kv(-1e30f, 0x7fffffff);
+}
+
+template <int SPLIT_M = 4>
+__global__ void qwen4_argmax_chunk_update_par_sm120_kernel(
+    const float* __restrict__ logits,         // [T, chunk]
+    const int* __restrict__ rows,             // [chunk]
+    int chunk,
+    unsigned long long* __restrict__ best_kv  // [T]
+) {
+    int split = blockIdx.x;
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+
+    int n4 = chunk >> 2;
+    int q4 = (n4 + SPLIT_M - 1) / SPLIT_M;
+    int beg = (split * q4) << 2;
+    int end = (split == SPLIT_M - 1) ? chunk : ((beg + (q4 << 2) < chunk) ? (beg + (q4 << 2)) : chunk);
+    if (beg >= end) return;
+
     const float* row = logits + (int64_t)t * chunk;
     float mv = -1e30f;
-    int mi = 0;
-    for (int i = tid; i < chunk; i += 256) {
-        float v = row[i];
-        if (v > mv) { mv = v; mi = rows[i]; }
+    int mp = 0x7fffffff;
+
+    if (((uintptr_t)row & 15u) == 0u) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        int beg4 = beg >> 2;
+        int end4 = end >> 2;
+        for (int i4 = beg4 + tid; i4 < end4; i4 += 256) {
+            float4 v = __ldg(&row4[i4]);
+            int p = i4 << 2;
+            if (v.x > mv || (v.x == mv && p < mp))     { mv = v.x; mp = p; }
+            if (v.y > mv || (v.y == mv && p + 1 < mp)) { mv = v.y; mp = p + 1; }
+            if (v.z > mv || (v.z == mv && p + 2 < mp)) { mv = v.z; mp = p + 2; }
+            if (v.w > mv || (v.w == mv && p + 3 < mp)) { mv = v.w; mp = p + 3; }
+        }
+        int tail = (end4 << 2) + tid;
+        if (tail < end) {
+            float v = __ldg(&row[tail]);
+            if (v > mv || (v == mv && tail < mp)) { mv = v; mp = tail; }
+        }
+    } else {
+        for (int i = beg + tid; i < end; i += 256) {
+            float v = __ldg(&row[i]);
+            if (v > mv || (v == mv && i < mp)) { mv = v; mp = i; }
+        }
     }
-    __shared__ float sv[256];
-    __shared__ int si[256];
-    sv[tid] = mv; si[tid] = mi;
+
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, mv, s);
+        int op = __shfl_down_sync(0xffffffffu, mp, s);
+        if (ov > mv || (ov == mv && op < mp)) { mv = ov; mp = op; }
+    }
+
+    __shared__ float sv[8];
+    __shared__ int sp[8];
+    if (lane == 0) { sv[warp] = mv; sp[warp] = mp; }
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && sv[tid + s] > sv[tid]) { sv[tid] = sv[tid + s]; si[tid] = si[tid + s]; }
-        __syncthreads();
+
+    if (warp == 0) {
+        mv = (lane < 8) ? sv[lane] : -1e30f;
+        mp = (lane < 8) ? sp[lane] : 0x7fffffff;
+        #pragma unroll
+        for (int s = 4; s > 0; s >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, mv, s);
+            int op = __shfl_down_sync(0xffffffffu, mp, s);
+            if (ov > mv || (ov == mv && op < mp)) { mv = ov; mp = op; }
+        }
+        if (lane == 0 && mp < chunk) {
+            atomicMax(&best_kv[t], argmax_pack_kv(mv, rows[mp]));
+        }
     }
-    if (tid == 0 && sv[0] > best_v[t]) {
-        best_v[t] = sv[0];
-        best_i[t] = si[0];
+}
+
+__global__ void qwen4_argmax_finalize_par_sm120_kernel(
+    const unsigned long long* __restrict__ best_kv, // [T]
+    int* __restrict__ best_i,                       // [T]
+    float* __restrict__ best_v,                     // [T] nullable
+    int T
+) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < T) {
+        unsigned long long kv = best_kv[t];
+        best_i[t] = (int)(~((uint32_t)(kv & 0xFFFFFFFFu)));
+        if (best_v) best_v[t] = argmax_ordered_u32_to_float((uint32_t)(kv >> 32));
     }
 }
 

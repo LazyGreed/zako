@@ -1423,7 +1423,7 @@ __global__ void lamq_nvfp4r_gemv_n256_rht_mix_kernel(
 
 
 // ============================================================================
-// Wave M3 Opt 3: Fused 3-Kernel Batched HC for T=2..8 (Zero Extra VRAM!)
+// Wave M3 Opt 3 + Wave 16B: Fused 3-Kernel Batched HC for T=2..16 (MAX_T=8 or 16, Zero Extra VRAM!)
 // ============================================================================
 __global__ void qwen4_hc_rmsnorm_fwht8192_f32_batched_sm120_kernel(
     const __nv_bfloat16* __restrict__ h_in,     // [T, 8192]
@@ -1619,7 +1619,9 @@ __global__ void lamq_lm8_gemm_wide_u4_silu_batched_kernel(
             float2 wf1 = __bfloat1622float2(wb[1]);
             float2 wf2 = __bfloat1622float2(wb[2]);
             float2 wf3 = __bfloat1622float2(wb[3]);
-            for (int t = 0; t < T; ++t) {
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t >= T) break;
                 uint4 xv = reinterpret_cast<const uint4*>(h_norm + (int64_t)t * N)[i];
                 const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
                 float2 xf0 = __bfloat1622float2(xb[0]);
@@ -1634,7 +1636,9 @@ __global__ void lamq_lm8_gemm_wide_u4_silu_batched_kernel(
                 acc[t] = a;
             }
         }
-        for (int t = 0; t < T; ++t) {
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= T) break;
             float a = acc[t];
             #pragma unroll
             for (int s = 16; s > 0; s >>= 1) a += __shfl_down_sync(0xffffffffu, a, s);
@@ -1662,7 +1666,9 @@ __global__ void lamq_lm8_gemm_wide_u4_silu_batched_kernel(
         float w4 = s_lut[c.y & 255u], w5 = s_lut[(c.y >> 8) & 255u], w6 = s_lut[(c.y >> 16) & 255u], w7 = s_lut[c.y >> 24];
         float w8 = s_lut[c.z & 255u], w9 = s_lut[(c.z >> 8) & 255u], w10 = s_lut[(c.z >> 16) & 255u], w11 = s_lut[c.z >> 24];
         float w12 = s_lut[c.w & 255u], w13 = s_lut[(c.w >> 8) & 255u], w14 = s_lut[(c.w >> 16) & 255u], w15 = s_lut[c.w >> 24];
-        for (int t = 0; t < T; ++t) {
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= T) break;
             const float4* xr4 = reinterpret_cast<const float4*>(x_rot + (int64_t)t * N);
             float4 x0 = xr4[4 * i + 0], x1 = xr4[4 * i + 1], x2 = xr4[4 * i + 2], x3 = xr4[4 * i + 3];
             float a = acc[t];
@@ -1673,7 +1679,9 @@ __global__ void lamq_lm8_gemm_wide_u4_silu_batched_kernel(
             acc[t] = a;
         }
     }
-    for (int t = 0; t < T; ++t) {
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t >= T) break;
         float a = acc[t];
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) a += __shfl_down_sync(0xffffffffu, a, s);
@@ -1720,7 +1728,9 @@ __global__ void lamq_lm5_gemm_n8192_silu_batched_kernel(
                 float2 wf1 = __bfloat1622float2(wb[1]);
                 float2 wf2 = __bfloat1622float2(wb[2]);
                 float2 wf3 = __bfloat1622float2(wb[3]);
-                for (int t = 0; t < T; ++t) {
+                #pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t >= T) break;
                     uint4 xv = reinterpret_cast<const uint4*>(h_norm + (int64_t)t * 8192)[i];
                     const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
                     float2 xf0 = __bfloat1622float2(xb[0]);
@@ -1735,7 +1745,9 @@ __global__ void lamq_lm5_gemm_n8192_silu_batched_kernel(
                     acc[t] = a;
                 }
             }
-            for (int t = 0; t < T; ++t) {
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t >= T) break;
                 float a = acc[t];
                 #pragma unroll
                 for (int s = 16; s > 0; s >>= 1) a += __shfl_down_sync(0xffffffffu, a, s);
@@ -1789,6 +1801,7 @@ __global__ void lamq_lm8_gemm_n256_rht_mix_batched_kernel(
 ) {
     __shared__ float s_lut[256];
     __shared__ float s_x[MAX_T][256];
+    __shared__ float s_mix_acc[16][MAX_T];
     int tid = threadIdx.x;
     int lane = tid & 31;
     s_lut[tid] = lut[tid];
@@ -1834,9 +1847,9 @@ __global__ void lamq_lm8_gemm_n256_rht_mix_batched_kernel(
         cp[c] = __ldg(&reinterpret_cast<const uint4*>(codes + (int64_t)row * 256)[lane16]);
     }
 
-    float mix_acc[MAX_T];
-    #pragma unroll
-    for (int t = 0; t < MAX_T; ++t) mix_acc[t] = 0.0f;
+    if (lane16 == 0) {
+        for (int t = 0; t < T; ++t) s_mix_acc[hw][t] = 0.0f;
+    }
 
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -1848,24 +1861,25 @@ __global__ void lamq_lm8_gemm_n256_rht_mix_batched_kernel(
         float w12 = s_lut[c16.w & 255u], w13 = s_lut[(c16.w >> 8) & 255u], w14 = s_lut[(c16.w >> 16) & 255u], w15 = s_lut[c16.w >> 24];
         float sc = (lane16 == 0) ? __half2float(scales[row]) : 0.0f;
         for (int t = 0; t < T; ++t) {
-            const float* xb = &s_x[t][lane16 << 4];
-            float acc = w0 * xb[0];
-            acc = fmaf(w1, xb[1], acc); acc = fmaf(w2, xb[2], acc); acc = fmaf(w3, xb[3], acc);
-            acc = fmaf(w4, xb[4], acc); acc = fmaf(w5, xb[5], acc); acc = fmaf(w6, xb[6], acc); acc = fmaf(w7, xb[7], acc);
-            acc = fmaf(w8, xb[8], acc); acc = fmaf(w9, xb[9], acc); acc = fmaf(w10, xb[10], acc); acc = fmaf(w11, xb[11], acc);
-            acc = fmaf(w12, xb[12], acc); acc = fmaf(w13, xb[13], acc); acc = fmaf(w14, xb[14], acc); acc = fmaf(w15, xb[15], acc);
+            const float4* xb4 = reinterpret_cast<const float4*>(&s_x[t][lane16 << 4]);
+            float4 x0 = xb4[0], x1 = xb4[1], x2 = xb4[2], x3 = xb4[3];
+            float acc = w0 * x0.x;
+            acc = fmaf(w1, x0.y, acc); acc = fmaf(w2, x0.z, acc); acc = fmaf(w3, x0.w, acc);
+            acc = fmaf(w4, x1.x, acc); acc = fmaf(w5, x1.y, acc); acc = fmaf(w6, x1.z, acc); acc = fmaf(w7, x1.w, acc);
+            acc = fmaf(w8, x2.x, acc); acc = fmaf(w9, x2.y, acc); acc = fmaf(w10, x2.z, acc); acc = fmaf(w11, x2.w, acc);
+            acc = fmaf(w12, x3.x, acc); acc = fmaf(w13, x3.y, acc); acc = fmaf(w14, x3.z, acc); acc = fmaf(w15, x3.w, acc);
             #pragma unroll
             for (int s = 8; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s, 16);
             if (lane16 == 0) {
                 float u = acc * sc;
                 float sig = 1.0f / (1.0f + expf(-u));
-                mix_acc[t] = fmaf(sig, __bfloat162float(h_norm[(int64_t)t * 8192 + row]), mix_acc[t]);
+                s_mix_acc[hw][t] = fmaf(sig, __bfloat162float(h_norm[(int64_t)t * 8192 + row]), s_mix_acc[hw][t]);
             }
         }
     }
     if (lane16 == 0) {
         for (int t = 0; t < T; ++t)
-            mixed_out[(int64_t)t * 2048 + col] = __float2bfloat16(mix_acc[t] * 0.25f);
+            mixed_out[(int64_t)t * 2048 + col] = __float2bfloat16(s_mix_acc[hw][t] * 0.25f);
     }
 }
 
@@ -1881,6 +1895,7 @@ __global__ void lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel(
     int T
 ) {
     __shared__ float s_x[MAX_T][256];
+    __shared__ float s_mix_acc[16][MAX_T];
     int tid = threadIdx.x;
     int lane16 = tid & 15;
     float si = (float)s_in[lane16];
@@ -1909,9 +1924,9 @@ __global__ void lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel(
         cp[c] = __ldg(&reinterpret_cast<const uint2*>(codes + (int64_t)row * 128)[blk]);
     }
 
-    float mix_acc[MAX_T];
-    #pragma unroll
-    for (int t = 0; t < MAX_T; ++t) mix_acc[t] = 0.0f;
+    if (blk == 0) {
+        for (int t = 0; t < T; ++t) s_mix_acc[hw][t] = 0.0f;
+    }
 
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -1923,25 +1938,26 @@ __global__ void lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel(
         float e8 = decode_e2m1(w1 & 15u), e9 = decode_e2m1((w1 >> 4) & 15u), e10 = decode_e2m1((w1 >> 8) & 15u), e11 = decode_e2m1((w1 >> 12) & 15u);
         float e12 = decode_e2m1((w1 >> 16) & 15u), e13 = decode_e2m1((w1 >> 20) & 15u), e14 = decode_e2m1((w1 >> 24) & 15u), e15 = decode_e2m1(w1 >> 28);
         for (int t = 0; t < T; ++t) {
-            const float* xb = &s_x[t][blk << 4];
-            float bacc = e0 * xb[0];
-            bacc = fmaf(e1, xb[1], bacc); bacc = fmaf(e2, xb[2], bacc); bacc = fmaf(e3, xb[3], bacc);
-            bacc = fmaf(e4, xb[4], bacc); bacc = fmaf(e5, xb[5], bacc); bacc = fmaf(e6, xb[6], bacc); bacc = fmaf(e7, xb[7], bacc);
-            bacc = fmaf(e8, xb[8], bacc); bacc = fmaf(e9, xb[9], bacc); bacc = fmaf(e10, xb[10], bacc); bacc = fmaf(e11, xb[11], bacc);
-            bacc = fmaf(e12, xb[12], bacc); bacc = fmaf(e13, xb[13], bacc); bacc = fmaf(e14, xb[14], bacc); bacc = fmaf(e15, xb[15], bacc);
+            const float4* xb4 = reinterpret_cast<const float4*>(&s_x[t][blk << 4]);
+            float4 x0 = xb4[0], x1 = xb4[1], x2 = xb4[2], x3 = xb4[3];
+            float bacc = e0 * x0.x;
+            bacc = fmaf(e1, x0.y, bacc); bacc = fmaf(e2, x0.z, bacc); bacc = fmaf(e3, x0.w, bacc);
+            bacc = fmaf(e4, x1.x, bacc); bacc = fmaf(e5, x1.y, bacc); bacc = fmaf(e6, x1.z, bacc); bacc = fmaf(e7, x1.w, bacc);
+            bacc = fmaf(e8, x2.x, bacc); bacc = fmaf(e9, x2.y, bacc); bacc = fmaf(e10, x2.z, bacc); bacc = fmaf(e11, x2.w, bacc);
+            bacc = fmaf(e12, x3.x, bacc); bacc = fmaf(e13, x3.y, bacc); bacc = fmaf(e14, x3.z, bacc); bacc = fmaf(e15, x3.w, bacc);
             float acc = bacc * sc;
             #pragma unroll
             for (int s = 8; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s, 16);
             if (blk == 0) {
                 float u = acc * o;
                 float sig = 1.0f / (1.0f + expf(-u));
-                mix_acc[t] = fmaf(sig, __bfloat162float(h_norm[(int64_t)t * 8192 + row]), mix_acc[t]);
+                s_mix_acc[hw][t] = fmaf(sig, __bfloat162float(h_norm[(int64_t)t * 8192 + row]), s_mix_acc[hw][t]);
             }
         }
     }
     if (blk == 0) {
         for (int t = 0; t < T; ++t)
-            mixed_out[(int64_t)t * 2048 + col] = __float2bfloat16(mix_acc[t] * 0.25f);
+            mixed_out[(int64_t)t * 2048 + col] = __float2bfloat16(s_mix_acc[hw][t] * 0.25f);
     }
 }
 

@@ -89,3 +89,31 @@ For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`L
 - **Routing `c=1..3` experts to cuBLAS (`big_thresh=1`) + VRAM-all-first ordering:** Regressed 16K prefill by `-8.3%` (`1,517 -> 1,391 tok/s`) by wasting 4 MB BF16 dequant bandwidth on tiny experts and clustering UVA experts at the tail with zero VRAM GEMM overlap; reverted to `big_thresh=4` with interleaved VRAM+UVA order.
 - **Un-overlapped `ZAKO_LM_TILE=2048` vs `8192`:** Regressed `HYBRID` mean decode by `-5.6%` (`154.33 -> 144.83 tok/s`) due to 4x more serial kernel launches (`363` vs `93` per vocab pass); kept `8192` default.
 - **`overlap_dq=true` per dense projection on WSL2:** Cross-stream event syncs per dense projection cost `-7%` to `-10%` across 1K–64K prefill; kept `overlap_dq=false`.
+
+---
+
+## Wave 16B: Batched Verify, Fused GDN `a/b`, & Lock-Free Multi-CTA Argmax (`sm_120a`)
+
+### Shipped `0-DIFF` Optimizations (All `STACK:0 LOCAL:0`, 0 Spills)
+- **Batched HC-Tail `<8>` & `<16>` (`lamq_fast_dense_sm120.cuh`, `zako_lamq.cu`):** Extended all 4 fused HC-tail kernels (`nvfp4r_rht_mix`, `lm8_rht_mix`, `lm5_n8192_silu`, `lm8_wide_u4_silu`) to spill-free `<8>` (`T <= 8`, `44–64` regs) and `<16>` (`9 <= T <= 16`, `47–74` regs) paths, bumping `d_f32_a` from `8 * CH` to `16 * CH`.
+- **Fused GDN `in_proj_ab` (`qwen4_ops_sm120.cuh`, `zako_lamq.cu`):** Wired `qwen4_gdn_in_proj_ab_bf16_sm120_kernel` (`40` regs, `0` spills) for `T <= 16`, eliminating one kernel launch per GDN layer on decode & verify.
+- **Lock-Free Multi-CTA Argmax (`lamq_moe_ptr_sm120.cuh`, `zako_lamq.cu`):** Wired `qwen4_argmax_init_par_sm120_kernel` (`10` regs), `qwen4_argmax_chunk_update_par_sm120_kernel<4>` (`32` regs), and `qwen4_argmax_finalize_par_sm120_kernel` (`12` regs), aliasing `d_arg_v` at `0` extra VRAM.
+- **Dynamic Grouped MoE (`lamq_moe_ptr_sm120.cuh`):** Added spill-free 64-reg `lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel` (`__launch_bounds__(256, 4)`).
+
+### Verified Same-Session A/B vs Wave 16A (`e88a29d`, `OMP_NUM_THREADS=12`, `--vram-target-mib 11000`)
+- **`make -C engines/zako test-gpu`:** **4/4 PASS** (`0-DIFF` rollback across PLE/GDN/KV/QSA + `0/18` token diffs, `0-diff` hybrid/lookup/nospec parity).
+- **Hard Caps Verified:** Peak VRAM **`11,064.4 MiB`** (`<= 11,412 MiB`, `0` MiB delta vs Wave 16A), Peak Host RAM RSS **`6,533.7 MiB`** coding / **`7,055 MiB`** (`6.89 GiB`) 16K prefill (`<= 10,000 MiB`), CPU threads **`12`** (`<= 12`).
+
+| Metric | Wave 16A (`e88a29d`) | Wave 16B | Delta |
+| :--- | ---: | ---: | :---: |
+| Prefill 1K (`+DFlash2`, `max-seq 16384`) | 604.35 tok/s | 579.53 tok/s | -4.11% |
+| Prefill 4K (`+DFlash2`, `max-seq 16384`) | 1,040.77 tok/s | **1,052.04 tok/s** | **+1.08%** |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`) | 1,670.90 tok/s | **1,675.75 tok/s** | **+0.29%** |
+| Prefill 16K (no DFlash2, `T=4096`) | 2,783.17 tok/s | 2,754.91 tok/s | -1.02% |
+| Decode `NOSPEC` (4-task coding mean, 4/4 pass) | 82.73 tok/s | 82.57 tok/s | -0.20% |
+| Decode `HYBRID` (4-task coding mean, 4/4 pass) | 152.86 tok/s | **156.40 tok/s** | **+2.31%** |
+
+*(At default `--profile 16k` / `12,280 MiB` VRAM, Wave 16B `HYBRID` averaged `174.4 tok/s`, peaking at `214.8 tok/s` on `json_schema_repair`, 4/4 pass.)*
+
+### Empirical Negative Finding (Rejected in Wave 16B)
+- **Chunkwise-64 Parallel WY GDN Prefill (`qwen4_gdn_wy_prep_sm120_kernel` + `qwen4_gdn_wy_state_sm120_kernel`):** Regressed 1K prefill by `-7.27%` (`614.24 -> 569.58 tok/s`), flat at 4K (`-0.10%`, `942.51 -> 941.61 tok/s`), regressed 16K `+DFlash2` by `-5.08%` (`1,695.25 -> 1,609.19 tok/s`), and gained only `+1.15%` at 16K no-DFlash2 (`2,718.43 -> 2,749.81 tok/s`) due to `5 MiB` per 64-token chunk (`80–320 MiB`) of FP32 scratch traffic through global VRAM vs `0` global scratch traffic in register-resident `qwen4_gdn_recurrence_reg_prefill_sm120_kernel`. Dispatch reverted in `zako_lamq.cu` (unused helper kernels remain inert in `qwen4_ops_sm120.cuh`).

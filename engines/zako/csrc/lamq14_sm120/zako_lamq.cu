@@ -955,7 +955,7 @@ public:
         d_inj        = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * C * 2);
         d_mix_w      = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * 256 * 2);
         d_sub_out    = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
-        d_f32_a      = (float*)gpu_alloc_zero(std::max((size_t)pf_chunk * H, (size_t)8 * CH) * 4);
+        d_f32_a      = (float*)gpu_alloc_zero(std::max((size_t)pf_chunk * H, (size_t)16 * CH) * 4);
         d_f32_c      = (float*)gpu_alloc_zero((size_t)pf_chunk * H * 4);
         d_bf16_a     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
         d_bf16_b     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
@@ -1418,22 +1418,23 @@ public:
         }
     }
 
-    void run_hc_tail_batched8(const GatedResidualGPU& hc, __nv_bfloat16* mixed_out, __nv_bfloat16* inj_out, int T) {
+    template <int MAX_T>
+    void run_hc_tail_batched(const GatedResidualGPU& hc, __nv_bfloat16* mixed_out, __nv_bfloat16* inj_out, int T) {
         int n_blk = 256 + (inj_out != nullptr ? C : 0);
         if (hc.down_q.fmt == FMT_LM8) {
-            lamq_lm8_gemm_wide_u4_silu_batched_kernel<8><<<n_blk, 128, 0, stream>>>(
+            lamq_lm8_gemm_wide_u4_silu_batched_kernel<MAX_T><<<n_blk, 128, 0, stream>>>(
                 d_f32_a, (const uint8_t*)hc.down_q.d_codes, hc.down_q.d_scales, hc.down_q.d_lut, d_mix_w, 256, CH, T, 0.25f,
                 d_h_norm, hc.d_block_inject, inj_out);
         } else {
-            lamq_lm5_gemm_n8192_silu_batched_kernel<8><<<n_blk, 256, 0, stream>>>(
+            lamq_lm5_gemm_n8192_silu_batched_kernel<MAX_T><<<n_blk, 256, 0, stream>>>(
                 d_f32_a, (const uint32_t*)hc.down_q.d_codes, hc.down_q.d_scales, hc.down_q.d_lut, d_mix_w, 256, T, 0.25f,
                 d_h_norm, hc.d_block_inject, inj_out);
         }
         if (hc.up_q.fmt == FMT_LM8) {
-            lamq_lm8_gemm_n256_rht_mix_batched_kernel<8><<<H / 16, 256, 0, stream>>>(
+            lamq_lm8_gemm_n256_rht_mix_batched_kernel<MAX_T><<<H / 16, 256, 0, stream>>>(
                 d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_scales, hc.up_q.d_lut, d_h_norm, mixed_out, T);
         } else {
-            lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel<8><<<H / 16, 256, 0, stream>>>(
+            lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel<MAX_T><<<H / 16, 256, 0, stream>>>(
                 d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_bscales, hc.up_q.d_outer, d_h_norm, mixed_out, T);
         }
     }
@@ -1447,12 +1448,13 @@ public:
             run_hc_tail_t1(hc, mixed_out, inj_out);
             return;
         }
-        // Wave M3 Opt 3: Fused 3-kernel batched HC for T=2..8!
-        if (T >= 2 && T <= 8 && !hc.is_bf16_weights && (hc.down_q.fmt == FMT_LM8 || hc.down_q.fmt == FMT_LM5) &&
+        // Wave M3 Opt 3 + Wave 16B: Fused 3-kernel batched HC for T=2..16 (<8> for T<=8, <16> for 9<=T<=16)!
+        if (T >= 2 && T <= 16 && !hc.is_bf16_weights && (hc.down_q.fmt == FMT_LM8 || hc.down_q.fmt == FMT_LM5) &&
             (hc.up_q.fmt == FMT_LM8 || hc.up_q.fmt == FMT_NVFP4R)) {
             qwen4_hc_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
                 h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
-            run_hc_tail_batched8(hc, mixed_out, inj_out, T);
+            if (T <= 8) run_hc_tail_batched<8>(hc, mixed_out, inj_out, T);
+            else        run_hc_tail_batched<16>(hc, mixed_out, inj_out, T);
             return;
         }
         // Wave 10B: Fused multi-token HC for T > 8 (Prefill & Verify T=16..128):
@@ -1545,9 +1547,10 @@ public:
         return tile_m;
     }
 
-    // Wave 7D + 15A: L2-hot Tiled BF16 Tensor-Core LM Head + Argmax (TILE_M=2048 -> 8 MiB L2-resident, 0 d_logits traffic!)
+    // Wave 7D + 15A + 16B: L2-hot Tiled BF16 Tensor-Core LM Head + Lock-Free Multi-CTA Argmax (0 extra VRAM!)
     void run_lm_head_argmax_tc(const __nv_bfloat16* d_h_src, int* d_out_tok_dst, int T) {
-        qwen4_argmax_init_kernel<<<1, 128, 0, stream>>>(d_arg_v, d_out_tok_dst, T);
+        unsigned long long* d_best_kv = reinterpret_cast<unsigned long long*>(d_arg_v);
+        qwen4_argmax_init_par_sm120_kernel<<<(T + 127) / 128, 128, 0, stream>>>(d_best_kv, T);
         const int TILE_M = get_lm_tile_m();
         float alpha = 1.0f, beta = 0.0f;
         float* d_tile = d_moe_dn;
@@ -1590,9 +1593,12 @@ public:
                     x_bf16, CUDA_R_16BF, H,
                     &beta, d_tile, CUDA_R_32F, cm,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                qwen4_argmax_chunk_update_kernel<<<T, 256, 0, stream>>>(d_tile, b.d_rows + r0, cm, d_arg_v, d_out_tok_dst);
+                qwen4_argmax_chunk_update_par_sm120_kernel<4><<<dim3(4, T), 256, 0, stream>>>(
+                    d_tile, b.d_rows + r0, cm, d_best_kv);
             }
         }
+        qwen4_argmax_finalize_par_sm120_kernel<<<(T + 127) / 128, 128, 0, stream>>>(
+            d_best_kv, d_out_tok_dst, nullptr, T);
     }
 
     // Wave 15A: L2-hot Tiled BF16 Tensor-Core LM Head + Fused Top-16 for Greedy DFlash2 Draft (zero d_logits VRAM traffic!)
@@ -1646,10 +1652,11 @@ public:
         }
     }
 
-    // Wave 14A + 15A: L2-hot Tiled BF16 Tensor-Core LM Head -> d_logits_out[T, VOCAB] (for sampled verify/draft)
+    // Wave 14A + 15A + 16B: L2-hot Tiled BF16 Tensor-Core LM Head -> d_logits_out[T, VOCAB] (for sampled verify/draft)
     void run_lm_head_scatter_tc(const __nv_bfloat16* d_h_src, float* d_logits_out, int* d_out_tok_dst, int T) {
+        unsigned long long* d_best_kv = reinterpret_cast<unsigned long long*>(d_arg_v);
         if (d_out_tok_dst) {
-            qwen4_argmax_init_kernel<<<1, 128, 0, stream>>>(d_arg_v, d_out_tok_dst, T);
+            qwen4_argmax_init_par_sm120_kernel<<<(T + 127) / 128, 128, 0, stream>>>(d_best_kv, T);
         }
         const int TILE_M = get_lm_tile_m();
         float alpha = 1.0f, beta = 0.0f;
@@ -1696,9 +1703,14 @@ public:
                 qwen4_scatter_logits_chunk_kernel<<<dim3((cm + 255) / 256, T), 256, 0, stream>>>(
                     d_tile, b.d_rows + r0, d_logits_out, cm, VOCAB, T);
                 if (d_out_tok_dst) {
-                    qwen4_argmax_chunk_update_kernel<<<T, 256, 0, stream>>>(d_tile, b.d_rows + r0, cm, d_arg_v, d_out_tok_dst);
+                    qwen4_argmax_chunk_update_par_sm120_kernel<4><<<dim3(4, T), 256, 0, stream>>>(
+                        d_tile, b.d_rows + r0, cm, d_best_kv);
                 }
             }
+        }
+        if (d_out_tok_dst) {
+            qwen4_argmax_finalize_par_sm120_kernel<<<(T + 127) / 128, 128, 0, stream>>>(
+                d_best_kv, d_out_tok_dst, nullptr, T);
         }
     }
 
@@ -1812,8 +1824,8 @@ public:
                         CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
                         if (T <= 8) dispatch_dense_batched<__nv_bfloat16, 8>(L.gdn_z, d_h_in, d_bf16_c, T, stream2, d_f32_a2);
                         else        dispatch_dense_batched<__nv_bfloat16, 16>(L.gdn_z, d_h_in, d_bf16_c, T, stream2, d_f32_a2);
-                        lamq_bf16_gemm_t_smallm_sm120_kernel<__nv_bfloat16><<<dim3(32, T), 256, 0, stream2>>>(d_h_in, L.d_in_proj_a, d_va, 32, H);
-                        lamq_bf16_gemm_t_smallm_sm120_kernel<__nv_bfloat16><<<dim3(32, T), 256, 0, stream2>>>(d_h_in, L.d_in_proj_b, d_vb, 32, H);
+                        qwen4_gdn_in_proj_ab_bf16_sm120_kernel<<<dim3(32, T), 256, 0, stream2>>>(
+                            d_h_in, L.d_in_proj_a, L.d_in_proj_b, d_va, d_vb, T, H);
                         CUDA_CHECK(cudaEventRecord(ev2, stream2));
 
                         run_dense_bf16out(L.gdn_qkv, d_h_in, d_ver_gdn_qkv[gi], T);
@@ -1838,8 +1850,13 @@ public:
                     ps_cur = prof_begin(PC_GDN);
                     run_dense_bf16out(L.gdn_qkv, d_h_in, d_bf16_b, T);
                     run_dense_bf16out(L.gdn_z, d_h_in, d_bf16_c, T);
-                    run_bf16_linear(L.d_in_proj_a, d_h_in, d_a_p, 32, H, T);
-                    run_bf16_linear(L.d_in_proj_b, d_h_in, d_b_p, 32, H, T);
+                    if (T <= 16) {
+                        qwen4_gdn_in_proj_ab_bf16_sm120_kernel<<<dim3(32, T), 256, 0, stream>>>(
+                            d_h_in, L.d_in_proj_a, L.d_in_proj_b, d_a_p, d_b_p, T, H);
+                    } else {
+                        run_bf16_linear(L.d_in_proj_a, d_h_in, d_a_p, 32, H, T);
+                        run_bf16_linear(L.d_in_proj_b, d_h_in, d_b_p, 32, H, T);
+                    }
                     if (T == 1) {
                         qwen4_gdn_conv1d_t1_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
                             cache.gdn_conv[li], d_bf16_b, L.d_conv_w, d_bf16_a, CH);
@@ -2053,13 +2070,14 @@ public:
                 qwen4_hc_combine_rmsnorm_fwht8192_sm120_kernel<<<1, 512, 0, stream>>>(
                     d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
                 run_hc_tail_t1(L.mlp_hc, d_h_in, d_inj);
-            } else if (T >= 2 && T <= 8 && !L.mlp_hc.is_bf16_weights &&
+            } else if (T >= 2 && T <= 16 && !L.mlp_hc.is_bf16_weights &&
                 (L.mlp_hc.down_q.fmt == FMT_LM8 || L.mlp_hc.down_q.fmt == FMT_LM5) &&
                 (L.mlp_hc.up_q.fmt == FMT_LM8 || L.mlp_hc.up_q.fmt == FMT_NVFP4R) && !debug_norms) {
                 ps_cur = prof_begin(PC_HC);
                 qwen4_hc_combine_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
                     d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
-                run_hc_tail_batched8(L.mlp_hc, d_h_in, d_inj, T);
+                if (T <= 8) run_hc_tail_batched<8>(L.mlp_hc, d_h_in, d_inj, T);
+                else        run_hc_tail_batched<16>(L.mlp_hc, d_h_in, d_inj, T);
                 prof_end(ps_cur);
             } else if (T > 8 && !L.mlp_hc.is_bf16_weights && L.mlp_hc.down_q.fmt != FMT_NVFP4R && !debug_norms) {
                 ps_cur = prof_begin(PC_HC);
