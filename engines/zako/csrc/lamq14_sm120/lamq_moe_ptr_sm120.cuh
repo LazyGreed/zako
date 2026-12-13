@@ -73,10 +73,11 @@ __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
     if (lane == 0) my_row[wpr] = 0u;
     float* yrow = y + (int64_t)tk * M;
 
-    // Wave 5 backport: loop-invariant bit offset and word index step (32*kbits is an exact multiple of 32!)
+    // Wave 5 + Wave 16F: loop-invariant bit offset, word index step, and single-word fast path (off0 <= 20 skips ~70% of my_row[wi+1] LDS!)
     const uint32_t bp0 = (uint32_t)(N_DIM - 1 - lane) * (uint32_t)kbits;
     const uint32_t wi0 = bp0 >> 5;
     const uint32_t off0 = bp0 & 31u;
+    const bool need_hi = (off0 > 20u);
     const uint32_t wi_step = (uint32_t)kbits;
 
     // Prologue: load row 0 into smem via 100% coalesced __ldg uint4 bursts
@@ -105,7 +106,8 @@ __global__ void lamq_moe_ptr_rtr_topk_sm120_kernel(
         uint32_t wi = wi0;
         #pragma unroll 8
         for (int col = lane; col < N_DIM; col += 32) {
-            uint32_t st = __funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu;
+            uint32_t lo = my_row[wi];
+            uint32_t st = (need_hi ? __funnelshift_r(lo, my_row[wi + 1], off0) : (lo >> off0)) & 0xFFFu;
             acc = fmaf(s_lut[st], s_x[col], acc);
             wi -= wi_step;
         }
@@ -235,10 +237,11 @@ __global__ void lamq_moe_ptr_rtr_dn512_64r_sm120_kernel(
     if (l16 == 0) s_row[warp][sub][wpr] = 0u;
     float* yrow = y + (int64_t)tk * M;
 
-    // Wave 5 backport: loop-invariant bit offset and word index step (32*kbits is an exact multiple of 32!)
+    // Wave 5 + Wave 16F: loop-invariant bit offset, word index step, and single-word fast path (off0 <= 20 skips ~70% of my_row[wi+1] LDS!)
     const uint32_t bp0 = (uint32_t)(511 - lane) * (uint32_t)kbits;
     const uint32_t wi0 = bp0 >> 5;
     const uint32_t off0 = bp0 & 31u;
+    const bool need_hi = (off0 > 20u);
     const uint32_t wi_step = (uint32_t)kbits;
 
     // Prologue: load first 2 rows in parallel (16 lanes each) via __ldg
@@ -273,7 +276,8 @@ __global__ void lamq_moe_ptr_rtr_dn512_64r_sm120_kernel(
             uint32_t wi = wi0;
             #pragma unroll 8
             for (int col = lane; col < 512; col += 32) {
-                uint32_t st = __funnelshift_r(my_row[wi], my_row[wi + 1], off0) & 0xFFFu;
+                uint32_t lo = my_row[wi];
+                uint32_t st = (need_hi ? __funnelshift_r(lo, my_row[wi + 1], off0) : (lo >> off0)) & 0xFFFu;
                 acc = fmaf(s_lut[st], s_x[col], acc);
                 wi -= wi_step;
             }
@@ -1651,7 +1655,7 @@ __global__ void lamq_moe_prefetch_uva_l2_sm120_kernel(
     int M
 ) {
     int task = blockIdx.x;
-    if (task >= *d_num_tasks) return;
+    if (d_num_tasks && task >= *d_num_tasks) return;
     int e = exp_ids[task];
     if (!((uva_mask[e >> 5] >> (e & 31)) & 1u)) return;
     const char* base = reinterpret_cast<const char*>(codes_ptrs[e]);

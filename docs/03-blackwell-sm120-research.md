@@ -191,3 +191,26 @@ Wave 16E fixes the Wave 16D `-4.10%` `HYBRID` regression while pushing both `NOS
 | Decode `HYBRID` (4-task coding mean, 4/4 pass) | 149.17 tok/s | **155.87 tok/s** | **+4.49%** |
 
 - **Hardware Caps Verified**: Peak VRAM `11,006.4 MiB` (`11,058.4 MiB` in `test-gpu`, cap `<= 11,412 MiB`), Peak RSS `6,529.5 MiB` coding / `6,786.2 MiB` 16K prefill (cap `<= 10,000 MiB`), `12` threads, `4/4 test-gpu` PASS (`0-DIFF`).
+
+### Wave 16F (`sm_120a`): 2-Barrier GDN Recurrence, 8-Token KV Tile QSA Direct, 16-Lane Parallel HC Batched Mix, `need_hi` `T=1` MoE GU/DN & `T=1` DN UVA->L2 Prefetch
+
+Wave 16F delivers a clean sweep across every prefill and decode benchmark on top of `84ee913` with strict `0-DIFF` parity (`4/4 test-gpu` PASS, `STACK:0 LOCAL:0` on all modified kernels):
+
+- **Landed**:
+  1. **2-Barrier GDN Recurrence (`qwen4_ops_sm120.cuh`)**: Fused the end-of-token `s_op` barrier with the next-token `s_red2` + `s_bt`/`s_gt` barrier (`3 -> 2` `__syncthreads()` per token) in both `qwen4_gdn_recurrence_reg_prefill_sm120_kernel` (`REG:127 STACK:0 LOCAL:0`) and `qwen4_gdn_recurrence_reg_verify_sm120_kernel` (`REG:64 STACK:0 LOCAL:0`), cutting `T=3968` prefill `gdn` by `-9.7%` (`400.59 -> 361.63 ms`).
+  2. **8-Token KV Tile with 4-Token Sub-Tile Online Softmax in QSA Direct (`qwen4_ops_sm120.cuh`)**: Upgraded `qwen4_qsa_attend_gqa8_direct_kernel` to load 8 KV tokens per `__syncthreads()` via `__ldg` (`s_k[8][16]`, `s_v[8][16]`, `s_ks[8][8]`, `s_vs[8][8]`) while retaining exact 4-token sub-tile online softmax rescaling (`REG:64 STACK:0 LOCAL:0`, 0-ULP bit-exact), cutting `T=3968` prefill `fa` by `-2.9%` (`302.90 -> 293.98 ms`).
+  3. **16-Lane Parallel Token Epilogue in Batched HC Mix (`lamq_fast_dense_sm120.cuh`)**: Replaced `lane16==0` serialized `s_mix_acc[16][MAX_T]` SMEM accumulation in `lamq_{lm8,nvfp4r,lm5}_gemm_n256_rht_mix_batched_kernel` with `__shfl_xor_sync` + per-lane register `mix_acc` (`lane16 == t`), eliminating `1 KB` SMEM/block and parallelizing `expf` + `h_norm` loads + `mixed_out` stores across all `T` lanes (`REG:42–64 STACK:0 LOCAL:0`), cutting `T=8` verify `hc` by `-13.7%` (`4.75 -> 4.10 ms`).
+  4. **`need_hi` Single-Word Unpack on `T=1` MoE GU/DN + Async `T=1` `L.dn` UVA->L2 Prefetch (`lamq_moe_ptr_sm120.cuh`, `zako_lamq.cu`)**: Added `need_hi = (off0 > 20u)` single-word fast path to `lamq_moe_ptr_rtr_topk_sm120_kernel` (`REG:40 STACK:0 LOCAL:0`) and `lamq_moe_ptr_rtr_dn512_64r_sm120_kernel` (`REG:40 STACK:0 LOCAL:0`) (~70% fewer `my_row[wi+1]` LDS loads), plus nullable `d_num_tasks` in `lamq_moe_prefetch_uva_l2_sm120_kernel` (`REG:14 STACK:0 LOCAL:0`) to overlap `T=1` `L.dn` UVA->L2 prefetch on `stream2` behind `L.gu` (0 extra VRAM, CUDA-Graph safe).
+- **Rejected & Reverted**:
+  - `ROWS_PER_WARP=8` on `T=2..16` verify GU (`lamq_moe_ptr_rtr_grouped_dyn_sm120_kernel<H, K_TOP, 8>`): Halved per-expert X-grid from `32 -> 16` blocks on 70 SMs and regressed `T=8` verify `gu` (`17.0 -> 21.5 ms`); reverted to `ROWS_PER_WARP=4`.
+
+| Benchmark (`OMP_NUM_THREADS=12`, `--vram-target-mib 11000`) | `84ee913` (Wave 16E) | Wave 16F | Delta |
+|---|---:|---:|---:|
+| Prefill 1K (`+DFlash2`, `max-seq 16384`, diverse) | 568.70 tok/s | **592.05 tok/s** | **+4.11%** |
+| Prefill 4K (`+DFlash2`, `max-seq 16384`, diverse) | 981.27 tok/s | **988.13 tok/s** | **+0.70%** |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`, diverse / homo) | 1,548.16 / 2,720.91 tok/s | **1,595.94 / 2,867.06 tok/s** | **+3.09% / +5.37%** |
+| Prefill 16K (no DFlash2, `T=4096`, diverse / homo) | 2,755.28 / 3,409.39 tok/s | **2,785.47 / 3,504.98 tok/s** | **+1.10% / +2.80%** |
+| Decode `NOSPEC` (4-task coding mean, 4/4 pass) | 84.10 tok/s | **85.35 tok/s** | **+1.49%** |
+| Decode `HYBRID` (4-task coding mean, 4/4 pass) | 145.53 tok/s | **150.50 tok/s** | **+3.42%** |
+
+- **Hardware Caps Verified**: Peak VRAM `11,064.4 MiB` (`11,058.4 MiB` in `test-gpu`, cap `<= 11,412 MiB`, `0.0 MiB` delta vs `84ee913`), Peak RSS `6,530.8 MiB` coding / `7,075.8 MiB` (`6.91 GiB`) 16K prefill (cap `<= 10,000 MiB`), `12` threads, `4/4 test-gpu` PASS (`0-DIFF`).

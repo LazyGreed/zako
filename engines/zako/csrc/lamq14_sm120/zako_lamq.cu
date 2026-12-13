@@ -2174,11 +2174,19 @@ public:
                 qwen4_sh_swiglu_fwht512_sm120_kernel<<<1, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, L.sh_down.d_s_in, d_f32_a2);
                 lamq_lm8_gemv_u4_kernel<float><<<H / 8, 256, 0, stream2>>>(
                     d_f32_a2, (const uint8_t*)L.sh_down.d_codes, L.sh_down.d_scales, L.sh_down.d_lut, d_f32_c, H, 512);
-                CUDA_CHECK(cudaEventRecord(ev2, stream2));
 
                 // Stream 1: Fused Router(256)+ShGate(1) -> SoftmaxTop8 -> GU -> FusedMid -> DN(64r) -> DN_RHT
                 lamq_router_shgate_gemv_u4_kernel<<<257, 128, 0, stream>>>(d_h_in, L.d_router_w, L.d_sh_gate_w, d_f32_b, H);
                 qwen4_moe_softmax_topk_fast_kernel<<<1, 32, 0, stream>>>(d_f32_b, d_f32_b + 256, d_topk_idx, d_topk_w, d_sh_gate, d_exp_counts + li * 256, 1);
+                // Wave 16F: Async UVA->L2 prefetch for T=1 L.dn overlapped with L.gu on stream2 (0 extra VRAM, CUDA-Graph safe)
+                static bool enable_t1_uva_pf = !(std::getenv("ZAKO_UVA_PREFETCH") && std::atoi(std::getenv("ZAKO_UVA_PREFETCH")) == 0);
+                if (enable_t1_uva_pf) {
+                    CUDA_CHECK(cudaEventRecord(ev_pf, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream2, ev_pf, 0));
+                    lamq_moe_prefetch_uva_l2_sm120_kernel<I_MOE><<<K_TOP, 256, 0, stream2>>>(
+                        d_topk_idx, nullptr, L.dn.d_codes_ptrs, L.dn.d_kbits, L.dn.d_uva_mask, H);
+                }
+                CUDA_CHECK(cudaEventRecord(ev2, stream2));
                 launch_fwht_rht_bf16_in(d_h_in, L.gu.d_s_in, d_f32_a, 1, H, stream);
                 lamq_moe_ptr_rtr_topk_sm120_kernel<H, K_TOP><<<dim3((2 * I_MOE + 31) / 32, K_TOP), 256, 0, stream>>>(
                     d_f32_a, d_topk_idx, L.gu.d_codes_ptrs, L.gu.d_scales_ptrs, L.gu.d_kbits,
