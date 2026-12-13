@@ -1354,16 +1354,31 @@ class EngineWorker:
             temp = float(sampling.get("temperature", 0.0) or 0.0)
             top_p = float(sampling.get("top_p", 1.0) if sampling.get("top_p") is not None else 1.0)
             top_k = int(sampling.get("top_k", 0) or 0)
+            min_p = float(sampling.get("min_p", 0.0) or 0.0)
+            raw_think_temp = sampling.get("think_temperature")
+            think_temp = float(raw_think_temp) if raw_think_temp is not None else None
+            starts_in_think = bool(sampling.get("starts_in_think", False))
             pres = float(sampling.get("presence_penalty", 0.0) or 0.0)
             freq = float(sampling.get("frequency_penalty", 0.0) or 0.0)
             rep = float(sampling.get("repetition_penalty", 1.0) if sampling.get("repetition_penalty") is not None else 1.0)
             seed = sampling.get("seed")
-            if temp > 0.0:
+            cmd0 = Path(self.cmd[0]).name.lower() if self.cmd else ""
+            supports_think_temp = ("qwen4_fast" not in cmd0 or "qwen4_fast_iq" in cmd0)
+            has_nonzero_temp = temp > 0.0 or (
+                supports_think_temp and think_temp is not None and think_temp > 0.0
+            )
+            if has_nonzero_temp:
                 kv_parts.append(f"temp={temp:g}")
                 if 0.0 < top_p < 1.0:
                     kv_parts.append(f"top_p={top_p:g}")
                 if top_k > 0:
                     kv_parts.append(f"top_k={top_k}")
+                if min_p > 0.0:
+                    kv_parts.append(f"min_p={min_p:g}")
+            if supports_think_temp and think_temp is not None:
+                kv_parts.append(f"think_temp={think_temp:g}")
+                if starts_in_think:
+                    kv_parts.append("in_think=1")
             if pres != 0.0:
                 kv_parts.append(f"pres={pres:g}")
             if freq != 0.0:
@@ -1473,30 +1488,9 @@ class EngineWorker:
                             self.stop()
 
 
-QWEN4_THINKING_SAMPLING: Dict[str, Any] = {
-    "temperature": 1.0,
-    "top_p": 0.95,
-    "top_k": 20,
-    "presence_penalty": 0.0,
-    "frequency_penalty": 0.0,
-    "repetition_penalty": 1.0,
-}
-QWEN4_NON_THINKING_SAMPLING: Dict[str, Any] = {
-    "temperature": 0.7,
-    "top_p": 0.80,
-    "top_k": 20,
-    "presence_penalty": 1.5,
-    "frequency_penalty": 0.0,
-    "repetition_penalty": 1.0,
-}
-GREEDY_SAMPLING: Dict[str, Any] = {
-    "temperature": 0.0,
-    "top_p": 1.0,
-    "top_k": 0,
-    "presence_penalty": 0.0,
-    "frequency_penalty": 0.0,
-    "repetition_penalty": 1.0,
-}
+QWEN4_THINKING_SAMPLING: Dict[str, Any] = dict(_model_registry.QWEN4_THINKING_SAMPLING)
+QWEN4_NON_THINKING_SAMPLING: Dict[str, Any] = dict(_model_registry.QWEN4_NON_THINKING_SAMPLING)
+GREEDY_SAMPLING: Dict[str, Any] = dict(_model_registry.GREEDY_SAMPLING)
 EFFORT_ALIASES: Dict[str, str] = {
     "off": "off",
     "none": "off",
@@ -1964,20 +1958,35 @@ class ServerContext:
         temp = self._parse_float(body["temperature"], "temperature") if has_temp else float(base["temperature"])
         if temp < 0.0:
             raise ValueError("`temperature` must be >= 0")
+        raw_think_temp = body.get("think_temperature")
+        if raw_think_temp is None and "think_temp" in body:
+            raw_think_temp = body.get("think_temp")
+        if raw_think_temp is None:
+            raw_think_temp = base.get("think_temperature")
+        think_temp: Optional[float] = None
+        if raw_think_temp is not None:
+            think_temp = self._parse_float(raw_think_temp, "think_temperature")
+            if think_temp < 0.0:
+                raise ValueError("`think_temperature` must be >= 0")
+            if not is_thinking:
+                think_temp = None
         raw_seed = body.get("seed")
         seed = self._parse_int(raw_seed, "seed") if raw_seed is not None else None
-        # Explicit temperature=0 with no explicit penalties preserves exact 0-DIFF greedy contract
+        # Explicit temperature=0 with no explicit penalties and no think_temperature preserves exact 0-DIFF greedy contract
         explicit_penalties = any(
             body.get(k) is not None for k in ("presence_penalty", "frequency_penalty", "repetition_penalty")
         )
-        if has_temp and temp == 0.0 and not explicit_penalties:
-            return dict(GREEDY_SAMPLING, seed=seed)
+        if has_temp and temp == 0.0 and not explicit_penalties and think_temp is None:
+            return dict(GREEDY_SAMPLING, seed=seed, think_temperature=None, starts_in_think=bool(is_thinking))
         top_p = self._parse_float(body["top_p"], "top_p") if body.get("top_p") is not None else float(base["top_p"])
         if not (0.0 < top_p <= 1.0):
             raise ValueError("`top_p` must be in (0, 1]")
         top_k = self._parse_int(body["top_k"], "top_k") if body.get("top_k") is not None else int(base["top_k"])
         if top_k < 0:
             raise ValueError("`top_k` must be >= 0")
+        min_p = self._parse_float(body["min_p"], "min_p") if body.get("min_p") is not None else float(base.get("min_p", 0.0))
+        if not (0.0 <= min_p <= 1.0):
+            raise ValueError("`min_p` must be in [0, 1]")
         pres = self._parse_float(body["presence_penalty"], "presence_penalty") if body.get("presence_penalty") is not None else float(base["presence_penalty"])
         freq = self._parse_float(body["frequency_penalty"], "frequency_penalty") if body.get("frequency_penalty") is not None else float(base["frequency_penalty"])
         rep = self._parse_float(body["repetition_penalty"], "repetition_penalty") if body.get("repetition_penalty") is not None else float(base["repetition_penalty"])
@@ -1987,6 +1996,9 @@ class ServerContext:
             "temperature": temp,
             "top_p": top_p,
             "top_k": top_k,
+            "min_p": min_p,
+            "think_temperature": think_temp,
+            "starts_in_think": bool(is_thinking),
             "presence_penalty": pres,
             "frequency_penalty": freq,
             "repetition_penalty": rep,
@@ -3254,10 +3266,12 @@ def main() -> None:
     ap.add_argument("--max-queue", type=int, default=16, help="Max bounded pending requests before HTTP 429 (default: 16)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default=None, help="Default Qwen4 reasoning effort (auto: xhigh for Swift-Qwen4-35B-A3B*, high for stock)")
     ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
-    ap.add_argument("--sampling-preset", choices=["qwen4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/pres=0, non-thinking 0.7/0.8/20/pres=1.5; greedy: 0-DIFF)")
+    ap.add_argument("--sampling-preset", choices=["qwen4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/min_p=0.0, non-thinking 0.0 greedy; greedy: 0-DIFF)")
     ap.add_argument("--default-temperature", type=float, default=None, help="Optional static override for default sampling temperature")
+    ap.add_argument("--think-temp", "--default-think-temperature", dest="think_temp", type=float, default=None, help="Optional phase-split temperature while inside <think>...</think> (switches to temperature after </think>)")
     ap.add_argument("--default-top-p", type=float, default=None, help="Optional static override for default nucleus top_p")
     ap.add_argument("--default-top-k", type=int, default=None, help="Optional static override for default top_k (0=disabled)")
+    ap.add_argument("--default-min-p", type=float, default=None, help="Optional static override for default min_p (0.0=disabled)")
     ap.add_argument("--default-presence-penalty", type=float, default=None, help="Optional static override for default OpenAI presence_penalty")
     ap.add_argument("--default-repetition-penalty", type=float, default=None, help="Optional static override for default repetition_penalty")
     ap.add_argument("--model-id", default=None, help="Served OpenAI model ID (default: resolved registry model ID or qwen4-35b-a3b)")
@@ -3419,8 +3433,10 @@ def main() -> None:
         sampling_preset=args.sampling_preset,
         default_sampling={
             "temperature": args.default_temperature,
+            "think_temperature": args.think_temp,
             "top_p": args.default_top_p,
             "top_k": args.default_top_k,
+            "min_p": args.default_min_p,
             "presence_penalty": args.default_presence_penalty,
             "repetition_penalty": args.default_repetition_penalty,
         },

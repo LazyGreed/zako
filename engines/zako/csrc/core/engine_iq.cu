@@ -5572,18 +5572,43 @@ struct Qwen4IQEngine {
 
     struct SamplingParams {
         float temperature;
+        float think_temperature; // < 0 disables phase-split
         float top_p;
         int   top_k;
+        float min_p;
         float presence_penalty;
         float frequency_penalty;
         float repetition_penalty;
         uint64_t seed;
+        int   start_in_think;    // -1 auto-detect from prompt, 0 false, 1 true
+        int64_t think_start_id;  // Qwen4 <think>
+        int64_t think_end_id;    // Qwen4 </think>
         SamplingParams()
-            : temperature(0.0f), top_p(1.0f), top_k(0),
-              presence_penalty(0.0f), frequency_penalty(0.0f),
-              repetition_penalty(1.0f), seed(0) {}
+            : temperature(0.0f), think_temperature(-1.0f), top_p(1.0f), top_k(0),
+              min_p(0.0f), presence_penalty(0.0f), frequency_penalty(0.0f),
+              repetition_penalty(1.0f), seed(0), start_in_think(-1),
+              think_start_id(248068), think_end_id(248069) {}
+        float effective_temperature(bool in_think) const {
+            return (in_think && think_temperature >= 0.0f) ? think_temperature : temperature;
+        }
+        bool detect_in_think_from_prompt(const std::vector<int64_t>& prompt_ids) const {
+            if (start_in_think >= 0) return start_in_think != 0;
+            bool in_think = false;
+            for (int64_t id : prompt_ids) {
+                if (id == think_start_id)    in_think = true;
+                else if (id == think_end_id) in_think = false;
+            }
+            return in_think;
+        }
+        void update_think_state(bool& in_think, int64_t tok) const {
+            if (tok == think_start_id)    in_think = true;
+            else if (tok == think_end_id) in_think = false;
+        }
         bool is_greedy() const {
-            return temperature <= 0.0f &&
+            const float max_t = (think_temperature >= 0.0f)
+                ? std::max(temperature, think_temperature)
+                : temperature;
+            return max_t <= 0.0f &&
                    presence_penalty == 0.0f &&
                    frequency_penalty == 0.0f &&
                    repetition_penalty == 1.0f;
@@ -5598,7 +5623,8 @@ struct Qwen4IQEngine {
         const std::unordered_set<int64_t>& recent_set,
         const SamplingParams& sp,
         std::mt19937_64& rng,
-        int64_t draft_tok = -1
+        int64_t draft_tok = -1,
+        bool in_think = false
     ) {
         struct Cand { int id; float v; };
         std::vector<Cand> cands;
@@ -5623,7 +5649,8 @@ struct Qwen4IQEngine {
             cands.push_back({id, v});
         }
         if (cands.empty()) return {0, false};
-        if (sp.temperature <= 0.0f) {
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 0.0f) {
             int best_id = cands[0].id;
             float best_v = cands[0].v;
             for (size_t i = 1; i < cands.size(); ++i) {
@@ -5639,7 +5666,7 @@ struct Qwen4IQEngine {
         });
         size_t n = cands.size();
         if (sp.top_k > 0 && (size_t)sp.top_k < n) n = (size_t)sp.top_k;
-        const float inv_t = 1.0f / sp.temperature;
+        const float inv_t = 1.0f / eff_temp;
         const float max_v = cands[0].v;
         std::vector<double> probs(n);
         double sum = 0.0;
@@ -5650,6 +5677,19 @@ struct Qwen4IQEngine {
         }
         if (sum <= 0.0) return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
         for (size_t i = 0; i < n; ++i) probs[i] /= sum;
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+            const double min_p_thresh = (double)sp.min_p * probs[0];
+            size_t keep = 1;
+            while (keep < n && probs[keep] >= min_p_thresh) ++keep;
+            if (keep < n) {
+                n = keep;
+                double new_sum = 0.0;
+                for (size_t i = 0; i < n; ++i) new_sum += probs[i];
+                if (new_sum > 0.0) {
+                    for (size_t i = 0; i < n; ++i) probs[i] /= new_sum;
+                }
+            }
+        }
         if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
             double cum = 0.0;
             size_t cut = n;
@@ -5722,7 +5762,8 @@ struct Qwen4IQEngine {
         const std::unordered_set<int64_t>& recent_set,
         const SamplingParams& sp,
         std::mt19937_64& rng,
-        int64_t draft_tok = -1
+        int64_t draft_tok = -1,
+        bool in_think = false
     ) {
         const bool has_pres = (sp.presence_penalty != 0.0f);
         const bool has_freq = (sp.frequency_penalty != 0.0f);
@@ -5747,7 +5788,8 @@ struct Qwen4IQEngine {
                 }
             }
         }
-        if (sp.temperature <= 0.0f) {
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 0.0f) {
             int best_id = 0;
             float best_v = logits[0];
             for (int i = 1; i < vocab_size; ++i) {
@@ -5758,7 +5800,7 @@ struct Qwen4IQEngine {
 
         struct Cand { int id; float v; };
         std::vector<Cand> cands;
-        const double inv_t = 1.0 / (double)sp.temperature;
+        const double inv_t = 1.0 / (double)eff_temp;
         if (sp.top_k > 0 && sp.top_k < vocab_size) {
             const int K = sp.top_k;
             auto worse = [](const Cand& a, const Cand& b) {
@@ -5781,7 +5823,7 @@ struct Qwen4IQEngine {
         } else {
             float max_v = logits[0];
             for (int i = 1; i < vocab_size; ++i) if (logits[i] > max_v) max_v = logits[i];
-            const float thresh = max_v - (float)(28.0 * (double)sp.temperature);
+            const float thresh = max_v - (float)(28.0 * (double)eff_temp);
             cands.reserve(256);
             for (int i = 0; i < vocab_size; ++i) {
                 if (logits[i] >= thresh) cands.push_back({i, logits[i]});
@@ -5803,6 +5845,20 @@ struct Qwen4IQEngine {
         }
         if (sum <= 0.0) return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
         for (size_t i = 0; i < n; ++i) probs[i] /= sum;
+
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+            const double min_p_thresh = (double)sp.min_p * probs[0];
+            size_t keep = 1;
+            while (keep < n && probs[keep] >= min_p_thresh) ++keep;
+            if (keep < n) {
+                n = keep;
+                double new_sum = 0.0;
+                for (size_t i = 0; i < n; ++i) new_sum += probs[i];
+                if (new_sum > 0.0) {
+                    for (size_t i = 0; i < n; ++i) probs[i] /= new_sum;
+                }
+            }
+        }
 
         if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
             double cum = 0.0;
@@ -5858,6 +5914,7 @@ struct Qwen4IQEngine {
         const SamplingParams& sp = SamplingParams{}
     ) {
         const bool use_sample = !sp.is_greedy();
+        bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
         std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
         std::unordered_map<int64_t, int> gen_counts;
         std::unordered_set<int64_t> recent_set;
@@ -5873,8 +5930,9 @@ struct Qwen4IQEngine {
         int64_t tok = prefill(prompt_ids);
         if (use_sample) {
             compute_full_lm_logits(1, h_full_logits.data());
-            tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng).first;
+            tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
         }
+        sp.update_think_state(in_think, tok);
         if (use_dynamic_residency && vram_experts < total_experts) {
             adapt_hot_experts_ewma(12, 0.25f, 1.10f, 1);
         }
@@ -5908,13 +5966,14 @@ struct Qwen4IQEngine {
             }
             if (use_sample) {
                 compute_full_lm_logits(1, h_full_logits.data());
-                tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng).first;
+                tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
                 gen_counts[tok]++;
                 recent_set.insert(tok);
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
             }
+            sp.update_think_state(in_think, tok);
             cur_pos += 1;
             out.push_back(tok);
             if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
@@ -5967,6 +6026,7 @@ struct Qwen4IQEngine {
         bool allow_dflash = true
     ) {
         const bool use_sample = !sp.is_greedy();
+        bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
         std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
         std::unordered_map<int64_t, int> gen_counts;
         std::unordered_set<int64_t> recent_set;
@@ -5984,8 +6044,9 @@ struct Qwen4IQEngine {
         int64_t anchor = prefill(prompt_ids);
         if (use_sample) {
             compute_full_lm_logits(1, h_full_logits.data());
-            anchor = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng).first;
+            anchor = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
         }
+        sp.update_think_state(in_think, anchor);
         if (use_dynamic_residency && vram_experts < total_experts) {
             adapt_hot_experts_ewma(12, 0.25f, 1.10f, 1);
         }
@@ -6219,14 +6280,16 @@ struct Qwen4IQEngine {
                 if (use_sample) {
                     compute_full_lm_logits(T, h_full_logits.data());
                     n_acc = 0;
+                    bool step_in_think = in_think;
                     for (int k = 0; k < T; ++k) {
                         int64_t next_draft = (k + 1 < T) ? draft_blk[k + 1] : -1;
                         auto [tok, accepted] = sample_from_full_logits(
                             h_full_logits.data() + (size_t)k * VOCAB_SIZE,
-                            VOCAB_SIZE, gen_counts, recent_set, sp, rng, next_draft);
+                            VOCAB_SIZE, gen_counts, recent_set, sp, rng, next_draft, step_in_think);
                         verify_ids[k] = tok;
                         gen_counts[tok]++;
                         recent_set.insert(tok);
+                        sp.update_think_state(step_in_think, tok);
                         n_acc = k + 1;
                         if (!accepted) break;
                     }
@@ -6266,14 +6329,16 @@ struct Qwen4IQEngine {
                     used_B = vt;
                     used_vt = vt;
                     n_acc = 0;
+                    bool step_in_think = in_think;
                     for (int k = 0; k < vt; ++k) {
                         int64_t next_draft = (k + 1 < vt) ? h_df_blk[k + 1] : -1;
                         auto [tok, accepted] = sample_from_full_logits(
                             h_full_logits.data() + (size_t)k * VOCAB_SIZE,
-                            VOCAB_SIZE, gen_counts, recent_set, sp, rng, next_draft);
+                            VOCAB_SIZE, gen_counts, recent_set, sp, rng, next_draft, step_in_think);
                         verify_ids[k] = tok;
                         gen_counts[tok]++;
                         recent_set.insert(tok);
+                        sp.update_think_state(step_in_think, tok);
                         n_acc = k + 1;
                         if (!accepted) break;
                     }
@@ -6295,7 +6360,7 @@ struct Qwen4IQEngine {
                 if (use_sample) {
                     compute_full_lm_logits(1, h_full_logits.data());
                     auto [tok, _acc] = sample_from_full_logits(
-                        h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1);
+                        h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think);
                     verify_ids[0] = tok;
                     gen_counts[tok]++;
                     recent_set.insert(tok);
@@ -6331,6 +6396,7 @@ struct Qwen4IQEngine {
                 if (is_stop(verify_ids[k])) { eff_acc = k + 1; break; }
             }
             n_acc = eff_acc;
+            for (int k = 0; k < n_acc; ++k) sp.update_think_state(in_think, verify_ids[k]);
             spec_guard.reset(cur_pos);
             spec_guard.begin_verify(cur_pos, used_B);
             if (n_acc <= 8) {
@@ -6748,9 +6814,11 @@ int main(int argc, char** argv) {
         else if (a == "--ignore-eos")      ignore_eos   = true;
         else if (a == "--max-seq")         max_seq      = std::stoi(next());
         else if (a == "--max-new")         max_new      = std::stoi(next());
-        else if (a == "--temp")            cli_sp.temperature        = std::max(0.0f, std::stof(next()));
+        else if (a == "--temp" || a == "--temperature") cli_sp.temperature = std::max(0.0f, std::stof(next()));
+        else if (a == "--think-temp" || a == "--think-temperature") cli_sp.think_temperature = std::max(0.0f, std::stof(next()));
         else if (a == "--top-p")           cli_sp.top_p              = std::stof(next());
         else if (a == "--top-k")           cli_sp.top_k              = std::max(0, std::stoi(next()));
+        else if (a == "--min-p")           cli_sp.min_p              = std::max(0.0f, std::min(1.0f, std::stof(next())));
         else if (a == "--presence-penalty")   cli_sp.presence_penalty   = std::stof(next());
         else if (a == "--frequency-penalty")  cli_sp.frequency_penalty  = std::stof(next());
         else if (a == "--repetition-penalty") cli_sp.repetition_penalty = std::stof(next());
@@ -7140,9 +7208,12 @@ int main(int argc, char** argv) {
                 std::string k = kv_tok.substr(0, eq);
                 std::string v = kv_tok.substr(eq + 1);
                 try {
-                    if      (k == "temp")  sp.temperature        = std::max(0.0f, std::stof(v));
-                    else if (k == "top_p") sp.top_p              = std::stof(v);
-                    else if (k == "top_k") sp.top_k              = std::max(0, std::stoi(v));
+                    if      (k == "temp")       sp.temperature        = std::max(0.0f, std::stof(v));
+                    else if (k == "think_temp") sp.think_temperature  = std::max(0.0f, std::stof(v));
+                    else if (k == "in_think")   sp.start_in_think     = (v == "1" || v == "true") ? 1 : 0;
+                    else if (k == "top_p")      sp.top_p              = std::stof(v);
+                    else if (k == "top_k")      sp.top_k              = std::max(0, std::stoi(v));
+                    else if (k == "min_p")      sp.min_p              = std::max(0.0f, std::min(1.0f, std::stof(v)));
                     else if (k == "pres")  sp.presence_penalty   = std::stof(v);
                     else if (k == "freq")  sp.frequency_penalty  = std::stof(v);
                     else if (k == "rep")   sp.repetition_penalty = std::stof(v);

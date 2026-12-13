@@ -49,6 +49,7 @@ inline const char* serve_parse_error_name(ServeParseError err) {
 
 struct ServeSamplingParams {
     float    temperature        = 0.0f;
+    float    think_temperature  = -1.0f;   // < 0 disables phase-split
     float    top_p              = 1.0f;
     int      top_k              = 0;
     float    min_p              = 0.0f;
@@ -57,6 +58,28 @@ struct ServeSamplingParams {
     float    repetition_penalty = 1.0f;
     uint64_t seed               = 42ULL;
     bool     structured         = false;
+    int      start_in_think     = -1;      // -1 auto-detect from prompt, 0 false, 1 true
+    int64_t  think_start_id     = 248068;  // Qwen4 <think>
+    int64_t  think_end_id       = 248069;  // Qwen4 </think>
+
+    float effective_temperature(bool in_think) const {
+        return (in_think && think_temperature >= 0.0f) ? think_temperature : temperature;
+    }
+
+    bool detect_in_think_from_prompt(const std::vector<int64_t>& prompt_ids) const {
+        if (start_in_think >= 0) return start_in_think != 0;
+        bool in_think = false;
+        for (int64_t id : prompt_ids) {
+            if (id == think_start_id)    in_think = true;
+            else if (id == think_end_id) in_think = false;
+        }
+        return in_think;
+    }
+
+    void update_think_state(bool& in_think, int64_t tok) const {
+        if (tok == think_start_id)    in_think = true;
+        else if (tok == think_end_id) in_think = false;
+    }
 };
 
 struct ServeRequest {
@@ -279,6 +302,21 @@ inline ServeParseError parse_serve_stdin_line(
                 if (strict_kv) return ServeParseError::INVALID_KV_PARAM;
             } else {
                 out.sampling.temperature = f;
+            }
+        } else if (k == "think_temp") {
+            float f = 0.0f;
+            if (!detail::parse_strict_float(v, f) || f < 0.0f) {
+                if (strict_kv) return ServeParseError::INVALID_KV_PARAM;
+            } else {
+                out.sampling.think_temperature = f;
+            }
+        } else if (k == "in_think") {
+            if (v == "1" || v == "true") {
+                out.sampling.start_in_think = 1;
+            } else if (v == "0" || v == "false") {
+                out.sampling.start_in_think = 0;
+            } else if (strict_kv) {
+                return ServeParseError::INVALID_KV_PARAM;
             }
         } else if (k == "top_p") {
             float f = 1.0f;

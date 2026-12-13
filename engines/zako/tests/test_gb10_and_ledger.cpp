@@ -373,6 +373,58 @@ static void test_unified_allocator_free_on_ledger_error_and_atomics() {
     assert(ledger.live_bytes(MemoryTier::UNIFIED_MANAGED) == 0);
 }
 
+
+static void test_serve_protocol_think_temperature_phase_split() {
+    ServeRequest req{};
+
+    // 1) Parse phase-split think_temp + in_think + min_p=0.0.
+    assert(parse_serve_stdin_line(
+        "GEN nospec 128 - 248045,74455,198,248068,198 temp=0.7 top_p=0.95 top_k=20 min_p=0.0 think_temp=1.0 in_think=1\r\n",
+        req) == ServeParseError::OK);
+    assert(std::fabs(req.sampling.temperature - 0.7f) < 1e-5f);
+    assert(std::fabs(req.sampling.top_p - 0.95f) < 1e-5f);
+    assert(req.sampling.top_k == 20);
+    assert(std::fabs(req.sampling.min_p - 0.0f) < 1e-5f);
+    assert(std::fabs(req.sampling.think_temperature - 1.0f) < 1e-5f);
+    assert(req.sampling.start_in_think == 1);
+
+    // 2) Phase transition: inside <think> -> think_temperature (1.0), after </think> -> temperature (0.7).
+    bool in_think = req.sampling.detect_in_think_from_prompt(req.prompt_ids);
+    assert(in_think == true);
+    assert(std::fabs(req.sampling.effective_temperature(in_think) - 1.0f) < 1e-5f);
+
+    // Emitting a normal token keeps in_think=true.
+    req.sampling.update_think_state(in_think, 9707);
+    assert(in_think == true);
+    assert(std::fabs(req.sampling.effective_temperature(in_think) - 1.0f) < 1e-5f);
+
+    // Emitting </think> (248069) transitions immediately to answer temperature (0.7).
+    req.sampling.update_think_state(in_think, 248069);
+    assert(in_think == false);
+    assert(std::fabs(req.sampling.effective_temperature(in_think) - 0.7f) < 1e-5f);
+
+    // 3) Auto-detection from prompt tokens when in_think is omitted (-1).
+    ServeRequest req_auto{};
+    assert(parse_serve_stdin_line(
+        "GEN nospec 64 - 10,248068,20 temp=0.0 think_temp=1.0",
+        req_auto) == ServeParseError::OK);
+    assert(req_auto.sampling.start_in_think == -1);
+    bool auto_state = req_auto.sampling.detect_in_think_from_prompt(req_auto.prompt_ids);
+    assert(auto_state == true);
+    assert(std::fabs(req_auto.sampling.effective_temperature(auto_state) - 1.0f) < 1e-5f);
+    req_auto.sampling.update_think_state(auto_state, 248069);
+    assert(auto_state == false);
+    assert(std::fabs(req_auto.sampling.effective_temperature(auto_state) - 0.0f) < 1e-5f);
+
+    // Closed <think>...</think> in prompt -> starts outside think.
+    std::vector<int64_t> closed_prompt = {10, 248068, 20, 248069, 30};
+    assert(req_auto.sampling.detect_in_think_from_prompt(closed_prompt) == false);
+
+    // 4) Validation rejects negative think_temp or invalid in_think.
+    assert(parse_serve_stdin_line("GEN nospec 16 - 1,2 think_temp=-0.1", req) == ServeParseError::INVALID_KV_PARAM);
+    assert(parse_serve_stdin_line("GEN nospec 16 - 1,2 in_think=2", req) == ServeParseError::INVALID_KV_PARAM);
+}
+
 int main() {
     test_alloc_ledger_caps_and_watermarks();
     test_alloc_ledger_tier_bounds_check();
@@ -381,6 +433,7 @@ int main() {
     test_unified_memory_allocator_host_mock();
     test_unified_allocator_free_on_ledger_error_and_atomics();
     test_serve_protocol_parsing();
+    test_serve_protocol_think_temperature_phase_split();
     std::printf("ALL GB10, ALLOC_LEDGER & SERVE_PROTOCOL TESTS PASSED!\n");
     return 0;
 }

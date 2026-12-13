@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1764,6 +1765,194 @@ class TestServeZakoIdleUnload(unittest.TestCase):
             self.assertEqual(resp_txt["choices"][0]["text"], "Hello world!")
         finally:
             _stop_test_server(httpd, ctx, t)
+
+
+class TestQwen4SamplingDefaultsAndThinkTemp(unittest.TestCase):
+    def _make_ctx(self, default_sampling=None, cmd=None):
+        worker = unittest.mock.MagicMock(spec=srv.EngineWorker)
+        worker.cmd = cmd or ["./engines/zako/zako-core", "--serve-stdin"]
+        return srv.ServerContext(
+            model_id="zako-test-model",
+            tokenizer=FakeTokenizer(),
+            worker=worker,
+            default_max_tokens=64,
+            default_reasoning_effort="low",
+            backend_desc="zako-core",
+            max_seq=4096,
+            default_sampling=default_sampling,
+        )
+
+    def test_thinking_on_and_off_defaults(self) -> None:
+        ctx = self._make_ctx()
+        # Thinking ON default: 1.0 / 0.95 / 20 / min_p=0.0
+        on = ctx.resolve_sampling({}, is_thinking=True)
+        self.assertEqual(on["temperature"], 1.0)
+        self.assertEqual(on["top_p"], 0.95)
+        self.assertEqual(on["top_k"], 20)
+        self.assertEqual(on["min_p"], 0.0)
+        self.assertIsNone(on["think_temperature"])
+        self.assertTrue(on["starts_in_think"])
+
+        # Thinking OFF default: greedy 0.0
+        off = ctx.resolve_sampling({}, is_thinking=False)
+        self.assertEqual(off["temperature"], 0.0)
+        self.assertEqual(off["top_p"], 1.0)
+        self.assertEqual(off["top_k"], 0)
+        self.assertEqual(off["min_p"], 0.0)
+        self.assertIsNone(off["think_temperature"])
+        self.assertFalse(off["starts_in_think"])
+
+    def test_explicit_caller_overrides_preserved(self) -> None:
+        ctx = self._make_ctx()
+        # Thinking ON with explicit overrides
+        on_ov = ctx.resolve_sampling(
+            {"temperature": 0.3, "top_p": 0.8, "top_k": 50, "min_p": 0.05},
+            is_thinking=True,
+        )
+        self.assertEqual(on_ov["temperature"], 0.3)
+        self.assertEqual(on_ov["top_p"], 0.8)
+        self.assertEqual(on_ov["top_k"], 50)
+        self.assertEqual(on_ov["min_p"], 0.05)
+
+        # Thinking OFF with explicit overrides (non-zero temp)
+        off_ov = ctx.resolve_sampling(
+            {"temperature": 0.6, "top_p": 0.9, "top_k": 10, "min_p": 0.02},
+            is_thinking=False,
+        )
+        self.assertEqual(off_ov["temperature"], 0.6)
+        self.assertEqual(off_ov["top_p"], 0.9)
+        self.assertEqual(off_ov["top_k"], 10)
+        self.assertEqual(off_ov["min_p"], 0.02)
+
+        # Explicit temperature=0.0 without think_temperature preserves greedy 0-DIFF contract
+        greedy = ctx.resolve_sampling({"temperature": 0.0}, is_thinking=True)
+        self.assertEqual(greedy["temperature"], 0.0)
+        self.assertEqual(greedy["top_p"], 1.0)
+        self.assertEqual(greedy["top_k"], 0)
+        self.assertEqual(greedy["min_p"], 0.0)
+
+    def test_think_temperature_phase_split_resolution_and_validation(self) -> None:
+        ctx = self._make_ctx()
+        # Phase-split: think_temperature=1.0, answer temperature=0.7
+        ps = ctx.resolve_sampling(
+            {"think_temperature": 1.0, "temperature": 0.7},
+            is_thinking=True,
+        )
+        self.assertEqual(ps["think_temperature"], 1.0)
+        self.assertEqual(ps["temperature"], 0.7)
+        self.assertEqual(ps["top_p"], 0.95)
+        self.assertEqual(ps["top_k"], 20)
+        self.assertEqual(ps["min_p"], 0.0)
+        self.assertTrue(ps["starts_in_think"])
+
+        # Phase-split with greedy answer (temperature=0.0, think_temperature=1.0)
+        ps_greedy = ctx.resolve_sampling(
+            {"think_temp": 1.0, "temperature": 0.0},
+            is_thinking=True,
+        )
+        self.assertEqual(ps_greedy["think_temperature"], 1.0)
+        self.assertEqual(ps_greedy["temperature"], 0.0)
+        self.assertEqual(ps_greedy["top_p"], 0.95)
+        self.assertEqual(ps_greedy["top_k"], 20)
+
+        # Thinking OFF ignores think_temperature
+        ps_off = ctx.resolve_sampling(
+            {"think_temperature": 1.0},
+            is_thinking=False,
+        )
+        self.assertIsNone(ps_off["think_temperature"])
+        self.assertEqual(ps_off["temperature"], 0.0)
+
+        # Validation errors
+        with self.assertRaises(ValueError):
+            ctx.resolve_sampling({"think_temperature": -0.1}, is_thinking=True)
+        with self.assertRaises(ValueError):
+            ctx.resolve_sampling({"min_p": 1.5}, is_thinking=True)
+
+        # Server default think_temperature via CLI/default_sampling
+        ctx_def = self._make_ctx(default_sampling={"think_temperature": 1.0, "temperature": 0.7})
+        ps_def = ctx_def.resolve_sampling({}, is_thinking=True)
+        self.assertEqual(ps_def["think_temperature"], 1.0)
+        self.assertEqual(ps_def["temperature"], 0.7)
+
+    def test_worker_wire_formatting_for_phase_split_and_min_p(self) -> None:
+        # Capture the exact GEN line sent over stdin to the worker subprocess.
+        sent_lines = []
+
+        class _FakeStdin:
+            def write(self, data: str) -> None:
+                sent_lines.append(data.strip())
+            def flush(self) -> None:
+                pass
+
+        worker = srv.EngineWorker.__new__(srv.EngineWorker)
+        worker.cmd = ["./engines/zako/zako-core", "--serve-stdin"]
+        worker.default_mode = "nospec"
+        worker.batch_mode = False
+        worker._lazy_load = False
+        worker._state_lock = threading.Lock()
+        worker._busy = False
+        worker._unloaded = False
+        worker.startup_timeout_s = 5.0
+        worker.request_timeout_s = 5.0
+        worker.lock = threading.Lock()
+        worker._lifecycle_lock = threading.Lock()
+        worker._inflight_count = 0
+        worker._last_used = 0.0
+        worker._intentionally_unloaded = False
+        worker._stop_ev = threading.Event()
+        worker._stdout_buf = bytearray()
+        worker.extra_env = {}
+        worker.gpu_profile = "auto"
+        worker.max_cpu_threads = None
+        worker.proc = unittest.mock.MagicMock()
+        worker.proc.poll.return_value = None
+        worker.proc.stdin = _FakeStdin()
+        worker.proc.stdout = unittest.mock.MagicMock()
+        worker.proc.stdout.fileno.return_value = 999
+
+        # Mock _read_line_fd to return DONE immediately.
+        worker._read_line_fd = unittest.mock.MagicMock(return_value="DONE 1 1.0 1.0 1 1")
+
+        # 1) Thinking ON default (1.0 / 0.95 / 20 / min_p=0.0): min_p omitted because 0.0
+        list(worker.stream_tokens([1, 2], 8, [], sampling={
+            "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+            "think_temperature": None, "starts_in_think": True,
+        }))
+        self.assertIn("temp=1", sent_lines[-1])
+        self.assertIn("top_p=0.95", sent_lines[-1])
+        self.assertIn("top_k=20", sent_lines[-1])
+        self.assertNotIn("min_p=", sent_lines[-1])
+        self.assertNotIn("think_temp=", sent_lines[-1])
+
+        # 2) Thinking OFF default (0.0 greedy): no sampling flags emitted
+        list(worker.stream_tokens([1, 2], 8, [], sampling={
+            "temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0,
+            "think_temperature": None, "starts_in_think": False,
+        }))
+        self.assertNotIn("temp=", sent_lines[-1])
+        self.assertNotIn("think_temp=", sent_lines[-1])
+
+        # 3) Phase-split: think_temperature=1.0, temperature=0.7, min_p=0.05
+        list(worker.stream_tokens([1, 2], 8, [], sampling={
+            "temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.05,
+            "think_temperature": 1.0, "starts_in_think": True,
+        }))
+        self.assertIn("temp=0.7", sent_lines[-1])
+        self.assertIn("top_p=0.95", sent_lines[-1])
+        self.assertIn("top_k=20", sent_lines[-1])
+        self.assertIn("min_p=0.05", sent_lines[-1])
+        self.assertIn("think_temp=1", sent_lines[-1])
+        self.assertIn("in_think=1", sent_lines[-1])
+
+        # 4) Phase-split with greedy post-think (temp=0.0, think_temp=1.0)
+        list(worker.stream_tokens([1, 2], 8, [], sampling={
+            "temperature": 0.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+            "think_temperature": 1.0, "starts_in_think": True,
+        }))
+        self.assertIn("temp=0", sent_lines[-1])
+        self.assertIn("think_temp=1", sent_lines[-1])
+        self.assertIn("in_think=1", sent_lines[-1])
 
 if __name__ == "__main__":
     unittest.main()

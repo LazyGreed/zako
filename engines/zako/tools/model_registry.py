@@ -26,6 +26,39 @@ FAMILY_SWIFT = "swift-qwen4-35b-a3b"
 REASONING_EFFORT_STOCK = "high"
 REASONING_EFFORT_SWIFT = "xhigh"
 
+QWEN4_THINKING_SAMPLING: Dict[str, Any] = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+QWEN4_NON_THINKING_SAMPLING: Dict[str, Any] = {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+GREEDY_SAMPLING: Dict[str, Any] = {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+
+
+def default_sampling_for_mode(is_thinking: bool = True) -> Dict[str, Any]:
+    """Return canonical Qwen4 sampling defaults for Thinking ON vs Thinking OFF."""
+    return dict(QWEN4_THINKING_SAMPLING if is_thinking else QWEN4_NON_THINKING_SAMPLING)
+
 _TOKENIZER_SENTINELS = ("tokenizer.json", "tokenizer_config.json")
 _LAMQ_SENTINELS = (
     "manifest.json",

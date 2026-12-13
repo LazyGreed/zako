@@ -398,5 +398,21 @@ class TestHardwareSelectionAndCLI(unittest.TestCase):
             self.assertEqual(item["default_dflash"], "/custom/env_dflash.q4iq")
 
 
+    def test_qwen4_sampling_defaults_by_mode(self) -> None:
+        on = mr.default_sampling_for_mode(True)
+        self.assertEqual(on["temperature"], 1.0)
+        self.assertEqual(on["top_p"], 0.95)
+        self.assertEqual(on["top_k"], 20)
+        self.assertEqual(on["min_p"], 0.0)
+        self.assertEqual(on, mr.QWEN4_THINKING_SAMPLING)
+
+        off = mr.default_sampling_for_mode(False)
+        self.assertEqual(off["temperature"], 0.0)
+        self.assertEqual(off["top_p"], 1.0)
+        self.assertEqual(off["top_k"], 0)
+        self.assertEqual(off["min_p"], 0.0)
+        self.assertEqual(off, mr.QWEN4_NON_THINKING_SAMPLING)
+        self.assertEqual(mr.GREEDY_SAMPLING["temperature"], 0.0)
+
 if __name__ == "__main__":
     unittest.main()
