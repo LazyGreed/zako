@@ -798,11 +798,18 @@ struct Qwen4IQEngine {
                     else         k_bf16_mmv_1row_256<8, false><<<g, 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
                 }
                 return;
-            } else if (B == 1 && W.N <= 1024 && (W.K & 7) == 0) {
-                // At B=1 small-N (e.g. attn.idx_qk 640x2048), 4-row uint4 MMV launches 160 blocks vs 40 TC blocks!
-                dim3 g((W.N + 3) / 4, 1);
-                if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
-                else         k_bf16_mmv_batched<1, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            } else if (W.N <= 1024 && (W.K & 7) == 0) {
+                // Small-N BF16 (e.g. mhc.down_inj 260x8192, attn.idx_qk 640x2048): use identical
+                // 4-row uint4 MMV for both B=1 and B>1 so exact_path is 0-DIFF across B=1..128!
+                if (B == 1) {
+                    dim3 g((W.N + 3) / 4, 1);
+                    if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                    else         k_bf16_mmv_batched<1, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                } else {
+                    dim3 g((W.N + 3) / 4, (B + 7) / 8);
+                    if (out_f32) k_bf16_mmv_batched<8, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                    else         k_bf16_mmv_batched<8, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                }
                 return;
             } else if ((W.K & 15) == 0) {
                 // Native BF16 Tensor Core GEMV (100% 0-diff across B=1..128!)
@@ -4013,8 +4020,13 @@ struct Qwen4IQEngine {
                     k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
                         d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb);
                 }
-                matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, exact_path);
-                matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, exact_path);
+                const block_q8_1* ple_q8_arg = nullptr;
+                if (need_dense_q8 && d_q8_2048 != nullptr && (w_ple_key.is_s8tc || w_ple_val.is_s8tc)) {
+                    k_quantize_bf16_to_q8_1<<<dim3(B, PLE_IN_DIM / 128), 128, 0, stream>>>(d_ple_emb, d_q8_2048, PLE_IN_DIM);
+                    ple_q8_arg = d_q8_2048;
+                }
+                matmul_iq(w_ple_key, d_ple_emb, ple_q8_arg, d_ple_k, B, false, false, exact_path);
+                matmul_iq(w_ple_val, d_ple_emb, ple_q8_arg, d_ple_v, B, false, false, exact_path);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, w_ple_nq, d_ple_qn, nullptr);
                 k_ple_gate_streams_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_kn, d_ple_qn, d_ple_v, w_ple_nc, d_ple_gv, d_ple_gvn);
@@ -6860,9 +6872,20 @@ __global__ void __launch_bounds__(256) k_out_hc_silu_256(
 }
 
 void Qwen4IQEngine::compute_output_hc_hidden(const __nv_bfloat16* norm_src, int lm_B, block_q8_1* out_q8) {
-    matmul_iq(w_out_hc_down, norm_src, nullptr, d_hc_down_inj_f32, lm_B, true, false, true);
+    const bool can_q8 = (lm_B <= std::max(max_verify_T, 64));
+    const block_q8_1* down_q8 = nullptr;
+    if (can_q8 && d_q8_8192 != nullptr && w_out_hc_down.is_s8tc) {
+        k_quantize_bf16_to_q8_1<<<dim3(lm_B, HC_DIM / 128), 128, 0, stream>>>(norm_src, d_q8_8192, HC_DIM);
+        down_q8 = d_q8_8192;
+    }
+    matmul_iq(w_out_hc_down, norm_src, down_q8, d_hc_down_inj_f32, lm_B, true, false, true);
     k_out_hc_silu_256<<<lm_B, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
-    matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, lm_B, false, false, true);
+    const block_q8_1* up_q8 = nullptr;
+    if (can_q8 && d_q8_256 != nullptr && w_out_hc_up.is_s8tc) {
+        k_quantize_bf16_to_q8_1<<<dim3(lm_B, HC_LOW_RANK / 128), 128, 0, stream>>>(d_hc_down, d_q8_256, HC_LOW_RANK);
+        up_q8 = d_q8_256;
+    }
+    matmul_iq(w_out_hc_up, d_hc_down, up_q8, d_hc_up, lm_B, false, false, true);
     k_hc_mix_finalize_q8<<<lm_B, 256, 0, stream>>>(norm_src, d_hc_up, d_mixed, out_q8);
 }
 
