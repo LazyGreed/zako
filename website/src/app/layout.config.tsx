@@ -13,4 +13,7 @@ export const baseOptions: BaseLayoutProps = {
     url: '/',
   },
   githubUrl: 'https://github.com/LazyGreed/zako',
+  themeSwitch: {
+    mode: 'light-dark-system',
+  },
 };
