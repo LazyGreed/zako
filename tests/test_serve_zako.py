@@ -1793,12 +1793,13 @@ class TestQwen4SamplingDefaultsAndThinkTemp(unittest.TestCase):
         self.assertIsNone(on["think_temperature"])
         self.assertTrue(on["starts_in_think"])
 
-        # Thinking OFF default: greedy 0.0
+        # Thinking OFF default: official Qwen4 non-thinking (0.7 / 0.80 / 20 / pres=1.5)
         off = ctx.resolve_sampling({}, is_thinking=False)
-        self.assertEqual(off["temperature"], 0.0)
-        self.assertEqual(off["top_p"], 1.0)
-        self.assertEqual(off["top_k"], 0)
+        self.assertEqual(off["temperature"], 0.7)
+        self.assertEqual(off["top_p"], 0.80)
+        self.assertEqual(off["top_k"], 20)
         self.assertEqual(off["min_p"], 0.0)
+        self.assertEqual(off["presence_penalty"], 1.5)
         self.assertIsNone(off["think_temperature"])
         self.assertFalse(off["starts_in_think"])
 
@@ -1861,7 +1862,7 @@ class TestQwen4SamplingDefaultsAndThinkTemp(unittest.TestCase):
             is_thinking=False,
         )
         self.assertIsNone(ps_off["think_temperature"])
-        self.assertEqual(ps_off["temperature"], 0.0)
+        self.assertEqual(ps_off["temperature"], 0.7)
 
         # Validation errors
         with self.assertRaises(ValueError):
