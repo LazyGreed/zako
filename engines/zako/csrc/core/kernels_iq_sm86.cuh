@@ -1807,6 +1807,81 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
     }
 }
 
+// sm_120+/sm_121a: 4-stream fused Attn HC combine + next RMSNorm (BF16 only, B>=64 prefill).
+// Reads block_out ONCE per token instead of 4x (saves 24 MB/layer x 40 = 960 MB at B=2044!).
+// Bit-exact with k_hc_combine_cvec_norm_q8 (cvec=off, next_q8=nullptr). Grid: (B), Block: (256).
+__global__ void __launch_bounds__(256) k_hc_combine_norm_bf16_pf(
+    __nv_bfloat16* __restrict__ hyper_io,        // [B, 8192]
+    const __nv_bfloat16* __restrict__ block_out, // [B, 2048]
+    const float* __restrict__ inj_w,             // [B, 4]
+    const float* __restrict__ next_nw,           // [8192] F32
+    __nv_bfloat16* __restrict__ next_normed      // [B, 8192]
+) {
+    const int b = blockIdx.x, tid = threadIdx.x;
+    uint4 bv = reinterpret_cast<const uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid];
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    float bf[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 fb = __bfloat1622float2(b2[j]);
+        bf[2 * j + 0] = fb.x;
+        bf[2 * j + 1] = fb.y;
+    }
+    float4 iw4 = reinterpret_cast<const float4*>(inj_w)[b];
+    float iws[4] = {iw4.x, iw4.y, iw4.z, iw4.w};
+    __shared__ float smem[8];
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float iw = iws[s];
+        __nv_bfloat16* hp = hyper_io + (size_t)b * HC_DIM + s * HIDDEN_SIZE;
+        uint4 hv = reinterpret_cast<const uint4*>(hp)[tid];
+        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
+
+        uint4 out_h;
+        __nv_bfloat162* oh2 = reinterpret_cast<__nv_bfloat162*>(&out_h);
+        float xf[8];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fh = __bfloat1622float2(h2[j]);
+            __nv_bfloat162 y2 = __floats2bfloat162_rn(fmaf(bf[2 * j], iw, fh.x), fmaf(bf[2 * j + 1], iw, fh.y));
+            oh2[j] = y2;
+            float2 yf = __bfloat1622float2(y2);
+            xf[2 * j] = yf.x;
+            xf[2 * j + 1] = yf.y;
+            sq = fmaf(yf.x, yf.x, fmaf(yf.y, yf.y, sq));
+        }
+        reinterpret_cast<uint4*>(hp)[tid] = out_h;
+
+        sq = warp_reduce_sum(sq);
+        if ((tid & 31) == 0) smem[tid >> 5] = sq;
+        __syncthreads();
+        if (tid < 8) {
+            float v = smem[tid];
+            v += __shfl_xor_sync(0xFFu, v, 4);
+            v += __shfl_xor_sync(0xFFu, v, 2);
+            v += __shfl_xor_sync(0xFFu, v, 1);
+            if (tid == 0) smem[0] = rsqrtf(v * (1.0f / HIDDEN_SIZE) + RMS_NORM_EPS);
+        }
+        __syncthreads();
+        float inv = smem[0];
+
+        const float* wp = next_nw + s * HIDDEN_SIZE;
+        float4 w0 = reinterpret_cast<const float4*>(wp)[tid * 2 + 0];
+        float4 w1 = reinterpret_cast<const float4*>(wp)[tid * 2 + 1];
+        float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+
+        uint4 on;
+        __nv_bfloat162* on2 = reinterpret_cast<__nv_bfloat162*>(&on);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            on2[j] = __floats2bfloat162_rn(xf[2 * j] * inv * wf[2 * j], xf[2 * j + 1] * inv * wf[2 * j + 1]);
+        }
+        reinterpret_cast<uint4*>(next_normed + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = on;
+    }
+}
+
 // Shared expert SiLU*Up -> inline Q8_1 [B, 16]
 // Grid: (B, 16), Block: (32) -> 1 warp = 32 elems = 1 block_q8_1!
 __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
@@ -2256,6 +2331,31 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     dst[tid] = (out_g == 0x7FFFFFFF) ? -1 : out_g;
 }
 
+// Fast sm_120+/sm_121a RoPE cos/sin for ATTN_ROPE_DIM=64, ROPE_THETA=10000000.0
+// Eliminates FP64 pow()/cos()/sin() bottlenecks on GB10 (1:64 FP64 rate) while keeping <1e-7 accuracy up to 256K ctx.
+__device__ __forceinline__ void rope_cos_sin_64(int pos, int pair, float& cs, float& sn) {
+#if __CUDA_ARCH__ >= 1200
+    static constexpr double INV_FREQ_64[32] = {
+        1.000000000000000000e+00, 6.042963902381327539e-01, 3.651741272548377149e-01, 2.206734069084590179e-01,
+        1.333521432163324049e-01, 8.058421877614818873e-02, 4.869675251658631015e-02, 2.942727176209281726e-02,
+        1.778279410038922943e-02, 1.074607828321317471e-02, 6.493816315762112689e-03, 3.924189758484535947e-03,
+        2.371373705661655220e-03, 1.433012570236962815e-03, 8.659643233600653506e-04, 5.232991146814946926e-04,
+        3.162277660168379332e-04, 1.910952974970440751e-04, 1.154781984689458246e-04, 6.978305848598664687e-05,
+        4.216965034285822577e-05, 2.548296747979346967e-05, 1.539926526059492030e-05, 9.305720409296989962e-06,
+        5.623413251903490804e-06, 3.398208328942559055e-06, 2.053525026457146118e-06, 1.240937760751719507e-06,
+        7.498942093324558525e-07, 4.531583637600818038e-07, 2.738419634264361369e-07, 1.654817099943181506e-07
+    };
+    double ang = (double)pos * INV_FREQ_64[pair];
+    ang -= 6.283185307179586476925 * floor(ang * 0.159154943091895335769);
+    sincosf((float)ang, &sn, &cs);
+#else
+    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
+    double ang = (double)pos * inv_freq;
+    cs = (float)cos(ang);
+    sn = (float)sin(ang);
+#endif
+}
+
 // ============================================================================
 // 9. QSA QKV Norm + Partial RoPE + KV Store + Group-4 Indexer Compress
 //    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32)
@@ -2322,9 +2422,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         __syncthreads();
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float cs, sn;
+            rope_cos_sin_64(pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
@@ -2347,9 +2446,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         __syncthreads();
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float cs, sn;
+            rope_cos_sin_64(pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         size_t base_k = (size_t)kv_pos * 2 + kh;
@@ -2415,9 +2513,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         __syncthreads();
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float cs, sn;
+            rope_cos_sin_64(pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         float wm = warp_reduce_max(fabsf(x));
@@ -2467,9 +2564,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         __syncthreads();
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos0 * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float cs, sn;
+            rope_cos_sin_64(pos0, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         float wm = warp_reduce_max(fabsf(x));
@@ -3070,6 +3166,41 @@ __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
         dst->qs[d & 31] = (int8_t)q;
         if ((d & 31) == 0) dst->ds = __floats2half2_rn(sc, sc * (float)sum_q);
     }
+}
+
+// sm_120+/sm_121a: 1-warp-per-head vectorized GDN RMSNorm * sigmoid(z) (BF16-only prefill, 0 barriers!)
+// Grid: (B, 8), Block: (128) -> 4 warps = 4 heads/block, 32 threads x 4 BF16 = 128 dims/head
+__global__ void __launch_bounds__(128) k_gdn_norm_gate_bf16_pf(
+    __nv_bfloat16* __restrict__ y_io,       // [B, 4096]
+    const __nv_bfloat16* __restrict__ qkvz, // [B, 12288] (8192..12287 = z)
+    const float* __restrict__ norm_w        // [128] F32 direct
+) {
+    int b    = blockIdx.x;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int hv   = blockIdx.y * 4 + wid;
+    __nv_bfloat16* yp = y_io + (size_t)b * 4096 + hv * 128;
+    const __nv_bfloat16* zp = qkvz + (size_t)b * 12288 + 8192 + hv * 128;
+    uint2 yv2 = reinterpret_cast<const uint2*>(yp)[lane];
+    uint2 zv2 = reinterpret_cast<const uint2*>(zp)[lane];
+    float4 nw = reinterpret_cast<const float4*>(norm_w)[lane];
+    const __nv_bfloat162* y2 = reinterpret_cast<const __nv_bfloat162*>(&yv2);
+    const __nv_bfloat162* z2 = reinterpret_cast<const __nv_bfloat162*>(&zv2);
+    float2 fy0 = __bfloat1622float2(y2[0]), fy1 = __bfloat1622float2(y2[1]);
+    float2 fz0 = __bfloat1622float2(z2[0]), fz1 = __bfloat1622float2(z2[1]);
+
+    float sq = fmaf(fy0.x, fy0.x, fmaf(fy0.y, fy0.y, fmaf(fy1.x, fy1.x, fy1.y * fy1.y)));
+    sq = warp_reduce_sum(sq);
+    float inv = rsqrtf(sq * (1.0f / 128.0f) + RMS_NORM_EPS);
+
+    float o0 = __bfloat162float(__float2bfloat16(nw.x * __bfloat162float(__float2bfloat16(fy0.x * inv)))) * sigmoid_f32(fz0.x);
+    float o1 = __bfloat162float(__float2bfloat16(nw.y * __bfloat162float(__float2bfloat16(fy0.y * inv)))) * sigmoid_f32(fz0.y);
+    float o2 = __bfloat162float(__float2bfloat16(nw.z * __bfloat162float(__float2bfloat16(fy1.x * inv)))) * sigmoid_f32(fz1.x);
+    float o3 = __bfloat162float(__float2bfloat16(nw.w * __bfloat162float(__float2bfloat16(fy1.y * inv)))) * sigmoid_f32(fz1.y);
+    uint2 out2;
+    reinterpret_cast<__nv_bfloat162*>(&out2)[0] = __floats2bfloat162_rn(o0, o1);
+    reinterpret_cast<__nv_bfloat162*>(&out2)[1] = __floats2bfloat162_rn(o2, o3);
+    reinterpret_cast<uint2*>(yp)[lane] = out2;
 }
 
 // PLE Step A: Exact grouped gate + norm_conv(gated_val) (matching kernels_ops.cuh!)

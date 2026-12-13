@@ -296,3 +296,43 @@ Command: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 <bin> --model models/Swift-Qwen4-3
 - **Tool-Call JSON**: **PASS** (`16` SSE chunks in `0.68s`, emitted valid `get_weather` tool call JSON with `{"city": "Phnom Penh"}`).
 - **Mid-Stream Client Disconnect `CANCEL` + Follow-Up**: **PASS** (client disconnected after `12` chunks / `0.23s`; subsequent shared-prefix request returned `AURORA-99` cleanly in `0.51s` with `engine_restarts=0`).
 - **CPU Tests (`make -C engines/zako test`)**: **4/4 PASS**.
+
+---
+
+## Round 7: GB10 `sm_121a` 2K Prefill (`B=2044`) Past `4,000+ tok/s` (`attn` Kernel Fusion + `io_uring` Batched `O_DIRECT` PLE)
+
+### 1. Guarded `sm_121a` Prefill Optimizations (`gpu_sm_major >= 12` / `__CUDA_ARCH__ >= 1200`)
+All optimizations are strictly guarded so `sm_86` (`930b98a`) and `sm_89` code paths remain 100% untouched:
+- **Precomputed RoPE (`rope_cos_sin_64` in `kernels_iq_sm86.cuh`)**: Replaced 23.5M FP64 `pow()/cos()/sin()` calls in `k_qsa_qkv_rope_store_kv_iq` with `INV_FREQ_64[32]` + FP64 range reduction + `sincosf`, cutting kernel time from `18.40 ms -> 4.08 ms` (**4.5x faster**).
+- **Fused `hc_up` BF16-TC + 4-Stream Mix (`k_hc_up_mix_finalize_bf16tc_pf` in `kernels_iq_w4.cuh`)**: Eliminates 32 MB `d_hc_up` write + 32 MB read per call (`5.12 GB` saved across 80 calls at `B=2044`), cutting `hc_up` + `k_hc_mix_finalize_q8` from `45.08 ms -> 24.41 ms` (**1.85x faster**).
+- **4-Stream Fused Attn HC Combine + RMSNorm (`k_hc_combine_norm_bf16_pf` in `kernels_iq_sm86.cuh`)**: Reads `block_out` once per token instead of 4x (`960 MB` saved across 40 layers).
+- **Vectorized GDN Prefill (`k_pf_gdn_conv1d_silu_par_v4_iq` & `k_gdn_norm_gate_bf16_pf`)**: 4-channel vectorized GDN conv1d+SiLU and 1-warp-per-head BF16 norm+gate (`-0.57 ms` combined).
+- **Linux `io_uring` QD=32 Batched `O_DIRECT` PLE (`cpu_ple_compute_range` in `engine_iq.cu`)**: Zero-dependency raw `io_uring` syscalls (`QD=32` per worker, automatic fallback to `pread_exact`) lifted `O_DIRECT` NVMe random 4KB read throughput **37.3x** (`772.5 ms -> 20.7 ms` for 24K reads), eliminating the `~60-100 ms` cold-PLE TTFT stall at `B=2044` with zero page-cache bloat.
+- **Reverted MoE Experiment**: Tested `__launch_bounds__(256, 4)` on `k_moe_gu_silu_s8tc_pf_wl` (80 -> 64 regs); caused local-memory spills and regressed `gpu_moe` (`223.57 -> 247.84 ms`, `+24.3 ms`). Cleanly reverted.
+
+### 2. `B=2044` Stage Breakdown (`BW_PROFILE_LAYERS=2`, `Swift-Qwen4-35B-A3B-Q5_K_M`, `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 --kv int8 --max-seq 262144`)
+| Stage | Base `930b98a` (ms) | New (ms) | Delta |
+|---|---:|---:|---:|
+| `embed` | 0.52 | 0.52 | 0.00 ms |
+| `ple` (GPU) | 3.90 | 4.54 | +0.64 ms |
+| `attn` (`qsa_idx` / `qsa_attn`) | 257.51 (`38.36` / `25.90`) | **216.67** (`21.48` / `26.74`) | **-40.84 ms (-15.9%)** |
+| `router` | 5.22 | 5.43 | +0.21 ms |
+| `gpu_moe` | 222.81 | 225.53 | +2.72 ms |
+| `comb` | 30.92 | 30.86 | -0.06 ms |
+| `lm` | 2.78 | 2.64 | -0.14 ms |
+| **Total GPU Forward** | **523.65 ms** | **486.19 ms** | **-37.46 ms (-7.2%)** |
+
+### 3. Same-Session Live A/B vs `930b98a` (`ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 --kv int8 --max-seq 262144`)
+| Workload | Mode | Base `930b98a` | New | Delta / Parity |
+|---|---|---|---|---|
+| **2K Prefill (`B=2044`, cold PLE)** | `nospec` (`ZAKO_PREFIX_CACHE=0`) | `3,528.5 tok/s` (`0.579s`) | **`4,149.8 tok/s`** (`0.493s`) | **+17.6%** |
+| **2K Prefill (`B=2044`, warm PLE)** | `nospec` (`ZAKO_PREFIX_CACHE=0`) | `3,941.8 tok/s` (`0.519s`) | **`4,248.4 tok/s`** (`0.481s`) | **+7.8%** |
+| **2K Prefill (`B=2044`)** | `lookup` | `3,274.6 tok/s` (`0.624s`) \| `51.6` dec | **`3,935.3 tok/s`** (`0.519s`) \| `54.4` dec | **+20.2%** prefill |
+| **2K Prefill (`B=2044`)** | `hybrid` (DFlash2) | `3,045.9 tok/s` (`0.671s`) \| `70.2` dec | **`3,697.3 tok/s`** (`0.553s`) \| `79.8` dec | **+21.4%** pf \| **128/128 0-DIFF** |
+| **P0 (23 tok, Python)** | `nospec` decode | `53.5 tok/s` | **`53.6 tok/s`** | +0.2% |
+| **P0 (23 tok, Python)** | `hybrid` `T=0` | `92.0 tok/s` (`acc 2.822`) | **`98.1 tok/s`** (`acc 3.024`) | **128/128 0-DIFF PASS** |
+| **P0 (23 tok, Python)** | `hybrid` `T>0` (`1.0/0.95/20`) | `77.0 tok/s` (`acc 2.592`) | `70.6 tok/s` (`acc 2.268`) | Stochastic sampling PASS |
+
+- **Build**: `make -C engines/zako core ARCH=sm_121a -j8` (`0` errors, `0` new warnings).
+- **CPU Tests (`make -C engines/zako test`)**: **4/4 PASS**.
+- **Peak Combined `alloc_ledger` Memory**: **`29,137.0 MiB`** (`nospec`/`lookup`: `28,133.6` VRAM + `1,003.4` Pinned) and **`29,873.1 MiB`** (`hybrid`: `28,192.5` VRAM + `1,680.6` Pinned) — strictly `<= 30,720 MiB`.
