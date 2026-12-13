@@ -1153,7 +1153,7 @@ public:
     // Dense Linear Execution (T=1 fast GEMV vs T>1 dequant + cuBLAS BF16 GEMM)
     // ========================================================================
     template <typename Tout, int MAX_T>
-    void dispatch_dense_batched(const DenseLinearGPU& lin, const __nv_bfloat16* x, Tout* y, int T, cudaStream_t st, float* f32_rot) {
+    void dispatch_dense_batched(const DenseLinearGPU& lin, const __nv_bfloat16* x, Tout* y, int T, cudaStream_t st, float* f32_rot, bool x_already_rot = false) {
         if (lin.fmt == FMT_NVFP4R) {
             int total_blks = T * (lin.N >> 4);
             block16_rht_in_sm120_kernel<__nv_bfloat16><<<(total_blks * 16 + 255) / 256, 256, 0, st>>>(x, lin.d_s_in, f32_rot, T, lin.N);
@@ -1161,7 +1161,7 @@ public:
                 f32_rot, (const uint8_t*)lin.d_codes, lin.d_bscales, lin.d_outer, y, lin.M, lin.N, T);
             return;
         }
-        launch_fwht_rht_bf16_in(x, lin.d_s_in, f32_rot, T, lin.N, st);
+        if (!x_already_rot) launch_fwht_rht_bf16_in(x, lin.d_s_in, f32_rot, T, lin.N, st);
         int g4 = (lin.M + 3) / 4;
         switch (lin.fmt) {
             case FMT_LM8:
@@ -1785,7 +1785,22 @@ public:
 
             // 2. Attention Hyper-Connection (reuse precomputed RMSNorm+FWHT8192 from prev layer's MoE!)
             if (attn_hc_precomputed) {
-                run_hc_tail_t1(L.attn_hc, d_h_in, d_inj);
+                if (T == 1) {
+                    run_hc_tail_t1(L.attn_hc, d_h_in, d_inj);
+                } else if (T <= 16) {
+                    ps_cur = prof_begin(PC_HC);
+                    if (T <= 8) run_hc_tail_batched<8>(L.attn_hc, d_h_in, d_inj, T);
+                    else        run_hc_tail_batched<16>(L.attn_hc, d_h_in, d_inj, T);
+                    prof_end(ps_cur);
+                } else {
+                    ps_cur = prof_begin(PC_HC);
+                    run_dense_tc<float>(L.attn_hc.down_q, d_h_norm, d_f32_b, T, true);
+                    qwen4_silu_div_sm120_kernel<<<(T * 256 + 255) / 256, 256, 0, stream>>>(d_f32_b, d_mix_w, T * 256, 0.25f);
+                    run_dense_tc<float>(L.attn_hc.up_q, d_mix_w, d_f32_b, T, false);
+                    dim3 g((H + 255) / 256, T);
+                    qwen4_hc_mix_inj_sm120_kernel<float><<<g, 256, 0, stream>>>(d_h_norm, d_f32_b, nullptr, d_h_in, nullptr, T, C, H);
+                    prof_end(ps_cur);
+                }
                 attn_hc_precomputed = false;
             } else {
                 ps_cur = prof_begin(PC_HC);
@@ -1819,6 +1834,7 @@ public:
                         d_bf16_a, d_bf16_c, d_b_p, d_a_p,
                         L.d_A_exp_neg, L.d_dt_bias, L.d_gdn_norm_w,
                         cache.gdn_rec[li], d_bf16_b, EPS);
+                    run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1);
                 } else if (is_verify) {
                     ps_cur = prof_begin(PC_GDN);
                     int gi = gdn_idx_of[li];
@@ -1850,8 +1866,21 @@ public:
                         d_ver_gdn_conv[gi], d_vb, d_va,
                         L.d_A_exp_neg, L.d_dt_bias,
                         cache.gdn_rec[li], d_bf16_b, T);
-                    qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, T), 128, 0, stream>>>(
-                        d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, T, EPS);
+                    if (L.gdn_out.fmt != FMT_NVFP4R) {
+                        if (T <= 8) {
+                            qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<T, 512, 0, stream>>>(
+                                d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_f32_a, EPS);
+                            dispatch_dense_batched<__nv_bfloat16, 8>(L.gdn_out, d_bf16_b, d_sub_out, T, stream, d_f32_a, true);
+                        } else {
+                            qwen4_gdn_norm_gate_fwht4096_sm120_kernel<__nv_bfloat16><<<T, 512, 0, stream>>>(
+                                d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_bf16_a, EPS);
+                            run_dense_tc<__nv_bfloat16>(L.gdn_out, d_bf16_b, d_sub_out, T, true);
+                        }
+                    } else {
+                        qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, T), 128, 0, stream>>>(
+                            d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, T, EPS);
+                        run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, T);
+                    }
                 } else {
                     ps_cur = prof_begin(PC_GDN);
                     run_dense_bf16out(L.gdn_qkv, d_h_in, d_bf16_b, T);
@@ -1870,6 +1899,7 @@ public:
                             d_bf16_a, d_bf16_c, d_b_p, d_a_p,
                             L.d_A_exp_neg, L.d_dt_bias, L.d_gdn_norm_w,
                             cache.gdn_rec[li], d_bf16_b, EPS);
+                        run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, 1);
                     }
                     else {
                         qwen4_gdn_conv1d_prefill_2d_sm120_kernel<<<dim3((CH + 255) / 256, (T + 15) / 16), 256, 0, stream>>>(
@@ -1877,11 +1907,23 @@ public:
                         qwen4_gdn_recurrence_reg_prefill_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
                             d_bf16_a, d_b_p, d_a_p, L.d_A_exp_neg, L.d_dt_bias,
                             cache.gdn_rec[li], d_bf16_b, T);
-                        qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, T), 128, 0, stream>>>(
-                            d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, T, EPS);
+                        if (L.gdn_out.fmt != FMT_NVFP4R) {
+                            if (T <= 8) {
+                                qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<T, 512, 0, stream>>>(
+                                    d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_f32_a, EPS);
+                                dispatch_dense_batched<__nv_bfloat16, 8>(L.gdn_out, d_bf16_b, d_sub_out, T, stream, d_f32_a, true);
+                            } else {
+                                qwen4_gdn_norm_gate_fwht4096_sm120_kernel<__nv_bfloat16><<<T, 512, 0, stream>>>(
+                                    d_bf16_b, d_bf16_c, L.d_gdn_norm_w, L.gdn_out.d_s_in, d_bf16_a, EPS);
+                                run_dense_tc<__nv_bfloat16>(L.gdn_out, d_bf16_b, d_sub_out, T, true);
+                            }
+                        } else {
+                            qwen4_gdn_norm_gate_sm120_kernel<<<dim3(32, T), 128, 0, stream>>>(
+                                d_bf16_b, d_bf16_c, L.d_gdn_norm_w, d_bf16_b, T, EPS);
+                            run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, T);
+                        }
                     }
                 }
-                run_dense_bf16out(L.gdn_out, d_bf16_b, d_sub_out, T);
                 prof_end(ps_cur);
             } else {
                 int fi = L.full_idx;
@@ -2164,21 +2206,36 @@ public:
                     if (T <= 8) {
                         dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_gate, d_h_in, d_bf16_c2, T, stream2, d_f32_a2);
                         dispatch_dense_batched<__nv_bfloat16, 8>(L.sh_up, d_h_in, d_bf16_d2, T, stream2, d_f32_a2);
-                        qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
-                        dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                        if (L.sh_down.fmt != FMT_NVFP4R) {
+                            qwen4_sh_swiglu_fwht512_batched_sm120_kernel<float><<<T, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, L.sh_down.d_s_in, d_f32_a2);
+                            dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2, true);
+                        } else {
+                            qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
+                            dispatch_dense_batched<float, 8>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                        }
                     } else {
                         dispatch_dense_batched<__nv_bfloat16, 16>(L.sh_gate, d_h_in, d_bf16_c2, T, stream2, d_f32_a2);
                         dispatch_dense_batched<__nv_bfloat16, 16>(L.sh_up, d_h_in, d_bf16_d2, T, stream2, d_f32_a2);
-                        qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
-                        dispatch_dense_batched<float, 16>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                        if (L.sh_down.fmt != FMT_NVFP4R) {
+                            qwen4_sh_swiglu_fwht512_batched_sm120_kernel<float><<<T, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, L.sh_down.d_s_in, d_f32_a2);
+                            dispatch_dense_batched<float, 16>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2, true);
+                        } else {
+                            qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream2>>>(d_bf16_c2, d_bf16_d2, d_bf16_c2, T * 512);
+                            dispatch_dense_batched<float, 16>(L.sh_down, d_bf16_c2, d_f32_c, T, stream2, d_f32_a2);
+                        }
                     }
                     CUDA_CHECK(cudaEventRecord(ev2, stream2));
                 } else {
                     ps_cur = prof_begin(PC_SH);
                     run_dense_bf16out(L.sh_gate, d_h_in, d_bf16_c, T);
                     run_dense_bf16out(L.sh_up, d_h_in, d_bf16_d, T);
-                    qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream>>>(d_bf16_c, d_bf16_d, d_bf16_c, T * 512);
-                    run_dense_f32out(L.sh_down, d_bf16_c, d_f32_c, T);
+                    if (T > 8 && L.sh_down.fmt != FMT_NVFP4R) {
+                        qwen4_sh_swiglu_fwht512_batched_sm120_kernel<__nv_bfloat16><<<T, 256, 0, stream>>>(d_bf16_c, d_bf16_d, L.sh_down.d_s_in, d_bf16_a);
+                        run_dense_tc<float>(L.sh_down, d_bf16_c, d_f32_c, T, true);
+                    } else {
+                        qwen4_swiglu_pair_sm120_kernel<<<(T * 512 + 255) / 256, 256, 0, stream>>>(d_bf16_c, d_bf16_d, d_bf16_c, T * 512);
+                        run_dense_f32out(L.sh_down, d_bf16_c, d_f32_c, T);
+                    }
                     prof_end(ps_cur);
                 }
 
@@ -2203,8 +2260,8 @@ public:
                     float alpha = 1.0f, beta = 0.0f;
                     CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, 256, T, H, &alpha,
                         L.d_router_w, CUDA_R_16BF, H, d_h_in, CUDA_R_16BF, H, &beta, d_f32_b, CUDA_R_32F, 256, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, 1, T, H, &alpha,
-                        L.d_sh_gate_w, CUDA_R_16BF, H, d_h_in, CUDA_R_16BF, H, &beta, d_f32_b + (size_t)T * 256, CUDA_R_32F, 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    lamq_sh_gate_dot_batched_sm120_kernel<<<T, 128, 0, stream>>>(
+                        d_h_in, L.d_sh_gate_w, d_f32_b + (size_t)T * 256, T);
                     qwen4_moe_softmax_topk_fast_kernel<<<T, 32, 0, stream>>>(d_f32_b, d_f32_b + (size_t)T * 256, d_topk_idx, d_topk_w, d_sh_gate, d_exp_counts + li * 256, T);
                 }
 
@@ -2268,8 +2325,20 @@ public:
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev2, 0));
                     }
                     if (enable_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_pf_done, 0));
-                    qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
-                        d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, T, C, H);
+                    if (T >= 2 && T <= 16 && li + 1 < 40 && !layers[li + 1].has_ple && !debug_norms &&
+                        !layers[li + 1].attn_hc.is_bf16_weights &&
+                        (layers[li + 1].attn_hc.down_q.fmt == FMT_LM8 || layers[li + 1].attn_hc.down_q.fmt == FMT_LM5) &&
+                        (layers[li + 1].attn_hc.up_q.fmt == FMT_LM8 || layers[li + 1].attn_hc.up_q.fmt == FMT_LM5 || layers[li + 1].attn_hc.up_q.fmt == FMT_NVFP4R)) {
+                        const GatedResidualGPU& next_hc = layers[li + 1].attn_hc;
+                        qwen4_moe_reduce_hc_combine_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
+                            d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate,
+                            d_h, d_inj, next_hc.d_hc_norm, next_hc.down_q.d_s_in,
+                            d_h_norm, d_f32_a, EPS);
+                        attn_hc_precomputed = true;
+                    } else {
+                        qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
+                            d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj, d_h, T, C, H);
+                    }
                     prof_end(ps_cur);
                 } else if (T > 1) {
                     ps_cur = prof_begin(PC_MSORT);
@@ -2307,11 +2376,21 @@ public:
                     }
                     int e_cur[256];
                     std::memcpy(e_cur, e_off, sizeof(e_cur));
-                    for (int tk = 0; tk < ntk; ++tk) h_sorted_pin[e_cur[h_topk_pin[tk]]++] = tk;
+                    if (n_small == 0 && n_big == ntk) {
+                        for (int tk = 0; tk < ntk; ++tk) {
+                            int s = e_cur[h_topk_pin[tk]]++;
+                            h_sorted_pin[s] = tk;
+                            h_topk_pin[tk] = s; // in-place inverse map (h_topk_pin is dead after this loop)
+                        }
+                    } else {
+                        for (int tk = 0; tk < ntk; ++tk) h_sorted_pin[e_cur[h_topk_pin[tk]]++] = tk;
+                    }
                     std::vector<BigExp> big_exps(big_exps_arr, big_exps_arr + nb_exps);
                     CUDA_CHECK(cudaMemcpyAsync(d_moe_sorted_tk, h_sorted_pin, (size_t)ntk * sizeof(int), cudaMemcpyHostToDevice, stream));
                     if (n_small > 0) {
                         CUDA_CHECK(cudaMemcpyAsync(d_moe_tasks, h_small_tasks_pin, (size_t)n_small * sizeof(MoEGroupTask), cudaMemcpyHostToDevice, stream));
+                    } else if (n_big == ntk) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_moe_tasks, h_topk_pin, (size_t)ntk * sizeof(int), cudaMemcpyHostToDevice, stream));
                     }
 
                     // Reuse 32 MiB d_w_dequant with ZERO extra VRAM:
@@ -2447,18 +2526,36 @@ public:
                     }
 
                     if (n_small == 0 && n_big == ntk) {
-                        // Wave 10D Zero-Scatter Fast Path (-20.5 GB/4K chunk)!
-                        fwht_rht_expert_scatter_sm120_kernel<2048><<<n_big, 256, 0, stream>>>(
-                            d_moe_y_f32, d_moe_sorted_tk, d_topk_idx, L.dn.d_s_out, d_moe_dn, n_big);
-                        qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
-                            d_moe_dn, d_topk_w, d_f32_c, d_sh_gate,
-                            d_h, d_inj, d_h, T, C, H);
+                        // Wave 16D Zero-Scatter + Zero-d_moe_dn Fast Path (-21.44 GB/4K chunk = -85.8 GB/16K)!
+                        const int* d_moe_inv_tk = reinterpret_cast<const int*>(d_moe_tasks);
+                        if (T > 16 && li + 1 < 40 && !layers[li + 1].has_ple && !debug_norms &&
+                            !layers[li + 1].attn_hc.is_bf16_weights && layers[li + 1].attn_hc.down_q.fmt != FMT_NVFP4R) {
+                            const GatedResidualGPU& next_hc = layers[li + 1].attn_hc;
+                            qwen4_moe_fwht2048_reduce_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel<<<T, 512, 0, stream>>>(
+                                d_moe_y_f32, d_moe_inv_tk, d_topk_idx, L.dn.d_s_out, d_topk_w, d_f32_c, d_sh_gate,
+                                d_h, d_inj, next_hc.d_hc_norm, next_hc.down_q.d_s_in,
+                                d_h_norm, d_bf16_a, EPS, next_hc.d_block_inject, d_inj);
+                            attn_hc_precomputed = true;
+                        } else {
+                            qwen4_moe_fwht2048_reduce_hc_combine_sm120_kernel<<<T, 512, 0, stream>>>(
+                                d_moe_y_f32, d_moe_inv_tk, d_topk_idx, L.dn.d_s_out, d_topk_w, d_f32_c, d_sh_gate, d_h, d_inj);
+                        }
                     } else {
                         fwht_rht_expert_indexed_sm120_kernel<float, 2048, true><<<ntk, 256, 0, stream>>>(
                             d_moe_dn, d_topk_idx, L.dn.d_s_out, d_moe_dn_rot, ntk);
-                        qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
-                            d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate,
-                            d_h, d_inj, d_h, T, C, H);
+                        if (T > 16 && li + 1 < 40 && !layers[li + 1].has_ple && !debug_norms &&
+                            !layers[li + 1].attn_hc.is_bf16_weights && layers[li + 1].attn_hc.down_q.fmt != FMT_NVFP4R) {
+                            const GatedResidualGPU& next_hc = layers[li + 1].attn_hc;
+                            qwen4_moe_reduce_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel<<<T, 512, 0, stream>>>(
+                                d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate,
+                                d_h, d_inj, next_hc.d_hc_norm, next_hc.down_q.d_s_in,
+                                d_h_norm, d_bf16_a, EPS, next_hc.d_block_inject, d_inj);
+                            attn_hc_precomputed = true;
+                        } else {
+                            qwen4_moe_reduce_hc_combine_sm120_kernel<<<dim3((H + 255) / 256, T), 256, 0, stream>>>(
+                                d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate,
+                                d_h, d_inj, d_h, T, C, H);
+                        }
                     }
                     prof_end(ps_cur);
                 } else {

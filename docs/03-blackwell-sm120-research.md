@@ -144,3 +144,25 @@ For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`L
 - **`cublasGemmGroupedBatchedEx` for MoE Prefill GU/DN:** Returned `CUBLAS_STATUS_NOT_SUPPORTED` (`15`) for `BF16 x BF16 -> FP32` (`CUDA_R_32F` output; cuBLAS only supports `CUDA_R_16BF` output for grouped batched BF16 GEMM). Removed cleanly to preserve `0-DIFF` FP32 accumulation.
 - **64-Row/Block `dequant_rtr_expert_bf16_batch_dn512_kernel`:** Reduced SM block parallelism (`32` vs `64` blocks/expert) with `20.7 KB` smem and regressed `T=4096` MoE DN by `+1.2%` (`198.41 -> 200.87 ms`); reverted to `dequant_rtr_expert_bf16_batch_kernel<I_MOE>`.
 - **`__launch_bounds__(256, 4)` + `need_hi` Branch on `lamq_moe_ptr_rtr_grouped_dn512_sm120_kernel` & `lamq_moe_ptr_rtr_tf32_sm120_kernel`:** Regressed `T=16` verify DN (`5.74–5.89 -> 5.99–6.03 ms`) and `HYBRID` coding throughput (`174.4 -> 170.55 tok/s` at 12,280 MiB); reverted cleanly.
+
+---
+
+## Wave 16D: Fused MoE Reduce+FWHT2048+HC-Combine+Next-Layer-HC, Shared-Expert SwiGLU+FWHT512, & GDN Norm+Gate+FWHT4096 (`sm_120a`)
+
+### Shipped Optimizations
+- **Fused MoE Reduce + FWHT2048 + HC Combine + Next-Layer Attn HC RMSNorm + FWHT8192 (`lamq_fast_dense_sm120.cuh`, `zako_lamq.cu`):** Added batched `qwen4_moe_reduce_hc_combine_rmsnorm_fwht8192_{f32,bf16}_batched_sm120_kernel`, `qwen4_moe_fwht2048_reduce_hc_combine_sm120_kernel`, and `qwen4_moe_fwht2048_reduce_hc_combine_rmsnorm_fwht8192_{f32,bf16}_batched_sm120_kernel` (with `block_inject` for `T > 16` prefill), plus the Zero-Scatter + Zero-`d_moe_dn` fast path (`-21.44 GB` per 4K chunk / `-85.8 GB` per 16K prefill).
+- **Fused Shared-Expert SwiGLU + FWHT512 & Gate Dot (`lamq_fast_dense_sm120.cuh`, `zako_lamq.cu`):** Added `qwen4_sh_swiglu_fwht512_batched_sm120_kernel`, `lamq_router_shgate_gemv_u4_kernel`, and `lamq_sh_gate_dot_batched_sm120_kernel`.
+- **Fused GDN Norm+Gate + FWHT4096 (`qwen4_ops_sm120.cuh`, `zako_lamq.cu`):** Added `qwen4_gdn_norm_gate_fwht4096_sm120_kernel` (`BF16` out for `T >= 9`, `F32` out for `T = 2..8`).
+
+### Verified Same-Session A/B vs Wave 16C (`8198630`, `OMP_NUM_THREADS=12`, `--vram-target-mib 11000`)
+- **`make -C engines/zako test-gpu`:** **4/4 PASS** (bit-exact GDN/PLE/KV/QSA rollback + `0/18` T=1 token diffs, `0-diff` hybrid/lookup/nospec parity).
+- **Hard Caps Verified:** Peak VRAM **`11,064.4 MiB`** (`<= 11,412 MiB`, `0.0 MiB` delta vs `8198630`), Peak Host RAM RSS **`6,528.3 MiB`** coding / **`7,053.7 MiB`** (`6.89 GiB`) 16K prefill (`<= 10,000 MiB`), CPU threads **`12`** (`<= 12`).
+
+| Metric | Wave 16C (`8198630`) | Wave 16D | Delta |
+| :--- | ---: | ---: | :---: |
+| Prefill 1K (`+DFlash2`, `max-seq 16384`) | 571.79 tok/s | **626.84 tok/s** | **+9.63%** |
+| Prefill 4K (`+DFlash2`, `max-seq 16384`) | 992.51 tok/s | **1,051.70 tok/s** | **+5.96%** |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`) | 1,664.36 tok/s | **1,694.71 tok/s** | **+1.82%** |
+| Prefill 16K (no DFlash2, `T=4096`) | 2,748.29 tok/s | **2,793.62 tok/s** | **+1.65%** |
+| Decode `NOSPEC` (4-task coding mean, 4/4 pass) | 83.37 tok/s | **83.62 tok/s** | **+0.30%** |
+| Decode `HYBRID` (4-task coding mean, 4/4 pass) | 159.10 tok/s | 152.57 tok/s | -4.10% |
