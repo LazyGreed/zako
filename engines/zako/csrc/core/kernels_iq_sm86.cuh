@@ -4140,6 +4140,52 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage2_iq(
     }
 }
 
+// Target LM-Head Top-32 Stage 2 Reduction (exact global Top-32, sorted descending, 0-copy pinned output!)
+// Grid: (lm_B), Block: (256), requires lm_parts <= 256 (<= 32 items/thread for 32-bit used_mask).
+__global__ void __launch_bounds__(256) k_lmhead_topk32_stage2_iq(
+    const float* __restrict__ part_vals, // [lm_B, lm_parts, 32]
+    const int* __restrict__ part_ids,    // [lm_B, lm_parts, 32]
+    float* __restrict__ out_vals,        // [lm_B, 32]
+    int* __restrict__ out_ids,           // [lm_B, 32]
+    int lm_parts
+) {
+    int s = blockIdx.x, tid = threadIdx.x;
+    int n_tot = lm_parts * 32;
+    const float* pv = part_vals + (size_t)s * n_tot;
+    const int*   pi = part_ids  + (size_t)s * n_tot;
+    __shared__ float rv[256];
+    __shared__ int   ri[256];
+    __shared__ int   rt[256];
+
+    uint32_t used_mask = 0u;
+    for (int k = 0; k < 32; ++k) {
+        float bv = -1e30f; int bi = 0; int bj = -1;
+        for (int i = tid, j = 0; i < n_tot; i += 256, ++j) {
+            if (used_mask & (1u << j)) continue;
+            float v = pv[i];
+            int id  = pi[i];
+            if (bj < 0 || v > bv || (v == bv && id < bi)) { bv = v; bi = id; bj = j; }
+        }
+        rv[tid] = bv; ri[tid] = bi; rt[tid] = tid;
+        __syncthreads();
+        for (int st = 128; st > 0; st >>= 1) {
+            if (tid < st) {
+                float ov = rv[tid + st]; int oi = ri[tid + st]; int ot = rt[tid + st];
+                if (ov > rv[tid] || (ov == rv[tid] && (oi < ri[tid] || (oi == ri[tid] && ot < rt[tid])))) {
+                    rv[tid] = ov; ri[tid] = oi; rt[tid] = ot;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == rt[0]) {
+            if (bj >= 0) used_mask |= (1u << bj);
+            out_vals[s * 32 + k] = rv[0];
+            out_ids[s * 32 + k]  = ri[0];
+        }
+        __syncthreads();
+    }
+}
+
 // 16-Warp Parallel DFlash2 CandidateSelector Greedy Walk (pred_cb & succ_cb live in 0-VRAM UVA host RAM!)
 // Grid: (1), Block: (512)
 __global__ void __launch_bounds__(512) k_df_selector_greedy_iq(

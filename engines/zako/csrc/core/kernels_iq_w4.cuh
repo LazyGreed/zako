@@ -1126,6 +1126,120 @@ __global__ void __launch_bounds__(128) k_lmhead_packed_argmax(
     }
 }
 
+// Coalesced Packed Target Top-32 LM-Head Stage 1 (0 extra VRAM, 1-pass fused T>0 verify!)
+template<int GTYPE>
+__global__ void __launch_bounds__(128) k_lmhead_packed_topk32_stage1(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,  // [active_B, 64]
+    float* __restrict__ part_vals,        // [active_B, gridDim.x, 32]
+    int* __restrict__ part_ids,           // [active_B, gridDim.x, 32]
+    int active_B
+) {
+    int b_off = blockIdx.y * 8;
+    if (b_off >= active_B) return;
+    int loc_B = min(8, active_B - b_off);
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int gw = blockIdx.x * 4 + wid, tw = gridDim.x * 4;
+    constexpr int n_tiles = VOCAB_SIZE / 16;
+    constexpr int n_blks  = 64;
+    constexpr size_t TB   = s8tc_tile_bytes<GTYPE>();
+    const block_q8_1* X_sub = X_q8 + (size_t)b_off * n_blks;
+
+    __shared__ float s_v[4][8][32];
+    __shared__ int   s_i[4][8][32];
+    __shared__ float s_min[4][8];
+    __shared__ int   s_min_pos[4][8];
+    __shared__ float s_tile[4][8][16];
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) { s_v[wid][s][lane] = -1e30f; s_i[wid][s][lane] = 0; }
+    if (lane < 8) { s_min[wid][lane] = -1e30f; s_min_pos[wid][lane] = 0; }
+    __syncwarp();
+
+    for (int tile_idx = gw; tile_idx < n_tiles; tile_idx += tw) {
+        int row0 = tile_idx * 16;
+        const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
+        float acc[1][4] = {{0, 0, 0, 0}};
+        for (int blk = 0; blk < n_blks; ++blk) {
+            mma_packed_tile_step<GTYPE, 1>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+        }
+        int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
+        bool beat = false;
+        if (t0 < loc_B) {
+            float mn = s_min[wid][t0];
+            if (acc[0][0] > mn || acc[0][2] > mn) beat = true;
+        }
+        if (t1 < loc_B) {
+            float mn = s_min[wid][t1];
+            if (acc[0][1] > mn || acc[0][3] > mn) beat = true;
+        }
+        if (__any_sync(0xFFFFFFFFu, beat)) {
+            if (t0 < loc_B) { s_tile[wid][t0][gid] = acc[0][0]; s_tile[wid][t0][gid + 8] = acc[0][2]; }
+            if (t1 < loc_B) { s_tile[wid][t1][gid] = acc[0][1]; s_tile[wid][t1][gid + 8] = acc[0][3]; }
+            __syncwarp();
+            if (lane < loc_B) {
+                int s = lane;
+                float mn = s_min[wid][s];
+                int mp = s_min_pos[wid][s];
+                for (int r = 0; r < 16; ++r) {
+                    int gr = row0 + r;
+                    if (gr >= VOCAB_SIZE) break;
+                    float val = s_tile[wid][s][r];
+                    if (val > mn) {
+                        s_v[wid][s][mp] = val;
+                        s_i[wid][s][mp] = gr;
+                        float nm = s_v[wid][s][0]; int nmi = 0;
+                        #pragma unroll
+                        for (int k = 1; k < 32; ++k) {
+                            if (s_v[wid][s][k] < nm) { nm = s_v[wid][s][k]; nmi = k; }
+                        }
+                        mn = nm; mp = nmi;
+                    }
+                }
+                s_min[wid][s] = mn;
+                s_min_pos[wid][s] = mp;
+            }
+            __syncwarp();
+        }
+    }
+
+    __syncthreads();
+    for (int s = wid; s < loc_B; s += 4) {
+        float mv[4]; int mi[4];
+        float bv = -1e30f; int bi = 0; int bw = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            mv[w] = s_v[w][s][lane];
+            mi[w] = s_i[w][s][lane];
+            if (w == 0 || mv[w] > bv || (mv[w] == bv && mi[w] < bi)) { bv = mv[w]; bi = mi[w]; bw = w; }
+        }
+        size_t dst_off = ((size_t)(b_off + s) * gridDim.x + blockIdx.x) * 32;
+        for (int ok = 0; ok < 32; ++ok) {
+            float wv = bv; int wi = bi; int wl = lane;
+            #pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+                int   oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+                int   ol = __shfl_xor_sync(0xFFFFFFFFu, wl, off);
+                if (ov > wv || (ov == wv && (oi < wi || (oi == wi && ol < wl)))) {
+                    wv = ov; wi = oi; wl = ol;
+                }
+            }
+            if (lane == wl) {
+                part_vals[dst_off + ok] = wv;
+                part_ids[dst_off + ok]  = wi;
+                mv[bw] = -1e30f; mi[bw] = 0;
+                bv = mv[0]; bi = mi[0]; bw = 0;
+                #pragma unroll
+                for (int w = 1; w < 4; ++w) {
+                    if (mv[w] > bv || (mv[w] == bv && mi[w] < bi)) { bv = mv[w]; bi = mi[w]; bw = w; }
+                }
+            }
+        }
+    }
+}
+
 // Coalesced Packed DFlash2 Top-16 LM-Head (Q4_0 -> 0.38 ms full 248K vocab!)
 template<int GTYPE>
 __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed(

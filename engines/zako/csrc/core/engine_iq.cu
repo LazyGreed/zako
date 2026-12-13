@@ -536,7 +536,9 @@ struct Qwen4IQEngine {
     __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
     __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
     __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
-    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; };
+    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[128 * 32]; int32_t lm_top32_i[128 * 32]; };
+    float*   d_lm_top32_v = nullptr;
+    int*     d_lm_top32_i = nullptr;
     PinnedStepIO* h_io = nullptr;
     StepIn*  d_step_in  = nullptr;
     StepOut* d_step_out = nullptr;
@@ -738,11 +740,15 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_t1_ple_l0        = nullptr;
     cudaGraphExec_t graph_t1_ple_tail_dense  = nullptr;
     cudaGraphExec_t graph_t1_ple_tail_sparse = nullptr;
+    cudaGraphExec_t graph_t1_ple_tail_topk32_dense  = nullptr;
+    cudaGraphExec_t graph_t1_ple_tail_topk32_sparse = nullptr;
     static constexpr int TV_PLE_N = 5;
     static constexpr int TV_PLE_B[TV_PLE_N] = {4, 6, 8, 16, 32};
     cudaGraphExec_t graph_tv_ple_l0[TV_PLE_N]{};
     cudaGraphExec_t graph_tv_ple_tail_dense[TV_PLE_N]{};
     cudaGraphExec_t graph_tv_ple_tail_sparse[TV_PLE_N]{};
+    cudaGraphExec_t graph_tv_ple_tail_topk32_dense[TV_PLE_N]{};
+    cudaGraphExec_t graph_tv_ple_tail_topk32_sparse[TV_PLE_N]{};
     cudaGraphExec_t graph_t8_dense         = nullptr;
     cudaGraphExec_t graph_t8_sparse        = nullptr;
     cudaGraphExec_t graph_t16_dense        = nullptr;
@@ -2140,6 +2146,8 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaHostGetDevicePointer(&d_df_probs, h_io->df_probs, 0));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_df_q_ids, h_io->df_q_ids, 0));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_df_q_probs, h_io->df_q_probs, 0));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_lm_top32_v, h_io->lm_top32_v, 0));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_lm_top32_i, h_io->lm_top32_i, 0));
 
         vram_alloc(&d_hyper, (size_t)C * HC_DIM * sizeof(__nv_bfloat16), "d_hyper");
         vram_alloc(&d_normed, (size_t)C * HC_DIM * sizeof(__nv_bfloat16), "d_normed");
@@ -4103,7 +4111,7 @@ struct Qwen4IQEngine {
         g_mb_lru.push_back(B);
     }
 
-    void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool is_multi_slot = false, const __nv_bfloat16* precomp_embed = nullptr, const __nv_bfloat16* precomp_ple = nullptr, cudaEvent_t ev_h2d_done = nullptr, int layer_begin = 0, int layer_end = NUM_LAYERS) {
+    void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool is_multi_slot = false, const __nv_bfloat16* precomp_embed = nullptr, const __nv_bfloat16* precomp_ple = nullptr, cudaEvent_t ev_h2d_done = nullptr, int layer_begin = 0, int layer_end = NUM_LAYERS, bool lm_topk32 = false) {
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
@@ -4611,7 +4619,8 @@ struct Qwen4IQEngine {
         if (run_lm_head && layer_end == NUM_LAYERS) {
             int lm_B = (is_verify || is_multi_slot) ? B : 1;
             const __nv_bfloat16* norm_src = d_normed + (size_t)(B - lm_B) * HC_DIM;
-            launch_output_hc_and_lmhead(norm_src, lm_B);
+            if (lm_topk32 && w_lm_head.is_s8tc) launch_output_hc_and_lmhead_topk32(norm_src, lm_B);
+            else                                launch_output_hc_and_lmhead(norm_src, lm_B);
         }
         if (do_prof) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4653,6 +4662,8 @@ struct Qwen4IQEngine {
     // Defined right below in global scope (tiny 20-line kernel)
     void compute_output_hc_hidden(const __nv_bfloat16* norm_src, int lm_B, block_q8_1* out_q8);
     void launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, int lm_B);
+    void run_lmhead_topk32_from_q8(int lm_B);
+    void launch_output_hc_and_lmhead_topk32(const __nv_bfloat16* norm_src, int lm_B);
     void launch_acc_exp_hist(int layer, int B);
     void enable_expert_profiler() {
         if (!d_exp_hist) {
@@ -5340,8 +5351,10 @@ struct Qwen4IQEngine {
         auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
         clr(graph_t1_dense);         clr(graph_t1_sparse);
         clr(graph_t1_ple_l0);        clr(graph_t1_ple_tail_dense); clr(graph_t1_ple_tail_sparse);
+        clr(graph_t1_ple_tail_topk32_dense); clr(graph_t1_ple_tail_topk32_sparse);
         for (int k = 0; k < TV_PLE_N; ++k) {
             clr(graph_tv_ple_l0[k]); clr(graph_tv_ple_tail_dense[k]); clr(graph_tv_ple_tail_sparse[k]);
+            clr(graph_tv_ple_tail_topk32_dense[k]); clr(graph_tv_ple_tail_topk32_sparse[k]);
         }
         clr(graph_t8_dense);         clr(graph_t8_sparse);
         clr(graph_t16_dense);        clr(graph_t16_sparse);
@@ -5397,12 +5410,20 @@ struct Qwen4IQEngine {
             graph_t1_ple_l0          = cap([&]() { forward_target_body(1, false, false, d_pos, 0, false, false, nullptr, nullptr, nullptr, 0, 1); });
             graph_t1_ple_tail_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
             graph_t1_ple_tail_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
+            if (w_lm_head.is_s8tc) {
+                graph_t1_ple_tail_topk32_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+                graph_t1_ple_tail_topk32_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+            }
             for (int k = 0; k < TV_PLE_N; ++k) {
                 int tb = TV_PLE_B[k];
                 if (tb <= max_verify_T) {
                     graph_tv_ple_l0[k]          = cap([&, tb]() { forward_target_body(tb, true, false, d_pos, 0, false, false, nullptr, nullptr, nullptr, 0, 1); });
                     graph_tv_ple_tail_dense[k]  = cap([&, tb]() { forward_target_body(tb, true, false, d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
                     graph_tv_ple_tail_sparse[k] = cap([&, tb]() { forward_target_body(tb, true, true,  d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
+                    if (w_lm_head.is_s8tc) {
+                        graph_tv_ple_tail_topk32_dense[k]  = cap([&, tb]() { forward_target_body(tb, true, false, d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+                        graph_tv_ple_tail_topk32_sparse[k] = cap([&, tb]() { forward_target_body(tb, true, true,  d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+                    }
                 }
             }
         }
@@ -6191,6 +6212,158 @@ struct Qwen4IQEngine {
         return {(int64_t)cands[n - 1].id, false};
     }
 
+    // Fused GPU Top-32 distribution-preserving sampler & Leviathan et al. (2023) speculative rejection sampler.
+    // Operates directly on the 32 GPU-extracted candidates (1 KB pinned D2H instead of 8 MB + 2M-float CPU scan).
+    static std::pair<int64_t, bool> sample_from_topk(
+        const float* top_vals,
+        const int32_t* top_ids,
+        int k_in,
+        const std::unordered_map<int64_t, int>& gen_counts,
+        const std::unordered_set<int64_t>& recent_set,
+        const SamplingParams& sp,
+        std::mt19937_64& rng,
+        int64_t draft_tok = -1,
+        bool in_think = false,
+        const int64_t* draft_q_ids = nullptr,
+        const float* draft_q_probs = nullptr,
+        int draft_q_n = 0
+    ) {
+        const bool has_pres = (sp.presence_penalty != 0.0f);
+        const bool has_freq = (sp.frequency_penalty != 0.0f);
+        const bool has_rep  = (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f);
+        struct Cand { int id; float v; };
+        Cand cands[32];
+        int n_in = (k_in > 32) ? 32 : k_in;
+        for (int i = 0; i < n_in; ++i) {
+            int id = top_ids[i];
+            float v = top_vals[i];
+            if (has_pres || has_freq || has_rep) {
+                auto it = gen_counts.find((int64_t)id);
+                if (it != gen_counts.end() && it->second > 0) {
+                    if (has_pres) v -= sp.presence_penalty;
+                    if (has_freq) v -= sp.frequency_penalty * (float)it->second;
+                    if (has_rep)  v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                } else if (has_rep && recent_set.find((int64_t)id) != recent_set.end()) {
+                    v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                }
+            }
+            cands[i] = {id, v};
+        }
+        if (has_pres || has_freq || has_rep) {
+            std::sort(cands, cands + n_in, [](const Cand& a, const Cand& b) {
+                return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
+            });
+        }
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 0.0f) {
+            return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
+        }
+        int n = n_in;
+        if (sp.top_k > 0 && sp.top_k < n) n = sp.top_k;
+
+        const double inv_t = 1.0 / (double)eff_temp;
+        const double max_v = (double)cands[0].v;
+        double probs[32];
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double p = std::exp(((double)cands[i].v - max_v) * inv_t);
+            probs[i] = p;
+            sum += p;
+        }
+        if (sum <= 0.0) return {(int64_t)cands[0].id, (draft_tok >= 0 && (int64_t)cands[0].id == draft_tok)};
+        for (int i = 0; i < n; ++i) probs[i] /= sum;
+
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+            const double min_p_thresh = (double)sp.min_p * probs[0];
+            int keep = 1;
+            while (keep < n && probs[keep] >= min_p_thresh) ++keep;
+            if (keep < n) {
+                n = keep;
+                double new_sum = 0.0;
+                for (int i = 0; i < n; ++i) new_sum += probs[i];
+                if (new_sum > 0.0) {
+                    for (int i = 0; i < n; ++i) probs[i] /= new_sum;
+                }
+            }
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            int cut = n;
+            for (int i = 0; i < n; ++i) {
+                cum += probs[i];
+                if (cum >= (double)sp.top_p) { cut = i + 1; break; }
+            }
+            if (cut < 1) cut = 1;
+            n = cut;
+            double new_sum = 0.0;
+            for (int i = 0; i < n; ++i) new_sum += probs[i];
+            if (new_sum > 0.0) {
+                for (int i = 0; i < n; ++i) probs[i] /= new_sum;
+            }
+        }
+
+        std::uniform_real_distribution<double> udist(0.0, 1.0);
+        if (draft_tok >= 0) {
+            int draft_idx = -1;
+            double p_d = 0.0;
+            for (int i = 0; i < n; ++i) {
+                if ((int64_t)cands[i].id == draft_tok) {
+                    draft_idx = i;
+                    p_d = probs[i];
+                    break;
+                }
+            }
+            if (draft_q_ids != nullptr && draft_q_probs != nullptr && draft_q_n > 0) {
+                double q_d = 0.0;
+                for (int j = 0; j < draft_q_n; ++j) {
+                    if (draft_q_ids[j] == draft_tok) { q_d = (double)draft_q_probs[j]; break; }
+                }
+                double accept_p = (q_d > 1e-12) ? std::min(1.0, p_d / q_d) : 0.0;
+                if (accept_p >= 1.0 - 1e-12 || udist(rng) < accept_p) {
+                    return {draft_tok, true};
+                }
+                double rem_sum = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    double q_i = 0.0;
+                    int64_t cid = (int64_t)cands[i].id;
+                    for (int j = 0; j < draft_q_n; ++j) {
+                        if (draft_q_ids[j] == cid) { q_i = (double)draft_q_probs[j]; break; }
+                    }
+                    double diff = probs[i] - q_i;
+                    probs[i] = (diff > 0.0) ? diff : 0.0;
+                    rem_sum += probs[i];
+                }
+                if (rem_sum <= 1e-12) return {draft_tok, true};
+                for (int i = 0; i < n; ++i) probs[i] /= rem_sum;
+            } else {
+                if (p_d >= 1.0 - 1e-12 || udist(rng) < p_d) {
+                    return {draft_tok, true};
+                }
+                if (draft_idx >= 0) {
+                    probs[draft_idx] = 0.0;
+                    double rem_sum = 0.0;
+                    for (int i = 0; i < n; ++i) rem_sum += probs[i];
+                    if (rem_sum <= 1e-12) return {draft_tok, true};
+                    for (int i = 0; i < n; ++i) probs[i] /= rem_sum;
+                }
+            }
+        }
+        double u = udist(rng);
+        double acc = 0.0;
+        for (int i = 0; i < n; ++i) {
+            acc += probs[i];
+            if (u <= acc) return {(int64_t)cands[i].id, false};
+        }
+        return {(int64_t)cands[n - 1].id, false};
+    }
+
+    static bool can_use_gpu_top32(bool use_sample, bool lm_is_s8tc, const SamplingParams& sp) {
+        if (!use_sample || !lm_is_s8tc) return false;
+        if (sp.top_k > 0 && sp.top_k <= 32) return true;
+        if (sp.top_k == 0 && sp.top_p > 0.0f && sp.top_p <= 0.98f) return true;
+        return false;
+    }
+
     std::vector<int64_t> generate_nospec(
         const std::vector<int64_t>& prompt_ids, int max_new,
         const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
@@ -6199,13 +6372,14 @@ struct Qwen4IQEngine {
         const std::function<bool()>& check_cancel = nullptr
     ) {
         const bool use_sample = !sp.is_greedy();
+        const bool use_gpu_top32 = can_use_gpu_top32(use_sample, w_lm_head.is_s8tc, sp);
         bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
         std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
         std::unordered_map<int64_t, int> gen_counts;
         std::unordered_set<int64_t> recent_set;
         std::vector<float> h_full_logits;
         if (use_sample) {
-            h_full_logits.resize(VOCAB_SIZE);
+            if (!use_gpu_top32) h_full_logits.resize(VOCAB_SIZE);
             if (sp.repetition_penalty != 1.0f) {
                 size_t start = (prompt_ids.size() > 256) ? (prompt_ids.size() - 256) : 0;
                 for (size_t i = start; i < prompt_ids.size(); ++i) recent_set.insert(prompt_ids[i]);
@@ -6213,7 +6387,11 @@ struct Qwen4IQEngine {
         }
         double t0 = now_sec();
         int64_t tok = prefill(prompt_ids);
-        if (use_sample) {
+        if (use_gpu_top32) {
+            run_lmhead_topk32_from_q8(1);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            tok = sample_from_topk(h_io->lm_top32_v, h_io->lm_top32_i, 32, gen_counts, recent_set, sp, rng, -1, in_think).first;
+        } else if (use_sample) {
             compute_full_lm_logits(1, h_full_logits.data());
             tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
         }
@@ -6249,14 +6427,21 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaGraphLaunch(graph_t1_ple_l0, stream));
                 cpu_ple_compute_host(1, false);
                 cpu_ple_commit_h2d(1);
-                cudaGraphExec_t gt = (cur_pos >= 2051) ? graph_t1_ple_tail_sparse : graph_t1_ple_tail_dense;
+                cudaGraphExec_t gt = (use_gpu_top32 && graph_t1_ple_tail_topk32_dense)
+                    ? ((cur_pos >= 2051) ? graph_t1_ple_tail_topk32_sparse : graph_t1_ple_tail_topk32_dense)
+                    : ((cur_pos >= 2051) ? graph_t1_ple_tail_sparse        : graph_t1_ple_tail_dense);
                 CUDA_CHECK(cudaGraphLaunch(gt, stream));
-            } else if (ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
-                forward_target_body(1, false, (cur_pos >= 2051), d_pos, 0, true);
+            } else if (use_gpu_top32 || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
+                forward_target_body(1, false, (cur_pos >= 2051), d_pos, 0, true, false, nullptr, nullptr, nullptr, 0, NUM_LAYERS, use_gpu_top32);
             } else {
                 CUDA_CHECK(cudaGraphLaunch(g, stream));
             }
-            if (use_sample) {
+            if (use_gpu_top32) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                tok = sample_from_topk(h_io->lm_top32_v, h_io->lm_top32_i, 32, gen_counts, recent_set, sp, rng, -1, in_think).first;
+                gen_counts[tok]++;
+                recent_set.insert(tok);
+            } else if (use_sample) {
                 compute_full_lm_logits(1, h_full_logits.data());
                 tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
                 gen_counts[tok]++;
@@ -6321,6 +6506,7 @@ struct Qwen4IQEngine {
         const std::function<bool()>& check_cancel = nullptr
     ) {
         const bool use_sample = !sp.is_greedy();
+        const bool use_gpu_top32 = can_use_gpu_top32(use_sample, w_lm_head.is_s8tc, sp);
         bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
         std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
         std::unordered_map<int64_t, int> gen_counts;
@@ -6328,7 +6514,7 @@ struct Qwen4IQEngine {
         std::vector<float> h_full_logits;
         std::vector<int64_t> h_df_blk;
         if (use_sample) {
-            h_full_logits.resize((size_t)max_verify_T * VOCAB_SIZE);
+            if (!use_gpu_top32) h_full_logits.resize((size_t)max_verify_T * VOCAB_SIZE);
             h_df_blk.resize((size_t)max_verify_T);
             if (sp.repetition_penalty != 1.0f) {
                 size_t start = (prompt_ids.size() > 256) ? (prompt_ids.size() - 256) : 0;
@@ -6337,7 +6523,11 @@ struct Qwen4IQEngine {
         }
         double t0 = now_sec();
         int64_t anchor = prefill(prompt_ids);
-        if (use_sample) {
+        if (use_gpu_top32) {
+            run_lmhead_topk32_from_q8(1);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            anchor = sample_from_topk(h_io->lm_top32_v, h_io->lm_top32_i, 32, gen_counts, recent_set, sp, rng, -1, in_think).first;
+        } else if (use_sample) {
             compute_full_lm_logits(1, h_full_logits.data());
             anchor = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
         }
@@ -6576,10 +6766,12 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaGraphLaunch(graph_tv_ple_l0[tv_idx], stream));
                     cpu_ple_compute_host(T, false);
                     cpu_ple_commit_h2d(T);
-                    cudaGraphExec_t gt = sparse ? graph_tv_ple_tail_sparse[tv_idx] : graph_tv_ple_tail_dense[tv_idx];
+                    cudaGraphExec_t gt = (use_gpu_top32 && graph_tv_ple_tail_topk32_dense[tv_idx])
+                        ? (sparse ? graph_tv_ple_tail_topk32_sparse[tv_idx] : graph_tv_ple_tail_topk32_dense[tv_idx])
+                        : (sparse ? graph_tv_ple_tail_sparse[tv_idx]        : graph_tv_ple_tail_dense[tv_idx]);
                     CUDA_CHECK(cudaGraphLaunch(gt, stream));
-                } else if (ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
-                    forward_target_body(T, true, sparse, d_pos, 0, true);
+                } else if (use_gpu_top32 || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
+                    forward_target_body(T, true, sparse, d_pos, 0, true, false, nullptr, nullptr, nullptr, 0, NUM_LAYERS, use_gpu_top32);
                 } else {
                     cudaGraphExec_t g = nullptr;
                     if      (T > 128)  g = nullptr;
@@ -6590,7 +6782,23 @@ struct Qwen4IQEngine {
                     else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
                     CUDA_CHECK(cudaGraphLaunch(g, stream));
                 }
-                if (use_sample) {
+                if (use_gpu_top32) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    n_acc = 0;
+                    bool step_in_think = in_think;
+                    for (int k = 0; k < T; ++k) {
+                        int64_t next_draft = (k + 1 < T) ? draft_blk[k + 1] : -1;
+                        auto [tok, accepted] = sample_from_topk(
+                            h_io->lm_top32_v + (size_t)k * 32, h_io->lm_top32_i + (size_t)k * 32, 32,
+                            gen_counts, recent_set, sp, rng, next_draft, step_in_think);
+                        verify_ids[k] = tok;
+                        gen_counts[tok]++;
+                        recent_set.insert(tok);
+                        sp.update_think_state(step_in_think, tok);
+                        n_acc = k + 1;
+                        if (!accepted) break;
+                    }
+                } else if (use_sample) {
                     compute_full_lm_logits(T, h_full_logits.data());
                     n_acc = 0;
                     bool step_in_think = in_think;
@@ -6656,10 +6864,12 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaGraphLaunch(graph_tv_ple_l0[tv_idx], stream));
                         cpu_ple_compute_host(vt, false);
                         cpu_ple_commit_h2d(vt);
-                        cudaGraphExec_t gt = sparse ? graph_tv_ple_tail_sparse[tv_idx] : graph_tv_ple_tail_dense[tv_idx];
+                        cudaGraphExec_t gt = (use_gpu_top32 && graph_tv_ple_tail_topk32_dense[tv_idx])
+                            ? (sparse ? graph_tv_ple_tail_topk32_sparse[tv_idx] : graph_tv_ple_tail_topk32_dense[tv_idx])
+                            : (sparse ? graph_tv_ple_tail_sparse[tv_idx]        : graph_tv_ple_tail_dense[tv_idx]);
                         CUDA_CHECK(cudaGraphLaunch(gt, stream));
                     } else {
-                        forward_target_body(vt, true, sparse, d_pos, 0, true);
+                        forward_target_body(vt, true, sparse, d_pos, 0, true, false, nullptr, nullptr, nullptr, 0, NUM_LAYERS, use_gpu_top32);
                     }
                     if (!use_sample) {
                         k_df_pack_step_res<<<1, 32, 0, stream>>>(d_out_ids, d_df_block, d_step_out, vt);
@@ -6667,7 +6877,30 @@ struct Qwen4IQEngine {
                 } else {
                     CUDA_CHECK(cudaGraphLaunch(sparse ? graph_df_verify_sparse : graph_df_verify_dense, stream));
                 }
-                if (use_sample) {
+                if (use_gpu_top32) {
+                    CUDA_CHECK(cudaMemcpyAsync(h_df_blk.data(), d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    used_B = vt;
+                    used_vt = vt;
+                    n_acc = 0;
+                    bool step_in_think = in_think;
+                    for (int k = 0; k < vt; ++k) {
+                        int64_t next_draft = (k + 1 < vt) ? h_df_blk[k + 1] : -1;
+                        const bool has_q = df_stochastic && (next_draft >= 0) && (k < 7);
+                        auto [tok, accepted] = sample_from_topk(
+                            h_io->lm_top32_v + (size_t)k * 32, h_io->lm_top32_i + (size_t)k * 32, 32,
+                            gen_counts, recent_set, sp, rng, next_draft, step_in_think,
+                            has_q ? (h_io->df_q_ids + k * 16) : nullptr,
+                            has_q ? (h_io->df_q_probs + k * 16) : nullptr,
+                            has_q ? 16 : 0);
+                        verify_ids[k] = tok;
+                        gen_counts[tok]++;
+                        recent_set.insert(tok);
+                        sp.update_think_state(step_in_think, tok);
+                        n_acc = k + 1;
+                        if (!accepted) break;
+                    }
+                } else if (use_sample) {
                     CUDA_CHECK(cudaMemcpyAsync(h_df_blk.data(), d_df_block,  (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     compute_full_lm_logits(vt, h_full_logits.data());
                     used_B = vt;
@@ -6711,13 +6944,22 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaGraphLaunch(graph_t1_ple_l0, stream));
                     cpu_ple_compute_host(1, false);
                     cpu_ple_commit_h2d(1);
-                    cudaGraphExec_t gt = (cur_pos >= 2051) ? graph_t1_ple_tail_sparse : graph_t1_ple_tail_dense;
+                    cudaGraphExec_t gt = (use_gpu_top32 && graph_t1_ple_tail_topk32_dense)
+                        ? ((cur_pos >= 2051) ? graph_t1_ple_tail_topk32_sparse : graph_t1_ple_tail_topk32_dense)
+                        : ((cur_pos >= 2051) ? graph_t1_ple_tail_sparse        : graph_t1_ple_tail_dense);
                     CUDA_CHECK(cudaGraphLaunch(gt, stream));
                     already_committed = true;
                 } else {
-                    forward_target_body(1, true, sparse, d_pos, 0, true);
+                    forward_target_body(1, true, sparse, d_pos, 0, true, false, nullptr, nullptr, nullptr, 0, NUM_LAYERS, use_gpu_top32);
                 }
-                if (use_sample) {
+                if (use_gpu_top32) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    auto [tok, _acc] = sample_from_topk(
+                        h_io->lm_top32_v, h_io->lm_top32_i, 32, gen_counts, recent_set, sp, rng, -1, in_think);
+                    verify_ids[0] = tok;
+                    gen_counts[tok]++;
+                    recent_set.insert(tok);
+                } else if (use_sample) {
                     compute_full_lm_logits(1, h_full_logits.data());
                     auto [tok, _acc] = sample_from_full_logits(
                         h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think);
@@ -7124,6 +7366,30 @@ void Qwen4IQEngine::launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, i
         }
     }
     k_lm_head_argmax_stage2_iq<<<lm_B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_out_ids, lm_parts);
+}
+
+void Qwen4IQEngine::run_lmhead_topk32_from_q8(int lm_B) {
+    // SM-aligned lm_parts <= 192 (stage2 uses 32-bit used_mask, valid for lm_parts <= 256).
+    int lm_parts = 144;
+    if (gpu_sm_count > 0 && gpu_sm_count <= 192) {
+        int m = std::max(1, 192 / gpu_sm_count);
+        lm_parts = m * gpu_sm_count;
+    }
+    // Alias stage1 partial buffers onto dead d_phase_arena (0 extra VRAM!).
+    size_t max_parts = phase_arena_bytes / ((size_t)lm_B * 32 * (sizeof(float) + sizeof(int)));
+    if ((size_t)lm_parts > max_parts) lm_parts = std::max(1, (int)max_parts);
+    float* part_v = reinterpret_cast<float*>(d_phase_arena);
+    int*   part_i = reinterpret_cast<int*>(part_v + (size_t)lm_B * lm_parts * 32);
+    int gy = (lm_B + 7) / 8;
+    #define CALL_LMP_TOP32(GT) k_lmhead_packed_topk32_stage1<GT><<<dim3(lm_parts, gy), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, part_v, part_i, lm_B)
+    DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_LMP_TOP32);
+    #undef CALL_LMP_TOP32
+    k_lmhead_topk32_stage2_iq<<<lm_B, 256, 0, stream>>>(part_v, part_i, d_lm_top32_v, d_lm_top32_i, lm_parts);
+}
+
+void Qwen4IQEngine::launch_output_hc_and_lmhead_topk32(const __nv_bfloat16* norm_src, int lm_B) {
+    compute_output_hc_hidden(norm_src, lm_B, d_q8_2048);
+    run_lmhead_topk32_from_q8(lm_B);
 }
 
 // ============================================================================
