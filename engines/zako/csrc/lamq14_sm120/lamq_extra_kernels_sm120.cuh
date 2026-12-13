@@ -394,17 +394,22 @@ __global__ void dequant_nvfp4r_to_bf16_kernel(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ bscales,
     const float* __restrict__ outer, __nv_bfloat16* __restrict__ out, int M, int N
 ) {
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int n2 = N >> 1;
-    if (idx >= (int64_t)M * n2) return;
-    int row = (int)(idx / n2);
-    int col2 = (int)(idx % n2);
-    int blk = col2 >> 3; // col / 16
-    float sc = decode_e4m3fn(bscales[(int64_t)row * (N >> 4) + blk]) * outer[0];
-    uint8_t b = codes[idx];
-    __nv_bfloat16* o = out + (int64_t)row * N + (col2 << 1);
-    o[0] = __float2bfloat16(decode_e2m1(b & 15u) * sc);
-    o[1] = __float2bfloat16(decode_e2m1(b >> 4) * sc);
+    // Wave 16C: Vectorized 8-element uint4 packed BF16 stores (eliminates 64-bit div/mod)
+    // Grid: ((M * (N >> 3) + 255) / 256), Block: 256
+    int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int n8 = N >> 3;
+    if (g >= (int64_t)M * n8) return;
+    int row = (int)(g / n8);
+    int col8 = (int)(g - (int64_t)row * n8);
+    int blk = col8 >> 1; // 8 elems = half of 16-elem block
+    float sc = decode_e4m3fn(__ldg(&bscales[(int64_t)row * (N >> 4) + blk])) * __ldg(&outer[0]);
+    uint32_t w = __ldg(&reinterpret_cast<const uint32_t*>(codes)[g]);
+    uint4 out4;
+    out4.x = pack_bf16x2(decode_e2m1(w & 15u) * sc,         decode_e2m1((w >> 4) & 15u) * sc);
+    out4.y = pack_bf16x2(decode_e2m1((w >> 8) & 15u) * sc,  decode_e2m1((w >> 12) & 15u) * sc);
+    out4.z = pack_bf16x2(decode_e2m1((w >> 16) & 15u) * sc, decode_e2m1((w >> 20) & 15u) * sc);
+    out4.w = pack_bf16x2(decode_e2m1((w >> 24) & 15u) * sc, decode_e2m1((w >> 28) & 15u) * sc);
+    reinterpret_cast<uint4*>(out)[g] = out4;
 }
 
 // Cast fp32 <-> bf16 helper

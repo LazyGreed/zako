@@ -1300,7 +1300,7 @@ public:
                 dequant_rtr_to_bf16_kernel<4><<<(lin.M + 31) / 32, 256, 0, dq_st>>>((const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, d_w_dequant, lin.M, lin.N);
                 break;
             case FMT_NVFP4R:
-                dequant_nvfp4r_to_bf16_kernel<<<((mn >> 1) + 255) / 256, 256, 0, dq_st>>>((const uint8_t*)lin.d_codes, lin.d_bscales, lin.d_outer, d_w_dequant, lin.M, lin.N);
+                dequant_nvfp4r_to_bf16_kernel<<<((mn >> 3) + 255) / 256, 256, 0, dq_st>>>((const uint8_t*)lin.d_codes, lin.d_bscales, lin.d_outer, d_w_dequant, lin.M, lin.N);
                 break;
             default: break;
         }
@@ -1412,6 +1412,9 @@ public:
         if (hc.up_q.fmt == FMT_LM8) {
             lamq_lm8_gemv_n256_rht_mix_kernel<<<H / 16, 256, 0, stream>>>(
                 d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_scales, hc.up_q.d_lut, d_h_norm, mixed_out);
+        } else if (hc.up_q.fmt == FMT_LM5) {
+            lamq_lm5_gemv_n256_rht_mix_kernel<<<H / 16, 256, 0, stream>>>(
+                d_mix_w, hc.up_q.d_s_in, (const uint32_t*)hc.up_q.d_codes, hc.up_q.d_scales, hc.up_q.d_lut, d_h_norm, mixed_out);
         } else {
             lamq_nvfp4r_gemv_n256_rht_mix_kernel<<<H / 16, 256, 0, stream>>>(
                 d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_bscales, hc.up_q.d_outer, d_h_norm, mixed_out);
@@ -1433,6 +1436,9 @@ public:
         if (hc.up_q.fmt == FMT_LM8) {
             lamq_lm8_gemm_n256_rht_mix_batched_kernel<MAX_T><<<H / 16, 256, 0, stream>>>(
                 d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_scales, hc.up_q.d_lut, d_h_norm, mixed_out, T);
+        } else if (hc.up_q.fmt == FMT_LM5) {
+            lamq_lm5_gemm_n256_rht_mix_batched_kernel<MAX_T><<<H / 16, 256, 0, stream>>>(
+                d_mix_w, hc.up_q.d_s_in, (const uint32_t*)hc.up_q.d_codes, hc.up_q.d_scales, hc.up_q.d_lut, d_h_norm, mixed_out, T);
         } else {
             lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel<MAX_T><<<H / 16, 256, 0, stream>>>(
                 d_mix_w, hc.up_q.d_s_in, (const uint8_t*)hc.up_q.d_codes, hc.up_q.d_bscales, hc.up_q.d_outer, d_h_norm, mixed_out, T);
@@ -1441,7 +1447,7 @@ public:
 
     void run_hc(const GatedResidualGPU& hc, const __nv_bfloat16* h_in_4, __nv_bfloat16* mixed_out, __nv_bfloat16* inj_out, int T) {
         if (T == 1 && !hc.is_bf16_weights && (hc.down_q.fmt == FMT_LM8 || hc.down_q.fmt == FMT_LM5) &&
-            (hc.up_q.fmt == FMT_LM8 || hc.up_q.fmt == FMT_NVFP4R)) {
+            (hc.up_q.fmt == FMT_LM8 || hc.up_q.fmt == FMT_LM5 || hc.up_q.fmt == FMT_NVFP4R)) {
             // 1. Fused RMSNorm(4x2048) + FWHT(8192) (512 threads, 1-pass reg-cached, bit-exact) -> d_h_norm + d_f32_a
             qwen4_hc_rmsnorm_fwht8192_sm120_kernel<<<1, 512, 0, stream>>>(
                 h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
@@ -1450,7 +1456,7 @@ public:
         }
         // Wave M3 Opt 3 + Wave 16B: Fused 3-kernel batched HC for T=2..16 (<8> for T<=8, <16> for 9<=T<=16)!
         if (T >= 2 && T <= 16 && !hc.is_bf16_weights && (hc.down_q.fmt == FMT_LM8 || hc.down_q.fmt == FMT_LM5) &&
-            (hc.up_q.fmt == FMT_LM8 || hc.up_q.fmt == FMT_NVFP4R)) {
+            (hc.up_q.fmt == FMT_LM8 || hc.up_q.fmt == FMT_LM5 || hc.up_q.fmt == FMT_NVFP4R)) {
             qwen4_hc_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
                 h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
             if (T <= 8) run_hc_tail_batched<8>(hc, mixed_out, inj_out, T);
@@ -1461,13 +1467,13 @@ public:
         // 1-pass RMSNorm + FWHT8192 -> d_h_norm + d_bf16_a, plus direct-BF16 up_q!
         if (T > 8 && !hc.is_bf16_weights && hc.down_q.fmt != FMT_NVFP4R) {
             qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel<<<T, 512, 0, stream>>>(
-                h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_bf16_a, EPS);
+                h_in_4, hc.d_hc_norm, hc.down_q.d_s_in, d_h_norm, d_bf16_a, EPS,
+                inj_out ? hc.d_block_inject : nullptr, inj_out);
             run_dense_tc<float>(hc.down_q, d_h_norm, d_f32_b, T, true);
             qwen4_silu_div_sm120_kernel<<<(T * 256 + 255) / 256, 256, 0, stream>>>(d_f32_b, d_mix_w, T * 256, 0.25f);
             run_dense_tc<float>(hc.up_q, d_mix_w, d_f32_b, T, false);
-            run_bf16_linear(hc.d_block_inject, d_h_norm, d_inj_raw, C, CH, T);
             dim3 g((H + 255) / 256, T);
-            qwen4_hc_mix_inj_sm120_kernel<float><<<g, 256, 0, stream>>>(d_h_norm, d_f32_b, d_inj_raw, mixed_out, inj_out, T, C, H);
+            qwen4_hc_mix_inj_sm120_kernel<float><<<g, 256, 0, stream>>>(d_h_norm, d_f32_b, nullptr, mixed_out, nullptr, T, C, H);
             return;
         }
         // Generic / T=2..8 / final_mixer path
@@ -2066,13 +2072,13 @@ public:
             // 4+5. Fused Attention HC Combine + MLP Hyper-Connection (saves 40 launches + 40x16KB d_h reads!)
             if (T == 1 && !L.mlp_hc.is_bf16_weights &&
                 (L.mlp_hc.down_q.fmt == FMT_LM8 || L.mlp_hc.down_q.fmt == FMT_LM5) &&
-                (L.mlp_hc.up_q.fmt == FMT_LM8 || L.mlp_hc.up_q.fmt == FMT_NVFP4R) && !debug_norms) {
+                (L.mlp_hc.up_q.fmt == FMT_LM8 || L.mlp_hc.up_q.fmt == FMT_LM5 || L.mlp_hc.up_q.fmt == FMT_NVFP4R) && !debug_norms) {
                 qwen4_hc_combine_rmsnorm_fwht8192_sm120_kernel<<<1, 512, 0, stream>>>(
                     d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
                 run_hc_tail_t1(L.mlp_hc, d_h_in, d_inj);
             } else if (T >= 2 && T <= 16 && !L.mlp_hc.is_bf16_weights &&
                 (L.mlp_hc.down_q.fmt == FMT_LM8 || L.mlp_hc.down_q.fmt == FMT_LM5) &&
-                (L.mlp_hc.up_q.fmt == FMT_LM8 || L.mlp_hc.up_q.fmt == FMT_NVFP4R) && !debug_norms) {
+                (L.mlp_hc.up_q.fmt == FMT_LM8 || L.mlp_hc.up_q.fmt == FMT_LM5 || L.mlp_hc.up_q.fmt == FMT_NVFP4R) && !debug_norms) {
                 ps_cur = prof_begin(PC_HC);
                 qwen4_hc_combine_rmsnorm_fwht8192_f32_batched_sm120_kernel<<<T, 512, 0, stream>>>(
                     d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_f32_a, EPS);
@@ -2082,13 +2088,13 @@ public:
             } else if (T > 8 && !L.mlp_hc.is_bf16_weights && L.mlp_hc.down_q.fmt != FMT_NVFP4R && !debug_norms) {
                 ps_cur = prof_begin(PC_HC);
                 qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel<<<T, 512, 0, stream>>>(
-                    d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_bf16_a, EPS);
+                    d_h, d_sub_out, d_inj, L.mlp_hc.d_hc_norm, L.mlp_hc.down_q.d_s_in, d_h_norm, d_bf16_a, EPS,
+                    L.mlp_hc.d_block_inject, d_inj);
                 run_dense_tc<float>(L.mlp_hc.down_q, d_h_norm, d_f32_b, T, true);
                 qwen4_silu_div_sm120_kernel<<<(T * 256 + 255) / 256, 256, 0, stream>>>(d_f32_b, d_mix_w, T * 256, 0.25f);
                 run_dense_tc<float>(L.mlp_hc.up_q, d_mix_w, d_f32_b, T, false);
-                run_bf16_linear(L.mlp_hc.d_block_inject, d_h_norm, d_inj_raw, C, CH, T);
                 dim3 g((H + 255) / 256, T);
-                qwen4_hc_mix_inj_sm120_kernel<float><<<g, 256, 0, stream>>>(d_h_norm, d_f32_b, d_inj_raw, d_h_in, d_inj, T, C, H);
+                qwen4_hc_mix_inj_sm120_kernel<float><<<g, 256, 0, stream>>>(d_h_norm, d_f32_b, nullptr, d_h_in, nullptr, T, C, H);
                 prof_end(ps_cur);
             } else {
                 ps_cur = prof_begin(PC_HC);
@@ -2138,7 +2144,7 @@ public:
                 if (li + 1 < 40 && !layers[li + 1].has_ple && !debug_norms &&
                     !layers[li + 1].attn_hc.is_bf16_weights &&
                     (layers[li + 1].attn_hc.down_q.fmt == FMT_LM8 || layers[li + 1].attn_hc.down_q.fmt == FMT_LM5) &&
-                    (layers[li + 1].attn_hc.up_q.fmt == FMT_LM8 || layers[li + 1].attn_hc.up_q.fmt == FMT_NVFP4R)) {
+                    (layers[li + 1].attn_hc.up_q.fmt == FMT_LM8 || layers[li + 1].attn_hc.up_q.fmt == FMT_LM5 || layers[li + 1].attn_hc.up_q.fmt == FMT_NVFP4R)) {
                     const GatedResidualGPU& next_hc = layers[li + 1].attn_hc;
                     qwen4_moe_reduce_hc_combine_rmsnorm_fwht8192_sm120_kernel<<<1, 512, 0, stream>>>(
                         d_moe_dn_rot, d_topk_w, d_f32_c, d_sh_gate,

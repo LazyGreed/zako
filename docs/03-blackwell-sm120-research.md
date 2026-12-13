@@ -117,3 +117,30 @@ For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`L
 
 ### Empirical Negative Finding (Rejected in Wave 16B)
 - **Chunkwise-64 Parallel WY GDN Prefill (`qwen4_gdn_wy_prep_sm120_kernel` + `qwen4_gdn_wy_state_sm120_kernel`):** Regressed 1K prefill by `-7.27%` (`614.24 -> 569.58 tok/s`), flat at 4K (`-0.10%`, `942.51 -> 941.61 tok/s`), regressed 16K `+DFlash2` by `-5.08%` (`1,695.25 -> 1,609.19 tok/s`), and gained only `+1.15%` at 16K no-DFlash2 (`2,718.43 -> 2,749.81 tok/s`) due to `5 MiB` per 64-token chunk (`80–320 MiB`) of FP32 scratch traffic through global VRAM vs `0` global scratch traffic in register-resident `qwen4_gdn_recurrence_reg_prefill_sm120_kernel`. Dispatch reverted in `zako_lamq.cu` (unused helper kernels remain inert in `qwen4_ops_sm120.cuh`).
+
+---
+
+## Wave 16C: `FMT_LM5` Fused HC-Tail, Prefill `block_inject` Fusion, & Vectorized `NVFP4R` Dequant (`sm_120a`)
+
+### Shipped `0-DIFF` Optimizations (All `STACK:0 LOCAL:0`, 0 Spills Across Entire Binary)
+- **Fused `FMT_LM5` `up_q` RHT + GEMV/GEMM + HC Mix (`lamq_fast_dense_sm120.cuh`, `zako_lamq.cu`):** Added `lamq_lm5_gemv_n256_rht_mix_kernel` (`40` regs, `T=1`) and `lamq_lm5_gemm_n256_rht_mix_batched_kernel<8/16>` (`44` regs, `T=2..16`), unlocking the `16/80` HC layers (`14` `attn_hc` + `2` `mlp_hc`) that use `FMT_LM5` `up_q` for fused `T=1` decode, `T=2..16` verify, and `T=1` MoE-to-next-layer-HC fusion (`-4.7%` `T=8` verify HC latency: `5.07 -> 4.83 ms`).
+- **Fused `block_inject` in `T > 8` HC Prefill (`lamq_fast_dense_sm120.cuh`, `zako_lamq.cu`):** Fused `block_inject` (`[4, 8192]`) dot-product + sigmoid directly into `qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel` and `qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel` (`40` regs, `0` spills), eliminating `80` cuBLAS `run_bf16_linear` launches and `d_h_norm` re-reads per prefill chunk.
+- **Vectorized 8-Element `uint4` `NVFP4R` Dequant (`lamq_extra_kernels_sm120.cuh`, `zako_lamq.cu`):** Upgraded `dequant_nvfp4r_to_bf16_kernel` (`26` regs, `0` spills) from 2-element scalar stores to 8-element `uint4` packed BF16 stores (4x fewer threads & global store transactions).
+
+### Verified Same-Session A/B vs Wave 16B (`bc91ddb`, `OMP_NUM_THREADS=12`, `--vram-target-mib 11000`)
+- **`make -C engines/zako test-gpu`:** **4/4 PASS** (`0-DIFF` rollback across PLE/GDN/KV/QSA + `0/18` T=1 token diffs, `0-diff` hybrid/lookup/nospec parity).
+- **Hard Caps Verified:** Peak VRAM **`11,064.4 MiB`** (`<= 11,412 MiB`, `0.0 MiB` delta vs `bc91ddb`), Peak Host RAM RSS **`6,531.0 MiB`** coding / **`6,819.8 MiB`** (`6.66 GiB`) 16K prefill (`<= 10,000 MiB`), CPU threads **`12`** (`<= 12`).
+
+| Metric | Wave 16B (`bc91ddb`) | Wave 16C | Delta |
+| :--- | ---: | ---: | :---: |
+| Prefill 1K (`+DFlash2`, `max-seq 16384`) | 672.87 tok/s | **678.89 tok/s** | **+0.89%** |
+| Prefill 4K (`+DFlash2`, `max-seq 16384`) | 1,030.37 tok/s | 1,023.69 tok/s | -0.65% |
+| Prefill 16K (`+DFlash2`, `max-seq 20480`) | 1,738.08 tok/s | **1,768.84 tok/s** | **+1.77%** |
+| Prefill 16K (no DFlash2, `T=4096`) | 2,865.87 tok/s | **2,941.89 tok/s** | **+2.65%** |
+| Decode `NOSPEC` (4-task coding mean, 4/4 pass) | 82.84 tok/s | **84.20 tok/s** | **+1.64%** |
+| Decode `HYBRID` (4-task coding mean, 4/4 pass) | 156.31 tok/s | **158.26 tok/s** | **+1.25%** |
+
+### Empirical Negative Findings (Rejected in Wave 16C)
+- **`cublasGemmGroupedBatchedEx` for MoE Prefill GU/DN:** Returned `CUBLAS_STATUS_NOT_SUPPORTED` (`15`) for `BF16 x BF16 -> FP32` (`CUDA_R_32F` output; cuBLAS only supports `CUDA_R_16BF` output for grouped batched BF16 GEMM). Removed cleanly to preserve `0-DIFF` FP32 accumulation.
+- **64-Row/Block `dequant_rtr_expert_bf16_batch_dn512_kernel`:** Reduced SM block parallelism (`32` vs `64` blocks/expert) with `20.7 KB` smem and regressed `T=4096` MoE DN by `+1.2%` (`198.41 -> 200.87 ms`); reverted to `dequant_rtr_expert_bf16_batch_kernel<I_MOE>`.
+- **`__launch_bounds__(256, 4)` + `need_hi` Branch on `lamq_moe_ptr_rtr_grouped_dn512_sm120_kernel` & `lamq_moe_ptr_rtr_tf32_sm120_kernel`:** Regressed `T=16` verify DN (`5.74–5.89 -> 5.99–6.03 ms`) and `HYBRID` coding throughput (`174.4 -> 170.55 tok/s` at 12,280 MiB); reverted cleanly.

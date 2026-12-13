@@ -694,21 +694,25 @@ __global__ void lamq_lm5_gemv_n2048_fast_kernel(
 __global__ void qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
     __nv_bfloat16* __restrict__ h_inout,        // [T, 8192] (IN-PLACE updated!)
     const __nv_bfloat16* __restrict__ sub_out,  // [T, 2048]
-    const __nv_bfloat16* __restrict__ inj,      // [T, 4]
+    const __nv_bfloat16* inj,                   // [T, 4] (may alias inj_out)
     const __nv_bfloat16* __restrict__ norm_w,   // [4 * 2048]
     const int8_t* __restrict__ s_in,            // [8192]
     __nv_bfloat16* __restrict__ h_norm_out,     // [T, 8192]
     __nv_bfloat16* __restrict__ x_rot_bf16,     // [T, 8192]
-    float eps
+    float eps,
+    const __nv_bfloat16* __restrict__ block_inject = nullptr, // [4, 8192] optional fused inject
+    __nv_bfloat16* inj_out = nullptr                          // [T, 4] optional fused inject out (may alias inj)
 ) {
     __shared__ float smem[8192];
     __shared__ float s_sq[4][4];
+    __shared__ float s_inj[4][16];
     int t = blockIdx.x;
     int tid = threadIdx.x;
     int c = tid >> 7;
     int lt = tid & 127;
     int lw = lt >> 5;
     int lane = tid & 31;
+    int warp = tid >> 5;
 
     int64_t base = (int64_t)t * 8192;
     float inj_c = __bfloat162float(inj[(int64_t)t * 4 + c]);
@@ -736,6 +740,8 @@ __global__ void qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
     const __nv_bfloat16* wc = norm_w + c * 2048;
     __nv_bfloat16* oc = h_norm_out + base + c * 2048;
     const int8_t* sc = s_in + c * 2048;
+    const bool do_inj = (block_inject != nullptr && inj_out != nullptr);
+    float ia0 = 0.0f, ia1 = 0.0f, ia2 = 0.0f, ia3 = 0.0f;
 
     #pragma unroll
     for (int k = 0; k < 16; ++k) {
@@ -743,7 +749,15 @@ __global__ void qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
         float v = hv[k] * rrms * (1.0f + __bfloat162float(wc[i]));
         __nv_bfloat16 vb = __float2bfloat16(v);
         oc[i] = vb;
-        float r = __bfloat162float(vb) * (float)sc[i];
+        float vbf = __bfloat162float(vb);
+        if (do_inj) {
+            int col = c * 2048 + i;
+            ia0 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[col])), ia0);
+            ia1 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[8192 + col])), ia1);
+            ia2 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[16384 + col])), ia2);
+            ia3 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[24576 + col])), ia3);
+        }
+        float r = vbf * (float)sc[i];
         #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
             float other = __shfl_xor_sync(0xffffffffu, r, d);
@@ -751,7 +765,29 @@ __global__ void qwen4_hc_combine_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
         }
         smem[c * 2048 + i] = r;
     }
+    if (do_inj) {
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            ia0 += __shfl_down_sync(0xffffffffu, ia0, s);
+            ia1 += __shfl_down_sync(0xffffffffu, ia1, s);
+            ia2 += __shfl_down_sync(0xffffffffu, ia2, s);
+            ia3 += __shfl_down_sync(0xffffffffu, ia3, s);
+        }
+        if (lane == 0) {
+            s_inj[0][warp] = ia0;
+            s_inj[1][warp] = ia1;
+            s_inj[2][warp] = ia2;
+            s_inj[3][warp] = ia3;
+        }
+    }
     __syncthreads();
+    if (do_inj && tid < 4) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) sum += s_inj[tid][w];
+        float ir = __bfloat162float(__float2bfloat16(sum));
+        inj_out[(int64_t)t * 4 + tid] = __float2bfloat16(2.0f / (1.0f + expf(-(ir * 0.25f))));
+    }
 
     #pragma unroll
     for (int stage = 5; stage < 13; ++stage) {
@@ -783,16 +819,20 @@ __global__ void qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
     const int8_t* __restrict__ s_in,            // [8192]
     __nv_bfloat16* __restrict__ h_norm_out,     // [T, 8192]
     __nv_bfloat16* __restrict__ x_rot_bf16,     // [T, 8192]
-    float eps
+    float eps,
+    const __nv_bfloat16* __restrict__ block_inject = nullptr, // [4, 8192] optional fused inject
+    __nv_bfloat16* __restrict__ inj_out = nullptr             // [T, 4] optional fused inject out
 ) {
     __shared__ float smem[8192];
     __shared__ float s_sq[4][4];
+    __shared__ float s_inj[4][16];
     int t = blockIdx.x;
     int tid = threadIdx.x;
     int c = tid >> 7;
     int lt = tid & 127;
     int lw = lt >> 5;
     int lane = tid & 31;
+    int warp = tid >> 5;
 
     int64_t base = (int64_t)t * 8192;
     float hv[16];
@@ -813,6 +853,8 @@ __global__ void qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
     const __nv_bfloat16* wc = norm_w + c * 2048;
     __nv_bfloat16* oc = h_norm_out + base + c * 2048;
     const int8_t* sc = s_in + c * 2048;
+    const bool do_inj = (block_inject != nullptr && inj_out != nullptr);
+    float ia0 = 0.0f, ia1 = 0.0f, ia2 = 0.0f, ia3 = 0.0f;
 
     #pragma unroll
     for (int k = 0; k < 16; ++k) {
@@ -820,7 +862,15 @@ __global__ void qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
         float v = hv[k] * rrms * (1.0f + __bfloat162float(wc[i]));
         __nv_bfloat16 vb = __float2bfloat16(v);
         oc[i] = vb;
-        float r = __bfloat162float(vb) * (float)sc[i];
+        float vbf = __bfloat162float(vb);
+        if (do_inj) {
+            int col = c * 2048 + i;
+            ia0 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[col])), ia0);
+            ia1 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[8192 + col])), ia1);
+            ia2 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[16384 + col])), ia2);
+            ia3 = fmaf(vbf, __bfloat162float(__ldg(&block_inject[24576 + col])), ia3);
+        }
+        float r = vbf * (float)sc[i];
         #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
             float other = __shfl_xor_sync(0xffffffffu, r, d);
@@ -828,7 +878,29 @@ __global__ void qwen4_hc_rmsnorm_fwht8192_bf16_batched_sm120_kernel(
         }
         smem[c * 2048 + i] = r;
     }
+    if (do_inj) {
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            ia0 += __shfl_down_sync(0xffffffffu, ia0, s);
+            ia1 += __shfl_down_sync(0xffffffffu, ia1, s);
+            ia2 += __shfl_down_sync(0xffffffffu, ia2, s);
+            ia3 += __shfl_down_sync(0xffffffffu, ia3, s);
+        }
+        if (lane == 0) {
+            s_inj[0][warp] = ia0;
+            s_inj[1][warp] = ia1;
+            s_inj[2][warp] = ia2;
+            s_inj[3][warp] = ia3;
+        }
+    }
     __syncthreads();
+    if (do_inj && tid < 4) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) sum += s_inj[tid][w];
+        float ir = __bfloat162float(__float2bfloat16(sum));
+        inj_out[(int64_t)t * 4 + tid] = __float2bfloat16(2.0f / (1.0f + expf(-(ir * 0.25f))));
+    }
 
     #pragma unroll
     for (int stage = 5; stage < 13; ++stage) {
@@ -1421,6 +1493,98 @@ __global__ void lamq_nvfp4r_gemv_n256_rht_mix_kernel(
     if (blk == 0) mixed_out[col] = __float2bfloat16(mix_acc * 0.25f);
 }
 
+// Wave 16C: Fused Inline FWHT(256) + LM5 up_q [4*2048, 256] + HC Mix -> mixed_out[2048]!
+// Unlocks 16/80 HC layers (14 attn_hc + 2 mlp_hc) that use FMT_LM5 up_q!
+__global__ void lamq_lm5_gemv_n256_rht_mix_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,   // [256]
+    const int8_t* __restrict__ s_in,            // [256]
+    const uint32_t* __restrict__ codes,         // [8192, 40]
+    const __half* __restrict__ scales,          // [8192]
+    const float* __restrict__ lut,              // [32]
+    const __nv_bfloat16* __restrict__ h_norm,   // [4 * 2048]
+    __nv_bfloat16* __restrict__ mixed_out       // [2048]
+) {
+    __shared__ float s_lut[32];
+    __shared__ float s_x[256];
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    if (tid < 32) s_lut[tid] = __ldg(&lut[tid]);
+    float v = __bfloat162float(x_bf16[tid]) * (float)s_in[tid];
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, d);
+        v = (lane & d) ? (other - v) : (v + other);
+    }
+    s_x[tid] = v;
+    __syncthreads();
+    for (int stage = 5; stage < 8; ++stage) {
+        if (tid < 128) {
+            int len = 1 << stage;
+            int mask = len - 1;
+            int blk = tid >> stage;
+            int off = tid & mask;
+            int i0 = (blk << (stage + 1)) | off;
+            int i1 = i0 + len;
+            float u = s_x[i0], w = s_x[i1];
+            s_x[i0] = u + w;
+            s_x[i1] = u - w;
+        }
+        __syncthreads();
+    }
+    s_x[tid] *= 0.0625f;
+    __syncthreads();
+
+    int hw = tid >> 4;              // 0..15
+    int lane16 = tid & 15;          // 0..15
+    int col = blockIdx.x * 16 + hw; // 0..2047
+    const float* xb = s_x + (lane16 << 4);
+    float x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+    float x4 = xb[4], x5 = xb[5], x6 = xb[6], x7 = xb[7];
+    float x8 = xb[8], x9 = xb[9], x10 = xb[10], x11 = xb[11];
+    float x12 = xb[12], x13 = xb[13], x14 = xb[14], x15 = xb[15];
+
+    // 16 consecutive 5-bit codes = 80 bits = 2.5 uint32 words!
+    int wi = (lane16 >> 1) * 5 + ((lane16 & 1) << 1);
+    uint32_t off = (lane16 & 1) ? 16u : 0u;
+    uint32_t off_hi = off + 8u;
+
+    float mix_acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        int row = c * 2048 + col;
+        const uint32_t* crow = codes + (int64_t)row * 40 + wi;
+        uint32_t w0 = __ldg(&crow[0]);
+        uint32_t w1 = __ldg(&crow[1]);
+        uint32_t w2 = __ldg(&crow[2]);
+        uint64_t a64 = (((uint64_t)w1 << 32) | (uint64_t)w0) >> off;
+        uint64_t b64 = (((uint64_t)w2 << 32) | (uint64_t)w1) >> off_hi;
+        float acc = s_lut[(uint32_t)(a64) & 31u] * x0;
+        acc = fmaf(s_lut[(uint32_t)(a64 >> 5) & 31u], x1, acc);
+        acc = fmaf(s_lut[(uint32_t)(a64 >> 10) & 31u], x2, acc);
+        acc = fmaf(s_lut[(uint32_t)(a64 >> 15) & 31u], x3, acc);
+        acc = fmaf(s_lut[(uint32_t)(a64 >> 20) & 31u], x4, acc);
+        acc = fmaf(s_lut[(uint32_t)(a64 >> 25) & 31u], x5, acc);
+        acc = fmaf(s_lut[(uint32_t)(a64 >> 30) & 31u], x6, acc);
+        acc = fmaf(s_lut[(uint32_t)(a64 >> 35) & 31u], x7, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64) & 31u], x8, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64 >> 5) & 31u], x9, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64 >> 10) & 31u], x10, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64 >> 15) & 31u], x11, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64 >> 20) & 31u], x12, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64 >> 25) & 31u], x13, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64 >> 30) & 31u], x14, acc);
+        acc = fmaf(s_lut[(uint32_t)(b64 >> 35) & 31u], x15, acc);
+        #pragma unroll
+        for (int s = 8; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s, 16);
+        if (lane16 == 0) {
+            float u = acc * __half2float(__ldg(&scales[row]));
+            float sig = 1.0f / (1.0f + expf(-u));
+            mix_acc = fmaf(sig, __bfloat162float(h_norm[row]), mix_acc);
+        }
+    }
+    if (lane16 == 0) mixed_out[col] = __float2bfloat16(mix_acc * 0.25f);
+}
+
 
 // ============================================================================
 // Wave M3 Opt 3 + Wave 16B: Fused 3-Kernel Batched HC for T=2..16 (MAX_T=8 or 16, Zero Extra VRAM!)
@@ -1956,6 +2120,107 @@ __global__ void lamq_nvfp4r_gemm_n256_rht_mix_batched_kernel(
         }
     }
     if (blk == 0) {
+        for (int t = 0; t < T; ++t)
+            mixed_out[(int64_t)t * 2048 + col] = __float2bfloat16(s_mix_acc[hw][t] * 0.25f);
+    }
+}
+
+// Wave 16C: Batched Fused Inline FWHT(256) + LM5 up_q [4*2048, 256] + HC Mix -> mixed_out[T, 2048]!
+template <int MAX_T>
+__global__ void lamq_lm5_gemm_n256_rht_mix_batched_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,   // [T, 256]
+    const int8_t* __restrict__ s_in,            // [256]
+    const uint32_t* __restrict__ codes,         // [8192, 40]
+    const __half* __restrict__ scales,          // [8192]
+    const float* __restrict__ lut,              // [32]
+    const __nv_bfloat16* __restrict__ h_norm,   // [T, 8192]
+    __nv_bfloat16* __restrict__ mixed_out,      // [T, 2048]
+    int T
+) {
+    __shared__ float s_lut[32];
+    __shared__ float s_x[MAX_T][256];
+    __shared__ float s_mix_acc[16][MAX_T];
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    if (tid < 32) s_lut[tid] = __ldg(&lut[tid]);
+    float si = (float)s_in[tid];
+    for (int t = 0; t < T; ++t) {
+        float v = __bfloat162float(x_bf16[(int64_t)t * 256 + tid]) * si;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, v, d);
+            v = (lane & d) ? (other - v) : (v + other);
+        }
+        s_x[t][tid] = v;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int stage = 5; stage < 8; ++stage) {
+        if (tid < 128) {
+            int len = 1 << stage;
+            int mask = len - 1;
+            int blk = tid >> stage;
+            int off = tid & mask;
+            int i0 = (blk << (stage + 1)) | off;
+            int i1 = i0 + len;
+            for (int t = 0; t < T; ++t) {
+                float u = s_x[t][i0], w = s_x[t][i1];
+                s_x[t][i0] = u + w;
+                s_x[t][i1] = u - w;
+            }
+        }
+        __syncthreads();
+    }
+    for (int t = 0; t < T; ++t) s_x[t][tid] *= 0.0625f;
+    __syncthreads();
+
+    int hw = tid >> 4;
+    int lane16 = tid & 15;
+    int col = blockIdx.x * 16 + hw;
+    int wi = (lane16 >> 1) * 5 + ((lane16 & 1) << 1);
+    uint32_t off = (lane16 & 1) ? 16u : 0u;
+    uint32_t off_hi = off + 8u;
+
+    if (lane16 == 0) {
+        for (int t = 0; t < T; ++t) s_mix_acc[hw][t] = 0.0f;
+    }
+
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        int row = c * 2048 + col;
+        const uint32_t* crow = codes + (int64_t)row * 40 + wi;
+        uint32_t u0 = __ldg(&crow[0]);
+        uint32_t u1 = __ldg(&crow[1]);
+        uint32_t u2 = __ldg(&crow[2]);
+        uint64_t a64 = (((uint64_t)u1 << 32) | (uint64_t)u0) >> off;
+        uint64_t b64 = (((uint64_t)u2 << 32) | (uint64_t)u1) >> off_hi;
+        float w0 = s_lut[(uint32_t)(a64) & 31u],       w1 = s_lut[(uint32_t)(a64 >> 5) & 31u];
+        float w2 = s_lut[(uint32_t)(a64 >> 10) & 31u], w3 = s_lut[(uint32_t)(a64 >> 15) & 31u];
+        float w4 = s_lut[(uint32_t)(a64 >> 20) & 31u], w5 = s_lut[(uint32_t)(a64 >> 25) & 31u];
+        float w6 = s_lut[(uint32_t)(a64 >> 30) & 31u], w7 = s_lut[(uint32_t)(a64 >> 35) & 31u];
+        float w8 = s_lut[(uint32_t)(b64) & 31u],       w9 = s_lut[(uint32_t)(b64 >> 5) & 31u];
+        float w10 = s_lut[(uint32_t)(b64 >> 10) & 31u], w11 = s_lut[(uint32_t)(b64 >> 15) & 31u];
+        float w12 = s_lut[(uint32_t)(b64 >> 20) & 31u], w13 = s_lut[(uint32_t)(b64 >> 25) & 31u];
+        float w14 = s_lut[(uint32_t)(b64 >> 30) & 31u], w15 = s_lut[(uint32_t)(b64 >> 35) & 31u];
+        float sc = (lane16 == 0) ? __half2float(__ldg(&scales[row])) : 0.0f;
+        for (int t = 0; t < T; ++t) {
+            const float4* xb4 = reinterpret_cast<const float4*>(&s_x[t][lane16 << 4]);
+            float4 x0 = xb4[0], x1 = xb4[1], x2 = xb4[2], x3 = xb4[3];
+            float acc = w0 * x0.x;
+            acc = fmaf(w1, x0.y, acc); acc = fmaf(w2, x0.z, acc); acc = fmaf(w3, x0.w, acc);
+            acc = fmaf(w4, x1.x, acc); acc = fmaf(w5, x1.y, acc); acc = fmaf(w6, x1.z, acc); acc = fmaf(w7, x1.w, acc);
+            acc = fmaf(w8, x2.x, acc); acc = fmaf(w9, x2.y, acc); acc = fmaf(w10, x2.z, acc); acc = fmaf(w11, x2.w, acc);
+            acc = fmaf(w12, x3.x, acc); acc = fmaf(w13, x3.y, acc); acc = fmaf(w14, x3.z, acc); acc = fmaf(w15, x3.w, acc);
+            #pragma unroll
+            for (int s = 8; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s, 16);
+            if (lane16 == 0) {
+                float u = acc * sc;
+                float sig = 1.0f / (1.0f + expf(-u));
+                s_mix_acc[hw][t] = fmaf(sig, __bfloat162float(h_norm[(int64_t)t * 8192 + row]), s_mix_acc[hw][t]);
+            }
+        }
+    }
+    if (lane16 == 0) {
         for (int t = 0; t < T; ++t)
             mixed_out[(int64_t)t * 2048 + col] = __float2bfloat16(s_mix_acc[hw][t] * 0.25f);
     }
