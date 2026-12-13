@@ -1,11 +1,28 @@
-# NVIDIA GB10 (`sm_121a` / DGX `gpu-node-1`) — `zako-core` Optimization & Live Verification
+# NVIDIA GB10 (`sm_121a` / DGX `gpu-node-1`) — `zako-core` Optimization & Live Verification (`v0.1.0`)
 
-Verified on DGX (`gpu-node-1`, `aarch64`, NVIDIA GB10 `sm_121`, 48 SMs, 121.69 GiB unified memory) under strict `ZAKO_PROFILE=gb10` hard caps (`<= 30,720 MiB` VRAM, `<= 30,720 MiB` RAM, `OMP_NUM_THREADS=8`, `256K` context `262,144`, `32K` max output `32,768`).
+Verified on DGX Spark (`gpu-node-1`, `aarch64`, NVIDIA GB10 `sm_121a`, 48 SMs, 121.69 GiB unified memory) under strict `ZAKO_PROFILE=gb10` hard caps (`<= 30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `256K` context `262,144`, `32K` max output `32,768`).
 
-## Hardware & Residency Profile
+## Current `v0.1.0` (`8864719`) Summary & CLI
+
+- **Memory**: **`10,240 / 10,240` (100%) VRAM experts** (`nospec`/`lookup`), peak `alloc_ledger` **`29,137.0 MiB`** (`nospec`/`lookup`) / **`29,873.1 MiB`** (`hybrid` + `models/DFlash2/dflash2_q4.q4iq` `403 MiB`), strictly `<= 30,720 MiB` (`30 GiB`) unified cap; `256K` (`262,144`) context, `32K` (`32,768`) max output.
+- **2K Prefill (`B=2044`)**: `nospec` **`4,149.8 tok/s`** cold PLE (`+17.6%`) / **`4,248.4 tok/s`** warm PLE (`+7.8%`), `lookup` **`3,935.3 tok/s`** (`+20.2%`), `hybrid` **`3,697.3 tok/s`** (`+21.4%`, `79.8` dec) via RoPE LUT (`4.5×`), fused `hc_up` BF16-TC + 4-stream mix (`1.85×`, `-5.12 GB`), vectorized GDN prefill, and zero-dep Linux `io_uring` QD=32 `O_DIRECT` PLE (`37.3×` faster NVMe reads).
+- **Decode**: `nospec` `53.6 tok/s`, `hybrid` `T=0` **`98.1–160.4 tok/s`** (`128/128 0-DIFF`), `hybrid` `T>0` (`1.0/0.95/20`) **`75.5–103.9 tok/s`**, `think_temp=1.0 -> 0.7` **`105.9 tok/s`** (`acc 3.948`).
+- **Long-Context NIAH**: 64K (`65,513` tok) **PASS** (`3,573.1 tok/s` pf, `91.0 tok/s` dec); 128K (`131,036` tok) **PASS** (`3,513.7 tok/s` pf, `76.3 tok/s` dec).
+- **CLI Example** *(always pass `--dflash models/DFlash2/dflash2_q4.q4iq` whenever using `--mode hybrid` or `--mode dflash`)*:
+
+```bash
+ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core \
+  --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq \
+  --dflash models/DFlash2/dflash2_q4.q4iq \
+  --kv int8 --max-seq 262144 --max-new 32768 --mode hybrid
+```
+
+---
+
+## Round 1 Baseline: Hardware & Residency Profile
 
 - **Model**: `models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq` (25 GiB) + auto-discovered PLE GGUF `Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf` (15 GiB, no `--ple-gguf` flag required).
-- **Expert Residency**: `9870 / 10240` experts (`96.4%` VRAM = `21.16 GiB`, UVA RAM = `0.79 GiB`, `nvme_exp=0/10240`).
+- **Round 1 Expert Residency** *(upgraded to `10,240/10,240` = 100% VRAM in Round 3 below)*: `9870 / 10240` experts (`96.4%` VRAM = `21.16 GiB`, UVA RAM = `0.79 GiB`, `nvme_exp=0/10240`).
 - **PLE & Embeddings**: PLE `Q5_1` table (`14.31 GiB`, 96 B/row) via on-demand `O_DIRECT` + `208.0 MiB` hot-row cache; `embed_tokens` (`0.95 GiB` BF16) via zero-copy UVA pinned RAM.
 - **Peak `alloc_ledger` (identical before & after)**:
   - VRAM: **27,411.4 / 30,720.0 MiB** (peak `27,411.4 MiB`, 383 allocs)

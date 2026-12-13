@@ -1,6 +1,6 @@
 # Blackwell `zako-lamq14` — P0/P1/P2 Baseline & Wave 10 Delta (`v0.1.0` Historical Baseline)
 
-Historical verification report for the P0/P1/P2 optimization milestone (`5127f8a` -> `37f31b0`) on RTX 5070 Ti 16 GB (`sm_120a`), plus its progression to the Wave 10 256K/32K snapshot (`b868f5b`, certified in [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json)).
+Historical verification report for the P0/P1/P2 optimization milestone (`5127f8a` -> `37f31b0`) on RTX 5070 Ti 16 GB (`sm_120a`), plus its progression to the Wave 10 256K/32K snapshot (`b868f5b`, certified in [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json)). For current `v0.1.0` (`8864719`) Wave 16–18 results, see [`03-blackwell-sm120-research.md`](03-blackwell-sm120-research.md) and [`04-benchmarks.md`](04-benchmarks.md).
 
 ## 1. Hardware & Provenance
 

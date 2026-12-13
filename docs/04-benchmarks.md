@@ -1,10 +1,24 @@
-# Benchmarks & Reproduction (`v0.1.0`)
+# Benchmarks & Reproduction (`v0.1.0` · `8864719`)
 
-All `v0.1.0` measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5,050 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
+All `v0.1.0` measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`gb10-30gb`: `<= 30,720 MiB` unified, `<= 8` threads; `rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5.69 GiB` / `<= 5,050 MiB` cert VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
 
-Source certificates:
-- [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `e48e95e`, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
-- [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `e48e95e`, `zako-core`, 6/6 gates PASS)
+Source certificates & live verification logs:
+- [`07-gb10-sm121a-dgx.md`](07-gb10-sm121a-dgx.md) — DGX Spark GB10 (`sm_121a`, `aarch64`, `8864719`, `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
+- [`03-blackwell-sm120-research.md`](03-blackwell-sm120-research.md), [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `8864719` Wave 18, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
+- [`02-ampere-sm86-research.md`](02-ampere-sm86-research.md), [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `8864719` / `930b98a`, `zako-core` + `DFlash2`, 6/6 gates PASS)
+
+## 0. Current `v0.1.0` (`8864719`) Cross-GPU Summary
+
+| Metric | DGX Spark GB10 (`sm_121a`, `Swift-Q5_K_M`) | RTX 5070 Ti 16 GB (`sm_120a`, `LAMQ-14.7GB` Wave 18) | RTX 3050 6 GB (`sm_86`, `Cyber-Q4_K_M`, `--kv int8`) |
+| :--- | :--- | :--- | :--- |
+| **Memory Peak / Cap** | `29,137.0` (`nospec`/`lookup`) / `29,873.1 MiB` (`hybrid`) `<= 30,720 MiB` (`10,240/10,240` 100% VRAM experts) | `11,082.4 / 11,412 MiB` VRAM (`+0.0 MiB` Wave 18) · `7,896.1 / 10,000 MiB` RSS | `4.60 GiB` ledger / `4.90 GiB` `nvidia-smi` (`<= 5.69 GiB`) · `159 MiB` DFlash2 VRAM |
+| **Prefill (No DFlash2)** | 2K (`B=2044`): **4,149.8** cold PLE (`+17.6%`) / **4,248.4** warm (`+7.8%`), `lookup` **3,935.3** (`+20.2%`) | 16K (`T=4096`): **3,056.8–3,084.5** diverse / **3,544.0** homo | 250K cert (`int4`): `582.95` · 24K NIAH (`int8`): `228` |
+| **Prefill (`+DFlash2`)** | 2K (`B=2044`): **3,697.3 tok/s** (`+21.4%`, `79.8` dec) | 1K **1,503.2** (`+103.0%`) · 4K **2,316.5** (`+67.8%`) · 16K **2,536.5** (`+17.2%`; **3,303.6** @ `ZAKO_PF_CHUNK=4096`) · 64K **1,884.3** cold (`34.2s`) / **409,453.9** cached (`0.157s`) | 24K NIAH (`int8`): `228 tok/s` |
+| **Decode `NOSPEC` (`T=0`)** | `53.6 tok/s` | `83.6 tok/s` | `23.8 tok/s` (`24.6–29.6` `lookup`) |
+| **Decode `HYBRID` (`T=0`)** | **98.1–160.4 tok/s** (`128/128 0-DIFF`) | **153.5–337.1 tok/s** (`0-DIFF`) | **40.5** `dflash` (`1.70×`) · **40.0** `hybrid` (`3.256×` acc, `128/128 0-DIFF`) |
+| **Decode `HYBRID` (`T>0`, `1.0/0.95/20`)** | **75.5–103.9 tok/s** · `think_temp=1.0 -> 0.7` **105.9 tok/s** (`acc 3.948`) | **81.9–234.5 tok/s** · `think_temp=1.0 -> 0.7` **79.4–83.3 tok/s** | **37.0 tok/s** (coherent) |
+| **Long-Context NIAH** | 64K PASS (`3,573.1` pf / `91.0` dec) · 128K PASS (`3,513.7` pf / `76.3` dec) | 64K PASS (`1,884.3` pf / `98.35` dec cold; `107.09` dec cached) · 250K cert PASS | 24K PASS (`228` pf / `29.9` dec, `4.89 GiB`) · 250K cert PASS |
+| **Gates & Parity** | `4/4` CPU tests · `128/128 0-DIFF` · `io_uring` QD=32 PLE (`37.3×`) | `STACK:0 LOCAL:0` · `4/4 test-gpu` · `0-DIFF` · 6/6 cert | `4/4` CPU tests · `128/128 0-DIFF` · 6/6 cert |
 
 ## 1. Measured Results: 9-Workload Matrix (`max_seq = 262,144`)
 
@@ -38,14 +52,14 @@ Units: decode `tok/s`. Both GPUs report `0` regressions vs `NOSPEC` and `all_tas
 
 ## 3. Parity & Speculative Distribution Equivalence
 
-Both tracks are tested at `temperature=0.9, top_p=0.95, top_k=40` (`48` independent draws, `max_new=8`, permutation `α=0.01`):
+Both tracks are tested at `temperature=0.9, top_p=0.95, top_k=40` (`48` independent draws, `max_new=8`, permutation `α=0.01`), alongside `T>0` exact Leviathan rejection sampling (`min(1, p/q)` + residual) at `1.0/0.95/20/0.0` and `think_temp=1.0 -> 0.7`:
 
-| Check | RTX 5070 Ti (`sm_120a`) | RTX 3050 (`sm_86`) |
-| :--- | :--- | :--- |
-| Greedy parity (`DFlash2` & `HYBRID` vs `NOSPEC`) | `0 / 32` diffs | `0 / 32` diffs |
-| Rollback self-test (GDN/PLE/KV/QSA) | `0` state diffs · `0 / 18` tok diffs | `0 / 32` tok diffs (`avg_accept=4.429`) |
-| `DFlash2` pooled permutation test (`336` steps) | `TVD=0.0774`, `p_tvd=0.9905`, `p_chi2=0.9465` | `TVD=0.0923`, `p_tvd=1.00`, `p_chi2=1.00` |
-| `HYBRID` pooled permutation test (`336` steps) | `TVD=0.0506`, `p_tvd=1.00`, `p_chi2=0.9855` | `TVD=0.0625`, `p_tvd=1.00`, `p_chi2=1.00` |
+| Check | RTX 5070 Ti (`sm_120a`) | RTX 3050 (`sm_86`) | DGX Spark (`sm_121a`) |
+| :--- | :--- | :--- | :--- |
+| Greedy parity (`DFlash2` & `HYBRID` vs `NOSPEC`) | `0 / 32` diffs (`256/256` Wave 18) | `128 / 128 0-DIFF` (`930b98a`) | `128 / 128 0-DIFF` |
+| Rollback self-test (GDN/PLE/KV/QSA) | `0` state diffs · `0 / 18` tok diffs | `0 / 32` tok diffs (`avg_accept=4.429`) | Verified (`4/4` CPU tests) |
+| `DFlash2` pooled permutation test (`336` steps) | `TVD=0.0774`, `p_tvd=0.9905`, `p_chi2=0.9465` | `TVD=0.0923`, `p_tvd=1.00`, `p_chi2=1.00` | Exact `T>0` rejection verified live |
+| `HYBRID` pooled permutation test (`336` steps) | `TVD=0.0506`, `p_tvd=1.00`, `p_chi2=0.9855` | `TVD=0.0625`, `p_tvd=1.00`, `p_chi2=1.00` | Exact `T>0` rejection verified live |
 
 ## 3.5. Wave 13B Live `v0.1.0` Certification Suite (`eval_v010_*.json`)
 
@@ -71,61 +85,75 @@ Both tracks are tested at `temperature=0.9, top_p=0.95, top_k=40` (`48` independ
 
 ## 5. Reproduction Commands
 
-### Build & CPU/Unit Tests
+### Build & CPU/Unit Tests (`100 passed` pytest + `4/4` C++ CPU tests)
 
 ```bash
 export PATH="/usr/lib/wsl/lib:/usr/local/cuda/bin:$PATH"   # WSL2 only
 make -C engines/zako -j$(nproc)
 make -C engines/zako test
-python3 -m unittest discover -s tests -p "test_*.py"
+.venv/bin/python -m pytest -q tests/test_model_registry.py tests/test_serve_zako.py \
+  tests/test_build_manifest.py tests/test_release_gate.py tests/test_spec_distribution.py
 ```
 
-### Blackwell `sm_120a` (`zako-lamq14` + M4 `v3`)
+### DGX Spark `sm_121a` (`zako-core` + `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
+
+```bash
+# Always pass --dflash models/DFlash2/dflash2_q4.q4iq for --mode hybrid or --mode dflash
+ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core \
+  --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq \
+  --dflash models/DFlash2/dflash2_q4.q4iq \
+  --kv int8 --max-seq 262144 --max-new 128 --mode hybrid --temp 0.0
+```
+
+### Blackwell `sm_120a` (`zako-lamq14` + M4 `v4`)
 
 ```bash
 # GPU regression (4/4: overflow, rollback, sampled spec, <10 GiB RSS)
-DFLASH=models/DFlash2/dflash2_m4_coding_v3.q4iq make -C engines/zako test-gpu
+DFLASH=models/DFlash2/dflash2_m4_coding_v4.q4iq make -C engines/zako test-gpu
 
 # 9-workload 256K matrix
-python3 -u scripts/bench_p2_matrix.py \
+.venv/bin/python -u scripts/bench_p2_matrix.py \
   --track lamq14 --profile 256k --modes nospec,hybrid --regimes greedy \
-  --dflash models/DFlash2/dflash2_m4_coding_v3.q4iq --out /tmp/matrix_sm120.json
+  --dflash models/DFlash2/dflash2_m4_coding_v4.q4iq --out /tmp/matrix_sm120.json
 
 # Distribution equivalence & 256K coding-harness suite
-python3 -u tests/test_spec_distribution.py \
-  --track lamq14 --dflash models/DFlash2/dflash2_m4_coding_v3.q4iq --draws 48
-python3 -u tests/test_256k_harness.py \
+.venv/bin/python -u tests/test_spec_distribution.py \
+  --track lamq14 --dflash models/DFlash2/dflash2_m4_coding_v4.q4iq --draws 48
+.venv/bin/python -u tests/test_256k_harness.py \
   --live-gpu --profile rtx5070ti --max-seq 262144 --kv q8_0 --mode hybrid
 ```
 
-### Ampere `sm_86` (`zako-core`)
+### Ampere `sm_86` (`zako-core` + `Cyber-Q4_K_M` + `DFlash2`)
 
 ```bash
-# GPU regression (6/6: unsupported HW, overflow, rollback, sampled spec, prefix cache, caps)
-python3 -u tests/test_gpu_regression.py
+# CLI hybrid smoke inside 6 GB VRAM (--kv int8, --dflash required for hybrid/dflash)
+./engines/zako/zako-core \
+  --model models/Cyber-Q4_K_M/cyber_q4km.q4iq \
+  --ple-gguf models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf \
+  --dflash models/DFlash2/dflash2_q4.q4iq \
+  --kv int8 --max-seq 262144 --max-new 128 --mode hybrid --temp 0.0
 
-# 9-workload 256K matrix
-python3 -u scripts/bench_p2_matrix.py \
+# GPU regression (6/6: unsupported HW, overflow, rollback, sampled spec, prefix cache, caps)
+.venv/bin/python -u tests/test_gpu_regression.py
+
+# 9-workload 256K matrix & 256K coding-harness suite
+.venv/bin/python -u scripts/bench_p2_matrix.py \
   --track core --profile 256k --modes nospec,hybrid --regimes greedy \
   --out /tmp/matrix_sm86.json
-
-# Distribution equivalence & 256K coding-harness suite
-python3 -u tests/test_spec_distribution.py --track core --draws 48
-python3 -u tests/test_256k_harness.py \
+.venv/bin/python -u tests/test_spec_distribution.py --track core --draws 48
+.venv/bin/python -u tests/test_256k_harness.py \
   --live-gpu --profile rtx3050 --max-seq 262144 --kv int4 --mode hybrid
 ```
 
 ### Code Quality Gates (OpenAI Endpoint)
 
 ```bash
-python3 scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --output /tmp/he_zako.jsonl
-python3 scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
+.venv/bin/python scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --output /tmp/he_zako.jsonl
+.venv/bin/python scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
 ```
 
-## 6. Theoretical Ceilings vs. Unverified / Out-of-Scope for `v0.1.0`
+## 6. Theoretical Ceilings vs. Out-of-Scope for `v0.1.0`
 
-- **Theoretical Ceilings / Aspirational Targets:** `200 tok/s` practical decode target (not yet reached on PCIe-offloaded 14.7 GB / 6 GB hardware; `136–145 tok/s` achieved on `sm_120a` held-out/quality and `107–110 tok/s` on 256K 8-workload greedy; `47.8–57.1 tok/s` on `sm_86` held-out/quality and `39.17 tok/s` on 256K 8-workload greedy), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
-- **Unverified / Out-of-Scope for `v0.1.0`:**
-  - Physical GB10 (`sm_121`) silicon execution (contract + host tests only).
+- **Theoretical Ceilings / Aspirational Targets:** `200 tok/s` practical non-repetitive decode target (currently `136–155.9 tok/s` on `sm_120a` held-out/quality and `153.5–337.1 tok/s` Wave 18 `HYBRID` `T=0`; `98.1–160.4 tok/s` on GB10 `sm_121a`; `40.0–57.1 tok/s` on `sm_86`), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
+- **Out-of-Scope for `v0.1.0`:**
   - Independent third-party LLM engine baseline on identical hardware (`ollama` on FTC only has `embeddinggemma-2:270m-q8_0-text`).
-  - Live `Swift-Qwen4-35B-A3B` weight benchmark (registry + `xhigh` default ready; weights not yet downloaded).

@@ -1,38 +1,72 @@
-# Serving, Scale-to-Zero, Reasoning Effort, and Client Setup
+# Serving, Scale-to-Zero, Reasoning Effort, and Client Setup (`v0.1.0`)
 
-[`engines/zako/tools/serve_zako.py`](../engines/zako/tools/serve_zako.py) exposes an OpenAI-compatible HTTP/SSE server with tool calling, Qwen4 `<think>` -> `reasoning_content` streaming, bounded prefix caching, mid-stream cancellation, HTTP `429` queue backpressure, and optional scale-to-zero idle unloading.
+[`engines/zako/tools/serve_zako.py`](../engines/zako/tools/serve_zako.py) exposes a production OpenAI-compatible HTTP/SSE server (`e7bb2f0`, `100 passed` pytest) with tool calling, Qwen4 `<think>` -> `reasoning_content` streaming, distribution-exact `T>0` rejection-sampled speculative decode (`min(1, p/q)` + Leviathan residual), multi-session `PrefixCacheTracker` LRU + `cached_tokens` usage telemetry, cooperative mid-stream `CANCEL` (`engine_restarts=0`), HTTP `429` queue backpressure, optional scale-to-zero idle unloading, and a systemd user unit template ([`deploy/zako-serve.service`](../deploy/zako-serve.service)).
 
 ## Endpoints
 
 | Method & Path | Behavior |
 | :--- | :--- |
-| `POST /v1/chat/completions` | OpenAI chat completions (`stream: true/false`, tool calls, `reasoning_content`). Triggers cold-start if `--lazy-load` / unloaded. |
-| `POST /v1/completions` | Raw text completions. Triggers cold-start if unloaded. |
+| `POST /v1/chat/completions` | OpenAI chat completions (`stream: true/false`, tool calls, `reasoning_content`, `usage.prompt_tokens_details.cached_tokens` on sync & SSE `stream_options.include_usage`). Triggers cold-start if `--lazy-load` / unloaded. |
+| `POST /v1/completions` | Raw text completions (includes `usage.prompt_tokens_details.cached_tokens`). Triggers cold-start if unloaded. |
 | `GET /v1/models` | Lists served model ID. **Non-waking** (does not spawn the engine). |
-| `GET /health` | Server + engine lifecycle status (`loaded`, `idle_seconds`, `active_requests`). **Non-waking**. |
+| `GET /health` | Server + engine lifecycle status (`loaded`, `idle_seconds`, `active_requests`, `engine_restarts`, and `prefix_cache` LRU hit/cached-token metrics). **Non-waking**. |
 | `POST /v1/engine/load` | Explicitly warms/spawns the engine subprocess (single-flight). |
 | `POST /v1/engine/unload` | Gracefully stops the engine (`QUIT -> SIGTERM -> SIGKILL`) to free VRAM/RAM. Returns `409 Conflict` if a request is active. |
 
-## DGX Spark (`gb10-30gb` / `sm_121`) Quickstart
+## Production Features (`e7bb2f0` / `8864719`)
 
-On DGX Spark (`NVIDIA GB10`, `sm_121`, `aarch64` Grace CPU), `--track auto` or `--track gb10` launches `zako-core` with `ZAKO_PROFILE=gb10` (`<= 30 GiB` / `30,720 MiB` combined unified VRAM+RAM cap, `<= 8` CPU threads, `256K` context, `32K` max output, `int8` KV `2.66 GiB`, zero discrete PCIe staging). Serving `Swift-Qwen4-35B-A3B` `Q5_K_M` (`swift_q5km.q4iq` `~24.2 GiB` GPU-resident + `14.31 GiB` `Q5_1` PLE streamed via `O_DIRECT` NVMe) auto-defaults to `reasoning_effort=xhigh` with full `off`/`low`/`high`/`xhigh` per-request override support:
+- **Qwen4 Sampling Defaults (`--sampling-preset qwen4`) & `</think>` Phase-Split:**
+  - **Thinking ON:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`.
+  - **Thinking OFF (`enable_thinking=false` / `reasoning_effort=off`):** `temperature=0.0` (exact `0-DIFF` greedy).
+  - **`think_temperature` Phase-Split:** Set `think_temperature` (or `--think-temp 1.0 --default-temperature 0.7`) to sample inside `<think>...</think>` at `1.0` and automatically switch to `temperature=0.7` after `</think>` (`248069`), backed by distribution-exact `T>0` rejection sampling (`min(1, p/q)` + Leviathan residual) in both `zako-core` (`105.9 tok/s` on GB10) and `zako-lamq14` (`79.4–83.3 tok/s` on RTX 5070 Ti).
+- **OpenAI `cached_tokens` & Multi-Session `PrefixCacheTracker` LRU:**
+  - Every sync response and SSE stream with `"stream_options": {"include_usage": true}` reports `usage.prompt_tokens_details.cached_tokens`.
+  - `PrefixCacheTracker` tracks multi-session LRU prefix reuse (`ZAKO_PREFIX_CACHE=1`, `ZAKO_PREFIX_CACHE_SESSIONS=8`) and surfaces live hit/miss and `cached_tokens_total` / `last_cached_tokens` counters in `GET /health` under `prefix_cache`.
+- **Cooperative Stdin `CANCEL` (`engine_restarts=0`):** Mid-stream SSE client disconnect sends cooperative `CANCEL` over stdin to both `zako-core` and `zako-lamq14`, aborting active generation cleanly while preserving the warm KV prefix cache with `0` worker restarts.
+
+## Systemd User Service (`deploy/zako-serve.service`)
+
+Install and run `zako serve` as a managed Linux user service using [`deploy/zako-serve.service`](../deploy/zako-serve.service):
 
 ```bash
-python3 engines/zako/tools/serve_zako.py \
-  --track auto \
-  --model Swift-Qwen4-35B-A3B \
+mkdir -p ~/.config/systemd/user ~/.config/zako
+cp deploy/zako-serve.service ~/.config/systemd/user/zako-serve.service
+
+# Optional per-host overrides (ZAKO_PROFILE, OMP_NUM_THREADS, ZAKO_PORT, ZAKO_EXTRA_ARGS)
+cat <<'EOF' > ~/.config/zako/serve.env
+ZAKO_PROFILE=rtx3050-6gb
+OMP_NUM_THREADS=8
+ZAKO_PORT=8080
+ZAKO_EXTRA_ARGS=--mode hybrid --dflash models/DFlash2/dflash2_q4.q4iq --kv int8 --idle-timeout 600 --lazy-load
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now zako-serve.service
+journalctl --user -u zako-serve.service -f
+```
+
+## DGX Spark (`gb10-30gb` / `sm_121a`) Quickstart
+
+On DGX Spark (`gpu-node-1`, NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `--track auto` or `--track gb10` launches `zako-core` with `ZAKO_PROFILE=gb10` (`<= 30 GiB` / `30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `256K` context `262,144`, `32K` max output `32,768`, `int8` KV `2.66 GiB`, `10,240/10,240` 100% VRAM experts, zero discrete PCIe staging). Serving `Swift-Qwen4-35B-A3B-Q5_K_M` (`swift_q5km.q4iq` + `io_uring` `O_DIRECT` `Q5_1` PLE + `dflash2_q4.q4iq` `403 MiB`) auto-defaults to `reasoning_effort=xhigh` with full `off`/`low`/`high`/`xhigh` per-request override support:
+
+```bash
+ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 .venv/bin/python engines/zako/tools/serve_zako.py \
+  --track gb10 \
+  --model Swift-Qwen4-35B-A3B-Q5_K_M \
+  --dflash models/DFlash2/dflash2_q4.q4iq \
+  --kv int8 --mode hybrid --sampling-preset qwen4 \
   --host 127.0.0.1 --port 8989 \
   --lazy-load --idle-timeout 300
 ```
 
-> **Verification status:** ARM64 `aarch64` build, `gb10-30gb` contracts, `Q5_1` PLE codec, and serving/registry unit tests are verified on DGX CPU; live physical GB10 GPU benchmark/certification is pending GPU availability.
+> **Live-verified on DGX Spark (`8864719`):** `29,873.1 MiB <= 30,720 MiB` unified peak, `4,149.8–4,248.4 tok/s` 2K prefill (`nospec`) / `3,697.3 tok/s` (`hybrid`), `98.1–160.4 tok/s` `hybrid` `T=0` (`128/128 0-DIFF`), `75.5–103.9 tok/s` `T>0` `hybrid`, `105.9 tok/s` `think_temp=1.0 -> 0.7`, 64K & 128K NIAH PASS, plus live SSE `reasoning_content`, tool calls, and mid-stream `CANCEL` (`engine_restarts=0`). See [`07-gb10-sm121a-dgx.md`](07-gb10-sm121a-dgx.md).
 
 ## Dynamic Scale-to-Zero (`--lazy-load` & `--idle-timeout`)
 
 To keep GPU VRAM and host RAM completely free when idle and only load the engine on demand:
 
 ```bash
-python3 engines/zako/tools/serve_zako.py \
+.venv/bin/python engines/zako/tools/serve_zako.py \
   --track auto \
   --host 0.0.0.0 --port 8989 \
   --lazy-load \
@@ -72,16 +106,17 @@ python3 engines/zako/tools/serve_zako.py \
 | `--max-tokens` | `32768` | Default `max_tokens` when omitted (auto-clamped with 16-tok safety margin) |
 | `--kv` | `int8` | KV cache precision (`bf16`, `fp8`, `int8` [`2.66 GiB` at `256K` on `gb10-30gb`], `int4`) |
 | `--mode` | `hybrid` | Speculative mode (`hybrid`, `hybrid-copy`, `dflash2`, `lookup`, `nospec`) |
-| `--dflash` | Auto-matched | Path to packed DFlash2 `.q4iq` drafter |
+| `--dflash` | Auto-matched | Path to packed DFlash2 `.q4iq` drafter (pass explicitly for CLI `--mode hybrid` / `--mode dflash`) |
 | `--reasoning-effort` | Auto (`high` / `xhigh`) | Server fallback reasoning effort |
-| `--sampling-preset` | `qwen4` | `qwen4` (mode-aware) or `greedy` (`0-DIFF`) |
-| `--vram-target-mib` | `12350.0` | `lamq14` VRAM allocator target (`<= 70%` NVML on 16 GB) |
+| `--sampling-preset` | `qwen4` | `qwen4` (Thinking ON `1.0/0.95/20/0.0`, OFF `0.0`) or `greedy` (`0-DIFF`) |
+| `--think-temp` | `None` | Optional phase-split temperature inside `<think>...</think>` (switches after `</think>` `248069`) |
+| `--vram-target-mib` | `12350.0` | `lamq14` VRAM allocator target (use `11000` for `<= 11,412 MiB` / `70%` NVML cap on 16 GB) |
 | `--lazy-load` | `false` | Defer engine spawn until first inference request |
 | `--idle-timeout` | `0.0` | Auto-unload engine after N idle seconds (`0` = disabled) |
 
 ## Client Setup: `pi` (`~/.pi/agent/models.json`)
 
-By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. Use `contextWindow: 262144`, `maxTokens: 32768`, and `thinkingLevelMap` to unlock `low`/`high`/`xhigh` (alongside built-in `off`) per request on both `sm_120a` (`lamq14`) and DGX Spark (`Swift-Qwen4-35B-A3B` `Q5_K_M`):
+By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. Use `contextWindow: 262144`, `maxTokens: 32768`, and `thinkingLevelMap` to unlock `low`/`high`/`xhigh` (alongside built-in `off`) per request on both `sm_120a` (`lamq14`) and DGX Spark (`Swift-Qwen4-35B-A3B-Q5_K_M`):
 
 ```json
 {
@@ -133,6 +168,7 @@ curl -N http://127.0.0.1:8989/v1/chat/completions \
     "reasoning_effort": "xhigh",
     "messages": [{"role": "user", "content": "Write a lock-free SPSC ring buffer in C++17."}],
     "max_tokens": 512,
-    "stream": true
+    "stream": true,
+    "stream_options": {"include_usage": true}
   }'
 ```
