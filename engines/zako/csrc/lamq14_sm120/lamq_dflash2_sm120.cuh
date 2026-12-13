@@ -816,6 +816,20 @@ static constexpr int DF_TOPK_BLOCKS      = 256;
 static constexpr float DF_RMS_EPS        = 1e-6f;
 static constexpr double DF_ROPE_THETA    = 10000000.0;
 
+// Precomputed RoPE inverse frequencies (512 B in __constant__, initialized once in DFlash2SM120::load)
+__constant__ double c_df_rope_inv_freq[64];
+
+inline void df_init_rope_constants() {
+    static bool initialized = false;
+    if (initialized) return;
+    double h_inv_freq[64];
+    for (int i = 0; i < 64; ++i) {
+        h_inv_freq[i] = 1.0 / std::pow(DF_ROPE_THETA, (2.0 * i) / 128.0);
+    }
+    cudaMemcpyToSymbol(c_df_rope_inv_freq, h_inv_freq, sizeof(h_inv_freq));
+    initialized = true;
+}
+
 struct block_q4_0_df {
     uint16_t d_bits;
     uint8_t qs[16];
@@ -1138,13 +1152,14 @@ __global__ void df_grouped_conv_sm120_kernel(
     reinterpret_cast<uint4*>(out + (size_t)b * DF_HIDDEN)[tid] = ov;
 }
 
-// DFlash2 SwiGLU [8, 12288] -> [8, 6144] BF16
+// DFlash2 SwiGLU [cur_T, 12288] -> [cur_T, 6144] BF16
 __global__ void df_swiglu_6144_sm120_kernel(
-    const __nv_bfloat16* __restrict__ gu, // [8, 12288]
-    __nv_bfloat16* __restrict__ out       // [8, 6144]
+    const __nv_bfloat16* __restrict__ gu, // [cur_T, 12288]
+    __nv_bfloat16* __restrict__ out,      // [cur_T, 6144]
+    int cur_T = DF_BLOCK_SIZE
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int tot = DF_BLOCK_SIZE * DF_INTER;
+    int tot = cur_T * DF_INTER;
     if (idx >= tot) return;
     int b = idx / DF_INTER;
     int c = idx % DF_INTER;
@@ -1182,9 +1197,9 @@ __global__ void df_store_ctx_kv_sm120_kernel(
     __syncthreads();
 
     int pair = d & 63;
-    double inv_freq = 1.0 / pow(DF_ROPE_THETA, (2.0 * pair) / 128.0);
-    double ang = (double)pos * inv_freq;
-    float c = (float)cos(ang), sn = (float)sin(ang);
+    float ang = (float)((double)pos * c_df_rope_inv_freq[pair]);
+    float sn, c;
+    sincosf(ang, &sn, &c);
     float k_rot = (d < 64) ? (s_buf[d] * c - s_buf[d + 64] * sn)
                            : (s_buf[d] * c + s_buf[d - 64] * sn);
 
@@ -1193,15 +1208,54 @@ __global__ void df_store_ctx_kv_sm120_kernel(
     ctx_v[((size_t)slot * 2 + kh) * 128 + d] = kv_raw[(size_t)b * 512 + 256 + kh * 128 + d];
 }
 
-// DFlash2 Causal Sliding-Window GQA Attention (16 Q heads, 2 KV heads, head_dim=128)
-// Grid: (8, 16), Block: (128)
-__global__ void df_attn_sm120_kernel(
-    const __nv_bfloat16* __restrict__ qkv,   // [8, 2560]
-    const __nv_bfloat16* __restrict__ qn_w,  // [128]
+// Hoisted Causal Draft K RMSNorm + full RoPE-128 (in-place on qkv[tb, 2048..2304))
+// Grid: (cur_T, 2), Block: (128) — eliminates 8x redundant K norm+RoPE across 16 Q heads!
+__global__ void df_k_norm_rope_sm120_kernel(
+    __nv_bfloat16* __restrict__ qkv,         // [cur_T, 2560] (in-place K slice)
     const __nv_bfloat16* __restrict__ kn_w,  // [128]
+    const int* __restrict__ d_ctx_len, int ctx_len_imm,
+    const int* __restrict__ d_pos_off = nullptr, int pos_off_imm = 0
+) {
+    int tb = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
+    int wid = d >> 5, lane = d & 31;
+    int ctx_len = (d_ctx_len != nullptr) ? d_ctx_len[0] : ctx_len_imm;
+    int pos_off = (d_pos_off != nullptr) ? d_pos_off[0] : pos_off_imm;
+    int pos = ctx_len + pos_off + tb;
+
+    size_t k_idx = (size_t)tb * 2560 + 2048 + kh * 128 + d;
+    float kv_raw = __bfloat162float(qkv[k_idx]);
+    float sqk = kv_raw * kv_raw;
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1) sqk += __shfl_xor_sync(0xffffffffu, sqk, s);
+    __shared__ float sm[4];
+    if (lane == 0) sm[wid] = sqk;
+    __syncthreads();
+    if (d == 0) sm[0] = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + DF_RMS_EPS);
+    __syncthreads();
+
+    __shared__ float s_k[128];
+    s_k[d] = __bfloat162float(__float2bfloat16(kv_raw * sm[0] * __bfloat162float(kn_w[d])));
+    __syncthreads();
+
+    int pair = d & 63;
+    float ang = (float)((double)pos * c_df_rope_inv_freq[pair]);
+    float snk, ck;
+    sincosf(ang, &snk, &ck);
+    float kr = (d < 64) ? (s_k[d] * ck - s_k[d + 64] * snk)
+                        : (s_k[d] * ck + s_k[d - 64] * snk);
+    qkv[k_idx] = __float2bfloat16(kr);
+}
+
+// DFlash2 Causal Sliding-Window GQA Attention (16 Q heads, 2 KV heads, head_dim=128)
+// Expects causal draft K in qkv[tb, 2048..2304) pre-normed & RoPE'd by df_k_norm_rope_sm120_kernel.
+// Grid: (cur_T, 16), Block: (128)
+__global__ void df_attn_sm120_kernel(
+    const __nv_bfloat16* __restrict__ qkv,   // [cur_T, 2560]
+    const __nv_bfloat16* __restrict__ qn_w,  // [128]
+    const __nv_bfloat16* __restrict__ /*kn_w*/, // kept for signature compatibility
     const __nv_bfloat16* __restrict__ ctx_k, // [DF_SLIDING_WIN, 2, 128]
     const __nv_bfloat16* __restrict__ ctx_v, // [DF_SLIDING_WIN, 2, 128]
-    __nv_bfloat16* __restrict__ out_bf16,    // [8, 2048]
+    __nv_bfloat16* __restrict__ out_bf16,    // [cur_T, 2048]
     const int* __restrict__ d_ctx_len, int ctx_len_imm,
     const int* __restrict__ d_pos_off = nullptr, int pos_off_imm = 0
 ) {
@@ -1214,9 +1268,8 @@ __global__ void df_attn_sm120_kernel(
 
     __shared__ float sm[4];
     __shared__ float s_q[128];
-    __shared__ float s_kblk[8][128];
 
-    // 1. Q norm + full RoPE-128
+    // 1. Q norm + full RoPE-128 (using __constant__ inv_freq + sincosf)
     float qv = __bfloat162float(qkv[(size_t)b * 2560 + qh * 128 + d]);
     float sq = qv * qv;
     #pragma unroll
@@ -1229,36 +1282,16 @@ __global__ void df_attn_sm120_kernel(
     __syncthreads();
 
     int pair = d & 63;
-    double inv_freq = 1.0 / pow(DF_ROPE_THETA, (2.0 * pair) / 128.0);
-    double ang_q = (double)pos * inv_freq;
-    float cq = (float)cos(ang_q), sqn = (float)sin(ang_q);
+    float ang_q = (float)((double)pos * c_df_rope_inv_freq[pair]);
+    float sqn, cq;
+    sincosf(ang_q, &sqn, &cq);
     float qr = (d < 64) ? (s_q[d] * cq - s_q[d + 64] * sqn)
                         : (s_q[d] * cq + s_q[d - 64] * sqn);
     __syncthreads();
     s_q[d] = __bfloat162float(__float2bfloat16(qr)) * SCALE;
-
-    // 2. Causal draft K[0..b] norm + RoPE-128
-    for (int tb = 0; tb <= b; ++tb) {
-        float kv_raw = __bfloat162float(qkv[(size_t)tb * 2560 + 2048 + kh * 128 + d]);
-        float sqk = kv_raw * kv_raw;
-        #pragma unroll
-        for (int s = 16; s > 0; s >>= 1) sqk += __shfl_xor_sync(0xffffffffu, sqk, s);
-        if (lane == 0) sm[wid] = sqk;
-        __syncthreads();
-        if (d == 0) sm[0] = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + DF_RMS_EPS);
-        __syncthreads();
-        s_kblk[tb][d] = __bfloat162float(__float2bfloat16(kv_raw * sm[0] * __bfloat162float(kn_w[d])));
-        __syncthreads();
-        double ang_k = (double)(ctx_len + pos_off + tb) * inv_freq;
-        float ck = (float)cos(ang_k), snk = (float)sin(ang_k);
-        float kr = (d < 64) ? (s_kblk[tb][d] * ck - s_kblk[tb][d + 64] * snk)
-                            : (s_kblk[tb][d] * ck + s_kblk[tb][d - 64] * snk);
-        __syncthreads();
-        s_kblk[tb][d] = __bfloat162float(__float2bfloat16(kr));
-    }
     __syncthreads();
 
-    // 3. 4-Warp Causal Sliding-Window Attention
+    // 2. 4-Warp Causal Sliding-Window Attention (causal K pre-normed+RoPE'd in qkv)
     float q0 = s_q[lane * 4 + 0], q1 = s_q[lane * 4 + 1];
     float q2 = s_q[lane * 4 + 2], q3 = s_q[lane * 4 + 3];
 
@@ -1282,8 +1315,11 @@ __global__ void df_attn_sm120_kernel(
             v_ptr = ctx_v + off;
         } else {
             int tb = idx - ctx_cnt;
-            k0 = s_kblk[tb][lane * 4 + 0]; k1 = s_kblk[tb][lane * 4 + 1];
-            k2 = s_kblk[tb][lane * 4 + 2]; k3 = s_kblk[tb][lane * 4 + 3];
+            size_t k_off = (size_t)tb * 2560 + 2048 + kh * 128;
+            uint2 ku = reinterpret_cast<const uint2*>(qkv + k_off)[lane];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
+            float2 kf0 = __bfloat1622float2(kp[0]), kf1 = __bfloat1622float2(kp[1]);
+            k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
             v_ptr = qkv + (size_t)tb * 2560 + 2304 + kh * 128;
         }
         float dot = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
@@ -1473,6 +1509,7 @@ __global__ void df_topk16_init_sm120_kernel(
 }
 
 // Wave 15A: Exact Fused L2-hot Tile Top-16 Update directly from cuBLAS [cm, T] tile!
+// Warp-ballot compacted SMEM atomics + warp-shuffle reduction + exact lower-index-wins tie-break.
 // Grid: (T), Block: (256)
 __global__ void df_logits_tile_topk16_update_sm120_kernel(
     const float* __restrict__ d_tile, // [cm, T] col-major (token s contiguous at s*cm)
@@ -1483,6 +1520,8 @@ __global__ void df_logits_tile_topk16_update_sm120_kernel(
 ) {
     int s = blockIdx.x;
     int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     const float* col = d_tile + (size_t)s * cm;
 
     __shared__ float   s_top_v[16];
@@ -1490,8 +1529,10 @@ __global__ void df_logits_tile_topk16_update_sm120_kernel(
     __shared__ float   s_cand_v[2048];
     __shared__ int     s_cand_i[2048];
     __shared__ int     s_cnt;
-    __shared__ float   s_rv[256];
-    __shared__ int     s_ri[256];
+    __shared__ int     s_done;
+    __shared__ float   s_wv[8];
+    __shared__ int     s_wi[8];
+    __shared__ int     s_wp[8];
 
     if (tid < 16) {
         s_top_v[tid] = top_v[s * 16 + tid];
@@ -1501,16 +1542,24 @@ __global__ void df_logits_tile_topk16_update_sm120_kernel(
 
     for (int base = 0; base < cm; base += 2048) {
         int c_len = (cm - base < 2048) ? (cm - base) : 2048;
+        int c_len_pad = (c_len + 255) & ~255;
         if (tid == 0) s_cnt = 0;
         __syncthreads();
 
         float thresh = s_top_v[15];
-        for (int r = tid; r < c_len; r += 256) {
-            float v = col[base + r];
-            if (v > thresh) {
-                int p = atomicAdd(&s_cnt, 1);
-                s_cand_v[p] = v;
-                s_cand_i[p] = d_rows[base + r];
+        for (int r = tid; r < c_len_pad; r += 256) {
+            float v = (r < c_len) ? col[base + r] : -1e30f;
+            bool pass = (r < c_len) && (v > thresh || (v == thresh && thresh > -1e29f));
+            uint32_t mask = __ballot_sync(0xffffffffu, pass);
+            if (mask) {
+                int warp_base = 0;
+                if (lane == 0) warp_base = atomicAdd(&s_cnt, __popc(mask));
+                warp_base = __shfl_sync(0xffffffffu, warp_base, 0);
+                if (pass) {
+                    int p = warp_base + __popc(mask & ((1u << lane) - 1u));
+                    s_cand_v[p] = v;
+                    s_cand_i[p] = d_rows[base + r];
+                }
             }
         }
         __syncthreads();
@@ -1521,10 +1570,10 @@ __global__ void df_logits_tile_topk16_update_sm120_kernel(
                 if (tid == 0) {
                     for (int j = 0; j < cnt; ++j) {
                         float v = s_cand_v[j];
-                        if (v > s_top_v[15]) {
-                            int64_t id = (int64_t)s_cand_i[j];
+                        int64_t id = (int64_t)s_cand_i[j];
+                        if (v > s_top_v[15] || (v == s_top_v[15] && id < s_top_i[15])) {
                             int k = 15;
-                            while (k > 0 && v > s_top_v[k - 1]) {
+                            while (k > 0 && (v > s_top_v[k - 1] || (v == s_top_v[k - 1] && id < s_top_i[k - 1]))) {
                                 s_top_v[k] = s_top_v[k - 1];
                                 s_top_i[k] = s_top_i[k - 1];
                                 --k;
@@ -1536,41 +1585,61 @@ __global__ void df_logits_tile_topk16_update_sm120_kernel(
                 }
                 __syncthreads();
             } else {
+                if (tid == 0) s_done = 0;
                 int n_pass = (cnt < 16) ? cnt : 16;
                 for (int p = 0; p < n_pass; ++p) {
                     float bv = -1e30f;
+                    int bi = 0x7fffffff;
                     int bp = -1;
                     for (int j = tid; j < cnt; j += 256) {
                         float v = s_cand_v[j];
-                        if (v > bv) { bv = v; bp = j; }
+                        int id = s_cand_i[j];
+                        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; bp = j; }
                     }
-                    s_rv[tid] = bv;
-                    s_ri[tid] = bp;
+                    #pragma unroll
+                    for (int st = 16; st > 0; st >>= 1) {
+                        float ov = __shfl_down_sync(0xffffffffu, bv, st);
+                        int oi = __shfl_down_sync(0xffffffffu, bi, st);
+                        int op = __shfl_down_sync(0xffffffffu, bp, st);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+                    }
+                    if (lane == 0) {
+                        s_wv[wid] = bv;
+                        s_wi[wid] = bi;
+                        s_wp[wid] = bp;
+                    }
                     __syncthreads();
-                    for (int st = 128; st > 0; st >>= 1) {
-                        if (tid < st && s_rv[tid + st] > s_rv[tid]) {
-                            s_rv[tid] = s_rv[tid + st];
-                            s_ri[tid] = s_ri[tid + st];
+                    if (wid == 0) {
+                        float wv = (lane < 8) ? s_wv[lane] : -1e30f;
+                        int wi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
+                        int wp = (lane < 8) ? s_wp[lane] : -1;
+                        #pragma unroll
+                        for (int st = 4; st > 0; st >>= 1) {
+                            float ov = __shfl_down_sync(0xffffffffu, wv, st);
+                            int oi = __shfl_down_sync(0xffffffffu, wi, st);
+                            int op = __shfl_down_sync(0xffffffffu, wp, st);
+                            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; wp = op; }
                         }
-                        __syncthreads();
-                    }
-                    if (tid == 0) {
-                        int win = s_ri[0];
-                        float wv = (win >= 0) ? s_cand_v[win] : -1e30f;
-                        if (win >= 0 && wv > s_top_v[15]) {
-                            int64_t wid_tok = (int64_t)s_cand_i[win];
-                            int k = 15;
-                            while (k > 0 && wv > s_top_v[k - 1]) {
-                                s_top_v[k] = s_top_v[k - 1];
-                                s_top_i[k] = s_top_i[k - 1];
-                                --k;
+                        if (lane == 0) {
+                            if (wp >= 0 && (wv > s_top_v[15] || (wv == s_top_v[15] && (int64_t)wi < s_top_i[15]))) {
+                                int64_t wid_tok = (int64_t)wi;
+                                int k = 15;
+                                while (k > 0 && (wv > s_top_v[k - 1] || (wv == s_top_v[k - 1] && wid_tok < s_top_i[k - 1]))) {
+                                    s_top_v[k] = s_top_v[k - 1];
+                                    s_top_i[k] = s_top_i[k - 1];
+                                    --k;
+                                }
+                                s_top_v[k] = wv;
+                                s_top_i[k] = wid_tok;
+                                s_cand_v[wp] = -1e30f;
+                                s_cand_i[wp] = 0x7fffffff;
+                            } else {
+                                s_done = 1;
                             }
-                            s_top_v[k] = wv;
-                            s_top_i[k] = wid_tok;
-                            s_cand_v[win] = -1e30f;
                         }
                     }
                     __syncthreads();
+                    if (s_done) break;
                 }
             }
         }
@@ -1728,6 +1797,7 @@ struct DFlash2SM120 {
     }
 
     void load(const std::string& path, const uint16_t* mask_emb_bf16) {
+        df_init_rope_constants();
         Q4IQReader r;
         r.open(path);
 
@@ -1859,49 +1929,66 @@ struct DFlash2SM120 {
         if (d_base_pos == nullptr) ctx_len = base_pos_imm + n_tok;
     }
 
-    // Run 5-layer DFlash2 transformer on [anchor_emb, mask_emb x 7] -> normalized hidden d_xn[8, 2048]
+    // Run 5-layer DFlash2 transformer on [anchor_emb, mask_emb x (cur_T - 1)] -> normalized hidden d_xn[cur_T, 2048]
     // Supports optional RoPE pos_offset (d_pos_off_ptr) for 2-hop chained / fused suffix+DFlash2!
-    void run_transformer(const int* d_ctx_len_ptr, int ctx_len_imm, cudaStream_t stream,
-                         const int* d_pos_off_ptr = nullptr, int pos_off_imm = 0) {
-        df_fill_input_emb_sm120_kernel<<<8, 256, 0, stream>>>(d_anchor_emb, d_mask_emb, d_x);
-        df_plain_rmsnorm_sm120_kernel<<<8, 256, 0, stream>>>(d_x, layers[0].in_norm, d_xn);
+    template <int MAX_T>
+    void run_transformer_impl(const int* d_ctx_len_ptr, int ctx_len_imm, cudaStream_t stream,
+                              const int* d_pos_off_ptr, int pos_off_imm, int cur_T) {
+        df_fill_input_emb_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_anchor_emb, d_mask_emb, d_x);
+        df_plain_rmsnorm_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_x, layers[0].in_norm, d_xn);
 
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& L = layers[l];
             // Pre-Attn dynamic conv
-            lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 8><<<(512 + 3) / 4, 128, 0, stream>>>(
-                d_xn, L.aconv_proj, d_coeffs, 512, DF_HIDDEN, 8, nullptr, 512);
-            df_grouped_conv_sm120_kernel<<<8, 256, 0, stream>>>(d_xn, d_coeffs, L.aconv_base, d_c1, 0);
+            lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, MAX_T><<<(512 + 3) / 4, 128, 0, stream>>>(
+                d_xn, L.aconv_proj, d_coeffs, 512, DF_HIDDEN, cur_T, nullptr, 512);
+            df_grouped_conv_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_xn, d_coeffs, L.aconv_base, d_c1, 0);
 
-            // QKV -> Causal Sliding-Window GQA -> O (SMEM_U4=72 for N=2048 -> 3x occupancy!)
-            df_q4_0_gemm_bf16_sm120_kernel<8, 72><<<(2560 + 3) / 4, 128, 0, stream>>>(
-                L.qkv, d_c1, d_qkv, 2560, DF_HIDDEN, 8, 0);
-            df_attn_sm120_kernel<<<dim3(8, 16), 128, 0, stream>>>(
+            // QKV -> Hoisted K RMSNorm+RoPE -> Causal Sliding-Window GQA -> O (SMEM_U4=72 for N=2048 -> 3x occupancy!)
+            df_q4_0_gemm_bf16_sm120_kernel<MAX_T, 72><<<(2560 + 3) / 4, 128, 0, stream>>>(
+                L.qkv, d_c1, d_qkv, 2560, DF_HIDDEN, cur_T, 0);
+            df_k_norm_rope_sm120_kernel<<<dim3(cur_T, DF_KV_HEADS), 128, 0, stream>>>(
+                d_qkv, L.k_norm, d_ctx_len_ptr, ctx_len_imm, d_pos_off_ptr, pos_off_imm);
+            df_attn_sm120_kernel<<<dim3(cur_T, DF_Q_HEADS), 128, 0, stream>>>(
                 d_qkv, L.q_norm, L.k_norm, d_k_cache[l], d_v_cache[l], d_attn,
                 d_ctx_len_ptr, ctx_len_imm, d_pos_off_ptr, pos_off_imm);
-            df_q4_0_gemm_bf16_sm120_kernel<8, 72><<<(DF_HIDDEN + 3) / 4, 128, 0, stream>>>(
-                L.o, d_attn, d_o, DF_HIDDEN, DF_HIDDEN, 8, 0);
+            df_q4_0_gemm_bf16_sm120_kernel<MAX_T, 72><<<(DF_HIDDEN + 3) / 4, 128, 0, stream>>>(
+                L.o, d_attn, d_o, DF_HIDDEN, DF_HIDDEN, cur_T, 0);
 
             // Post-Attn dynamic conv + Residual Add + RMSNorm
-            df_grouped_conv_sm120_kernel<<<8, 256, 0, stream>>>(d_o, d_coeffs, L.aconv_base, d_c1, 1);
-            df_add_rmsnorm_sm120_kernel<<<8, 256, 0, stream>>>(d_c1, d_x, L.post_norm, d_xn);
+            df_grouped_conv_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_o, d_coeffs, L.aconv_base, d_c1, 1);
+            df_add_rmsnorm_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_c1, d_x, L.post_norm, d_xn);
 
             // Pre-MLP dynamic conv
-            lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 8><<<(512 + 3) / 4, 128, 0, stream>>>(
-                d_xn, L.mconv_proj, d_coeffs, 512, DF_HIDDEN, 8, nullptr, 512);
-            df_grouped_conv_sm120_kernel<<<8, 256, 0, stream>>>(d_xn, d_coeffs, L.mconv_base, d_c1, 0);
+            lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, MAX_T><<<(512 + 3) / 4, 128, 0, stream>>>(
+                d_xn, L.mconv_proj, d_coeffs, 512, DF_HIDDEN, cur_T, nullptr, 512);
+            df_grouped_conv_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_xn, d_coeffs, L.mconv_base, d_c1, 0);
 
             // Gate+Up -> SwiGLU -> Down (SMEM_U4=72 for N=2048, 216 for N=6144!)
-            df_q4_0_gemm_bf16_sm120_kernel<8, 72><<<(2 * DF_INTER + 3) / 4, 128, 0, stream>>>(
-                L.gu, d_c1, d_gu, 2 * DF_INTER, DF_HIDDEN, 8, 0);
-            df_swiglu_6144_sm120_kernel<<<(8 * DF_INTER + 255) / 256, 256, 0, stream>>>(d_gu, d_mid);
-            df_q4_0_gemm_bf16_sm120_kernel<8, 216><<<(DF_HIDDEN + 3) / 4, 128, 0, stream>>>(
-                L.dn, d_mid, d_dn, DF_HIDDEN, DF_INTER, 8, 0);
+            df_q4_0_gemm_bf16_sm120_kernel<MAX_T, 72><<<(2 * DF_INTER + 3) / 4, 128, 0, stream>>>(
+                L.gu, d_c1, d_gu, 2 * DF_INTER, DF_HIDDEN, cur_T, 0);
+            df_swiglu_6144_sm120_kernel<<<(cur_T * DF_INTER + 255) / 256, 256, 0, stream>>>(d_gu, d_mid, cur_T);
+            df_q4_0_gemm_bf16_sm120_kernel<MAX_T, 216><<<(DF_HIDDEN + 3) / 4, 128, 0, stream>>>(
+                L.dn, d_mid, d_dn, DF_HIDDEN, DF_INTER, cur_T, 0);
 
             // Post-MLP dynamic conv + Residual Add + Next Norm
-            df_grouped_conv_sm120_kernel<<<8, 256, 0, stream>>>(d_dn, d_coeffs, L.mconv_base, d_c1, 1);
+            df_grouped_conv_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_dn, d_coeffs, L.mconv_base, d_c1, 1);
             const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? layers[l + 1].in_norm : d_norm;
-            df_add_rmsnorm_sm120_kernel<<<8, 256, 0, stream>>>(d_c1, d_x, next_n, d_xn);
+            df_add_rmsnorm_sm120_kernel<<<cur_T, 256, 0, stream>>>(d_c1, d_x, next_n, d_xn);
+        }
+    }
+
+    void run_transformer(const int* d_ctx_len_ptr, int ctx_len_imm, cudaStream_t stream,
+                         const int* d_pos_off_ptr = nullptr, int pos_off_imm = 0,
+                         int cur_T = DF_BLOCK_SIZE) {
+        if (cur_T < 1) cur_T = 1;
+        if (cur_T > DF_BLOCK_SIZE) cur_T = DF_BLOCK_SIZE;
+        if (cur_T <= 4) {
+            run_transformer_impl<4>(d_ctx_len_ptr, ctx_len_imm, stream, d_pos_off_ptr, pos_off_imm, cur_T);
+        } else if (cur_T == 5) {
+            run_transformer_impl<5>(d_ctx_len_ptr, ctx_len_imm, stream, d_pos_off_ptr, pos_off_imm, cur_T);
+        } else {
+            run_transformer_impl<DF_BLOCK_SIZE>(d_ctx_len_ptr, ctx_len_imm, stream, d_pos_off_ptr, pos_off_imm, cur_T);
         }
     }
 
@@ -1916,8 +2003,13 @@ struct DFlash2SM120 {
 
     // Wave 15A: Finish draft directly from L2-hot fused tile Top-16 (zero d_logits traffic!)
     void finish_draft_from_top16(int n_draft, cudaStream_t stream) {
-        lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 8><<<(DF_SEL_RANK + 3) / 4, 128, 0, stream>>>(
-            d_xn + DF_HIDDEN, d_sel_hproj, d_hproj, DF_SEL_RANK, DF_HIDDEN, n_draft, nullptr, DF_SEL_RANK);
+        if (n_draft <= 4) {
+            lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 4><<<(DF_SEL_RANK + 3) / 4, 128, 0, stream>>>(
+                d_xn + DF_HIDDEN, d_sel_hproj, d_hproj, DF_SEL_RANK, DF_HIDDEN, n_draft, nullptr, DF_SEL_RANK);
+        } else {
+            lamq_bf16_gemm_t_sm120_kernel<__nv_bfloat16, 8><<<(DF_SEL_RANK + 3) / 4, 128, 0, stream>>>(
+                d_xn + DF_HIDDEN, d_sel_hproj, d_hproj, DF_SEL_RANK, DF_HIDDEN, n_draft, nullptr, DF_SEL_RANK);
+        }
         df_selector_greedy_sm120_kernel<<<1, 512, 0, stream>>>(
             d_anchor_tok, d_top16_i, d_top16_v, d_hproj, d_pred_cb, d_succ_cb, d_out_block, n_draft);
     }

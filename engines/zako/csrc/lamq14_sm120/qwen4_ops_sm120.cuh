@@ -317,6 +317,67 @@ __global__ void qwen4_gdn_conv1d_prefill_sm120_kernel(
     conv_state[2 * C + c] = __float2bfloat16(s2);
 }
 
+// 2D-parallel GDN Conv1D Prefill (0-DIFF bit-exact with qwen4_gdn_conv1d_prefill_sm120_kernel):
+// Grid: dim3((C + 255) / 256, (T + 15) / 16), Block: 256 (TILE_T = 16 tokens/block)
+// Aliasing:
+//   - conv_out MUST NOT alias qkv (blocks read qkv[t-3..t] in parallel across T).
+//   - conv_state IS safely updated in-place with ZERO race: ONLY blockIdx.y == 0 ever reads
+//     conv_state (into registers before computing t=0..min(16,T)-1) and then writes the final
+//     3 tokens back to conv_state.
+__global__ void qwen4_gdn_conv1d_prefill_2d_sm120_kernel(
+    __nv_bfloat16* __restrict__ conv_state, // [3, C] bf16 (updated in place safely by blockIdx.y == 0)
+    const __nv_bfloat16* __restrict__ qkv,  // [T, C] bf16 (MUST NOT alias conv_out)
+    const __nv_bfloat16* __restrict__ w,    // [C, 4] bf16
+    __nv_bfloat16* __restrict__ conv_out,   // [T, C] bf16 (MUST NOT alias qkv)
+    int T, int C
+) {
+    constexpr int TILE_T = 16;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t0 = blockIdx.y * TILE_T;
+    if (c >= C || t0 >= T) return;
+
+    int t_end = (t0 + TILE_T < T) ? (t0 + TILE_T) : T;
+
+    // Single coalesced 8-byte load of 4 bf16 weights
+    uint2 w4 = reinterpret_cast<const uint2*>(w + c * 4)[0];
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w4);
+    float2 wf0 = __bfloat1622float2(w2[0]);
+    float2 wf1 = __bfloat1622float2(w2[1]);
+    float w0 = wf0.x, w1 = wf0.y, w2f = wf1.x, w3 = wf1.y;
+
+    float s0, s1, s2;
+    if (t0 == 0) {
+        s0 = __bfloat162float(conv_state[0 * C + c]);
+        s1 = __bfloat162float(conv_state[1 * C + c]);
+        s2 = __bfloat162float(conv_state[2 * C + c]);
+    } else {
+        s0 = __bfloat162float(qkv[(int64_t)(t0 - 3) * C + c]);
+        s1 = __bfloat162float(qkv[(int64_t)(t0 - 2) * C + c]);
+        s2 = __bfloat162float(qkv[(int64_t)(t0 - 1) * C + c]);
+    }
+
+    for (int t = t0; t < t_end; ++t) {
+        float x3 = __bfloat162float(qkv[(int64_t)t * C + c]);
+        float acc = s0 * w0 + s1 * w1 + s2 * w2f + x3 * w3;
+        conv_out[(int64_t)t * C + c] = __float2bfloat16(silu_f32(acc));
+        s0 = s1; s1 = s2; s2 = x3;
+    }
+
+    // Only blockIdx.y == 0 ever reads conv_state, so writing final state here is 100% race-free.
+    if (t0 == 0) {
+        if (T >= 3) {
+            conv_state[0 * C + c] = qkv[(int64_t)(T - 3) * C + c];
+            conv_state[1 * C + c] = qkv[(int64_t)(T - 2) * C + c];
+            conv_state[2 * C + c] = qkv[(int64_t)(T - 1) * C + c];
+        } else {
+            // T == 1 or T == 2: s0, s1, s2 already hold the exact shifted final 3 states
+            conv_state[0 * C + c] = __float2bfloat16(s0);
+            conv_state[1 * C + c] = __float2bfloat16(s1);
+            conv_state[2 * C + c] = __float2bfloat16(s2);
+        }
+    }
+}
+
 // Read-only GDN Conv1D for speculative verify (never mutates conv_state!)
 __global__ void qwen4_gdn_conv1d_verify_sm120_kernel(
     const __nv_bfloat16* __restrict__ conv_state, // [3, C] bf16 (READ-ONLY)
@@ -540,6 +601,7 @@ __global__ void qwen4_gdn_recurrence_smem_prefill_sm120_kernel(
 
 // Register-Resident 4-Split GDN Prefill (128 blocks saturating all 70 SMs, ZERO SMEM matrix traffic!)
 // Grid: (4 col_blocks, 32 hv), Block: 128 threads = 32 cols x 4 row_groups (32 rows/thread in s_reg[32])
+// 0-DIFF optimized: 3 barriers/tok (was 5), warp-shuffle q/k (0 SMEM q/k traffic), single-thread bt/gt.
 __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
     const __nv_bfloat16* __restrict__ conv_out, // [T, 8192]
     const __nv_bfloat16* __restrict__ b_p,      // [T, 32]
@@ -558,10 +620,10 @@ __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
     int rg   = tid >> 5;          // 0..3  (row group: rows rg*32 .. rg*32+31)
     int j    = bx * 32 + c;       // 0..127 (global col)
 
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
     __shared__ float s_red2[2][4];
-    __shared__ float s_red4[4][33]; // +1 padding -> zero bank conflicts
+    __shared__ float s_bg[2];
+    __shared__ float s_vp[4][33]; // +1 padding -> zero bank conflicts, split from s_op -> zero WAR hazard
+    __shared__ float s_op[4][33];
 
     float* Sh = S + (int64_t)hv * 128 * 128;
     float s_reg[32];
@@ -578,6 +640,10 @@ __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
         const __nv_bfloat16* ct = conv_out + (int64_t)t * 8192;
         float qv = __bfloat162float(ct[hk * 128 + tid]);
         float kv = __bfloat162float(ct[2048 + hk * 128 + tid]);
+        if (tid == 0) {
+            s_bg[0] = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
+            s_bg[1] = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
+        }
         float q2 = qv * qv, k2 = kv * kv;
         #pragma unroll
         for (int s = 16; s > 0; s >>= 1) {
@@ -586,42 +652,44 @@ __global__ void qwen4_gdn_recurrence_reg_prefill_sm120_kernel(
         }
         if (c == 0) { s_red2[0][rg] = q2; s_red2[1][rg] = k2; }
         __syncthreads();
+
         float q_sum = s_red2[0][0] + s_red2[0][1] + s_red2[0][2] + s_red2[0][3];
         float k_sum = s_red2[1][0] + s_red2[1][1] + s_red2[1][2] + s_red2[1][3];
-        s_q[tid] = qv * rsqrtf(q_sum + 1e-6f) * 0.08838834764831845f;
-        s_k[tid] = kv * rsqrtf(k_sum + 1e-6f);
-        __syncthreads();
-
+        // Each warp rg only needs rows [rg*32 .. rg*32+31], which are already in warp rg's lanes 0..31!
+        float q_norm = qv * rsqrtf(q_sum + 1e-6f) * 0.08838834764831845f;
+        float k_norm = kv * rsqrtf(k_sum + 1e-6f);
+        float bt = s_bg[0];
+        float gt = s_bg[1];
         float vt = __bfloat162float(ct[4096 + hv * 128 + j]);
-        float bt = sigmoid_f32(__bfloat162float(b_p[(int64_t)t * 32 + hv]));
-        float gt = expf(A_neg * softplus_f32(__bfloat162float(a_p[(int64_t)t * 32 + hv]) + dt_b));
 
         float vp_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
+            float kr = __shfl_sync(0xffffffffu, k_norm, r);
             float sij = s_reg[r] * gt;
             s_reg[r] = sij;
-            vp_part = fmaf(sij, s_k[row0 + r], vp_part);
+            vp_part = fmaf(sij, kr, vp_part);
         }
-        s_red4[rg][c] = vp_part;
+        s_vp[rg][c] = vp_part;
         __syncthreads();
-        float v_pred = s_red4[0][c] + s_red4[1][c] + s_red4[2][c] + s_red4[3][c];
+        float v_pred = s_vp[0][c] + s_vp[1][c] + s_vp[2][c] + s_vp[3][c];
         float delta_j = (vt - v_pred) * bt;
 
         float out_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            float sij = fmaf(s_k[row0 + r], delta_j, s_reg[r]);
+            float kr = __shfl_sync(0xffffffffu, k_norm, r);
+            float qr = __shfl_sync(0xffffffffu, q_norm, r);
+            float sij = fmaf(kr, delta_j, s_reg[r]);
             s_reg[r] = sij;
-            out_part = fmaf(sij, s_q[row0 + r], out_part);
+            out_part = fmaf(sij, qr, out_part);
         }
-        s_red4[rg][c] = out_part;
+        s_op[rg][c] = out_part;
         __syncthreads();
         if (rg == 0) {
-            float out_j = s_red4[0][c] + s_red4[1][c] + s_red4[2][c] + s_red4[3][c];
+            float out_j = s_op[0][c] + s_op[1][c] + s_op[2][c] + s_op[3][c];
             out_raw[(int64_t)t * 4096 + hv * 128 + j] = __float2bfloat16(out_j);
         }
-        __syncthreads();
     }
 
     #pragma unroll
@@ -1228,6 +1296,76 @@ __global__ void qwen4_indexer_compress_sm120_kernel(
                 qsa_k_cmp[(int64_t)gid * 128 + d] = __float2bfloat16(s_m[d]);
             }
             __syncthreads();
+        }
+    }
+}
+
+// Multi-block parallel QSA indexer compression (0-DIFF bit-exact with qwen4_indexer_compress_sm120_kernel):
+// Grid: <<<max(1, num_groups), 128>>> where num_groups = ((start_pos + T) >> 2) - (start_pos >> 2)
+//       (or <<<(T + 3) / 4, 128>>> when pos_dev != nullptr; assumes contiguous positions base_pos + t).
+// Race-free qsa_k_raw update: ONLY blockIdx.x == 0 can ever read qsa_k_raw (for the first partial group
+// with positions < base_pos), and blockIdx.x == 0 updates qsa_k_raw with the last min(T, raw_cap) tokens
+// AFTER reading any needed pre-chunk entries, leaving qsa_k_raw bit-identical to the sequential kernel.
+__global__ void qwen4_indexer_compress_par_sm120_kernel(
+    const __nv_bfloat16* __restrict__ iqk,      // [T, 640]
+    const __nv_bfloat16* __restrict__ ik_norm,  // [128]
+    const float* __restrict__ cos_tbl,          // [max_pos, 64]
+    const float* __restrict__ sin_tbl,          // [max_pos, 64]
+    const int* __restrict__ pos_dev,
+    int start_pos,
+    __nv_bfloat16* __restrict__ qsa_k_raw,      // [raw_cap, 128]
+    __nv_bfloat16* __restrict__ qsa_k_cmp,      // [max_groups, 128]
+    int T, int raw_cap, float eps
+) {
+    if (T <= 0) return;
+    int d = threadIdx.x; // 0..127
+    int lane = d & 31, warp = d >> 5;
+    int base_pos = (pos_dev != nullptr) ? pos_dev[0] : start_pos;
+    int first_gid = base_pos >> 2;
+    int num_groups = ((base_pos + T) >> 2) - first_gid;
+
+    if (blockIdx.x < num_groups) {
+        __shared__ float s_m[128];
+        __shared__ float s_red[4];
+
+        int gid = first_gid + blockIdx.x;
+        int g_start = gid << 2;
+        float mean = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int p = g_start + k;
+            __nv_bfloat16 val = (p < base_pos)
+                ? qsa_k_raw[(p % raw_cap) * 128 + d]
+                : iqk[(int64_t)(p - base_pos) * 640 + 512 + d];
+            mean += __bfloat162float(val);
+        }
+        mean = __bfloat162float(__float2bfloat16(mean * 0.25f));
+        float m2 = mean * mean;
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) m2 += __shfl_down_sync(0xffffffffu, m2, s);
+        if (lane == 0) s_red[warp] = m2;
+        __syncthreads();
+        float inv_rms = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + eps);
+        float normed = mean * inv_rms * (1.0f + __bfloat162float(ik_norm[d]));
+        s_m[d] = __bfloat162float(__float2bfloat16(normed));
+        __syncthreads();
+
+        if (d < 64) {
+            float c, s;
+            qwen4_rope_cs(g_start, d, c, s);
+            float rot = (d < 32) ? (-s_m[d + 32]) : s_m[d - 32];
+            qsa_k_cmp[(int64_t)gid * 128 + d] = __float2bfloat16(s_m[d] * c + rot * s);
+        } else {
+            qsa_k_cmp[(int64_t)gid * 128 + d] = __float2bfloat16(s_m[d]);
+        }
+    }
+
+    // Only blockIdx.x == 0 ever reads qsa_k_raw (above), so updating it here is 100% race-free.
+    if (blockIdx.x == 0) {
+        int t_raw_start = (T > raw_cap) ? (T - raw_cap) : 0;
+        for (int t = t_raw_start; t < T; ++t) {
+            int p = base_pos + t;
+            qsa_k_raw[(p % raw_cap) * 128 + d] = iqk[(int64_t)t * 640 + 512 + d];
         }
     }
 }
@@ -2114,6 +2252,42 @@ __global__ void qwen4_moe_reduce_hc_combine_sm120_kernel(
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float dk = __bfloat162float(__float2bfloat16(dn_out[((int64_t)t * 8 + k) * H + h]));
+        acc = fmaf(topk_w[(int64_t)t * 8 + k], dk, acc);
+    }
+    float sh = __bfloat162float(__float2bfloat16(sh_out[(int64_t)t * H + h])) * sh_gate[t];
+    float d = __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16(acc)) + __bfloat162float(__float2bfloat16(sh))));
+    const __nv_bfloat16* hi = h_in + (int64_t)t * C * H;
+    __nv_bfloat16* ho = h_out + (int64_t)t * C * H;
+    const __nv_bfloat16* ij = inj + (int64_t)t * C;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < C) {
+            float hv = __bfloat162float(hi[c * H + h]);
+            float iv = __bfloat162float(ij[c]);
+            ho[c * H + h] = __float2bfloat16(fmaf(iv, d, hv));
+        }
+    }
+}
+
+// BF16 dn_out variant of qwen4_moe_reduce_hc_combine_sm120_kernel (0-DIFF bit-exact):
+// Grid: dim3((H + 255) / 256, T), Block: 256. h_out may alias h_in.
+__global__ void qwen4_moe_reduce_hc_combine_bf16_sm120_kernel(
+    const __nv_bfloat16* __restrict__ dn_out, // [T*8, H] bf16
+    const float* __restrict__ topk_w,         // [T, 8]
+    const float* __restrict__ sh_out,         // [T, H]
+    const float* __restrict__ sh_gate,        // [T]
+    const __nv_bfloat16* __restrict__ h_in,   // [T, C*H]
+    const __nv_bfloat16* __restrict__ inj,    // [T, C]
+    __nv_bfloat16* __restrict__ h_out,        // [T, C*H] (may alias h_in)
+    int T, int C, int H
+) {
+    int t = blockIdx.y;
+    int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || h >= H) return;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float dk = __bfloat162float(dn_out[((int64_t)t * 8 + k) * H + h]);
         acc = fmaf(topk_w[(int64_t)t * 8 + k], dk, acc);
     }
     float sh = __bfloat162float(__float2bfloat16(sh_out[(int64_t)t * H + h])) * sh_gate[t];

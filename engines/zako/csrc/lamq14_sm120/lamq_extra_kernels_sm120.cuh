@@ -8,6 +8,15 @@
 
 namespace lamq {
 
+#ifndef LAMQ_PACK_BF16X2_DEFINED
+#define LAMQ_PACK_BF16X2_DEFINED
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+    union { __nv_bfloat162 b2; uint32_t u; } cvt;
+    cvt.b2 = __floats2bfloat162_rn(a, b);
+    return cvt.u;
+}
+#endif
+
 // ============================================================================
 // E2M1 & E4M3fn exact lookup tables (device inline helpers)
 // ============================================================================
@@ -169,27 +178,23 @@ __global__ void dequant_lm8_to_bf16_kernel(
     const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
     const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
 ) {
-    // Wave 10C: 8 elements per thread (2x uint32 loads -> 8x fewer blocks & s_lut loads!)
+    // 8 elements per thread: 1x uint2 load + 1x 16-byte uint4 packed BF16 store
     __shared__ float s_lut[256];
-    s_lut[threadIdx.x] = lut[threadIdx.x];
+    s_lut[threadIdx.x] = __ldg(&lut[threadIdx.x]);
     __syncthreads();
     int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int n8 = N >> 3;
     if (g >= (int64_t)M * n8) return;
     int row = (int)(g / n8);
-    int col8 = (int)(g % n8);
-    float sc = __half2float(scales[row]);
-    const uint2 c2 = reinterpret_cast<const uint2*>(codes)[g];
+    float sc = __half2float(__ldg(&scales[row]));
+    const uint2 c2 = __ldg(&reinterpret_cast<const uint2*>(codes)[g]);
     uint32_t w0 = c2.x, w1 = c2.y;
-    __nv_bfloat16* o = out + (int64_t)row * N + (col8 << 3);
-    o[0] = __float2bfloat16(s_lut[w0 & 255u] * sc);
-    o[1] = __float2bfloat16(s_lut[(w0 >> 8) & 255u] * sc);
-    o[2] = __float2bfloat16(s_lut[(w0 >> 16) & 255u] * sc);
-    o[3] = __float2bfloat16(s_lut[(w0 >> 24) & 255u] * sc);
-    o[4] = __float2bfloat16(s_lut[w1 & 255u] * sc);
-    o[5] = __float2bfloat16(s_lut[(w1 >> 8) & 255u] * sc);
-    o[6] = __float2bfloat16(s_lut[(w1 >> 16) & 255u] * sc);
-    o[7] = __float2bfloat16(s_lut[(w1 >> 24) & 255u] * sc);
+    uint4 out4;
+    out4.x = pack_bf16x2(s_lut[w0 & 255u] * sc,         s_lut[(w0 >> 8) & 255u] * sc);
+    out4.y = pack_bf16x2(s_lut[(w0 >> 16) & 255u] * sc, s_lut[(w0 >> 24) & 255u] * sc);
+    out4.z = pack_bf16x2(s_lut[w1 & 255u] * sc,         s_lut[(w1 >> 8) & 255u] * sc);
+    out4.w = pack_bf16x2(s_lut[(w1 >> 16) & 255u] * sc, s_lut[(w1 >> 24) & 255u] * sc);
+    reinterpret_cast<uint4*>(out)[g] = out4;
 }
 
 __global__ void dequant_lm6_to_bf16_kernel(
@@ -218,22 +223,69 @@ __global__ void dequant_lm5_to_bf16_kernel(
     const uint32_t* __restrict__ codes, const __half* __restrict__ scales,
     const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
 ) {
+    // Row-wise coalesced LM5 dequant: Grid ((M + 31) / 32), Block 256 (8 warps, 4 rows/warp)
+    // Early block-uniform exit also stays backward-compatible with legacy ((M*N+255)/256) grid!
+    if (blockIdx.x * 32 >= M) return;
     __shared__ float s_lut[32];
-    if (threadIdx.x < 32) s_lut[threadIdx.x] = lut[threadIdx.x];
+    if (threadIdx.x < 32) s_lut[threadIdx.x] = __ldg(&lut[threadIdx.x]);
     __syncthreads();
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (int64_t)M * N) return;
-    int row = (int)(idx / N);
-    int col = (int)(idx % N);
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = blockIdx.x * 32 + warp * 4;
+    if (row0 >= M) return;
     int wpr = (N * 5 + 31) >> 5;
-    const uint32_t* crow = codes + (int64_t)row * wpr;
-    uint32_t bp = (uint32_t)col * 5u;
-    uint32_t wi = bp >> 5;
-    uint32_t off = bp & 31u;
-    uint32_t lo = crow[wi];
-    uint32_t hi = (wi + 1 < (uint32_t)wpr) ? crow[wi + 1] : 0u;
-    uint32_t q = __funnelshift_r(lo, hi, off) & 31u;
-    out[idx] = __float2bfloat16(s_lut[q] * __half2float(scales[row]));
+
+    if ((N & 7) == 0 && (((uintptr_t)out) & 15u) == 0) {
+        int n8 = N >> 3;
+        // 8 consecutive 5-bit codes = 40 bits; off0 in {0,8,16,24} -> off0 + 40 <= 64 (exact 2-word window!)
+        const uint32_t bp0 = (uint32_t)lane * 40u;
+        const uint32_t wi0 = bp0 >> 5;
+        const uint32_t off0 = bp0 & 31u;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int row = row0 + r;
+            if (row >= M) break;
+            const uint32_t* crow = codes + (int64_t)row * wpr;
+            float sc = __half2float(__ldg(&scales[row]));
+            uint4* dst4 = reinterpret_cast<uint4*>(out + (int64_t)row * N);
+            uint32_t wi = wi0;
+            #pragma unroll 4
+            for (int col8 = lane; col8 < n8; col8 += 32) {
+                uint32_t w0 = __ldg(&crow[wi]);
+                uint32_t w1 = (wi + 1u < (uint32_t)wpr) ? __ldg(&crow[wi + 1u]) : 0u;
+                uint64_t win = (((uint64_t)w1 << 32) | (uint64_t)w0) >> off0;
+                uint4 out4;
+                out4.x = pack_bf16x2(s_lut[(uint32_t)(win) & 31u] * sc,         s_lut[(uint32_t)(win >> 5) & 31u] * sc);
+                out4.y = pack_bf16x2(s_lut[(uint32_t)(win >> 10) & 31u] * sc,   s_lut[(uint32_t)(win >> 15) & 31u] * sc);
+                out4.z = pack_bf16x2(s_lut[(uint32_t)(win >> 20) & 31u] * sc,   s_lut[(uint32_t)(win >> 25) & 31u] * sc);
+                out4.w = pack_bf16x2(s_lut[(uint32_t)(win >> 30) & 31u] * sc,   s_lut[(uint32_t)(win >> 35) & 31u] * sc);
+                dst4[col8] = out4;
+                wi += 40u;
+            }
+        }
+    } else {
+        const uint32_t bp0 = (uint32_t)lane * 5u;
+        const uint32_t wi0 = bp0 >> 5;
+        const uint32_t off0 = bp0 & 31u;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int row = row0 + r;
+            if (row >= M) break;
+            const uint32_t* crow = codes + (int64_t)row * wpr;
+            float sc = __half2float(__ldg(&scales[row]));
+            __nv_bfloat16* dst = out + (int64_t)row * N;
+            uint32_t wi = wi0;
+            #pragma unroll 8
+            for (int col = lane; col < N; col += 32) {
+                uint32_t lo = __ldg(&crow[wi]);
+                uint32_t hi = (wi + 1u < (uint32_t)wpr) ? __ldg(&crow[wi + 1u]) : 0u;
+                uint32_t q = __funnelshift_r(lo, hi, off0) & 31u;
+                dst[col] = __float2bfloat16(s_lut[q] * sc);
+                wi += 5u;
+            }
+        }
+    }
 }
 
 __global__ void dequant_lm4_to_bf16_kernel(
@@ -260,13 +312,13 @@ __global__ void dequant_rtr_to_bf16_kernel(
     const uint32_t* __restrict__ codes, const __half* __restrict__ scales,
     const float* __restrict__ lut, __nv_bfloat16* __restrict__ out, int M, int N
 ) {
-    // Wave 10C: Coalesced row-wise dequant: Grid ((M + 31) / 32), Block 256 (8 warps, 4 rows/warp)
-    // 256x fewer s_lut loads than 1-elem/thread!
+    // Coalesced row-wise RTR dequant: Grid ((M + 31) / 32), Block 256 (8 warps, 4 rows/warp)
+    // Loop-invariant RTR indexing + 16-byte uint4 packed BF16 stores (KBITS in {2, 3, 4})
     __shared__ float s_lut[4096];
     const float4* lut4 = reinterpret_cast<const float4*>(lut);
     float4* slut4 = reinterpret_cast<float4*>(s_lut);
     #pragma unroll
-    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = lut4[i];
+    for (int i = threadIdx.x; i < 1024; i += 256) slut4[i] = __ldg(&lut4[i]);
     __syncthreads();
 
     int warp = threadIdx.x >> 5;
@@ -275,22 +327,65 @@ __global__ void dequant_rtr_to_bf16_kernel(
     if (row0 >= M) return;
     int wpr = (N * KBITS + 31) >> 5;
 
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        int row = row0 + r;
-        if (row >= M) break;
-        const uint32_t* crow = codes + (int64_t)row * wpr;
-        float sc = __half2float(scales[row]);
-        __nv_bfloat16* dst = out + (int64_t)row * N;
-        #pragma unroll 8
-        for (int col = lane; col < N; col += 32) {
-            uint32_t bp = (uint32_t)(N - 1 - col) * (uint32_t)KBITS;
-            uint32_t wi = bp >> 5;
-            uint32_t off = bp & 31u;
-            uint32_t lo = crow[wi];
-            uint32_t hi = (wi + 1 < (uint32_t)wpr) ? crow[wi + 1] : 0u;
-            uint32_t st = __funnelshift_r(lo, hi, off) & 0xFFFu;
-            dst[col] = __float2bfloat16(s_lut[st] * sc);
+    if ((N & 7) == 0 && (((uintptr_t)out) & 15u) == 0) {
+        int n8 = N >> 3;
+        const uint32_t bp_lo0 = (lane < n8) ? (uint32_t)(N - 8 - (lane << 3)) * (uint32_t)KBITS : 0u;
+        const uint32_t wi0 = bp_lo0 >> 5;
+        const uint32_t off0 = bp_lo0 & 31u;
+        constexpr uint32_t WI_STEP = (uint32_t)KBITS * 8u;
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int row = row0 + r;
+            if (row >= M) break;
+            const uint32_t* crow = codes + (int64_t)row * wpr;
+            float sc = __half2float(__ldg(&scales[row]));
+            uint4* dst4 = reinterpret_cast<uint4*>(out + (int64_t)row * N);
+            uint32_t wi = wi0;
+            #pragma unroll 4
+            for (int col8 = lane; col8 < n8; col8 += 32) {
+                uint32_t w0 = __ldg(&crow[wi]);
+                uint32_t w1 = (wi + 1u < (uint32_t)wpr) ? __ldg(&crow[wi + 1u]) : 0u;
+                uint64_t win = (((uint64_t)w1 << 32) | (uint64_t)w0) >> off0;
+                uint32_t st7 = (uint32_t)(win) & 0xFFFu;
+                uint32_t st6 = (uint32_t)(win >> (1 * KBITS)) & 0xFFFu;
+                uint32_t st5 = (uint32_t)(win >> (2 * KBITS)) & 0xFFFu;
+                uint32_t st4 = (uint32_t)(win >> (3 * KBITS)) & 0xFFFu;
+                uint32_t st3 = (uint32_t)(win >> (4 * KBITS)) & 0xFFFu;
+                uint32_t st2 = (uint32_t)(win >> (5 * KBITS)) & 0xFFFu;
+                uint32_t st1 = (uint32_t)(win >> (6 * KBITS)) & 0xFFFu;
+                uint32_t st0 = (uint32_t)(win >> (7 * KBITS)) & 0xFFFu;
+                uint4 out4;
+                out4.x = pack_bf16x2(s_lut[st0] * sc, s_lut[st1] * sc);
+                out4.y = pack_bf16x2(s_lut[st2] * sc, s_lut[st3] * sc);
+                out4.z = pack_bf16x2(s_lut[st4] * sc, s_lut[st5] * sc);
+                out4.w = pack_bf16x2(s_lut[st6] * sc, s_lut[st7] * sc);
+                dst4[col8] = out4;
+                wi -= WI_STEP;
+            }
+        }
+    } else {
+        const uint32_t bp0 = (lane < N) ? (uint32_t)(N - 1 - lane) * (uint32_t)KBITS : 0u;
+        const uint32_t wi0 = bp0 >> 5;
+        const uint32_t off0 = bp0 & 31u;
+        constexpr uint32_t WI_STEP = (uint32_t)KBITS;
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int row = row0 + r;
+            if (row >= M) break;
+            const uint32_t* crow = codes + (int64_t)row * wpr;
+            float sc = __half2float(__ldg(&scales[row]));
+            __nv_bfloat16* dst = out + (int64_t)row * N;
+            uint32_t wi = wi0;
+            #pragma unroll 8
+            for (int col = lane; col < N; col += 32) {
+                uint32_t lo = __ldg(&crow[wi]);
+                uint32_t hi = (wi + 1u < (uint32_t)wpr) ? __ldg(&crow[wi + 1u]) : 0u;
+                uint32_t st = __funnelshift_r(lo, hi, off0) & 0xFFFu;
+                dst[col] = __float2bfloat16(s_lut[st] * sc);
+                wi -= WI_STEP;
+            }
         }
     }
 }

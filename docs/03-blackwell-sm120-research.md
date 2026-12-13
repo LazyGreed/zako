@@ -56,3 +56,36 @@ For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`L
 - **Theoretical Ceilings:** `200 tok/s` practical decode is an unreached engineering target (current measured practical 8-workload mean: `108.96 tok/s`); PCIe UVA bandwidth on `~40%` off-GPU experts caps non-repetitive throughput under `<= 70%` VRAM.
 - **Verified (`v0.1.0`):** Full 32K continuous decode (`118.67 tok/s`, `0` invalid), `full_256k` cert gate, 12-task held-out coding (`11/12`, `136.39 tok/s` vs `80.71` `nospec`), 20-problem Python quality (`19/20`, `0.0` delta, `144.51 tok/s`), and HTTP soak+cancel (`36` reqs, `9/9` cancels, `+0.28 MiB` RSS drift) all pass under `<= 11,412 MiB` VRAM / `<= 10,000 MiB` RAM / `<= 12` threads (`docs/eval_v010_sm120.json`).
 - **Out-of-Scope / Unverified for `v0.1.0`:** Physical GB10 (`sm_121`) silicon execution (contract + host tests only), independent third-party LLM engine baseline on identical hardware (`ollama` on FTC only has `embeddinggemma-2:270m-q8_0-text`), and live `Swift-Qwen4-35B-A3B` weight benchmarks.
+
+---
+
+## Wave 16A: Prefill & Decode Micro-Architecture Pass (`sm_120a`)
+
+### Shipped `0-DIFF` Optimizations
+- **MoE & Dense Dequant (`lamq_moe_ptr_sm120.cuh`, `lamq_extra_kernels_sm120.cuh`):**
+  - Added 2-row/warp `lamq_moe_ptr_rtr_grouped_dn512_sm120_kernel` (`sub = lane >> 4`, double-buffered `__ldg` `uint4` loads) for `T=2..16` MoE `DN` verify, lifting warp load utilization from `37.5%–50%` to `75%–100%`.
+  - Backported Wave 5 loop-invariant RTR `wi0`/`off0`/`wi_step` + `__ldg` into `T=1` `lamq_moe_ptr_rtr_topk_sm120_kernel` and `lamq_moe_ptr_rtr_dn512_64r_sm120_kernel`.
+  - Vectorized `dequant_rtr_expert_bf16_batch_kernel`, `dequant_rtr_to_bf16_kernel`, `dequant_lm8_to_bf16_kernel`, and row-wise `dequant_lm5_to_bf16_kernel` with 16-byte `uint4` packed BF16 stores.
+- **GDN & QSA Prefill (`qwen4_ops_sm120.cuh`):**
+  - Added 2D-parallel `qwen4_gdn_conv1d_prefill_2d_sm120_kernel` (`dim3((CH+255)/256, (T+15)/16)`) and multi-block `qwen4_indexer_compress_par_sm120_kernel`.
+  - Cut per-token barriers in `qwen4_gdn_recurrence_reg_prefill_sm120_kernel` from `5` to `3` via in-warp `__shfl_sync` and single-thread `bt`/`gt` evaluation.
+- **DFlash2 Drafter (`lamq_dflash2_sm120.cuh`):**
+  - Precomputed `__constant__ double c_df_rope_inv_freq[64]` + `sincosf`, hoisted causal K RMSNorm+RoPE to a 2-KV-head pass (`df_k_norm_rope_sm120_kernel`, 8x less K work), parameterized `run_transformer` with dynamic `cur_T = n_draft + 1`, and switched tile Top-16 to warp-ballot compaction.
+- **CPU PLE & Embed (`ple_embed_cpu.hpp`, `zako_lamq.cu`):**
+  - Eliminated per-step `std::vector` allocations on `FlashPLENgramCPU`, added deduplicated offset-sorted `pread`, AVX2 bit-exact (no-FMA) `fwht_inv_row_cpu`/`decode_row_cpu`, bounded spin-wait in `PLEWorkerPool` (`<= 12` threads), and wired `lookup_bf16_overlapped` into `prefill()` and `decode_step()`.
+  - Replaced pageable MoE prefill H2D (`h_sorted`, `small_tasks`) with pinned host buffers, overlapped `h_topk_pin` D2H with input FWHT via `ev1`, and removed synchronous `cudaMemcpy` from `sample_live_moe_miss_rate`.
+
+### Verified Before / After (`RTX 5070 Ti`, `sm_120a`, `0-DIFF` + 4/4 `test-gpu` PASS)
+| Metric | Baseline (`3c0c722`) | Wave 16A | Delta |
+| :--- | ---: | ---: | :---: |
+| Prefill 1K (`+DFlash2`, `--vram-target-mib 11000`) | 490.23 tok/s | **787.45 tok/s** | **+60.6%** |
+| Prefill 4K (`+DFlash2`, `--vram-target-mib 11000`) | 825.08 tok/s | **1,281.49 tok/s** | **+55.3%** |
+| Prefill 16K (`+DFlash2`, `--vram-target-mib 11000`) | 1,517.31 tok/s | **1,671.23 tok/s** | **+10.1%** |
+| Prefill 16K (no DFlash2, `T=4096`) | 2,738.00 tok/s | **2,765.37 tok/s** | **+1.0%** |
+| Decode `NOSPEC` (held-out 4-task mean, 4/4 pass) | 84.98 tok/s | **87.48 tok/s** (peak 90.6) | **+2.9%** |
+| Decode `HYBRID` (held-out 4-task mean, 4/4 pass) | 153.49 tok/s | **154.33 tok/s** | **+0.5%** |
+
+### Empirical Negative Findings (Rejected in Wave 16A)
+- **Routing `c=1..3` experts to cuBLAS (`big_thresh=1`) + VRAM-all-first ordering:** Regressed 16K prefill by `-8.3%` (`1,517 -> 1,391 tok/s`) by wasting 4 MB BF16 dequant bandwidth on tiny experts and clustering UVA experts at the tail with zero VRAM GEMM overlap; reverted to `big_thresh=4` with interleaved VRAM+UVA order.
+- **Un-overlapped `ZAKO_LM_TILE=2048` vs `8192`:** Regressed `HYBRID` mean decode by `-5.6%` (`154.33 -> 144.83 tok/s`) due to 4x more serial kernel launches (`363` vs `93` per vocab pass); kept `8192` default.
+- **`overlap_dq=true` per dense projection on WSL2:** Cross-stream event syncs per dense projection cost `-7%` to `-10%` across 1K–64K prefill; kept `overlap_dq=false`.
