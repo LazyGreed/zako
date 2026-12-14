@@ -52,7 +52,7 @@ const BENCHMARK_ROWS = [
   {
     hardware: 'DGX Spark GB10',
     target: 'sm_121a',
-    model: 'Swift-Q5_K_M + DFlash2',
+    model: 'Swift-Q4_K_XL + DFlash2',
     prefill: '4,248 tok/s (2K warm, NOSPEC)',
     decodeT0: '98–160 tok/s',
     decodeTgt0: '76–106 tok/s',

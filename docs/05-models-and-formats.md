@@ -51,6 +51,7 @@ For DGX Spark (`gpu-node-1`, NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `zako-
 | `lamq14` / `Qwen4-35B-A3B-LookAtMyQuant-14.7GB` | Safetensors mmap | `lamq14` (`sm_120a`) | `high` | Primary RTX 5070 Ti 16 GB track (Wave 18 verified) |
 | `Cyber-Q4_K_M` (`cyber_q4km.q4iq`) | `.q4iq` + `IQ4_NL` PLE GGUF | `core` (`sm_86`, `sm_120a`) | `high` | Primary RTX 3050 6 GB track (`40.5` `dflash` / `40.0` `hybrid` inside `4.60 GiB` ledger) |
 | `LookAtMyQuant-5.3-13.5GB` | `lamq_experts.bin` + `lamq_meta.bin` | `core` (`sm_86`, `sm_120a`) | `high` | Hot-expert overlay for `zako-core` |
+| `Swift-Qwen4-35B-A3B-Q4_K_XL` (`swift_q4kxl.q4iq`, **DGX default**) | `.q4iq` (`22.46 GiB`) + `IQ4_NL` PLE GGUF (`10.73 GiB`) | `gb10` / `core` (`auto`) | **`xhigh`** | DGX Spark `gb10-30gb` default (`27,837 MiB` unified, `100%` VRAM experts, `3,597 tok/s` 256K prefill, `129.4 tok/s` 32K decode) |
 | `Swift-Qwen4-35B-A3B-Q5_K_M` (`swift_q5km.q4iq`) | `.q4iq` (`~24.2 GiB`) + `Q5_1` PLE GGUF (`14.31 GiB`) | `gb10` / `core` (`auto`) | **`xhigh`** | DGX Spark `gb10-30gb` live-verified (`0.0347` KLD, `92.31%` same top-p); `io_uring` `O_DIRECT` `Q5_1` PLE |
 | `Swift-Qwen4-35B-A3B*` (other formats) | `.q4iq` / LAMQ14 / GGUF | Auto by GPU | **`xhigh`** | Auto-defaults to `xhigh` reasoning (`off`/`low`/`high`/`xhigh` supported) |
 | `iq3_xxs` | `.q4iq` | `iq3_xxs` | `high` | Ultra-compact quant track |

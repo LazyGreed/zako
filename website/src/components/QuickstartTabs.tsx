@@ -40,13 +40,13 @@ const PROFILES: ProfileSpec[] = [
   {
     id: 'sm121a',
     tabLabel: 'DGX Spark · sm_121a',
-    arch: 'Grace-Blackwell Unified · Swift-Q5_K_M + DFlash2',
+    arch: 'Grace-Blackwell Unified · Swift-Q4_K_XL + DFlash2',
     build: 'make -C engines/zako core ARCH=sm_121a -j8',
     serve: `uv run python engines/zako/tools/serve_zako.py \\
   --track auto --host 127.0.0.1 --port 8080 --lazy-load --idle-timeout 300`,
     cli: `ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core \\
-  --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq \\
-  --ple-gguf models/Swift-Qwen4-35B-A3B-Q5_K_M/Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf \\
+  --model models/Swift-Qwen4-35B-A3B-Q4_K_XL/swift_q4kxl.q4iq \\
+  --ple-gguf models/Swift-Qwen4-35B-A3B-Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf \\
   --dflash models/DFlash2/dflash2_q4.q4iq \\
   --kv int8 --max-seq 262144 --max-new 256 --mode hybrid`,
   },

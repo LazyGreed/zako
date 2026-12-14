@@ -54,7 +54,7 @@ On DGX Spark (`gpu-node-1`, NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `--trac
 ```bash
 ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 .venv/bin/python engines/zako/tools/serve_zako.py \
   --track gb10 \
-  --model Swift-Qwen4-35B-A3B-Q5_K_M \
+  --model Swift-Qwen4-35B-A3B-Q4_K_XL \
   --dflash models/DFlash2/dflash2_q4.q4iq \
   --kv int8 --mode hybrid --sampling-preset qwen4 \
   --host 127.0.0.1 --port 8989 \
@@ -129,7 +129,7 @@ By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLeve
       "api": "openai-completions",
       "models": [
         {
-          "id": "swift-qwen4-35b-a3b-q5km",
+          "id": "swift-qwen4-35b-a3b-q4kxl",
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 262144,
