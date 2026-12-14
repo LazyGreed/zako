@@ -146,6 +146,19 @@ HARDWARE_CONTRACTS: Dict[str, HardwareContract] = {
 }
 
 
+def _find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for cand in (
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
 def resolve_hardware_contract(
     profile: str = "auto",
     gpu_info: Optional[Dict[str, Any]] = None,
@@ -1027,7 +1040,7 @@ def collect_gpu_provenance() -> Dict[str, Any]:
         "clocks.max.graphics,clocks.max.memory,power.limit"
     )
     raw = _run_cmd_text(
-        ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"]
+        [(_find_nvidia_smi() or "nvidia-smi"), f"--query-gpu={fields}", "--format=csv,noheader,nounits"]
     )
     cuda_ver = None
     smi_head = _run_cmd_text(["nvidia-smi"])
@@ -1507,7 +1520,7 @@ def _collect_descendant_pids(root_pid: int) -> List[int]:
 
 def query_nvml_vram_mib() -> Optional[float]:
     """Query whole-GPU nvidia-smi memory.used (returns None on [N/A] unified memory)."""
-    raw = _run_cmd_text(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+    raw = _run_cmd_text([(_find_nvidia_smi() or "nvidia-smi"), "--query-gpu=memory.used", "--format=csv,noheader,nounits"])
     if not raw:
         return None
     val = _parse_smi_float(raw.splitlines()[0])
@@ -1525,7 +1538,7 @@ def query_process_vram_mib(pids: Optional[Sequence[int]] = None) -> Optional[flo
     if not tracked:
         return None
     raw = _run_cmd_text(
-        ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]
+        [(_find_nvidia_smi() or "nvidia-smi"), "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]
     )
     if not raw:
         return None

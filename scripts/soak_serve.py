@@ -25,6 +25,7 @@ representative continuous workload mix and resilience/fault-injection suite:
     --duration-sec 86400 as well as accelerated CI/cert runs without overclaiming)
 """
 from __future__ import annotations
+import shutil
 
 import argparse
 import http.client
@@ -75,6 +76,19 @@ CONTRACT_PROFILES: Dict[str, Dict[str, Any]] = {
 
 FULL_24H_SOAK_SECONDS = 86400.0
 
+
+def _find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for cand in (
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 def resolve_contract_profile(profile: Optional[str] = None, backend_desc: str = "") -> Dict[str, Any]:
     """Resolve hardware contract caps matching engine_contracts.hpp."""
@@ -188,7 +202,7 @@ def _poll_nvidia_vram_mib() -> Optional[float]:
     """Query whole-GPU VRAM usage in MiB via nvidia-smi (returns None on [N/A] unified memory)."""
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            [(_find_nvidia_smi() or "nvidia-smi"), "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2.0,
@@ -213,7 +227,7 @@ def _poll_process_vram_mib(pids: Optional[Sequence[int]] = None) -> Optional[flo
         return None
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            [(_find_nvidia_smi() or "nvidia-smi"), "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2.0,

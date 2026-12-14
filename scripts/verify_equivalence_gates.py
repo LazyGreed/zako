@@ -42,6 +42,7 @@ Pure Python stdlib (zero scipy/numpy requirement) with machine-readable JSON out
 CI exit code (0 = pass, 1 = fail), `--dry-run`, and `--mode` flags.
 """
 from __future__ import annotations
+import shutil
 
 import argparse
 import collections
@@ -117,6 +118,19 @@ HARDWARE_CONTRACTS: Dict[str, HardwareContract] = {
     ),
 }
 
+
+def _find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for cand in (
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 def resolve_hardware_contract(profile: str) -> HardwareContract:
     key = (profile or "sm_86").strip().lower()

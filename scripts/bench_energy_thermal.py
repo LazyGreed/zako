@@ -24,6 +24,7 @@ hardware profiles (`sm86`, `sm120`, `sm121`) and decoding/residency policies
     data-backed default policy recommendations.
 """
 from __future__ import annotations
+import shutil
 
 import argparse
 import glob
@@ -172,6 +173,19 @@ DEFAULT_WORKLOADS: Dict[str, Dict[str, Any]] = {
 class ScopeViolationError(ValueError):
     """Raised when a report or caller claims whole-system energy without whole-system sensors."""
 
+
+def _find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for cand in (
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 def classify_measurement_scope(
     has_gpu_power: bool,
@@ -492,7 +506,7 @@ class _GpuSensorReader:
         env["PATH"] = "/usr/lib/wsl/lib:/usr/local/cuda/bin:" + env.get("PATH", "")
         try:
             out = subprocess.check_output(
-                ["nvidia-smi", f"--id={self.gpu_index}", "--query-gpu=name", "--format=csv,noheader"],
+                [(_find_nvidia_smi() or "nvidia-smi"), f"--id={self.gpu_index}", "--query-gpu=name", "--format=csv,noheader"],
                 env=env,
                 text=True,
                 timeout=3.0,

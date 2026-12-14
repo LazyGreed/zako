@@ -89,6 +89,19 @@ class SequenceBudgetError(ValueError):
     """Raised when prompt_tokens + max_new_tokens violates the 262,144 total budget."""
 
 
+def _find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for cand in (
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
 def assert_sequence_budget(
     prompt_tokens: int,
     max_new_tokens: int,
