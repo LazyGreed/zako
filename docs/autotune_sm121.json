@@ -1,0 +1,202 @@
+{
+  "schema_version": "1.0",
+  "mode": "1",
+  "profile": "sm_121a",
+  "identity": {
+    "gpu_name": "gb10-unified-memory",
+    "sm_arch": "sm_121a",
+    "vram_or_unified_mib": 30720,
+    "unified_memory": true,
+    "model_name": "Swift-Qwen4-35B-A3B-Q5_K_M",
+    "weights_hash": "bb98a85b1c3955e87f344f5de8fcabab",
+    "git_sha": "1904e28b72ce",
+    "toolchain_version": "nvcc: NVIDIA (R) Cuda compiler driver; g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+    "schema_version": "1.0"
+  },
+  "cache_key": "7cb2258f7fc3de8395a096b4fa4628978e25451ac7326e02db1cc992c9373d02",
+  "cache_status": "not_found",
+  "reverted_to_default": true,
+  "accepted": false,
+  "gate": {
+    "accepted": false,
+    "throughput_delta_pct": 5.6254,
+    "p95_latency_delta_pct": -4.2019,
+    "reason": "rejected: correctness/0-DIFF gate failed"
+  },
+  "tune_wall_seconds": 22.7478,
+  "overrides": {},
+  "default_candidate": {
+    "pf_chunk": 512,
+    "grouped_moe_mode": "grouped",
+    "tile_shape": "64x128",
+    "verify_width": 8,
+    "spec_mode": "hybrid",
+    "cpu_threads": 8,
+    "vram_budget_mb": 28672,
+    "ram_budget_mb": 30720
+  },
+  "train_winner_candidate": {
+    "pf_chunk": 512,
+    "grouped_moe_mode": "grouped",
+    "tile_shape": "64x128",
+    "verify_width": 8,
+    "spec_mode": "hybrid",
+    "cpu_threads": 8,
+    "vram_budget_mb": 28672,
+    "ram_budget_mb": 30720
+  },
+  "selected_candidate": {
+    "pf_chunk": 512,
+    "grouped_moe_mode": "grouped",
+    "tile_shape": "64x128",
+    "verify_width": 8,
+    "spec_mode": "hybrid",
+    "cpu_threads": 8,
+    "vram_budget_mb": 28672,
+    "ram_budget_mb": 30720
+  },
+  "train_split_ids": [
+    "train_code_ringbuf",
+    "train_json_extract",
+    "train_math_dag"
+  ],
+  "heldout_split_ids": [
+    "heldout_rust_spsc",
+    "heldout_py_async_lru",
+    "heldout_verbatim_cfg",
+    "heldout_dag_shortest"
+  ],
+  "train_results": [
+    {
+      "candidate_id": "pf512_grouped_64x128_vw8_hybrid",
+      "candidate": {
+        "pf_chunk": 512,
+        "grouped_moe_mode": "grouped",
+        "tile_shape": "64x128",
+        "verify_width": 8,
+        "spec_mode": "hybrid",
+        "cpu_threads": 8,
+        "vram_budget_mb": 28672,
+        "ram_budget_mb": 30720
+      },
+      "contract_ok": true,
+      "contract_reason": "ok",
+      "metrics": {
+        "throughput_tps": 112.564,
+        "p95_latency_ms": 1108.285,
+        "correctness_ok": false,
+        "peak_vram_mb": 28672,
+        "peak_ram_mb": 30720,
+        "peak_cpu_threads": 8,
+        "zero_diff_ok": false,
+        "task_pass_count": 2,
+        "task_total_count": 3
+      }
+    },
+    {
+      "candidate_id": "pf1024_grouped_64x128_vw8_hybrid",
+      "candidate": {
+        "pf_chunk": 1024,
+        "grouped_moe_mode": "grouped",
+        "tile_shape": "64x128",
+        "verify_width": 8,
+        "spec_mode": "hybrid",
+        "cpu_threads": 8,
+        "vram_budget_mb": 28672,
+        "ram_budget_mb": 30720
+      },
+      "contract_ok": true,
+      "contract_reason": "ok",
+      "metrics": {
+        "throughput_tps": 114.969,
+        "p95_latency_ms": 1111.017,
+        "correctness_ok": false,
+        "peak_vram_mb": 28672,
+        "peak_ram_mb": 30720,
+        "peak_cpu_threads": 8,
+        "zero_diff_ok": false,
+        "task_pass_count": 2,
+        "task_total_count": 3
+      }
+    },
+    {
+      "candidate_id": "pf256_grouped_64x128_vw8_hybrid",
+      "candidate": {
+        "pf_chunk": 256,
+        "grouped_moe_mode": "grouped",
+        "tile_shape": "64x128",
+        "verify_width": 8,
+        "spec_mode": "hybrid",
+        "cpu_threads": 8,
+        "vram_budget_mb": 28672,
+        "ram_budget_mb": 30720
+      },
+      "contract_ok": true,
+      "contract_reason": "ok",
+      "metrics": {
+        "throughput_tps": 114.074,
+        "p95_latency_ms": 1119.717,
+        "correctness_ok": false,
+        "peak_vram_mb": 28672,
+        "peak_ram_mb": 30720,
+        "peak_cpu_threads": 8,
+        "zero_diff_ok": false,
+        "task_pass_count": 2,
+        "task_total_count": 3
+      }
+    },
+    {
+      "candidate_id": "pf512_serial_64x128_vw8_hybrid",
+      "candidate": {
+        "pf_chunk": 512,
+        "grouped_moe_mode": "serial",
+        "tile_shape": "64x128",
+        "verify_width": 8,
+        "spec_mode": "hybrid",
+        "cpu_threads": 8,
+        "vram_budget_mb": 28672,
+        "ram_budget_mb": 30720
+      },
+      "contract_ok": true,
+      "contract_reason": "ok",
+      "metrics": {
+        "throughput_tps": 113.462,
+        "p95_latency_ms": 1125.42,
+        "correctness_ok": false,
+        "peak_vram_mb": 28672,
+        "peak_ram_mb": 30720,
+        "peak_cpu_threads": 8,
+        "zero_diff_ok": false,
+        "task_pass_count": 2,
+        "task_total_count": 3
+      }
+    }
+  ],
+  "heldout_comparison": {
+    "baseline": {
+      "throughput_tps": 86.199,
+      "p95_latency_ms": 1991.365,
+      "correctness_ok": false,
+      "peak_vram_mb": 28672,
+      "peak_ram_mb": 30720,
+      "peak_cpu_threads": 8,
+      "zero_diff_ok": false,
+      "task_pass_count": 1,
+      "task_total_count": 4
+    },
+    "tuned": {
+      "throughput_tps": 91.048,
+      "p95_latency_ms": 1907.689,
+      "correctness_ok": false,
+      "peak_vram_mb": 28672,
+      "peak_ram_mb": 30720,
+      "peak_cpu_threads": 8,
+      "zero_diff_ok": false,
+      "task_pass_count": 1,
+      "task_total_count": 4
+    },
+    "throughput_delta_pct": 5.6254,
+    "p95_latency_delta_pct": -4.2019
+  },
+  "dry_run": false
+}
