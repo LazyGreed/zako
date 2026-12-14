@@ -316,8 +316,11 @@ public:
     float*   d_proj_state  = nullptr; // [2816]
     float*   d_logits      = nullptr; // [262144]
     float*   d_argmax_vals = nullptr; // [256]
-    int32_t* d_argmax_idxs = nullptr; // [256]
-    int32_t* d_argmax_out  = nullptr; // [1]
+    int32_t* d_argmax_idxs    = nullptr; // [256]
+    int32_t* d_argmax_out     = nullptr; // [1]
+    float*   d_attn_split_m   = nullptr;
+    float*   d_attn_split_l   = nullptr;
+    float*   d_attn_split_out = nullptr;
 
     std::vector<void*> gpu_allocs;
     bool               loaded = false;
@@ -480,9 +483,12 @@ public:
         d_mlp_out     = alloc_gpu<float>(cfg.hidden_size);
         d_proj_state  = alloc_gpu<float>(cfg.backbone_hidden_size);
         d_logits      = alloc_gpu<float>(cfg.vocab_size);
-        d_argmax_vals = alloc_gpu<float>(256);
-        d_argmax_idxs = alloc_gpu<int32_t>(256);
-        d_argmax_out  = alloc_gpu<int32_t>(1);
+        d_argmax_vals    = alloc_gpu<float>(256);
+        d_argmax_idxs    = alloc_gpu<int32_t>(256);
+        d_argmax_out     = alloc_gpu<int32_t>(1);
+        d_attn_split_m   = alloc_gpu<float>(cfg.num_attention_heads * 16);
+        d_attn_split_l   = alloc_gpu<float>(cfg.num_attention_heads * 16);
+        d_attn_split_out = alloc_gpu<float>(static_cast<size_t>(cfg.num_attention_heads) * 16 * cfg.global_head_dim);
 
         loaded = true;
         return true;
@@ -529,20 +535,58 @@ public:
                 d_q, dl.q_norm, 1, cfg.num_attention_heads, dl.head_dim,
                 dl.rotary_dim, q_pos, dl.rope_theta, cfg.rms_norm_eps);
 
-            // Cross-attention over target's shared KV cache (attn_scale = 1.0f)
-            size_t smem_bytes = static_cast<size_t>(2 * dl.head_dim + 32) * sizeof(float);
-            if (kv.use_fp8_kv) {
-                gemma4_assistant_cross_attn_kernel<true><<<cfg.num_attention_heads, 256, smem_bytes, stream>>>(
-                    d_q, kv.k_cache, kv.v_cache, d_attn_out,
-                    cfg.num_attention_heads, dl.n_kv_heads, dl.head_dim,
-                    kv_len, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                    1.0f, kv.k_scale, kv.v_scale);
+            // Cross-attention over target's shared KV cache (Split-K=16 FlashDecoding)
+            constexpr int kAssistSplitK = 16;
+            if (kv_len > 0 && (dl.head_dim == 256 || dl.head_dim == 512)) {
+                dim3 g_p1(cfg.num_attention_heads, kAssistSplitK);
+                if (dl.head_dim == 256) {
+                    if (kv.use_fp8_kv) {
+                        gemma4_attn_splitk_phase1_kernel<256, true, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            1, cfg.num_attention_heads, dl.n_kv_heads,
+                            kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                            1.0f, kv.k_scale, kv.v_scale, nullptr);
+                    } else {
+                        gemma4_attn_splitk_phase1_kernel<256, false, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            1, cfg.num_attention_heads, dl.n_kv_heads,
+                            kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                            1.0f, 1.0f, 1.0f, nullptr);
+                    }
+                    gemma4_attn_splitk_phase2_kernel<256, kAssistSplitK><<<cfg.num_attention_heads, 256, 0, stream>>>(
+                        d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, cfg.num_attention_heads);
+                } else {
+                    if (kv.use_fp8_kv) {
+                        gemma4_attn_splitk_phase1_kernel<512, true, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            1, cfg.num_attention_heads, dl.n_kv_heads,
+                            kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                            1.0f, kv.k_scale, kv.v_scale, nullptr);
+                    } else {
+                        gemma4_attn_splitk_phase1_kernel<512, false, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            1, cfg.num_attention_heads, dl.n_kv_heads,
+                            kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                            1.0f, 1.0f, 1.0f, nullptr);
+                    }
+                    gemma4_attn_splitk_phase2_kernel<512, kAssistSplitK><<<cfg.num_attention_heads, 256, 0, stream>>>(
+                        d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, cfg.num_attention_heads);
+                }
             } else {
-                gemma4_assistant_cross_attn_kernel<false><<<cfg.num_attention_heads, 256, smem_bytes, stream>>>(
-                    d_q, kv.k_cache, kv.v_cache, d_attn_out,
-                    cfg.num_attention_heads, dl.n_kv_heads, dl.head_dim,
-                    kv_len, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                    1.0f, 1.0f, 1.0f);
+                size_t smem_bytes = static_cast<size_t>(2 * dl.head_dim + 32) * sizeof(float);
+                if (kv.use_fp8_kv) {
+                    gemma4_assistant_cross_attn_kernel<true><<<cfg.num_attention_heads, 256, smem_bytes, stream>>>(
+                        d_q, kv.k_cache, kv.v_cache, d_attn_out,
+                        cfg.num_attention_heads, dl.n_kv_heads, dl.head_dim,
+                        kv_len, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                        1.0f, kv.k_scale, kv.v_scale);
+                } else {
+                    gemma4_assistant_cross_attn_kernel<false><<<cfg.num_attention_heads, 256, smem_bytes, stream>>>(
+                        d_q, kv.k_cache, kv.v_cache, d_attn_out,
+                        cfg.num_attention_heads, dl.n_kv_heads, dl.head_dim,
+                        kv_len, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                        1.0f, 1.0f, 1.0f);
+                }
             }
 
             // Output projection + post_attention_layernorm + residual add

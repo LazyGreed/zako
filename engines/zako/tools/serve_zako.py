@@ -333,15 +333,23 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
 
 def _normalize_gemma4_kv(kv_mode: Optional[str]) -> str:
     raw = (kv_mode or "").strip().lower()
-    return "bf16" if raw in ("bf16", "fp16") else "fp8"
+    if raw in ("", "auto", "fp8"):
+        return "fp8"
+    if raw in ("bf16", "fp16"):
+        return "bf16"
+    raise ValueError(f"Unsupported Gemma 4 KV mode: {kv_mode!r} (supported: fp8, bf16)")
 
 
 def _resolve_gemma4_assistant_path(raw: Optional[str]) -> Optional[str]:
-    if not raw:
+    if raw is None or not str(raw).strip():
         return None
     p = Path(str(raw).strip())
     if p.is_file():
-        return str(p) if p.suffix.lower() == ".g4as" else None
+        if p.suffix.lower() == ".g4as":
+            return str(p)
+        raise FileNotFoundError(
+            f"Invalid Gemma 4 assistant file: {raw!r} (expected .g4as file)"
+        )
     if p.is_dir():
         pref = p / "gemma4_assistant.g4as"
         if pref.is_file():
@@ -349,7 +357,12 @@ def _resolve_gemma4_assistant_path(raw: Optional[str]) -> Optional[str]:
         cands = sorted(p.glob("*.g4as"))
         if cands:
             return str(cands[0])
-    return None
+        raise FileNotFoundError(
+            f"No .g4as assistant file found in directory: {raw!r}"
+        )
+    raise FileNotFoundError(
+        f"Gemma 4 assistant path does not exist: {raw!r}"
+    )
 
 
 def resolve_model_selection(

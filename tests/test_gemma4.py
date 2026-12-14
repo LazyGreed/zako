@@ -1,0 +1,110 @@
+"""Dedicated automated regression & contract tests for Gemma 4 (zako-gemma4 + router)."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOOLS_DIR = REPO_ROOT / "engines" / "zako" / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import serve_zako  # noqa: E402
+
+
+def test_gemma4_kv_validation_rejects_unsupported():
+    assert serve_zako._normalize_gemma4_kv(None) == "fp8"
+    assert serve_zako._normalize_gemma4_kv("auto") == "fp8"
+    assert serve_zako._normalize_gemma4_kv("fp8") == "fp8"
+    assert serve_zako._normalize_gemma4_kv("bf16") == "bf16"
+    assert serve_zako._normalize_gemma4_kv("fp16") == "bf16"
+    for bad in ("int8", "q4", "fp4", "bogus"):
+        with pytest.raises(ValueError, match="Unsupported Gemma 4 KV mode"):
+            serve_zako._normalize_gemma4_kv(bad)
+
+
+def test_gemma4_assistant_path_validation_fails_loudly(tmp_path: Path):
+    assert serve_zako._resolve_gemma4_assistant_path(None) is None
+    assert serve_zako._resolve_gemma4_assistant_path("") is None
+
+    # Valid .g4as file
+    g4as = tmp_path / "gemma4_assistant.g4as"
+    g4as.write_bytes(b"G4AS")
+    assert serve_zako._resolve_gemma4_assistant_path(str(g4as)) == str(g4as)
+    # Valid directory containing .g4as
+    assert serve_zako._resolve_gemma4_assistant_path(str(tmp_path)) == str(g4as)
+
+    # Non-existent path must raise (never silently disable speculation)
+    with pytest.raises(FileNotFoundError):
+        serve_zako._resolve_gemma4_assistant_path(str(tmp_path / "missing.g4as"))
+
+    # Wrong extension file must raise
+    bad_file = tmp_path / "model.safetensors"
+    bad_file.write_bytes(b"nope")
+    with pytest.raises(FileNotFoundError):
+        serve_zako._resolve_gemma4_assistant_path(str(bad_file))
+
+    # Empty directory without .g4as must raise
+    empty_dir = tmp_path / "empty_assist"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        serve_zako._resolve_gemma4_assistant_path(str(empty_dir))
+
+
+def test_gemma4_pool_config_translates_flags_and_rejects_bad_kv(tmp_path: Path, monkeypatch):
+    model_file = tmp_path / "gemma4_26b_a4b.g4fp4"
+    model_file.write_bytes(b"G4FP")
+    assist_file = tmp_path / "gemma4_assistant.g4as"
+    assist_file.write_bytes(b"G4AS")
+    engine_bin = REPO_ROOT / "engines" / "zako" / "zako-gemma4"
+
+    cfg = [
+        {
+            "model_id": "gemma-4-26b-a4b-it",
+            "engine": str(engine_bin),
+            "model": str(model_file),
+            "dflash": str(tmp_path),
+            "tokenizer": str(tmp_path),
+            "track": "gemma4",
+            "family": "gemma4-26b-a4b",
+            "kv": "fp8",
+            "max_seq": 131072,
+            "pin": False,
+            "lazy_load": True,
+        }
+    ]
+    class _DummyTok:
+        def convert_tokens_to_ids(self, _): return -1
+    monkeypatch.setattr(serve_zako, 'load_qwen4_tokenizer', lambda _d: _DummyTok())
+    router = serve_zako.build_pool_from_config(
+        cfg,
+        repo_root=REPO_ROOT / "engines" / "zako",
+        models_dir=REPO_ROOT / "models",
+    )
+    ctx = router.contexts["gemma-4-26b-a4b-it"]
+    cmd = ctx.worker.cmd
+    assert "--assistant" in cmd and str(assist_file) in cmd
+    assert "--dflash" not in cmd
+    assert "--kv" in cmd and cmd[cmd.index("--kv") + 1] == "fp8"
+    assert "--serve-stdin" in cmd
+
+    # Unsupported KV mode in pool config must raise ValueError
+    bad_cfg = [dict(cfg[0], kv="int8")]
+    with pytest.raises(ValueError, match="Unsupported Gemma 4 KV mode"):
+        serve_zako.build_pool_from_config(
+            bad_cfg,
+            repo_root=REPO_ROOT / "engines" / "zako",
+            models_dir=REPO_ROOT / "models",
+        )
+
+
+def test_gemma4_csrc_contracts():
+    cu = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "zako_gemma4.cu").read_text(encoding="utf-8")
+    kernels = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "gemma4_kernels.cuh").read_text(encoding="utf-8")
+    assert "Unsupported --kv mode" in cu
+    assert "check_stdin_cancel" in cu
+    assert "verify_graph_exec" in cu
+    assert "gemma4_attn_splitk_phase1_kernel" in kernels
+    assert "lm_head_bf16_softcap_batch_kernel" in kernels

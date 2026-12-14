@@ -1,0 +1,83 @@
+{
+  "engine": "/home/user/gemini-workspace/zako/engines/zako/zako-gemma4",
+  "model": "/home/user/gemini-workspace/zako/models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b.g4fp4",
+  "kv": "fp8",
+  "mode": "auto",
+  "max_seq": 262144,
+  "boot_s": 15.56,
+  "needle_256k": {
+    "passed": false,
+    "prompt_len": 256000,
+    "needle_pos": 158600,
+    "needle_depth": 0.6195,
+    "expected_needle": "ZAKO-KHMER-256K-9472-ANGKOR",
+    "exact_match": false,
+    "output_text": "កូដផ្ទៀងផ្ទៀងកូដ_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0_0",
+    "gen_len": 64,
+    "ttft_s": 2364.6642,
+    "prefill_tps": 108.26,
+    "decode_tps": 17.52,
+    "decode_tps_wall": 17.24,
+    "avg_acc": 0.344,
+    "peak_ram_mib": 441.4,
+    "peak_vram_mib": -1.0,
+    "engine_done": {
+      "raw": "DONE 64 108.26 17.52 0.344",
+      "generated": 64,
+      "prefill_tps": 108.26,
+      "decode_tps": 17.52,
+      "avg_acc": 0.344
+    }
+  },
+  "gen_32k": {
+    "passed": true,
+    "prompt_len": 146,
+    "target_gen_len": 1024,
+    "actual_gen_len": 1024,
+    "ignore_eos": true,
+    "invalid_token_count": 0,
+    "unique_token_ratio": 0.4385,
+    "has_nan_or_cuda_err": false,
+    "ttft_s": 0.3406,
+    "decode_wall_s": 22.8751,
+    "decode_tps": 44.76,
+    "decode_tps_wall": 44.72,
+    "avg_acc": 0.432,
+    "quartiles": {
+      "0-8K": {
+        "tokens": 255,
+        "elapsed_s": 5.817,
+        "decode_tps": 43.84
+      },
+      "8K-16K": {
+        "tokens": 256,
+        "elapsed_s": 5.443,
+        "decode_tps": 47.04
+      },
+      "16K-24K": {
+        "tokens": 256,
+        "elapsed_s": 5.94,
+        "decode_tps": 43.1
+      },
+      "24K-32K": {
+        "tokens": 256,
+        "elapsed_s": 5.675,
+        "decode_tps": 45.11
+      }
+    },
+    "peak_ram_mib": 441.4,
+    "peak_vram_mib": -1.0,
+    "sample_head": "Due to the technical complexity and the extreme length requested (200 chapters), I will provide the **Architectural Foundation and the first structural volume** of this manual. This serves as the \"Master Blueprint\" and the first technical d",
+    "sample_mid": " Memory Hierarchy Mapping (ការកំណត់ទីតាំងក្នុង Memory)\nTo achieve 256K context, we must implement a tiered memory-access strategy:\n\n| Layer | Type | Purpose | Latency |\n| :---| :---/th> | :--- | :--- |\n| **L1/L2 Cache** | SRAM | Kernel-leve",
+    "sample_tail": "izing NVFP4 to FP16 for computation\n__global__ void nvfp4_to_fp16_kernel(\n    const uint8_t* __restrict__ quantized_data, // Input NVFP4\n    float* __restrict__ output,             // Output FP16\n    const float* __restrict__ scales,       ",
+    "engine_done": {
+      "raw": "DONE 1024 429.00 44.76 0.432",
+      "generated": 1024,
+      "prefill_tps": 429.0,
+      "decode_tps": 44.76,
+      "avg_acc": 0.432
+    }
+  },
+  "parity": null,
+  "all_passed": false
+}

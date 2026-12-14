@@ -14,6 +14,8 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <poll.h>
+#include <unistd.h>
 #include <vector>
 
 #define CUDA_CHECK(call)                                                                 \
@@ -146,7 +148,7 @@ public:
     Gemma4Config cfg;
     int          max_seq     = 8192;
     bool         use_fp8_kv  = true;
-    int          chunk_cap   = 2048;
+    int          chunk_cap   = 4096;
 
     G4MmapFile             model_file;
     Gemma4AssistantDrafter assistant;
@@ -199,12 +201,19 @@ public:
     float*         d_logits       = nullptr; // [vocab_size]
     float*         d_argmax_vals  = nullptr; // [256]
     int32_t*       d_argmax_idxs  = nullptr; // [256]
-    int32_t*       d_argmax_out   = nullptr; // [1]
+    int32_t*       d_argmax_out     = nullptr; // [1]
+    float*         d_attn_split_m   = nullptr; // [16 * 16 * 16]
+    float*         d_attn_split_l   = nullptr; // [16 * 16 * 16]
+    float*         d_attn_split_out = nullptr; // [16 * 16 * 16 * max_head_dim]
+    cudaGraphExec_t verify_graph_exec[9] = {};   // CUDA graphs for B=2..8 spec verify
 
     std::vector<float> h_logits;
 
     ~Gemma4Engine() {
         if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
+        for (int b = 0; b < 9; ++b) {
+            if (verify_graph_exec[b]) cudaGraphExecDestroy(verify_graph_exec[b]);
+        }
         if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
         for (void* p : gpu_allocs) {
@@ -345,8 +354,9 @@ public:
                              assistant_path.c_str(), assistant.model_file.header().n_tensors,
                              static_cast<double>(assistant.total_vram_bytes()) / (1024.0 * 1024.0));
             } else {
-                std::fprintf(stderr, "[zako-gemma4] Warning: assistant not loaded (%s); falling back to nospec\n",
-                             aerr.c_str());
+                std::fprintf(stderr, "[zako-gemma4] Failed to load assistant %s: %s\n",
+                             assistant_path.c_str(), aerr.c_str());
+                return false;
             }
         }
 
@@ -578,6 +588,14 @@ public:
         d_argmax_vals    = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * 256);
         d_argmax_idxs    = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * 256);
         d_argmax_out     = alloc_gpu<int32_t>(logits_batch_cap);
+        int max_q_heads  = 16;
+        for (const auto& dl : layers) {
+            max_q_heads = std::max(max_q_heads, dl.q_proj.N / std::max(1, dl.head_dim));
+        }
+        int split_bh_cap = 16 * max_q_heads;
+        d_attn_split_m   = alloc_gpu<float>(static_cast<size_t>(split_bh_cap) * 16);
+        d_attn_split_l   = alloc_gpu<float>(static_cast<size_t>(split_bh_cap) * 16);
+        d_attn_split_out = alloc_gpu<float>(static_cast<size_t>(split_bh_cap) * 16 * cfg.global_head_dim);
 
         size_t mem_free = 0, mem_total = 0;
         cudaMemGetInfo(&mem_free, &mem_total);
@@ -713,33 +731,72 @@ public:
             // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
             if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
                 if (dl.head_dim == 256) {
+                    int g_tiles = ((B + 7) / 8) * n_q_heads;
                     if (use_fp8_kv) {
-                        gemma4_attention_prefill_kernel<256, true><<<B * n_q_heads, 256, 0, stream>>>(
+                        gemma4_attention_prefill_tiled_kernel<256, true, 8><<<g_tiles, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                             1.0f, dl.k_scale, dl.v_scale, pos_ptr);
                     } else {
-                        gemma4_attention_prefill_kernel<256, false><<<B * n_q_heads, 256, 0, stream>>>(
+                        gemma4_attention_prefill_tiled_kernel<256, false, 8><<<g_tiles, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                             1.0f, 1.0f, 1.0f, pos_ptr);
                     }
                 } else {
+                    int g_tiles = ((B + 3) / 4) * n_q_heads;
                     if (use_fp8_kv) {
-                        gemma4_attention_prefill_kernel<512, true><<<B * n_q_heads, 256, 0, stream>>>(
+                        gemma4_attention_prefill_tiled_kernel<512, true, 4><<<g_tiles, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                             1.0f, dl.k_scale, dl.v_scale, pos_ptr);
                     } else {
-                        gemma4_attention_prefill_kernel<512, false><<<B * n_q_heads, 256, 0, stream>>>(
+                        gemma4_attention_prefill_tiled_kernel<512, false, 4><<<g_tiles, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                             1.0f, 1.0f, 1.0f, pos_ptr);
                     }
+                }
+            } else if (dl.head_dim == 256 || dl.head_dim == 512) {
+                constexpr int kSplitK = 16;
+                int total_bh = B * n_q_heads;
+                dim3 g_p1(total_bh, kSplitK);
+                if (dl.head_dim == 256) {
+                    if (use_fp8_kv) {
+                        gemma4_attn_splitk_phase1_kernel<256, true, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                    } else {
+                        gemma4_attn_splitk_phase1_kernel<256, false, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, 1.0f, 1.0f, pos_ptr);
+                    }
+                    gemma4_attn_splitk_phase2_kernel<256, kSplitK><<<total_bh, 256, 0, stream>>>(
+                        d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
+                } else {
+                    if (use_fp8_kv) {
+                        gemma4_attn_splitk_phase1_kernel<512, true, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                    } else {
+                        gemma4_attn_splitk_phase1_kernel<512, false, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, 1.0f, 1.0f, pos_ptr);
+                    }
+                    gemma4_attn_splitk_phase2_kernel<512, kSplitK><<<total_bh, 256, 0, stream>>>(
+                        d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
                 }
             } else {
                 size_t smem_bytes = (2 * dl.head_dim + 32) * sizeof(float);
@@ -907,12 +964,18 @@ public:
                 launch_rmsnorm(d_h, d_final_norm, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
                 constexpr int kWarpsPerBlock = 8;
                 int grid = (cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
-                for (int b = 0; b < B; ++b) {
-                    lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-                        d_h_norm + static_cast<int64_t>(b) * D,
-                        d_embed_tokens,
-                        d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
-                        cfg.vocab_size, D, cfg.final_logit_softcapping);
+                if (B <= 8) {
+                    lm_head_bf16_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_h_norm, d_embed_tokens, d_logits,
+                        B, cfg.vocab_size, D, cfg.final_logit_softcapping);
+                } else {
+                    for (int b = 0; b < B; ++b) {
+                        lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                            d_h_norm + static_cast<int64_t>(b) * D,
+                            d_embed_tokens,
+                            d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
+                            cfg.vocab_size, D, cfg.final_logit_softcapping);
+                    }
                 }
             } else {
                 const float* last_h = d_h + static_cast<int64_t>(B - 1) * D;
@@ -960,6 +1023,42 @@ public:
         CUDA_CHECK(cudaMemcpyAsync(d_token_ids, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
+    }
+
+    void forward_verify_batch(const int32_t* ids, int B, int pos) {
+        if (B >= 2 && B <= 8) {
+            if (verify_graph_exec[B] == nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                cudaGraph_t graph = nullptr;
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                forward_device(B, 0, d_pos, true, true);
+                CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&verify_graph_exec[B], graph, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphDestroy(graph));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_token_ids, ids, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaGraphLaunch(verify_graph_exec[B], stream));
+        } else {
+            forward_chunk(ids, B, pos, true, true);
+        }
+    }
+
+    static bool check_stdin_cancel(bool stream_protocol) {
+        if (!stream_protocol) return false;
+        struct pollfd pfd{};
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+            std::string cmd;
+            if (std::getline(std::cin, cmd)) {
+                while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n' || cmd.back() == ' ')) {
+                    cmd.pop_back();
+                }
+                if (cmd == "CANCEL") return true;
+            }
+        }
+        return false;
     }
 
     int32_t sample_token(float temp, uint64_t& rng_state) {
@@ -1010,7 +1109,15 @@ public:
         double dec_tps    = 0.0;
         double acc        = 1.0;
         double avg_accept = 0.0;
+        bool   cancelled  = false;
     };
+
+    static double next_rand01(uint64_t& rng_state) {
+        rng_state ^= rng_state >> 12;
+        rng_state ^= rng_state << 25;
+        rng_state ^= rng_state >> 27;
+        return static_cast<double>((rng_state * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);
+    }
 
     GenStats generate(
         const std::vector<int32_t>& prompt_ids,
@@ -1031,6 +1138,11 @@ public:
         if (n_prompt >= max_seq) n_prompt = max_seq - 1;
 
         while (pos < n_prompt) {
+            if (check_stdin_cancel(stream_protocol)) {
+                st.cancelled = true;
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return st;
+            }
             int step = std::min(chunk_cap, n_prompt - pos);
             bool is_last = (pos + step == n_prompt);
             forward_chunk(prompt_ids.data() + pos, step, pos, is_last, false);
@@ -1053,8 +1165,7 @@ public:
             }
         };
 
-        const bool use_spec = has_assistant && (mode != "nospec" && mode != "NOSPEC") &&
-                              (temp <= 1e-6f) && (gamma > 0);
+        const bool use_spec = has_assistant && (mode != "nospec" && mode != "NOSPEC") && (gamma > 0);
 
         int32_t next_tok = sample_token(temp, rng);
         if (!use_spec) {
@@ -1064,6 +1175,10 @@ public:
 
                 if (stops.find(next_tok) != stops.end()) break;
                 if (step + 1 >= max_new || pos + 1 >= max_seq) break;
+                if (check_stdin_cancel(stream_protocol)) {
+                    st.cancelled = true;
+                    break;
+                }
 
                 forward_decode_b1(next_tok, pos);
                 pos += 1;
@@ -1079,6 +1194,8 @@ public:
             long total_drafted  = 0;
             long total_accepted = 0;
             long spec_rounds    = 0;
+            double ema_acc      = 0.60;
+            int  skip_rounds    = 0;
 
             std::vector<int32_t> verify_ids(1 + max_g);
             std::vector<int32_t> target_preds(1 + max_g);
@@ -1089,9 +1206,15 @@ public:
 
                 if (stops.find(next_tok) != stops.end()) break;
                 if (st.generated >= max_new || pos + 1 >= max_seq) break;
+                if (check_stdin_cancel(stream_protocol)) {
+                    st.cancelled = true;
+                    break;
+                }
 
-                int cur_gamma = std::min(max_g, std::min(max_new - st.generated, max_seq - pos - 1));
-                if (cur_gamma <= 0) {
+                int target_g = (spec_rounds >= 3 && ema_acc < 0.48) ? std::min(2, max_g) : max_g;
+                int cur_gamma = std::min(target_g, std::min(max_new - st.generated, max_seq - pos - 1));
+                if (skip_rounds > 0 || cur_gamma <= 0) {
+                    if (skip_rounds > 0) skip_rounds--;
                     forward_decode_b1(next_tok, pos);
                     pos += 1;
                     next_tok = sample_token(temp, rng);
@@ -1111,30 +1234,105 @@ public:
                     verify_ids[1 + k] = drafted[k];
                 }
                 int B = 1 + d_len;
-                forward_chunk(verify_ids.data(), B, pos, true, /*all_logits=*/true);
-                argmax_batch(B, target_preds.data());
+                forward_verify_batch(verify_ids.data(), B, pos);
 
                 int n_acc = 0;
                 bool hit_stop = false;
-                for (int k = 0; k < d_len; ++k) {
-                    if (drafted[k] == target_preds[k]) {
-                        n_acc++;
-                        emit_tok(drafted[k], (st.generated + 1 >= max_new));
-                        st.generated++;
-                        if (stops.find(drafted[k]) != stops.end() || st.generated >= max_new) {
-                            hit_stop = true;
+                if (temp <= 1e-6f) {
+                    argmax_batch(B, target_preds.data());
+                    for (int k = 0; k < d_len; ++k) {
+                        if (drafted[k] == target_preds[k]) {
+                            n_acc++;
+                            emit_tok(drafted[k], (st.generated + 1 >= max_new));
+                            st.generated++;
+                            if (stops.find(drafted[k]) != stops.end() || st.generated >= max_new) {
+                                hit_stop = true;
+                                break;
+                            }
+                        } else {
                             break;
                         }
-                    } else {
-                        break;
+                    }
+                    next_tok = target_preds[n_acc];
+                } else {
+                    // Lossless speculative rejection sampling for T > 0 (greedy draft q(d)=1)
+                    if (static_cast<int>(h_logits.size()) < B * cfg.vocab_size) {
+                        h_logits.resize(static_cast<size_t>(B) * cfg.vocab_size);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        h_logits.data(), d_logits,
+                        static_cast<size_t>(B) * cfg.vocab_size * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                    float inv_t = 1.0f / temp;
+                    int32_t bonus_or_resamp = 0;
+                    for (int k = 0; k <= d_len; ++k) {
+                        float* row = h_logits.data() + static_cast<int64_t>(k) * cfg.vocab_size;
+                        float max_l = -1e30f;
+                        for (int i = 0; i < cfg.vocab_size; ++i) {
+                            if (row[i] > max_l) max_l = row[i];
+                        }
+                        double sum = 0.0;
+                        for (int i = 0; i < cfg.vocab_size; ++i) {
+                            float p_v = std::exp((row[i] - max_l) * inv_t);
+                            row[i] = p_v;
+                            sum += static_cast<double>(p_v);
+                        }
+                        if (k == d_len) {
+                            // All d_len accepted: sample bonus token from row[d_len]
+                            double target = next_rand01(rng) * sum;
+                            double cdf = 0.0;
+                            bonus_or_resamp = cfg.vocab_size - 1;
+                            for (int i = 0; i < cfg.vocab_size; ++i) {
+                                cdf += static_cast<double>(row[i]);
+                                if (cdf >= target) { bonus_or_resamp = i; break; }
+                            }
+                            break;
+                        }
+                        int32_t d_tok = drafted[k];
+                        double p_d = (sum > 0.0) ? (static_cast<double>(row[d_tok]) / sum) : 0.0;
+                        if (next_rand01(rng) < p_d) {
+                            n_acc++;
+                            emit_tok(d_tok, (st.generated + 1 >= max_new));
+                            st.generated++;
+                            if (stops.find(d_tok) != stops.end() || st.generated >= max_new) {
+                                hit_stop = true;
+                                break;
+                            }
+                        } else {
+                            // Reject: sample from normalized (p_target - one_hot(d_tok))_+
+                            double rem_sum = sum - static_cast<double>(row[d_tok]);
+                            row[d_tok] = 0.0f;
+                            if (rem_sum <= 1e-12) {
+                                bonus_or_resamp = d_tok;
+                            } else {
+                                double target = next_rand01(rng) * rem_sum;
+                                double cdf = 0.0;
+                                bonus_or_resamp = cfg.vocab_size - 1;
+                                for (int i = 0; i < cfg.vocab_size; ++i) {
+                                    cdf += static_cast<double>(row[i]);
+                                    if (cdf >= target) { bonus_or_resamp = i; break; }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    next_tok = bonus_or_resamp;
+                }
+
+                total_accepted += n_acc;
+                if (d_len > 0) {
+                    double r_acc = static_cast<double>(n_acc) / static_cast<double>(d_len);
+                    ema_acc = 0.65 * ema_acc + 0.35 * r_acc;
+                    if (spec_rounds >= 3 && ema_acc < 0.32) {
+                        skip_rounds = 6;
                     }
                 }
-                total_accepted += n_acc;
                 pos += 1 + n_acc;
 
                 if (hit_stop || pos >= max_seq) break;
 
-                next_tok = target_preds[n_acc];
                 h_backbone_ptr = d_h_norm + static_cast<int64_t>(n_acc) * cfg.hidden_size;
             }
 
@@ -1237,7 +1435,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    bool use_fp8_kv = (kv_mode != "bf16" && kv_mode != "fp16");
+    if (kv_mode != "fp8" && kv_mode != "bf16" && kv_mode != "fp16") {
+        std::fprintf(stderr, "[zako-gemma4] Unsupported --kv mode: %s (expected fp8 or bf16)\n", kv_mode.c_str());
+        return 1;
+    }
+    bool use_fp8_kv = (kv_mode == "fp8");
     gemma4::Gemma4Engine engine;
     if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv)) {
         return 1;
@@ -1307,7 +1509,7 @@ int main(int argc, char** argv) {
             auto st = engine.generate(pids, req_max_new, stops, req_temp, req_seed, true, active_mode, gamma);
             std::fprintf(stderr, "[zako-gemma4] GEN mode=%s n=%d pf=%.2f dec=%.2f acc=%.3f avg_accept=%.2f\n",
                          active_mode.c_str(), st.generated, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
-            std::printf("DONE %d %.2f %.2f %.3f\n", st.generated, st.pf_tps, st.dec_tps, st.acc);
+            std::printf("DONE %d %.2f %.2f %.3f%s\n", st.generated, st.pf_tps, st.dec_tps, st.acc, st.cancelled ? " cancelled=1" : "");
             std::fflush(stdout);
         }
         return 0;
