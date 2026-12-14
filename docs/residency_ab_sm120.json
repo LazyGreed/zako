@@ -1,0 +1,303 @@
+{
+  "hardware_profile": {
+    "name": "rtx5070ti",
+    "arch": "sm_120a",
+    "vram_cap_mib": 11412,
+    "rss_cap_mib": 10000,
+    "max_threads": 12,
+    "unified_memory": false
+  },
+  "workload": "phase_shift",
+  "gates": {
+    "min_speedup": 1.03,
+    "max_p95_regression_pct": 2.0
+  },
+  "overall_recommendation": {
+    "action": "KEEP_STATIC",
+    "policy": "static",
+    "speedup_vs_static": 1.0,
+    "reason": "No adaptive policy cleared speedup/tail-latency/safety gates; retain static default"
+  },
+  "results": [
+    {
+      "requested_policy": "static",
+      "effective_policy": "static",
+      "hardware_profile": "rtx5070ti",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.64,
+        "p50_token_ms": 0.64,
+        "p95_token_ms": 0.64,
+        "tok_per_s": 1562.5,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 3840,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 0,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 5368709120,
+        "ram_bytes": 1073741824,
+        "unified_bytes": 0,
+        "vram_peak_bytes": 5368709120,
+        "ram_peak_bytes": 1073741824,
+        "unified_peak_bytes": 0,
+        "vram_cap_bytes": 11966349312,
+        "rss_cap_bytes": 10485760000,
+        "vram_peak_mib": 5120.0,
+        "ram_peak_mib": 1024.0,
+        "unified_peak_mib": 0.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5469372416,
+        "observed_rss_bytes": 1207959552,
+        "observed_vram_mib": 5216.0,
+        "observed_rss_mib": 1152.0,
+        "driver_and_process_overhead_bytes": 234881024
+      },
+      "decision": "BASELINE",
+      "decision_reason": "Validated safe default baseline"
+    },
+    {
+      "requested_policy": "adaptive_lru",
+      "effective_policy": "adaptive_lru",
+      "hardware_profile": "rtx5070ti",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.64,
+        "p50_token_ms": 0.64,
+        "p95_token_ms": 0.64,
+        "tok_per_s": 1562.5,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 3840,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 0,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 5368709120,
+        "ram_bytes": 1073741824,
+        "unified_bytes": 0,
+        "vram_peak_bytes": 5368709120,
+        "ram_peak_bytes": 1073741824,
+        "unified_peak_bytes": 0,
+        "vram_cap_bytes": 11966349312,
+        "rss_cap_bytes": 10485760000,
+        "vram_peak_mib": 5120.0,
+        "ram_peak_mib": 1024.0,
+        "unified_peak_mib": 0.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5469372416,
+        "observed_rss_bytes": 1207959552,
+        "observed_vram_mib": 5216.0,
+        "observed_rss_mib": 1152.0,
+        "driver_and_process_overhead_bytes": 234881024
+      },
+      "decision": "REJECT",
+      "decision_reason": "Insufficient speedup (1.000x < 1.03x); retain validated static default"
+    },
+    {
+      "requested_policy": "adaptive_lfu",
+      "effective_policy": "adaptive_lfu",
+      "hardware_profile": "rtx5070ti",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.64,
+        "p50_token_ms": 0.64,
+        "p95_token_ms": 0.64,
+        "tok_per_s": 1562.5,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 3840,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 0,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 5368709120,
+        "ram_bytes": 1073741824,
+        "unified_bytes": 0,
+        "vram_peak_bytes": 5368709120,
+        "ram_peak_bytes": 1073741824,
+        "unified_peak_bytes": 0,
+        "vram_cap_bytes": 11966349312,
+        "rss_cap_bytes": 10485760000,
+        "vram_peak_mib": 5120.0,
+        "ram_peak_mib": 1024.0,
+        "unified_peak_mib": 0.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5469372416,
+        "observed_rss_bytes": 1207959552,
+        "observed_vram_mib": 5216.0,
+        "observed_rss_mib": 1152.0,
+        "driver_and_process_overhead_bytes": 234881024
+      },
+      "decision": "REJECT",
+      "decision_reason": "Insufficient speedup (1.000x < 1.03x); retain validated static default"
+    },
+    {
+      "requested_policy": "adaptive_prefetch",
+      "effective_policy": "adaptive_prefetch",
+      "hardware_profile": "rtx5070ti",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.64,
+        "p50_token_ms": 0.64,
+        "p95_token_ms": 0.64,
+        "tok_per_s": 1562.5,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 3840,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 0,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 5368709120,
+        "ram_bytes": 1073741824,
+        "unified_bytes": 0,
+        "vram_peak_bytes": 5368709120,
+        "ram_peak_bytes": 1073741824,
+        "unified_peak_bytes": 0,
+        "vram_cap_bytes": 11966349312,
+        "rss_cap_bytes": 10485760000,
+        "vram_peak_mib": 5120.0,
+        "ram_peak_mib": 1024.0,
+        "unified_peak_mib": 0.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5469372416,
+        "observed_rss_bytes": 1207959552,
+        "observed_vram_mib": 5216.0,
+        "observed_rss_mib": 1152.0,
+        "driver_and_process_overhead_bytes": 234881024
+      },
+      "decision": "REJECT",
+      "decision_reason": "Insufficient speedup (1.000x < 1.03x); retain validated static default"
+    }
+  ]
+}

@@ -1,0 +1,845 @@
+{
+  "schema_version": "1.0",
+  "suite": "zako_long_context_eval_issue6",
+  "profile": "sm120",
+  "contract": {
+    "profile": "sm120",
+    "contract_name": "rtx5070ti-16gb",
+    "default_track": "lamq14",
+    "ram_cap_mib": 10000.0,
+    "vram_cap_mib": 11412.0,
+    "default_vram_mib": 10850.0,
+    "max_cpu_threads": 12,
+    "unified_memory": false,
+    "baseline_glob": "release_cert_256k_sm120*.json"
+  },
+  "track": "lamq14",
+  "mode": "hybrid",
+  "dry_run": false,
+  "max_total_seq_tokens": 262144,
+  "thresholds": {
+    "single_needle": 1.0,
+    "multi_needle": 0.9,
+    "multi_hop": 0.85,
+    "distractor_coding": 0.85,
+    "gen32k": 1.0
+  },
+  "selected_tiers": [
+    "8k",
+    "32k",
+    "64k"
+  ],
+  "selected_tasks": [
+    "single_needle",
+    "multi_needle",
+    "multi_hop",
+    "distractor_coding"
+  ],
+  "engine_telemetry": {
+    "chunked_prefill": {
+      "detected": false,
+      "chunk_size_tokens": null
+    },
+    "sparse_qsa": {
+      "detected": false,
+      "status": "unreported"
+    },
+    "kv_format": "unreported",
+    "gdn_state": "unreported",
+    "prefix_reuse_log": "unreported",
+    "has_nan_or_cuda_err": false
+  },
+  "prior_release_baseline": {
+    "found": true,
+    "path": "/home/user/gemini-workspace/zako/docs/release_cert_256k_sm120.json",
+    "profile": "rtx5070ti",
+    "passed": true,
+    "git_sha": "e48e95ef388dd4a7a825ebc5a5db402009d9244a",
+    "release_track": "v0.1.0-dev",
+    "budget": {
+      "name": "rtx5070ti",
+      "ram_cap_mib": 10000.0,
+      "vram_cap_mib": 11412.0,
+      "vram_cap_pct": 70.0,
+      "max_cpu_threads": 12
+    },
+    "v010_gates": {
+      "required": true,
+      "gates": {
+        "full_256k": true,
+        "heldout": true,
+        "quality": true,
+        "soak": true,
+        "spec_distribution": true,
+        "manifest": true
+      }
+    },
+    "caps_match_contract": true
+  },
+  "results": [
+    {
+      "case_id": "single_needle_8k",
+      "task_type": "single_needle",
+      "tier": "8k",
+      "prompt_tokens": 8192,
+      "max_new_tokens": 64,
+      "total_sequence_tokens": 8256,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.4969
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 8192,
+          "ttft_s": 12.7944,
+          "fresh_prefill_tps": 640.37
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 8158,
+          "prefix_reuse_ratio": 0.9958,
+          "ttft_s": 0.4026,
+          "effective_prefill_tps": 20409.52,
+          "ttft_speedup_vs_cold": 31.779
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 60.23,
+      "grading": {
+        "score": 0.0,
+        "threshold": 1.0,
+        "passed": false,
+        "exact_match": false,
+        "expected": "ZAKO-LC-8K-7394-OMEGA"
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 60.23,
+        "nospec_decode_tps": 68.24,
+        "decode_speedup_vs_nospec": 0.883,
+        "prefill_ratio_vs_nospec": 0.025,
+        "accuracy_delta_vs_nospec": -1.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12942.0,
+        "peak_rss_mib": 9326.4,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_needle_8k",
+      "task_type": "multi_needle",
+      "tier": "8k",
+      "prompt_tokens": 8192,
+      "max_new_tokens": 128,
+      "total_sequence_tokens": 8320,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1033,
+        0.499,
+        0.8949
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 8192,
+          "ttft_s": 10.3629,
+          "fresh_prefill_tps": 790.63
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 8165,
+          "prefix_reuse_ratio": 0.9967,
+          "ttft_s": 0.3201,
+          "effective_prefill_tps": 25706.21,
+          "ttft_speedup_vs_cold": 32.374
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 74.45,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.9,
+        "passed": true,
+        "found_count": 3,
+        "total_needles": 3,
+        "missing_needles": []
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 74.45,
+        "nospec_decode_tps": 75.01,
+        "decode_speedup_vs_nospec": 0.993,
+        "prefill_ratio_vs_nospec": 0.029,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": true
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12956.0,
+        "peak_rss_mib": 9330.6,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_hop_8k",
+      "task_type": "multi_hop",
+      "tier": "8k",
+      "prompt_tokens": 8192,
+      "max_new_tokens": 192,
+      "total_sequence_tokens": 8384,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1516,
+        0.4969,
+        0.8431
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 8192,
+          "ttft_s": 10.2873,
+          "fresh_prefill_tps": 796.43
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 8156,
+          "prefix_reuse_ratio": 0.9956,
+          "ttft_s": 0.3361,
+          "effective_prefill_tps": 24461.36,
+          "ttft_speedup_vs_cold": 30.608
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 55.63,
+      "grading": {
+        "score": 0.0,
+        "threshold": 0.85,
+        "passed": false,
+        "final_answer_match": false,
+        "hops_found": 0,
+        "hops_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 55.63,
+        "nospec_decode_tps": 61.8,
+        "decode_speedup_vs_nospec": 0.9,
+        "prefill_ratio_vs_nospec": 0.03,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12934.0,
+        "peak_rss_mib": 9338.2,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "distractor_coding_8k",
+      "task_type": "distractor_coding",
+      "tier": "8k",
+      "prompt_tokens": 8192,
+      "max_new_tokens": 256,
+      "total_sequence_tokens": 8448,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.5828
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 8192,
+          "ttft_s": 10.7952,
+          "fresh_prefill_tps": 758.95
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 8159,
+          "prefix_reuse_ratio": 0.996,
+          "ttft_s": 0.3131,
+          "effective_prefill_tps": 26131.42,
+          "ttft_speedup_vs_cold": 34.478
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 76.07,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "file_path_match": true,
+        "function_match": true,
+        "clauses_matched": 2,
+        "clauses_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 76.07,
+        "nospec_decode_tps": 72.76,
+        "decode_speedup_vs_nospec": 1.045,
+        "prefill_ratio_vs_nospec": 0.033,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12949.0,
+        "peak_rss_mib": 9346.6,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "single_needle_32k",
+      "task_type": "single_needle",
+      "tier": "32k",
+      "prompt_tokens": 32768,
+      "max_new_tokens": 64,
+      "total_sequence_tokens": 32832,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.4992
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 32768,
+          "ttft_s": 45.6477,
+          "fresh_prefill_tps": 717.94
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 32734,
+          "prefix_reuse_ratio": 0.999,
+          "ttft_s": 0.4183,
+          "effective_prefill_tps": 79395.86,
+          "ttft_speedup_vs_cold": 109.127
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 81.94,
+      "grading": {
+        "score": 1.0,
+        "threshold": 1.0,
+        "passed": true,
+        "exact_match": true,
+        "expected": "ZAKO-LC-32K-7394-OMEGA"
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 81.94,
+        "nospec_decode_tps": 62.82,
+        "decode_speedup_vs_nospec": 1.304,
+        "prefill_ratio_vs_nospec": 0.007,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": true
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12970.0,
+        "peak_rss_mib": 9666.5,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_needle_32k",
+      "task_type": "multi_needle",
+      "tier": "32k",
+      "prompt_tokens": 32768,
+      "max_new_tokens": 128,
+      "total_sequence_tokens": 32896,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1008,
+        0.4998,
+        0.8987
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 32768,
+          "ttft_s": 39.957,
+          "fresh_prefill_tps": 820.2
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 32741,
+          "prefix_reuse_ratio": 0.9992,
+          "ttft_s": 0.3911,
+          "effective_prefill_tps": 85029.83,
+          "ttft_speedup_vs_cold": 102.166
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 66.55,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.9,
+        "passed": true,
+        "found_count": 3,
+        "total_needles": 3,
+        "missing_needles": []
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 66.55,
+        "nospec_decode_tps": 72.62,
+        "decode_speedup_vs_nospec": 0.916,
+        "prefill_ratio_vs_nospec": 0.01,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": true
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12932.0,
+        "peak_rss_mib": 9666.6,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_hop_32k",
+      "task_type": "multi_hop",
+      "tier": "32k",
+      "prompt_tokens": 32768,
+      "max_new_tokens": 192,
+      "total_sequence_tokens": 32960,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1504,
+        0.4992,
+        0.8482
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 32768,
+          "ttft_s": 41.635,
+          "fresh_prefill_tps": 787.14
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 32731,
+          "prefix_reuse_ratio": 0.9989,
+          "ttft_s": 0.4103,
+          "effective_prefill_tps": 80958.6,
+          "ttft_speedup_vs_cold": 101.475
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 64.38,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "final_answer_match": true,
+        "hops_found": 2,
+        "hops_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 64.38,
+        "nospec_decode_tps": 66.42,
+        "decode_speedup_vs_nospec": 0.969,
+        "prefill_ratio_vs_nospec": 0.009,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12827.0,
+        "peak_rss_mib": 9669.0,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "distractor_coding_32k",
+      "task_type": "distractor_coding",
+      "tier": "32k",
+      "prompt_tokens": 32768,
+      "max_new_tokens": 256,
+      "total_sequence_tokens": 33024,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.5957
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 32768,
+          "ttft_s": 40.2309,
+          "fresh_prefill_tps": 814.6
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 32735,
+          "prefix_reuse_ratio": 0.999,
+          "ttft_s": 0.3884,
+          "effective_prefill_tps": 85429.66,
+          "ttft_speedup_vs_cold": 103.581
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 53.89,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "file_path_match": true,
+        "function_match": true,
+        "clauses_matched": 2,
+        "clauses_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 53.89,
+        "nospec_decode_tps": 65.48,
+        "decode_speedup_vs_nospec": 0.823,
+        "prefill_ratio_vs_nospec": 0.011,
+        "accuracy_delta_vs_nospec": 0.1,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": true,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12799.0,
+        "peak_rss_mib": 9669.8,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "single_needle_64k",
+      "task_type": "single_needle",
+      "tier": "64k",
+      "prompt_tokens": 65536,
+      "max_new_tokens": 64,
+      "total_sequence_tokens": 65600,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.4996
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 65536,
+          "ttft_s": 92.9043,
+          "fresh_prefill_tps": 705.5
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 65502,
+          "prefix_reuse_ratio": 0.9995,
+          "ttft_s": 0.5041,
+          "effective_prefill_tps": 133163.97,
+          "ttft_speedup_vs_cold": 184.297
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 77.24,
+      "grading": {
+        "score": 1.0,
+        "threshold": 1.0,
+        "passed": true,
+        "exact_match": true,
+        "expected": "ZAKO-LC-64K-7394-OMEGA"
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 77.24,
+        "nospec_decode_tps": 61.29,
+        "decode_speedup_vs_nospec": 1.26,
+        "prefill_ratio_vs_nospec": 0.004,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": true
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": false,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12814.0,
+        "peak_rss_mib": 10021.4,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_needle_64k",
+      "task_type": "multi_needle",
+      "tier": "64k",
+      "prompt_tokens": 65536,
+      "max_new_tokens": 128,
+      "total_sequence_tokens": 65664,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1004,
+        0.4999,
+        0.8994
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 65536,
+          "ttft_s": 82.2006,
+          "fresh_prefill_tps": 797.38
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 65509,
+          "prefix_reuse_ratio": 0.9996,
+          "ttft_s": 0.4486,
+          "effective_prefill_tps": 149874.68,
+          "ttft_speedup_vs_cold": 183.238
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 64.94,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.9,
+        "passed": true,
+        "found_count": 3,
+        "total_needles": 3,
+        "missing_needles": []
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 64.94,
+        "nospec_decode_tps": 69.48,
+        "decode_speedup_vs_nospec": 0.935,
+        "prefill_ratio_vs_nospec": 0.005,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": true
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": false,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12935.0,
+        "peak_rss_mib": 10021.4,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_hop_64k",
+      "task_type": "multi_hop",
+      "tier": "64k",
+      "prompt_tokens": 65536,
+      "max_new_tokens": 192,
+      "total_sequence_tokens": 65728,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1502,
+        0.4996,
+        0.8491
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 65536,
+          "ttft_s": 85.424,
+          "fresh_prefill_tps": 767.29
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 65499,
+          "prefix_reuse_ratio": 0.9994,
+          "ttft_s": 0.4665,
+          "effective_prefill_tps": 143947.66,
+          "ttft_speedup_vs_cold": 183.117
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 59.0,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "final_answer_match": true,
+        "hops_found": 2,
+        "hops_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 59.0,
+        "nospec_decode_tps": 65.37,
+        "decode_speedup_vs_nospec": 0.903,
+        "prefill_ratio_vs_nospec": 0.005,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": false,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 12878.0,
+        "peak_rss_mib": 10022.6,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "distractor_coding_64k",
+      "task_type": "distractor_coding",
+      "tier": "64k",
+      "prompt_tokens": 65536,
+      "max_new_tokens": 256,
+      "total_sequence_tokens": 65792,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.5979
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 65536,
+          "ttft_s": 87.2792,
+          "fresh_prefill_tps": 750.97
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 65503,
+          "prefix_reuse_ratio": 0.9995,
+          "ttft_s": 0.4517,
+          "effective_prefill_tps": 148618.53,
+          "ttft_speedup_vs_cold": 193.224
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 51.94,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "file_path_match": true,
+        "function_match": true,
+        "clauses_matched": 2,
+        "clauses_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 51.94,
+        "nospec_decode_tps": 59.19,
+        "decode_speedup_vs_nospec": 0.878,
+        "prefill_ratio_vs_nospec": 0.006,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": false,
+        "vram_cap_pass": false,
+        "ram_cap_pass": false,
+        "unified_cap_pass": null,
+        "peak_vram_mib": 13352.0,
+        "peak_rss_mib": 10023.6,
+        "combined_mib": null,
+        "vram_cap_mib": 11412.0,
+        "ram_cap_mib": 10000.0,
+        "unified_memory": false
+      },
+      "passed": false,
+      "dry_run_synthetic": false
+    }
+  ],
+  "summary": {
+    "total_cases": 12,
+    "passed_cases": 0,
+    "failed_cases": 12,
+    "all_passed": false
+  },
+  "disclosures": {
+    "budget_guard_enforced": true,
+    "cold_warm_separated": true,
+    "skipped_tiers": [
+      "128k",
+      "250k",
+      "gen32k"
+    ],
+    "failure_modes": [
+      "single_needle_8k failed (score=0.0/1.0, caps=False)",
+      "multi_needle_8k failed (score=1.0/0.9, caps=False)",
+      "multi_hop_8k failed (score=0.0/0.85, caps=False)",
+      "distractor_coding_8k failed (score=1.0/0.85, caps=False)",
+      "single_needle_32k failed (score=1.0/1.0, caps=False)",
+      "multi_needle_32k failed (score=1.0/0.9, caps=False)",
+      "multi_hop_32k failed (score=1.0/0.85, caps=False)",
+      "distractor_coding_32k failed (score=1.0/0.85, caps=False)",
+      "single_needle_64k failed (score=1.0/1.0, caps=False)",
+      "multi_needle_64k failed (score=1.0/0.9, caps=False)",
+      "multi_hop_64k failed (score=1.0/0.85, caps=False)",
+      "distractor_coding_64k failed (score=1.0/0.85, caps=False)"
+    ],
+    "notes": [
+      "Skipped tiers by CLI filter: 128k, 250k, gen32k."
+    ]
+  }
+}
