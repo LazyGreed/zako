@@ -1305,7 +1305,7 @@ struct Qwen4IQEngine {
                    (EMB_CACHE_SLOTS * sizeof(EmbCacheEntry)) / 1048576.0);
         } else if (embed_in_uva) {
             const auto& e = mf.entry("embed_tokens");
-            if (e.ggml_type == GGML_TYPE_Q8_0 || e.ggml_type == GGML_TYPE_Q5_K || e.ggml_type == GGML_TYPE_F16) {
+            if (e.ggml_type == GGML_TYPE_Q8_0 || e.ggml_type == GGML_TYPE_Q5_K || e.ggml_type == GGML_TYPE_IQ4_NL || e.ggml_type == GGML_TYPE_F16) {
                 size_t n_rows = (size_t)e.shape[0];
                 size_t row_cols = (size_t)e.shape[1];
                 size_t row_src_b = (n_rows > 0) ? (e.nbytes / n_rows) : 0;
@@ -2568,6 +2568,12 @@ struct Qwen4IQEngine {
             float tmp[HIDDEN_SIZE];
             bw_contract::dequant_q5_k_row_f32(raw, n_elems, tmp);
             for (int i = 0; i < n_elems; ++i) dst[i] = __float2bfloat16(tmp[i]);
+        } else if (gtype == GGML_TYPE_IQ4_NL) {
+            float tmp[32];
+            for (int bi = 0; bi < n_elems / 32; ++bi) {
+                bw_contract::PleCodec::dequant_block_iq4_nl(raw + (size_t)bi * 18, tmp);
+                for (int j = 0; j < 32; ++j) dst[bi * 32 + j] = __float2bfloat16(tmp[j]);
+            }
         } else if (gtype == GGML_TYPE_F16) {
             const uint16_t* src16 = reinterpret_cast<const uint16_t*>(raw);
             for (int i = 0; i < n_elems; ++i) dst[i] = __float2bfloat16(bw_contract::fp16_bits_to_f32(src16[i]));
