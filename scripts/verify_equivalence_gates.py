@@ -456,6 +456,32 @@ def chi2_and_g_test(sample_a: Sequence[Any], sample_b: Sequence[Any]) -> Dict[st
     }
 
 
+def bin_multinomial_top_k(
+    sample_a: Sequence[Any],
+    sample_b: Sequence[Any],
+    top_k: int = 15,
+    other_label: Any = "__OTHER__",
+) -> Tuple[List[Any], List[Any], List[Any]]:
+    """Collapse sparse multinomial token draws into Top-K pooled categories + OTHER (K <= top_k + 1).
+
+    Prevents O(sqrt(K/N)) finite-sample TVD bias and chi-squared power collapse when K is large.
+    """
+    if top_k <= 0:
+        return list(sample_a), list(sample_b), []
+    pooled: collections.Counter = collections.Counter(sample_a)
+    pooled.update(sample_b)
+    if len(pooled) <= top_k + 1:
+        top_tokens = [tok for tok, _ in sorted(pooled.items(), key=lambda kv: (-kv[1], str(kv[0])))]
+        return list(sample_a), list(sample_b), top_tokens
+    top_tokens = [
+        tok for tok, _ in sorted(pooled.items(), key=lambda kv: (-kv[1], str(kv[0])))[:top_k]
+    ]
+    top_set = set(top_tokens)
+    binned_a = [t if t in top_set else other_label for t in sample_a]
+    binned_b = [t if t in top_set else other_label for t in sample_b]
+    return binned_a, binned_b, top_tokens
+
+
 def _mean_and_var(xs: Sequence[float]) -> Tuple[float, float]:
     n = len(xs)
     if n == 0:
@@ -1003,6 +1029,7 @@ class StatisticalEquivalenceConfig:
     alpha: float = 0.05
     min_power: float = 0.80
     min_draws: int = 32
+    top_k_bins: int = 15
     n_boot: int = 500
     seed: int = 20261214
 
@@ -1027,14 +1054,24 @@ def evaluate_statistical_equivalence_pair(
     ref_pool = [t for s in ref_seqs for t in s]
     cand_pool = [t for s in cand_seqs for t in s]
 
-    c_ref_pool = collections.Counter(ref_pool)
-    c_cand_pool = collections.Counter(cand_pool)
-    tvd_pool = tvd_from_counts(c_ref_pool, len(ref_pool), c_cand_pool, len(cand_pool))
-    tvd_boot = bootstrap_tvd_ci(ref_pool, cand_pool, n_boot=config.n_boot, seed=config.seed)
-    chi_g_pool = chi2_and_g_test(ref_pool, cand_pool)
+    # Raw unbinned diagnostic metrics (reported as metadata; high-K sparse draws have O(sqrt(K/N)) bias)
+    c_ref_raw = collections.Counter(ref_pool)
+    c_cand_raw = collections.Counter(cand_pool)
+    raw_tvd_pool = tvd_from_counts(c_ref_raw, len(ref_pool), c_cand_raw, len(cand_pool))
+    raw_k_categories = len(set(c_ref_raw.keys()) | set(c_cand_raw.keys()))
+
+    # Top-K pooled + OTHER finite-sample multinomial binning (K <= top_k_bins + 1)
+    ref_pool_binned, cand_pool_binned, _top_tokens_pool = bin_multinomial_top_k(
+        ref_pool, cand_pool, top_k=config.top_k_bins
+    )
+    c_ref_pool = collections.Counter(ref_pool_binned)
+    c_cand_pool = collections.Counter(cand_pool_binned)
+    tvd_pool = tvd_from_counts(c_ref_pool, len(ref_pool_binned), c_cand_pool, len(cand_pool_binned))
+    tvd_boot = bootstrap_tvd_ci(ref_pool_binned, cand_pool_binned, n_boot=config.n_boot, seed=config.seed)
+    chi_g_pool = chi2_and_g_test(ref_pool_binned, cand_pool_binned)
     tvd_power = compute_tvd_power(
-        len(ref_pool),
-        len(cand_pool),
+        len(ref_pool_binned),
+        len(cand_pool_binned),
         delta_tvd=config.delta_tvd,
         k_categories=max(2, chi_g_pool["k_categories"]),
         alpha=config.alpha,
@@ -1042,12 +1079,26 @@ def evaluate_statistical_equivalence_pair(
     )
 
     # Step-1 specific distribution check (where speculative rejection/residual sampling kicks in)
-    c_ref_s1 = collections.Counter(ref_step1)
-    c_cand_s1 = collections.Counter(cand_step1)
-    tvd_s1 = tvd_from_counts(c_ref_s1, len(ref_step1), c_cand_s1, len(cand_step1)) if (ref_step1 and cand_step1) else 0.0
-    chi_g_s1 = chi2_and_g_test(ref_step1, cand_step1) if (ref_step1 and cand_step1) else {
-        "chi2": 0.0, "p_chi2": 1.0, "g_stat": 0.0, "p_g": 1.0, "df": 0, "cramers_v": 0.0, "k_categories": 0
-    }
+    c_ref_s1_raw = collections.Counter(ref_step1)
+    c_cand_s1_raw = collections.Counter(cand_step1)
+    raw_tvd_s1 = (
+        tvd_from_counts(c_ref_s1_raw, len(ref_step1), c_cand_s1_raw, len(cand_step1))
+        if (ref_step1 and cand_step1)
+        else 0.0
+    )
+    if ref_step1 and cand_step1:
+        ref_s1_binned, cand_s1_binned, _ = bin_multinomial_top_k(
+            ref_step1, cand_step1, top_k=config.top_k_bins
+        )
+        c_ref_s1 = collections.Counter(ref_s1_binned)
+        c_cand_s1 = collections.Counter(cand_s1_binned)
+        tvd_s1 = tvd_from_counts(c_ref_s1, len(ref_s1_binned), c_cand_s1, len(cand_s1_binned))
+        chi_g_s1 = chi2_and_g_test(ref_s1_binned, cand_s1_binned)
+    else:
+        tvd_s1 = 0.0
+        chi_g_s1 = {
+            "chi2": 0.0, "p_chi2": 1.0, "g_stat": 0.0, "p_g": 1.0, "df": 0, "cramers_v": 0.0, "k_categories": 0
+        }
 
     # Per-draw continuous metrics for TOST + empirical bootstrap CIs
     ref_entropies = [shannon_entropy(s) for s in ref_seqs]
@@ -1151,7 +1202,12 @@ def evaluate_statistical_equivalence_pair(
         "n_tokens_ref": len(ref_pool),
         "n_tokens_cand": len(cand_pool),
         "tvd_pool": round(tvd_pool, 6),
+        "raw_unbinned_tvd_pool": round(raw_tvd_pool, 6),
+        "raw_k_categories": raw_k_categories,
+        "binned_k_categories": chi_g_pool["k_categories"],
+        "top_k_bins": config.top_k_bins,
         "tvd_step1": round(tvd_s1, 6),
+        "raw_unbinned_tvd_step1": round(raw_tvd_s1, 6),
         "tvd_bootstrap": tvd_boot,
         "tvd_power": tvd_power,
         "chi2_g_pool": chi_g_pool,
@@ -1334,6 +1390,110 @@ class DryRunEngineRunner(EngineRunner):
         }
 
 
+def _parse_nvidia_smi_float(raw: str) -> Optional[float]:
+    token = raw.strip()
+    if not token or token.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NONE"):
+        return None
+    try:
+        return float(token)
+    except ValueError:
+        return None
+
+
+def _collect_descendant_pids(root_pid: int) -> List[int]:
+    pids: List[int] = [root_pid]
+    seen = {root_pid}
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop(0)
+        task_dir = Path(f"/proc/{cur}/task")
+        if not task_dir.is_dir():
+            continue
+        try:
+            for tid_dir in task_dir.iterdir():
+                cfile = tid_dir / "children"
+                if cfile.is_file():
+                    for tok in cfile.read_text(encoding="utf-8", errors="ignore").split():
+                        try:
+                            cpid = int(tok)
+                        except ValueError:
+                            continue
+                        if cpid not in seen:
+                            seen.add(cpid)
+                            pids.append(cpid)
+                            queue.append(cpid)
+        except OSError:
+            continue
+    return pids
+
+
+def query_whole_gpu_vram_mib() -> Tuple[Optional[float], Optional[float], bool]:
+    """Query whole-GPU nvidia-smi VRAM (used_mib, total_mib, is_na_unified)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        ).strip()
+        if not out:
+            return None, None, False
+        line = out.splitlines()[0]
+        parts = [p.strip() for p in line.split(",")]
+        used = _parse_nvidia_smi_float(parts[0]) if len(parts) >= 1 else None
+        tot = _parse_nvidia_smi_float(parts[1]) if len(parts) >= 2 else None
+        is_na_unified = (used is None) and (
+            len(parts) >= 1 and parts[0].strip().upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]")
+        )
+        return used, tot, is_na_unified
+    except Exception:
+        return None, None, False
+
+
+def query_process_vram_mib(pids: Sequence[int]) -> Optional[float]:
+    """Query per-process GPU VRAM via nvidia-smi --query-compute-apps for tracked PIDs."""
+    if not pids:
+        return None
+    tracked = set()
+    for p in pids:
+        tracked.update(_collect_descendant_pids(int(p)))
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        ).strip()
+        if not out:
+            return None
+        total_mib = 0.0
+        matched = False
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                app_pid = int(parts[0])
+            except ValueError:
+                continue
+            if app_pid in tracked:
+                val = _parse_nvidia_smi_float(parts[1])
+                if val is not None:
+                    total_mib += val
+                    matched = True
+        return round(total_mib, 2) if matched else None
+    except Exception:
+        return None
+
+
 class LiveZakoEngineRunner(EngineRunner):
     """Wraps `engines/zako/tools/serve_zako.py:EngineWorker` for live GPU verification."""
 
@@ -1353,36 +1513,69 @@ class LiveZakoEngineRunner(EngineRunner):
         self._oom_events = 0
         self._crashes = 0
         self._silent_fallbacks = 0
-        self._vram_samples: List[Tuple[float, float]] = []
+        self._vram_samples: List[Tuple[float, Optional[float]]] = []
+        self._observed_gpu_vram_samples: List[Tuple[float, Optional[float]]] = []
+        self._ledger_vram_samples: List[float] = []
         self._ram_samples: List[float] = []
+        self._vram_accounting_source: str = "unknown"
+        self._gpu_vram_na_unified: bool = False
 
-    def _sample_telemetry(self) -> None:
-        try:
-            out = subprocess.check_output(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=memory.used,memory.total",
-                    "--format=csv,noheader,nounits",
-                ],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=3.0,
-            ).strip().splitlines()[0]
-            used_s, tot_s = [p.strip() for p in out.split(",")]
-            used, tot = float(used_s), float(tot_s)
-            self._vram_samples.append((used, 100.0 * used / tot if tot > 0 else 0.0))
-        except Exception:
-            pass
+    def _sample_telemetry(self, stats: Optional[Dict[str, Any]] = None) -> None:
+        whole_used, total_vram, is_na_unified = query_whole_gpu_vram_mib()
+        if is_na_unified:
+            self._gpu_vram_na_unified = True
+        if whole_used is not None:
+            whole_pct = (100.0 * whole_used / total_vram) if (total_vram and total_vram > 0) else None
+            self._observed_gpu_vram_samples.append((whole_used, whole_pct))
+
+        ledger_val: Optional[float] = None
+        if isinstance(stats, dict):
+            for k in ("ledger_vram_mib", "vram_mib"):
+                if stats.get(k) is not None:
+                    try:
+                        ledger_val = float(stats[k])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        if ledger_val is not None and ledger_val >= 0.0:
+            self._ledger_vram_samples.append(ledger_val)
+
         proc = getattr(self.worker, "proc", None)
+        proc_vram: Optional[float] = None
         if proc is not None and proc.poll() is None:
+            proc_vram = query_process_vram_mib([proc.pid])
             try:
+                vm_hwm: Optional[float] = None
+                vm_rss: Optional[float] = None
                 with open(f"/proc/{proc.pid}/status", "r", encoding="utf-8") as f:
                     for line in f:
-                        if line.startswith("VmHWM:") or line.startswith("VmRSS:"):
-                            self._ram_samples.append(int(line.split()[1]) / 1024.0)
-                            break
+                        if line.startswith("VmHWM:"):
+                            vm_hwm = int(line.split()[1]) / 1024.0
+                        elif line.startswith("VmRSS:"):
+                            vm_rss = int(line.split()[1]) / 1024.0
+                rss_val = vm_hwm if vm_hwm is not None else vm_rss
+                if rss_val is not None:
+                    self._ram_samples.append(rss_val)
             except OSError:
                 pass
+
+        # Contract VRAM accounting: prefer Zako process/ledger VRAM over whole-GPU (which includes desktop/compositor)
+        zako_vram: Optional[float] = None
+        if proc_vram is not None:
+            zako_vram = proc_vram
+            self._vram_accounting_source = "process_compute_apps"
+        elif ledger_val is not None:
+            zako_vram = ledger_val
+            self._vram_accounting_source = "engine_ledger"
+        elif (not self.contract.unified_memory) and (not self._gpu_vram_na_unified) and whole_used is not None:
+            zako_vram = whole_used
+            self._vram_accounting_source = "whole_gpu_fallback"
+        elif self.contract.unified_memory or self._gpu_vram_na_unified:
+            self._vram_accounting_source = "unified_rss_ledger"
+
+        if zako_vram is not None:
+            zako_pct = (100.0 * zako_vram / total_vram) if (total_vram and total_vram > 0) else None
+            self._vram_samples.append((zako_vram, zako_pct))
 
     def generate(
         self,
@@ -1424,7 +1617,7 @@ class LiveZakoEngineRunner(EngineRunner):
                 self._crashes += 1
             raise
         finally:
-            self._sample_telemetry()
+            self._sample_telemetry(stats)
 
         if stats.get("silent_fallback") or stats.get("fallback"):
             self._silent_fallbacks += 1
@@ -1439,16 +1632,32 @@ class LiveZakoEngineRunner(EngineRunner):
     def telemetry_snapshot(self) -> Dict[str, Any]:
         c = self.contract
         vram_peak = max((x[0] for x in self._vram_samples), default=0.0)
-        vram_pct = max((x[1] for x in self._vram_samples), default=0.0)
+        vram_pct_vals = [x[1] for x in self._vram_samples if x[1] is not None]
+        vram_pct = max(vram_pct_vals) if vram_pct_vals else None
+        obs_vram_peak = max((x[0] for x in self._observed_gpu_vram_samples), default=None)
+        obs_pct_vals = [x[1] for x in self._observed_gpu_vram_samples if x[1] is not None]
+        obs_vram_pct = max(obs_pct_vals) if obs_pct_vals else None
+        ledger_peak = max(self._ledger_vram_samples, default=None)
         ram_peak = max(self._ram_samples, default=0.0)
+        unified_na = bool(self._gpu_vram_na_unified or (c.unified_memory and not self._vram_samples))
+        if c.unified_memory or unified_na:
+            unified_peak = max(ram_peak, ledger_peak or 0.0, vram_peak)
+        else:
+            unified_peak = None
         return {
             "hardware_profile": c.profile,
             "gpu_samples": len(self._vram_samples),
+            "observed_gpu_samples": len(self._observed_gpu_vram_samples),
             "ram_samples": len(self._ram_samples),
+            "vram_accounting_source": self._vram_accounting_source,
+            "unified_vram_na": unified_na,
             "vram_peak_mib": round(vram_peak, 1),
-            "vram_peak_pct": round(vram_pct, 2) if self._vram_samples else None,
+            "vram_peak_pct": round(vram_pct, 2) if vram_pct is not None else None,
+            "observed_gpu_vram_mib": round(obs_vram_peak, 1) if obs_vram_peak is not None else None,
+            "observed_gpu_vram_pct": round(obs_vram_pct, 2) if obs_vram_pct is not None else None,
+            "ledger_vram_peak_mib": round(ledger_peak, 1) if ledger_peak is not None else None,
             "ram_peak_mib": round(ram_peak, 1),
-            "combined_peak_mib": round(vram_peak + ram_peak, 1) if c.unified_memory else None,
+            "combined_peak_mib": round(unified_peak, 1) if unified_peak is not None else None,
             "cpu_threads": c.max_cpu_threads,
             "oom_events": self._oom_events,
             "crashes": self._crashes,
@@ -1603,23 +1812,37 @@ def evaluate_rollback_edge_case_matrix(
     # 6. Representative sampling presets (greedy, Qwen4 thinking, Qwen4 non-thinking)
     preset_results: Dict[str, Any] = {}
     presets_ok = True
+    cand_mode = "hybrid" if "hybrid" in spec_modes else (spec_modes[0] if spec_modes else "nospec")
     for pname, pcfg in SAMPLING_PRESETS.items():
         ref_p = runner.generate(base_prompt, max_new=16, mode="nospec", sampling={**pcfg, "seed": 901})
-        cand_mode = "hybrid" if "hybrid" in spec_modes else (spec_modes[0] if spec_modes else "nospec")
-        cand_p = runner.generate(base_prompt, max_new=16, mode=cand_mode, sampling={**pcfg, "seed": 902})
-        non_empty = len(ref_p["tokens"]) > 0 and len(cand_p["tokens"]) > 0
         if pname == "greedy":
+            cand_p = runner.generate(base_prompt, max_new=16, mode=cand_mode, sampling={**pcfg, "seed": 902})
+            non_empty = len(ref_p["tokens"]) > 0 and len(cand_p["tokens"]) > 0
             cmp = compare_token_sequences(ref_p["tokens"], cand_p["tokens"])
             ok = non_empty and cmp["exact_match"]
-            preset_results[pname] = {"passed": ok, "exact_match": cmp["exact_match"], "diffs": cmp["diffs"]}
+            preset_results[pname] = {
+                "passed": ok,
+                "mode_tested": cand_mode,
+                "exact_match": cmp["exact_match"],
+                "diffs": cmp["diffs"],
+            }
         else:
-            # Verify distinct seeds under T>0 do not silently collapse to identical output
-            cand_p2 = runner.generate(base_prompt, max_new=16, mode=cand_mode, sampling={**pcfg, "seed": 903})
-            not_collapsed = (cand_p["tokens"] != cand_p2["tokens"])
+            # Test 4 distinct seeds under T>0 (avoids 2-seed false collapse on top_p=0.80 while still catching greedy collapse)
+            preset_seeds = (901, 902, 903, 904)
+            cand_draws = [
+                runner.generate(base_prompt, max_new=24, mode=cand_mode, sampling={**pcfg, "seed": s})["tokens"]
+                for s in preset_seeds
+            ]
+            non_empty = len(ref_p["tokens"]) > 0 and all(len(seq) > 0 for seq in cand_draws)
+            unique_seqs = len({tuple(seq) for seq in cand_draws})
+            not_collapsed = unique_seqs >= 2
             ok = non_empty and not_collapsed
             preset_results[pname] = {
                 "passed": ok,
+                "mode_tested": cand_mode,
                 "non_empty": non_empty,
+                "seeds_tested": len(preset_seeds),
+                "unique_seqs": unique_seqs,
                 "not_collapsed_across_seeds": not_collapsed,
             }
         if not ok:
@@ -1892,31 +2115,42 @@ def evaluate_resource_and_fallback_gate(
 
     gpu_samples = int(telemetry.get("gpu_samples", 0) or 0)
     ram_samples = int(telemetry.get("ram_samples", 0) or 0)
-    if gpu_samples <= 0:
+    unified_vram_na = bool(telemetry.get("unified_vram_na", False))
+    is_unified_na = contract.unified_memory and (gpu_samples <= 0 or unified_vram_na)
+
+    if gpu_samples <= 0 and not is_unified_na:
         failures.append("Zero GPU telemetry samples recorded (fail-closed)")
     if ram_samples <= 0:
         failures.append("Zero RAM telemetry samples recorded (fail-closed)")
 
     vram_peak = float(telemetry.get("vram_peak_mib", 0.0) or 0.0)
     ram_peak = float(telemetry.get("ram_peak_mib", 0.0) or 0.0)
+    ledger_peak = telemetry.get("ledger_vram_peak_mib")
     vram_pct = telemetry.get("vram_peak_pct")
     combined_peak = telemetry.get("combined_peak_mib")
     cpu_threads = int(telemetry.get("cpu_threads", 0) or 0)
 
-    if vram_peak > contract.max_vram_cap_mb:
-        failures.append(
-            f"Peak VRAM {vram_peak:.1f} MiB exceeds {contract.contract_name} cap {contract.max_vram_cap_mb:.1f} MiB"
-        )
-    if contract.vram_cap_pct is not None and vram_pct is not None and float(vram_pct) > contract.vram_cap_pct:
-        failures.append(
-            f"Peak VRAM% {float(vram_pct):.1f}% exceeds {contract.contract_name} cap {contract.vram_cap_pct:.1f}%"
-        )
+    if not is_unified_na:
+        if vram_peak > contract.max_vram_cap_mb:
+            failures.append(
+                f"Peak VRAM {vram_peak:.1f} MiB exceeds {contract.contract_name} cap {contract.max_vram_cap_mb:.1f} MiB"
+            )
+        if contract.vram_cap_pct is not None and vram_pct is not None and float(vram_pct) > contract.vram_cap_pct:
+            failures.append(
+                f"Peak VRAM% {float(vram_pct):.1f}% exceeds {contract.contract_name} cap {contract.vram_cap_pct:.1f}%"
+            )
     if ram_peak > contract.max_ram_cap_mb:
         failures.append(
             f"Peak host RSS {ram_peak:.1f} MiB exceeds {contract.contract_name} cap {contract.max_ram_cap_mb:.1f} MiB"
         )
     if contract.unified_memory:
-        eff_combined = float(combined_peak) if combined_peak is not None else (vram_peak + ram_peak)
+        if is_unified_na:
+            # On GB10 unified memory where nvidia-smi reports [N/A], validate RSS / engine ledger against 30,720 MiB cap
+            eff_combined = float(combined_peak) if combined_peak is not None else max(
+                ram_peak, float(ledger_peak or 0.0)
+            )
+        else:
+            eff_combined = float(combined_peak) if combined_peak is not None else (vram_peak + ram_peak)
         if eff_combined > contract.max_vram_cap_mb:
             failures.append(
                 f"Unified memory peak {eff_combined:.1f} MiB exceeds {contract.contract_name} cap {contract.max_vram_cap_mb:.1f} MiB"

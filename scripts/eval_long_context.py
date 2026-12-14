@@ -214,38 +214,153 @@ def resolve_profile_contract(profile: str) -> ProfileContract:
     return PROFILE_CONTRACTS[canonical]
 
 
+def _parse_smi_float(raw: str) -> Optional[float]:
+    tok = raw.strip()
+    if not tok or tok.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NONE"):
+        return None
+    try:
+        return float(tok)
+    except ValueError:
+        return None
+
+
+def _collect_descendant_pids(root_pid: int) -> List[int]:
+    pids: List[int] = [root_pid]
+    seen = {root_pid}
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop(0)
+        task_dir = Path(f"/proc/{cur}/task")
+        if not task_dir.is_dir():
+            continue
+        try:
+            for tid_dir in task_dir.iterdir():
+                cfile = tid_dir / "children"
+                if cfile.is_file():
+                    for tok in cfile.read_text(encoding="utf-8", errors="ignore").split():
+                        try:
+                            cpid = int(tok)
+                        except ValueError:
+                            continue
+                        if cpid not in seen:
+                            seen.add(cpid)
+                            pids.append(cpid)
+                            queue.append(cpid)
+        except OSError:
+            continue
+    return pids
+
+
+def query_process_vram_mib(pid: int, smi_bin: Optional[str] = None) -> Optional[float]:
+    """Query per-process GPU VRAM via nvidia-smi --query-compute-apps for pid and descendants."""
+    exe = smi_bin or "nvidia-smi"
+    tracked = set(_collect_descendant_pids(int(pid)))
+    try:
+        out = subprocess.check_output(
+            [exe, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        ).strip()
+        if not out:
+            return None
+        total = 0.0
+        matched = False
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                app_pid = int(parts[0])
+            except ValueError:
+                continue
+            if app_pid in tracked:
+                val = _parse_smi_float(parts[1])
+                if val is not None:
+                    total += val
+                    matched = True
+        return round(total, 2) if matched else None
+    except Exception:
+        return None
+
+
+def parse_ledger_vram_mib(stderr_lines: Sequence[str]) -> Optional[float]:
+    """Extract peak Zako engine [MEM]/ledger VRAM (MiB) reported on stderr."""
+    peak: Optional[float] = None
+    pat = re.compile(
+        r"(?:\[MEM\][^\n]*?(?:vram|ledger)[^\d\n]*?(\d+(?:\.\d+)?)\s*MiB"
+        r'|"(?:ledger_)?vram_mib"\s*:\s*(\d+(?:\.\d+)?))',
+        re.I,
+    )
+    for ln in stderr_lines:
+        for m in pat.finditer(ln):
+            raw = m.group(1) or m.group(2)
+            if raw is not None:
+                val = float(raw)
+                peak = val if peak is None else max(peak, val)
+    return peak
+
+
 def check_resource_caps(
     contract: ProfileContract,
-    peak_vram_mib: float,
+    peak_vram_mib: Optional[float],
     peak_rss_mib: float,
+    *,
+    observed_gpu_vram_mib: Optional[float] = None,
+    ledger_vram_mib: Optional[float] = None,
+    vram_accounting_source: str = "unknown",
+    unified_vram_na: bool = False,
 ) -> Dict[str, Any]:
-    """Validate observed peak VRAM and RSS against engine_contracts.hpp caps."""
+    """Validate Zako process/ledger VRAM and RSS against engine_contracts.hpp caps.
+
+    On unified-memory profiles (e.g. GB10 / sm_121a) where nvidia-smi reports [N/A]
+    (peak_vram_mib is None or < 0), validates unified RSS / engine ledger against the
+    unified memory cap instead of falsely failing discrete VRAM.
+    """
+    obs_gpu = round(observed_gpu_vram_mib, 1) if (observed_gpu_vram_mib is not None and observed_gpu_vram_mib >= 0.0) else None
     if contract.unified_memory:
-        combined = max(0.0, peak_vram_mib) + max(0.0, peak_rss_mib)
-        vram_ok = (peak_vram_mib >= 0.0) and (peak_vram_mib <= contract.vram_cap_mib)
+        is_na = unified_vram_na or (peak_vram_mib is None) or (peak_vram_mib < 0.0)
+        cap_unified = min(contract.vram_cap_mib, contract.ram_cap_mib)
         ram_ok = (peak_rss_mib >= 0.0) and (peak_rss_mib <= contract.ram_cap_mib)
-        unified_ok = combined <= min(contract.vram_cap_mib, contract.ram_cap_mib)
+        if is_na:
+            eff_unified = max(max(0.0, peak_rss_mib), max(0.0, float(ledger_vram_mib or 0.0)))
+            unified_ok = (peak_rss_mib >= 0.0) and (eff_unified <= cap_unified)
+            vram_ok = unified_ok
+            reported_vram = round(float(ledger_vram_mib), 1) if ledger_vram_mib is not None else None
+        else:
+            assert peak_vram_mib is not None
+            eff_unified = max(0.0, peak_vram_mib) + max(0.0, peak_rss_mib)
+            vram_ok = (peak_vram_mib >= 0.0) and (peak_vram_mib <= contract.vram_cap_mib)
+            unified_ok = eff_unified <= cap_unified
+            reported_vram = round(peak_vram_mib, 1)
         passed = vram_ok and ram_ok and unified_ok
         return {
             "passed": passed,
             "vram_cap_pass": vram_ok,
             "ram_cap_pass": ram_ok,
             "unified_cap_pass": unified_ok,
-            "peak_vram_mib": round(peak_vram_mib, 1),
+            "peak_vram_mib": reported_vram,
+            "observed_gpu_vram_mib": obs_gpu,
+            "vram_accounting_source": "unified_rss_ledger" if is_na else vram_accounting_source,
+            "unified_vram_na": is_na,
             "peak_rss_mib": round(peak_rss_mib, 1),
-            "combined_mib": round(combined, 1),
+            "combined_mib": round(eff_unified, 1),
             "vram_cap_mib": contract.vram_cap_mib,
             "ram_cap_mib": contract.ram_cap_mib,
             "unified_memory": True,
         }
-    vram_ok = (peak_vram_mib >= 0.0) and (peak_vram_mib <= contract.vram_cap_mib)
+    eff_vram = peak_vram_mib if peak_vram_mib is not None else -1.0
+    vram_ok = (eff_vram >= 0.0) and (eff_vram <= contract.vram_cap_mib)
     ram_ok = (peak_rss_mib >= 0.0) and (peak_rss_mib <= contract.ram_cap_mib)
     return {
         "passed": vram_ok and ram_ok,
         "vram_cap_pass": vram_ok,
         "ram_cap_pass": ram_ok,
         "unified_cap_pass": None,
-        "peak_vram_mib": round(peak_vram_mib, 1),
+        "peak_vram_mib": round(eff_vram, 1) if eff_vram >= 0.0 else None,
+        "observed_gpu_vram_mib": obs_gpu,
+        "vram_accounting_source": vram_accounting_source,
+        "unified_vram_na": False,
         "peak_rss_mib": round(peak_rss_mib, 1),
         "combined_mib": None,
         "vram_cap_mib": contract.vram_cap_mib,
@@ -1245,7 +1360,26 @@ def _run_live_suite(
                 mon.sample_once()
                 toks = res["tokens"]
                 invalid = [t for t in toks if t < 0 or t >= vocab_size]
-                caps_res = check_resource_caps(contract, mon.peak_vram_mib, mon.peak_ram_mib())
+                obs_gpu_vram = mon.peak_vram_mib if (mon.peak_vram_mib is not None and mon.peak_vram_mib >= 0.0) else None
+                proc_vram = query_process_vram_mib(proc.pid, smi_bin=smi_bin)
+                ledger_vram = parse_ledger_vram_mib(stderr_lines)
+                if proc_vram is not None:
+                    eff_vram, vsrc = proc_vram, "process_compute_apps"
+                elif ledger_vram is not None:
+                    eff_vram, vsrc = ledger_vram, "engine_ledger"
+                elif (not contract.unified_memory) and obs_gpu_vram is not None:
+                    eff_vram, vsrc = obs_gpu_vram, "whole_gpu_fallback"
+                else:
+                    eff_vram, vsrc = None, "unified_rss_ledger"
+                caps_res = check_resource_caps(
+                    contract,
+                    eff_vram,
+                    mon.peak_ram_mib(),
+                    observed_gpu_vram_mib=obs_gpu_vram,
+                    ledger_vram_mib=ledger_vram,
+                    vram_accounting_source=vsrc,
+                    unified_vram_na=(contract.unified_memory and obs_gpu_vram is None and proc_vram is None),
+                )
                 telemetry = parse_engine_telemetry(stderr_lines)
                 passed = (
                     len(toks) == case.max_new_tokens
@@ -1349,7 +1483,26 @@ def _run_live_suite(
                 )
 
             mon.sample_once()
-            caps_res = check_resource_caps(contract, mon.peak_vram_mib, mon.peak_ram_mib())
+            obs_gpu_vram = mon.peak_vram_mib if (mon.peak_vram_mib is not None and mon.peak_vram_mib >= 0.0) else None
+            proc_vram = query_process_vram_mib(proc.pid, smi_bin=smi_bin)
+            ledger_vram = parse_ledger_vram_mib(stderr_lines)
+            if proc_vram is not None:
+                eff_vram, vsrc = proc_vram, "process_compute_apps"
+            elif ledger_vram is not None:
+                eff_vram, vsrc = ledger_vram, "engine_ledger"
+            elif (not contract.unified_memory) and obs_gpu_vram is not None:
+                eff_vram, vsrc = obs_gpu_vram, "whole_gpu_fallback"
+            else:
+                eff_vram, vsrc = None, "unified_rss_ledger"
+            caps_res = check_resource_caps(
+                contract,
+                eff_vram,
+                mon.peak_ram_mib(),
+                observed_gpu_vram_mib=obs_gpu_vram,
+                ledger_vram_mib=ledger_vram,
+                vram_accounting_source=vsrc,
+                unified_vram_na=(contract.unified_memory and obs_gpu_vram is None and proc_vram is None),
+            )
             passed = bool(grading["passed"] and caps_res["passed"])
             if not passed:
                 failure_modes.append(

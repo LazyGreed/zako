@@ -373,3 +373,115 @@ def test_dry_run_cli_mode_subset_and_failure_exit_code():
     assert report["passed"] is False
     assert report["exit_code"] == 1
     assert report["gates"]["greedy_parity"]["passed"] is False
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 Harness Fixes: Top-K Binned TVD/Power, Process vs Whole-GPU, GB10 [N/A]
+# ---------------------------------------------------------------------------
+
+def test_top_k_binned_multinomial_eliminates_sparse_vocab_bias_and_keeps_shift_detection():
+    """Sparse 250-token vocab draws (N=2048) from identical dist pass after Top-15 + OTHER binning,
+    while genuinely shifted distributions still fail NOT_EQUIVALENT."""
+    rng = random.Random(2026)
+    vocab = list(range(1000, 1250))
+    # Zipf-like weights over 250 tokens
+    weights = [1.0 / ((i + 1) ** 1.05) for i in range(len(vocab))]
+    total_w = sum(weights)
+    probs = [w / total_w for w in weights]
+
+    def _draw_seqs(p_vec, seed_base, n_draws=64, seq_len=32):
+        r = random.Random(seed_base)
+        return [r.choices(vocab, weights=p_vec, k=seq_len) for _ in range(n_draws)]
+
+    ref = _draw_seqs(probs, 100)
+    same_cand = _draw_seqs(probs, 200)
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.10, min_power=0.80, top_k_bins=15, n_boot=200)
+    res_same = veg.evaluate_statistical_equivalence_pair(ref, same_cand, config=cfg)
+
+    assert res_same["raw_k_categories"] > 50
+    assert res_same["binned_k_categories"] <= 16
+    assert res_same["tvd_power"]["achieved_power"] >= 0.80
+    assert res_same["raw_unbinned_tvd_pool"] > res_same["tvd_pool"]
+    assert res_same["status"] == "EQUIVALENT", f"Expected EQUIVALENT, got {res_same['reasons']}"
+
+    # Shift probability mass significantly on top tokens -> must still be caught as NOT_EQUIVALENT
+    shifted_probs = list(probs)
+    shifted_probs[0] += 0.25
+    shifted_probs[1] = max(1e-6, shifted_probs[1] * 0.1)
+    s_tot = sum(shifted_probs)
+    shifted_probs = [p / s_tot for p in shifted_probs]
+    diff_cand = _draw_seqs(shifted_probs, 300)
+    res_diff = veg.evaluate_statistical_equivalence_pair(ref, diff_cand, config=cfg)
+    assert res_diff["status"] == "NOT_EQUIVALENT"
+    assert res_diff["equivalent"] is False
+
+
+def test_resource_gate_gb10_unified_memory_na_and_process_vs_whole_gpu_vram(monkeypatch):
+    """GB10 [N/A] discrete VRAM passes via unified RSS/ledger <= 30,720 MiB, while discrete
+    RTX 5070 Ti isolates Zako PID VRAM from compositor VRAM."""
+    # GB10 unified memory with [N/A] VRAM (gpu_samples=0) and 26,000 MiB RSS -> PASS
+    gb10_tel_ok = {
+        "hardware_profile": "sm_121a",
+        "gpu_samples": 0,
+        "observed_gpu_samples": 0,
+        "ram_samples": 97,
+        "unified_vram_na": True,
+        "vram_accounting_source": "unified_rss_ledger",
+        "vram_peak_mib": 0.0,
+        "vram_peak_pct": None,
+        "observed_gpu_vram_mib": None,
+        "ram_peak_mib": 26000.0,
+        "combined_peak_mib": 26000.0,
+        "cpu_threads": 8,
+        "oom_events": 0,
+        "crashes": 0,
+        "silent_fallbacks": 0,
+    }
+    res_gb10_ok = veg.evaluate_resource_and_fallback_gate(gb10_tel_ok, hardware_profile="sm_121a")
+    assert res_gb10_ok["passed"] is True, res_gb10_ok["failures"]
+
+    # GB10 exceeding 30,720 MiB unified cap -> FAIL
+    gb10_tel_over = {**gb10_tel_ok, "ram_peak_mib": 31500.0, "combined_peak_mib": 31500.0}
+    res_gb10_over = veg.evaluate_resource_and_fallback_gate(gb10_tel_over, hardware_profile="sm_121a")
+    assert res_gb10_over["passed"] is False
+
+    # Discrete sm_120a with gpu_samples=0 STILL fails closed
+    sm120_zero = {**gb10_tel_ok, "hardware_profile": "sm_120a", "unified_vram_na": False, "ram_peak_mib": 5000.0}
+    res_sm120_zero = veg.evaluate_resource_and_fallback_gate(sm120_zero, hardware_profile="sm_120a")
+    assert res_sm120_zero["passed"] is False
+    assert any("Zero GPU telemetry" in f for f in res_sm120_zero["failures"])
+
+    # Discrete sm_120a: Zako process VRAM 10,950 MiB (67.17%) passes even when whole-GPU is 13,085 MiB
+    sm120_proc_ok = {
+        "hardware_profile": "sm_120a",
+        "gpu_samples": 20,
+        "observed_gpu_samples": 20,
+        "ram_samples": 20,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": False,
+        "vram_peak_mib": 10950.0,
+        "vram_peak_pct": 67.17,
+        "observed_gpu_vram_mib": 13085.0,
+        "observed_gpu_vram_pct": 80.26,
+        "ram_peak_mib": 5655.5,
+        "combined_peak_mib": None,
+        "cpu_threads": 12,
+        "oom_events": 0,
+        "crashes": 0,
+        "silent_fallbacks": 0,
+    }
+    res_sm120_ok = veg.evaluate_resource_and_fallback_gate(sm120_proc_ok, hardware_profile="sm_120a")
+    assert res_sm120_ok["passed"] is True, res_sm120_ok["failures"]
+
+    # Mock nvidia-smi helpers directly for [N/A] and per-process PID filtering
+    def _fake_smi(cmd, **kwargs):
+        if "--query-gpu=memory.used,memory.total" in cmd:
+            return "[N/A], [N/A]\n"
+        if "--query-compute-apps=pid,used_memory" in cmd:
+            return "4242, 10950\n9999, 2135\n"
+        raise RuntimeError("unexpected cmd")
+
+    monkeypatch.setattr(veg.subprocess, "check_output", _fake_smi)
+    used, tot, is_na = veg.query_whole_gpu_vram_mib()
+    assert used is None and tot is None and is_na is True
+    assert veg.query_process_vram_mib([4242]) == 10950.0

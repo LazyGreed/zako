@@ -44,7 +44,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 
@@ -147,8 +147,45 @@ def _read_proc_telemetry(pid: Optional[int]) -> Dict[str, Optional[float]]:
     return out
 
 
+def _parse_nvidia_float(raw: str) -> Optional[float]:
+    tok = raw.strip()
+    if not tok or tok.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NONE"):
+        return None
+    try:
+        return float(tok)
+    except ValueError:
+        return None
+
+
+def _collect_descendant_pids(root_pid: int) -> List[int]:
+    pids: List[int] = [root_pid]
+    seen = {root_pid}
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop(0)
+        task_dir = Path(f"/proc/{cur}/task")
+        if not task_dir.is_dir():
+            continue
+        try:
+            for tid_dir in task_dir.iterdir():
+                cfile = tid_dir / "children"
+                if cfile.is_file():
+                    for tok in cfile.read_text(encoding="utf-8", errors="ignore").split():
+                        try:
+                            cpid = int(tok)
+                        except ValueError:
+                            continue
+                        if cpid not in seen:
+                            seen.add(cpid)
+                            pids.append(cpid)
+                            queue.append(cpid)
+        except OSError:
+            continue
+    return pids
+
+
 def _poll_nvidia_vram_mib() -> Optional[float]:
-    """Query current GPU VRAM usage in MiB via nvidia-smi if available."""
+    """Query whole-GPU VRAM usage in MiB via nvidia-smi (returns None on [N/A] unified memory)."""
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -158,8 +195,47 @@ def _poll_nvidia_vram_mib() -> Optional[float]:
         ).strip()
         if not out:
             return None
-        first = out.splitlines()[0].strip()
-        return round(float(first), 3)
+        val = _parse_nvidia_float(out.splitlines()[0])
+        return round(val, 3) if val is not None else None
+    except Exception:
+        return None
+
+
+def _poll_process_vram_mib(pids: Optional[Sequence[int]] = None) -> Optional[float]:
+    """Query per-process GPU VRAM in MiB via nvidia-smi --query-compute-apps for tracked PIDs."""
+    if not pids:
+        return None
+    tracked = set()
+    for pid in pids:
+        if pid is not None:
+            tracked.update(_collect_descendant_pids(int(pid)))
+    if not tracked:
+        return None
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).strip()
+        if not out:
+            return None
+        total = 0.0
+        matched = False
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                app_pid = int(parts[0])
+            except ValueError:
+                continue
+            if app_pid in tracked:
+                val = _parse_nvidia_float(parts[1])
+                if val is not None:
+                    total += val
+                    matched = True
+        return round(total, 3) if matched else None
     except Exception:
         return None
 
@@ -1055,18 +1131,31 @@ def run_soak(
 
         health_samples: List[Dict[str, Any]] = [initial_health]
         vram_samples: List[float] = []
+        observed_gpu_vram_samples: List[float] = []
+        vram_accounting_source: List[str] = ["unknown"]
         thread_samples: List[int] = []
         health_errors: List[str] = []
         health_lock = threading.Lock()
         stop_poll = threading.Event()
 
         def _capture_sample(snap: Dict[str, Any]) -> None:
+            whole_v: Optional[float] = _poll_nvidia_vram_mib() if poll_vram else None
+            if whole_v is not None:
+                observed_gpu_vram_samples.append(whole_v)
+
             if snap.get("vram_mib") is not None:
                 vram_samples.append(float(snap["vram_mib"]))
+                vram_accounting_source[0] = "health_ledger"
             elif poll_vram:
-                v = _poll_nvidia_vram_mib()
-                if v is not None:
-                    vram_samples.append(v)
+                proc_v = _poll_process_vram_mib([tracked_pid]) if tracked_pid else None
+                if proc_v is not None:
+                    vram_samples.append(proc_v)
+                    vram_accounting_source[0] = "process_compute_apps"
+                elif (not contract.get("unified_memory")) and whole_v is not None:
+                    vram_samples.append(whole_v)
+                    vram_accounting_source[0] = "whole_gpu_fallback"
+                elif contract.get("unified_memory"):
+                    vram_accounting_source[0] = "unified_rss"
 
             if snap.get("threads") is not None:
                 thread_samples.append(int(snap["threads"]))
@@ -1526,7 +1615,12 @@ def run_soak(
 
         vram_peak_mib = max(vram_samples) if vram_samples else None
         vram_final_mib = vram_samples[-1] if vram_samples else None
-        vram_cap_ok = True if vram_peak_mib is None else (vram_peak_mib <= eff_max_vram_mib)
+        observed_gpu_vram_peak_mib = max(observed_gpu_vram_samples) if observed_gpu_vram_samples else None
+        if contract.get("unified_memory") and vram_peak_mib is None:
+            # GB10 unified memory ([N/A] discrete VRAM): validate unified RSS against unified cap
+            vram_cap_ok = rss_peak_mib <= eff_max_vram_mib
+        else:
+            vram_cap_ok = True if vram_peak_mib is None else (vram_peak_mib <= eff_max_vram_mib)
 
         threads_peak = max(thread_samples) if thread_samples else None
         threads_final = thread_samples[-1] if thread_samples else None
@@ -1678,6 +1772,9 @@ def run_soak(
                     "samples": len(vram_samples),
                     "peak": round(vram_peak_mib, 3) if vram_peak_mib is not None else None,
                     "final": round(vram_final_mib, 3) if vram_final_mib is not None else None,
+                    "observed_gpu_vram_mib": round(observed_gpu_vram_peak_mib, 3) if observed_gpu_vram_peak_mib is not None else None,
+                    "accounting_source": vram_accounting_source[0],
+                    "unified_memory": bool(contract.get("unified_memory")),
                     "cap": eff_max_vram_mib,
                     "within_cap": vram_cap_ok,
                 },

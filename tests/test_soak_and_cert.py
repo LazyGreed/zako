@@ -829,3 +829,71 @@ class TestV010CertIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWave2TelemetrySeparation(unittest.TestCase):
+    def test_nvidia_na_and_process_vram_helpers(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(soak.subprocess, "check_output", return_value="[N/A]\n"):
+            self.assertIsNone(soak._poll_nvidia_vram_mib())
+
+        with mock.patch.object(
+            soak.subprocess,
+            "check_output",
+            return_value="7001, 10940\n8002, 2100\n",
+        ):
+            self.assertEqual(soak._poll_process_vram_mib([7001]), 10940.0)
+            self.assertIsNone(soak._poll_process_vram_mib([9999]))
+
+    def test_soak_gb10_unified_na_and_wsl2_process_vram_separation(self) -> None:
+        import os
+        from unittest import mock
+
+        httpd, ctx, t, port = _start_test_server(token_delay=0.002, max_queue=4)
+        try:
+            with (
+                mock.patch.object(soak, "_poll_nvidia_vram_mib", return_value=None),
+                mock.patch.object(soak, "_poll_process_vram_mib", return_value=None),
+            ):
+                rep_gb10 = soak.run_soak(
+                    url=f"http://127.0.0.1:{port}",
+                    profile="gb10-30gb",
+                    requests_count=2,
+                    concurrency=1,
+                    cancel_rate=0.0,
+                    burst_429=0,
+                    poll_vram=True,
+                    request_timeout=10.0,
+                )
+            self.assertTrue(rep_gb10["passed"], rep_gb10["failures"])
+            vinfo = rep_gb10["telemetry"]["vram_mib"]
+            self.assertTrue(vinfo["within_cap"])
+            self.assertTrue(vinfo["unified_memory"])
+            self.assertEqual(vinfo["accounting_source"], "unified_rss")
+            self.assertIsNone(vinfo["observed_gpu_vram_mib"])
+
+            # Discrete RTX 5070 Ti: whole-GPU 13,085 MiB (compositor + Zako) vs Zako process 10,950 MiB
+            with (
+                mock.patch.object(soak, "_poll_nvidia_vram_mib", return_value=13085.0),
+                mock.patch.object(soak, "_poll_process_vram_mib", return_value=10950.0),
+            ):
+                rep_5070 = soak.run_soak(
+                    url=f"http://127.0.0.1:{port}",
+                    profile="rtx5070ti-16gb",
+                    server_pid=os.getpid(),
+                    requests_count=2,
+                    concurrency=1,
+                    cancel_rate=0.0,
+                    burst_429=0,
+                    poll_vram=True,
+                    request_timeout=10.0,
+                )
+            self.assertTrue(rep_5070["passed"], rep_5070["failures"])
+            vinfo2 = rep_5070["telemetry"]["vram_mib"]
+            self.assertTrue(vinfo2["within_cap"])
+            self.assertEqual(vinfo2["peak"], 10950.0)
+            self.assertEqual(vinfo2["observed_gpu_vram_mib"], 13085.0)
+            self.assertEqual(vinfo2["accounting_source"], "process_compute_apps")
+        finally:
+            _stop_test_server(httpd, ctx, t)

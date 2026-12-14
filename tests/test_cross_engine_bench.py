@@ -356,3 +356,54 @@ def test_cli_dry_run_end_to_end_json_output(tmp_path):
     assert nvh["n_pairs"] > 0
     assert nvh["metrics"]["output_tps"]["bootstrap"]["speedup_ratio"] > 1.2
     assert nvh["metrics"]["output_tps"]["wilcoxon"]["p_value"] < 0.01
+
+
+def test_vram_telemetry_separation_and_gb10_na_handling(monkeypatch):
+    """Verify per-process VRAM vs whole-GPU observed_gpu_vram_mib separation and GB10 [N/A] fallback."""
+    # FTC WSL2 RTX 5070 Ti: whole-GPU 13,120 MiB vs Zako PID 10,980 MiB
+    def _fake_run_wsl2(cmd, **kw):
+        if "--query-gpu=memory.used" in cmd:
+            return "13120"
+        if "--query-compute-apps=pid,used_memory" in cmd:
+            return "31337, 10980\n40000, 2140"
+        return None
+
+    monkeypatch.setattr(bce, "_run_cmd_text", _fake_run_wsl2)
+    zako_vram, obs_gpu, src = bce.collect_vram_telemetry(pid=31337, unified_memory=False)
+    assert zako_vram == 10980.0
+    assert obs_gpu == 13120.0
+    assert src == "process_compute_apps"
+
+    c120 = bce.resolve_hardware_contract("rtx5070ti-16gb")
+    res_120 = bce.check_budget_compliance(
+        peak_vram_mib=zako_vram,
+        peak_host_rss_mib=5600.0,
+        contract=c120,
+        vram_total_mib=16303.0,
+        observed_gpu_vram_mib=obs_gpu,
+    )
+    assert res_120["budget_compliant"] is True
+    assert res_120["observed_gpu_vram_mib"] == 13120.0
+
+    # GB10 unified memory: nvidia-smi prints [N/A] -> falls back to unified_rss_ledger without failing
+    def _fake_run_gb10(cmd, **kw):
+        if "--query-gpu=memory.used" in cmd:
+            return "[N/A]"
+        if "--query-compute-apps=pid,used_memory" in cmd:
+            return ""
+        return None
+
+    monkeypatch.setattr(bce, "_run_cmd_text", _fake_run_gb10)
+    z_gb10, obs_gb10, src_gb10 = bce.collect_vram_telemetry(pid=31337, unified_memory=True)
+    assert z_gb10 is None
+    assert obs_gb10 is None
+    assert src_gb10 == "unified_rss_ledger"
+
+    c121 = bce.resolve_hardware_contract("gb10-30gb")
+    res_121 = bce.check_budget_compliance(
+        peak_vram_mib=None,
+        peak_host_rss_mib=26500.0,
+        contract=c121,
+        require_telemetry=True,
+    )
+    assert res_121["budget_compliant"] is True

@@ -182,6 +182,7 @@ def check_budget_compliance(
     contract: HardwareContract,
     vram_total_mib: Optional[float] = None,
     require_telemetry: bool = True,
+    observed_gpu_vram_mib: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Fail-closed hardware budget compliance check against engine_contracts.hpp caps."""
     violations: List[str] = []
@@ -245,6 +246,7 @@ def check_budget_compliance(
         "max_vram_cap_mib": contract.max_vram_cap_mib,
         "max_ram_cap_mib": contract.max_ram_cap_mib,
         "unified_memory": contract.unified_memory,
+        "observed_gpu_vram_mib": round(observed_gpu_vram_mib, 2) if observed_gpu_vram_mib is not None else None,
     }
 
 
@@ -1466,14 +1468,100 @@ def read_proc_rss_mib(pid: int) -> Optional[float]:
     return None
 
 
+def _parse_smi_float(raw: str) -> Optional[float]:
+    tok = raw.strip()
+    if not tok or tok.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NONE"):
+        return None
+    try:
+        return float(tok)
+    except ValueError:
+        return None
+
+
+def _collect_descendant_pids(root_pid: int) -> List[int]:
+    pids: List[int] = [root_pid]
+    seen = {root_pid}
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop(0)
+        task_dir = Path(f"/proc/{cur}/task")
+        if not task_dir.is_dir():
+            continue
+        try:
+            for tid_dir in task_dir.iterdir():
+                cfile = tid_dir / "children"
+                if cfile.is_file():
+                    for tok in cfile.read_text(encoding="utf-8", errors="ignore").split():
+                        try:
+                            cpid = int(tok)
+                        except ValueError:
+                            continue
+                        if cpid not in seen:
+                            seen.add(cpid)
+                            pids.append(cpid)
+                            queue.append(cpid)
+        except OSError:
+            continue
+    return pids
+
+
 def query_nvml_vram_mib() -> Optional[float]:
+    """Query whole-GPU nvidia-smi memory.used (returns None on [N/A] unified memory)."""
     raw = _run_cmd_text(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"])
     if not raw:
         return None
-    try:
-        return round(float(raw.splitlines()[0].strip()), 2)
-    except ValueError:
+    val = _parse_smi_float(raw.splitlines()[0])
+    return round(val, 2) if val is not None else None
+
+
+def query_process_vram_mib(pids: Optional[Sequence[int]] = None) -> Optional[float]:
+    """Query per-process GPU VRAM via nvidia-smi --query-compute-apps for tracked PIDs."""
+    if not pids:
         return None
+    tracked = set()
+    for p in pids:
+        if p is not None:
+            tracked.update(_collect_descendant_pids(int(p)))
+    if not tracked:
+        return None
+    raw = _run_cmd_text(
+        ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]
+    )
+    if not raw:
+        return None
+    total = 0.0
+    matched = False
+    for line in raw.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            app_pid = int(parts[0])
+        except ValueError:
+            continue
+        if app_pid in tracked:
+            val = _parse_smi_float(parts[1])
+            if val is not None:
+                total += val
+                matched = True
+    return round(total, 2) if matched else None
+
+
+def collect_vram_telemetry(
+    pid: Optional[int] = None,
+    ledger_vram_mib: Optional[float] = None,
+    unified_memory: bool = False,
+) -> Tuple[Optional[float], Optional[float], str]:
+    """Return (zako_contract_vram_mib, observed_gpu_vram_mib, accounting_source)."""
+    observed_gpu = query_nvml_vram_mib()
+    proc_vram = query_process_vram_mib([pid]) if pid is not None else None
+    if proc_vram is not None:
+        return proc_vram, observed_gpu, "process_compute_apps"
+    if ledger_vram_mib is not None and ledger_vram_mib >= 0.0:
+        return round(float(ledger_vram_mib), 2), observed_gpu, "engine_ledger"
+    if unified_memory or observed_gpu is None:
+        return None, observed_gpu, "unified_rss_ledger"
+    return observed_gpu, observed_gpu, "whole_gpu_fallback"
 
 
 # ---------------------------------------------------------------------------
@@ -1499,8 +1587,10 @@ def aggregate_receipts(
         passed_n = sum(1 for r in ok_rows if r.get("task_passed"))
         success_rate = round(passed_n / len(rows), 4) if rows else 0.0
         vram_vals = [float(r["peak_vram_mib"]) for r in ok_rows if r.get("peak_vram_mib") is not None]
+        obs_vram_vals = [float(r["observed_gpu_vram_mib"]) for r in ok_rows if r.get("observed_gpu_vram_mib") is not None]
         rss_vals = [float(r["peak_host_rss_mib"]) for r in ok_rows if r.get("peak_host_rss_mib") is not None]
         peak_vram = max(vram_vals) if vram_vals else None
+        peak_obs_vram = max(obs_vram_vals) if obs_vram_vals else None
         peak_rss = max(rss_vals) if rss_vals else None
         budget = check_budget_compliance(
             peak_vram_mib=peak_vram,
@@ -1508,6 +1598,7 @@ def aggregate_receipts(
             contract=contract,
             vram_total_mib=vram_total_mib,
             require_telemetry=require_telemetry,
+            observed_gpu_vram_mib=peak_obs_vram,
         )
         return {
             "trials": len(rows),
@@ -1519,6 +1610,7 @@ def aggregate_receipts(
             "output_tps": compute_dispersion_stats([r.get("output_tps") for r in ok_rows]),
             "e2e_latency_ms": compute_dispersion_stats([r.get("e2e_latency_ms") for r in ok_rows]),
             "peak_vram_mib": round(peak_vram, 2) if peak_vram is not None else None,
+            "observed_gpu_vram_mib": round(peak_obs_vram, 2) if peak_obs_vram is not None else None,
             "peak_host_rss_mib": round(peak_rss, 2) if peak_rss is not None else None,
             "budget_compliant": budget["budget_compliant"],
             "budget_violations": budget["violations"],
@@ -1673,6 +1765,7 @@ def _run_openai_workload_trial(
                 "output_tps": r2["output_tps"],
                 "e2e_latency_ms": round(r1["e2e_latency_ms"] + r2["e2e_latency_ms"], 2),
                 "peak_vram_mib": vram,
+                "observed_gpu_vram_mib": vram,
                 "peak_host_rss_mib": rss,
                 "task_passed": ver["passed"],
                 "validator": ver,
@@ -1711,6 +1804,7 @@ def _run_openai_workload_trial(
                 "output_tps": round(tot_comp / batch_s, 2),
                 "e2e_latency_ms": round(batch_s * 1000.0, 2),
                 "peak_vram_mib": vram,
+                "observed_gpu_vram_mib": vram,
                 "peak_host_rss_mib": rss,
                 "task_passed": all(validate_workload_output(workload.workload_id, o["text"])["passed"] for o in outs),
                 "validator": ver,
@@ -1736,6 +1830,7 @@ def _run_openai_workload_trial(
             "output_tps": r["output_tps"],
             "e2e_latency_ms": r["e2e_latency_ms"],
             "peak_vram_mib": vram,
+            "observed_gpu_vram_mib": vram,
             "peak_host_rss_mib": rss,
             "task_passed": ver["passed"],
             "validator": ver,
@@ -1878,7 +1973,7 @@ def _run_zako_stdin_suite(
                             "output_tps": round(float(st2.get("decode_tps", 0.0)), 2),
                             "e2e_latency_ms": round(((t1_end - t0) + (t2_end - t2_0)) * 1000.0, 2),
                             "avg_accept": round(float(st2.get("avg_accept", 1.0)), 3),
-                            "peak_vram_mib": query_nvml_vram_mib(),
+                            **(lambda _t: {"peak_vram_mib": _t[0], "observed_gpu_vram_mib": _t[1], "vram_accounting_source": _t[2]})(collect_vram_telemetry(pid=pid)),
                             "peak_host_rss_mib": read_proc_rss_mib(pid),
                             "task_passed": ver["passed"],
                             "validator": ver,
@@ -1916,7 +2011,7 @@ def _run_zako_stdin_suite(
                             "output_tps": round(float(stats.get("decode_tps", 0.0)), 2),
                             "e2e_latency_ms": round(total_s * 1000.0, 2),
                             "avg_accept": round(float(stats.get("avg_accept", 1.0)), 3),
-                            "peak_vram_mib": query_nvml_vram_mib(),
+                            **(lambda _t: {"peak_vram_mib": _t[0], "observed_gpu_vram_mib": _t[1], "vram_accounting_source": _t[2]})(collect_vram_telemetry(pid=pid)),
                             "peak_host_rss_mib": read_proc_rss_mib(pid),
                             "task_passed": ver["passed"],
                             "validator": ver,

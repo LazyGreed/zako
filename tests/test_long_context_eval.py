@@ -291,3 +291,52 @@ class TestDryRunCLI:
                 assert eff["cold_prefill"]["cache_busted"] is True
                 assert eff["warm_prefix_cache"]["prefix_reused"] is True
                 assert row["nospec_comparison"]["greedy_token_parity"] is True
+
+
+def test_gb10_unified_memory_na_and_process_vram_separation(monkeypatch):
+    """GB10 [N/A] discrete VRAM (-1.0/None) passes via unified RSS cap; discrete sm120 separates
+    Zako process/ledger VRAM from whole-GPU observed_gpu_vram_mib."""
+    c121 = elc.resolve_profile_contract("sm121")
+    res_na_ok = elc.check_resource_caps(
+        c121,
+        -1.0,
+        26200.0,
+        observed_gpu_vram_mib=None,
+        unified_vram_na=True,
+    )
+    assert res_na_ok["passed"] is True
+    assert res_na_ok["vram_cap_pass"] is True
+    assert res_na_ok["unified_cap_pass"] is True
+    assert res_na_ok["unified_vram_na"] is True
+    assert res_na_ok["combined_mib"] == 26200.0
+
+    res_na_over = elc.check_resource_caps(
+        c121,
+        None,
+        31200.0,
+        observed_gpu_vram_mib=None,
+        unified_vram_na=True,
+    )
+    assert res_na_over["passed"] is False
+    assert res_na_over["unified_cap_pass"] is False
+
+    c120 = elc.resolve_profile_contract("sm120")
+    res_proc = elc.check_resource_caps(
+        c120,
+        10920.0,
+        5400.0,
+        observed_gpu_vram_mib=13110.0,
+        vram_accounting_source="process_compute_apps",
+    )
+    assert res_proc["passed"] is True
+    assert res_proc["peak_vram_mib"] == 10920.0
+    assert res_proc["observed_gpu_vram_mib"] == 13110.0
+
+    assert elc.parse_ledger_vram_mib(["[MEM] ledger vram=10856.5 MiB", '{"vram_mib": 11010.0}']) == 11010.0
+
+    monkeypatch.setattr(
+        elc.subprocess,
+        "check_output",
+        lambda cmd, **kw: "1234, 10880\n5678, 1950\n",
+    )
+    assert elc.query_process_vram_mib(1234) == 10880.0
