@@ -1,0 +1,387 @@
+{
+  "schema": "zako.soak.report",
+  "schema_version": 2,
+  "passed": false,
+  "url": "http://127.0.0.1:18766",
+  "duration_s": 97.518,
+  "soak_disclosure": {
+    "requested_duration_sec": 90.0,
+    "actual_duration_sec": 97.518,
+    "is_full_24h_soak": false,
+    "tier": "accelerated_ci",
+    "disclosure": "Accelerated CI/certification soak completed (97.518s); NOT a full 24h (86400s) production soak."
+  },
+  "config": {
+    "requests": 0,
+    "duration_sec": 90.0,
+    "concurrency": 4,
+    "cancel_rate": 0.2,
+    "burst_429": 0,
+    "max_rss_drift_mib": 64.0,
+    "seed": 42,
+    "profile": "rtx5070ti-16gb",
+    "enable_extended_mix": true,
+    "test_malformed": true,
+    "test_abrupt_disconnect": true,
+    "test_timeout_recovery": true,
+    "test_idle_unload": false,
+    "test_clean_restart": false,
+    "test_session_isolation": true
+  },
+  "counts": {
+    "total_requests": 247,
+    "sync_ok": 162,
+    "sse_ok": 39,
+    "long_prompt_ok": 43,
+    "tool_call_ok": 39,
+    "prefix_churn_ok": 37,
+    "completed_ok": 201,
+    "expected_cancels": 46,
+    "observed_cancels": 46,
+    "http_429": 0,
+    "http_503": 0,
+    "burst_total": 0,
+    "burst_200": 0,
+    "burst_429": 0,
+    "burst_503": 0,
+    "burst_errors": 0,
+    "unexpected_errors": 0
+  },
+  "workload_mix": {
+    "sync": 43,
+    "sse": 39,
+    "long_prompt": 43,
+    "tool_call": 39,
+    "prefix_churn": 37,
+    "cancel": 46
+  },
+  "latency_ms": {
+    "samples": 201,
+    "min": 440.217,
+    "mean": 1515.607,
+    "p50": 1287.547,
+    "p95": 3185.123,
+    "p99": 3768.126,
+    "max": 4124.725,
+    "by_op": {
+      "sync": {
+        "samples": 43,
+        "min": 440.217,
+        "mean": 1451.039,
+        "p50": 1212.046,
+        "p95": 3185.342,
+        "p99": 3740.345,
+        "max": 4124.725
+      },
+      "sse": {
+        "samples": 39,
+        "min": 444.253,
+        "mean": 1393.741,
+        "p50": 1186.374,
+        "p95": 3146.496,
+        "p99": 3789.859,
+        "max": 3983.914
+      },
+      "long_prompt": {
+        "samples": 43,
+        "min": 831.816,
+        "mean": 1633.553,
+        "p50": 1452.805,
+        "p95": 2856.971,
+        "p99": 3594.266,
+        "max": 3768.126
+      },
+      "tool_call": {
+        "samples": 39,
+        "min": 702.246,
+        "mean": 1667.939,
+        "p50": 1638.5,
+        "p95": 2690.689,
+        "p99": 3166.423,
+        "max": 3221.227
+      },
+      "prefix_churn": {
+        "samples": 37,
+        "min": 561.225,
+        "mean": 1421.464,
+        "p50": 1266.379,
+        "p95": 2906.028,
+        "p99": 3247.596,
+        "max": 3272.507
+      }
+    }
+  },
+  "error_breakdown": {},
+  "fault_injection": {
+    "malformed_requests": {
+      "enabled": true,
+      "passed": true,
+      "cases_total": 7,
+      "cases_passed": 7,
+      "post_health_ok": true,
+      "results": [
+        {
+          "case": "invalid_json_syntax",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Invalid JSON body: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\", "
+        },
+        {
+          "case": "non_object_json",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Invalid JSON body: Request body must be a JSON object\", \"type\": \"invalid_request_error\", \"param\":"
+        },
+        {
+          "case": "empty_messages",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"`messages` must be a non-empty list of message objects\", \"type\": \"invalid_request_error\", \"param\""
+        },
+        {
+          "case": "negative_max_tokens",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"`max_tokens` must be >= 1\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"invalid_max_"
+        },
+        {
+          "case": "invalid_stop_type",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"`stop` must be a string or list of strings\", \"type\": \"invalid_request_error\", \"param\": null, \"cod"
+        },
+        {
+          "case": "invalid_temperature",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Invalid sampling parameter: `temperature` must be a number\", \"type\": \"invalid_request_error\", \"pa"
+        },
+        {
+          "case": "unknown_route",
+          "status": 404,
+          "expected": [
+            404
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Not found: /v1/does_not_exist\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"not_foun"
+        }
+      ]
+    },
+    "abrupt_disconnects": {
+      "enabled": true,
+      "passed": true,
+      "injected": 2,
+      "recovery_ok": true,
+      "recovery_status": 200,
+      "errors": []
+    },
+    "timeout_recovery": {
+      "enabled": true,
+      "passed": true,
+      "probe_timeout_sec": 0.03,
+      "probe_timed_out": true,
+      "probe_outcome": "error",
+      "drained": true,
+      "recovery_ok": true,
+      "recovery_error": null
+    },
+    "idle_unload_wake": {
+      "enabled": false,
+      "passed": true
+    },
+    "clean_restart": {
+      "enabled": false,
+      "passed": true
+    }
+  },
+  "session_isolation": {
+    "enabled": true,
+    "passed": true,
+    "sessions": 4,
+    "rounds": 3,
+    "checks": 12,
+    "contaminations": 0,
+    "missing_self_canary": 0,
+    "errors": [],
+    "details": []
+  },
+  "telemetry": {
+    "contract_profile": {
+      "name": "rtx5070ti-16gb",
+      "max_cpu_threads": 12,
+      "max_ram_cap_mb": 10000.0,
+      "max_vram_cap_mb": 11412.0,
+      "unified_memory": false
+    },
+    "rss_mib": {
+      "baseline": 124.55,
+      "peak": 126.28,
+      "final": 126.24,
+      "drift": 1.73,
+      "cap": 10000.0,
+      "within_cap": true
+    },
+    "vram_mib": {
+      "samples": 481,
+      "peak": 13195.0,
+      "final": 13111.0,
+      "cap": 11412.0,
+      "within_cap": false
+    },
+    "threads": {
+      "samples": 481,
+      "peak": 6,
+      "final": 1,
+      "cap": null,
+      "contract_cpu_threads_cap": 12,
+      "within_cap": true
+    },
+    "queue": {
+      "max_observed_depth": 4,
+      "max_queue_cap": 16,
+      "max_observed_active": 1,
+      "max_concurrent_cap": 1,
+      "bounded": true
+    },
+    "prefix_cache": {
+      "max_observed_entries": 8,
+      "max_entries_cap": 8,
+      "hits_delta": 261,
+      "misses_delta": 1,
+      "evictions_delta": 47,
+      "bounded": true
+    }
+  },
+  "reliability_invariants": {
+    "zero_unexplained_crashes": true,
+    "zero_hangs": true,
+    "zero_ooms": false,
+    "zero_cache_contamination": true,
+    "zero_stuck_slots": true,
+    "bounded_resources": false
+  },
+  "health": {
+    "samples": 481,
+    "initial": {
+      "status": "ok",
+      "ready": true,
+      "engine_loaded": true,
+      "engine_state": "loaded",
+      "idle_timeout_sec": 0.0,
+      "lazy_load": false,
+      "idle_seconds": 1.066,
+      "load_count": 1,
+      "unload_count": 0,
+      "model": "qwen4-35b-a3b-lamq14",
+      "backend": "lamq14 (qwen4-35b-a3b-lamq14, sm_120a, spec=hybrid, max_seq=16384, vram_target=10850MiB, gpu=NVIDIA GeForce RTX 5070 Ti)",
+      "backend_status": "ready",
+      "rss_mib": 124.55,
+      "engine_restarts": 0,
+      "prefix_cache": {
+        "enabled": true,
+        "hits": 0,
+        "misses": 0,
+        "hit_rate": 0.0,
+        "cached_tokens_total": 0,
+        "last_cached_tokens": 0,
+        "entries": 0,
+        "max_entries": 8,
+        "evictions": 0
+      },
+      "active_requests": 0,
+      "queued_requests": 0,
+      "requests_active": 0,
+      "queue_depth": 0,
+      "requests_total": 0,
+      "requests_cancelled": 0,
+      "max_concurrent": 1,
+      "max_queue": 16,
+      "max_seq": 16384
+    },
+    "final": {
+      "status": "ok",
+      "ready": true,
+      "engine_loaded": true,
+      "engine_state": "loaded",
+      "idle_timeout_sec": 0.0,
+      "lazy_load": false,
+      "idle_seconds": 0.001,
+      "load_count": 1,
+      "unload_count": 0,
+      "model": "qwen4-35b-a3b-lamq14",
+      "backend": "lamq14 (qwen4-35b-a3b-lamq14, sm_120a, spec=hybrid, max_seq=16384, vram_target=10850MiB, gpu=NVIDIA GeForce RTX 5070 Ti)",
+      "backend_status": "ready",
+      "rss_mib": 126.24,
+      "engine_restarts": 0,
+      "prefix_cache": {
+        "enabled": true,
+        "hits": 261,
+        "misses": 1,
+        "hit_rate": 0.9962,
+        "cached_tokens_total": 23931,
+        "last_cached_tokens": 49,
+        "entries": 8,
+        "max_entries": 8,
+        "evictions": 47
+      },
+      "active_requests": 0,
+      "queued_requests": 0,
+      "requests_active": 0,
+      "queue_depth": 0,
+      "requests_total": 262,
+      "requests_cancelled": 46,
+      "max_concurrent": 1,
+      "max_queue": 16,
+      "max_seq": 16384
+    },
+    "requests_active_end": 0,
+    "queue_depth_end": 0,
+    "engine_restarts": 0,
+    "rss_baseline_mib": 124.55,
+    "rss_peak_mib": 126.28,
+    "rss_final_mib": 126.24,
+    "rss_drift_mib": 1.73,
+    "max_rss_drift_mib": 64.0
+  },
+  "checks": {
+    "server_ready_end": true,
+    "zero_stuck_slots": true,
+    "exact_cancel_accounting": true,
+    "zero_engine_restarts": true,
+    "rss_drift_ok": true,
+    "all_completed_valid": true,
+    "burst_429_ok": true,
+    "health_polls_ok": true,
+    "fault_injection_ok": true,
+    "session_isolation_ok": true,
+    "contract_caps_ok": false
+  },
+  "failures": [
+    "vram_peak_mib=13195.000 > contract cap 11412.0"
+  ],
+  "errors": []
+}
