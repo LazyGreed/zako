@@ -40,13 +40,20 @@ Ampere reports platform DC telemetry (RAPL psys; adapter conversion loss exclude
 
 | Architecture | Greedy parity | Statistical equivalence | Rollback | Task quality | Resource/fallback | Overall |
 |---|---|---|---|---|---|---|
-| [equivalence_gates_sm86.json](https://github.com/LazyGreed/zako/blob/6e750e7c3134c10161b39c863181f538e666f2d3/docs/equivalence_gates_sm86.json) | PASS | FAIL | PASS | PASS | PASS | FAIL |
-| [equivalence_gates_sm120.json](https://github.com/LazyGreed/zako/blob/6e750e7c3134c10161b39c863181f538e666f2d3/docs/equivalence_gates_sm120.json) | PASS | PASS | PASS | PASS | FAIL | FAIL |
-| [equivalence_gates_sm121.json](https://github.com/LazyGreed/zako/blob/6e750e7c3134c10161b39c863181f538e666f2d3/docs/equivalence_gates_sm121.json) | PASS | PASS | PASS | PASS | PASS | PASS |
+| [equivalence_gates_sm86.json](https://github.com/LazyGreed/zako/blob/24286a6/docs/equivalence_gates_sm86.json) | PASS | PASS | PASS | PASS | PASS | PASS |
+| [equivalence_gates_sm120.json](https://github.com/LazyGreed/zako/blob/24286a6/docs/equivalence_gates_sm120.json) | PASS | PASS | PASS | PASS | PASS | PASS |
+| [equivalence_gates_sm121.json](https://github.com/LazyGreed/zako/blob/24286a6/docs/equivalence_gates_sm121.json) | PASS | PASS | PASS | PASS | PASS | PASS |
 
-- Ampere: DFLASH2 Top-K-binned TVD bootstrap 95% upper bound 0.1055 exceeds the 0.1 margin; equivalence not established.
-- RTX 5070 Ti: zero GPU telemetry samples; resource gate fails closed despite greedy parity and statistical equivalence passing.
-- GB10: all five gates pass for the tested corpus; finite tests do not prove universal equivalence.
+- Ampere (`sm_86`, `n_draws=256`, `4,096` tok/group, power `0.999929`): Top-K-binned TVD 95% upper bounds are `0.0464` (`lookup`), `0.0527` (`dflash2`), and `0.0454` (`hybrid`), all `<= 0.10`; peak VRAM `4,988.0 / 5,050.0 MiB` (`process_compute_apps`, `1,101` samples), RAM `9,622.2 / 10,000.0 MiB`.
+- RTX 5070 Ti (`sm_120a`, `589` samples): WSL2 WDDM `--query-compute-apps` returns `[N/A]`, so process VRAM is accounted via `zako-lamq14` `AllocLedger` (`10,122.0 / 11,412.0 MiB`, `62.09% <= 70%`) with whole-GPU observed VRAM (`14,325.0 MiB`, including Windows desktop compositor) recorded alongside; RAM `6,071.3 / 10,000.0 MiB`.
+- GB10 (`sm_121a`): all five gates pass (`25,848.3 / 30,720 MiB` unified); finite tests do not prove universal equivalence across every sampling configuration.
+
+### Long-context evaluation (live receipts)
+
+| Receipt | Scope | Grading | Mean decode (tok/s) | Memory / Contract |
+|---|---|---|---|---|
+| [long_context_eval_sm121.json](https://github.com/LazyGreed/zako/blob/24286a6/docs/long_context_eval_sm121.json) | `8k` / `32k` / `64k` / `128k` (`hybrid`) | **16/16 PASS** | `91.6` / `76.6` / `80.9` / `90.5` | `29,956.3 / 30,720 MiB` unified (16/16 PASS; `250k`, `gen32k` skipped & disclosed) |
+| [long_context_eval_sm120.json](https://github.com/LazyGreed/zako/blob/24286a6/docs/long_context_eval_sm120.json) | `8k` / `32k` / `64k` (`hybrid`) | **12/12 PASS** (11× `1.0`, 1× `0.9`) | — | RAM `9,291.7–9,989.4 MiB` (12/12 PASS); whole-GPU WSL2 VRAM fallback `13,680–13,696 MiB` flagged prior to `DONE` ledger wiring |
 
 ### Expert residency A/B
 
