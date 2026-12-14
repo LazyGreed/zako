@@ -1,7 +1,7 @@
 {
   "schema": "zako.equivalence_gates.result",
   "schema_version": 1,
-  "generated_at_utc": "2026-12-14T08:46:06Z",
+  "generated_at_utc": "2026-12-14T09:28:00Z",
   "dry_run": false,
   "hardware_profile": "sm_86",
   "contract": {
@@ -316,100 +316,100 @@
         "lookup": {
           "status": "EQUIVALENT",
           "equivalent": true,
-          "n_draws_ref": 128,
-          "n_draws_cand": 128,
-          "n_tokens_ref": 2048,
-          "n_tokens_cand": 2048,
-          "tvd_pool": 0.052734,
-          "raw_unbinned_tvd_pool": 0.141602,
-          "raw_k_categories": 283,
+          "n_draws_ref": 256,
+          "n_draws_cand": 256,
+          "n_tokens_ref": 4096,
+          "n_tokens_cand": 4096,
+          "tvd_pool": 0.019287,
+          "raw_unbinned_tvd_pool": 0.091309,
+          "raw_k_categories": 368,
           "binned_k_categories": 16,
           "top_k_bins": 15,
-          "tvd_step1": 0.109375,
-          "raw_unbinned_tvd_step1": 0.179688,
+          "tvd_step1": 0.105469,
+          "raw_unbinned_tvd_step1": 0.148438,
           "tvd_bootstrap": {
-            "obs_tvd": 0.052734,
+            "obs_tvd": 0.019287,
             "ci90": [
-              0.046875,
-              0.087402
+              0.021484,
+              0.046387
             ],
             "ci95": [
-              0.044434,
-              0.091797
+              0.020264,
+              0.048584
             ],
             "n_boot": 500
           },
           "tvd_power": {
-            "achieved_power": 0.986926,
+            "achieved_power": 0.999929,
             "required_n_per_group": 930,
-            "noncentrality": 40.96,
+            "noncentrality": 81.92,
             "df": 15,
             "delta_tvd": 0.1
           },
           "chi2_g_pool": {
-            "chi2": 18.080952,
-            "p_chi2": 0.258434,
-            "g_stat": 18.143953,
-            "p_g": 0.255173,
+            "chi2": 6.180557,
+            "p_chi2": 0.976553,
+            "g_stat": 6.185236,
+            "p_g": 0.976465,
             "df": 15,
-            "cramers_v": 0.06644,
+            "cramers_v": 0.027467,
             "k_categories": 16
           },
           "chi2_g_step1": {
-            "chi2": 8.827057,
-            "p_chi2": 0.886385,
-            "g_stat": 10.150789,
-            "p_g": 0.810149,
+            "chi2": 10.771972,
+            "p_chi2": 0.768585,
+            "g_stat": 11.123608,
+            "p_g": 0.743784,
             "df": 15,
-            "cramers_v": 0.18569,
+            "cramers_v": 0.145048,
             "k_categories": 16
           },
           "tost_entropy": {
-            "n_a": 128,
-            "n_b": 128,
-            "mean_a": 3.826483,
-            "mean_b": 3.820365,
-            "diff": 0.006118,
+            "n_a": 256,
+            "n_b": 256,
+            "mean_a": 3.834849,
+            "mean_b": 3.827386,
+            "diff": 0.007463,
             "delta": 0.25,
             "alpha": 0.05,
-            "df": 246.663,
+            "df": 506.756,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
             "ci90": [
-              -0.025204,
-              0.03744
+              -0.013076,
+              0.028002
             ],
             "ci95": [
-              -0.031248,
-              0.043483
+              -0.017024,
+              0.03195
             ],
             "achieved_power": 1.0,
-            "required_n_per_group_80": 7,
+            "required_n_per_group_80": 6,
             "status": "EQUIVALENT",
             "equivalent": true
           },
           "bootstrap_entropy": {
-            "obs_diff": 0.006118,
+            "obs_diff": 0.007463,
             "ci90": [
-              -0.02283,
-              0.039967
+              -0.014464,
+              0.027566
             ],
             "ci95": [
-              -0.027842,
-              0.046655
+              -0.017154,
+              0.032514
             ],
             "n_boot": 500
           },
           "tost_length": {
-            "n_a": 128,
-            "n_b": 128,
+            "n_a": 256,
+            "n_b": 256,
             "mean_a": 16.0,
             "mean_b": 16.0,
             "diff": 0.0,
             "delta": 1.5,
             "alpha": 0.05,
-            "df": 254.0,
+            "df": 510.0,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
@@ -440,82 +440,82 @@
           },
           "tost_accept_rate": null,
           "diversity": {
-            "unique_ref": 110,
-            "unique_cand": 113,
+            "unique_ref": 207,
+            "unique_cand": 212,
             "ok": true
           },
           "reasons": []
         },
         "dflash2": {
-          "status": "NOT_EQUIVALENT",
-          "equivalent": false,
-          "n_draws_ref": 128,
-          "n_draws_cand": 128,
-          "n_tokens_ref": 2048,
-          "n_tokens_cand": 2048,
-          "tvd_pool": 0.075684,
-          "raw_unbinned_tvd_pool": 0.181641,
-          "raw_k_categories": 286,
+          "status": "EQUIVALENT",
+          "equivalent": true,
+          "n_draws_ref": 256,
+          "n_draws_cand": 256,
+          "n_tokens_ref": 4096,
+          "n_tokens_cand": 4096,
+          "tvd_pool": 0.028076,
+          "raw_unbinned_tvd_pool": 0.120361,
+          "raw_k_categories": 368,
           "binned_k_categories": 16,
           "top_k_bins": 15,
-          "tvd_step1": 0.210938,
-          "raw_unbinned_tvd_step1": 0.265625,
+          "tvd_step1": 0.097656,
+          "raw_unbinned_tvd_step1": 0.164062,
           "tvd_bootstrap": {
-            "obs_tvd": 0.075684,
+            "obs_tvd": 0.028076,
             "ci90": [
-              0.05957,
-              0.105469
+              0.0271,
+              0.052734
             ],
             "ci95": [
-              0.055176,
-              0.111328
+              0.024902,
+              0.056641
             ],
             "n_boot": 500
           },
           "tvd_power": {
-            "achieved_power": 0.986926,
+            "achieved_power": 0.999929,
             "required_n_per_group": 930,
-            "noncentrality": 40.96,
+            "noncentrality": 81.92,
             "df": 15,
             "delta_tvd": 0.1
           },
           "chi2_g_pool": {
-            "chi2": 33.542292,
-            "p_chi2": 0.003946,
-            "g_stat": 33.702328,
-            "p_g": 0.003749,
+            "chi2": 13.33842,
+            "p_chi2": 0.576176,
+            "g_stat": 13.357334,
+            "p_g": 0.574719,
             "df": 15,
-            "cramers_v": 0.090493,
+            "cramers_v": 0.040351,
             "k_categories": 16
           },
           "chi2_g_step1": {
-            "chi2": 19.266234,
-            "p_chi2": 0.201922,
-            "g_stat": 22.899342,
-            "p_g": 0.086301,
+            "chi2": 17.339182,
+            "p_chi2": 0.298996,
+            "g_stat": 20.067121,
+            "p_g": 0.169373,
             "df": 15,
-            "cramers_v": 0.274333,
+            "cramers_v": 0.184026,
             "k_categories": 16
           },
           "tost_entropy": {
-            "n_a": 128,
-            "n_b": 128,
-            "mean_a": 3.826483,
-            "mean_b": 3.838331,
-            "diff": -0.011848,
+            "n_a": 256,
+            "n_b": 256,
+            "mean_a": 3.834849,
+            "mean_b": 3.840404,
+            "diff": -0.005555,
             "delta": 0.25,
             "alpha": 0.05,
-            "df": 253.888,
+            "df": 509.665,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
             "ci90": [
-              -0.040043,
-              0.016347
+              -0.025513,
+              0.014402
             ],
             "ci95": [
-              -0.045482,
-              0.021786
+              -0.02935,
+              0.018239
             ],
             "achieved_power": 1.0,
             "required_n_per_group_80": 6,
@@ -523,26 +523,26 @@
             "equivalent": true
           },
           "bootstrap_entropy": {
-            "obs_diff": -0.011848,
+            "obs_diff": -0.005555,
             "ci90": [
-              -0.037756,
-              0.015386
+              -0.022774,
+              0.014907
             ],
             "ci95": [
-              -0.042011,
-              0.022111
+              -0.025355,
+              0.02002
             ],
             "n_boot": 500
           },
           "tost_length": {
-            "n_a": 128,
-            "n_b": 128,
+            "n_a": 256,
+            "n_b": 256,
             "mean_a": 16.0,
             "mean_b": 16.0,
             "diff": 0.0,
             "delta": 1.5,
             "alpha": 0.05,
-            "df": 254.0,
+            "df": 510.0,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
@@ -573,84 +573,82 @@
           },
           "tost_accept_rate": null,
           "diversity": {
-            "unique_ref": 110,
-            "unique_cand": 116,
+            "unique_ref": 207,
+            "unique_cand": 211,
             "ok": true
           },
-          "reasons": [
-            "TVD bootstrap 95% upper bound=0.1055 > delta_tvd=0.1"
-          ]
+          "reasons": []
         },
         "hybrid": {
           "status": "EQUIVALENT",
           "equivalent": true,
-          "n_draws_ref": 128,
-          "n_draws_cand": 128,
-          "n_tokens_ref": 2048,
-          "n_tokens_cand": 2048,
-          "tvd_pool": 0.035156,
-          "raw_unbinned_tvd_pool": 0.133301,
-          "raw_k_categories": 276,
+          "n_draws_ref": 256,
+          "n_draws_cand": 256,
+          "n_tokens_ref": 4096,
+          "n_tokens_cand": 4096,
+          "tvd_pool": 0.017578,
+          "raw_unbinned_tvd_pool": 0.09375,
+          "raw_k_categories": 360,
           "binned_k_categories": 16,
           "top_k_bins": 15,
-          "tvd_step1": 0.148438,
-          "raw_unbinned_tvd_step1": 0.210938,
+          "tvd_step1": 0.082031,
+          "raw_unbinned_tvd_step1": 0.148438,
           "tvd_bootstrap": {
-            "obs_tvd": 0.035156,
+            "obs_tvd": 0.017578,
             "ci90": [
-              0.037598,
-              0.071289
+              0.022217,
+              0.04541
             ],
             "ci95": [
-              0.032715,
-              0.074707
+              0.020996,
+              0.047363
             ],
             "n_boot": 500
           },
           "tvd_power": {
-            "achieved_power": 0.986926,
+            "achieved_power": 0.999929,
             "required_n_per_group": 930,
-            "noncentrality": 40.96,
+            "noncentrality": 81.92,
             "df": 15,
             "delta_tvd": 0.1
           },
           "chi2_g_pool": {
-            "chi2": 10.284658,
-            "p_chi2": 0.801462,
-            "g_stat": 10.327809,
-            "p_g": 0.798629,
+            "chi2": 5.712526,
+            "p_chi2": 0.984183,
+            "g_stat": 5.717808,
+            "p_g": 0.984108,
             "df": 15,
-            "cramers_v": 0.050109,
+            "cramers_v": 0.026407,
             "k_categories": 16
           },
           "chi2_g_step1": {
-            "chi2": 12.89254,
-            "p_chi2": 0.610598,
-            "g_stat": 15.328796,
-            "p_g": 0.428003,
+            "chi2": 12.845011,
+            "p_chi2": 0.614268,
+            "g_stat": 13.607094,
+            "p_g": 0.555512,
             "df": 15,
-            "cramers_v": 0.224414,
+            "cramers_v": 0.158392,
             "k_categories": 16
           },
           "tost_entropy": {
-            "n_a": 128,
-            "n_b": 128,
-            "mean_a": 3.826483,
-            "mean_b": 3.822318,
-            "diff": 0.004165,
+            "n_a": 256,
+            "n_b": 256,
+            "mean_a": 3.834849,
+            "mean_b": 3.821581,
+            "diff": 0.013267,
             "delta": 0.25,
             "alpha": 0.05,
-            "df": 253.977,
+            "df": 508.833,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
             "ci90": [
-              -0.024461,
-              0.03279
+              -0.006922,
+              0.033457
             ],
             "ci95": [
-              -0.029983,
-              0.038312
+              -0.010803,
+              0.037338
             ],
             "achieved_power": 1.0,
             "required_n_per_group_80": 6,
@@ -658,26 +656,26 @@
             "equivalent": true
           },
           "bootstrap_entropy": {
-            "obs_diff": 0.004165,
+            "obs_diff": 0.013267,
             "ci90": [
-              -0.020158,
-              0.033002
+              -0.008282,
+              0.033416
             ],
             "ci95": [
-              -0.029297,
-              0.03934
+              -0.011544,
+              0.037092
             ],
             "n_boot": 500
           },
           "tost_length": {
-            "n_a": 128,
-            "n_b": 128,
+            "n_a": 256,
+            "n_b": 256,
             "mean_a": 16.0,
             "mean_b": 16.0,
             "diff": 0.0,
             "delta": 1.5,
             "alpha": 0.05,
-            "df": 254.0,
+            "df": 510.0,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
@@ -708,17 +706,15 @@
           },
           "tost_accept_rate": null,
           "diversity": {
-            "unique_ref": 110,
-            "unique_cand": 107,
+            "unique_ref": 207,
+            "unique_cand": 201,
             "ok": true
           },
           "reasons": []
         }
       },
-      "passed": false,
-      "failures": [
-        "Statistical equivalence NOT_EQUIVALENT for dflash2: TVD bootstrap 95% upper bound=0.1055 > delta_tvd=0.1"
-      ]
+      "passed": true,
+      "failures": []
     },
     "rollback_edge_cases": {
       "gate": "rollback_edge_cases",
@@ -1102,9 +1098,9 @@
       },
       "telemetry": {
         "hardware_profile": "sm_86",
-        "gpu_samples": 589,
-        "observed_gpu_samples": 589,
-        "ram_samples": 589,
+        "gpu_samples": 1101,
+        "observed_gpu_samples": 1101,
+        "ram_samples": 1101,
         "vram_accounting_source": "process_compute_apps",
         "unified_vram_na": false,
         "vram_peak_mib": 4988.0,
@@ -1112,7 +1108,7 @@
         "observed_gpu_vram_mib": 5011.0,
         "observed_gpu_vram_pct": 81.56,
         "ledger_vram_peak_mib": null,
-        "ram_peak_mib": 9689.8,
+        "ram_peak_mib": 9622.2,
         "combined_peak_mib": null,
         "cpu_threads": 8,
         "oom_events": 0,
@@ -1123,10 +1119,8 @@
       "failures": []
     }
   },
-  "passed": false,
-  "failures": [
-    "Statistical equivalence NOT_EQUIVALENT for dflash2: TVD bootstrap 95% upper bound=0.1055 > delta_tvd=0.1"
-  ],
-  "elapsed_s": 462.785,
-  "exit_code": 1
+  "passed": true,
+  "failures": [],
+  "elapsed_s": 842.384,
+  "exit_code": 0
 }
