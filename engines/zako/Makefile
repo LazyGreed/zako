@@ -56,7 +56,7 @@ ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
   TARGETS += zako-lamq14
 endif
 
-.PHONY: all core lamq14 test test-gpu clean info
+.PHONY: all core lamq14 test test_expert_residency test-gpu clean info
 
 all: $(TARGETS)
 
@@ -87,3 +87,8 @@ test-gpu: lamq14
 
 clean:
 	rm -f zako zako-core zako-lamq14
+
+test_expert_residency:
+	@echo "=== Running expert residency unit tests ==="
+	g++ -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_expert_residency.cpp -o /tmp/zako_test_expert_residency && /tmp/zako_test_expert_residency
+	rm -f /tmp/zako_test_expert_residency

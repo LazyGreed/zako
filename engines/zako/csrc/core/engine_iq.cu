@@ -77,6 +77,7 @@ __global__ void k_qsa_tile_pos_offset(const int* __restrict__ base_pos, int offs
     out_pos[0] = base_pos[0] + offset;
 }
 #include "engine_contracts.hpp"
+#include "../include/expert_residency.hpp"
 
 using namespace q4iq;
 
@@ -7429,6 +7430,12 @@ int main(int argc, char** argv) {
     bool serve_batch = false;
     int max_slots = 1;
     int bench_batch = 0;
+    std::string residency_policy_arg = "";
+    bool residency_policy_explicit = false;
+    if (const char* env_rp = std::getenv("ZAKO_RESIDENCY_POLICY"); env_rp && env_rp[0] != '\0') {
+        residency_policy_arg = env_rp;
+        residency_policy_explicit = true;
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -7471,6 +7478,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed")            cli_sp.seed               = std::stoull(next());
         else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
         else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
+        else if (a == "--residency-policy") { residency_policy_arg = next(); residency_policy_explicit = true; }
         else if (a == "--kv") {
             std::string km = next();
             if      (km == "bf16") kv_mode = 0;
@@ -7545,6 +7553,36 @@ int main(int argc, char** argv) {
         }
     }
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+    bw_contract::ExpertResidencyManager residency_mgr;
+    {
+        bool policy_ok = true;
+        auto req_pol = bw_contract::parse_residency_policy(residency_policy_arg.c_str(), &policy_ok);
+        if (residency_policy_explicit && !policy_ok) {
+            fprintf(stderr, "[zako-core][residency] Unknown policy '%s'; safely falling back to static\n",
+                    residency_policy_arg.c_str());
+        }
+        bw_contract::GpuProperties gprops{};
+        bw_contract::HardwareCapabilityPlan hplan{};
+        if (bw_contract::query_cuda_gpu_properties(0, gprops)) {
+            hplan = bw_contract::build_hardware_capability_plan(gprops);
+        }
+        auto rcfg = bw_contract::ResidencyConfig::from_hardware_plan(hplan, req_pol);
+        residency_mgr.init(rcfg);
+        size_t free_b = 0, total_b = 0;
+        uint64_t obs_vram = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) {
+            obs_vram = static_cast<uint64_t>(total_b - free_b);
+        }
+        residency_mgr.sample_external_memory(obs_vram);
+        if (residency_mgr.active_policy() == bw_contract::ResidencyPolicy::STATIC_ROUTING_RANKED) {
+            if (residency_policy_explicit || residency_mgr.fallback_triggered()) {
+                eng.use_dynamic_residency = false;
+            }
+        }
+        if (residency_policy_explicit || std::getenv("ZAKO_RESIDENCY_TELEMETRY")) {
+            fprintf(stderr, "[RESIDENCY] %s\n", residency_mgr.to_json().c_str());
+        }
+    }
     if (!dump_prof.empty() || (eng.use_dynamic_residency && eng.vram_experts < eng.total_experts)) eng.enable_expert_profiler();
     if (!dump_df_tr.empty()) { eng.df_trace_fp = fopen(dump_df_tr.c_str(), "wb"); if (!eng.df_trace_fp) { fprintf(stderr, "Cannot open %s\n", dump_df_tr.c_str()); return 1; } }
     if (profile_step) eng.profile_step_latency();
