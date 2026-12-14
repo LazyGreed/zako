@@ -381,3 +381,10 @@ To eliminate the duplicate 248K LM-head pass, `8 MB` FP32 D2H transfer, and sing
 - **Packed Artifacts:** `gemma4_26b_a4b.g4fp4` (`14.68 GiB`, `1,402` tensors, `1.70s` load) + `gemma4_assistant.g4as` (`800.54 MiB`, `48` tensors).
 - **Live Smoke (`--kv fp8`, `max_seq=8192`, `T=0`):** `98.52 tok/s` prefill, `31.81 tok/s` baseline decode, coherent bilingual English + Khmer output (`The capital of Cambodia is Phnom Penh. / រាជធានីនៃប្រទេសកម្ពុជាគឺ ភ្នំពេញ។`).
 - **Production Dual-Model Launch:** `TRACK=dgx-dual ./scripts/launch.sh` (`zako-gemma4` pinned warm + `zako-core` lazy-loaded with `idle_timeout_sec=300` and `posix_fadvise(DONTNEED)` eviction).
+
+#### `zako-gemma4` Phase 2 (TC Prefill + CUDA Graphs) & Phase 3 (`Gemma4AssistantDrafter` MTP)
+
+- **2K Tensor Core Prefill (`2,048` tok, `B=1024` chunk):** **`1,733.29 tok/s`** (**`19.6×`** vs `88.40 tok/s` baseline); `256K` (`--max-seq 262144 --kv fp8`) boots at **`18,685 MiB` (`18.25 GiB`)**.
+- **Speculative Decoding (`--assistant models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as`, `gamma=4`, `17,022 MiB`):**
+  - **Bilingual EN+KH (`64` tok, `T=0`):** `0/64 DIFF` (`NOSPEC` `38.32` vs `HYBRID` `37.48 tok/s`, `avg_accept=2.32`).
+  - **Coding C++17 (`64` tok, `T=0`):** `0/64 DIFF` (`NOSPEC` `38.24` → `HYBRID` **`45.02 tok/s`**, `avg_accept=3.00`).

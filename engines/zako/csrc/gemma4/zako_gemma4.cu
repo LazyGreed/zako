@@ -1,6 +1,8 @@
 #include "gemma4_format.hpp"
 #include "gemma4_kernels.cuh"
+#include "gemma4_assistant.cuh"
 
+#include <cublas_v2.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,6 +22,16 @@
         if (err__ != cudaSuccess) {                                                      \
             std::fprintf(stderr, "[zako-gemma4] CUDA error at %s:%d: %s\n",              \
                          __FILE__, __LINE__, cudaGetErrorString(err__));                 \
+            std::exit(1);                                                                \
+        }                                                                                \
+    } while (0)
+
+#define CUBLAS_CHECK(call)                                                               \
+    do {                                                                                 \
+        cublasStatus_t st__ = (call);                                                    \
+        if (st__ != CUBLAS_STATUS_SUCCESS) {                                             \
+            std::fprintf(stderr, "[zako-gemma4] cuBLAS error at %s:%d: %d\n",            \
+                         __FILE__, __LINE__, static_cast<int>(st__));                    \
             std::exit(1);                                                                \
         }                                                                                \
     } while (0)
@@ -109,6 +121,17 @@ struct DeviceLayer {
     __nv_bfloat16* router_proj             = nullptr; // [num_experts, hidden]
     __nv_bfloat16* router_per_expert_scale = nullptr; // [num_experts]
     std::vector<DeviceExpert> experts;
+
+    // Device pointer tables for zero-CPU-sync GPU MoE
+    const uint8_t** d_exp_gate_p   = nullptr;
+    const uint8_t** d_exp_gate_s   = nullptr;
+    float*          d_exp_gate_igs = nullptr;
+    const uint8_t** d_exp_up_p     = nullptr;
+    const uint8_t** d_exp_up_s     = nullptr;
+    float*          d_exp_up_igs   = nullptr;
+    const uint8_t** d_exp_down_p   = nullptr;
+    const uint8_t** d_exp_down_s   = nullptr;
+    float*          d_exp_down_igs = nullptr;
 };
 
 struct LayerKVCache {
@@ -123,16 +146,20 @@ public:
     Gemma4Config cfg;
     int          max_seq     = 8192;
     bool         use_fp8_kv  = true;
-    int          chunk_cap   = 64;
+    int          chunk_cap   = 2048;
 
-    G4MmapFile   model_file;
-    G4MmapFile   assistant_file;
-    bool         has_assistant = false;
+    G4MmapFile             model_file;
+    Gemma4AssistantDrafter assistant;
+    bool                   has_assistant    = false;
+    int                    logits_batch_cap = 1;
 
-    cudaStream_t stream = nullptr;
+    cudaStream_t    stream            = nullptr;
+    cublasHandle_t  cublas            = nullptr;
+    cudaGraphExec_t decode_graph_exec = nullptr;
 
     // GPU allocations tracked for clean teardown
     std::vector<void*> gpu_allocs;
+    size_t             total_gpu_bytes = 0;
     uint8_t*           d_weight_slab = nullptr;
 
     __nv_bfloat16* d_embed_tokens = nullptr;
@@ -141,34 +168,44 @@ public:
     std::vector<LayerKVCache> kv_caches;
 
     // Scratch buffers
-    int32_t* d_token_ids    = nullptr; // [chunk_cap]
-    float*   d_h            = nullptr; // [chunk_cap, hidden]
-    float*   d_h_norm       = nullptr; // [chunk_cap, hidden]
-    float*   d_q            = nullptr; // [chunk_cap, max_q_dim]
-    float*   d_k            = nullptr; // [chunk_cap, max_kv_dim]
-    float*   d_v            = nullptr; // [chunk_cap, max_kv_dim]
-    float*   d_attn_out     = nullptr; // [chunk_cap, max_q_dim]
-    float*   d_o_out        = nullptr; // [chunk_cap, hidden]
-    float*   d_mlp_gate     = nullptr; // [chunk_cap, intermediate]
-    float*   d_mlp_up       = nullptr; // [chunk_cap, intermediate]
-    float*   d_mlp_act      = nullptr; // [chunk_cap, intermediate]
-    float*   d_mlp_out      = nullptr; // [chunk_cap, hidden]
-    float*   d_moe_out      = nullptr; // [chunk_cap, hidden]
-    float*   d_exp_gate     = nullptr; // [moe_intermediate]
-    float*   d_exp_up       = nullptr; // [moe_intermediate]
-    float*   d_exp_act      = nullptr; // [moe_intermediate]
-    int32_t* d_topk_ids     = nullptr; // [chunk_cap, top_k]
-    float*   d_topk_weights = nullptr; // [chunk_cap, top_k]
-    float*   d_logits       = nullptr; // [vocab_size]
-    float*   d_argmax_vals  = nullptr; // [256]
-    int32_t* d_argmax_idxs  = nullptr; // [256]
-    int32_t* d_argmax_out   = nullptr; // [1]
+    int32_t*       d_token_ids    = nullptr; // [chunk_cap]
+    int32_t*       d_pos          = nullptr; // [1]
+    float*         d_h            = nullptr; // [chunk_cap, hidden]
+    float*         d_h_norm       = nullptr; // [chunk_cap, hidden]
+    float*         d_q            = nullptr; // [chunk_cap, max_q_dim]
+    float*         d_k            = nullptr; // [chunk_cap, max_kv_dim]
+    float*         d_v            = nullptr; // [chunk_cap, max_kv_dim]
+    float*         d_attn_out     = nullptr; // [chunk_cap, max_q_dim]
+    float*         d_o_out        = nullptr; // [chunk_cap, hidden]
+    float*         d_mlp_gate     = nullptr; // [chunk_cap, intermediate]
+    float*         d_mlp_up       = nullptr; // [chunk_cap, intermediate]
+    float*         d_mlp_act      = nullptr; // [chunk_cap, intermediate]
+    float*         d_mlp_out      = nullptr; // [chunk_cap, hidden]
+    float*         d_moe_out      = nullptr; // [chunk_cap, hidden]
+    float*         d_exp_act      = nullptr; // [chunk_cap * top_k * moe_intermediate]
+    float*         d_exp_down_out = nullptr; // [chunk_cap * top_k * hidden]
+    int32_t*       d_exp_counts   = nullptr; // [num_experts]
+    int32_t*       d_exp_offsets  = nullptr; // [num_experts]
+    int32_t*       d_exp_slots    = nullptr; // [chunk_cap * top_k]
+    int32_t*       d_exp_inv_slots = nullptr; // [chunk_cap * top_k]
+    __nv_bfloat16* d_exp_x_bf16   = nullptr; // [chunk_cap * top_k * hidden]
+    float*         d_exp_gate_buf = nullptr; // [chunk_cap * top_k * moe_intermediate]
+    float*         d_exp_up_buf   = nullptr; // [chunk_cap * top_k * moe_intermediate]
+    __nv_bfloat16* d_exp_act_bf16 = nullptr; // [chunk_cap * top_k * moe_intermediate]
+    __nv_bfloat16* d_w_bf16       = nullptr; // reusable BF16 weight scratch for Tensor Core prefill
+    __nv_bfloat16* d_x_bf16       = nullptr; // reusable BF16 activation scratch for Tensor Core prefill
+    int32_t*       d_topk_ids     = nullptr; // [chunk_cap, top_k]
+    float*         d_topk_weights = nullptr; // [chunk_cap, top_k]
+    float*         d_logits       = nullptr; // [vocab_size]
+    float*         d_argmax_vals  = nullptr; // [256]
+    int32_t*       d_argmax_idxs  = nullptr; // [256]
+    int32_t*       d_argmax_out   = nullptr; // [1]
 
-    std::vector<int32_t> h_topk_ids;
-    std::vector<float>   h_topk_weights;
-    std::vector<float>   h_logits;
+    std::vector<float> h_logits;
 
     ~Gemma4Engine() {
+        if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
+        if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
         for (void* p : gpu_allocs) {
             if (p) cudaFree(p);
@@ -179,6 +216,7 @@ public:
     T* alloc_gpu(size_t count) {
         T* ptr = nullptr;
         CUDA_CHECK(cudaMalloc(&ptr, count * sizeof(T)));
+        total_gpu_bytes += count * sizeof(T);
         gpu_allocs.push_back(ptr);
         return ptr;
     }
@@ -301,10 +339,11 @@ public:
 
         if (!assistant_path.empty()) {
             std::string aerr;
-            if (assistant_file.open_file(assistant_path, &aerr)) {
+            if (assistant.load(assistant_path, &aerr)) {
                 has_assistant = true;
-                std::fprintf(stderr, "[zako-gemma4] Loaded assistant: %s (%u tensors)\n",
-                             assistant_path.c_str(), assistant_file.header().n_tensors);
+                std::fprintf(stderr, "[zako-gemma4] Loaded assistant: %s (%u tensors, %.2f MiB VRAM)\n",
+                             assistant_path.c_str(), assistant.model_file.header().n_tensors,
+                             static_cast<double>(assistant.total_vram_bytes()) / (1024.0 * 1024.0));
             } else {
                 std::fprintf(stderr, "[zako-gemma4] Warning: assistant not loaded (%s); falling back to nospec\n",
                              aerr.c_str());
@@ -312,6 +351,8 @@ public:
         }
 
         CUDA_CHECK(cudaStreamCreate(&stream));
+        CUBLAS_CHECK(cublasCreate(&cublas));
+        CUBLAS_CHECK(cublasSetStream(cublas, stream));
 
         auto t_load0 = std::chrono::steady_clock::now();
         load_weight_slab_streaming();
@@ -446,6 +487,41 @@ public:
                         if (l == 0 && e == 0) cfg.moe_intermediate_size = dl.experts[e].gate.N;
                     }
                 }
+
+                // Upload device pointer tables for zero-CPU-sync GPU MoE
+                int ne = cfg.num_experts;
+                std::vector<const uint8_t*> h_gp(ne), h_gs(ne), h_up(ne), h_us(ne), h_dp(ne), h_ds(ne);
+                std::vector<float> h_gigs(ne), h_uigs(ne), h_digs(ne);
+                for (int e = 0; e < ne; ++e) {
+                    h_gp[e]   = dl.experts[e].gate.weight_packed;
+                    h_gs[e]   = dl.experts[e].gate.weight_scale;
+                    h_gigs[e] = dl.experts[e].gate.inv_global_scale;
+                    h_up[e]   = dl.experts[e].up.weight_packed;
+                    h_us[e]   = dl.experts[e].up.weight_scale;
+                    h_uigs[e] = dl.experts[e].up.inv_global_scale;
+                    h_dp[e]   = dl.experts[e].down.weight_packed;
+                    h_ds[e]   = dl.experts[e].down.weight_scale;
+                    h_digs[e] = dl.experts[e].down.inv_global_scale;
+                }
+                dl.d_exp_gate_p   = alloc_gpu<const uint8_t*>(ne);
+                dl.d_exp_gate_s   = alloc_gpu<const uint8_t*>(ne);
+                dl.d_exp_gate_igs = alloc_gpu<float>(ne);
+                dl.d_exp_up_p     = alloc_gpu<const uint8_t*>(ne);
+                dl.d_exp_up_s     = alloc_gpu<const uint8_t*>(ne);
+                dl.d_exp_up_igs   = alloc_gpu<float>(ne);
+                dl.d_exp_down_p   = alloc_gpu<const uint8_t*>(ne);
+                dl.d_exp_down_s   = alloc_gpu<const uint8_t*>(ne);
+                dl.d_exp_down_igs = alloc_gpu<float>(ne);
+
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_gate_p,   h_gp.data(),   ne * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_gate_s,   h_gs.data(),   ne * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_gate_igs, h_gigs.data(), ne * sizeof(float),    cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_up_p,     h_up.data(),   ne * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_up_s,     h_us.data(),   ne * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_up_igs,   h_uigs.data(), ne * sizeof(float),    cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_down_p,   h_dp.data(),   ne * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_down_s,   h_ds.data(),   ne * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dl.d_exp_down_igs, h_digs.data(), ne * sizeof(float),    cudaMemcpyHostToDevice));
             }
 
             // Allocate KV cache for this layer
@@ -462,6 +538,7 @@ public:
 
         // Scratch allocations
         d_token_ids    = alloc_gpu<int32_t>(chunk_cap);
+        d_pos          = alloc_gpu<int32_t>(1);
         d_h            = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
         d_h_norm       = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
         d_q            = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * max_q_dim);
@@ -474,32 +551,103 @@ public:
         d_mlp_act      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.intermediate_size);
         d_mlp_out      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
         d_moe_out      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
-        d_exp_gate     = alloc_gpu<float>(cfg.moe_intermediate_size);
-        d_exp_up       = alloc_gpu<float>(cfg.moe_intermediate_size);
-        d_exp_act      = alloc_gpu<float>(cfg.moe_intermediate_size);
-        d_topk_ids     = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
-        d_topk_weights = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
-        d_logits       = alloc_gpu<float>(cfg.vocab_size);
-        d_argmax_vals  = alloc_gpu<float>(256);
-        d_argmax_idxs  = alloc_gpu<int32_t>(256);
-        d_argmax_out   = alloc_gpu<int32_t>(1);
+        d_exp_act      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+        d_exp_down_out = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.hidden_size);
+        d_exp_counts   = alloc_gpu<int32_t>(cfg.num_experts);
+        d_exp_offsets  = alloc_gpu<int32_t>(cfg.num_experts);
+        d_exp_slots    = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        d_exp_inv_slots = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        d_exp_x_bf16   = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.hidden_size);
+        d_exp_gate_buf = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+        d_exp_up_buf   = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+        d_exp_act_bf16 = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
 
-        h_topk_ids.resize(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
-        h_topk_weights.resize(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        size_t max_w_elems = std::max({
+            static_cast<size_t>(max_q_dim) * cfg.hidden_size,
+            static_cast<size_t>(cfg.hidden_size) * max_q_dim,
+            static_cast<size_t>(cfg.intermediate_size) * cfg.hidden_size
+        });
+        size_t max_x_dim = std::max({cfg.hidden_size, max_q_dim, cfg.intermediate_size});
+        d_w_bf16       = alloc_gpu<__nv_bfloat16>(max_w_elems);
+        d_x_bf16       = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * max_x_dim);
 
+        logits_batch_cap = has_assistant ? 16 : 1;
+        d_topk_ids       = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        d_topk_weights   = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        d_logits         = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * cfg.vocab_size);
+        d_argmax_vals    = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * 256);
+        d_argmax_idxs    = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * 256);
+        d_argmax_out     = alloc_gpu<int32_t>(logits_batch_cap);
+
+        size_t mem_free = 0, mem_total = 0;
+        cudaMemGetInfo(&mem_free, &mem_total);
+        double used_gib  = static_cast<double>(mem_total - mem_free) / (1024.0 * 1024.0 * 1024.0);
+        double total_gib = static_cast<double>(mem_total) / (1024.0 * 1024.0 * 1024.0);
+        double engine_gib = static_cast<double>(total_gpu_bytes) / (1024.0 * 1024.0 * 1024.0);
         std::fprintf(stderr,
-            "[zako-gemma4] Loaded %s: layers=%d hidden=%d vocab=%d experts=%d(top-%d) kv=%s max_seq=%d\n",
+            "[zako-gemma4] Loaded %s: layers=%d hidden=%d vocab=%d experts=%d(top-%d) kv=%s max_seq=%d engine_alloc=%.2fGiB cuda_used=%.2f/%.2fGiB\n",
             model_path.c_str(), cfg.num_hidden_layers, cfg.hidden_size, cfg.vocab_size,
-            cfg.num_experts, cfg.top_k_experts, use_fp8_kv ? "fp8" : "bf16", max_seq);
+            cfg.num_experts, cfg.top_k_experts, use_fp8_kv ? "fp8" : "bf16", max_seq,
+            engine_gib, used_gib, total_gib);
         return true;
     }
 
-    void forward_chunk(const int32_t* ids, int B, int pos_offset, bool compute_logits) {
+    void gemm_f8_dispatch(const float* X, const DeviceLinearF8& w, float* Y, int B) {
+        if (B >= 16) {
+            launch_f32_to_bf16(X, d_x_bf16, static_cast<int64_t>(B) * w.K, stream);
+            launch_dequant_f8_to_bf16(w.weight, w.scale, d_w_bf16, w.N, w.K, stream);
+            float alpha = 1.0f, beta = 0.0f;
+            CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                w.N, B, w.K,
+                &alpha,
+                d_w_bf16, CUDA_R_16BF, w.K,
+                d_x_bf16, CUDA_R_16BF, w.K,
+                &beta,
+                Y, CUDA_R_32F, w.N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else {
+            launch_gemm_f8(X, w.weight, w.scale, Y, B, w.N, w.K, stream);
+        }
+    }
+
+    void gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B) {
+        if (B >= 16) {
+            launch_f32_to_bf16(X, d_x_bf16, static_cast<int64_t>(B) * w.K, stream);
+            launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
+            float alpha = 1.0f, beta = 0.0f;
+            CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                w.N, B, w.K,
+                &alpha,
+                d_w_bf16, CUDA_R_16BF, w.K,
+                d_x_bf16, CUDA_R_16BF, w.K,
+                &beta,
+                Y, CUDA_R_32F, w.N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else {
+            launch_gemm_nvfp4(X, w.weight_packed, w.weight_scale, Y, B, w.N, w.K, w.inv_global_scale, 1.0f, false, stream);
+        }
+    }
+
+    Gemma4SharedKVView make_shared_kv_view(int layer_idx) const {
+        Gemma4SharedKVView v{};
+        if (layer_idx >= 0 && layer_idx < static_cast<int>(layers.size())) {
+            v.k_cache    = kv_caches[layer_idx].k_cache;
+            v.v_cache    = kv_caches[layer_idx].v_cache;
+            v.cache_cap  = kv_caches[layer_idx].cache_cap;
+            v.k_scale    = layers[layer_idx].k_scale;
+            v.v_scale    = layers[layer_idx].v_scale;
+            v.use_fp8_kv = use_fp8_kv;
+        }
+        return v;
+    }
+
+    void forward_device(int B, int pos_offset, const int32_t* pos_ptr, bool compute_logits, bool all_logits = false) {
         const int D = cfg.hidden_size;
         const float embed_scale = std::sqrt(static_cast<float>(D));
         const float inv_sqrt_d  = 1.0f / embed_scale;
 
-        CUDA_CHECK(cudaMemcpyAsync(d_token_ids, ids, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         {
             dim3 block(256);
             dim3 grid((D + 255) / 256, B);
@@ -515,11 +663,11 @@ public:
             // 1) Input RMSNorm
             launch_rmsnorm(d_h, dl.input_layernorm, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
 
-            // 2) Q, K, V projections (F8_E4M3)
-            launch_gemm_f8(d_h_norm, dl.q_proj.weight, dl.q_proj.scale, d_q, B, dl.q_proj.N, D, stream);
-            launch_gemm_f8(d_h_norm, dl.k_proj.weight, dl.k_proj.scale, d_k, B, dl.k_proj.N, D, stream);
+            // 2) Q, K, V projections (F8_E4M3; Tensor Core BF16 GEMM for B >= 16)
+            gemm_f8_dispatch(d_h_norm, dl.q_proj, d_q, B);
+            gemm_f8_dispatch(d_h_norm, dl.k_proj, d_k, B);
             if (dl.v_proj.weight != nullptr) {
-                launch_gemm_f8(d_h_norm, dl.v_proj.weight, dl.v_proj.scale, d_v, B, dl.v_proj.N, D, stream);
+                gemm_f8_dispatch(d_h_norm, dl.v_proj, d_v, B);
             } else {
                 // Global K==V: copy un-normed K projection output into V before K-norm/RoPE
                 CUDA_CHECK(cudaMemcpyAsync(
@@ -530,13 +678,13 @@ public:
             // 3) Per-head Q-norm+RoPE, K-norm+RoPE, V-norm (unit RMSNorm, no RoPE)
             head_rmsnorm_rope_kernel<<<B * n_q_heads, 256, 0, stream>>>(
                 d_q, dl.q_norm, B, n_q_heads, dl.head_dim, dl.rotary_dim,
-                pos_offset, dl.rope_theta, cfg.rms_norm_eps);
+                pos_offset, dl.rope_theta, cfg.rms_norm_eps, pos_ptr);
             head_rmsnorm_rope_kernel<<<B * dl.n_kv_heads, 256, 0, stream>>>(
                 d_k, dl.k_norm, B, dl.n_kv_heads, dl.head_dim, dl.rotary_dim,
-                pos_offset, dl.rope_theta, cfg.rms_norm_eps);
+                pos_offset, dl.rope_theta, cfg.rms_norm_eps, pos_ptr);
             head_rmsnorm_rope_kernel<<<B * dl.n_kv_heads, 256, 0, stream>>>(
                 d_v, nullptr, B, dl.n_kv_heads, dl.head_dim, 0,
-                pos_offset, dl.rope_theta, cfg.rms_norm_eps);
+                pos_offset, dl.rope_theta, cfg.rms_norm_eps, pos_ptr);
 
             // 4) Write K, V to cache (calibrated FP8 E4M3 or BF16)
             {
@@ -551,37 +699,67 @@ public:
                         static_cast<uint8_t*>(kv.v_cache),
                         B, dl.n_kv_heads, dl.head_dim,
                         pos_offset, kv.cache_cap, kv.is_sliding,
-                        inv_ks, inv_vs);
+                        inv_ks, inv_vs, pos_ptr);
                 } else {
                     write_kv_cache_bf16_kernel<<<blocks, 256, 0, stream>>>(
                         d_k, d_v,
                         static_cast<__nv_bfloat16*>(kv.k_cache),
                         static_cast<__nv_bfloat16*>(kv.v_cache),
                         B, dl.n_kv_heads, dl.head_dim,
-                        pos_offset, kv.cache_cap, kv.is_sliding);
+                        pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr);
                 }
             }
 
             // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
-            {
+            if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
+                if (dl.head_dim == 256) {
+                    if (use_fp8_kv) {
+                        gemma4_attention_prefill_kernel<256, true><<<B * n_q_heads, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                    } else {
+                        gemma4_attention_prefill_kernel<256, false><<<B * n_q_heads, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, 1.0f, 1.0f, pos_ptr);
+                    }
+                } else {
+                    if (use_fp8_kv) {
+                        gemma4_attention_prefill_kernel<512, true><<<B * n_q_heads, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                    } else {
+                        gemma4_attention_prefill_kernel<512, false><<<B * n_q_heads, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, 1.0f, 1.0f, pos_ptr);
+                    }
+                }
+            } else {
                 size_t smem_bytes = (2 * dl.head_dim + 32) * sizeof(float);
                 if (use_fp8_kv) {
                     gemma4_attention_kernel<true><<<B * n_q_heads, 256, smem_bytes, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads, dl.head_dim,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                        1.0f, dl.k_scale, dl.v_scale);
+                        1.0f, dl.k_scale, dl.v_scale, pos_ptr);
                 } else {
                     gemma4_attention_kernel<false><<<B * n_q_heads, 256, smem_bytes, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads, dl.head_dim,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                        1.0f, 1.0f, 1.0f);
+                        1.0f, 1.0f, 1.0f, pos_ptr);
                 }
             }
 
             // 6) Output projection + post_attention_layernorm + residual add
-            launch_gemm_f8(d_attn_out, dl.o_proj.weight, dl.o_proj.scale, d_o_out, B, D, dl.o_proj.K, stream);
+            gemm_f8_dispatch(d_attn_out, dl.o_proj, d_o_out, B);
             launch_rmsnorm(d_o_out, dl.post_attn_layernorm, d_o_out, B, D, cfg.rms_norm_eps, 1.0f, stream);
             {
                 int total = B * D;
@@ -589,63 +767,116 @@ public:
                     d_h, d_h, d_o_out, total, 1.0f);
             }
 
-            // 7) Shared MLP branch (NVFP4 GeGLU)
+            // 7) Shared MLP branch (NVFP4 GeGLU; Tensor Core BF16 GEMM for B >= 16)
             launch_rmsnorm(d_h, dl.pre_ff_layernorm, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
-            launch_gemm_nvfp4(d_h_norm, dl.mlp_gate.weight_packed, dl.mlp_gate.weight_scale,
-                              d_mlp_gate, B, dl.mlp_gate.N, D, dl.mlp_gate.inv_global_scale, 1.0f, false, stream);
-            launch_gemm_nvfp4(d_h_norm, dl.mlp_up.weight_packed, dl.mlp_up.weight_scale,
-                              d_mlp_up, B, dl.mlp_up.N, D, dl.mlp_up.inv_global_scale, 1.0f, false, stream);
+            gemm_nvfp4_dispatch(d_h_norm, dl.mlp_gate, d_mlp_gate, B);
+            gemm_nvfp4_dispatch(d_h_norm, dl.mlp_up, d_mlp_up, B);
             {
                 int n_act = B * dl.mlp_gate.N;
                 geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, stream>>>(
                     d_mlp_gate, d_mlp_up, d_mlp_act, n_act);
             }
-            launch_gemm_nvfp4(d_mlp_act, dl.mlp_down.weight_packed, dl.mlp_down.weight_scale,
-                              d_mlp_out, B, D, dl.mlp_down.K, dl.mlp_down.inv_global_scale, 1.0f, false, stream);
+            gemm_nvfp4_dispatch(d_mlp_act, dl.mlp_down, d_mlp_out, B);
             if (dl.post_ff_layernorm_1 != nullptr) {
                 launch_rmsnorm(d_mlp_out, dl.post_ff_layernorm_1, d_mlp_out, B, D, cfg.rms_norm_eps, 1.0f, stream);
             }
 
-            // 8) MoE branch (top-8 of 128 NVFP4 experts)
+            // 8) MoE branch (Zero-CPU-sync GPU-native top-8 of 128 NVFP4 experts)
             if (dl.router_proj != nullptr && !dl.experts.empty()) {
-                // Router input: RMSNorm(h) * router.scale * (1/sqrt(D))
                 launch_rmsnorm(d_h, dl.router_scale, d_h_norm, B, D, cfg.rms_norm_eps, inv_sqrt_d, stream);
                 moe_router_top8_of_128_kernel<<<B, 128, 0, stream>>>(
                     d_h_norm, dl.router_proj, dl.router_per_expert_scale,
                     d_topk_ids, d_topk_weights, B, D, cfg.num_experts, cfg.top_k_experts);
 
-                // Copy top-k selections to host for dispatching active experts
-                CUDA_CHECK(cudaMemcpyAsync(
-                    h_topk_ids.data(), d_topk_ids,
-                    static_cast<size_t>(B) * cfg.top_k_experts * sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaMemcpyAsync(
-                    h_topk_weights.data(), d_topk_weights,
-                    static_cast<size_t>(B) * cfg.top_k_experts * sizeof(float),
-                    cudaMemcpyDeviceToHost, stream));
-
-                // Expert input norm
                 launch_rmsnorm(d_h, dl.pre_ff_layernorm_2, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
-                CUDA_CHECK(cudaMemsetAsync(d_moe_out, 0, static_cast<size_t>(B) * D * sizeof(float), stream));
-                CUDA_CHECK(cudaStreamSynchronize(stream));
 
-                for (int b = 0; b < B; ++b) {
-                    const float* x_tok = d_h_norm + static_cast<int64_t>(b) * D;
-                    float*       y_tok = d_moe_out + static_cast<int64_t>(b) * D;
-                    for (int k = 0; k < cfg.top_k_experts; ++k) {
-                        int   eid = h_topk_ids[b * cfg.top_k_experts + k];
-                        float ew  = h_topk_weights[b * cfg.top_k_experts + k];
-                        if (eid < 0 || eid >= cfg.num_experts) continue;
-                        const DeviceExpert& ex = dl.experts[eid];
-                        launch_gemm_nvfp4(x_tok, ex.gate.weight_packed, ex.gate.weight_scale,
-                                          d_exp_gate, 1, ex.gate.N, D, ex.gate.inv_global_scale, 1.0f, false, stream);
-                        launch_gemm_nvfp4(x_tok, ex.up.weight_packed, ex.up.weight_scale,
-                                          d_exp_up, 1, ex.up.N, D, ex.up.inv_global_scale, 1.0f, false, stream);
-                        geglu_tanh_kernel<<<(ex.gate.N + 255) / 256, 256, 0, stream>>>(
-                            d_exp_gate, d_exp_up, d_exp_act, ex.gate.N);
-                        launch_gemm_nvfp4(d_exp_act, ex.down.weight_packed, ex.down.weight_scale,
-                                          y_tok, 1, D, ex.down.K, ex.down.inv_global_scale, ew, true, stream);
+                constexpr int kWarpsPerBlock = 8;
+                if (B >= 128) {
+                    const int total_pairs = B * cfg.top_k_experts;
+                    moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
+                        d_topk_ids, d_exp_counts, d_exp_offsets, d_exp_slots, d_exp_inv_slots,
+                        total_pairs, cfg.num_experts);
+                    int gx = ((D >> 2) + 255) / 256;
+                    moe_gather_bf16_kernel<<<dim3(gx, total_pairs), 256, 0, stream>>>(
+                        d_h_norm, d_exp_slots, d_exp_x_bf16, total_pairs, cfg.top_k_experts, D);
+
+                    std::vector<int32_t> h_exp_counts(cfg.num_experts);
+                    std::vector<int32_t> h_exp_offsets(cfg.num_experts);
+                    CUDA_CHECK(cudaMemcpyAsync(h_exp_counts.data(), d_exp_counts,
+                        cfg.num_experts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(h_exp_offsets.data(), d_exp_offsets,
+                        cfg.num_experts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                    float alpha = 1.0f, beta = 0.0f;
+                    for (int eid = 0; eid < cfg.num_experts; ++eid) {
+                        int cnt = h_exp_counts[eid];
+                        if (cnt <= 0) continue;
+                        int off = h_exp_offsets[eid];
+                        const auto& eg = dl.experts[eid].gate;
+                        launch_dequant_nvfp4_to_bf16(eg.weight_packed, eg.weight_scale, d_w_bf16,
+                            eg.N, eg.K, eg.inv_global_scale, stream);
+                        CUBLAS_CHECK(cublasGemmEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            eg.N, cnt, eg.K,
+                            &alpha,
+                            d_w_bf16, CUDA_R_16BF, eg.K,
+                            d_exp_x_bf16 + static_cast<int64_t>(off) * D, CUDA_R_16BF, eg.K,
+                            &beta,
+                            d_exp_gate_buf + static_cast<int64_t>(off) * eg.N, CUDA_R_32F, eg.N,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+                        const auto& eu = dl.experts[eid].up;
+                        launch_dequant_nvfp4_to_bf16(eu.weight_packed, eu.weight_scale, d_w_bf16,
+                            eu.N, eu.K, eu.inv_global_scale, stream);
+                        CUBLAS_CHECK(cublasGemmEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            eu.N, cnt, eu.K,
+                            &alpha,
+                            d_w_bf16, CUDA_R_16BF, eu.K,
+                            d_exp_x_bf16 + static_cast<int64_t>(off) * D, CUDA_R_16BF, eu.K,
+                            &beta,
+                            d_exp_up_buf + static_cast<int64_t>(off) * eu.N, CUDA_R_32F, eu.N,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                     }
+
+                    int64_t n_exp_act = static_cast<int64_t>(total_pairs) * cfg.moe_intermediate_size;
+                    geglu_tanh_to_bf16_kernel<<<(n_exp_act + 255) / 256, 256, 0, stream>>>(
+                        d_exp_gate_buf, d_exp_up_buf, d_exp_act_bf16, n_exp_act);
+
+                    for (int eid = 0; eid < cfg.num_experts; ++eid) {
+                        int cnt = h_exp_counts[eid];
+                        if (cnt <= 0) continue;
+                        int off = h_exp_offsets[eid];
+                        const auto& ed = dl.experts[eid].down;
+                        launch_dequant_nvfp4_to_bf16(ed.weight_packed, ed.weight_scale, d_w_bf16,
+                            ed.N, ed.K, ed.inv_global_scale, stream);
+                        CUBLAS_CHECK(cublasGemmEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            ed.N, cnt, ed.K,
+                            &alpha,
+                            d_w_bf16, CUDA_R_16BF, ed.K,
+                            d_exp_act_bf16 + static_cast<int64_t>(off) * ed.K, CUDA_R_16BF, ed.K,
+                            &beta,
+                            d_exp_down_out + static_cast<int64_t>(off) * ed.N, CUDA_R_32F, ed.N,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    }
+
+                    moe_scatter_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, stream>>>(
+                        d_exp_down_out, d_exp_inv_slots, d_topk_weights, d_moe_out,
+                        B, cfg.top_k_experts, D);
+                } else {
+                    dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, B * cfg.top_k_experts);
+                    moe_nvfp4_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_h_norm, d_topk_ids,
+                        dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                        dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                        d_exp_act, B, cfg.top_k_experts, cfg.num_experts, cfg.moe_intermediate_size, D);
+                    dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, B);
+                    moe_nvfp4_down_accum_kernel<<<g_dn, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_exp_act, d_topk_ids, d_topk_weights,
+                        dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                        d_moe_out, B, cfg.top_k_experts, cfg.num_experts, D, cfg.moe_intermediate_size);
                 }
 
                 if (dl.post_ff_layernorm_2 != nullptr) {
@@ -668,13 +899,67 @@ public:
         }
 
         if (compute_logits) {
-            const float* last_h = d_h + static_cast<int64_t>(B - 1) * D;
-            launch_rmsnorm(last_h, d_final_norm, d_h_norm, 1, D, cfg.rms_norm_eps, 1.0f, stream);
-            constexpr int kWarpsPerBlock = 8;
-            int grid = (cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
-            lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-                d_h_norm, d_embed_tokens, d_logits, cfg.vocab_size, D, cfg.final_logit_softcapping);
+            if (all_logits && B > 1) {
+                if (B > logits_batch_cap) {
+                    std::fprintf(stderr, "[zako-gemma4] Batch %d exceeds logits_batch_cap %d\n", B, logits_batch_cap);
+                    std::exit(1);
+                }
+                launch_rmsnorm(d_h, d_final_norm, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
+                constexpr int kWarpsPerBlock = 8;
+                int grid = (cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
+                for (int b = 0; b < B; ++b) {
+                    lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_h_norm + static_cast<int64_t>(b) * D,
+                        d_embed_tokens,
+                        d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
+                        cfg.vocab_size, D, cfg.final_logit_softcapping);
+                }
+            } else {
+                const float* last_h = d_h + static_cast<int64_t>(B - 1) * D;
+                launch_rmsnorm(last_h, d_final_norm, d_h_norm, 1, D, cfg.rms_norm_eps, 1.0f, stream);
+                constexpr int kWarpsPerBlock = 8;
+                int grid = (cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
+                lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                    d_h_norm, d_embed_tokens, d_logits, cfg.vocab_size, D, cfg.final_logit_softcapping);
+            }
         }
+    }
+
+    void forward_chunk(const int32_t* ids, int B, int pos_offset, bool compute_logits, bool all_logits = false) {
+        CUDA_CHECK(cudaMemcpyAsync(d_token_ids, ids, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        forward_device(B, pos_offset, nullptr, compute_logits, all_logits);
+    }
+
+    void argmax_batch(int B, int32_t* h_out_ids) {
+        for (int b = 0; b < B; ++b) {
+            argmax_block_kernel<<<256, 256, 0, stream>>>(
+                d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
+                d_argmax_vals + static_cast<int64_t>(b) * 256,
+                d_argmax_idxs + static_cast<int64_t>(b) * 256,
+                cfg.vocab_size);
+            argmax_final_kernel<<<1, 256, 0, stream>>>(
+                d_argmax_vals + static_cast<int64_t>(b) * 256,
+                d_argmax_idxs + static_cast<int64_t>(b) * 256,
+                d_argmax_out + b,
+                256);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_out_ids, d_argmax_out, B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void forward_decode_b1(int32_t tok, int pos) {
+        if (decode_graph_exec == nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            cudaGraph_t graph = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            forward_device(1, 0, d_pos, true);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&decode_graph_exec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_token_ids, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
     }
 
     int32_t sample_token(float temp, uint64_t& rng_state) {
@@ -720,10 +1005,11 @@ public:
     }
 
     struct GenStats {
-        int    generated = 0;
-        double pf_tps    = 0.0;
-        double dec_tps   = 0.0;
-        double acc       = 1.0;
+        int    generated  = 0;
+        double pf_tps     = 0.0;
+        double dec_tps    = 0.0;
+        double acc        = 1.0;
+        double avg_accept = 0.0;
     };
 
     GenStats generate(
@@ -732,7 +1018,9 @@ public:
         const std::unordered_set<int32_t>& stops,
         float temp,
         uint64_t seed,
-        bool stream_protocol)
+        bool stream_protocol,
+        const std::string& mode = "auto",
+        int gamma = 4)
     {
         GenStats st{};
         if (prompt_ids.empty() || max_new <= 0) return st;
@@ -745,7 +1033,7 @@ public:
         while (pos < n_prompt) {
             int step = std::min(chunk_cap, n_prompt - pos);
             bool is_last = (pos + step == n_prompt);
-            forward_chunk(prompt_ids.data() + pos, step, pos, is_last);
+            forward_chunk(prompt_ids.data() + pos, step, pos, is_last, false);
             pos += step;
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -756,22 +1044,102 @@ public:
         uint64_t rng = seed ? seed : 42ULL;
         auto t_dec0 = std::chrono::steady_clock::now();
 
-        int32_t next_tok = sample_token(temp, rng);
-        for (int step = 0; step < max_new && pos < max_seq; ++step) {
+        auto emit_tok = [&](int32_t tok, bool is_last_tok) {
             if (stream_protocol) {
-                std::printf("T %d\n", next_tok);
+                std::printf("T %d\n", tok);
                 std::fflush(stdout);
             } else {
-                std::printf("%d%s", next_tok, (step + 1 < max_new) ? "," : "\n");
+                std::printf("%d%s", tok, is_last_tok ? "\n" : ",");
             }
-            st.generated++;
+        };
 
-            if (stops.find(next_tok) != stops.end()) break;
-            if (step + 1 >= max_new || pos + 1 >= max_seq) break;
+        const bool use_spec = has_assistant && (mode != "nospec" && mode != "NOSPEC") &&
+                              (temp <= 1e-6f) && (gamma > 0);
 
-            forward_chunk(&next_tok, 1, pos, true);
-            pos += 1;
-            next_tok = sample_token(temp, rng);
+        int32_t next_tok = sample_token(temp, rng);
+        if (!use_spec) {
+            for (int step = 0; step < max_new && pos < max_seq; ++step) {
+                emit_tok(next_tok, (step + 1 >= max_new));
+                st.generated++;
+
+                if (stops.find(next_tok) != stops.end()) break;
+                if (step + 1 >= max_new || pos + 1 >= max_seq) break;
+
+                forward_decode_b1(next_tok, pos);
+                pos += 1;
+                next_tok = sample_token(temp, rng);
+            }
+            st.acc = 1.0;
+        } else {
+            const int max_g = std::min(gamma, logits_batch_cap - 1);
+            const Gemma4SharedKVView sliding_kv = make_shared_kv_view(assistant.cfg.backbone_sliding_kv_layer);
+            const Gemma4SharedKVView global_kv  = make_shared_kv_view(assistant.cfg.backbone_global_kv_layer);
+            const float* h_backbone_ptr = d_h_norm;
+
+            long total_drafted  = 0;
+            long total_accepted = 0;
+            long spec_rounds    = 0;
+
+            std::vector<int32_t> verify_ids(1 + max_g);
+            std::vector<int32_t> target_preds(1 + max_g);
+
+            while (st.generated < max_new && pos < max_seq) {
+                emit_tok(next_tok, (st.generated + 1 >= max_new));
+                st.generated++;
+
+                if (stops.find(next_tok) != stops.end()) break;
+                if (st.generated >= max_new || pos + 1 >= max_seq) break;
+
+                int cur_gamma = std::min(max_g, std::min(max_new - st.generated, max_seq - pos - 1));
+                if (cur_gamma <= 0) {
+                    forward_decode_b1(next_tok, pos);
+                    pos += 1;
+                    next_tok = sample_token(temp, rng);
+                    h_backbone_ptr = d_h_norm;
+                    continue;
+                }
+
+                std::vector<int32_t> drafted = assistant.draft_tokens(
+                    next_tok, h_backbone_ptr, d_embed_tokens,
+                    sliding_kv, global_kv, pos, cur_gamma, stream);
+                int d_len = static_cast<int>(drafted.size());
+                total_drafted += d_len;
+                spec_rounds++;
+
+                verify_ids[0] = next_tok;
+                for (int k = 0; k < d_len; ++k) {
+                    verify_ids[1 + k] = drafted[k];
+                }
+                int B = 1 + d_len;
+                forward_chunk(verify_ids.data(), B, pos, true, /*all_logits=*/true);
+                argmax_batch(B, target_preds.data());
+
+                int n_acc = 0;
+                bool hit_stop = false;
+                for (int k = 0; k < d_len; ++k) {
+                    if (drafted[k] == target_preds[k]) {
+                        n_acc++;
+                        emit_tok(drafted[k], (st.generated + 1 >= max_new));
+                        st.generated++;
+                        if (stops.find(drafted[k]) != stops.end() || st.generated >= max_new) {
+                            hit_stop = true;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                total_accepted += n_acc;
+                pos += 1 + n_acc;
+
+                if (hit_stop || pos >= max_seq) break;
+
+                next_tok = target_preds[n_acc];
+                h_backbone_ptr = d_h_norm + static_cast<int64_t>(n_acc) * cfg.hidden_size;
+            }
+
+            st.acc        = (total_drafted > 0) ? (static_cast<double>(total_accepted) / static_cast<double>(total_drafted)) : 1.0;
+            st.avg_accept = (spec_rounds > 0)   ? (static_cast<double>(total_accepted) / static_cast<double>(spec_rounds))   : 0.0;
         }
 
         auto t_dec1 = std::chrono::steady_clock::now();
@@ -779,7 +1147,6 @@ public:
         st.dec_tps = (dec_sec > 1e-9 && st.generated > 0)
             ? (static_cast<double>(st.generated) / dec_sec)
             : 0.0;
-        st.acc = 1.0;
         return st;
     }
 };
@@ -811,6 +1178,7 @@ static void print_usage(const char* prog) {
         "  --kv <fp8|bf16>      KV cache precision (default: fp8)\n"
         "  --max-seq <int>      Maximum sequence length (default: 8192)\n"
         "  --mode <str>         Decode mode: nospec|spec|auto (default: auto)\n"
+        "  --gamma <int>        Speculative draft length (default: 4)\n"
         "  --temp <float>       Default sampling temperature (default: 0.0)\n"
         "  --serve-stdin        Run persistent READY/GEN/T/DONE/QUIT stdin server\n"
         "  --prompt-ids <csv>   One-shot prompt token IDs (non-serve mode)\n"
@@ -828,6 +1196,7 @@ int main(int argc, char** argv) {
     std::string prompt_csv;
     int         max_seq      = 8192;
     int         max_new      = 64;
+    int         gamma        = 4;
     float       default_temp = 0.0f;
     bool        serve_stdin  = false;
 
@@ -843,6 +1212,8 @@ int main(int argc, char** argv) {
             max_seq = std::atoi(argv[++i]);
         } else if (a == "--mode" && i + 1 < argc) {
             default_mode = argv[++i];
+        } else if (a == "--gamma" && i + 1 < argc) {
+            gamma = std::atoi(argv[++i]);
         } else if (a == "--temp" && i + 1 < argc) {
             default_temp = std::strtof(argv[++i], nullptr);
         } else if (a == "--serve-stdin") {
@@ -930,9 +1301,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            (void)req_mode;
-            (void)default_mode;
-            auto st = engine.generate(pids, req_max_new, stops, req_temp, req_seed, true);
+            std::string active_mode = (req_mode == "auto" || req_mode == "-" || req_mode.empty())
+                ? default_mode
+                : req_mode;
+            auto st = engine.generate(pids, req_max_new, stops, req_temp, req_seed, true, active_mode, gamma);
+            std::fprintf(stderr, "[zako-gemma4] GEN mode=%s n=%d pf=%.2f dec=%.2f acc=%.3f avg_accept=%.2f\n",
+                         active_mode.c_str(), st.generated, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
             std::printf("DONE %d %.2f %.2f %.3f\n", st.generated, st.pf_tps, st.dec_tps, st.acc);
             std::fflush(stdout);
         }
@@ -951,8 +1325,8 @@ int main(int argc, char** argv) {
     }
 
     std::unordered_set<int32_t> stops = {engine.cfg.eos_token_id, engine.cfg.eot_token_id};
-    auto st = engine.generate(pids, max_new, stops, default_temp, 42ULL, false);
-    std::fprintf(stderr, "[zako-gemma4] DONE n=%d pf=%.2f tok/s dec=%.2f tok/s acc=%.3f\n",
-                 st.generated, st.pf_tps, st.dec_tps, st.acc);
+    auto st = engine.generate(pids, max_new, stops, default_temp, 42ULL, false, default_mode, gamma);
+    std::fprintf(stderr, "[zako-gemma4] DONE n=%d pf=%.2f tok/s dec=%.2f tok/s acc=%.3f avg_accept=%.2f\n",
+                 st.generated, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
     return 0;
 }
