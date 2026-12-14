@@ -1,7 +1,7 @@
 {
   "schema": "zako.equivalence_gates.result",
   "schema_version": 1,
-  "generated_at_utc": "2026-12-14T09:22:09Z",
+  "generated_at_utc": "2026-12-14T09:42:59Z",
   "dry_run": false,
   "hardware_profile": "sm_120a",
   "contract": {
@@ -453,22 +453,22 @@
           "n_draws_cand": 128,
           "n_tokens_ref": 2048,
           "n_tokens_cand": 2048,
-          "tvd_pool": 0.063477,
-          "raw_unbinned_tvd_pool": 0.13916,
-          "raw_k_categories": 201,
+          "tvd_pool": 0.060547,
+          "raw_unbinned_tvd_pool": 0.137207,
+          "raw_k_categories": 196,
           "binned_k_categories": 16,
           "top_k_bins": 15,
           "tvd_step1": 0.164062,
           "raw_unbinned_tvd_step1": 0.179688,
           "tvd_bootstrap": {
-            "obs_tvd": 0.063477,
+            "obs_tvd": 0.060547,
             "ci90": [
-              0.050781,
-              0.097656
+              0.047363,
+              0.09375
             ],
             "ci95": [
-              0.044434,
-              0.101562
+              0.043945,
+              0.098633
             ],
             "n_boot": 500
           },
@@ -480,12 +480,12 @@
             "delta_tvd": 0.1
           },
           "chi2_g_pool": {
-            "chi2": 22.037855,
-            "p_chi2": 0.106815,
-            "g_stat": 22.091058,
-            "p_g": 0.105438,
+            "chi2": 20.990185,
+            "p_chi2": 0.137143,
+            "g_stat": 21.04355,
+            "p_g": 0.135444,
             "df": 15,
-            "cramers_v": 0.073351,
+            "cramers_v": 0.071586,
             "k_categories": 16
           },
           "chi2_g_step1": {
@@ -501,21 +501,21 @@
             "n_a": 128,
             "n_b": 128,
             "mean_a": 3.791619,
-            "mean_b": 3.801643,
-            "diff": -0.010024,
+            "mean_b": 3.80262,
+            "diff": -0.011001,
             "delta": 0.25,
             "alpha": 0.05,
-            "df": 250.259,
+            "df": 248.632,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
             "ci90": [
-              -0.035064,
-              0.015016
+              -0.036401,
+              0.0144
             ],
             "ci95": [
-              -0.039895,
-              0.019847
+              -0.041302,
+              0.0193
             ],
             "achieved_power": 1.0,
             "required_n_per_group_80": 5,
@@ -523,14 +523,14 @@
             "equivalent": true
           },
           "bootstrap_entropy": {
-            "obs_diff": -0.010024,
+            "obs_diff": -0.011001,
             "ci90": [
-              -0.034457,
-              0.013193
+              -0.036779,
+              0.012825
             ],
             "ci95": [
-              -0.040666,
-              0.018813
+              -0.041183,
+              0.018684
             ],
             "n_boot": 500
           },
@@ -574,7 +574,7 @@
           "tost_accept_rate": null,
           "diversity": {
             "unique_ref": 71,
-            "unique_cand": 79,
+            "unique_cand": 80,
             "ok": true
           },
           "reasons": []
@@ -586,22 +586,22 @@
           "n_draws_cand": 128,
           "n_tokens_ref": 2048,
           "n_tokens_cand": 2048,
-          "tvd_pool": 0.047852,
-          "raw_unbinned_tvd_pool": 0.119629,
+          "tvd_pool": 0.048828,
+          "raw_unbinned_tvd_pool": 0.121582,
           "raw_k_categories": 188,
           "binned_k_categories": 16,
           "top_k_bins": 15,
           "tvd_step1": 0.164062,
           "raw_unbinned_tvd_step1": 0.171875,
           "tvd_bootstrap": {
-            "obs_tvd": 0.047852,
+            "obs_tvd": 0.048828,
             "ci90": [
-              0.041504,
-              0.083008
+              0.041992,
+              0.083496
             ],
             "ci95": [
               0.037109,
-              0.087402
+              0.087891
             ],
             "n_boot": 500
           },
@@ -613,12 +613,12 @@
             "delta_tvd": 0.1
           },
           "chi2_g_pool": {
-            "chi2": 16.890072,
-            "p_chi2": 0.325478,
-            "g_stat": 16.942069,
-            "p_g": 0.322339,
+            "chi2": 17.178541,
+            "p_chi2": 0.308304,
+            "g_stat": 17.230818,
+            "p_g": 0.305254,
             "df": 15,
-            "cramers_v": 0.064215,
+            "cramers_v": 0.064761,
             "k_categories": 16
           },
           "chi2_g_step1": {
@@ -659,11 +659,11 @@
             "obs_diff": -0.007832,
             "ci90": [
               -0.032763,
-              0.016712
+              0.015127
             ],
             "ci95": [
-              -0.040944,
-              0.021853
+              -0.03923,
+              0.02283
             ],
             "n_boot": 500
           },
@@ -1103,12 +1103,12 @@
         "ram_samples": 589,
         "vram_accounting_source": "whole_gpu_fallback",
         "unified_vram_na": false,
-        "vram_peak_mib": 14342.0,
-        "vram_peak_pct": 87.97,
-        "observed_gpu_vram_mib": 14342.0,
-        "observed_gpu_vram_pct": 87.97,
+        "vram_peak_mib": 14325.0,
+        "vram_peak_pct": 87.87,
+        "observed_gpu_vram_mib": 14325.0,
+        "observed_gpu_vram_pct": 87.87,
         "ledger_vram_peak_mib": null,
-        "ram_peak_mib": 6070.9,
+        "ram_peak_mib": 6071.1,
         "combined_peak_mib": null,
         "cpu_threads": 12,
         "oom_events": 0,
@@ -1117,16 +1117,16 @@
       },
       "passed": false,
       "failures": [
-        "Peak VRAM 14342.0 MiB exceeds rtx5070ti-16gb cap 11412.0 MiB",
-        "Peak VRAM% 88.0% exceeds rtx5070ti-16gb cap 70.0%"
+        "Peak VRAM 14325.0 MiB exceeds rtx5070ti-16gb cap 11412.0 MiB",
+        "Peak VRAM% 87.9% exceeds rtx5070ti-16gb cap 70.0%"
       ]
     }
   },
   "passed": false,
   "failures": [
-    "Peak VRAM 14342.0 MiB exceeds rtx5070ti-16gb cap 11412.0 MiB",
-    "Peak VRAM% 88.0% exceeds rtx5070ti-16gb cap 70.0%"
+    "Peak VRAM 14325.0 MiB exceeds rtx5070ti-16gb cap 11412.0 MiB",
+    "Peak VRAM% 87.9% exceeds rtx5070ti-16gb cap 70.0%"
   ],
-  "elapsed_s": 248.535,
+  "elapsed_s": 248.232,
   "exit_code": 1
 }

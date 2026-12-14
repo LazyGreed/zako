@@ -1446,7 +1446,7 @@ def query_whole_gpu_vram_mib() -> Tuple[Optional[float], Optional[float], bool]:
     try:
         out = subprocess.check_output(
             [
-                "nvidia-smi",
+                _find_nvidia_smi() or "nvidia-smi",
                 "--query-gpu=memory.used,memory.total",
                 "--format=csv,noheader,nounits",
             ],
@@ -1478,7 +1478,7 @@ def query_process_vram_mib(pids: Sequence[int]) -> Optional[float]:
     try:
         out = subprocess.check_output(
             [
-                "nvidia-smi",
+                _find_nvidia_smi() or "nvidia-smi",
                 "--query-compute-apps=pid,used_memory",
                 "--format=csv,noheader,nounits",
             ],

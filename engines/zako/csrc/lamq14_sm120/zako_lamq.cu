@@ -5330,7 +5330,7 @@ int main(int argc, char** argv) {
             double dec_s = std::chrono::duration<double>(td1 - td0).count();
             int dec_cnt = std::max(0, (int)out.size() - 1);
             double dec_tps = (dec_cnt > 0) ? ((double)dec_cnt / std::max(1e-6, dec_s)) : 0.0;
-            printf("DONE %zu %.2f %.2f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
+            printf("DONE %zu %.2f %.2f %.3f vram_mib=%.1f\n", out.size(), pf_tps, dec_tps, avg_acc, static_cast<double>(lamq_alloc_ledger().vram_peak_bytes) / (1024.0 * 1024.0));
             fflush(stdout);
         }
         return 0;
