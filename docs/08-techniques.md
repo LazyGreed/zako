@@ -1,0 +1,74 @@
+# Optimization Techniques (`v0.1.0`)
+
+`zako` (`v0.1.0`) achieves its throughput and memory budgets by combining hardware-specific CUDA kernels, zero-spill quantization math, dead-arena VRAM aliasing, distribution-exact speculative decoding, and zero-stall HTTP/SSE serving. Every technique below is verified against `4/4` unit/GPU tests, `0-DIFF` greedy parity (`T=0`), and per-profile memory caps in `engine_contracts.hpp`.
+
+## Technique Map Across Hardware Profiles
+
+| Domain | Core Technique | Primary Target | Verified Impact |
+| :--- | :--- | :--- | :--- |
+| **Quantization & Dequant** | `.q4iq` (`Q4_K_M`/`Q5_K_M`) & `LAMQ-14.7GB` (`NVFP4R` + `FMT_LM5` + FWHT) | All / `sm_120a` | `0` spills (`STACK:0 LOCAL:0`), `11.08 GiB` / `11.41 GiB` VRAM on 16 GB |
+| **Memory & Zero-Extra-VRAM** | 3-tier MoE residency, `io_uring` `O_DIRECT` PLE, `0-MiB` arena aliasing | All | `4.60 GiB` (`sm_86`), `29.9 / 30.0 GiB` unified (`sm_121a`), `0.0 MiB` Top-32 overhead |
+| **Prefill Kernels** | Blackwell Grouped-GEMM MoE (`sm_120a`), native BF16-TC + attn fusion (`sm_121a`) | `sm_120a` / `sm_121a` | `3,085 tok/s` (16K `sm_120a`), `4,248 tok/s` (2K `sm_121a`) |
+| **Decode Fusion & Graphs** | PLE-split CUDA Graphs, Wave 16D–16G GDN/HC/FWHT fusions, `need_hi` GEMV | All | `153–337 tok/s` (`sm_120a`), `98–160 tok/s` (`sm_121a`), `40.5–84.7 tok/s` (`sm_86`) |
+| **Long Context (256K)** | QSA-Top2048 sparse attention + `INT8` / UVA `INT4` KV cache + 4/8-tok tiling | All | `262,144` ctx / `32,768` out; NIAH pass at 24K (`sm_86`), 64K (`sm_120a`), 128K (`sm_121a`) |
+| **Speculative Decode** | DFlash2 (`K=7`) + n-gram lookup, `AdaptiveSpecCostModel`, parity-exact `B>1` | All | `128/128 0-DIFF` (`T=0`), distribution-exact `T>0` rejection sampling |
+| **Fused GPU Top-32 Verify** | 1-pass INT8-TC LM-head Top-32 writing `1 KB` into mapped `PinnedStepIO` | All | `sm_86` `T>0` `37.0 → 46.0 tok/s` (`+24.3%`); DGX `86.8` / `104.7 tok/s` |
+| **Serving & Streaming** | `<= 512 MiB` LRU prefix cache, `StreamingToolCallParser`, `: keepalive`, `CANCEL` | Server | `409.5K tok/s` cached 64K prefill, zero SSE stalls, scale-to-zero |
+
+---
+
+## 1. Quantization, Weight Packing & Zero-Spill Dequantization
+
+- **Flat `.q4iq` Binary Format (`pack_q4km.py`, `pack_lamq_experts.py`)**: Packs GGUF `Q4_K_M`, `Q5_K_M`, and `Q5_1` PLE tensors into page-aligned flat layouts consumable directly by CUDA kernels and `O_DIRECT` readers without runtime parsing overhead.
+- **`LAMQ-14.7GB` (`NVFP4R` + `FMT_LM5` + FWHT, `zako-lamq14`)**: Uses Fast Walsh-Hadamard Transform rotations (`FWHT512`, `FWHT2048`, `FWHT4096`) with `NVFP4R` vectorized dequantization (Wave 16C) and `FMT_LM5` fused HC-tail kernels to fit 35B-A3B inside `11.08 GiB` VRAM on RTX 5070 Ti (`sm_120a`).
+- **Zero-Stack Register Discipline (`STACK:0 LOCAL:0`)**: Eliminates local/stack spills in `Q4_K`/`Q5_K` (`ba3db2d`), TF32 Trellis MoE (`c95756d`), and every `zako-lamq14` kernel (Waves 16B–16C), keeping hot inner loops strictly in registers.
+- **`need_hi` Conditional Bit Decode (`cf144dd`, `e8284f1`)**: Skips high-bit unpack work in `T=1` MoE gate/up/down and dense GEMV paths when scales/blocks do not require it, paired with `2-row-parallel` `N_DIM=512` batch dequantization (Wave 16G).
+
+## 2. Memory Hierarchy, Dead-Arena Aliasing & `io_uring` PLE
+
+- **Hard Hardware Contracts (`engine_contracts.hpp` & `hw_detect.hpp`)**: Enforces compile- and runtime caps per GPU family — `<= 5.69 GiB` VRAM (`sm_86`), `<= 11,412 MiB` VRAM + `<= 10,000 MiB` RSS (`sm_120a`), and `<= 30,720 MiB` combined unified memory (`sm_121a`) with fixed OpenMP thread caps (`OMP_NUM_THREADS=12` on `sm_120a`, `8` on `sm_121a`).
+- **Three-Tier MoE Residency**: Places hot routed experts in VRAM, warm experts in pinned host RAM / UVA (with `T=1` DN UVA→L2 prefetch on `sm_120a`, `cf144dd`), and cold experts/PLE on `O_DIRECT` NVMe. On DGX Spark GB10 (`sm_121a`), `100%` of routed experts stay VRAM-resident (`ba3db2d`).
+- **Batched `io_uring` `O_DIRECT` PLE Streaming (`8864719`) & Two-Pass NVMe Overlap (`sm_86`)**: Replaces blocking pread loops with batched asynchronous `io_uring` `O_DIRECT` reads for per-layer embeddings (`PLE`), overlapping NVMe I/O with GPU compute.
+- **`0.0 MiB` Dead-Arena VRAM Aliasing (`e89c059`, `a4dcc0e`)**: Reuses non-overlapping dead scratch buffers instead of allocating new VRAM — stage-1 Top-32 LM-head partials alias `d_phase_arena`, and `zako-lamq14` Wave 18 aliases `d_logits` at `0 MiB` extra footprint.
+- **Zero-Copy Mapped `PinnedStepIO` (`e89c059`)**: Streams tiny per-step outputs (`1 KB` sorted Top-32 values/indices) directly from GPU kernels into host-mapped pinned memory, removing `8 MB` FP32 logit D2H transfers and host-side scans.
+
+## 3. CUDA Graphs & Kernel Fusion (Decode & Prefill)
+
+- **PLE-Split CUDA Graphs (`bb00c64`, `201e2e8`, `e89c059`)**: Splits transformer layers cleanly around host/NVMe PLE boundaries into replayable CUDA Graphs (`graph_t1_ple_tail`, `graph_tv_ple_tail`, and `topk32` dense/sparse variants for `T>0` verify), amortizing launch latency across all 40 layers.
+- **`sm_120a` Decode Mega-Fusions (Waves 16B–16G)**:
+  - **Wave 16B**: Batched verify, fused GDN `a/b`, and lock-free multi-CTA argmax.
+  - **Wave 16D (`eea2aef`)**: Fused MoE Reduce + `FWHT2048` + HC-Combine + next-layer HC; fused shared-expert SwiGLU + `FWHT512`; fused GDN Norm + Gate + `FWHT4096`.
+  - **Wave 16E–16G (`84ee913`, `cf144dd`, `e8284f1`)**: 4-split register-resident GDN `T=1`, 32-token prefetched GDN recurrence, 2-barrier GDN recurrence, 16-lane parallel HC batched mix, and 2D `TILE_T=4` GDN Conv1D verify.
+- **High-Throughput Prefill Fusion (`sm_120a` & `sm_121a`)**:
+  - **Blackwell `sm_120a` Grouped-GEMM MoE Prefill (`df21a1f`)**: Custom grouped-GEMM kernel hitting `3,084.54 tok/s` at 16K prefill.
+  - **Zero-Tax `+DFlash2` Prefill (`a4dcc0e`, Wave 18)**: Streaming Tensor-Core tap accumulation + batched TC KV commit eliminates the prefill overhead of enabling DFlash2.
+  - **GB10 `sm_121a` Native BF16-TC & Attention Fusion (`ba3db2d`, `bb00c64`, `201e2e8`, `8864719`)**: Deterministic BF16 prefill MoE, `QT=4` GQA8 + fused MoE/HC prefill, and attention fusion + `io_uring` PLE pushing 2K prefill (`B=2044`) past `4,150–4,248 tok/s` (all `sm_121a`-specific paths strictly guarded with `gpu_sm_major >= 12` / `__CUDA_ARCH__ >= 1200`).
+
+## 4. Long-Context 256K Attention & KV Compression
+
+- **QSA-Top2048 Sparse Attention**: Selects the top-2048 relevant KV blocks per head for long-context decode, keeping attention bandwidth bounded up to `262,144` tokens.
+- **Tiled QSA Scoring (`84ee913`, `cf144dd`)**: `4-token` tile-max QSA and `8-token` direct KV-tile QSA kernels reduce shared-memory traffic and improve warp occupancy during long-context verify/decode.
+- **Quantized KV Caches (`INT8` & UVA `INT4`)**: Uses `INT8` KV on `sm_120a` and `sm_121a` and UVA `INT4` KV on 6 GB `sm_86` (`99d4956`) to fit full 256K context + 32K output within each box's memory contract without losing retrieval fidelity (verified via 24K / 64K / 128K NIAH tests).
+
+## 5. Speculative Decoding (`T=0` & `T>0`) & Fused GPU Top-32 Verify
+
+- **Hybrid DFlash2 + N-Gram Lookup (`AdaptiveSpecCostModel`)**: Pairs target-matched DFlash2 (`K=7` draft tokens) with zero-overhead n-gram lookup, dynamically adapting draft depth via `AdaptiveSpecCostModel` to avoid negative-ROI speculation.
+- **Parity-Exact Batched `B>1` Kernels (`930b98a`, `bb00c64`)**: Eliminates floating-point accumulation drift between `B=1` decode and `B>1` verify/prefill paths, guaranteeing **`128/128 0-DIFF`** greedy parity (`nospec` vs `lookup` vs `hybrid`) at `T=0`.
+- **Distribution-Exact `T>0` Rejection Sampling (`7fcb790`)**: Implements exact speculative rejection sampling under temperature/top-p/top-k/min-p/presence-penalty constraints, aligned with official Qwen4 thinking (`1.0 / 0.95 / 20 / min_p=0.0 / pres=0.0`) and non-thinking (`0.7 / 0.80 / 20 / min_p=0.0 / pres=1.5`) defaults (`961d64e`).
+- **Phase-Split `--think-temp` (`e7f5794`, `690f660`)**: Allows a cooler temperature inside `<think>...</think>` blocks (e.g. `--think-temp 0.7`) while keeping `T=1.0` for final answers — lifting DGX `T>0` throughput from `86.7–88.6 tok/s` (`avg_accept=2.58–2.72`) to **`104.7 tok/s`** (`avg_accept=3.297`) with no diversity collapse.
+- **Fused GPU Top-32 LM-Head Verify (`e89c059`, `df21a1f`)**: Replaces duplicate LM-head passes, `8 MB` FP32 logit D2H copies, and 2M-float CPU heap scans with a 1-pass coalesced INT8-TC `k_lmhead_packed_topk32_stage1<GTYPE>` + `k_lmhead_topk32_stage2_iq` captured directly inside `graph_t1/tv_ple_tail_topk32_{dense,sparse}`. Delivers `+24.3%` on `sm_86` (`37.0 → 46.0 tok/s`) and `86.8 tok/s` at 22.4K `T>0` on DGX at **`0.0 MiB`** extra VRAM.
+
+## 6. Serving, Prefix Caching & Zero-Stall Streaming
+
+- **Bounded Multi-Session Prefix Cache (`e7bb2f0`)**: Stores KV/recurrent snapshots in a `<= 512 MiB` host-RAM LRU cache, reporting `prompt_tokens_details.cached_tokens` in OpenAI responses and LRU telemetry on `/health` (`409.5K tok/s` cached 64K prefill on `sm_120a`).
+- **Incremental Tool-Call Streaming & SSE Keepalives (`d22f090`)**: `StreamingToolCallParser` emits `<tool_call>` JSON deltas incrementally as tokens arrive while periodic `: keepalive` SSE comments prevent proxy/client idle timeouts during long prefills or deep thinking.
+- **Cooperative `CANCEL` & Scale-to-Zero (`201e2e8`)**: Propagates client disconnects via `stdin` `CANCEL` directly into the native decode loop for immediate preemption, paired with `--lazy-load`, `--idle-timeout`, per-request `reasoning_effort` (`xhigh`/`high`/`low`/`off`), and a `systemd` user service (`deploy/zako-serve.service`).
+
+## 7. Verification Gates & Negative Findings
+
+Every merged technique must pass:
+1. `4/4` CPU/GPU self-tests (`test-gpu` on `sm_120a`, rollback & unit tests on `sm_86` / `sm_121a`).
+2. `0-DIFF` greedy token parity (`T=0`) across `nospec`, `lookup`, and `hybrid` (and `0` register spills on `sm_120a`).
+3. Strict adherence to per-host VRAM, RSS, and unified-memory ceilings with zero cross-architecture regressions.
+
+Rejected or falsified experiments (e.g. non-beneficial tile sizes, divergent warp reductions, or regressions under register pressure) are documented alongside their measurements in the per-GPU research logs: [Ampere `sm_86`](02-ampere-sm86-research.md), [Blackwell `sm_120a`](03-blackwell-sm120-research.md), and [DGX Spark GB10 `sm_121a`](07-gb10-sm121a-dgx.md).

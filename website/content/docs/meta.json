@@ -3,6 +3,7 @@
   "pages": [
     "index",
     "architecture",
+    "techniques",
     "---Hardware Research---",
     "ampere-sm86",
     "blackwell-sm120",

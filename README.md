@@ -160,6 +160,7 @@ Prompt ──► Prefix Cache (LRU) ──► PLE (O_DIRECT / io_uring) + Dense 
 | Document | Contents |
 | :--- | :--- |
 | [`docs/01-architecture.md`](docs/01-architecture.md) | System design, hardware contracts, memory tiers, `io_uring` PLE, QSA, spec decode |
+| [`docs/08-techniques.md`](docs/08-techniques.md) | Complete optimization techniques catalog (quant, kernels, Top-32 verify, SSE) |
 | [`docs/02-ampere-sm86-research.md`](docs/02-ampere-sm86-research.md) | RTX 3050 6 GB (`sm_86`) roofline, `128/128 0-DIFF`, DFlash2 in 6 GB, 24K NIAH |
 | [`docs/03-blackwell-sm120-research.md`](docs/03-blackwell-sm120-research.md) | RTX 5070 Ti 16 GB (`sm_120a`) Waves 5–18, Grouped-GEMM MoE, DFlash2 prefill |
 | [`docs/04-benchmarks.md`](docs/04-benchmarks.md) | Cross-GPU benchmark tables, 256K harness, SHA-256 hashes, repro commands |
