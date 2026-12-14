@@ -1,0 +1,303 @@
+{
+  "hardware_profile": {
+    "name": "gb10",
+    "arch": "sm_121a",
+    "vram_cap_mib": 30720,
+    "rss_cap_mib": 30720,
+    "max_threads": 8,
+    "unified_memory": true
+  },
+  "workload": "phase_shift",
+  "gates": {
+    "min_speedup": 1.03,
+    "max_p95_regression_pct": 2.0
+  },
+  "overall_recommendation": {
+    "action": "KEEP_STATIC",
+    "policy": "static",
+    "speedup_vs_static": 1.0,
+    "reason": "No adaptive policy cleared speedup/tail-latency/safety gates; retain static default"
+  },
+  "results": [
+    {
+      "requested_policy": "static",
+      "effective_policy": "gb10_unified_pool",
+      "hardware_profile": "gb10",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.896,
+        "p50_token_ms": 0.896,
+        "p95_token_ms": 0.896,
+        "tok_per_s": 1116.071,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 0,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 3840,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 0,
+        "ram_bytes": 0,
+        "unified_bytes": 5368709120,
+        "vram_peak_bytes": 0,
+        "ram_peak_bytes": 0,
+        "unified_peak_bytes": 5368709120,
+        "vram_cap_bytes": 32212254720,
+        "rss_cap_bytes": 32212254720,
+        "vram_peak_mib": 0.0,
+        "ram_peak_mib": 0.0,
+        "unified_peak_mib": 5120.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5435817984,
+        "observed_rss_bytes": 5502926848,
+        "observed_vram_mib": 5184.0,
+        "observed_rss_mib": 5248.0,
+        "driver_and_process_overhead_bytes": 201326592
+      },
+      "decision": "BASELINE",
+      "decision_reason": "Validated safe default baseline"
+    },
+    {
+      "requested_policy": "adaptive_lru",
+      "effective_policy": "gb10_unified_pool",
+      "hardware_profile": "gb10",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.896,
+        "p50_token_ms": 0.896,
+        "p95_token_ms": 0.896,
+        "tok_per_s": 1116.071,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 0,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 3840,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 0,
+        "ram_bytes": 0,
+        "unified_bytes": 5368709120,
+        "vram_peak_bytes": 0,
+        "ram_peak_bytes": 0,
+        "unified_peak_bytes": 5368709120,
+        "vram_cap_bytes": 32212254720,
+        "rss_cap_bytes": 32212254720,
+        "vram_peak_mib": 0.0,
+        "ram_peak_mib": 0.0,
+        "unified_peak_mib": 5120.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5435817984,
+        "observed_rss_bytes": 5502926848,
+        "observed_vram_mib": 5184.0,
+        "observed_rss_mib": 5248.0,
+        "driver_and_process_overhead_bytes": 201326592
+      },
+      "decision": "REJECT",
+      "decision_reason": "Insufficient speedup (1.000x < 1.03x); retain validated static default"
+    },
+    {
+      "requested_policy": "adaptive_lfu",
+      "effective_policy": "gb10_unified_pool",
+      "hardware_profile": "gb10",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.896,
+        "p50_token_ms": 0.896,
+        "p95_token_ms": 0.896,
+        "tok_per_s": 1116.071,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 0,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 3840,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 0,
+        "ram_bytes": 0,
+        "unified_bytes": 5368709120,
+        "vram_peak_bytes": 0,
+        "ram_peak_bytes": 0,
+        "unified_peak_bytes": 5368709120,
+        "vram_cap_bytes": 32212254720,
+        "rss_cap_bytes": 32212254720,
+        "vram_peak_mib": 0.0,
+        "ram_peak_mib": 0.0,
+        "unified_peak_mib": 5120.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5435817984,
+        "observed_rss_bytes": 5502926848,
+        "observed_vram_mib": 5184.0,
+        "observed_rss_mib": 5248.0,
+        "driver_and_process_overhead_bytes": 201326592
+      },
+      "decision": "REJECT",
+      "decision_reason": "Insufficient speedup (1.000x < 1.03x); retain validated static default"
+    },
+    {
+      "requested_policy": "adaptive_prefetch",
+      "effective_policy": "gb10_unified_pool",
+      "hardware_profile": "gb10",
+      "workload": "phase_shift",
+      "tokens": 120,
+      "total_accesses": 3840,
+      "latency": {
+        "mean_token_ms": 0.896,
+        "p50_token_ms": 0.896,
+        "p95_token_ms": 0.896,
+        "tok_per_s": 1116.071,
+        "delta_latency_pct": 0.0,
+        "speedup_vs_static": 1.0,
+        "p95_regression_pct": 0.0
+      },
+      "placement": {
+        "vram_hits": 0,
+        "ram_hits": 0,
+        "nvme_hits": 0,
+        "unified_hits": 3840,
+        "vram_hit_rate": 1.0,
+        "admissions": 0,
+        "evictions": 0,
+        "prefetch_issued": 0,
+        "prefetch_hits": 0,
+        "pcie_bytes_moved": 0,
+        "nvme_bytes_moved": 0,
+        "transfer_overlap_ratio": 0.0,
+        "reuse_distance_histogram": {
+          "<=1": 0,
+          "<=2": 0,
+          "<=4": 0,
+          "<=8": 0,
+          "<=16": 0,
+          "<=32": 957,
+          "<=64": 1075,
+          "<=128": 901,
+          "<=256": 373,
+          ">256": 176
+        }
+      },
+      "safety": {
+        "fallback_to_static": false,
+        "fallback_reason": "",
+        "cap_compliant": true
+      },
+      "ledger_memory": {
+        "vram_bytes": 0,
+        "ram_bytes": 0,
+        "unified_bytes": 5368709120,
+        "vram_peak_bytes": 0,
+        "ram_peak_bytes": 0,
+        "unified_peak_bytes": 5368709120,
+        "vram_cap_bytes": 32212254720,
+        "rss_cap_bytes": 32212254720,
+        "vram_peak_mib": 0.0,
+        "ram_peak_mib": 0.0,
+        "unified_peak_mib": 5120.0
+      },
+      "observed_memory": {
+        "observed_vram_bytes": 5435817984,
+        "observed_rss_bytes": 5502926848,
+        "observed_vram_mib": 5184.0,
+        "observed_rss_mib": 5248.0,
+        "driver_and_process_overhead_bytes": 201326592
+      },
+      "decision": "REJECT",
+      "decision_reason": "Insufficient speedup (1.000x < 1.03x); retain validated static default"
+    }
+  ]
+}

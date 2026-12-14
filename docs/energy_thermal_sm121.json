@@ -1,0 +1,334 @@
+{
+  "schema_version": "1.0.0",
+  "mode": "live",
+  "profile": {
+    "name": "sm121",
+    "gpu_name": "NVIDIA GB10 Grace Blackwell Superchip (sm_121a)",
+    "tdp_w": 140.0,
+    "idle_gpu_w_nominal": 12.0,
+    "idle_host_w_nominal": 18.0,
+    "nominal_sm_clock_mhz": 2400.0,
+    "nominal_mem_clock_mhz": 4266.0,
+    "temp_throttle_threshold_c": 85.0,
+    "max_start_temp_c": 58.0,
+    "max_temp_drift_c": 2.0,
+    "clock_drop_pct_threshold": 10.0,
+    "unified_memory_soc": true
+  },
+  "units": {
+    "energy": "J",
+    "energy_per_token": "J/tok",
+    "power": "W",
+    "temperature": "\u00b0C",
+    "clock": "MHz",
+    "throughput": "tok/s",
+    "duration": "s",
+    "interval": "ms",
+    "task_success_rate": "ratio [0,1]"
+  },
+  "scope_metadata": {
+    "measurement_scope": "gpu_only",
+    "claims_whole_system_energy": false,
+    "gpu_telemetry_backend": "nvidia-smi",
+    "rapl_domains": [],
+    "system_power_sensor": null,
+    "measured_rails": [
+      "gpu_board_nvml_or_smi"
+    ],
+    "unmeasured_rails": [
+      "cpu_package",
+      "system_dram",
+      "nvme_ssd",
+      "motherboard_chipset",
+      "cooling_fans",
+      "psu_ac_dc_conversion_loss"
+    ],
+    "polling_interval_ms": 50.0,
+    "estimated_sensor_uncertainty_pct": 5.0,
+    "measurement_limits": "GPU-only telemetry: represents GPU board power only and MUST NOT be interpreted as full-system wall energy."
+  },
+  "idle_baseline": {
+    "duration_s": 2.9558,
+    "sample_count": 60,
+    "measurement_scope": "gpu_only",
+    "mean_power_w": 13.42,
+    "median_power_w": 13.48,
+    "std_power_w": 0.1177,
+    "min_power_w": 13.1,
+    "max_power_w": 13.5,
+    "mean_gpu_power_w": 13.42,
+    "mean_gpu_temp_c": 56.0,
+    "mean_sm_clock_mhz": 2398.0
+  },
+  "policy_comparisons": [
+    {
+      "policy": "NOSPEC",
+      "thermal_stabilization": {
+        "stabilized": true,
+        "start_temp_c": 59.0,
+        "end_temp_c": 57.0,
+        "temp_drift_c": 2.0,
+        "max_start_temp_c": 58.0,
+        "max_temp_drift_c": 2.0,
+        "reason": "ok"
+      },
+      "aggregate": {
+        "mean_prefill_gross_j_per_input_tok": 0.037871,
+        "mean_prefill_net_j_per_input_tok": 0.01467,
+        "mean_decode_gross_j_per_output_tok": 0.622156,
+        "mean_decode_net_j_per_output_tok": 0.356926,
+        "mean_decode_tok_per_s": 50.597,
+        "task_success_rate": 1.0,
+        "throttled": false
+      },
+      "thermal_throttle": {
+        "throttled": false,
+        "reasons": [],
+        "peak_temp_c": 62.0,
+        "mean_temp_c": 60.59,
+        "min_sm_clock_mhz": 2398.0,
+        "max_sm_clock_mhz": 2522.0,
+        "clock_drop_pct": 0.52,
+        "throttle_flag_samples": 0
+      },
+      "workloads": [
+        {
+          "workload": "novel_code",
+          "task_ok": true,
+          "energy_phase_split": {
+            "t_start_s": 281598.772421731,
+            "t_first_token_s": 281598.919683378,
+            "t_end_s": 281601.446013833,
+            "input_tokens": 73,
+            "output_tokens": 128,
+            "idle_power_w": 13.42,
+            "prefill_duration_s": 0.147262,
+            "prefill_gross_j": 2.02043,
+            "prefill_net_j": 0.044178,
+            "prefill_gross_j_per_input_tok": 0.027677,
+            "prefill_net_j_per_input_tok": 0.000605,
+            "prefill_mean_power_w": 13.72,
+            "prefill_tok_per_s": 495.716,
+            "decode_duration_s": 2.52633,
+            "decode_gross_j": 73.091547,
+            "decode_net_j": 39.188193,
+            "decode_gross_j_per_output_tok": 0.571028,
+            "decode_net_j_per_output_tok": 0.306158,
+            "decode_mean_power_w": 28.9319,
+            "decode_tok_per_s": 50.666,
+            "total_duration_s": 2.673592,
+            "total_gross_j": 75.111977,
+            "total_net_j": 39.232371,
+            "e2e_gross_j_per_output_tok": 0.586812,
+            "e2e_net_j_per_output_tok": 0.306503,
+            "e2e_tok_per_s": 47.876
+          },
+          "thermal_throttle": {
+            "throttled": false,
+            "reasons": [],
+            "peak_temp_c": 61.0,
+            "mean_temp_c": 59.73,
+            "min_sm_clock_mhz": 2398.0,
+            "max_sm_clock_mhz": 2522.0,
+            "clock_drop_pct": 0.0,
+            "throttle_flag_samples": 0
+          },
+          "sample_count": 52
+        },
+        {
+          "workload": "reasoning",
+          "task_ok": true,
+          "energy_phase_split": {
+            "t_start_s": 281601.446539871,
+            "t_first_token_s": 281601.592015451,
+            "t_end_s": 281603.986677231,
+            "input_tokens": 101,
+            "output_tokens": 121,
+            "idle_power_w": 13.42,
+            "prefill_duration_s": 0.145476,
+            "prefill_gross_j": 4.85452,
+            "prefill_net_j": 2.902238,
+            "prefill_gross_j_per_input_tok": 0.048065,
+            "prefill_net_j_per_input_tok": 0.028735,
+            "prefill_mean_power_w": 33.37,
+            "prefill_tok_per_s": 694.275,
+            "decode_duration_s": 2.394662,
+            "decode_gross_j": 81.467326,
+            "decode_net_j": 49.330965,
+            "decode_gross_j_per_output_tok": 0.673284,
+            "decode_net_j_per_output_tok": 0.407694,
+            "decode_mean_power_w": 34.0204,
+            "decode_tok_per_s": 50.529,
+            "total_duration_s": 2.540137,
+            "total_gross_j": 86.321846,
+            "total_net_j": 52.233203,
+            "e2e_gross_j_per_output_tok": 0.713404,
+            "e2e_net_j_per_output_tok": 0.431679,
+            "e2e_tok_per_s": 47.635
+          },
+          "thermal_throttle": {
+            "throttled": false,
+            "reasons": [],
+            "peak_temp_c": 62.0,
+            "mean_temp_c": 61.47,
+            "min_sm_clock_mhz": 2509.0,
+            "max_sm_clock_mhz": 2522.0,
+            "clock_drop_pct": 0.52,
+            "throttle_flag_samples": 0
+          },
+          "sample_count": 51
+        }
+      ]
+    },
+    {
+      "policy": "HYBRID",
+      "thermal_stabilization": {
+        "stabilized": false,
+        "start_temp_c": 62.0,
+        "end_temp_c": 59.0,
+        "temp_drift_c": 3.0,
+        "max_start_temp_c": 58.0,
+        "max_temp_drift_c": 2.0,
+        "reason": "gpu_temp_59.0C_exceeds_max_start_58.0C"
+      },
+      "aggregate": {
+        "mean_prefill_gross_j_per_input_tok": 0.039146,
+        "mean_prefill_net_j_per_input_tok": 0.017692,
+        "mean_decode_gross_j_per_output_tok": 0.352824,
+        "mean_decode_net_j_per_output_tok": 0.214475,
+        "mean_decode_tok_per_s": 97.181,
+        "task_success_rate": 1.0,
+        "throttled": false
+      },
+      "thermal_throttle": {
+        "throttled": false,
+        "reasons": [],
+        "peak_temp_c": 64.0,
+        "mean_temp_c": 63.04,
+        "min_sm_clock_mhz": 2398.0,
+        "max_sm_clock_mhz": 2502.0,
+        "clock_drop_pct": 0.0,
+        "throttle_flag_samples": 0
+      },
+      "workloads": [
+        {
+          "workload": "novel_code",
+          "task_ok": true,
+          "energy_phase_split": {
+            "t_start_s": 281605.487168349,
+            "t_first_token_s": 281605.621293506,
+            "t_end_s": 281606.997585311,
+            "input_tokens": 73,
+            "output_tokens": 128,
+            "idle_power_w": 13.42,
+            "prefill_duration_s": 0.134125,
+            "prefill_gross_j": 1.880435,
+            "prefill_net_j": 0.080475,
+            "prefill_gross_j_per_input_tok": 0.025759,
+            "prefill_net_j_per_input_tok": 0.001102,
+            "prefill_mean_power_w": 14.02,
+            "prefill_tok_per_s": 544.268,
+            "decode_duration_s": 1.376292,
+            "decode_gross_j": 40.152314,
+            "decode_net_j": 21.682478,
+            "decode_gross_j_per_output_tok": 0.31369,
+            "decode_net_j_per_output_tok": 0.169394,
+            "decode_mean_power_w": 29.1743,
+            "decode_tok_per_s": 93.004,
+            "total_duration_s": 1.510417,
+            "total_gross_j": 42.032749,
+            "total_net_j": 21.762953,
+            "e2e_gross_j_per_output_tok": 0.328381,
+            "e2e_net_j_per_output_tok": 0.170023,
+            "e2e_tok_per_s": 84.745
+          },
+          "thermal_throttle": {
+            "throttled": false,
+            "reasons": [],
+            "peak_temp_c": 63.0,
+            "mean_temp_c": 62.31,
+            "min_sm_clock_mhz": 2398.0,
+            "max_sm_clock_mhz": 2502.0,
+            "clock_drop_pct": 0.0,
+            "throttle_flag_samples": 0
+          },
+          "sample_count": 29
+        },
+        {
+          "workload": "reasoning",
+          "task_ok": true,
+          "energy_phase_split": {
+            "t_start_s": 281606.997886242,
+            "t_first_token_s": 281607.135235481,
+            "t_end_s": 281608.329025128,
+            "input_tokens": 101,
+            "output_tokens": 121,
+            "idle_power_w": 13.42,
+            "prefill_duration_s": 0.137349,
+            "prefill_gross_j": 5.305801,
+            "prefill_net_j": 3.462574,
+            "prefill_gross_j_per_input_tok": 0.052533,
+            "prefill_net_j_per_input_tok": 0.034283,
+            "prefill_mean_power_w": 38.63,
+            "prefill_tok_per_s": 735.352,
+            "decode_duration_s": 1.19379,
+            "decode_gross_j": 47.427013,
+            "decode_net_j": 31.406356,
+            "decode_gross_j_per_output_tok": 0.391959,
+            "decode_net_j_per_output_tok": 0.259557,
+            "decode_mean_power_w": 39.7281,
+            "decode_tok_per_s": 101.358,
+            "total_duration_s": 1.331139,
+            "total_gross_j": 52.732814,
+            "total_net_j": 34.86893,
+            "e2e_gross_j_per_output_tok": 0.435808,
+            "e2e_net_j_per_output_tok": 0.288173,
+            "e2e_tok_per_s": 90.9
+          },
+          "thermal_throttle": {
+            "throttled": false,
+            "reasons": [],
+            "peak_temp_c": 64.0,
+            "mean_temp_c": 63.81,
+            "min_sm_clock_mhz": 2502.0,
+            "max_sm_clock_mhz": 2502.0,
+            "clock_drop_pct": 0.0,
+            "throttle_flag_samples": 0
+          },
+          "sample_count": 27
+        }
+      ]
+    }
+  ],
+  "pareto_frontier": [
+    {
+      "policy": "HYBRID",
+      "joules_per_output_token": 0.352824,
+      "net_joules_per_output_token": 0.214475,
+      "output_tok_per_s": 97.181,
+      "task_success_rate": 1.0,
+      "throttled": false,
+      "pareto_efficient": true,
+      "dominated_by": []
+    },
+    {
+      "policy": "NOSPEC",
+      "joules_per_output_token": 0.622156,
+      "net_joules_per_output_token": 0.356926,
+      "output_tok_per_s": 50.597,
+      "task_success_rate": 1.0,
+      "throttled": false,
+      "pareto_efficient": false,
+      "dominated_by": [
+        "HYBRID"
+      ]
+    }
+  ],
+  "recommendations": {
+    "recommended_default": "HYBRID",
+    "best_energy_efficiency": "HYBRID",
+    "best_throughput": "HYBRID",
+    "quality_gate_min_success_rate": 0.9,
+    "rationale": "Selected HYBRID on the Pareto frontier (0.3528 J/tok, 97.18 tok/s, success=100.00%, throttled=False)."
+  }
+}
