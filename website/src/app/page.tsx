@@ -82,6 +82,16 @@ const ARCH_NOTES = [
     title: 'Exact hybrid speculative decode',
     body: 'Combines DFlash2 drafting and prompt lookup with 0-DIFF greedy parity (T=0) and distribution-exact Leviathan rejection sampling (T>0).',
   },
+  {
+    index: 'A5',
+    title: 'Fused GPU Top-32 T>0 verify',
+    body: '1-pass INT8-TC (zako-core) and L2-hot BF16-TC (zako-lamq14) Top-32 LM-head inside verify CUDA graphs: 1 KB zero-copy pinned output vs 8 MB D2H, 0 MiB extra VRAM.',
+  },
+  {
+    index: 'A6',
+    title: 'Zero-stall SSE & prefix cache',
+    body: 'Bounded <= 512 MiB host-RAM multi-session prefix cache (409.5K tok/s cached 64K prefill), incremental <tool_call> SSE streaming with keepalives, and cooperative CANCEL.',
+  },
 ];
 
 const SAMPLING_ROWS = [
