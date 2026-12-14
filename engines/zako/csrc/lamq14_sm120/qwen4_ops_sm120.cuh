@@ -1976,6 +1976,28 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
         }
         __syncthreads();
     }
+    // Deterministic ascending bitonic sort of out[0..511] in dead s_hist[0..511]
+    // Guarantees identical KV group summation order across T=1 nospec and T=2..16 verify (0-DIFF at >2K ctx)
+    // and improves L2 cache locality on sequential KV reads.
+    s_hist[tid]       = (uint32_t)out[tid];
+    s_hist[tid + 256] = (uint32_t)out[tid + 256];
+    __syncthreads();
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int i = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            int ixj = i ^ j;
+            uint32_t a = s_hist[i];
+            uint32_t b = s_hist[ixj];
+            bool asc = ((i & k) == 0);
+            if ((a > b) == asc) {
+                s_hist[i] = b;
+                s_hist[ixj] = a;
+            }
+            __syncthreads();
+        }
+    }
+    out[tid]       = (int)s_hist[tid];
+    out[tid + 256] = (int)s_hist[tid + 256];
     if (tid == 0) top_counts[t] = 512;
 }
 
