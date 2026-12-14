@@ -1375,7 +1375,7 @@ public:
                 case FMT_LM6: lamq_lm6_gemv_sm120_kernel<<<g4, 128, 0, stream>>>(d_f32_a, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_f32, lin.M, lin.N); break;
                 case FMT_LM5:
                     if (lin.N == 8192) lamq_lm5_gemv_n8192_fast_kernel<float><<<lin.M, 256, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_f32, lin.M);
-                    else if (lin.N == 2048) lamq_lm5_gemv_n2048_fast_kernel<float><<<(lin.M + 7) / 8, 256, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_f32, lin.M);
+                    else if (lin.N == 2048) lamq_lm5_gemm_t_sm120_kernel<float, 1><<<(lin.M + 3) / 4, 128, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_f32, lin.M, lin.N, 1);
                     else if (lin.M <= 512 && lin.N >= 2048) lamq_lm5_gemv_wide_sm120_kernel<<<lin.M, 128, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_f32, lin.M, lin.N);
                     else lamq_lm5_gemv_sm120_kernel<<<g4, 128, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_f32, lin.M, lin.N);
                     break;
@@ -1388,6 +1388,7 @@ public:
             return;
         }
         if (T <= 8) { dispatch_dense_batched<float, 8>(lin, x, y_f32, T, stream, d_f32_a); return; }
+        if (T <= 16) { dispatch_dense_batched<float, 16>(lin, x, y_f32, T, stream, d_f32_a); return; }
         if (false) {
             // Rotate input x -> d_f32_a[N]
             if (lin.fmt == FMT_NVFP4R) {
@@ -1507,14 +1508,16 @@ public:
                 else lamq_lm8_gemv_u4_kernel<__nv_bfloat16><<<(lin.M + 7) / 8, 256, 0, stream>>>(d_f32_a, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M, lin.N);
             } else if (lin.fmt == FMT_LM5) {
                 if (lin.N == 8192) lamq_lm5_gemv_n8192_fast_kernel<__nv_bfloat16><<<lin.M, 256, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M);
-                else lamq_lm5_gemv_n2048_fast_kernel<__nv_bfloat16><<<(lin.M + 7) / 8, 256, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M);
+                else lamq_lm5_gemm_t_sm120_kernel<__nv_bfloat16, 1><<<(lin.M + 3) / 4, 128, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M, lin.N, 1);
             } else {
                 lamq_rtr_gemv_fast_kernel<4, __nv_bfloat16><<<(lin.M + 31) / 32, 256, 0, stream>>>(d_f32_a, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M, lin.N);
             }
             return;
         }
-        if (T >= 2 && T <= 8) { dispatch_dense_batched<__nv_bfloat16, 8>(lin, x, y_bf16, T, stream, d_f32_a); return; }
-        run_dense_tc<__nv_bfloat16>(lin, x, y_bf16, T, false);
+        if (T == 1) { dispatch_dense_batched<__nv_bfloat16, 1>(lin, x, y_bf16, 1, stream, d_f32_a, x_already_rot); return; }
+        if (T >= 2 && T <= 8) { dispatch_dense_batched<__nv_bfloat16, 8>(lin, x, y_bf16, T, stream, d_f32_a, x_already_rot); return; }
+        if (T >= 9 && T <= 16) { dispatch_dense_batched<__nv_bfloat16, 16>(lin, x, y_bf16, T, stream, d_f32_a, x_already_rot); return; }
+        run_dense_tc<__nv_bfloat16>(lin, x, y_bf16, T, x_already_rot);
     }
 
     bool can_run_t1_on_stream2(const DenseLinearGPU& lin) const {
@@ -1529,7 +1532,7 @@ public:
             else lamq_lm8_gemv_u4_kernel<__nv_bfloat16><<<(lin.M + 7) / 8, 256, 0, st>>>(f32_scratch, (const uint8_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M, lin.N);
         } else if (lin.fmt == FMT_LM5) {
             if (lin.N == 8192) lamq_lm5_gemv_n8192_fast_kernel<__nv_bfloat16><<<lin.M, 256, 0, st>>>(f32_scratch, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M);
-            else lamq_lm5_gemv_n2048_fast_kernel<__nv_bfloat16><<<(lin.M + 7) / 8, 256, 0, st>>>(f32_scratch, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M);
+            else lamq_lm5_gemm_t_sm120_kernel<__nv_bfloat16, 1><<<(lin.M + 3) / 4, 128, 0, st>>>(f32_scratch, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M, lin.N, 1);
         } else {
             lamq_rtr_gemv_fast_kernel<4, __nv_bfloat16><<<(lin.M + 31) / 32, 256, 0, st>>>(f32_scratch, (const uint32_t*)lin.d_codes, lin.d_scales, lin.d_lut, y_bf16, lin.M, lin.N);
         }
@@ -2251,7 +2254,7 @@ public:
                     int sp_tile = start_pos + qt0;
                     int active_groups = (p_tile != nullptr) ? cache.max_groups : std::min(cache.max_groups, (sp_tile + nt + 3) / 4);
                     if (active_groups > 512 || p_tile != nullptr) {
-                        if (nt >= 4) {
+                        if (nt >= 4 && !is_verify) {
                             int gx = std::min((active_groups + 31) / 32, 256);
                             dim3 sg(std::max(1, gx), (nt + 15) / 16);
                             qwen4_qsa_score_groups_tc_sm120_kernel<<<sg, 128, 0, stream>>>(
@@ -2521,7 +2524,7 @@ public:
                         CUDA_CHECK(cudaEventRecord(ev_pf_done, stream2));
                     }
                     prof_end(ps_cur); ps_cur = prof_begin(PC_MGU);
-                    if (T >= 16) {
+                    if (T > 16) {
                         int max_t = std::min(ntk, 256);
                         lamq_moe_ptr_rtr_tf32_sm120_kernel<H, K_TOP><<<dim3((2 * I_MOE + 63) / 64, max_t), 128, 0, stream>>>(
                             d_f32_a, d_moe_exp_ids, d_moe_exp_off, d_moe_sorted_tk, d_moe_num_tasks,
@@ -2883,12 +2886,13 @@ public:
         if (is_verify) {
             ps_cur = prof_begin(PC_LM);
             run_hc(final_mixer, d_h, d_h_in, nullptr, T);
-            static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 4;
+            static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 32;
+            static int lm_tc_samp_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 4;
             if (need_logits == 0 && T >= lm_tc_min_t) {
                 run_lm_head_argmax_tc(d_h_in, d_out_tok, T);
-            } else if (need_logits == 2 && T >= lm_tc_min_t) {
+            } else if (need_logits == 2 && T >= lm_tc_samp_min_t) {
                 run_lm_head_topk32_tc(d_h_in, d_scand_v, d_scand_i, T);
-            } else if (T >= lm_tc_min_t) {
+            } else if (need_logits != 0 && T >= lm_tc_samp_min_t) {
                 run_lm_head_scatter_tc(d_h_in, d_logits, nullptr, T);
             } else {
                 run_lm_head_batched(d_h_in, d_logits, T);
@@ -3631,8 +3635,11 @@ public:
     }
 
     int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng) {
-        if (prompt_ids.empty() || (int)prompt_ids.size() >= cache.max_seq) {
-            fprintf(stderr, "[ERROR] Context overflow: prompt_len=%zu exceeds max_seq=%d\n", prompt_ids.size(), cache.max_seq);
+        static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+        int max_prompt_len = std::max(1, cache.max_seq - CONTEXT_SAFETY_MARGIN);
+        if (prompt_ids.empty() || (int)prompt_ids.size() >= max_prompt_len) {
+            fprintf(stderr, "[ERROR] Context overflow: prompt_len=%zu >= max_seq-%d (%d)\n",
+                    prompt_ids.size(), CONTEXT_SAFETY_MARGIN, max_prompt_len);
             return -1;
         }
         int total = (int)prompt_ids.size();
@@ -5202,8 +5209,11 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
-            if (pids.empty() || (int)pids.size() >= eng.cache.max_seq) {
-                printf("ERR context_length_exceeded prompt_len=%zu max_seq=%d\n", pids.size(), eng.cache.max_seq);
+            static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+            int max_prompt_len = std::max(1, eng.cache.max_seq - CONTEXT_SAFETY_MARGIN);
+            if (pids.empty() || (int)pids.size() >= max_prompt_len) {
+                printf("ERR context_length_exceeded prompt_len=%zu max_seq=%d safety_margin=%d\n",
+                       pids.size(), eng.cache.max_seq, CONTEXT_SAFETY_MARGIN);
                 fflush(stdout);
                 continue;
             }
@@ -5327,8 +5337,11 @@ int main(int argc, char** argv) {
     }
 
     auto run_one = [&](const std::vector<int64_t>& pids, int n_gen, double p_ms, const BlackwellLAMQEngine::SamplingParams& sp) {
-        if (pids.empty() || (int)pids.size() >= eng.cache.max_seq) {
-            fprintf(stderr, "[FATAL] Context overflow: prompt_len=%zu >= max_seq=%d\n", pids.size(), eng.cache.max_seq);
+        static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+        int max_prompt_len = std::max(1, eng.cache.max_seq - CONTEXT_SAFETY_MARGIN);
+        if (pids.empty() || (int)pids.size() >= max_prompt_len) {
+            fprintf(stderr, "[FATAL] Context overflow: prompt_len=%zu >= max_seq-%d (%d)\n",
+                    pids.size(), CONTEXT_SAFETY_MARGIN, max_prompt_len);
             std::exit(1);
         }
         std::unordered_map<int, int> token_counts;
