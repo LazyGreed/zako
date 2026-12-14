@@ -1581,6 +1581,9 @@ class LiveZakoEngineRunner(EngineRunner):
         elif ledger_val is not None:
             zako_vram = ledger_val
             self._vram_accounting_source = "engine_ledger"
+        elif self._ledger_vram_samples:
+            zako_vram = self._ledger_vram_samples[-1]
+            self._vram_accounting_source = "engine_ledger"
         elif (not self.contract.unified_memory) and (not self._gpu_vram_na_unified) and whole_used is not None:
             zako_vram = whole_used
             self._vram_accounting_source = "whole_gpu_fallback"

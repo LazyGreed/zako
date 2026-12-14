@@ -1320,6 +1320,12 @@ def _parse_done_kv_extras(parts: List[str], start_idx: int) -> Dict[str, Any]:
         out["cached_tokens"] = cached_val
         if "cache_hit" not in out:
             out["cache_hit"] = cached_val > 0
+    for vkey in ("vram_mib", "ledger_vram_mib"):
+        if vkey in extras:
+            try:
+                out[vkey] = float(extras[vkey])
+            except ValueError:
+                pass
     return out
 
 
