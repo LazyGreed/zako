@@ -22,9 +22,21 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 FAMILY_QWEN4 = "qwen4-35b-a3b"
 FAMILY_SWIFT = "swift-qwen4-35b-a3b"
+FAMILY_GEMMA4 = "gemma4-26b-a4b"
 
 REASONING_EFFORT_STOCK = "high"
 REASONING_EFFORT_SWIFT = "xhigh"
+REASONING_EFFORT_GEMMA4 = "off"
+
+GEMMA4_DEFAULT_SAMPLING: Dict[str, Any] = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
 
 QWEN4_THINKING_SAMPLING: Dict[str, Any] = {
     "temperature": 1.0,
@@ -120,6 +132,81 @@ def _is_swift_name(name: str) -> bool:
     return "swift" in low
 
 
+def _is_gemma4_name(name: str) -> bool:
+    low = name.lower()
+    return "gemma-4" in low or "gemma4" in low
+
+
+def _is_gemma4_assistant_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    low = path.name.lower()
+    if _is_gemma4_name(low) and "assistant" in low:
+        return True
+    cfg = path / "config.json"
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("model_type") == "gemma4_assistant":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _find_gemma4_assistant_drafter(
+    models_dir: Path,
+    model_spec: Optional[ModelSpec] = None,
+) -> Optional[str]:
+    """Locate a Gemma 4 assistant drafter (e.g. models/Gemma-4-26B-A4B-IT-Assistant)."""
+    search_roots: List[Path] = []
+    if model_spec is not None and model_spec.model_dir:
+        search_roots.append(Path(model_spec.model_dir))
+    if models_dir.is_dir():
+        search_roots.append(models_dir)
+
+    candidates: List[Path] = []
+    seen: set[str] = set()
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for child in entries:
+            if _is_gemma4_assistant_dir(child):
+                has_weights = any(
+                    f.is_file() and f.suffix.lower() in {".g4fp4", ".safetensors", ".bin"}
+                    for f in child.iterdir()
+                )
+                if not has_weights:
+                    continue
+                key = str(child.resolve()) if child.exists() else str(child)
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(child)
+            elif child.is_file() and _is_gemma4_name(child.name) and "assistant" in child.name.lower():
+                if child.suffix.lower() in {".g4fp4", ".safetensors", ".bin"}:
+                    key = str(child.resolve()) if child.exists() else str(child)
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(child)
+
+    if not candidates:
+        return None
+
+    def _prio(p: Path) -> Tuple[int, str]:
+        low = p.name.lower()
+        if p.is_dir() and (p / "model.safetensors").is_file():
+            return (0 if "26b" in low else 1, low)
+        if p.is_file() and p.suffix.lower() == ".g4fp4":
+            return (0, low)
+        return (2, low)
+
+    return str(min(candidates, key=_prio))
+
+
 def _is_lamq53_hot_dir(path: Path) -> bool:
     if not path.is_dir():
         return False
@@ -198,21 +285,26 @@ def _find_tokenizer_dir(
         return None
 
     # Preferred fallback directories in models_dir
-    preferred_names = (
-        [
+    if family == FAMILY_GEMMA4:
+        preferred_names = [
+            "Gemma-4-26B-A4B-IT-NVFP4",
+            "Gemma-4-26B-A4B-IT",
+            "Gemma-4-26B-A4B-IT-Assistant",
+        ]
+    elif family == FAMILY_SWIFT:
+        preferred_names = [
             "Swift-Qwen4-35B-A3B",
             "Qwen4-35B-A3B-Cyber-Q4_K_M",
             "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
             "LookAtMyQuant-5.3-13.5GB",
         ]
-        if family == FAMILY_SWIFT
-        else [
+    else:
+        preferred_names = [
             "Qwen4-35B-A3B-Cyber-Q4_K_M",
             "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
             "LookAtMyQuant-5.3-13.5GB",
             "Cyber-Q4_K_M",
         ]
-    )
     for name in preferred_names:
         cand = models_dir / name
         if _has_tokenizer(cand):
@@ -222,6 +314,10 @@ def _find_tokenizer_dir(
 
     for child in sorted(models_dir.iterdir()):
         if not child.is_dir() or _is_dflash_name(child.name):
+            continue
+        if family == FAMILY_GEMMA4 and not _is_gemma4_name(child.name):
+            continue
+        if family != FAMILY_GEMMA4 and _is_gemma4_name(child.name):
             continue
         if _has_tokenizer(child):
             return str(child)
@@ -318,11 +414,19 @@ def resolve_best_drafter(
         return env_dflash.strip()
 
     models_path = Path(models_dir)
+    norm_track = (track or "").strip().lower()
+    is_gemma4 = (
+        norm_track == "gemma4"
+        or (model_spec is not None and model_spec.family == FAMILY_GEMMA4)
+        or (model_spec is not None and _is_gemma4_name(model_spec.model_id))
+    )
+    if is_gemma4:
+        return _find_gemma4_assistant_drafter(models_path, model_spec)
+
     candidates = _collect_local_drafters(models_path, model_spec)
     if not candidates:
         return None
 
-    norm_track = (track or "").strip().lower()
     is_swift = (
         norm_track == "swift"
         or (model_spec is not None and _is_swift_name(model_spec.family))
@@ -505,12 +609,14 @@ def _model_rank_key(spec: ModelSpec, gpu_profile: str) -> Tuple[int, int, str]:
             tier = 2 if is_swift else 3
         elif fmt == "nvfp4":
             tier = 4
+        elif fmt in ("g4fp4", "gemma4_nvfp4", "gemma4_safetensors"):
+            tier = 5 if fmt == "g4fp4" else 6
         elif fmt == "gguf":
-            tier = 5 if is_swift else 6
+            tier = 7 if is_swift else 8
         elif fmt == "iq3_xxs":
-            tier = 7
+            tier = 9
         else:
-            tier = 8
+            tier = 10
     elif prof == "sm_86":
         # Ampere 6GB (RTX 3050): core Q4_K_M / Swift-Q4_K_M first, then Swift GGUF, iq3_xxs, lamq14, nvfp4.
         if fmt == "q4iq_core":
@@ -567,11 +673,27 @@ def discover_models(
         if name.startswith(".") or _is_dflash_name(name):
             continue
 
-        # --- Top-level standalone Swift weight files (.q4iq / .gguf) ---
+        # --- Top-level standalone weight files (.g4fp4 / Swift .q4iq / .gguf) ---
         if entry.is_file():
+            ext = entry.suffix.lower()
+            if ext == ".g4fp4" and "assistant" not in low:
+                base_id = "gemma4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma4-26b-a4b-it"
+                mid = _make_unique_model_id(base_id, used_ids, entry.stem)
+                specs.append(
+                    ModelSpec(
+                        model_id=mid,
+                        family=FAMILY_GEMMA4,
+                        weight_format="g4fp4",
+                        recommended_track="gemma4",
+                        model_dir=str(root),
+                        model_file=str(entry),
+                        tokenizer_dir=_find_tokenizer_dir(None, root, FAMILY_GEMMA4),
+                        recommended_reasoning_effort=REASONING_EFFORT_GEMMA4,
+                    )
+                )
+                continue
             if not _is_swift_name(name):
                 continue
-            ext = entry.suffix.lower()
             if ext == ".q4iq":
                 mid = _make_unique_model_id("swift-qwen4-35b-a3b-q4iq", used_ids, entry.stem)
                 specs.append(
@@ -607,8 +729,46 @@ def discover_models(
         if not entry.is_dir():
             continue
 
-        # Skip LAMQ-5.3 hot-expert overlay (attached to core models, not standalone).
-        if _is_lamq53_hot_dir(entry):
+        # Skip LAMQ-5.3 hot-expert overlay and Gemma 4 assistant drafter (attached, not standalone).
+        if _is_lamq53_hot_dir(entry) or _is_gemma4_assistant_dir(entry):
+            continue
+
+        # --- 0. Gemma 4 directories (.g4fp4 / model.safetensors) ---
+        if _is_gemma4_name(name):
+            g4fp4_files = _find_non_dflash_files(entry, ".g4fp4")
+            st_files = _find_non_dflash_files(entry, ".safetensors")
+            base_id = "gemma4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma4-26b-a4b-it"
+            if g4fp4_files:
+                mid = _make_unique_model_id(base_id, used_ids, name)
+                specs.append(
+                    ModelSpec(
+                        model_id=mid,
+                        family=FAMILY_GEMMA4,
+                        weight_format="g4fp4",
+                        recommended_track="gemma4",
+                        model_dir=str(entry),
+                        model_file=str(g4fp4_files[0]),
+                        tokenizer_dir=_find_tokenizer_dir(entry, root, FAMILY_GEMMA4),
+                        recommended_reasoning_effort=REASONING_EFFORT_GEMMA4,
+                    )
+                )
+            elif st_files:
+                primary_st = entry / "model.safetensors"
+                chosen_st = primary_st if primary_st.is_file() else st_files[0]
+                fmt = "gemma4_nvfp4" if "nvfp4" in low else "gemma4_safetensors"
+                mid = _make_unique_model_id(base_id, used_ids, name)
+                specs.append(
+                    ModelSpec(
+                        model_id=mid,
+                        family=FAMILY_GEMMA4,
+                        weight_format=fmt,
+                        recommended_track="gemma4",
+                        model_dir=str(entry),
+                        model_file=str(chosen_st),
+                        tokenizer_dir=_find_tokenizer_dir(entry, root, FAMILY_GEMMA4),
+                        recommended_reasoning_effort=REASONING_EFFORT_GEMMA4,
+                    )
+                )
             continue
 
         q4iq_files = _find_non_dflash_files(entry, ".q4iq")

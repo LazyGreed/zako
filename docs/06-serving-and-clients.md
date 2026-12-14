@@ -174,3 +174,12 @@ curl -N http://127.0.0.1:8989/v1/chat/completions \
     "stream_options": {"include_usage": true}
   }'
 ```
+
+### Dual-Model Production Router on DGX (`TRACK=dgx-dual`)
+
+A single `serve_zako.py` instance routes `/v1/chat/completions` and `/v1/models` across multiple workers (`MultiModelRouter`) with per-model `pin`, `lazy_load`, `idle_timeout_sec`, single-flight cold-start locking, and `posix_fadvise(POSIX_FADV_DONTNEED)` page-cache eviction on unload:
+
+```bash
+# Pin Gemma-4-26B-A4B-IT-NVFP4 warm for Khmer/English RAG + lazy-load Swift-Q4_K_XL (300s idle unload)
+TRACK=dgx-dual ./scripts/launch.sh
+```

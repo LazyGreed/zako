@@ -48,6 +48,7 @@ make -C engines/zako lamq14 ARCH=sm_120a -j12
 
 # NVIDIA DGX Spark GB10 (Blackwell sm_121a, aarch64)
 make -C engines/zako core ARCH=sm_121a -j8
+make -C engines/zako zako-gemma4 ARCH=sm_121a -j8
 ```
 
 ### 2. Serve

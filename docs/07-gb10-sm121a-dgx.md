@@ -371,3 +371,10 @@ To eliminate the duplicate 248K LM-head pass, `8 MB` FP32 D2H transfer, and sing
 - **Peak unified memory (`alloc_ledger`):** **`27,837.2 / 30,720.0 MiB`** (`26,591.3` VRAM + `1,245.9` pinned, **`-2,035.9 MiB`** vs `Q5_K_M`, **`100.0%` (`10,240/10,240`) VRAM expert residency**).
 - **256K Cold Prefill + NIAH (`256,000` tok, `HYBRID`, `T=0`):** **`3,597.3 tok/s`** (`71.25s` TTFT, `72.92s` wall), decode @ 256K **`76.0 tok/s`** (`2.822×` acc), exact needle retrieval at 62% depth (**PASS**).
 - **32K Continuous Decode (`32,768` tok, `HYBRID`, `T=0`, `--ignore-eos`):** **`129.4 tok/s`** (`253.24s` wall, `4.481×` acc, `0` bad IDs; quartiles `88.2 / 86.9 / 172.1 / 445.0 tok/s`), `128/128 0-DIFF` greedy parity **PASS**.
+
+### Native Gemma 4 (`zako-gemma4`) & Dual-Model RAG Serving
+
+- **Target:** `make -C engines/zako zako-gemma4 ARCH=sm_121a` (isolated in `engines/zako/csrc/gemma4/`, zero changes to `zako-core` / `zako-lamq14`).
+- **Packed Artifacts:** `gemma4_26b_a4b.g4fp4` (`14.68 GiB`, `1,402` tensors, `1.70s` load) + `gemma4_assistant.g4as` (`800.54 MiB`, `48` tensors).
+- **Live Smoke (`--kv fp8`, `max_seq=8192`, `T=0`):** `98.52 tok/s` prefill, `31.81 tok/s` baseline decode, coherent bilingual English + Khmer output (`The capital of Cambodia is Phnom Penh. / រាជធានីនៃប្រទេសកម្ពុជាគឺ ភ្នំពេញ។`).
+- **Production Dual-Model Launch:** `TRACK=dgx-dual ./scripts/launch.sh` (`zako-gemma4` pinned warm + `zako-core` lazy-loaded with `idle_timeout_sec=300` and `posix_fadvise(DONTNEED)` eviction).

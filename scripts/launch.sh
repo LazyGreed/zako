@@ -4,7 +4,8 @@
 #   TRACK=lamq13 ./scripts/launch.sh          # LookAtMyQuant-5.3-13.5GB (rtr3/rtr4, sm_86 & sm_120a)
 #   TRACK=cyber  ./scripts/launch.sh          # Cyber Q4_K_M + DFlash2 (sm_86 & sm_120a)
 #   TRACK=lamq14 ./scripts/launch.sh          # LookAtMyQuant-14.7GB 262K (sm_120a Blackwell)
-#   TRACK=gb10   ./scripts/launch.sh          # DGX Spark GB10 Swift-Qwen4-35B-A3B Q4_K_XL 262K (sm_121a)
+#   TRACK=gb10     ./scripts/launch.sh        # DGX Spark GB10 Swift-Qwen4-35B-A3B Q4_K_XL 262K (sm_121a)
+#   TRACK=dgx-dual ./scripts/launch.sh        # DGX Spark GB10 dual-model router (Gemma 4 pinned + Qwen4 lazy)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,6 +28,128 @@ if [[ -z "${ZAKO_PROFILE:-}" ]]; then
   else
     export ZAKO_PROFILE="rtx3050"
   fi
+fi
+
+if [[ "$TRACK" == "dgx-dual" ]]; then
+  export ZAKO_PROFILE="${ZAKO_PROFILE:-gb10}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+
+  # Model 1: Gemma 4 26B-A4B-IT (pinned warm by default for low-latency RAG)
+  GEMMA4_MODEL_DIR="${GEMMA4_MODEL_DIR:-$ROOT/models/Gemma-4-26B-A4B-IT-NVFP4}"
+  if [[ -z "${GEMMA4_MODEL:-}" ]]; then
+    GEMMA4_PACKED="$(find "$GEMMA4_MODEL_DIR" -maxdepth 1 -type f -name '*.g4fp4' 2>/dev/null | head -n1 || true)"
+    if [[ -n "$GEMMA4_PACKED" ]]; then
+      GEMMA4_MODEL="$GEMMA4_PACKED"
+    else
+      GEMMA4_MODEL="$GEMMA4_MODEL_DIR/model.safetensors"
+    fi
+  fi
+  GEMMA4_DFLASH="${GEMMA4_DFLASH:-$ROOT/models/Gemma-4-26B-A4B-IT-Assistant}"
+  GEMMA4_BIN="${GEMMA4_BIN:-$ROOT/engines/zako/zako-gemma4}"
+  GEMMA4_MODEL_ID="${GEMMA4_MODEL_ID:-gemma-4-26b-a4b-it}"
+  GEMMA4_PIN="${GEMMA4_PIN:-1}"
+  GEMMA4_LAZY_LOAD="${GEMMA4_LAZY_LOAD:-0}"
+  GEMMA4_IDLE_TIMEOUT="${GEMMA4_IDLE_TIMEOUT:-0}"
+  GEMMA4_MAX_SEQ="${GEMMA4_MAX_SEQ:-131072}"
+  GEMMA4_KV="${GEMMA4_KV:-$KV_MODE}"
+  GEMMA4_REASONING_EFFORT="${GEMMA4_REASONING_EFFORT:-off}"
+
+  # Model 2: Swift-Qwen4-35B-A3B Q4_K_XL (lazy-loaded with idle timeout by default)
+  GB10_MODEL_DIR="${GB10_MODEL_DIR:-$ROOT/models/Swift-Qwen4-35B-A3B-Q4_K_XL}"
+  GB10_Q4IQ="${GB10_Q4IQ:-$GB10_MODEL_DIR/swift_q4kxl.q4iq}"
+  GB10_PLE="${GB10_PLE:-$GB10_MODEL_DIR/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf}"
+  GB10_DFLASH="${GB10_DFLASH:-$ROOT/models/DFlash2/dflash2_q4.q4iq}"
+  QWEN4_BIN="${QWEN4_BIN:-$ROOT/engines/zako/zako-core}"
+  QWEN4_MODEL_ID="${QWEN4_MODEL_ID:-swift-qwen4-35b-a3b-q4_k_xl}"
+  QWEN4_PIN="${QWEN4_PIN:-0}"
+  QWEN4_LAZY_LOAD="${QWEN4_LAZY_LOAD:-1}"
+  QWEN4_IDLE_TIMEOUT="${QWEN4_IDLE_TIMEOUT:-300}"
+  MAX_SEQ_GB10="${MAX_SEQ_GB10:-262144}"
+  REASONING_EFFORT_GB10="${REASONING_EFFORT_GB10:-xhigh}"
+
+  DGX_DUAL_DEFAULT_MODEL="${DGX_DUAL_DEFAULT_MODEL:-$GEMMA4_MODEL_ID}"
+
+  POOL_JSON="$(
+    GEMMA4_MODEL_DIR="$GEMMA4_MODEL_DIR" \
+    GEMMA4_MODEL="$GEMMA4_MODEL" \
+    GEMMA4_DFLASH="$GEMMA4_DFLASH" \
+    GEMMA4_BIN="$GEMMA4_BIN" \
+    GEMMA4_MODEL_ID="$GEMMA4_MODEL_ID" \
+    GEMMA4_PIN="$GEMMA4_PIN" \
+    GEMMA4_LAZY_LOAD="$GEMMA4_LAZY_LOAD" \
+    GEMMA4_IDLE_TIMEOUT="$GEMMA4_IDLE_TIMEOUT" \
+    GEMMA4_MAX_SEQ="$GEMMA4_MAX_SEQ" \
+    GEMMA4_KV="$GEMMA4_KV" \
+    GEMMA4_REASONING_EFFORT="$GEMMA4_REASONING_EFFORT" \
+    GB10_MODEL_DIR="$GB10_MODEL_DIR" \
+    GB10_Q4IQ="$GB10_Q4IQ" \
+    GB10_PLE="$GB10_PLE" \
+    GB10_DFLASH="$GB10_DFLASH" \
+    QWEN4_BIN="$QWEN4_BIN" \
+    QWEN4_MODEL_ID="$QWEN4_MODEL_ID" \
+    QWEN4_PIN="$QWEN4_PIN" \
+    QWEN4_LAZY_LOAD="$QWEN4_LAZY_LOAD" \
+    QWEN4_IDLE_TIMEOUT="$QWEN4_IDLE_TIMEOUT" \
+    MAX_SEQ_GB10="$MAX_SEQ_GB10" \
+    KV_MODE="$KV_MODE" \
+    MODE="$MODE" \
+    SAMPLING_PRESET="$SAMPLING_PRESET" \
+    REASONING_EFFORT_GB10="$REASONING_EFFORT_GB10" \
+    python3 -c '
+import json, os
+def _b(k): return os.environ.get(k, "0").strip().lower() in ("1", "true", "yes", "on")
+gemma_dflash = os.environ["GEMMA4_DFLASH"]
+qwen_dflash = os.environ["GB10_DFLASH"]
+pool = [
+    {
+        "model_id": os.environ["GEMMA4_MODEL_ID"],
+        "aliases": ["Gemma-4-26B-A4B-IT", "gemma4-26b-a4b-it-nvfp4", "gemma4"],
+        "engine": os.environ["GEMMA4_BIN"],
+        "model": os.environ["GEMMA4_MODEL"],
+        "dflash": gemma_dflash if os.path.exists(gemma_dflash) else None,
+        "tokenizer": os.environ["GEMMA4_MODEL_DIR"],
+        "track": "gemma4",
+        "family": "gemma4-26b-a4b",
+        "weight_format": "g4fp4" if os.environ["GEMMA4_MODEL"].endswith(".g4fp4") else "gemma4_nvfp4",
+        "kv": os.environ["GEMMA4_KV"],
+        "max_seq": int(os.environ["GEMMA4_MAX_SEQ"]),
+        "mode": os.environ["MODE"],
+        "sampling_preset": "gemma4",
+        "reasoning_effort": os.environ["GEMMA4_REASONING_EFFORT"],
+        "pin": _b("GEMMA4_PIN"),
+        "lazy_load": _b("GEMMA4_LAZY_LOAD"),
+        "idle_timeout_sec": float(os.environ["GEMMA4_IDLE_TIMEOUT"]),
+    },
+    {
+        "model_id": os.environ["QWEN4_MODEL_ID"],
+        "aliases": ["Swift-Qwen4-35B-A3B-Q4_K_XL", "swift-qwen4-35b-a3b-q4iq", "qwen4-35b-a3b", "qwen4"],
+        "engine": os.environ["QWEN4_BIN"],
+        "model": os.environ["GB10_Q4IQ"],
+        "ple_gguf": os.environ["GB10_PLE"],
+        "dflash": qwen_dflash if os.path.exists(qwen_dflash) else None,
+        "tokenizer": os.environ["GB10_MODEL_DIR"],
+        "track": "core",
+        "family": "swift-qwen4-35b-a3b",
+        "weight_format": "q4iq_core",
+        "kv": os.environ["KV_MODE"],
+        "max_seq": int(os.environ["MAX_SEQ_GB10"]),
+        "mode": os.environ["MODE"],
+        "sampling_preset": os.environ["SAMPLING_PRESET"],
+        "reasoning_effort": os.environ["REASONING_EFFORT_GB10"],
+        "pin": _b("QWEN4_PIN"),
+        "lazy_load": _b("QWEN4_LAZY_LOAD"),
+        "idle_timeout_sec": float(os.environ["QWEN4_IDLE_TIMEOUT"]),
+    },
+]
+print(json.dumps(pool))
+'
+  )"
+
+  exec python3 "$ROOT/engines/zako/tools/serve_zako.py" \
+    --pool-config "$POOL_JSON" \
+    --default-model "$DGX_DUAL_DEFAULT_MODEL" \
+    --host "$HOST" --port "$PORT" \
+    "$@"
 fi
 
 if [[ "$TRACK" == "gb10" ]]; then

@@ -50,6 +50,10 @@ LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
                csrc/lamq14_sm120/safetensors_mmap.hpp \
                csrc/lamq14_sm120/json_lite.hpp
 
+GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu \
+               csrc/gemma4/gemma4_format.hpp \
+               csrc/gemma4/gemma4_kernels.cuh
+
 # Build zako-lamq14 automatically on Blackwell (sm_120*, sm_121*)
 TARGETS := zako zako-core
 ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
@@ -71,6 +75,9 @@ zako-core: $(CORE_DEPS)
 
 zako-lamq14: $(LAMQ14_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
+
+zako-gemma4: $(GEMMA4_DEPS)
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lpthread
 
 core: zako zako-core
 lamq14: zako zako-lamq14

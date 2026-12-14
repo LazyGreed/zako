@@ -88,3 +88,8 @@ python3 engines/zako/tools/model_registry.py --models-dir models
 `zako` source code is licensed under GPL-3.0 ([`LICENSE`](../LICENSE)) with a GPLv3 Section 7 linking exception for NVIDIA CUDA and cuBLAS ([`LICENSE-CUDA-EXCEPTION`](../LICENSE-CUDA-EXCEPTION)); see [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for preserved upstream kernel/table notices.
 
 Model weights, tokenizers, quantized packs (`.q4iq`, GGUF, LAMQ safetensors), and DFlash2 drafter checkpoints are separate artifacts that retain their respective upstream licenses (e.g., Apache-2.0 for Qwen4-35B-A3B and `ukisai/Swift-Qwen4-35B-A3B`) and are not covered by `zako`'s GPL-3.0 code license.
+
+## `Gemma-4-26B-A4B-IT-NVFP4` (`.g4fp4`, Native `zako-gemma4`)
+
+- **Packer:** [`engines/zako/tools/pack_gemma4.py`](../engines/zako/tools/pack_gemma4.py) packs `models/Gemma-4-26B-A4B-IT-NVFP4/model.safetensors` → `gemma4_26b_a4b.g4fp4` (`14.68 GiB` / `1,402` tensors; strips 356 vision tensors, coalesces 128 experts/layer) and `Gemma-4-26B-A4B-IT-Assistant` → `gemma4_assistant.g4as` (`800.54 MiB` / `48` BF16 tensors).
+- **Engine:** `engines/zako/zako-gemma4` (`engines/zako/csrc/gemma4/`): `BF16` tied embeddings, `F8_E4M3` attention + calibrated `k_scale`/`v_scale` FP8 KV cache (25 sliding `W=1024` + 5 global `K==V` proportional RoPE `0.25`), `NVFP4` (`E2M1` + `F8_E4M3` blk-16) top-8 of 128 MoE + shared GeGLU MLP, and `30.0` logit softcap.

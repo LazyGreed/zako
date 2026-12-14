@@ -33,7 +33,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 
 STOP_TOKEN_IM_END = 248046      # <|im_end|>
@@ -145,6 +145,55 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
     """Build a ModelSpec from a direct file or directory path."""
     name = path.name
     low = name.lower()
+    is_gemma4 = _model_registry._is_gemma4_name(name) or _model_registry._is_gemma4_name(path.parent.name)
+    if is_gemma4:
+        family = _model_registry.FAMILY_GEMMA4
+        effort = _model_registry.REASONING_EFFORT_GEMMA4
+        if path.is_dir():
+            g4fp4_files = _model_registry._find_non_dflash_files(path, ".g4fp4")
+            st_files = _model_registry._find_non_dflash_files(path, ".safetensors")
+            base_id = "gemma4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma4-26b-a4b-it"
+            if g4fp4_files:
+                return _model_registry.ModelSpec(
+                    model_id=base_id,
+                    family=family,
+                    weight_format="g4fp4",
+                    recommended_track="gemma4",
+                    model_dir=str(path),
+                    model_file=str(g4fp4_files[0]),
+                    tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
+                    recommended_reasoning_effort=effort,
+                )
+            if st_files:
+                primary_st = path / "model.safetensors"
+                chosen_st = primary_st if primary_st.is_file() else st_files[0]
+                return _model_registry.ModelSpec(
+                    model_id=base_id,
+                    family=family,
+                    weight_format="gemma4_nvfp4" if "nvfp4" in low else "gemma4_safetensors",
+                    recommended_track="gemma4",
+                    model_dir=str(path),
+                    model_file=str(chosen_st),
+                    tokenizer_dir=_model_registry._find_tokenizer_dir(path, models_dir, family),
+                    recommended_reasoning_effort=effort,
+                )
+            return None
+        ext = path.suffix.lower()
+        if ext in {".g4fp4", ".safetensors"}:
+            parent_low = path.parent.name.lower()
+            base_id = "gemma4-26b-a4b-it-nvfp4" if ("nvfp4" in low or "nvfp4" in parent_low) else "gemma4-26b-a4b-it"
+            fmt = "g4fp4" if ext == ".g4fp4" else ("gemma4_nvfp4" if ("nvfp4" in low or "nvfp4" in parent_low) else "gemma4_safetensors")
+            return _model_registry.ModelSpec(
+                model_id=base_id,
+                family=family,
+                weight_format=fmt,
+                recommended_track="gemma4",
+                model_dir=str(path.parent),
+                model_file=str(path),
+                tokenizer_dir=_model_registry._find_tokenizer_dir(path.parent, models_dir, family),
+                recommended_reasoning_effort=effort,
+            )
+
     is_swift = _model_registry._is_swift_name(name) or _model_registry._is_swift_name(path.parent.name)
     family = _model_registry.FAMILY_SWIFT if is_swift else _model_registry.FAMILY_QWEN4
     effort = (
@@ -308,7 +357,7 @@ def resolve_model_selection(
             raw_path.exists()
             or "/" in explicit_model
             or "\\" in explicit_model
-            or raw_path.suffix.lower() in {".q4iq", ".gguf", ".q4b"}
+            or raw_path.suffix.lower() in {".q4iq", ".gguf", ".q4b", ".g4fp4", ".safetensors"}
         )
         if looks_like_path:
             if raw_path.is_dir() and _model_registry._is_lamq53_hot_dir(raw_path):
@@ -392,6 +441,8 @@ def resolve_model_selection(
                     cands = [s for s in discovered if s.weight_format == "iq3_xxs"]
                 elif q_norm in {"nvfp4"}:
                     cands = [s for s in discovered if s.weight_format == "nvfp4"]
+                elif "gemma4" in q_norm or "gemma-4" in q_norm:
+                    cands = [s for s in discovered if s.family == _model_registry.FAMILY_GEMMA4]
                 elif "swift" in q:
                     swift_all = [s for s in discovered if s.family == _model_registry.FAMILY_SWIFT]
                     if "lamq14" in q:
@@ -445,6 +496,9 @@ def resolve_model_selection(
             spec = _model_registry.select_default_model(cands, prof) if cands else None
         elif track == "iq3_xxs":
             cands = [s for s in discovered if s.weight_format == "iq3_xxs"]
+            spec = _model_registry.select_default_model(cands, prof) if cands else None
+        elif track == "gemma4":
+            cands = [s for s in discovered if s.family == _model_registry.FAMILY_GEMMA4 or s.recommended_track == "gemma4"]
             spec = _model_registry.select_default_model(cands, prof) if cands else None
 
     # Determine resolved track
@@ -511,6 +565,7 @@ def build_default_engine_cmd(
     is_gb10_profile = (gpu_profile == "gb10" or track == "gb10")
     lamq14_bin = _exe(repo_root / "zako-lamq14")
     gb10_bin = _exe(repo_root / "zako-gb10") if _exe(repo_root / "zako-gb10").exists() else lamq14_bin
+    gemma4_bin = _exe(repo_root / "zako-gemma4")
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
     iq_bin = _exe(repo_root / "zako-core") if _exe(repo_root / "zako-core").exists() else _exe(repo_root / "qwen4_fast_iq")
 
@@ -559,6 +614,36 @@ def build_default_engine_cmd(
             effective_track = "nvfp4"
         else:
             effective_track = "core"
+
+    if effective_track == "gemma4":
+        binary = gemma4_bin
+        if not binary.exists():
+            raise FileNotFoundError(
+                f"Gemma 4 engine binary not found: {binary}. Build `zako-gemma4` first."
+            )
+        seq = max_seq or 131072
+        kv = kv_mode if (kv_mode and kv_mode != "auto") else "int8"
+        model_target = (
+            resolved_spec.model_file
+            if (resolved_spec and resolved_spec.model_file)
+            else (
+                resolved_spec.model_dir
+                if (resolved_spec and resolved_spec.model_dir)
+                else str(models_dir / "Gemma-4-26B-A4B-IT-NVFP4" / "model.safetensors")
+            )
+        )
+        df = explicit_or_env_df or resolved_dflash
+        cmd = [str(binary), "--model", model_target]
+        if df:
+            cmd.extend(["--dflash", df])
+        cmd.extend(["--max-seq", str(seq), "--kv", kv])
+        if max_slots and max_slots > 1:
+            cmd.extend(["--serve-batch", "--max-slots", str(max_slots)])
+        else:
+            cmd.append("--serve-stdin")
+        model_label = f"{resolved_spec.model_id}, " if resolved_spec else ""
+        desc = f"gemma4 ({model_label}kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+        return cmd, desc
 
     if effective_track in ("lamq14", "gb10"):
         binary = gb10_bin if effective_track == "gb10" else lamq14_bin
@@ -1908,6 +1993,7 @@ class EngineWorker:
 
 QWEN4_THINKING_SAMPLING: Dict[str, Any] = dict(_model_registry.QWEN4_THINKING_SAMPLING)
 QWEN4_NON_THINKING_SAMPLING: Dict[str, Any] = dict(_model_registry.QWEN4_NON_THINKING_SAMPLING)
+GEMMA4_DEFAULT_SAMPLING: Dict[str, Any] = dict(_model_registry.GEMMA4_DEFAULT_SAMPLING)
 GREEDY_SAMPLING: Dict[str, Any] = dict(_model_registry.GREEDY_SAMPLING)
 EFFORT_ALIASES: Dict[str, str] = {
     "off": "off",
@@ -1995,6 +2081,97 @@ def _extract_max_seq_from_cmd(cmd: List[str]) -> Optional[int]:
     return None
 
 
+_WEIGHT_CMD_FLAGS = frozenset({
+    "--model",
+    "--model-dir",
+    "--ple-gguf",
+    "--dflash",
+    "--assistant",
+    "--lamq-experts",
+    "--lamq-meta",
+    "--expert-profile",
+})
+_WEIGHT_FILE_SUFFIXES = frozenset({
+    ".q4iq",
+    ".gguf",
+    ".q4b",
+    ".g4fp4",
+    ".safetensors",
+    ".bin",
+})
+
+
+def _extract_weight_paths_from_cmd(cmd: Sequence[str]) -> List[str]:
+    """Extract weight/drafter file or directory paths referenced by an engine command."""
+    paths: List[str] = []
+    seen: set[str] = set()
+    items = list(cmd or ())
+    for idx, tok in enumerate(items):
+        if tok in _WEIGHT_CMD_FLAGS and idx + 1 < len(items):
+            val = items[idx + 1]
+            if val and val not in seen:
+                seen.add(val)
+                paths.append(val)
+    return paths
+
+
+def evict_page_cache(paths: Iterable[Union[str, Path]]) -> int:
+    """Drop OS page cache for weight files via posix_fadvise(POSIX_FADV_DONTNEED).
+
+    Safe no-op on platforms without os.posix_fadvise or for missing/unreadable paths.
+    Returns the number of files advised.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return 0
+
+    targets: List[Path] = []
+    seen: set[str] = set()
+
+    def _add_file(p: Path) -> None:
+        try:
+            if not p.is_file():
+                return
+            key = str(p.resolve())
+        except OSError:
+            return
+        if key not in seen:
+            seen.add(key)
+            targets.append(p)
+
+    for raw in paths or ():
+        if not raw:
+            continue
+        p = Path(raw)
+        try:
+            if p.is_file():
+                _add_file(p)
+            elif p.is_dir():
+                for child in sorted(p.iterdir()):
+                    if child.is_file() and child.suffix.lower() in _WEIGHT_FILE_SUFFIXES:
+                        _add_file(child)
+        except OSError:
+            continue
+
+    advised = 0
+    for target in targets:
+        fd: Optional[int] = None
+        try:
+            fd = os.open(str(target), os.O_RDONLY)
+            fadvise(fd, 0, 0, dontneed)
+            advised += 1
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return advised
+
+
 class ServerContext:
     def __init__(
         self,
@@ -2015,6 +2192,8 @@ class ServerContext:
         resolved_weight_format: Optional[str] = None,
         idle_timeout_sec: float = 0.0,
         lazy_load: bool = False,
+        pin: bool = False,
+        evict_paths: Optional[List[str]] = None,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -2038,8 +2217,15 @@ class ServerContext:
         )
         self.max_seq = int(max_seq) if max_seq is not None and int(max_seq) > 0 else None
         self.context_safety_margin = max(0, int(context_safety_margin))
+        self.pin = bool(pin)
         self.idle_timeout_sec = max(0.0, float(idle_timeout_sec or 0.0))
-        self.lazy_load = bool(lazy_load)
+        self.lazy_load = False if self.pin else bool(lazy_load)
+        self.evict_paths: List[str] = (
+            list(evict_paths)
+            if evict_paths is not None
+            else _extract_weight_paths_from_cmd(getattr(worker, "cmd", ()))
+        )
+        self.page_cache_evictions: int = 0
 
         # Lock ordering invariant: whenever both locks are needed, ALWAYS acquire
         # _lifecycle_lock before _req_lock (never _req_lock -> _lifecycle_lock).
@@ -2077,23 +2263,35 @@ class ServerContext:
             enabled=_pc_enabled,
         )
 
-        # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
+        # Resolve special token IDs dynamically from tokenizer (Qwen4 or Gemma 4)
         def tok_id(tok_str: str, fallback: int) -> int:
             v = tokenizer.convert_tokens_to_ids(tok_str)
             return int(v) if isinstance(v, int) and v >= 0 else fallback
 
-        self.id_im_end = tok_id("<|im_end|>", STOP_TOKEN_IM_END)
-        self.id_eos = tok_id("<|endoftext|>", STOP_TOKEN_EOS)
-        self.id_think_start = tok_id("<think>", TOK_THINK_START)
-        self.id_think_end = tok_id("</think>", TOK_THINK_END)
-        self.id_tc_start = tok_id("<tool_call>", TOK_TOOL_CALL_START)
-        self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
+        self._is_gemma4 = (
+            resolved_family == _model_registry.FAMILY_GEMMA4
+            or (tok_id("<turn|>", -1) >= 0 and tok_id("<|im_end|>", -1) < 0)
+        )
+        if self._is_gemma4:
+            self.id_im_end = tok_id("<turn|>", 106)
+            self.id_eos = tok_id("<eos>", 1)
+            self.id_think_start = tok_id("<|channel>", 100)
+            self.id_think_end = tok_id("<channel|>", 101)
+            self.id_tc_start = tok_id("<|tool_call>", 48)
+            self.id_tc_end = tok_id("<tool_call|>", 49)
+        else:
+            self.id_im_end = tok_id("<|im_end|>", STOP_TOKEN_IM_END)
+            self.id_eos = tok_id("<|endoftext|>", STOP_TOKEN_EOS)
+            self.id_think_start = tok_id("<think>", TOK_THINK_START)
+            self.id_think_end = tok_id("</think>", TOK_THINK_END)
+            self.id_tc_start = tok_id("<tool_call>", TOK_TOOL_CALL_START)
+            self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
         self.stop_ids = sorted({self.id_im_end, self.id_eos})
 
-        if self.idle_timeout_sec > 0.0:
+        if self.idle_timeout_sec > 0.0 and not self.pin:
             self._watchdog_thread = threading.Thread(
                 target=self._idle_watchdog_loop,
-                name="zako-idle-watchdog",
+                name=f"zako-idle-watchdog-{self.model_id}",
                 daemon=True,
             )
             self._watchdog_thread.start()
@@ -2133,9 +2331,11 @@ class ServerContext:
             self.last_activity_monotonic = time.monotonic()
             self._lifecycle_cond.notify_all()
 
-    def unload_engine(self, reason: str = "manual") -> Tuple[bool, str]:
+    def unload_engine(self, reason: str = "manual", force: bool = False) -> Tuple[bool, str]:
         """Cleanly unload engine subprocess if idle. Returns (ok, status_or_reason)."""
         with self._lifecycle_cond:
+            if self.pin and not force and reason != "shutdown":
+                return False, f"Model '{self.model_id}' is pinned warm"
             if self.engine_state == "loading":
                 return False, "Engine is currently loading"
             if self._unloading:
@@ -2150,15 +2350,19 @@ class ServerContext:
                 return True, "already_unloaded"
             self._unloading = True
 
+        evicted = 0
         try:
-            print(f"[serve] Unloading engine (reason={reason})...", flush=True)
+            print(f"[serve] Unloading engine '{self.model_id}' (reason={reason})...", flush=True)
             self.worker.stop()
             self.prefix_cache.invalidate()
+            if self.evict_paths:
+                evicted = evict_page_cache(self.evict_paths)
         finally:
             with self._lifecycle_cond:
                 self._unloading = False
                 self.engine_state = "unloaded"
                 self.unload_count += 1
+                self.page_cache_evictions += evicted
                 self._intentionally_unloaded = True
                 self._lifecycle_cond.notify_all()
         return True, "unloaded"
@@ -2168,7 +2372,7 @@ class ServerContext:
         while not self._watchdog_stop_ev.wait(timeout=poll_interval):
             should_unload = False
             with self._lifecycle_cond:
-                if self._shutting_down:
+                if self._shutting_down or self.pin:
                     return
                 if self.engine_state == "loaded" and not self._unloading:
                     with self._req_lock:
@@ -2179,18 +2383,22 @@ class ServerContext:
                             self._unloading = True
                             should_unload = True
             if should_unload:
+                evicted = 0
                 try:
                     print(
-                        f"[serve] Idle timeout ({self.idle_timeout_sec:.2f}s) reached; unloading engine...",
+                        f"[serve] Idle timeout ({self.idle_timeout_sec:.2f}s) reached for '{self.model_id}'; unloading engine...",
                         flush=True,
                     )
                     self.worker.stop()
                     self.prefix_cache.invalidate()
+                    if self.evict_paths:
+                        evicted = evict_page_cache(self.evict_paths)
                 finally:
                     with self._lifecycle_cond:
                         self._unloading = False
                         self.engine_state = "unloaded"
                         self.unload_count += 1
+                        self.page_cache_evictions += evicted
                         self._intentionally_unloaded = True
                         self._lifecycle_cond.notify_all()
 
@@ -2287,11 +2495,13 @@ class ServerContext:
         return {
             "engine_state": effective_state,
             "engine_loaded": effective_state == "loaded" and bool(worker_ready),
+            "pin": self.pin,
             "idle_timeout_sec": self.idle_timeout_sec,
             "lazy_load": self.lazy_load,
             "idle_seconds": idle_seconds,
             "load_count": load_count,
             "unload_count": unload_count,
+            "page_cache_evictions": self.page_cache_evictions,
             "active_requests": qstats["active_requests"],
             "_worker_ready": bool(worker_ready),
             "_intentionally_unloaded": intentionally_unloaded,
@@ -2336,11 +2546,13 @@ class ServerContext:
             "ready": ready,
             "engine_loaded": engine_loaded,
             "engine_state": engine_state,
+            "pin": self.pin,
             "idle_timeout_sec": self.idle_timeout_sec,
             "lazy_load": self.lazy_load,
             "idle_seconds": lc["idle_seconds"],
             "load_count": lc["load_count"],
             "unload_count": lc["unload_count"],
+            "page_cache_evictions": lc["page_cache_evictions"],
             "model": self.model_id,
             "backend": self.backend_desc,
             "backend_status": backend_status,
@@ -2394,6 +2606,8 @@ class ServerContext:
     def resolve_sampling(self, body: Dict[str, Any], is_thinking: bool = True) -> Dict[str, Any]:
         if self.sampling_preset == "qwen4":
             base = dict(QWEN4_THINKING_SAMPLING if is_thinking else QWEN4_NON_THINKING_SAMPLING)
+        elif self.sampling_preset == "gemma4":
+            base = dict(GEMMA4_DEFAULT_SAMPLING)
         else:
             base = dict(GREEDY_SAMPLING)
         base.update(self.default_sampling)
@@ -2496,7 +2710,16 @@ class ServerContext:
         if isinstance(preserve_thinking, bool):
             kwargs["preserve_thinking"] = preserve_thinking
 
-        if enable_thinking is False or effort == "off":
+        if self._is_gemma4:
+            if enable_thinking is not None:
+                kwargs["enable_thinking"] = bool(enable_thinking)
+            elif effort is not None:
+                kwargs["enable_thinking"] = effort != "off"
+            else:
+                kwargs["enable_thinking"] = self.default_reasoning_effort != "off"
+            # Gemma 4 emits <|channel>thought\n...<channel|> inside generated output.
+            starts_in_think = False
+        elif enable_thinking is False or effort == "off":
             kwargs["enable_thinking"] = False
             starts_in_think = False
         elif effort in ("xhigh", "high", "low"):
@@ -2524,6 +2747,293 @@ class ServerContext:
         else:
             ids = list(encoded)
         return [int(x) for x in ids], starts_in_think
+
+
+def _normalize_model_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+
+
+class MultiModelRouter:
+    """Multi-worker pool router dispatching OpenAI requests to per-model ServerContext instances."""
+
+    def __init__(
+        self,
+        contexts: Sequence[ServerContext],
+        default_model_id: Optional[str] = None,
+    ) -> None:
+        if not contexts:
+            raise ValueError("MultiModelRouter requires at least one ServerContext")
+        self.contexts: "OrderedDict[str, ServerContext]" = OrderedDict()
+        self._alias_map: Dict[str, ServerContext] = {}
+        for c in contexts:
+            if c.model_id in self.contexts:
+                raise ValueError(f"Duplicate model_id in pool: '{c.model_id}'")
+            self.contexts[c.model_id] = c
+            self._register_aliases(c)
+
+        if default_model_id:
+            self.default_model_id = self.resolve(default_model_id).model_id
+        else:
+            self.default_model_id = next(iter(self.contexts.keys()))
+        self._shutting_down = False
+
+    def _register_aliases(self, c: ServerContext) -> None:
+        keys = [c.model_id] + list(c.model_aliases or [])
+        for raw in keys:
+            if not raw:
+                continue
+            low = raw.strip().lower()
+            norm = _normalize_model_key(raw)
+            if low and low not in self._alias_map:
+                self._alias_map[low] = c
+            if norm and norm not in self._alias_map:
+                self._alias_map[norm] = c
+
+    @property
+    def default_context(self) -> ServerContext:
+        return self.contexts[self.default_model_id]
+
+    @property
+    def model_id(self) -> str:
+        return self.default_model_id
+
+    def resolve(self, model_name: Optional[str] = None) -> ServerContext:
+        if not model_name or not str(model_name).strip():
+            return self.contexts[self.default_model_id]
+        raw = str(model_name).strip()
+        if raw in self.contexts:
+            return self.contexts[raw]
+        low = raw.lower()
+        if low in self._alias_map:
+            return self._alias_map[low]
+        norm = _normalize_model_key(raw)
+        if norm in self._alias_map:
+            return self._alias_map[norm]
+        avail = ", ".join(self.contexts.keys())
+        raise KeyError(f"Unknown model '{raw}'. Available models: {avail}")
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        now = int(time.time())
+        entries: List[Dict[str, Any]] = []
+        for c in self.contexts.values():
+            lc = c.lifecycle_snapshot()
+            entry: Dict[str, Any] = {
+                "id": c.model_id,
+                "object": "model",
+                "created": now,
+                "owned_by": "zako",
+                "pin": c.pin,
+                "lazy_load": c.lazy_load,
+                "idle_timeout_sec": c.idle_timeout_sec,
+                "engine_state": lc["engine_state"],
+                "engine_loaded": lc["engine_loaded"],
+            }
+            if c.model_aliases:
+                entry["aliases"] = list(c.model_aliases)
+            if c.resolved_track:
+                entry["track"] = c.resolved_track
+            if c.resolved_family:
+                entry["family"] = c.resolved_family
+            if c.resolved_weight_format:
+                entry["weight_format"] = c.resolved_weight_format
+            entries.append(entry)
+        return entries
+
+    def health_snapshot(self) -> Tuple[int, Dict[str, Any]]:
+        per_model: Dict[str, Dict[str, Any]] = {}
+        all_ready = not self._shutting_down
+        total_active = 0
+        total_queued = 0
+        total_requests = 0
+        total_cancelled = 0
+        for mid, c in self.contexts.items():
+            code, snap = c.health_snapshot()
+            per_model[mid] = snap
+            if code != 200:
+                all_ready = False
+            total_active += int(snap.get("active_requests", 0))
+            total_queued += int(snap.get("queued_requests", 0))
+            total_requests += int(snap.get("requests_total", 0))
+            total_cancelled += int(snap.get("requests_cancelled", 0))
+
+        payload: Dict[str, Any] = {
+            "status": "ok" if all_ready else "unavailable",
+            "ready": all_ready,
+            "mode": "multi-model",
+            "model": self.default_model_id,
+            "default_model": self.default_model_id,
+            "models": per_model,
+            "active_requests": total_active,
+            "queued_requests": total_queued,
+            "requests_active": total_active,
+            "queue_depth": total_queued,
+            "requests_total": total_requests,
+            "requests_cancelled": total_cancelled,
+            "rss_mib": _current_rss_mib(),
+        }
+        return (200 if all_ready else 503), payload
+
+    def begin_shutdown(self) -> None:
+        self._shutting_down = True
+        for c in self.contexts.values():
+            c.begin_shutdown()
+
+    def stop_all(self, evict: bool = False) -> None:
+        for c in self.contexts.values():
+            c.worker.stop()
+            if evict and c.evict_paths:
+                evict_page_cache(c.evict_paths)
+
+
+def build_pool_from_config(
+    pool_entries: Sequence[Dict[str, Any]],
+    *,
+    repo_root: Path,
+    models_dir: Path,
+    default_model_id: Optional[str] = None,
+    default_max_queue: int = 16,
+    default_max_tokens: int = DEFAULT_MAX_TOKENS,
+    default_gpu_profile: Optional[str] = None,
+) -> MultiModelRouter:
+    """Build a MultiModelRouter from a list of per-model configuration dicts."""
+    contexts: List[ServerContext] = []
+    for idx, cfg in enumerate(pool_entries):
+        if not isinstance(cfg, dict):
+            raise ValueError(f"Pool entry #{idx} must be a JSON object")
+        pin = bool(cfg.get("pin", False))
+        lazy_load = False if pin else bool(cfg.get("lazy_load", False))
+        idle_timeout_sec = max(0.0, float(cfg.get("idle_timeout_sec", 0.0) or 0.0))
+        track = str(cfg.get("track") or "auto")
+        mode = str(cfg.get("mode") or "hybrid")
+        kv = str(cfg.get("kv") or "int8")
+        max_slots = int(cfg.get("max_slots") or 1)
+        max_queue = int(cfg.get("max_queue", default_max_queue))
+        max_tokens = int(cfg.get("max_tokens", default_max_tokens))
+        max_seq = int(cfg["max_seq"]) if cfg.get("max_seq") is not None else None
+        model_arg = cfg.get("model")
+        dflash_arg = cfg.get("dflash")
+        engine_arg = cfg.get("engine") or cfg.get("engine_bin")
+        engine_cmd_arg = cfg.get("engine_cmd")
+
+        resolved_spec: Optional[_model_registry.ModelSpec] = None
+        resolved_track: Optional[str] = track if track != "auto" else None
+        if not engine_cmd_arg and not (engine_arg and model_arg):
+            resolved_spec, resolved_track, _prof, _df = resolve_model_selection(
+                models_dir=models_dir,
+                model_arg=model_arg,
+                track=track,
+                gpu_profile=default_gpu_profile,
+                explicit_dflash=dflash_arg,
+            )
+
+        if engine_cmd_arg:
+            cmd = shlex.split(engine_cmd_arg) if isinstance(engine_cmd_arg, str) else list(engine_cmd_arg)
+            backend_desc = f"custom ({cmd[0]})"
+        elif engine_arg and model_arg:
+            cmd = [str(engine_arg), "--model", str(model_arg)]
+            if cfg.get("ple_gguf"):
+                cmd += ["--ple-gguf", str(cfg["ple_gguf"])]
+            if dflash_arg:
+                cmd += ["--dflash", str(dflash_arg)]
+            if cfg.get("expert_profile"):
+                cmd += ["--expert-profile", str(cfg["expert_profile"])]
+            if cfg.get("lamq_experts"):
+                cmd += ["--lamq-experts", str(cfg["lamq_experts"])]
+            if cfg.get("lamq_meta"):
+                cmd += ["--lamq-meta", str(cfg["lamq_meta"])]
+            if cfg.get("lamq_experts") and cfg.get("router_mode"):
+                cmd += ["--router-mode", str(cfg["router_mode"])]
+            if max_seq:
+                cmd += ["--max-seq", str(max_seq)]
+            if kv:
+                cmd += ["--kv", kv]
+            if max_slots > 1:
+                cmd += ["--serve-batch", "--max-slots", str(max_slots)]
+                backend_desc = f"{Path(str(engine_arg)).name} (batch x{max_slots}, kv={kv})"
+            else:
+                cmd += ["--serve-stdin"]
+                backend_desc = f"{Path(str(engine_arg)).name} (kv={kv})"
+        else:
+            cmd, backend_desc = build_default_engine_cmd(
+                repo_root=repo_root,
+                models_dir=models_dir,
+                track=track,
+                prec_flag="--fp4" if cfg.get("fp4") else "--fp6",
+                max_seq=max_seq,
+                kv_mode=kv,
+                expert_profile=cfg.get("expert_profile"),
+                spec_mode=mode,
+                dflash_path=dflash_arg,
+                vram_target_mib=float(cfg.get("vram_target_mib", 12350.0)),
+                model_dir_override=cfg.get("model_dir"),
+                model=model_arg,
+                ple_gguf=cfg.get("ple_gguf"),
+                lamq_experts=cfg.get("lamq_experts"),
+                lamq_meta=cfg.get("lamq_meta"),
+                router_mode=str(cfg.get("router_mode") or "stock"),
+                max_slots=max_slots,
+                max_tokens=max_tokens,
+            )
+
+        tok_override = cfg.get("tokenizer")
+        if tok_override:
+            tok_dir = Path(tok_override)
+        elif resolved_spec and resolved_spec.tokenizer_dir:
+            tok_dir = Path(resolved_spec.tokenizer_dir)
+        elif model_arg and Path(str(model_arg)).parent.is_dir() and (Path(str(model_arg)).parent / "tokenizer.json").exists():
+            tok_dir = Path(str(model_arg)).parent
+        else:
+            tok_dir = models_dir / "tokenizer-compat"
+        if not tok_dir.exists():
+            raise FileNotFoundError(f"Tokenizer directory not found for pool entry #{idx}: {tok_dir}")
+
+        print(f"[serve] Loading tokenizer for '{cfg.get('model_id') or tok_dir.name}' from {tok_dir}...", flush=True)
+        tokenizer = load_qwen4_tokenizer(tok_dir)
+
+        resolved_family = cfg.get("family") or (resolved_spec.family if resolved_spec else None)
+        resolved_fmt = cfg.get("weight_format") or (resolved_spec.weight_format if resolved_spec else None)
+        eff_model_id = str(cfg.get("model_id") or (resolved_spec.model_id if resolved_spec else f"model-{idx}"))
+        eff_reasoning = str(
+            cfg.get("reasoning_effort")
+            or (resolved_spec.recommended_reasoning_effort if resolved_spec else "high")
+        )
+        eff_sampling_preset = str(
+            cfg.get("sampling_preset")
+            or ("gemma4" if resolved_family == _model_registry.FAMILY_GEMMA4 else "qwen4")
+        )
+        eff_max_seq = max_seq or _extract_max_seq_from_cmd(cmd)
+        aliases = [str(a) for a in (cfg.get("aliases") or []) if a and str(a) != eff_model_id]
+        evict_paths = cfg.get("evict_paths")
+
+        worker = EngineWorker(
+            cmd,
+            default_mode=mode,
+            auto_start=not lazy_load,
+            gpu_profile=default_gpu_profile,
+        )
+        contexts.append(
+            ServerContext(
+                worker=worker,
+                tokenizer=tokenizer,
+                model_id=eff_model_id,
+                default_reasoning_effort=eff_reasoning,
+                default_max_tokens=max_tokens,
+                backend_desc=backend_desc,
+                sampling_preset=eff_sampling_preset,
+                default_sampling=cfg.get("default_sampling"),
+                max_queue=max_queue,
+                max_seq=eff_max_seq,
+                model_aliases=aliases,
+                resolved_track=resolved_track,
+                resolved_family=resolved_family,
+                resolved_weight_format=resolved_fmt,
+                idle_timeout_sec=idle_timeout_sec,
+                lazy_load=lazy_load,
+                pin=pin,
+                evict_paths=evict_paths,
+            )
+        )
+    return MultiModelRouter(contexts, default_model_id=default_model_id)
 
 
 class LightweightQwen4Tokenizer:
@@ -2753,7 +3263,9 @@ def load_qwen4_tokenizer(tok_dir: Path) -> Any:
         raise
 
 
-def make_handler(ctx: ServerContext):
+def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
+    is_pool = isinstance(ctx, MultiModelRouter)
+
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -2832,6 +3344,12 @@ def make_handler(ctx: ServerContext):
                     self._send_json(status_code, snap)
                     return
                 if path in ("/v1/models", "/models"):
+                    if is_pool:
+                        self._send_json(200, {
+                            "object": "list",
+                            "data": ctx.list_models(),
+                        })
+                        return
                     now = int(time.time())
                     model_entry: Dict[str, Any] = {
                         "id": ctx.model_id,
@@ -2858,7 +3376,7 @@ def make_handler(ctx: ServerContext):
                 self._send_error(500, str(e), "server_error", "internal_error")
 
         @staticmethod
-        def _parse_max_tokens(body: Dict[str, Any]) -> int:
+        def _parse_max_tokens(body: Dict[str, Any], target_ctx: ServerContext) -> int:
             raw = None
             field_name = "max_tokens"
             if "max_completion_tokens" in body and body["max_completion_tokens"] is not None:
@@ -2868,7 +3386,7 @@ def make_handler(ctx: ServerContext):
                 raw = body["max_tokens"]
                 field_name = "max_tokens"
             if raw is None:
-                return max(1, min(32768, int(ctx.default_max_tokens)))
+                return max(1, min(32768, int(target_ctx.default_max_tokens)))
             if isinstance(raw, bool) or not isinstance(raw, int):
                 raise ValueError(f"`{field_name}` must be a positive integer")
             if raw < 1:
@@ -2899,66 +3417,99 @@ def make_handler(ctx: ServerContext):
                 sys.stderr.write(f"[error] POST failed: {e}\n")
                 self._send_error(500, str(e), "server_error", "internal_error")
 
+        def _read_optional_ctrl_body(self) -> Dict[str, Any]:
+            ctrl: Dict[str, Any] = {}
+            raw_clen = self.headers.get("Content-Length")
+            if raw_clen:
+                try:
+                    clen = int(raw_clen)
+                    if clen > 0:
+                        raw = self.rfile.read(clen)
+                        parsed = json.loads(raw.decode("utf-8"))
+                        if isinstance(parsed, dict):
+                            ctrl.update(parsed)
+                except Exception:
+                    pass
+            if "?" in self.path:
+                from urllib.parse import parse_qs
+                qs = parse_qs(self.path.split("?", 1)[1])
+                if "model" not in ctrl and qs.get("model"):
+                    ctrl["model"] = qs["model"][0]
+                if "force" not in ctrl and qs.get("force"):
+                    ctrl["force"] = qs["force"][0].strip().lower() in ("1", "true", "yes")
+            return ctrl
+
         def _do_post_inner(self) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/v1/engine/unload", "/engine/unload"):
-                raw_clen = self.headers.get("Content-Length")
-                if raw_clen:
+                ctrl = self._read_optional_ctrl_body()
+                if is_pool:
                     try:
-                        clen = int(raw_clen)
-                        if clen > 0:
-                            self.rfile.read(clen)
-                    except Exception:
-                        pass
-                ok, status_msg = ctx.unload_engine(reason="api")
-                lc = ctx.lifecycle_snapshot()
+                        rctx = ctx.resolve(ctrl.get("model"))
+                    except KeyError as e:
+                        self._send_error(404, str(e), "invalid_request_error", "model_not_found")
+                        return
+                else:
+                    rctx = ctx
+                ok, status_msg = rctx.unload_engine(reason="api", force=bool(ctrl.get("force", False)))
+                lc = rctx.lifecycle_snapshot()
                 if not ok:
-                    self._send_json(409, {
+                    err_payload: Dict[str, Any] = {
                         "error": {
                             "message": status_msg,
                             "type": "conflict_error",
-                            "code": "engine_busy",
+                            "code": "engine_pinned" if "pinned" in status_msg.lower() else "engine_busy",
                         },
                         "engine_state": lc["engine_state"],
                         "engine_loaded": lc["engine_loaded"],
                         "active_requests": lc["active_requests"],
                         "load_count": lc["load_count"],
                         "unload_count": lc["unload_count"],
-                    })
+                    }
+                    if is_pool:
+                        err_payload["model"] = rctx.model_id
+                    self._send_json(409, err_payload)
                     return
-                self._send_json(200, {
+                ok_payload: Dict[str, Any] = {
                     "status": status_msg,
                     "engine_state": lc["engine_state"],
                     "engine_loaded": lc["engine_loaded"],
                     "active_requests": lc["active_requests"],
                     "load_count": lc["load_count"],
                     "unload_count": lc["unload_count"],
-                })
+                }
+                if is_pool:
+                    ok_payload["model"] = rctx.model_id
+                self._send_json(200, ok_payload)
                 return
 
             if path in ("/v1/engine/load", "/engine/load"):
-                raw_clen = self.headers.get("Content-Length")
-                if raw_clen:
+                ctrl = self._read_optional_ctrl_body()
+                if is_pool:
                     try:
-                        clen = int(raw_clen)
-                        if clen > 0:
-                            self.rfile.read(clen)
-                    except Exception:
-                        pass
+                        rctx = ctx.resolve(ctrl.get("model"))
+                    except KeyError as e:
+                        self._send_error(404, str(e), "invalid_request_error", "model_not_found")
+                        return
+                else:
+                    rctx = ctx
                 try:
-                    ctx.ensure_engine_loaded()
+                    rctx.ensure_engine_loaded()
                 except ServiceUnavailableError as e:
                     self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
                     return
-                lc = ctx.lifecycle_snapshot()
-                self._send_json(200, {
+                lc = rctx.lifecycle_snapshot()
+                load_payload: Dict[str, Any] = {
                     "status": "loaded",
                     "engine_state": lc["engine_state"],
                     "engine_loaded": lc["engine_loaded"],
                     "active_requests": lc["active_requests"],
                     "load_count": lc["load_count"],
                     "unload_count": lc["unload_count"],
-                })
+                }
+                if is_pool:
+                    load_payload["model"] = rctx.model_id
+                self._send_json(200, load_payload)
                 return
 
             is_chat = path in ("/v1/chat/completions", "/chat/completions")
@@ -2982,7 +3533,16 @@ def make_handler(ctx: ServerContext):
                 self._send_error(400, f"Invalid JSON body: {e}", "invalid_request_error", "invalid_json")
                 return
 
-            model_name = body.get("model") or ctx.model_id
+            if is_pool:
+                try:
+                    rctx = ctx.resolve(body.get("model"))
+                except KeyError as e:
+                    self._send_error(404, str(e), "invalid_request_error", "model_not_found")
+                    return
+            else:
+                rctx = ctx
+
+            model_name = body.get("model") or rctx.model_id
             stream = bool(body.get("stream", False))
             stream_opts = body.get("stream_options")
             if stream_opts is not None and not isinstance(stream_opts, dict):
@@ -2991,7 +3551,7 @@ def make_handler(ctx: ServerContext):
             include_usage = bool((stream_opts or {}).get("include_usage", False))
 
             try:
-                max_tokens = self._parse_max_tokens(body)
+                max_tokens = self._parse_max_tokens(body, rctx)
             except ValueError as e:
                 self._send_error(400, str(e), "invalid_request_error", "invalid_max_tokens")
                 return
@@ -3006,7 +3566,7 @@ def make_handler(ctx: ServerContext):
 
             if is_text:
                 try:
-                    req_sampling = ctx.resolve_sampling(body, is_thinking=False)
+                    req_sampling = rctx.resolve_sampling(body, is_thinking=False)
                 except Exception as e:
                     self._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
                     return
@@ -3016,15 +3576,15 @@ def make_handler(ctx: ServerContext):
                 try:
                     if isinstance(raw_prompt, str):
                         prompt_text = raw_prompt
-                        prompt_ids = ctx.tokenizer.encode(prompt_text, add_special_tokens=False)
+                        prompt_ids = rctx.tokenizer.encode(prompt_text, add_special_tokens=False)
                     elif isinstance(raw_prompt, list) and raw_prompt:
                         if all(isinstance(x, int) and not isinstance(x, bool) for x in raw_prompt):
                             prompt_ids = list(raw_prompt)
                             if echo:
-                                prompt_text = ctx.tokenizer.decode(prompt_ids, skip_special_tokens=False)
+                                prompt_text = rctx.tokenizer.decode(prompt_ids, skip_special_tokens=False)
                         elif isinstance(raw_prompt[0], str):
                             prompt_text = raw_prompt[0]
-                            prompt_ids = ctx.tokenizer.encode(prompt_text, add_special_tokens=False)
+                            prompt_ids = rctx.tokenizer.encode(prompt_text, add_special_tokens=False)
                         else:
                             raise ValueError("`prompt` must be a string, list of strings, or list of token IDs")
                     else:
@@ -3036,13 +3596,13 @@ def make_handler(ctx: ServerContext):
                     return
 
                 try:
-                    eff_max_tokens = ctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
+                    eff_max_tokens = rctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
                 except ValueError as e:
                     self._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
                     return
 
                 try:
-                    ctx.acquire_slot()
+                    rctx.acquire_slot()
                 except ServerOverloadedError as e:
                     self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
                     return
@@ -3057,16 +3617,16 @@ def make_handler(ctx: ServerContext):
                         self._handle_text_stream(
                             req_id, created, model_name, prompt_ids, prompt_tok_count,
                             eff_max_tokens, stop_strings, include_usage, prompt_text if echo else "",
-                            req_sampling,
+                            req_sampling, rctx,
                         )
                     else:
                         self._handle_text_non_stream(
                             req_id, created, model_name, prompt_ids, prompt_tok_count,
                             eff_max_tokens, stop_strings, prompt_text if echo else "",
-                            req_sampling,
+                            req_sampling, rctx,
                         )
                 finally:
-                    ctx.release_slot()
+                    rctx.release_slot()
                 return
 
             messages = body.get("messages")
@@ -3082,25 +3642,25 @@ def make_handler(ctx: ServerContext):
             tools = body.get("tools")
 
             try:
-                prompt_ids, starts_in_think = ctx.encode_chat(messages, tools, body)
+                prompt_ids, starts_in_think = rctx.encode_chat(messages, tools, body)
             except Exception as e:
                 self._send_error(400, f"Chat template encoding failed: {e}", "invalid_request_error", "invalid_messages")
                 return
 
             try:
-                req_sampling = ctx.resolve_sampling(body, is_thinking=starts_in_think)
+                req_sampling = rctx.resolve_sampling(body, is_thinking=starts_in_think)
             except Exception as e:
                 self._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
                 return
 
             try:
-                eff_max_tokens = ctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
+                eff_max_tokens = rctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
             except ValueError as e:
                 self._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
                 return
 
             try:
-                ctx.acquire_slot()
+                rctx.acquire_slot()
             except ServerOverloadedError as e:
                 self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
                 return
@@ -3115,16 +3675,16 @@ def make_handler(ctx: ServerContext):
                     self._handle_stream(
                         req_id, created, model_name, prompt_ids, prompt_tok_count,
                         eff_max_tokens, starts_in_think, tools, stop_strings, include_usage,
-                        req_sampling,
+                        req_sampling, rctx,
                     )
                 else:
                     self._handle_non_stream(
                         req_id, created, model_name, prompt_ids, prompt_tok_count,
                         eff_max_tokens, starts_in_think, tools, stop_strings,
-                        req_sampling,
+                        req_sampling, rctx,
                     )
             finally:
-                ctx.release_slot()
+                rctx.release_slot()
 
         def _handle_text_stream(
             self,
@@ -3138,6 +3698,7 @@ def make_handler(ctx: ServerContext):
             include_usage: bool,
             echo_prefix: str,
             req_sampling: Dict[str, Any],
+            rctx: ServerContext,
         ) -> None:
             self.send_response(200)
             self._send_cors()
@@ -3157,7 +3718,7 @@ def make_handler(ctx: ServerContext):
                     "choices": [{"index": 0, "text": echo_prefix, "logprobs": None, "finish_reason": None}],
                 })
 
-            dec = IncrementalDecoder(ctx.tokenizer)
+            dec = IncrementalDecoder(rctx.tokenizer)
             stop_flt = _StopStringFilter(stop_strings)
             hit_eos_token = False
             emitted_tok_count = 0
@@ -3165,7 +3726,7 @@ def make_handler(ctx: ServerContext):
 
             cancel_ev = threading.Event()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, cancel_event=cancel_ev, sampling=req_sampling):
+                for ev_type, payload in rctx.worker.stream_tokens(prompt_ids, max_tokens, rctx.stop_ids, cancel_event=cancel_ev, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
@@ -3174,7 +3735,7 @@ def make_handler(ctx: ServerContext):
                         cancel_ev.set()
                         break
                     for tid in payload:
-                        if tid in ctx.stop_ids:
+                        if tid in rctx.stop_ids:
                             hit_eos_token = True
                             continue
                         piece = dec.push(tid)
@@ -3210,7 +3771,7 @@ def make_handler(ctx: ServerContext):
                     })
 
             comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
-            cached_tokens = ctx.record_prefix_cache(prompt_ids, stats) if (client_alive or stats) else 0
+            cached_tokens = rctx.record_prefix_cache(prompt_ids, stats) if (client_alive or stats) else 0
             finish_reason = "stop" if (hit_eos_token or stop_flt.triggered or comp_tokens < max_tokens) else "length"
             if client_alive:
                 final_chunk: Dict[str, Any] = {
@@ -3237,7 +3798,7 @@ def make_handler(ctx: ServerContext):
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     client_alive = False
             if not client_alive:
-                ctx.record_cancelled()
+                rctx.record_cancelled()
 
         def _handle_text_non_stream(
             self,
@@ -3250,6 +3811,7 @@ def make_handler(ctx: ServerContext):
             stop_strings: List[str],
             echo_prefix: str,
             req_sampling: Dict[str, Any],
+            rctx: ServerContext,
         ) -> None:
             out_ids: List[int] = []
             hit_eos_token = False
@@ -3257,13 +3819,13 @@ def make_handler(ctx: ServerContext):
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
 
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
+                for ev_type, payload in rctx.worker.stream_tokens(prompt_ids, max_tokens, rctx.stop_ids, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
                     emitted_tok_count += len(payload)
                     for tid in payload:
-                        if tid in ctx.stop_ids:
+                        if tid in rctx.stop_ids:
                             hit_eos_token = True
                             continue
                         out_ids.append(tid)
@@ -3275,7 +3837,7 @@ def make_handler(ctx: ServerContext):
                 self._send_error(500, str(e), "server_error", "internal_error")
                 return
 
-            text = ctx.tokenizer.decode(out_ids, skip_special_tokens=False) if out_ids else ""
+            text = rctx.tokenizer.decode(out_ids, skip_special_tokens=False) if out_ids else ""
             hit_stop_string = False
             earliest_idx: Optional[int] = None
             for ss in stop_strings:
@@ -3287,7 +3849,7 @@ def make_handler(ctx: ServerContext):
                 hit_stop_string = True
 
             comp_tokens = stats.get("completion_tokens", 0) or emitted_tok_count
-            cached_tokens = ctx.record_prefix_cache(prompt_ids, stats)
+            cached_tokens = rctx.record_prefix_cache(prompt_ids, stats)
             finish_reason = "stop" if (hit_eos_token or hit_stop_string or comp_tokens < max_tokens) else "length"
 
             self._send_json(200, {
@@ -3339,6 +3901,7 @@ def make_handler(ctx: ServerContext):
             stop_strings: List[str],
             include_usage: bool,
             req_sampling: Dict[str, Any],
+            rctx: ServerContext,
         ) -> None:
             try:
                 self.send_response(200)
@@ -3348,7 +3911,7 @@ def make_handler(ctx: ServerContext):
                 self.send_header("Connection", "close")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                ctx.record_cancelled()
+                rctx.record_cancelled()
                 return
             self.close_connection = True
 
@@ -3364,9 +3927,9 @@ def make_handler(ctx: ServerContext):
             in_think = starts_in_think
             in_tool = False
             just_left_think = False
-            think_dec = IncrementalDecoder(ctx.tokenizer)
-            content_dec = IncrementalDecoder(ctx.tokenizer)
-            tool_dec = IncrementalDecoder(ctx.tokenizer)
+            think_dec = IncrementalDecoder(rctx.tokenizer)
+            content_dec = IncrementalDecoder(rctx.tokenizer)
+            tool_dec = IncrementalDecoder(rctx.tokenizer)
             stop_flt = _StopStringFilter(stop_strings)
             tool_parser: Optional[StreamingToolCallParser] = None
             tool_calls_out: List[Dict[str, Any]] = []
@@ -3391,7 +3954,7 @@ def make_handler(ctx: ServerContext):
 
             cancel_ev = threading.Event()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, cancel_event=cancel_ev, sampling=req_sampling):
+                for ev_type, payload in rctx.worker.stream_tokens(prompt_ids, max_tokens, rctx.stop_ids, cancel_event=cancel_ev, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
@@ -3402,11 +3965,11 @@ def make_handler(ctx: ServerContext):
                     for tid in payload:
                         if not client_alive or stop_flt.triggered:
                             break
-                        if tid in ctx.stop_ids:
+                        if tid in rctx.stop_ids:
                             hit_eos_token = True
                             continue
                         if in_tool:
-                            if tid == ctx.id_tc_end:
+                            if tid == rctx.id_tc_end:
                                 rem = tool_dec.flush()
                                 if rem and tool_parser is not None:
                                     for d in tool_parser.feed(rem):
@@ -3431,10 +3994,10 @@ def make_handler(ctx: ServerContext):
                                         last_sse_write = time.monotonic()
                             continue
 
-                        if tid == ctx.id_think_start:
+                        if tid == rctx.id_think_start:
                             in_think = True
                             continue
-                        if tid == ctx.id_think_end and in_think:
+                        if tid == rctx.id_think_end and in_think:
                             rem = think_dec.flush()
                             if rem:
                                 emit_delta({"reasoning_content": rem})
@@ -3442,7 +4005,7 @@ def make_handler(ctx: ServerContext):
                             in_think = False
                             just_left_think = True
                             continue
-                        if tid == ctx.id_tc_start:
+                        if tid == rctx.id_tc_start:
                             rem = content_dec.flush()
                             if rem:
                                 out_rem = stop_flt.push(rem)
@@ -3513,7 +4076,7 @@ def make_handler(ctx: ServerContext):
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                     }
                     client_alive = self._send_sse(final_chunk)
-                cached_tokens = ctx.record_prefix_cache(prompt_ids, stats) if (client_alive or stats) else 0
+                cached_tokens = rctx.record_prefix_cache(prompt_ids, stats) if (client_alive or stats) else 0
                 if client_alive and include_usage:
                     client_alive = self._send_sse({
                         "id": req_id,
@@ -3530,7 +4093,7 @@ def make_handler(ctx: ServerContext):
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         client_alive = False
                 if not client_alive:
-                    ctx.record_cancelled()
+                    rctx.record_cancelled()
 
                 sys.stderr.write(
                     f"[gen] stream prompt={prompt_tok_count} comp={comp_tokens} "
@@ -3556,6 +4119,7 @@ def make_handler(ctx: ServerContext):
             tools: Optional[List[Dict[str, Any]]],
             stop_strings: List[str],
             req_sampling: Dict[str, Any],
+            rctx: ServerContext,
         ) -> None:
             in_think = starts_in_think
             in_tool = False
@@ -3569,31 +4133,31 @@ def make_handler(ctx: ServerContext):
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0}
 
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids, sampling=req_sampling):
+                for ev_type, payload in rctx.worker.stream_tokens(prompt_ids, max_tokens, rctx.stop_ids, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
                         break
                     emitted_tok_count += len(payload)
                     for tid in payload:
-                        if tid in ctx.stop_ids:
+                        if tid in rctx.stop_ids:
                             hit_eos_token = True
                             continue
                         if in_tool:
-                            if tid == ctx.id_tc_end:
+                            if tid == rctx.id_tc_end:
                                 tool_blocks.append(list(cur_tool))
                                 cur_tool.clear()
                                 in_tool = False
                             else:
                                 cur_tool.append(tid)
                             continue
-                        if tid == ctx.id_think_start:
+                        if tid == rctx.id_think_start:
                             in_think = True
                             continue
-                        if tid == ctx.id_think_end and in_think:
+                        if tid == rctx.id_think_end and in_think:
                             in_think = False
                             saw_think_end = True
                             continue
-                        if tid == ctx.id_tc_start:
+                        if tid == rctx.id_tc_start:
                             in_tool = True
                             cur_tool.clear()
                             continue
@@ -3612,8 +4176,8 @@ def make_handler(ctx: ServerContext):
             if cur_tool:
                 tool_blocks.append(cur_tool)
 
-            reasoning_text = ctx.tokenizer.decode(think_ids, skip_special_tokens=False).strip() if think_ids else ""
-            content_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else ""
+            reasoning_text = rctx.tokenizer.decode(think_ids, skip_special_tokens=False).strip() if think_ids else ""
+            content_text = rctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else ""
             if reasoning_text or saw_think_end:
                 content_text = content_text.lstrip("\n")
 
@@ -3629,7 +4193,7 @@ def make_handler(ctx: ServerContext):
 
             tool_calls = []
             for blk in tool_blocks:
-                parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(blk, skip_special_tokens=False), tools)
+                parsed = parse_qwen4_tool_call(rctx.tokenizer.decode(blk, skip_special_tokens=False), tools)
                 if parsed:
                     tool_calls.append(parsed)
 
@@ -3650,7 +4214,7 @@ def make_handler(ctx: ServerContext):
             if tool_calls:
                 msg["tool_calls"] = tool_calls
 
-            cached_tokens = ctx.record_prefix_cache(prompt_ids, stats)
+            cached_tokens = rctx.record_prefix_cache(prompt_ids, stats)
             resp = {
                 "id": req_id,
                 "object": "chat.completion",
@@ -3694,12 +4258,12 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=str(default_models_dir), help="Directory containing downloaded weights & tokenizer-compat (default: <repo_root>/models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
-    ap.add_argument("--track", choices=["auto", "core", "lamq14", "gb10", "nvfp4", "iq3_xxs"], default="auto", help="Weight/backend track (default: auto-detects sm_86->core, sm_120a->lamq14, gb10->gb10)")
+    ap.add_argument("--track", choices=["auto", "core", "lamq14", "gb10", "nvfp4", "iq3_xxs", "gemma4"], default="auto", help="Weight/backend track (default: auto-detects sm_86->core, sm_120a->lamq14, gb10->gb10)")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
-    ap.add_argument("--engine", default=None, help="Path to ampere_q4km engine binary")
-    ap.add_argument("--model", default=None, help="Registered model ID/alias (lamq14, Cyber-Q4_K_M, LookAtMyQuant-5.3-13.5GB, Swift-Qwen4-35B-A3B*, iq3_xxs, nvfp4) or direct path")
+    ap.add_argument("--engine", "--engine-bin", dest="engine", default=None, help="Path to zako engine binary")
+    ap.add_argument("--model", default=None, help="Registered model ID/alias (lamq14, Cyber-Q4_K_M, LookAtMyQuant-5.3-13.5GB, Swift-Qwen4-35B-A3B*, Gemma-4-26B-A4B-IT*, iq3_xxs, nvfp4) or direct path")
     ap.add_argument("--ple-gguf", dest="ple_gguf", default=None, help="Path to source GGUF for PLE weights")
     ap.add_argument("--dflash", default=None, help="Path to packed DFlash2 drafter .q4iq file")
     ap.add_argument("--kv", "--kv-mode", dest="kv", choices=["bf16", "fp8", "int8", "int4"], default="int8", help="KV cache precision (default: int8)")
@@ -3714,7 +4278,7 @@ def main() -> None:
     ap.add_argument("--max-queue", type=int, default=16, help="Max bounded pending requests before HTTP 429 (default: 16)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default=None, help="Default Qwen4 reasoning effort (auto: xhigh for Swift-Qwen4-35B-A3B*, high for stock)")
     ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
-    ap.add_argument("--sampling-preset", choices=["qwen4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/min_p=0.0, non-thinking 0.0 greedy; greedy: 0-DIFF)")
+    ap.add_argument("--sampling-preset", choices=["qwen4", "gemma4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/min_p=0.0, non-thinking 0.0 greedy; gemma4: 1.0/0.95/64; greedy: 0-DIFF)")
     ap.add_argument("--default-temperature", type=float, default=None, help="Optional static override for default sampling temperature")
     ap.add_argument("--think-temp", "--default-think-temperature", dest="think_temp", type=float, default=None, help="Optional phase-split temperature while inside <think>...</think> (switches to temperature after </think>)")
     ap.add_argument("--default-top-p", type=float, default=None, help="Optional static override for default nucleus top_p")
@@ -3743,9 +4307,85 @@ def main() -> None:
         default=_default_lazy_load,
         help="Start HTTP server without spawning engine subprocess; spawn on first inference request (env ZAKO_LAZY_LOAD=1)",
     )
+    ap.add_argument(
+        "--pin",
+        action="store_true",
+        default=False,
+        help="Pin engine subprocess warm (disables lazy_load and blocks idle/manual unload unless forced)",
+    )
+    ap.add_argument(
+        "--pool-config",
+        default=None,
+        help="Multi-model pool configuration (path to JSON file or inline JSON list/object with 'models' list)",
+    )
+    ap.add_argument(
+        "--default-model",
+        default=None,
+        help="Default model ID/alias when serving a multi-model pool (--pool-config)",
+    )
     args = ap.parse_args()
 
     models_dir = Path(args.models_dir)
+    if args.pool_config:
+        raw_pool = str(args.pool_config).strip()
+        pool_path = Path(raw_pool)
+        if pool_path.is_file():
+            pool_doc = json.loads(pool_path.read_text(encoding="utf-8"))
+        else:
+            pool_doc = json.loads(raw_pool)
+        if isinstance(pool_doc, dict):
+            pool_entries = pool_doc.get("models")
+            cfg_default_model = pool_doc.get("default_model")
+        elif isinstance(pool_doc, list):
+            pool_entries = pool_doc
+            cfg_default_model = None
+        else:
+            sys.exit("ERROR: --pool-config must be a JSON array or object containing a 'models' array.")
+        if not isinstance(pool_entries, list) or not pool_entries:
+            sys.exit("ERROR: --pool-config contains no model entries.")
+
+        detected_gpu_prof = _model_registry.detect_gpu_profile()
+        router = build_pool_from_config(
+            pool_entries,
+            repo_root=repo_root,
+            models_dir=models_dir,
+            default_model_id=args.default_model or cfg_default_model,
+            default_max_queue=args.max_queue,
+            default_max_tokens=args.max_tokens,
+            default_gpu_profile=detected_gpu_prof,
+        )
+        httpd = ZakoHTTPServer((args.host, args.port), make_handler(router))
+
+        def handle_pool_sig(signum: int, _frame: Any) -> None:
+            print(f"\n[serve] Shutting down multi-model pool (signal {signum})...", flush=True)
+            router.begin_shutdown()
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGINT, handle_pool_sig)
+        signal.signal(signal.SIGTERM, handle_pool_sig)
+
+        ui_url = f"http://{args.host}:{args.port}"
+        base_url = f"{ui_url}/v1"
+        model_lines = "\n".join(
+            f"    - {mid}: {c.backend_desc} (pin={c.pin}, lazy={c.lazy_load}, idle={c.idle_timeout_sec:g}s)"
+            for mid, c in router.contexts.items()
+        )
+        print(
+            f"\n=== zako multi-model router ready ===\n"
+            f"  Chat UI  : {ui_url}\n"
+            f"  API / v1 : {base_url}\n"
+            f"  Default  : {router.default_model_id}\n"
+            f"  Models   :\n{model_lines}\n",
+            flush=True,
+        )
+        if args.open:
+            threading.Timer(0.6, lambda: webbrowser.open(ui_url)).start()
+        try:
+            httpd.serve_forever()
+        finally:
+            httpd.server_close()
+            router.stop_all(evict=True)
+        return
     resolved_spec: Optional[_model_registry.ModelSpec] = None
     resolved_track: Optional[str] = None
     detected_gpu_prof: Optional[str] = None
@@ -3860,6 +4500,8 @@ def main() -> None:
 
     effective_max_seq = args.max_seq or _extract_max_seq_from_cmd(cmd)
     idle_timeout_sec = max(0.0, float(args.idle_timeout or 0.0))
+    effective_pin = bool(args.pin)
+    effective_lazy_load = False if effective_pin else bool(args.lazy_load)
     effective_gpu_profile = (
         "gb10"
         if (args.track == "gb10" or detected_gpu_prof == "gb10" or resolved_track == "gb10")
@@ -3868,7 +4510,7 @@ def main() -> None:
     worker = EngineWorker(
         cmd,
         default_mode=args.mode,
-        auto_start=not args.lazy_load,
+        auto_start=not effective_lazy_load,
         gpu_profile=effective_gpu_profile,
     )
     ctx = ServerContext(
@@ -3895,7 +4537,9 @@ def main() -> None:
         resolved_family=resolved_spec.family if resolved_spec else None,
         resolved_weight_format=resolved_spec.weight_format if resolved_spec else None,
         idle_timeout_sec=idle_timeout_sec,
-        lazy_load=bool(args.lazy_load),
+        lazy_load=effective_lazy_load,
+        pin=effective_pin,
+        evict_paths=_extract_weight_paths_from_cmd(cmd),
     )
 
     httpd = ZakoHTTPServer((args.host, args.port), make_handler(ctx))
