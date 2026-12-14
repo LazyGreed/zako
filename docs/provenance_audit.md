@@ -4,7 +4,7 @@
 - **Audit Generated (UTC):** `2026-12-14T06:36:58.480525+00:00`
 - **Repository License:** `GPL-3.0-only WITH CUDA-Exception` (`LICENSE`, `LICENSE-CUDA-EXCEPTION`, `THIRD_PARTY_NOTICES.md`)
 - **Reproducible Script:** `scripts/audit_provenance.py`
-- **Machine-Readable Report:** `docs/provenance_audit.json` (schema `1.0.0`)
+- **Machine-Readable Report:** `docs/provenance_audit.json` (schema `v1`)
 
 > **Mandatory Provenance Caveat:** Zero exact, normalized-identifier, or structural matches against pinned upstream `HEAD` snapshots **NEVER proves independent ancestry**. Refactored, rewritten, algorithmically translated, or historically removed upstream code can evade automated token and AST/structural comparison. This report documents verifiable code-overlap evidence as of the pinned revisions below, not a mathematical proof of clean-room origin.
 
