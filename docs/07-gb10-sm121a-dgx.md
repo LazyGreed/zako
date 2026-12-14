@@ -9,7 +9,7 @@ Verified on DGX Spark (`gpu-node-1`, `aarch64`, NVIDIA GB10 `sm_121a`, 48 SMs, 1
 - **Memory**: **`10,240 / 10,240` (100%) VRAM experts** (`nospec`/`lookup`), peak `alloc_ledger` **`29,137.0 MiB`** (`nospec`/`lookup`) / **`29,873.1 MiB`** (`hybrid` + `models/DFlash2/dflash2_q4.q4iq` `403 MiB`), strictly `<= 30,720 MiB` (`30 GiB`) unified cap; `256K` (`262,144`) context, `32K` (`32,768`) max output.
 - **2K Prefill (`B=2044`)**: `nospec` **`4,149.8 tok/s`** cold PLE (`+17.6%`) / **`4,248.4 tok/s`** warm PLE (`+7.8%`), `lookup` **`3,935.3 tok/s`** (`+20.2%`), `hybrid` **`3,697.3 tok/s`** (`+21.4%`, `79.8` dec) via RoPE LUT (`4.5×`), fused `hc_up` BF16-TC + 4-stream mix (`1.85×`, `-5.12 GB`), vectorized GDN prefill, and zero-dep Linux `io_uring` QD=32 `O_DIRECT` PLE (`37.3×` faster NVMe reads).
 - **Decode**: `nospec` `53.6 tok/s`, `hybrid` `T=0` **`98.1–160.4 tok/s`** (`128/128 0-DIFF`), `hybrid` `T>0` (`1.0/0.95/20`) **`75.5–103.9 tok/s`**, `think_temp=1.0 -> 0.7` **`105.9 tok/s`** (`acc 3.948`).
-- **Long-Context NIAH**: 64K (`65,513` tok) **PASS** (`3,573.1 tok/s` pf, `91.0 tok/s` dec); 128K (`131,036` tok) **PASS** (`3,513.7 tok/s` pf, `76.3 tok/s` dec).
+- **Long-Context & 256K/32K Live**: 64K NIAH **PASS** (`3,573.1` pf / `91.0` dec); 128K NIAH **PASS** (`3,513.7` pf / `76.3` dec); **256K cold prefill** (`256,000` tok, `HYBRID`) **`3,577.6 tok/s`** (`72.44s`, `79.2` dec @ 256K); **32K continuous decode** (`32,768` tok, `HYBRID`, `--ignore-eos`) **`153.8 tok/s`** (`213.12s`, `4.220×` acc, `29,873.1 / 30,720 MiB`).
 - **CLI Example** *(always pass `--dflash models/DFlash2/dflash2_q4.q4iq` whenever using `--mode hybrid` or `--mode dflash`)*:
 
 ```bash
