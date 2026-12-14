@@ -470,6 +470,8 @@ def _classify_swift_gguf_id(name: str) -> str:
         return "swift-qwen4-35b-a3b-gsq-rco"
     if "q5_k_m" in low or "q5km" in low:
         return "swift-qwen4-35b-a3b-q5km"
+    if "q4_k_xl" in low or "q4kxl" in low:
+        return "swift-qwen4-35b-a3b-q4kxl"
     if "q4_k_m" in low or "q4km" in low:
         return "swift-qwen4-35b-a3b-q4km"
     return "swift-qwen4-35b-a3b-gguf"

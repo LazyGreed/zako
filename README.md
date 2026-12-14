@@ -64,7 +64,7 @@ uv run python engines/zako/tools/serve_zako.py \
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Swift-Qwen4-35B-A3B-Q5_K_M",
+    "model": "Swift-Qwen4-35B-A3B-Q4_K_XL",
     "reasoning_effort": "xhigh",
     "messages": [{"role": "user", "content": "Write a lock-free SPSC ring buffer in C++17."}],
     "max_tokens": 512,

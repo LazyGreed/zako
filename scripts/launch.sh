@@ -4,6 +4,7 @@
 #   TRACK=lamq13 ./scripts/launch.sh          # LookAtMyQuant-5.3-13.5GB (rtr3/rtr4, sm_86 & sm_120a)
 #   TRACK=cyber  ./scripts/launch.sh          # Cyber Q4_K_M + DFlash2 (sm_86 & sm_120a)
 #   TRACK=lamq14 ./scripts/launch.sh          # LookAtMyQuant-14.7GB 262K (sm_120a Blackwell)
+#   TRACK=gb10   ./scripts/launch.sh          # DGX Spark GB10 Swift-Qwen4-35B-A3B Q4_K_XL 262K (sm_121a)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,6 +27,28 @@ if [[ -z "${ZAKO_PROFILE:-}" ]]; then
   else
     export ZAKO_PROFILE="rtx3050"
   fi
+fi
+
+if [[ "$TRACK" == "gb10" ]]; then
+  export ZAKO_PROFILE="${ZAKO_PROFILE:-gb10}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+  GB10_MODEL_DIR="${GB10_MODEL_DIR:-$ROOT/models/Swift-Qwen4-35B-A3B-Q4_K_XL}"
+  GB10_Q4IQ="${GB10_Q4IQ:-$GB10_MODEL_DIR/swift_q4kxl.q4iq}"
+  GB10_PLE="${GB10_PLE:-$GB10_MODEL_DIR/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf}"
+  GB10_DFLASH="${GB10_DFLASH:-$ROOT/models/DFlash2/dflash2_q4.q4iq}"
+  exec python3 "$ROOT/engines/zako/tools/serve_zako.py" \
+    --engine-bin "$ROOT/engines/zako/zako-core" \
+    --model "$GB10_Q4IQ" \
+    --ple-gguf "$GB10_PLE" \
+    --tokenizer "$GB10_MODEL_DIR" \
+    --dflash "$GB10_DFLASH" \
+    --host "$HOST" --port "$PORT" \
+    --kv "$KV_MODE" \
+    --max-seq "${MAX_SEQ_GB10:-262144}" \
+    --mode "$MODE" \
+    --sampling-preset "$SAMPLING_PRESET" \
+    --reasoning-effort "${REASONING_EFFORT_GB10:-xhigh}" \
+    "$@"
 fi
 
 if [[ "$TRACK" == "lamq14" ]]; then

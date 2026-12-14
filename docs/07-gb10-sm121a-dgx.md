@@ -364,3 +364,10 @@ To eliminate the duplicate 248K LM-head pass, `8 MB` FP32 D2H transfer, and sing
 
 - **Zero extra VRAM:** Stage-1 partials alias dead `d_phase_arena`, and Stage-2 writes the sorted 32 candidates directly into zero-copy mapped pinned `PinnedStepIO` (`1 KB` for `T=8` vs `8 MB` full-vocab D2H).
 - **Verified results:** `86.8 tok/s` at 22.4K `T>0` (`1.0/0.95/20`), `104.7 tok/s` (`avg_accept=3.297`) with `--think-temp 0.7`, `29,873.1 MiB` peak (`<= 30,720 MiB`), and `128/128 0-DIFF` `T=0` parity preserved.
+
+### Default Quantization Update: `Swift-Qwen4-35B-A3B-Q4_K_XL` (`8e9ee8b`)
+
+- **Default model on DGX:** `models/Swift-Qwen4-35B-A3B-Q4_K_XL/swift_q4kxl.q4iq` (`24.12 GB` / `22.46 GiB`, `IQ4_NL` `embed_tokens` + `Q6_K` `lm_head` + `L0–23 Q4_K` / `L24–39 Q5_K` MoE), launched via `TRACK=gb10 ./scripts/launch.sh`.
+- **Peak unified memory (`alloc_ledger`):** **`27,837.2 / 30,720.0 MiB`** (`26,591.3` VRAM + `1,245.9` pinned, **`-2,035.9 MiB`** vs `Q5_K_M`, **`100.0%` (`10,240/10,240`) VRAM expert residency**).
+- **256K Cold Prefill + NIAH (`256,000` tok, `HYBRID`, `T=0`):** **`3,597.3 tok/s`** (`71.25s` TTFT, `72.92s` wall), decode @ 256K **`76.0 tok/s`** (`2.822×` acc), exact needle retrieval at 62% depth (**PASS**).
+- **32K Continuous Decode (`32,768` tok, `HYBRID`, `T=0`, `--ignore-eos`):** **`129.4 tok/s`** (`253.24s` wall, `4.481×` acc, `0` bad IDs; quartiles `88.2 / 86.9 / 172.1 / 445.0 tok/s`), `128/128 0-DIFF` greedy parity **PASS**.
