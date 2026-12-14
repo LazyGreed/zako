@@ -1,15 +1,78 @@
 # Benchmarks & Reproduction (`v0.1.0` · `8864719`)
 
-> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#benchmarks) explains practical workload measurements, benchmark interpretation and evidence limits. This technical document retains its original measurement scope.
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#benchmarks) explains practical workload measurements, benchmark interpretation and evidence limits. The historical certification and newer live receipts are reported separately.
 
-All `v0.1.0` measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`gb10-30gb`: `<= 30,720 MiB` unified, `<= 8` threads; `rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5.69 GiB` / `<= 5,050 MiB` cert VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
+## Live receipts — 2026-12-14 (post-release)
+
+These checked-in live-run artifacts supplement, not replace, the historical v0.1.0 certificates below. The cross-engine harness used 16,384 maximum sequence length, single-stream serving, and 256 maximum new tokens (128 on GB10). No new 256K certification or independent engine comparison is implied.
+
+### Cross-engine harness: Zako-only measured results
+
+| Architecture / model | Trials per workload | NOSPEC / HYBRID practical median tok/s | HYBRID median TTFT (ms) | HYBRID task success | HYBRID budget | Paired HYBRID speedup (95% bootstrap CI; pairs) |
+|---|---:|---:|---:|---:|---|---|
+| `sm_86` / Cyber Q4_K_M | 1 | 24.90 / 50.40 | 598.72 | 75.0% | PASS | 1.905x (1.709–2.120; 10) |
+| `sm_120a` / LookAtMyQuant 14.7GB Q4_K_M | 3 | 78.90 / 110.36 | 173.71 | 50.0% | FAIL | 1.421x (1.359–1.490; 30) |
+| `sm_121a` / Swift Q5_K_M | 2 | 54.45 / 105.25 | 129.10 | 37.5% | PASS | 1.978x (1.880–2.101; 20) |
+
+All three receipts contain four Zako policies (NOSPEC, LOOKUP, DFLASH2, HYBRID); llama.cpp, vLLM, Tintero, Basalt and Strata are N/A (not installed). No concurrent runs or third-party ranking. Paired bootstrap estimates pool ten workload types, including sampled coding and repeated turns; synthetic lookup is separate. The one-trial Ampere result has no independent repeat per workload. Different quantizations and output limits prevent a controlled cross-GPU comparison. The Blackwell HYBRID budget failure is retained, not treated as a compliant performance result.
+
+Cross-engine run provenance (commit `1904e28b`; dirty checkouts on Ampere and GB10, clean on RTX 5070 Ti):
+- [results_cross_engine_sm86.json](../benchmarks/results_cross_engine_sm86.json) — 2026-12-14T06:46:34Z; model SHA-256 prefix `718f8cb81e5d9b8a`.
+- [results_cross_engine_sm120.json](../benchmarks/results_cross_engine_sm120.json) — 2026-12-14T06:43:47Z; model SHA-256 prefix `88ee40b1ba88c297`.
+- [results_cross_engine_sm121.json](../benchmarks/results_cross_engine_sm121.json) — 2026-12-14T06:46:25Z; model SHA-256 prefix `76c92ed93b367569`.
+
+### Energy and thermal telemetry
+
+Mean decode energy per output token (gross / idle-subtracted net), not energy per successful task. Separate workload from the cross-engine matrix.
+
+| Architecture | Sensor scope | NOSPEC J/tok | HYBRID J/tok | NOSPEC / HYBRID tok/s | Task success N / H | Stabilized N / H | Throttled N / H |
+|---|---|---:|---:|---:|---:|---|---|
+| [energy_thermal_sm86.json](energy_thermal_sm86.json) | whole system | 5.7872 / 3.5560 | 3.4857 / 2.1984 | 26.21 / 46.34 | 75% / 75% | no / no | no / yes |
+| [energy_thermal_sm120.json](energy_thermal_sm120.json) | gpu only | 2.2107 / 1.3277 | 1.6716 / 0.9996 | 58.80 / 76.97 | 100% / 100% | yes / no | no / no |
+| [energy_thermal_sm121.json](energy_thermal_sm121.json) | gpu only | 0.6222 / 0.3569 | 0.3528 / 0.2145 | 50.60 / 97.18 | 100% / 100% | yes / no | no / no |
+
+Ampere reports platform DC telemetry (RAPL psys; adapter conversion loss excluded); RTX 5070 Ti and GB10 report GPU-only telemetry, not wall or whole-system energy. Do not rank architectures by these mixed sensor scopes. HYBRID failed initial thermal stabilization on all three; Ampere also throttled and both policies scored 75% task success, below the 90% recommendation gate. Although the receipt recommends HYBRID, the Ampere recommendation is not quality/thermal-qualified. Repeat with matched stable temperatures before claiming causal energy gains.
+
+### Equivalence and resource gates
+
+| Architecture | Greedy parity | Statistical equivalence | Rollback | Task quality | Resource/fallback | Overall |
+|---|---|---|---|---|---|---|
+| [equivalence_gates_sm86.json](equivalence_gates_sm86.json) | PASS | FAIL | PASS | PASS | PASS | FAIL |
+| [equivalence_gates_sm120.json](equivalence_gates_sm120.json) | PASS | PASS | PASS | PASS | FAIL | FAIL |
+| [equivalence_gates_sm121.json](equivalence_gates_sm121.json) | PASS | PASS | PASS | PASS | PASS | PASS |
+
+- Ampere: DFLASH2 Top-K-binned TVD bootstrap 95% upper bound 0.1055 exceeds the 0.1 margin; equivalence not established.
+- RTX 5070 Ti: zero GPU telemetry samples; resource gate fails closed despite greedy parity and statistical equivalence passing.
+- GB10: all five gates pass for the tested corpus; finite tests do not prove universal equivalence.
+
+### Expert residency A/B
+
+Phase-shift workload; static versus adaptive LRU, LFU and prefetch. Promotion requires at least 1.03x speedup, at most 2% p95 regression and safety gates.
+
+| Receipt | Adaptive speedup vs static (LRU / LFU / prefetch) | Decision |
+|---|---|---|
+| [residency_ab_sm86.json](residency_ab_sm86.json) | 0.998x / 0.998x / 0.998x | KEEP_STATIC |
+| [residency_ab_sm120.json](residency_ab_sm120.json) | 1.000x / 1.000x / 1.000x | KEEP_STATIC |
+| [residency_ab_sm121.json](residency_ab_sm121.json) | 1.000x / 1.000x / 1.000x | KEEP_STATIC |
+
+GB10 resolves all requested policies to the same unified pool; this is not evidence of distinct adaptive implementations improving GB10 performance. Retain static on all profiles.
+
+### Source provenance audit
+
+See [provenance_audit.md](provenance_audit.md) and [provenance_audit.json](provenance_audit.json) (audited commit `4a75089a`, 81 files, six pinned upstreams). The 4,419 raw overlapping automated hits comprise 973 exact, 3,316 normalized-identifier and 130 structural matches; 3,930 are categorized as public algorithm/format compatibility, 262 as shared third-party constants, and 227 as unresolved or needing review. Hits are not unique copied lines or proof of ancestry. The audit records pre-import Ampere and Blackwell repositories and no GitHub fork parent; neither establishes independent implementation. Shallow upstream history and lexical C/C++/CUDA structural analysis (not a full AST) limit conclusions. Consult the curated findings and attribution dispositions in the audit before making provenance claims.
+
+---
+
+## Historical v0.1.0 certification
+
+All historical `v0.1.0` measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`gb10-30gb`: `<= 30,720 MiB` unified, `<= 8` threads; `rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5.69 GiB` / `<= 5,050 MiB` cert VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
 
 Source certificates & live verification logs:
 - [`07-gb10-sm121a-dgx.md`](07-gb10-sm121a-dgx.md) — DGX Spark GB10 (`sm_121a`, `aarch64`, `8864719`, `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
 - [`03-blackwell-sm120-research.md`](03-blackwell-sm120-research.md), [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `8864719` Wave 18, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
 - [`02-ampere-sm86-research.md`](02-ampere-sm86-research.md), [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `8864719` / `930b98a`, `zako-core` + `DFlash2`, 6/6 gates PASS)
 
-**Interpretation and provenance.** Configured 256K capacity and 32K output limits do not imply a simultaneous 256K prompt plus 32K completion. Prefill comparisons mix lengths, quantizations, cache states and decoding modes. Prefer same-profile NOSPEC/HYBRID comparisons; the eight-workload mean excludes the synthetic lookup ceiling. Cached prefix throughput is state reuse, not fresh-token computation. The historical RTX 5070 Ti certificate identifies a dirty checkout at e48e95e; both discrete-profile certificates predate the current website snapshot. Finite distribution tests do not prove equivalence across every sampling configuration. No independent matched-engine baseline has been established.
+**Interpretation and provenance.** Configured 256K capacity and 32K output limits do not imply a simultaneous 256K prompt plus 32K completion. Prefill comparisons mix lengths, quantizations, cache states and decoding modes. Prefer same-profile NOSPEC/HYBRID comparisons; the eight-workload mean excludes the synthetic lookup ceiling. Cached prefix throughput is state reuse, not fresh-token computation. The historical RTX 5070 Ti certificate identifies a dirty checkout at e48e95e; both discrete-profile certificates predate the current website snapshot. Finite distribution tests do not prove equivalence across every sampling configuration. No independent matched-engine baseline has been established; see the live cross-engine harness receipts above.
 
 ## 0. Current `v0.1.0` (`8864719`) Cross-GPU Summary
 
