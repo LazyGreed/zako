@@ -31,7 +31,9 @@
   ],
   "selected_tasks": [
     "single_needle",
-    "multi_needle"
+    "multi_needle",
+    "multi_hop",
+    "distractor_coding"
   ],
   "engine_telemetry": {
     "chunked_prefill": {
@@ -63,26 +65,26 @@
       "total_sequence_tokens": 8256,
       "budget_guard_passed": true,
       "needle_depths": [
-        0.4968
+        0.4969
       ],
       "efficiency": {
         "cold_prefill": {
           "cache_busted": true,
           "fresh_prompt_tokens": 8192,
-          "ttft_s": 2.1928,
-          "fresh_prefill_tps": 3740.2
+          "ttft_s": 2.2642,
+          "fresh_prefill_tps": 3622.2
         },
         "warm_prefix_cache": {
           "prefix_reused": true,
           "prefix_cache_hit_tokens": 8158,
           "prefix_reuse_ratio": 0.9958,
-          "ttft_s": 2.1506,
-          "effective_prefill_tps": 3811.2,
-          "ttft_speedup_vs_cold": 1.02
+          "ttft_s": 2.1867,
+          "effective_prefill_tps": 3748.2,
+          "ttft_speedup_vs_cold": 1.035
         },
         "separation_verified": true
       },
-      "decode_tps": 73.9,
+      "decode_tps": 85.8,
       "grading": {
         "score": 1.0,
         "threshold": 1.0,
@@ -91,26 +93,29 @@
         "expected": "ZAKO-LC-8K-7394-OMEGA"
       },
       "nospec_comparison": {
-        "candidate_decode_tps": 73.9,
-        "nospec_decode_tps": 52.0,
-        "decode_speedup_vs_nospec": 1.421,
-        "prefill_ratio_vs_nospec": 0.989,
+        "candidate_decode_tps": 85.8,
+        "nospec_decode_tps": 52.8,
+        "decode_speedup_vs_nospec": 1.625,
+        "prefill_ratio_vs_nospec": 0.967,
         "accuracy_delta_vs_nospec": 0.0,
         "greedy_token_parity": true
       },
       "resource_caps": {
-        "passed": false,
-        "vram_cap_pass": false,
+        "passed": true,
+        "vram_cap_pass": true,
         "ram_cap_pass": true,
         "unified_cap_pass": true,
-        "peak_vram_mib": -1.0,
-        "peak_rss_mib": 2353.1,
-        "combined_mib": 2353.1,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2354.1,
+        "combined_mib": 29951.1,
         "vram_cap_mib": 30720.0,
         "ram_cap_mib": 30720.0,
         "unified_memory": true
       },
-      "passed": false,
+      "passed": true,
       "dry_run_synthetic": false
     },
     {
@@ -122,7 +127,7 @@
       "total_sequence_tokens": 8320,
       "budget_guard_passed": true,
       "needle_depths": [
-        0.1028,
+        0.1029,
         0.4988,
         0.8949
       ],
@@ -130,20 +135,20 @@
         "cold_prefill": {
           "cache_busted": true,
           "fresh_prompt_tokens": 8192,
-          "ttft_s": 2.1795,
-          "fresh_prefill_tps": 3762.9
+          "ttft_s": 2.1946,
+          "fresh_prefill_tps": 3736.9
         },
         "warm_prefix_cache": {
           "prefix_reused": true,
           "prefix_cache_hit_tokens": 8167,
           "prefix_reuse_ratio": 0.9969,
-          "ttft_s": 2.1822,
-          "effective_prefill_tps": 3756.1,
-          "ttft_speedup_vs_cold": 0.999
+          "ttft_s": 2.2097,
+          "effective_prefill_tps": 3709.9,
+          "ttft_speedup_vs_cold": 0.993
         },
         "separation_verified": true
       },
-      "decode_tps": 79.6,
+      "decode_tps": 80.0,
       "grading": {
         "score": 1.0,
         "threshold": 0.9,
@@ -153,26 +158,158 @@
         "missing_needles": []
       },
       "nospec_comparison": {
-        "candidate_decode_tps": 79.6,
-        "nospec_decode_tps": 51.9,
-        "decode_speedup_vs_nospec": 1.534,
-        "prefill_ratio_vs_nospec": 0.998,
+        "candidate_decode_tps": 80.0,
+        "nospec_decode_tps": 51.2,
+        "decode_speedup_vs_nospec": 1.562,
+        "prefill_ratio_vs_nospec": 1.008,
         "accuracy_delta_vs_nospec": 0.0,
         "greedy_token_parity": true
       },
       "resource_caps": {
-        "passed": false,
-        "vram_cap_pass": false,
+        "passed": true,
+        "vram_cap_pass": true,
         "ram_cap_pass": true,
         "unified_cap_pass": true,
-        "peak_vram_mib": -1.0,
-        "peak_rss_mib": 2353.3,
-        "combined_mib": 2353.3,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2354.2,
+        "combined_mib": 29951.2,
         "vram_cap_mib": 30720.0,
         "ram_cap_mib": 30720.0,
         "unified_memory": true
       },
-      "passed": false,
+      "passed": true,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_hop_8k",
+      "task_type": "multi_hop",
+      "tier": "8k",
+      "prompt_tokens": 8192,
+      "max_new_tokens": 192,
+      "total_sequence_tokens": 8384,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1511,
+        0.4967,
+        0.8431
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 8192,
+          "ttft_s": 2.2121,
+          "fresh_prefill_tps": 3707.3
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 8157,
+          "prefix_reuse_ratio": 0.9957,
+          "ttft_s": 2.2043,
+          "effective_prefill_tps": 3715.5,
+          "ttft_speedup_vs_cold": 1.004
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 95.1,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "final_answer_match": true,
+        "hops_found": 2,
+        "hops_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 95.1,
+        "nospec_decode_tps": 52.3,
+        "decode_speedup_vs_nospec": 1.818,
+        "prefill_ratio_vs_nospec": 0.994,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": true
+      },
+      "resource_caps": {
+        "passed": true,
+        "vram_cap_pass": true,
+        "ram_cap_pass": true,
+        "unified_cap_pass": true,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2354.4,
+        "combined_mib": 29951.4,
+        "vram_cap_mib": 30720.0,
+        "ram_cap_mib": 30720.0,
+        "unified_memory": true
+      },
+      "passed": true,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "distractor_coding_8k",
+      "task_type": "distractor_coding",
+      "tier": "8k",
+      "prompt_tokens": 8192,
+      "max_new_tokens": 256,
+      "total_sequence_tokens": 8448,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.585
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 8192,
+          "ttft_s": 2.2236,
+          "fresh_prefill_tps": 3687.9
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 8162,
+          "prefix_reuse_ratio": 0.9963,
+          "ttft_s": 2.2051,
+          "effective_prefill_tps": 3699.2,
+          "ttft_speedup_vs_cold": 1.008
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 107.5,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "file_path_match": true,
+        "function_match": true,
+        "clauses_matched": 2,
+        "clauses_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 107.5,
+        "nospec_decode_tps": 52.5,
+        "decode_speedup_vs_nospec": 2.048,
+        "prefill_ratio_vs_nospec": 0.992,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": true,
+        "vram_cap_pass": true,
+        "ram_cap_pass": true,
+        "unified_cap_pass": true,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2378.2,
+        "combined_mib": 29975.2,
+        "vram_cap_mib": 30720.0,
+        "ram_cap_mib": 30720.0,
+        "unified_memory": true
+      },
+      "passed": true,
       "dry_run_synthetic": false
     },
     {
@@ -190,20 +327,20 @@
         "cold_prefill": {
           "cache_busted": true,
           "fresh_prompt_tokens": 32768,
-          "ttft_s": 8.79,
-          "fresh_prefill_tps": 3731.8
+          "ttft_s": 8.8745,
+          "fresh_prefill_tps": 3696.1
         },
         "warm_prefix_cache": {
           "prefix_reused": true,
           "prefix_cache_hit_tokens": 32734,
           "prefix_reuse_ratio": 0.999,
-          "ttft_s": 8.8002,
-          "effective_prefill_tps": 3726.7,
+          "ttft_s": 8.8839,
+          "effective_prefill_tps": 3691.6,
           "ttft_speedup_vs_cold": 0.999
         },
         "separation_verified": true
       },
-      "decode_tps": 75.6,
+      "decode_tps": 91.0,
       "grading": {
         "score": 1.0,
         "threshold": 1.0,
@@ -212,26 +349,29 @@
         "expected": "ZAKO-LC-32K-7394-OMEGA"
       },
       "nospec_comparison": {
-        "candidate_decode_tps": 75.6,
-        "nospec_decode_tps": 51.8,
-        "decode_speedup_vs_nospec": 1.459,
+        "candidate_decode_tps": 91.0,
+        "nospec_decode_tps": 52.7,
+        "decode_speedup_vs_nospec": 1.727,
         "prefill_ratio_vs_nospec": 1.003,
         "accuracy_delta_vs_nospec": 0.0,
         "greedy_token_parity": true
       },
       "resource_caps": {
-        "passed": false,
-        "vram_cap_pass": false,
+        "passed": true,
+        "vram_cap_pass": true,
         "ram_cap_pass": true,
         "unified_cap_pass": true,
-        "peak_vram_mib": -1.0,
-        "peak_rss_mib": 2354.3,
-        "combined_mib": 2354.3,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2378.9,
+        "combined_mib": 29975.9,
         "vram_cap_mib": 30720.0,
         "ram_cap_mib": 30720.0,
         "unified_memory": true
       },
-      "passed": false,
+      "passed": true,
       "dry_run_synthetic": false
     },
     {
@@ -251,20 +391,20 @@
         "cold_prefill": {
           "cache_busted": true,
           "fresh_prompt_tokens": 32768,
-          "ttft_s": 8.8413,
-          "fresh_prefill_tps": 3710.0
+          "ttft_s": 8.9023,
+          "fresh_prefill_tps": 3684.5
         },
         "warm_prefix_cache": {
           "prefix_reused": true,
           "prefix_cache_hit_tokens": 32743,
           "prefix_reuse_ratio": 0.9992,
-          "ttft_s": 8.8648,
-          "effective_prefill_tps": 3699.6,
-          "ttft_speedup_vs_cold": 0.997
+          "ttft_s": 8.9142,
+          "effective_prefill_tps": 3679.1,
+          "ttft_speedup_vs_cold": 0.999
         },
         "separation_verified": true
       },
-      "decode_tps": 53.7,
+      "decode_tps": 69.1,
       "grading": {
         "score": 1.0,
         "threshold": 0.9,
@@ -274,26 +414,158 @@
         "missing_needles": []
       },
       "nospec_comparison": {
-        "candidate_decode_tps": 53.7,
-        "nospec_decode_tps": 52.1,
-        "decode_speedup_vs_nospec": 1.031,
-        "prefill_ratio_vs_nospec": 1.004,
+        "candidate_decode_tps": 69.1,
+        "nospec_decode_tps": 52.2,
+        "decode_speedup_vs_nospec": 1.324,
+        "prefill_ratio_vs_nospec": 1.002,
         "accuracy_delta_vs_nospec": 0.0,
         "greedy_token_parity": true
       },
       "resource_caps": {
-        "passed": false,
-        "vram_cap_pass": false,
+        "passed": true,
+        "vram_cap_pass": true,
         "ram_cap_pass": true,
         "unified_cap_pass": true,
-        "peak_vram_mib": -1.0,
-        "peak_rss_mib": 2354.4,
-        "combined_mib": 2354.4,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2378.8,
+        "combined_mib": 29975.8,
         "vram_cap_mib": 30720.0,
         "ram_cap_mib": 30720.0,
         "unified_memory": true
       },
-      "passed": false,
+      "passed": true,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_hop_32k",
+      "task_type": "multi_hop",
+      "tier": "32k",
+      "prompt_tokens": 32768,
+      "max_new_tokens": 192,
+      "total_sequence_tokens": 32960,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1503,
+        0.4991,
+        0.8482
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 32768,
+          "ttft_s": 8.9161,
+          "fresh_prefill_tps": 3678.8
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 32732,
+          "prefix_reuse_ratio": 0.9989,
+          "ttft_s": 8.9091,
+          "effective_prefill_tps": 3680.4,
+          "ttft_speedup_vs_cold": 1.001
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 78.4,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "final_answer_match": true,
+        "hops_found": 2,
+        "hops_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 78.4,
+        "nospec_decode_tps": 51.8,
+        "decode_speedup_vs_nospec": 1.514,
+        "prefill_ratio_vs_nospec": 0.998,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": true,
+        "vram_cap_pass": true,
+        "ram_cap_pass": true,
+        "unified_cap_pass": true,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2378.8,
+        "combined_mib": 29975.8,
+        "vram_cap_mib": 30720.0,
+        "ram_cap_mib": 30720.0,
+        "unified_memory": true
+      },
+      "passed": true,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "distractor_coding_32k",
+      "task_type": "distractor_coding",
+      "tier": "32k",
+      "prompt_tokens": 32768,
+      "max_new_tokens": 256,
+      "total_sequence_tokens": 33024,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.5963
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 32768,
+          "ttft_s": 8.8424,
+          "fresh_prefill_tps": 3709.3
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 32738,
+          "prefix_reuse_ratio": 0.9991,
+          "ttft_s": 8.8185,
+          "effective_prefill_tps": 3714.5,
+          "ttft_speedup_vs_cold": 1.003
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 106.0,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "file_path_match": true,
+        "function_match": true,
+        "clauses_matched": 2,
+        "clauses_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 106.0,
+        "nospec_decode_tps": 52.2,
+        "decode_speedup_vs_nospec": 2.031,
+        "prefill_ratio_vs_nospec": 1.0,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": true,
+        "vram_cap_pass": true,
+        "ram_cap_pass": true,
+        "unified_cap_pass": true,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2378.9,
+        "combined_mib": 29975.9,
+        "vram_cap_mib": 30720.0,
+        "ram_cap_mib": 30720.0,
+        "unified_memory": true
+      },
+      "passed": true,
       "dry_run_synthetic": false
     },
     {
@@ -311,20 +583,20 @@
         "cold_prefill": {
           "cache_busted": true,
           "fresh_prompt_tokens": 65536,
-          "ttft_s": 17.8024,
-          "fresh_prefill_tps": 3685.0
+          "ttft_s": 17.8548,
+          "fresh_prefill_tps": 3674.1
         },
         "warm_prefix_cache": {
           "prefix_reused": true,
           "prefix_cache_hit_tokens": 65502,
           "prefix_reuse_ratio": 0.9995,
-          "ttft_s": 17.8316,
-          "effective_prefill_tps": 3678.6,
+          "ttft_s": 17.8877,
+          "effective_prefill_tps": 3667.0,
           "ttft_speedup_vs_cold": 0.998
         },
         "separation_verified": true
       },
-      "decode_tps": 86.6,
+      "decode_tps": 73.4,
       "grading": {
         "score": 1.0,
         "threshold": 1.0,
@@ -333,26 +605,29 @@
         "expected": "ZAKO-LC-64K-7394-OMEGA"
       },
       "nospec_comparison": {
-        "candidate_decode_tps": 86.6,
-        "nospec_decode_tps": 50.1,
-        "decode_speedup_vs_nospec": 1.729,
-        "prefill_ratio_vs_nospec": 1.002,
+        "candidate_decode_tps": 73.4,
+        "nospec_decode_tps": 51.5,
+        "decode_speedup_vs_nospec": 1.425,
+        "prefill_ratio_vs_nospec": 1.003,
         "accuracy_delta_vs_nospec": 0.0,
         "greedy_token_parity": true
       },
       "resource_caps": {
-        "passed": false,
-        "vram_cap_pass": false,
+        "passed": true,
+        "vram_cap_pass": true,
         "ram_cap_pass": true,
         "unified_cap_pass": true,
-        "peak_vram_mib": -1.0,
-        "peak_rss_mib": 2355.8,
-        "combined_mib": 2355.8,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2380.6,
+        "combined_mib": 29977.6,
         "vram_cap_mib": 30720.0,
         "ram_cap_mib": 30720.0,
         "unified_memory": true
       },
-      "passed": false,
+      "passed": true,
       "dry_run_synthetic": false
     },
     {
@@ -372,20 +647,20 @@
         "cold_prefill": {
           "cache_busted": true,
           "fresh_prompt_tokens": 65536,
-          "ttft_s": 17.8444,
-          "fresh_prefill_tps": 3676.2
+          "ttft_s": 17.9052,
+          "fresh_prefill_tps": 3663.7
         },
         "warm_prefix_cache": {
           "prefix_reused": true,
           "prefix_cache_hit_tokens": 65511,
           "prefix_reuse_ratio": 0.9996,
-          "ttft_s": 17.8689,
-          "effective_prefill_tps": 3670.9,
-          "ttft_speedup_vs_cold": 0.999
+          "ttft_s": 17.8941,
+          "effective_prefill_tps": 3665.8,
+          "ttft_speedup_vs_cold": 1.001
         },
         "separation_verified": true
       },
-      "decode_tps": 53.2,
+      "decode_tps": 61.9,
       "grading": {
         "score": 1.0,
         "threshold": 0.9,
@@ -395,33 +670,165 @@
         "missing_needles": []
       },
       "nospec_comparison": {
-        "candidate_decode_tps": 53.2,
-        "nospec_decode_tps": 52.4,
-        "decode_speedup_vs_nospec": 1.015,
-        "prefill_ratio_vs_nospec": 1.001,
+        "candidate_decode_tps": 61.9,
+        "nospec_decode_tps": 52.0,
+        "decode_speedup_vs_nospec": 1.19,
+        "prefill_ratio_vs_nospec": 0.999,
         "accuracy_delta_vs_nospec": 0.0,
         "greedy_token_parity": true
       },
       "resource_caps": {
-        "passed": false,
-        "vram_cap_pass": false,
+        "passed": true,
+        "vram_cap_pass": true,
         "ram_cap_pass": true,
         "unified_cap_pass": true,
-        "peak_vram_mib": -1.0,
-        "peak_rss_mib": 2355.8,
-        "combined_mib": 2355.8,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2380.5,
+        "combined_mib": 29977.5,
+        "vram_cap_mib": 30720.0,
+        "ram_cap_mib": 30720.0,
+        "unified_memory": true
+      },
+      "passed": true,
+      "dry_run_synthetic": false
+    },
+    {
+      "case_id": "multi_hop_64k",
+      "task_type": "multi_hop",
+      "tier": "64k",
+      "prompt_tokens": 65536,
+      "max_new_tokens": 192,
+      "total_sequence_tokens": 65728,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.1501,
+        0.4996,
+        0.8491
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 65536,
+          "ttft_s": 17.9236,
+          "fresh_prefill_tps": 3659.9
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 65500,
+          "prefix_reuse_ratio": 0.9995,
+          "ttft_s": 17.8857,
+          "effective_prefill_tps": 3667.1,
+          "ttft_speedup_vs_cold": 1.002
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 72.9,
+      "grading": {
+        "score": 0.3,
+        "threshold": 0.85,
+        "passed": false,
+        "final_answer_match": false,
+        "hops_found": 2,
+        "hops_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 72.9,
+        "nospec_decode_tps": 51.8,
+        "decode_speedup_vs_nospec": 1.407,
+        "prefill_ratio_vs_nospec": 0.998,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": false
+      },
+      "resource_caps": {
+        "passed": true,
+        "vram_cap_pass": true,
+        "ram_cap_pass": true,
+        "unified_cap_pass": true,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2380.5,
+        "combined_mib": 29977.5,
         "vram_cap_mib": 30720.0,
         "ram_cap_mib": 30720.0,
         "unified_memory": true
       },
       "passed": false,
       "dry_run_synthetic": false
+    },
+    {
+      "case_id": "distractor_coding_64k",
+      "task_type": "distractor_coding",
+      "tier": "64k",
+      "prompt_tokens": 65536,
+      "max_new_tokens": 256,
+      "total_sequence_tokens": 65792,
+      "budget_guard_passed": true,
+      "needle_depths": [
+        0.5981
+      ],
+      "efficiency": {
+        "cold_prefill": {
+          "cache_busted": true,
+          "fresh_prompt_tokens": 65536,
+          "ttft_s": 17.8123,
+          "fresh_prefill_tps": 3682.7
+        },
+        "warm_prefix_cache": {
+          "prefix_reused": true,
+          "prefix_cache_hit_tokens": 65506,
+          "prefix_reuse_ratio": 0.9995,
+          "ttft_s": 17.8173,
+          "effective_prefill_tps": 3679.2,
+          "ttft_speedup_vs_cold": 1.0
+        },
+        "separation_verified": true
+      },
+      "decode_tps": 111.9,
+      "grading": {
+        "score": 1.0,
+        "threshold": 0.85,
+        "passed": true,
+        "file_path_match": true,
+        "function_match": true,
+        "clauses_matched": 2,
+        "clauses_total": 2
+      },
+      "nospec_comparison": {
+        "candidate_decode_tps": 111.9,
+        "nospec_decode_tps": 52.1,
+        "decode_speedup_vs_nospec": 2.148,
+        "prefill_ratio_vs_nospec": 1.002,
+        "accuracy_delta_vs_nospec": 0.0,
+        "greedy_token_parity": true
+      },
+      "resource_caps": {
+        "passed": true,
+        "vram_cap_pass": true,
+        "ram_cap_pass": true,
+        "unified_cap_pass": true,
+        "peak_vram_mib": 27597.0,
+        "observed_gpu_vram_mib": null,
+        "vram_accounting_source": "process_compute_apps",
+        "unified_vram_na": false,
+        "peak_rss_mib": 2380.6,
+        "combined_mib": 29977.6,
+        "vram_cap_mib": 30720.0,
+        "ram_cap_mib": 30720.0,
+        "unified_memory": true
+      },
+      "passed": true,
+      "dry_run_synthetic": false
     }
   ],
   "summary": {
-    "total_cases": 6,
-    "passed_cases": 0,
-    "failed_cases": 6,
+    "total_cases": 12,
+    "passed_cases": 11,
+    "failed_cases": 1,
     "all_passed": false
   },
   "disclosures": {
@@ -433,12 +840,7 @@
       "gen32k"
     ],
     "failure_modes": [
-      "single_needle_8k failed (score=1.0/1.0, caps=False)",
-      "multi_needle_8k failed (score=1.0/0.9, caps=False)",
-      "single_needle_32k failed (score=1.0/1.0, caps=False)",
-      "multi_needle_32k failed (score=1.0/0.9, caps=False)",
-      "single_needle_64k failed (score=1.0/1.0, caps=False)",
-      "multi_needle_64k failed (score=1.0/0.9, caps=False)"
+      "multi_hop_64k failed (score=0.3/0.85, caps=True)"
     ],
     "notes": [
       "Skipped tiers by CLI filter: 128k, 250k, gen32k.",
@@ -451,6 +853,6 @@
       "250k",
       "gen32k"
     ],
-    "reason": "Skipped in Wave 2 interactive run to stay within bounded wall-clock budget; 8k/32k/64k evaluated live on GB10 sm_121a within 262,144 total budget."
+    "reason": "Skipped per requested tiers=8k,32k,64k; 8k/32k/64k evaluated live on GB10 sm_121a within 262,144 total budget."
   }
 }
