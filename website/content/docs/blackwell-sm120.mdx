@@ -3,6 +3,8 @@ title: "Blackwell sm_120a Research (RTX 5070 Ti 16 GB)"
 description: "Optimization Waves 5–18, spill-free Grouped-GEMM MoE prefill, streaming BF16-TC DFlash2 capture, and 153–337 tok/s decode."
 ---
 
+> **Research companion:** [Inference Under Constraint](/research/inference-under-constraint#benchmarks) explains the practical-workload matrix and its distinction from peak throughput. This technical document retains its original measurement scope.
+
 Empirical notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB`) at `262,144` context and `32,768` max output on an NVIDIA RTX 5070 Ti (`sm_120a`, 70 SMs, `16,303 MiB` GDDR7, `~896 GB/s`, PCIe Gen4 x16) paired with an Intel Core i7-14700F (`<= 12` threads) under strict workstation caps (`<= 11,412 MiB` / `70%` NVML VRAM, `<= 10,000 MiB` host RSS).
 
 ## 1. Optimization Progression (`sm_120a`)
@@ -55,13 +57,13 @@ Measured at `max_seq = 262,144`, `kv = q8_0`, `dflash = dflash2_m4_coding_v3.q4i
 - **L2 persistence arena + streaming bypass:** `-0.8 tok/s` (evicted hot dense weights from L2).
 - **Persistent-CTA MoE:** `-10 tok/s` (tail latency across imbalanced expert buckets).
 
-For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`LAMQ14_P0_P1_P2_REPORT.md`](LAMQ14_P0_P1_P2_REPORT.md).
+For the historical P0/P1/P2 baseline (`37f31b0`) and prefix-cache study, see [`LAMQ14_P0_P1_P2_REPORT.md`](/docs/lamq14-report).
 
 ## 5. Theoretical Ceilings & `v0.1.0` Scope
 
 - **Theoretical Ceilings:** `200 tok/s` practical decode is an unreached engineering target (current measured practical 8-workload mean: `108.96 tok/s`); PCIe UVA bandwidth on `~40%` off-GPU experts caps non-repetitive throughput under `<= 70%` VRAM.
 - **Verified (`v0.1.0` at `8864719`):** Wave 18 (`--vram-target-mib 11000`, `OMP_NUM_THREADS=12`) reaches `3,056.8–3,084.5 tok/s` diverse / `3,544.0 tok/s` homo 16K no-DFlash2 prefill, `1,503.2` (1K) / `2,316.5` (4K) / `2,536.5` (16K; `3,303.6` @ `ZAKO_PF_CHUNK=4096`) `+DFlash2` prefill, `1,884.3` cold / `409,453.9` prefix-cached 64K `+DFlash2`, `83.6` `NOSPEC`, `153.5–337.1` `HYBRID` `T=0` (`0-DIFF`), `81.9–234.5` `HYBRID` `T>0`, `79.4–83.3` `think_temp=1.0 -> 0.7`, `11,082.4 / 11,412 MiB` VRAM (`+0.0 MiB` delta), `7,896.1 / 10,000 MiB` RSS, `STACK:0 LOCAL:0`, `4/4 test-gpu` PASS. Alongside Wave 13B release gates: full 32K continuous decode (`118.67 tok/s`, `0` invalid), `full_256k` cert gate, 12-task held-out coding (`11/12`, `136.39 tok/s`), 20-problem Python quality (`19/20`, `144.51 tok/s`), and HTTP soak+cancel (`36` reqs, `9/9` cancels, `+0.28 MiB` RSS drift) (`docs/eval_v010_sm120.json`).
-- **Out-of-Scope for `v0.1.0`:** Independent third-party LLM engine baseline on identical `sm_120a` hardware (`ollama` on FTC only has `embeddinggemma-2:270m-q8_0-text`). *(Physical GB10 `sm_121a` + `Swift-Qwen4-35B-A3B-Q5_K_M` live verification is complete; see [`07-gb10-sm121a-dgx.md`](07-gb10-sm121a-dgx.md).)*
+- **Out-of-Scope for `v0.1.0`:** Independent third-party LLM engine baseline on identical `sm_120a` hardware (`ollama` on FTC only has `embeddinggemma-2:270m-q8_0-text`). *(Physical GB10 `sm_121a` + `Swift-Qwen4-35B-A3B-Q5_K_M` live verification is complete; see [`07-gb10-sm121a-dgx.md`](/docs/gb10-sm121a-dgx).)*
 
 ---
 

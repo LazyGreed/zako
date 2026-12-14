@@ -7,6 +7,9 @@ waves: Waves 65, 77, 117
 hardware: RTX 5070 Ti 16GB (sm_120a) + PCIe
 receipts: benchmarks/wave117_multislot_stage_prefill.json, benchmarks/wave113_occupied_sweep_128k.json
 ---
+
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#memory) covers resource-constrained data placement and reuse.
+
 ## Problem
 During prefill, streaming cold experts from UVA RAM via PCIe into a `~332 MiB` VRAM staging buffer (`d_exp_stage`) doubles prefill throughput, but leaves that VRAM idle during decode. In multi-slot `--serve-batch`, `use_async_pf_stage` was historically disabled (`max_slots > 1`), capping multi-user prefill at `~385 tok/s`.
 

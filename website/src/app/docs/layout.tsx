@@ -13,6 +13,10 @@ export default function Layout({ children }: { children: ReactNode }) {
           text: 'Home',
           url: '/',
         },
+        {
+          text: 'Research',
+          url: '/docs/research-note',
+        },
       ]}
     >
       {children}

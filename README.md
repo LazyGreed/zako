@@ -9,7 +9,7 @@
 [![API](https://img.shields.io/badge/API-OpenAI%20HTTP%2FSSE-2563EB?style=flat-square)](#serving)
 [![License](https://img.shields.io/badge/license-GPLv3%20%2B%20CUDA-4B5563?style=flat-square)](#license)
 
-[Performance](#performance) · [Quickstart](#quickstart) · [Architecture](#architecture) · [Serving](#serving) · [Docs](#documentation) · [License](#license)
+[Research](#research) · [Performance](#performance) · [Quickstart](#quickstart) · [Architecture](#architecture) · [Serving](#serving) · [Docs](#documentation) · [License](#license)
 
 </div>
 
@@ -17,15 +17,20 @@
 
 ---
 
+## Research
+
+**[Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint)** — the interactive Living Notebook article explains memory placement, hardware specialization, speculative verification, prefix reuse, and the limits of the current evidence. See the [research note and experiment agenda](docs/09-inference-under-constraint.md).
+
 ## Performance
 
 | Hardware | Target | Model | Prefill | Decode (`T=0`) | Decode (`T>0`) | Peak Memory | Parity |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** | **`46.0 tok/s`** | `4.60 / 5.69 GiB` | `128/128 0-DIFF` |
-| **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11.08 / 11.41 GiB` | `0-DIFF` · `0` spills |
-| **DGX Spark GB10** | `sm_121a` | `Swift-Q5_K_M` + DFlash2 | **`4,248 tok/s`** *(2K)* | **`98–160 tok/s`** | **`76–106 tok/s`** | `29.9 / 30.0 GiB` | `128/128 0-DIFF` |
+| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** DFLASH; `40.0` HYBRID | **`46.0 tok/s`** | `4.60 GiB` ledger / `5,050 MiB` cap | `128/128 0-DIFF` |
+| **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K, NOSPEC)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11,082 / 11,412 MiB` | `0-DIFF` · `0` spills |
+| **DGX Spark GB10** | `sm_121a` | `Swift-Q5_K_M` + DFlash2 | **`4,248 tok/s`** *(2K warm, NOSPEC)* | **`98–160 tok/s`** | **`76–106 tok/s`** | `29,873 / 30,720 MiB unified` | `128/128 0-DIFF` |
 
-- **Long context:** 256K (`262,144`) context and 32K (`32,768`) output verified across all profiles; NIAH retrieval passes at **24K** (`sm_86`), **64K** (`sm_120a`, `409.5K tok/s` prefix-cached), and **64K / 128K** (`sm_121a`, `3,514 tok/s` prefill).
+- **Long context:** profiles configure 256K (`262,144`) total context and up to 32K (`32,768`) output, subject to the total sequence budget; NIAH retrieval passes at **24K** (`sm_86`), **64K** (`sm_120a`, `409.5K tok/s` prefix-cached), and **64K / 128K** (`sm_121a`, `3,514 tok/s` prefill).
+- **Practical greedy decode (eight workloads; NOSPEC → HYBRID):** RTX 3050 24.46 → 39.17 tok/s (1.60×); RTX 5070 Ti 79.20 → 108.96 tok/s (1.38×). Selected peaks use different workloads, quantizations and cache conditions; no independent matched-engine baseline is established.
 - **Full breakdown:** See [`docs/04-benchmarks.md`](docs/04-benchmarks.md) and machine-verified release certs ([`sm_120a`](docs/release_cert_256k_sm120.json), [`sm_86`](docs/release_cert_256k_sm86.json)).
 
 ---
@@ -159,6 +164,7 @@ Prompt ──► Prefix Cache (LRU) ──► PLE (O_DIRECT / io_uring) + Dense 
 
 | Document | Contents |
 | :--- | :--- |
+| [Research note](docs/09-inference-under-constraint.md) | Mechanisms, measured evidence, assumptions, limitations, experiment agenda |
 | [`docs/01-architecture.md`](docs/01-architecture.md) | System design, hardware contracts, memory tiers, `io_uring` PLE, QSA, spec decode |
 | [`docs/08-techniques.md`](docs/08-techniques.md) | Complete optimization techniques catalog (quant, kernels, Top-32 verify, SSE) |
 | [`docs/02-ampere-sm86-research.md`](docs/02-ampere-sm86-research.md) | RTX 3050 6 GB (`sm_86`) roofline, `128/128 0-DIFF`, DFlash2 in 6 GB, 24K NIAH |

@@ -9,22 +9,22 @@ const TELEMETRY_RAIL = [
   {
     value: '4,248 tok/s',
     label: 'DGX Spark GB10 (sm_121a)',
-    detail: '2K prefill · Swift-Q5_K_M · 29.9 / 30.0 GiB',
+    detail: '2K warm prefill (NOSPEC) · Swift-Q5_K_M',
   },
   {
     value: '337 tok/s',
     label: 'RTX 5070 Ti (sm_120a)',
-    detail: 'Hybrid DFlash2 decode peak (153–337 T=0 · 0 spills)',
+    detail: 'Selected HYBRID decode peak (153–337 T=0)',
   },
   {
     value: '40.5 tok/s',
     label: 'RTX 3050 6 GB (sm_86)',
-    detail: 'Cyber-Q4_K_M + DFlash2 in 4.60 / 5.69 GiB VRAM',
+    detail: 'Cyber-Q4_K_M · DFLASH · 4.60 GiB ledger',
   },
   {
     value: '256K · 0-DIFF',
     label: 'Verified Context & Parity',
-    detail: '262,144 ctx · 32K output · 128/128 greedy parity',
+    detail: '262,144 total context · up to 32K output',
   },
 ];
 
@@ -34,29 +34,29 @@ const BENCHMARK_ROWS = [
     target: 'sm_86',
     model: 'Cyber-Q4_K_M + DFlash2',
     prefill: '228 tok/s (24K)',
-    decodeT0: '40.5 tok/s',
+    decodeT0: '40.5 DFLASH / 40.0 HYBRID tok/s',
     decodeTgt0: '46.0 tok/s',
-    memory: '4.60 / 5.69 GiB',
+    memory: '4.60 GiB ledger / 5,050 MiB cap',
     parity: '128/128 0-DIFF',
   },
   {
     hardware: 'RTX 5070 Ti 16 GB',
     target: 'sm_120a',
     model: 'LAMQ-14.7GB + DFlash2',
-    prefill: '3,085 tok/s (16K)',
+    prefill: '3,085 tok/s (16K, NOSPEC)',
     decodeT0: '153–337 tok/s',
     decodeTgt0: '82–235 tok/s',
-    memory: '11.08 / 11.41 GiB',
+    memory: '11,082 / 11,412 MiB',
     parity: '0-DIFF · 0 spills',
   },
   {
     hardware: 'DGX Spark GB10',
     target: 'sm_121a',
     model: 'Swift-Q5_K_M + DFlash2',
-    prefill: '4,248 tok/s (2K)',
+    prefill: '4,248 tok/s (2K warm, NOSPEC)',
     decodeT0: '98–160 tok/s',
     decodeTgt0: '76–106 tok/s',
-    memory: '29.9 / 30.0 GiB',
+    memory: '29,873 / 30,720 MiB unified',
     parity: '128/128 0-DIFF',
   },
 ];
@@ -122,6 +122,12 @@ const SAMPLING_ROWS = [
 ];
 
 const DOC_ARCHIVE = [
+  {
+    num: '00',
+    title: 'Research Note 001 — Inference Under Constraint',
+    slug: '/docs/research-note',
+    meta: 'Research synthesis, evidence boundaries, interactive figures, and proposed experiments',
+  },
   {
     num: '01',
     title: 'System Architecture',
@@ -223,6 +229,9 @@ export default function HomePage() {
                   >
                     <span>Quickstart</span>
                   </a>
+                  <a href="/research/inference-under-constraint" className="inline-flex h-11 items-center gap-2 border border-rules px-5 text-sm font-semibold text-ink transition-colors hover:border-cobalt hover:text-cobalt-deep">
+                    Read research note <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                  </a>
                 </div>
               </div>
 
@@ -254,6 +263,34 @@ export default function HomePage() {
                 </dl>
               </aside>
             </div>
+          </div>
+        </section>
+
+        {/* Featured research / Living Notebook */}
+        <section id="research" className="border-b border-rules py-12 md:py-16" aria-labelledby="research-title">
+          <div className="editorial-container grid grid-cols-1 gap-8 lg:grid-cols-12 lg:gap-10">
+            <div className="lg:col-span-8">
+              <div className="index-label">LIVING NOTEBOOK / RESEARCH NOTE 001 / 14 DEC 2026</div>
+              <h2 id="research-title" className="mt-4 font-sans text-4xl font-semibold tracking-[-0.055em] text-ink md:text-6xl">
+                Inference under <span className="display-emphasis">constraint.</span>
+              </h2>
+              <p className="mt-4 max-w-[66ch] text-base leading-relaxed text-graphite">
+                What happens when a language model stops being a collection of tensors that must fit in memory,
+                and becomes a computation whose data moves on demand? Explore the mechanisms, benchmark evidence,
+                and unanswered questions behind Zako.
+              </p>
+              <a href="/research/inference-under-constraint" className="mt-6 inline-flex items-center gap-2 font-mono text-xs uppercase tracking-[0.08em] text-cobalt-deep underline underline-offset-4 hover:text-cobalt">
+                Read the interactive research note <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+              </a>
+            </div>
+            <aside className="border-t border-rules pt-4 lg:col-span-4 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-8">
+              <div className="index-label">8 PRACTICAL WORKLOADS / GREEDY DECODE</div>
+              <div className="mt-4 divide-y divide-rules border-y border-rules">
+                <div className="py-3"><div className="font-mono text-xs text-graphite">RTX 3050 · 24.46 → 39.17 tok/s</div><div className="mt-1 text-3xl font-semibold tracking-tight text-ink">1.60×</div></div>
+                <div className="py-3"><div className="font-mono text-xs text-graphite">RTX 5070 Ti · 79.20 → 108.96 tok/s</div><div className="mt-1 text-3xl font-semibold tracking-tight text-ink">1.38×</div></div>
+              </div>
+              <p className="mt-3 text-xs leading-relaxed text-graphite">NOSPEC vs HYBRID arithmetic means, repository-reported. Different model packs; not a controlled cross-GPU comparison.</p>
+            </aside>
           </div>
         </section>
 
@@ -326,6 +363,7 @@ export default function HomePage() {
               </table>
             </div>
 
+            <p className="text-sm leading-relaxed text-graphite">Selected measurements use different prompts, quantizations, cache conditions and decoding modes; prefill rates are not a controlled hardware ranking. See the <a href="/research/inference-under-constraint#benchmarks" className="text-cobalt-deep underline underline-offset-4">practical-workload analysis</a> for same-profile NOSPEC versus HYBRID comparisons.</p>
             <PerformanceChart />
           </div>
         </section>
@@ -555,6 +593,7 @@ export default function HomePage() {
             >
               Docs
             </Link>
+            <a href="/research/inference-under-constraint" className="text-ink underline underline-offset-4 hover:text-cobalt">Research</a>
             <a
               href="https://github.com/LazyGreed/zako"
               target="_blank"

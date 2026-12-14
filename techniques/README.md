@@ -1,5 +1,7 @@
 # Optimization Techniques Index
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#next) covers the research synthesis and proposed follow-up experiments.
+
 Focused engineering notes covering accepted mechanisms and falsified hypotheses in `zako`.
 
 ## Accepted Mechanisms

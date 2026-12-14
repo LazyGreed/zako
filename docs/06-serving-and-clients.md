@@ -1,5 +1,7 @@
 # Serving, Scale-to-Zero, Reasoning Effort, and Client Setup (`v0.1.0`)
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#service) explains the difference between kernel speed and reliable serving. This technical document retains its original measurement scope.
+
 [`engines/zako/tools/serve_zako.py`](../engines/zako/tools/serve_zako.py) exposes a production OpenAI-compatible HTTP/SSE server (`e7bb2f0`, `100 passed` pytest) with tool calling, Qwen4 `<think>` -> `reasoning_content` streaming, distribution-exact `T>0` rejection-sampled speculative decode (`min(1, p/q)` + Leviathan residual), multi-session `PrefixCacheTracker` LRU + `cached_tokens` usage telemetry, cooperative mid-stream `CANCEL` (`engine_restarts=0`), HTTP `429` queue backpressure, optional scale-to-zero idle unloading, and a systemd user unit template ([`deploy/zako-serve.service`](../deploy/zako-serve.service)).
 
 ## Endpoints

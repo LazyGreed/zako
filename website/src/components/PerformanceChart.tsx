@@ -3,14 +3,14 @@ import { TechnicalFigure } from './TechnicalFigure';
 const PREFILL_DATA = [
   {
     gpu: 'DGX Spark GB10',
-    meta: 'sm_121a · Swift-Q5_K_M · 2K',
+    meta: 'sm_121a · 2K warm · NOSPEC',
     value: 4248,
     display: '4,248 tok/s',
     primary: true,
   },
   {
     gpu: 'RTX 5070 Ti 16 GB',
-    meta: 'sm_120a · LAMQ-14.7GB · 16K',
+    meta: 'sm_120a · 16K · NOSPEC',
     value: 3085,
     display: '3,085 tok/s',
     primary: true,
@@ -43,10 +43,10 @@ const DECODE_DATA = [
   },
   {
     gpu: 'RTX 3050 6 GB',
-    meta: 'sm_86 · Hybrid DFlash2 · T=0',
-    minVal: 40.5,
+    meta: 'sm_86 · DFLASH / HYBRID · T=0',
+    minVal: 40.0,
     maxVal: 40.5,
-    display: '40.5 tok/s',
+    display: '40.0–40.5 tok/s',
     primary: false,
   },
 ];
@@ -60,8 +60,8 @@ export function PerformanceChart() {
   return (
     <TechnicalFigure
       idLabel="FIG. 01"
-      title="VERIFIED PREFILL & SPECULATIVE DECODE THROUGHPUT"
-      caption="Measured on Qwen4-35B-A3B (zako v0.1.0, d22f090). Prefill bars show sustained prompt ingestion; decode bars show T=0 exact 0-DIFF hybrid DFlash2 + prompt lookup throughput (shaded inner marker denotes conservative floor on multi-prompt suites)."
+      title="SELECTED PREFILL & SPECULATIVE DECODE MEASUREMENTS"
+      caption="Repository-reported v0.1.0 measurements from different prompt lengths, quantizations, cache conditions and modes. GB10 and RTX 5070 Ti prefill are NOSPEC; RTX 3050 decode is 40.0 HYBRID / 40.5 DFLASH. Ranges are selected observations, not guaranteed floors or a controlled hardware ranking."
     >
       <svg
         viewBox="0 0 820 340"
@@ -173,7 +173,7 @@ export function PerformanceChart() {
           fontSize="11"
           letterSpacing="1.2"
         >
-          B / HYBRID SPECULATIVE DECODE — T=0 EXACT 0-DIFF (TOK/S)
+          B / SELECTED SPECULATIVE DECODE — T=0 (TOK/S)
         </text>
         <line x1="12" y1="202" x2="808" y2="202" stroke="var(--rules)" strokeWidth="1" />
 

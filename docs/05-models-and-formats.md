@@ -1,5 +1,7 @@
 # Models, Weight Formats (`.q4iq`), and Conversion (`v0.1.0`)
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#memory) explains why placement and quantization matter to the execution budget. This technical document retains its original measurement scope.
+
 `zako` uses a unified model registry ([`engines/zako/tools/model_registry.py`](../engines/zako/tools/model_registry.py)) that auto-discovers local Qwen4-35B-A3B weight packs under `<repo_root>/models/` (or `--models-dir`) and pairs them with the right backend track, tokenizer, drafter, and default reasoning effort.
 
 ## What is `.q4iq`?

@@ -61,6 +61,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <RootProvider
           theme={{
             defaultTheme: 'system',
+            storageKey: 'theme',
             enableSystem: true,
             attribute: 'class',
             disableTransitionOnChange: true,

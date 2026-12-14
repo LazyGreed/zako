@@ -1,5 +1,7 @@
 # Architecture (`v0.1.0`)
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#memory) explains memory hierarchy, hardware contracts and adaptive verification. This technical document retains its original measurement scope.
+
 `zako` splits Qwen4-35B-A3B inference into two GPU-tuned native binaries behind one CLI dispatcher (`zako`) and one OpenAI-compatible HTTP/SSE server (`serve_zako.py`). Both tracks share hardware budget contracts, quantization math, exact `T=0`/`T>0` speculative verification, and rollback self-tests.
 
 ```text

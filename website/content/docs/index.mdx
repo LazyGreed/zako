@@ -3,17 +3,20 @@ title: "Overview & Quickstart"
 description: "Native C++17 / CUDA inference engine for Qwen4-35B-A3B at 256K context across sm_86, sm_120a, and sm_121a."
 ---
 
+> **Living Notebook:** [Inference Under Constraint](/research/inference-under-constraint) is the full interactive research article. [Research note and evidence summary](/docs/research-note) is available in this archive.
+
 `zako` (`v0.1.0`) runs **Qwen4-35B-A3B** directly in C++17 and CUDA — no PyTorch, no `llama.cpp`. Every hardware profile enforces hard VRAM, host RAM, and CPU thread limits in [`engine_contracts.hpp`](https://github.com/LazyGreed/zako/blob/main/engines/zako/csrc/core/engine_contracts.hpp) with exact `0-DIFF` greedy parity (`T=0`) and distribution-exact `T > 0` speculative decoding.
 
 ## Verified Cross-GPU Performance
 
 | Hardware | Target | Model | Prefill | Decode (`T=0`) | Decode (`T>0`) | Peak Memory | Parity |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** | **`46.0 tok/s`** | `4.60 / 5.69 GiB` | `128/128 0-DIFF` |
-| **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11.08 / 11.41 GiB` | `0-DIFF` · `0` spills |
-| **DGX Spark GB10** | `sm_121a` | `Swift-Q5_K_M` + DFlash2 | **`4,248 tok/s`** *(2K)* | **`98–160 tok/s`** | **`76–106 tok/s`** | `29.9 / 30.0 GiB` | `128/128 0-DIFF` |
+| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** DFLASH; `40.0` HYBRID | **`46.0 tok/s`** | `4.60 GiB` ledger / `5,050 MiB` cap | `128/128 0-DIFF` |
+| **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K, NOSPEC)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11,082 / 11,412 MiB` | `0-DIFF` · `0` spills |
+| **DGX Spark GB10** | `sm_121a` | `Swift-Q5_K_M` + DFlash2 | **`4,248 tok/s`** *(2K warm, NOSPEC)* | **`98–160 tok/s`** | **`76–106 tok/s`** | `29,873 / 30,720 MiB unified` | `128/128 0-DIFF` |
 
-- **Long context:** 256K (`262,144`) context and 32K (`32,768`) output verified across all profiles; NIAH retrieval passes at **24K** (`sm_86`), **64K** (`sm_120a`, `409.5K tok/s` prefix-cached), and **64K / 128K** (`sm_121a`, `3,514 tok/s` prefill).
+- **Long context:** profiles configure 256K (`262,144`) total context and up to 32K (`32,768`) output, subject to the total sequence budget; NIAH retrieval passes at **24K** (`sm_86`), **64K** (`sm_120a`, `409.5K tok/s` prefix-cached), and **64K / 128K** (`sm_121a`, `3,514 tok/s` prefill).
+- **Practical greedy decode (eight workloads; NOSPEC → HYBRID):** RTX 3050 24.46 → 39.17 tok/s (1.60×); RTX 5070 Ti 79.20 → 108.96 tok/s (1.38×). Selected peaks use different workloads, quantizations and cache conditions; no independent matched-engine baseline is established.
 - **Full benchmark tables & certs:** See [Cross-GPU Benchmarks](/docs/benchmarks).
 
 ## 1. Build

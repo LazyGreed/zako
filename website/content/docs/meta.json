@@ -2,6 +2,7 @@
   "title": "zako v0.1.0",
   "pages": [
     "index",
+    "research-note",
     "architecture",
     "techniques",
     "---Hardware Research---",

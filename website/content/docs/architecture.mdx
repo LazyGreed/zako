@@ -3,6 +3,8 @@ title: "System Architecture"
 description: "Hardware contracts, 3-tier and unified memory, O_DIRECT io_uring PLE, QSA-Top2048 INT8 KV, and hybrid speculative decoding."
 ---
 
+> **Research companion:** [Inference Under Constraint](/research/inference-under-constraint#memory) explains memory hierarchy, hardware contracts and adaptive verification. This technical document retains its original measurement scope.
+
 `zako` splits Qwen4-35B-A3B inference into two GPU-tuned native binaries behind one CLI dispatcher (`zako`) and one OpenAI-compatible HTTP/SSE server (`serve_zako.py`). Both tracks share hardware budget contracts, quantization math, exact `T=0`/`T>0` speculative verification, and rollback self-tests.
 
 ```text
@@ -75,7 +77,7 @@ Both `zako-core` and `zako-lamq14` run a single verification pipeline merging tw
 
 ## 5. Hardware Capability Detection & Verification Status (`v0.1.0`)
 
-- **Hardware Classification:** [`engines/zako/csrc/include/hw_detect.hpp`](../engines/zako/csrc/include/hw_detect.hpp) classifies GPUs into `AMPERE_SM86_DISCRETE`, `BLACKWELL_SM120_DISCRETE`, `GB10_UNIFIED_MEMORY`, and `GENERIC_CUDA`, disabling discrete PCIe staging when coherent unified memory is available (`integrated || (pageable_memory_access && sm >= 120)`).
+- **Hardware Classification:** [`engines/zako/csrc/include/hw_detect.hpp`](https://github.com/LazyGreed/zako/blob/4df3c98f1eef0d86a426cf84ab8cbe56403c3bbf/engines/zako/csrc/include/hw_detect.hpp) classifies GPUs into `AMPERE_SM86_DISCRETE`, `BLACKWELL_SM120_DISCRETE`, `GB10_UNIFIED_MEMORY`, and `GENERIC_CUDA`, disabling discrete PCIe staging when coherent unified memory is available (`integrated || (pageable_memory_access && sm >= 120)`).
 - **Verified Live on All Three Silicon Targets (`sm_86`, `sm_120a`, `sm_121a`):**
   - **`sm_121a` (DGX Spark `gpu-node-1`, `aarch64`):** `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2` live-verified at `256K` context / `32K` output inside `<= 30,720 MiB` (`29,137.0` / `29,873.1 MiB`), `4,149.8–4,248.4 tok/s` 2K prefill, `98.1–160.4 tok/s` `hybrid` `T=0` (`128/128 0-DIFF`), `86.8 tok/s` at 22.4K `T>0` `hybrid`, `104.7–105.9 tok/s` with `think_temp=0.7`, and 64K/128K NIAH PASS.
   - **`sm_120a` (FTC RTX 5070 Ti 16 GB):** 6/6 release gates PASS, Wave 18 `1,503.2–3,303.6 tok/s` `+DFlash2` prefill, `3,056.8–3,544.0 tok/s` 16K no-DFlash2, `153.5–337.1 tok/s` `HYBRID` `T=0`, `81.9–234.5 tok/s` `T>0`, `4/4 test-gpu` PASS, `STACK:0 LOCAL:0`.

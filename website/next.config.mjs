@@ -9,6 +9,9 @@ const withMDX = createMDX();
 const config = {
   reactStrictMode: true,
   outputFileTracingRoot: __dirname,
+  async rewrites() {
+    return [{ source: '/research/inference-under-constraint', destination: '/research/inference-under-constraint.html' }];
+  },
   images: {
     unoptimized: true,
   },

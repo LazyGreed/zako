@@ -1,5 +1,7 @@
 # NVIDIA GB10 (`sm_121a` / DGX `gpu-node-1`) — `zako-core` Optimization & Live Verification (`v0.1.0`)
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#hardware) explains why coherent unified memory changes the optimal execution path. This technical document retains its original measurement scope.
+
 Verified on DGX Spark (`gpu-node-1`, `aarch64`, NVIDIA GB10 `sm_121a`, 48 SMs, 121.69 GiB unified memory) under strict `ZAKO_PROFILE=gb10` hard caps (`<= 30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `256K` context `262,144`, `32K` max output `32,768`).
 
 ## Current `v0.1.0` (`8864719`) Summary & CLI

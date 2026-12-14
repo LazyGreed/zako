@@ -1,5 +1,7 @@
 # Ampere `sm_86` Research Notes (RTX 3050 6 GB · `v0.1.0`)
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#hardware) explains constrained Ampere execution and why selected peaks differ from practical means. This technical document retains its original measurement scope.
+
 Empirical notes on running Qwen4-35B-A3B (`Cyber Q4_K_M` + `DFlash2` and `LookAtMyQuant-5.3-13.5GB`) at `262,144` context and `32,768` max output on an NVIDIA RTX 3050 Laptop 6 GB (`sm_86`, 20 SMs, `5.69 GiB` usable VRAM, `168 GB/s` GDDR6, `~12.5 GB/s` PCIe Gen4 x8) under hard caps (`<= 5.69 GiB` / `<= 5,050 MiB` cert VRAM, `<= 10,000 MiB` host RSS, `<= 8` CPU threads).
 
 ## 1. The Bandwidth Roofline

@@ -7,6 +7,9 @@ waves: Waves 50-109
 hardware: RTX 5070 Ti 16GB (sm_120a) + Core i7-14700F (12T)
 receipts: benchmarks/wave109_lpt_ple_overlap_n3.json
 ---
+
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#speculation) covers speculative decoding as a latency/acceptance trade-off.
+
 ## Problem
 Single-token decode on hybrid CPU/GPU MoE is bandwidth-bound on cold CPU experts (`~40–50 tok/s`).
 

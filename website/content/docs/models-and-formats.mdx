@@ -3,7 +3,9 @@ title: "Models & .q4iq Formats"
 description: "Native .q4iq binary layout, quantization packing scripts, model registry, and DFlash2 drafter pairing."
 ---
 
-`zako` uses a unified model registry ([`engines/zako/tools/model_registry.py`](../engines/zako/tools/model_registry.py)) that auto-discovers local Qwen4-35B-A3B weight packs under `<repo_root>/models/` (or `--models-dir`) and pairs them with the right backend track, tokenizer, drafter, and default reasoning effort.
+> **Research companion:** [Inference Under Constraint](/research/inference-under-constraint#memory) explains why placement and quantization matter to the execution budget. This technical document retains its original measurement scope.
+
+`zako` uses a unified model registry ([`engines/zako/tools/model_registry.py`](https://github.com/LazyGreed/zako/blob/4df3c98f1eef0d86a426cf84ab8cbe56403c3bbf/engines/zako/tools/model_registry.py)) that auto-discovers local Qwen4-35B-A3B weight packs under `<repo_root>/models/` (or `--models-dir`) and pairs them with the right backend track, tokenizer, drafter, and default reasoning effort.
 
 ## What is `.q4iq`?
 
@@ -18,7 +20,7 @@ description: "Native .q4iq binary layout, quantization packing scripts, model re
 
 ### 1. GGUF -> `.q4iq` (`pack_q4km.py`)
 
-Zero-PyTorch converter in [`engines/zako/tools/pack_q4km.py`](../engines/zako/tools/pack_q4km.py) for Qwen4-35B-A3B GGUFs (`Q5_K_M`, `Q4_K_M`, `GSQ-RCO-IQ3_XXS`, `IQ3_S`, `UD-IQ4_XS`, `UD-Q4_K_XL`) and DFlash2 drafters:
+Zero-PyTorch converter in [`engines/zako/tools/pack_q4km.py`](https://github.com/LazyGreed/zako/blob/4df3c98f1eef0d86a426cf84ab8cbe56403c3bbf/engines/zako/tools/pack_q4km.py) for Qwen4-35B-A3B GGUFs (`Q5_K_M`, `Q4_K_M`, `GSQ-RCO-IQ3_XXS`, `IQ3_S`, `UD-IQ4_XS`, `UD-Q4_K_XL`) and DFlash2 drafters:
 
 ```bash
 python3 engines/zako/tools/pack_q4km.py --help
@@ -43,7 +45,7 @@ For DGX Spark (`gpu-node-1`, NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `zako-
 - **Pareto-optimal 5-bit quality:** `0.0347` KLD vs BF16, `92.31%` same top-p.
 - **100% GPU-resident main weights:** `swift_q5km.q4iq` (`10,240/10,240` = 100% VRAM experts in `nospec`/`lookup`) alongside `256K` `int8` KV (`2.66 GiB`) peaks at **`29,137.0 MiB`** (`nospec`/`lookup`) or **`29,873.1 MiB`** (`hybrid` + `dflash2_q4.q4iq` `403 MiB`), strictly `<= 30,720 MiB`.
 - **Zero-RAM `io_uring` `Q5_1` PLE streaming:** The `14.31 GiB` `Q5_1` Per-Layer Embedding table streams directly from NVMe via zero-dependency Linux `io_uring` QD=32 `O_DIRECT` (`37.3×` faster NVMe reads, `~0 GiB` RAM) and is auto-detected alongside `IQ4_NL` (`10.73 GiB`) PLE tables.
-- **Live GB10 verification (`8864719`):** 2K prefill (`B=2044`) `4,149.8 tok/s` cold / `4,248.4 tok/s` warm (`nospec`), `3,935.3 tok/s` (`lookup`), `3,697.3 tok/s` (`hybrid`); decode `53.6` (`nospec`), `98.1–160.4 tok/s` (`hybrid` `T=0`, `128/128 0-DIFF`), `75.5–103.9 tok/s` (`hybrid` `T>0`), `105.9 tok/s` (`think_temp=1.0 -> 0.7`, `acc 3.948`); 64K & 128K NIAH PASS. See [`07-gb10-sm121a-dgx.md`](07-gb10-sm121a-dgx.md).
+- **Live GB10 verification (`8864719`):** 2K prefill (`B=2044`) `4,149.8 tok/s` cold / `4,248.4 tok/s` warm (`nospec`), `3,935.3 tok/s` (`lookup`), `3,697.3 tok/s` (`hybrid`); decode `53.6` (`nospec`), `98.1–160.4 tok/s` (`hybrid` `T=0`, `128/128 0-DIFF`), `75.5–103.9 tok/s` (`hybrid` `T>0`), `105.9 tok/s` (`think_temp=1.0 -> 0.7`, `acc 3.948`); 64K & 128K NIAH PASS. See [`07-gb10-sm121a-dgx.md`](/docs/gb10-sm121a-dgx).
 
 ## Registered Models & Hardware Tracks
 
@@ -61,7 +63,7 @@ For DGX Spark (`gpu-node-1`, NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `zako-
 
 Speculative decode acceptance (`E[acc]`) depends on matching the drafter to the target quant (always pass `--dflash <path>` whenever running `--mode hybrid` or `--mode dflash` on the CLI):
 
-- **`zako-lamq14` (`sm_120a`):** use `models/DFlash2/dflash2_m4_coding_v4.q4iq` (or `v3`), distilled directly from `zako-lamq14` via [`scripts/m4_drafter/`](../scripts/m4_drafter/).
+- **`zako-lamq14` (`sm_120a`):** use `models/DFlash2/dflash2_m4_coding_v4.q4iq` (or `v3`), distilled directly from `zako-lamq14` via [`scripts/m4_drafter/`](https://github.com/LazyGreed/zako/tree/4df3c98f1eef0d86a426cf84ab8cbe56403c3bbf/scripts/m4_drafter).
 - **`zako-core` (`sm_121a` DGX Spark):** use `models/DFlash2/dflash2_q4.q4iq` (`403 MiB` unified, `98.1–160.4 tok/s` `hybrid` `T=0`, `128/128 0-DIFF`).
 - **`zako-core` (`sm_86` RTX 3050 6 GB):** use `models/DFlash2/dflash2_q4.q4iq` (`402 MiB` file, `159 MiB` VRAM + 0-VRAM UVA codebooks, `40.5 tok/s` `dflash` / `40.0 tok/s` `hybrid`, `128/128 0-DIFF`). Pairing `v4`/`v3` with `Cyber-Q4_K_M` or `LAMQ-5.3` lowers acceptance rate.
 
@@ -85,6 +87,6 @@ python3 engines/zako/tools/model_registry.py --models-dir models
 
 ## Model Weight Licenses
 
-`zako` source code is licensed under GPL-3.0 ([`LICENSE`](../LICENSE)) with a GPLv3 Section 7 linking exception for NVIDIA CUDA and cuBLAS ([`LICENSE-CUDA-EXCEPTION`](../LICENSE-CUDA-EXCEPTION)); see [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for preserved upstream kernel/table notices.
+`zako` source code is licensed under GPL-3.0 ([`LICENSE`](https://github.com/LazyGreed/zako/blob/4df3c98f1eef0d86a426cf84ab8cbe56403c3bbf/LICENSE)) with a GPLv3 Section 7 linking exception for NVIDIA CUDA and cuBLAS ([`LICENSE-CUDA-EXCEPTION`](https://github.com/LazyGreed/zako/blob/4df3c98f1eef0d86a426cf84ab8cbe56403c3bbf/LICENSE-CUDA-EXCEPTION)); see [`THIRD_PARTY_NOTICES.md`](https://github.com/LazyGreed/zako/blob/4df3c98f1eef0d86a426cf84ab8cbe56403c3bbf/THIRD_PARTY_NOTICES.md) for preserved upstream kernel/table notices.
 
 Model weights, tokenizers, quantized packs (`.q4iq`, GGUF, LAMQ safetensors), and DFlash2 drafter checkpoints are separate artifacts that retain their respective upstream licenses (e.g., Apache-2.0 for Qwen4-35B-A3B and `ukisai/Swift-Qwen4-35B-A3B`) and are not covered by `zako`'s GPL-3.0 code license.

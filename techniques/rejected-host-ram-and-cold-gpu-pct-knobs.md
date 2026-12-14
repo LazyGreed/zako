@@ -7,6 +7,9 @@ waves: Waves 90-110
 hardware: RTX 5070 Ti 16GB (sm_120a) + Core i7-14700F (12T) + WSL2
 receipts: docs/roadmap.md
 ---
+
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#next) covers why negative results define optimization boundaries.
+
 ## Rejected Knobs & Root Causes
 - **`BW_GPU_COLD_PCT=20`:** Breaks strict `0-DIFF` greedy parity due to mixed CPU/GPU accumulation order on cold experts; permanently frozen at `0`.
 - **`BW_MAPPED_SYNC`, `BW_UVA_HUGEPAGE`, `M==3` 4-row VNNI (Wave 110):** Neutral or regressed on WSL2 DDR5 + 12T AVX-VNNI.

@@ -3,12 +3,16 @@ title: "Cross-GPU Benchmarks"
 description: "Verified throughput, memory ceilings, 256K harness results, SHA-256 release certificates, and reproduction commands across sm_86, sm_120a, and sm_121a."
 ---
 
+> **Research companion:** [Inference Under Constraint](/research/inference-under-constraint#benchmarks) explains practical workload measurements, benchmark interpretation and evidence limits. This technical document retains its original measurement scope.
+
 All `v0.1.0` measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`gb10-30gb`: `<= 30,720 MiB` unified, `<= 8` threads; `rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5.69 GiB` / `<= 5,050 MiB` cert VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
 
 Source certificates & live verification logs:
-- [`07-gb10-sm121a-dgx.md`](07-gb10-sm121a-dgx.md) — DGX Spark GB10 (`sm_121a`, `aarch64`, `8864719`, `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
-- [`03-blackwell-sm120-research.md`](03-blackwell-sm120-research.md), [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `8864719` Wave 18, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
-- [`02-ampere-sm86-research.md`](02-ampere-sm86-research.md), [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `8864719` / `930b98a`, `zako-core` + `DFlash2`, 6/6 gates PASS)
+- [`07-gb10-sm121a-dgx.md`](/docs/gb10-sm121a-dgx) — DGX Spark GB10 (`sm_121a`, `aarch64`, `8864719`, `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
+- [`03-blackwell-sm120-research.md`](/docs/blackwell-sm120), [`release_cert_256k_sm120.json`](https://github.com/LazyGreed/zako/blob/4df3c98/docs/release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](https://github.com/LazyGreed/zako/blob/4df3c98/docs/eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `8864719` Wave 18, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
+- [`02-ampere-sm86-research.md`](/docs/ampere-sm86), [`release_cert_256k_sm86.json`](https://github.com/LazyGreed/zako/blob/4df3c98/docs/release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](https://github.com/LazyGreed/zako/blob/4df3c98/docs/eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `8864719` / `930b98a`, `zako-core` + `DFlash2`, 6/6 gates PASS)
+
+**Interpretation and provenance.** Configured 256K capacity and 32K output limits do not imply a simultaneous 256K prompt plus 32K completion. Prefill comparisons mix lengths, quantizations, cache states and decoding modes. Prefer same-profile NOSPEC/HYBRID comparisons; the eight-workload mean excludes the synthetic lookup ceiling. Cached prefix throughput is state reuse, not fresh-token computation. The historical RTX 5070 Ti certificate identifies a dirty checkout at e48e95e; both discrete-profile certificates predate the current website snapshot. Finite distribution tests do not prove equivalence across every sampling configuration. No independent matched-engine baseline has been established.
 
 ## 0. Current `v0.1.0` (`8864719`) Cross-GPU Summary
 

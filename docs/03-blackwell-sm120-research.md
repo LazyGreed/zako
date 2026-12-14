@@ -1,5 +1,7 @@
 # Blackwell `sm_120a` Research Notes (RTX 5070 Ti 16 GB · `v0.1.0`)
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#benchmarks) explains the practical-workload matrix and its distinction from peak throughput. This technical document retains its original measurement scope.
+
 Empirical notes on running Qwen4-35B-A3B (`LookAtMyQuant-14.7GB`) at `262,144` context and `32,768` max output on an NVIDIA RTX 5070 Ti (`sm_120a`, 70 SMs, `16,303 MiB` GDDR7, `~896 GB/s`, PCIe Gen4 x16) paired with an Intel Core i7-14700F (`<= 12` threads) under strict workstation caps (`<= 11,412 MiB` / `70%` NVML VRAM, `<= 10,000 MiB` host RSS).
 
 ## 1. Optimization Progression (`sm_120a`)

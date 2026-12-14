@@ -1,5 +1,7 @@
 # Optimization Techniques (`v0.1.0`)
 
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#speculation) explains how optimization mechanisms interact, with evidence and limitations. This technical document retains its original measurement scope.
+
 `zako` (`v0.1.0`) achieves its throughput and memory budgets by combining hardware-specific CUDA kernels, zero-spill quantization math, dead-arena VRAM aliasing, distribution-exact speculative decoding, and zero-stall HTTP/SSE serving. Every technique below is verified against `4/4` unit/GPU tests, `0-DIFF` greedy parity (`T=0`), and per-profile memory caps in `engine_contracts.hpp`.
 
 ## Technique Map Across Hardware Profiles

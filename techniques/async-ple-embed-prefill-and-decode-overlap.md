@@ -7,6 +7,9 @@ waves: Waves 65B, 109, 113
 hardware: RTX 5070 Ti 16GB (sm_120a) + Core i7-14700F (12T) + NVMe
 receipts: benchmarks/wave113_occupied_sweep_128k.json, benchmarks/wave109_lpt_ple_overlap_n3.json
 ---
+
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#memory) covers tiered memory and on-demand data movement.
+
 ## Problem
 Keeping full `embed_tokens` + Per-Layer Embeddings (PLE) pinned in RAM violates the `<= 15 GiB` host RAM cap, while synchronous `pread` lookups stall the GPU on cold-corpus prefills.
 

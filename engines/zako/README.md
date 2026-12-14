@@ -1,6 +1,8 @@
 # `engines/zako`
 
-Multi-architecture C++17/CUDA inference engine (`sm_86` Ampere and `sm_120a` Blackwell) with zero PyTorch or `llama.cpp` runtime dependencies.
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#memory) introduces the native engine's memory contracts, verification and measurement methodology.
+
+Multi-architecture C++17/CUDA inference engine (`sm_86` Ampere, `sm_120a` discrete Blackwell, and `sm_121a` GB10) with zero PyTorch or `llama.cpp` runtime dependencies.
 
 ## Layout
 

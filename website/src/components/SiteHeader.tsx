@@ -10,6 +10,7 @@ const NAV_ITEMS = [
   { label: 'Performance', href: '#performance', external: false },
   { label: 'Architecture', href: '#architecture', external: false },
   { label: 'Serving', href: '#serving', external: false },
+  { label: 'Research', href: '/research/inference-under-constraint', external: false },
   { label: 'Docs', href: '/docs', external: false },
   { label: 'GitHub', href: 'https://github.com/LazyGreed/zako', external: true },
 ] as const;
@@ -34,18 +35,18 @@ export function SiteHeader() {
             </span>
           </Link>
 
-          <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-6">
+          <nav aria-label="Primary navigation" className="hidden lg:flex items-center gap-4">
             {NAV_ITEMS.map((item) =>
-              item.external ? (
+              item.external || item.href.startsWith('/research/') ? (
                 <a
                   key={item.label}
                   href={item.href}
-                  target="_blank"
-                  rel="noreferrer"
+                  target={item.external ? '_blank' : undefined}
+                  rel={item.external ? 'noreferrer' : undefined}
                   className="inline-flex items-center gap-1 text-sm font-medium text-graphite transition-colors duration-150 hover:text-ink"
                 >
                   <span>{item.label}</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  {item.external && <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />}
                 </a>
               ) : (
                 <Link
@@ -81,7 +82,7 @@ export function SiteHeader() {
             onClick={() => setMenuOpen((v) => !v)}
             aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={menuOpen}
-            className="inline-flex h-9 w-9 items-center justify-center border border-rules bg-paper text-ink md:hidden"
+            className="inline-flex h-9 w-9 items-center justify-center border border-rules bg-paper text-ink lg:hidden"
           >
             {menuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
           </button>
@@ -91,21 +92,21 @@ export function SiteHeader() {
       {menuOpen && (
         <nav
           aria-label="Mobile navigation"
-          className="border-t border-rules bg-paper md:hidden"
+          className="border-t border-rules bg-paper lg:hidden"
         >
           <div className="editorial-container flex flex-col divide-y divide-rules py-2">
             {NAV_ITEMS.map((item) =>
-              item.external ? (
+              item.external || item.href.startsWith('/research/') ? (
                 <a
                   key={item.label}
                   href={item.href}
-                  target="_blank"
-                  rel="noreferrer"
+                  target={item.external ? '_blank' : undefined}
+                  rel={item.external ? 'noreferrer' : undefined}
                   onClick={() => setMenuOpen(false)}
                   className="flex items-center justify-between py-3 text-sm font-medium text-ink"
                 >
                   <span>{item.label}</span>
-                  <ArrowUpRight className="h-4 w-4 text-graphite" />
+                  {item.external && <ArrowUpRight className="h-4 w-4 text-graphite" aria-hidden="true" />}
                 </a>
               ) : (
                 <Link

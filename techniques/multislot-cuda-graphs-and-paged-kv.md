@@ -7,6 +7,9 @@ waves: Waves 62, 114, 115, 115b
 hardware: RTX 5070 Ti 16GB (sm_120a) + Core i7-14700F (12T)
 receipts: benchmarks/wave114_batch_graphs.json, benchmarks/wave115_paged_kv_dynamic.json
 ---
+
+> **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#service) covers serving reliability and runtime budgets.
+
 ## Problem
 Eager multi-slot `--serve-batch` suffered `21.04 ms/step` of WDDM CUDA kernel launch overhead, and static KV slicing (`131K / max_slots`) capped solo users on an 8-slot server to `16,384` tokens while striding KV pages apart in L2.
 
