@@ -22,11 +22,18 @@ MODEL_CACHE="${MODEL_CACHE:-$HOME/.cache/qwen4/models}"
 
 # Auto-detect GPU profile if ZAKO_PROFILE is not set
 if [[ -z "${ZAKO_PROFILE:-}" ]]; then
-  VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d '[:space:]' || echo 6144)"
-  if [[ "${VRAM_MB:-0}" -ge 12288 ]]; then
-    export ZAKO_PROFILE="rtx5070ti"
+  if [[ "$TRACK" == "gb10" || "$TRACK" == "dgx-dual" ]]; then
+    export ZAKO_PROFILE="gb10"
   else
-    export ZAKO_PROFILE="rtx3050"
+    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)"
+    VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d '[:space:]' || echo 6144)"
+    if [[ "$GPU_NAME" == *"GB10"* || "$GPU_NAME" == *"Grace"* ]]; then
+      export ZAKO_PROFILE="gb10"
+    elif [[ "$VRAM_MB" =~ ^[0-9]+$ ]] && [[ "$VRAM_MB" -ge 12288 ]]; then
+      export ZAKO_PROFILE="rtx5070ti"
+    else
+      export ZAKO_PROFILE="rtx3050"
+    fi
   fi
 fi
 
@@ -44,14 +51,15 @@ if [[ "$TRACK" == "dgx-dual" ]]; then
       GEMMA4_MODEL="$GEMMA4_MODEL_DIR/model.safetensors"
     fi
   fi
-  GEMMA4_DFLASH="${GEMMA4_DFLASH:-$ROOT/models/Gemma-4-26B-A4B-IT-Assistant}"
+  GEMMA4_ASSISTANT_DIR="$ROOT/models/Gemma-4-26B-A4B-IT-Assistant"
+  GEMMA4_DFLASH="${GEMMA4_DFLASH:-$GEMMA4_ASSISTANT_DIR/gemma4_assistant.g4as}"
   GEMMA4_BIN="${GEMMA4_BIN:-$ROOT/engines/zako/zako-gemma4}"
   GEMMA4_MODEL_ID="${GEMMA4_MODEL_ID:-gemma-4-26b-a4b-it}"
   GEMMA4_PIN="${GEMMA4_PIN:-1}"
   GEMMA4_LAZY_LOAD="${GEMMA4_LAZY_LOAD:-0}"
   GEMMA4_IDLE_TIMEOUT="${GEMMA4_IDLE_TIMEOUT:-0}"
   GEMMA4_MAX_SEQ="${GEMMA4_MAX_SEQ:-131072}"
-  GEMMA4_KV="${GEMMA4_KV:-$KV_MODE}"
+  GEMMA4_KV="${GEMMA4_KV:-fp8}"
   GEMMA4_REASONING_EFFORT="${GEMMA4_REASONING_EFFORT:-off}"
 
   # Model 2: Swift-Qwen4-35B-A3B Q4_K_XL (lazy-loaded with idle timeout by default)

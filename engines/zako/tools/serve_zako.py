@@ -331,6 +331,27 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
     return None
 
 
+def _normalize_gemma4_kv(kv_mode: Optional[str]) -> str:
+    raw = (kv_mode or "").strip().lower()
+    return "bf16" if raw in ("bf16", "fp16") else "fp8"
+
+
+def _resolve_gemma4_assistant_path(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    p = Path(str(raw).strip())
+    if p.is_file():
+        return str(p) if p.suffix.lower() == ".g4as" else None
+    if p.is_dir():
+        pref = p / "gemma4_assistant.g4as"
+        if pref.is_file():
+            return str(pref)
+        cands = sorted(p.glob("*.g4as"))
+        if cands:
+            return str(cands[0])
+    return None
+
+
 def resolve_model_selection(
     models_dir: Path,
     model_arg: Optional[str] = None,
@@ -622,7 +643,7 @@ def build_default_engine_cmd(
                 f"Gemma 4 engine binary not found: {binary}. Build `zako-gemma4` first."
             )
         seq = max_seq or 131072
-        kv = kv_mode if (kv_mode and kv_mode != "auto") else "int8"
+        kv = _normalize_gemma4_kv(kv_mode)
         model_target = (
             resolved_spec.model_file
             if (resolved_spec and resolved_spec.model_file)
@@ -632,15 +653,11 @@ def build_default_engine_cmd(
                 else str(models_dir / "Gemma-4-26B-A4B-IT-NVFP4" / "model.safetensors")
             )
         )
-        df = explicit_or_env_df or resolved_dflash
+        df = _resolve_gemma4_assistant_path(explicit_or_env_df or resolved_dflash)
         cmd = [str(binary), "--model", model_target]
         if df:
-            cmd.extend(["--dflash", df])
-        cmd.extend(["--max-seq", str(seq), "--kv", kv])
-        if max_slots and max_slots > 1:
-            cmd.extend(["--serve-batch", "--max-slots", str(max_slots)])
-        else:
-            cmd.append("--serve-stdin")
+            cmd.extend(["--assistant", df])
+        cmd.extend(["--max-seq", str(seq), "--kv", kv, "--serve-stdin"])
         model_label = f"{resolved_spec.model_id}, " if resolved_spec else ""
         desc = f"gemma4 ({model_label}kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
         return cmd, desc
@@ -2930,29 +2947,44 @@ def build_pool_from_config(
             cmd = shlex.split(engine_cmd_arg) if isinstance(engine_cmd_arg, str) else list(engine_cmd_arg)
             backend_desc = f"custom ({cmd[0]})"
         elif engine_arg and model_arg:
+            is_gemma4_engine = (
+                Path(str(engine_arg)).name == "zako-gemma4"
+                or track == "gemma4"
+                or str(cfg.get("family") or "").startswith("gemma4")
+            )
             cmd = [str(engine_arg), "--model", str(model_arg)]
-            if cfg.get("ple_gguf"):
-                cmd += ["--ple-gguf", str(cfg["ple_gguf"])]
-            if dflash_arg:
-                cmd += ["--dflash", str(dflash_arg)]
-            if cfg.get("expert_profile"):
-                cmd += ["--expert-profile", str(cfg["expert_profile"])]
-            if cfg.get("lamq_experts"):
-                cmd += ["--lamq-experts", str(cfg["lamq_experts"])]
-            if cfg.get("lamq_meta"):
-                cmd += ["--lamq-meta", str(cfg["lamq_meta"])]
-            if cfg.get("lamq_experts") and cfg.get("router_mode"):
-                cmd += ["--router-mode", str(cfg["router_mode"])]
-            if max_seq:
-                cmd += ["--max-seq", str(max_seq)]
-            if kv:
-                cmd += ["--kv", kv]
-            if max_slots > 1:
-                cmd += ["--serve-batch", "--max-slots", str(max_slots)]
-                backend_desc = f"{Path(str(engine_arg)).name} (batch x{max_slots}, kv={kv})"
+            if is_gemma4_engine:
+                gemma_assistant = _resolve_gemma4_assistant_path(cfg.get("assistant") or dflash_arg)
+                gemma_kv = _normalize_gemma4_kv(kv)
+                if gemma_assistant:
+                    cmd += ["--assistant", gemma_assistant]
+                if max_seq:
+                    cmd += ["--max-seq", str(max_seq)]
+                cmd += ["--kv", gemma_kv, "--serve-stdin"]
+                backend_desc = f"{Path(str(engine_arg)).name} (kv={gemma_kv})"
             else:
-                cmd += ["--serve-stdin"]
-                backend_desc = f"{Path(str(engine_arg)).name} (kv={kv})"
+                if cfg.get("ple_gguf"):
+                    cmd += ["--ple-gguf", str(cfg["ple_gguf"])]
+                if dflash_arg:
+                    cmd += ["--dflash", str(dflash_arg)]
+                if cfg.get("expert_profile"):
+                    cmd += ["--expert-profile", str(cfg["expert_profile"])]
+                if cfg.get("lamq_experts"):
+                    cmd += ["--lamq-experts", str(cfg["lamq_experts"])]
+                if cfg.get("lamq_meta"):
+                    cmd += ["--lamq-meta", str(cfg["lamq_meta"])]
+                if cfg.get("lamq_experts") and cfg.get("router_mode"):
+                    cmd += ["--router-mode", str(cfg["router_mode"])]
+                if max_seq:
+                    cmd += ["--max-seq", str(max_seq)]
+                if kv:
+                    cmd += ["--kv", kv]
+                if max_slots > 1:
+                    cmd += ["--serve-batch", "--max-slots", str(max_slots)]
+                    backend_desc = f"{Path(str(engine_arg)).name} (batch x{max_slots}, kv={kv})"
+                else:
+                    cmd += ["--serve-stdin"]
+                    backend_desc = f"{Path(str(engine_arg)).name} (kv={kv})"
         else:
             cmd, backend_desc = build_default_engine_cmd(
                 repo_root=repo_root,
@@ -4344,7 +4376,7 @@ def main() -> None:
         if not isinstance(pool_entries, list) or not pool_entries:
             sys.exit("ERROR: --pool-config contains no model entries.")
 
-        detected_gpu_prof = _model_registry.detect_gpu_profile()
+        detected_gpu_prof = detect_gpu_profile()
         router = build_pool_from_config(
             pool_entries,
             repo_root=repo_root,
