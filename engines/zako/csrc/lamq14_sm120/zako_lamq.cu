@@ -35,6 +35,7 @@
 #include "lamq_alloc_ledger.hpp"
 #include "lamq_dflash2_sm120.cuh"
 #include "../core/engine_contracts.hpp"
+#include "../include/expert_residency.hpp"
 
 #define CUDA_CHECK(call) do { \
     cudaError_t err = (call); \
@@ -4964,6 +4965,12 @@ int main(int argc, char** argv) {
     std::string save_routing_profile_path;
     bool no_prefix_cache = false;
     bool structured_flag = false;
+    std::string residency_policy_arg = "";
+    bool residency_policy_explicit = false;
+    if (const char* env_rp = std::getenv("ZAKO_RESIDENCY_POLICY"); env_rp && env_rp[0] != '\0') {
+        residency_policy_arg = env_rp;
+        residency_policy_explicit = true;
+    }
     BlackwellLAMQEngine::SamplingParams default_sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -5009,6 +5016,7 @@ int main(int argc, char** argv) {
         else if (a == "--save-routing-profile" && i + 1 < argc) save_routing_profile_path = argv[++i];
         else if (a == "--no-prefix-cache") no_prefix_cache = true;
         else if (a == "--structured") structured_flag = true;
+        else if (a == "--residency-policy" && i + 1 < argc) { residency_policy_arg = argv[++i]; residency_policy_explicit = true; }
     }
     if ((spec_mode == "dflash2" || spec_mode == "hybrid") && dflash_path.empty()) {
         dflash_path = "models/DFlash2/dflash2_q4.q4iq";
@@ -5119,6 +5127,35 @@ int main(int argc, char** argv) {
         }
     }
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback);
+    bw_contract::ExpertResidencyManager residency_mgr;
+    {
+        bool policy_ok = true;
+        auto req_pol = bw_contract::parse_residency_policy(residency_policy_arg.c_str(), &policy_ok);
+        if (residency_policy_explicit && !policy_ok) {
+            fprintf(stderr, "[zako-lamq][residency] Unknown policy '%s'; safely falling back to static\n",
+                    residency_policy_arg.c_str());
+        }
+        bw_contract::GpuProperties gprops{};
+        bw_contract::HardwareCapabilityPlan hplan{};
+        if (bw_contract::query_cuda_gpu_properties(0, gprops)) {
+            hplan = bw_contract::build_hardware_capability_plan(gprops);
+        }
+        auto rcfg = bw_contract::ResidencyConfig::from_hardware_plan(hplan, req_pol);
+        residency_mgr.init(rcfg);
+        size_t free_b = 0, total_b = 0;
+        uint64_t obs_vram = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) {
+            obs_vram = static_cast<uint64_t>(total_b - free_b);
+        }
+        residency_mgr.sample_external_memory(obs_vram);
+        if (residency_mgr.active_policy() == bw_contract::ResidencyPolicy::STATIC_ROUTING_RANKED &&
+            (residency_policy_explicit || residency_mgr.fallback_triggered())) {
+            adapt_mode = 3; // Safe static fallback when static requested or memory caps approached
+        }
+        if (residency_policy_explicit || std::getenv("ZAKO_RESIDENCY_TELEMETRY")) {
+            fprintf(stderr, "[RESIDENCY] %s\n", residency_mgr.to_json().c_str());
+        }
+    }
     if (!dump_dflash_train_path.empty()) eng.open_dflash_dump(dump_dflash_train_path);
     eng.preserve_exp_counts = !save_routing_profile_path.empty();
 
