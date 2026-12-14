@@ -31,7 +31,8 @@
   --color-fd-ring: var(--cobalt);
 
   --radius: 0px;
-  --container: 1440px;
+  --container: 1520px;
+  --fd-layout-width: 1520px;
   --gutter: 20px;
   --section-space: 64px;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -86,27 +87,34 @@
   --radius-xl: 0px;
 }
 
+html {
+  font-size: 106.25%;
+  background-color: var(--paper);
+  color: var(--ink);
+  scroll-behavior: smooth;
+}
+
 @media (min-width: 768px) {
+  html {
+    font-size: 112.5%;
+  }
   :root {
     --gutter: 32px;
-    --section-space: 112px;
+    --section-space: 96px;
   }
 }
 @media (min-width: 1024px) {
+  html {
+    font-size: 120%;
+  }
   :root {
-    --gutter: 48px;
+    --gutter: 44px;
   }
 }
 @media (min-width: 1280px) {
   :root {
-    --gutter: 72px;
+    --gutter: 56px;
   }
-}
-
-html {
-  background-color: var(--paper);
-  color: var(--ink);
-  scroll-behavior: smooth;
 }
 
 body {
@@ -138,7 +146,7 @@ body {
 }
 
 .display-title {
-  font-size: clamp(2.5rem, 6.4vw, 5.5rem);
+  font-size: clamp(2.25rem, 5.2vw, 4.6rem);
   font-weight: 700;
   letter-spacing: -0.045em;
   line-height: 0.94;
