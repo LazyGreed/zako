@@ -353,3 +353,12 @@ All optimizations are strictly guarded so `sm_86` (`930b98a`) and `sm_89` code p
 - **Build**: `make -C engines/zako core ARCH=sm_121a -j8` (`0` errors, `0` new warnings).
 - **CPU Tests (`make -C engines/zako test`)**: **4/4 PASS**.
 - **Peak Combined `alloc_ledger` Memory**: **`29,137.0 MiB`** (`nospec`/`lookup`: `28,133.6` VRAM + `1,003.4` Pinned) and **`29,873.1 MiB`** (`hybrid`: `28,192.5` VRAM + `1,680.6` Pinned) — strictly `<= 30,720 MiB`.
+
+---
+
+## Fused GPU Top-32 `T>0` Verify (`e89c059`, `0.0 MiB` Extra VRAM)
+
+To eliminate the duplicate 248K LM-head pass, `8 MB` FP32 D2H transfer, and single-threaded ARM64 CPU heap scan on sampled (`T>0`) verify steps, `zako-core` fuses a 1-pass coalesced INT8-TC **Top-32 LM-Head** (`k_lmhead_packed_topk32_stage1` + `k_lmhead_topk32_stage2_iq`) directly inside the `T>0` verify CUDA graphs (`graph_t1_ple_tail_topk32_*`, `graph_tv_ple_tail_topk32_*`):
+
+- **Zero extra VRAM:** Stage-1 partials alias dead `d_phase_arena`, and Stage-2 writes the sorted 32 candidates directly into zero-copy mapped pinned `PinnedStepIO` (`1 KB` for `T=8` vs `8 MB` full-vocab D2H).
+- **Verified results:** `86.8 tok/s` at 22.4K `T>0` (`1.0/0.95/20`), `104.7 tok/s` (`avg_accept=3.297`) with `--think-temp 0.7`, `29,873.1 MiB` peak (`<= 30,720 MiB`), and `128/128 0-DIFF` `T=0` parity preserved.

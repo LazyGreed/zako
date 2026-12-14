@@ -17,7 +17,7 @@
 
 - **Qwen4 Sampling Defaults (`--sampling-preset qwen4`) & `</think>` Phase-Split:**
   - **Thinking ON:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`.
-  - **Thinking OFF (`enable_thinking=false` / `reasoning_effort=off`):** `temperature=0.0` (exact `0-DIFF` greedy).
+  - **Thinking OFF (`enable_thinking=false` / `reasoning_effort=off`):** `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`, `presence_penalty=1.5` (explicit `temperature=0` preserves exact `0-DIFF` greedy).
   - **`think_temperature` Phase-Split:** Set `think_temperature` (or `--think-temp 1.0 --default-temperature 0.7`) to sample inside `<think>...</think>` at `1.0` and automatically switch to `temperature=0.7` after `</think>` (`248069`), backed by distribution-exact `T>0` rejection sampling (`min(1, p/q)` + Leviathan residual) in both `zako-core` (`105.9 tok/s` on GB10) and `zako-lamq14` (`79.4–83.3 tok/s` on RTX 5070 Ti).
 - **OpenAI `cached_tokens` & Multi-Session `PrefixCacheTracker` LRU:**
   - Every sync response and SSE stream with `"stream_options": {"include_usage": true}` reports `usage.prompt_tokens_details.cached_tokens`.

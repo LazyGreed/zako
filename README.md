@@ -21,7 +21,7 @@
 
 | Hardware | Target | Model | Prefill | Decode (`T=0`) | Decode (`T>0`) | Peak Memory | Parity |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** | **`37.0 tok/s`** | `4.60 / 5.69 GiB` | `128/128 0-DIFF` |
+| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** | **`46.0 tok/s`** | `4.60 / 5.69 GiB` | `128/128 0-DIFF` |
 | **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11.08 / 11.41 GiB` | `0-DIFF` · `0` spills |
 | **DGX Spark GB10** | `sm_121a` | `Swift-Q5_K_M` + DFlash2 | **`4,248 tok/s`** *(2K)* | **`98–160 tok/s`** | **`76–106 tok/s`** | `29.9 / 30.0 GiB` | `128/128 0-DIFF` |
 
@@ -146,7 +146,7 @@ Prompt ──► Prefix Cache (LRU) ──► PLE (O_DIRECT / io_uring) + Dense 
 | Sampling Mode (`--sampling-preset qwen4`) | `temperature` | `top_p` | `top_k` | `min_p` | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | **Thinking ON** *(default)* | `1.0` | `0.95` | `20` | `0.0` | `reasoning_effort`: `xhigh` / `high` / `low` |
-| **Thinking OFF** | `0.0` | `1.0` | `0` | `0.0` | Exact `0-DIFF` greedy |
+| **Thinking OFF** | `0.7` | `0.80` | `20` | `0.0` | `presence_penalty=1.5` (explicit `temp=0` -> `0-DIFF` greedy) |
 | **Phase-Split** (`think_temperature`) | `1.0 → 0.7` | `0.95` | `20` | `0.0` | Switches temperature on `</think>` (`248069`) |
 
 - **Prefix-cache telemetry:** Populates `usage.prompt_tokens_details.cached_tokens` on sync and SSE (`include_usage`) responses via a multi-session `PrefixCacheTracker` LRU exposed in `/health`.

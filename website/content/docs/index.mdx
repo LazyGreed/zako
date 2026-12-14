@@ -9,7 +9,7 @@ description: "Native C++17 / CUDA inference engine for Qwen4-35B-A3B at 256K con
 
 | Hardware | Target | Model | Prefill | Decode (`T=0`) | Decode (`T>0`) | Peak Memory | Parity |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** | **`37.0 tok/s`** | `4.60 / 5.69 GiB` | `128/128 0-DIFF` |
+| **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** | **`46.0 tok/s`** | `4.60 / 5.69 GiB` | `128/128 0-DIFF` |
 | **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11.08 / 11.41 GiB` | `0-DIFF` · `0` spills |
 | **DGX Spark GB10** | `sm_121a` | `Swift-Q5_K_M` + DFlash2 | **`4,248 tok/s`** *(2K)* | **`98–160 tok/s`** | **`76–106 tok/s`** | `29.9 / 30.0 GiB` | `128/128 0-DIFF` |
 

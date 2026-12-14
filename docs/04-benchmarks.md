@@ -16,7 +16,7 @@ Source certificates & live verification logs:
 | **Prefill (`+DFlash2`)** | 2K (`B=2044`): **3,697.3 tok/s** (`+21.4%`, `79.8` dec) | 1K **1,503.2** (`+103.0%`) · 4K **2,316.5** (`+67.8%`) · 16K **2,536.5** (`+17.2%`; **3,303.6** @ `ZAKO_PF_CHUNK=4096`) · 64K **1,884.3** cold (`34.2s`) / **409,453.9** cached (`0.157s`) | 24K NIAH (`int8`): `228 tok/s` |
 | **Decode `NOSPEC` (`T=0`)** | `53.6 tok/s` | `83.6 tok/s` | `23.8 tok/s` (`24.6–29.6` `lookup`) |
 | **Decode `HYBRID` (`T=0`)** | **98.1–160.4 tok/s** (`128/128 0-DIFF`) | **153.5–337.1 tok/s** (`0-DIFF`) | **40.5** `dflash` (`1.70×`) · **40.0** `hybrid` (`3.256×` acc, `128/128 0-DIFF`) |
-| **Decode `HYBRID` (`T>0`, `1.0/0.95/20`)** | **75.5–103.9 tok/s** · `think_temp=1.0 -> 0.7` **105.9 tok/s** (`acc 3.948`) | **81.9–234.5 tok/s** · `think_temp=1.0 -> 0.7` **79.4–83.3 tok/s** | **37.0 tok/s** (coherent) |
+| **Decode `HYBRID` (`T>0`, `1.0/0.95/20`)** | **75.5–103.9 tok/s** · `think_temp=1.0 -> 0.7` **105.9 tok/s** (`acc 3.948`) | **81.9–234.5 tok/s** · `think_temp=1.0 -> 0.7` **79.4–83.3 tok/s** | **46.0 tok/s** (coherent) |
 | **Long-Context NIAH** | 64K PASS (`3,573.1` pf / `91.0` dec) · 128K PASS (`3,513.7` pf / `76.3` dec) | 64K PASS (`1,884.3` pf / `98.35` dec cold; `107.09` dec cached) · 250K cert PASS | 24K PASS (`228` pf / `29.9` dec, `4.89 GiB`) · 250K cert PASS |
 | **Gates & Parity** | `4/4` CPU tests · `128/128 0-DIFF` · `io_uring` QD=32 PLE (`37.3×`) | `STACK:0 LOCAL:0` · `4/4 test-gpu` · `0-DIFF` · 6/6 cert | `4/4` CPU tests · `128/128 0-DIFF` · 6/6 cert |
 

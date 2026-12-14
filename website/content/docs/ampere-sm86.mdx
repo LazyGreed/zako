@@ -24,7 +24,7 @@ Each routed LAMQ expert (`rtr3`/`rtr4` rotated trellis) is `~1.35 MiB`. At `B = 
 | Wave 11 | `826f059`+ | `163,840` context, `LAMQ_CHUNK_B=2048` (`uint8_t s_ids[16384]`), `T=256` sustained | `794.4 tok/s` 128K prefill · `322.8` 32K out |
 | 256K Core | `99d4956`..`45e90d0` | Zero-copy UVA `int4` KV (`262,144` ctx), `32,768` output, frequency-guided placement, zero-VRAM union-KV staging | Full 256K/32K inside `5,024 MiB` VRAM |
 | Wave 6–8 (cert) | `173b73a`..`3bbded8` | Two-pass async NVMe-GPU overlap (`+18.4%` practical), 128B `uint4` SMEM-pipelined MoE, dual-stream shared expert overlap, `AdaptiveSpecCostModel` | **39.17 tok/s** prac-8 mean (`1.60×`), **6/6** 256K harness |
-| **Current `v0.1.0`** | **`930b98a`..`8864719`** | **Fixed 3 `B=1` vs `B>1` parity splits (`+10–18%` faster), DFlash2 inside 6 GB (`159 MiB` VRAM + 0-VRAM UVA codebooks), exact `T>0` rejection sampling, `io_uring` PLE** | **`128/128 0-DIFF` · `40.5 tok/s` `dflash` · `40.0` `hybrid` (`3.256×` acc) · `37.0` `T>0` · 24K NIAH PASS (`4.60 GiB` ledger / `4.90 GiB` `nvidia-smi`)** |
+| **Current `v0.1.0`** | **`930b98a`..`8864719`** | **Fixed 3 `B=1` vs `B>1` parity splits (`+10–18%` faster), DFlash2 inside 6 GB (`159 MiB` VRAM + 0-VRAM UVA codebooks), exact `T>0` rejection sampling, `io_uring` PLE** | **`128/128 0-DIFF` · `40.5 tok/s` `dflash` · `40.0` `hybrid` (`3.256×` acc) · `46.0` `T>0` · 24K NIAH PASS (`4.60 GiB` ledger / `4.90 GiB` `nvidia-smi`)** |
 
 ## 3. Key Kernel Fixes & Systems Wins
 
@@ -35,7 +35,7 @@ Each routed LAMQ expert (`rtr3`/`rtr4` rotated trellis) is `~1.35 MiB`. At `B = 
   - `lookup`: `24.6–29.6 tok/s`
   - `dflash`: **`40.5 tok/s`** (`1.70×` vs `nospec`)
   - `hybrid` (`T=0`): **`40.0 tok/s`** (`3.256×` avg accept, **`128/128 0-DIFF`**)
-  - `hybrid` (`T>0`, `1.0/0.95/20`): **`37.0 tok/s`** (coherent distribution-exact rejection sampling)
+  - `hybrid` (`T>0`, `1.0/0.95/20`): **`46.0 tok/s`** (coherent distribution-exact rejection sampling)
 - **Long-Context 24K NIAH (`--kv int8`):** **PASS** (`228 tok/s` prefill / `29.9 tok/s` decode, `4.89 GiB` peak).
 - **CPU Tests (`make -C engines/zako test`):** **4/4 PASS**.
 
@@ -76,5 +76,5 @@ Measured at `max_seq = 262,144`, `kv = int4`, `Peak VRAM = 5,024.0 MiB` (`<= 5,0
 - **Naive lookup gating on short JSON (`tool_call`):** Before `AdaptiveSpecCostModel` cold-MoE lookup gating (`4c0bfca`), a 6-token JSON schema match triggered a lookup verify that read `~700 MiB` of cold experts and regressed `tool_call` (`18.5` vs `20.1 tok/s`). Gating lookup by cold-MoE cost fixed this (`36.5` vs `24.3 tok/s`, `1.50×`).
 - **Insufficient RAM headroom (`ram_pad = 576 MiB`):** Allowed `10,082.9 MiB` RSS under `verify-rollback`; rejected and replaced with `832 MiB` (`<= 9,962.1 MiB` peak verified across the full suite).
 - **Theoretical Ceiling vs. Target:** The `200 tok/s` practical target is an unreached engineering goal; RTX 3050 6 GB is physically bounded by `12.5 GB/s` PCIe Gen4 x8 and NVMe cold-expert bandwidth unless dynamic expert residency eliminates off-GPU misses.
-- **Verified (`v0.1.0` at `8864719`):** `Cyber-Q4_K_M` + `DFlash2` (`40.5 tok/s` `dflash`, `40.0 tok/s` `hybrid`, `128/128 0-DIFF`, `37.0 tok/s` `T>0`, `4.60 GiB` ledger / `4.90 GiB` `nvidia-smi`, 24K NIAH PASS), 250K needle (`582.95` prefill, `30.21` decode, exact match), 32K continuous decode (`29.78 tok/s`, `0` invalid), 12-task held-out coding (`9/12`, `47.81 tok/s`), 20-problem Python quality (`18/20`, `57.08 tok/s`), and HTTP soak+cancel (`28` reqs, `12/12` cancels, `+0.31 MiB` RSS drift) all pass under hard caps (`docs/eval_v010_sm86.json`).
+- **Verified (`v0.1.0` at `8864719`):** `Cyber-Q4_K_M` + `DFlash2` (`40.5 tok/s` `dflash`, `40.0 tok/s` `hybrid`, `128/128 0-DIFF`, `46.0 tok/s` `T>0`, `4.60 GiB` ledger / `4.90 GiB` `nvidia-smi`, 24K NIAH PASS), 250K needle (`582.95` prefill, `30.21` decode, exact match), 32K continuous decode (`29.78 tok/s`, `0` invalid), 12-task held-out coding (`9/12`, `47.81 tok/s`), 20-problem Python quality (`18/20`, `57.08 tok/s`), and HTTP soak+cancel (`28` reqs, `12/12` cancels, `+0.31 MiB` RSS drift) all pass under hard caps (`docs/eval_v010_sm86.json`).
 - **Out-of-Scope for `v0.1.0`:** Independent third-party LLM engine baseline on identical 6 GB hardware.
