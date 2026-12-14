@@ -3,16 +3,16 @@
   "schema_version": 2,
   "passed": false,
   "url": "http://127.0.0.1:18766",
-  "duration_s": 97.518,
+  "duration_s": 18.467,
   "soak_disclosure": {
     "requested_duration_sec": 90.0,
-    "actual_duration_sec": 97.518,
+    "actual_duration_sec": 18.467,
     "is_full_24h_soak": false,
     "tier": "accelerated_ci",
-    "disclosure": "Accelerated CI/certification soak completed (97.518s); NOT a full 24h (86400s) production soak."
+    "disclosure": "Accelerated CI/certification soak completed (18.467s); NOT a full 24h (86400s) production soak."
   },
   "config": {
-    "requests": 0,
+    "requests": 40,
     "duration_sec": 90.0,
     "concurrency": 4,
     "cancel_rate": 0.2,
@@ -29,15 +29,15 @@
     "test_session_isolation": true
   },
   "counts": {
-    "total_requests": 247,
-    "sync_ok": 162,
-    "sse_ok": 39,
-    "long_prompt_ok": 43,
-    "tool_call_ok": 39,
-    "prefix_churn_ok": 37,
-    "completed_ok": 201,
-    "expected_cancels": 46,
-    "observed_cancels": 46,
+    "total_requests": 40,
+    "sync_ok": 25,
+    "sse_ok": 6,
+    "long_prompt_ok": 5,
+    "tool_call_ok": 6,
+    "prefix_churn_ok": 6,
+    "completed_ok": 31,
+    "expected_cancels": 9,
+    "observed_cancels": 9,
     "http_429": 0,
     "http_503": 0,
     "burst_total": 0,
@@ -48,66 +48,66 @@
     "unexpected_errors": 0
   },
   "workload_mix": {
-    "sync": 43,
-    "sse": 39,
-    "long_prompt": 43,
-    "tool_call": 39,
-    "prefix_churn": 37,
-    "cancel": 46
+    "sync": 8,
+    "sse": 6,
+    "long_prompt": 5,
+    "tool_call": 6,
+    "prefix_churn": 6,
+    "cancel": 9
   },
   "latency_ms": {
-    "samples": 201,
-    "min": 440.217,
-    "mean": 1515.607,
-    "p50": 1287.547,
-    "p95": 3185.123,
-    "p99": 3768.126,
-    "max": 4124.725,
+    "samples": 31,
+    "min": 356.309,
+    "mean": 1491.394,
+    "p50": 1294.532,
+    "p95": 2754.25,
+    "p99": 3417.687,
+    "max": 3657.333,
     "by_op": {
       "sync": {
-        "samples": 43,
-        "min": 440.217,
-        "mean": 1451.039,
-        "p50": 1212.046,
-        "p95": 3185.342,
-        "p99": 3740.345,
-        "max": 4124.725
+        "samples": 8,
+        "min": 356.309,
+        "mean": 1392.249,
+        "p50": 1545.625,
+        "p95": 1998.024,
+        "p99": 2108.554,
+        "max": 2136.186
       },
       "sse": {
-        "samples": 39,
-        "min": 444.253,
-        "mean": 1393.741,
-        "p50": 1186.374,
-        "p95": 3146.496,
-        "p99": 3789.859,
-        "max": 3983.914
+        "samples": 6,
+        "min": 500.604,
+        "mean": 1213.921,
+        "p50": 936.921,
+        "p95": 2420.467,
+        "p99": 2604.082,
+        "max": 2649.986
       },
       "long_prompt": {
-        "samples": 43,
-        "min": 831.816,
-        "mean": 1633.553,
-        "p50": 1452.805,
-        "p95": 2856.971,
-        "p99": 3594.266,
-        "max": 3768.126
+        "samples": 5,
+        "min": 1092.016,
+        "mean": 1902.448,
+        "p50": 1670.448,
+        "p95": 2814.991,
+        "p99": 2849.809,
+        "max": 2858.513
       },
       "tool_call": {
-        "samples": 39,
-        "min": 702.246,
-        "mean": 1667.939,
-        "p50": 1638.5,
-        "p95": 2690.689,
-        "p99": 3166.423,
-        "max": 3221.227
+        "samples": 6,
+        "min": 1172.06,
+        "mean": 2005.589,
+        "p50": 1677.588,
+        "p95": 3400.083,
+        "p99": 3605.883,
+        "max": 3657.333
       },
       "prefix_churn": {
-        "samples": 37,
-        "min": 561.225,
-        "mean": 1421.464,
-        "p50": 1266.379,
-        "p95": 2906.028,
-        "p99": 3247.596,
-        "max": 3272.507
+        "samples": 6,
+        "min": 597.533,
+        "mean": 1044.318,
+        "p50": 1011.244,
+        "p95": 1573.561,
+        "p99": 1647.969,
+        "max": 1666.571
       }
     }
   },
@@ -238,22 +238,25 @@
       "unified_memory": false
     },
     "rss_mib": {
-      "baseline": 124.55,
-      "peak": 126.28,
-      "final": 126.24,
-      "drift": 1.73,
+      "baseline": 166.4,
+      "peak": 166.84,
+      "final": 166.78,
+      "drift": 0.44,
       "cap": 10000.0,
       "within_cap": true
     },
     "vram_mib": {
-      "samples": 481,
-      "peak": 13195.0,
-      "final": 13111.0,
+      "samples": 74,
+      "peak": 14317.0,
+      "final": 14317.0,
+      "observed_gpu_vram_mib": 14317.0,
+      "accounting_source": "whole_gpu_fallback",
+      "unified_memory": false,
       "cap": 11412.0,
       "within_cap": false
     },
     "threads": {
-      "samples": 481,
+      "samples": 74,
       "peak": 6,
       "final": 1,
       "cap": null,
@@ -270,9 +273,9 @@
     "prefix_cache": {
       "max_observed_entries": 8,
       "max_entries_cap": 8,
-      "hits_delta": 261,
+      "hits_delta": 54,
       "misses_delta": 1,
-      "evictions_delta": 47,
+      "evictions_delta": 15,
       "bounded": true
     }
   },
@@ -285,7 +288,7 @@
     "bounded_resources": false
   },
   "health": {
-    "samples": 481,
+    "samples": 74,
     "initial": {
       "status": "ok",
       "ready": true,
@@ -293,13 +296,13 @@
       "engine_state": "loaded",
       "idle_timeout_sec": 0.0,
       "lazy_load": false,
-      "idle_seconds": 1.066,
+      "idle_seconds": 0.919,
       "load_count": 1,
       "unload_count": 0,
       "model": "qwen4-35b-a3b-lamq14",
-      "backend": "lamq14 (qwen4-35b-a3b-lamq14, sm_120a, spec=hybrid, max_seq=16384, vram_target=10850MiB, gpu=NVIDIA GeForce RTX 5070 Ti)",
+      "backend": "lamq14 (qwen4-35b-a3b-lamq14, sm_120a, spec=hybrid, max_seq=262144, vram_target=12350MiB, gpu=NVIDIA GeForce RTX 5070 Ti)",
       "backend_status": "ready",
-      "rss_mib": 124.55,
+      "rss_mib": 166.4,
       "engine_restarts": 0,
       "prefix_cache": {
         "enabled": true,
@@ -320,7 +323,7 @@
       "requests_cancelled": 0,
       "max_concurrent": 1,
       "max_queue": 16,
-      "max_seq": 16384
+      "max_seq": 262144
     },
     "final": {
       "status": "ok",
@@ -333,38 +336,38 @@
       "load_count": 1,
       "unload_count": 0,
       "model": "qwen4-35b-a3b-lamq14",
-      "backend": "lamq14 (qwen4-35b-a3b-lamq14, sm_120a, spec=hybrid, max_seq=16384, vram_target=10850MiB, gpu=NVIDIA GeForce RTX 5070 Ti)",
+      "backend": "lamq14 (qwen4-35b-a3b-lamq14, sm_120a, spec=hybrid, max_seq=262144, vram_target=12350MiB, gpu=NVIDIA GeForce RTX 5070 Ti)",
       "backend_status": "ready",
-      "rss_mib": 126.24,
+      "rss_mib": 166.78,
       "engine_restarts": 0,
       "prefix_cache": {
         "enabled": true,
-        "hits": 261,
+        "hits": 54,
         "misses": 1,
-        "hit_rate": 0.9962,
-        "cached_tokens_total": 23931,
-        "last_cached_tokens": 49,
+        "hit_rate": 0.9818,
+        "cached_tokens_total": 3401,
+        "last_cached_tokens": 52,
         "entries": 8,
         "max_entries": 8,
-        "evictions": 47
+        "evictions": 15
       },
       "active_requests": 0,
       "queued_requests": 0,
       "requests_active": 0,
       "queue_depth": 0,
-      "requests_total": 262,
-      "requests_cancelled": 46,
+      "requests_total": 55,
+      "requests_cancelled": 9,
       "max_concurrent": 1,
       "max_queue": 16,
-      "max_seq": 16384
+      "max_seq": 262144
     },
     "requests_active_end": 0,
     "queue_depth_end": 0,
     "engine_restarts": 0,
-    "rss_baseline_mib": 124.55,
-    "rss_peak_mib": 126.28,
-    "rss_final_mib": 126.24,
-    "rss_drift_mib": 1.73,
+    "rss_baseline_mib": 166.4,
+    "rss_peak_mib": 166.84,
+    "rss_final_mib": 166.78,
+    "rss_drift_mib": 0.44,
     "max_rss_drift_mib": 64.0
   },
   "checks": {
@@ -381,7 +384,7 @@
     "contract_caps_ok": false
   },
   "failures": [
-    "vram_peak_mib=13195.000 > contract cap 11412.0"
+    "vram_peak_mib=14317.000 > contract cap 11412.0"
   ],
   "errors": []
 }
