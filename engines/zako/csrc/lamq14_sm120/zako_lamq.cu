@@ -684,6 +684,7 @@ public:
     float spec_verified_ewma[40][256] = {};
     bool ewma_initialized = false;
     bool preserve_exp_counts = false;
+    bool disable_adapt = false;
     float last_post_swap_miss_rate = -1.0f;
     float last_live_miss_rate = -1.0f;
     uint64_t joint_miss_samples = 0;
@@ -3239,6 +3240,45 @@ public:
                 (unsigned long long)(gu_v + dn_v), (unsigned long long)(gu_tot + dn_tot));
     }
 
+    void dump_cme_trace(const std::string& path) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        uint32_t counts[40][256];
+        CUDA_CHECK(cudaMemcpy(counts, d_exp_counts, sizeof(counts), cudaMemcpyDeviceToHost));
+        auto& led = lamq_alloc_ledger();
+        FILE* f = fopen(path.c_str(), "w");
+        if (!f) { fprintf(stderr, "[CME_TRACE] failed to open %s\n", path.c_str()); return; }
+        fprintf(f, "{\n");
+        fprintf(f, "  \"max_seq\": %d,\n", cache.max_seq);
+        fprintf(f, "  \"seen_tokens\": %d,\n", cache.seen_tokens);
+        fprintf(f, "  \"max_groups\": %d,\n", cache.max_groups);
+        fprintf(f, "  \"vram_tracked_mib\": %.2f,\n", led.vram_peak_bytes / (1024.0 * 1024.0));
+        fprintf(f, "  \"dense_mib\": %.2f,\n", led.cat_bytes[(int)AllocCat::VRAM_DENSE] / (1024.0 * 1024.0));
+        fprintf(f, "  \"moe_vram_mib\": %.2f,\n", led.cat_bytes[(int)AllocCat::VRAM_MOE] / (1024.0 * 1024.0));
+        fprintf(f, "  \"kv_vram_mib\": %.2f,\n", led.cat_bytes[(int)AllocCat::VRAM_KV] / (1024.0 * 1024.0));
+        fprintf(f, "  \"dflash_vram_mib\": %.2f,\n", led.cat_bytes[(int)AllocCat::VRAM_DFLASH] / (1024.0 * 1024.0));
+        fprintf(f, "  \"scratch_vram_mib\": %.2f,\n", led.cat_bytes[(int)AllocCat::VRAM_SCRATCH] / (1024.0 * 1024.0));
+        fprintf(f, "  \"moe_uva_mib\": %.2f,\n", led.cat_bytes[(int)AllocCat::HOST_MOE_UVA] / (1024.0 * 1024.0));
+        fprintf(f, "  \"kv_uva_mib\": %.2f,\n", led.cat_bytes[(int)AllocCat::HOST_KV_UVA] / (1024.0 * 1024.0));
+        fprintf(f, "  \"layers\": [\n");
+        for (int li = 0; li < 40; ++li) {
+            int gu_v = 0, dn_v = 0;
+            for (int e = 0; e < 256; ++e) {
+                if (layers[li].gu.h_in_vram[e]) gu_v++;
+                if (layers[li].dn.h_in_vram[e]) dn_v++;
+            }
+            fprintf(f, "    {\"layer\": %d, \"gu_vram_n\": %d, \"dn_vram_n\": %d, \"counts\": [", li, gu_v, dn_v);
+            for (int e = 0; e < 256; ++e) fprintf(f, "%s%u", e ? "," : "", counts[li][e]);
+            fprintf(f, "], \"gu_in_vram\": [");
+            for (int e = 0; e < 256; ++e) fprintf(f, "%s%d", e ? "," : "", layers[li].gu.h_in_vram[e] ? 1 : 0);
+            fprintf(f, "], \"dn_in_vram\": [");
+            for (int e = 0; e < 256; ++e) fprintf(f, "%s%d", e ? "," : "", layers[li].dn.h_in_vram[e] ? 1 : 0);
+            fprintf(f, "]}%s\n", (li == 39) ? "" : ",");
+        }
+        fprintf(f, "  ]\n}\n");
+        fclose(f);
+        fprintf(stderr, "[CME_TRACE] wrote %s\n", path.c_str());
+    }
+
 
     struct SamplingParams {
         float temperature = 0.0f;
@@ -4711,7 +4751,7 @@ public:
             st.commit_ms += step_com_ms;
 
             double step_ms = std::chrono::duration<double>(tc1 - td0).count() * 1000.0;
-            if (!spec_adapted && !preserve_exp_counts && n_gen >= 64 &&
+            if (!disable_adapt && !spec_adapted && !preserve_exp_counts && n_gen >= 64 &&
                 (st.total_emitted >= 24 || st.steps == 6)) {
                 auto ta0 = std::chrono::steady_clock::now();
                 int sw = adapt_hot_experts(4, 2);
@@ -4970,6 +5010,7 @@ int main(int argc, char** argv) {
     std::string dump_embed_head_dir = "";
     std::string routing_profile_path;
     std::string save_routing_profile_path;
+    std::string dump_cme_trace_path;
     bool no_prefix_cache = false;
     bool structured_flag = false;
     std::string residency_policy_arg = "";
@@ -5021,6 +5062,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-mode" && i + 1 < argc) spec_mode = argv[++i];
         else if (a == "--routing-profile" && i + 1 < argc) routing_profile_path = argv[++i];
         else if (a == "--save-routing-profile" && i + 1 < argc) save_routing_profile_path = argv[++i];
+        else if (a == "--dump-cme-trace" && i + 1 < argc) dump_cme_trace_path = argv[++i];
         else if (a == "--no-prefix-cache") no_prefix_cache = true;
         else if (a == "--structured") structured_flag = true;
         else if (a == "--residency-policy" && i + 1 < argc) { residency_policy_arg = argv[++i]; residency_policy_explicit = true; }
@@ -5133,6 +5175,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+    eng.disable_adapt = (adapt_mode < 0);
+    eng.preserve_exp_counts = !dump_cme_trace_path.empty();
     eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback);
     bw_contract::ExpertResidencyManager residency_mgr;
     {
@@ -5349,7 +5393,7 @@ int main(int argc, char** argv) {
 
         auto tp0 = std::chrono::steady_clock::now();
         int tok = eng.prefill(pids, sp, token_counts, rng);
-        eng.adapt_hot_experts(16);
+        if (!eng.disable_adapt) eng.adapt_hot_experts(16);
         auto tp1 = std::chrono::steady_clock::now();
         if (tok < 0) std::exit(1);
         double prefill_s = std::chrono::duration<double>(tp1 - tp0).count();
@@ -5420,6 +5464,7 @@ int main(int argc, char** argv) {
         }
         auto td1 = std::chrono::steady_clock::now();
         eng.print_moe_hit_stats("end");
+        if (!dump_cme_trace_path.empty()) eng.dump_cme_trace(dump_cme_trace_path);
         fprintf(stderr, "[SPLIT] emb=%.3fms ple=%.3fms gpu=%.3fms (steps=%d)\n", eng.acc_emb_s*1000.0/std::max(1,eng.acc_steps), eng.acc_ple_s*1000.0/std::max(1,eng.acc_steps), eng.acc_gpu_s*1000.0/std::max(1,eng.acc_steps), eng.acc_steps);
         double decode_s = std::chrono::duration<double>(td1 - td0).count();
         fprintf(stderr, "[DECODE] total=%.3fs adapt=%.3fs pure=%.3fs (pure_tps=%.2f)\n",
