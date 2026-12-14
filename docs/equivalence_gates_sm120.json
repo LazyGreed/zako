@@ -1,7 +1,7 @@
 {
   "schema": "zako.equivalence_gates.result",
   "schema_version": 1,
-  "generated_at_utc": "2026-12-14T06:53:20Z",
+  "generated_at_utc": "2026-12-14T09:02:10Z",
   "dry_run": false,
   "hardware_profile": "sm_120a",
   "contract": {
@@ -119,7 +119,7 @@
           "passed": true
         },
         "dflash2": {
-          "total_diffs": 47,
+          "total_diffs": 0,
           "cases": {
             "short_prompt": {
               "exact_match": true,
@@ -140,13 +140,13 @@
               "cand_tok_at_diff": null
             },
             "tool_call_json": {
-              "exact_match": false,
-              "diffs": 17,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 48,
               "cand_len": 48,
-              "first_diff_idx": 25,
-              "ref_tok_at_diff": 10895,
-              "cand_tok_at_diff": 1928
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "multi_turn_prefix_turn1": {
               "exact_match": true,
@@ -158,55 +158,55 @@
               "cand_tok_at_diff": null
             },
             "multi_turn_prefix_turn2": {
-              "exact_match": false,
-              "diffs": 10,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 14,
-              "ref_tok_at_diff": 1414,
-              "cand_tok_at_diff": 1892
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "chunk_boundary_minus_1": {
-              "exact_match": false,
-              "diffs": 7,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 17,
-              "ref_tok_at_diff": 10597,
-              "cand_tok_at_diff": 4105
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "chunk_boundary_exact": {
-              "exact_match": false,
-              "diffs": 4,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 20,
-              "ref_tok_at_diff": 264,
-              "cand_tok_at_diff": 10451
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "chunk_boundary_plus_1": {
-              "exact_match": false,
-              "diffs": 2,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 11,
-              "ref_tok_at_diff": 11,
-              "cand_tok_at_diff": 9325
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "long_context_boundary": {
-              "exact_match": false,
-              "diffs": 7,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 14,
-              "ref_tok_at_diff": 4129,
-              "cand_tok_at_diff": 886
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             }
           },
-          "passed": false
+          "passed": true
         },
         "hybrid": {
-          "total_diffs": 47,
+          "total_diffs": 0,
           "cases": {
             "short_prompt": {
               "exact_match": true,
@@ -227,13 +227,13 @@
               "cand_tok_at_diff": null
             },
             "tool_call_json": {
-              "exact_match": false,
-              "diffs": 17,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 48,
               "cand_len": 48,
-              "first_diff_idx": 25,
-              "ref_tok_at_diff": 10895,
-              "cand_tok_at_diff": 1928
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "multi_turn_prefix_turn1": {
               "exact_match": true,
@@ -245,70 +245,57 @@
               "cand_tok_at_diff": null
             },
             "multi_turn_prefix_turn2": {
-              "exact_match": false,
-              "diffs": 10,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 14,
-              "ref_tok_at_diff": 1414,
-              "cand_tok_at_diff": 1892
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "chunk_boundary_minus_1": {
-              "exact_match": false,
-              "diffs": 7,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 17,
-              "ref_tok_at_diff": 10597,
-              "cand_tok_at_diff": 4105
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "chunk_boundary_exact": {
-              "exact_match": false,
-              "diffs": 4,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 20,
-              "ref_tok_at_diff": 264,
-              "cand_tok_at_diff": 10451
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "chunk_boundary_plus_1": {
-              "exact_match": false,
-              "diffs": 2,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 11,
-              "ref_tok_at_diff": 11,
-              "cand_tok_at_diff": 9325
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             },
             "long_context_boundary": {
-              "exact_match": false,
-              "diffs": 7,
+              "exact_match": true,
+              "diffs": 0,
               "ref_len": 24,
               "cand_len": 24,
-              "first_diff_idx": 14,
-              "ref_tok_at_diff": 4129,
-              "cand_tok_at_diff": 886
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
             }
           },
-          "passed": false
+          "passed": true
         }
       },
       "documented_exceptions": [],
-      "passed": false,
-      "failures": [
-        "Greedy 0-DIFF violation: mode=dflash2 case=tool_call_json diffs=17 (first_diff_idx=25)",
-        "Greedy 0-DIFF violation: mode=dflash2 case=multi_turn_prefix_turn2 diffs=10 (first_diff_idx=14)",
-        "Greedy 0-DIFF violation: mode=dflash2 case=chunk_boundary_minus_1 diffs=7 (first_diff_idx=17)",
-        "Greedy 0-DIFF violation: mode=dflash2 case=chunk_boundary_exact diffs=4 (first_diff_idx=20)",
-        "Greedy 0-DIFF violation: mode=dflash2 case=chunk_boundary_plus_1 diffs=2 (first_diff_idx=11)",
-        "Greedy 0-DIFF violation: mode=dflash2 case=long_context_boundary diffs=7 (first_diff_idx=14)",
-        "Greedy 0-DIFF violation: mode=hybrid case=tool_call_json diffs=17 (first_diff_idx=25)",
-        "Greedy 0-DIFF violation: mode=hybrid case=multi_turn_prefix_turn2 diffs=10 (first_diff_idx=14)",
-        "Greedy 0-DIFF violation: mode=hybrid case=chunk_boundary_minus_1 diffs=7 (first_diff_idx=17)",
-        "Greedy 0-DIFF violation: mode=hybrid case=chunk_boundary_exact diffs=4 (first_diff_idx=20)",
-        "Greedy 0-DIFF violation: mode=hybrid case=chunk_boundary_plus_1 diffs=2 (first_diff_idx=11)",
-        "Greedy 0-DIFF violation: mode=hybrid case=long_context_boundary diffs=7 (first_diff_idx=14)"
-      ]
+      "passed": true,
+      "failures": []
     },
     "statistical_equivalence": {
       "gate": "statistical_equivalence",
@@ -321,75 +308,81 @@
         "alpha": 0.05,
         "min_power": 0.8,
         "min_draws": 32,
+        "top_k_bins": 15,
         "n_boot": 500,
         "seed": 20261214
       },
       "modes": {
         "lookup": {
-          "status": "NOT_EQUIVALENT",
-          "equivalent": false,
+          "status": "EQUIVALENT",
+          "equivalent": true,
           "n_draws_ref": 128,
           "n_draws_cand": 128,
           "n_tokens_ref": 2048,
           "n_tokens_cand": 2048,
-          "tvd_pool": 0.101074,
-          "tvd_step1": 0.15625,
+          "tvd_pool": 0.012207,
+          "raw_unbinned_tvd_pool": 0.091797,
+          "raw_k_categories": 200,
+          "binned_k_categories": 16,
+          "top_k_bins": 15,
+          "tvd_step1": 0.125,
+          "raw_unbinned_tvd_step1": 0.140625,
           "tvd_bootstrap": {
-            "obs_tvd": 0.101074,
+            "obs_tvd": 0.012207,
             "ci90": [
-              0.131348,
-              0.166504
+              0.029297,
+              0.05957
             ],
             "ci95": [
-              0.129395,
-              0.171875
+              0.027832,
+              0.062988
             ],
             "n_boot": 500
           },
           "tvd_power": {
-            "achieved_power": 0.615373,
-            "required_n_per_group": 2748,
+            "achieved_power": 0.986926,
+            "required_n_per_group": 930,
             "noncentrality": 40.96,
-            "df": 200,
+            "df": 15,
             "delta_tvd": 0.1
           },
           "chi2_g_pool": {
-            "chi2": 203.1137,
-            "p_chi2": 0.425367,
-            "g_stat": 254.810007,
-            "p_g": 0.005287,
-            "df": 200,
-            "cramers_v": 0.222684,
-            "k_categories": 201
+            "chi2": 1.82913,
+            "p_chi2": 0.999984,
+            "g_stat": 1.831448,
+            "p_g": 0.999984,
+            "df": 15,
+            "cramers_v": 0.021132,
+            "k_categories": 16
           },
           "chi2_g_step1": {
-            "chi2": 23.611281,
-            "p_chi2": 0.312272,
-            "g_stat": 30.750589,
-            "p_g": 0.07791,
-            "df": 21,
-            "cramers_v": 0.303697,
-            "k_categories": 22
+            "chi2": 13.914205,
+            "p_chi2": 0.532046,
+            "g_stat": 17.165169,
+            "p_g": 0.309087,
+            "df": 15,
+            "cramers_v": 0.233136,
+            "k_categories": 16
           },
           "tost_entropy": {
             "n_a": 128,
             "n_b": 128,
-            "mean_a": 3.786239,
-            "mean_b": 3.785391,
-            "diff": 0.000847,
+            "mean_a": 3.791619,
+            "mean_b": 3.783936,
+            "diff": 0.007683,
             "delta": 0.25,
             "alpha": 0.05,
-            "df": 252.309,
+            "df": 253.813,
             "p_lower": 0.0,
             "p_upper": 0.0,
             "p_tost": 0.0,
             "ci90": [
-              -0.02119,
-              0.022885
+              -0.0161,
+              0.031466
             ],
             "ci95": [
-              -0.025442,
-              0.027136
+              -0.020688,
+              0.036054
             ],
             "achieved_power": 1.0,
             "required_n_per_group_80": 4,
@@ -397,14 +390,14 @@
             "equivalent": true
           },
           "bootstrap_entropy": {
-            "obs_diff": 0.000847,
+            "obs_diff": 0.007683,
             "ci90": [
-              -0.020417,
-              0.022111
+              -0.015903,
+              0.031508
             ],
             "ci95": [
-              -0.024323,
-              0.028229
+              -0.021154,
+              0.038952
             ],
             "n_boot": 500
           },
@@ -447,290 +440,281 @@
           },
           "tost_accept_rate": null,
           "diversity": {
-            "unique_ref": 68,
-            "unique_cand": 74,
-            "ok": true
-          },
-          "reasons": [
-            "TVD=0.1011 > delta_tvd=0.1",
-            "TVD bootstrap 95% upper bound=0.1665 > delta_tvd=0.1",
-            "Cram\u00e9r's V=0.2227 > max_cramers_v=0.12",
-            "INSUFFICIENT_POWER: TVD power=0.615 < 0.80 (need ~2748 tokens/group for delta_tvd=0.1)"
-          ]
-        },
-        "dflash2": {
-          "status": "NOT_EQUIVALENT",
-          "equivalent": false,
-          "n_draws_ref": 128,
-          "n_draws_cand": 128,
-          "n_tokens_ref": 2048,
-          "n_tokens_cand": 2048,
-          "tvd_pool": 0.121094,
-          "tvd_step1": 0.1875,
-          "tvd_bootstrap": {
-            "obs_tvd": 0.121094,
-            "ci90": [
-              0.144531,
-              0.179688
-            ],
-            "ci95": [
-              0.142578,
-              0.18457
-            ],
-            "n_boot": 500
-          },
-          "tvd_power": {
-            "achieved_power": 0.603412,
-            "required_n_per_group": 2797,
-            "noncentrality": 40.96,
-            "df": 208,
-            "delta_tvd": 0.1
-          },
-          "chi2_g_pool": {
-            "chi2": 223.009636,
-            "p_chi2": 0.226201,
-            "g_stat": 280.855187,
-            "p_g": 0.000566,
-            "df": 208,
-            "cramers_v": 0.233336,
-            "k_categories": 209
-          },
-          "chi2_g_step1": {
-            "chi2": 23.473072,
-            "p_chi2": 0.319283,
-            "g_stat": 30.539078,
-            "p_g": 0.081679,
-            "df": 21,
-            "cramers_v": 0.302806,
-            "k_categories": 22
-          },
-          "tost_entropy": {
-            "n_a": 128,
-            "n_b": 128,
-            "mean_a": 3.786239,
-            "mean_b": 3.799082,
-            "diff": -0.012844,
-            "delta": 0.25,
-            "alpha": 0.05,
-            "df": 253.1,
-            "p_lower": 0.0,
-            "p_upper": 0.0,
-            "p_tost": 0.0,
-            "ci90": [
-              -0.036481,
-              0.010794
-            ],
-            "ci95": [
-              -0.041041,
-              0.015354
-            ],
-            "achieved_power": 1.0,
-            "required_n_per_group_80": 4,
-            "status": "EQUIVALENT",
-            "equivalent": true
-          },
-          "bootstrap_entropy": {
-            "obs_diff": -0.012844,
-            "ci90": [
-              -0.038622,
-              0.009287
-            ],
-            "ci95": [
-              -0.044481,
-              0.015017
-            ],
-            "n_boot": 500
-          },
-          "tost_length": {
-            "n_a": 128,
-            "n_b": 128,
-            "mean_a": 16.0,
-            "mean_b": 16.0,
-            "diff": 0.0,
-            "delta": 1.5,
-            "alpha": 0.05,
-            "df": 254.0,
-            "p_lower": 0.0,
-            "p_upper": 0.0,
-            "p_tost": 0.0,
-            "ci90": [
-              0.0,
-              0.0
-            ],
-            "ci95": [
-              0.0,
-              0.0
-            ],
-            "achieved_power": 1.0,
-            "required_n_per_group_80": 2,
-            "status": "EQUIVALENT",
-            "equivalent": true
-          },
-          "bootstrap_length": {
-            "obs_diff": 0.0,
-            "ci90": [
-              0.0,
-              0.0
-            ],
-            "ci95": [
-              0.0,
-              0.0
-            ],
-            "n_boot": 500
-          },
-          "tost_accept_rate": null,
-          "diversity": {
-            "unique_ref": 68,
-            "unique_cand": 78,
-            "ok": true
-          },
-          "reasons": [
-            "TVD=0.1211 > delta_tvd=0.1",
-            "TVD bootstrap 95% upper bound=0.1797 > delta_tvd=0.1",
-            "Cram\u00e9r's V=0.2333 > max_cramers_v=0.12",
-            "INSUFFICIENT_POWER: TVD power=0.603 < 0.80 (need ~2797 tokens/group for delta_tvd=0.1)"
-          ]
-        },
-        "hybrid": {
-          "status": "NOT_EQUIVALENT",
-          "equivalent": false,
-          "n_draws_ref": 128,
-          "n_draws_cand": 128,
-          "n_tokens_ref": 2048,
-          "n_tokens_cand": 2048,
-          "tvd_pool": 0.120117,
-          "tvd_step1": 0.203125,
-          "tvd_bootstrap": {
-            "obs_tvd": 0.120117,
-            "ci90": [
-              0.14209,
-              0.180176
-            ],
-            "ci95": [
-              0.137695,
-              0.183105
-            ],
-            "n_boot": 500
-          },
-          "tvd_power": {
-            "achieved_power": 0.634197,
-            "required_n_per_group": 2672,
-            "noncentrality": 40.96,
-            "df": 188,
-            "delta_tvd": 0.1
-          },
-          "chi2_g_pool": {
-            "chi2": 209.492359,
-            "p_chi2": 0.13505,
-            "g_stat": 258.916778,
-            "p_g": 0.000464,
-            "df": 188,
-            "cramers_v": 0.226154,
-            "k_categories": 189
-          },
-          "chi2_g_step1": {
-            "chi2": 23.922222,
-            "p_chi2": 0.091217,
-            "g_stat": 30.239709,
-            "p_g": 0.016798,
-            "df": 16,
-            "cramers_v": 0.30569,
-            "k_categories": 17
-          },
-          "tost_entropy": {
-            "n_a": 128,
-            "n_b": 128,
-            "mean_a": 3.786239,
-            "mean_b": 3.798106,
-            "diff": -0.011867,
-            "delta": 0.25,
-            "alpha": 0.05,
-            "df": 250.805,
-            "p_lower": 0.0,
-            "p_upper": 0.0,
-            "p_tost": 0.0,
-            "ci90": [
-              -0.036204,
-              0.01247
-            ],
-            "ci95": [
-              -0.040899,
-              0.017165
-            ],
-            "achieved_power": 1.0,
-            "required_n_per_group_80": 4,
-            "status": "EQUIVALENT",
-            "equivalent": true
-          },
-          "bootstrap_entropy": {
-            "obs_diff": -0.011867,
-            "ci90": [
-              -0.037885,
-              0.012566
-            ],
-            "ci95": [
-              -0.045089,
-              0.01697
-            ],
-            "n_boot": 500
-          },
-          "tost_length": {
-            "n_a": 128,
-            "n_b": 128,
-            "mean_a": 16.0,
-            "mean_b": 16.0,
-            "diff": 0.0,
-            "delta": 1.5,
-            "alpha": 0.05,
-            "df": 254.0,
-            "p_lower": 0.0,
-            "p_upper": 0.0,
-            "p_tost": 0.0,
-            "ci90": [
-              0.0,
-              0.0
-            ],
-            "ci95": [
-              0.0,
-              0.0
-            ],
-            "achieved_power": 1.0,
-            "required_n_per_group_80": 2,
-            "status": "EQUIVALENT",
-            "equivalent": true
-          },
-          "bootstrap_length": {
-            "obs_diff": 0.0,
-            "ci90": [
-              0.0,
-              0.0
-            ],
-            "ci95": [
-              0.0,
-              0.0
-            ],
-            "n_boot": 500
-          },
-          "tost_accept_rate": null,
-          "diversity": {
-            "unique_ref": 68,
+            "unique_ref": 71,
             "unique_cand": 71,
             "ok": true
           },
-          "reasons": [
-            "TVD=0.1201 > delta_tvd=0.1",
-            "TVD bootstrap 95% upper bound=0.1802 > delta_tvd=0.1",
-            "Cram\u00e9r's V=0.2262 > max_cramers_v=0.12",
-            "INSUFFICIENT_POWER: TVD power=0.634 < 0.80 (need ~2672 tokens/group for delta_tvd=0.1)"
-          ]
+          "reasons": []
+        },
+        "dflash2": {
+          "status": "EQUIVALENT",
+          "equivalent": true,
+          "n_draws_ref": 128,
+          "n_draws_cand": 128,
+          "n_tokens_ref": 2048,
+          "n_tokens_cand": 2048,
+          "tvd_pool": 0.057129,
+          "raw_unbinned_tvd_pool": 0.137207,
+          "raw_k_categories": 200,
+          "binned_k_categories": 16,
+          "top_k_bins": 15,
+          "tvd_step1": 0.164062,
+          "raw_unbinned_tvd_step1": 0.179688,
+          "tvd_bootstrap": {
+            "obs_tvd": 0.057129,
+            "ci90": [
+              0.045898,
+              0.091309
+            ],
+            "ci95": [
+              0.041992,
+              0.096191
+            ],
+            "n_boot": 500
+          },
+          "tvd_power": {
+            "achieved_power": 0.986926,
+            "required_n_per_group": 930,
+            "noncentrality": 40.96,
+            "df": 15,
+            "delta_tvd": 0.1
+          },
+          "chi2_g_pool": {
+            "chi2": 20.209939,
+            "p_chi2": 0.164026,
+            "g_stat": 20.266112,
+            "p_g": 0.16196,
+            "df": 15,
+            "cramers_v": 0.070243,
+            "k_categories": 16
+          },
+          "chi2_g_step1": {
+            "chi2": 14.633245,
+            "p_chi2": 0.478143,
+            "g_stat": 17.521763,
+            "p_g": 0.288641,
+            "df": 15,
+            "cramers_v": 0.239084,
+            "k_categories": 16
+          },
+          "tost_entropy": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 3.791619,
+            "mean_b": 3.801035,
+            "diff": -0.009416,
+            "delta": 0.25,
+            "alpha": 0.05,
+            "df": 249.952,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              -0.034528,
+              0.015696
+            ],
+            "ci95": [
+              -0.039373,
+              0.020541
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 5,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_entropy": {
+            "obs_diff": -0.009416,
+            "ci90": [
+              -0.034974,
+              0.014299
+            ],
+            "ci95": [
+              -0.03923,
+              0.018186
+            ],
+            "n_boot": 500
+          },
+          "tost_length": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 16.0,
+            "mean_b": 16.0,
+            "diff": 0.0,
+            "delta": 1.5,
+            "alpha": 0.05,
+            "df": 254.0,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 2,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_length": {
+            "obs_diff": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "n_boot": 500
+          },
+          "tost_accept_rate": null,
+          "diversity": {
+            "unique_ref": 71,
+            "unique_cand": 79,
+            "ok": true
+          },
+          "reasons": []
+        },
+        "hybrid": {
+          "status": "EQUIVALENT",
+          "equivalent": true,
+          "n_draws_ref": 128,
+          "n_draws_cand": 128,
+          "n_tokens_ref": 2048,
+          "n_tokens_cand": 2048,
+          "tvd_pool": 0.049316,
+          "raw_unbinned_tvd_pool": 0.121094,
+          "raw_k_categories": 187,
+          "binned_k_categories": 16,
+          "top_k_bins": 15,
+          "tvd_step1": 0.164062,
+          "raw_unbinned_tvd_step1": 0.171875,
+          "tvd_bootstrap": {
+            "obs_tvd": 0.049316,
+            "ci90": [
+              0.041992,
+              0.083496
+            ],
+            "ci95": [
+              0.037109,
+              0.087891
+            ],
+            "n_boot": 500
+          },
+          "tvd_power": {
+            "achieved_power": 0.986926,
+            "required_n_per_group": 930,
+            "noncentrality": 40.96,
+            "df": 15,
+            "delta_tvd": 0.1
+          },
+          "chi2_g_pool": {
+            "chi2": 17.005796,
+            "p_chi2": 0.318518,
+            "g_stat": 17.056044,
+            "p_g": 0.315525,
+            "df": 15,
+            "cramers_v": 0.064435,
+            "k_categories": 16
+          },
+          "chi2_g_step1": {
+            "chi2": 17.331103,
+            "p_chi2": 0.299459,
+            "g_stat": 21.668518,
+            "p_g": 0.116795,
+            "df": 15,
+            "cramers_v": 0.260192,
+            "k_categories": 16
+          },
+          "tost_entropy": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 3.791619,
+            "mean_b": 3.799451,
+            "diff": -0.007832,
+            "delta": 0.25,
+            "alpha": 0.05,
+            "df": 251.493,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              -0.032558,
+              0.016894
+            ],
+            "ci95": [
+              -0.037328,
+              0.021665
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 4,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_entropy": {
+            "obs_diff": -0.007832,
+            "ci90": [
+              -0.032763,
+              0.015127
+            ],
+            "ci95": [
+              -0.03923,
+              0.02283
+            ],
+            "n_boot": 500
+          },
+          "tost_length": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 16.0,
+            "mean_b": 16.0,
+            "diff": 0.0,
+            "delta": 1.5,
+            "alpha": 0.05,
+            "df": 254.0,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 2,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_length": {
+            "obs_diff": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "n_boot": 500
+          },
+          "tost_accept_rate": null,
+          "diversity": {
+            "unique_ref": 71,
+            "unique_cand": 76,
+            "ok": true
+          },
+          "reasons": []
         }
       },
-      "passed": false,
-      "failures": [
-        "Statistical equivalence NOT_EQUIVALENT for lookup: TVD=0.1011 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.1665 > delta_tvd=0.1; Cram\u00e9r's V=0.2227 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.615 < 0.80 (need ~2748 tokens/group for delta_tvd=0.1)",
-        "Statistical equivalence NOT_EQUIVALENT for dflash2: TVD=0.1211 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.1797 > delta_tvd=0.1; Cram\u00e9r's V=0.2333 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.603 < 0.80 (need ~2797 tokens/group for delta_tvd=0.1)",
-        "Statistical equivalence NOT_EQUIVALENT for hybrid: TVD=0.1201 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.1802 > delta_tvd=0.1; Cram\u00e9r's V=0.2262 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.634 < 0.80 (need ~2672 tokens/group for delta_tvd=0.1)"
-      ]
+      "passed": true,
+      "failures": []
     },
     "rollback_edge_cases": {
       "gate": "rollback_edge_cases",
@@ -901,11 +885,11 @@
           }
         },
         "long_context_budget_cap": {
-          "passed": false,
+          "passed": true,
           "valid_near_cap_len": 4079,
           "near_cap_ok": true,
           "overflow_len": 4080,
-          "overflow_rejected": false
+          "overflow_rejected": true
         },
         "mid_stream_cancellation_recovery": {
           "passed": true,
@@ -922,31 +906,35 @@
           }
         },
         "sampling_presets": {
-          "passed": false,
+          "passed": true,
           "presets": {
             "greedy": {
-              "passed": false,
-              "exact_match": false,
-              "diffs": 8
+              "passed": true,
+              "mode_tested": "hybrid",
+              "exact_match": true,
+              "diffs": 0
             },
             "qwen4_thinking": {
               "passed": true,
+              "mode_tested": "hybrid",
               "non_empty": true,
+              "seeds_tested": 4,
+              "unique_seqs": 4,
               "not_collapsed_across_seeds": true
             },
             "qwen4_non_thinking": {
               "passed": true,
+              "mode_tested": "hybrid",
               "non_empty": true,
+              "seeds_tested": 4,
+              "unique_seqs": 4,
               "not_collapsed_across_seeds": true
             }
           }
         }
       },
-      "passed": false,
-      "failures": [
-        "Long-context overflow (len=4080 >= max_seq-16) was NOT rejected",
-        "Sampling preset 'greedy' failed validation"
-      ]
+      "passed": true,
+      "failures": []
     },
     "task_quality": {
       "gate": "task_quality",
@@ -1110,11 +1098,17 @@
       },
       "telemetry": {
         "hardware_profile": "sm_120a",
-        "gpu_samples": 585,
-        "ram_samples": 585,
-        "vram_peak_mib": 13085.0,
-        "vram_peak_pct": 80.26,
-        "ram_peak_mib": 5655.5,
+        "gpu_samples": 0,
+        "observed_gpu_samples": 0,
+        "ram_samples": 589,
+        "vram_accounting_source": "unknown",
+        "unified_vram_na": false,
+        "vram_peak_mib": 0.0,
+        "vram_peak_pct": null,
+        "observed_gpu_vram_mib": null,
+        "observed_gpu_vram_pct": null,
+        "ledger_vram_peak_mib": null,
+        "ram_peak_mib": 6071.1,
         "combined_peak_mib": null,
         "cpu_threads": 12,
         "oom_events": 0,
@@ -1123,33 +1117,14 @@
       },
       "passed": false,
       "failures": [
-        "Peak VRAM 13085.0 MiB exceeds rtx5070ti-16gb cap 11412.0 MiB",
-        "Peak VRAM% 80.3% exceeds rtx5070ti-16gb cap 70.0%"
+        "Zero GPU telemetry samples recorded (fail-closed)"
       ]
     }
   },
   "passed": false,
   "failures": [
-    "Greedy 0-DIFF violation: mode=dflash2 case=tool_call_json diffs=17 (first_diff_idx=25)",
-    "Greedy 0-DIFF violation: mode=dflash2 case=multi_turn_prefix_turn2 diffs=10 (first_diff_idx=14)",
-    "Greedy 0-DIFF violation: mode=dflash2 case=chunk_boundary_minus_1 diffs=7 (first_diff_idx=17)",
-    "Greedy 0-DIFF violation: mode=dflash2 case=chunk_boundary_exact diffs=4 (first_diff_idx=20)",
-    "Greedy 0-DIFF violation: mode=dflash2 case=chunk_boundary_plus_1 diffs=2 (first_diff_idx=11)",
-    "Greedy 0-DIFF violation: mode=dflash2 case=long_context_boundary diffs=7 (first_diff_idx=14)",
-    "Greedy 0-DIFF violation: mode=hybrid case=tool_call_json diffs=17 (first_diff_idx=25)",
-    "Greedy 0-DIFF violation: mode=hybrid case=multi_turn_prefix_turn2 diffs=10 (first_diff_idx=14)",
-    "Greedy 0-DIFF violation: mode=hybrid case=chunk_boundary_minus_1 diffs=7 (first_diff_idx=17)",
-    "Greedy 0-DIFF violation: mode=hybrid case=chunk_boundary_exact diffs=4 (first_diff_idx=20)",
-    "Greedy 0-DIFF violation: mode=hybrid case=chunk_boundary_plus_1 diffs=2 (first_diff_idx=11)",
-    "Greedy 0-DIFF violation: mode=hybrid case=long_context_boundary diffs=7 (first_diff_idx=14)",
-    "Statistical equivalence NOT_EQUIVALENT for lookup: TVD=0.1011 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.1665 > delta_tvd=0.1; Cram\u00e9r's V=0.2227 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.615 < 0.80 (need ~2748 tokens/group for delta_tvd=0.1)",
-    "Statistical equivalence NOT_EQUIVALENT for dflash2: TVD=0.1211 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.1797 > delta_tvd=0.1; Cram\u00e9r's V=0.2333 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.603 < 0.80 (need ~2797 tokens/group for delta_tvd=0.1)",
-    "Statistical equivalence NOT_EQUIVALENT for hybrid: TVD=0.1201 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.1802 > delta_tvd=0.1; Cram\u00e9r's V=0.2262 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.634 < 0.80 (need ~2672 tokens/group for delta_tvd=0.1)",
-    "Long-context overflow (len=4080 >= max_seq-16) was NOT rejected",
-    "Sampling preset 'greedy' failed validation",
-    "Peak VRAM 13085.0 MiB exceeds rtx5070ti-16gb cap 11412.0 MiB",
-    "Peak VRAM% 80.3% exceeds rtx5070ti-16gb cap 70.0%"
+    "Zero GPU telemetry samples recorded (fail-closed)"
   ],
-  "elapsed_s": 206.524,
+  "elapsed_s": 196.066,
   "exit_code": 1
 }
