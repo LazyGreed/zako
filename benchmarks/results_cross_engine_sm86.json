@@ -1,0 +1,5410 @@
+{
+  "schema_version": "cross_engine_benchmark_v1",
+  "execution_mode": "all",
+  "trials": 1,
+  "provenance": {
+    "timestamp_utc": "2026-12-14T06:46:34Z",
+    "hostname": "nightcord",
+    "python_version": "3.14.0",
+    "git": {
+      "commit": "1904e28b72ce99269b624843b837c0435c4e08d8",
+      "branch": "receipts/sm86",
+      "dirty": true
+    },
+    "gpu": {
+      "detected": true,
+      "name": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
+      "driver_version": "620.85.02",
+      "cuda_version": "13.5",
+      "compute_capability": "8.6",
+      "sm_arch": "sm_86",
+      "vram_total_mib": 6144.0,
+      "clocks_sm_max_mhz": 2100.0,
+      "clocks_mem_max_mhz": 7001.0,
+      "power_limit_w": null,
+      "integrated": false
+    },
+    "cpu": {
+      "model": "12th Gen Intel(R) Core(TM) i5-12450HX",
+      "arch": "x86_64",
+      "logical_cores": 12,
+      "host_ram_total_mib": 19698.3
+    },
+    "model": {
+      "path": "models/Cyber-Q4_K_M/cyber_q4km.q4iq",
+      "identity": "Qwen4-35B-A3B",
+      "sha256_prefix": "718f8cb81e5d9b8a",
+      "quantization": "Q4_K_M",
+      "format": "q4iq"
+    },
+    "decoding_params": {
+      "greedy": {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "presence_penalty": 0.0,
+        "seed": 42
+      },
+      "sampled": {
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 20,
+        "presence_penalty": 1.5,
+        "seed": 42
+      }
+    },
+    "context_lengths": {
+      "max_seq": 16384,
+      "max_new": 256,
+      "sweep": [
+        16384
+      ]
+    },
+    "resource_caps": {
+      "profile": "rtx3050-6gb",
+      "sm_arch": "sm_86",
+      "max_vram_cap_mib": 5050.0,
+      "max_ram_cap_mib": 10000.0,
+      "default_vram_mib": 5050.0,
+      "max_cpu_threads": 8,
+      "unified_memory": false,
+      "vram_cap_pct": null,
+      "default_max_seq": 262144,
+      "default_max_new": 32768,
+      "source": "engines/zako/csrc/core/engine_contracts.hpp"
+    },
+    "workload_corpus_sha256": "357e95aad3e0227da539549728d7ac1c6167200debe101269c08a63db3fd67e9"
+  },
+  "hardware_contract": {
+    "profile": "rtx3050-6gb",
+    "sm_arch": "sm_86",
+    "max_vram_cap_mib": 5050.0,
+    "max_ram_cap_mib": 10000.0,
+    "default_vram_mib": 5050.0,
+    "max_cpu_threads": 8,
+    "unified_memory": false,
+    "vram_cap_pct": null,
+    "default_max_seq": 262144,
+    "default_max_new": 32768,
+    "source": "engines/zako/csrc/core/engine_contracts.hpp"
+  },
+  "workloads": {
+    "corpus_sha256": "357e95aad3e0227da539549728d7ac1c6167200debe101269c08a63db3fd67e9",
+    "practical_greedy": [
+      "novel_code",
+      "code_edit",
+      "tool_call",
+      "reasoning",
+      "long_needle",
+      "bug_fix",
+      "multi_tool_json",
+      "sql"
+    ],
+    "sampled_coding": [
+      "sampled_coding"
+    ],
+    "repeated_turn": [
+      "repeated_turn_trace"
+    ],
+    "synthetic_lookup": [
+      "synthetic_lookup_ceiling"
+    ],
+    "definitions": {
+      "bug_fix": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 256,
+        "validator_id": "bug_fix",
+        "description": "C++ off-by-one and resource leak bug fix"
+      },
+      "code_edit": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 256,
+        "validator_id": "code_edit",
+        "description": "Python AsyncCache refactor with asyncio.Lock"
+      },
+      "long_needle": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 64,
+        "validator_id": "long_needle",
+        "description": "Long-context telemetry needle retrieval"
+      },
+      "multi_tool_json": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 128,
+        "validator_id": "multi_tool_json",
+        "description": "Multi-tool JSON array emission"
+      },
+      "novel_code": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 256,
+        "validator_id": "novel_code",
+        "description": "Rust lock-free SPSC bounded ring buffer"
+      },
+      "reasoning": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 256,
+        "validator_id": "reasoning",
+        "description": "Directed weighted graph shortest path"
+      },
+      "repeated_turn_trace": {
+        "category": "repeated_turn",
+        "regime": "greedy",
+        "max_new": 256,
+        "validator_id": "repeated_turn_trace",
+        "description": "Two-turn debugging trace measuring fresh vs cached prefill"
+      },
+      "sampled_coding": {
+        "category": "sampled",
+        "regime": "sampled",
+        "max_new": 256,
+        "validator_id": "sampled_coding",
+        "description": "Sampled (T>0) thread-safe Python coding task"
+      },
+      "sql": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 256,
+        "validator_id": "sql",
+        "description": "PostgreSQL CTE + window function analytics"
+      },
+      "synthetic_lookup_ceiling": {
+        "category": "synthetic_lookup",
+        "regime": "greedy",
+        "max_new": 192,
+        "validator_id": "synthetic_lookup_ceiling",
+        "description": "Verbatim copy-edit ceiling (strictly separated from practical aggregates)"
+      },
+      "tool_call": {
+        "category": "practical",
+        "regime": "greedy",
+        "max_new": 128,
+        "validator_id": "tool_call",
+        "description": "Single structured JSON tool call"
+      }
+    }
+  },
+  "engine_detection": {
+    "zako": {
+      "engine": "zako",
+      "available": true,
+      "status": "ready",
+      "na_reason": null,
+      "binary": "engines/zako/zako",
+      "endpoint_url": null,
+      "transport": "stdin"
+    },
+    "llama.cpp": {
+      "engine": "llama.cpp",
+      "available": false,
+      "status": "N/A",
+      "na_reason": "engine_not_installed",
+      "binary": null,
+      "endpoint_url": null
+    },
+    "vllm": {
+      "engine": "vllm",
+      "available": false,
+      "status": "N/A",
+      "na_reason": "engine_not_installed",
+      "binary": null,
+      "endpoint_url": null
+    },
+    "tintero": {
+      "engine": "tintero",
+      "available": false,
+      "status": "N/A",
+      "na_reason": "engine_not_installed",
+      "binary": null,
+      "endpoint_url": null
+    },
+    "basalt": {
+      "engine": "basalt",
+      "available": false,
+      "status": "N/A",
+      "na_reason": "engine_not_installed",
+      "binary": null,
+      "endpoint_url": null
+    },
+    "strata": {
+      "engine": "strata",
+      "available": false,
+      "status": "N/A",
+      "na_reason": "engine_not_installed",
+      "binary": null,
+      "endpoint_url": null
+    }
+  },
+  "comparisons": {
+    "controlled": [
+      {
+        "engine": "zako",
+        "spec_mode": "nospec",
+        "serving_mode": "single_stream",
+        "status": "ok",
+        "na_reason": null,
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "controlled",
+        "ranking_eligible": true,
+        "mismatch_reasons": [],
+        "commands": [
+          "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq"
+        ],
+        "per_workload": {
+          "bug_fix": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 190.8,
+              "std": 0.0,
+              "p50": 190.8,
+              "p95": 190.8,
+              "iqr": 0.0,
+              "min": 190.8,
+              "max": 190.8
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 863.06,
+              "std": 0.0,
+              "p50": 863.06,
+              "p95": 863.06,
+              "iqr": 0.0,
+              "min": 863.06,
+              "max": 863.06
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 23.7,
+              "std": 0.0,
+              "p50": 23.7,
+              "p95": 23.7,
+              "iqr": 0.0,
+              "min": 23.7,
+              "max": 23.7
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 6016.07,
+              "std": 0.0,
+              "p50": 6016.07,
+              "p95": 6016.07,
+              "iqr": 0.0,
+              "min": 6016.07,
+              "max": 6016.07
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "code_edit": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 253.2,
+              "std": 0.0,
+              "p50": 253.2,
+              "p95": 253.2,
+              "iqr": 0.0,
+              "min": 253.2,
+              "max": 253.2
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 865.22,
+              "std": 0.0,
+              "p50": 865.22,
+              "p95": 865.22,
+              "iqr": 0.0,
+              "min": 865.22,
+              "max": 865.22
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 24.9,
+              "std": 0.0,
+              "p50": 24.9,
+              "p95": 24.9,
+              "iqr": 0.0,
+              "min": 24.9,
+              "max": 24.9
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 11093.88,
+              "std": 0.0,
+              "p50": 11093.88,
+              "p95": 11093.88,
+              "iqr": 0.0,
+              "min": 11093.88,
+              "max": 11093.88
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "long_needle": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 395.7,
+              "std": 0.0,
+              "p50": 395.7,
+              "p95": 395.7,
+              "iqr": 0.0,
+              "min": 395.7,
+              "max": 395.7
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 30259.68,
+              "std": 0.0,
+              "p50": 30259.68,
+              "p95": 30259.68,
+              "iqr": 0.0,
+              "min": 30259.68,
+              "max": 30259.68
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 27.2,
+              "std": 0.0,
+              "p50": 27.2,
+              "p95": 27.2,
+              "iqr": 0.0,
+              "min": 27.2,
+              "max": 27.2
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 30760.05,
+              "std": 0.0,
+              "p50": 30760.05,
+              "p95": 30760.05,
+              "iqr": 0.0,
+              "min": 30760.05,
+              "max": 30760.05
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "multi_tool_json": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 120.9,
+              "std": 0.0,
+              "p50": 120.9,
+              "p95": 120.9,
+              "iqr": 0.0,
+              "min": 120.9,
+              "max": 120.9
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 679.63,
+              "std": 0.0,
+              "p50": 679.63,
+              "p95": 679.63,
+              "iqr": 0.0,
+              "min": 679.63,
+              "max": 679.63
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 21.4,
+              "std": 0.0,
+              "p50": 21.4,
+              "p95": 21.4,
+              "iqr": 0.0,
+              "min": 21.4,
+              "max": 21.4
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 2926.1,
+              "std": 0.0,
+              "p50": 2926.1,
+              "p95": 2926.1,
+              "iqr": 0.0,
+              "min": 2926.1,
+              "max": 2926.1
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "novel_code": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 114.5,
+              "std": 0.0,
+              "p50": 114.5,
+              "p95": 114.5,
+              "iqr": 0.0,
+              "min": 114.5,
+              "max": 114.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 649.69,
+              "std": 0.0,
+              "p50": 649.69,
+              "p95": 649.69,
+              "iqr": 0.0,
+              "min": 649.69,
+              "max": 649.69
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 23.1,
+              "std": 0.0,
+              "p50": 23.1,
+              "p95": 23.1,
+              "iqr": 0.0,
+              "min": 23.1,
+              "max": 23.1
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 11675.4,
+              "std": 0.0,
+              "p50": 11675.4,
+              "p95": 11675.4,
+              "iqr": 0.0,
+              "min": 11675.4,
+              "max": 11675.4
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "reasoning": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 188.7,
+              "std": 0.0,
+              "p50": 188.7,
+              "p95": 188.7,
+              "iqr": 0.0,
+              "min": 188.7,
+              "max": 188.7
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 543.32,
+              "std": 0.0,
+              "p50": 543.32,
+              "p95": 543.32,
+              "iqr": 0.0,
+              "min": 543.32,
+              "max": 543.32
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 28.2,
+              "std": 0.0,
+              "p50": 28.2,
+              "p95": 28.2,
+              "iqr": 0.0,
+              "min": 28.2,
+              "max": 28.2
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 4088.87,
+              "std": 0.0,
+              "p50": 4088.87,
+              "p95": 4088.87,
+              "iqr": 0.0,
+              "min": 4088.87,
+              "max": 4088.87
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "repeated_turn_trace": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 314.3,
+              "std": 0.0,
+              "p50": 314.3,
+              "p95": 314.3,
+              "iqr": 0.0,
+              "min": 314.3,
+              "max": 314.3
+            },
+            "cached_prefill_tps": {
+              "n": 1,
+              "mean": 299.1,
+              "std": 0.0,
+              "p50": 299.1,
+              "p95": 299.1,
+              "iqr": 0.0,
+              "min": 299.1,
+              "max": 299.1
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 7000.03,
+              "std": 0.0,
+              "p50": 7000.03,
+              "p95": 7000.03,
+              "iqr": 0.0,
+              "min": 7000.03,
+              "max": 7000.03
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 22.0,
+              "std": 0.0,
+              "p50": 22.0,
+              "p95": 22.0,
+              "iqr": 0.0,
+              "min": 22.0,
+              "max": 22.0
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 30918.83,
+              "std": 0.0,
+              "p50": 30918.83,
+              "p95": 30918.83,
+              "iqr": 0.0,
+              "min": 30918.83,
+              "max": 30918.83
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sampled_coding": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 130.3,
+              "std": 0.0,
+              "p50": 130.3,
+              "p95": 130.3,
+              "iqr": 0.0,
+              "min": 130.3,
+              "max": 130.3
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 626.48,
+              "std": 0.0,
+              "p50": 626.48,
+              "p95": 626.48,
+              "iqr": 0.0,
+              "min": 626.48,
+              "max": 626.48
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 23.4,
+              "std": 0.0,
+              "p50": 23.4,
+              "p95": 23.4,
+              "iqr": 0.0,
+              "min": 23.4,
+              "max": 23.4
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 11516.78,
+              "std": 0.0,
+              "p50": 11516.78,
+              "p95": 11516.78,
+              "iqr": 0.0,
+              "min": 11516.78,
+              "max": 11516.78
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sql": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 110.0,
+              "std": 0.0,
+              "p50": 110.0,
+              "p95": 110.0,
+              "iqr": 0.0,
+              "min": 110.0,
+              "max": 110.0
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 611.5,
+              "std": 0.0,
+              "p50": 611.5,
+              "p95": 611.5,
+              "iqr": 0.0,
+              "min": 611.5,
+              "max": 611.5
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 24.9,
+              "std": 0.0,
+              "p50": 24.9,
+              "p95": 24.9,
+              "iqr": 0.0,
+              "min": 24.9,
+              "max": 24.9
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 10839.32,
+              "std": 0.0,
+              "p50": 10839.32,
+              "p95": 10839.32,
+              "iqr": 0.0,
+              "min": 10839.32,
+              "max": 10839.32
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "synthetic_lookup_ceiling": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 165.7,
+              "std": 0.0,
+              "p50": 165.7,
+              "p95": 165.7,
+              "iqr": 0.0,
+              "min": 165.7,
+              "max": 165.7
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 811.63,
+              "std": 0.0,
+              "p50": 811.63,
+              "p95": 811.63,
+              "iqr": 0.0,
+              "min": 811.63,
+              "max": 811.63
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 26.3,
+              "std": 0.0,
+              "p50": 26.3,
+              "p95": 26.3,
+              "iqr": 0.0,
+              "min": 26.3,
+              "max": 26.3
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 4265.68,
+              "std": 0.0,
+              "p50": 4265.68,
+              "p95": 4265.68,
+              "iqr": 0.0,
+              "min": 4265.68,
+              "max": 4265.68
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "tool_call": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 118.5,
+              "std": 0.0,
+              "p50": 118.5,
+              "p95": 118.5,
+              "iqr": 0.0,
+              "min": 118.5,
+              "max": 118.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 548.86,
+              "std": 0.0,
+              "p50": 548.86,
+              "p95": 548.86,
+              "iqr": 0.0,
+              "min": 548.86,
+              "max": 548.86
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 27.4,
+              "std": 0.0,
+              "p50": 27.4,
+              "p95": 27.4,
+              "iqr": 0.0,
+              "min": 27.4,
+              "max": 27.4
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 1460.25,
+              "std": 0.0,
+              "p50": 1460.25,
+              "p95": 1460.25,
+              "iqr": 0.0,
+              "min": 1460.25,
+              "max": 1460.25
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "budget_compliant": true,
+            "budget_violations": []
+          }
+        },
+        "practical_aggregate": {
+          "trials": 8,
+          "error_count": 0,
+          "task_success_rate": 0.75,
+          "fresh_prefill_tps": {
+            "n": 8,
+            "mean": 186.5375,
+            "std": 98.7062,
+            "p50": 154.8,
+            "p95": 345.825,
+            "iqr": 88.9,
+            "min": 110.0,
+            "max": 395.7
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 8,
+            "mean": 4377.62,
+            "std": 10458.6781,
+            "p50": 664.66,
+            "p95": 19971.619,
+            "iqr": 267.76,
+            "min": 543.32,
+            "max": 30259.68
+          },
+          "output_tps": {
+            "n": 8,
+            "mean": 25.1,
+            "std": 2.3616,
+            "p50": 24.9,
+            "p95": 27.92,
+            "iqr": 3.7,
+            "min": 21.4,
+            "max": 28.2
+          },
+          "e2e_latency_ms": {
+            "n": 8,
+            "mean": 9857.4925,
+            "std": 9329.7202,
+            "p50": 8427.695,
+            "p95": 24080.4225,
+            "iqr": 7441.0825,
+            "min": 1460.25,
+            "max": 30760.05
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9643.14,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "sampled_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 130.3,
+            "std": 0.0,
+            "p50": 130.3,
+            "p95": 130.3,
+            "iqr": 0.0,
+            "min": 130.3,
+            "max": 130.3
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 626.48,
+            "std": 0.0,
+            "p50": 626.48,
+            "p95": 626.48,
+            "iqr": 0.0,
+            "min": 626.48,
+            "max": 626.48
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 23.4,
+            "std": 0.0,
+            "p50": 23.4,
+            "p95": 23.4,
+            "iqr": 0.0,
+            "min": 23.4,
+            "max": 23.4
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 11516.78,
+            "std": 0.0,
+            "p50": 11516.78,
+            "p95": 11516.78,
+            "iqr": 0.0,
+            "min": 11516.78,
+            "max": 11516.78
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9643.14,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "repeated_turn_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 314.3,
+            "std": 0.0,
+            "p50": 314.3,
+            "p95": 314.3,
+            "iqr": 0.0,
+            "min": 314.3,
+            "max": 314.3
+          },
+          "cached_prefill_tps": {
+            "n": 1,
+            "mean": 299.1,
+            "std": 0.0,
+            "p50": 299.1,
+            "p95": 299.1,
+            "iqr": 0.0,
+            "min": 299.1,
+            "max": 299.1
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 7000.03,
+            "std": 0.0,
+            "p50": 7000.03,
+            "p95": 7000.03,
+            "iqr": 0.0,
+            "min": 7000.03,
+            "max": 7000.03
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 22.0,
+            "std": 0.0,
+            "p50": 22.0,
+            "p95": 22.0,
+            "iqr": 0.0,
+            "min": 22.0,
+            "max": 22.0
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 30918.83,
+            "std": 0.0,
+            "p50": 30918.83,
+            "p95": 30918.83,
+            "iqr": 0.0,
+            "min": 30918.83,
+            "max": 30918.83
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9643.14,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "synthetic_lookup_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 1.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 165.7,
+            "std": 0.0,
+            "p50": 165.7,
+            "p95": 165.7,
+            "iqr": 0.0,
+            "min": 165.7,
+            "max": 165.7
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 811.63,
+            "std": 0.0,
+            "p50": 811.63,
+            "p95": 811.63,
+            "iqr": 0.0,
+            "min": 811.63,
+            "max": 811.63
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 26.3,
+            "std": 0.0,
+            "p50": 26.3,
+            "p95": 26.3,
+            "iqr": 0.0,
+            "min": 26.3,
+            "max": 26.3
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 4265.68,
+            "std": 0.0,
+            "p50": 4265.68,
+            "p95": 4265.68,
+            "iqr": 0.0,
+            "min": 4265.68,
+            "max": 4265.68
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9643.14,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "trial_receipts": [
+          {
+            "workload_id": "novel_code",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:46:46Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 114.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 649.69,
+            "output_tps": 23.1,
+            "e2e_latency_ms": 11675.4,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_atomic': True, 'has_maybe_uninit': True, 'has_try_push': True, 'has_try_pop': True, 'has_fn': False}",
+              "checks": {
+                "has_atomic": true,
+                "has_maybe_uninit": true,
+                "has_try_push": true,
+                "has_try_pop": true,
+                "has_fn": false
+              }
+            },
+            "output_sha256_prefix": "c1d84332d3f51aca",
+            "output_preview": "```rust\nuse std::cell::UnsafeCell;\nuse std::mem::MaybeUninit;\nuse std::sync::atomic::{AtomicUsize, Ordering};\n\n/// Lock-free SPSC bounded ring buffer.\n///\n/// S"
+          },
+          {
+            "workload_id": "code_edit",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:46:58Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 253.2,
+            "cached_prefill_tps": null,
+            "ttft_ms": 865.22,
+            "output_tps": 24.9,
+            "e2e_latency_ms": 11093.88,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "python_ast_ok": true,
+                "has_class": true,
+                "has_lock": true,
+                "returns_evicted": true
+              }
+            },
+            "output_sha256_prefix": "448a684c51420c8c",
+            "output_preview": "Here's the refactored version. The key changes are adding an `asyncio.Lock` to serialize eviction/insertion, and returning the evicted key (or `None`) from `put"
+          },
+          {
+            "workload_id": "tool_call",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:47:09Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 118.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 548.86,
+            "output_tps": 27.4,
+            "e2e_latency_ms": 1460.25,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_obj": true,
+                "tool_name": true,
+                "city_tokyo": true,
+                "unit_celsius": true
+              }
+            },
+            "output_sha256_prefix": "0f57ee8d5a399c18",
+            "output_preview": "{\"tool\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"unit\": \"celsius\"}}"
+          },
+          {
+            "workload_id": "reasoning",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:47:10Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 188.7,
+            "cached_prefill_tps": null,
+            "ttft_ms": 543.32,
+            "output_tps": 28.2,
+            "e2e_latency_ms": 4088.87,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_length_13': False, 'has_node_sequence': False}",
+              "checks": {
+                "has_length_13": false,
+                "has_node_sequence": false
+              }
+            },
+            "output_sha256_prefix": "f251efc680a20f46",
+            "output_preview": "**Shortest path length: 11**\n**Sequence: 0 \u2192 2 \u2192 1 \u2192 3 \u2192 5**\n\nBreakdown: 0\u21922 (2) + 2\u21921 (1) + 1\u21923 (5) + 3\u21925 (6) = 11.\n\n(For comparison, 0\u21922\u21923\u21925 = 16 and 0\u21922\u21924\u21925 "
+          },
+          {
+            "workload_id": "long_needle",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:47:14Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 395.7,
+            "cached_prefill_tps": null,
+            "ttft_ms": 30259.68,
+            "output_tps": 27.2,
+            "e2e_latency_ms": 30760.05,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "exact_needle": true
+              }
+            },
+            "output_sha256_prefix": "0e90b2b537b9a4e8",
+            "output_preview": "ZAKO-86-DELTA-4091"
+          },
+          {
+            "workload_id": "bug_fix",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:47:45Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 190.8,
+            "cached_prefill_tps": null,
+            "ttft_ms": 863.06,
+            "output_tps": 23.7,
+            "e2e_latency_ms": 6016.07,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "off_by_one_fixed": true,
+                "closes_file": true,
+                "frees_buffer": true
+              }
+            },
+            "output_sha256_prefix": "87a5ba37a306285e",
+            "output_preview": "```cpp\nint sum_file_Bytes(const char* path, int max_n) {\n    FILE* f = fopen(path, \"rb\");\n    if (!f) return -1;\n    unsigned char* buf = new unsigned char[max_"
+          },
+          {
+            "workload_id": "multi_tool_json",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:47:51Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 120.9,
+            "cached_prefill_tps": null,
+            "ttft_ms": 679.63,
+            "output_tps": 21.4,
+            "e2e_latency_ms": 2926.1,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_array_len2": true,
+                "read_config_toml": true,
+                "run_cargo_test": true
+              }
+            },
+            "output_sha256_prefix": "b18e9463e2c165d1",
+            "output_preview": "```json\n[{\"tool\": \"read_file\", \"args\": {\"path\": \"config.toml\"}}, {\"tool\": \"run_cmd\", \"args\": {\"cmd\": \"cargo test --lib\"}}]\n```"
+          },
+          {
+            "workload_id": "sql",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:47:54Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 110.0,
+            "cached_prefill_tps": null,
+            "ttft_ms": 611.5,
+            "output_tps": 24.9,
+            "e2e_latency_ms": 10839.32,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_cte_with": true,
+                "has_window_over": true,
+                "has_rank_fn": true,
+                "references_orders": true
+              }
+            },
+            "output_sha256_prefix": "3c42be27c1db2d90",
+            "output_preview": "```sql\nWITH daily AS (\n  SELECT customer_id,\n         created_at::date AS day,\n         SUM(amount_cents) AS day_spend\n  FROM orders\n  WHERE created_at >= CURRE"
+          },
+          {
+            "workload_id": "sampled_coding",
+            "category": "sampled",
+            "regime": "sampled",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:48:05Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 130.3,
+            "cached_prefill_tps": null,
+            "ttft_ms": 626.48,
+            "output_tps": 23.4,
+            "e2e_latency_ms": 11516.78,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_token_bucket': True, 'has_lock': True, 'has_allow': False}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_token_bucket": true,
+                "has_lock": true,
+                "has_allow": false
+              }
+            },
+            "output_sha256_prefix": "48efc300b5808e19",
+            "output_preview": "```python\n\"\"\"Thread-safe token bucket rate limiter for Python 3.12.\"\"\"\n\nfrom __future__ import annotations\n\nimport threading\nimport time\nimport unittest\n\n\nclass"
+          },
+          {
+            "workload_id": "repeated_turn_trace",
+            "category": "repeated_turn",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:48:17Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 314.3,
+            "cached_prefill_tps": 299.1,
+            "ttft_ms": 7000.03,
+            "output_tps": 22.0,
+            "e2e_latency_ms": 30918.83,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_lru_class': True, 'has_ordered_dict_or_move': True}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_lru_class": true,
+                "has_ordered_dict_or_move": true
+              }
+            },
+            "output_sha256_prefix": "d3dee39f21501d9c",
+            "output_preview": "## Turn 2: Fixed `LRUCache` using `collections.OrderedDict`\n\n```python\nfrom collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Least-recently-used cache wi"
+          },
+          {
+            "workload_id": "synthetic_lookup_ceiling",
+            "category": "synthetic_lookup",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:48:48Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 165.7,
+            "cached_prefill_tps": null,
+            "ttft_ms": 811.63,
+            "output_tps": 26.3,
+            "e2e_latency_ms": 4265.68,
+            "avg_accept": 1.0,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9643.14,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_server_config": true,
+                "updated_timeout_60": true,
+                "no_old_timeout_30": true,
+                "preserved_keepalive": true
+              }
+            },
+            "output_sha256_prefix": "dabba45a102ddc26",
+            "output_preview": "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8080\n    workers: int = 4\n    timeout_s: int = 60\n    enable_metrics: bool = False\n   "
+          }
+        ]
+      },
+      {
+        "engine": "zako",
+        "spec_mode": "lookup",
+        "serving_mode": "single_stream",
+        "status": "ok",
+        "na_reason": null,
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "controlled",
+        "ranking_eligible": true,
+        "mismatch_reasons": [],
+        "commands": [
+          "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq"
+        ],
+        "per_workload": {
+          "bug_fix": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 90.7,
+              "std": 0.0,
+              "p50": 90.7,
+              "p95": 90.7,
+              "iqr": 0.0,
+              "min": 90.7,
+              "max": 90.7
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1817.69,
+              "std": 0.0,
+              "p50": 1817.69,
+              "p95": 1817.69,
+              "iqr": 0.0,
+              "min": 1817.69,
+              "max": 1817.69
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 20.6,
+              "std": 0.0,
+              "p50": 20.6,
+              "p95": 20.6,
+              "iqr": 0.0,
+              "min": 20.6,
+              "max": 20.6
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 11851.69,
+              "std": 0.0,
+              "p50": 11851.69,
+              "p95": 11851.69,
+              "iqr": 0.0,
+              "min": 11851.69,
+              "max": 11851.69
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "code_edit": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 126.7,
+              "std": 0.0,
+              "p50": 126.7,
+              "p95": 126.7,
+              "iqr": 0.0,
+              "min": 126.7,
+              "max": 126.7
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1735.85,
+              "std": 0.0,
+              "p50": 1735.85,
+              "p95": 1735.85,
+              "iqr": 0.0,
+              "min": 1735.85,
+              "max": 1735.85
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 19.3,
+              "std": 0.0,
+              "p50": 19.3,
+              "p95": 19.3,
+              "iqr": 0.0,
+              "min": 19.3,
+              "max": 19.3
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 14971.62,
+              "std": 0.0,
+              "p50": 14971.62,
+              "p95": 14971.62,
+              "iqr": 0.0,
+              "min": 14971.62,
+              "max": 14971.62
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "long_needle": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 336.3,
+              "std": 0.0,
+              "p50": 336.3,
+              "p95": 336.3,
+              "iqr": 0.0,
+              "min": 336.3,
+              "max": 336.3
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 35663.35,
+              "std": 0.0,
+              "p50": 35663.35,
+              "p95": 35663.35,
+              "iqr": 0.0,
+              "min": 35663.35,
+              "max": 35663.35
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 27.9,
+              "std": 0.0,
+              "p50": 27.9,
+              "p95": 27.9,
+              "iqr": 0.0,
+              "min": 27.9,
+              "max": 27.9
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 36112.79,
+              "std": 0.0,
+              "p50": 36112.79,
+              "p95": 36112.79,
+              "iqr": 0.0,
+              "min": 36112.79,
+              "max": 36112.79
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "multi_tool_json": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 48.4,
+              "std": 0.0,
+              "p50": 48.4,
+              "p95": 48.4,
+              "iqr": 0.0,
+              "min": 48.4,
+              "max": 48.4
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1707.26,
+              "std": 0.0,
+              "p50": 1707.26,
+              "p95": 1707.26,
+              "iqr": 0.0,
+              "min": 1707.26,
+              "max": 1707.26
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 20.7,
+              "std": 0.0,
+              "p50": 20.7,
+              "p95": 20.7,
+              "iqr": 0.0,
+              "min": 20.7,
+              "max": 20.7
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 4022.6,
+              "std": 0.0,
+              "p50": 4022.6,
+              "p95": 4022.6,
+              "iqr": 0.0,
+              "min": 4022.6,
+              "max": 4022.6
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "novel_code": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 91.3,
+              "std": 0.0,
+              "p50": 91.3,
+              "p95": 91.3,
+              "iqr": 0.0,
+              "min": 91.3,
+              "max": 91.3
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 826.85,
+              "std": 0.0,
+              "p50": 826.85,
+              "p95": 826.85,
+              "iqr": 0.0,
+              "min": 826.85,
+              "max": 826.85
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 17.9,
+              "std": 0.0,
+              "p50": 17.9,
+              "p95": 17.9,
+              "iqr": 0.0,
+              "min": 17.9,
+              "max": 17.9
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 15126.74,
+              "std": 0.0,
+              "p50": 15126.74,
+              "p95": 15126.74,
+              "iqr": 0.0,
+              "min": 15126.74,
+              "max": 15126.74
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "reasoning": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 91.5,
+              "std": 0.0,
+              "p50": 91.5,
+              "p95": 91.5,
+              "iqr": 0.0,
+              "min": 91.5,
+              "max": 91.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1104.77,
+              "std": 0.0,
+              "p50": 1104.77,
+              "p95": 1104.77,
+              "iqr": 0.0,
+              "min": 1104.77,
+              "max": 1104.77
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 21.5,
+              "std": 0.0,
+              "p50": 21.5,
+              "p95": 21.5,
+              "iqr": 0.0,
+              "min": 21.5,
+              "max": 21.5
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 5763.38,
+              "std": 0.0,
+              "p50": 5763.38,
+              "p95": 5763.38,
+              "iqr": 0.0,
+              "min": 5763.38,
+              "max": 5763.38
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "repeated_turn_trace": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 286.8,
+              "std": 0.0,
+              "p50": 286.8,
+              "p95": 286.8,
+              "iqr": 0.0,
+              "min": 286.8,
+              "max": 286.8
+            },
+            "cached_prefill_tps": {
+              "n": 1,
+              "mean": 218.8,
+              "std": 0.0,
+              "p50": 218.8,
+              "p95": 218.8,
+              "iqr": 0.0,
+              "min": 218.8,
+              "max": 218.8
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 9570.14,
+              "std": 0.0,
+              "p50": 9570.14,
+              "p95": 9570.14,
+              "iqr": 0.0,
+              "min": 9570.14,
+              "max": 9570.14
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 16.5,
+              "std": 0.0,
+              "p50": 16.5,
+              "p95": 16.5,
+              "iqr": 0.0,
+              "min": 16.5,
+              "max": 16.5
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 39239.26,
+              "std": 0.0,
+              "p50": 39239.26,
+              "p95": 39239.26,
+              "iqr": 0.0,
+              "min": 39239.26,
+              "max": 39239.26
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sampled_coding": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 49.1,
+              "std": 0.0,
+              "p50": 49.1,
+              "p95": 49.1,
+              "iqr": 0.0,
+              "min": 49.1,
+              "max": 49.1
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1698.26,
+              "std": 0.0,
+              "p50": 1698.26,
+              "p95": 1698.26,
+              "iqr": 0.0,
+              "min": 1698.26,
+              "max": 1698.26
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 18.2,
+              "std": 0.0,
+              "p50": 18.2,
+              "p95": 18.2,
+              "iqr": 0.0,
+              "min": 18.2,
+              "max": 18.2
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 15726.46,
+              "std": 0.0,
+              "p50": 15726.46,
+              "p95": 15726.46,
+              "iqr": 0.0,
+              "min": 15726.46,
+              "max": 15726.46
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sql": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 66.3,
+              "std": 0.0,
+              "p50": 66.3,
+              "p95": 66.3,
+              "iqr": 0.0,
+              "min": 66.3,
+              "max": 66.3
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1016.25,
+              "std": 0.0,
+              "p50": 1016.25,
+              "p95": 1016.25,
+              "iqr": 0.0,
+              "min": 1016.25,
+              "max": 1016.25
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 16.1,
+              "std": 0.0,
+              "p50": 16.1,
+              "p95": 16.1,
+              "iqr": 0.0,
+              "min": 16.1,
+              "max": 16.1
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 16917.11,
+              "std": 0.0,
+              "p50": 16917.11,
+              "p95": 16917.11,
+              "iqr": 0.0,
+              "min": 16917.11,
+              "max": 16917.11
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "synthetic_lookup_ceiling": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 103.8,
+              "std": 0.0,
+              "p50": 103.8,
+              "p95": 103.8,
+              "iqr": 0.0,
+              "min": 103.8,
+              "max": 103.8
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1300.48,
+              "std": 0.0,
+              "p50": 1300.48,
+              "p95": 1300.48,
+              "iqr": 0.0,
+              "min": 1300.48,
+              "max": 1300.48
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 56.2,
+              "std": 0.0,
+              "p50": 56.2,
+              "p95": 56.2,
+              "iqr": 0.0,
+              "min": 56.2,
+              "max": 56.2
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 2923.43,
+              "std": 0.0,
+              "p50": 2923.43,
+              "p95": 2923.43,
+              "iqr": 0.0,
+              "min": 2923.43,
+              "max": 2923.43
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "tool_call": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 59.5,
+              "std": 0.0,
+              "p50": 59.5,
+              "p95": 59.5,
+              "iqr": 0.0,
+              "min": 59.5,
+              "max": 59.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1099.53,
+              "std": 0.0,
+              "p50": 1099.53,
+              "p95": 1099.53,
+              "iqr": 0.0,
+              "min": 1099.53,
+              "max": 1099.53
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 21.1,
+              "std": 0.0,
+              "p50": 21.1,
+              "p95": 21.1,
+              "iqr": 0.0,
+              "min": 21.1,
+              "max": 21.1
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 2291.86,
+              "std": 0.0,
+              "p50": 2291.86,
+              "p95": 2291.86,
+              "iqr": 0.0,
+              "min": 2291.86,
+              "max": 2291.86
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "budget_compliant": true,
+            "budget_violations": []
+          }
+        },
+        "practical_aggregate": {
+          "trials": 8,
+          "error_count": 0,
+          "task_success_rate": 0.75,
+          "fresh_prefill_tps": {
+            "n": 8,
+            "mean": 113.8375,
+            "std": 93.1141,
+            "p50": 91.0,
+            "p95": 262.94,
+            "iqr": 35.7,
+            "min": 48.4,
+            "max": 336.3
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 8,
+            "mean": 5621.4437,
+            "std": 12144.648,
+            "p50": 1406.015,
+            "p95": 23817.369,
+            "iqr": 677.6,
+            "min": 826.85,
+            "max": 35663.35
+          },
+          "output_tps": {
+            "n": 8,
+            "mean": 20.6375,
+            "std": 3.4554,
+            "p50": 20.65,
+            "p95": 25.66,
+            "iqr": 2.25,
+            "min": 16.1,
+            "max": 27.9
+          },
+          "e2e_latency_ms": {
+            "n": 8,
+            "mean": 13382.2238,
+            "std": 10728.6773,
+            "p50": 13411.655,
+            "p95": 29394.302,
+            "iqr": 10246.1475,
+            "min": 2291.86,
+            "max": 36112.79
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9165.62,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "sampled_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 49.1,
+            "std": 0.0,
+            "p50": 49.1,
+            "p95": 49.1,
+            "iqr": 0.0,
+            "min": 49.1,
+            "max": 49.1
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 1698.26,
+            "std": 0.0,
+            "p50": 1698.26,
+            "p95": 1698.26,
+            "iqr": 0.0,
+            "min": 1698.26,
+            "max": 1698.26
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 18.2,
+            "std": 0.0,
+            "p50": 18.2,
+            "p95": 18.2,
+            "iqr": 0.0,
+            "min": 18.2,
+            "max": 18.2
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 15726.46,
+            "std": 0.0,
+            "p50": 15726.46,
+            "p95": 15726.46,
+            "iqr": 0.0,
+            "min": 15726.46,
+            "max": 15726.46
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9165.62,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "repeated_turn_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 286.8,
+            "std": 0.0,
+            "p50": 286.8,
+            "p95": 286.8,
+            "iqr": 0.0,
+            "min": 286.8,
+            "max": 286.8
+          },
+          "cached_prefill_tps": {
+            "n": 1,
+            "mean": 218.8,
+            "std": 0.0,
+            "p50": 218.8,
+            "p95": 218.8,
+            "iqr": 0.0,
+            "min": 218.8,
+            "max": 218.8
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 9570.14,
+            "std": 0.0,
+            "p50": 9570.14,
+            "p95": 9570.14,
+            "iqr": 0.0,
+            "min": 9570.14,
+            "max": 9570.14
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 16.5,
+            "std": 0.0,
+            "p50": 16.5,
+            "p95": 16.5,
+            "iqr": 0.0,
+            "min": 16.5,
+            "max": 16.5
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 39239.26,
+            "std": 0.0,
+            "p50": 39239.26,
+            "p95": 39239.26,
+            "iqr": 0.0,
+            "min": 39239.26,
+            "max": 39239.26
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9165.62,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "synthetic_lookup_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 1.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 103.8,
+            "std": 0.0,
+            "p50": 103.8,
+            "p95": 103.8,
+            "iqr": 0.0,
+            "min": 103.8,
+            "max": 103.8
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 1300.48,
+            "std": 0.0,
+            "p50": 1300.48,
+            "p95": 1300.48,
+            "iqr": 0.0,
+            "min": 1300.48,
+            "max": 1300.48
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 56.2,
+            "std": 0.0,
+            "p50": 56.2,
+            "p95": 56.2,
+            "iqr": 0.0,
+            "min": 56.2,
+            "max": 56.2
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 2923.43,
+            "std": 0.0,
+            "p50": 2923.43,
+            "p95": 2923.43,
+            "iqr": 0.0,
+            "min": 2923.43,
+            "max": 2923.43
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9165.62,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "trial_receipts": [
+          {
+            "workload_id": "novel_code",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:49:19Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 91.3,
+            "cached_prefill_tps": null,
+            "ttft_ms": 826.85,
+            "output_tps": 17.9,
+            "e2e_latency_ms": 15126.74,
+            "avg_accept": 1.032,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_atomic': True, 'has_maybe_uninit': True, 'has_try_push': True, 'has_try_pop': True, 'has_fn': False}",
+              "checks": {
+                "has_atomic": true,
+                "has_maybe_uninit": true,
+                "has_try_push": true,
+                "has_try_pop": true,
+                "has_fn": false
+              }
+            },
+            "output_sha256_prefix": "c1d84332d3f51aca",
+            "output_preview": "```rust\nuse std::cell::UnsafeCell;\nuse std::mem::MaybeUninit;\nuse std::sync::atomic::{AtomicUsize, Ordering};\n\n/// Lock-free SPSC bounded ring buffer.\n///\n/// S"
+          },
+          {
+            "workload_id": "code_edit",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:49:35Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 126.7,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1735.85,
+            "output_tps": 19.3,
+            "e2e_latency_ms": 14971.62,
+            "avg_accept": 1.067,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "python_ast_ok": true,
+                "has_class": true,
+                "has_lock": true,
+                "returns_evicted": true
+              }
+            },
+            "output_sha256_prefix": "448a684c51420c8c",
+            "output_preview": "Here's the refactored version. The key changes are adding an `asyncio.Lock` to serialize eviction/insertion, and returning the evicted key (or `None`) from `put"
+          },
+          {
+            "workload_id": "tool_call",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:49:50Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 59.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1099.53,
+            "output_tps": 21.1,
+            "e2e_latency_ms": 2291.86,
+            "avg_accept": 1.25,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_obj": true,
+                "tool_name": true,
+                "city_tokyo": true,
+                "unit_celsius": true
+              }
+            },
+            "output_sha256_prefix": "0f57ee8d5a399c18",
+            "output_preview": "{\"tool\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"unit\": \"celsius\"}}"
+          },
+          {
+            "workload_id": "reasoning",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:49:52Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 91.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1104.77,
+            "output_tps": 21.5,
+            "e2e_latency_ms": 5763.38,
+            "avg_accept": 1.01,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_length_13': False, 'has_node_sequence': False}",
+              "checks": {
+                "has_length_13": false,
+                "has_node_sequence": false
+              }
+            },
+            "output_sha256_prefix": "f251efc680a20f46",
+            "output_preview": "**Shortest path length: 11**\n**Sequence: 0 \u2192 2 \u2192 1 \u2192 3 \u2192 5**\n\nBreakdown: 0\u21922 (2) + 2\u21921 (1) + 1\u21923 (5) + 3\u21925 (6) = 11.\n\n(For comparison, 0\u21922\u21923\u21925 = 16 and 0\u21922\u21924\u21925 "
+          },
+          {
+            "workload_id": "long_needle",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:49:58Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 336.3,
+            "cached_prefill_tps": null,
+            "ttft_ms": 35663.35,
+            "output_tps": 27.9,
+            "e2e_latency_ms": 36112.79,
+            "avg_accept": 2.8,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "exact_needle": true
+              }
+            },
+            "output_sha256_prefix": "0e90b2b537b9a4e8",
+            "output_preview": "ZAKO-86-DELTA-4091"
+          },
+          {
+            "workload_id": "bug_fix",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:50:35Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 90.7,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1817.69,
+            "output_tps": 20.6,
+            "e2e_latency_ms": 11851.69,
+            "avg_accept": 1.304,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "off_by_one_fixed": true,
+                "closes_file": true,
+                "frees_buffer": true
+              }
+            },
+            "output_sha256_prefix": "a704332a6b5c76a5",
+            "output_preview": "```cpp\nint sum_file_Bytes(const char* path, int max_n) {\n    FILE* f = fopen(path, \"rb\");\n    if (!f) return -1;\n    unsigned char* buf = new unsigned char[max_"
+          },
+          {
+            "workload_id": "multi_tool_json",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:50:47Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 48.4,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1707.26,
+            "output_tps": 20.7,
+            "e2e_latency_ms": 4022.6,
+            "avg_accept": 1.455,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_array_len2": true,
+                "read_config_toml": true,
+                "run_cargo_test": true
+              }
+            },
+            "output_sha256_prefix": "b18e9463e2c165d1",
+            "output_preview": "```json\n[{\"tool\": \"read_file\", \"args\": {\"path\": \"config.toml\"}}, {\"tool\": \"run_cmd\", \"args\": {\"cmd\": \"cargo test --lib\"}}]\n```"
+          },
+          {
+            "workload_id": "sql",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:50:51Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 66.3,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1016.25,
+            "output_tps": 16.1,
+            "e2e_latency_ms": 16917.11,
+            "avg_accept": 1.041,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_cte_with": true,
+                "has_window_over": true,
+                "has_rank_fn": true,
+                "references_orders": true
+              }
+            },
+            "output_sha256_prefix": "3c42be27c1db2d90",
+            "output_preview": "```sql\nWITH daily AS (\n  SELECT customer_id,\n         created_at::date AS day,\n         SUM(amount_cents) AS day_spend\n  FROM orders\n  WHERE created_at >= CURRE"
+          },
+          {
+            "workload_id": "sampled_coding",
+            "category": "sampled",
+            "regime": "sampled",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:51:08Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 49.1,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1698.26,
+            "output_tps": 18.2,
+            "e2e_latency_ms": 15726.46,
+            "avg_accept": 1.02,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_token_bucket': True, 'has_lock': True, 'has_allow': False}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_token_bucket": true,
+                "has_lock": true,
+                "has_allow": false
+              }
+            },
+            "output_sha256_prefix": "2b71b96644a4e4ef",
+            "output_preview": "```python\n\"\"\"Thread-safe token bucket rate limiter for Python 3.12+.\"\"\"\n\nfrom __future__ import annotations\n\nimport threading\nimport time\nimport unittest\n\n\nclas"
+          },
+          {
+            "workload_id": "repeated_turn_trace",
+            "category": "repeated_turn",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:51:24Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 286.8,
+            "cached_prefill_tps": 218.8,
+            "ttft_ms": 9570.14,
+            "output_tps": 16.5,
+            "e2e_latency_ms": 39239.26,
+            "avg_accept": 1.004,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_lru_class': True, 'has_ordered_dict_or_move': True}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_lru_class": true,
+                "has_ordered_dict_or_move": true
+              }
+            },
+            "output_sha256_prefix": "ff90ef9bd7e28883",
+            "output_preview": "## Turn 2: Fixed `LRUCache` using `OrderedDict`\n\n```python\nfrom collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Least-Recently-Used cache with a fixed c"
+          },
+          {
+            "workload_id": "synthetic_lookup_ceiling",
+            "category": "synthetic_lookup",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:52:04Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 103.8,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1300.48,
+            "output_tps": 56.2,
+            "e2e_latency_ms": 2923.43,
+            "avg_accept": 4.789,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9165.62,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_server_config": true,
+                "updated_timeout_60": true,
+                "no_old_timeout_30": true,
+                "preserved_keepalive": true
+              }
+            },
+            "output_sha256_prefix": "dabba45a102ddc26",
+            "output_preview": "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8080\n    workers: int = 4\n    timeout_s: int = 60\n    enable_metrics: bool = False\n   "
+          }
+        ]
+      },
+      {
+        "engine": "zako",
+        "spec_mode": "dflash2",
+        "serving_mode": "single_stream",
+        "status": "ok",
+        "na_reason": null,
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "controlled",
+        "ranking_eligible": true,
+        "mismatch_reasons": [],
+        "commands": [
+          "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq"
+        ],
+        "per_workload": {
+          "bug_fix": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 181.3,
+              "std": 0.0,
+              "p50": 181.3,
+              "p95": 181.3,
+              "iqr": 0.0,
+              "min": 181.3,
+              "max": 181.3
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 907.3,
+              "std": 0.0,
+              "p50": 907.3,
+              "p95": 907.3,
+              "iqr": 0.0,
+              "min": 907.3,
+              "max": 907.3
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 61.1,
+              "std": 0.0,
+              "p50": 61.1,
+              "p95": 61.1,
+              "iqr": 0.0,
+              "min": 61.1,
+              "max": 61.1
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 2904.06,
+              "std": 0.0,
+              "p50": 2904.06,
+              "p95": 2904.06,
+              "iqr": 0.0,
+              "min": 2904.06,
+              "max": 2904.06
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "code_edit": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 146.7,
+              "std": 0.0,
+              "p50": 146.7,
+              "p95": 146.7,
+              "iqr": 0.0,
+              "min": 146.7,
+              "max": 146.7
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1503.66,
+              "std": 0.0,
+              "p50": 1503.66,
+              "p95": 1503.66,
+              "iqr": 0.0,
+              "min": 1503.66,
+              "max": 1503.66
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 45.8,
+              "std": 0.0,
+              "p50": 45.8,
+              "p95": 45.8,
+              "iqr": 0.0,
+              "min": 45.8,
+              "max": 45.8
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 7080.94,
+              "std": 0.0,
+              "p50": 7080.94,
+              "p95": 7080.94,
+              "iqr": 0.0,
+              "min": 7080.94,
+              "max": 7080.94
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "long_needle": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 362.4,
+              "std": 0.0,
+              "p50": 362.4,
+              "p95": 362.4,
+              "iqr": 0.0,
+              "min": 362.4,
+              "max": 362.4
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 33056.25,
+              "std": 0.0,
+              "p50": 33056.25,
+              "p95": 33056.25,
+              "iqr": 0.0,
+              "min": 33056.25,
+              "max": 33056.25
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 26.3,
+              "std": 0.0,
+              "p50": 26.3,
+              "p95": 26.3,
+              "iqr": 0.0,
+              "min": 26.3,
+              "max": 26.3
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 33567.31,
+              "std": 0.0,
+              "p50": 33567.31,
+              "p95": 33567.31,
+              "iqr": 0.0,
+              "min": 33567.31,
+              "max": 33567.31
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "multi_tool_json": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 137.6,
+              "std": 0.0,
+              "p50": 137.6,
+              "p95": 137.6,
+              "iqr": 0.0,
+              "min": 137.6,
+              "max": 137.6
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 600.92,
+              "std": 0.0,
+              "p50": 600.92,
+              "p95": 600.92,
+              "iqr": 0.0,
+              "min": 600.92,
+              "max": 600.92
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 62.1,
+              "std": 0.0,
+              "p50": 62.1,
+              "p95": 62.1,
+              "iqr": 0.0,
+              "min": 62.1,
+              "max": 62.1
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 1374.27,
+              "std": 0.0,
+              "p50": 1374.27,
+              "p95": 1374.27,
+              "iqr": 0.0,
+              "min": 1374.27,
+              "max": 1374.27
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "novel_code": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 44.5,
+              "std": 0.0,
+              "p50": 44.5,
+              "p95": 44.5,
+              "iqr": 0.0,
+              "min": 44.5,
+              "max": 44.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 1641.9,
+              "std": 0.0,
+              "p50": 1641.9,
+              "p95": 1641.9,
+              "iqr": 0.0,
+              "min": 1641.9,
+              "max": 1641.9
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 23.7,
+              "std": 0.0,
+              "p50": 23.7,
+              "p95": 23.7,
+              "iqr": 0.0,
+              "min": 23.7,
+              "max": 23.7
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 12426.54,
+              "std": 0.0,
+              "p50": 12426.54,
+              "p95": 12426.54,
+              "iqr": 0.0,
+              "min": 12426.54,
+              "max": 12426.54
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "reasoning": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 109.8,
+              "std": 0.0,
+              "p50": 109.8,
+              "p95": 109.8,
+              "iqr": 0.0,
+              "min": 109.8,
+              "max": 109.8
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 921.2,
+              "std": 0.0,
+              "p50": 921.2,
+              "p95": 921.2,
+              "iqr": 0.0,
+              "min": 921.2,
+              "max": 921.2
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 34.2,
+              "std": 0.0,
+              "p50": 34.2,
+              "p95": 34.2,
+              "iqr": 0.0,
+              "min": 34.2,
+              "max": 34.2
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 3840.96,
+              "std": 0.0,
+              "p50": 3840.96,
+              "p95": 3840.96,
+              "iqr": 0.0,
+              "min": 3840.96,
+              "max": 3840.96
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "repeated_turn_trace": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 282.8,
+              "std": 0.0,
+              "p50": 282.8,
+              "p95": 282.8,
+              "iqr": 0.0,
+              "min": 282.8,
+              "max": 282.8
+            },
+            "cached_prefill_tps": {
+              "n": 1,
+              "mean": 311.5,
+              "std": 0.0,
+              "p50": 311.5,
+              "p95": 311.5,
+              "iqr": 0.0,
+              "min": 311.5,
+              "max": 311.5
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 6714.8,
+              "std": 0.0,
+              "p50": 6714.8,
+              "p95": 6714.8,
+              "iqr": 0.0,
+              "min": 6714.8,
+              "max": 6714.8
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 43.2,
+              "std": 0.0,
+              "p50": 43.2,
+              "p95": 43.2,
+              "iqr": 0.0,
+              "min": 43.2,
+              "max": 43.2
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 24692.65,
+              "std": 0.0,
+              "p50": 24692.65,
+              "p95": 24692.65,
+              "iqr": 0.0,
+              "min": 24692.65,
+              "max": 24692.65
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sampled_coding": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 87.0,
+              "std": 0.0,
+              "p50": 87.0,
+              "p95": 87.0,
+              "iqr": 0.0,
+              "min": 87.0,
+              "max": 87.0
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 932.43,
+              "std": 0.0,
+              "p50": 932.43,
+              "p95": 932.43,
+              "iqr": 0.0,
+              "min": 932.43,
+              "max": 932.43
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 34.2,
+              "std": 0.0,
+              "p50": 34.2,
+              "p95": 34.2,
+              "iqr": 0.0,
+              "min": 34.2,
+              "max": 34.2
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 8386.56,
+              "std": 0.0,
+              "p50": 8386.56,
+              "p95": 8386.56,
+              "iqr": 0.0,
+              "min": 8386.56,
+              "max": 8386.56
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sql": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 114.0,
+              "std": 0.0,
+              "p50": 114.0,
+              "p95": 114.0,
+              "iqr": 0.0,
+              "min": 114.0,
+              "max": 114.0
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 591.39,
+              "std": 0.0,
+              "p50": 591.39,
+              "p95": 591.39,
+              "iqr": 0.0,
+              "min": 591.39,
+              "max": 591.39
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 39.0,
+              "std": 0.0,
+              "p50": 39.0,
+              "p95": 39.0,
+              "iqr": 0.0,
+              "min": 39.0,
+              "max": 39.0
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 7133.06,
+              "std": 0.0,
+              "p50": 7133.06,
+              "p95": 7133.06,
+              "iqr": 0.0,
+              "min": 7133.06,
+              "max": 7133.06
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "synthetic_lookup_ceiling": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 196.3,
+              "std": 0.0,
+              "p50": 196.3,
+              "p95": 196.3,
+              "iqr": 0.0,
+              "min": 196.3,
+              "max": 196.3
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 683.07,
+              "std": 0.0,
+              "p50": 683.07,
+              "p95": 683.07,
+              "iqr": 0.0,
+              "min": 683.07,
+              "max": 683.07
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 82.7,
+              "std": 0.0,
+              "p50": 82.7,
+              "p95": 82.7,
+              "iqr": 0.0,
+              "min": 82.7,
+              "max": 82.7
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 1782.92,
+              "std": 0.0,
+              "p50": 1782.92,
+              "p95": 1782.92,
+              "iqr": 0.0,
+              "min": 1782.92,
+              "max": 1782.92
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "tool_call": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 85.6,
+              "std": 0.0,
+              "p50": 85.6,
+              "p95": 85.6,
+              "iqr": 0.0,
+              "min": 85.6,
+              "max": 85.6
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 763.38,
+              "std": 0.0,
+              "p50": 763.38,
+              "p95": 763.38,
+              "iqr": 0.0,
+              "min": 763.38,
+              "max": 763.38
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 47.0,
+              "std": 0.0,
+              "p50": 47.0,
+              "p95": 47.0,
+              "iqr": 0.0,
+              "min": 47.0,
+              "max": 47.0
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 1295.48,
+              "std": 0.0,
+              "p50": 1295.48,
+              "p95": 1295.48,
+              "iqr": 0.0,
+              "min": 1295.48,
+              "max": 1295.48
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "budget_compliant": true,
+            "budget_violations": []
+          }
+        },
+        "practical_aggregate": {
+          "trials": 8,
+          "error_count": 0,
+          "task_success_rate": 0.75,
+          "fresh_prefill_tps": {
+            "n": 8,
+            "mean": 147.7375,
+            "std": 95.9217,
+            "p50": 125.8,
+            "p95": 299.015,
+            "iqr": 51.6,
+            "min": 44.5,
+            "max": 362.4
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 8,
+            "mean": 4998.25,
+            "std": 11343.8332,
+            "p50": 914.25,
+            "p95": 22061.2275,
+            "iqr": 815.455,
+            "min": 591.39,
+            "max": 33056.25
+          },
+          "output_tps": {
+            "n": 8,
+            "mean": 42.4,
+            "std": 14.4331,
+            "p50": 42.4,
+            "p95": 61.75,
+            "iqr": 18.3,
+            "min": 23.7,
+            "max": 62.1
+          },
+          "e2e_latency_ms": {
+            "n": 8,
+            "mean": 8702.8275,
+            "std": 10710.7638,
+            "p50": 5460.95,
+            "p95": 26168.0405,
+            "iqr": 5934.8175,
+            "min": 1295.48,
+            "max": 33567.31
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 7171.8,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "sampled_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 87.0,
+            "std": 0.0,
+            "p50": 87.0,
+            "p95": 87.0,
+            "iqr": 0.0,
+            "min": 87.0,
+            "max": 87.0
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 932.43,
+            "std": 0.0,
+            "p50": 932.43,
+            "p95": 932.43,
+            "iqr": 0.0,
+            "min": 932.43,
+            "max": 932.43
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 34.2,
+            "std": 0.0,
+            "p50": 34.2,
+            "p95": 34.2,
+            "iqr": 0.0,
+            "min": 34.2,
+            "max": 34.2
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 8386.56,
+            "std": 0.0,
+            "p50": 8386.56,
+            "p95": 8386.56,
+            "iqr": 0.0,
+            "min": 8386.56,
+            "max": 8386.56
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 7171.8,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "repeated_turn_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 282.8,
+            "std": 0.0,
+            "p50": 282.8,
+            "p95": 282.8,
+            "iqr": 0.0,
+            "min": 282.8,
+            "max": 282.8
+          },
+          "cached_prefill_tps": {
+            "n": 1,
+            "mean": 311.5,
+            "std": 0.0,
+            "p50": 311.5,
+            "p95": 311.5,
+            "iqr": 0.0,
+            "min": 311.5,
+            "max": 311.5
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 6714.8,
+            "std": 0.0,
+            "p50": 6714.8,
+            "p95": 6714.8,
+            "iqr": 0.0,
+            "min": 6714.8,
+            "max": 6714.8
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 43.2,
+            "std": 0.0,
+            "p50": 43.2,
+            "p95": 43.2,
+            "iqr": 0.0,
+            "min": 43.2,
+            "max": 43.2
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 24692.65,
+            "std": 0.0,
+            "p50": 24692.65,
+            "p95": 24692.65,
+            "iqr": 0.0,
+            "min": 24692.65,
+            "max": 24692.65
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 7171.8,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "synthetic_lookup_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 1.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 196.3,
+            "std": 0.0,
+            "p50": 196.3,
+            "p95": 196.3,
+            "iqr": 0.0,
+            "min": 196.3,
+            "max": 196.3
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 683.07,
+            "std": 0.0,
+            "p50": 683.07,
+            "p95": 683.07,
+            "iqr": 0.0,
+            "min": 683.07,
+            "max": 683.07
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 82.7,
+            "std": 0.0,
+            "p50": 82.7,
+            "p95": 82.7,
+            "iqr": 0.0,
+            "min": 82.7,
+            "max": 82.7
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 1782.92,
+            "std": 0.0,
+            "p50": 1782.92,
+            "p95": 1782.92,
+            "iqr": 0.0,
+            "min": 1782.92,
+            "max": 1782.92
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 7171.8,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "trial_receipts": [
+          {
+            "workload_id": "novel_code",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:53:11Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 44.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1641.9,
+            "output_tps": 23.7,
+            "e2e_latency_ms": 12426.54,
+            "avg_accept": 2.179,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_atomic': True, 'has_maybe_uninit': True, 'has_try_push': True, 'has_try_pop': True, 'has_fn': False}",
+              "checks": {
+                "has_atomic": true,
+                "has_maybe_uninit": true,
+                "has_try_push": true,
+                "has_try_pop": true,
+                "has_fn": false
+              }
+            },
+            "output_sha256_prefix": "c1d84332d3f51aca",
+            "output_preview": "```rust\nuse std::cell::UnsafeCell;\nuse std::mem::MaybeUninit;\nuse std::sync::atomic::{AtomicUsize, Ordering};\n\n/// Lock-free SPSC bounded ring buffer.\n///\n/// S"
+          },
+          {
+            "workload_id": "code_edit",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:53:23Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 146.7,
+            "cached_prefill_tps": null,
+            "ttft_ms": 1503.66,
+            "output_tps": 45.8,
+            "e2e_latency_ms": 7080.94,
+            "avg_accept": 5.667,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "python_ast_ok": true,
+                "has_class": true,
+                "has_lock": true,
+                "returns_evicted": true
+              }
+            },
+            "output_sha256_prefix": "448a684c51420c8c",
+            "output_preview": "Here's the refactored version. The key changes are adding an `asyncio.Lock` to serialize eviction/insertion, and returning the evicted key (or `None`) from `put"
+          },
+          {
+            "workload_id": "tool_call",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:53:31Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 85.6,
+            "cached_prefill_tps": null,
+            "ttft_ms": 763.38,
+            "output_tps": 47.0,
+            "e2e_latency_ms": 1295.48,
+            "avg_accept": 6.25,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_obj": true,
+                "tool_name": true,
+                "city_tokyo": true,
+                "unit_celsius": true
+              }
+            },
+            "output_sha256_prefix": "0f57ee8d5a399c18",
+            "output_preview": "{\"tool\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"unit\": \"celsius\"}}"
+          },
+          {
+            "workload_id": "reasoning",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:53:32Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 109.8,
+            "cached_prefill_tps": null,
+            "ttft_ms": 921.2,
+            "output_tps": 34.2,
+            "e2e_latency_ms": 3840.96,
+            "avg_accept": 4.545,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_length_13': False, 'has_node_sequence': False}",
+              "checks": {
+                "has_length_13": false,
+                "has_node_sequence": false
+              }
+            },
+            "output_sha256_prefix": "f251efc680a20f46",
+            "output_preview": "**Shortest path length: 11**\n**Sequence: 0 \u2192 2 \u2192 1 \u2192 3 \u2192 5**\n\nBreakdown: 0\u21922 (2) + 2\u21921 (1) + 1\u21923 (5) + 3\u21925 (6) = 11.\n\n(For comparison, 0\u21922\u21923\u21925 = 16 and 0\u21922\u21924\u21925 "
+          },
+          {
+            "workload_id": "long_needle",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:53:36Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 362.4,
+            "cached_prefill_tps": null,
+            "ttft_ms": 33056.25,
+            "output_tps": 26.3,
+            "e2e_latency_ms": 33567.31,
+            "avg_accept": 2.333,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "exact_needle": true
+              }
+            },
+            "output_sha256_prefix": "0e90b2b537b9a4e8",
+            "output_preview": "ZAKO-86-DELTA-4091"
+          },
+          {
+            "workload_id": "bug_fix",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:54:10Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 181.3,
+            "cached_prefill_tps": null,
+            "ttft_ms": 907.3,
+            "output_tps": 61.1,
+            "e2e_latency_ms": 2904.06,
+            "avg_accept": 6.421,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "off_by_one_fixed": true,
+                "closes_file": true,
+                "frees_buffer": true
+              }
+            },
+            "output_sha256_prefix": "87a5ba37a306285e",
+            "output_preview": "```cpp\nint sum_file_Bytes(const char* path, int max_n) {\n    FILE* f = fopen(path, \"rb\");\n    if (!f) return -1;\n    unsigned char* buf = new unsigned char[max_"
+          },
+          {
+            "workload_id": "multi_tool_json",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:54:13Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 137.6,
+            "cached_prefill_tps": null,
+            "ttft_ms": 600.92,
+            "output_tps": 62.1,
+            "e2e_latency_ms": 1374.27,
+            "avg_accept": 6.0,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_array_len2": true,
+                "read_config_toml": true,
+                "run_cargo_test": true
+              }
+            },
+            "output_sha256_prefix": "b18e9463e2c165d1",
+            "output_preview": "```json\n[{\"tool\": \"read_file\", \"args\": {\"path\": \"config.toml\"}}, {\"tool\": \"run_cmd\", \"args\": {\"cmd\": \"cargo test --lib\"}}]\n```"
+          },
+          {
+            "workload_id": "sql",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:54:14Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 114.0,
+            "cached_prefill_tps": null,
+            "ttft_ms": 591.39,
+            "output_tps": 39.0,
+            "e2e_latency_ms": 7133.06,
+            "avg_accept": 3.984,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_cte_with": true,
+                "has_window_over": true,
+                "has_rank_fn": true,
+                "references_orders": true
+              }
+            },
+            "output_sha256_prefix": "3c42be27c1db2d90",
+            "output_preview": "```sql\nWITH daily AS (\n  SELECT customer_id,\n         created_at::date AS day,\n         SUM(amount_cents) AS day_spend\n  FROM orders\n  WHERE created_at >= CURRE"
+          },
+          {
+            "workload_id": "sampled_coding",
+            "category": "sampled",
+            "regime": "sampled",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:54:21Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 87.0,
+            "cached_prefill_tps": null,
+            "ttft_ms": 932.43,
+            "output_tps": 34.2,
+            "e2e_latency_ms": 8386.56,
+            "avg_accept": 3.696,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_token_bucket': True, 'has_lock': True, 'has_allow': False}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_token_bucket": true,
+                "has_lock": true,
+                "has_allow": false
+              }
+            },
+            "output_sha256_prefix": "73744da802802fd8",
+            "output_preview": "```python\n\"\"\"Thread-safe token bucket rate limiter (Python 3.12+).\"\"\"\n\nimport threading\nimport time\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True, "
+          },
+          {
+            "workload_id": "repeated_turn_trace",
+            "category": "repeated_turn",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:54:30Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 282.8,
+            "cached_prefill_tps": 311.5,
+            "ttft_ms": 6714.8,
+            "output_tps": 43.2,
+            "e2e_latency_ms": 24692.65,
+            "avg_accept": 3.923,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_lru_class': True, 'has_ordered_dict_or_move': True}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_lru_class": true,
+                "has_ordered_dict_or_move": true
+              }
+            },
+            "output_sha256_prefix": "d3dee39f21501d9c",
+            "output_preview": "## Turn 2: Fixed `LRUCache` using `collections.OrderedDict`\n\n```python\nfrom collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Least-recently-used cache wi"
+          },
+          {
+            "workload_id": "synthetic_lookup_ceiling",
+            "category": "synthetic_lookup",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:54:55Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 196.3,
+            "cached_prefill_tps": null,
+            "ttft_ms": 683.07,
+            "output_tps": 82.7,
+            "e2e_latency_ms": 1782.92,
+            "avg_accept": 7.583,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 7171.8,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_server_config": true,
+                "updated_timeout_60": true,
+                "no_old_timeout_30": true,
+                "preserved_keepalive": true
+              }
+            },
+            "output_sha256_prefix": "dabba45a102ddc26",
+            "output_preview": "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8080\n    workers: int = 4\n    timeout_s: int = 60\n    enable_metrics: bool = False\n   "
+          }
+        ]
+      },
+      {
+        "engine": "zako",
+        "spec_mode": "hybrid",
+        "serving_mode": "single_stream",
+        "status": "ok",
+        "na_reason": null,
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "controlled",
+        "ranking_eligible": true,
+        "mismatch_reasons": [],
+        "commands": [
+          "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq"
+        ],
+        "per_workload": {
+          "bug_fix": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 200.9,
+              "std": 0.0,
+              "p50": 200.9,
+              "p95": 200.9,
+              "iqr": 0.0,
+              "min": 200.9,
+              "max": 200.9
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 816.81,
+              "std": 0.0,
+              "p50": 816.81,
+              "p95": 816.81,
+              "iqr": 0.0,
+              "min": 816.81,
+              "max": 816.81
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 57.6,
+              "std": 0.0,
+              "p50": 57.6,
+              "p95": 57.6,
+              "iqr": 0.0,
+              "min": 57.6,
+              "max": 57.6
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 2935.51,
+              "std": 0.0,
+              "p50": 2935.51,
+              "p95": 2935.51,
+              "iqr": 0.0,
+              "min": 2935.51,
+              "max": 2935.51
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "code_edit": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 257.1,
+              "std": 0.0,
+              "p50": 257.1,
+              "p95": 257.1,
+              "iqr": 0.0,
+              "min": 257.1,
+              "max": 257.1
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 852.56,
+              "std": 0.0,
+              "p50": 852.56,
+              "p95": 852.56,
+              "iqr": 0.0,
+              "min": 852.56,
+              "max": 852.56
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 52.1,
+              "std": 0.0,
+              "p50": 52.1,
+              "p95": 52.1,
+              "iqr": 0.0,
+              "min": 52.1,
+              "max": 52.1
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 5749.75,
+              "std": 0.0,
+              "p50": 5749.75,
+              "p95": 5749.75,
+              "iqr": 0.0,
+              "min": 5749.75,
+              "max": 5749.75
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "long_needle": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 391.1,
+              "std": 0.0,
+              "p50": 391.1,
+              "p95": 391.1,
+              "iqr": 0.0,
+              "min": 391.1,
+              "max": 391.1
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 30602.0,
+              "std": 0.0,
+              "p50": 30602.0,
+              "p95": 30602.0,
+              "iqr": 0.0,
+              "min": 30602.0,
+              "max": 30602.0
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 44.3,
+              "std": 0.0,
+              "p50": 44.3,
+              "p95": 44.3,
+              "iqr": 0.0,
+              "min": 44.3,
+              "max": 44.3
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 30918.28,
+              "std": 0.0,
+              "p50": 30918.28,
+              "p95": 30918.28,
+              "iqr": 0.0,
+              "min": 30918.28,
+              "max": 30918.28
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "multi_tool_json": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 145.5,
+              "std": 0.0,
+              "p50": 145.5,
+              "p95": 145.5,
+              "iqr": 0.0,
+              "min": 145.5,
+              "max": 145.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 575.08,
+              "std": 0.0,
+              "p50": 575.08,
+              "p95": 575.08,
+              "iqr": 0.0,
+              "min": 575.08,
+              "max": 575.08
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 55.4,
+              "std": 0.0,
+              "p50": 55.4,
+              "p95": 55.4,
+              "iqr": 0.0,
+              "min": 55.4,
+              "max": 55.4
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 1442.16,
+              "std": 0.0,
+              "p50": 1442.16,
+              "p95": 1442.16,
+              "iqr": 0.0,
+              "min": 1442.16,
+              "max": 1442.16
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "novel_code": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 120.4,
+              "std": 0.0,
+              "p50": 120.4,
+              "p95": 120.4,
+              "iqr": 0.0,
+              "min": 120.4,
+              "max": 120.4
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 622.35,
+              "std": 0.0,
+              "p50": 622.35,
+              "p95": 622.35,
+              "iqr": 0.0,
+              "min": 622.35,
+              "max": 622.35
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 38.4,
+              "std": 0.0,
+              "p50": 38.4,
+              "p95": 38.4,
+              "iqr": 0.0,
+              "min": 38.4,
+              "max": 38.4
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 7258.73,
+              "std": 0.0,
+              "p50": 7258.73,
+              "p95": 7258.73,
+              "iqr": 0.0,
+              "min": 7258.73,
+              "max": 7258.73
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "reasoning": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 186.5,
+              "std": 0.0,
+              "p50": 186.5,
+              "p95": 186.5,
+              "iqr": 0.0,
+              "min": 186.5,
+              "max": 186.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 548.51,
+              "std": 0.0,
+              "p50": 548.51,
+              "p95": 548.51,
+              "iqr": 0.0,
+              "min": 548.51,
+              "max": 548.51
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 53.0,
+              "std": 0.0,
+              "p50": 53.0,
+              "p95": 53.0,
+              "iqr": 0.0,
+              "min": 53.0,
+              "max": 53.0
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 2434.71,
+              "std": 0.0,
+              "p50": 2434.71,
+              "p95": 2434.71,
+              "iqr": 0.0,
+              "min": 2434.71,
+              "max": 2434.71
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "repeated_turn_trace": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 326.1,
+              "std": 0.0,
+              "p50": 326.1,
+              "p95": 326.1,
+              "iqr": 0.0,
+              "min": 326.1,
+              "max": 326.1
+            },
+            "cached_prefill_tps": {
+              "n": 1,
+              "mean": 314.4,
+              "std": 0.0,
+              "p50": 314.4,
+              "p95": 314.4,
+              "iqr": 0.0,
+              "min": 314.4,
+              "max": 314.4
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 6652.45,
+              "std": 0.0,
+              "p50": 6652.45,
+              "p95": 6652.45,
+              "iqr": 0.0,
+              "min": 6652.45,
+              "max": 6652.45
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 40.1,
+              "std": 0.0,
+              "p50": 40.1,
+              "p95": 40.1,
+              "iqr": 0.0,
+              "min": 40.1,
+              "max": 40.1
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 23292.54,
+              "std": 0.0,
+              "p50": 23292.54,
+              "p95": 23292.54,
+              "iqr": 0.0,
+              "min": 23292.54,
+              "max": 23292.54
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sampled_coding": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 0.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 130.5,
+              "std": 0.0,
+              "p50": 130.5,
+              "p95": 130.5,
+              "iqr": 0.0,
+              "min": 130.5,
+              "max": 130.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 618.75,
+              "std": 0.0,
+              "p50": 618.75,
+              "p95": 618.75,
+              "iqr": 0.0,
+              "min": 618.75,
+              "max": 618.75
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 32.8,
+              "std": 0.0,
+              "p50": 32.8,
+              "p95": 32.8,
+              "iqr": 0.0,
+              "min": 32.8,
+              "max": 32.8
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 8384.9,
+              "std": 0.0,
+              "p50": 8384.9,
+              "p95": 8384.9,
+              "iqr": 0.0,
+              "min": 8384.9,
+              "max": 8384.9
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "sql": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 118.1,
+              "std": 0.0,
+              "p50": 118.1,
+              "p95": 118.1,
+              "iqr": 0.0,
+              "min": 118.1,
+              "max": 118.1
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 572.34,
+              "std": 0.0,
+              "p50": 572.34,
+              "p95": 572.34,
+              "iqr": 0.0,
+              "min": 572.34,
+              "max": 572.34
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 46.7,
+              "std": 0.0,
+              "p50": 46.7,
+              "p95": 46.7,
+              "iqr": 0.0,
+              "min": 46.7,
+              "max": 46.7
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 6038.06,
+              "std": 0.0,
+              "p50": 6038.06,
+              "p95": 6038.06,
+              "iqr": 0.0,
+              "min": 6038.06,
+              "max": 6038.06
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "synthetic_lookup_ceiling": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 199.8,
+              "std": 0.0,
+              "p50": 199.8,
+              "p95": 199.8,
+              "iqr": 0.0,
+              "min": 199.8,
+              "max": 199.8
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 671.82,
+              "std": 0.0,
+              "p50": 671.82,
+              "p95": 671.82,
+              "iqr": 0.0,
+              "min": 671.82,
+              "max": 671.82
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 82.3,
+              "std": 0.0,
+              "p50": 82.3,
+              "p95": 82.3,
+              "iqr": 0.0,
+              "min": 82.3,
+              "max": 82.3
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 1776.92,
+              "std": 0.0,
+              "p50": 1776.92,
+              "p95": 1776.92,
+              "iqr": 0.0,
+              "min": 1776.92,
+              "max": 1776.92
+            },
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          },
+          "tool_call": {
+            "trials": 1,
+            "error_count": 0,
+            "task_success_rate": 1.0,
+            "fresh_prefill_tps": {
+              "n": 1,
+              "mean": 117.5,
+              "std": 0.0,
+              "p50": 117.5,
+              "p95": 117.5,
+              "iqr": 0.0,
+              "min": 117.5,
+              "max": 117.5
+            },
+            "cached_prefill_tps": {
+              "n": 0,
+              "mean": null,
+              "std": null,
+              "p50": null,
+              "p95": null,
+              "iqr": null,
+              "min": null,
+              "max": null
+            },
+            "ttft_ms": {
+              "n": 1,
+              "mean": 553.66,
+              "std": 0.0,
+              "p50": 553.66,
+              "p95": 553.66,
+              "iqr": 0.0,
+              "min": 553.66,
+              "max": 553.66
+            },
+            "output_tps": {
+              "n": 1,
+              "mean": 48.7,
+              "std": 0.0,
+              "p50": 48.7,
+              "p95": 48.7,
+              "iqr": 0.0,
+              "min": 48.7,
+              "max": 48.7
+            },
+            "e2e_latency_ms": {
+              "n": 1,
+              "mean": 1067.36,
+              "std": 0.0,
+              "p50": 1067.36,
+              "p95": 1067.36,
+              "iqr": 0.0,
+              "min": 1067.36,
+              "max": 1067.36
+            },
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "budget_compliant": true,
+            "budget_violations": []
+          }
+        },
+        "practical_aggregate": {
+          "trials": 8,
+          "error_count": 0,
+          "task_success_rate": 0.75,
+          "fresh_prefill_tps": {
+            "n": 8,
+            "mean": 192.1375,
+            "std": 94.331,
+            "p50": 166.0,
+            "p95": 344.2,
+            "iqr": 95.125,
+            "min": 117.5,
+            "max": 391.1
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 8,
+            "mean": 4392.9137,
+            "std": 10590.7502,
+            "p50": 598.715,
+            "p95": 20189.696,
+            "iqr": 258.0775,
+            "min": 548.51,
+            "max": 30602.0
+          },
+          "output_tps": {
+            "n": 8,
+            "mean": 49.525,
+            "std": 6.3037,
+            "p50": 50.4,
+            "p95": 56.83,
+            "iqr": 7.5,
+            "min": 38.4,
+            "max": 57.6
+          },
+          "e2e_latency_ms": {
+            "n": 8,
+            "mean": 7230.57,
+            "std": 9839.149,
+            "p50": 4342.63,
+            "p95": 22637.4375,
+            "iqr": 4156.655,
+            "min": 1067.36,
+            "max": 30918.28
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9605.94,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "sampled_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 130.5,
+            "std": 0.0,
+            "p50": 130.5,
+            "p95": 130.5,
+            "iqr": 0.0,
+            "min": 130.5,
+            "max": 130.5
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 618.75,
+            "std": 0.0,
+            "p50": 618.75,
+            "p95": 618.75,
+            "iqr": 0.0,
+            "min": 618.75,
+            "max": 618.75
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 32.8,
+            "std": 0.0,
+            "p50": 32.8,
+            "p95": 32.8,
+            "iqr": 0.0,
+            "min": 32.8,
+            "max": 32.8
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 8384.9,
+            "std": 0.0,
+            "p50": 8384.9,
+            "p95": 8384.9,
+            "iqr": 0.0,
+            "min": 8384.9,
+            "max": 8384.9
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9605.94,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "repeated_turn_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 0.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 326.1,
+            "std": 0.0,
+            "p50": 326.1,
+            "p95": 326.1,
+            "iqr": 0.0,
+            "min": 326.1,
+            "max": 326.1
+          },
+          "cached_prefill_tps": {
+            "n": 1,
+            "mean": 314.4,
+            "std": 0.0,
+            "p50": 314.4,
+            "p95": 314.4,
+            "iqr": 0.0,
+            "min": 314.4,
+            "max": 314.4
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 6652.45,
+            "std": 0.0,
+            "p50": 6652.45,
+            "p95": 6652.45,
+            "iqr": 0.0,
+            "min": 6652.45,
+            "max": 6652.45
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 40.1,
+            "std": 0.0,
+            "p50": 40.1,
+            "p95": 40.1,
+            "iqr": 0.0,
+            "min": 40.1,
+            "max": 40.1
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 23292.54,
+            "std": 0.0,
+            "p50": 23292.54,
+            "p95": 23292.54,
+            "iqr": 0.0,
+            "min": 23292.54,
+            "max": 23292.54
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9605.94,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "synthetic_lookup_aggregate": {
+          "trials": 1,
+          "error_count": 0,
+          "task_success_rate": 1.0,
+          "fresh_prefill_tps": {
+            "n": 1,
+            "mean": 199.8,
+            "std": 0.0,
+            "p50": 199.8,
+            "p95": 199.8,
+            "iqr": 0.0,
+            "min": 199.8,
+            "max": 199.8
+          },
+          "cached_prefill_tps": {
+            "n": 0,
+            "mean": null,
+            "std": null,
+            "p50": null,
+            "p95": null,
+            "iqr": null,
+            "min": null,
+            "max": null
+          },
+          "ttft_ms": {
+            "n": 1,
+            "mean": 671.82,
+            "std": 0.0,
+            "p50": 671.82,
+            "p95": 671.82,
+            "iqr": 0.0,
+            "min": 671.82,
+            "max": 671.82
+          },
+          "output_tps": {
+            "n": 1,
+            "mean": 82.3,
+            "std": 0.0,
+            "p50": 82.3,
+            "p95": 82.3,
+            "iqr": 0.0,
+            "min": 82.3,
+            "max": 82.3
+          },
+          "e2e_latency_ms": {
+            "n": 1,
+            "mean": 1776.92,
+            "std": 0.0,
+            "p50": 1776.92,
+            "p95": 1776.92,
+            "iqr": 0.0,
+            "min": 1776.92,
+            "max": 1776.92
+          },
+          "peak_vram_mib": 5013.0,
+          "peak_host_rss_mib": 9605.94,
+          "budget_compliant": true,
+          "budget_violations": []
+        },
+        "trial_receipts": [
+          {
+            "workload_id": "novel_code",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:55:12Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 120.4,
+            "cached_prefill_tps": null,
+            "ttft_ms": 622.35,
+            "output_tps": 38.4,
+            "e2e_latency_ms": 7258.73,
+            "avg_accept": 3.312,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_atomic': True, 'has_maybe_uninit': True, 'has_try_push': True, 'has_try_pop': True, 'has_fn': False}",
+              "checks": {
+                "has_atomic": true,
+                "has_maybe_uninit": true,
+                "has_try_push": true,
+                "has_try_pop": true,
+                "has_fn": false
+              }
+            },
+            "output_sha256_prefix": "c1d84332d3f51aca",
+            "output_preview": "```rust\nuse std::cell::UnsafeCell;\nuse std::mem::MaybeUninit;\nuse std::sync::atomic::{AtomicUsize, Ordering};\n\n/// Lock-free SPSC bounded ring buffer.\n///\n/// S"
+          },
+          {
+            "workload_id": "code_edit",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:55:19Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 257.1,
+            "cached_prefill_tps": null,
+            "ttft_ms": 852.56,
+            "output_tps": 52.1,
+            "e2e_latency_ms": 5749.75,
+            "avg_accept": 5.543,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "python_ast_ok": true,
+                "has_class": true,
+                "has_lock": true,
+                "returns_evicted": true
+              }
+            },
+            "output_sha256_prefix": "448a684c51420c8c",
+            "output_preview": "Here's the refactored version. The key changes are adding an `asyncio.Lock` to serialize eviction/insertion, and returning the evicted key (or `None`) from `put"
+          },
+          {
+            "workload_id": "tool_call",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:55:25Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 117.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 553.66,
+            "output_tps": 48.7,
+            "e2e_latency_ms": 1067.36,
+            "avg_accept": 5.0,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_obj": true,
+                "tool_name": true,
+                "city_tokyo": true,
+                "unit_celsius": true
+              }
+            },
+            "output_sha256_prefix": "0f57ee8d5a399c18",
+            "output_preview": "{\"tool\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"unit\": \"celsius\"}}"
+          },
+          {
+            "workload_id": "reasoning",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:55:26Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 186.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 548.51,
+            "output_tps": 53.0,
+            "e2e_latency_ms": 2434.71,
+            "avg_accept": 4.545,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'has_length_13': False, 'has_node_sequence': False}",
+              "checks": {
+                "has_length_13": false,
+                "has_node_sequence": false
+              }
+            },
+            "output_sha256_prefix": "f251efc680a20f46",
+            "output_preview": "**Shortest path length: 11**\n**Sequence: 0 \u2192 2 \u2192 1 \u2192 3 \u2192 5**\n\nBreakdown: 0\u21922 (2) + 2\u21921 (1) + 1\u21923 (5) + 3\u21925 (6) = 11.\n\n(For comparison, 0\u21922\u21923\u21925 = 16 and 0\u21922\u21924\u21925 "
+          },
+          {
+            "workload_id": "long_needle",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:55:29Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 391.1,
+            "cached_prefill_tps": null,
+            "ttft_ms": 30602.0,
+            "output_tps": 44.3,
+            "e2e_latency_ms": 30918.28,
+            "avg_accept": 3.5,
+            "peak_vram_mib": 5011.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "exact_needle": true
+              }
+            },
+            "output_sha256_prefix": "0e90b2b537b9a4e8",
+            "output_preview": "ZAKO-86-DELTA-4091"
+          },
+          {
+            "workload_id": "bug_fix",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:56:00Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 200.9,
+            "cached_prefill_tps": null,
+            "ttft_ms": 816.81,
+            "output_tps": 57.6,
+            "e2e_latency_ms": 2935.51,
+            "avg_accept": 5.81,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "off_by_one_fixed": true,
+                "closes_file": true,
+                "frees_buffer": true
+              }
+            },
+            "output_sha256_prefix": "87a5ba37a306285e",
+            "output_preview": "```cpp\nint sum_file_Bytes(const char* path, int max_n) {\n    FILE* f = fopen(path, \"rb\");\n    if (!f) return -1;\n    unsigned char* buf = new unsigned char[max_"
+          },
+          {
+            "workload_id": "multi_tool_json",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:56:03Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 145.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 575.08,
+            "output_tps": 55.4,
+            "e2e_latency_ms": 1442.16,
+            "avg_accept": 5.333,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "valid_json_array_len2": true,
+                "read_config_toml": true,
+                "run_cargo_test": true
+              }
+            },
+            "output_sha256_prefix": "b18e9463e2c165d1",
+            "output_preview": "```json\n[{\"tool\": \"read_file\", \"args\": {\"path\": \"config.toml\"}}, {\"tool\": \"run_cmd\", \"args\": {\"cmd\": \"cargo test --lib\"}}]\n```"
+          },
+          {
+            "workload_id": "sql",
+            "category": "practical",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:56:04Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 118.1,
+            "cached_prefill_tps": null,
+            "ttft_ms": 572.34,
+            "output_tps": 46.7,
+            "e2e_latency_ms": 6038.06,
+            "avg_accept": 4.113,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_cte_with": true,
+                "has_window_over": true,
+                "has_rank_fn": true,
+                "references_orders": true
+              }
+            },
+            "output_sha256_prefix": "3c42be27c1db2d90",
+            "output_preview": "```sql\nWITH daily AS (\n  SELECT customer_id,\n         created_at::date AS day,\n         SUM(amount_cents) AS day_spend\n  FROM orders\n  WHERE created_at >= CURRE"
+          },
+          {
+            "workload_id": "sampled_coding",
+            "category": "sampled",
+            "regime": "sampled",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:56:10Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 130.5,
+            "cached_prefill_tps": null,
+            "ttft_ms": 618.75,
+            "output_tps": 32.8,
+            "e2e_latency_ms": 8384.9,
+            "avg_accept": 2.277,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_token_bucket': True, 'has_lock': True, 'has_allow': False}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_token_bucket": true,
+                "has_lock": true,
+                "has_allow": false
+              }
+            },
+            "output_sha256_prefix": "f09879875ab15536",
+            "output_preview": "```python\n\"\"\"Thread-safe token bucket rate limiter for Python 3.12.\"\"\"\n\nimport threading\nimport time\nfrom typing import Final\n\n\nclass TokenBucket:\n    \"\"\"A thre"
+          },
+          {
+            "workload_id": "repeated_turn_trace",
+            "category": "repeated_turn",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:56:19Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 326.1,
+            "cached_prefill_tps": 314.4,
+            "ttft_ms": 6652.45,
+            "output_tps": 40.1,
+            "e2e_latency_ms": 23292.54,
+            "avg_accept": 3.75,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": false,
+            "validator": {
+              "passed": false,
+              "reason": "failed:{'python_ast_ok': False, 'has_lru_class': True, 'has_ordered_dict_or_move': True}",
+              "checks": {
+                "python_ast_ok": false,
+                "has_lru_class": true,
+                "has_ordered_dict_or_move": true
+              }
+            },
+            "output_sha256_prefix": "d3dee39f21501d9c",
+            "output_preview": "## Turn 2: Fixed `LRUCache` using `collections.OrderedDict`\n\n```python\nfrom collections import OrderedDict\n\n\nclass LRUCache:\n    \"\"\"Least-recently-used cache wi"
+          },
+          {
+            "workload_id": "synthetic_lookup_ceiling",
+            "category": "synthetic_lookup",
+            "regime": "greedy",
+            "trial": 0,
+            "timestamp_utc": "2026-12-14T06:56:42Z",
+            "status": "ok",
+            "command": "engines/zako/zako --model models/Cyber-Q4_K_M/cyber_q4km.q4iq --kv int4 --max-seq 16384 --serve-stdin --ple-gguf /home/user/gemini-workspace/zako/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --lamq-meta /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_meta.bin --lamq-experts /home/user/gemini-workspace/zako/models/LookAtMyQuant-5.3-13.5GB/lamq_experts.bin --dflash models/DFlash2/dflash2_q4.q4iq",
+            "fresh_prefill_tps": 199.8,
+            "cached_prefill_tps": null,
+            "ttft_ms": 671.82,
+            "output_tps": 82.3,
+            "e2e_latency_ms": 1776.92,
+            "avg_accept": 10.111,
+            "peak_vram_mib": 5013.0,
+            "peak_host_rss_mib": 9605.94,
+            "task_passed": true,
+            "validator": {
+              "passed": true,
+              "reason": "ok",
+              "checks": {
+                "has_server_config": true,
+                "updated_timeout_60": true,
+                "no_old_timeout_30": true,
+                "preserved_keepalive": true
+              }
+            },
+            "output_sha256_prefix": "dabba45a102ddc26",
+            "output_preview": "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8080\n    workers: int = 4\n    timeout_s: int = 60\n    enable_metrics: bool = False\n   "
+          }
+        ]
+      }
+    ],
+    "controlled_ranking": [
+      {
+        "engine": "zako",
+        "spec_mode": "hybrid",
+        "practical_output_tps_p50": 50.4,
+        "practical_ttft_ms_p50": 598.715,
+        "task_success_rate": 0.75,
+        "budget_compliant": true
+      },
+      {
+        "engine": "zako",
+        "spec_mode": "dflash2",
+        "practical_output_tps_p50": 42.4,
+        "practical_ttft_ms_p50": 914.25,
+        "task_success_rate": 0.75,
+        "budget_compliant": true
+      },
+      {
+        "engine": "zako",
+        "spec_mode": "nospec",
+        "practical_output_tps_p50": 24.9,
+        "practical_ttft_ms_p50": 664.66,
+        "task_success_rate": 0.75,
+        "budget_compliant": true
+      },
+      {
+        "engine": "zako",
+        "spec_mode": "lookup",
+        "practical_output_tps_p50": 20.65,
+        "practical_ttft_ms_p50": 1406.015,
+        "task_success_rate": 0.75,
+        "budget_compliant": true
+      }
+    ],
+    "unmatched": [],
+    "na_entries": [
+      {
+        "engine": "llama.cpp",
+        "spec_mode": "nospec",
+        "serving_mode": "single_stream",
+        "status": "N/A",
+        "na_reason": "engine_not_installed",
+        "na_detail": "",
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "unmatched",
+        "ranking_eligible": false,
+        "mismatch_reasons": [
+          "engine_not_installed"
+        ],
+        "commands": [],
+        "practical_aggregate": null,
+        "sampled_aggregate": null,
+        "repeated_turn_aggregate": null,
+        "synthetic_lookup_aggregate": null,
+        "per_workload": {},
+        "trial_receipts": []
+      },
+      {
+        "engine": "vllm",
+        "spec_mode": "nospec",
+        "serving_mode": "single_stream",
+        "status": "N/A",
+        "na_reason": "engine_not_installed",
+        "na_detail": "",
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "unmatched",
+        "ranking_eligible": false,
+        "mismatch_reasons": [
+          "engine_not_installed"
+        ],
+        "commands": [],
+        "practical_aggregate": null,
+        "sampled_aggregate": null,
+        "repeated_turn_aggregate": null,
+        "synthetic_lookup_aggregate": null,
+        "per_workload": {},
+        "trial_receipts": []
+      },
+      {
+        "engine": "tintero",
+        "spec_mode": "nospec",
+        "serving_mode": "single_stream",
+        "status": "N/A",
+        "na_reason": "engine_not_installed",
+        "na_detail": "",
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "unmatched",
+        "ranking_eligible": false,
+        "mismatch_reasons": [
+          "engine_not_installed"
+        ],
+        "commands": [],
+        "practical_aggregate": null,
+        "sampled_aggregate": null,
+        "repeated_turn_aggregate": null,
+        "synthetic_lookup_aggregate": null,
+        "per_workload": {},
+        "trial_receipts": []
+      },
+      {
+        "engine": "basalt",
+        "spec_mode": "nospec",
+        "serving_mode": "single_stream",
+        "status": "N/A",
+        "na_reason": "engine_not_installed",
+        "na_detail": "",
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "unmatched",
+        "ranking_eligible": false,
+        "mismatch_reasons": [
+          "engine_not_installed"
+        ],
+        "commands": [],
+        "practical_aggregate": null,
+        "sampled_aggregate": null,
+        "repeated_turn_aggregate": null,
+        "synthetic_lookup_aggregate": null,
+        "per_workload": {},
+        "trial_receipts": []
+      },
+      {
+        "engine": "strata",
+        "spec_mode": "nospec",
+        "serving_mode": "single_stream",
+        "status": "N/A",
+        "na_reason": "engine_not_installed",
+        "na_detail": "",
+        "quantization": "Q4_K_M",
+        "weights_identity": "Qwen4-35B-A3B",
+        "budget_profile": "rtx3050-6gb",
+        "comparison_class": "unmatched",
+        "ranking_eligible": false,
+        "mismatch_reasons": [
+          "engine_not_installed"
+        ],
+        "commands": [],
+        "practical_aggregate": null,
+        "sampled_aggregate": null,
+        "repeated_turn_aggregate": null,
+        "synthetic_lookup_aggregate": null,
+        "per_workload": {},
+        "trial_receipts": []
+      }
+    ]
+  },
+  "speculative_analysis": {
+    "modes_evaluated": [
+      "dflash2",
+      "hybrid",
+      "lookup",
+      "nospec"
+    ],
+    "nospec_vs_hybrid": {
+      "status": "ok",
+      "n_pairs": 10,
+      "paired_workloads": [
+        "bug_fix",
+        "code_edit",
+        "long_needle",
+        "multi_tool_json",
+        "novel_code",
+        "reasoning",
+        "repeated_turn_trace",
+        "sampled_coding",
+        "sql",
+        "tool_call"
+      ],
+      "metrics": {
+        "output_tps": {
+          "bootstrap": {
+            "n_pairs": 10,
+            "mean_diff": 22.29,
+            "median_diff": 21.55,
+            "diff_ci_low": 17.5497,
+            "diff_ci_high": 26.8105,
+            "speedup_ratio": 1.9054,
+            "ratio_ci_low": 1.7094,
+            "ratio_ci_high": 2.1199,
+            "alpha": 0.05,
+            "n_resamples": 2000
+          },
+          "wilcoxon": {
+            "n_pairs": 10,
+            "n_nonzero": 10,
+            "w_plus": 55.0,
+            "w_minus": 0,
+            "w_stat": 0,
+            "p_value": 0.001953,
+            "method": "exact"
+          }
+        },
+        "ttft_ms": {
+          "bootstrap": {
+            "n_pairs": 10,
+            "mean_diff": -23.296,
+            "median_diff": -20.0,
+            "diff_ci_low": -122.2111,
+            "diff_ci_high": 84.1083,
+            "speedup_ratio": 0.9945,
+            "ratio_ci_low": 0.9414,
+            "ratio_ci_high": 1.0089,
+            "alpha": 0.05,
+            "n_resamples": 2000
+          },
+          "wilcoxon": {
+            "n_pairs": 10,
+            "n_nonzero": 10,
+            "w_plus": 12.0,
+            "w_minus": 43.0,
+            "w_stat": 12.0,
+            "p_value": 0.130859,
+            "method": "exact"
+          }
+        },
+        "e2e_latency_ms": {
+          "bootstrap": {
+            "n_pairs": 10,
+            "mean_diff": -3177.355,
+            "median_diff": -3106.22,
+            "diff_ci_low": -4669.1343,
+            "diff_ci_high": -1790.8278,
+            "speedup_ratio": 0.738,
+            "ratio_ci_low": 0.5722,
+            "ratio_ci_high": 0.8679,
+            "alpha": 0.05,
+            "n_resamples": 2000
+          },
+          "wilcoxon": {
+            "n_pairs": 10,
+            "n_nonzero": 10,
+            "w_plus": 1.0,
+            "w_minus": 54.0,
+            "w_stat": 1.0,
+            "p_value": 0.003906,
+            "method": "exact"
+          }
+        }
+      }
+    }
+  },
+  "serving_modes": {
+    "single_stream_count": 4,
+    "concurrent_count": 0
+  }
+}

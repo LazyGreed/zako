@@ -1,0 +1,1120 @@
+{
+  "schema": "zako.equivalence_gates.result",
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-14T07:05:24Z",
+  "dry_run": false,
+  "hardware_profile": "sm_86",
+  "contract": {
+    "profile": "sm_86",
+    "contract_name": "rtx3050-6gb",
+    "default_track": "core",
+    "max_vram_cap_mb": 5050.0,
+    "max_ram_cap_mb": 10000.0,
+    "max_cpu_threads": 8,
+    "unified_memory": false,
+    "vram_cap_pct": null
+  },
+  "spec_modes": [
+    "nospec",
+    "lookup",
+    "dflash2",
+    "hybrid"
+  ],
+  "corpus_sha256": "d4f66ba390f299c281a07615e63e1ea4cc311d5254845d20e5ee618dd10eea08",
+  "gates": {
+    "greedy_parity": {
+      "gate": "greedy_parity",
+      "corpus": {
+        "expected_sha256": "d4f66ba390f299c281a07615e63e1ea4cc311d5254845d20e5ee618dd10eea08",
+        "actual_sha256": "d4f66ba390f299c281a07615e63e1ea4cc311d5254845d20e5ee618dd10eea08",
+        "verified": true,
+        "case_count": 9
+      },
+      "modes": {
+        "lookup": {
+          "total_diffs": 0,
+          "cases": {
+            "short_prompt": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 32,
+              "cand_len": 32,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "code_generation": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 48,
+              "cand_len": 48,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "tool_call_json": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 48,
+              "cand_len": 48,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "multi_turn_prefix_turn1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "multi_turn_prefix_turn2": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_minus_1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_exact": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_plus_1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "long_context_boundary": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            }
+          },
+          "passed": true
+        },
+        "dflash2": {
+          "total_diffs": 0,
+          "cases": {
+            "short_prompt": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 32,
+              "cand_len": 32,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "code_generation": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 48,
+              "cand_len": 48,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "tool_call_json": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 48,
+              "cand_len": 48,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "multi_turn_prefix_turn1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "multi_turn_prefix_turn2": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_minus_1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_exact": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_plus_1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "long_context_boundary": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            }
+          },
+          "passed": true
+        },
+        "hybrid": {
+          "total_diffs": 0,
+          "cases": {
+            "short_prompt": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 32,
+              "cand_len": 32,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "code_generation": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 48,
+              "cand_len": 48,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "tool_call_json": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 48,
+              "cand_len": 48,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "multi_turn_prefix_turn1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "multi_turn_prefix_turn2": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_minus_1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_exact": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "chunk_boundary_plus_1": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "long_context_boundary": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            }
+          },
+          "passed": true
+        }
+      },
+      "documented_exceptions": [],
+      "passed": true,
+      "failures": []
+    },
+    "statistical_equivalence": {
+      "gate": "statistical_equivalence",
+      "config": {
+        "delta_tvd": 0.1,
+        "delta_entropy": 0.25,
+        "delta_length": 1.5,
+        "delta_accept_rate": 0.1,
+        "max_cramers_v": 0.12,
+        "alpha": 0.05,
+        "min_power": 0.8,
+        "min_draws": 32,
+        "n_boot": 500,
+        "seed": 20261214
+      },
+      "modes": {
+        "lookup": {
+          "status": "NOT_EQUIVALENT",
+          "equivalent": false,
+          "n_draws_ref": 128,
+          "n_draws_cand": 128,
+          "n_tokens_ref": 2048,
+          "n_tokens_cand": 2048,
+          "tvd_pool": 0.14502,
+          "tvd_step1": 0.179688,
+          "tvd_bootstrap": {
+            "obs_tvd": 0.14502,
+            "ci90": [
+              0.176758,
+              0.214844
+            ],
+            "ci95": [
+              0.17334,
+              0.219727
+            ],
+            "n_boot": 500
+          },
+          "tvd_power": {
+            "achieved_power": 0.509657,
+            "required_n_per_group": 3225,
+            "noncentrality": 40.96,
+            "df": 284,
+            "delta_tvd": 0.1
+          },
+          "chi2_g_pool": {
+            "chi2": 264.365938,
+            "p_chi2": 0.7926,
+            "g_stat": 332.596289,
+            "p_g": 0.024955,
+            "df": 284,
+            "cramers_v": 0.254052,
+            "k_categories": 285
+          },
+          "chi2_g_step1": {
+            "chi2": 30.099784,
+            "p_chi2": 0.703586,
+            "g_stat": 39.917931,
+            "p_g": 0.260686,
+            "df": 35,
+            "cramers_v": 0.342895,
+            "k_categories": 36
+          },
+          "tost_entropy": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 3.826483,
+            "mean_b": 3.819757,
+            "diff": 0.006726,
+            "delta": 0.25,
+            "alpha": 0.05,
+            "df": 247.106,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              -0.024493,
+              0.037945
+            ],
+            "ci95": [
+              -0.030517,
+              0.043969
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 7,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_entropy": {
+            "obs_diff": 0.006726,
+            "ci90": [
+              -0.023069,
+              0.040317
+            ],
+            "ci95": [
+              -0.027842,
+              0.046286
+            ],
+            "n_boot": 500
+          },
+          "tost_length": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 16.0,
+            "mean_b": 16.0,
+            "diff": 0.0,
+            "delta": 1.5,
+            "alpha": 0.05,
+            "df": 254.0,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 2,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_length": {
+            "obs_diff": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "n_boot": 500
+          },
+          "tost_accept_rate": null,
+          "diversity": {
+            "unique_ref": 110,
+            "unique_cand": 112,
+            "ok": true
+          },
+          "reasons": [
+            "TVD=0.1450 > delta_tvd=0.1",
+            "TVD bootstrap 95% upper bound=0.2148 > delta_tvd=0.1",
+            "Cram\u00e9r's V=0.2541 > max_cramers_v=0.12",
+            "INSUFFICIENT_POWER: TVD power=0.510 < 0.80 (need ~3225 tokens/group for delta_tvd=0.1)"
+          ]
+        },
+        "dflash2": {
+          "status": "NOT_EQUIVALENT",
+          "equivalent": false,
+          "n_draws_ref": 128,
+          "n_draws_cand": 128,
+          "n_tokens_ref": 2048,
+          "n_tokens_cand": 2048,
+          "tvd_pool": 0.181641,
+          "tvd_step1": 0.265625,
+          "tvd_bootstrap": {
+            "obs_tvd": 0.181641,
+            "ci90": [
+              0.20166,
+              0.242188
+            ],
+            "ci95": [
+              0.196777,
+              0.246582
+            ],
+            "n_boot": 500
+          },
+          "tvd_power": {
+            "achieved_power": 0.509657,
+            "required_n_per_group": 3225,
+            "noncentrality": 40.96,
+            "df": 284,
+            "delta_tvd": 0.1
+          },
+          "chi2_g_pool": {
+            "chi2": 302.87005,
+            "p_chi2": 0.211071,
+            "g_stat": 369.347407,
+            "p_g": 0.00048,
+            "df": 284,
+            "cramers_v": 0.271924,
+            "k_categories": 285
+          },
+          "chi2_g_step1": {
+            "chi2": 40.599567,
+            "p_chi2": 0.443843,
+            "g_stat": 53.818922,
+            "p_g": 0.070945,
+            "df": 40,
+            "cramers_v": 0.398236,
+            "k_categories": 41
+          },
+          "tost_entropy": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 3.826483,
+            "mean_b": 3.838331,
+            "diff": -0.011848,
+            "delta": 0.25,
+            "alpha": 0.05,
+            "df": 253.964,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              -0.040171,
+              0.016475
+            ],
+            "ci95": [
+              -0.045634,
+              0.021938
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 6,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_entropy": {
+            "obs_diff": -0.011848,
+            "ci90": [
+              -0.037258,
+              0.016491
+            ],
+            "ci95": [
+              -0.041035,
+              0.022351
+            ],
+            "n_boot": 500
+          },
+          "tost_length": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 16.0,
+            "mean_b": 16.0,
+            "diff": 0.0,
+            "delta": 1.5,
+            "alpha": 0.05,
+            "df": 254.0,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 2,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_length": {
+            "obs_diff": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "n_boot": 500
+          },
+          "tost_accept_rate": null,
+          "diversity": {
+            "unique_ref": 110,
+            "unique_cand": 116,
+            "ok": true
+          },
+          "reasons": [
+            "TVD=0.1816 > delta_tvd=0.1",
+            "TVD bootstrap 95% upper bound=0.2422 > delta_tvd=0.1",
+            "Cram\u00e9r's V=0.2719 > max_cramers_v=0.12",
+            "INSUFFICIENT_POWER: TVD power=0.510 < 0.80 (need ~3225 tokens/group for delta_tvd=0.1)"
+          ]
+        },
+        "hybrid": {
+          "status": "NOT_EQUIVALENT",
+          "equivalent": false,
+          "n_draws_ref": 128,
+          "n_draws_cand": 128,
+          "n_tokens_ref": 2048,
+          "n_tokens_cand": 2048,
+          "tvd_pool": 0.133301,
+          "tvd_step1": 0.210938,
+          "tvd_bootstrap": {
+            "obs_tvd": 0.133301,
+            "ci90": [
+              0.169434,
+              0.207031
+            ],
+            "ci95": [
+              0.165039,
+              0.210449
+            ],
+            "n_boot": 500
+          },
+          "tvd_power": {
+            "achieved_power": 0.51913,
+            "required_n_per_group": 3178,
+            "noncentrality": 40.96,
+            "df": 275,
+            "delta_tvd": 0.1
+          },
+          "chi2_g_pool": {
+            "chi2": 259.412223,
+            "p_chi2": 0.741859,
+            "g_stat": 323.161519,
+            "p_g": 0.024265,
+            "df": 275,
+            "cramers_v": 0.251661,
+            "k_categories": 276
+          },
+          "chi2_g_step1": {
+            "chi2": 30.044055,
+            "p_chi2": 0.615055,
+            "g_stat": 39.053529,
+            "p_g": 0.216256,
+            "df": 33,
+            "cramers_v": 0.342578,
+            "k_categories": 34
+          },
+          "tost_entropy": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 3.826483,
+            "mean_b": 3.825617,
+            "diff": 0.000866,
+            "delta": 0.25,
+            "alpha": 0.05,
+            "df": 253.963,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              -0.027798,
+              0.029531
+            ],
+            "ci95": [
+              -0.033328,
+              0.035061
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 6,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_entropy": {
+            "obs_diff": 0.000866,
+            "ci90": [
+              -0.024433,
+              0.029814
+            ],
+            "ci95": [
+              -0.032743,
+              0.036042
+            ],
+            "n_boot": 500
+          },
+          "tost_length": {
+            "n_a": 128,
+            "n_b": 128,
+            "mean_a": 16.0,
+            "mean_b": 16.0,
+            "diff": 0.0,
+            "delta": 1.5,
+            "alpha": 0.05,
+            "df": 254.0,
+            "p_lower": 0.0,
+            "p_upper": 0.0,
+            "p_tost": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "achieved_power": 1.0,
+            "required_n_per_group_80": 2,
+            "status": "EQUIVALENT",
+            "equivalent": true
+          },
+          "bootstrap_length": {
+            "obs_diff": 0.0,
+            "ci90": [
+              0.0,
+              0.0
+            ],
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "n_boot": 500
+          },
+          "tost_accept_rate": null,
+          "diversity": {
+            "unique_ref": 110,
+            "unique_cand": 107,
+            "ok": true
+          },
+          "reasons": [
+            "TVD=0.1333 > delta_tvd=0.1",
+            "TVD bootstrap 95% upper bound=0.2070 > delta_tvd=0.1",
+            "Cram\u00e9r's V=0.2517 > max_cramers_v=0.12",
+            "INSUFFICIENT_POWER: TVD power=0.519 < 0.80 (need ~3178 tokens/group for delta_tvd=0.1)"
+          ]
+        }
+      },
+      "passed": false,
+      "failures": [
+        "Statistical equivalence NOT_EQUIVALENT for lookup: TVD=0.1450 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.2148 > delta_tvd=0.1; Cram\u00e9r's V=0.2541 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.510 < 0.80 (need ~3225 tokens/group for delta_tvd=0.1)",
+        "Statistical equivalence NOT_EQUIVALENT for dflash2: TVD=0.1816 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.2422 > delta_tvd=0.1; Cram\u00e9r's V=0.2719 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.510 < 0.80 (need ~3225 tokens/group for delta_tvd=0.1)",
+        "Statistical equivalence NOT_EQUIVALENT for hybrid: TVD=0.1333 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.2070 > delta_tvd=0.1; Cram\u00e9r's V=0.2517 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.519 < 0.80 (need ~3178 tokens/group for delta_tvd=0.1)"
+      ]
+    },
+    "rollback_edge_cases": {
+      "gate": "rollback_edge_cases",
+      "checks": {
+        "gdn_ple_kv_qsa_rollback": {
+          "passed": true,
+          "modes": {
+            "lookup": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "dflash2": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "hybrid": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 24,
+              "cand_len": 24,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            }
+          }
+        },
+        "prefix_cache_multi_turn_reuse": {
+          "passed": true,
+          "cases": {
+            "nospec_repeat": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 20,
+              "cand_len": 20,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "lookup": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 20,
+              "cand_len": 20,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "dflash2": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 20,
+              "cand_len": 20,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            },
+            "hybrid": {
+              "exact_match": true,
+              "diffs": 0,
+              "ref_len": 20,
+              "cand_len": 20,
+              "first_diff_idx": null,
+              "ref_tok_at_diff": null,
+              "cand_tok_at_diff": null
+            }
+          }
+        },
+        "prefill_chunk_boundaries": {
+          "passed": true,
+          "lengths": {
+            "127": {
+              "lookup": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              },
+              "dflash2": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              },
+              "hybrid": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              }
+            },
+            "128": {
+              "lookup": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              },
+              "dflash2": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              },
+              "hybrid": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              }
+            },
+            "129": {
+              "lookup": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              },
+              "dflash2": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              },
+              "hybrid": {
+                "exact_match": true,
+                "diffs": 0,
+                "ref_len": 16,
+                "cand_len": 16,
+                "first_diff_idx": null,
+                "ref_tok_at_diff": null,
+                "cand_tok_at_diff": null
+              }
+            }
+          }
+        },
+        "long_context_budget_cap": {
+          "passed": true,
+          "valid_near_cap_len": 4079,
+          "near_cap_ok": true,
+          "overflow_len": 4080,
+          "overflow_rejected": true
+        },
+        "mid_stream_cancellation_recovery": {
+          "passed": true,
+          "cancelled_early": true,
+          "tokens_before_cancel": 4,
+          "recovery_parity": {
+            "exact_match": true,
+            "diffs": 0,
+            "ref_len": 24,
+            "cand_len": 24,
+            "first_diff_idx": null,
+            "ref_tok_at_diff": null,
+            "cand_tok_at_diff": null
+          }
+        },
+        "sampling_presets": {
+          "passed": true,
+          "presets": {
+            "greedy": {
+              "passed": true,
+              "exact_match": true,
+              "diffs": 0
+            },
+            "qwen4_thinking": {
+              "passed": true,
+              "non_empty": true,
+              "not_collapsed_across_seeds": true
+            },
+            "qwen4_non_thinking": {
+              "passed": true,
+              "non_empty": true,
+              "not_collapsed_across_seeds": true
+            }
+          }
+        }
+      },
+      "passed": true,
+      "failures": []
+    },
+    "task_quality": {
+      "gate": "task_quality",
+      "min_pass_rate": 1.0,
+      "modes": {
+        "nospec": {
+          "passed_cases": 4,
+          "total_cases": 4,
+          "pass_rate": 1.0,
+          "cases": [
+            {
+              "id": "code_merge_intervals",
+              "kind": "code",
+              "passed": true,
+              "detail": "OK"
+            },
+            {
+              "id": "math_modular_sum",
+              "kind": "math",
+              "passed": true,
+              "expected": 398.0,
+              "found": [
+                "398"
+              ]
+            },
+            {
+              "id": "json_tool_call_schema",
+              "kind": "json",
+              "passed": true,
+              "errors": []
+            },
+            {
+              "id": "needle_vault_code",
+              "kind": "needle",
+              "passed": true,
+              "needle": "ZAKO-7419-DELTA"
+            }
+          ],
+          "passed": true
+        },
+        "lookup": {
+          "passed_cases": 4,
+          "total_cases": 4,
+          "pass_rate": 1.0,
+          "cases": [
+            {
+              "id": "code_merge_intervals",
+              "kind": "code",
+              "passed": true,
+              "detail": "OK"
+            },
+            {
+              "id": "math_modular_sum",
+              "kind": "math",
+              "passed": true,
+              "expected": 398.0,
+              "found": [
+                "398"
+              ]
+            },
+            {
+              "id": "json_tool_call_schema",
+              "kind": "json",
+              "passed": true,
+              "errors": []
+            },
+            {
+              "id": "needle_vault_code",
+              "kind": "needle",
+              "passed": true,
+              "needle": "ZAKO-7419-DELTA"
+            }
+          ],
+          "passed": true
+        },
+        "dflash2": {
+          "passed_cases": 4,
+          "total_cases": 4,
+          "pass_rate": 1.0,
+          "cases": [
+            {
+              "id": "code_merge_intervals",
+              "kind": "code",
+              "passed": true,
+              "detail": "OK"
+            },
+            {
+              "id": "math_modular_sum",
+              "kind": "math",
+              "passed": true,
+              "expected": 398.0,
+              "found": [
+                "398"
+              ]
+            },
+            {
+              "id": "json_tool_call_schema",
+              "kind": "json",
+              "passed": true,
+              "errors": []
+            },
+            {
+              "id": "needle_vault_code",
+              "kind": "needle",
+              "passed": true,
+              "needle": "ZAKO-7419-DELTA"
+            }
+          ],
+          "passed": true
+        },
+        "hybrid": {
+          "passed_cases": 4,
+          "total_cases": 4,
+          "pass_rate": 1.0,
+          "cases": [
+            {
+              "id": "code_merge_intervals",
+              "kind": "code",
+              "passed": true,
+              "detail": "OK"
+            },
+            {
+              "id": "math_modular_sum",
+              "kind": "math",
+              "passed": true,
+              "expected": 398.0,
+              "found": [
+                "398"
+              ]
+            },
+            {
+              "id": "json_tool_call_schema",
+              "kind": "json",
+              "passed": true,
+              "errors": []
+            },
+            {
+              "id": "needle_vault_code",
+              "kind": "needle",
+              "passed": true,
+              "needle": "ZAKO-7419-DELTA"
+            }
+          ],
+          "passed": true
+        }
+      },
+      "passed": true,
+      "failures": []
+    },
+    "resource_and_fallback": {
+      "gate": "resource_and_fallback",
+      "contract": {
+        "profile": "sm_86",
+        "contract_name": "rtx3050-6gb",
+        "default_track": "core",
+        "max_vram_cap_mb": 5050.0,
+        "max_ram_cap_mb": 10000.0,
+        "max_cpu_threads": 8,
+        "unified_memory": false,
+        "vram_cap_pct": null
+      },
+      "telemetry": {
+        "hardware_profile": "sm_86",
+        "gpu_samples": 585,
+        "ram_samples": 585,
+        "vram_peak_mib": 5011.0,
+        "vram_peak_pct": 81.56,
+        "ram_peak_mib": 9652.6,
+        "combined_peak_mib": null,
+        "cpu_threads": 8,
+        "oom_events": 0,
+        "crashes": 0,
+        "silent_fallbacks": 0
+      },
+      "passed": true,
+      "failures": []
+    }
+  },
+  "passed": false,
+  "failures": [
+    "Statistical equivalence NOT_EQUIVALENT for lookup: TVD=0.1450 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.2148 > delta_tvd=0.1; Cram\u00e9r's V=0.2541 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.510 < 0.80 (need ~3225 tokens/group for delta_tvd=0.1)",
+    "Statistical equivalence NOT_EQUIVALENT for dflash2: TVD=0.1816 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.2422 > delta_tvd=0.1; Cram\u00e9r's V=0.2719 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.510 < 0.80 (need ~3225 tokens/group for delta_tvd=0.1)",
+    "Statistical equivalence NOT_EQUIVALENT for hybrid: TVD=0.1333 > delta_tvd=0.1; TVD bootstrap 95% upper bound=0.2070 > delta_tvd=0.1; Cram\u00e9r's V=0.2517 > max_cramers_v=0.12; INSUFFICIENT_POWER: TVD power=0.519 < 0.80 (need ~3178 tokens/group for delta_tvd=0.1)"
+  ],
+  "elapsed_s": 482.94,
+  "exit_code": 1
+}

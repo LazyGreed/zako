@@ -1,0 +1,385 @@
+{
+  "schema": "zako.soak.report",
+  "schema_version": 2,
+  "passed": true,
+  "url": "http://127.0.0.1:18765",
+  "duration_s": 35.82,
+  "soak_disclosure": {
+    "requested_duration_sec": 90.0,
+    "actual_duration_sec": 35.82,
+    "is_full_24h_soak": false,
+    "tier": "accelerated_ci",
+    "disclosure": "Accelerated CI/certification soak completed (35.820s); NOT a full 24h (86400s) production soak."
+  },
+  "config": {
+    "requests": 40,
+    "duration_sec": 90.0,
+    "concurrency": 4,
+    "cancel_rate": 0.2,
+    "burst_429": 0,
+    "max_rss_drift_mib": 64.0,
+    "seed": 42,
+    "profile": "rtx3050-6gb",
+    "enable_extended_mix": true,
+    "test_malformed": true,
+    "test_abrupt_disconnect": true,
+    "test_timeout_recovery": true,
+    "test_idle_unload": false,
+    "test_clean_restart": false,
+    "test_session_isolation": true
+  },
+  "counts": {
+    "total_requests": 40,
+    "sync_ok": 25,
+    "sse_ok": 6,
+    "long_prompt_ok": 5,
+    "tool_call_ok": 6,
+    "prefix_churn_ok": 6,
+    "completed_ok": 31,
+    "expected_cancels": 9,
+    "observed_cancels": 9,
+    "http_429": 0,
+    "http_503": 0,
+    "burst_total": 0,
+    "burst_200": 0,
+    "burst_429": 0,
+    "burst_503": 0,
+    "burst_errors": 0,
+    "unexpected_errors": 0
+  },
+  "workload_mix": {
+    "sync": 8,
+    "sse": 6,
+    "long_prompt": 5,
+    "tool_call": 6,
+    "prefix_churn": 6,
+    "cancel": 9
+  },
+  "latency_ms": {
+    "samples": 31,
+    "min": 549.844,
+    "mean": 2409.8,
+    "p50": 1871.83,
+    "p95": 5066.23,
+    "p99": 5782.822,
+    "max": 6049.722,
+    "by_op": {
+      "sync": {
+        "samples": 8,
+        "min": 549.844,
+        "mean": 1588.545,
+        "p50": 907.392,
+        "p95": 3964.681,
+        "p99": 4714.201,
+        "max": 4901.581
+      },
+      "sse": {
+        "samples": 6,
+        "min": 909.86,
+        "mean": 1612.374,
+        "p50": 1349.752,
+        "p95": 2865.086,
+        "p99": 3095.453,
+        "max": 3153.045
+      },
+      "long_prompt": {
+        "samples": 5,
+        "min": 1871.83,
+        "mean": 3500.554,
+        "p50": 3292.067,
+        "p95": 5722.483,
+        "p99": 5984.274,
+        "max": 6049.722
+      },
+      "tool_call": {
+        "samples": 6,
+        "min": 825.693,
+        "mean": 2961.572,
+        "p50": 2981.978,
+        "p95": 4830.643,
+        "p99": 4944.053,
+        "max": 4972.405
+      },
+      "prefix_churn": {
+        "samples": 6,
+        "min": 987.593,
+        "mean": 2841.498,
+        "p50": 2513.345,
+        "p95": 5026.499,
+        "p99": 5133.344,
+        "max": 5160.055
+      }
+    }
+  },
+  "error_breakdown": {},
+  "fault_injection": {
+    "malformed_requests": {
+      "enabled": true,
+      "passed": true,
+      "cases_total": 7,
+      "cases_passed": 7,
+      "post_health_ok": true,
+      "results": [
+        {
+          "case": "invalid_json_syntax",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Invalid JSON body: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\", "
+        },
+        {
+          "case": "non_object_json",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Invalid JSON body: Request body must be a JSON object\", \"type\": \"invalid_request_error\", \"param\":"
+        },
+        {
+          "case": "empty_messages",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"`messages` must be a non-empty list of message objects\", \"type\": \"invalid_request_error\", \"param\""
+        },
+        {
+          "case": "negative_max_tokens",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"`max_tokens` must be >= 1\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"invalid_max_"
+        },
+        {
+          "case": "invalid_stop_type",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"`stop` must be a string or list of strings\", \"type\": \"invalid_request_error\", \"param\": null, \"cod"
+        },
+        {
+          "case": "invalid_temperature",
+          "status": 400,
+          "expected": [
+            400,
+            422
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Invalid sampling parameter: `temperature` must be a number\", \"type\": \"invalid_request_error\", \"pa"
+        },
+        {
+          "case": "unknown_route",
+          "status": 404,
+          "expected": [
+            404
+          ],
+          "passed": true,
+          "snippet": "{\"error\": {\"message\": \"Not found: /v1/does_not_exist\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"not_foun"
+        }
+      ]
+    },
+    "abrupt_disconnects": {
+      "enabled": true,
+      "passed": true,
+      "injected": 2,
+      "recovery_ok": true,
+      "recovery_status": 200,
+      "errors": []
+    },
+    "timeout_recovery": {
+      "enabled": true,
+      "passed": true,
+      "probe_timeout_sec": 0.03,
+      "probe_timed_out": true,
+      "probe_outcome": "error",
+      "drained": true,
+      "recovery_ok": true,
+      "recovery_error": null
+    },
+    "idle_unload_wake": {
+      "enabled": false,
+      "passed": true
+    },
+    "clean_restart": {
+      "enabled": false,
+      "passed": true
+    }
+  },
+  "session_isolation": {
+    "enabled": true,
+    "passed": true,
+    "sessions": 4,
+    "rounds": 3,
+    "checks": 12,
+    "contaminations": 0,
+    "missing_self_canary": 0,
+    "errors": [],
+    "details": []
+  },
+  "telemetry": {
+    "contract_profile": {
+      "name": "rtx3050-6gb",
+      "max_cpu_threads": 8,
+      "max_ram_cap_mb": 10000.0,
+      "max_vram_cap_mb": 5050.0,
+      "unified_memory": false
+    },
+    "rss_mib": {
+      "baseline": 148.83,
+      "peak": 150.04,
+      "final": 77.27,
+      "drift": 1.21,
+      "cap": 10000.0,
+      "within_cap": true
+    },
+    "vram_mib": {
+      "samples": 208,
+      "peak": 5011.0,
+      "final": 5011.0,
+      "cap": 5050.0,
+      "within_cap": true
+    },
+    "threads": {
+      "samples": 208,
+      "peak": 6,
+      "final": 1,
+      "cap": null,
+      "contract_cpu_threads_cap": 8,
+      "within_cap": true
+    },
+    "queue": {
+      "max_observed_depth": 4,
+      "max_queue_cap": 16,
+      "max_observed_active": 1,
+      "max_concurrent_cap": 1,
+      "bounded": true
+    },
+    "prefix_cache": {
+      "max_observed_entries": 8,
+      "max_entries_cap": 8,
+      "hits_delta": 54,
+      "misses_delta": 1,
+      "evictions_delta": 15,
+      "bounded": true
+    }
+  },
+  "reliability_invariants": {
+    "zero_unexplained_crashes": true,
+    "zero_hangs": true,
+    "zero_ooms": true,
+    "zero_cache_contamination": true,
+    "zero_stuck_slots": true,
+    "bounded_resources": true
+  },
+  "health": {
+    "samples": 208,
+    "initial": {
+      "status": "ok",
+      "ready": true,
+      "engine_loaded": true,
+      "engine_state": "loaded",
+      "idle_timeout_sec": 0.0,
+      "lazy_load": false,
+      "idle_seconds": 0.428,
+      "load_count": 1,
+      "unload_count": 0,
+      "model": "qwen4-35b-a3b",
+      "backend": "zako (kv=int4)",
+      "backend_status": "ready",
+      "rss_mib": 148.83,
+      "engine_restarts": 0,
+      "prefix_cache": {
+        "enabled": true,
+        "hits": 0,
+        "misses": 0,
+        "hit_rate": 0.0,
+        "cached_tokens_total": 0,
+        "last_cached_tokens": 0,
+        "entries": 0,
+        "max_entries": 8,
+        "evictions": 0
+      },
+      "active_requests": 0,
+      "queued_requests": 0,
+      "requests_active": 0,
+      "queue_depth": 0,
+      "requests_total": 0,
+      "requests_cancelled": 0,
+      "max_concurrent": 1,
+      "max_queue": 16,
+      "max_seq": 16384
+    },
+    "final": {
+      "status": "ok",
+      "ready": true,
+      "engine_loaded": true,
+      "engine_state": "loaded",
+      "idle_timeout_sec": 0.0,
+      "lazy_load": false,
+      "idle_seconds": 0.025,
+      "load_count": 1,
+      "unload_count": 0,
+      "model": "qwen4-35b-a3b",
+      "backend": "zako (kv=int4)",
+      "backend_status": "ready",
+      "rss_mib": 77.27,
+      "engine_restarts": 0,
+      "prefix_cache": {
+        "enabled": true,
+        "hits": 54,
+        "misses": 1,
+        "hit_rate": 0.9818,
+        "cached_tokens_total": 3310,
+        "last_cached_tokens": 26,
+        "entries": 8,
+        "max_entries": 8,
+        "evictions": 15
+      },
+      "active_requests": 0,
+      "queued_requests": 0,
+      "requests_active": 0,
+      "queue_depth": 0,
+      "requests_total": 55,
+      "requests_cancelled": 9,
+      "max_concurrent": 1,
+      "max_queue": 16,
+      "max_seq": 16384
+    },
+    "requests_active_end": 0,
+    "queue_depth_end": 0,
+    "engine_restarts": 0,
+    "rss_baseline_mib": 148.83,
+    "rss_peak_mib": 150.04,
+    "rss_final_mib": 77.27,
+    "rss_drift_mib": 1.21,
+    "max_rss_drift_mib": 64.0
+  },
+  "checks": {
+    "server_ready_end": true,
+    "zero_stuck_slots": true,
+    "exact_cancel_accounting": true,
+    "zero_engine_restarts": true,
+    "rss_drift_ok": true,
+    "all_completed_valid": true,
+    "burst_429_ok": true,
+    "health_polls_ok": true,
+    "fault_injection_ok": true,
+    "session_isolation_ok": true,
+    "contract_caps_ok": true
+  },
+  "failures": [],
+  "errors": []
+}
