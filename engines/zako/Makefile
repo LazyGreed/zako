@@ -78,7 +78,7 @@ zako-lamq14: $(LAMQ14_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
 
 zako-gemma4: $(GEMMA4_DEPS)
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lpthread
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lcublasLt -lpthread
 
 zako-apx-bench: csrc/apx/bench_apx_gemm.cu
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/apx/bench_apx_gemm.cu -lcublas -lcublasLt

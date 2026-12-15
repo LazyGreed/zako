@@ -3,6 +3,7 @@
 #include "gemma4_assistant.cuh"
 
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -159,6 +160,13 @@ public:
 
     cudaStream_t    stream            = nullptr;
     cublasHandle_t  cublas            = nullptr;
+    cublasLtHandle_t cublas_lt        = nullptr;
+    bool            apx_nvfp4_prefill = false;
+    uint8_t*        d_w_scale_swiz    = nullptr;
+    uint8_t*        d_x_scale_swiz    = nullptr;
+    void*           d_lt_ws           = nullptr;
+    static constexpr size_t kLtWsBytes = 32ULL << 20;
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> lt_nvfp4_algo_cache;
     cudaGraphExec_t decode_graph_exec = nullptr;
 
     // GPU allocations tracked for clean teardown
@@ -239,6 +247,7 @@ public:
             if (verify_graph_exec[b]) cudaGraphExecDestroy(verify_graph_exec[b]);
         }
         if (cublas) cublasDestroy(cublas);
+        if (cublas_lt) cublasLtDestroy(cublas_lt);
         if (stream) cudaStreamDestroy(stream);
         for (void* p : gpu_allocs) {
             if (p) cudaFree(p);
@@ -621,6 +630,27 @@ public:
         if (const char* env_cpu_topk = std::getenv("ZAKO_GEMMA4_TOPK_CPU")) {
             if (std::string(env_cpu_topk) == "1") apx_gpu_topk = false;
         }
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+        {
+            cudaDeviceProp dp{};
+            CUDA_CHECK(cudaGetDeviceProperties(&dp, 0));
+            bool env_enable = true;
+            if (const char* env_nvfp4 = std::getenv("ZAKO_GEMMA4_APX_NVFP4")) {
+                if (std::string(env_nvfp4) == "0") env_enable = false;
+            }
+            if (dp.major >= 10 && env_enable) {
+                if (cublasLtCreate(&cublas_lt) == CUBLAS_STATUS_SUCCESS) {
+                    size_t max_n_pad = ((std::max({cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size}) + 127) / 128) * 128;
+                    size_t max_k_pad = ((((std::max({cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size}) / 16) + 3) / 4) * 4);
+                    size_t max_b_pad = ((chunk_cap + 127) / 128) * 128;
+                    d_w_scale_swiz = alloc_gpu<uint8_t>(max_n_pad * max_k_pad);
+                    d_x_scale_swiz = alloc_gpu<uint8_t>(max_b_pad * max_k_pad);
+                    d_lt_ws        = alloc_gpu<uint8_t>(kLtWsBytes);
+                    apx_nvfp4_prefill = true;
+                }
+            }
+        }
+#endif
         int max_q_heads  = 16;
         for (const auto& dl : layers) {
             max_q_heads = std::max(max_q_heads, dl.q_proj.N / std::max(1, dl.head_dim));
@@ -683,8 +713,89 @@ public:
         }
     }
 
+    template <typename ActT>
+    bool gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLinearNVFP4& w, float* Y, int B_mult16) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+        if (!apx_nvfp4_prefill || B_mult16 <= 0 || (B_mult16 & 15) != 0 || (w.N & 15) != 0 || (w.K & 63) != 0) {
+            return false;
+        }
+        uint8_t* d_x_fp4 = reinterpret_cast<uint8_t*>(d_x_bf16);
+        launch_quantize_to_nvfp4_swiz<ActT>(X, d_x_fp4, d_x_scale_swiz, B_mult16, w.K, stream);
+        launch_swizzle_nvfp4_scales(w.weight_scale, d_w_scale_swiz, w.N, w.K >> 4, stream);
+
+        cublasLtMatmulDesc_t opDesc = nullptr;
+        cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+        if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_scale_swiz, sizeof(d_w_scale_swiz));
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_scale_swiz, sizeof(d_x_scale_swiz));
+
+        cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_4F_E2M1, w.K, w.N, w.K);
+        cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_4F_E2M1, w.K, B_mult16, w.K);
+        cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F, w.N, B_mult16, w.N);
+
+        uint64_t key = (static_cast<uint64_t>(w.N) << 40) | (static_cast<uint64_t>(B_mult16) << 20) | static_cast<uint64_t>(w.K);
+        auto it = lt_nvfp4_algo_cache.find(key);
+        cublasLtMatmulAlgo_t algo{};
+        bool have_algo = (it != lt_nvfp4_algo_cache.end());
+        if (have_algo) {
+            algo = it->second;
+        } else {
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            size_t ws = kLtWsBytes;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            cublasLtMatmulHeuristicResult_t heur{};
+            int ret = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+                algo = heur.algo;
+                lt_nvfp4_algo_cache.emplace(key, algo);
+                have_algo = true;
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+
+        bool ok = false;
+        if (have_algo) {
+            float alpha = w.inv_global_scale, beta = 0.0f;
+            ok = (cublasLtMatmul(
+                cublas_lt, opDesc, &alpha,
+                w.weight_packed, aDesc, d_x_fp4, bDesc, &beta,
+                Y, cDesc, Y, cDesc,
+                &algo, d_lt_ws, kLtWsBytes, stream) == CUBLAS_STATUS_SUCCESS);
+        }
+
+        cublasLtMatrixLayoutDestroy(aDesc);
+        cublasLtMatrixLayoutDestroy(bDesc);
+        cublasLtMatrixLayoutDestroy(cDesc);
+        cublasLtMatmulDescDestroy(opDesc);
+        return ok;
+#else
+        (void)X; (void)w; (void)Y; (void)B_mult16;
+        return false;
+#endif
+    }
+
     void gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B) {
         if (B >= 16) {
+            int b_main = B & ~15;
+            if (apx_nvfp4_prefill && gemm_nvfp4_lt_blackwell<float>(X, w, Y, b_main)) {
+                int rem = B - b_main;
+                if (rem > 0) {
+                    launch_gemm_nvfp4(
+                        X + static_cast<int64_t>(b_main) * w.K,
+                        w.weight_packed, w.weight_scale,
+                        Y + static_cast<int64_t>(b_main) * w.N,
+                        rem, w.N, w.K, w.inv_global_scale, 1.0f, false, stream);
+                }
+                return;
+            }
             launch_f32_to_bf16(X, d_x_bf16, static_cast<int64_t>(B) * w.K, stream);
             launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
             float alpha = 1.0f, beta = 0.0f;
@@ -700,6 +811,37 @@ public:
         } else {
             launch_gemm_nvfp4(X, w.weight_packed, w.weight_scale, Y, B, w.N, w.K, w.inv_global_scale, 1.0f, false, stream);
         }
+    }
+
+    void gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16, const DeviceLinearNVFP4& w, float* Y, int B) {
+        int b_main = B & ~15;
+        if (apx_nvfp4_prefill && b_main >= 16 && gemm_nvfp4_lt_blackwell<__nv_bfloat16>(X_bf16, w, Y, b_main)) {
+            int rem = B - b_main;
+            if (rem == 0) return;
+            launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
+            float alpha = 1.0f, beta = 0.0f;
+            CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                w.N, rem, w.K,
+                &alpha,
+                d_w_bf16, CUDA_R_16BF, w.K,
+                X_bf16 + static_cast<int64_t>(b_main) * w.K, CUDA_R_16BF, w.K,
+                &beta,
+                Y + static_cast<int64_t>(b_main) * w.N, CUDA_R_32F, w.N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            return;
+        }
+        launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
+        float alpha = 1.0f, beta = 0.0f;
+        CUBLAS_CHECK(cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            w.N, B, w.K,
+            &alpha,
+            d_w_bf16, CUDA_R_16BF, w.K,
+            X_bf16, CUDA_R_16BF, w.K,
+            &beta,
+            Y, CUDA_R_32F, w.N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
     Gemma4SharedKVView make_shared_kv_view(int layer_idx) const {
@@ -1002,36 +1144,18 @@ public:
                         cfg.num_experts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-                    float alpha = 1.0f, beta = 0.0f;
                     for (int eid = 0; eid < cfg.num_experts; ++eid) {
                         int cnt = h_exp_counts[eid];
                         if (cnt <= 0) continue;
                         int off = h_exp_offsets[eid];
                         const auto& eg = dl.experts[eid].gate;
-                        launch_dequant_nvfp4_to_bf16(eg.weight_packed, eg.weight_scale, d_w_bf16,
-                            eg.N, eg.K, eg.inv_global_scale, stream);
-                        CUBLAS_CHECK(cublasGemmEx(
-                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                            eg.N, cnt, eg.K,
-                            &alpha,
-                            d_w_bf16, CUDA_R_16BF, eg.K,
-                            d_exp_x_bf16 + static_cast<int64_t>(off) * D, CUDA_R_16BF, eg.K,
-                            &beta,
-                            d_exp_gate_buf + static_cast<int64_t>(off) * eg.N, CUDA_R_32F, eg.N,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-
+                        gemm_nvfp4_bf16in_dispatch(
+                            d_exp_x_bf16 + static_cast<int64_t>(off) * D, eg,
+                            d_exp_gate_buf + static_cast<int64_t>(off) * eg.N, cnt);
                         const auto& eu = dl.experts[eid].up;
-                        launch_dequant_nvfp4_to_bf16(eu.weight_packed, eu.weight_scale, d_w_bf16,
-                            eu.N, eu.K, eu.inv_global_scale, stream);
-                        CUBLAS_CHECK(cublasGemmEx(
-                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                            eu.N, cnt, eu.K,
-                            &alpha,
-                            d_w_bf16, CUDA_R_16BF, eu.K,
-                            d_exp_x_bf16 + static_cast<int64_t>(off) * D, CUDA_R_16BF, eu.K,
-                            &beta,
-                            d_exp_up_buf + static_cast<int64_t>(off) * eu.N, CUDA_R_32F, eu.N,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        gemm_nvfp4_bf16in_dispatch(
+                            d_exp_x_bf16 + static_cast<int64_t>(off) * D, eu,
+                            d_exp_up_buf + static_cast<int64_t>(off) * eu.N, cnt);
                     }
 
                     int64_t n_exp_act = static_cast<int64_t>(total_pairs) * cfg.moe_intermediate_size;
@@ -1043,17 +1167,9 @@ public:
                         if (cnt <= 0) continue;
                         int off = h_exp_offsets[eid];
                         const auto& ed = dl.experts[eid].down;
-                        launch_dequant_nvfp4_to_bf16(ed.weight_packed, ed.weight_scale, d_w_bf16,
-                            ed.N, ed.K, ed.inv_global_scale, stream);
-                        CUBLAS_CHECK(cublasGemmEx(
-                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                            ed.N, cnt, ed.K,
-                            &alpha,
-                            d_w_bf16, CUDA_R_16BF, ed.K,
-                            d_exp_act_bf16 + static_cast<int64_t>(off) * ed.K, CUDA_R_16BF, ed.K,
-                            &beta,
-                            d_exp_down_out + static_cast<int64_t>(off) * ed.N, CUDA_R_32F, ed.N,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        gemm_nvfp4_bf16in_dispatch(
+                            d_exp_act_bf16 + static_cast<int64_t>(off) * ed.K, ed,
+                            d_exp_down_out + static_cast<int64_t>(off) * ed.N, cnt);
                     }
 
                     moe_scatter_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, stream>>>(

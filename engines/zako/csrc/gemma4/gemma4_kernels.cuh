@@ -2684,4 +2684,131 @@ __global__ void topk64_stage2_kernel(
     }
 }
 
+
+// ============================================================================
+// APX Phase 2B: Blackwell Native NVFP4 (E2M1 + VEC16_UE4M3) Swizzle & Quant
+// ============================================================================
+__device__ __forceinline__ size_t nvfp4_sf_swizzle_idx(int r, int kb, int num_k_tiles) {
+    int row_tile = r >> 7;
+    int r_in     = r & 127;
+    int r_grp    = r_in >> 5;
+    int r_lane   = r_in & 31;
+    int k_tile   = kb >> 2;
+    int k_in     = kb & 3;
+    return (((static_cast<size_t>(row_tile) * num_k_tiles + k_tile) * 32 + r_lane) * 16)
+           + r_grp * 4 + k_in;
+}
+
+__device__ __forceinline__ uint8_t f32_to_e2m1_nib(float x) {
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float ax = fabsf(x);
+    uint8_t code =
+        (ax < 0.25f) ? 0u :
+        (ax < 0.75f) ? 1u :
+        (ax < 1.25f) ? 2u :
+        (ax < 1.75f) ? 3u :
+        (ax < 2.50f) ? 4u :
+        (ax < 3.50f) ? 5u :
+        (ax < 5.00f) ? 6u : 7u;
+    return sign | code;
+}
+
+__global__ void swizzle_nvfp4_scales_kernel(
+    const uint8_t* __restrict__ src_lin, // [Rows, K_blk]
+    uint8_t* __restrict__ dst_swiz,      // [round_up(Rows,128), round_up(K_blk,4)]
+    int Rows, int K_blk)
+{
+    int rows_pad = ((Rows + 127) >> 7) << 7;
+    int num_k_tiles = (K_blk + 3) >> 2;
+    int k_pad = num_k_tiles << 2;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(rows_pad) * k_pad;
+    if (idx >= total) return;
+
+    int r  = static_cast<int>(idx / k_pad);
+    int kb = static_cast<int>(idx % k_pad);
+    uint8_t v = (r < Rows && kb < K_blk) ? src_lin[static_cast<int64_t>(r) * K_blk + kb] : 0u;
+    dst_swiz[nvfp4_sf_swizzle_idx(r, kb, num_k_tiles)] = v;
+}
+
+template <typename T>
+__device__ __forceinline__ float load_as_f32(T v);
+template <>
+__device__ __forceinline__ float load_as_f32<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ float load_as_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+template <typename T>
+__global__ void quantize_to_nvfp4_swiz_kernel(
+    const T* __restrict__ X,             // [B, K]
+    uint8_t* __restrict__ dst_fp4,       // [B, K/2]
+    uint8_t* __restrict__ dst_scale_swiz,// [round_up(B,128), round_up(K/16,4)]
+    int B, int K)
+{
+    int K_blk = K >> 4;
+    int b_pad = ((B + 127) >> 7) << 7;
+    int num_k_tiles = (K_blk + 3) >> 2;
+    int k_pad = num_k_tiles << 2;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(b_pad) * k_pad;
+    if (idx >= total) return;
+
+    int r  = static_cast<int>(idx / k_pad);
+    int kb = static_cast<int>(idx % k_pad);
+    size_t swiz_off = nvfp4_sf_swizzle_idx(r, kb, num_k_tiles);
+
+    if (r >= B || kb >= K_blk) {
+        dst_scale_swiz[swiz_off] = 0u;
+        return;
+    }
+
+    const T* row = X + static_cast<int64_t>(r) * K + (kb << 4);
+    float vals[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float v = load_as_f32<T>(row[j]);
+        vals[j] = v;
+        float av = fabsf(v);
+        if (av > amax) amax = av;
+    }
+
+    float raw_sc = amax * (1.0f / 6.0f);
+    if (raw_sc > 448.0f) raw_sc = 448.0f;
+    uint8_t sc_byte = static_cast<uint8_t>(__nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3));
+    float sc_q = fp8_e4m3_to_f32(sc_byte);
+    float inv_sc = (sc_q > 1e-12f) ? (1.0f / sc_q) : 0.0f;
+    dst_scale_swiz[swiz_off] = sc_byte;
+
+    uint8_t* out_p = dst_fp4 + static_cast<int64_t>(r) * (K >> 1) + (kb << 3);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint8_t lo = f32_to_e2m1_nib(vals[2 * j]     * inv_sc);
+        uint8_t hi = f32_to_e2m1_nib(vals[2 * j + 1] * inv_sc);
+        out_p[j] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+}
+
+inline void launch_swizzle_nvfp4_scales(
+    const uint8_t* src_lin, uint8_t* dst_swiz, int Rows, int K_blk, cudaStream_t stream)
+{
+    int rows_pad = ((Rows + 127) >> 7) << 7;
+    int k_pad = (((K_blk + 3) >> 2) << 2);
+    int64_t total = static_cast<int64_t>(rows_pad) * k_pad;
+    int blocks = static_cast<int>((total + 255) / 256);
+    swizzle_nvfp4_scales_kernel<<<blocks, 256, 0, stream>>>(src_lin, dst_swiz, Rows, K_blk);
+}
+
+template <typename T>
+inline void launch_quantize_to_nvfp4_swiz(
+    const T* X, uint8_t* dst_fp4, uint8_t* dst_scale_swiz, int B, int K, cudaStream_t stream)
+{
+    int K_blk = K >> 4;
+    int b_pad = ((B + 127) >> 7) << 7;
+    int k_pad = (((K_blk + 3) >> 2) << 2);
+    int64_t total = static_cast<int64_t>(b_pad) * k_pad;
+    int blocks = static_cast<int>((total + 255) / 256);
+    quantize_to_nvfp4_swiz_kernel<T><<<blocks, 256, 0, stream>>>(X, dst_fp4, dst_scale_swiz, B, K);
+}
+
 } // namespace gemma4
