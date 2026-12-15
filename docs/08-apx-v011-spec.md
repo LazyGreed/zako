@@ -61,3 +61,38 @@ Subject to four hard constraints:
 5. **Phase 4 — Static APX Dispatch Table & `v0.1.1` Release (Week 6)**
    - Encode winning `(arch, operator, phase, batch_size) -> kernel` mapping in `engine_contracts.hpp` (zero runtime autotune jitter, deterministic override via `ZAKO_APX_FORCE=`).
    - Run full 3-host release gate (soak, cancel, NIAH, `0-DIFF`, `J/token`) and tag `v0.1.1`.
+
+## 6. Empirical APX Phase 1 & Phase 2 Measurements
+
+### Phase 1 — GPU Top-64 Sampling Reduction (`zako-gemma4`, DGX GB10 `sm_121a`, `dc4078e`)
+
+`temp=0.8, top_p=0.95, top_k=64, min_p=0.05, seed=42` (`scripts/bench_apx.py`):
+
+| Mode | Path | Parity | Decode TPS | Acc | Avg W | J/tok |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `auto` (spec) | CPU Top-K D2H | `189/189` | `70.44` | `0.579` | `27.51` | `0.3906` |
+| `auto` (spec) | GPU Top-64 APX | **`0-DIFF`** | `69.99` (`-0.64%`) | `0.579` | `21.15` | **`0.3022`** (`-22.6%`) |
+| `nospec` | CPU Top-K D2H | `240/240` | `67.33` | `1.000` | `20.24` | `0.3007` |
+| `nospec` | GPU Top-64 APX | **`0-DIFF`** | **`67.65`** (`+0.48%`) | `1.000` | `21.65` | `0.3201` |
+
+### Phase 2 — 3-Host Multi-Precision GEMM Shootout (`zako-apx-bench`, `870b6d0`)
+
+`cublasLt` TN GEMM (`BF16` vs `INT8-TC` vs `FP8-E4M3` vs `NVFP4-E2M1 VEC16_UE4M3`):
+
+| Host / Arch | Shape (`N × K`) | `B` | `BF16` (us) | `INT8` (us) | `FP8` (us) | `NVFP4` (us) | Winner | vs `BF16` | Peak TFLOPS/TOPS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| **Nightcord** (`sm_86`, RTX 3050) | `qwen4_dense` (`6144×2048`) | `8` | `167.20` | `224.04` | — | — | `bf16` | `1.00×` | `1.20` |
+| **Nightcord** (`sm_86`, RTX 3050) | `qwen4_dense` (`6144×2048`) | `1024` | `1846.31` | **`639.50`** | — | — | **`int8`** | **`2.89×`** | `40.30` |
+| **Nightcord** (`sm_86`, RTX 3050) | `gemma4_mlp` (`15360×3840`) | `2048` | `13104.25` | **`5289.04`** | — | — | **`int8`** | **`2.48×`** | `45.68` |
+| **FTC** (`sm_120a`, RTX 5070 Ti) | `qwen4_dense` (`6144×2048`) | `64` | `51.37` | **`11.12`** | `16.61` | `14.48` | **`int8`** | **`4.62×`** | `144.80` |
+| **FTC** (`sm_120a`, RTX 5070 Ti) | `qwen4_dense` (`6144×2048`) | `2048` | `584.79` | `183.87` | `267.19` | **`82.91`** | **`nvfp4`** | **`7.05×`** | `621.67` |
+| **FTC** (`sm_120a`, RTX 5070 Ti) | `gemma4_mlp` (`15360×3840`) | `64` | `362.70` | `79.40` | `79.46` | **`39.15`** | **`nvfp4`** | **`9.26×`** | `192.83` |
+| **FTC** (`sm_120a`, RTX 5070 Ti) | `gemma4_mlp` (`15360×3840`) | `2048` | `2531.16` | `725.29` | `1269.65` | **`355.16`** | **`nvfp4`** | **`7.13×`** | `680.24` |
+| **FTC** (`sm_120a`, RTX 5070 Ti) | `gemma4_lmhead` (`262144×3840`) | `8` | `2408.21` | `1221.79` | `1214.58` | **`695.88`** | **`nvfp4`** | **`3.46×`** | `23.14` |
+| **DGX** (`sm_121a`, GB10) | `qwen4_dense` (`6144×2048`) | `64` | `60.42` | **`14.44`** | `28.89` | `20.68` | **`int8`** | **`4.18×`** | `111.53` |
+| **DGX** (`sm_121a`, GB10) | `qwen4_dense` (`6144×2048`) | `1024` | `264.64` | `227.56` | `130.31` | **`84.77`** | **`nvfp4`** | **`3.12×`** | `304.01` |
+| **DGX** (`sm_121a`, GB10) | `gemma4_mlp` (`15360×3840`) | `8` | `536.90` | `552.61` | `264.05` | **`143.04`** | **`nvfp4`** | **`3.75×`** | `6.60` |
+| **DGX** (`sm_121a`, GB10) | `gemma4_mlp` (`15360×3840`) | `2048` | `2445.54` | `1753.07` | `1181.84` | **`865.29`** | **`nvfp4`** | **`2.83×`** | `279.20` |
+| **DGX** (`sm_121a`, GB10) | `gemma4_lmhead` (`262144×3840`) | `8` | `8735.34` | `9376.71` | `4534.15` | **`2470.82`** | **`nvfp4`** | **`3.54×`** | `6.52` |
+
+**Key Phase 2 Takeaway:** Every GPU has a distinct optimal precision frontier — `INT8-TC` (`2.5–2.9×`) on Ampere `sm_86` prefill, `INT8-TC` (`B<=64` Qwen4) + **`NVFP4-TC` (`680 TFLOPS`, `7.1–9.3×` vs BF16)** on GeForce Blackwell `sm_120a` (where `INT8` beats `FP8`), and **`NVFP4-TC` (`304 TFLOPS`, `2.8–4.6×` vs BF16)** on DGX GB10 `sm_121a` (where `FP8` beats `INT8`). Replacing `zako-gemma4`'s `dequant_nvfp4_to_bf16 + BF16 cublasGemmEx` prefill path with native `NVFP4` `cublasLt` on Blackwell is the single highest-ROI kernel upgrade for Phase 2B.
