@@ -18,7 +18,11 @@
         <span class="eyebrow">Admin / Control</span>
       </div>
       <h1 id="auth-heading" class="auth-title">Admin sign in</h1>
-      <p class="auth-desc">Enter your Zako admin API key to manage global limits, users, and access keys. Stored only in this browser tab's session.</p>
+      <p class="auth-desc">Sign in with your Zako admin API key or admin account credentials.</p>
+      <div class="auth-tabs" role="tablist" aria-label="Admin sign in method">
+        <button id="auth-tab-key" class="auth-tab active" type="button" role="tab" aria-selected="true">API Key</button>
+        <button id="auth-tab-login" class="auth-tab" type="button" role="tab" aria-selected="false">Username &amp; Password</button>
+      </div>
       <form id="auth-form" class="auth-form" novalidate>
         <div class="field">
           <label for="admin-key-input">Admin API key</label>
@@ -30,6 +34,25 @@
         <p id="auth-error" class="form-error" role="alert" hidden></p>
         <div class="auth-actions">
           <button id="auth-submit" class="btn-primary" type="submit">Verify &amp; enter</button>
+          <a class="quiet-link" href="/">Back to Chat UI ↗</a>
+        </div>
+      </form>
+      <form id="auth-login-form" class="auth-form" novalidate hidden>
+        <div class="field">
+          <label for="admin-login-id">Username or email</label>
+          <input id="admin-login-id" type="text" autocomplete="username" spellcheck="false" placeholder="admin" required>
+        </div>
+        <div class="field">
+          <label for="admin-login-pw">Password</label>
+          <input id="admin-login-pw" type="password" autocomplete="current-password" placeholder="••••••••" required>
+        </div>
+        <div id="admin-login-totp-wrap" class="field" hidden>
+          <label for="admin-login-totp">2FA Authenticator Code</label>
+          <input id="admin-login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
+        </div>
+        <p id="admin-login-error" class="form-error" role="alert" hidden></p>
+        <div class="auth-actions">
+          <button id="admin-login-submit" class="btn-primary" type="submit">Sign in</button>
           <a class="quiet-link" href="/">Back to Chat UI ↗</a>
         </div>
       </form>
@@ -319,6 +342,204 @@
         </div>
       </section>
 
+      <!-- Per-Model Config & Resource Calculator Panel -->
+      <section class="panel" id="panel-models" aria-labelledby="models-heading">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow"><span class="index-mark">05</span> / Models</div>
+            <h2 id="models-heading" class="panel-title">Model Config &amp; Resource Calculator <span id="models-count-badge" class="count-badge">0</span></h2>
+          </div>
+          <div class="panel-actions">
+            <button id="mc-reset-btn" class="btn-outline btn-sm" type="button">New / Reset</button>
+          </div>
+        </div>
+
+        <form id="model-config-form" class="model-calc-layout">
+          <div class="model-calc-inputs">
+            <div class="settings-grid">
+              <div class="field">
+                <label for="mc-model-id">Model ID</label>
+                <input id="mc-model-id" type="text" spellcheck="false" placeholder="qwen4-35b-a3b" required>
+              </div>
+              <div class="field">
+                <label for="mc-display-name">Display name</label>
+                <input id="mc-display-name" type="text" placeholder="Qwen4 35B A3B">
+              </div>
+              <div class="field">
+                <label for="mc-track">Track</label>
+                <input id="mc-track" type="text" value="text" placeholder="text / multimodal">
+              </div>
+              <div class="field">
+                <label for="mc-quant">Quant</label>
+                <input id="mc-quant" type="text" value="Q4_K_M" placeholder="Q4_K_M / FP8 / BF16">
+              </div>
+              <div class="field">
+                <label for="mc-kv-mode">KV Mode</label>
+                <select id="mc-kv-mode">
+                  <option value="bf16">bf16</option>
+                  <option value="fp8" selected>fp8</option>
+                  <option value="int8">int8</option>
+                  <option value="int4">int4</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="mc-max-ctx">Max ctx</label>
+                <input id="mc-max-ctx" type="number" min="1" step="1" value="65536" required>
+              </div>
+              <div class="field">
+                <label for="mc-max-tokens">Max tokens</label>
+                <input id="mc-max-tokens" type="number" min="1" step="1" value="8192" required>
+              </div>
+              <div class="field">
+                <label for="mc-max-slots">Max slots</label>
+                <input id="mc-max-slots" type="number" min="1" step="1" value="4" required>
+              </div>
+              <div class="field">
+                <label for="mc-weights-gib">Weights (GiB)</label>
+                <input id="mc-weights-gib" type="number" min="0" step="0.1" value="20" required>
+              </div>
+              <div class="field">
+                <label for="mc-num-layers">Num layers</label>
+                <input id="mc-num-layers" type="number" min="1" step="1" value="32" required>
+              </div>
+              <div class="field">
+                <label for="mc-num-kv-heads">Num KV heads</label>
+                <input id="mc-num-kv-heads" type="number" min="1" step="1" value="8" required>
+              </div>
+              <div class="field">
+                <label for="mc-head-dim">Head dim</label>
+                <input id="mc-head-dim" type="number" min="1" step="1" value="128" required>
+              </div>
+              <div class="field">
+                <label for="mc-dflash-gib">DFlash (GiB)</label>
+                <input id="mc-dflash-gib" type="number" min="0" step="0.1" value="0">
+              </div>
+              <div class="field">
+                <label for="mc-host-vram-gib">Host VRAM (GiB)</label>
+                <input id="mc-host-vram-gib" type="number" min="1" step="0.1" value="24" placeholder="16, 24, 121">
+              </div>
+              <div class="field">
+                <label for="mc-rpm-limit">RPM limit</label>
+                <input id="mc-rpm-limit" type="number" min="0" step="1" value="60">
+              </div>
+              <div class="field">
+                <label for="mc-tpm-limit">TPM limit</label>
+                <input id="mc-tpm-limit" type="number" min="0" step="1" value="100000">
+              </div>
+              <div class="field">
+                <label for="m-idle-timeout">Idle timeout (s)</label>
+                <input id="m-idle-timeout" type="number" min="0" step="1" value="300">
+              </div>
+            </div>
+            <div class="mc-toggles-row">
+              <label class="mc-check">
+                <input id="m-keep-hot" type="checkbox">
+                <span>Keep hot by default</span>
+              </label>
+              <label class="mc-check">
+                <input id="mc-enabled" type="checkbox" checked>
+                <span>Model enabled</span>
+              </label>
+              <button id="mc-save-btn" class="btn-primary btn-sm" type="submit">Save model config</button>
+            </div>
+          </div>
+
+          <aside id="mc-calc-preview" class="mc-calc-preview" aria-live="polite">
+            <div class="mc-preview-head">
+              <div class="eyebrow">Live Resource Estimate</div>
+              <span id="calc-residency-badge" class="badge badge-ondemand">On-demand</span>
+            </div>
+            <div class="mc-calc-grid">
+              <div class="mc-calc-stat"><span>Weights GiB</span><strong id="calc-weights-gib">0.00</strong></div>
+              <div class="mc-calc-stat"><span>KV / Slot GiB</span><strong id="calc-kv-slot-gib">0.00</strong></div>
+              <div class="mc-calc-stat"><span>Total KV GiB</span><strong id="calc-total-kv-gib">0.00</strong></div>
+              <div class="mc-calc-stat"><span>Overhead GiB</span><strong id="calc-overhead-gib">0.00</strong></div>
+              <div class="mc-calc-stat mc-calc-total"><span>Total Est. GiB</span><strong id="calc-total-est-gib">0.00</strong></div>
+              <div class="mc-calc-stat"><span>Host Fit / Util %</span><strong id="calc-host-fit">—</strong></div>
+            </div>
+            <div class="kpi-bar" aria-hidden="true"><div id="calc-fit-bar" class="kpi-bar-fill"></div></div>
+          </aside>
+        </form>
+
+        <div class="table-wrap">
+          <table id="models-table" class="data-table">
+            <thead>
+              <tr>
+                <th>Model ID</th>
+                <th>Track / Quant</th>
+                <th>KV Mode</th>
+                <th class="num">Max Ctx × Slots</th>
+                <th class="num">Weights</th>
+                <th class="num">Est. KV</th>
+                <th class="num">Est. Total VRAM</th>
+                <th class="num">RPM / TPM</th>
+                <th class="actions-col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="models-tbody">
+              <tr><td colspan="9" class="empty-cell">No models configured.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Admin Security Panel -->
+      <section class="panel" id="panel-security" aria-labelledby="security-heading">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow"><span class="index-mark">06</span> / Security</div>
+            <h2 id="security-heading" class="panel-title">Admin Security</h2>
+          </div>
+          <div class="panel-actions">
+            <span id="admin-2fa-status" class="badge badge-user">2FA Disabled</span>
+          </div>
+        </div>
+        <div class="security-split">
+          <form id="admin-pw-form" class="security-box">
+            <div class="eyebrow">Change Admin Password</div>
+            <div class="field">
+              <label for="admin-pw-current">Current password</label>
+              <input id="admin-pw-current" type="password" autocomplete="current-password" required>
+            </div>
+            <div class="field">
+              <label for="admin-pw-new">New password</label>
+              <input id="admin-pw-new" type="password" autocomplete="new-password" minlength="6" required>
+            </div>
+            <p id="admin-pw-error" class="form-error" role="alert" hidden></p>
+            <div>
+              <button id="admin-pw-submit" class="btn-outline btn-sm" type="submit">Update password</button>
+            </div>
+          </form>
+
+          <div id="admin-2fa-box" class="security-box">
+            <div class="eyebrow">Admin 2FA (TOTP QR)</div>
+            <p class="note">Protect admin sign-in with an authenticator app.</p>
+            <div id="admin-2fa-disabled-actions">
+              <button id="admin-btn-2fa-setup" class="btn-primary btn-sm" type="button">Setup 2FA (QR Code)</button>
+            </div>
+            <div id="admin-totp-setup-box" class="admin-totp-setup" hidden>
+              <img id="admin-totp-qr-img" alt="Admin 2FA QR Code">
+              <code id="admin-totp-secret-text" class="reveal-code"></code>
+              <form id="admin-totp-enable-form" class="inline-form-row">
+                <input id="admin-totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required placeholder="6-digit code">
+                <button id="admin-btn-2fa-enable" class="btn-primary btn-sm" type="submit">Verify &amp; Enable</button>
+              </form>
+              <p id="admin-totp-setup-error" class="form-error" role="alert" hidden></p>
+            </div>
+            <form id="admin-totp-disable-form" class="security-box-inner" hidden>
+              <div class="field">
+                <label for="admin-totp-disable-code">Password or 6-digit code (optional)</label>
+                <input id="admin-totp-disable-code" type="text" autocomplete="off" placeholder="Password or 6-digit code">
+              </div>
+              <p id="admin-totp-disable-error" class="form-error" role="alert" hidden></p>
+              <div>
+                <button id="admin-btn-2fa-disable" class="btn-danger btn-sm" type="submit">Disable 2FA</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <footer class="dash-footer">
         <span id="last-updated">Not synced yet</span>
         <span>Zako / Admin Control</span>
@@ -351,6 +572,7 @@
             <select id="u-role">
               <option value="user">user</option>
               <option value="admin">admin</option>
+              <option value="super_admin">super_admin</option>
             </select>
           </div>
         </div>

@@ -27,6 +27,8 @@ body {
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; }
 .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
 .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1e2942; color: var(--accent); }
+.pill.pill-ok { background: #102a1f; color: var(--ok); }
+.pill.pill-muted { background: #1a2030; color: var(--muted); }
 .nav-links { display: flex; align-items: center; gap: 12px; }
 .nav-link { color: var(--muted); text-decoration: none; font-size: 14px; }
 .nav-link:hover { color: var(--text); }
@@ -63,6 +65,7 @@ input:focus { outline: none; border-color: var(--accent); }
   color: var(--text);
   background: #1b2233;
 }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn.primary { background: var(--accent); color: #08101f; border-color: var(--accent); font-weight: 600; }
 .btn.danger { background: transparent; color: var(--danger); border-color: #4f252a; }
 .btn.quiet { background: transparent; }
@@ -84,3 +87,18 @@ th { color: var(--muted); font-weight: 500; }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .err { color: var(--danger); font-size: 13px; }
 .toast { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; background: #1c2940; border: 1px solid var(--accent); font-size: 13px; }
+.security-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; align-items: start; }
+.totp-wrap { padding-top: 4px; }
+.totp-setup-box {
+  margin-top: 14px;
+  padding: 14px;
+  background: #0d1018;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.totp-qr-wrap { display: flex; justify-content: center; padding: 10px; background: #ffffff; border-radius: 8px; width: fit-content; }
+.totp-qr-wrap img { width: 168px; height: 168px; display: block; }
+.secret-inline { background: #141824; border: 1px solid var(--border); padding: 8px 10px; border-radius: 6px; font-size: 13px; word-break: break-all; color: var(--accent); }

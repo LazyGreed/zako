@@ -1006,3 +1006,164 @@ def test_gateway_user_accounts_first_login_password_change_self_keys_and_usage()
             gateway.server_close()
     finally:
         backend.stop()
+
+
+def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path) -> None:
+    from zako_serving.totp import compute_totp_code
+
+    ctrl = AccessController(tmp_path / "gw_features.db", bootstrap_admin_key="gw_adm_key")
+    router = ClusterRouter([])
+    gateway = create_gateway_server(
+        host="127.0.0.1",
+        port=0,
+        router=router,
+        access_controller=ctrl,
+    )
+    gw_port = gateway.server_address[1]
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+    try:
+        # 1. Create a user, promote via /admin/api/super-admin/link using bootstrap admin
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/users",
+            headers={"Authorization": "Bearer gw_adm_key"},
+            body={"username": "boss", "password": "boss-password-123", "role": "user"},
+        )
+        assert st == 201
+        boss_id = json.loads(raw)["id"]
+
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/super-admin/link",
+            headers={"Authorization": "Bearer gw_adm_key"},
+            body={"user_id": boss_id},
+        )
+        assert st == 200
+        assert json.loads(raw)["linked_user"]["role"] == "super_admin"
+
+        # 2. Regular admin (original 'admin' user) cannot add another admin -> 403
+        st, hdrs, _ = _http_req(
+            gw_port,
+            "POST",
+            "/auth/login",
+            body={"username": "admin", "password": "zako666"},
+        )
+        assert st == 200
+        reg_admin_cookie = hdrs["set-cookie"].split(";")[0]
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/users",
+            headers={"Cookie": reg_admin_cookie},
+            body={"username": "ops1", "role": "admin"},
+        )
+        assert st == 403
+        assert json.loads(raw)["error"]["code"] == "super_admin_required"
+
+        # 3. Change admin password via /admin/api/password
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/password",
+            headers={"Cookie": reg_admin_cookie},
+            body={"current_password": "zako666", "new_password": "brand-new-admin-pw"},
+        )
+        assert st == 200
+        assert json.loads(raw)["must_change_password"] is False
+
+        # 4. Boss logs in, sets up 2FA, enables 2FA, verifies login requires TOTP
+        st, hdrs, raw = _http_req(
+            gw_port,
+            "POST",
+            "/auth/login",
+            body={"username": "boss", "password": "boss-password-123"},
+        )
+        assert st == 200
+        boss_cookie = hdrs["set-cookie"].split(";")[0]
+
+        st, _, raw = _http_req(gw_port, "POST", "/api/me/2fa/setup", headers={"Cookie": boss_cookie})
+        assert st == 200
+        secret = json.loads(raw)["secret"]
+
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/api/me/2fa/enable",
+            headers={"Cookie": boss_cookie},
+            body={"code": compute_totp_code(secret)},
+        )
+        assert st == 200
+        assert json.loads(raw)["totp_enabled"] is True
+
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/auth/login",
+            body={"username": "boss", "password": "boss-password-123"},
+        )
+        assert st == 401
+        assert json.loads(raw)["error"]["code"] == "totp_required"
+
+        st, hdrs, _ = _http_req(
+            gw_port,
+            "POST",
+            "/auth/login",
+            body={"username": "boss", "password": "boss-password-123", "totp_code": compute_totp_code(secret)},
+        )
+        assert st == 200
+        boss_cookie = hdrs["set-cookie"].split(";")[0]
+
+        # 5. Super admin creates another admin via session cookie
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/users",
+            headers={"Cookie": boss_cookie},
+            body={"username": "ops2", "role": "admin"},
+        )
+        assert st == 201
+        assert json.loads(raw)["role"] == "admin"
+
+        # 6. Per-model config CRUD + keep_hot + LiteLLM /model/* endpoints + calculator
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/model/new",
+            headers={"Cookie": boss_cookie},
+            body={
+                "model_id": "qwen4-35b-a3b",
+                "weights_gib": 20.5,
+                "max_ctx": 65536,
+                "max_slots": 2,
+                "keep_hot": True,
+                "idle_timeout_sec": 0,
+                "host_vram_gib": 128.0,
+            },
+        )
+        assert st == 201
+        created_cfg = json.loads(raw)
+        assert created_cfg["keep_hot"] is True
+        assert created_cfg["resources"]["residency_mode"] == "hot_pinned"
+
+        st, _, raw = _http_req(gw_port, "GET", "/model/info", headers={"Cookie": boss_cookie})
+        assert st == 200
+        info = json.loads(raw)
+        assert any((m.get("model_name") == "qwen4-35b-a3b" or m.get("model_id") == "qwen4-35b-a3b") for m in info["models"])
+
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/models/calculate",
+            headers={"Cookie": boss_cookie},
+            body={"weights_gib": 16.0, "max_ctx": 32768, "keep_hot": False, "idle_timeout_sec": 180},
+        )
+        assert st == 200
+        calc = json.loads(raw)["resources"]
+        assert calc["keep_hot"] is False
+        assert calc["residency_mode"] == "on_demand"
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        ctrl.close()

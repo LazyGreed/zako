@@ -37,6 +37,12 @@
           <span>Password</span>
           <input id="login-pw" type="password" autocomplete="current-password" required placeholder="••••••••">
         </label>
+        <div id="login-totp-wrap" class="totp-wrap" hidden>
+          <label class="field">
+            <span>2FA Authenticator Code</span>
+            <input id="login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code (e.g. 123456)">
+          </label>
+        </div>
         <div id="login-error" class="err" hidden></div>
         <button id="login-submit" class="btn primary" type="submit">Sign in</button>
       </form>
@@ -145,15 +151,59 @@
         </div>
       </div>
 
-      <!-- Change Password -->
-      <div class="card narrow">
-        <h2>Change Password</h2>
-        <form id="change-pw-form" class="stack">
-          <label class="field"><span>Current password</span><input id="cpw-current" type="password" required></label>
-          <label class="field"><span>New password</span><input id="cpw-new" type="password" minlength="6" required></label>
-          <div id="cpw-error" class="err" hidden></div>
-          <button class="btn quiet" type="submit">Change password</button>
-        </form>
+      <!-- Security Cards Row: 2FA + Change Password -->
+      <div class="security-grid">
+        <!-- Two-Factor Authentication (TOTP) -->
+        <div id="card-2fa" class="card">
+          <div class="head-row">
+            <h2>Two-Factor Authentication (TOTP)</h2>
+            <span id="totp-status-badge" class="pill pill-muted">Disabled</span>
+          </div>
+          <p class="muted">Protect your account with a 6-digit authenticator app code on sign in.</p>
+          <div id="totp-actions-disabled">
+            <button id="btn-2fa-setup" class="btn primary" type="button">Setup 2FA (QR Code)</button>
+          </div>
+
+          <div id="totp-setup-box" class="totp-setup-box" hidden>
+            <div class="totp-qr-wrap">
+              <img id="totp-qr-img" alt="2FA QR Code">
+            </div>
+            <div class="stack">
+              <div class="muted">Scan the QR code with your authenticator app, or enter this secret key manually:</div>
+              <code id="totp-secret-text" class="secret-inline"></code>
+              <form id="totp-enable-form" class="inline-form">
+                <input id="totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required placeholder="6-digit code">
+                <button id="btn-2fa-enable" class="btn primary" type="submit">Verify &amp; Enable</button>
+              </form>
+              <div id="totp-setup-error" class="err" hidden></div>
+            </div>
+          </div>
+
+          <form id="totp-disable-form" class="stack" hidden>
+            <p class="muted">Two-factor authentication is active on your account.</p>
+            <label class="field">
+              <span>Current password or 6-digit code (optional)</span>
+              <input id="totp-disable-code" type="text" autocomplete="off" placeholder="Password or 6-digit code">
+            </label>
+            <div id="totp-disable-error" class="err" hidden></div>
+            <div>
+              <button id="btn-2fa-disable" class="btn danger" type="submit">Disable 2FA</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Change Password -->
+        <div id="card-change-pw" class="card">
+          <h2>Change Password</h2>
+          <form id="change-pw-form" class="stack">
+            <label class="field"><span>Current password</span><input id="cpw-current" type="password" autocomplete="current-password" required></label>
+            <label class="field"><span>New password</span><input id="cpw-new" type="password" autocomplete="new-password" minlength="6" required></label>
+            <div id="cpw-error" class="err" hidden></div>
+            <div>
+              <button class="btn quiet" type="submit">Change password</button>
+            </div>
+          </form>
+        </div>
       </div>
     </section>
   </main>

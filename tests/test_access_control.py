@@ -726,3 +726,120 @@ def test_engine_subprocess_env_cuda_jit_disabled_or_tmpfs(
     if shm_writable:
         assert env_override["CUDA_CACHE_PATH"] == "/dev/shm/zako-cuda-cache"
 
+
+
+# ----------------------------------------------------------------------
+# TOTP 2FA, Super Admin RBAC, Admin Password Change & Model Configs
+# ----------------------------------------------------------------------
+
+
+def test_totp_generation_verify_and_qr_svg() -> None:
+    from zako_serving.totp import (
+        build_otpauth_uri,
+        generate_totp_secret,
+        generate_qr_svg_data_uri,
+        compute_totp_code,
+        verify_totp_code,
+    )
+
+    secret = generate_totp_secret()
+    assert len(secret) >= 16
+    uri = build_otpauth_uri(secret, account_name="alice@local", issuer="Zako")
+    assert uri.startswith("otpauth://totp/")
+    assert f"secret={secret}" in uri
+
+    ts = 1700000000
+    code = compute_totp_code(secret, for_time=ts)
+    assert len(code) == 6 and code.isdigit()
+    assert verify_totp_code(secret, code, for_time=ts) is True
+    assert verify_totp_code(secret, code, for_time=ts + 30) is True
+    assert verify_totp_code(secret, "000000" if code != "000000" else "999999", for_time=ts) is False
+
+    data_uri = generate_qr_svg_data_uri(uri)
+    assert data_uri.startswith("data:image/svg+xml;base64,")
+
+
+def test_model_resource_calculator_and_keep_hot_defaults() -> None:
+    from zako_serving.model_configs import calculate_model_resources
+
+    cold = calculate_model_resources({
+        "model_name": "qwen4-35b-a3b",
+        "weights_gib": 20.5,
+        "max_ctx": 65536,
+        "max_slots": 2,
+        "num_layers": 40,
+        "num_kv_heads": 2,
+        "head_dim": 256,
+        "kv_mode": "int8",
+        "host_vram_gib": 128.0,
+    })
+    assert cold["keep_hot"] is False
+    assert cold["residency_mode"] == "on_demand"
+    assert cold["weights_gib"] > 18.0
+    assert cold["kv_total_gib"] > 0.0
+    assert cold["total_memory_gib"] > cold["weights_gib"]
+    assert cold["fits_host"] is True
+    assert 0.0 < cold["utilization_pct"] < 100.0
+
+    hot = calculate_model_resources({
+        "model_name": "qwen4-35b-a3b",
+        "weights_gib": 20.5,
+        "keep_hot": True,
+        "idle_timeout_sec": 0,
+        "host_vram_gib": 16.0,
+    })
+    assert hot["keep_hot"] is True
+    assert hot["residency_mode"] == "hot_pinned"
+    assert hot["fits_host"] is False
+
+
+def test_super_admin_linking_rbac_password_and_2fa(tmp_path: Path) -> None:
+    from zako_serving.access_control import AccessController, ForbiddenError, UnauthorizedError
+    from zako_serving.totp import compute_totp_code
+
+    ctrl = AccessController(tmp_path / "rbac.db", bootstrap_admin_key="adm_test_key")
+    try:
+        # Default bootstrap admin starts as 'admin'
+        admin_ctx = ctrl.authenticate("adm_test_key")
+        assert admin_ctx.role == "admin"
+
+        # Create a regular user and link admin -> promote to super_admin
+        alice = ctrl.create_user("alice", role="user", password="alice-password-123")
+        linked = ctrl.link_admin_to_account(alice["id"], actor_role=admin_ctx.role)
+        assert linked["linked_user"]["role"] == "super_admin"
+        assert linked["linked_super_admin_id"] == alice["id"]
+
+        # Regular admin cannot create/promote another admin/super_admin once super_admin exists
+        with pytest.raises(ForbiddenError):
+            ctrl.create_user("bob", role="admin", actor_role="admin")
+
+        # Super admin CAN create admin & super_admin users
+        bob = ctrl.create_user("bob", role="admin", actor_role="super_admin")
+        assert bob["role"] == "admin"
+        carol = ctrl.create_user("carol", role="super_admin", actor_role="super_admin")
+        assert carol["role"] == "super_admin"
+
+        # Admin password change
+        ctrl.change_admin_password(admin_ctx.user_id, "zako666", "new-admin-pass-999")
+        sess = ctrl.login("admin", "new-admin-pass-999")
+        assert sess["user"]["username"] == "admin"
+
+        # TOTP 2FA setup -> enable -> login requires totp_code -> disable
+        setup = ctrl.setup_totp(alice["id"])
+        assert setup["secret"]
+        assert setup["qr_svg_data_uri"].startswith("data:image/svg+xml;base64,")
+        code = compute_totp_code(setup["secret"])
+        enabled = ctrl.enable_totp(alice["id"], code)
+        assert enabled["totp_enabled"] is True
+
+        with pytest.raises(UnauthorizedError) as exc_info:
+            ctrl.login("alice", "alice-password-123")
+        assert exc_info.value.error_code == "totp_required"
+
+        sess2 = ctrl.login("alice", "alice-password-123", totp_code=compute_totp_code(setup["secret"]))
+        assert sess2["user"]["id"] == alice["id"]
+
+        disabled = ctrl.disable_totp(alice["id"], code=compute_totp_code(setup["secret"]))
+        assert disabled["totp_enabled"] is False
+    finally:
+        ctrl.close()

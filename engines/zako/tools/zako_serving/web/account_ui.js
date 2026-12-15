@@ -36,12 +36,33 @@
     $("role-pill").hidden = name === "login";
   }
 
+  function render2faStatus(enabled) {
+    const badge = $("totp-status-badge");
+    const disabledActions = $("totp-actions-disabled");
+    const setupBox = $("totp-setup-box");
+    const disableForm = $("totp-disable-form");
+
+    if (enabled) {
+      badge.textContent = "Enabled";
+      badge.className = "pill pill-ok";
+      disabledActions.hidden = true;
+      setupBox.hidden = true;
+      disableForm.hidden = false;
+    } else {
+      badge.textContent = "Disabled";
+      badge.className = "pill pill-muted";
+      disabledActions.hidden = false;
+      disableForm.hidden = true;
+    }
+  }
+
   function renderPortal(data) {
     const u = data.user || {};
     const q = data.quotas || {};
     const live = data.live || {};
+    const role = String(u.role || "user").toLowerCase();
     $("role-pill").textContent = u.role || "user";
-    $("admin-link").hidden = u.role !== "admin";
+    $("admin-link").hidden = role !== "admin" && role !== "super_admin";
     $("portal-welcome").textContent = u.username || "Account";
     $("portal-sub").textContent = u.email ? `${u.email} · ${u.role}` : `${u.role}`;
 
@@ -51,6 +72,8 @@
     $("kpi-errs").textContent = fmt(u.total_errors);
     $("kpi-avglat").textContent = `${Number(u.avg_latency_ms || 0).toFixed(1)} ms`;
     $("kpi-maxlat").textContent = `${Number(u.max_latency_ms || 0).toFixed(1)} ms`;
+
+    render2faStatus(Boolean(u.totp_enabled || u.two_factor_enabled || data.totp_enabled));
 
     const qRow = $("quotas-row");
     qRow.innerHTML = "";
@@ -144,14 +167,21 @@
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("login-error").hidden = true;
+    const payload = {
+      identifier: $("login-id").value.trim(),
+      password: $("login-pw").value,
+    };
+    const totpVal = $("login-totp").value.trim();
+    if (totpVal) {
+      payload.totp_code = totpVal;
+    }
     try {
       const res = await api("/auth/login", {
         method: "POST",
-        body: JSON.stringify({
-          identifier: $("login-id").value.trim(),
-          password: $("login-pw").value,
-        }),
+        body: JSON.stringify(payload),
       });
+      $("login-totp").value = "";
+      $("login-totp-wrap").hidden = true;
       if (res.must_change_password) {
         $("fpw-current").value = $("login-pw").value;
         setView("force-pw");
@@ -159,6 +189,13 @@
         await loadMe();
       }
     } catch (err) {
+      if (err.code === "totp_required") {
+        $("login-totp-wrap").hidden = false;
+        $("login-error").textContent = err.message || "Enter your 6-digit 2FA code to continue.";
+        $("login-error").hidden = false;
+        $("login-totp").focus();
+        return;
+      }
       $("login-error").textContent = err.message;
       $("login-error").hidden = false;
     }
@@ -234,9 +271,85 @@
     }
   });
 
+  $("btn-2fa-setup").addEventListener("click", async () => {
+    $("totp-setup-error").hidden = true;
+    const btn = $("btn-2fa-setup");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/me/2fa/setup", { method: "POST", body: JSON.stringify({}) });
+      $("totp-qr-img").src = res.qr_data_url || res.qr_code || res.qr_url || "";
+      $("totp-secret-text").textContent = res.secret || res.totp_secret || "";
+      $("totp-verify-code").value = "";
+      $("totp-setup-box").hidden = false;
+      $("totp-verify-code").focus();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("totp-enable-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("totp-setup-error").hidden = true;
+    const code = $("totp-verify-code").value.trim();
+    if (!code) return;
+    const btn = $("btn-2fa-enable");
+    btn.disabled = true;
+    try {
+      await api("/api/me/2fa/enable", {
+        method: "POST",
+        body: JSON.stringify({ code, totp_code: code }),
+      });
+      $("totp-setup-box").hidden = true;
+      $("totp-verify-code").value = "";
+      showToast("Two-factor authentication enabled");
+      await loadMe();
+    } catch (err) {
+      $("totp-setup-error").textContent = err.message;
+      $("totp-setup-error").hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("totp-disable-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("totp-disable-error").hidden = true;
+    const val = $("totp-disable-code").value.trim();
+    const payload = {};
+    if (val) {
+      if (/^[0-9]{6}$/.test(val)) {
+        payload.code = val;
+        payload.totp_code = val;
+      } else {
+        payload.password = val;
+      }
+    }
+    const btn = $("btn-2fa-disable");
+    btn.disabled = true;
+    try {
+      await api("/api/me/2fa/disable", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      $("totp-disable-code").value = "";
+      showToast("Two-factor authentication disabled");
+      await loadMe();
+    } catch (err) {
+      $("totp-disable-error").textContent = err.message;
+      $("totp-disable-error").hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $("btn-logout").addEventListener("click", async () => {
     await api("/auth/logout", { method: "POST" }).catch(() => {});
     $("new-key-banner").hidden = true;
+    $("totp-setup-box").hidden = true;
+    $("login-totp").value = "";
+    $("login-totp-wrap").hidden = true;
     setView("login");
   });
 

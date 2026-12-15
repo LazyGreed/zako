@@ -7,8 +7,12 @@
 
   const state = {
     adminKey: "",
+    authenticated: false,
+    authMode: "key",
+    currentUser: null,
     summary: null,
     cluster: null,
+    models: [],
     autoRefresh: true,
     refreshTimer: null,
     refreshInFlight: false,
@@ -16,6 +20,7 @@
     editingUserId: null,
     confirmAction: null,
     lastUpdatedAt: null,
+    calcTimer: null,
   };
 
   // --- Safe storage helpers ---
@@ -229,9 +234,10 @@
 
   // --- API client ---
   class ApiError extends Error {
-    constructor(status, message) {
+    constructor(status, message, code) {
       super(message);
       this.status = status;
+      this.code = code || null;
     }
   }
 
@@ -251,6 +257,7 @@
     try {
       resp = await fetch(path, {
         method,
+        credentials: "same-origin",
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
@@ -279,7 +286,7 @@
       const msg =
         (payload && (payload.error?.message || payload.detail || payload.message || payload.error)) ||
         `Request failed (${resp.status})`;
-      throw new ApiError(resp.status, typeof msg === "string" ? msg : JSON.stringify(msg));
+      throw new ApiError(resp.status, typeof msg === "string" ? msg : JSON.stringify(msg), payload && payload.error && payload.error.code);
     }
 
     return payload;
@@ -313,16 +320,28 @@
   }
 
   function signOut(reason) {
+    const wasSession = state.authMode === "session";
     state.adminKey = "";
+    state.authenticated = false;
+    state.authMode = "key";
+    state.currentUser = null;
     state.summary = null;
     state.cluster = null;
+    state.models = [];
     state.settingsDirty = false;
     writeStorage("sessionStorage", SESSION_KEY, null);
+    if (wasSession) {
+      apiRequest("POST", "/auth/logout", {}).catch(() => {});
+    }
     hideKeyRevealBanner();
     const clusterPanel = document.getElementById("panel-cluster");
     if (clusterPanel) clusterPanel.hidden = true;
     const input = document.getElementById("admin-key-input");
     if (input) input.value = "";
+    const totpWrap = document.getElementById("admin-login-totp-wrap");
+    const totpInput = document.getElementById("admin-login-totp");
+    if (totpWrap) totpWrap.hidden = true;
+    if (totpInput) totpInput.value = "";
     showAuthGate(reason || "");
   }
 
@@ -343,6 +362,39 @@
     }
   }
 
+  async function fetchModels(keyOverride, silent) {
+    try {
+      const data = await apiRequest("GET", "/admin/api/models", undefined, keyOverride);
+      if (Array.isArray(data)) {
+        state.models = data;
+      } else if (data && Array.isArray(data.models)) {
+        state.models = data.models;
+      } else {
+        state.models = [];
+      }
+      return true;
+    } catch (err) {
+      if (err.status === 404) {
+        state.models = [];
+        return false;
+      }
+      if (!silent && err.status !== 401 && err.status !== 403) {
+        showToast("Models refresh failed: " + err.message, "error");
+      }
+      return false;
+    }
+  }
+
+  async function loadAdminMe(keyOverride) {
+    try {
+      const me = await apiRequest("GET", "/api/me", undefined, keyOverride);
+      state.currentUser = (me && me.user) ? me.user : me;
+    } catch {
+      state.currentUser = null;
+    }
+    renderAdminSecurityStatus();
+  }
+
   async function verifyAndEnter(candidateKey) {
     const submitBtn = document.getElementById("auth-submit");
     const errEl = document.getElementById("auth-error");
@@ -353,11 +405,17 @@
     try {
       const data = await apiRequest("GET", "/admin/api/summary", undefined, candidateKey);
       state.adminKey = candidateKey;
+      state.authenticated = true;
+      state.authMode = "key";
       writeStorage("sessionStorage", SESSION_KEY, candidateKey);
       state.settingsDirty = false;
       state.summary = data;
       state.lastUpdatedAt = new Date();
-      await fetchCluster(candidateKey, true);
+      await Promise.all([
+        fetchCluster(candidateKey, true),
+        fetchModels(candidateKey, true),
+        loadAdminMe(candidateKey),
+      ]);
       renderAll();
       showDashboard();
     } catch (err) {
@@ -372,6 +430,39 @@
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Verify & enter";
+    }
+  }
+
+  async function verifySessionAndEnter(silent) {
+    try {
+      const data = await apiRequest("GET", "/admin/api/summary", undefined, "");
+      state.adminKey = "";
+      state.authenticated = true;
+      state.authMode = "session";
+      state.settingsDirty = false;
+      state.summary = data;
+      state.lastUpdatedAt = new Date();
+      await Promise.all([
+        fetchCluster("", true),
+        fetchModels("", true),
+        loadAdminMe(""),
+      ]);
+      renderAll();
+      showDashboard();
+      return true;
+    } catch (err) {
+      if (!silent) {
+        const errEl = document.getElementById("admin-login-error");
+        let msg = err.message || "Authentication failed.";
+        if (err.status === 403) {
+          msg = "403 Forbidden — this account does not have admin privileges.";
+        }
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.hidden = false;
+        }
+      }
+      return false;
     }
   }
 
@@ -390,7 +481,7 @@
     if (btn) btn.setAttribute("aria-pressed", String(state.autoRefresh));
     if (lbl) lbl.textContent = state.autoRefresh ? "Auto 5s" : "Auto off";
 
-    if (state.autoRefresh && state.adminKey) {
+    if (state.autoRefresh && state.authenticated) {
       state.refreshTimer = window.setInterval(() => {
         if (!document.hidden) {
           refreshSummary(true);
@@ -400,7 +491,7 @@
   }
 
   async function refreshSummary(silent) {
-    if (!state.adminKey || state.refreshInFlight) return;
+    if (!state.authenticated || state.refreshInFlight) return;
     state.refreshInFlight = true;
     const refreshBtn = document.getElementById("refresh-btn");
     if (refreshBtn && !silent) refreshBtn.disabled = true;
@@ -409,6 +500,7 @@
       const [data] = await Promise.all([
         apiRequest("GET", "/admin/api/summary"),
         fetchCluster(undefined, true),
+        fetchModels(undefined, true),
       ]);
       state.summary = data;
       state.lastUpdatedAt = new Date();
@@ -439,6 +531,8 @@
     renderKeyUserSelectors();
     renderKeysTable();
     renderClusterPanel();
+    renderModelsTable();
+    renderAdminSecurityStatus();
     renderFooterTimestamp();
   }
 
@@ -564,11 +658,17 @@
           : null,
       ]);
 
+      const roleBadgeClass =
+        role === "super_admin"
+          ? "badge-super-admin"
+          : role === "admin"
+            ? "badge-admin"
+            : "badge-user";
       const roleCell = el(
         "td",
         null,
         el("span", {
-          className: "badge " + (role === "admin" ? "badge-admin" : "badge-user"),
+          className: "badge " + roleBadgeClass,
           textContent: role,
         })
       );
@@ -613,6 +713,14 @@
             textContent: "+ Key",
             onClick: () => jumpToCreateKeyForUser(uid),
           }),
+          isSuperAdminActor() && role !== "super_admin"
+            ? el("button", {
+                type: "button",
+                className: "btn-outline btn-xs",
+                textContent: "Promote & Link Super Admin",
+                onClick: () => confirmPromoteSuperAdmin(u),
+              })
+            : null,
           el("button", {
             type: "button",
             className: "btn-danger-ghost btn-xs",
@@ -1541,6 +1649,322 @@
     }
   }
 
+  function isSuperAdminActor() {
+    const actorRole =
+      (state.currentUser && state.currentUser.role) ||
+      (state.summary && state.summary.actor_role) ||
+      (state.summary && state.summary.current_user && state.summary.current_user.role) ||
+      "";
+    return String(actorRole).toLowerCase() === "super_admin";
+  }
+
+  function confirmPromoteSuperAdmin(user) {
+    const uid = normalizeUserId(user);
+    const uname = user.username || String(uid);
+    openConfirmModal({
+      title: "Promote & Link Super Admin?",
+      body: "Promote " + uname + " to super_admin and link them to super-admin privileges?",
+      confirmLabel: "Promote & Link",
+      onConfirm: async () => {
+        await apiRequest("POST", "/admin/api/super-admin/link", {
+          user_id: uid,
+          username: user.username,
+        });
+        showToast("Promoted & linked " + uname + " as super_admin.", "ok");
+        await refreshSummary(true);
+      },
+    });
+  }
+
+  // --- Model Config & Resource Calculator ---
+  function kvBytesForMode(mode) {
+    const m = String(mode || "fp8").toLowerCase();
+    if (m === "bf16" || m === "fp16") return 2;
+    if (m === "int4") return 0.5;
+    return 1; // fp8, int8
+  }
+
+  function readModelFormPayload() {
+    return {
+      model_id: document.getElementById("mc-model-id").value.trim(),
+      display_name: document.getElementById("mc-display-name").value.trim(),
+      track: document.getElementById("mc-track").value.trim() || "text",
+      quant: document.getElementById("mc-quant").value.trim() || "Q4_K_M",
+      kv_mode: document.getElementById("mc-kv-mode").value,
+      max_ctx: Number(document.getElementById("mc-max-ctx").value || 0),
+      max_tokens: Number(document.getElementById("mc-max-tokens").value || 0),
+      max_slots: Number(document.getElementById("mc-max-slots").value || 1),
+      weights_gib: Number(document.getElementById("mc-weights-gib").value || 0),
+      num_layers: Number(document.getElementById("mc-num-layers").value || 0),
+      num_kv_heads: Number(document.getElementById("mc-num-kv-heads").value || 0),
+      head_dim: Number(document.getElementById("mc-head-dim").value || 0),
+      dflash_gib: Number(document.getElementById("mc-dflash-gib").value || 0),
+      host_vram_gib: Number(document.getElementById("mc-host-vram-gib").value || 0),
+      rpm_limit: Number(document.getElementById("mc-rpm-limit").value || 0),
+      tpm_limit: Number(document.getElementById("mc-tpm-limit").value || 0),
+      idle_timeout_s: Number(document.getElementById("m-idle-timeout").value || 300),
+      keep_hot: document.getElementById("m-keep-hot").checked,
+      enabled: document.getElementById("mc-enabled").checked,
+    };
+  }
+
+  function applyCalcPreview(calc, payload) {
+    const weights = Number(calc.weights_gib ?? payload.weights_gib ?? 0);
+    const kvSlot = Number(calc.kv_per_slot_gib ?? calc.kv_slot_gib ?? 0);
+    const totalKv = Number(calc.total_kv_gib ?? 0);
+    const overhead = Number(calc.overhead_gib ?? 0);
+    const totalEst = Number(calc.total_est_gib ?? calc.total_vram_gib ?? (weights + totalKv + overhead));
+    const hostVram = Number(payload.host_vram_gib || 0);
+    const utilPct = calc.utilization_pct !== undefined
+      ? Number(calc.utilization_pct)
+      : (hostVram > 0 ? (totalEst / hostVram) * 100 : 0);
+
+    document.getElementById("calc-weights-gib").textContent = weights.toFixed(2);
+    document.getElementById("calc-kv-slot-gib").textContent = kvSlot.toFixed(2);
+    document.getElementById("calc-total-kv-gib").textContent = totalKv.toFixed(2);
+    document.getElementById("calc-overhead-gib").textContent = overhead.toFixed(2);
+    document.getElementById("calc-total-est-gib").textContent = totalEst.toFixed(2);
+
+    const resBadge = document.getElementById("calc-residency-badge");
+    if (resBadge) {
+      resBadge.textContent = payload.keep_hot ? "Hot" : "On-demand";
+      resBadge.className = "badge " + (payload.keep_hot ? "badge-hot" : "badge-ondemand");
+    }
+
+    const fitEl = document.getElementById("calc-host-fit");
+    const barEl = document.getElementById("calc-fit-bar");
+    if (hostVram > 0) {
+      const fitLabel = utilPct > 100 ? "Exceeds" : utilPct > 85 ? "Tight" : "Fits";
+      const fitKind = utilPct > 100 ? "danger" : utilPct > 85 ? "warn" : "ok";
+      fitEl.textContent = fitLabel + " (" + utilPct.toFixed(1) + "%)";
+      barEl.style.width = Math.min(100, Math.max(0, utilPct)).toFixed(1) + "%";
+      barEl.dataset.fit = fitKind;
+    } else {
+      fitEl.textContent = "—";
+      barEl.style.width = "0%";
+      delete barEl.dataset.fit;
+    }
+  }
+
+  function recalculateModelResources() {
+    const p = readModelFormPayload();
+    const bytes = kvBytesForMode(p.kv_mode);
+    const kvPerSlotGib =
+      (2 * Math.max(0, p.num_layers) * Math.max(0, p.num_kv_heads) * Math.max(0, p.head_dim) * Math.max(0, p.max_ctx) * bytes) /
+      1073741824;
+    const totalKvGib = kvPerSlotGib * Math.max(1, p.max_slots);
+    const overheadGib = Math.max(0, p.dflash_gib) + Math.max(0.5, 0.05 * (Math.max(0, p.weights_gib) + totalKvGib));
+    const totalEstGib = Math.max(0, p.weights_gib) + totalKvGib + overheadGib;
+    applyCalcPreview(
+      {
+        weights_gib: p.weights_gib,
+        kv_per_slot_gib: kvPerSlotGib,
+        total_kv_gib: totalKvGib,
+        overhead_gib: overheadGib,
+        total_est_gib: totalEstGib,
+      },
+      p
+    );
+
+    if (state.calcTimer) window.clearTimeout(state.calcTimer);
+    if (state.authenticated) {
+      state.calcTimer = window.setTimeout(async () => {
+        try {
+          const res = await apiRequest("POST", "/admin/api/models/calculate", p);
+          if (res && typeof res === "object") {
+            applyCalcPreview(res, p);
+          }
+        } catch {
+          // Keep local JS estimate if backend calculator endpoint is unavailable
+        }
+      }, 180);
+    }
+  }
+
+  function populateModelForm(m) {
+    document.getElementById("mc-model-id").value = m.model_id || "";
+    document.getElementById("mc-display-name").value = m.display_name || "";
+    document.getElementById("mc-track").value = m.track || "text";
+    document.getElementById("mc-quant").value = m.quant || "Q4_K_M";
+    document.getElementById("mc-kv-mode").value = m.kv_mode || "fp8";
+    document.getElementById("mc-max-ctx").value = m.max_ctx ?? 65536;
+    document.getElementById("mc-max-tokens").value = m.max_tokens ?? 8192;
+    document.getElementById("mc-max-slots").value = m.max_slots ?? 4;
+    document.getElementById("mc-weights-gib").value = m.weights_gib ?? 20;
+    document.getElementById("mc-num-layers").value = m.num_layers ?? 32;
+    document.getElementById("mc-num-kv-heads").value = m.num_kv_heads ?? 8;
+    document.getElementById("mc-head-dim").value = m.head_dim ?? 128;
+    document.getElementById("mc-dflash-gib").value = m.dflash_gib ?? 0;
+    document.getElementById("mc-host-vram-gib").value = m.host_vram_gib ?? 24;
+    document.getElementById("mc-rpm-limit").value = m.rpm_limit ?? 60;
+    document.getElementById("mc-tpm-limit").value = m.tpm_limit ?? 100000;
+    document.getElementById("m-idle-timeout").value = m.idle_timeout_s ?? 300;
+    document.getElementById("m-keep-hot").checked = Boolean(m.keep_hot);
+    document.getElementById("mc-enabled").checked = m.enabled !== undefined ? Boolean(m.enabled) : true;
+    recalculateModelResources();
+    const panel = document.getElementById("panel-models");
+    if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function resetModelForm() {
+    document.getElementById("model-config-form").reset();
+    document.getElementById("mc-kv-mode").value = "fp8";
+    document.getElementById("mc-max-ctx").value = 65536;
+    document.getElementById("mc-max-tokens").value = 8192;
+    document.getElementById("mc-max-slots").value = 4;
+    document.getElementById("mc-weights-gib").value = 20;
+    document.getElementById("mc-num-layers").value = 32;
+    document.getElementById("mc-num-kv-heads").value = 8;
+    document.getElementById("mc-head-dim").value = 128;
+    document.getElementById("mc-dflash-gib").value = 0;
+    document.getElementById("mc-host-vram-gib").value = 24;
+    document.getElementById("mc-rpm-limit").value = 60;
+    document.getElementById("mc-tpm-limit").value = 100000;
+    document.getElementById("m-idle-timeout").value = 300;
+    document.getElementById("m-keep-hot").checked = false;
+    document.getElementById("mc-enabled").checked = true;
+    recalculateModelResources();
+  }
+
+  function renderModelsTable() {
+    const tbody = document.getElementById("models-tbody");
+    const badge = document.getElementById("models-count-badge");
+    if (!tbody || !badge) return;
+    const models = Array.isArray(state.models) ? state.models : [];
+    badge.textContent = String(models.length);
+    clearNode(tbody);
+
+    if (models.length === 0) {
+      tbody.appendChild(
+        el("tr", null, el("td", { colspan: "9", className: "empty-cell", textContent: "No models configured." }))
+      );
+      return;
+    }
+
+    for (const m of models) {
+      const keepHot = Boolean(m.keep_hot);
+      const enabled = m.enabled !== undefined ? Boolean(m.enabled) : true;
+      const modelCell = el("td", null, [
+        el("div", { className: "user-cell-name" }, [
+          m.model_id || "—",
+          " ",
+          el("span", {
+            className: "badge " + (keepHot ? "badge-hot" : "badge-ondemand"),
+            textContent: keepHot ? "Hot" : "On-demand",
+          }),
+          !enabled
+            ? el("span", { className: "badge badge-revoked", textContent: "disabled" })
+            : null,
+        ]),
+        m.display_name ? el("div", { className: "user-cell-sub", textContent: m.display_name }) : null,
+      ]);
+
+      const kvBytes = kvBytesForMode(m.kv_mode);
+      const estKv =
+        m.est_kv_gib !== undefined
+          ? Number(m.est_kv_gib)
+          : ((2 * Number(m.num_layers || 0) * Number(m.num_kv_heads || 0) * Number(m.head_dim || 0) * Number(m.max_ctx || 0) * kvBytes) / 1073741824) * Number(m.max_slots || 1);
+      const weights = Number(m.weights_gib || 0);
+      const estTotal =
+        m.est_total_vram_gib !== undefined
+          ? Number(m.est_total_vram_gib)
+          : weights + estKv + Number(m.dflash_gib || 0) + Math.max(0.5, 0.05 * (weights + estKv));
+
+      const tr = el("tr", null, [
+        modelCell,
+        el("td", null, (m.track || "text") + " / " + (m.quant || "—")),
+        el("td", null, el("code", { textContent: m.kv_mode || "fp8" })),
+        el("td", { className: "num", textContent: fmtInt(m.max_ctx || 0) + " × " + fmtInt(m.max_slots || 1) }),
+        el("td", { className: "num", textContent: weights.toFixed(1) + " GiB" }),
+        el("td", { className: "num", textContent: estKv.toFixed(2) + " GiB" }),
+        el("td", { className: "num", textContent: estTotal.toFixed(2) + " GiB" }),
+        el("td", { className: "num", textContent: fmtInt(m.rpm_limit || 0) + " / " + fmtCompact(m.tpm_limit || 0) }),
+        el(
+          "td",
+          { className: "actions-col" },
+          el("div", { className: "row-actions" }, [
+            el("button", {
+              type: "button",
+              className: "btn-outline btn-xs",
+              textContent: "Edit",
+              onClick: () => populateModelForm(m),
+            }),
+            el("button", {
+              type: "button",
+              className: "btn-danger-ghost btn-xs",
+              textContent: "Delete",
+              onClick: () => confirmDeleteModel(m),
+            }),
+          ])
+        ),
+      ]);
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function handleSaveModelConfig(e) {
+    e.preventDefault();
+    const payload = readModelFormPayload();
+    if (!payload.model_id) {
+      showToast("Model ID is required.", "error");
+      return;
+    }
+    const btn = document.getElementById("mc-save-btn");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    try {
+      await apiRequest("POST", "/admin/api/models", payload);
+      showToast("Saved model " + payload.model_id + ".", "ok");
+      await fetchModels(undefined, true);
+      renderModelsTable();
+    } catch (err) {
+      showToast("Failed to save model: " + err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Save model config";
+    }
+  }
+
+  function confirmDeleteModel(m) {
+    const mid = m.model_id || "";
+    openConfirmModal({
+      title: "Delete model " + mid + "?",
+      body: "Remove this per-model configuration from the gateway?",
+      confirmLabel: "Delete model",
+      onConfirm: async () => {
+        await apiRequest("DELETE", "/admin/api/models/" + encodeURIComponent(mid));
+        showToast("Deleted model " + mid + ".", "ok");
+        await fetchModels(undefined, true);
+        renderModelsTable();
+      },
+    });
+  }
+
+  // --- Admin Security (Password + 2FA) ---
+  function renderAdminSecurityStatus() {
+    const badge = document.getElementById("admin-2fa-status");
+    const disabledActions = document.getElementById("admin-2fa-disabled-actions");
+    const setupBox = document.getElementById("admin-totp-setup-box");
+    const disableForm = document.getElementById("admin-totp-disable-form");
+    if (!badge || !disabledActions || !setupBox || !disableForm) return;
+
+    const enabled = Boolean(
+      state.currentUser && (state.currentUser.totp_enabled || state.currentUser.two_factor_enabled)
+    );
+    if (enabled) {
+      badge.textContent = "2FA Enabled";
+      badge.className = "badge badge-hot";
+      disabledActions.hidden = true;
+      setupBox.hidden = true;
+      disableForm.hidden = false;
+    } else {
+      badge.textContent = "2FA Disabled";
+      badge.className = "badge badge-user";
+      disabledActions.hidden = false;
+      disableForm.hidden = true;
+    }
+  }
+
   // --- Boot & Event Wiring ---
   function init() {
     updateThemeButtons();
@@ -1646,12 +2070,172 @@
       }
     });
 
-    // Resume session if key already in sessionStorage
+    // Auth gate tabs (API Key vs Username & Password)
+    const tabKey = document.getElementById("auth-tab-key");
+    const tabLogin = document.getElementById("auth-tab-login");
+    const keyForm = document.getElementById("auth-form");
+    const loginForm = document.getElementById("auth-login-form");
+    function switchAuthTab(mode) {
+      const isKey = mode === "key";
+      tabKey.classList.toggle("active", isKey);
+      tabKey.setAttribute("aria-selected", String(isKey));
+      tabLogin.classList.toggle("active", !isKey);
+      tabLogin.setAttribute("aria-selected", String(!isKey));
+      keyForm.hidden = !isKey;
+      loginForm.hidden = isKey;
+    }
+    if (tabKey && tabLogin) {
+      tabKey.addEventListener("click", () => switchAuthTab("key"));
+      tabLogin.addEventListener("click", () => switchAuthTab("login"));
+    }
+
+    if (loginForm) {
+      loginForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("admin-login-error");
+        const submitBtn = document.getElementById("admin-login-submit");
+        errEl.hidden = true;
+        const identifier = document.getElementById("admin-login-id").value.trim();
+        const password = document.getElementById("admin-login-pw").value;
+        const totpCode = document.getElementById("admin-login-totp").value.trim();
+        const payload = { identifier, password };
+        if (totpCode) payload.totp_code = totpCode;
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Signing in…";
+        try {
+          await apiRequest("POST", "/auth/login", payload, "");
+          document.getElementById("admin-login-totp").value = "";
+          document.getElementById("admin-login-totp-wrap").hidden = true;
+          await verifySessionAndEnter(false);
+        } catch (err) {
+          if (err.code === "totp_required") {
+            document.getElementById("admin-login-totp-wrap").hidden = false;
+            errEl.textContent = err.message || "Enter your 6-digit 2FA code.";
+            errEl.hidden = false;
+            document.getElementById("admin-login-totp").focus();
+          } else {
+            errEl.textContent = err.message || "Sign in failed.";
+            errEl.hidden = false;
+          }
+        } finally {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Sign in";
+        }
+      });
+    }
+
+    // Models panel & live resource calculator
+    const modelForm = document.getElementById("model-config-form");
+    if (modelForm) {
+      modelForm.addEventListener("input", recalculateModelResources);
+      modelForm.addEventListener("change", recalculateModelResources);
+      modelForm.addEventListener("submit", handleSaveModelConfig);
+      recalculateModelResources();
+    }
+    const mcResetBtn = document.getElementById("mc-reset-btn");
+    if (mcResetBtn) mcResetBtn.addEventListener("click", resetModelForm);
+
+    // Admin security: password & 2FA
+    const adminPwForm = document.getElementById("admin-pw-form");
+    if (adminPwForm) {
+      adminPwForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("admin-pw-error");
+        errEl.hidden = true;
+        try {
+          await apiRequest("POST", "/admin/api/password", {
+            current_password: document.getElementById("admin-pw-current").value,
+            new_password: document.getElementById("admin-pw-new").value,
+          });
+          document.getElementById("admin-pw-current").value = "";
+          document.getElementById("admin-pw-new").value = "";
+          showToast("Admin password updated.", "ok");
+        } catch (err) {
+          errEl.textContent = err.message || "Failed to update password.";
+          errEl.hidden = false;
+        }
+      });
+    }
+
+    const admin2faSetupBtn = document.getElementById("admin-btn-2fa-setup");
+    if (admin2faSetupBtn) {
+      admin2faSetupBtn.addEventListener("click", async () => {
+        const errEl = document.getElementById("admin-totp-setup-error");
+        errEl.hidden = true;
+        admin2faSetupBtn.disabled = true;
+        try {
+          const res = await apiRequest("POST", "/api/me/2fa/setup", {});
+          document.getElementById("admin-totp-qr-img").src = res.qr_data_url || res.qr_code || res.qr_url || "";
+          document.getElementById("admin-totp-secret-text").textContent = res.secret || res.totp_secret || "";
+          document.getElementById("admin-totp-verify-code").value = "";
+          document.getElementById("admin-totp-setup-box").hidden = false;
+          document.getElementById("admin-totp-verify-code").focus();
+        } catch (err) {
+          showToast("2FA setup failed: " + err.message, "error");
+        } finally {
+          admin2faSetupBtn.disabled = false;
+        }
+      });
+    }
+
+    const admin2faEnableForm = document.getElementById("admin-totp-enable-form");
+    if (admin2faEnableForm) {
+      admin2faEnableForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("admin-totp-setup-error");
+        errEl.hidden = true;
+        const code = document.getElementById("admin-totp-verify-code").value.trim();
+        if (!code) return;
+        try {
+          await apiRequest("POST", "/api/me/2fa/enable", { code, totp_code: code });
+          document.getElementById("admin-totp-setup-box").hidden = true;
+          document.getElementById("admin-totp-verify-code").value = "";
+          showToast("Admin 2FA enabled.", "ok");
+          await loadAdminMe();
+        } catch (err) {
+          errEl.textContent = err.message || "Invalid 2FA code.";
+          errEl.hidden = false;
+        }
+      });
+    }
+
+    const admin2faDisableForm = document.getElementById("admin-totp-disable-form");
+    if (admin2faDisableForm) {
+      admin2faDisableForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("admin-totp-disable-error");
+        errEl.hidden = true;
+        const val = document.getElementById("admin-totp-disable-code").value.trim();
+        const payload = {};
+        if (val) {
+          if (/^[0-9]{6}$/.test(val)) {
+            payload.code = val;
+            payload.totp_code = val;
+          } else {
+            payload.password = val;
+          }
+        }
+        try {
+          await apiRequest("POST", "/api/me/2fa/disable", payload);
+          document.getElementById("admin-totp-disable-code").value = "";
+          showToast("Admin 2FA disabled.", "ok");
+          await loadAdminMe();
+        } catch (err) {
+          errEl.textContent = err.message || "Failed to disable 2FA.";
+          errEl.hidden = false;
+        }
+      });
+    }
+
+    // Resume session if key already in sessionStorage, else check session cookie
     const savedKey = readStorage("sessionStorage", SESSION_KEY);
     if (savedKey) {
       verifyAndEnter(savedKey);
     } else {
-      showAuthGate("");
+      verifySessionAndEnter(true).then((ok) => {
+        if (!ok) showAuthGate("");
+      });
     }
   }
 

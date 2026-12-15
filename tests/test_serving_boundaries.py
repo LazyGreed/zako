@@ -9,14 +9,16 @@ from zako_serving import configuration, conversation, http_adapter, native, serv
 def test_serving_dependency_direction():
     package = Path(conversation.__file__).parent
     allowed = {
-        "access_control": set(),
+        "totp": set(),
+        "model_configs": set(),
+        "access_control": {"totp", "model_configs"},
         "configuration": set(),
         "conversation": set(),
         "telemetry": set(),
         "native": {"telemetry"},
         "service": {"conversation", "native", "telemetry"},
         "http_adapter": {"access_control", "conversation", "service", "telemetry"},
-        "gateway": {"access_control", "configuration"},
+        "gateway": {"access_control", "configuration", "model_configs"},
     }
     for name, dependencies in allowed.items():
         tree = ast.parse((package / f"{name}.py").read_text())

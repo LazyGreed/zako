@@ -15,6 +15,18 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
+from zako_serving.model_configs import (
+    DEFAULT_MODEL_PRESETS,
+    KV_BYTES_PER_ELEM,
+    calculate_model_resources,
+)
+from zako_serving.totp import (
+    build_otpauth_uri,
+    generate_qr_svg_data_uri,
+    generate_totp_secret,
+    verify_totp_code,
+)
+
 __all__ = [
     "DEFAULT_USER_PASSWORD",
     "SESSION_COOKIE_NAME",
@@ -39,7 +51,8 @@ LOGIN_RATE_LIMIT_MAX = 10
 LOGIN_RATE_LIMIT_WINDOW_S = 300.0
 _SESSION_SECRET_KEY = "_session_secret"
 
-_VALID_ROLES = frozenset({"admin", "user"})
+_VALID_ROLES = frozenset({"super_admin", "admin", "user"})
+_ADMIN_ROLES = frozenset({"super_admin", "admin"})
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV = frozenset({"0", "false", "no", "off"})
 
@@ -497,6 +510,31 @@ class AccessController:
             CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
             CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash ON api_keys(key_hash);
             CREATE INDEX IF NOT EXISTS idx_usage_by_model_user_id ON usage_by_model(user_id);
+
+            CREATE TABLE IF NOT EXISTS model_configs (
+                model_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                track TEXT NOT NULL DEFAULT 'auto',
+                quant TEXT NOT NULL DEFAULT 'q4_k_xl',
+                tier TEXT NOT NULL DEFAULT 'auto',
+                max_ctx INTEGER NOT NULL DEFAULT 32768,
+                max_tokens INTEGER NOT NULL DEFAULT 32768,
+                max_slots INTEGER NOT NULL DEFAULT 1,
+                kv_mode TEXT NOT NULL DEFAULT 'int8',
+                weights_gib REAL NOT NULL DEFAULT 18.0,
+                num_layers INTEGER NOT NULL DEFAULT 40,
+                num_kv_heads INTEGER NOT NULL DEFAULT 4,
+                head_dim INTEGER NOT NULL DEFAULT 256,
+                dflash_gib REAL NOT NULL DEFAULT 0.45,
+                runtime_overhead_gib REAL NOT NULL DEFAULT 1.2,
+                rpm_limit INTEGER,
+                tpm_limit INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                keep_hot INTEGER NOT NULL DEFAULT 0,
+                idle_timeout_sec INTEGER NOT NULL DEFAULT 300,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL
+            );
             """
         )
 
@@ -509,12 +547,16 @@ class AccessController:
             ("total_errors", "INTEGER NOT NULL DEFAULT 0"),
             ("total_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
             ("max_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
+            ("totp_secret", "TEXT"),
+            ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("totp_pending_secret", "TEXT"),
         ):
             if col_name not in user_cols:
                 self._conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL"
         )
+
 
         key_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(api_keys)").fetchall()}
         for col_name, col_def in (
@@ -548,6 +590,60 @@ class AccessController:
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                 (key, json.dumps(value)),
             )
+
+        # Seed default model configs only if the table is empty.
+        mc_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(model_configs)").fetchall()}
+        for col_name, col_def in (
+            ("keep_hot", "INTEGER NOT NULL DEFAULT 0"),
+            ("idle_timeout_sec", "INTEGER NOT NULL DEFAULT 300"),
+        ):
+            if col_name not in mc_cols:
+                self._conn.execute(f"ALTER TABLE model_configs ADD COLUMN {col_name} {col_def}")
+
+        mc_count = int(self._conn.execute("SELECT COUNT(*) FROM model_configs").fetchone()[0])
+        if mc_count == 0:
+            now_ts = time.time()
+            presets_iter = (
+                DEFAULT_MODEL_PRESETS.values()
+                if isinstance(DEFAULT_MODEL_PRESETS, Mapping)
+                else DEFAULT_MODEL_PRESETS
+            )
+            for preset in presets_iter:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO model_configs (
+                        model_id, display_name, track, quant, tier,
+                        max_ctx, max_tokens, max_slots, kv_mode,
+                        weights_gib, num_layers, num_kv_heads, head_dim,
+                        dflash_gib, runtime_overhead_gib, rpm_limit, tpm_limit,
+                        enabled, keep_hot, idle_timeout_sec, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        preset["model_id"],
+                        preset.get("display_name", preset["model_id"]),
+                        preset.get("track", "auto"),
+                        preset.get("quant", "q4_k_xl"),
+                        preset.get("tier", "auto"),
+                        int(preset.get("max_ctx", 32768)),
+                        int(preset.get("max_tokens", 32768)),
+                        int(preset.get("max_slots", 1)),
+                        preset.get("kv_mode", "int8"),
+                        float(preset.get("weights_gib", 18.0)),
+                        int(preset.get("num_layers", 40)),
+                        int(preset.get("num_kv_heads", 4)),
+                        int(preset.get("head_dim", 256)),
+                        float(preset.get("dflash_gib", 0.45)),
+                        float(preset.get("runtime_overhead_gib", 1.2)),
+                        preset.get("rpm_limit"),
+                        preset.get("tpm_limit"),
+                        1 if preset.get("enabled", True) else 0,
+                        1 if preset.get("keep_hot", False) else 0,
+                        int(preset.get("idle_timeout_sec", 300)),
+                        str(preset.get("notes", "")),
+                        float(preset.get("updated_at", now_ts)),
+                    ),
+                )
         self._conn.commit()
 
     def _apply_init_auth_override(self, require_auth: bool | None) -> None:
@@ -573,7 +669,12 @@ class AccessController:
     def _bootstrap_admin(self, bootstrap_admin_key: str | None) -> None:
         admin_pw = (os.environ.get("ZAKO_ADMIN_PASSWORD") or "").strip() or DEFAULT_USER_PASSWORD
         row = self._conn.execute(
-            "SELECT id, password_hash FROM users WHERE role = 'admin' LIMIT 1"
+            """
+            SELECT id, password_hash FROM users
+            WHERE role IN ('super_admin', 'admin')
+            ORDER BY CASE WHEN role = 'super_admin' THEN 0 ELSE 1 END
+            LIMIT 1
+            """
         ).fetchone()
         if row is not None:
             if not row["password_hash"]:
@@ -745,6 +846,7 @@ class AccessController:
         token: str | None,
         *,
         require_admin: bool = False,
+        require_super_admin: bool = False,
         allow_password_change_pending: bool = False,
     ) -> AuthContext:
         if not token or not isinstance(token, str) or not token.strip():
@@ -792,7 +894,10 @@ class AccessController:
             if not bool(row["user_enabled"]):
                 raise ForbiddenError("User account is disabled")
 
-            if require_admin and row["role"] != "admin":
+            if require_super_admin and row["role"] != "super_admin":
+                raise ForbiddenError("Super admin role required", error_code="super_admin_required")
+
+            if require_admin and row["role"] not in _ADMIN_ROLES:
                 raise ForbiddenError("Admin role required")
 
             if bool(row["must_change_password"]) and not allow_password_change_pending:
@@ -810,6 +915,7 @@ class AccessController:
         token: str | None,
         *,
         require_admin: bool = False,
+        require_super_admin: bool = False,
         allow_password_change_pending: bool = False,
     ) -> AuthContext:
         if not token:
@@ -842,7 +948,9 @@ class AccessController:
                 raise UnauthorizedError("Session user not found")
             if not bool(row["user_enabled"]):
                 raise ForbiddenError("User account is disabled")
-            if require_admin and row["role"] != "admin":
+            if require_super_admin and row["role"] != "super_admin":
+                raise ForbiddenError("Super admin role required", error_code="super_admin_required")
+            if require_admin and row["role"] not in _ADMIN_ROLES:
                 raise ForbiddenError("Admin role required")
             if bool(row["must_change_password"]) and not allow_password_change_pending:
                 raise ForbiddenError(
@@ -858,6 +966,7 @@ class AccessController:
         headers: Mapping[str, str],
         *,
         require_admin: bool = False,
+        require_super_admin: bool = False,
         allow_password_change_pending: bool = False,
     ) -> AuthContext:
         bearer = self.extract_bearer_token(headers)
@@ -865,6 +974,7 @@ class AccessController:
             return self.authenticate(
                 bearer,
                 require_admin=require_admin,
+                require_super_admin=require_super_admin,
                 allow_password_change_pending=allow_password_change_pending,
             )
         cookie_tok = self.extract_session_cookie(headers)
@@ -872,9 +982,19 @@ class AccessController:
             return self.authenticate_session(
                 cookie_tok,
                 require_admin=require_admin,
+                require_super_admin=require_super_admin,
                 allow_password_change_pending=allow_password_change_pending,
             )
         raise UnauthorizedError("Authentication required")
+
+    @staticmethod
+    def require_super_admin(
+        actor: str | AuthContext | None,
+        message: str = "Super admin role required",
+    ) -> None:
+        role = actor.role if isinstance(actor, AuthContext) else actor
+        if role is not None and role != "super_admin":
+            raise ForbiddenError(message, error_code="super_admin_required")
 
     def login(
         self,
@@ -882,6 +1002,7 @@ class AccessController:
         password: str,
         *,
         client_ip: str = "",
+        totp_code: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(identifier, str) or not identifier.strip():
             raise AccessControlError(
@@ -914,7 +1035,8 @@ class AccessController:
 
             row = self._conn.execute(
                 """
-                SELECT id, username, email, password_hash, must_change_password, role, enabled
+                SELECT id, username, email, password_hash, must_change_password,
+                       role, enabled, totp_secret, totp_enabled
                 FROM users
                 WHERE username = ? OR LOWER(email) = LOWER(?)
                 LIMIT 1
@@ -928,6 +1050,21 @@ class AccessController:
 
             if not bool(row["enabled"]):
                 raise ForbiddenError("User account is disabled")
+
+            if bool(row["totp_enabled"]):
+                if not totp_code or not str(totp_code).strip():
+                    raise UnauthorizedError(
+                        "TOTP 2FA code required",
+                        error_code="totp_required",
+                    )
+                if not row["totp_secret"] or not verify_totp_code(
+                    row["totp_secret"], str(totp_code).strip()
+                ):
+                    dq.append(now_mono)
+                    raise UnauthorizedError(
+                        "Invalid TOTP 2FA code",
+                        error_code="invalid_totp",
+                    )
 
             dq.clear()
             session_token = _sign_session_token(
@@ -989,6 +1126,143 @@ class AccessController:
             self._conn.execute(
                 "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
                 (_hash_password(new_password), user_id),
+            )
+            self._conn.commit()
+            user_dict = self._fetch_user_dict(user_id)
+            assert user_dict is not None
+            return user_dict
+
+    def change_admin_password(
+        self,
+        user_id: str,
+        current_password: str,
+        new_password: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, role FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            if row["role"] not in _ADMIN_ROLES:
+                raise ForbiddenError(
+                    "Admin or super_admin role required",
+                    error_code="admin_required",
+                )
+            return self.change_password(user_id, current_password, new_password)
+
+    def setup_totp(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, username, email, totp_enabled FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            secret = generate_totp_secret()
+            self._conn.execute(
+                "UPDATE users SET totp_pending_secret = ? WHERE id = ?",
+                (secret, user_id),
+            )
+            self._conn.commit()
+            account_name = row["email"] or row["username"]
+            uri = build_otpauth_uri(secret, account_name)
+            qr_uri = generate_qr_svg_data_uri(uri)
+            return {
+                "secret": secret,
+                "otpauth_uri": uri,
+                "qr_svg_data_uri": qr_uri,
+                "totp_enabled": bool(row["totp_enabled"]),
+            }
+
+    def enable_totp(self, user_id: str, code: str) -> dict[str, Any]:
+        if not isinstance(code, str) or not code.strip():
+            raise AccessControlError(
+                "TOTP verification code is required",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, totp_pending_secret FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            pending = row["totp_pending_secret"]
+            if not pending:
+                raise AccessControlError(
+                    "No pending TOTP setup found; call setup_totp first",
+                    http_status=400,
+                    error_code="totp_not_setup",
+                )
+            if not verify_totp_code(pending, code.strip()):
+                raise UnauthorizedError(
+                    "Invalid TOTP verification code",
+                    error_code="invalid_totp",
+                )
+            self._conn.execute(
+                "UPDATE users SET totp_secret = totp_pending_secret, totp_pending_secret = NULL, totp_enabled = 1 WHERE id = ?",
+                (user_id,),
+            )
+            self._conn.commit()
+            user_dict = self._fetch_user_dict(user_id)
+            assert user_dict is not None
+            return user_dict
+
+    def disable_totp(
+        self,
+        user_id: str,
+        *,
+        code: str | None = None,
+        password: str | None = None,
+        by_admin: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, password_hash, totp_secret, totp_enabled FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            if not by_admin:
+                if code is not None:
+                    if not row["totp_secret"] or not verify_totp_code(
+                        row["totp_secret"], str(code).strip()
+                    ):
+                        raise UnauthorizedError(
+                            "Invalid TOTP verification code",
+                            error_code="invalid_totp",
+                        )
+                elif password is not None:
+                    if not _verify_password(password, row["password_hash"]):
+                        raise UnauthorizedError("Current password is incorrect")
+                else:
+                    raise AccessControlError(
+                        "Either TOTP code or password is required to disable 2FA",
+                        http_status=400,
+                        error_code="invalid_request",
+                    )
+            self._conn.execute(
+                "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0 WHERE id = ?",
+                (user_id,),
             )
             self._conn.commit()
             user_dict = self._fetch_user_dict(user_id)
@@ -1450,6 +1724,7 @@ class AccessController:
             "role": row["role"],
             "enabled": bool(row["enabled"]),
             "must_change_password": bool(row["must_change_password"]),
+            "totp_enabled": bool(row["totp_enabled"]),
             "max_ctx": row["max_ctx"],
             "max_tokens": row["max_tokens"],
             "max_rpm": row["max_rpm"],
@@ -1471,7 +1746,7 @@ class AccessController:
     def _fetch_user_dict(self, user_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             """
-            SELECT id, username, email, must_change_password, role, enabled,
+            SELECT id, username, email, must_change_password, totp_enabled, role, enabled,
                    max_ctx, max_tokens, max_rpm, max_concurrent, allowed_models,
                    total_requests, total_prompt_tokens, total_completion_tokens,
                    total_errors, total_latency_ms, max_latency_ms,
@@ -1489,7 +1764,7 @@ class AccessController:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, username, email, must_change_password, role, enabled,
+                SELECT id, username, email, must_change_password, totp_enabled, role, enabled,
                        max_ctx, max_tokens, max_rpm, max_concurrent, allowed_models,
                        total_requests, total_prompt_tokens, total_completion_tokens,
                        total_errors, total_latency_ms, max_latency_ms,
@@ -1514,6 +1789,7 @@ class AccessController:
         email: str | None = None,
         password: str | None = None,
         must_change_password: bool | None = None,
+        actor_role: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(username, str) or not username.strip():
             raise AccessControlError(
@@ -1525,9 +1801,14 @@ class AccessController:
         clean_email = _validate_email(email)
         if role not in _VALID_ROLES:
             raise AccessControlError(
-                f"Invalid role '{role}'; expected 'admin' or 'user'",
+                f"Invalid role '{role}'; expected 'super_admin', 'admin', or 'user'",
                 http_status=400,
                 error_code="invalid_request",
+            )
+        if role in _ADMIN_ROLES and actor_role is not None and actor_role != "super_admin":
+            raise ForbiddenError(
+                "Only super_admin can create admin or super_admin users",
+                error_code="super_admin_required",
             )
         clean_enabled = _validate_bool("enabled", enabled)
         clean_models = _validate_allowed_models(allowed_models)
@@ -1622,11 +1903,23 @@ class AccessController:
 
     def _count_enabled_admins(self) -> int:
         row = self._conn.execute(
-            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1"
+            "SELECT COUNT(*) FROM users WHERE role IN ('super_admin', 'admin') AND enabled = 1"
         ).fetchone()
         return int(row[0])
 
-    def update_user(self, user_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    def _count_enabled_super_admins(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM users WHERE role = 'super_admin' AND enabled = 1"
+        ).fetchone()
+        return int(row[0])
+
+    def update_user(
+        self,
+        user_id: str,
+        patch: dict[str, Any],
+        *,
+        actor_role: str | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(patch, dict):
             raise AccessControlError(
                 "User patch must be a JSON object",
@@ -1657,7 +1950,7 @@ class AccessController:
             raw_r = patch["role"]
             if raw_r not in _VALID_ROLES:
                 raise AccessControlError(
-                    f"Invalid role '{raw_r}'; expected 'admin' or 'user'",
+                    f"Invalid role '{raw_r}'; expected 'super_admin', 'admin', or 'user'",
                     http_status=400,
                     error_code="invalid_request",
                 )
@@ -1687,10 +1980,25 @@ class AccessController:
                     error_code="not_found",
                 )
 
-            was_enabled_admin = existing["role"] == "admin" and bool(existing["enabled"])
+            if actor_role is not None and actor_role != "super_admin" and (
+                existing["role"] in _ADMIN_ROLES or patch.get("role") in _ADMIN_ROLES
+            ):
+                raise ForbiddenError(
+                    "Only super_admin can modify admin or super_admin users",
+                    error_code="super_admin_required",
+                )
+
+            was_enabled_super_admin = existing["role"] == "super_admin" and bool(existing["enabled"])
+            was_enabled_admin = existing["role"] in _ADMIN_ROLES and bool(existing["enabled"])
             new_role = updates.get("role", existing["role"])
             new_enabled = bool(updates.get("enabled", existing["enabled"]))
-            if was_enabled_admin and (new_role != "admin" or not new_enabled):
+            if was_enabled_super_admin and (new_role != "super_admin" or not new_enabled):
+                if self._count_enabled_super_admins() <= 1:
+                    raise ForbiddenError(
+                        "Cannot demote or disable the last enabled super_admin user",
+                        error_code="last_super_admin_protected",
+                    )
+            if was_enabled_admin and (new_role not in _ADMIN_ROLES or not new_enabled):
                 if self._count_enabled_admins() <= 1:
                     raise ForbiddenError(
                         "Cannot demote or disable the last enabled admin user",
@@ -1721,7 +2029,7 @@ class AccessController:
             assert user_dict is not None
             return user_dict
 
-    def delete_user(self, user_id: str) -> bool:
+    def delete_user(self, user_id: str, *, actor_role: str | None = None) -> bool:
         with self._lock:
             existing = self._conn.execute(
                 "SELECT id, role, enabled FROM users WHERE id = ?",
@@ -1729,7 +2037,18 @@ class AccessController:
             ).fetchone()
             if existing is None:
                 return False
-            if existing["role"] == "admin" and bool(existing["enabled"]):
+            if actor_role is not None and actor_role != "super_admin" and existing["role"] in _ADMIN_ROLES:
+                raise ForbiddenError(
+                    "Only super_admin can delete admin or super_admin users",
+                    error_code="super_admin_required",
+                )
+            if existing["role"] == "super_admin" and bool(existing["enabled"]):
+                if self._count_enabled_super_admins() <= 1:
+                    raise ForbiddenError(
+                        "Cannot delete the last enabled super_admin user",
+                        error_code="last_super_admin_protected",
+                    )
+            if existing["role"] in _ADMIN_ROLES and bool(existing["enabled"]):
                 if self._count_enabled_admins() <= 1:
                     raise ForbiddenError(
                         "Cannot delete the last enabled admin user",
@@ -1747,6 +2066,57 @@ class AccessController:
             for mk in [k for k in self._model_usage_ram if k[0] == user_id]:
                 self._model_usage_ram.pop(mk, None)
             return True
+
+    def link_admin_to_account(
+        self,
+        target_user_id: str,
+        *,
+        actor_role: str | None = None,
+        transfer_bootstrap_key: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if actor_role is not None and actor_role != "super_admin":
+                if not (actor_role == "admin" and self._count_enabled_super_admins() == 0):
+                    raise ForbiddenError(
+                        "Only super_admin can link admin account",
+                        error_code="super_admin_required",
+                    )
+            target = self._conn.execute(
+                "SELECT id, role, enabled FROM users WHERE id = ?",
+                (target_user_id,),
+            ).fetchone()
+            if target is None:
+                raise AccessControlError(
+                    f"User '{target_user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            if not bool(target["enabled"]):
+                raise ForbiddenError(
+                    "Cannot link super_admin to a disabled user",
+                    error_code="user_disabled",
+                )
+            if target["role"] != "super_admin":
+                self._conn.execute(
+                    "UPDATE users SET role = 'super_admin' WHERE id = ?",
+                    (target_user_id,),
+                )
+            if transfer_bootstrap_key:
+                admin_row = self._conn.execute(
+                    "SELECT id FROM users WHERE username = 'admin' LIMIT 1"
+                ).fetchone()
+                if admin_row is not None and admin_row["id"] != target_user_id:
+                    self._conn.execute(
+                        "UPDATE api_keys SET user_id = ? WHERE user_id = ? AND name = 'bootstrap-admin'",
+                        (target_user_id, admin_row["id"]),
+                    )
+            self._set_setting_value("linked_super_admin_id", target_user_id)
+            user_dict = self._fetch_user_dict(target_user_id)
+            assert user_dict is not None
+            return {
+                "linked_user": user_dict,
+                "linked_super_admin_id": target_user_id,
+            }
 
     def _serialize_key_row(self, row: sqlite3.Row) -> dict[str, Any]:
         key_id = row["id"]
@@ -2135,3 +2505,205 @@ class AccessController:
                 "keys": keys,
                 "usage_by_model": by_model,
             }
+
+    # ------------------------------------------------------------------
+    # Per-Model Configs
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _serialize_model_config_row(row: sqlite3.Row) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "model_id": row["model_id"],
+            "display_name": row["display_name"],
+            "track": row["track"],
+            "quant": row["quant"],
+            "tier": row["tier"],
+            "max_ctx": int(row["max_ctx"]),
+            "max_tokens": int(row["max_tokens"]),
+            "max_slots": int(row["max_slots"]),
+            "kv_mode": row["kv_mode"],
+            "weights_gib": float(row["weights_gib"]),
+            "num_layers": int(row["num_layers"]),
+            "num_kv_heads": int(row["num_kv_heads"]),
+            "head_dim": int(row["head_dim"]),
+            "dflash_gib": float(row["dflash_gib"]),
+            "runtime_overhead_gib": float(row["runtime_overhead_gib"]),
+            "rpm_limit": row["rpm_limit"],
+            "tpm_limit": row["tpm_limit"],
+            "enabled": bool(row["enabled"]),
+            "keep_hot": bool(row["keep_hot"]),
+            "idle_timeout_sec": int(row["idle_timeout_sec"]),
+            "notes": row["notes"],
+            "updated_at": float(row["updated_at"]),
+        }
+        cfg["resources"] = calculate_model_resources(cfg)
+        return cfg
+
+    def list_model_configs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM model_configs ORDER BY model_id ASC"
+            ).fetchall()
+            return [self._serialize_model_config_row(row) for row in rows]
+
+    def get_model_config(self, model_id: str) -> dict[str, Any] | None:
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM model_configs WHERE model_id = ?",
+                (model_id.strip(),),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._serialize_model_config_row(row)
+
+    def upsert_model_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise AccessControlError(
+                "Model config payload must be a JSON object",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        raw_id = payload.get("model_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise AccessControlError(
+                "Field 'model_id' must be a non-empty string",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        model_id = raw_id.strip()
+
+        with self._lock:
+            existing = self.get_model_config(model_id)
+            base: dict[str, Any] = existing if existing is not None else {
+                "model_id": model_id,
+                "display_name": model_id,
+                "track": "auto",
+                "quant": "q4_k_xl",
+                "tier": "auto",
+                "max_ctx": 32768,
+                "max_tokens": 32768,
+                "max_slots": 1,
+                "kv_mode": "int8",
+                "weights_gib": 18.0,
+                "num_layers": 40,
+                "num_kv_heads": 4,
+                "head_dim": 256,
+                "dflash_gib": 0.45,
+                "runtime_overhead_gib": 1.2,
+                "rpm_limit": None,
+                "tpm_limit": None,
+                "enabled": True,
+                "keep_hot": False,
+                "idle_timeout_sec": 300,
+                "notes": "",
+            }
+            merged = dict(base)
+            for key in (
+                "display_name",
+                "track",
+                "quant",
+                "tier",
+                "max_ctx",
+                "max_tokens",
+                "max_slots",
+                "kv_mode",
+                "weights_gib",
+                "num_layers",
+                "num_kv_heads",
+                "head_dim",
+                "dflash_gib",
+                "runtime_overhead_gib",
+                "rpm_limit",
+                "tpm_limit",
+                "enabled",
+                "keep_hot",
+                "idle_timeout_sec",
+                "notes",
+            ):
+                if key in payload:
+                    merged[key] = payload[key]
+
+            kv_mode = str(merged["kv_mode"]).strip()
+            if kv_mode not in KV_BYTES_PER_ELEM:
+                raise AccessControlError(
+                    f"Invalid kv_mode '{kv_mode}'; expected one of {sorted(KV_BYTES_PER_ELEM)}",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
+            merged["kv_mode"] = kv_mode
+            now = time.time()
+
+            self._conn.execute(
+                """
+                INSERT INTO model_configs (
+                    model_id, display_name, track, quant, tier,
+                    max_ctx, max_tokens, max_slots, kv_mode,
+                    weights_gib, num_layers, num_kv_heads, head_dim,
+                    dflash_gib, runtime_overhead_gib, rpm_limit, tpm_limit,
+                    enabled, keep_hot, idle_timeout_sec, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(model_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    track = excluded.track,
+                    quant = excluded.quant,
+                    tier = excluded.tier,
+                    max_ctx = excluded.max_ctx,
+                    max_tokens = excluded.max_tokens,
+                    max_slots = excluded.max_slots,
+                    kv_mode = excluded.kv_mode,
+                    weights_gib = excluded.weights_gib,
+                    num_layers = excluded.num_layers,
+                    num_kv_heads = excluded.num_kv_heads,
+                    head_dim = excluded.head_dim,
+                    dflash_gib = excluded.dflash_gib,
+                    runtime_overhead_gib = excluded.runtime_overhead_gib,
+                    rpm_limit = excluded.rpm_limit,
+                    tpm_limit = excluded.tpm_limit,
+                    enabled = excluded.enabled,
+                    keep_hot = excluded.keep_hot,
+                    idle_timeout_sec = excluded.idle_timeout_sec,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    model_id,
+                    str(merged["display_name"]).strip() or model_id,
+                    str(merged["track"]).strip() or "auto",
+                    str(merged["quant"]).strip() or "q4_k_xl",
+                    str(merged["tier"]).strip() or "auto",
+                    _validate_positive_int("max_ctx", int(merged["max_ctx"])),
+                    _validate_positive_int("max_tokens", int(merged["max_tokens"])),
+                    _validate_positive_int("max_slots", int(merged["max_slots"])),
+                    kv_mode,
+                    float(merged["weights_gib"]),
+                    _validate_positive_int("num_layers", int(merged["num_layers"])),
+                    _validate_positive_int("num_kv_heads", int(merged["num_kv_heads"])),
+                    _validate_positive_int("head_dim", int(merged["head_dim"])),
+                    float(merged["dflash_gib"]),
+                    float(merged["runtime_overhead_gib"]),
+                    None if merged["rpm_limit"] is None else _validate_positive_int("rpm_limit", int(merged["rpm_limit"])),
+                    None if merged["tpm_limit"] is None else _validate_positive_int("tpm_limit", int(merged["tpm_limit"])),
+                    1 if bool(merged["enabled"]) else 0,
+                    1 if bool(merged["keep_hot"]) else 0,
+                    max(0, int(merged["idle_timeout_sec"])),
+                    str(merged["notes"] or ""),
+                    now,
+                ),
+            )
+            self._conn.commit()
+            result = self.get_model_config(model_id)
+            assert result is not None
+            return result
+
+    def delete_model_config(self, model_id: str) -> bool:
+        if not isinstance(model_id, str) or not model_id.strip():
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM model_configs WHERE model_id = ?",
+                (model_id.strip(),),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
