@@ -43,6 +43,7 @@ __all__ = [
 ]
 
 DEFAULT_USER_PASSWORD = "zako666"
+DEFAULT_ADMIN_PASSWORD = "admin"
 SESSION_COOKIE_NAME = "zako_session"
 DEFAULT_SESSION_TTL_S = 86400 * 7
 DEFAULT_USAGE_FLUSH_INTERVAL_S: float = 60.0
@@ -667,7 +668,7 @@ class AccessController:
         self._conn.commit()
 
     def _bootstrap_admin(self, bootstrap_admin_key: str | None) -> None:
-        admin_pw = (os.environ.get("ZAKO_ADMIN_PASSWORD") or "").strip() or DEFAULT_USER_PASSWORD
+        admin_pw = (os.environ.get("ZAKO_ADMIN_PASSWORD") or "").strip() or DEFAULT_ADMIN_PASSWORD
         row = self._conn.execute(
             """
             SELECT id, password_hash FROM users
@@ -700,23 +701,22 @@ class AccessController:
             (user_id, _hash_password(admin_pw), now),
         )
 
-        raw_key = bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or _generate_raw_key("zako_adm_")
-        raw_key = raw_key.strip()
-        if not raw_key:
-            raw_key = _generate_raw_key("zako_adm_")
-
-        key_id = f"key_{secrets.token_hex(8)}"
-        self._conn.execute(
-            """
-            INSERT INTO api_keys (
-                id, user_id, name, key_hash, key_prefix, enabled,
-                created_at, expires_at, last_used_at, total_requests
-            ) VALUES (?, ?, 'bootstrap-admin', ?, ?, 1, ?, NULL, NULL, 0)
-            """,
-            (key_id, user_id, _hash_api_key(raw_key), _make_key_prefix(raw_key), now),
-        )
+        raw_key = (bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or "").strip()
+        if raw_key:
+            key_id = f"key_{secrets.token_hex(8)}"
+            self._conn.execute(
+                """
+                INSERT INTO api_keys (
+                    id, user_id, name, key_hash, key_prefix, enabled,
+                    created_at, expires_at, last_used_at, total_requests
+                ) VALUES (?, ?, 'bootstrap-admin', ?, ?, 1, ?, NULL, NULL, 0)
+                """,
+                (key_id, user_id, _hash_api_key(raw_key), _make_key_prefix(raw_key), now),
+            )
+            self.bootstrap_admin_key = raw_key
+        else:
+            self.bootstrap_admin_key = None
         self._conn.commit()
-        self.bootstrap_admin_key = raw_key
 
     def _load_settings(self) -> GlobalSettings:
         rows = self._conn.execute("SELECT key, value FROM settings").fetchall()

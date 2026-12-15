@@ -1048,7 +1048,7 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
             gw_port,
             "POST",
             "/auth/login",
-            body={"username": "admin", "password": "zako666"},
+            body={"username": "admin", "password": "admin"},
         )
         assert st == 200
         reg_admin_cookie = hdrs["set-cookie"].split(";")[0]
@@ -1068,7 +1068,7 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
             "POST",
             "/admin/api/password",
             headers={"Cookie": reg_admin_cookie},
-            body={"current_password": "zako666", "new_password": "brand-new-admin-pw"},
+            body={"current_password": "admin", "new_password": "brand-new-admin-pw"},
         )
         assert st == 200
         assert json.loads(raw)["must_change_password"] is False

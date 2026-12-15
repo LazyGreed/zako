@@ -48,9 +48,9 @@ def test_bootstrap_admin_and_reopen_persistence(tmp_path: Path) -> None:
     db_path = tmp_path / "secure_dir" / "access.db"
     ctrl = AccessController(db_path)
     try:
-        assert ctrl.bootstrap_admin_key is not None
-        assert ctrl.bootstrap_admin_key.startswith("zako_adm_")
-        assert len(ctrl.bootstrap_admin_key) == len("zako_adm_") + 32
+        # Default bootstrap creates admin/admin without minting an API key first
+        assert ctrl.bootstrap_admin_key is None
+        assert ctrl.list_keys() == []
         assert ctrl.is_auth_enabled() is False
 
         # Parent directory permissions 0o700
@@ -61,23 +61,26 @@ def test_bootstrap_admin_and_reopen_persistence(tmp_path: Path) -> None:
         journal = ctrl._conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert str(journal).lower() == "wal"
 
-        # Bootstrap key authenticates as admin
-        ctx = ctrl.authenticate(ctrl.bootstrap_admin_key, require_admin=True)
+        # Default admin/admin login authenticates as admin without needing an API key
+        sess = ctrl.login("admin", "admin")
+        assert sess["user"]["username"] == "admin"
+        assert sess["user"]["role"] == "admin"
+        ctx = ctrl.authenticate_session(sess["session_token"], require_admin=True)
         assert isinstance(ctx, AuthContext)
         assert ctx.username == "admin"
         assert ctx.role == "admin"
         assert ctx.allowed_models == ["*"]
-        raw_admin = ctrl.bootstrap_admin_key
     finally:
         ctrl.close()
 
-    # Re-opening existing DB does NOT re-bootstrap
+    # Re-opening existing DB does NOT re-bootstrap or mint a key
     ctrl2 = AccessController(db_path)
     try:
         assert ctrl2.bootstrap_admin_key is None
-        ctx2 = ctrl2.authenticate(raw_admin, require_admin=True)
-        assert ctx2.username == "admin"
-        assert ctx2.role == "admin"
+        assert ctrl2.list_keys() == []
+        sess2 = ctrl2.login("admin", "admin")
+        assert sess2["user"]["username"] == "admin"
+        assert sess2["user"]["role"] == "admin"
     finally:
         ctrl2.close()
 
@@ -462,8 +465,8 @@ def test_per_user_and_global_concurrency_and_usage_accounting(tmp_path: Path) ->
         assert summary_done["stats"]["total_completion_tokens"] == 200
         assert summary_done["stats"]["total_users"] == 3
         assert summary_done["stats"]["enabled_users"] == 3
-        assert summary_done["stats"]["total_keys"] == 3
-        assert summary_done["stats"]["active_keys"] == 3
+        assert summary_done["stats"]["total_keys"] == 2
+        assert summary_done["stats"]["active_keys"] == 2
     finally:
         ctrl.close()
 
@@ -820,7 +823,7 @@ def test_super_admin_linking_rbac_password_and_2fa(tmp_path: Path) -> None:
         assert carol["role"] == "super_admin"
 
         # Admin password change
-        ctrl.change_admin_password(admin_ctx.user_id, "zako666", "new-admin-pass-999")
+        ctrl.change_admin_password(admin_ctx.user_id, "admin", "new-admin-pass-999")
         sess = ctrl.login("admin", "new-admin-pass-999")
         assert sess["user"]["username"] == "admin"
 
