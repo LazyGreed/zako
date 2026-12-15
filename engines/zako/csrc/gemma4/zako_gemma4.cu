@@ -2,7 +2,11 @@
 #include "gemma4_kernels.cuh"
 #include "gemma4_assistant.cuh"
 #include "gemma4_prefix_cache.hpp"
+#include "gemma4_flash_decode.cuh"
+#include "gemma4_uva_spill.cuh"
 #include "../core/engine_contracts.hpp"
+#include "../include/gpu_grammar_mask.cuh"
+#include "../include/serve_protocol.hpp"
 
 #include <cublas_v2.h>
 #include <cublasLt.h>
@@ -13,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -20,6 +25,7 @@
 #include <unordered_set>
 #include <poll.h>
 #include <unistd.h>
+#include <deque>
 #include <vector>
 
 #define CUDA_CHECK(call)                                                                 \
@@ -70,6 +76,216 @@ static float read_scalar_tensor(const G4TensorView& tv, float fallback) {
         return __half2float(h);
     }
     return fallback;
+}
+
+// Fast zero-dependency HuggingFace tokenizer.json vocab loader for GPU JSON grammar masking.
+static void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+static bool parse_json_hex4(const std::string& s, size_t pos, uint32_t& out) {
+    if (pos + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        char c = s[pos + i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+static bool parse_json_string_at(const std::string& s, size_t& pos, std::string& out) {
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size()) {
+        char c = s[pos++];
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (pos >= s.size()) return false;
+            char e = s[pos++];
+            switch (e) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!parse_json_hex4(s, pos, cp)) return false;
+                    pos += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && pos + 6 <= s.size() &&
+                        s[pos] == '\\' && s[pos + 1] == 'u') {
+                        uint32_t lo = 0;
+                        if (parse_json_hex4(s, pos + 2, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            pos += 6;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        }
+                    }
+                    append_utf8_cp(out, cp);
+                    break;
+                }
+                default:
+                    out.push_back(e);
+                    break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+static std::string decode_gemma4_piece(const std::string& raw) {
+    // ByteFallback token: <0xHH>
+    if (raw.size() == 6 && raw[0] == '<' && raw[1] == '0' && raw[2] == 'x' && raw[5] == '>') {
+        auto hex_nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        int hi = hex_nibble(raw[3]);
+        int lo = hex_nibble(raw[4]);
+        if (hi >= 0 && lo >= 0) {
+            return std::string(1, static_cast<char>((hi << 4) | lo));
+        }
+    }
+    // Replace SentencePiece metaspace U+2581 (\xE2\x96\x81) with ASCII space ' '
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ) {
+        if (i + 2 < raw.size() &&
+            static_cast<unsigned char>(raw[i]) == 0xE2u &&
+            static_cast<unsigned char>(raw[i + 1]) == 0x96u &&
+            static_cast<unsigned char>(raw[i + 2]) == 0x81u) {
+            out.push_back(' ');
+            i += 3;
+        } else {
+            out.push_back(raw[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
+static bool load_hf_tokenizer_vocab(
+    const std::string& tok_json_path,
+    int vocab_size,
+    std::vector<std::string>& vocab_out)
+{
+    std::ifstream ifs(tok_json_path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (buf.empty()) return false;
+
+    vocab_out.assign(static_cast<size_t>(vocab_size), std::string{});
+    std::vector<uint8_t> is_special(static_cast<size_t>(vocab_size), 0u);
+
+    auto skip_ws = [&](size_t& p) {
+        while (p < buf.size() && (buf[p] == ' ' || buf[p] == '\t' || buf[p] == '\n' || buf[p] == '\r')) ++p;
+    };
+
+    // 1) Mark special tokens from "added_tokens" array so they are excluded from JSON string bodies
+    size_t at_pos = buf.find("\"added_tokens\"");
+    if (at_pos != std::string::npos) {
+        size_t p = buf.find('[', at_pos);
+        if (p != std::string::npos) {
+            ++p;
+            int depth = 1;
+            while (p < buf.size() && depth > 0) {
+                skip_ws(p);
+                if (p >= buf.size()) break;
+                if (buf[p] == ']') { --depth; ++p; break; }
+                if (buf[p] == '{') {
+                    int obj_end = 1;
+                    size_t obj_start = p++;
+                    while (p < buf.size() && obj_end > 0) {
+                        if (buf[p] == '"') {
+                            std::string tmp;
+                            if (!parse_json_string_at(buf, p, tmp)) break;
+                        } else {
+                            if (buf[p] == '{') ++obj_end;
+                            else if (buf[p] == '}') --obj_end;
+                            ++p;
+                        }
+                    }
+                    std::string obj = buf.substr(obj_start, p - obj_start);
+                    size_t id_k = obj.find("\"id\"");
+                    size_t sp_k = obj.find("\"special\"");
+                    if (id_k != std::string::npos && sp_k != std::string::npos) {
+                        size_t colon = obj.find(':', id_k);
+                        size_t sp_colon = obj.find(':', sp_k);
+                        if (colon != std::string::npos && sp_colon != std::string::npos) {
+                            long tid = std::strtol(obj.c_str() + colon + 1, nullptr, 10);
+                            std::string sp_tail = obj.substr(sp_colon + 1, 16);
+                            if (tid >= 0 && tid < vocab_size && sp_tail.find("true") != std::string::npos) {
+                                is_special[static_cast<size_t>(tid)] = 1u;
+                            }
+                        }
+                    }
+                } else {
+                    ++p;
+                }
+            }
+        }
+    }
+
+    // 2) Parse "model" -> "vocab" object: { "piece": id, ... }
+    size_t model_pos = buf.find("\"model\"");
+    size_t search_from = (model_pos != std::string::npos) ? model_pos : 0;
+    size_t vocab_key = buf.find("\"vocab\"", search_from);
+    if (vocab_key == std::string::npos) return false;
+    size_t p = buf.find('{', vocab_key);
+    if (p == std::string::npos) return false;
+    ++p;
+
+    int loaded = 0;
+    std::string piece;
+    while (p < buf.size()) {
+        skip_ws(p);
+        if (p >= buf.size() || buf[p] == '}') break;
+        if (buf[p] == ',') { ++p; continue; }
+        if (!parse_json_string_at(buf, p, piece)) break;
+        skip_ws(p);
+        if (p >= buf.size() || buf[p] != ':') break;
+        ++p;
+        skip_ws(p);
+        char* endp = nullptr;
+        long tid = std::strtol(buf.c_str() + p, &endp, 10);
+        if (!endp || endp == buf.c_str() + p) break;
+        p = static_cast<size_t>(endp - buf.c_str());
+        if (tid >= 0 && tid < vocab_size) {
+            if (!is_special[static_cast<size_t>(tid)] &&
+                !(piece.size() >= 9 && piece.compare(0, 7, "<unused") == 0 && piece.back() == '>')) {
+                vocab_out[static_cast<size_t>(tid)] = decode_gemma4_piece(piece);
+            }
+            ++loaded;
+        }
+    }
+    return loaded > 0;
 }
 
 struct DeviceLinearF8 {
@@ -184,6 +400,26 @@ public:
     size_t             total_gpu_bytes = 0;
     uint8_t*           d_weight_slab = nullptr;
 
+    // Wave 1: FlashDecoding Split-KV scratch (CUDA-graph safe)
+    FlashDecodeScratch flash_decode_scratch;
+    bool               use_flash_decode = true;
+
+    // Wave 1: UVA cold-expert spill allocator (active when full model > vram_cap_bytes)
+    Gemma4UvaAllocator uva_allocator;
+    bool               uva_spill_active = false;
+    size_t             vram_cap_bytes   = 0;
+
+    // Wave 1: GPU-side JSON grammar mask & 2-4 slot continuous batching
+    zako_grammar::GpuGrammarMaskBuffer     grammar_mask_buf;
+    zako_grammar::JsonGrammarMask          single_grammar;
+    std::vector<std::string>               vocab_pieces;
+    bool                                   vocab_loaded    = false;
+    std::string                            tokenizer_path;
+    int                                    max_batch_slots = 1;
+    std::vector<std::vector<LayerKVCache>> slot_kv_caches;
+    std::vector<Gemma4PrefixCache>         slot_prefix_caches;
+    cudaGraphExec_t                        slot_decode_graphs[4] = {};
+
     __nv_bfloat16* d_embed_tokens = nullptr;
     __nv_bfloat16* d_final_norm   = nullptr;
     std::vector<DeviceLayer>  layers;
@@ -254,9 +490,15 @@ public:
 
     ~Gemma4Engine() {
         if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
+        for (int s = 0; s < 4; ++s) {
+            if (slot_decode_graphs[s]) cudaGraphExecDestroy(slot_decode_graphs[s]);
+        }
         for (int b = 0; b < 9; ++b) {
             if (verify_graph_exec[b]) cudaGraphExecDestroy(verify_graph_exec[b]);
         }
+        flash_decode_scratch.destroy();
+        grammar_mask_buf.free_buffers();
+        uva_allocator.free_all();
         if (cublas) cublasDestroy(cublas);
         if (lt_nvfp4_op_desc) cublasLtMatmulDescDestroy(lt_nvfp4_op_desc);
         if (lt_fp8_op_desc) cublasLtMatmulDescDestroy(lt_fp8_op_desc);
@@ -291,44 +533,134 @@ public:
         void* d_ptr = nullptr;
         CUDA_CHECK(cudaMalloc(&d_ptr, tv.nbytes));
         CUDA_CHECK(cudaMemcpy(d_ptr, tv.data, tv.nbytes, cudaMemcpyHostToDevice));
+        if (model_file.fd() >= 0 && tv.nbytes > 0) {
+            ::posix_fadvise(model_file.fd(), static_cast<off_t>(tv.abs_offset),
+                            static_cast<off_t>(tv.nbytes), POSIX_FADV_DONTNEED);
+        }
+        total_gpu_bytes += tv.nbytes;
         gpu_allocs.push_back(d_ptr);
         return static_cast<T*>(d_ptr);
     }
 
-    void load_weight_slab_streaming() {
+    static bool is_moe_expert_tensor_name(const std::string& name) {
+        if (name.find(".exp.gate_packed") != std::string::npos ||
+            name.find(".exp.gate_scale")  != std::string::npos ||
+            name.find(".exp.up_packed")   != std::string::npos ||
+            name.find(".exp.up_scale")    != std::string::npos ||
+            name.find(".exp.down_packed") != std::string::npos ||
+            name.find(".exp.down_scale")  != std::string::npos) {
+            return true;
+        }
+        if (name.find(".experts.") != std::string::npos &&
+            (name.find("packed") != std::string::npos || name.find("scale") != std::string::npos) &&
+            name.find("global_scale") == std::string::npos &&
+            name.find("_wgs") == std::string::npos) {
+            return true;
+        }
+        return false;
+    }
+
+    void load_weight_slab_streaming(
+        size_t est_non_expert_weight_bytes,
+        size_t est_kv_bytes,
+        size_t est_scratch_bytes)
+    {
         const uint64_t payload_sz = model_file.payload_size();
         if (payload_sz == 0) return;
 
-        CUDA_CHECK(cudaMalloc(&d_weight_slab, payload_sz));
-        gpu_allocs.push_back(d_weight_slab);
+        vram_cap_bytes = Gemma4UvaSpillPlan::detect_vram_cap_bytes(0);
+        const size_t assistant_bytes = has_assistant ? assistant.total_vram_bytes() : 0;
+        const size_t full_vram_needed =
+            static_cast<size_t>(payload_sz) + est_kv_bytes + est_scratch_bytes + assistant_bytes;
 
-        constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL;
-        void* h_stage = nullptr;
-        CUDA_CHECK(cudaMallocHost(&h_stage, std::min<uint64_t>(kChunk, payload_sz)));
+        if (full_vram_needed <= vram_cap_bytes) {
+            // Fast full-VRAM slab path (e.g., DGX GB10 30 GiB cap) — zero overhead
+            uva_spill_active = false;
+            CUDA_CHECK(cudaMalloc(&d_weight_slab, payload_sz));
+            total_gpu_bytes += static_cast<size_t>(payload_sz);
+            gpu_allocs.push_back(d_weight_slab);
 
-        const int fd = model_file.fd();
-        const uint64_t data_start = model_file.header().data_start;
-        uint64_t copied = 0;
-        while (copied < payload_sz) {
-            size_t to_read = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz - copied));
-            size_t got = 0;
-            while (got < to_read) {
-                ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage) + got,
-                                    to_read - got, static_cast<off_t>(data_start + copied + got));
-                if (r <= 0) {
-                    std::fprintf(stderr, "[zako-gemma4] pread failed at offset %llu\n",
-                                 static_cast<unsigned long long>(data_start + copied + got));
-                    cudaFreeHost(h_stage);
+            constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL;
+            void* h_stage = nullptr;
+            CUDA_CHECK(cudaMallocHost(&h_stage, std::min<uint64_t>(kChunk, payload_sz)));
+
+            const int fd = model_file.fd();
+            const uint64_t data_start = model_file.header().data_start;
+            uint64_t copied = 0;
+            while (copied < payload_sz) {
+                size_t to_read = static_cast<size_t>(std::min<uint64_t>(kChunk, payload_sz - copied));
+                size_t got = 0;
+                while (got < to_read) {
+                    ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_stage) + got,
+                                        to_read - got, static_cast<off_t>(data_start + copied + got));
+                    if (r <= 0) {
+                        std::fprintf(stderr, "[zako-gemma4] pread failed at offset %llu\n",
+                                     static_cast<unsigned long long>(data_start + copied + got));
+                        cudaFreeHost(h_stage);
+                        std::exit(1);
+                    }
+                    got += static_cast<size_t>(r);
+                }
+                CUDA_CHECK(cudaMemcpy(d_weight_slab + copied, h_stage, to_read, cudaMemcpyHostToDevice));
+                ::posix_fadvise(fd, static_cast<off_t>(data_start + copied), static_cast<off_t>(to_read),
+                                POSIX_FADV_DONTNEED);
+                copied += to_read;
+            }
+            CUDA_CHECK(cudaFreeHost(h_stage));
+            return;
+        }
+
+        // UVA cold-expert spill path (e.g., RTX 5070 Ti 16 GB / 11,412 MiB cap or ZAKO_VRAM_CAP_MIB override)
+        uva_spill_active = true;
+        d_weight_slab = nullptr;
+
+        const size_t non_expert_vram_bytes =
+            est_non_expert_weight_bytes + est_kv_bytes + est_scratch_bytes + assistant_bytes;
+        Gemma4ExpertLayout expert_layout =
+            Gemma4ExpertLayout::from_dims(cfg.hidden_size, cfg.moe_intermediate_size);
+
+        Gemma4UvaSpillPlan spill_plan;
+        spill_plan.num_layers            = cfg.num_hidden_layers;
+        spill_plan.num_experts_per_layer = cfg.num_experts;
+        if (const char* prof_path = std::getenv("ZAKO_GEMMA4_ROUTING_PROFILE")) {
+            if (*prof_path) {
+                std::string perr;
+                if (!spill_plan.load_routing_profile(prof_path, &perr)) {
+                    std::fprintf(stderr, "[zako-gemma4] Routing profile warning: %s\n", perr.c_str());
+                }
+            }
+        }
+
+        std::string plan_err;
+        if (!spill_plan.build(
+                cfg.num_hidden_layers, cfg.num_experts,
+                expert_layout.total_expert_bytes,
+                non_expert_vram_bytes, vram_cap_bytes,
+                Gemma4UvaSpillPlan::kDefaultSafetyHeadroomBytes,
+                false, &plan_err)) {
+            std::fprintf(stderr, "[zako-gemma4] UVA spill plan failed: %s\n", plan_err.c_str());
+            std::exit(1);
+        }
+        spill_plan.print_summary(stderr);
+
+        std::string alloc_err;
+        if (!uva_allocator.allocate(spill_plan, expert_layout, cudaHostAllocMapped, nullptr, &alloc_err)) {
+            std::fprintf(stderr, "[zako-gemma4] UVA allocator failed: %s\n", alloc_err.c_str());
+            std::exit(1);
+        }
+        total_gpu_bytes += uva_allocator.vram_bytes;
+
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            for (int e = 0; e < cfg.num_experts; ++e) {
+                std::string lerr;
+                if (!uva_allocator.stream_load_expert_from_g4file(model_file, l, e, stream, &lerr)) {
+                    std::fprintf(stderr, "[zako-gemma4] UVA expert stream load failed (L%d E%d): %s\n",
+                                 l, e, lerr.c_str());
                     std::exit(1);
                 }
-                got += static_cast<size_t>(r);
             }
-            CUDA_CHECK(cudaMemcpy(d_weight_slab + copied, h_stage, to_read, cudaMemcpyHostToDevice));
-            ::posix_fadvise(fd, static_cast<off_t>(data_start + copied), static_cast<off_t>(to_read),
-                            POSIX_FADV_DONTNEED);
-            copied += to_read;
         }
-        CUDA_CHECK(cudaFreeHost(h_stage));
+        uva_allocator.release_staging_buffer();
     }
 
     G4TensorView find_any(const std::string& a, const std::string& b = "") const {
@@ -382,10 +714,21 @@ public:
     }
 
     bool load(const std::string& model_path, const std::string& assistant_path,
-              int max_seq_in, bool fp8_kv, bool q4_lmhead = true) {
-        max_seq    = std::max(64, max_seq_in);
-        use_fp8_kv = fp8_kv;
-        use_q4_lmhead = q4_lmhead;
+              int max_seq_in, bool fp8_kv, bool q4_lmhead = true, int max_slots_in = 1) {
+        max_seq         = std::max(64, max_seq_in);
+        use_fp8_kv      = fp8_kv;
+        use_q4_lmhead   = q4_lmhead;
+        max_batch_slots = std::max(1, std::min(max_slots_in, zako_grammar::ContinuousBatchSlots::kMaxBatchSlots));
+
+        if (tokenizer_path.empty()) {
+            size_t slash = model_path.find_last_of('/');
+            std::string dir = (slash == std::string::npos) ? "." : model_path.substr(0, slash);
+            tokenizer_path = dir + "/tokenizer.json";
+        }
+        if (const char* env_fd = std::getenv("ZAKO_GEMMA4_FLASH_DECODE")) {
+            if (std::string(env_fd) == "0") use_flash_decode = false;
+            else if (std::string(env_fd) == "1") use_flash_decode = true;
+        }
 
         std::string err;
         if (!model_file.open_file(model_path, &err)) {
@@ -411,13 +754,7 @@ public:
         CUBLAS_CHECK(cublasCreate(&cublas));
         CUBLAS_CHECK(cublasSetStream(cublas, stream));
 
-        auto t_load0 = std::chrono::steady_clock::now();
-        load_weight_slab_streaming();
-        double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-        std::fprintf(stderr, "[zako-gemma4] Streamed %.2f GiB weight slab to GPU in %.2fs\n",
-                     static_cast<double>(model_file.payload_size()) / (1024.0 * 1024.0 * 1024.0), load_sec);
-
-        // Infer core dimensions from embed_tokens if present
+        // Pre-scan mmap header metadata (zero GPU allocations) to size VRAM cap & UVA spill plan accurately
         G4TensorView emb_tv = find_any("embed_tokens", "embed_tokens.weight");
         if (!emb_tv.valid()) {
             std::fprintf(stderr, "[zako-gemma4] Missing embed_tokens in %s\n", model_path.c_str());
@@ -427,10 +764,7 @@ public:
             cfg.vocab_size  = static_cast<int>(emb_tv.shape[0]);
             cfg.hidden_size = static_cast<int>(emb_tv.shape[1]);
         }
-        d_embed_tokens = upload_tensor<__nv_bfloat16>(emb_tv, true, "embed_tokens");
-        d_final_norm   = upload_tensor<__nv_bfloat16>(find_any("norm", "norm.weight"), true, "norm");
 
-        // Detect number of layers present (supports both L{i}.* and layers.{i}.*)
         int detected_layers = 0;
         while (find_any("L" + std::to_string(detected_layers) + ".input_layernorm",
                         "layers." + std::to_string(detected_layers) + ".input_layernorm.weight").valid()) {
@@ -438,8 +772,103 @@ public:
         }
         if (detected_layers > 0) cfg.num_hidden_layers = detected_layers;
 
+        // Detect expert dimensions & pre-estimate KV + non-expert weights + scratch VRAM
+        if (cfg.num_hidden_layers > 0) {
+            G4TensorView r0 = find_any("L0.router.proj", "layers.0.router.proj.weight");
+            if (r0.valid()) cfg.num_experts = static_cast<int>(r0.shape[0]);
+            G4TensorView s_gp0 = model_file.find("L0.exp.gate_packed");
+            if (s_gp0.valid()) {
+                cfg.moe_intermediate_size = static_cast<int>(s_gp0.shape[1]);
+            } else {
+                G4TensorView e0 = find_any("layers.0.experts.0.gate_packed", "layers.0.experts.0.gate_proj.weight_packed");
+                if (e0.valid()) cfg.moe_intermediate_size = static_cast<int>(e0.shape[0]);
+            }
+            G4TensorView m0 = find_any("L0.mlp.gate_packed", "layers.0.mlp.gate_proj.weight_packed");
+            if (m0.valid()) cfg.intermediate_size = static_cast<int>(m0.shape[0]);
+        }
+
+        size_t est_non_expert_weight_bytes = 0;
+        for (const auto& ent : model_file.entries()) {
+            char nb[129];
+            std::memcpy(nb, ent.name, 128);
+            nb[128] = '\0';
+            if (!is_moe_expert_tensor_name(std::string(nb))) {
+                est_non_expert_weight_bytes += static_cast<size_t>(ent.nbytes);
+            }
+        }
+
+        // Under tight VRAM caps (<= 12 GiB), cap prefill chunk_cap to 1024 to save ~830 MiB scratch for hot experts
+        const size_t probe_cap = Gemma4UvaSpillPlan::detect_vram_cap_bytes(0);
+        if (probe_cap <= (12ULL << 30)) {
+            chunk_cap = std::min(chunk_cap, 1024);
+        }
+
+        size_t est_kv_bytes = 0;
+        int est_max_q_dim = 0, est_max_kv_dim = 0, est_max_q_heads = 16, est_max_kv_heads = 8;
+        const size_t kv_elem_sz = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            std::string lp = "layers." + std::to_string(l);
+            std::string sp = "L" + std::to_string(l);
+            G4TensorView qv = find_any(sp + ".attn.q_proj", lp + ".self_attn.q_proj.weight");
+            G4TensorView kv = find_any(sp + ".attn.k_proj", lp + ".self_attn.k_proj.weight");
+            G4TensorView vv = find_any(sp + ".attn.v_proj", lp + ".self_attn.v_proj.weight");
+            bool is_glob = (!vv.valid()) || cfg.is_global_layer(l);
+            int hd = is_glob ? cfg.global_head_dim : cfg.head_dim;
+            int qn = qv.valid() ? static_cast<int>(qv.shape[0]) : (16 * hd);
+            int kn = kv.valid() ? static_cast<int>(kv.shape[0]) : ((is_glob ? 2 : 8) * hd);
+            int nkvh = kn / std::max(1, hd);
+            est_max_q_dim    = std::max(est_max_q_dim, qn);
+            est_max_kv_dim   = std::max(est_max_kv_dim, kn);
+            est_max_q_heads  = std::max(est_max_q_heads, qn / std::max(1, hd));
+            est_max_kv_heads = std::max(est_max_kv_heads, nkvh);
+            int cap = is_glob ? max_seq : std::min(max_seq, cfg.sliding_window + chunk_cap);
+            est_kv_bytes += static_cast<size_t>(max_batch_slots) * 2ULL * static_cast<size_t>(cap) * nkvh * hd * kv_elem_sz;
+        }
+
+        size_t est_scratch_bytes = 0;
+        {
+            const size_t cc = static_cast<size_t>(chunk_cap);
+            const size_t D  = static_cast<size_t>(cfg.hidden_size);
+            const size_t I  = static_cast<size_t>(cfg.intermediate_size);
+            const size_t MI = static_cast<size_t>(cfg.moe_intermediate_size);
+            const size_t TK = static_cast<size_t>(cfg.top_k_experts);
+            const size_t max_w_elems = std::max({
+                static_cast<size_t>(est_max_q_dim) * D,
+                D * static_cast<size_t>(est_max_q_dim),
+                I * D
+            });
+            const size_t max_x_dim = std::max({D, static_cast<size_t>(est_max_q_dim), I});
+            est_scratch_bytes += cc * (5 * D + 2 * est_max_q_dim + 2 * est_max_kv_dim + 3 * I) * sizeof(float);
+            est_scratch_bytes += cc * TK * (3 * MI + D) * sizeof(float) + cc * TK * (D + MI) * sizeof(__nv_bfloat16);
+            est_scratch_bytes += (max_w_elems + cc * max_x_dim) * sizeof(__nv_bfloat16);
+            est_scratch_bytes += static_cast<size_t>(has_assistant ? 16 : 1) * cfg.vocab_size * sizeof(float);
+            est_scratch_bytes += (64ULL << 20); // cuBLASLt ws + FlashAttn + FlashDecode + topk + ptr tables
+            if (use_q4_lmhead) {
+                est_scratch_bytes += static_cast<size_t>(cfg.vocab_size) * (D / 2)
+                                   + static_cast<size_t>(cfg.vocab_size) * (D >> 5) * sizeof(__half);
+            }
+        }
+
+        auto t_load0 = std::chrono::steady_clock::now();
+        load_weight_slab_streaming(est_non_expert_weight_bytes, est_kv_bytes, est_scratch_bytes);
+        double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+        if (!uva_spill_active) {
+            std::fprintf(stderr, "[zako-gemma4] Streamed %.2f GiB weight slab to GPU in %.2fs\n",
+                         static_cast<double>(model_file.payload_size()) / (1024.0 * 1024.0 * 1024.0), load_sec);
+        } else {
+            std::fprintf(stderr, "[zako-gemma4] Streamed UVA-spilled MoE experts (VRAM=%.2f MiB, UVA=%.2f MiB) in %.2fs\n",
+                         uva_allocator.vram_bytes / 1048576.0, uva_allocator.uva_host_bytes / 1048576.0, load_sec);
+        }
+
+        d_embed_tokens = upload_tensor<__nv_bfloat16>(emb_tv, true, "embed_tokens");
+        d_final_norm   = upload_tensor<__nv_bfloat16>(find_any("norm", "norm.weight"), true, "norm");
+
         layers.resize(cfg.num_hidden_layers);
         kv_caches.resize(cfg.num_hidden_layers);
+        if (max_batch_slots > 1) {
+            slot_kv_caches.assign(static_cast<size_t>(max_batch_slots),
+                                  std::vector<LayerKVCache>(cfg.num_hidden_layers));
+        }
 
         int max_q_dim  = 0;
         int max_kv_dim = 0;
@@ -497,7 +926,44 @@ public:
 
                 dl.experts.resize(cfg.num_experts);
                 G4TensorView s_gp = model_file.find(sp + ".exp.gate_packed");
-                if (s_gp.valid()) {
+                if (uva_spill_active) {
+                    // UVA cold-expert spill active: bind device pointers directly from Gemma4UvaAllocator
+                    int exp_inter = cfg.moe_intermediate_size;
+                    int exp_k_in  = cfg.hidden_size;
+                    int exp_d_out = cfg.hidden_size;
+                    int exp_d_in  = cfg.moe_intermediate_size;
+                    const float* h_gw = nullptr;
+                    const float* h_uw = nullptr;
+                    const float* h_dw = nullptr;
+                    if (s_gp.valid()) {
+                        G4TensorView s_gw = model_file.find(sp + ".exp.gate_wgs");
+                        G4TensorView s_uw = model_file.find(sp + ".exp.up_wgs");
+                        G4TensorView s_dw = model_file.find(sp + ".exp.down_wgs");
+                        h_gw = static_cast<const float*>(s_gw.data);
+                        h_uw = static_cast<const float*>(s_uw.data);
+                        h_dw = static_cast<const float*>(s_dw.data);
+                    }
+                    for (int e = 0; e < cfg.num_experts; ++e) {
+                        Gemma4ExpertDevicePtrs ep = uva_allocator.get_expert_ptrs(l, e);
+                        float g_igs = 1.0f, u_igs = 1.0f, d_igs = 1.0f;
+                        if (s_gp.valid()) {
+                            g_igs = (h_gw && h_gw[e] > 0.0f) ? (1.0f / h_gw[e]) : 1.0f;
+                            u_igs = (h_uw && h_uw[e] > 0.0f) ? (1.0f / h_uw[e]) : 1.0f;
+                            d_igs = (h_dw && h_dw[e] > 0.0f) ? (1.0f / h_dw[e]) : 1.0f;
+                        } else {
+                            std::string ebase = lp + ".experts." + std::to_string(e);
+                            float gs = read_scalar_tensor(find_any(ebase + ".gate_wgs", ebase + ".gate_proj.weight_global_scale"), 1.0f);
+                            float us = read_scalar_tensor(find_any(ebase + ".up_wgs",   ebase + ".up_proj.weight_global_scale"), 1.0f);
+                            float ds = read_scalar_tensor(find_any(ebase + ".down_wgs", ebase + ".down_proj.weight_global_scale"), 1.0f);
+                            g_igs = (gs > 0.0f) ? (1.0f / gs) : 1.0f;
+                            u_igs = (us > 0.0f) ? (1.0f / us) : 1.0f;
+                            d_igs = (ds > 0.0f) ? (1.0f / ds) : 1.0f;
+                        }
+                        dl.experts[e].gate = {ep.gate_packed, ep.gate_scale, g_igs, exp_inter, exp_k_in};
+                        dl.experts[e].up   = {ep.up_packed,   ep.up_scale,   u_igs, exp_inter, exp_k_in};
+                        dl.experts[e].down = {ep.down_packed, ep.down_scale, d_igs, exp_d_out, exp_d_in};
+                    }
+                } else if (s_gp.valid()) {
                     // Fast stacked 3D expert tensors [num_experts, N, K/2]
                     G4TensorView s_gs  = model_file.find(sp + ".exp.gate_scale");
                     G4TensorView s_gw  = model_file.find(sp + ".exp.gate_wgs");
@@ -581,7 +1047,7 @@ public:
                 CUDA_CHECK(cudaMemcpy(dl.d_exp_down_igs, h_digs.data(), ne * sizeof(float),    cudaMemcpyHostToDevice));
             }
 
-            // Allocate KV cache for this layer
+            // Allocate KV cache for this layer (and per-slot KV caches when max_batch_slots > 1)
             LayerKVCache& kv = kv_caches[l];
             kv.is_sliding = !dl.is_global;
             kv.cache_cap  = kv.is_sliding ? std::min(max_seq, cfg.sliding_window + chunk_cap) : max_seq;
@@ -589,14 +1055,35 @@ public:
             size_t elem_sz  = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
             CUDA_CHECK(cudaMalloc(&kv.k_cache, kv_elems * elem_sz));
             CUDA_CHECK(cudaMalloc(&kv.v_cache, kv_elems * elem_sz));
+            total_gpu_bytes += 2ULL * kv_elems * elem_sz;
             gpu_allocs.push_back(kv.k_cache);
             gpu_allocs.push_back(kv.v_cache);
+            if (max_batch_slots > 1) {
+                slot_kv_caches[0][l] = kv;
+                for (int s = 1; s < max_batch_slots; ++s) {
+                    LayerKVCache& skv = slot_kv_caches[static_cast<size_t>(s)][l];
+                    skv.is_sliding = kv.is_sliding;
+                    skv.cache_cap  = kv.cache_cap;
+                    CUDA_CHECK(cudaMalloc(&skv.k_cache, kv_elems * elem_sz));
+                    CUDA_CHECK(cudaMalloc(&skv.v_cache, kv_elems * elem_sz));
+                    total_gpu_bytes += 2ULL * kv_elems * elem_sz;
+                    gpu_allocs.push_back(skv.k_cache);
+                    gpu_allocs.push_back(skv.v_cache);
+                }
+            }
         }
 
         // Configure in-place prefix KV cache (tracks sliding ring-buffer capacity)
         int sliding_cache_cap = std::min(max_seq, cfg.sliding_window + chunk_cap);
         prefix_cache.configure(cfg.sliding_window, sliding_cache_cap);
         prefix_cache.load_env_override();
+        if (max_batch_slots > 1) {
+            slot_prefix_caches.resize(static_cast<size_t>(max_batch_slots));
+            for (int s = 0; s < max_batch_slots; ++s) {
+                slot_prefix_caches[static_cast<size_t>(s)].configure(cfg.sliding_window, sliding_cache_cap);
+                slot_prefix_caches[static_cast<size_t>(s)].load_env_override();
+            }
+        }
 
         // Scratch allocations
         d_token_ids    = alloc_gpu<int32_t>(chunk_cap);
@@ -740,16 +1227,34 @@ public:
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
+        // Wave 1: Allocate FlashDecoding Split-KV scratch once at init (CUDA-graph safe, ~2.25 MiB)
+        {
+            constexpr int kFlashSplitsCap = 64;
+            CUDA_CHECK(flash_decode_scratch.allocate(
+                1, max_q_heads, cfg.global_head_dim, kFlashSplitsCap, max_kv_heads, max_seq));
+            total_gpu_bytes += static_cast<size_t>(max_q_heads) * kFlashSplitsCap * cfg.global_head_dim * sizeof(float)
+                             + static_cast<size_t>(max_q_heads) * kFlashSplitsCap * 2 * sizeof(float)
+                             + static_cast<size_t>(max_kv_heads) * flash_decode_scratch.max_blocks * 8ULL;
+        }
+        // Wave 1: Allocate GPU grammar mask buffer (~32 KiB per slot)
+        CUDA_CHECK(grammar_mask_buf.allocate(cfg.vocab_size, std::max(1, max_batch_slots)));
+        total_gpu_bytes += static_cast<size_t>(grammar_mask_buf.max_slots()) * grammar_mask_buf.slot_bytes();
+
         size_t mem_free = 0, mem_total = 0;
         cudaMemGetInfo(&mem_free, &mem_total);
-        double used_gib  = static_cast<double>(mem_total - mem_free) / (1024.0 * 1024.0 * 1024.0);
-        double total_gib = static_cast<double>(mem_total) / (1024.0 * 1024.0 * 1024.0);
+        double used_gib   = static_cast<double>(mem_total - mem_free) / (1024.0 * 1024.0 * 1024.0);
+        double total_gib  = static_cast<double>(mem_total) / (1024.0 * 1024.0 * 1024.0);
         double engine_gib = static_cast<double>(total_gpu_bytes) / (1024.0 * 1024.0 * 1024.0);
+        double engine_mib = static_cast<double>(total_gpu_bytes) / (1024.0 * 1024.0);
         std::fprintf(stderr,
-            "[zako-gemma4] Loaded %s: layers=%d hidden=%d vocab=%d experts=%d(top-%d) kv=%s max_seq=%d engine_alloc=%.2fGiB cuda_used=%.2f/%.2fGiB\n",
+            "[zako-gemma4] Loaded %s: layers=%d hidden=%d vocab=%d experts=%d(top-%d) kv=%s max_seq=%d slots=%d flash_decode=%d uva_spill=%d engine_vram=%.2fMiB(%.2fGiB) uva_host=%.2fMiB cap=%.2fMiB cuda_used=%.2f/%.2fGiB\n",
             model_path.c_str(), cfg.num_hidden_layers, cfg.hidden_size, cfg.vocab_size,
-            cfg.num_experts, cfg.top_k_experts, use_fp8_kv ? "fp8" : "bf16", max_seq,
-            engine_gib, used_gib, total_gib);
+            cfg.num_experts, cfg.top_k_experts, use_fp8_kv ? "fp8" : "bf16", max_seq, max_batch_slots,
+            use_flash_decode ? 1 : 0, uva_spill_active ? 1 : 0,
+            engine_mib, engine_gib,
+            static_cast<double>(uva_allocator.uva_host_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(vram_cap_bytes) / (1024.0 * 1024.0),
+            used_gib, total_gib);
         return true;
     }
 
@@ -1104,7 +1609,17 @@ public:
             }
 
             // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
-            if (B >= 16 && pos_ptr == nullptr && (dl.head_dim == 256 || dl.head_dim == 512)) {
+            if (B == 1 && !kv.is_sliding && dl.head_dim == 512 &&
+                use_flash_decode && flash_decode_scratch.valid()) {
+                CUDA_CHECK(launch_gemma4_flash_decode(
+                    d_q, kv.k_cache, kv.v_cache, d_attn_out,
+                    flash_decode_scratch,
+                    B, n_q_heads, dl.n_kv_heads, dl.head_dim,
+                    pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                    use_fp8_kv,
+                    1.0f, dl.k_scale, dl.v_scale,
+                    pos_ptr, stream));
+            } else if (B >= 16 && pos_ptr == nullptr && (dl.head_dim == 256 || dl.head_dim == 512)) {
                 flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset);
             } else if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
                 if (dl.head_dim == 256) {
@@ -1401,6 +1916,49 @@ public:
         CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
     }
 
+    void bind_slot_kv(int slot_id) {
+        if (max_batch_slots > 1 && slot_id >= 0 && slot_id < max_batch_slots) {
+            kv_caches = slot_kv_caches[static_cast<size_t>(slot_id)];
+        }
+    }
+
+    void forward_decode_b1_slot(int slot_id, int32_t tok, int pos) {
+        if (max_batch_slots <= 1 || slot_id < 0 || slot_id >= max_batch_slots) {
+            forward_decode_b1(tok, pos);
+            return;
+        }
+        bind_slot_kv(slot_id);
+        if (slot_decode_graphs[slot_id] == nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            cudaGraph_t graph = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            forward_device(1, 0, d_pos, true);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&slot_decode_graphs[slot_id], graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_token_ids, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaGraphLaunch(slot_decode_graphs[slot_id], stream));
+    }
+
+    bool ensure_vocab_loaded() {
+        if (vocab_loaded) return true;
+        if (tokenizer_path.empty()) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        if (!load_hf_tokenizer_vocab(tokenizer_path, cfg.vocab_size, vocab_pieces)) {
+            std::fprintf(stderr, "[zako-gemma4] Failed to load tokenizer vocab from %s\n", tokenizer_path.c_str());
+            return false;
+        }
+        std::vector<int32_t> eos_ids = {cfg.eos_token_id, cfg.eot_token_id};
+        single_grammar.init(vocab_pieces, eos_ids);
+        vocab_loaded = true;
+        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[zako-gemma4] Loaded %d tokenizer pieces for GPU JSON grammar in %.3fs\n",
+                     cfg.vocab_size, sec);
+        return true;
+    }
+
     void forward_verify_batch(const int32_t* ids, int B, int pos) {
         if (B >= 2 && B <= 8) {
             if (verify_graph_exec[B] == nullptr) {
@@ -1446,12 +2004,17 @@ public:
         float    freq   = 0.0f;
         float    rep    = 1.0f;
         uint64_t seed   = 42ULL;
+        zako_grammar::GrammarMode grammar_mode = zako_grammar::GrammarMode::NONE;
+        std::vector<std::string>  schema_keys;
 
         bool has_penalties() const {
             return pres != 0.0f || freq != 0.0f || (rep != 1.0f && rep > 0.0f);
         }
         bool is_greedy() const {
             return temp <= 1e-6f && !has_penalties();
+        }
+        bool has_grammar() const {
+            return grammar_mode != zako_grammar::GrammarMode::NONE;
         }
     };
 
@@ -1717,6 +2280,97 @@ public:
         return sample_from_dist(scratch_dist, rng_state);
     }
 
+    int32_t sample_token_with_grammar(
+        const SamplingParams& sp,
+        uint64_t& rng_state,
+        const std::unordered_map<int32_t, int>& counts,
+        std::vector<ProbCand>& scratch_dist,
+        zako_grammar::JsonGrammarMask* grammar,
+        int mask_slot = 0)
+    {
+        if (grammar == nullptr || grammar->mode() == zako_grammar::GrammarMode::NONE) {
+            return sample_token(sp, rng_state, counts, scratch_dist);
+        }
+        int allowed = grammar->build_bitmask(grammar_mask_buf.host_ptr(mask_slot));
+        if (allowed <= 0) {
+            return cfg.eos_token_id;
+        }
+        CUDA_CHECK(grammar_mask_buf.upload_async(mask_slot, stream));
+
+        const int K = (sp.temp <= 1e-6f && !sp.has_penalties())
+            ? 1
+            : ((sp.top_k > 0 && sp.top_k <= zako_grammar::kConstrainedTopKMax)
+                ? sp.top_k : zako_grammar::kConstrainedTopKMax);
+
+        CUDA_CHECK(zako_grammar::launch_topk64_constrained(
+            d_logits,
+            grammar_mask_buf.device_ptr(mask_slot),
+            d_topk_stage1_vals,
+            d_topk_stage1_idxs,
+            d_topk_out_vals,
+            d_topk_out_idxs,
+            cfg.vocab_size,
+            K,
+            1,
+            stream));
+
+        if (static_cast<int>(h_topk_vals.size()) < K) {
+            h_topk_vals.resize(static_cast<size_t>(K));
+            h_topk_idxs.resize(static_cast<size_t>(K));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_vals.data(), d_topk_out_vals, static_cast<size_t>(K) * sizeof(float),
+            cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_idxs.data(), d_topk_out_idxs, static_cast<size_t>(K) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        int valid_k = 0;
+        for (int i = 0; i < K; ++i) {
+            if (h_topk_idxs[i] >= 0 && std::isfinite(h_topk_vals[i])) {
+                h_topk_vals[valid_k] = h_topk_vals[i];
+                h_topk_idxs[valid_k] = h_topk_idxs[i];
+                ++valid_k;
+            }
+        }
+        if (valid_k == 0) {
+            return cfg.eos_token_id;
+        }
+        if (sp.temp <= 1e-6f && !sp.has_penalties()) {
+            return h_topk_idxs[0];
+        }
+        if (sp.has_penalties() && !counts.empty()) {
+            std::vector<ProbCand> cands;
+            cands.reserve(static_cast<size_t>(valid_k));
+            for (int i = 0; i < valid_k; ++i) {
+                int32_t tid = h_topk_idxs[i];
+                float l = h_topk_vals[i];
+                auto it = counts.find(tid);
+                if (it != counts.end() && it->second > 0) {
+                    if (sp.rep != 1.0f && sp.rep > 0.0f) {
+                        l = (l > 0.0f) ? (l / sp.rep) : (l * sp.rep);
+                    }
+                    if (sp.pres != 0.0f) l -= sp.pres;
+                    if (sp.freq != 0.0f) l -= sp.freq * static_cast<float>(it->second);
+                }
+                cands.push_back({tid, l});
+            }
+            std::sort(cands.begin(), cands.end(), [](const ProbCand& a, const ProbCand& b) {
+                return (a.val > b.val) || (a.val == b.val && a.id < b.id);
+            });
+            for (int i = 0; i < valid_k; ++i) {
+                h_topk_idxs[i] = cands[static_cast<size_t>(i)].id;
+                h_topk_vals[i] = cands[static_cast<size_t>(i)].val;
+            }
+            if (sp.temp <= 1e-6f) {
+                return h_topk_idxs[0];
+            }
+        }
+        build_dist_from_sorted_topk(h_topk_vals.data(), h_topk_idxs.data(), valid_k, sp, scratch_dist);
+        return sample_from_dist(scratch_dist, rng_state);
+    }
+
     struct GenStats {
         int    generated     = 0;
         int    cached_tokens = 0;
@@ -1787,15 +2441,30 @@ public:
             }
         };
 
-        const bool use_spec = has_assistant && (mode != "nospec" && mode != "NOSPEC") && (gamma > 0);
+        zako_grammar::JsonGrammarMask* active_grammar = nullptr;
+        if (sp.has_grammar()) {
+            if (ensure_vocab_loaded()) {
+                single_grammar.reset(sp.grammar_mode, sp.schema_keys);
+                active_grammar = &single_grammar;
+            } else {
+                std::fprintf(stderr, "[zako-gemma4] Warning: grammar requested but tokenizer vocab unavailable; running unconstrained\n");
+            }
+        }
 
-        int32_t next_tok = sample_token(sp, rng, token_counts, scratch_dist);
+        const bool use_spec = has_assistant && (active_grammar == nullptr) &&
+                              (mode != "nospec" && mode != "NOSPEC") && (gamma > 0);
+
+        int32_t next_tok = sample_token_with_grammar(sp, rng, token_counts, scratch_dist, active_grammar, 0);
         if (!use_spec) {
             for (int step = 0; step < max_new && pos < max_seq; ++step) {
                 emit_tok(next_tok, (step + 1 >= max_new));
                 token_counts[next_tok]++;
                 st.generated++;
 
+                if (active_grammar != nullptr) {
+                    active_grammar->advance(next_tok);
+                    if (active_grammar->is_done()) break;
+                }
                 if (stops.find(next_tok) != stops.end()) break;
                 if (step + 1 >= max_new || pos + 1 >= max_seq) break;
                 if (check_stdin_cancel(stream_protocol)) {
@@ -1806,7 +2475,7 @@ public:
                 forward_decode_b1(next_tok, pos);
                 prefix_cache.append_token(next_tok);
                 pos += 1;
-                next_tok = sample_token(sp, rng, token_counts, scratch_dist);
+                next_tok = sample_token_with_grammar(sp, rng, token_counts, scratch_dist, active_grammar, 0);
             }
             st.acc = 1.0;
         } else {
@@ -1979,6 +2648,372 @@ public:
             : 0.0;
         return st;
     }
+
+    static zako_grammar::GrammarMode parse_grammar_mode_str(const std::string& s) {
+        if (s == "json_object" || s == "json" || s == "object") {
+            return zako_grammar::GrammarMode::JSON_OBJECT;
+        }
+        if (s == "json_value" || s == "value") {
+            return zako_grammar::GrammarMode::JSON_VALUE;
+        }
+        return zako_grammar::GrammarMode::NONE;
+    }
+
+    static void parse_csv_strings(const std::string& csv, std::vector<std::string>& out) {
+        out.clear();
+        if (csv.empty() || csv == "-") return;
+        size_t pos = 0;
+        while (pos < csv.size()) {
+            size_t c = csv.find(',', pos);
+            if (c == std::string::npos) c = csv.size();
+            if (c > pos) out.push_back(csv.substr(pos, c - pos));
+            if (c == csv.size()) break;
+            pos = c + 1;
+        }
+    }
+
+    static bool parse_i32_csv_local(const std::string& csv, std::vector<int32_t>& out) {
+        out.clear();
+        if (csv.empty()) return false;
+        size_t pos = 0;
+        while (pos < csv.size()) {
+            size_t c = csv.find(',', pos);
+            if (c == std::string::npos) c = csv.size();
+            if (c == pos) return false;
+            std::string tok = csv.substr(pos, c - pos);
+            char* end = nullptr;
+            long v = std::strtol(tok.c_str(), &end, 10);
+            if (!end || *end != '\0') return false;
+            out.push_back(static_cast<int32_t>(v));
+            if (c == csv.size()) break;
+            pos = c + 1;
+        }
+        return !out.empty();
+    }
+
+    int run_serve_batch(const SamplingParams& default_sp) {
+        zako_grammar::ContinuousBatchSlots batch_slots;
+        std::vector<int32_t> eos_ids = {cfg.eos_token_id, cfg.eot_token_id};
+        batch_slots.init(
+            max_batch_slots, max_seq,
+            vocab_loaded ? &vocab_pieces : nullptr,
+            &eos_ids);
+        bool slot_grammars_inited = vocab_loaded;
+
+        struct SlotRuntime {
+            SamplingParams sp{};
+            uint64_t rng = 42ULL;
+            std::unordered_map<int32_t, int> token_counts;
+            std::vector<ProbCand> scratch_dist;
+            int32_t next_tok = 0;
+            int pos = 0;
+            double pf_tps = 0.0;
+            std::chrono::steady_clock::time_point t_dec0{};
+            bool has_next_tok = false;
+        };
+        std::vector<SlotRuntime> rt(static_cast<size_t>(max_batch_slots));
+
+        struct PendingReq {
+            std::string rid;
+            int max_new = 64;
+            std::vector<int32_t> prompt;
+            std::vector<int32_t> stops;
+            SamplingParams sp{};
+        };
+        std::deque<PendingReq> pending;
+
+        auto ensure_slot_grammars = [&]() -> bool {
+            if (slot_grammars_inited) return true;
+            if (!ensure_vocab_loaded()) return false;
+            for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
+                batch_slots.slot(sid).grammar.init(vocab_pieces, eos_ids);
+            }
+            slot_grammars_inited = true;
+            return true;
+        };
+
+        auto admit_pending = [&]() {
+            while (!pending.empty() && batch_slots.has_free_slot()) {
+                PendingReq req = std::move(pending.front());
+                pending.pop_front();
+                zako_grammar::GrammarMode gm = req.sp.grammar_mode;
+                if (gm != zako_grammar::GrammarMode::NONE) {
+                    if (!ensure_slot_grammars()) {
+                        std::fprintf(stderr, "[zako-gemma4] WARNING: grammar requested for rid=%s but tokenizer unavailable; falling back to NONE\n",
+                                     req.rid.c_str());
+                        gm = zako_grammar::GrammarMode::NONE;
+                    }
+                }
+                bw_contract::ServeSamplingParams csp{};
+                csp.temperature = req.sp.temp;
+                csp.top_p = req.sp.top_p;
+                csp.top_k = req.sp.top_k;
+                csp.min_p = req.sp.min_p;
+                csp.presence_penalty = req.sp.pres;
+                csp.frequency_penalty = req.sp.freq;
+                csp.repetition_penalty = req.sp.rep;
+                csp.seed  = req.sp.seed;
+                int sid = batch_slots.admit(
+                    req.rid, req.prompt, req.max_new, req.stops, csp, gm, req.sp.schema_keys);
+                if (sid >= 0) {
+                    auto& r = rt[static_cast<size_t>(sid)];
+                    r.sp = req.sp;
+                    r.sp.grammar_mode = gm;
+                    r.rng = (req.sp.seed == 0ULL) ? 0x9e3779b97f4a7c15ULL : req.sp.seed;
+                    r.token_counts.clear();
+                    r.scratch_dist.clear();
+                    r.next_tok = 0;
+                    r.pos = 0;
+                    r.pf_tps = 0.0;
+                    r.has_next_tok = false;
+                }
+            }
+        };
+
+        std::printf("READY\n");
+        std::fflush(stdout);
+
+        std::string stdin_buf;
+        bool stdin_eof = false;
+        bool quit_requested = false;
+
+        auto process_line = [&](std::string line) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (line.empty()) return;
+            if (line == "QUIT") {
+                quit_requested = true;
+                return;
+            }
+            if (line == "STEP") {
+                return;
+            }
+            if (line.rfind("PING", 0) == 0) {
+                std::string payload = (line.size() > 5) ? line.substr(5) : "";
+                if (payload.empty()) std::printf("PONG\n");
+                else                 std::printf("PONG %s\n", payload.c_str());
+                std::fflush(stdout);
+                return;
+            }
+            std::istringstream iss(line);
+            std::string cmd;
+            if (!(iss >> cmd)) return;
+
+            if (cmd == "CANCEL") {
+                std::string rid;
+                if (!(iss >> rid)) return;
+                // Remove from pending queue first
+                for (auto it = pending.begin(); it != pending.end(); ++it) {
+                    if (it->rid == rid) {
+                        std::printf("DONE %s 0 0.00 0.00 1.000 cached_tokens=0 cancelled=1\n", rid.c_str());
+                        std::fflush(stdout);
+                        pending.erase(it);
+                        return;
+                    }
+                }
+                for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
+                    auto& s = batch_slots.slot(sid);
+                    if (s.is_active() && s.request_id == rid) {
+                        auto& r = rt[static_cast<size_t>(sid)];
+                        double dec_sec = r.has_next_tok
+                            ? std::chrono::duration<double>(std::chrono::steady_clock::now() - r.t_dec0).count()
+                            : 0.0;
+                        double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
+                            ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
+                        std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d cancelled=1\n",
+                                    rid.c_str(), s.generated_tokens, r.pf_tps, dec_tps, s.cached_prefix_len);
+                        std::fflush(stdout);
+                        batch_slots.cancel(sid);
+                        batch_slots.release(sid);
+                        return;
+                    }
+                }
+                return;
+            }
+
+            if (cmd == "ADD") {
+                std::string rid, stops_csv, ids_csv;
+                int req_max_new = 0;
+                if (!(iss >> rid >> req_max_new >> stops_csv >> ids_csv)) {
+                    std::printf("ERR %s bad_request\n", rid.empty() ? "-" : rid.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                PendingReq req;
+                req.rid = rid;
+                req.max_new = std::max(1, req_max_new);
+                req.sp = default_sp;
+                std::string kv_tok;
+                while (iss >> kv_tok) {
+                    size_t eq = kv_tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string k = kv_tok.substr(0, eq);
+                    std::string v = kv_tok.substr(eq + 1);
+                    if (k == "temp" || k == "temperature") req.sp.temp = std::strtof(v.c_str(), nullptr);
+                    else if (k == "top_p") req.sp.top_p = std::strtof(v.c_str(), nullptr);
+                    else if (k == "top_k") req.sp.top_k = std::atoi(v.c_str());
+                    else if (k == "min_p") req.sp.min_p = std::strtof(v.c_str(), nullptr);
+                    else if (k == "pres" || k == "presence_penalty") req.sp.pres = std::strtof(v.c_str(), nullptr);
+                    else if (k == "freq" || k == "frequency_penalty") req.sp.freq = std::strtof(v.c_str(), nullptr);
+                    else if (k == "rep" || k == "repetition_penalty") req.sp.rep = std::strtof(v.c_str(), nullptr);
+                    else if (k == "seed") req.sp.seed = std::strtoull(v.c_str(), nullptr, 10);
+                    else if (k == "grammar") req.sp.grammar_mode = parse_grammar_mode_str(v);
+                    else if (k == "schema_keys") parse_csv_strings(v, req.sp.schema_keys);
+                }
+                if (!parse_i32_csv_local(ids_csv, req.prompt)) {
+                    std::printf("ERR %s invalid_prompt_ids\n", rid.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                if (stops_csv == "-" || stops_csv == "default") {
+                    req.stops = {cfg.eos_token_id, cfg.eot_token_id};
+                } else {
+                    parse_i32_csv_local(stops_csv, req.stops);
+                }
+                pending.push_back(std::move(req));
+                return;
+            }
+
+            std::printf("ERR - bad_request\n");
+            std::fflush(stdout);
+        };
+
+        while (!quit_requested) {
+            bool has_work = (batch_slots.num_active() > 0) || !pending.empty();
+            if (!stdin_eof) {
+                struct pollfd pfd{};
+                pfd.fd = STDIN_FILENO;
+                pfd.events = POLLIN;
+                int timeout_ms = has_work ? 0 : 20;
+                int pr = ::poll(&pfd, 1, timeout_ms);
+                if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                    char chunk[4096];
+                    ssize_t nread = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+                    if (nread <= 0) {
+                        stdin_eof = true;
+                    } else {
+                        stdin_buf.append(chunk, static_cast<size_t>(nread));
+                        size_t nl = std::string::npos;
+                        while ((nl = stdin_buf.find('\n')) != std::string::npos) {
+                            std::string line = stdin_buf.substr(0, nl);
+                            stdin_buf.erase(0, nl + 1);
+                            process_line(std::move(line));
+                            if (quit_requested) break;
+                        }
+                    }
+                }
+            }
+            if (quit_requested) break;
+
+            admit_pending();
+
+            if (batch_slots.num_active() == 0) {
+                if (stdin_eof && pending.empty()) {
+                    if (!stdin_buf.empty()) {
+                        std::string tail = std::move(stdin_buf);
+                        stdin_buf.clear();
+                        process_line(std::move(tail));
+                        admit_pending();
+                        if (batch_slots.num_active() == 0 && pending.empty()) break;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 1) Prefill any slots in PREFILL state
+            for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
+                auto& s = batch_slots.slot(sid);
+                if (s.status != zako_grammar::SlotStatus::PREFILL) continue;
+                auto& r = rt[static_cast<size_t>(sid)];
+                bind_slot_kv(sid);
+
+                const int prompt_len = static_cast<int>(s.prompt_tokens.size());
+                if (prompt_len <= 0 || prompt_len >= max_seq) {
+                    std::printf("ERR %s prompt_too_long\n", s.request_id.c_str());
+                    std::fflush(stdout);
+                    batch_slots.release(sid);
+                    continue;
+                }
+
+                auto& pcache = slot_prefix_caches[static_cast<size_t>(sid)];
+                pcache.load_env_override();
+                int cached_len = pcache.compute_reuse_len(s.prompt_tokens, prompt_len);
+                if (cached_len > 0 && cached_len >= prompt_len) {
+                    cached_len = prompt_len - 1;
+                }
+                int compute_tokens = prompt_len - cached_len;
+                auto t_pf0 = std::chrono::steady_clock::now();
+                int pos = cached_len;
+                while (pos < prompt_len) {
+                    int c = std::min(chunk_cap, prompt_len - pos);
+                    bool compute_last = (pos + c == prompt_len);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        d_token_ids, s.prompt_tokens.data() + pos,
+                        static_cast<size_t>(c) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream));
+                    forward_device(c, pos, nullptr, compute_last);
+                    pos += c;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+                r.pf_tps = (pf_sec > 1e-9 && compute_tokens > 0)
+                    ? (static_cast<double>(compute_tokens) / pf_sec) : 0.0;
+                pcache.commit_prefill(s.prompt_tokens.data(), cached_len, prompt_len);
+                r.pos = prompt_len;
+                for (int32_t t : s.prompt_tokens) r.token_counts[t]++;
+
+                batch_slots.mark_prefill_done(sid, cached_len);
+                zako_grammar::JsonGrammarMask* active_g =
+                    (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
+                r.next_tok = sample_token_with_grammar(
+                    r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+                r.has_next_tok = true;
+                r.t_dec0 = std::chrono::steady_clock::now();
+            }
+
+            // 2) One round-robin decode step across all active DECODE slots
+            for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
+                auto& s = batch_slots.slot(sid);
+                if (s.status != zako_grammar::SlotStatus::DECODE) continue;
+                auto& r = rt[static_cast<size_t>(sid)];
+                int32_t tok = r.next_tok;
+
+                std::printf("TOK %s %d\n", s.request_id.c_str(), tok);
+                std::fflush(stdout);
+                r.token_counts[tok]++;
+
+                bool finished = batch_slots.step_token(sid, tok);
+                if (finished || r.pos + 1 >= max_seq) {
+                    double dec_sec = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - r.t_dec0).count();
+                    double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
+                        ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
+                    std::fprintf(stderr,
+                        "[zako-gemma4-batch] DONE rid=%s slot=%d n=%d cached=%d pf=%.2f dec=%.2f reason=%s\n",
+                        s.request_id.c_str(), sid, s.generated_tokens, s.cached_prefix_len,
+                        r.pf_tps, dec_tps, s.finish_reason.c_str());
+                    std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d\n",
+                                s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
+                                s.cached_prefix_len);
+                    std::fflush(stdout);
+                    batch_slots.release(sid);
+                    continue;
+                }
+
+                forward_decode_b1_slot(sid, tok, r.pos);
+                slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
+                r.pos += 1;
+                zako_grammar::JsonGrammarMask* active_g =
+                    (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
+                r.next_tok = sample_token_with_grammar(
+                    r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+            }
+        }
+        return 0;
+    }
 };
 
 static bool parse_i32_csv(const std::string& csv, std::vector<int32_t>& out) {
@@ -2005,12 +3040,17 @@ static void print_usage(const char* prog) {
         "Usage: %s --model <path.g4fp4> [options]\n"
         "  --model <path>       Path to .g4fp4 Gemma-4 checkpoint (required)\n"
         "  --assistant <path>   Optional .g4as speculative assistant checkpoint\n"
+        "  --tokenizer <path>   Optional tokenizer.json path for GPU JSON grammar\n"
         "  --kv <fp8|bf16>      KV cache precision (default: fp8)\n"
         "  --max-seq <int>      Maximum sequence length (default: 8192)\n"
         "  --mode <str>         Decode mode: nospec|spec|auto (default: auto)\n"
         "  --gamma <int>        Speculative draft length (default: 4)\n"
         "  --temp <float>       Default sampling temperature (default: 0.0)\n"
+        "  --grammar <mode>     Default grammar: none|json_object|json_value\n"
+        "  --schema-keys <csv>  Optional allowed JSON object keys (comma-separated)\n"
         "  --serve-stdin        Run persistent READY/GEN/T/DONE/QUIT stdin server\n"
+        "  --serve-batch        Run multi-slot ADD/TOK/DONE/CANCEL batch stdin server\n"
+        "  --max-slots <int>    Concurrent batch slots 1..4 for --serve-batch (default: 2)\n"
         "  --prompt-ids <csv>   One-shot prompt token IDs (non-serve mode)\n"
         "  --max-new <int>      One-shot max generated tokens (default: 64)\n",
         prog);
@@ -2021,6 +3061,7 @@ static void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     std::string model_path;
     std::string assistant_path;
+    std::string tokenizer_arg;
     std::string kv_mode      = "fp8";
     std::string lm_head_mode = "q4";
     std::string default_mode = "auto";
@@ -2028,8 +3069,11 @@ int main(int argc, char** argv) {
     int         max_seq      = 8192;
     int         max_new      = 64;
     int         gamma        = 4;
+    int         max_slots    = 1;
+    bool        max_slots_set = false;
     gemma4::Gemma4Engine::SamplingParams default_sp{};
     bool        serve_stdin  = false;
+    bool        serve_batch  = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2063,8 +3107,19 @@ int main(int argc, char** argv) {
             default_sp.rep = std::strtof(argv[++i], nullptr);
         } else if (a == "--seed" && i + 1 < argc) {
             default_sp.seed = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--tokenizer" && i + 1 < argc) {
+            tokenizer_arg = argv[++i];
+        } else if (a == "--grammar" && i + 1 < argc) {
+            default_sp.grammar_mode = gemma4::Gemma4Engine::parse_grammar_mode_str(argv[++i]);
+        } else if (a == "--schema-keys" && i + 1 < argc) {
+            gemma4::Gemma4Engine::parse_csv_strings(argv[++i], default_sp.schema_keys);
         } else if (a == "--serve-stdin") {
             serve_stdin = true;
+        } else if (a == "--serve-batch") {
+            serve_batch = true;
+        } else if (a == "--max-slots" && i + 1 < argc) {
+            max_slots = std::atoi(argv[++i]);
+            max_slots_set = true;
         } else if (a == "--prompt-ids" && i + 1 < argc) {
             prompt_csv = argv[++i];
         } else if (a == "--max-new" && i + 1 < argc) {
@@ -2094,9 +3149,21 @@ int main(int argc, char** argv) {
     }
     bool use_fp8_kv = (kv_mode == "fp8");
     bool use_q4_lmhead = (lm_head_mode == "q4");
+    if (serve_batch && !max_slots_set) {
+        max_slots = 2;
+    }
+    max_slots = std::max(1, std::min(max_slots, zako_grammar::ContinuousBatchSlots::kMaxBatchSlots));
+
     gemma4::Gemma4Engine engine;
-    if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv, use_q4_lmhead)) {
+    if (!tokenizer_arg.empty()) {
+        engine.tokenizer_path = tokenizer_arg;
+    }
+    if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv, use_q4_lmhead, max_slots)) {
         return 1;
+    }
+
+    if (serve_batch) {
+        return engine.run_serve_batch(default_sp);
     }
 
     if (serve_stdin) {
@@ -2142,6 +3209,8 @@ int main(int argc, char** argv) {
                 else if (k == "freq" || k == "frequency_penalty") req_sp.freq = std::strtof(v.c_str(), nullptr);
                 else if (k == "rep" || k == "repetition_penalty") req_sp.rep = std::strtof(v.c_str(), nullptr);
                 else if (k == "seed") req_sp.seed = std::strtoull(v.c_str(), nullptr, 10);
+                else if (k == "grammar") req_sp.grammar_mode = gemma4::Gemma4Engine::parse_grammar_mode_str(v);
+                else if (k == "schema_keys") gemma4::Gemma4Engine::parse_csv_strings(v, req_sp.schema_keys);
             }
 
             std::vector<int32_t> pids;

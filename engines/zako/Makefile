@@ -53,12 +53,17 @@ LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
 GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu \
                csrc/gemma4/gemma4_format.hpp \
                csrc/gemma4/gemma4_kernels.cuh \
-               csrc/gemma4/gemma4_assistant.cuh
+               csrc/gemma4/gemma4_assistant.cuh \
+               csrc/gemma4/gemma4_prefix_cache.hpp \
+               csrc/gemma4/gemma4_flash_decode.cuh \
+               csrc/gemma4/gemma4_uva_spill.cuh \
+               csrc/include/gpu_grammar_mask.cuh \
+               csrc/include/serve_protocol.hpp
 
-# Build zako-lamq14 automatically on Blackwell (sm_120*, sm_121*)
+# Build zako-lamq14 and zako-gemma4 automatically on Blackwell (sm_120*, sm_121*)
 TARGETS := zako zako-core
 ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
-  TARGETS += zako-lamq14
+  TARGETS += zako-lamq14 zako-gemma4
 endif
 
 .PHONY: all core lamq14 test test_expert_residency test-gpu clean info
