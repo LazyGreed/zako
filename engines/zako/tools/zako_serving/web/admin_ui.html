@@ -101,7 +101,7 @@
       <div class="sidebar-head">
         <div class="brand-mark">
           <span class="brand-wordmark">zako<span>.</span></span>
-          <span class="index-label">Admin</span>
+          <span class="console-brand-caption">Infrastructure</span>
         </div>
         <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close navigation">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3L3 13"/></svg>
@@ -117,7 +117,7 @@
           </a>
           <a href="#cluster" class="side-link" data-view="cluster">
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5"/><rect x="2" y="9" width="12" height="4.5"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg>
-            <span class="nav-text">Resources / Nodes</span>
+            <span class="nav-text">Workers</span>
             <span id="nav-count-nodes" class="nav-pill">0</span>
           </a>
         </div>
@@ -153,7 +153,7 @@
           </a>
           <a href="#security" class="side-link" data-view="security">
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l5.2 2v4.1c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V3.8L8 1.8z"/><path d="M5.8 8l1.5 1.5L10.4 6.4"/></svg>
-            <span class="nav-text">Security &amp; 2FA</span>
+            <span class="nav-text">Security</span>
           </a>
         </div>
       </nav>
@@ -166,7 +166,7 @@
         </div>
         <div class="sidebar-identity">
           <span class="index-label">Signed in as</span>
-          <span id="sidebar-admin-user" class="sidebar-user-val">admin</span>
+          <span id="sidebar-admin-user" class="sidebar-user-val">—</span>
         </div>
       </div>
     </aside>
@@ -198,7 +198,7 @@
             <label class="theme-opt"><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
           </div>
 
-          <span id="topbar-admin-badge" class="user-badge" title="Current administrator">admin</span>
+          <span id="topbar-admin-badge" class="user-badge" title="Current administrator">—</span>
           <button id="sign-out-btn" class="btn-outline btn-xs" type="button">Sign out</button>
         </div>
       </header>
@@ -207,75 +207,51 @@
 
         <!-- 00 / OVERVIEW -->
         <section id="sec-overview" class="panel view-panel is-active" data-view="overview" aria-labelledby="overview-heading">
-          <div class="panel-head">
-            <div>
-              <span class="index-label">00 / MONITORING</span>
-              <h2 id="overview-heading" class="panel-title">System Overview</h2>
+          <div class="workspace-heading">
+            <div><p class="workspace-kicker">Control plane / Overview</p>
+              <h2 id="overview-heading" class="panel-title">Infrastructure</h2>
+              <p class="workspace-description">Capacity, worker health and inference activity at a glance.</p>
             </div>
-            <div class="panel-actions">
-              <span id="overview-sysres-clock" class="mono-meta">Telemetry —</span>
-              <button id="overview-sysres-toggle" class="btn-outline btn-xs" type="button" aria-pressed="true" data-sysres-toggle>Live 3s</button>
+            <div class="workspace-actions">
+              <a href="#operations" class="btn-outline btn-sm" data-jump-view="operations">Operations</a>
+              <a href="#cluster" class="btn-primary btn-sm" data-jump-view="cluster">Manage workers</a>
             </div>
           </div>
-
-          <!-- Primary 4-up Metric Strip (Cobalt Left-Rule) -->
-          <div class="kpi-grid kpi-grid-primary" aria-label="Primary metrics">
-            <article class="kpi-card kpi-accent">
-              <div class="kpi-label">Total Requests</div>
-              <div id="kpi-reqs-val" class="kpi-value">0</div>
-              <div id="kpi-tokens-sub" class="kpi-sub">0 prompt · 0 completion</div>
-            </article>
-            <article class="kpi-card kpi-accent">
-              <div class="kpi-label">Total Tokens</div>
-              <div id="kpi-total-tokens-val" class="kpi-value">0</div>
-              <div id="kpi-total-tokens-sub" class="kpi-sub">0 in · 0 out</div>
-            </article>
-            <article class="kpi-card kpi-accent">
-              <div class="kpi-label">Online Nodes</div>
+          <div class="overview-health">
+            <div class="overview-health-main"><span id="overview-health-dot" class="health-indicator" data-health="unknown"></span><div><strong id="overview-health-label">Checking capacity</strong><span id="overview-health-detail">Waiting for cluster status.</span></div></div>
+            <div class="overview-health-actions"><span id="overview-sysres-clock" class="mono-meta">Telemetry —</span><button id="overview-sysres-toggle" class="btn-outline btn-xs" type="button" aria-pressed="true" data-sysres-toggle>Live 3s</button></div>
+          </div>
+          <div class="kpi-grid kpi-grid-primary overview-metrics" aria-label="Infrastructure and usage metrics">
+<article class="kpi-card">
+              <div class="kpi-label">Healthy workers</div>
               <div id="kpi-nodes-val" class="kpi-value">0 / 0</div>
               <div id="kpi-nodes-sub" class="kpi-sub">0 worker nodes registered</div>
             </article>
-            <article class="kpi-card kpi-accent">
-              <div class="kpi-label">Configured Models</div>
-              <div id="kpi-models-val" class="kpi-value">0</div>
-              <div id="kpi-models-sub" class="kpi-sub">0 enabled in catalog</div>
-            </article>
-          </div>
-
-          <div class="gateway-connect">
-            <div><h3>Connect a client</h3><p>Use this base URL with Pi or the OpenAI SDK. Manage credentials under API keys.</p></div>
-            <div class="gateway-url"><code id="gateway-base-url"></code><button id="copy-gateway-url" class="btn-outline btn-sm" type="button">Copy URL</button></div>
-            <a href="#keys" class="btn-primary btn-sm" data-jump-view="keys">Manage keys</a>
-          </div>
-
-          <!-- Secondary Operational Strip (Concurrency, Users, Keys) -->
-          <div class="kpi-grid kpi-grid-secondary" aria-label="Operational summary">
-            <article class="kpi-card">
-              <div class="kpi-label">Active Concurrency</div>
+<article class="kpi-card">
+              <div class="kpi-label">Active requests</div>
               <div id="kpi-active-val" class="kpi-value kpi-value-sm">0 / 0</div>
               <div class="kpi-bar" aria-hidden="true"><div id="kpi-active-bar" class="kpi-bar-fill"></div></div>
               <div id="kpi-active-sub" class="kpi-sub">Global concurrency limit</div>
             </article>
-            <article class="kpi-card">
-              <div class="kpi-label">Active Users</div>
-              <div id="kpi-users-val" class="kpi-value kpi-value-sm">0 / 0</div>
-              <div id="kpi-users-sub" class="kpi-sub">0 total registered</div>
+<article class="kpi-card">
+              <div class="kpi-label">Requests served</div>
+              <div id="kpi-reqs-val" class="kpi-value">0</div>
+              <div id="kpi-tokens-sub" class="kpi-sub">0 prompt · 0 completion</div>
             </article>
-            <article class="kpi-card">
-              <div class="kpi-label">Active API Keys</div>
-              <div id="kpi-keys-val" class="kpi-value kpi-value-sm">0</div>
-              <div id="kpi-keys-sub" class="kpi-sub">0 total keys</div>
+<article class="kpi-card">
+              <div class="kpi-label">Tokens processed</div>
+              <div id="kpi-total-tokens-val" class="kpi-value">0</div>
+              <div id="kpi-total-tokens-sub" class="kpi-sub">0 in · 0 out</div>
             </article>
           </div>
-
           <!-- Realtime System Resources Grid -->
           <div class="sub-block">
             <div class="sub-head">
               <div>
                 <span class="index-label">TELEMETRY</span>
-                <h3 class="sub-title">Realtime System Resources</h3>
+                <h3 class="sub-title">Live resources</h3>
               </div>
-              <a href="#cluster" class="text-link" data-jump-view="cluster">Open Resources / Nodes →</a>
+              <a href="#cluster" class="text-link" data-jump-view="cluster">View infrastructure →</a>
             </div>
             <div id="overview-sysres-grid" class="sysres-grid" aria-live="polite">
               <div class="sysres-empty">Loading live system telemetry…</div>
@@ -288,9 +264,9 @@
               <div class="sub-head">
                 <div>
                   <span class="index-label">CATALOG</span>
-                  <h3 class="sub-title">Active Models</h3>
+                  <h3 class="sub-title">Model catalog</h3>
                 </div>
-                <a href="#models" class="text-link" data-jump-view="models">Manage Models →</a>
+                <a href="#models" class="text-link" data-jump-view="models">View catalog →</a>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
@@ -313,9 +289,9 @@
               <div class="sub-head">
                 <div>
                   <span class="index-label">CLUSTER</span>
-                  <h3 class="sub-title">Worker Nodes</h3>
+                  <h3 class="sub-title">Workers</h3>
                 </div>
-                <a href="#cluster" class="text-link" data-jump-view="cluster">Manage Nodes →</a>
+                <a href="#cluster" class="text-link" data-jump-view="cluster">View workers →</a>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
@@ -334,14 +310,41 @@
               </div>
             </div>
           </div>
+
+          <div class="overview-bottom">
+            <section class="sub-block overview-account-summary" aria-label="Access and catalog">
+              <div class="sub-head"><h3 class="sub-title">Access &amp; catalog</h3><a href="#policy" data-jump-view="policy" class="text-link">Policy</a></div>
+              <div class="kpi-grid kpi-grid-secondary">
+<article class="kpi-card">
+              <div class="kpi-label">Enabled accounts</div>
+              <div id="kpi-users-val" class="kpi-value kpi-value-sm">0 / 0</div>
+              <div id="kpi-users-sub" class="kpi-sub">0 total registered</div>
+            </article>
+<article class="kpi-card">
+              <div class="kpi-label">Active keys</div>
+              <div id="kpi-keys-val" class="kpi-value kpi-value-sm">0</div>
+              <div id="kpi-keys-sub" class="kpi-sub">0 total keys</div>
+            </article>
+<article class="kpi-card">
+              <div class="kpi-label">Catalog models</div>
+              <div id="kpi-models-val" class="kpi-value">0</div>
+              <div id="kpi-models-sub" class="kpi-sub">0 enabled in catalog</div>
+            </article>
+              </div>
+            </section>
+          <div class="gateway-connect">
+            <div><h3>Connect a client</h3><p>Use this base URL with Pi or the OpenAI SDK. Manage credentials under API keys.</p></div>
+            <div class="gateway-url"><code id="gateway-base-url"></code><button id="copy-gateway-url" class="btn-outline btn-sm" type="button">Copy URL</button></div>
+            <a href="#keys" class="btn-primary btn-sm" data-jump-view="keys">Manage keys</a>
+          </div>
+          </div>
         </section>
 
         <!-- 01 / RESOURCES & CLUSTER NODES -->
         <section class="panel view-panel" id="panel-cluster" data-view="cluster" aria-labelledby="cluster-heading" hidden>
           <div class="panel-head">
             <div>
-              <span class="index-label">01 / MONITORING</span>
-              <h2 id="cluster-heading" class="panel-title">Resources &amp; Nodes</h2>
+              <h2 id="cluster-heading" class="panel-title">Workers</h2>
             </div>
             <div class="panel-actions">
               <span id="cluster-count-badge" class="count-pill">0 nodes</span>
@@ -406,7 +409,7 @@
             <div class="sub-head">
               <div>
                 <span class="index-label">TOPOLOGY</span>
-                <h3 class="sub-title">Registered Worker Nodes</h3>
+                <h3 class="sub-title">Registered Workers</h3>
               </div>
             </div>
             <div class="table-wrap">
@@ -434,12 +437,11 @@
         <section class="panel view-panel" id="panel-models" data-view="models" aria-labelledby="models-heading" hidden>
           <div class="panel-head">
             <div>
-              <span class="index-label">02 / MANAGEMENT</span>
               <h2 id="models-heading" class="panel-title">Model catalog &amp; VRAM planner</h2>
             </div>
             <div class="panel-actions">
               <span id="models-count-badge" class="count-pill">0 models</span>
-              <button id="mc-reset-btn" class="btn-outline btn-xs" type="button">New / Reset Form</button>
+              <button id="mc-reset-btn" class="btn-outline btn-xs" type="button">New model</button>
             </div>
           </div>
 
@@ -465,14 +467,8 @@
             </table>
           </div>
 
-          <div class="sub-block">
-            <div class="sub-head">
-              <div>
-                <span class="index-label">CONFIGURATION</span>
-                <h3 class="sub-title">Model Editor &amp; Live VRAM Fit</h3>
-              </div>
-            </div>
-
+          <details id="model-editor" class="editor-disclosure">
+            <summary><span><strong>Model configuration</strong><small>Plan capacity and inspect estimated memory before saving.</small></span><span class="disclosure-indicator" aria-hidden="true"></span></summary>
             <form id="model-config-form" class="model-calc-layout">
               <div class="model-fields-col">
                 <div class="form-grid-3">
@@ -598,14 +594,13 @@
                 <div class="kpi-bar" aria-hidden="true"><div id="calc-fit-bar" class="kpi-bar-fill"></div></div>
               </aside>
             </form>
-          </div>
+          </details>
         </section>
 
         <!-- 03 / API KEYS -->
         <section class="panel view-panel" id="panel-keys" data-view="keys" aria-labelledby="keys-heading" hidden>
           <div class="panel-head">
             <div>
-              <span class="index-label">03 / MANAGEMENT</span>
               <h2 id="keys-heading" class="panel-title">API Keys</h2>
             </div>
             <div class="panel-actions">
@@ -673,7 +668,6 @@
         <section class="panel view-panel" id="panel-users" data-view="users" aria-labelledby="users-heading" hidden>
           <div class="panel-head">
             <div>
-              <span class="index-label">04 / MANAGEMENT</span>
               <h2 id="users-heading" class="panel-title">Users</h2>
             </div>
             <div class="panel-actions">
@@ -707,8 +701,7 @@
         <section class="panel view-panel" id="panel-settings" data-view="policy" aria-labelledby="settings-heading" hidden>
           <div class="panel-head">
             <div>
-              <span class="index-label">05 / SECURITY</span>
-              <h2 id="settings-heading" class="panel-title">Global Policy &amp; Quotas</h2>
+              <h2 id="settings-heading" class="panel-title">Access policy</h2>
             </div>
             <div class="panel-actions">
               <span id="settings-dirty-pill" class="badge badge-warn" hidden>Unsaved changes</span>
@@ -776,8 +769,7 @@
         <section class="panel view-panel" id="panel-security" data-view="security" aria-labelledby="security-heading" hidden>
           <div class="panel-head">
             <div>
-              <span class="index-label">06 / SECURITY</span>
-              <h2 id="security-heading" class="panel-title">Admin Security &amp; 2FA</h2>
+              <h2 id="security-heading" class="panel-title">Security</h2>
             </div>
             <div class="panel-actions">
               <span id="admin-2fa-status" class="badge badge-user">2FA Disabled</span>

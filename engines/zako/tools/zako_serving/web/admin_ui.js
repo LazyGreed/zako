@@ -928,18 +928,16 @@
         );
       } else {
         list.slice(0, 6).forEach((n) => {
-          const st = String(n.status || "unknown").toLowerCase();
-          const stCls =
-            st === "online" || st === "healthy"
-              ? "badge-online"
-              : st === "degraded" || st === "draining"
-                ? "badge-degraded"
-                : "badge-offline";
+          const st = n.enabled === false ? "Disabled" : n.operator_hold ? "Held" :
+            n.draining ? "Draining" : n.healthy === true ? "Healthy" :
+            n.healthy === false ? "Offline" : "Unknown";
+          const stCls = st === "Healthy" ? "badge-online" :
+            ["Held", "Draining"].includes(st) ? "badge-degraded" : "badge-offline";
           nodesTbody.appendChild(
             el("tr", {}, [
               el("td", { className: "mono-cell", textContent: n.name || "—" }),
               el("td", { className: "mono-cell", textContent: n.tier || "auto" }),
-              el("td", { className: "num", textContent: `${fmtInt(n.active_requests || 0)} / ${fmtInt(n.max_concurrent || 0)}` }),
+              el("td", { className: "num", textContent: `${fmtInt(n.active_requests || 0)} / ${fmtInt(n.effective_concurrency ?? n.max_concurrent ?? 0)}` }),
               el("td", {}, [el("span", { className: "badge " + stCls, textContent: st })]),
             ])
           );
@@ -1007,6 +1005,27 @@
   }
 
   function renderKpis() {
+    const healthLabel = document.getElementById("overview-health-label");
+    const healthDetail = document.getElementById("overview-health-detail");
+    const healthDot = document.getElementById("overview-health-dot");
+    const nodes = Array.isArray(state.cluster?.nodes) ? state.cluster.nodes : [];
+    const ready = nodes.filter(n => n.enabled !== false && n.healthy === true && !n.draining && !n.operator_hold);
+    const held = nodes.filter(n => n.operator_hold || n.draining);
+    const availableSlots = ready.reduce((sum, n) => sum + Math.max(0, Number(n.effective_concurrency ?? n.max_concurrent ?? 0) - Number(n.active_requests ?? 0)), 0);
+    if (!state.cluster) {
+      healthLabel.textContent = "Cluster state unavailable";
+      healthDetail.textContent = "No cluster status has been reported.";
+      healthDot.dataset.health = "unknown";
+    } else if (nodes.length === 0) {
+      healthLabel.textContent = "No workers registered";
+      healthDetail.textContent = "Register a worker to begin routing inference.";
+      healthDot.dataset.health = "warn";
+    } else {
+      healthLabel.textContent = ready.length === nodes.length ? "All workers available" : ready.length ? "Reduced routing capacity" : "No eligible workers";
+      healthDetail.textContent = ready.length + " / " + nodes.length + " eligible · " + availableSlots + " free gateway slots" + (held.length ? " · " + held.length + " held or draining" : "");
+      healthDot.dataset.health = ready.length === nodes.length ? "ok" : ready.length ? "warn" : "down";
+    }
+
     const stats = state.summary.stats || {};
     const settings = state.summary.settings || {};
 
@@ -1038,7 +1057,7 @@
     const compTok = Number(stats.total_completion_tokens || 0);
     const totalTok = promptTok + compTok;
     const reqsEl = document.getElementById("kpi-reqs-val");
-    reqsEl.textContent = fmtCompact(totalReqs) + " reqs";
+    reqsEl.textContent = fmtCompact(totalReqs);
     reqsEl.title = fmtInt(totalReqs) + " total requests · " + fmtInt(totalTok) + " total tokens";
 
     const tokEl = document.getElementById("kpi-tokens-sub");
@@ -1053,10 +1072,7 @@
     if (totalTokSubEl) totalTokSubEl.textContent = fmtCompact(promptTok) + " prompt · " + fmtCompact(compTok) + " completion";
 
     const nodesList = (state.cluster && Array.isArray(state.cluster.nodes)) ? state.cluster.nodes : [];
-    const onlineNodes = nodesList.filter((n) => {
-      const s = String(n.status || "").toLowerCase();
-      return s === "online" || s === "healthy";
-    }).length;
+    const onlineNodes = nodesList.filter(n => n.enabled !== false && n.healthy === true).length;
     const nodesValEl = document.getElementById("kpi-nodes-val");
     const nodesSubEl = document.getElementById("kpi-nodes-sub");
     if (nodesValEl) nodesValEl.textContent = fmtInt(onlineNodes) + " / " + fmtInt(nodesList.length);
@@ -2360,6 +2376,7 @@
   }
 
   function populateModelForm(m) {
+    document.getElementById("model-editor").open = true;
     document.getElementById("mc-model-id").value = m.model_id || "";
     document.getElementById("mc-display-name").value = m.display_name || "";
     document.getElementById("mc-track").value = m.track || "text";
@@ -2917,6 +2934,7 @@
       recalculateModelResources();
     }
     const mcResetBtn = document.getElementById("mc-reset-btn");
+    if (mcResetBtn) mcResetBtn.addEventListener("click", () => { document.getElementById("model-editor").open = true; });
     if (mcResetBtn) mcResetBtn.addEventListener("click", resetModelForm);
 
     // Admin security: password & 2FA
