@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import math
+import os
+import shutil
+import socket
+import subprocess
 import threading
 import time
 from collections import OrderedDict
@@ -228,3 +232,231 @@ class PrefixCacheTracker:
                 "max_entries": self.max_entries,
                 "evictions": self._evictions,
             }
+
+
+_CPU_LOCK = threading.Lock()
+_PREV_CPU_TOTAL: Optional[int] = None
+_PREV_CPU_IDLE: Optional[int] = None
+_PREV_CPU_PCT: float = 0.0
+
+_GPU_LOCK = threading.Lock()
+_GPU_CACHE_TS: float = 0.0
+_GPU_CACHE: List[Dict[str, Any]] = []
+_GPU_CACHE_TTL_S: float = 2.0
+_GPU_CMD_TIMEOUT_S: float = 1.5
+
+
+def _read_proc_stat_cpu() -> Optional[Tuple[int, int]]:
+    """Return ``(total_ticks, idle_ticks)`` from ``/proc/stat`` aggregate cpu line."""
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            first_line = fh.readline()
+    except OSError:
+        return None
+    parts = first_line.split()
+    if len(parts) < 5 or parts[0] != "cpu":
+        return None
+    try:
+        vals = [int(x) for x in parts[1:]]
+    except ValueError:
+        return None
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    total = sum(vals)
+    return total, idle
+
+
+def _sample_cpu_percent() -> float:
+    """Compute CPU utilization percent using stateful ``/proc/stat`` deltas."""
+    global _PREV_CPU_TOTAL, _PREV_CPU_IDLE, _PREV_CPU_PCT
+    with _CPU_LOCK:
+        if _PREV_CPU_TOTAL is None or _PREV_CPU_IDLE is None:
+            s1 = _read_proc_stat_cpu()
+            if s1 is None:
+                return 0.0
+            time.sleep(0.05)
+            s2 = _read_proc_stat_cpu()
+            if s2 is None:
+                s2 = s1
+            t1, i1 = s1
+            t2, i2 = s2
+            dt = t2 - t1
+            di = i2 - i1
+            if dt > 0:
+                pct = 100.0 * (dt - di) / dt
+            elif t2 > 0:
+                pct = 100.0 * (t2 - i2) / t2
+            else:
+                pct = 0.0
+            _PREV_CPU_TOTAL, _PREV_CPU_IDLE = t2, i2
+            _PREV_CPU_PCT = round(max(0.0, min(100.0, pct)), 1)
+            return _PREV_CPU_PCT
+
+        sample = _read_proc_stat_cpu()
+        if sample is None:
+            return _PREV_CPU_PCT
+        t, i = sample
+        dt = t - _PREV_CPU_TOTAL
+        di = i - _PREV_CPU_IDLE
+        if dt > 0:
+            pct = 100.0 * (dt - di) / dt
+            _PREV_CPU_TOTAL, _PREV_CPU_IDLE = t, i
+            _PREV_CPU_PCT = round(max(0.0, min(100.0, pct)), 1)
+        return _PREV_CPU_PCT
+
+
+def _read_uptime_s() -> float:
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as fh:
+            raw = fh.read().split()[0]
+        return round(float(raw), 1)
+    except (OSError, IndexError, ValueError):
+        return 0.0
+
+
+def _read_memory_info() -> Dict[str, float]:
+    total_kb = 0
+    avail_kb = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb and avail_kb:
+                    break
+    except (OSError, IndexError, ValueError):
+        pass
+    used_kb = max(0, total_kb - avail_kb)
+    gib_div = 1024.0 * 1024.0
+    return {
+        "used_gib": round(used_kb / gib_div, 2),
+        "total_gib": round(total_kb / gib_div, 2),
+        "available_gib": round(avail_kb / gib_div, 2),
+        "percent": round(100.0 * used_kb / total_kb, 1) if total_kb > 0 else 0.0,
+    }
+
+
+def _read_disk_info(path: str = "/") -> Dict[str, Any]:
+    try:
+        usage = shutil.disk_usage(path)
+        gib_div = float(1024 ** 3)
+        pct = round(100.0 * usage.used / usage.total, 1) if usage.total > 0 else 0.0
+        return {
+            "path": path,
+            "used_gib": round(usage.used / gib_div, 2),
+            "total_gib": round(usage.total / gib_div, 2),
+            "free_gib": round(usage.free / gib_div, 2),
+            "percent": pct,
+        }
+    except OSError:
+        return {
+            "path": path,
+            "used_gib": 0.0,
+            "total_gib": 0.0,
+            "free_gib": 0.0,
+            "percent": 0.0,
+        }
+
+
+def _parse_smi_float(raw: str) -> Optional[float]:
+    val = raw.strip()
+    if not val or val.lower() in {"n/a", "[n/a]", "not supported", "[not supported]", "none", "-"}:
+        return None
+    try:
+        return float(val)
+    except ValueError:
+        return None
+
+
+def _parse_smi_int(raw: str, fallback: int) -> int:
+    parsed = _parse_smi_float(raw)
+    if parsed is None:
+        return fallback
+    return int(parsed)
+
+
+def _query_nvidia_gpus() -> List[Dict[str, Any]]:
+    global _GPU_CACHE_TS, _GPU_CACHE
+    now = time.monotonic()
+    with _GPU_LOCK:
+        if _GPU_CACHE_TS > 0.0 and (now - _GPU_CACHE_TS) < _GPU_CACHE_TTL_S:
+            return [dict(g) for g in _GPU_CACHE]
+
+        gpus: List[Dict[str, Any]] = []
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_GPU_CMD_TIMEOUT_S,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for row_idx, line in enumerate(proc.stdout.splitlines()):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    fields = [f.strip() for f in line.split(",")]
+                    if len(fields) < 8:
+                        continue
+                    idx = _parse_smi_int(fields[0], row_idx)
+                    name = fields[1]
+                    util = _parse_smi_float(fields[2])
+                    mem_used = _parse_smi_float(fields[3])
+                    mem_total = _parse_smi_float(fields[4])
+                    temp_c = _parse_smi_float(fields[5])
+                    power_w = _parse_smi_float(fields[6])
+                    power_limit_w = _parse_smi_float(fields[7])
+                    unified = mem_total is None
+                    mem_pct = (
+                        round(100.0 * mem_used / mem_total, 1)
+                        if (mem_used is not None and mem_total is not None and mem_total > 0)
+                        else None
+                    )
+                    gpus.append({
+                        "index": idx,
+                        "name": name,
+                        "utilization_pct": util,
+                        "memory_used_mib": mem_used,
+                        "memory_total_mib": mem_total,
+                        "memory_pct": mem_pct,
+                        "temperature_c": temp_c,
+                        "power_w": power_w,
+                        "power_limit_w": power_limit_w,
+                        "unified_memory": unified,
+                    })
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            gpus = []
+
+        _GPU_CACHE = gpus
+        _GPU_CACHE_TS = time.monotonic()
+        return [dict(g) for g in gpus]
+
+
+def collect_system_resources() -> Dict[str, Any]:
+    """Collect lightweight realtime host CPU, memory, disk, and GPU telemetry."""
+    try:
+        l1, l5, l15 = os.getloadavg()
+    except (OSError, AttributeError):
+        l1 = l5 = l15 = 0.0
+
+    return {
+        "hostname": socket.gethostname(),
+        "timestamp": time.time(),
+        "uptime_s": _read_uptime_s(),
+        "cpu": {
+            "percent": _sample_cpu_percent(),
+            "cores": os.cpu_count() or 1,
+            "load_1m": round(float(l1), 2),
+            "load_5m": round(float(l5), 2),
+            "load_15m": round(float(l15), 2),
+        },
+        "memory": _read_memory_info(),
+        "disk": _read_disk_info("/"),
+        "gpus": _query_nvidia_gpus(),
+    }

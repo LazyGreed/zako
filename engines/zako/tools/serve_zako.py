@@ -52,6 +52,7 @@ from zako_serving.native import (
     _extract_max_seq_from_cmd, _extract_weight_paths_from_cmd, evict_page_cache,
 )
 from zako_serving.telemetry import (
+    collect_system_resources,
     _parse_done_kv_extras, build_usage_payload, build_chat_metrics, PrefixCacheTracker,
 )
 from zako_serving.service import (
@@ -566,6 +567,7 @@ class _WorkerClusterClient:
             "vram_total_mib": caps["vram_total_mib"],
             "vram_free_mib": caps["vram_free_mib"],
             "ram_available_mib": caps["ram_available_mib"],
+            "system_resources": collect_system_resources(),
         }
         status, body = self._post("/internal/cluster/register", payload)
         if 200 <= status < 300:
@@ -583,6 +585,7 @@ class _WorkerClusterClient:
             "url": self.url,
             "tier": self.tier,
             **caps,
+            "system_resources": collect_system_resources(),
         }
         status, body = self._post("/internal/cluster/heartbeat", payload)
         if status == 404:

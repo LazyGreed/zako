@@ -848,3 +848,249 @@ def test_super_admin_linking_rbac_password_and_2fa(tmp_path: Path) -> None:
         assert disabled["totp_enabled"] is False
     finally:
         ctrl.close()
+
+
+# ----------------------------------------------------------------------
+# Decoupled Bootstrap Policies & Legacy DB Upgrade Handling
+# ----------------------------------------------------------------------
+
+
+def test_bootstrap_key_without_password_keeps_must_change_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ZAKO_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("ZAKO_ADMIN_KEY", raising=False)
+
+    # 1. Explicit bootstrap_admin_key kwarg without ZAKO_ADMIN_PASSWORD
+    raw_key = "zako_adm_" + "c" * 32
+    ctrl = AccessController(":memory:", bootstrap_admin_key=raw_key)
+    try:
+        assert ctrl.bootstrap_admin_key == raw_key
+        assert len(ctrl.list_keys()) == 1
+        ctx = ctrl.authenticate(raw_key, require_admin=True)
+        assert ctx.role == "super_admin"
+        assert ctx.must_change_password is True
+
+        sess = ctrl.login("admin", "admin")
+        assert sess["user"]["role"] == "super_admin"
+        assert sess["must_change_password"] is True
+        with pytest.raises(ForbiddenError) as exc_info:
+            ctrl.authenticate_session(sess["session_token"], require_admin=True)
+        assert exc_info.value.error_code == "password_change_required"
+    finally:
+        ctrl.close()
+
+    # 2. ZAKO_ADMIN_KEY env var without ZAKO_ADMIN_PASSWORD
+    env_key = "zako_adm_" + "d" * 32
+    monkeypatch.setenv("ZAKO_ADMIN_KEY", env_key)
+    ctrl_env = AccessController(":memory:")
+    try:
+        assert ctrl_env.bootstrap_admin_key == env_key
+        sess = ctrl_env.login("admin", "admin")
+        assert sess["user"]["role"] == "super_admin"
+        assert sess["must_change_password"] is True
+    finally:
+        ctrl_env.close()
+
+
+def test_bootstrap_explicit_password_clears_must_change_without_minting_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ZAKO_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("ZAKO_ADMIN_PASSWORD", "CustomStrongAdmin!42")
+
+    ctrl = AccessController(":memory:")
+    try:
+        assert ctrl.bootstrap_admin_key is None
+        assert ctrl.list_keys() == []
+        sess = ctrl.login("admin", "CustomStrongAdmin!42")
+        assert sess["user"]["username"] == "admin"
+        assert sess["user"]["role"] == "super_admin"
+        assert sess["must_change_password"] is False
+        ctx = ctrl.authenticate_session(sess["session_token"], require_admin=True)
+        assert ctx.role == "super_admin"
+        assert ctx.must_change_password is False
+    finally:
+        ctrl.close()
+
+
+def _seed_legacy_admin_db(
+    db_path: Path,
+    admins: list[tuple[str, str, str, str | None, int, float]],
+) -> None:
+    """Create a schema-initialized DB and replace users with specific legacy rows.
+
+    Each tuple in `admins` is (id, username, role, password_hash, must_change_password, created_at).
+    """
+    ctrl = AccessController(db_path)
+    try:
+        ctrl._conn.execute("DELETE FROM api_keys")
+        ctrl._conn.execute("DELETE FROM users")
+        for uid, uname, role, pw_hash, must_change, created_at in admins:
+            ctrl._conn.execute(
+                """
+                INSERT INTO users (
+                    id, username, email, password_hash, must_change_password,
+                    role, enabled, max_ctx, max_tokens, max_rpm,
+                    max_concurrent, allowed_models, total_requests,
+                    total_prompt_tokens, total_completion_tokens, created_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, NULL, '["*"]', 0, 0, 0, ?, NULL)
+                """,
+                (uid, uname, f"{uname}@local", pw_hash, must_change, role, created_at),
+            )
+        ctrl._conn.commit()
+    finally:
+        ctrl.close()
+
+
+def test_upgrade_legacy_admin_role_promotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zako_serving.access_control import _hash_password
+
+    monkeypatch.delenv("ZAKO_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("ZAKO_ADMIN_KEY", raising=False)
+
+    # Case A: username='admin' exists alongside an earlier role='admin' -> promote 'admin' first
+    db_a = tmp_path / "legacy_a.db"
+    _seed_legacy_admin_db(
+        db_a,
+        [
+            ("usr_ops", "ops", "admin", _hash_password("OpsCustomPass!1"), 0, 100.0),
+            ("usr_adm", "admin", "admin", _hash_password("AdmCustomPass!2"), 0, 200.0),
+        ],
+    )
+    for _ in range(2):  # Idempotent across repeated restarts
+        ctrl = AccessController(db_a)
+        try:
+            users = {u["username"]: u for u in ctrl.list_users()}
+            assert users["admin"]["role"] == "super_admin"
+            assert users["ops"]["role"] == "admin"
+        finally:
+            ctrl.close()
+
+    # Case B: no username='admin' -> promote earliest role='admin' by created_at
+    db_b = tmp_path / "legacy_b.db"
+    _seed_legacy_admin_db(
+        db_b,
+        [
+            ("usr_late", "ops_late", "admin", _hash_password("LateCustomPass!2"), 0, 300.0),
+            ("usr_early", "ops_early", "admin", _hash_password("EarlyCustomPass!1"), 0, 100.0),
+        ],
+    )
+    for _ in range(2):
+        ctrl = AccessController(db_b)
+        try:
+            users = {u["username"]: u for u in ctrl.list_users()}
+            assert users["ops_early"]["role"] == "super_admin"
+            assert users["ops_late"]["role"] == "admin"
+        finally:
+            ctrl.close()
+
+
+def test_upgrade_legacy_empty_and_default_admin_passwords(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zako_serving.access_control import _hash_password
+
+    monkeypatch.delenv("ZAKO_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("ZAKO_ADMIN_KEY", raising=False)
+
+    # 1. Empty/NULL password_hash without ZAKO_ADMIN_PASSWORD -> default hash + must_change=True
+    db_empty = tmp_path / "legacy_empty.db"
+    _seed_legacy_admin_db(db_empty, [("usr_adm", "admin", "admin", None, 0, 100.0)])
+    ctrl = AccessController(db_empty)
+    try:
+        sess = ctrl.login("admin", "admin")
+        assert sess["user"]["role"] == "super_admin"
+        assert sess["must_change_password"] is True
+        first_hash = ctrl._conn.execute(
+            "SELECT password_hash FROM users WHERE id = 'usr_adm'"
+        ).fetchone()["password_hash"]
+    finally:
+        ctrl.close()
+
+    # Reopen is idempotent (hash untouched, must_change still True)
+    ctrl2 = AccessController(db_empty)
+    try:
+        second_hash = ctrl2._conn.execute(
+            "SELECT password_hash FROM users WHERE id = 'usr_adm'"
+        ).fetchone()["password_hash"]
+        assert second_hash == first_hash
+        assert ctrl2.login("admin", "admin")["must_change_password"] is True
+    finally:
+        ctrl2.close()
+
+    # 2. Legacy default password ('zako666' and 'admin') with must_change_password=0
+    for idx, legacy_pw in enumerate(("zako666", "admin")):
+        db_def = tmp_path / f"legacy_default_{idx}.db"
+        _seed_legacy_admin_db(
+            db_def,
+            [("usr_adm", "admin", "admin", _hash_password(legacy_pw), 0, 100.0)],
+        )
+        # Without ZAKO_ADMIN_PASSWORD -> promoted & must_change_password=True
+        monkeypatch.delenv("ZAKO_ADMIN_PASSWORD", raising=False)
+        c1 = AccessController(db_def)
+        try:
+            sess = c1.login("admin", legacy_pw)
+            assert sess["user"]["role"] == "super_admin"
+            assert sess["must_change_password"] is True
+        finally:
+            c1.close()
+
+        # With explicit ZAKO_ADMIN_PASSWORD -> rotated & must_change_password=False
+        monkeypatch.setenv("ZAKO_ADMIN_PASSWORD", f"RotatedAdminPass!{idx}")
+        c2 = AccessController(db_def)
+        try:
+            sess = c2.login("admin", f"RotatedAdminPass!{idx}")
+            assert sess["user"]["role"] == "super_admin"
+            assert sess["must_change_password"] is False
+            with pytest.raises(UnauthorizedError):
+                c2.login("admin", legacy_pw)
+        finally:
+            c2.close()
+
+
+def test_upgrade_never_overwrites_custom_admin_password(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zako_serving.access_control import _hash_password
+
+    monkeypatch.delenv("ZAKO_ADMIN_KEY", raising=False)
+    db_custom = tmp_path / "legacy_custom.db"
+    custom_hash = _hash_password("MyCustomSecretPass!77")
+    _seed_legacy_admin_db(
+        db_custom,
+        [("usr_adm", "admin", "admin", custom_hash, 0, 100.0)],
+    )
+
+    # Even with ZAKO_ADMIN_PASSWORD set, custom password is NEVER overwritten
+    monkeypatch.setenv("ZAKO_ADMIN_PASSWORD", "AttemptedOverride!999")
+    for _ in range(2):
+        ctrl = AccessController(db_custom)
+        try:
+            row = ctrl._conn.execute(
+                "SELECT role, password_hash, must_change_password FROM users WHERE id = 'usr_adm'"
+            ).fetchone()
+            assert row["role"] == "super_admin"
+            assert row["password_hash"] == custom_hash
+            assert bool(row["must_change_password"]) is False
+
+            sess = ctrl.login("admin", "MyCustomSecretPass!77")
+            assert sess["must_change_password"] is False
+            with pytest.raises(UnauthorizedError):
+                ctrl.login("admin", "AttemptedOverride!999")
+        finally:
+            ctrl.close()
+
+
+def test_calculate_model_resources_exported_from_access_control() -> None:
+    import zako_serving.access_control as ac_mod
+    from zako_serving.access_control import calculate_model_resources as ac_calc
+    from zako_serving.model_configs import calculate_model_resources as mc_calc
+
+    assert "calculate_model_resources" in ac_mod.__all__
+    assert ac_calc is mc_calc

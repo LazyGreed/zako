@@ -30,12 +30,31 @@
     return "overview";
   }
 
+  function openMobileSidebar() {
+    const sb = $("dash-sidebar");
+    const bd = $("sidebar-backdrop");
+    const btn = $("mobile-nav-toggle");
+    if (sb) sb.classList.add("is-open");
+    if (bd) bd.hidden = false;
+    if (btn) btn.setAttribute("aria-expanded", "true");
+  }
+
+  function closeMobileSidebar() {
+    const sb = $("dash-sidebar");
+    const bd = $("sidebar-backdrop");
+    const btn = $("mobile-nav-toggle");
+    if (sb) sb.classList.remove("is-open");
+    if (bd) bd.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
   function setActiveDashboardView(viewName, opts = {}) {
     const { updateHash = false, scrollTop = false } = opts;
     const target = resolveViewName(viewName);
+    const panelTarget = target === "password" ? "security" : target;
 
     document.querySelectorAll("[data-view-panel]").forEach((panel) => {
-      panel.hidden = panel.dataset.viewPanel !== target;
+      panel.hidden = panel.dataset.viewPanel !== panelTarget;
     });
 
     document.querySelectorAll(".sidebar-nav .side-link[data-view]").forEach((link) => {
@@ -44,6 +63,10 @@
       if (active) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     });
+    closeMobileSidebar();
+    if (target === "password" && $("cpw-current")) {
+      window.setTimeout(() => { try { $("cpw-current").focus(); } catch {} }, 0);
+    }
 
     const titleEl = $("account-view-title");
     if (titleEl) {
@@ -70,15 +93,29 @@
   }
 
   async function api(url, opts = {}) {
+    const headers = { Accept: "application/json", ...(opts.headers || {}) };
+    if (opts.body !== undefined && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
     const res = await fetch(url, {
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
+      headers,
     });
-    const data = await res.json().catch(() => ({}));
+    const ct = res.headers.get("content-type") || "";
+    let data = {};
+    if (ct.includes("application/json")) {
+      data = await res.json().catch(() => ({}));
+    } else {
+      const txt = await res.text().catch(() => "");
+      if (txt) {
+        const isHtml = /<!doctype\b|<html\b/i.test(txt);
+        data = { detail: !res.ok && isHtml ? `Server error (${res.status}). Please retry.` : txt };
+      }
+    }
     if (!res.ok) {
-      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
-      const err = new Error(msg);
+      const msg = (data && data.error && data.error.message) || data.detail || data.message || `HTTP ${res.status}`;
+      const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
       err.status = res.status;
       err.code = data && data.error && data.error.code;
       throw err;
@@ -120,6 +157,8 @@
   function renderKeysTable() {
     const keysTbody = $("keys-tbody");
     const searchInput = $("keys-search");
+    const navKeysEl = $("nav-count-keys");
+    if (navKeysEl) navKeysEl.textContent = String(allKeys.length);
     const countEl = $("keys-count");
     const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
 
@@ -500,6 +539,33 @@
     window.addEventListener("hashchange", () => {
       setActiveDashboardView(window.location.hash, { updateHash: false, scrollTop: true });
     });
+
+    const mobileToggle = $("mobile-nav-toggle");
+    const sidebarClose = $("sidebar-close-btn");
+    const sidebarBackdrop = $("sidebar-backdrop");
+    if (mobileToggle) {
+      mobileToggle.addEventListener("click", () => {
+        const sb = $("dash-sidebar");
+        if (sb && sb.classList.contains("is-open")) closeMobileSidebar();
+        else openMobileSidebar();
+      });
+    }
+    if (sidebarClose) sidebarClose.addEventListener("click", closeMobileSidebar);
+    if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", closeMobileSidebar);
+
+    const copySecretBtn = $("btn-copy-totp-secret");
+    if (copySecretBtn) {
+      copySecretBtn.addEventListener("click", async () => {
+        const val = ($("totp-secret-text") && $("totp-secret-text").textContent || "").trim();
+        if (!val) return;
+        try {
+          await navigator.clipboard.writeText(val);
+          showToast("2FA secret copied to clipboard");
+        } catch {
+          showToast("Copy failed — select secret manually");
+        }
+      });
+    }
 
     setActiveDashboardView(window.location.hash, { updateHash: false, scrollTop: false });
   }

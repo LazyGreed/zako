@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
-from zako_serving.model_configs import (
+from .model_configs import (
     DEFAULT_MODEL_PRESETS,
     KV_BYTES_PER_ELEM,
     calculate_model_resources,
@@ -29,8 +29,10 @@ from zako_serving.totp import (
 
 __all__ = [
     "DEFAULT_USER_PASSWORD",
+    "DEFAULT_ADMIN_PASSWORD",
     "SESSION_COOKIE_NAME",
     "DEFAULT_USAGE_FLUSH_INTERVAL_S",
+    "calculate_model_resources",
     "AccessControlError",
     "UnauthorizedError",
     "ForbiddenError",
@@ -44,6 +46,10 @@ __all__ = [
 
 DEFAULT_USER_PASSWORD = "zako666"
 DEFAULT_ADMIN_PASSWORD = "admin"
+_LEGACY_DEFAULT_ADMIN_PASSWORDS: tuple[str, ...] = (
+    DEFAULT_ADMIN_PASSWORD,
+    DEFAULT_USER_PASSWORD,
+)
 SESSION_COOKIE_NAME = "zako_session"
 DEFAULT_SESSION_TTL_S = 86400 * 7
 DEFAULT_USAGE_FLUSH_INTERVAL_S: float = 10.0
@@ -281,6 +287,15 @@ def _verify_password(password: str, stored: str | None) -> bool:
         return False
     dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
     return hmac.compare_digest(dk, expected)
+
+
+def _is_default_admin_password(stored_hash: str | None) -> bool:
+    if not stored_hash:
+        return False
+    return any(
+        _verify_password(candidate, stored_hash)
+        for candidate in _LEGACY_DEFAULT_ADMIN_PASSWORDS
+    )
 
 
 def _validate_email(email: Any) -> str | None:
@@ -669,22 +684,42 @@ class AccessController:
 
     def _bootstrap_admin(self, bootstrap_admin_key: str | None) -> None:
         env_pw = (os.environ.get("ZAKO_ADMIN_PASSWORD") or "").strip()
-        explicit_key = (bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or "").strip()
+        raw_key = (bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or "").strip()
         admin_pw = env_pw or DEFAULT_ADMIN_PASSWORD
-        must_change = 0 if (env_pw or explicit_key) else 1
+        must_change = 0 if env_pw else 1
         row = self._conn.execute(
             """
-            SELECT id, password_hash FROM users
+            SELECT id, username, role, password_hash, must_change_password
+            FROM users
             WHERE role IN ('super_admin', 'admin')
-            ORDER BY CASE WHEN role = 'super_admin' THEN 0 ELSE 1 END
+            ORDER BY
+                CASE WHEN role = 'super_admin' THEN 0 ELSE 1 END,
+                CASE WHEN LOWER(username) = 'admin' THEN 0 ELSE 1 END,
+                created_at ASC,
+                id ASC
             LIMIT 1
             """
         ).fetchone()
         if row is not None:
-            if not row["password_hash"]:
+            updates: dict[str, Any] = {}
+            if row["role"] != "super_admin":
+                updates["role"] = "super_admin"
+            pw_hash = row["password_hash"]
+            if not pw_hash:
+                updates["password_hash"] = _hash_password(admin_pw)
+                updates["must_change_password"] = must_change
+            elif _is_default_admin_password(pw_hash):
+                if env_pw:
+                    if not _verify_password(env_pw, pw_hash) or bool(row["must_change_password"]):
+                        updates["password_hash"] = _hash_password(env_pw)
+                        updates["must_change_password"] = 0
+                elif not bool(row["must_change_password"]):
+                    updates["must_change_password"] = 1
+            if updates:
+                set_clause = ", ".join(f"{col} = ?" for col in updates)
                 self._conn.execute(
-                    "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
-                    (_hash_password(admin_pw), must_change, row["id"]),
+                    f"UPDATE users SET {set_clause} WHERE id = ?",
+                    (*updates.values(), row["id"]),
                 )
                 self._conn.commit()
             self.bootstrap_admin_key = None
@@ -704,7 +739,6 @@ class AccessController:
             (user_id, _hash_password(admin_pw), must_change, now),
         )
 
-        raw_key = (bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or "").strip()
         if raw_key:
             key_id = f"key_{secrets.token_hex(8)}"
             self._conn.execute(
@@ -863,6 +897,7 @@ class AccessController:
                 """
                 SELECT
                     k.id AS key_id,
+                    k.name AS key_name,
                     k.key_hash AS key_hash,
                     k.enabled AS key_enabled,
                     k.expires_at AS key_expires_at,
@@ -903,7 +938,14 @@ class AccessController:
             if require_admin and row["role"] not in _ADMIN_ROLES:
                 raise ForbiddenError("Admin role required")
 
-            if bool(row["must_change_password"]) and not allow_password_change_pending:
+            is_bootstrap_key = (
+                row["key_name"] == "bootstrap-admin" and row["role"] in _ADMIN_ROLES
+            )
+            if (
+                bool(row["must_change_password"])
+                and not allow_password_change_pending
+                and not is_bootstrap_key
+            ):
                 raise ForbiddenError(
                     "Password change required before using this account",
                     error_code="password_change_required",

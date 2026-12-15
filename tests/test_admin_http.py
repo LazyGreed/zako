@@ -621,3 +621,99 @@ def test_admin_http_2fa_lifecycle_and_admin_parity(admin_server):
     )
     assert st == 200
     assert deleted["deleted"] is True
+
+
+def test_admin_http_system_resources_and_health(admin_server):
+    port, _ctx, ctrl = admin_server
+
+    # /health includes realtime system_resources
+    status, _hdrs, health = _request_json(port, "GET", "/health")
+    assert status == 200
+    assert isinstance(health.get("system_resources"), dict)
+    for key in ("cpu", "memory", "disk", "gpus"):
+        assert key in health["system_resources"]
+
+    # /admin/api/system-resources requires admin auth
+    status, _hdrs, _err = _request_json(port, "GET", "/admin/api/system-resources")
+    assert status == 401
+
+    user = ctrl.create_user("res_viewer", role="user")
+    user_key = ctrl.create_key(user["id"], name="viewer")["raw_key"]
+    status, _hdrs, _err = _request_json(
+        port, "GET", "/admin/api/system-resources", token=user_key
+    )
+    assert status == 403
+
+    # Admin gets valid host + standalone local node payload
+    status, _hdrs, data = _request_json(
+        port, "GET", "/admin/api/system-resources", token=ADMIN_KEY
+    )
+    assert status == 200
+    assert isinstance(data.get("timestamp"), (int, float))
+    assert isinstance(data.get("host"), dict)
+    for key in ("cpu", "memory", "disk", "gpus"):
+        assert key in data["host"]
+    nodes = data.get("nodes")
+    assert isinstance(nodes, list) and len(nodes) == 1
+    local = nodes[0]
+    assert local["name"] == "local"
+    assert local["tier"] == "standalone"
+    assert local["status"] == "healthy"
+    assert local["url"] == ""
+    assert isinstance(local["active_requests"], int)
+    assert isinstance(local["models"], list)
+    assert isinstance(local["system_resources"], dict)
+
+    # Both /admin/api/summary and /admin/api/overview include system_resources
+    for ep in ("/admin/api/summary", "/admin/api/overview"):
+        st, _hdrs, payload = _request_json(port, "GET", ep, token=ADMIN_KEY)
+        assert st == 200
+        assert isinstance(payload.get("system_resources"), dict)
+        assert "cpu" in payload["system_resources"]
+
+
+def test_admin_http_keepalive_drain_regression(admin_server):
+    port, _ctx, _ctrl = admin_server
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        # Unread body on /auth/logout must be drained via shared drain_request_body
+        conn.request(
+            "POST",
+            "/auth/logout",
+            body="{}",
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+        )
+        resp1 = conn.getresponse()
+        raw1 = resp1.read()
+        assert resp1.status == 200
+        assert json.loads(raw1)["logged_out"] is True
+
+        # Next request on the same keep-alive socket must succeed cleanly
+        conn.request(
+            "GET",
+            "/health",
+            headers={"Connection": "keep-alive"},
+        )
+        resp2 = conn.getresponse()
+        raw2 = resp2.read()
+        assert resp2.status == 200
+        assert json.loads(raw2)["status"] == "ok"
+
+        # Early-return 401 with unread POST body must also keep socket aligned
+        conn.request(
+            "POST",
+            "/admin/api/flush",
+            body='{"unused": true}',
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+        )
+        resp3 = conn.getresponse()
+        resp3.read()
+        assert resp3.status in (401, 403)
+
+        conn.request("GET", "/health", headers={"Connection": "keep-alive"})
+        resp4 = conn.getresponse()
+        raw4 = resp4.read()
+        assert resp4.status == 200
+        assert json.loads(raw4)["status"] == "ok"
+    finally:
+        conn.close()

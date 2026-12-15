@@ -5,6 +5,7 @@
   const VALID_THEMES = ["system", "light", "dark"];
   const SESSION_KEY = "zako.admin.key";
   const AUTO_REFRESH_MS = 5000;
+  const SYSRES_REFRESH_MS = 3000;
 
   const state = {
     adminKey: "",
@@ -14,6 +15,12 @@
     summary: null,
     cluster: null,
     models: [],
+    sysRes: null,
+    sysResLive: true,
+    sysResTimer: null,
+    sysResInFlight: false,
+    sysResUpdatedAt: null,
+    sysResError: null,
     autoRefresh: true,
     refreshTimer: null,
     refreshInFlight: false,
@@ -27,12 +34,12 @@
 
   const VIEW_TITLES = {
     overview: "00 / Overview",
-    models: "01 / Models",
-    keys: "02 / API Keys",
-    users: "03 / Users",
-    cluster: "04 / Cluster",
+    cluster: "01 / Resources & Nodes",
+    models: "02 / Models",
+    keys: "03 / API Keys",
+    users: "04 / Users",
     policy: "05 / Policy",
-    security: "06 / Security",
+    security: "06 / Security & 2FA",
   };
 
   const VIEW_ALIASES = {
@@ -46,6 +53,8 @@
     "panel-users": "users",
     cluster: "cluster",
     "panel-cluster": "cluster",
+    resources: "cluster",
+    nodes: "cluster",
     policy: "policy",
     settings: "policy",
     "panel-settings": "policy",
@@ -97,6 +106,25 @@
     if (options.scrollTop) {
       window.scrollTo({ top: 0, behavior: "auto" });
     }
+    closeMobileSidebar();
+  }
+
+  function openMobileSidebar() {
+    const sb = document.getElementById("dash-sidebar");
+    const bd = document.getElementById("sidebar-backdrop");
+    const btn = document.getElementById("mobile-nav-toggle");
+    if (sb) sb.classList.add("is-open");
+    if (bd) bd.hidden = false;
+    if (btn) btn.setAttribute("aria-expanded", "true");
+  }
+
+  function closeMobileSidebar() {
+    const sb = document.getElementById("dash-sidebar");
+    const bd = document.getElementById("sidebar-backdrop");
+    const btn = document.getElementById("mobile-nav-toggle");
+    if (sb) sb.classList.remove("is-open");
+    if (bd) bd.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
   }
 
   // --- Safe storage helpers ---
@@ -390,6 +418,8 @@
     document.getElementById("dashboard").hidden = false;
     setActiveView(resolveViewFromHash(window.location.hash), { updateHash: false });
     syncAutoRefresh();
+    syncSysResPolling();
+    fetchSystemResources(true);
   }
 
   function signOut(reason) {
@@ -401,7 +431,11 @@
     state.summary = null;
     state.cluster = null;
     state.models = [];
+    state.sysRes = null;
+    state.sysResUpdatedAt = null;
+    state.sysResError = null;
     state.settingsDirty = false;
+    stopSysResPolling();
     writeStorage("sessionStorage", SESSION_KEY, null);
     if (wasSession) {
       apiRequest("POST", "/auth/logout", undefined).catch(() => {});
@@ -563,6 +597,364 @@
     }
   }
 
+
+  // --- Realtime System Resources (3s polling) ---
+  function stopSysResPolling() {
+    if (state.sysResTimer !== null) {
+      window.clearInterval(state.sysResTimer);
+      state.sysResTimer = null;
+    }
+  }
+
+  function syncSysResPolling() {
+    stopSysResPolling();
+    document.querySelectorAll("[data-sysres-toggle]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(state.sysResLive));
+      btn.textContent = state.sysResLive ? "Live 3s" : "Paused";
+    });
+    if (state.sysResLive && state.authenticated) {
+      state.sysResTimer = window.setInterval(() => {
+        if (document.visibilityState === "visible") {
+          fetchSystemResources(true);
+        }
+      }, SYSRES_REFRESH_MS);
+    }
+  }
+
+  async function fetchSystemResources(silent) {
+    if (!state.authenticated || state.sysResInFlight) return;
+    state.sysResInFlight = true;
+    try {
+      const data = await apiRequest("GET", "/admin/api/system-resources");
+      state.sysRes = data;
+      state.sysResError = null;
+      state.sysResUpdatedAt = new Date();
+      renderSystemResources();
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        return;
+      }
+      state.sysResError = err.message || "Telemetry unavailable";
+      renderSystemResources();
+      if (!silent) {
+        showToast("Telemetry failed: " + state.sysResError, "error");
+      }
+    } finally {
+      state.sysResInFlight = false;
+    }
+  }
+
+  function fmtUptime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m ${s % 60}s`;
+  }
+
+  function fmtNum1(n) {
+    const v = Number(n);
+    return Number.isFinite(v) ? v.toFixed(1) : "0.0";
+  }
+
+  function barClassForPct(pct) {
+    const v = Number(pct) || 0;
+    if (v >= 90) return "sysres-bar-fill is-high";
+    if (v >= 75) return "sysres-bar-fill is-warn";
+    return "sysres-bar-fill";
+  }
+
+  function buildMetricRow(label, rightText, pct) {
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    return el("div", { className: "sysres-row" }, [
+      el("div", { className: "sysres-row-top" }, [
+        el("span", { className: "sysres-metric-label", textContent: label }),
+        el("span", { className: "sysres-val", textContent: rightText }),
+      ]),
+      el("div", { className: "sysres-bar" }, [
+        el("div", { className: barClassForPct(clamped), style: { width: clamped.toFixed(1) + "%" } }),
+      ]),
+    ]);
+  }
+
+  function buildTelemetryCard(title, subtitle, badges, sr, statusClass) {
+    const card = el("article", { className: "sysres-card" + (statusClass ? " " + statusClass : "") });
+    const badgeNodes = badges.map((b) =>
+      el("span", { className: "badge" + (b.cls ? " " + b.cls : ""), textContent: b.text })
+    );
+    card.appendChild(
+      el("div", { className: "sysres-card-head" }, [
+        el("div", {}, [
+          el("div", { className: "sysres-machine-name", textContent: title }),
+          el("div", { className: "sysres-machine-meta", textContent: subtitle }),
+        ]),
+        el("div", { className: "sysres-head-badges" }, badgeNodes),
+      ])
+    );
+
+    if (!sr) {
+      card.appendChild(
+        el("div", { className: "muted-text", textContent: "Telemetry not reported by this node." })
+      );
+      return card;
+    }
+
+    const metrics = el("div", { className: "sysres-metrics" });
+    if (sr.cpu) {
+      const cpuPct = Number(sr.cpu.percent) || 0;
+      const cores = sr.cpu.cores ? `${sr.cpu.cores}c` : "";
+      const loads =
+        sr.cpu.load_1m !== undefined
+          ? `load ${fmtNum1(sr.cpu.load_1m)} / ${fmtNum1(sr.cpu.load_5m)} / ${fmtNum1(sr.cpu.load_15m)}`
+          : "";
+      const meta = [cores, loads].filter(Boolean).join(" · ");
+      metrics.appendChild(
+        buildMetricRow("CPU", `${fmtNum1(cpuPct)}%${meta ? "  (" + meta + ")" : ""}`, cpuPct)
+      );
+    }
+
+    if (sr.memory) {
+      const memPct = Number(sr.memory.percent) || 0;
+      metrics.appendChild(
+        buildMetricRow(
+          "RAM",
+          `${fmtNum1(sr.memory.used_gib)} / ${fmtNum1(sr.memory.total_gib)} GiB (${fmtNum1(memPct)}%)`,
+          memPct
+        )
+      );
+    }
+
+    if (sr.disk) {
+      const diskPct = Number(sr.disk.percent) || 0;
+      const mount = sr.disk.path ? ` [${sr.disk.path}]` : "";
+      metrics.appendChild(
+        buildMetricRow(
+          "Disk" + mount,
+          `${fmtNum1(sr.disk.used_gib)} / ${fmtNum1(sr.disk.total_gib)} GiB (${fmtNum1(diskPct)}%)`,
+          diskPct
+        )
+      );
+    }
+    card.appendChild(metrics);
+
+    const gpus = Array.isArray(sr.gpus) ? sr.gpus : [];
+    if (gpus.length > 0) {
+      const gpuWrap = el("div", { className: "sysres-gpus" });
+      gpus.forEach((g, idx) => {
+        const gIndex = g.index !== undefined ? g.index : idx;
+        const gName = g.name || `GPU ${gIndex}`;
+        const utilPct = Number(g.utilization_pct) || 0;
+        const statsParts = [];
+        if (g.temperature_c !== undefined && g.temperature_c !== null) {
+          statsParts.push(`${Math.round(Number(g.temperature_c))}°C`);
+        }
+        if (g.power_w !== undefined && g.power_w !== null) {
+          const pl = g.power_limit_w ? ` / ${Math.round(Number(g.power_limit_w))}W` : "W";
+          statsParts.push(`${Math.round(Number(g.power_w))}${g.power_limit_w ? "" : ""}${pl}`);
+        }
+        const gpuBox = el("div", { className: "sysres-gpu-item" }, [
+          el("div", { className: "sysres-gpu-head" }, [
+            el("span", { className: "sysres-gpu-name", textContent: `GPU ${gIndex} · ${gName}` }),
+            el("span", { className: "sysres-gpu-stats", textContent: statsParts.join(" · ") || "Active" }),
+          ]),
+        ]);
+
+        const bars = el("div", { className: "sysres-gpu-bars" });
+        bars.appendChild(buildMetricRow("Util", `${fmtNum1(utilPct)}%`, utilPct));
+
+        if (g.unified_memory) {
+          const usedGiB = g.memory_used_mib ? (Number(g.memory_used_mib) / 1024).toFixed(1) : null;
+          const vramTxt = usedGiB ? `${usedGiB} GiB · Unified Memory` : "Unified Memory (shared RAM)";
+          const vramPct = Number(g.memory_pct) || (sr.memory ? Number(sr.memory.percent) || 0 : 0);
+          bars.appendChild(buildMetricRow("VRAM", vramTxt, vramPct));
+        } else {
+          const usedGiB = (Number(g.memory_used_mib) || 0) / 1024;
+          const totalGiB = (Number(g.memory_total_mib) || 0) / 1024;
+          const memPct =
+            g.memory_pct !== undefined && g.memory_pct !== null
+              ? Number(g.memory_pct)
+              : totalGiB > 0
+                ? (usedGiB / totalGiB) * 100
+                : 0;
+          bars.appendChild(
+            buildMetricRow("VRAM", `${usedGiB.toFixed(1)} / ${totalGiB.toFixed(1)} GiB (${fmtNum1(memPct)}%)`, memPct)
+          );
+        }
+        gpuBox.appendChild(bars);
+        gpuWrap.appendChild(gpuBox);
+      });
+      card.appendChild(gpuWrap);
+    }
+
+    return card;
+  }
+
+  function renderSystemResources() {
+    const grids = [
+      document.getElementById("overview-sysres-grid"),
+      document.getElementById("cluster-sysres-grid"),
+    ].filter(Boolean);
+
+    const clockText = state.sysResUpdatedAt
+      ? "Updated " + state.sysResUpdatedAt.toLocaleTimeString([], { hour12: false })
+      : state.sysResError
+        ? "Telemetry offline"
+        : "Telemetry —";
+    ["overview-sysres-clock", "cluster-sysres-clock"].forEach((id) => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = clockText;
+    });
+
+    grids.forEach((grid) => {
+      clearNode(grid);
+      if (!state.sysRes) {
+        grid.appendChild(
+          el("div", {
+            className: "sysres-empty",
+            textContent: state.sysResError
+              ? "System resources endpoint unavailable: " + state.sysResError
+              : "Waiting for live system telemetry…",
+          })
+        );
+        return;
+      }
+
+      const data = state.sysRes;
+      if (data.host) {
+        const h = data.host;
+        const sub = [
+          h.hostname || "localhost",
+          h.uptime_s !== undefined ? "up " + fmtUptime(h.uptime_s) : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        grid.appendChild(
+          buildTelemetryCard(
+            "Gateway Host",
+            sub,
+            [
+              { text: "HOST", cls: "badge-cobalt" },
+              { text: "online", cls: "badge-online" },
+            ],
+            h,
+            ""
+          )
+        );
+      }
+
+      const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+      nodes.forEach((n) => {
+        const st = String(n.status || "unknown").toLowerCase();
+        const stCls =
+          st === "online" || st === "healthy"
+            ? "badge-online"
+            : st === "degraded" || st === "draining"
+              ? "badge-degraded"
+              : "badge-offline";
+        const cardCls =
+          st === "online" || st === "healthy"
+            ? ""
+            : st === "degraded" || st === "draining"
+              ? "is-degraded"
+              : "is-offline";
+        const sr = n.system_resources || null;
+        const subParts = [];
+        if (n.url) subParts.push(n.url);
+        if (sr && sr.uptime_s !== undefined) subParts.push("up " + fmtUptime(sr.uptime_s));
+        if (n.active_requests !== undefined) subParts.push(`${n.active_requests} active req`);
+        const badges = [];
+        if (n.tier) badges.push({ text: n.tier, cls: "" });
+        badges.push({ text: st, cls: stCls });
+        grid.appendChild(
+          buildTelemetryCard(n.name || "worker", subParts.join(" · "), badges, sr, cardCls)
+        );
+      });
+
+      if (!data.host && nodes.length === 0) {
+        grid.appendChild(
+          el("div", { className: "sysres-empty", textContent: "No host or worker telemetry reported." })
+        );
+      }
+    });
+  }
+
+  function renderSidebarCounts() {
+    const users = (state.summary && Array.isArray(state.summary.users)) ? state.summary.users : [];
+    const keys = (state.summary && Array.isArray(state.summary.keys)) ? state.summary.keys : [];
+    const nodes = (state.cluster && Array.isArray(state.cluster.nodes)) ? state.cluster.nodes : [];
+    const models = Array.isArray(state.models) ? state.models : [];
+
+    const setTxt = (id, val) => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = String(val);
+    };
+    setTxt("nav-count-nodes", nodes.length);
+    setTxt("nav-count-models", models.length);
+    setTxt("nav-count-keys", keys.length);
+    setTxt("nav-count-users", users.length);
+  }
+
+  function renderOverviewQuickTables() {
+    const modelsTbody = document.getElementById("overview-models-tbody");
+    if (modelsTbody) {
+      clearNode(modelsTbody);
+      const list = Array.isArray(state.models) ? state.models : [];
+      if (list.length === 0) {
+        modelsTbody.appendChild(
+          el("tr", {}, [el("td", { colSpan: 4, className: "empty-cell", textContent: "No models configured." })])
+        );
+      } else {
+        list.slice(0, 6).forEach((m) => {
+          const enabled = m.enabled !== false;
+          modelsTbody.appendChild(
+            el("tr", {}, [
+              el("td", { className: "mono-cell", textContent: m.display_name || m.model_id || "—" }),
+              el("td", { className: "mono-cell", textContent: `${m.quantization || m.quant || "—"} / ${m.kv_mode || "—"}` }),
+              el("td", { className: "num", textContent: fmtInt(m.max_context || m.max_ctx || 0) }),
+              el("td", {}, [
+                el("span", {
+                  className: "badge " + (enabled ? "badge-active" : "badge-revoked"),
+                  textContent: enabled ? "Enabled" : "Disabled",
+                }),
+              ]),
+            ])
+          );
+        });
+      }
+    }
+
+    const nodesTbody = document.getElementById("overview-nodes-tbody");
+    if (nodesTbody) {
+      clearNode(nodesTbody);
+      const list = (state.cluster && Array.isArray(state.cluster.nodes)) ? state.cluster.nodes : [];
+      if (list.length === 0) {
+        nodesTbody.appendChild(
+          el("tr", {}, [el("td", { colSpan: 4, className: "empty-cell", textContent: "No worker nodes registered." })])
+        );
+      } else {
+        list.slice(0, 6).forEach((n) => {
+          const st = String(n.status || "unknown").toLowerCase();
+          const stCls =
+            st === "online" || st === "healthy"
+              ? "badge-online"
+              : st === "degraded" || st === "draining"
+                ? "badge-degraded"
+                : "badge-offline";
+          nodesTbody.appendChild(
+            el("tr", {}, [
+              el("td", { className: "mono-cell", textContent: n.name || "—" }),
+              el("td", { className: "mono-cell", textContent: n.tier || "auto" }),
+              el("td", { className: "num", textContent: `${fmtInt(n.active_requests || 0)} / ${fmtInt(n.max_concurrent || 0)}` }),
+              el("td", {}, [el("span", { className: "badge " + stCls, textContent: st })]),
+            ])
+          );
+        });
+      }
+    }
+  }
+
   async function refreshSummary(silent) {
     if (!state.authenticated || state.refreshInFlight) return;
     state.refreshInFlight = true;
@@ -605,6 +997,8 @@
     renderKeysTable();
     renderClusterPanel();
     renderModelsTable();
+    renderSidebarCounts();
+    renderOverviewQuickTables();
     renderAdminSecurityStatus();
     renderFooterTimestamp();
   }
@@ -658,6 +1052,28 @@
       fmtCompact(promptTok) + " in · " + fmtCompact(compTok) + " out (" + fmtCompact(totalTok) + " tok)";
     tokEl.title =
       fmtInt(promptTok) + " prompt tokens · " + fmtInt(compTok) + " completion tokens";
+
+    const totalTokEl = document.getElementById("kpi-total-tokens-val");
+    const totalTokSubEl = document.getElementById("kpi-total-tokens-sub");
+    if (totalTokEl) totalTokEl.textContent = fmtCompact(totalTok);
+    if (totalTokSubEl) totalTokSubEl.textContent = fmtCompact(promptTok) + " prompt · " + fmtCompact(compTok) + " completion";
+
+    const nodesList = (state.cluster && Array.isArray(state.cluster.nodes)) ? state.cluster.nodes : [];
+    const onlineNodes = nodesList.filter((n) => {
+      const s = String(n.status || "").toLowerCase();
+      return s === "online" || s === "healthy";
+    }).length;
+    const nodesValEl = document.getElementById("kpi-nodes-val");
+    const nodesSubEl = document.getElementById("kpi-nodes-sub");
+    if (nodesValEl) nodesValEl.textContent = fmtInt(onlineNodes) + " / " + fmtInt(nodesList.length);
+    if (nodesSubEl) nodesSubEl.textContent = fmtInt(nodesList.length) + " worker nodes registered";
+
+    const modelsList = Array.isArray(state.models) ? state.models : [];
+    const enabledModels = modelsList.filter((m) => m.enabled !== false).length;
+    const modelsValEl = document.getElementById("kpi-models-val");
+    const modelsSubEl = document.getElementById("kpi-models-sub");
+    if (modelsValEl) modelsValEl.textContent = fmtInt(modelsList.length);
+    if (modelsSubEl) modelsSubEl.textContent = fmtInt(enabledModels) + " enabled in catalog";
   }
 
   function renderSettingsForm(s) {
@@ -2161,6 +2577,7 @@
 
     document.getElementById("refresh-btn").addEventListener("click", () => {
       refreshSummary(false);
+      fetchSystemResources(true);
     });
 
     document.getElementById("sign-out-btn").addEventListener("click", () => {
@@ -2220,24 +2637,60 @@
       }
     });
 
-    // Auth gate tabs (API Key vs Username & Password)
-    const tabKey = document.getElementById("auth-tab-key");
-    const tabLogin = document.getElementById("auth-tab-login");
-    const keyForm = document.getElementById("auth-form");
+    // Mobile sidebar drawer
+    const mobileToggle = document.getElementById("mobile-nav-toggle");
+    const sidebarClose = document.getElementById("sidebar-close-btn");
+    const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+    if (mobileToggle) {
+      mobileToggle.addEventListener("click", () => {
+        const sb = document.getElementById("dash-sidebar");
+        if (sb && sb.classList.contains("is-open")) closeMobileSidebar();
+        else openMobileSidebar();
+      });
+    }
+    if (sidebarClose) sidebarClose.addEventListener("click", closeMobileSidebar);
+    if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", closeMobileSidebar);
+
+    // Overview quick jump links
+    document.querySelectorAll("[data-jump-view]").forEach((link) => {
+      link.addEventListener("click", (e) => {
+        e.preventDefault();
+        setActiveView(link.dataset.jumpView, { updateHash: true, scrollTop: true });
+      });
+    });
+
+    // Realtime system resources Live/Pause toggles + tab visibility resume
+    document.querySelectorAll("[data-sysres-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.sysResLive = !state.sysResLive;
+        syncSysResPolling();
+        if (state.sysResLive) fetchSystemResources(true);
+      });
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && state.authenticated && state.sysResLive) {
+        fetchSystemResources(true);
+      }
+    });
+
+    // 2FA Copy Secret button
+    const copySecretBtn = document.getElementById("admin-btn-copy-secret");
+    if (copySecretBtn) {
+      copySecretBtn.addEventListener("click", async () => {
+        const secretEl = document.getElementById("admin-totp-secret-text");
+        const val = secretEl ? secretEl.textContent.trim() : "";
+        if (!val) return;
+        try {
+          await navigator.clipboard.writeText(val);
+          showToast("2FA secret copied to clipboard.", "ok");
+        } catch {
+          showToast("Copy failed — select secret manually.", "error");
+        }
+      });
+    }
+
+    // Password + 2-step TOTP login form (no API-key tab)
     const loginForm = document.getElementById("auth-login-form");
-    function switchAuthTab(mode) {
-      const isKey = mode === "key";
-      tabKey.classList.toggle("active", isKey);
-      tabKey.setAttribute("aria-selected", String(isKey));
-      tabLogin.classList.toggle("active", !isKey);
-      tabLogin.setAttribute("aria-selected", String(!isKey));
-      keyForm.hidden = !isKey;
-      loginForm.hidden = isKey;
-    }
-    if (tabKey && tabLogin) {
-      tabKey.addEventListener("click", () => switchAuthTab("key"));
-      tabLogin.addEventListener("click", () => switchAuthTab("login"));
-    }
 
     if (loginForm) {
       loginForm.addEventListener("submit", async (e) => {

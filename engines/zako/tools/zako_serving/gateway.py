@@ -27,8 +27,15 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .access_control import AccessControlError, AccessController, AuthContext, RequestLease
-from .model_configs import calculate_model_resources
+from .access_control import (
+    AccessControlError,
+    AccessController,
+    AuthContext,
+    RequestLease,
+    calculate_model_resources,
+)
+from .http_transport import drain_request_body, read_json_body
+from .telemetry import collect_system_resources
 
 __all__ = [
     "BackendNode",
@@ -84,6 +91,7 @@ class BackendNode:
     draining: bool = False
     last_heartbeat_at: Optional[float] = None
     heartbeat_ttl_s: float = 20.0
+    system_resources: Optional[Dict[str, Any]] = None
 
     # Per-node performance & prefix-cache metrics
     total_requests_completed: int = 0
@@ -177,6 +185,7 @@ class BackendNode:
             "queue_depth": self.queue_depth,
             "draining": self.draining,
             "last_heartbeat_at": self.last_heartbeat_at,
+            "system_resources": dict(self.system_resources) if isinstance(self.system_resources, dict) else None,
             "utilization": round(self.active_requests / max(1, self.max_concurrent), 4),
             "avg_tps": (
                 round(self.total_completion_tokens / self.total_decode_s, 2)
@@ -306,6 +315,11 @@ def _node_from_json(payload: Dict[str, Any]) -> BackendNode:
         ram_available_mib=float(payload.get("ram_available_mib", 0.0) or 0.0),
         queue_depth=max(0, int(payload.get("queue_depth", 0) or 0)),
         heartbeat_ttl_s=float(payload.get("heartbeat_ttl_s", 20.0) or 20.0),
+        system_resources=(
+            dict(payload["system_resources"])
+            if isinstance(payload.get("system_resources"), dict)
+            else None
+        ),
     )
 
 
@@ -538,6 +552,8 @@ class ClusterRouter:
                 node._recent_prefixes = existing._recent_prefixes
                 if not node.discovered_models and existing.discovered_models:
                     node.discovered_models = list(existing.discovered_models)
+                if node.system_resources is None and isinstance(existing.system_resources, dict):
+                    node.system_resources = dict(existing.system_resources)
             self._nodes[node.name] = node
             return node.to_dict()
 
@@ -552,6 +568,7 @@ class ClusterRouter:
         ram_available_mib: Optional[float] = None,
         models: Optional[List[str]] = None,
         draining: Optional[bool] = None,
+        system_resources: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
             node = self._nodes.get(name)
@@ -574,6 +591,8 @@ class ClusterRouter:
                     node.models = cleaned
             if draining is not None:
                 node.draining = bool(draining)
+            if isinstance(system_resources, dict):
+                node.system_resources = dict(system_resources)
             node.last_heartbeat_at = time.time()
             if not node.draining:
                 node.healthy = True
@@ -818,16 +837,25 @@ class ClusterRouter:
         rtt_ms: Optional[float] = None
         last_error: Optional[str] = None
         discovered: Optional[List[str]] = None
+        probed_sys_res: Optional[Dict[str, Any]] = None
 
         conn: Optional[http.client.HTTPConnection] = None
         try:
             conn, base_path = _open_http_connection(node.url, timeout=self.probe_timeout_s)
             conn.request("GET", f"{base_path}/health", headers=headers)
             resp = conn.getresponse()
-            resp.read()
+            raw_health = resp.read()
             rtt_ms = (time.monotonic() - t0) * 1000.0
             if 200 <= resp.status < 300:
                 healthy = True
+                try:
+                    parsed_health = json.loads(raw_health.decode("utf-8"))
+                    if isinstance(parsed_health, dict) and isinstance(
+                        parsed_health.get("system_resources"), dict
+                    ):
+                        probed_sys_res = dict(parsed_health["system_resources"])
+                except Exception:
+                    pass
             else:
                 last_error = f"HTTP {resp.status} from /health"
         except Exception as exc:
@@ -875,6 +903,8 @@ class ClusterRouter:
             node.last_error = last_error
             if discovered is not None:
                 node.discovered_models = discovered
+            if probed_sys_res is not None:
+                node.system_resources = probed_sys_res
         return healthy
 
     def probe_all(self) -> List[Dict[str, Any]]:
@@ -1020,38 +1050,7 @@ def make_gateway_handler(
         _MAX_DRAIN_BYTES: int = 1024 * 1024
 
         def _drain_request_body(self) -> None:
-            if getattr(self, "_body_consumed", False):
-                return
-            self._body_consumed = True
-            transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip()
-            if transfer_encoding:
-                self.close_connection = True
-                return
-            raw_clen = self.headers.get("Content-Length")
-            if raw_clen is None:
-                return
-            try:
-                clen = int(raw_clen)
-            except (TypeError, ValueError):
-                self.close_connection = True
-                return
-            if clen <= 0:
-                if clen < 0:
-                    self.close_connection = True
-                return
-            if clen > self._MAX_DRAIN_BYTES:
-                self.close_connection = True
-                return
-            try:
-                remaining = clen
-                while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 65536))
-                    if not chunk:
-                        self.close_connection = True
-                        break
-                    remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                self.close_connection = True
+            drain_request_body(self, max_drain_bytes=self._MAX_DRAIN_BYTES)
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[gateway] {self.address_string()} - {fmt % args}\n")
@@ -1211,20 +1210,7 @@ def make_gateway_handler(
 
         def _read_json_object(self) -> Optional[Dict[str, Any]]:
             try:
-                raw_clen = self.headers.get("Content-Length")
-                if raw_clen is None:
-                    raise ValueError("Missing Content-Length header")
-                clen = int(raw_clen)
-                if clen < 0:
-                    raise ValueError("Negative Content-Length")
-                raw_body = self.rfile.read(clen)
-                self._body_consumed = True
-                if len(raw_body) < clen:
-                    self.close_connection = True
-                body = json.loads(raw_body.decode("utf-8"))
-                if not isinstance(body, dict):
-                    raise ValueError("Request body must be a JSON object")
-                return body
+                return read_json_body(self)
             except Exception as exc:
                 self._send_error(
                     400, f"Invalid JSON body: {exc}", "invalid_request_error", "invalid_json"
@@ -1330,7 +1316,7 @@ def make_gateway_handler(
                     self._send_json(200, {"keys": access_controller.list_keys(user_id=auth_ctx.user_id)})
                     return
 
-                if path == "/admin/api/summary":
+                if path in ("/admin/api/summary", "/admin/api/overview"):
                     auth_ctx = self._require_admin()
                     if auth_ctx is None:
                         return
@@ -1343,7 +1329,18 @@ def make_gateway_handler(
                         "totp_enabled": bool(getattr(auth_ctx, "totp_enabled", False)),
                     }
                     summary["models"] = access_controller.list_model_configs()
+                    sys_res = self._collect_cluster_system_resources()
+                    summary["system_resources"] = {
+                        "host": sys_res["host"],
+                        "nodes": sys_res["nodes"],
+                    }
                     self._send_json(200, summary)
+                    return
+
+                if path == "/admin/api/system-resources":
+                    if self._require_admin() is None:
+                        return
+                    self._send_json(200, self._collect_cluster_system_resources())
                     return
 
                 if path in ("/admin/api/models", "/model/info"):
@@ -1391,6 +1388,45 @@ def make_gateway_handler(
             except Exception as exc:
                 sys.stderr.write(f"[gateway] GET failed: {exc}\n")
                 self._send_error(500, str(exc), "server_error", "internal_error")
+
+        def _collect_cluster_system_resources(self) -> Dict[str, Any]:
+            host_res = collect_system_resources()
+            with router._lock:
+                node_entries: List[Dict[str, Any]] = []
+                for node in router._nodes.values():
+                    if not node.enabled:
+                        node_status = "disabled"
+                    elif node.draining:
+                        node_status = "draining"
+                    elif node.healthy:
+                        node_status = "healthy"
+                    else:
+                        node_status = "unhealthy"
+                    node_models = (
+                        list(node.discovered_models)
+                        if node.discovered_models
+                        else list(node.models)
+                    )
+                    node_entries.append(
+                        {
+                            "name": node.name,
+                            "tier": node.tier,
+                            "status": node_status,
+                            "url": node.url,
+                            "active_requests": node.active_requests,
+                            "models": node_models,
+                            "system_resources": (
+                                dict(node.system_resources)
+                                if isinstance(node.system_resources, dict)
+                                else None
+                            ),
+                        }
+                    )
+            return {
+                "timestamp": time.time(),
+                "host": host_res,
+                "nodes": node_entries,
+            }
 
         def _handle_list_models(self) -> None:
             merged: Dict[str, Dict[str, Any]] = {}
@@ -2022,6 +2058,15 @@ def make_gateway_handler(
                             "invalid_request",
                         )
                         return
+                    hb_sys_res = body.get("system_resources")
+                    if hb_sys_res is not None and not isinstance(hb_sys_res, dict):
+                        self._send_error(
+                            400,
+                            "Field 'system_resources' must be an object",
+                            "invalid_request_error",
+                            "invalid_request",
+                        )
+                        return
                     updated_node = router.heartbeat_node(
                         name,
                         active_requests=body.get("active_requests"),
@@ -2031,6 +2076,7 @@ def make_gateway_handler(
                         ram_available_mib=body.get("ram_available_mib"),
                         models=hb_models,
                         draining=body.get("draining"),
+                        system_resources=hb_sys_res,
                     )
                     if updated_node is None:
                         self._send_error(

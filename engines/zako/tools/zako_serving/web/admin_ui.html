@@ -9,29 +9,30 @@
   <script src="/theme_init.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap">
   <link rel="stylesheet" href="/admin/admin_ui.css">
-  <script defer src="/admin/admin_ui.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
-  <!-- Admin Authentication Gate (Username/Email + Password + TOTP only) -->
+
+  <!-- AUTH GATE (Password + 2-step TOTP only) -->
   <div id="auth-gate" class="auth-gate">
-    <div class="auth-card" role="region" aria-labelledby="auth-heading">
-      <div class="auth-header">
-        <div class="auth-brand">
-          <span class="wordmark">zako<span>.</span></span>
-          <span class="eyebrow">Admin / Control</span>
+    <main class="auth-card" aria-labelledby="auth-heading">
+      <div class="auth-top">
+        <div class="brand-mark">
+          <span class="brand-wordmark">zako<span>.</span></span>
+          <span class="index-label">Admin Console</span>
         </div>
-        <fieldset class="theme-group" data-theme-group aria-label="Appearance">
-          <legend class="sr-only">Appearance</legend>
-          <label><input type="radio" name="theme-auth" value="system"><span>System</span></label>
-          <label><input type="radio" name="theme-auth" value="light"><span>Light</span></label>
-          <label><input type="radio" name="theme-auth" value="dark"><span>Dark</span></label>
-        </fieldset>
+        <div class="theme-group" data-theme-group role="radiogroup" aria-label="Color theme">
+          <label class="theme-opt"><input type="radio" name="theme-gate" value="system"><span>System</span></label>
+          <label class="theme-opt"><input type="radio" name="theme-gate" value="light"><span>Light</span></label>
+          <label class="theme-opt"><input type="radio" name="theme-gate" value="dark"><span>Dark</span></label>
+        </div>
       </div>
+
       <h1 id="auth-heading" class="auth-title">Admin sign in</h1>
-      <p class="auth-desc">Sign in with your admin username or email and password.</p>
+      <p class="auth-lead">Sign in with your administrator credentials. Two-factor verification is prompted automatically if enabled.</p>
+
       <form id="auth-login-form" class="auth-form" novalidate>
         <div class="field">
           <label for="admin-login-id">Username or email</label>
@@ -42,37 +43,36 @@
           <input id="admin-login-pw" type="password" autocomplete="current-password" placeholder="••••••••" required>
         </div>
         <div id="admin-login-totp-wrap" class="field" hidden>
-          <label for="admin-login-totp">2FA authenticator code</label>
+          <label for="admin-login-totp">2FA authentication code</label>
           <input id="admin-login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
         </div>
         <p id="admin-login-error" class="form-error" role="alert" hidden></p>
         <div class="auth-actions">
           <button id="admin-login-submit" class="btn-primary" type="submit">Sign in</button>
-          <a class="quiet-link" href="/account">Account Portal ↗</a>
+          <a class="btn-outline" href="/account">Account Portal</a>
         </div>
       </form>
-    </div>
+    </main>
   </div>
 
-
-  <!-- Forced Password Change Gate (first-login default password) -->
+  <!-- FORCED FIRST-LOGIN PASSWORD CHANGE GATE -->
   <div id="admin-force-pw" class="auth-gate" hidden>
-    <div class="auth-card" role="region" aria-labelledby="admin-fpw-heading">
-      <div class="auth-header">
-        <div class="auth-brand">
-          <span class="wordmark">zako<span>.</span></span>
-          <span class="eyebrow">Security Action</span>
+    <main class="auth-card" aria-labelledby="admin-fpw-heading">
+      <div class="auth-top">
+        <div class="brand-mark">
+          <span class="brand-wordmark">zako<span>.</span></span>
+          <span class="index-label">Security Gate</span>
         </div>
       </div>
       <h1 id="admin-fpw-heading" class="auth-title">Set a new admin password</h1>
-      <p class="auth-desc">You signed in with the default bootstrap password. Set a new password (min 6 characters) before entering the admin dashboard.</p>
+      <p class="auth-lead">Your administrator account requires a password update before entering the console.</p>
       <form id="admin-fpw-form" class="auth-form" novalidate>
         <div class="field">
           <label for="admin-fpw-current">Current password</label>
           <input id="admin-fpw-current" type="password" autocomplete="current-password" required>
         </div>
         <div class="field">
-          <label for="admin-fpw-new">New password</label>
+          <label for="admin-fpw-new">New password (min 6 characters)</label>
           <input id="admin-fpw-new" type="password" autocomplete="new-password" minlength="6" required>
         </div>
         <div class="field">
@@ -84,576 +84,754 @@
           <button id="admin-fpw-submit" class="btn-primary" type="submit">Update password &amp; continue</button>
         </div>
       </form>
-    </div>
+    </main>
   </div>
 
-  <!-- Admin Dashboard Shell (Sidebar + Vertical Reading Order) -->
+  <!-- FULL-VIEWPORT FLUID DASHBOARD SHELL -->
   <div id="dashboard" class="dashboard dash-shell" hidden>
-    <aside class="dash-sidebar" aria-label="Admin navigation">
-      <div class="sidebar-top">
-        <div class="brand-inline">
-          <span class="wordmark wordmark-sm">zako<span>.</span></span>
-          <span class="eyebrow">Admin</span>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- LEFT SIDEBAR -->
+    <aside id="dash-sidebar" class="dash-sidebar" aria-label="Admin navigation">
+      <div class="sidebar-head">
+        <div class="brand-mark">
+          <span class="brand-wordmark">zako<span>.</span></span>
+          <span class="index-label">Admin</span>
         </div>
-        <span id="auth-status-pill" class="status-pill" data-state="open" title="API key authentication enforcement">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="auth-status-text">Open</span>
-        </span>
-        <div id="sidebar-admin-user" class="sidebar-user"></div>
+        <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close navigation">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3L3 13"/></svg>
+        </button>
       </div>
 
       <nav class="sidebar-nav" aria-label="Admin sections">
-        <a href="#overview" class="side-link is-active" data-view="overview" aria-current="page"><span class="idx">00</span> Overview</a>
-        <a href="#models" class="side-link" data-view="models"><span class="idx">01</span> Models</a>
-        <a href="#keys" class="side-link" data-view="keys"><span class="idx">02</span> API Keys</a>
-        <a href="#users" class="side-link" data-view="users"><span class="idx">03</span> Users</a>
-        <a href="#cluster" class="side-link" data-view="cluster"><span class="idx">04</span> Cluster</a>
-        <a href="#policy" class="side-link" data-view="policy"><span class="idx">05</span> Policy</a>
-        <a href="#security" class="side-link" data-view="security"><span class="idx">06</span> Security</a>
+        <div class="nav-group">
+          <div class="nav-group-label">MONITORING</div>
+          <a href="#overview" class="side-link is-active" data-view="overview" aria-current="page">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="5"/><rect x="2" y="9" width="5" height="5"/><rect x="9" y="9" width="5" height="5"/></svg>
+            <span class="nav-text">Overview</span>
+          </a>
+          <a href="#cluster" class="side-link" data-view="cluster">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5"/><rect x="2" y="9" width="12" height="4.5"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg>
+            <span class="nav-text">Resources / Nodes</span>
+            <span id="nav-count-nodes" class="nav-pill">0</span>
+          </a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">MANAGEMENT</div>
+          <a href="#models" class="side-link" data-view="models">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8L14 5v6l-6 3.2L2 11V5l6-3.2z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
+            <span class="nav-text">Models</span>
+            <span id="nav-count-models" class="nav-pill">0</span>
+          </a>
+          <a href="#keys" class="side-link" data-view="keys">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M11.5 8v2.5M13.5 8v1.8"/></svg>
+            <span class="nav-text">API Keys</span>
+            <span id="nav-count-keys" class="nav-pill">0</span>
+          </a>
+          <a href="#users" class="side-link" data-view="users">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="5.2" r="2.7"/><path d="M2.5 13.8c.5-2.6 2.7-4.3 5.5-4.3s5 1.7 5.5 4.3"/></svg>
+            <span class="nav-text">Users</span>
+            <span id="nav-count-users" class="nav-pill">0</span>
+          </a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">SECURITY</div>
+          <a href="#policy" class="side-link" data-view="policy">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/><circle cx="5.5" cy="4" r="1.4" fill="var(--paper-alt)"/><circle cx="10.5" cy="8" r="1.4" fill="var(--paper-alt)"/><circle cx="6.5" cy="12" r="1.4" fill="var(--paper-alt)"/></svg>
+            <span class="nav-text">Policy</span>
+          </a>
+          <a href="#security" class="side-link" data-view="security">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l5.2 2v4.1c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V3.8L8 1.8z"/><path d="M5.8 8l1.5 1.5L10.4 6.4"/></svg>
+            <span class="nav-text">Security &amp; 2FA</span>
+          </a>
+        </div>
       </nav>
 
       <div class="sidebar-footer">
-        <a class="side-util-link" href="/account">Account Portal ↗</a>
-        <a class="side-util-link" href="/">Chat UI ↗</a>
-        <button id="sign-out-btn" class="btn-outline btn-sm btn-full" type="button">Sign out</button>
+        <div class="sidebar-links">
+          <a class="sidebar-util-link" href="/chat">Chat UI ↗</a>
+          <a class="sidebar-util-link" href="/account">Account ↗</a>
+        </div>
+        <div class="sidebar-identity">
+          <span class="index-label">Signed in as</span>
+          <span id="sidebar-admin-user" class="sidebar-user-val">admin</span>
+        </div>
       </div>
     </aside>
 
+    <!-- MAIN COLUMN -->
     <div class="dash-body">
       <header class="topbar">
-        <div class="top-left">
-          <span class="eyebrow topbar-crumb-root">Admin</span>
-          <span class="topbar-crumb-sep" aria-hidden="true">/</span>
-          <span id="active-view-title" class="eyebrow topbar-crumb-active">00 / Overview</span>
+        <div class="topbar-left">
+          <button id="mobile-nav-toggle" class="icon-btn mobile-only" type="button" aria-label="Open navigation" aria-expanded="false">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+          </button>
+          <h1 id="active-view-title" class="topbar-title">00 / Overview</h1>
+          <span id="auth-status-pill" class="status-pill" data-state="open" title="API key authentication enforcement">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="auth-status-text">Open</span>
+          </span>
         </div>
-        <div class="top-right">
-          <button id="auto-refresh-toggle" class="btn-outline btn-sm" type="button" aria-pressed="true" title="Toggle automatic 5-second refresh">
-            <span class="pulse-dot" aria-hidden="true"></span>
+
+        <div class="topbar-right">
+          <button id="auto-refresh-toggle" class="btn-outline btn-xs" type="button" aria-pressed="true" title="Toggle automatic 5s summary refresh">
+            <span class="live-dot" aria-hidden="true"></span>
             <span id="auto-refresh-label">Auto 5s</span>
           </button>
-          <button id="refresh-btn" class="btn-outline btn-sm" type="button" title="Refresh now" aria-label="Refresh now">↻</button>
-          <fieldset id="theme-preference" class="theme-group" data-theme-group aria-label="Appearance">
-            <legend class="sr-only">Appearance</legend>
-            <label><input type="radio" name="theme-dash" value="system"><span>System</span></label>
-            <label><input type="radio" name="theme-dash" value="light"><span>Light</span></label>
-            <label><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
-          </fieldset>
+          <button id="refresh-btn" class="btn-outline btn-xs" type="button">Refresh</button>
+
+          <div id="theme-preference" class="theme-group" data-theme-group role="radiogroup" aria-label="Color theme">
+            <label class="theme-opt"><input type="radio" name="theme-dash" value="system"><span>System</span></label>
+            <label class="theme-opt"><input type="radio" name="theme-dash" value="light"><span>Light</span></label>
+            <label class="theme-opt"><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
+          </div>
+
+          <span id="topbar-admin-badge" class="user-badge" title="Current administrator">admin</span>
+          <button id="sign-out-btn" class="btn-outline btn-xs" type="button">Sign out</button>
         </div>
       </header>
 
       <main id="main-content" class="main-wrap">
-      <!-- KPI Summary Cards -->
-      <section id="sec-overview" class="panel view-panel is-active" data-view="overview" aria-labelledby="overview-heading">
-        <div class="panel-head">
-          <div>
-            <div class="eyebrow"><span class="index-mark">00</span> / Overview</div>
-            <h2 id="overview-heading" class="panel-title">Control Plane Summary</h2>
-          </div>
-        </div>
-        <div class="kpi-grid" aria-label="System summary">
-          <article class="kpi-card">
-            <div class="eyebrow">Active requests</div>
-            <div id="kpi-active-val" class="kpi-value">0 / 0</div>
-            <div class="kpi-bar" aria-hidden="true"><div id="kpi-active-bar" class="kpi-bar-fill"></div></div>
-            <div id="kpi-active-sub" class="kpi-sub">Global concurrency limit</div>
-          </article>
-          <article class="kpi-card">
-            <div class="eyebrow">Users</div>
-            <div id="kpi-users-val" class="kpi-value">0 / 0</div>
-            <div id="kpi-users-sub" class="kpi-sub">0 total registered</div>
-          </article>
-          <article class="kpi-card">
-            <div class="eyebrow">Active API keys</div>
-            <div id="kpi-keys-val" class="kpi-value">0</div>
-            <div id="kpi-keys-sub" class="kpi-sub">0 total keys</div>
-          </article>
-          <article class="kpi-card">
-            <div class="eyebrow">Requests &amp; tokens</div>
-            <div id="kpi-reqs-val" class="kpi-value">0</div>
-            <div id="kpi-tokens-sub" class="kpi-sub">0 prompt · 0 completion</div>
-          </article>
-        </div>
-      </section>
 
-      <!-- Global Limits & Policy Panel -->
-      <section class="panel view-panel" id="panel-settings" data-view="policy" aria-labelledby="settings-heading" hidden>
-        <div class="panel-head">
-          <div>
-            <div class="eyebrow"><span class="index-mark">05</span> / Policy</div>
-            <h2 id="settings-heading" class="panel-title">Global Limits &amp; Policy</h2>
-          </div>
-          <div class="panel-actions">
-            <span id="settings-dirty-pill" class="meta-badge" hidden>Unsaved changes</span>
-            <button id="reset-settings-btn" class="btn-quiet btn-sm" type="button" hidden>Revert</button>
-            <button id="save-settings-btn" class="btn-primary btn-sm" type="submit" form="settings-form">Save settings</button>
-          </div>
-        </div>
-        <form id="settings-form" class="settings-form">
-          <div class="toggle-banner">
-            <div class="toggle-copy">
-              <label for="setting-auth-enabled" class="toggle-title">Require API key authentication</label>
-              <p class="note">When enabled, inference endpoints reject requests without a valid active API key.</p>
+        <!-- 00 / OVERVIEW -->
+        <section id="sec-overview" class="panel view-panel is-active" data-view="overview" aria-labelledby="overview-heading">
+          <div class="panel-head">
+            <div>
+              <span class="index-label">00 / MONITORING</span>
+              <h2 id="overview-heading" class="panel-title">System Overview</h2>
             </div>
-            <label class="switch" aria-label="Require API key authentication">
-              <input id="setting-auth-enabled" type="checkbox">
-              <span class="switch-track"></span>
-            </label>
-          </div>
-          <div class="settings-grid">
-            <div class="field">
-              <label for="setting-max-users">Max users</label>
-              <input id="setting-max-users" type="number" min="1" step="1" required>
-            </div>
-            <div class="field">
-              <label for="setting-default-max-ctx">Default max context</label>
-              <input id="setting-default-max-ctx" type="number" min="1" step="1" required>
-            </div>
-            <div class="field">
-              <label for="setting-default-max-tokens">Default max output tokens</label>
-              <input id="setting-default-max-tokens" type="number" min="1" step="1" required>
-            </div>
-            <div class="field">
-              <label for="setting-default-max-rpm">Default max requests / min</label>
-              <input id="setting-default-max-rpm" type="number" min="1" step="1" required>
-            </div>
-            <div class="field">
-              <label for="setting-default-max-concurrent">Default max concurrent / user</label>
-              <input id="setting-default-max-concurrent" type="number" min="1" step="1" required>
-            </div>
-            <div class="field">
-              <label for="setting-global-max-concurrent">Global max concurrent</label>
-              <input id="setting-global-max-concurrent" type="number" min="1" step="1" required>
+            <div class="panel-actions">
+              <span id="overview-sysres-clock" class="mono-meta">Telemetry —</span>
+              <button id="overview-sysres-toggle" class="btn-outline btn-xs" type="button" aria-pressed="true" data-sysres-toggle>Live 3s</button>
             </div>
           </div>
-        </form>
-      </section>
 
-      <!-- Users & Per-User Quotas Panel -->
-      <section class="panel view-panel" id="panel-users" data-view="users" aria-labelledby="users-heading" hidden>
-        <div class="panel-head">
-          <div>
-            <div class="eyebrow"><span class="index-mark">03</span> / Users</div>
-            <h2 id="users-heading" class="panel-title">Users &amp; Per-User Quotas <span id="users-count-badge" class="count-badge">0</span></h2>
+          <!-- Primary 4-up Metric Strip (Cobalt Left-Rule) -->
+          <div class="kpi-grid kpi-grid-primary" aria-label="Primary metrics">
+            <article class="kpi-card kpi-accent">
+              <div class="kpi-label">Total Requests</div>
+              <div id="kpi-reqs-val" class="kpi-value">0</div>
+              <div id="kpi-tokens-sub" class="kpi-sub">0 prompt · 0 completion</div>
+            </article>
+            <article class="kpi-card kpi-accent">
+              <div class="kpi-label">Total Tokens</div>
+              <div id="kpi-total-tokens-val" class="kpi-value">0</div>
+              <div id="kpi-total-tokens-sub" class="kpi-sub">0 in · 0 out</div>
+            </article>
+            <article class="kpi-card kpi-accent">
+              <div class="kpi-label">Online Nodes</div>
+              <div id="kpi-nodes-val" class="kpi-value">0 / 0</div>
+              <div id="kpi-nodes-sub" class="kpi-sub">0 worker nodes registered</div>
+            </article>
+            <article class="kpi-card kpi-accent">
+              <div class="kpi-label">Configured Models</div>
+              <div id="kpi-models-val" class="kpi-value">0</div>
+              <div id="kpi-models-sub" class="kpi-sub">0 enabled in catalog</div>
+            </article>
           </div>
-          <div class="panel-actions">
-            <label class="sr-only" for="users-search">Search users</label>
-            <input id="users-search" class="search-input" type="search" placeholder="Search user, email, role…" aria-label="Search users" autocomplete="off" spellcheck="false">
-            <button id="new-user-btn" class="btn-primary btn-sm" type="button">+ New user</button>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table id="users-table" class="data-table">
-            <thead>
-              <tr>
-                <th>User</th>
-                <th>Role</th>
-                <th>Enabled</th>
-                <th class="num">Max ctx</th>
-                <th class="num">Max tokens</th>
-                <th class="num">Max RPM</th>
-                <th class="num">Max conc.</th>
-                <th class="num">Active</th>
-                <th class="num">Reqs / Tokens</th>
-                <th class="actions-col">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="users-tbody">
-              <tr><td colspan="10" class="empty-cell">Loading users…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
 
-      <!-- API Keys Panel -->
-      <section class="panel view-panel" id="panel-keys" data-view="keys" aria-labelledby="keys-heading" hidden>
-        <div class="panel-head">
-          <div>
-            <div class="eyebrow"><span class="index-mark">02</span> / API Keys</div>
-            <h2 id="keys-heading" class="panel-title">API Keys <span id="keys-count-badge" class="count-badge">0</span></h2>
+          <!-- Secondary Operational Strip (Concurrency, Users, Keys) -->
+          <div class="kpi-grid kpi-grid-secondary" aria-label="Operational summary">
+            <article class="kpi-card">
+              <div class="kpi-label">Active Concurrency</div>
+              <div id="kpi-active-val" class="kpi-value kpi-value-sm">0 / 0</div>
+              <div class="kpi-bar" aria-hidden="true"><div id="kpi-active-bar" class="kpi-bar-fill"></div></div>
+              <div id="kpi-active-sub" class="kpi-sub">Global concurrency limit</div>
+            </article>
+            <article class="kpi-card">
+              <div class="kpi-label">Active Users</div>
+              <div id="kpi-users-val" class="kpi-value kpi-value-sm">0 / 0</div>
+              <div id="kpi-users-sub" class="kpi-sub">0 total registered</div>
+            </article>
+            <article class="kpi-card">
+              <div class="kpi-label">Active API Keys</div>
+              <div id="kpi-keys-val" class="kpi-value kpi-value-sm">0</div>
+              <div id="kpi-keys-sub" class="kpi-sub">0 total keys</div>
+            </article>
           </div>
-          <div class="panel-actions">
-            <label class="sr-only" for="keys-search">Search API keys</label>
-            <input id="keys-search" class="search-input" type="search" placeholder="Search name, prefix, owner…" aria-label="Search API keys" autocomplete="off" spellcheck="false">
-            <label class="sr-only" for="keys-user-filter">Filter keys by user</label>
-            <select id="keys-user-filter" class="select-sm" aria-label="Filter keys by user">
-              <option value="">All users</option>
-            </select>
-          </div>
-        </div>
 
-        <!-- One-time Secret Key Reveal Banner -->
-        <div id="key-reveal-banner" class="reveal-banner" role="status" aria-live="polite" hidden>
-          <div class="reveal-copy">
-            <div class="eyebrow reveal-eyebrow">New API key created — copy now</div>
-            <p class="reveal-warn">This secret key is shown only once and cannot be retrieved again after you dismiss this banner.</p>
-            <div class="reveal-secret-row">
-              <code id="key-reveal-value" class="reveal-code"></code>
-              <button id="key-reveal-copy" class="btn-primary btn-sm" type="button">Copy key</button>
-              <button id="key-reveal-dismiss" class="btn-outline btn-sm" type="button">Dismiss</button>
+          <!-- Realtime System Resources Grid -->
+          <div class="sub-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">TELEMETRY</span>
+                <h3 class="sub-title">Realtime System Resources</h3>
+              </div>
+              <a href="#cluster" class="text-link" data-jump-view="cluster">Open Resources / Nodes →</a>
+            </div>
+            <div id="overview-sysres-grid" class="sysres-grid" aria-live="polite">
+              <div class="sysres-empty">Loading live system telemetry…</div>
             </div>
           </div>
-        </div>
 
-        <!-- Create Key Inline Form -->
-        <form id="create-key-form" class="create-key-bar">
-          <div class="field-inline">
-            <label for="key-user-select">Owner</label>
-            <select id="key-user-select" required>
-              <option value="">Select user…</option>
-            </select>
-          </div>
-          <div class="field-inline field-grow">
-            <label for="key-name-input">Key label</label>
-            <input id="key-name-input" type="text" placeholder="e.g. prod-cli, laptop" maxlength="120" required>
-          </div>
-          <div class="field-inline">
-            <label for="key-expires-input">Expires (optional)</label>
-            <input id="key-expires-input" type="datetime-local">
-          </div>
-          <div class="field-inline field-submit">
-            <button id="create-key-btn" class="btn-primary btn-sm" type="submit">+ Create key</button>
-          </div>
-        </form>
+          <!-- Active Models & Nodes Quick Status -->
+          <div class="overview-split">
+            <div class="sub-block">
+              <div class="sub-head">
+                <div>
+                  <span class="index-label">CATALOG</span>
+                  <h3 class="sub-title">Active Models</h3>
+                </div>
+                <a href="#models" class="text-link" data-jump-view="models">Manage Models →</a>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Model</th>
+                      <th>Quant / KV</th>
+                      <th>Context</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overview-models-tbody">
+                    <tr><td colspan="4" class="empty-cell">No models configured.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
 
-        <div class="table-wrap">
-          <table id="keys-table" class="data-table">
-            <thead>
-              <tr>
-                <th>Prefix</th>
-                <th>Owner</th>
-                <th>Label</th>
-                <th>Status</th>
-                <th>Created</th>
-                <th>Last used</th>
-                <th class="num">Requests</th>
-                <th class="actions-col">Action</th>
-              </tr>
-            </thead>
-            <tbody id="keys-tbody">
-              <tr><td colspan="8" class="empty-cell">Loading API keys…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+            <div class="sub-block">
+              <div class="sub-head">
+                <div>
+                  <span class="index-label">CLUSTER</span>
+                  <h3 class="sub-title">Worker Nodes</h3>
+                </div>
+                <a href="#cluster" class="text-link" data-jump-view="cluster">Manage Nodes →</a>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Node</th>
+                      <th>Tier</th>
+                      <th>Active</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overview-nodes-tbody">
+                    <tr><td colspan="4" class="empty-cell">No worker nodes registered.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
 
-      <!-- Cluster Nodes (Decoupled Routing) Panel -->
-      <section class="panel view-panel" id="panel-cluster" data-view="cluster" aria-labelledby="cluster-heading" hidden>
-        <div class="panel-head">
-          <div>
-            <div class="eyebrow"><span class="index-mark">04</span> / Cluster</div>
-            <h2 id="cluster-heading" class="panel-title">Cluster Nodes (Decoupled Routing) <span id="cluster-count-badge" class="count-badge">0 / 0</span></h2>
+        <!-- 01 / RESOURCES & CLUSTER NODES -->
+        <section class="panel view-panel" id="panel-cluster" data-view="cluster" aria-labelledby="cluster-heading" hidden>
+          <div class="panel-head">
+            <div>
+              <span class="index-label">01 / MONITORING</span>
+              <h2 id="cluster-heading" class="panel-title">Resources &amp; Nodes</h2>
+            </div>
+            <div class="panel-actions">
+              <span id="cluster-count-badge" class="count-pill">0 nodes</span>
+              <span id="cluster-threshold-badge" class="count-pill" hidden></span>
+              <span id="cluster-sysres-clock" class="mono-meta">Telemetry —</span>
+              <button id="cluster-sysres-toggle" class="btn-outline btn-xs" type="button" aria-pressed="true" data-sysres-toggle>Live 3s</button>
+              <button id="probe-cluster-btn" class="btn-primary btn-xs" type="button">Probe Cluster</button>
+            </div>
           </div>
-          <div class="panel-actions">
-            <span id="cluster-threshold-badge" class="count-badge cluster-threshold-badge" title="Fast-tier prompt context threshold">Fast ctx &le; —</span>
-            <button id="probe-cluster-btn" class="btn-outline btn-sm" type="button">Probe All</button>
-          </div>
-        </div>
 
-        <!-- Inline Add Node Form -->
-        <form id="add-node-form" class="create-key-bar cluster-node-bar">
-          <div class="field-inline">
-            <label for="node-name-input">Name</label>
-            <input id="node-name-input" type="text" placeholder="e.g. ftc-5070ti" maxlength="120" autocomplete="off" spellcheck="false" required>
+          <div class="sub-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">LIVE TELEMETRY</span>
+                <h3 class="sub-title">Host &amp; Worker System Resources</h3>
+              </div>
+            </div>
+            <div id="cluster-sysres-grid" class="sysres-grid" aria-live="polite">
+              <div class="sysres-empty">Loading live system telemetry…</div>
+            </div>
           </div>
-          <div class="field-inline field-grow">
-            <label for="node-url-input">URL</label>
-            <input id="node-url-input" type="url" placeholder="http://10.0.0.2:8080" autocomplete="off" spellcheck="false" required>
-          </div>
-          <div class="field-inline field-compact">
-            <label for="node-tier-select">Tier</label>
-            <select id="node-tier-select" required>
-              <option value="auto">auto</option>
-              <option value="fast">fast</option>
-              <option value="capacity">capacity</option>
-            </select>
-          </div>
-          <div class="field-inline field-compact">
-            <label for="node-max-ctx-input">Max ctx</label>
-            <input id="node-max-ctx-input" type="number" min="1" step="1" value="65536" required>
-          </div>
-          <div class="field-inline field-compact">
-            <label for="node-max-concurrent-input">Max conc.</label>
-            <input id="node-max-concurrent-input" type="number" min="1" step="1" value="16" required>
-          </div>
-          <div class="field-inline field-submit">
-            <button id="add-node-btn" class="btn-primary btn-sm" type="submit">+ Add Node</button>
-          </div>
-        </form>
 
-        <div class="table-wrap">
-          <table id="cluster-table" class="data-table">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>URL</th>
-                <th>Tier</th>
-                <th>Status</th>
-                <th class="num">Max ctx</th>
-                <th class="num">Active / Max</th>
-                <th class="num">Queue</th>
-                <th class="num">TPS</th>
-                <th class="num">TTFT ms</th>
-                <th class="num">Utilization %</th>
-                <th class="num">Cache Hit %</th>
-                <th class="num">Memory</th>
-                <th class="num">Reqs / Errors</th>
-                <th>Models</th>
-                <th class="actions-col">Action</th>
-              </tr>
-            </thead>
-            <tbody id="cluster-tbody">
-              <tr><td colspan="15" class="empty-cell">No cluster nodes configured.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- Per-Model Config & Resource Calculator Panel -->
-      <section class="panel view-panel" id="panel-models" data-view="models" aria-labelledby="models-heading" hidden>
-        <div class="panel-head">
-          <div>
-            <div class="eyebrow"><span class="index-mark">01</span> / Models</div>
-            <h2 id="models-heading" class="panel-title">Models &amp; Resource Calculator <span id="models-count-badge" class="count-badge">0</span></h2>
-          </div>
-          <div class="panel-actions">
-            <button id="mc-reset-btn" class="btn-outline btn-sm" type="button">New / Reset</button>
-          </div>
-        </div>
-
-        <div class="table-wrap models-table-wrap">
-          <table id="models-table" class="data-table">
-            <thead>
-              <tr>
-                <th>Model ID</th>
-                <th>Track / Quant</th>
-                <th>KV Mode</th>
-                <th class="num">Max Ctx × Slots</th>
-                <th class="num">Weights</th>
-                <th class="num">Est. KV</th>
-                <th class="num">Est. Total VRAM</th>
-                <th class="num">RPM / TPM</th>
-                <th class="actions-col">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="models-tbody">
-              <tr><td colspan="9" class="empty-cell">No models configured.</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="subpanel-divider">
-          <div class="eyebrow">Model Config Editor</div>
-        </div>
-
-        <form id="model-config-form" class="model-calc-layout">
-          <div class="model-calc-inputs">
-            <div class="settings-grid">
+          <div class="sub-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">REGISTER WORKER</span>
+                <h3 class="sub-title">Add Cluster Node</h3>
+              </div>
+            </div>
+            <form id="add-node-form" class="inline-bar cluster-node-bar">
               <div class="field">
-                <label for="mc-model-id">Model ID</label>
-                <input id="mc-model-id" type="text" spellcheck="false" placeholder="qwen4-35b-a3b" required>
+                <label for="node-name-input">Node name</label>
+                <input id="node-name-input" type="text" placeholder="e.g. ftc-5070ti" maxlength="120" autocomplete="off" spellcheck="false" required>
               </div>
               <div class="field">
-                <label for="mc-display-name">Display name</label>
-                <input id="mc-display-name" type="text" placeholder="Qwen4 35B A3B">
+                <label for="node-url-input">Worker URL</label>
+                <input id="node-url-input" type="url" placeholder="http://10.0.0.2:8080" autocomplete="off" spellcheck="false" required>
               </div>
               <div class="field">
-                <label for="mc-track">Track</label>
-                <input id="mc-track" type="text" value="text" placeholder="text / multimodal">
-              </div>
-              <div class="field">
-                <label for="mc-quant">Quant</label>
-                <input id="mc-quant" type="text" value="Q4_K_M" placeholder="Q4_K_M / FP8 / BF16">
-              </div>
-              <div class="field">
-                <label for="mc-kv-mode">KV Mode</label>
-                <select id="mc-kv-mode">
-                  <option value="bf16">bf16</option>
-                  <option value="fp8" selected>fp8</option>
-                  <option value="int8">int8</option>
-                  <option value="int4">int4</option>
+                <label for="node-tier-select">Tier</label>
+                <select id="node-tier-select" required>
+                  <option value="auto">auto</option>
+                  <option value="fast">fast</option>
+                  <option value="capacity">capacity</option>
                 </select>
               </div>
               <div class="field">
-                <label for="mc-max-ctx">Max ctx</label>
-                <input id="mc-max-ctx" type="number" min="1" step="1" value="65536" required>
+                <label for="node-max-ctx-input">Max context</label>
+                <input id="node-max-ctx-input" type="number" min="1" step="1" value="65536" required>
               </div>
               <div class="field">
-                <label for="mc-max-tokens">Max tokens</label>
-                <input id="mc-max-tokens" type="number" min="1" step="1" value="8192" required>
+                <label for="node-max-concurrent-input">Max concurrent</label>
+                <input id="node-max-concurrent-input" type="number" min="1" step="1" value="16" required>
               </div>
-              <div class="field">
-                <label for="mc-max-slots">Max slots</label>
-                <input id="mc-max-slots" type="number" min="1" step="1" value="4" required>
-              </div>
-              <div class="field">
-                <label for="mc-weights-gib">Weights (GiB)</label>
-                <input id="mc-weights-gib" type="number" min="0" step="0.1" value="20" required>
-              </div>
-              <div class="field">
-                <label for="mc-num-layers">Num layers</label>
-                <input id="mc-num-layers" type="number" min="1" step="1" value="32" required>
-              </div>
-              <div class="field">
-                <label for="mc-num-kv-heads">Num KV heads</label>
-                <input id="mc-num-kv-heads" type="number" min="1" step="1" value="8" required>
-              </div>
-              <div class="field">
-                <label for="mc-head-dim">Head dim</label>
-                <input id="mc-head-dim" type="number" min="1" step="1" value="128" required>
-              </div>
-              <div class="field">
-                <label for="mc-dflash-gib">DFlash (GiB)</label>
-                <input id="mc-dflash-gib" type="number" min="0" step="0.1" value="0">
-              </div>
-              <div class="field">
-                <label for="mc-host-vram-gib">Host VRAM (GiB)</label>
-                <input id="mc-host-vram-gib" type="number" min="1" step="0.1" value="24" placeholder="16, 24, 121">
-              </div>
-              <div class="field">
-                <label for="mc-rpm-limit">RPM limit</label>
-                <input id="mc-rpm-limit" type="number" min="0" step="1" value="60">
-              </div>
-              <div class="field">
-                <label for="mc-tpm-limit">TPM limit</label>
-                <input id="mc-tpm-limit" type="number" min="0" step="1" value="100000">
-              </div>
-              <div class="field">
-                <label for="m-idle-timeout">Idle timeout (s)</label>
-                <input id="m-idle-timeout" type="number" min="0" step="1" value="300">
-              </div>
-            </div>
-            <div class="mc-toggles-row">
-              <label class="mc-check">
-                <input id="m-keep-hot" type="checkbox">
-                <span>Keep hot by default</span>
-              </label>
-              <label class="mc-check">
-                <input id="mc-enabled" type="checkbox" checked>
-                <span>Model enabled</span>
-              </label>
-              <button id="mc-save-btn" class="btn-primary btn-sm" type="submit">Save model config</button>
-            </div>
-          </div>
-
-          <aside id="mc-calc-preview" class="mc-calc-preview" aria-live="polite">
-            <div class="mc-preview-head">
-              <div class="eyebrow">Live Resource Estimate</div>
-              <span id="calc-residency-badge" class="badge badge-ondemand">On-demand</span>
-            </div>
-            <div class="mc-calc-grid">
-              <div class="mc-calc-stat"><span>Weights GiB</span><strong id="calc-weights-gib">0.00</strong></div>
-              <div class="mc-calc-stat"><span>KV / Slot GiB</span><strong id="calc-kv-slot-gib">0.00</strong></div>
-              <div class="mc-calc-stat"><span>Total KV GiB</span><strong id="calc-total-kv-gib">0.00</strong></div>
-              <div class="mc-calc-stat"><span>Overhead GiB</span><strong id="calc-overhead-gib">0.00</strong></div>
-              <div class="mc-calc-stat mc-calc-total"><span>Total Est. GiB</span><strong id="calc-total-est-gib">0.00</strong></div>
-              <div class="mc-calc-stat"><span>Host Fit / Util %</span><strong id="calc-host-fit">—</strong></div>
-            </div>
-            <div class="vram-breakdown" aria-label="VRAM breakdown">
-              <div class="vram-breakdown-head">
-                <span class="eyebrow">VRAM Breakdown</span>
-                <span id="vram-breakdown-summary" class="vram-breakdown-summary">0.00 / 24.00 GiB (0.0%)</span>
-              </div>
-              <div id="vram-breakdown-bar" class="vram-stack-bar" role="img" aria-label="Stacked VRAM allocation">
-                <div id="vram-seg-weights" class="vram-seg vram-seg-weights" title="Weights"></div>
-                <div id="vram-seg-kv" class="vram-seg vram-seg-kv" title="KV Cache"></div>
-                <div id="vram-seg-dflash" class="vram-seg vram-seg-dflash" title="DFlash"></div>
-                <div id="vram-seg-overhead" class="vram-seg vram-seg-overhead" title="Overhead"></div>
-              </div>
-              <div id="vram-breakdown-legend" class="vram-legend">
-                <span class="vram-legend-item"><i class="vram-swatch vram-seg-weights" aria-hidden="true"></i>Weights <strong id="vram-leg-weights">0.00 GiB (0%)</strong></span>
-                <span class="vram-legend-item"><i class="vram-swatch vram-seg-kv" aria-hidden="true"></i>KV Cache <strong id="vram-leg-kv">0.00 GiB (0%)</strong></span>
-                <span class="vram-legend-item"><i class="vram-swatch vram-seg-dflash" aria-hidden="true"></i>DFlash <strong id="vram-leg-dflash">0.00 GiB (0%)</strong></span>
-                <span class="vram-legend-item"><i class="vram-swatch vram-seg-overhead" aria-hidden="true"></i>Overhead <strong id="vram-leg-overhead">0.00 GiB (0%)</strong></span>
-              </div>
-            </div>
-            <div class="kpi-bar" aria-hidden="true"><div id="calc-fit-bar" class="kpi-bar-fill"></div></div>
-          </aside>
-        </form>
-      </section>
-
-      <!-- Admin Security Panel -->
-      <section class="panel view-panel" id="panel-security" data-view="security" aria-labelledby="security-heading" hidden>
-        <div class="panel-head">
-          <div>
-            <div class="eyebrow"><span class="index-mark">06</span> / Security</div>
-            <h2 id="security-heading" class="panel-title">Admin Security</h2>
-          </div>
-          <div class="panel-actions">
-            <span id="admin-2fa-status" class="badge badge-user">2FA Disabled</span>
-          </div>
-        </div>
-        <div class="security-split">
-          <form id="admin-pw-form" class="security-box">
-            <div class="eyebrow">Change Admin Password</div>
-            <div class="field">
-              <label for="admin-pw-current">Current password</label>
-              <input id="admin-pw-current" type="password" autocomplete="current-password" required>
-            </div>
-            <div class="field">
-              <label for="admin-pw-new">New password</label>
-              <input id="admin-pw-new" type="password" autocomplete="new-password" minlength="6" required>
-            </div>
-            <p id="admin-pw-error" class="form-error" role="alert" hidden></p>
-            <div>
-              <button id="admin-pw-submit" class="btn-outline btn-sm" type="submit">Update password</button>
-            </div>
-          </form>
-
-          <div id="admin-2fa-box" class="security-box">
-            <div class="eyebrow">Admin 2FA (TOTP QR)</div>
-            <p class="note">Protect admin sign-in with an authenticator app.</p>
-            <div id="admin-2fa-disabled-actions">
-              <button id="admin-btn-2fa-setup" class="btn-primary btn-sm" type="button">Setup 2FA (QR Code)</button>
-            </div>
-            <div id="admin-totp-setup-box" class="admin-totp-setup" hidden>
-              <img id="admin-totp-qr-img" alt="Admin 2FA QR Code">
-              <code id="admin-totp-secret-text" class="reveal-code"></code>
-              <form id="admin-totp-enable-form" class="inline-form-row">
-                <input id="admin-totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required placeholder="6-digit code">
-                <button id="admin-btn-2fa-enable" class="btn-primary btn-sm" type="submit">Verify &amp; Enable</button>
-              </form>
-              <p id="admin-totp-setup-error" class="form-error" role="alert" hidden></p>
-            </div>
-            <form id="admin-totp-disable-form" class="security-box-inner" hidden>
-              <div class="field">
-                <label for="admin-totp-disable-code">Password or 6-digit code (optional)</label>
-                <input id="admin-totp-disable-code" type="text" autocomplete="off" placeholder="Password or 6-digit code">
-              </div>
-              <p id="admin-totp-disable-error" class="form-error" role="alert" hidden></p>
-              <div>
-                <button id="admin-btn-2fa-disable" class="btn-danger btn-sm" type="submit">Disable 2FA</button>
+              <div class="field field-submit">
+                <button id="add-node-btn" class="btn-primary btn-sm" type="submit">Add Node</button>
               </div>
             </form>
           </div>
-        </div>
-      </section>
+
+          <div class="sub-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">TOPOLOGY</span>
+                <h3 class="sub-title">Registered Worker Nodes</h3>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table id="cluster-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th>Node</th>
+                    <th>Tier</th>
+                    <th>Status</th>
+                    <th>Active / Max</th>
+                    <th>Max Context</th>
+                    <th>Models</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="cluster-tbody">
+                  <tr><td colspan="7" class="empty-cell">No worker nodes registered.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 02 / MODELS -->
+        <section class="panel view-panel" id="panel-models" data-view="models" aria-labelledby="models-heading" hidden>
+          <div class="panel-head">
+            <div>
+              <span class="index-label">02 / MANAGEMENT</span>
+              <h2 id="models-heading" class="panel-title">Models &amp; VRAM Planner</h2>
+            </div>
+            <div class="panel-actions">
+              <span id="models-count-badge" class="count-pill">0 models</span>
+              <button id="mc-reset-btn" class="btn-outline btn-xs" type="button">New / Reset Form</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table id="models-table" class="data-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Track / Quant</th>
+                  <th>KV &amp; Limits</th>
+                  <th>Est. VRAM</th>
+                  <th>Residency</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody">
+                <tr><td colspan="7" class="empty-cell">No models configured yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="sub-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">CONFIGURATION</span>
+                <h3 class="sub-title">Model Editor &amp; Live VRAM Fit</h3>
+              </div>
+            </div>
+
+            <form id="model-config-form" class="model-calc-layout">
+              <div class="model-fields-col">
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="mc-model-id">Model ID</label>
+                    <input id="mc-model-id" type="text" spellcheck="false" placeholder="qwen4-35b-a3b" required>
+                  </div>
+                  <div class="field">
+                    <label for="mc-display-name">Display name</label>
+                    <input id="mc-display-name" type="text" placeholder="Qwen4 35B A3B">
+                  </div>
+                  <div class="field">
+                    <label for="mc-track">Track</label>
+                    <input id="mc-track" type="text" value="text" placeholder="text / multimodal">
+                  </div>
+                  <div class="field">
+                    <label for="mc-quant">Quantization</label>
+                    <input id="mc-quant" type="text" value="Q4_K_M" placeholder="Q4_K_M / FP8 / BF16">
+                  </div>
+                  <div class="field">
+                    <label for="mc-kv-mode">KV Cache Mode</label>
+                    <select id="mc-kv-mode">
+                      <option value="bf16">bf16</option>
+                      <option value="fp8" selected>fp8</option>
+                      <option value="int8">int8</option>
+                      <option value="int4">int4</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="mc-max-ctx">Max Context</label>
+                    <input id="mc-max-ctx" type="number" min="1" step="1" value="65536" required>
+                  </div>
+                  <div class="field">
+                    <label for="mc-max-tokens">Max Output Tokens</label>
+                    <input id="mc-max-tokens" type="number" min="1" step="1" value="8192" required>
+                  </div>
+                  <div class="field">
+                    <label for="mc-max-slots">Max Slots</label>
+                    <input id="mc-max-slots" type="number" min="1" step="1" value="4" required>
+                  </div>
+                  <div class="field">
+                    <label for="mc-weights-gib">Weights (GiB)</label>
+                    <input id="mc-weights-gib" type="number" min="0" step="0.01" value="18.5">
+                  </div>
+                  <div class="field">
+                    <label for="mc-num-layers">Num Layers</label>
+                    <input id="mc-num-layers" type="number" min="1" step="1" value="40">
+                  </div>
+                  <div class="field">
+                    <label for="mc-num-kv-heads">KV Heads</label>
+                    <input id="mc-num-kv-heads" type="number" min="1" step="1" value="4">
+                  </div>
+                  <div class="field">
+                    <label for="mc-head-dim">Head Dim</label>
+                    <input id="mc-head-dim" type="number" min="1" step="1" value="128">
+                  </div>
+                  <div class="field">
+                    <label for="mc-dflash-gib">DFlash Draft (GiB)</label>
+                    <input id="mc-dflash-gib" type="number" min="0" step="0.01" value="0">
+                  </div>
+                  <div class="field">
+                    <label for="mc-host-vram-gib">Host VRAM (GiB)</label>
+                    <input id="mc-host-vram-gib" type="number" min="0" step="0.5" value="24">
+                  </div>
+                  <div class="field">
+                    <label for="mc-rpm-limit">RPM Limit</label>
+                    <input id="mc-rpm-limit" type="number" min="0" step="1" value="0" placeholder="0 = unlimited">
+                  </div>
+                  <div class="field">
+                    <label for="mc-tpm-limit">TPM Limit</label>
+                    <input id="mc-tpm-limit" type="number" min="0" step="1" value="0" placeholder="0 = unlimited">
+                  </div>
+                  <div class="field">
+                    <label for="m-idle-timeout">Idle Timeout (s)</label>
+                    <input id="m-idle-timeout" type="number" min="0" step="1" value="300">
+                  </div>
+                </div>
+
+                <div class="checkbox-row">
+                  <label class="check-field"><input id="m-keep-hot" type="checkbox"><span>Keep hot (pin in VRAM)</span></label>
+                  <label class="check-field"><input id="mc-enabled" type="checkbox" checked><span>Enabled</span></label>
+                </div>
+
+                <div class="form-actions">
+                  <button id="mc-save-btn" class="btn-primary btn-sm" type="submit">Save Model Config</button>
+                </div>
+              </div>
+
+              <aside id="mc-calc-preview" class="mc-calc-preview" aria-live="polite">
+                <div class="calc-head">
+                  <span class="index-label">VRAM / FIT BREAKDOWN</span>
+                  <span id="calc-residency-badge" class="badge">Balanced</span>
+                </div>
+
+                <div class="vram-breakdown" aria-label="VRAM breakdown">
+                  <div class="vram-breakdown-head">
+                    <span class="vram-breakdown-label">Estimated Allocation</span>
+                    <span id="vram-breakdown-summary" class="vram-breakdown-summary">0.00 / 24.00 GiB (0.0%)</span>
+                  </div>
+                  <div id="vram-breakdown-bar" class="vram-stack-bar" role="img" aria-label="Stacked VRAM allocation">
+                    <div id="vram-seg-weights" class="vram-seg vram-seg-weights" title="Weights"></div>
+                    <div id="vram-seg-kv" class="vram-seg vram-seg-kv" title="KV Cache"></div>
+                    <div id="vram-seg-dflash" class="vram-seg vram-seg-dflash" title="DFlash"></div>
+                    <div id="vram-seg-overhead" class="vram-seg vram-seg-overhead" title="Overhead"></div>
+                  </div>
+                  <div id="vram-breakdown-legend" class="vram-legend">
+                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-weights" aria-hidden="true"></i>Weights <strong id="vram-leg-weights">0.00 GiB</strong></span>
+                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-kv" aria-hidden="true"></i>KV Cache <strong id="vram-leg-kv">0.00 GiB</strong></span>
+                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-dflash" aria-hidden="true"></i>DFlash <strong id="vram-leg-dflash">0.00 GiB</strong></span>
+                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-overhead" aria-hidden="true"></i>Overhead <strong id="vram-leg-overhead">0.00 GiB</strong></span>
+                  </div>
+                </div>
+
+                <dl class="calc-dl">
+                  <div class="calc-row"><dt>Weights</dt><dd id="calc-weights-gib">0.00 GiB</dd></div>
+                  <div class="calc-row"><dt>KV / Slot</dt><dd id="calc-kv-slot-gib">0.00 GiB</dd></div>
+                  <div class="calc-row"><dt>Total KV Cache</dt><dd id="calc-total-kv-gib">0.00 GiB</dd></div>
+                  <div class="calc-row"><dt>Runtime Overhead</dt><dd id="calc-overhead-gib">0.00 GiB</dd></div>
+                  <div class="calc-row calc-row-total"><dt>Total Estimated</dt><dd id="calc-total-est-gib">0.00 GiB</dd></div>
+                  <div class="calc-row"><dt>Host Fit / Headroom</dt><dd id="calc-host-fit">—</dd></div>
+                </dl>
+
+                <div class="kpi-bar" aria-hidden="true"><div id="calc-fit-bar" class="kpi-bar-fill"></div></div>
+              </aside>
+            </form>
+          </div>
+        </section>
+
+        <!-- 03 / API KEYS -->
+        <section class="panel view-panel" id="panel-keys" data-view="keys" aria-labelledby="keys-heading" hidden>
+          <div class="panel-head">
+            <div>
+              <span class="index-label">03 / MANAGEMENT</span>
+              <h2 id="keys-heading" class="panel-title">API Keys</h2>
+            </div>
+            <div class="panel-actions">
+              <span id="keys-count-badge" class="count-pill">0 keys</span>
+              <input id="keys-search" class="search-input" type="search" placeholder="Search name, prefix, owner…" aria-label="Search API keys" autocomplete="off" spellcheck="false">
+              <select id="keys-user-filter" class="select-sm" aria-label="Filter keys by user">
+                <option value="">All users</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- One-time Key Reveal Banner -->
+          <div id="key-reveal-banner" class="reveal-banner" role="status" hidden>
+            <div class="reveal-copy">
+              <span class="index-label">NEW API KEY — SHOWN ONCE</span>
+              <p>Copy and store this key securely now. It cannot be retrieved again after dismissing.</p>
+              <code id="key-reveal-value" class="reveal-code"></code>
+            </div>
+            <div class="reveal-actions">
+              <button id="key-reveal-copy" class="btn-primary btn-xs" type="button">Copy Key</button>
+              <button id="key-reveal-dismiss" class="btn-outline btn-xs" type="button">Dismiss</button>
+            </div>
+          </div>
+
+          <form id="create-key-form" class="inline-bar create-key-bar">
+            <div class="field">
+              <label for="key-user-select">Owner</label>
+              <select id="key-user-select" required>
+                <option value="">Select user…</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="key-name-input">Key label</label>
+              <input id="key-name-input" type="text" placeholder="e.g. prod-cli, laptop" maxlength="120" required>
+            </div>
+            <div class="field">
+              <label for="key-expires-input">Expires at (optional)</label>
+              <input id="key-expires-input" type="datetime-local">
+            </div>
+            <div class="field field-submit">
+              <button id="create-key-btn" class="btn-primary btn-sm" type="submit">Create Key</button>
+            </div>
+          </form>
+
+          <div class="table-wrap">
+            <table id="keys-table" class="data-table">
+              <thead>
+                <tr>
+                  <th>Name / Prefix</th>
+                  <th>Owner</th>
+                  <th>Status</th>
+                  <th>Requests / Tokens</th>
+                  <th>Last Used / Expires</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="keys-tbody">
+                <tr><td colspan="6" class="empty-cell">No API keys found.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 04 / USERS -->
+        <section class="panel view-panel" id="panel-users" data-view="users" aria-labelledby="users-heading" hidden>
+          <div class="panel-head">
+            <div>
+              <span class="index-label">04 / MANAGEMENT</span>
+              <h2 id="users-heading" class="panel-title">Users</h2>
+            </div>
+            <div class="panel-actions">
+              <span id="users-count-badge" class="count-pill">0 users</span>
+              <input id="users-search" class="search-input" type="search" placeholder="Search user, email, role…" aria-label="Search users" autocomplete="off" spellcheck="false">
+              <button id="new-user-btn" class="btn-primary btn-xs" type="button">+ New User</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table id="users-table" class="data-table">
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Role</th>
+                  <th>Enabled</th>
+                  <th>Quotas (Ctx / Tok / RPM / Conc)</th>
+                  <th>Allowed Models</th>
+                  <th>Usage</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody">
+                <tr><td colspan="7" class="empty-cell">No users registered.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 05 / GLOBAL POLICY -->
+        <section class="panel view-panel" id="panel-settings" data-view="policy" aria-labelledby="settings-heading" hidden>
+          <div class="panel-head">
+            <div>
+              <span class="index-label">05 / SECURITY</span>
+              <h2 id="settings-heading" class="panel-title">Global Policy &amp; Quotas</h2>
+            </div>
+            <div class="panel-actions">
+              <span id="settings-dirty-pill" class="badge badge-warn" hidden>Unsaved changes</span>
+              <button id="reset-settings-btn" class="btn-outline btn-xs" type="button" hidden>Reset</button>
+              <button id="save-settings-btn" class="btn-primary btn-xs" type="submit" form="settings-form">Save Policy</button>
+            </div>
+          </div>
+
+          <form id="settings-form" class="settings-form">
+            <div class="policy-toggle-row">
+              <label class="check-field">
+                <input id="setting-auth-enabled" type="checkbox">
+                <span><strong>Enforce API Key Authentication</strong> — require valid Bearer keys on inference endpoints</span>
+              </label>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="setting-max-users">Max Users</label>
+                <input id="setting-max-users" type="number" min="1" step="1" required>
+              </div>
+              <div class="field">
+                <label for="setting-default-max-ctx">Default Max Context</label>
+                <input id="setting-default-max-ctx" type="number" min="1" step="1" required>
+              </div>
+              <div class="field">
+                <label for="setting-default-max-tokens">Default Max Output Tokens</label>
+                <input id="setting-default-max-tokens" type="number" min="1" step="1" required>
+              </div>
+              <div class="field">
+                <label for="setting-default-max-rpm">Default Max RPM</label>
+                <input id="setting-default-max-rpm" type="number" min="1" step="1" required>
+              </div>
+              <div class="field">
+                <label for="setting-default-max-concurrent">Default Max Concurrent / User</label>
+                <input id="setting-default-max-concurrent" type="number" min="1" step="1" required>
+              </div>
+              <div class="field">
+                <label for="setting-global-max-concurrent">Global Max Concurrent</label>
+                <input id="setting-global-max-concurrent" type="number" min="1" step="1" required>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <!-- 06 / SECURITY & 2FA -->
+        <section class="panel view-panel" id="panel-security" data-view="security" aria-labelledby="security-heading" hidden>
+          <div class="panel-head">
+            <div>
+              <span class="index-label">06 / SECURITY</span>
+              <h2 id="security-heading" class="panel-title">Admin Security &amp; 2FA</h2>
+            </div>
+            <div class="panel-actions">
+              <span id="admin-2fa-status" class="badge badge-user">2FA Disabled</span>
+            </div>
+          </div>
+
+          <div class="security-grid">
+            <form id="admin-pw-form" class="security-box">
+              <span class="index-label">CREDENTIALS</span>
+              <h3 class="sub-title">Change Admin Password</h3>
+              <div class="field">
+                <label for="admin-pw-current">Current password</label>
+                <input id="admin-pw-current" type="password" autocomplete="current-password" required>
+              </div>
+              <div class="field">
+                <label for="admin-pw-new">New password (min 6 characters)</label>
+                <input id="admin-pw-new" type="password" autocomplete="new-password" minlength="6" required>
+              </div>
+              <p id="admin-pw-error" class="form-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button id="admin-pw-submit" class="btn-primary btn-sm" type="submit">Update password</button>
+              </div>
+            </form>
+
+            <div id="admin-2fa-box" class="security-box">
+              <span class="index-label">TWO-FACTOR AUTHENTICATION</span>
+              <h3 class="sub-title">TOTP Authenticator</h3>
+              <p class="muted-text">Protect administrator login with an RFC 6238 authenticator app.</p>
+
+              <div id="admin-2fa-disabled-actions">
+                <button id="admin-btn-2fa-setup" class="btn-primary btn-sm" type="button">Setup 2FA (QR Code)</button>
+              </div>
+
+              <div id="admin-totp-setup-box" class="admin-totp-setup" hidden>
+                <div class="qr-frame">
+                  <img id="admin-totp-qr-img" alt="Admin 2FA QR Code" width="184" height="184">
+                </div>
+                <div class="secret-row">
+                  <code id="admin-totp-secret-text" class="reveal-code"></code>
+                  <button id="admin-btn-copy-secret" class="btn-outline btn-xs" type="button">Copy Secret</button>
+                </div>
+                <form id="admin-totp-enable-form" class="inline-form-row">
+                  <input id="admin-totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required placeholder="6-digit code">
+                  <button id="admin-btn-2fa-enable" class="btn-primary btn-sm" type="submit">Verify &amp; Enable</button>
+                </form>
+                <p id="admin-totp-setup-error" class="form-error" role="alert" hidden></p>
+              </div>
+
+              <form id="admin-totp-disable-form" class="security-box-inner" hidden>
+                <div class="field">
+                  <label for="admin-totp-disable-code">Confirm with password or 6-digit code</label>
+                  <input id="admin-totp-disable-code" type="text" autocomplete="off" placeholder="Password or 6-digit code">
+                </div>
+                <p id="admin-totp-disable-error" class="form-error" role="alert" hidden></p>
+                <div class="form-actions">
+                  <button id="admin-btn-2fa-disable" class="btn-danger btn-sm" type="submit">Disable 2FA</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+      </main>
 
       <footer class="dash-footer">
-        <span id="last-updated">Not synced yet</span>
-        <span>Zako / Admin Control</span>
+        <span>Zako Serving Gateway</span>
+        <span id="last-updated" class="mono-meta">Updated —</span>
       </footer>
-      </main>
     </div>
   </div>
 
-  <!-- Create / Edit User Modal -->
+  <!-- USER CREATE / EDIT MODAL -->
   <div id="user-modal-overlay" class="modal-overlay" hidden>
-    <div id="user-modal-dialog" class="modal-dialog modal-wide" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+    <div id="user-modal-dialog" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
       <div class="modal-head">
         <div>
-          <div id="user-modal-kicker" class="modal-kicker">User</div>
-          <h2 id="user-modal-title" class="modal-title">New user</h2>
+          <span id="user-modal-kicker" class="index-label">USER RECORD</span>
+          <h2 id="user-modal-title" class="modal-title">Create User</h2>
         </div>
-        <button id="user-modal-close" class="quiet icon-btn" type="button" aria-label="Close dialog">×</button>
+        <button id="user-modal-close" class="icon-btn" type="button" aria-label="Close dialog">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3L3 13"/></svg>
+        </button>
       </div>
       <form id="user-modal-form" class="modal-form">
-        <div class="modal-grid">
+        <div class="form-grid-2">
           <div class="field">
             <label for="u-username">Username</label>
             <input id="u-username" type="text" autocomplete="off" spellcheck="false" placeholder="alice" required>
           </div>
           <div class="field">
-            <label for="u-email">Email (default password: <code>zako666</code>, must change on 1st login)</label>
+            <label for="u-email">Email</label>
             <input id="u-email" type="email" autocomplete="off" spellcheck="false" placeholder="alice@example.com">
           </div>
           <div class="field">
@@ -664,58 +842,46 @@
               <option value="super_admin">super_admin</option>
             </select>
           </div>
-        </div>
-
-        <div class="modal-toggle-row">
-          <label for="u-enabled" class="toggle-title-sm">Account enabled</label>
-          <label class="switch">
-            <input id="u-enabled" type="checkbox" checked>
-            <span class="switch-track"></span>
-          </label>
-        </div>
-
-        <div class="eyebrow modal-section-label">Quota overrides (leave blank to inherit global default)</div>
-        <div class="modal-grid">
+          <div class="field field-check-align">
+            <label class="check-field"><input id="u-enabled" type="checkbox" checked><span>Account enabled</span></label>
+          </div>
           <div class="field">
-            <label for="u-max-ctx">Max context</label>
+            <label for="u-max-ctx">Max Context override</label>
             <input id="u-max-ctx" type="number" min="1" step="1" placeholder="Default">
           </div>
           <div class="field">
-            <label for="u-max-tokens">Max output tokens</label>
+            <label for="u-max-tokens">Max Tokens override</label>
             <input id="u-max-tokens" type="number" min="1" step="1" placeholder="Default">
           </div>
           <div class="field">
-            <label for="u-max-rpm">Max requests / min</label>
+            <label for="u-max-rpm">Max RPM override</label>
             <input id="u-max-rpm" type="number" min="1" step="1" placeholder="Default">
           </div>
           <div class="field">
-            <label for="u-max-concurrent">Max concurrent</label>
+            <label for="u-max-concurrent">Max Concurrent override</label>
             <input id="u-max-concurrent" type="number" min="1" step="1" placeholder="Default">
           </div>
         </div>
-
         <div class="field">
-          <label for="u-allowed-models">Allowed models</label>
+          <label for="u-allowed-models">Allowed Models</label>
           <input id="u-allowed-models" type="text" spellcheck="false" placeholder="* (or comma-separated model IDs)">
-          <p class="note">Use <code>*</code> for all models, or comma-separated model names.</p>
         </div>
-
         <p id="user-modal-error" class="form-error" role="alert" hidden></p>
-
         <div class="modal-actions">
           <button id="user-modal-cancel" class="btn-outline btn-sm" type="button">Cancel</button>
-          <button id="user-modal-submit" class="btn-primary btn-sm" type="submit">Create user</button>
+          <button id="user-modal-submit" class="btn-primary btn-sm" type="submit">Save User</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- Confirmation Modal -->
+  <!-- CONFIRM DIALOG -->
   <div id="confirm-overlay" class="modal-overlay" hidden>
-    <div id="confirm-dialog" class="modal-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
-      <div class="modal-kicker">Confirm</div>
-      <h2 id="confirm-title" class="modal-title">Confirm action</h2>
-      <p id="confirm-body" class="modal-body"></p>
+    <div id="confirm-dialog" class="modal-dialog modal-sm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="modal-head">
+        <h2 id="confirm-title" class="modal-title">Confirm action</h2>
+      </div>
+      <p id="confirm-body" class="modal-body-text"></p>
       <div class="modal-actions">
         <button id="confirm-cancel" class="btn-outline btn-sm" type="button">Cancel</button>
         <button id="confirm-ok" class="btn-danger btn-sm" type="button">Confirm</button>
@@ -723,7 +889,7 @@
     </div>
   </div>
 
-  <!-- Toast Container -->
-  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <script src="/admin/admin_ui.js"></script>
 </body>
 </html>

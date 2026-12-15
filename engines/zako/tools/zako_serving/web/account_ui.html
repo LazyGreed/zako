@@ -9,7 +9,7 @@
   <script src="/theme_init.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap">
   <link rel="stylesheet" href="/account/account_ui.css">
 </head>
 <body>
@@ -17,65 +17,64 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <!-- Login View (Username/Email + Password + TOTP only) -->
+  <!-- LOGIN VIEW (Password + 2-step TOTP only) -->
   <section id="view-login" class="auth-gate" aria-labelledby="login-heading">
     <div class="auth-card">
-      <div class="auth-header">
-        <div class="brand">
-          <span class="wordmark">zako<span>.</span></span>
+      <div class="auth-top">
+        <div class="brand-mark">
+          <span class="brand-wordmark">zako<span>.</span></span>
           <span class="index-label">Account Portal</span>
         </div>
-        <fieldset class="theme-group" data-theme-group aria-label="Appearance">
-          <legend class="sr-only">Appearance</legend>
-          <label><input type="radio" name="theme-auth" value="system"><span>System</span></label>
-          <label><input type="radio" name="theme-auth" value="light"><span>Light</span></label>
-          <label><input type="radio" name="theme-auth" value="dark"><span>Dark</span></label>
-        </fieldset>
+        <div class="theme-group" data-theme-group role="radiogroup" aria-label="Color theme">
+          <label class="theme-opt"><input type="radio" name="theme-gate" value="system"><span>System</span></label>
+          <label class="theme-opt"><input type="radio" name="theme-gate" value="light"><span>Light</span></label>
+          <label class="theme-opt"><input type="radio" name="theme-gate" value="dark"><span>Dark</span></label>
+        </div>
       </div>
 
       <h1 id="login-heading" class="auth-title">Sign in</h1>
-      <p class="muted">Authenticate with your username or email and password.</p>
+      <p class="auth-lead">Access your usage metrics, API keys, and two-factor security settings.</p>
 
-      <form id="login-form" class="v-stack" novalidate>
+      <form id="login-form" class="auth-form" novalidate>
         <label class="field">
           <span>Username or email</span>
-          <input id="login-id" type="text" autocomplete="username" spellcheck="false" required placeholder="alice or alice@example.com">
+          <input id="login-id" type="text" autocomplete="username" spellcheck="false" placeholder="you@example.com" required>
         </label>
         <label class="field">
           <span>Password</span>
-          <input id="login-pw" type="password" autocomplete="current-password" required placeholder="••••••••">
+          <input id="login-pw" type="password" autocomplete="current-password" placeholder="••••••••" required>
         </label>
         <label id="login-totp-wrap" class="field" hidden>
-          <span>2FA authenticator code</span>
+          <span>2FA authentication code</span>
           <input id="login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
         </label>
         <div id="login-error" class="error-box" role="alert" hidden></div>
         <div class="auth-actions">
           <button id="login-submit" class="btn primary" type="submit">Sign in</button>
-          <a href="/" class="text-link">Chat UI ↗</a>
+          <a class="btn" href="/chat">Chat UI</a>
         </div>
       </form>
     </div>
   </section>
 
-  <!-- Forced Password Change View -->
+  <!-- FORCED PASSWORD CHANGE VIEW -->
   <section id="view-force-pw" class="auth-gate" hidden aria-labelledby="fpw-heading">
     <div class="auth-card">
-      <div class="auth-header">
-        <div class="brand">
-          <span class="wordmark">zako<span>.</span></span>
-          <span class="index-label">Security Action</span>
+      <div class="auth-top">
+        <div class="brand-mark">
+          <span class="brand-wordmark">zako<span>.</span></span>
+          <span class="index-label">Security Gate</span>
         </div>
       </div>
-      <h1 id="fpw-heading" class="auth-title">Change your password</h1>
-      <p class="muted">Your account uses a temporary or default password. Set a new password (min 6 characters) to continue.</p>
-      <form id="force-pw-form" class="v-stack">
+      <h1 id="fpw-heading" class="auth-title">Update your password</h1>
+      <p class="auth-lead">Please set a new password before continuing to your account portal.</p>
+      <form id="force-pw-form" class="auth-form" novalidate>
         <label class="field">
           <span>Current password</span>
           <input id="fpw-current" type="password" autocomplete="current-password" required>
         </label>
         <label class="field">
-          <span>New password</span>
+          <span>New password (min 6 characters)</span>
           <input id="fpw-new" type="password" autocomplete="new-password" minlength="6" required>
         </label>
         <label class="field">
@@ -84,253 +83,312 @@
         </label>
         <div id="fpw-error" class="error-box" role="alert" hidden></div>
         <div class="auth-actions">
-          <button id="fpw-submit" class="btn primary" type="submit">Update password</button>
+          <button id="fpw-submit" class="btn primary" type="submit">Update password &amp; continue</button>
         </div>
       </form>
     </div>
   </section>
 
-  <!-- Account Dashboard Shell (Tabbed Sidebar + Vertical Reading Order) -->
+  <!-- FULL-VIEWPORT FLUID PORTAL SHELL -->
   <div id="view-portal" class="dash-shell" hidden>
-    <aside class="dash-sidebar" aria-label="Account navigation">
-      <div class="sidebar-top">
-        <div class="brand">
-          <span class="wordmark">zako<span>.</span></span>
-          <span id="role-pill" class="role-tag" hidden>user</span>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <aside id="dash-sidebar" class="dash-sidebar" aria-label="Account navigation">
+      <div class="sidebar-head">
+        <div class="brand-mark">
+          <span class="brand-wordmark">zako<span>.</span></span>
+          <span class="index-label">Account</span>
         </div>
-        <div class="sidebar-meta">
-          <div id="portal-welcome" class="sidebar-user">Account</div>
-          <div id="portal-sub" class="sidebar-sub"></div>
-        </div>
+        <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close navigation">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3L3 13"/></svg>
+        </button>
       </div>
 
       <nav class="sidebar-nav" aria-label="Dashboard sections">
-        <a href="#overview" class="side-link is-active" data-view="overview" aria-current="page"><span class="idx">00</span> Overview</a>
-        <a href="#keys" class="side-link" data-view="keys"><span class="idx">01</span> API Keys</a>
-        <a href="#usage" class="side-link" data-view="usage"><span class="idx">02</span> Usage</a>
-        <a href="#security" class="side-link" data-view="security"><span class="idx">03</span> 2FA Security</a>
-        <a href="#password" class="side-link" data-view="password"><span class="idx">04</span> Password</a>
+        <div class="nav-group">
+          <div class="nav-group-label">ACCOUNT</div>
+          <a href="#overview" class="side-link is-active" data-view="overview" aria-current="page">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="5"/><rect x="2" y="9" width="5" height="5"/><rect x="9" y="9" width="5" height="5"/></svg>
+            <span class="nav-text">Overview</span>
+          </a>
+          <a href="#keys" class="side-link" data-view="keys">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M11.5 8v2.5M13.5 8v1.8"/></svg>
+            <span class="nav-text">API Keys</span>
+            <span id="nav-count-keys" class="nav-pill">0</span>
+          </a>
+          <a href="#usage" class="side-link" data-view="usage">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 13V9M6.2 13V6M9.8 13V8M13.5 13V3"/></svg>
+            <span class="nav-text">Usage by Model</span>
+          </a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">SECURITY</div>
+          <a href="#security" class="side-link" data-view="security">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l5.2 2v4.1c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V3.8L8 1.8z"/><path d="M5.8 8l1.5 1.5L10.4 6.4"/></svg>
+            <span class="nav-text">Security &amp; 2FA</span>
+          </a>
+          <a href="#password" class="side-link" data-view="password">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="7" width="10" height="7"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>
+            <span class="nav-text">Password</span>
+          </a>
+        </div>
       </nav>
 
       <div class="sidebar-footer">
-        <a href="/" class="side-util-link">Chat UI ↗</a>
-        <a id="admin-link" href="/admin" class="side-util-link" hidden>Admin Dashboard ↗</a>
-        <button id="btn-logout" class="btn secondary btn-full" type="button" hidden>Sign out</button>
+        <div class="sidebar-links">
+          <a class="sidebar-util-link" href="/chat">Chat UI ↗</a>
+          <a id="admin-link" class="sidebar-util-link" href="/admin" hidden>Admin Console ↗</a>
+        </div>
+        <div class="sidebar-identity">
+          <span id="portal-welcome" class="sidebar-user-val">Account</span>
+          <span id="portal-sub" class="sidebar-user-sub"></span>
+        </div>
       </div>
     </aside>
 
     <div class="dash-body">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="index-label">Account / <span id="account-view-title" class="topbar-view-name">00 Overview</span></span>
+          <button id="mobile-nav-toggle" class="icon-btn mobile-only" type="button" aria-label="Open navigation" aria-expanded="false">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+          </button>
+          <h1 id="account-view-title" class="topbar-title">00 / Overview</h1>
+          <span id="role-pill" class="badge badge-cobalt">user</span>
         </div>
+
         <div class="topbar-right">
-          <button id="btn-refresh" class="btn secondary btn-sm" type="button">Refresh</button>
-          <fieldset id="theme-preference" class="theme-group" data-theme-group aria-label="Appearance">
-            <legend class="sr-only">Appearance</legend>
-            <label><input type="radio" name="theme-dash" value="system"><span>System</span></label>
-            <label><input type="radio" name="theme-dash" value="light"><span>Light</span></label>
-            <label><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
-          </fieldset>
+          <button id="btn-refresh" class="btn btn-xs" type="button">Refresh</button>
+
+          <div id="theme-preference" class="theme-group" data-theme-group role="radiogroup" aria-label="Color theme">
+            <label class="theme-opt"><input type="radio" name="theme-portal" value="system"><span>System</span></label>
+            <label class="theme-opt"><input type="radio" name="theme-portal" value="light"><span>Light</span></label>
+            <label class="theme-opt"><input type="radio" name="theme-portal" value="dark"><span>Dark</span></label>
+          </div>
+
+          <button id="btn-logout" class="btn btn-xs" type="button">Sign out</button>
         </div>
       </header>
 
       <main id="main-content" class="dash-main">
-        <!-- View 00: Overview (Usage KPI strip + Effective Quotas ruled list) -->
+
+        <!-- 00 / OVERVIEW -->
         <div class="dash-view" data-view-panel="overview">
           <section id="sec-overview" class="dash-section" aria-labelledby="h-overview">
             <div class="section-head">
-              <span class="index-label">00 / Overview</span>
-              <h1 id="h-overview" class="section-title">Usage summary</h1>
+              <div>
+                <span class="index-label">00 / ACCOUNT</span>
+                <h2 id="h-overview" class="section-title">My Usage Overview</h2>
+              </div>
             </div>
-            <div class="metrics-strip">
-              <div class="metric metric-emphasis">
-                <div class="metric-label">Total requests</div>
-                <div id="kpi-reqs" class="metric-value tabular-nums">0</div>
-              </div>
-              <div class="metric">
-                <div class="metric-label">Prompt tokens</div>
-                <div id="kpi-ptok" class="metric-value tabular-nums">0</div>
-              </div>
-              <div class="metric">
-                <div class="metric-label">Completion tokens</div>
-                <div id="kpi-ctok" class="metric-value tabular-nums">0</div>
-              </div>
-              <div class="metric">
-                <div class="metric-label">Errors</div>
-                <div id="kpi-errs" class="metric-value tabular-nums">0</div>
-              </div>
-              <div class="metric">
-                <div class="metric-label">Avg latency</div>
-                <div id="kpi-avglat" class="metric-value tabular-nums">0 ms</div>
-              </div>
-              <div class="metric">
-                <div class="metric-label">Max latency</div>
-                <div id="kpi-maxlat" class="metric-value tabular-nums">0 ms</div>
-              </div>
+
+            <div class="kpi-grid">
+              <article class="kpi-card kpi-accent">
+                <div class="kpi-label">Total Requests</div>
+                <div id="kpi-reqs" class="kpi-value">0</div>
+              </article>
+              <article class="kpi-card kpi-accent">
+                <div class="kpi-label">Prompt Tokens</div>
+                <div id="kpi-ptok" class="kpi-value">0</div>
+              </article>
+              <article class="kpi-card kpi-accent">
+                <div class="kpi-label">Completion Tokens</div>
+                <div id="kpi-ctok" class="kpi-value">0</div>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-label">Errors</div>
+                <div id="kpi-errs" class="kpi-value">0</div>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-label">Avg Latency</div>
+                <div id="kpi-avglat" class="kpi-value">0 ms</div>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-label">Max Latency</div>
+                <div id="kpi-maxlat" class="kpi-value">0 ms</div>
+              </article>
             </div>
           </section>
 
           <section id="sec-quotas" class="dash-section" aria-labelledby="h-quotas">
             <div class="section-head">
-              <span class="index-label">00.1 / Quotas</span>
-              <h2 id="h-quotas" class="section-title">Effective limits</h2>
+              <div>
+                <span class="index-label">LIMITS</span>
+                <h2 id="h-quotas" class="section-title">Effective Quotas</h2>
+              </div>
             </div>
-            <div id="quotas-row" class="quotas-list"></div>
+            <div id="quotas-row" class="quotas-grid"></div>
           </section>
         </div>
 
-        <!-- View 01: API Keys -->
+        <!-- 01 / API KEYS -->
         <div class="dash-view" data-view-panel="keys" hidden>
           <section id="sec-keys" class="dash-section" aria-labelledby="h-keys">
             <div class="section-head">
-              <span class="index-label">01 / API Keys</span>
-              <h2 id="h-keys" class="section-title">Personal API keys</h2>
+              <div>
+                <span class="index-label">01 / CREDENTIALS</span>
+                <h2 id="h-keys" class="section-title">My API Keys</h2>
+              </div>
+              <div class="section-actions">
+                <span id="keys-count" class="count-pill">0 keys</span>
+                <input id="keys-search" class="search-input" type="search" placeholder="Search name, prefix…" aria-label="Search API keys" autocomplete="off" spellcheck="false">
+              </div>
             </div>
 
-            <form id="create-key-form" class="v-stack narrow-form">
+            <div id="new-key-banner" class="reveal-banner" role="status" hidden>
+              <div class="reveal-copy">
+                <span class="index-label">NEW API KEY — SHOWN ONCE</span>
+                <p>Copy and store this key securely now. It will not be shown again.</p>
+                <code id="new-key-secret" class="mono-code"></code>
+              </div>
+              <div class="reveal-actions">
+                <button id="btn-copy-key" class="btn primary btn-xs" type="button">Copy Key</button>
+              </div>
+            </div>
+
+            <form id="create-key-form" class="inline-bar">
               <label class="field">
                 <span>New key label</span>
-                <input id="new-key-name" type="text" placeholder="e.g. laptop, cli, notebook" required>
+                <input id="new-key-name" type="text" placeholder="e.g. laptop-cli, vscode" maxlength="120" required>
               </label>
-              <div>
-                <button class="btn primary" type="submit">Create API key</button>
+              <div class="field-submit">
+                <button class="btn primary btn-sm" type="submit">Create API Key</button>
               </div>
             </form>
 
-            <div id="new-key-banner" class="callout" hidden>
-              <div class="callout-title">API key created — copy it now (shown once)</div>
-              <div class="callout-row">
-                <code id="new-key-secret" class="mono-code"></code>
-                <button id="btn-copy-key" class="btn secondary btn-sm" type="button">Copy</button>
-              </div>
-            </div>
-
-            <div class="table-toolbar">
-              <label class="field search-field">
-                <span class="sr-only">Filter API keys</span>
-                <input id="keys-search" type="search" placeholder="Filter keys by name, prefix, or status…" autocomplete="off" spellcheck="false">
-              </label>
-              <span id="keys-count" class="index-label tabular-nums"></span>
-            </div>
-
-            <div class="scroll-region">
+            <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
                     <th>Name</th>
                     <th>Prefix</th>
                     <th>Status</th>
-                    <th class="num">Requests</th>
-                    <th class="num">Prompt / Comp</th>
-                    <th class="num">Errors</th>
-                    <th class="num">Avg Latency</th>
-                    <th class="num">Action</th>
+                    <th>Created</th>
+                    <th>Last Used</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
-                <tbody id="keys-tbody"></tbody>
+                <tbody id="keys-tbody">
+                  <tr><td colspan="6" class="empty-cell">No API keys yet.</td></tr>
+                </tbody>
               </table>
             </div>
           </section>
         </div>
 
-        <!-- View 02: Usage -->
+        <!-- 02 / USAGE BY MODEL -->
         <div class="dash-view" data-view-panel="usage" hidden>
           <section id="sec-models" class="dash-section" aria-labelledby="h-models">
             <div class="section-head">
-              <span class="index-label">02 / Usage</span>
-              <h2 id="h-models" class="section-title">Usage by model</h2>
+              <div>
+                <span class="index-label">02 / TELEMETRY</span>
+                <h2 id="h-models" class="section-title">Usage by Model</h2>
+              </div>
             </div>
-            <div class="scroll-region">
+
+            <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
                     <th>Model</th>
-                    <th class="num">Requests</th>
-                    <th class="num">Prompt</th>
-                    <th class="num">Completion</th>
-                    <th class="num">Errors</th>
-                    <th class="num">Avg Latency</th>
+                    <th>Requests</th>
+                    <th>Prompt Tokens</th>
+                    <th>Completion Tokens</th>
+                    <th>Errors</th>
                   </tr>
                 </thead>
-                <tbody id="models-tbody"></tbody>
+                <tbody id="models-tbody">
+                  <tr><td colspan="5" class="empty-cell">No usage recorded yet.</td></tr>
+                </tbody>
               </table>
             </div>
           </section>
         </div>
 
-        <!-- View 03: 2FA Security -->
+        <!-- 03 / SECURITY & PASSWORD (2-COLUMN LAYOUT) -->
         <div class="dash-view" data-view-panel="security" hidden>
-          <section id="card-2fa" class="dash-section" aria-labelledby="h-2fa">
-            <div class="section-head section-head-row">
-              <div>
-                <span class="index-label">03 / Security</span>
-                <h2 id="h-2fa" class="section-title">Two-Factor Authentication (TOTP)</h2>
-              </div>
-              <span id="totp-status-badge" class="status-tag">Disabled</span>
+          <div class="section-head">
+            <div>
+              <span class="index-label">03 / SECURITY</span>
+              <h2 class="section-title">Security &amp; Credentials</h2>
             </div>
-            <p class="muted prose-measure">Protect your account with an authenticator app (Google Authenticator, 1Password, Authy, Bitwarden). Scan the QR code and verify with a 6-digit code.</p>
+          </div>
 
-            <div id="totp-actions-disabled" class="v-stack narrow-form">
-              <div>
-                <button id="btn-2fa-setup" class="btn primary" type="button">Set up 2FA</button>
+          <div class="security-grid">
+            <section id="card-2fa" class="security-card" aria-labelledby="h-2fa">
+              <div class="card-head">
+                <div>
+                  <span class="index-label">TWO-FACTOR AUTHENTICATION</span>
+                  <h3 id="h-2fa" class="card-title">TOTP Authenticator</h3>
+                </div>
+                <span id="totp-status-badge" class="badge">Disabled</span>
               </div>
-            </div>
+              <p class="muted">Protect your account with an RFC 6238 authenticator app.</p>
 
-            <div id="totp-setup-box" class="figure-well" hidden>
-              <div class="figure-head">FIG. 01 / TOTP ENROLLMENT QR</div>
-              <div class="v-stack">
-                <img id="totp-qr-img" class="qr-img" alt="2FA QR Code" width="196" height="196">
-                <div class="muted">Manual secret: <code id="totp-secret-text" class="mono-code"></code></div>
-                <form id="totp-enable-form" class="v-stack narrow-form">
+              <div id="totp-actions-disabled">
+                <button id="btn-2fa-setup" class="btn primary btn-sm" type="button">Setup 2FA (QR Code)</button>
+              </div>
+
+              <div id="totp-setup-box" class="totp-setup-box" hidden>
+                <div class="index-label">FIG. 01 / TOTP ENROLLMENT QR</div>
+                <div class="qr-frame">
+                  <img id="totp-qr-img" class="qr-img" alt="2FA QR Code" width="196" height="196">
+                </div>
+                <div class="secret-row">
+                  <code id="totp-secret-text" class="mono-code"></code>
+                  <button id="btn-copy-totp-secret" class="btn btn-xs" type="button">Copy Secret</button>
+                </div>
+                <form id="totp-enable-form" class="v-stack">
                   <label class="field">
                     <span>6-digit verification code</span>
                     <input id="totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="123456" required>
                   </label>
                   <div id="totp-setup-error" class="error-box" role="alert" hidden></div>
                   <div>
-                    <button id="btn-2fa-enable" class="btn primary" type="submit">Verify &amp; enable 2FA</button>
+                    <button id="btn-2fa-enable" class="btn primary btn-sm" type="submit">Verify &amp; enable 2FA</button>
                   </div>
                 </form>
               </div>
-            </div>
 
-            <form id="totp-disable-form" class="v-stack narrow-form" hidden>
-              <label class="field">
-                <span>Current 6-digit 2FA code or password to disable</span>
-                <input id="totp-disable-code" type="text" autocomplete="one-time-code" placeholder="6-digit code or password" required>
-              </label>
-              <div id="totp-disable-error" class="error-box" role="alert" hidden></div>
-              <div>
-                <button id="btn-2fa-disable" class="btn danger" type="submit">Disable 2FA</button>
+              <form id="totp-disable-form" class="v-stack" hidden>
+                <label class="field">
+                  <span>Current 6-digit 2FA code or password to disable</span>
+                  <input id="totp-disable-code" type="text" autocomplete="one-time-code" placeholder="6-digit code or password" required>
+                </label>
+                <div id="totp-disable-error" class="error-box" role="alert" hidden></div>
+                <div>
+                  <button id="btn-2fa-disable" class="btn danger btn-sm" type="submit">Disable 2FA</button>
+                </div>
+              </form>
+            </section>
+
+            <section id="card-change-pw" class="security-card" aria-labelledby="h-pw">
+              <div class="card-head">
+                <div>
+                  <span class="index-label">CREDENTIALS</span>
+                  <h3 id="h-pw" class="card-title">Change Password</h3>
+                </div>
               </div>
-            </form>
-          </section>
+              <p class="muted">Update your account password. Active API keys remain unaffected.</p>
+
+              <form id="change-pw-form" class="v-stack">
+                <label class="field">
+                  <span>Current password</span>
+                  <input id="cpw-current" type="password" autocomplete="current-password" required>
+                </label>
+                <label class="field">
+                  <span>New password (min 6 characters)</span>
+                  <input id="cpw-new" type="password" autocomplete="new-password" minlength="6" required>
+                </label>
+                <div id="cpw-error" class="error-box" role="alert" hidden></div>
+                <div>
+                  <button class="btn primary btn-sm" type="submit">Update password</button>
+                </div>
+              </form>
+            </section>
+          </div>
         </div>
 
-        <!-- View 04: Password -->
-        <div class="dash-view" data-view-panel="password" hidden>
-          <section id="card-change-pw" class="dash-section" aria-labelledby="h-pw">
-            <div class="section-head">
-              <span class="index-label">04 / Password</span>
-              <h2 id="h-pw" class="section-title">Change password</h2>
-            </div>
-            <form id="change-pw-form" class="v-stack narrow-form">
-              <label class="field">
-                <span>Current password</span>
-                <input id="cpw-current" type="password" autocomplete="current-password" required>
-              </label>
-              <label class="field">
-                <span>New password</span>
-                <input id="cpw-new" type="password" autocomplete="new-password" minlength="6" required>
-              </label>
-              <div id="cpw-error" class="error-box" role="alert" hidden></div>
-              <div>
-                <button class="btn primary" type="submit">Update password</button>
-              </div>
-            </form>
-          </section>
-        </div>
       </main>
     </div>
   </div>

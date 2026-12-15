@@ -14,11 +14,17 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import parse_qs, unquote
 
-from .access_control import AccessControlError, AccessController, AuthContext, RequestLease
-from .model_configs import calculate_model_resources
+from .access_control import (
+    AccessControlError,
+    AccessController,
+    AuthContext,
+    RequestLease,
+    calculate_model_resources,
+)
 from .conversation import IncrementalDecoder, StreamingToolCallParser, _StopStringFilter, parse_qwen4_tool_call
+from .http_transport import drain_request_body, read_json_body
 from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
-from .telemetry import build_chat_metrics, build_usage_payload
+from .telemetry import build_chat_metrics, build_usage_payload, collect_system_resources
 
 
 SSE_TOOL_KEEPALIVE_INTERVAL_S: float = 2.0
@@ -111,38 +117,7 @@ def make_handler(
         _MAX_DRAIN_BYTES: int = 1024 * 1024
 
         def _drain_request_body(self) -> None:
-            if getattr(self, "_body_consumed", False):
-                return
-            self._body_consumed = True
-            transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip()
-            if transfer_encoding:
-                self.close_connection = True
-                return
-            raw_clen = self.headers.get("Content-Length")
-            if raw_clen is None:
-                return
-            try:
-                clen = int(raw_clen)
-            except (TypeError, ValueError):
-                self.close_connection = True
-                return
-            if clen <= 0:
-                if clen < 0:
-                    self.close_connection = True
-                return
-            if clen > self._MAX_DRAIN_BYTES:
-                self.close_connection = True
-                return
-            try:
-                remaining = clen
-                while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 65536))
-                    if not chunk:
-                        self.close_connection = True
-                        break
-                    remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                self.close_connection = True
+            drain_request_body(self, max_drain_bytes=self._MAX_DRAIN_BYTES)
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
@@ -273,20 +248,7 @@ def make_handler(
 
         def _read_json_object(self) -> Optional[Dict[str, Any]]:
             try:
-                raw_clen = self.headers.get("Content-Length")
-                if raw_clen is None:
-                    raise ValueError("Missing Content-Length header")
-                clen = int(raw_clen)
-                if clen < 0:
-                    raise ValueError("Negative Content-Length")
-                raw_body = self.rfile.read(clen)
-                self._body_consumed = True
-                if len(raw_body) < clen:
-                    self.close_connection = True
-                body = json.loads(raw_body.decode("utf-8"))
-                if not isinstance(body, dict):
-                    raise ValueError("Request body must be a JSON object")
-                return body
+                return read_json_body(self)
             except Exception as e:
                 self._send_error(400, f"Invalid JSON body: {e}", "invalid_request_error", "invalid_json")
                 return None
@@ -387,7 +349,7 @@ def make_handler(
                     assert access_controller is not None
                     self._send_json(200, {"keys": access_controller.list_keys(user_id=auth_ctx.user_id)})
                     return
-                if path == "/admin/api/summary":
+                if path in ("/admin/api/summary", "/admin/api/overview"):
                     auth_ctx = self._require_admin()
                     if auth_ctx is None:
                         return
@@ -400,7 +362,38 @@ def make_handler(
                         "totp_enabled": bool(getattr(auth_ctx, "totp_enabled", False)),
                     }
                     summary["models"] = access_controller.list_model_configs()
+                    summary["system_resources"] = collect_system_resources()
                     self._send_json(200, summary)
+                    return
+                if path == "/admin/api/system-resources":
+                    if self._require_admin() is None:
+                        return
+                    res = collect_system_resources()
+                    load = _compute_live_load(ctx, is_pool)
+                    status_code, _snap = ctx.health_snapshot()
+                    node_status = (
+                        "draining"
+                        if draining_flag[0]
+                        else ("healthy" if 200 <= status_code < 300 else "unhealthy")
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "timestamp": time.time(),
+                            "host": res,
+                            "nodes": [
+                                {
+                                    "name": "local",
+                                    "tier": "standalone",
+                                    "status": node_status,
+                                    "url": "",
+                                    "active_requests": load["active_requests"],
+                                    "models": list(load["models"]),
+                                    "system_resources": res,
+                                }
+                            ],
+                        },
+                    )
                     return
                 if path in ("/admin/api/models", "/model/info"):
                     if self._require_admin() is None:
@@ -425,7 +418,9 @@ def make_handler(
                     return
                 if path in ("/health", "/v1/health"):
                     status_code, snap = ctx.health_snapshot()
-                    self._send_json(status_code, snap)
+                    snap_out = dict(snap)
+                    snap_out["system_resources"] = collect_system_resources()
+                    self._send_json(status_code, snap_out)
                     return
                 if path == "/v1/node/capabilities":
                     self._send_json(200, _get_node_capabilities())

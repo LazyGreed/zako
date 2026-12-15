@@ -38,7 +38,7 @@ Environment=CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=ZAKO_NO_NVME_WRITES=1
 Environment=TMPDIR=/dev/shm
-Environment=ZAKO_USAGE_FLUSH_INTERVAL=60.0
+Environment=ZAKO_USAGE_FLUSH_INTERVAL=10.0
 Environment=ZAKO_FLUSH_USAGE_ON_SHUTDOWN=1
 EnvironmentFile=-%h/.config/zako/serve.env
 

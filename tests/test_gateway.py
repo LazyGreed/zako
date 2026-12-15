@@ -1278,3 +1278,148 @@ def test_gateway_keepalive_logout_body_does_not_corrupt_next_login(tmp_path: Pat
         gateway.shutdown()
         gateway.server_close()
         ctrl.close()
+
+
+def test_gateway_system_resources_and_worker_telemetry(tmp_path: Path) -> None:
+    health_sys_res = {
+        "hostname": "worker-health-node",
+        "timestamp": 1700000000.0,
+        "uptime_s": 1234.5,
+        "cpu": {"percent": 14.2, "cores": 8, "load_1m": 0.5, "load_5m": 0.4, "load_15m": 0.3},
+        "memory": {"total_mib": 32768.0, "available_mib": 16384.0, "used_mib": 16384.0, "percent": 50.0},
+        "disk": {"total_gib": 500.0, "used_gib": 100.0, "free_gib": 400.0, "percent": 20.0},
+        "gpus": [],
+    }
+    hb_sys_res = {
+        "hostname": "worker-hb-node",
+        "timestamp": 1700000010.0,
+        "uptime_s": 5678.0,
+        "cpu": {"percent": 42.0, "cores": 16, "load_1m": 2.0, "load_5m": 1.8, "load_15m": 1.5},
+        "memory": {"total_mib": 65536.0, "available_mib": 40000.0, "used_mib": 25536.0, "percent": 39.0},
+        "disk": {"total_gib": 1000.0, "used_gib": 250.0, "free_gib": 750.0, "percent": 25.0},
+        "gpus": [{"index": 0, "name": "RTX 5070 Ti", "vram_used_mib": 8192.0, "vram_total_mib": 16384.0}],
+    }
+
+    class _HealthTelemetryHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                raw = json.dumps({"status": "ok", "system_resources": health_sys_res}).encode("utf-8")
+            elif self.path == "/v1/models":
+                raw = json.dumps({"object": "list", "data": [{"id": "qwen4-probed"}]}).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    worker_srv = ThreadingHTTPServer(("127.0.0.1", 0), _HealthTelemetryHandler)
+    worker_port = worker_srv.server_address[1]
+    threading.Thread(target=worker_srv.serve_forever, daemon=True).start()
+
+    ctrl = AccessController(tmp_path / "gw_sysres.db", bootstrap_admin_key="gw_sysres_admin")
+    regular_user = ctrl.create_user("sysres_user", role="user")
+    user_key = ctrl.create_key(regular_user["id"], name="u")["raw_key"]
+
+    router = ClusterRouter(
+        [
+            BackendNode(
+                name="probed-worker",
+                url=f"http://127.0.0.1:{worker_port}",
+                tier="fast",
+            )
+        ],
+        worker_secret="gw-secret",
+    )
+    gateway = create_gateway_server(
+        host="127.0.0.1",
+        port=0,
+        router=router,
+        access_controller=ctrl,
+    )
+    gw_port = gateway.server_address[1]
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+
+    admin_hdrs = {"Authorization": "Bearer gw_sysres_admin"}
+    user_hdrs = {"Authorization": f"Bearer {user_key}"}
+    worker_hdrs = {"X-Zako-Worker-Secret": "gw-secret"}
+    try:
+        # 1. Auth guards on /admin/api/system-resources
+        st, _, _ = _http_req(gw_port, "GET", "/admin/api/system-resources")
+        assert st == 401
+        st, _, _ = _http_req(gw_port, "GET", "/admin/api/system-resources", headers=user_hdrs)
+        assert st == 403
+
+        # 2. Probe worker /health to ingest system_resources
+        st, _, _ = _http_req(gw_port, "POST", "/admin/api/cluster/probe", headers=admin_hdrs)
+        assert st == 200
+
+        # 3. Register a second worker and push system_resources via heartbeat
+        st, _, _ = _http_req(
+            gw_port,
+            "POST",
+            "/internal/cluster/register",
+            headers=worker_hdrs,
+            body={
+                "name": "hb-worker",
+                "url": "http://127.0.0.1:19999",
+                "tier": "capacity",
+                "models": ["qwen4-hb"],
+            },
+        )
+        assert st == 200
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/internal/cluster/heartbeat",
+            headers=worker_hdrs,
+            body={
+                "name": "hb-worker",
+                "active_requests": 2,
+                "system_resources": hb_sys_res,
+            },
+        )
+        assert st == 200
+        hb_resp = json.loads(raw)
+        assert hb_resp["node"]["system_resources"]["hostname"] == "worker-hb-node"
+
+        # 4. GET /admin/api/system-resources surfaces host + both workers' telemetry
+        st, _, raw = _http_req(gw_port, "GET", "/admin/api/system-resources", headers=admin_hdrs)
+        assert st == 200
+        payload = json.loads(raw)
+        assert isinstance(payload.get("timestamp"), (int, float))
+        assert isinstance(payload.get("host"), dict)
+        for key in ("cpu", "memory", "disk", "gpus"):
+            assert key in payload["host"]
+        by_name = {n["name"]: n for n in payload["nodes"]}
+        assert "probed-worker" in by_name
+        assert "hb-worker" in by_name
+        assert by_name["probed-worker"]["status"] == "healthy"
+        assert by_name["probed-worker"]["models"] == ["qwen4-probed"]
+        assert by_name["probed-worker"]["system_resources"]["hostname"] == "worker-health-node"
+        assert by_name["hb-worker"]["tier"] == "capacity"
+        assert by_name["hb-worker"]["active_requests"] == 2
+        assert by_name["hb-worker"]["system_resources"]["hostname"] == "worker-hb-node"
+        assert by_name["hb-worker"]["system_resources"]["gpus"][0]["name"] == "RTX 5070 Ti"
+
+        # 5. GET /admin/api/overview and /admin/api/summary include system_resources {host, nodes}
+        for ep in ("/admin/api/overview", "/admin/api/summary"):
+            st, _, raw = _http_req(gw_port, "GET", ep, headers=admin_hdrs)
+            assert st == 200
+            ov = json.loads(raw)
+            assert isinstance(ov.get("system_resources"), dict)
+            assert "host" in ov["system_resources"]
+            assert isinstance(ov["system_resources"].get("nodes"), list)
+            assert len(ov["system_resources"]["nodes"]) == 2
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        worker_srv.shutdown()
+        worker_srv.server_close()
+        ctrl.close()
