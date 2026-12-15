@@ -594,6 +594,25 @@ class ClusterRouter:
 
             return chosen, reason
 
+    def select_and_acquire_node(
+        self,
+        *,
+        model: str = "",
+        prompt_tokens_est: int = 0,
+        prefix_key: str = "",
+        exclude: Optional[Set[str]] = None,
+    ) -> Tuple[BackendNode, str]:
+        """Atomically select a backend node and reserve an active slot under one lock."""
+        with self._lock:
+            chosen, reason = self.select_node(
+                model=model,
+                prompt_tokens_est=prompt_tokens_est,
+                prefix_key=prefix_key,
+                exclude=exclude,
+            )
+            chosen.active_requests += 1
+            return chosen, reason
+
     def acquire_node(self, node_name: str) -> None:
         with self._lock:
             node = self._nodes.get(node_name)
@@ -1329,7 +1348,7 @@ def make_gateway_handler(
 
                 for _attempt in range(max_attempts):
                     try:
-                        node, reason = router.select_node(
+                        node, reason = router.select_and_acquire_node(
                             model=model,
                             prompt_tokens_est=prompt_tokens_est,
                             prefix_key=prefix_key,
@@ -1368,7 +1387,6 @@ def make_gateway_handler(
                             )
                         return
 
-                    router.acquire_node(node.name)
                     conn: Optional[http.client.HTTPConnection] = None
                     upstream_ok = False
                     response_started = False

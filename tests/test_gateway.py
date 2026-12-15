@@ -703,3 +703,55 @@ def test_strict_node_concurrency_and_live_429() -> None:
             gateway.server_close()
     finally:
         backend.stop()
+
+
+def test_select_and_acquire_node_atomic_under_concurrency() -> None:
+    """32 threads racing for 4 slots must never oversubscribe max_concurrent."""
+    router = ClusterRouter(
+        [
+            BackendNode(
+                name="ftc",
+                url="http://127.0.0.1:8989",
+                tier="fast",
+                max_ctx=32768,
+                max_concurrent=4,
+            )
+        ],
+        strict_node_concurrency=True,
+    )
+    n_threads = 32
+    barrier = threading.Barrier(n_threads)
+    acquired: list[str] = []
+    saturated_count = 0
+    res_lock = threading.Lock()
+
+    def worker() -> None:
+        nonlocal saturated_count
+        barrier.wait()
+        try:
+            node, _ = router.select_and_acquire_node(
+                model="shared-model",
+                prompt_tokens_est=128,
+                prefix_key="race-test",
+            )
+            with res_lock:
+                acquired.append(node.name)
+        except ClusterSaturatedError:
+            with res_lock:
+                saturated_count += 1
+
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert len(acquired) == 4
+    assert saturated_count == n_threads - 4
+    status = router.get_cluster_status()
+    assert status["active_requests"] == 4
+    assert status["nodes"][0]["active_requests"] == 4
+
+    for name in acquired:
+        router.release_node(name, ok=True)
+    assert router.get_cluster_status()["active_requests"] == 0
