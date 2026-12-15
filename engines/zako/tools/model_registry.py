@@ -29,10 +29,10 @@ REASONING_EFFORT_SWIFT = "xhigh"
 REASONING_EFFORT_GEMMA4 = "off"
 
 GEMMA4_DEFAULT_SAMPLING: Dict[str, Any] = {
-    "temperature": 1.0,
+    "temperature": 0.8,
     "top_p": 0.95,
     "top_k": 64,
-    "min_p": 0.0,
+    "min_p": 0.05,
     "presence_penalty": 0.0,
     "frequency_penalty": 0.0,
     "repetition_penalty": 1.0,
