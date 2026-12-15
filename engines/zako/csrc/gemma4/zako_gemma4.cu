@@ -397,6 +397,7 @@ public:
 
     // GPU allocations tracked for clean teardown
     std::vector<void*> gpu_allocs;
+    std::vector<void*>   host_pinned_allocs;
     size_t             total_gpu_bytes = 0;
     uint8_t*           d_weight_slab = nullptr;
 
@@ -507,6 +508,7 @@ public:
         for (void* p : gpu_allocs) {
             if (p) cudaFree(p);
         }
+        for (void* p : host_pinned_allocs) cudaFreeHost(p);
     }
 
     template <typename T>
@@ -1047,28 +1049,68 @@ public:
                 CUDA_CHECK(cudaMemcpy(dl.d_exp_down_igs, h_digs.data(), ne * sizeof(float),    cudaMemcpyHostToDevice));
             }
 
-            // Allocate KV cache for this layer (and per-slot KV caches when max_batch_slots > 1)
+            // Allocate KV cache for this layer.
+            // Zero-VRAM-increase continuous batching: partition global KV budget evenly across
+            // max_batch_slots (so total global KV VRAM == max_slots=1), and place extra sliding-window
+            // slot ring buffers (s >= 1) in zero-copy mapped UVA host memory when ZAKO_ZERO_EXTRA_VRAM!=0.
             LayerKVCache& kv = kv_caches[l];
             kv.is_sliding = !dl.is_global;
-            kv.cache_cap  = kv.is_sliding ? std::min(max_seq, cfg.sliding_window + chunk_cap) : max_seq;
-            size_t kv_elems = static_cast<size_t>(kv.cache_cap) * dl.n_kv_heads * dl.head_dim;
-            size_t elem_sz  = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
-            CUDA_CHECK(cudaMalloc(&kv.k_cache, kv_elems * elem_sz));
-            CUDA_CHECK(cudaMalloc(&kv.v_cache, kv_elems * elem_sz));
-            total_gpu_bytes += 2ULL * kv_elems * elem_sz;
-            gpu_allocs.push_back(kv.k_cache);
-            gpu_allocs.push_back(kv.v_cache);
-            if (max_batch_slots > 1) {
-                slot_kv_caches[0][l] = kv;
-                for (int s = 1; s < max_batch_slots; ++s) {
+            const int slot_global_cap = (max_batch_slots > 1)
+                ? std::max(64, (max_seq / max_batch_slots) & ~15)
+                : max_seq;
+            kv.cache_cap  = kv.is_sliding ? std::min(max_seq, cfg.sliding_window + chunk_cap) : slot_global_cap;
+            size_t elem_sz = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
+            if (!kv.is_sliding && max_batch_slots > 1) {
+                size_t slot_elems  = static_cast<size_t>(slot_global_cap) * dl.n_kv_heads * dl.head_dim;
+                size_t total_elems = slot_elems * static_cast<size_t>(max_batch_slots);
+                void* k_base = nullptr;
+                void* v_base = nullptr;
+                CUDA_CHECK(cudaMalloc(&k_base, total_elems * elem_sz));
+                CUDA_CHECK(cudaMalloc(&v_base, total_elems * elem_sz));
+                total_gpu_bytes += 2ULL * total_elems * elem_sz;
+                gpu_allocs.push_back(k_base);
+                gpu_allocs.push_back(v_base);
+                kv.k_cache = k_base;
+                kv.v_cache = v_base;
+                for (int s = 0; s < max_batch_slots; ++s) {
                     LayerKVCache& skv = slot_kv_caches[static_cast<size_t>(s)][l];
-                    skv.is_sliding = kv.is_sliding;
-                    skv.cache_cap  = kv.cache_cap;
-                    CUDA_CHECK(cudaMalloc(&skv.k_cache, kv_elems * elem_sz));
-                    CUDA_CHECK(cudaMalloc(&skv.v_cache, kv_elems * elem_sz));
-                    total_gpu_bytes += 2ULL * kv_elems * elem_sz;
-                    gpu_allocs.push_back(skv.k_cache);
-                    gpu_allocs.push_back(skv.v_cache);
+                    skv.is_sliding = false;
+                    skv.cache_cap  = slot_global_cap;
+                    skv.k_cache    = static_cast<uint8_t*>(k_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
+                    skv.v_cache    = static_cast<uint8_t*>(v_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
+                }
+            } else {
+                size_t kv_elems = static_cast<size_t>(kv.cache_cap) * dl.n_kv_heads * dl.head_dim;
+                CUDA_CHECK(cudaMalloc(&kv.k_cache, kv_elems * elem_sz));
+                CUDA_CHECK(cudaMalloc(&kv.v_cache, kv_elems * elem_sz));
+                total_gpu_bytes += 2ULL * kv_elems * elem_sz;
+                gpu_allocs.push_back(kv.k_cache);
+                gpu_allocs.push_back(kv.v_cache);
+                if (max_batch_slots > 1) {
+                    const char* zev = std::getenv("ZAKO_ZERO_EXTRA_VRAM");
+                    bool use_uva_extra = (zev == nullptr || std::string(zev) != "0");
+                    slot_kv_caches[0][l] = kv;
+                    for (int s = 1; s < max_batch_slots; ++s) {
+                        LayerKVCache& skv = slot_kv_caches[static_cast<size_t>(s)][l];
+                        skv.is_sliding = kv.is_sliding;
+                        skv.cache_cap  = kv.cache_cap;
+                        if (use_uva_extra) {
+                            void* hk = nullptr;
+                            void* hv = nullptr;
+                            CUDA_CHECK(cudaHostAlloc(&hk, kv_elems * elem_sz, cudaHostAllocMapped));
+                            CUDA_CHECK(cudaHostAlloc(&hv, kv_elems * elem_sz, cudaHostAllocMapped));
+                            CUDA_CHECK(cudaHostGetDevicePointer(&skv.k_cache, hk, 0));
+                            CUDA_CHECK(cudaHostGetDevicePointer(&skv.v_cache, hv, 0));
+                            host_pinned_allocs.push_back(hk);
+                            host_pinned_allocs.push_back(hv);
+                        } else {
+                            CUDA_CHECK(cudaMalloc(&skv.k_cache, kv_elems * elem_sz));
+                            CUDA_CHECK(cudaMalloc(&skv.v_cache, kv_elems * elem_sz));
+                            total_gpu_bytes += 2ULL * kv_elems * elem_sz;
+                            gpu_allocs.push_back(skv.k_cache);
+                            gpu_allocs.push_back(skv.v_cache);
+                        }
+                    }
                 }
             }
         }
@@ -2694,8 +2736,11 @@ public:
     int run_serve_batch(const SamplingParams& default_sp) {
         zako_grammar::ContinuousBatchSlots batch_slots;
         std::vector<int32_t> eos_ids = {cfg.eos_token_id, cfg.eot_token_id};
+        const int slot_seq_cap = (max_batch_slots > 1)
+            ? std::max(64, (max_seq / max_batch_slots) & ~15)
+            : max_seq;
         batch_slots.init(
-            max_batch_slots, max_seq,
+            max_batch_slots, slot_seq_cap,
             vocab_loaded ? &vocab_pieces : nullptr,
             &eos_ids);
         bool slot_grammars_inited = vocab_loaded;

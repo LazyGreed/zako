@@ -2066,17 +2066,36 @@ struct Qwen4IQEngine {
     void allocate_states_and_scratch(bool enable_wy) {
         slot_max_seq = (max_slots > 1) ? ((max_seq / max_slots) & ~15) : max_seq;
         kv_num_pages = max_seq / KV_PAGE_TOKENS;
+        // Zero-extra-VRAM multi-slot policy: on unified-memory GPUs (e.g. GB10) or when
+        // ZAKO_ZERO_EXTRA_VRAM=1 (override with ZAKO_ZERO_EXTRA_VRAM=0), keep per-slot
+        // state buffers in zero-copy mapped pinned UVA memory so max_slots > 1 adds 0 B VRAM
+        // while preserving lockstep batched GDN/PLE decode kernels.
+        bool zero_extra_slot_vram = (max_slots > 1) && hw_profile.unified_memory;
+        if (const char* e = std::getenv("ZAKO_ZERO_EXTRA_VRAM")) {
+            zero_extra_slot_vram = (max_slots > 1) && (atoi(e) != 0);
+        }
+        auto alloc_slot_buf = [&](auto* d_ptr_out, size_t bytes, const char* tag) {
+            if (zero_extra_slot_vram) {
+                void* h_ptr = nullptr;
+                void* dev_ptr = nullptr;
+                pinned_alloc(&h_ptr, bytes, cudaHostAllocMapped, tag);
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, h_ptr, 0));
+                *d_ptr_out = reinterpret_cast<std::remove_reference_t<decltype(*d_ptr_out)>>(dev_ptr);
+            } else {
+                vram_alloc(d_ptr_out, bytes, tag);
+            }
+        };
         if (max_slots > 1 && use_paged_kv && kv_num_pages > 0) {
-            vram_alloc(&d_kv_page_table, (size_t)max_slots * kv_num_pages * sizeof(int), "d_kv_page_table");
+            alloc_slot_buf(&d_kv_page_table, (size_t)max_slots * kv_num_pages * sizeof(int), "d_kv_page_table");
             init_kv_page_pool();
         }
-        vram_alloc(&d_ple_prev_all, (size_t)max_slots * 2 * sizeof(int64_t), "d_ple_prev_all");
-        vram_alloc(&d_ple_conv_state_all, (size_t)max_slots * 9 * HC_DIM * sizeof(__nv_bfloat16), "d_ple_conv_state_all");
+        alloc_slot_buf(&d_ple_prev_all, (size_t)max_slots * 2 * sizeof(int64_t), "d_ple_prev_all");
+        alloc_slot_buf(&d_ple_conv_state_all, (size_t)max_slots * 9 * HC_DIM * sizeof(__nv_bfloat16), "d_ple_conv_state_all");
         d_ple_prev = d_ple_prev_all;
         d_ple_conv_state = d_ple_conv_state_all;
         for (int i = 0; i < 30; ++i) {
-            vram_alloc(&d_gdn_state_all[i], (size_t)max_slots * 32ULL * 128ULL * 128ULL * sizeof(float), "d_gdn_state_all[i]");
-            vram_alloc(&d_gdn_conv_state_all[i], (size_t)max_slots * 3ULL * GDN_QKV_DIM * sizeof(float), "d_gdn_conv_state_all[i]");
+            alloc_slot_buf(&d_gdn_state_all[i], (size_t)max_slots * 32ULL * 128ULL * 128ULL * sizeof(float), "d_gdn_state_all[i]");
+            alloc_slot_buf(&d_gdn_conv_state_all[i], (size_t)max_slots * 3ULL * GDN_QKV_DIM * sizeof(float), "d_gdn_conv_state_all[i]");
             d_gdn_state[i] = d_gdn_state_all[i];
             d_gdn_conv_state[i] = d_gdn_conv_state_all[i];
             vram_alloc(&d_gdn_preconv[i], (size_t)max_verify_T * GDN_QKV_DIM * sizeof(__nv_bfloat16), "d_gdn_preconv[i]");
