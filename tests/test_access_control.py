@@ -577,3 +577,86 @@ def test_zero_nvme_writes_during_inference(tmp_path: Path) -> None:
         assert users_by_name["nvme_guard"]["total_completion_tokens"] == 2500
         keys_by_name = {k["name"]: k for k in ctrl2.list_keys()}
         assert keys_by_name["nvme-key"]["total_requests"] == 50
+
+
+def test_accounts_forced_first_login_password_and_batched_wal_flush(tmp_path: Path) -> None:
+    """Admin-created user (username+email) gets default password zako666, must change on 1st login,
+    and periodic batched WAL flush + graceful close persist per-user/model/key tokens, errors, latency."""
+    db_path = tmp_path / "accounts_flush.db"
+    ctrl = AccessController(db_path, require_auth=True, flush_interval_s=0.15, flush_on_close=True)
+    try:
+        alice = ctrl.create_user("alice", email="alice@example.com", role="user")
+        assert alice["email"] == "alice@example.com"
+        assert alice["must_change_password"] is True
+
+        # First login with default password zako666 succeeds and flags must_change_password
+        login_res = ctrl.login("alice@example.com", "zako666", client_ip="127.0.0.1")
+        assert login_res["must_change_password"] is True
+        tok = login_res["session_token"]
+
+        # Blocked from API key creation & normal auth until password changed
+        with pytest.raises(ForbiddenError) as exc_info:
+            ctrl.authenticate_session(tok, allow_password_change_pending=False)
+        assert exc_info.value.error_code == "password_change_required"
+        with pytest.raises(ForbiddenError) as exc_info2:
+            ctrl.create_own_key(alice["id"], name="blocked")
+        assert exc_info2.value.error_code == "password_change_required"
+
+        # Reject reusing default password
+        with pytest.raises(AccessControlError):
+            ctrl.change_password(alice["id"], "zako666", "zako666")
+
+        # Change password -> unlocks account
+        updated = ctrl.change_password(alice["id"], "zako666", "NewStrongPass!42")
+        assert updated["must_change_password"] is False
+
+        # Self-service key creation & ownership check
+        own_key = ctrl.create_own_key(alice["id"], name="laptop")
+        bob = ctrl.create_user("bob", email="bob@example.com", role="user")
+        ctrl.change_password(bob["id"], "zako666", "BobStrongPass!99")
+        bob_key = ctrl.create_own_key(bob["id"], name="bob-key")
+        with pytest.raises(ForbiddenError):
+            ctrl.revoke_own_key(alice["id"], bob_key["key"]["id"])
+
+        # Record usage with tokens, errors, latency across 2 models
+        ctx = ctrl.authenticate(own_key["raw_key"])
+        lease1 = ctrl.check_and_acquire(ctx, model="qwen4-35b", prompt_tokens_est=120)
+        lease1.release(prompt_tokens=120, completion_tokens=80, error=False, latency_ms=42.5, model="qwen4-35b")
+        lease2 = ctrl.check_and_acquire(ctx, model="gemma4-26b", prompt_tokens_est=50)
+        lease2.release(prompt_tokens=50, completion_tokens=0, error=True, latency_ms=110.0, model="gemma4-26b")
+
+        # Wait for periodic batched WAL flush (> 0.15s)
+        time.sleep(0.35)
+        assert not ctrl._user_usage_ram
+        assert not ctrl._key_usage_ram
+        assert not ctrl._model_usage_ram
+
+        # Record one more request without waiting, relying on flush_on_close=True
+        lease3 = ctrl.check_and_acquire(ctx, model="qwen4-35b", prompt_tokens_est=30)
+        lease3.release(prompt_tokens=30, completion_tokens=20, error=False, latency_ms=27.5, model="qwen4-35b")
+    finally:
+        ctrl.close()
+
+    # Reopen DB and verify full persistence of user, key, model, errors, and latency stats
+    with AccessController(db_path, require_auth=True) as ctrl2:
+        usage = ctrl2.get_user_usage(alice["id"])
+        assert usage["user"]["total_requests"] == 3
+        assert usage["user"]["total_prompt_tokens"] == 200
+        assert usage["user"]["total_completion_tokens"] == 100
+        assert usage["user"]["total_errors"] == 1
+        assert usage["user"]["max_latency_ms"] == 110.0
+        assert abs(usage["user"]["avg_latency_ms"] - 60.0) < 0.1
+
+        by_model = {m["model"]: m for m in usage["by_model"]}
+        assert by_model["qwen4-35b"]["total_requests"] == 2
+        assert by_model["qwen4-35b"]["total_prompt_tokens"] == 150
+        assert by_model["qwen4-35b"]["total_completion_tokens"] == 100
+        assert by_model["qwen4-35b"]["total_errors"] == 0
+        assert by_model["gemma4-26b"]["total_requests"] == 1
+        assert by_model["gemma4-26b"]["total_errors"] == 1
+
+        by_key = {k["name"]: k for k in usage["by_key"]}
+        assert by_key["laptop"]["total_requests"] == 3
+        assert by_key["laptop"]["total_prompt_tokens"] == 200
+        assert by_key["laptop"]["total_completion_tokens"] == 100
+        assert by_key["laptop"]["total_errors"] == 1

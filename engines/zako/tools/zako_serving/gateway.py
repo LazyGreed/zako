@@ -830,6 +830,10 @@ def make_gateway_handler(
         "/admin/": ("admin_ui.html", "text/html; charset=utf-8"),
         "/admin/admin_ui.css": ("admin_ui.css", "text/css; charset=utf-8"),
         "/admin/admin_ui.js": ("admin_ui.js", "application/javascript; charset=utf-8"),
+        "/account": ("account_ui.html", "text/html; charset=utf-8"),
+        "/account/": ("account_ui.html", "text/html; charset=utf-8"),
+        "/account/account_ui.css": ("account_ui.css", "text/css; charset=utf-8"),
+        "/account/account_ui.js": ("account_ui.js", "application/javascript; charset=utf-8"),
     }
 
     class GatewayHandler(BaseHTTPRequestHandler):
@@ -904,18 +908,41 @@ def make_gateway_handler(
                     "service_unavailable",
                 )
                 return None
-            token = access_controller.extract_bearer_token(self.headers)
             try:
-                return access_controller.authenticate(token, require_admin=True)
+                return access_controller.authenticate_request(self.headers, require_admin=True)
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+                return None
+
+        def _require_user(
+            self, *, allow_password_change_pending: bool = False
+        ) -> Optional[AuthContext]:
+            if access_controller is None:
+                self._send_error(
+                    503,
+                    "Access control is not configured on this gateway",
+                    "server_error",
+                    "service_unavailable",
+                )
+                return None
+            try:
+                return access_controller.authenticate_request(
+                    self.headers,
+                    require_admin=False,
+                    allow_password_change_pending=allow_password_change_pending,
+                )
             except AccessControlError as exc:
                 self._send_access_error(exc)
                 return None
 
         def _authenticate_inference(self) -> Optional[AuthContext]:
             assert access_controller is not None
-            token = access_controller.extract_bearer_token(self.headers)
             try:
-                return access_controller.authenticate(token)
+                return access_controller.authenticate_request(
+                    self.headers,
+                    require_admin=False,
+                    allow_password_change_pending=False,
+                )
             except AccessControlError as exc:
                 self._send_access_error(exc)
                 return None
@@ -1019,6 +1046,22 @@ def make_gateway_handler(
                             "total_nodes": total_nodes,
                         },
                     )
+                    return
+
+                if path == "/api/me":
+                    auth_ctx = self._require_user(allow_password_change_pending=True)
+                    if auth_ctx is None:
+                        return
+                    assert access_controller is not None
+                    self._send_json(200, access_controller.get_user_usage(auth_ctx.user_id))
+                    return
+
+                if path == "/api/me/keys":
+                    auth_ctx = self._require_user(allow_password_change_pending=False)
+                    if auth_ctx is None:
+                        return
+                    assert access_controller is not None
+                    self._send_json(200, {"keys": access_controller.list_keys(user_id=auth_ctx.user_id)})
                     return
 
                 if path == "/admin/api/summary":
@@ -1158,6 +1201,25 @@ def make_gateway_handler(
                         self._send_json(200, {"deleted": True})
                         return
 
+                if path.startswith("/api/me/keys/"):
+                    raw_kid = path[len("/api/me/keys/") :]
+                    if raw_kid and "/" not in raw_kid:
+                        auth_ctx = self._require_user(allow_password_change_pending=False)
+                        if auth_ctx is None:
+                            return
+                        assert access_controller is not None
+                        key_id = unquote(raw_kid)
+                        if not access_controller.revoke_own_key(auth_ctx.user_id, key_id):
+                            self._send_error(
+                                404,
+                                f"API key '{key_id}' not found",
+                                "invalid_request_error",
+                                "key_not_found",
+                            )
+                            return
+                        self._send_json(200, {"revoked": True})
+                        return
+
                 if path.startswith("/admin/api/keys/"):
                     raw_kid = path[len("/admin/api/keys/") :]
                     if raw_kid and "/" not in raw_kid:
@@ -1203,6 +1265,111 @@ def make_gateway_handler(
         def do_POST(self) -> None:
             try:
                 path = self.path.split("?", 1)[0]
+                if path == "/auth/login":
+                    if access_controller is None:
+                        self._send_error(
+                            503,
+                            "Access control is not configured on this gateway",
+                            "server_error",
+                            "service_unavailable",
+                        )
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    identifier = (
+                        body.get("identifier")
+                        or body.get("username")
+                        or body.get("email")
+                        or ""
+                    )
+                    client_ip = self.client_address[0] if self.client_address else ""
+                    res = access_controller.login(
+                        str(identifier),
+                        str(body.get("password") or ""),
+                        client_ip=client_ip,
+                    )
+                    is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                    cookie_hdr = access_controller.build_session_cookie_header(
+                        res["session_token"], secure=is_https
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "user": res["user"],
+                            "must_change_password": res["must_change_password"],
+                        },
+                        extra_headers={"Set-Cookie": cookie_hdr},
+                    )
+                    return
+
+                if path == "/auth/logout":
+                    is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                    clear_hdr = AccessController.build_clear_session_cookie_header(secure=is_https)
+                    self._send_json(
+                        200,
+                        {"logged_out": True},
+                        extra_headers={"Set-Cookie": clear_hdr},
+                    )
+                    return
+
+                if path == "/auth/password":
+                    auth_ctx = self._require_user(allow_password_change_pending=True)
+                    if auth_ctx is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    assert access_controller is not None
+                    updated_u = access_controller.change_password(
+                        auth_ctx.user_id,
+                        str(body.get("current_password") or ""),
+                        str(body.get("new_password") or ""),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "user": updated_u,
+                            "must_change_password": bool(updated_u["must_change_password"]),
+                        },
+                    )
+                    return
+
+                if path == "/api/me/keys":
+                    auth_ctx = self._require_user(allow_password_change_pending=False)
+                    if auth_ctx is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    assert access_controller is not None
+                    expires_at = self._parse_expires_at(body.get("expires_at"))
+                    created_key = access_controller.create_own_key(
+                        auth_ctx.user_id,
+                        name=body.get("name", "default"),
+                        expires_at=expires_at,
+                    )
+                    self._send_json(201, created_key)
+                    return
+
+                if path.startswith("/admin/api/users/") and path.endswith("/reset-password"):
+                    if self._require_admin() is None:
+                        return
+                    raw_uid = path[len("/admin/api/users/") : -len("/reset-password")]
+                    if raw_uid and "/" not in raw_uid:
+                        body = self._read_json_object() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                        if body is None:
+                            return
+                        assert access_controller is not None
+                        kwargs: Dict[str, Any] = {}
+                        if body.get("password") is not None:
+                            kwargs["new_password"] = str(body["password"])
+                        if body.get("must_change_password") is not None:
+                            kwargs["must_change_password"] = bool(body["must_change_password"])
+                        updated_u = access_controller.reset_user_password(unquote(raw_uid), **kwargs)
+                        self._send_json(200, updated_u)
+                        return
+
                 if path == "/admin/api/users":
                     if self._require_admin() is None:
                         return
@@ -1212,6 +1379,9 @@ def make_gateway_handler(
                     assert access_controller is not None
                     created_user = access_controller.create_user(
                         username=body.get("username"),  # type: ignore[arg-type]
+                        email=body.get("email"),
+                        password=body.get("password"),
+                        must_change_password=body.get("must_change_password"),
                         role=body.get("role", "user"),
                         max_ctx=body.get("max_ctx"),
                         max_tokens=body.get("max_tokens"),
@@ -1352,8 +1522,10 @@ def make_gateway_handler(
             else:
                 effective_max_tokens = 0
 
+            req_t0 = time.monotonic()
             recorded_prompt_tokens = prompt_tokens_est
             recorded_completion_tokens = 0
+            recorded_error = True
             try:
                 encoded_body = json.dumps(forwarded_body, ensure_ascii=False).encode("utf-8")
                 tried: Set[str] = set()
@@ -1423,6 +1595,8 @@ def make_gateway_handler(
                         # Response received from backend — no more failover retries.
                         response_started = True
                         upstream_ok = 200 <= resp.status < 500
+                        if 200 <= resp.status < 400:
+                            recorded_error = False
                         upstream_ct = resp.getheader("Content-Type") or (
                             "text/event-stream; charset=utf-8"
                             if is_stream
@@ -1512,6 +1686,9 @@ def make_gateway_handler(
                     lease.release(
                         prompt_tokens=recorded_prompt_tokens,
                         completion_tokens=recorded_completion_tokens,
+                        error=recorded_error,
+                        latency_ms=(time.monotonic() - req_t0) * 1000.0,
+                        model=model,
                     )
 
     return GatewayHandler

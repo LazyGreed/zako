@@ -379,11 +379,14 @@ def resolve_default_models_dir(engine_dir: Optional[Path] = None) -> Path:
 
 
 
-def _build_access_controller(auth_cfg):
+def _build_access_controller(auth_cfg, *, flush_on_close: bool = True):
+    # Inference workers keep flush_interval_s=0.0 (0 B NVMe writes during inference).
     return AccessController(
         db_path=auth_cfg.db_path,
         require_auth=auth_cfg.require_auth,
         bootstrap_admin_key=auth_cfg.bootstrap_admin_key,
+        flush_interval_s=0.0,
+        flush_on_close=flush_on_close,
     )
 
 def main() -> None:
@@ -475,12 +478,16 @@ def main() -> None:
         default=None,
         help="Optional bootstrap admin API key when initializing a fresh access DB (env ZAKO_ADMIN_KEY)",
     )
-    _default_flush_usage = (os.environ.get("ZAKO_FLUSH_USAGE_ON_SHUTDOWN") or "").strip().lower() in ("1", "true", "yes", "on")
+    _env_flush_shutdown = os.environ.get("ZAKO_FLUSH_USAGE_ON_SHUTDOWN")
+    _default_flush_usage = not (
+        _env_flush_shutdown is not None
+        and _env_flush_shutdown.strip().lower() in ("0", "false", "no", "off")
+    )
     ap.add_argument(
         "--flush-usage-on-shutdown",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=_default_flush_usage,
-        help="Flush in-memory usage counters to the auth SQLite DB on shutdown (env ZAKO_FLUSH_USAGE_ON_SHUTDOWN=1, default: disabled)",
+        help="Flush in-memory usage counters to the auth SQLite DB on graceful shutdown (default: enabled; disable with --no-flush-usage-on-shutdown or ZAKO_FLUSH_USAGE_ON_SHUTDOWN=0)",
     )
     args = ap.parse_args()
 
@@ -489,7 +496,7 @@ def main() -> None:
         require_auth=args.require_auth,
         admin_key=args.admin_key,
     )
-    access_controller = _build_access_controller(auth_cfg)
+    access_controller = _build_access_controller(auth_cfg, flush_on_close=args.flush_usage_on_shutdown)
 
     models_dir = Path(args.models_dir)
     pool_entries: Optional[List[Dict[str, Any]]] = None

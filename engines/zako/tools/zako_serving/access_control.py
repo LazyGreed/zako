@@ -1,6 +1,7 @@
 """User-Based Access Control (RBAC, API keys, quotas, rate limits, SQLite persistence) for zako_serving."""
 from __future__ import annotations
 
+import base64
 import collections
 import dataclasses
 import hashlib
@@ -15,6 +16,8 @@ import time
 from typing import Any, Callable, Mapping
 
 __all__ = [
+    "DEFAULT_USER_PASSWORD",
+    "SESSION_COOKIE_NAME",
     "AccessControlError",
     "UnauthorizedError",
     "ForbiddenError",
@@ -25,6 +28,14 @@ __all__ = [
     "RequestLease",
     "AccessController",
 ]
+
+DEFAULT_USER_PASSWORD = "zako666"
+SESSION_COOKIE_NAME = "zako_session"
+DEFAULT_SESSION_TTL_S = 86400 * 7
+DEFAULT_MAX_KEYS_PER_USER = 10
+LOGIN_RATE_LIMIT_MAX = 10
+LOGIN_RATE_LIMIT_WINDOW_S = 300.0
+_SESSION_SECRET_KEY = "_session_secret"
 
 _VALID_ROLES = frozenset({"admin", "user"})
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
@@ -44,7 +55,7 @@ _SETTINGS_BOOL_FIELDS = frozenset({"auth_enabled"})
 _SETTINGS_ALL_FIELDS = _SETTINGS_INT_FIELDS | _SETTINGS_BOOL_FIELDS
 
 _USER_LIMIT_FIELDS = frozenset({"max_ctx", "max_tokens", "max_rpm", "max_concurrent"})
-_USER_PATCH_FIELDS = _USER_LIMIT_FIELDS | frozenset({"username", "role", "enabled", "allowed_models"})
+_USER_PATCH_FIELDS = _USER_LIMIT_FIELDS | frozenset({"username", "email", "role", "enabled", "allowed_models", "must_change_password"})
 
 
 class AccessControlError(Exception):
@@ -137,6 +148,9 @@ class AuthContext:
     eff_max_rpm: int
     eff_max_concurrent: int
     allowed_models: list[str]
+    email: str | None = None
+    must_change_password: bool = False
+    auth_method: str = "api_key"
 
 
 @dataclasses.dataclass
@@ -146,7 +160,8 @@ class RequestLease:
     ctx: AuthContext
     clamped_max_tokens: int
     eff_max_ctx: int
-    _on_release: Callable[[int, int], None] | None = dataclasses.field(
+    model: str = ""
+    _on_release: Callable[[int, int, bool, float, str], None] | None = dataclasses.field(
         default=None, repr=False, compare=False
     )
     _released: bool = dataclasses.field(default=False, init=False, repr=False, compare=False)
@@ -154,13 +169,28 @@ class RequestLease:
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
 
-    def release(self, prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
+    def release(
+        self,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        *,
+        error: bool = False,
+        latency_ms: float = 0.0,
+        model: str | None = None,
+    ) -> None:
         with self._lock:
             if self._released:
                 return
             self._released = True
         if self._on_release is not None:
-            self._on_release(max(0, int(prompt_tokens)), max(0, int(completion_tokens)))
+            eff_model = (model if model is not None else self.model) or ""
+            self._on_release(
+                max(0, int(prompt_tokens)),
+                max(0, int(completion_tokens)),
+                bool(error),
+                max(0.0, float(latency_ms)),
+                eff_model,
+            )
 
     def __enter__(self) -> RequestLease:
         return self
@@ -215,6 +245,86 @@ def _validate_allowed_models(value: Any) -> list[str]:
     return [item.strip() for item in value]
 
 
+
+def _hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(password: str, stored: str | None) -> bool:
+    if not stored or not isinstance(stored, str):
+        return False
+    parts = stored.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
+    return hmac.compare_digest(dk, expected)
+
+
+def _validate_email(email: Any) -> str | None:
+    if email is None:
+        return None
+    if not isinstance(email, str):
+        raise AccessControlError(
+            "email must be a string",
+            http_status=400,
+            error_code="invalid_request",
+        )
+    cleaned = email.strip().lower()
+    if not cleaned:
+        return None
+    if "@" not in cleaned or "." not in cleaned.split("@", 1)[-1] or len(cleaned) > 254:
+        raise AccessControlError(
+            "Invalid email address",
+            http_status=400,
+            error_code="invalid_request",
+        )
+    return cleaned
+
+
+def _b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(text: str) -> bytes:
+    pad = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def _sign_session_token(secret: bytes, payload: dict[str, Any]) -> str:
+    body = _b64u_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _b64u_encode(hmac.new(secret, body.encode("ascii"), hashlib.sha256).digest())
+    return f"{body}.{sig}"
+
+
+def _verify_session_token(secret: bytes, token: str | None) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    parts = token.split(".", 1)
+    if len(parts) != 2:
+        return None
+    body, sig = parts
+    expected_sig = _b64u_encode(hmac.new(secret, body.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    try:
+        data = json.loads(_b64u_decode(body).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    exp = data.get("exp")
+    if not isinstance(exp, (int, float)) or time.time() >= float(exp):
+        return None
+    return data
+
+
 class AccessController:
     """Thread-safe RBAC, API key manager, quota enforcer, and SQLite persistence layer."""
 
@@ -225,14 +335,27 @@ class AccessController:
         require_auth: bool | None = None,
         bootstrap_admin_key: str | None = None,
         no_nvme_writes: bool | None = None,
+        flush_interval_s: float = 0.0,
+        flush_on_close: bool = True,
+        session_ttl_s: int = DEFAULT_SESSION_TTL_S,
+        max_keys_per_user: int = DEFAULT_MAX_KEYS_PER_USER,
     ) -> None:
         self._lock = threading.RLock()
         self._clock: Callable[[], float] = time.monotonic
         self._active_per_user: dict[str, int] = {}
         self._active_global: int = 0
         self._rpm_windows: dict[str, collections.deque[float]] = {}
+        self._login_attempts: dict[str, collections.deque[float]] = {}
         self._user_usage_ram: dict[str, dict[str, Any]] = {}
         self._key_usage_ram: dict[str, dict[str, Any]] = {}
+        self._model_usage_ram: dict[tuple[str, str], dict[str, Any]] = {}
+        self._flush_interval_s = max(0.0, float(flush_interval_s))
+        self._flush_on_close = bool(flush_on_close)
+        self._session_ttl_s = max(60, int(session_ttl_s))
+        self._max_keys_per_user = max(1, int(max_keys_per_user))
+        self._flush_stop = threading.Event()
+        self._flush_thread: threading.Thread | None = None
+        self._closed = False
         if no_nvme_writes is not None:
             self._no_nvme_writes = bool(no_nvme_writes)
         else:
@@ -241,6 +364,7 @@ class AccessController:
                 env_nvme is not None and env_nvme.strip().lower() in _FALSY_ENV
             )
         self.bootstrap_admin_key: str | None = None
+        self._session_secret: bytes = b""
 
         if db_path is None:
             resolved = pathlib.Path.home() / ".config" / "zako" / "access.db"
@@ -274,8 +398,36 @@ class AccessController:
             self._apply_init_auth_override(require_auth)
             self._bootstrap_admin(bootstrap_admin_key)
 
+        if self._flush_interval_s > 0.0:
+            self._start_flush_thread()
+
+    def _start_flush_thread(self) -> None:
+        def _loop() -> None:
+            while not self._flush_stop.wait(self._flush_interval_s):
+                try:
+                    self.flush_usage_to_db()
+                except Exception:
+                    pass
+
+        self._flush_thread = threading.Thread(
+            target=_loop, name="zako-usage-flusher", daemon=True
+        )
+        self._flush_thread.start()
+
     def close(self) -> None:
+        self._flush_stop.set()
+        t = self._flush_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
         with self._lock:
+            if self._closed:
+                return
+            if self._flush_on_close:
+                try:
+                    self.flush_usage_to_db()
+                except Exception:
+                    pass
+            self._closed = True
             self._conn.close()
 
     def __enter__(self) -> AccessController:
@@ -327,10 +479,65 @@ class AccessController:
                 total_requests INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS usage_by_model (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                model TEXT NOT NULL,
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                total_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                total_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_errors INTEGER NOT NULL DEFAULT 0,
+                total_latency_ms REAL NOT NULL DEFAULT 0.0,
+                max_latency_ms REAL NOT NULL DEFAULT 0.0,
+                last_used_at REAL,
+                PRIMARY KEY (user_id, model)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
             CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash ON api_keys(key_hash);
+            CREATE INDEX IF NOT EXISTS idx_usage_by_model_user_id ON usage_by_model(user_id);
             """
         )
+
+        # Safe additive schema migrations for existing SQLite WAL databases.
+        user_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
+        for col_name, col_def in (
+            ("email", "TEXT"),
+            ("password_hash", "TEXT"),
+            ("must_change_password", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_errors", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
+            ("max_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
+        ):
+            if col_name not in user_cols:
+                self._conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL"
+        )
+
+        key_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(api_keys)").fetchall()}
+        for col_name, col_def in (
+            ("total_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_errors", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
+            ("max_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
+        ):
+            if col_name not in key_cols:
+                self._conn.execute(f"ALTER TABLE api_keys ADD COLUMN {col_name} {col_def}")
+
+        sec_row = self._conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (_SESSION_SECRET_KEY,)
+        ).fetchone()
+        if sec_row is None or not sec_row["value"]:
+            env_sec = (os.environ.get("ZAKO_SESSION_SECRET") or "").strip()
+            sec_hex = env_sec if env_sec else secrets.token_hex(32)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (_SESSION_SECRET_KEY, sec_hex),
+            )
+            self._session_secret = sec_hex.encode("utf-8")
+        else:
+            self._session_secret = str(sec_row["value"]).encode("utf-8")
 
         # Ensure default settings keys exist without overwriting existing values.
         defaults = GlobalSettings().to_dict()
@@ -362,10 +569,17 @@ class AccessController:
         self._conn.commit()
 
     def _bootstrap_admin(self, bootstrap_admin_key: str | None) -> None:
+        admin_pw = (os.environ.get("ZAKO_ADMIN_PASSWORD") or "").strip() or DEFAULT_USER_PASSWORD
         row = self._conn.execute(
-            "SELECT id FROM users WHERE role = 'admin' LIMIT 1"
+            "SELECT id, password_hash FROM users WHERE role = 'admin' LIMIT 1"
         ).fetchone()
         if row is not None:
+            if not row["password_hash"]:
+                self._conn.execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ?",
+                    (_hash_password(admin_pw), row["id"]),
+                )
+                self._conn.commit()
             self.bootstrap_admin_key = None
             return
 
@@ -374,12 +588,13 @@ class AccessController:
         self._conn.execute(
             """
             INSERT INTO users (
-                id, username, role, enabled, max_ctx, max_tokens, max_rpm,
+                id, username, email, password_hash, must_change_password,
+                role, enabled, max_ctx, max_tokens, max_rpm,
                 max_concurrent, allowed_models, total_requests,
                 total_prompt_tokens, total_completion_tokens, created_at, last_seen_at
-            ) VALUES (?, 'admin', 'admin', 1, NULL, NULL, NULL, NULL, '["*"]', 0, 0, 0, ?, NULL)
+            ) VALUES (?, 'admin', 'admin@local', ?, 0, 'admin', 1, NULL, NULL, NULL, NULL, '["*"]', 0, 0, 0, ?, NULL)
             """,
-            (user_id, now),
+            (user_id, _hash_password(admin_pw), now),
         )
 
         raw_key = bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or _generate_raw_key("zako_adm_")
@@ -443,7 +658,93 @@ class AccessController:
                 return token
         return None
 
-    def authenticate(self, token: str | None, *, require_admin: bool = False) -> AuthContext:
+    @staticmethod
+    def extract_session_cookie(headers: Mapping[str, str]) -> str | None:
+        raw_cookie = None
+        for k, v in headers.items():
+            if k.lower() == "cookie":
+                raw_cookie = v
+                break
+        if not raw_cookie:
+            return None
+        for part in raw_cookie.split(";"):
+            item = part.strip()
+            if "=" in item:
+                cname, cval = item.split("=", 1)
+                if cname.strip() == SESSION_COOKIE_NAME:
+                    val = cval.strip()
+                    return val or None
+        return None
+
+    def build_session_cookie_header(self, token: str, *, secure: bool = False) -> str:
+        parts = [
+            f"{SESSION_COOKIE_NAME}={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            f"Max-Age={self._session_ttl_s}",
+        ]
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    @staticmethod
+    def build_clear_session_cookie_header(*, secure: bool = False) -> str:
+        parts = [
+            f"{SESSION_COOKIE_NAME}=",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=0",
+        ]
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _build_auth_context_from_user_row(
+        self,
+        row: sqlite3.Row,
+        *,
+        key_id: str,
+        auth_method: str,
+    ) -> AuthContext:
+        settings = self._load_settings()
+        eff_max_ctx = row["max_ctx"] if row["max_ctx"] is not None else settings.default_max_ctx
+        eff_max_tokens = (
+            row["max_tokens"] if row["max_tokens"] is not None else settings.default_max_tokens
+        )
+        eff_max_rpm = row["max_rpm"] if row["max_rpm"] is not None else settings.default_max_rpm
+        eff_max_concurrent = (
+            row["max_concurrent"]
+            if row["max_concurrent"] is not None
+            else settings.default_max_concurrent
+        )
+        try:
+            allowed_models = json.loads(row["allowed_models"])
+        except (TypeError, json.JSONDecodeError):
+            allowed_models = ["*"]
+        return AuthContext(
+            user_id=row["user_id"],
+            username=row["username"],
+            email=row["email"],
+            role=row["role"],
+            key_id=key_id,
+            eff_max_ctx=eff_max_ctx,
+            eff_max_tokens=eff_max_tokens,
+            eff_max_rpm=eff_max_rpm,
+            eff_max_concurrent=eff_max_concurrent,
+            allowed_models=list(allowed_models),
+            must_change_password=bool(row["must_change_password"]),
+            auth_method=auth_method,
+        )
+
+    def authenticate(
+        self,
+        token: str | None,
+        *,
+        require_admin: bool = False,
+        allow_password_change_pending: bool = False,
+    ) -> AuthContext:
         if not token or not isinstance(token, str) or not token.strip():
             raise UnauthorizedError("Missing API key")
 
@@ -460,6 +761,8 @@ class AccessController:
                     k.expires_at AS key_expires_at,
                     u.id AS user_id,
                     u.username AS username,
+                    u.email AS email,
+                    u.must_change_password AS must_change_password,
                     u.role AS role,
                     u.enabled AS user_enabled,
                     u.max_ctx AS max_ctx,
@@ -490,33 +793,234 @@ class AccessController:
             if require_admin and row["role"] != "admin":
                 raise ForbiddenError("Admin role required")
 
-            settings = self._load_settings()
-            eff_max_ctx = row["max_ctx"] if row["max_ctx"] is not None else settings.default_max_ctx
-            eff_max_tokens = (
-                row["max_tokens"] if row["max_tokens"] is not None else settings.default_max_tokens
-            )
-            eff_max_rpm = row["max_rpm"] if row["max_rpm"] is not None else settings.default_max_rpm
-            eff_max_concurrent = (
-                row["max_concurrent"]
-                if row["max_concurrent"] is not None
-                else settings.default_max_concurrent
-            )
-            try:
-                allowed_models = json.loads(row["allowed_models"])
-            except (TypeError, json.JSONDecodeError):
-                allowed_models = ["*"]
+            if bool(row["must_change_password"]) and not allow_password_change_pending:
+                raise ForbiddenError(
+                    "Password change required before using this account",
+                    error_code="password_change_required",
+                )
 
-            return AuthContext(
-                user_id=row["user_id"],
-                username=row["username"],
-                role=row["role"],
-                key_id=row["key_id"],
-                eff_max_ctx=eff_max_ctx,
-                eff_max_tokens=eff_max_tokens,
-                eff_max_rpm=eff_max_rpm,
-                eff_max_concurrent=eff_max_concurrent,
-                allowed_models=list(allowed_models),
+            return self._build_auth_context_from_user_row(
+                row, key_id=row["key_id"], auth_method="api_key"
             )
+
+    def authenticate_session(
+        self,
+        token: str | None,
+        *,
+        require_admin: bool = False,
+        allow_password_change_pending: bool = False,
+    ) -> AuthContext:
+        if not token:
+            raise UnauthorizedError("Missing session")
+        payload = _verify_session_token(self._session_secret, token)
+        if payload is None or not payload.get("uid"):
+            raise UnauthorizedError("Invalid or expired session")
+
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    id AS user_id,
+                    username,
+                    email,
+                    must_change_password,
+                    role,
+                    enabled AS user_enabled,
+                    max_ctx,
+                    max_tokens,
+                    max_rpm,
+                    max_concurrent,
+                    allowed_models
+                FROM users
+                WHERE id = ?
+                """,
+                (payload["uid"],),
+            ).fetchone()
+            if row is None:
+                raise UnauthorizedError("Session user not found")
+            if not bool(row["user_enabled"]):
+                raise ForbiddenError("User account is disabled")
+            if require_admin and row["role"] != "admin":
+                raise ForbiddenError("Admin role required")
+            if bool(row["must_change_password"]) and not allow_password_change_pending:
+                raise ForbiddenError(
+                    "Password change required before using this account",
+                    error_code="password_change_required",
+                )
+            return self._build_auth_context_from_user_row(
+                row, key_id="", auth_method="session"
+            )
+
+    def authenticate_request(
+        self,
+        headers: Mapping[str, str],
+        *,
+        require_admin: bool = False,
+        allow_password_change_pending: bool = False,
+    ) -> AuthContext:
+        bearer = self.extract_bearer_token(headers)
+        if bearer:
+            return self.authenticate(
+                bearer,
+                require_admin=require_admin,
+                allow_password_change_pending=allow_password_change_pending,
+            )
+        cookie_tok = self.extract_session_cookie(headers)
+        if cookie_tok:
+            return self.authenticate_session(
+                cookie_tok,
+                require_admin=require_admin,
+                allow_password_change_pending=allow_password_change_pending,
+            )
+        raise UnauthorizedError("Authentication required")
+
+    def login(
+        self,
+        identifier: str,
+        password: str,
+        *,
+        client_ip: str = "",
+    ) -> dict[str, Any]:
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise AccessControlError(
+                "Username or email is required",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        if not isinstance(password, str) or not password:
+            raise AccessControlError(
+                "Password is required",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        clean_id = identifier.strip()
+        rate_key = f"{client_ip or 'local'}:{clean_id.lower()}"
+        now_mono = self._clock()
+
+        with self._lock:
+            dq = self._login_attempts.setdefault(rate_key, collections.deque())
+            cutoff = now_mono - LOGIN_RATE_LIMIT_WINDOW_S
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= LOGIN_RATE_LIMIT_MAX:
+                retry_after = max(1.0, dq[0] + LOGIN_RATE_LIMIT_WINDOW_S - now_mono)
+                raise LimitExceededError(
+                    "Too many failed login attempts; try again later",
+                    error_code="login_rate_limited",
+                    retry_after=retry_after,
+                )
+
+            row = self._conn.execute(
+                """
+                SELECT id, username, email, password_hash, must_change_password, role, enabled
+                FROM users
+                WHERE username = ? OR LOWER(email) = LOWER(?)
+                LIMIT 1
+                """,
+                (clean_id, clean_id),
+            ).fetchone()
+
+            if row is None or not _verify_password(password, row["password_hash"]):
+                dq.append(now_mono)
+                raise UnauthorizedError("Invalid username/email or password")
+
+            if not bool(row["enabled"]):
+                raise ForbiddenError("User account is disabled")
+
+            dq.clear()
+            session_token = _sign_session_token(
+                self._session_secret,
+                {
+                    "uid": row["id"],
+                    "role": row["role"],
+                    "iat": int(time.time()),
+                    "exp": int(time.time()) + self._session_ttl_s,
+                },
+            )
+            user_dict = self._fetch_user_dict(row["id"])
+            assert user_dict is not None
+            return {
+                "user": user_dict,
+                "session_token": session_token,
+                "must_change_password": bool(row["must_change_password"]),
+            }
+
+    def change_password(
+        self,
+        user_id: str,
+        current_password: str,
+        new_password: str,
+    ) -> dict[str, Any]:
+        if not isinstance(current_password, str) or not current_password:
+            raise AccessControlError(
+                "current_password is required",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        if not isinstance(new_password, str) or len(new_password) < 6:
+            raise AccessControlError(
+                "new_password must be at least 6 characters",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, password_hash, must_change_password FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            if not _verify_password(current_password, row["password_hash"]):
+                raise UnauthorizedError("Current password is incorrect")
+            if new_password == current_password or (
+                bool(row["must_change_password"]) and new_password == DEFAULT_USER_PASSWORD
+            ):
+                raise AccessControlError(
+                    "New password must differ from the current/default password",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
+            self._conn.execute(
+                "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+                (_hash_password(new_password), user_id),
+            )
+            self._conn.commit()
+            user_dict = self._fetch_user_dict(user_id)
+            assert user_dict is not None
+            return user_dict
+
+    def reset_user_password(
+        self,
+        user_id: str,
+        new_password: str = DEFAULT_USER_PASSWORD,
+        *,
+        must_change_password: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(new_password, str) or len(new_password) < 6:
+            raise AccessControlError(
+                "new_password must be at least 6 characters",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
+                (_hash_password(new_password), 1 if must_change_password else 0, user_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            user_dict = self._fetch_user_dict(user_id)
+            assert user_dict is not None
+            return user_dict
 
     def check_and_acquire(
         self,
@@ -589,18 +1093,30 @@ class AccessController:
             self._active_per_user[ctx.user_id] = user_active + 1
             self._active_global += 1
 
-        def _release_callback(prompt_tokens: int, completion_tokens: int) -> None:
+        lease_model = (model or "").strip()
+
+        def _release_callback(
+            prompt_tokens: int,
+            completion_tokens: int,
+            error: bool,
+            latency_ms: float,
+            rel_model: str,
+        ) -> None:
             self._release_lease(
                 user_id=ctx.user_id,
                 key_id=ctx.key_id,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                error=error,
+                latency_ms=latency_ms,
+                model=rel_model or lease_model,
             )
 
         return RequestLease(
             ctx=ctx,
             clamped_max_tokens=clamped_max_tokens,
             eff_max_ctx=ctx.eff_max_ctx,
+            model=lease_model,
             _on_release=_release_callback,
         )
 
@@ -611,8 +1127,15 @@ class AccessController:
         key_id: str,
         prompt_tokens: int,
         completion_tokens: int,
+        error: bool = False,
+        latency_ms: float = 0.0,
+        model: str = "",
     ) -> None:
         now = time.time()
+        err_inc = 1 if error else 0
+        lat = max(0.0, float(latency_ms))
+        clean_model = (model or "").strip() or "unknown"
+
         with self._lock:
             current = self._active_per_user.get(user_id, 0)
             if current <= 1:
@@ -628,25 +1151,67 @@ class AccessController:
                         "total_requests": 1,
                         "total_prompt_tokens": prompt_tokens,
                         "total_completion_tokens": completion_tokens,
+                        "total_errors": err_inc,
+                        "total_latency_ms": lat,
+                        "max_latency_ms": lat,
                         "last_seen_at": now,
                     }
                 else:
                     u_ram["total_requests"] += 1
                     u_ram["total_prompt_tokens"] += prompt_tokens
                     u_ram["total_completion_tokens"] += completion_tokens
+                    u_ram["total_errors"] += err_inc
+                    u_ram["total_latency_ms"] += lat
+                    if lat > u_ram["max_latency_ms"]:
+                        u_ram["max_latency_ms"] = lat
                     prev_seen = u_ram["last_seen_at"]
                     u_ram["last_seen_at"] = now if prev_seen is None else max(prev_seen, now)
 
-                k_ram = self._key_usage_ram.get(key_id)
-                if k_ram is None:
-                    self._key_usage_ram[key_id] = {
+                if key_id:
+                    k_ram = self._key_usage_ram.get(key_id)
+                    if k_ram is None:
+                        self._key_usage_ram[key_id] = {
+                            "total_requests": 1,
+                            "total_prompt_tokens": prompt_tokens,
+                            "total_completion_tokens": completion_tokens,
+                            "total_errors": err_inc,
+                            "total_latency_ms": lat,
+                            "max_latency_ms": lat,
+                            "last_used_at": now,
+                        }
+                    else:
+                        k_ram["total_requests"] += 1
+                        k_ram["total_prompt_tokens"] += prompt_tokens
+                        k_ram["total_completion_tokens"] += completion_tokens
+                        k_ram["total_errors"] += err_inc
+                        k_ram["total_latency_ms"] += lat
+                        if lat > k_ram["max_latency_ms"]:
+                            k_ram["max_latency_ms"] = lat
+                        prev_used = k_ram["last_used_at"]
+                        k_ram["last_used_at"] = now if prev_used is None else max(prev_used, now)
+
+                m_key = (user_id, clean_model)
+                m_ram = self._model_usage_ram.get(m_key)
+                if m_ram is None:
+                    self._model_usage_ram[m_key] = {
                         "total_requests": 1,
+                        "total_prompt_tokens": prompt_tokens,
+                        "total_completion_tokens": completion_tokens,
+                        "total_errors": err_inc,
+                        "total_latency_ms": lat,
+                        "max_latency_ms": lat,
                         "last_used_at": now,
                     }
                 else:
-                    k_ram["total_requests"] += 1
-                    prev_used = k_ram["last_used_at"]
-                    k_ram["last_used_at"] = now if prev_used is None else max(prev_used, now)
+                    m_ram["total_requests"] += 1
+                    m_ram["total_prompt_tokens"] += prompt_tokens
+                    m_ram["total_completion_tokens"] += completion_tokens
+                    m_ram["total_errors"] += err_inc
+                    m_ram["total_latency_ms"] += lat
+                    if lat > m_ram["max_latency_ms"]:
+                        m_ram["max_latency_ms"] = lat
+                    prev_m = m_ram["last_used_at"]
+                    m_ram["last_used_at"] = now if prev_m is None else max(prev_m, now)
                 return
 
             self._conn.execute(
@@ -655,26 +1220,55 @@ class AccessController:
                 SET total_requests = total_requests + 1,
                     total_prompt_tokens = total_prompt_tokens + ?,
                     total_completion_tokens = total_completion_tokens + ?,
+                    total_errors = total_errors + ?,
+                    total_latency_ms = total_latency_ms + ?,
+                    max_latency_ms = MAX(max_latency_ms, ?),
                     last_seen_at = ?
                 WHERE id = ?
                 """,
-                (prompt_tokens, completion_tokens, now, user_id),
+                (prompt_tokens, completion_tokens, err_inc, lat, lat, now, user_id),
             )
+            if key_id:
+                self._conn.execute(
+                    """
+                    UPDATE api_keys
+                    SET total_requests = total_requests + 1,
+                        total_prompt_tokens = total_prompt_tokens + ?,
+                        total_completion_tokens = total_completion_tokens + ?,
+                        total_errors = total_errors + ?,
+                        total_latency_ms = total_latency_ms + ?,
+                        max_latency_ms = MAX(max_latency_ms, ?),
+                        last_used_at = ?
+                    WHERE id = ?
+                    """,
+                    (prompt_tokens, completion_tokens, err_inc, lat, lat, now, key_id),
+                )
             self._conn.execute(
                 """
-                UPDATE api_keys
-                SET total_requests = total_requests + 1,
-                    last_used_at = ?
-                WHERE id = ?
+                INSERT INTO usage_by_model (
+                    user_id, model, total_requests, total_prompt_tokens,
+                    total_completion_tokens, total_errors, total_latency_ms,
+                    max_latency_ms, last_used_at
+                ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, model) DO UPDATE SET
+                    total_requests = total_requests + 1,
+                    total_prompt_tokens = total_prompt_tokens + excluded.total_prompt_tokens,
+                    total_completion_tokens = total_completion_tokens + excluded.total_completion_tokens,
+                    total_errors = total_errors + excluded.total_errors,
+                    total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+                    max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
+                    last_used_at = excluded.last_used_at
                 """,
-                (now, key_id),
+                (user_id, clean_model, prompt_tokens, completion_tokens, err_inc, lat, lat, now),
             )
             self._conn.commit()
 
     def flush_usage_to_db(self) -> None:
-        """Explicitly flush accumulated in-RAM usage deltas to SQLite."""
+        """Flush accumulated in-RAM usage deltas to SQLite in a single batched WAL transaction."""
         with self._lock:
-            if not self._user_usage_ram and not self._key_usage_ram:
+            if self._closed:
+                return
+            if not self._user_usage_ram and not self._key_usage_ram and not self._model_usage_ram:
                 return
             for user_id, delta in self._user_usage_ram.items():
                 seen = delta["last_seen_at"]
@@ -684,6 +1278,9 @@ class AccessController:
                     SET total_requests = total_requests + ?,
                         total_prompt_tokens = total_prompt_tokens + ?,
                         total_completion_tokens = total_completion_tokens + ?,
+                        total_errors = total_errors + ?,
+                        total_latency_ms = total_latency_ms + ?,
+                        max_latency_ms = MAX(max_latency_ms, ?),
                         last_seen_at = CASE
                             WHEN ? IS NULL THEN last_seen_at
                             WHEN last_seen_at IS NULL THEN ?
@@ -696,6 +1293,9 @@ class AccessController:
                         delta["total_requests"],
                         delta["total_prompt_tokens"],
                         delta["total_completion_tokens"],
+                        delta["total_errors"],
+                        delta["total_latency_ms"],
+                        delta["max_latency_ms"],
                         seen,
                         seen,
                         seen,
@@ -709,6 +1309,11 @@ class AccessController:
                     """
                     UPDATE api_keys
                     SET total_requests = total_requests + ?,
+                        total_prompt_tokens = total_prompt_tokens + ?,
+                        total_completion_tokens = total_completion_tokens + ?,
+                        total_errors = total_errors + ?,
+                        total_latency_ms = total_latency_ms + ?,
+                        max_latency_ms = MAX(max_latency_ms, ?),
                         last_used_at = CASE
                             WHEN ? IS NULL THEN last_used_at
                             WHEN last_used_at IS NULL THEN ?
@@ -719,6 +1324,11 @@ class AccessController:
                     """,
                     (
                         delta["total_requests"],
+                        delta["total_prompt_tokens"],
+                        delta["total_completion_tokens"],
+                        delta["total_errors"],
+                        delta["total_latency_ms"],
+                        delta["max_latency_ms"],
                         used,
                         used,
                         used,
@@ -726,9 +1336,45 @@ class AccessController:
                         key_id,
                     ),
                 )
+            for (user_id, model), delta in self._model_usage_ram.items():
+                used = delta["last_used_at"]
+                self._conn.execute(
+                    """
+                    INSERT INTO usage_by_model (
+                        user_id, model, total_requests, total_prompt_tokens,
+                        total_completion_tokens, total_errors, total_latency_ms,
+                        max_latency_ms, last_used_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, model) DO UPDATE SET
+                        total_requests = total_requests + excluded.total_requests,
+                        total_prompt_tokens = total_prompt_tokens + excluded.total_prompt_tokens,
+                        total_completion_tokens = total_completion_tokens + excluded.total_completion_tokens,
+                        total_errors = total_errors + excluded.total_errors,
+                        total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+                        max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
+                        last_used_at = CASE
+                            WHEN excluded.last_used_at IS NULL THEN last_used_at
+                            WHEN last_used_at IS NULL THEN excluded.last_used_at
+                            WHEN excluded.last_used_at > last_used_at THEN excluded.last_used_at
+                            ELSE last_used_at
+                        END
+                    """,
+                    (
+                        user_id,
+                        model,
+                        delta["total_requests"],
+                        delta["total_prompt_tokens"],
+                        delta["total_completion_tokens"],
+                        delta["total_errors"],
+                        delta["total_latency_ms"],
+                        delta["max_latency_ms"],
+                        used,
+                    ),
+                )
             self._conn.commit()
             self._user_usage_ram.clear()
             self._key_usage_ram.clear()
+            self._model_usage_ram.clear()
 
     # ------------------------------------------------------------------
     # Admin CRUD API
@@ -776,23 +1422,32 @@ class AccessController:
             allowed_models = json.loads(row["allowed_models"])
         except (TypeError, json.JSONDecodeError):
             allowed_models = ["*"]
-        total_requests = row["total_requests"]
-        total_prompt_tokens = row["total_prompt_tokens"]
-        total_completion_tokens = row["total_completion_tokens"]
+        total_requests = int(row["total_requests"])
+        total_prompt_tokens = int(row["total_prompt_tokens"])
+        total_completion_tokens = int(row["total_completion_tokens"])
+        total_errors = int(row["total_errors"])
+        total_latency_ms = float(row["total_latency_ms"])
+        max_latency_ms = float(row["max_latency_ms"])
         last_seen_at = row["last_seen_at"]
         ram = self._user_usage_ram.get(user_id)
         if ram is not None:
-            total_requests += ram["total_requests"]
-            total_prompt_tokens += ram["total_prompt_tokens"]
-            total_completion_tokens += ram["total_completion_tokens"]
+            total_requests += int(ram["total_requests"])
+            total_prompt_tokens += int(ram["total_prompt_tokens"])
+            total_completion_tokens += int(ram["total_completion_tokens"])
+            total_errors += int(ram["total_errors"])
+            total_latency_ms += float(ram["total_latency_ms"])
+            max_latency_ms = max(max_latency_ms, float(ram["max_latency_ms"]))
             ram_seen = ram["last_seen_at"]
             if ram_seen is not None:
                 last_seen_at = ram_seen if last_seen_at is None else max(last_seen_at, ram_seen)
+        avg_latency_ms = round(total_latency_ms / total_requests, 2) if total_requests > 0 else 0.0
         return {
             "id": user_id,
             "username": row["username"],
+            "email": row["email"],
             "role": row["role"],
             "enabled": bool(row["enabled"]),
+            "must_change_password": bool(row["must_change_password"]),
             "max_ctx": row["max_ctx"],
             "max_tokens": row["max_tokens"],
             "max_rpm": row["max_rpm"],
@@ -801,20 +1456,26 @@ class AccessController:
             "total_requests": total_requests,
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
+            "total_tokens": total_prompt_tokens + total_completion_tokens,
+            "total_errors": total_errors,
+            "total_latency_ms": round(total_latency_ms, 2),
+            "avg_latency_ms": avg_latency_ms,
+            "max_latency_ms": round(max_latency_ms, 2),
             "created_at": row["created_at"],
             "last_seen_at": last_seen_at,
-            "key_count": row["key_count"],
             "active_requests": self._active_per_user.get(user_id, 0),
         }
 
     def _fetch_user_dict(self, user_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             """
-            SELECT u.*, COUNT(k.id) AS key_count
-            FROM users u
-            LEFT JOIN api_keys k ON k.user_id = u.id
-            WHERE u.id = ?
-            GROUP BY u.id
+            SELECT id, username, email, must_change_password, role, enabled,
+                   max_ctx, max_tokens, max_rpm, max_concurrent, allowed_models,
+                   total_requests, total_prompt_tokens, total_completion_tokens,
+                   total_errors, total_latency_ms, max_latency_ms,
+                   created_at, last_seen_at
+            FROM users
+            WHERE id = ?
             """,
             (user_id,),
         ).fetchone()
@@ -826,11 +1487,13 @@ class AccessController:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT u.*, COUNT(k.id) AS key_count
-                FROM users u
-                LEFT JOIN api_keys k ON k.user_id = u.id
-                GROUP BY u.id
-                ORDER BY u.created_at ASC
+                SELECT id, username, email, must_change_password, role, enabled,
+                       max_ctx, max_tokens, max_rpm, max_concurrent, allowed_models,
+                       total_requests, total_prompt_tokens, total_completion_tokens,
+                       total_errors, total_latency_ms, max_latency_ms,
+                       created_at, last_seen_at
+                FROM users
+                ORDER BY created_at ASC
                 """
             ).fetchall()
             return [self._serialize_user_row(row) for row in rows]
@@ -845,6 +1508,10 @@ class AccessController:
         max_concurrent: int | None = None,
         allowed_models: list[str] | None = None,
         enabled: bool = True,
+        *,
+        email: str | None = None,
+        password: str | None = None,
+        must_change_password: bool | None = None,
     ) -> dict[str, Any]:
         if not isinstance(username, str) or not username.strip():
             raise AccessControlError(
@@ -853,6 +1520,7 @@ class AccessController:
                 error_code="invalid_request",
             )
         clean_username = username.strip()
+        clean_email = _validate_email(email)
         if role not in _VALID_ROLES:
             raise AccessControlError(
                 f"Invalid role '{role}'; expected 'admin' or 'user'",
@@ -861,6 +1529,23 @@ class AccessController:
             )
         clean_enabled = _validate_bool("enabled", enabled)
         clean_models = _validate_allowed_models(allowed_models)
+
+        if password is not None:
+            if not isinstance(password, str) or len(password) < 6:
+                raise AccessControlError(
+                    "password must be at least 6 characters",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
+            raw_pw = password
+        else:
+            raw_pw = DEFAULT_USER_PASSWORD
+
+        if must_change_password is not None:
+            force_pw_change = _validate_bool("must_change_password", must_change_password)
+        else:
+            # Accounts created with an email (or explicit default password) must change password on first login.
+            force_pw_change = bool(clean_email is not None and password is None)
 
         limits = {
             "max_ctx": None if max_ctx is None else _validate_positive_int("max_ctx", max_ctx),
@@ -890,14 +1575,20 @@ class AccessController:
                 self._conn.execute(
                     """
                     INSERT INTO users (
-                        id, username, role, enabled, max_ctx, max_tokens, max_rpm,
+                        id, username, email, password_hash, must_change_password,
+                        role, enabled, max_ctx, max_tokens, max_rpm,
                         max_concurrent, allowed_models, total_requests,
-                        total_prompt_tokens, total_completion_tokens, created_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL)
+                        total_prompt_tokens, total_completion_tokens,
+                        total_errors, total_latency_ms, max_latency_ms,
+                        created_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0.0, 0.0, ?, NULL)
                     """,
                     (
                         user_id,
                         clean_username,
+                        clean_email,
+                        _hash_password(raw_pw),
+                        1 if force_pw_change else 0,
                         role,
                         1 if clean_enabled else 0,
                         limits["max_ctx"],
@@ -910,6 +1601,13 @@ class AccessController:
                 )
                 self._conn.commit()
             except sqlite3.IntegrityError as exc:
+                msg = str(exc).lower()
+                if "email" in msg:
+                    raise AccessControlError(
+                        f"Email '{clean_email}' already exists",
+                        http_status=400,
+                        error_code="duplicate_email",
+                    ) from exc
                 raise AccessControlError(
                     f"Username '{clean_username}' already exists",
                     http_status=400,
@@ -942,102 +1640,133 @@ class AccessController:
             )
 
         updates: dict[str, Any] = {}
-        for key, value in patch.items():
-            if key == "username":
-                if not isinstance(value, str) or not value.strip():
-                    raise AccessControlError(
-                        "Username must be a non-empty string",
-                        http_status=400,
-                        error_code="invalid_request",
-                    )
-                updates["username"] = value.strip()
-            elif key == "role":
-                if value not in _VALID_ROLES:
-                    raise AccessControlError(
-                        f"Invalid role '{value}'; expected 'admin' or 'user'",
-                        http_status=400,
-                        error_code="invalid_request",
-                    )
-                updates["role"] = value
-            elif key == "enabled":
-                updates["enabled"] = 1 if _validate_bool("enabled", value) else 0
-            elif key == "allowed_models":
-                updates["allowed_models"] = json.dumps(_validate_allowed_models(value))
-            elif key in _USER_LIMIT_FIELDS:
-                updates[key] = None if value is None else _validate_positive_int(key, value)
+        if "username" in patch:
+            raw_u = patch["username"]
+            if not isinstance(raw_u, str) or not raw_u.strip():
+                raise AccessControlError(
+                    "username must be a non-empty string",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
+            updates["username"] = raw_u.strip()
+        if "email" in patch:
+            updates["email"] = _validate_email(patch["email"])
+        if "role" in patch:
+            raw_r = patch["role"]
+            if raw_r not in _VALID_ROLES:
+                raise AccessControlError(
+                    f"Invalid role '{raw_r}'; expected 'admin' or 'user'",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
+            updates["role"] = raw_r
+        if "enabled" in patch:
+            updates["enabled"] = 1 if _validate_bool("enabled", patch["enabled"]) else 0
+        if "must_change_password" in patch:
+            updates["must_change_password"] = (
+                1 if _validate_bool("must_change_password", patch["must_change_password"]) else 0
+            )
+        if "allowed_models" in patch:
+            updates["allowed_models"] = json.dumps(_validate_allowed_models(patch["allowed_models"]))
+        for field in _USER_LIMIT_FIELDS:
+            if field in patch:
+                val = patch[field]
+                updates[field] = None if val is None else _validate_positive_int(field, val)
 
         with self._lock:
             existing = self._conn.execute(
-                "SELECT id, role, enabled FROM users WHERE id = ?", (user_id,)
+                "SELECT id, role, enabled FROM users WHERE id = ?",
+                (user_id,),
             ).fetchone()
             if existing is None:
                 raise AccessControlError(
                     f"User '{user_id}' not found",
                     http_status=404,
-                    error_code="user_not_found",
+                    error_code="not_found",
                 )
 
-            currently_enabled_admin = existing["role"] == "admin" and bool(existing["enabled"])
+            was_enabled_admin = existing["role"] == "admin" and bool(existing["enabled"])
             new_role = updates.get("role", existing["role"])
             new_enabled = bool(updates.get("enabled", existing["enabled"]))
-            if currently_enabled_admin and (new_role != "admin" or not new_enabled):
+            if was_enabled_admin and (new_role != "admin" or not new_enabled):
                 if self._count_enabled_admins() <= 1:
-                    raise ForbiddenError("Cannot disable or demote the last enabled admin")
+                    raise ForbiddenError(
+                        "Cannot demote or disable the last enabled admin user",
+                        error_code="last_admin_protected",
+                    )
 
             if updates:
-                assignments = ", ".join(f"{col} = ?" for col in updates)
+                assignments = ", ".join(f"{col} = ?" for col in updates.keys())
                 params = list(updates.values()) + [user_id]
                 try:
-                    self._conn.execute(
-                        f"UPDATE users SET {assignments} WHERE id = ?",
-                        params,
-                    )
+                    self._conn.execute(f"UPDATE users SET {assignments} WHERE id = ?", params)
                     self._conn.commit()
                 except sqlite3.IntegrityError as exc:
+                    msg = str(exc).lower()
+                    if "email" in msg:
+                        raise AccessControlError(
+                            f"Email '{updates.get('email')}' already exists",
+                            http_status=400,
+                            error_code="duplicate_email",
+                        ) from exc
                     raise AccessControlError(
                         f"Username '{updates.get('username')}' already exists",
                         http_status=400,
                         error_code="duplicate_username",
                     ) from exc
 
-            updated = self._fetch_user_dict(user_id)
-            assert updated is not None
-            return updated
+            user_dict = self._fetch_user_dict(user_id)
+            assert user_dict is not None
+            return user_dict
 
     def delete_user(self, user_id: str) -> bool:
         with self._lock:
             existing = self._conn.execute(
-                "SELECT id, role, enabled FROM users WHERE id = ?", (user_id,)
+                "SELECT id, role, enabled FROM users WHERE id = ?",
+                (user_id,),
             ).fetchone()
             if existing is None:
                 return False
-
             if existing["role"] == "admin" and bool(existing["enabled"]):
                 if self._count_enabled_admins() <= 1:
-                    raise ForbiddenError("Cannot delete the last enabled admin")
-
+                    raise ForbiddenError(
+                        "Cannot delete the last enabled admin user",
+                        error_code="last_admin_protected",
+                    )
             key_rows = self._conn.execute(
                 "SELECT id FROM api_keys WHERE user_id = ?", (user_id,)
             ).fetchall()
-            self._conn.execute("DELETE FROM api_keys WHERE user_id = ?", (user_id,))
             self._conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
             self._conn.commit()
             self._rpm_windows.pop(user_id, None)
             self._user_usage_ram.pop(user_id, None)
             for krow in key_rows:
                 self._key_usage_ram.pop(krow["id"], None)
+            for mk in [k for k in self._model_usage_ram if k[0] == user_id]:
+                self._model_usage_ram.pop(mk, None)
             return True
 
     def _serialize_key_row(self, row: sqlite3.Row) -> dict[str, Any]:
         key_id = row["id"]
-        total_requests = row["total_requests"]
+        total_requests = int(row["total_requests"])
+        total_prompt_tokens = int(row["total_prompt_tokens"])
+        total_completion_tokens = int(row["total_completion_tokens"])
+        total_errors = int(row["total_errors"])
+        total_latency_ms = float(row["total_latency_ms"])
+        max_latency_ms = float(row["max_latency_ms"])
         last_used_at = row["last_used_at"]
         ram = self._key_usage_ram.get(key_id)
         if ram is not None:
-            total_requests += ram["total_requests"]
+            total_requests += int(ram["total_requests"])
+            total_prompt_tokens += int(ram["total_prompt_tokens"])
+            total_completion_tokens += int(ram["total_completion_tokens"])
+            total_errors += int(ram["total_errors"])
+            total_latency_ms += float(ram["total_latency_ms"])
+            max_latency_ms = max(max_latency_ms, float(ram["max_latency_ms"]))
             ram_used = ram["last_used_at"]
             if ram_used is not None:
                 last_used_at = ram_used if last_used_at is None else max(last_used_at, ram_used)
+        avg_latency_ms = round(total_latency_ms / total_requests, 2) if total_requests > 0 else 0.0
         return {
             "id": key_id,
             "user_id": row["user_id"],
@@ -1049,6 +1778,13 @@ class AccessController:
             "expires_at": row["expires_at"],
             "last_used_at": last_used_at,
             "total_requests": total_requests,
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+            "total_tokens": total_prompt_tokens + total_completion_tokens,
+            "total_errors": total_errors,
+            "total_latency_ms": round(total_latency_ms, 2),
+            "avg_latency_ms": avg_latency_ms,
+            "max_latency_ms": round(max_latency_ms, 2),
         }
 
     def list_keys(self, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -1057,7 +1793,9 @@ class AccessController:
                 rows = self._conn.execute(
                     """
                     SELECT k.id, k.user_id, u.username, k.name, k.key_prefix,
-                           k.enabled, k.created_at, k.expires_at, k.last_used_at, k.total_requests
+                           k.enabled, k.created_at, k.expires_at, k.last_used_at,
+                           k.total_requests, k.total_prompt_tokens, k.total_completion_tokens,
+                           k.total_errors, k.total_latency_ms, k.max_latency_ms
                     FROM api_keys k
                     JOIN users u ON u.id = k.user_id
                     WHERE k.user_id = ?
@@ -1069,7 +1807,9 @@ class AccessController:
                 rows = self._conn.execute(
                     """
                     SELECT k.id, k.user_id, u.username, k.name, k.key_prefix,
-                           k.enabled, k.created_at, k.expires_at, k.last_used_at, k.total_requests
+                           k.enabled, k.created_at, k.expires_at, k.last_used_at,
+                           k.total_requests, k.total_prompt_tokens, k.total_completion_tokens,
+                           k.total_errors, k.total_latency_ms, k.max_latency_ms
                     FROM api_keys k
                     JOIN users u ON u.id = k.user_id
                     ORDER BY k.created_at ASC
@@ -1089,40 +1829,43 @@ class AccessController:
                 http_status=400,
                 error_code="invalid_request",
             )
-        if expires_at is not None and (
-            isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
-        ):
-            raise AccessControlError(
-                "expires_at must be a Unix timestamp or None",
-                http_status=400,
-                error_code="invalid_request",
-            )
+        clean_name = name.strip()
+        if expires_at is not None:
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+                raise AccessControlError(
+                    "expires_at must be a numeric unix timestamp or null",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
 
         with self._lock:
             user = self._conn.execute(
-                "SELECT id, username FROM users WHERE id = ?", (user_id,)
+                "SELECT id, username, role FROM users WHERE id = ?",
+                (user_id,),
             ).fetchone()
             if user is None:
                 raise AccessControlError(
                     f"User '{user_id}' not found",
                     http_status=404,
-                    error_code="user_not_found",
+                    error_code="not_found",
                 )
 
-            raw_key = _generate_raw_key("zako_")
+            raw_key = f"zako_{secrets.token_hex(16)}"
             key_id = f"key_{secrets.token_hex(8)}"
             now = time.time()
             self._conn.execute(
                 """
                 INSERT INTO api_keys (
                     id, user_id, name, key_hash, key_prefix, enabled,
-                    created_at, expires_at, last_used_at, total_requests
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL, 0)
+                    created_at, expires_at, last_used_at, total_requests,
+                    total_prompt_tokens, total_completion_tokens,
+                    total_errors, total_latency_ms, max_latency_ms
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL, 0, 0, 0, 0, 0.0, 0.0)
                 """,
                 (
                     key_id,
                     user_id,
-                    name.strip(),
+                    clean_name,
                     _hash_api_key(raw_key),
                     _make_key_prefix(raw_key),
                     now,
@@ -1134,7 +1877,9 @@ class AccessController:
             row = self._conn.execute(
                 """
                 SELECT k.id, k.user_id, u.username, k.name, k.key_prefix,
-                       k.enabled, k.created_at, k.expires_at, k.last_used_at, k.total_requests
+                       k.enabled, k.created_at, k.expires_at, k.last_used_at,
+                       k.total_requests, k.total_prompt_tokens, k.total_completion_tokens,
+                       k.total_errors, k.total_latency_ms, k.max_latency_ms
                 FROM api_keys k
                 JOIN users u ON u.id = k.user_id
                 WHERE k.id = ?
@@ -1147,6 +1892,71 @@ class AccessController:
                 "raw_key": raw_key,
             }
 
+    def create_own_key(
+        self,
+        user_id: str,
+        *,
+        name: str = "default",
+        expires_at: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, enabled, must_change_password FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            if not bool(row["enabled"]):
+                raise ForbiddenError("User account is disabled")
+            if bool(row["must_change_password"]):
+                raise ForbiddenError(
+                    "Password change required before creating API keys",
+                    error_code="password_change_required",
+                )
+            active_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM api_keys WHERE user_id = ? AND enabled = 1",
+                    (user_id,),
+                ).fetchone()[0]
+            )
+            if active_count >= self._max_keys_per_user:
+                raise LimitExceededError(
+                    f"Maximum active API keys per user ({self._max_keys_per_user}) reached",
+                    error_code="max_keys_exceeded",
+                )
+            return self.create_key(user_id, name=name, expires_at=expires_at)
+
+    def revoke_own_key(self, user_id: str, key_id: str) -> bool:
+        with self._lock:
+            urow = self._conn.execute(
+                "SELECT must_change_password FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if urow is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            if bool(urow["must_change_password"]):
+                raise ForbiddenError(
+                    "Password change required before managing API keys",
+                    error_code="password_change_required",
+                )
+            krow = self._conn.execute(
+                "SELECT user_id FROM api_keys WHERE id = ?",
+                (key_id,),
+            ).fetchone()
+            if krow is None:
+                return False
+            if krow["user_id"] != user_id:
+                raise ForbiddenError("Cannot revoke another user's API key")
+            return self.revoke_key(key_id)
+
     def revoke_key(self, key_id: str) -> bool:
         with self._lock:
             cur = self._conn.execute(
@@ -1157,12 +1967,141 @@ class AccessController:
             self._key_usage_ram.pop(key_id, None)
             return cur.rowcount > 0
 
+    def list_model_usage(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            merged: dict[tuple[str, str], dict[str, Any]] = {}
+            if user_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT m.user_id, u.username, m.model, m.total_requests,
+                           m.total_prompt_tokens, m.total_completion_tokens,
+                           m.total_errors, m.total_latency_ms, m.max_latency_ms, m.last_used_at
+                    FROM usage_by_model m
+                    JOIN users u ON u.id = m.user_id
+                    WHERE m.user_id = ?
+                    """,
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT m.user_id, u.username, m.model, m.total_requests,
+                           m.total_prompt_tokens, m.total_completion_tokens,
+                           m.total_errors, m.total_latency_ms, m.max_latency_ms, m.last_used_at
+                    FROM usage_by_model m
+                    JOIN users u ON u.id = m.user_id
+                    """
+                ).fetchall()
+
+            for r in rows:
+                mk = (r["user_id"], r["model"])
+                merged[mk] = {
+                    "user_id": r["user_id"],
+                    "username": r["username"],
+                    "model": r["model"],
+                    "total_requests": int(r["total_requests"]),
+                    "total_prompt_tokens": int(r["total_prompt_tokens"]),
+                    "total_completion_tokens": int(r["total_completion_tokens"]),
+                    "total_errors": int(r["total_errors"]),
+                    "total_latency_ms": float(r["total_latency_ms"]),
+                    "max_latency_ms": float(r["max_latency_ms"]),
+                    "last_used_at": r["last_used_at"],
+                }
+
+            for (uid, model_name), delta in self._model_usage_ram.items():
+                if user_id is not None and uid != user_id:
+                    continue
+                mk = (uid, model_name)
+                if mk not in merged:
+                    urow = self._conn.execute(
+                        "SELECT username FROM users WHERE id = ?", (uid,)
+                    ).fetchone()
+                    uname = urow["username"] if urow is not None else uid
+                    merged[mk] = {
+                        "user_id": uid,
+                        "username": uname,
+                        "model": model_name,
+                        "total_requests": 0,
+                        "total_prompt_tokens": 0,
+                        "total_completion_tokens": 0,
+                        "total_errors": 0,
+                        "total_latency_ms": 0.0,
+                        "max_latency_ms": 0.0,
+                        "last_used_at": None,
+                    }
+                item = merged[mk]
+                item["total_requests"] += int(delta["total_requests"])
+                item["total_prompt_tokens"] += int(delta["total_prompt_tokens"])
+                item["total_completion_tokens"] += int(delta["total_completion_tokens"])
+                item["total_errors"] += int(delta["total_errors"])
+                item["total_latency_ms"] += float(delta["total_latency_ms"])
+                item["max_latency_ms"] = max(item["max_latency_ms"], float(delta["max_latency_ms"]))
+                if delta["last_used_at"] is not None:
+                    prev = item["last_used_at"]
+                    item["last_used_at"] = (
+                        delta["last_used_at"] if prev is None else max(prev, delta["last_used_at"])
+                    )
+
+            result: list[dict[str, Any]] = []
+            for item in merged.values():
+                reqs = item["total_requests"]
+                item["total_tokens"] = item["total_prompt_tokens"] + item["total_completion_tokens"]
+                item["avg_latency_ms"] = round(item["total_latency_ms"] / reqs, 2) if reqs > 0 else 0.0
+                item["total_latency_ms"] = round(item["total_latency_ms"], 2)
+                item["max_latency_ms"] = round(item["max_latency_ms"], 2)
+                result.append(item)
+            result.sort(key=lambda x: (-x["total_requests"], x["model"]))
+            return result
+
+    def get_user_usage(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            user = self._fetch_user_dict(user_id)
+            if user is None:
+                raise AccessControlError(
+                    f"User '{user_id}' not found",
+                    http_status=404,
+                    error_code="not_found",
+                )
+            settings = self._load_settings()
+            now_mono = self._clock()
+            dq = self._rpm_windows.get(user_id)
+            rpm_used = 0
+            if dq is not None:
+                cutoff = now_mono - 60.0
+                rpm_used = sum(1 for ts in dq if ts > cutoff)
+            keys = self.list_keys(user_id=user_id)
+            by_model = self.list_model_usage(user_id=user_id)
+            return {
+                "user": user,
+                "quotas": {
+                    "max_ctx": user["max_ctx"] if user["max_ctx"] is not None else settings.default_max_ctx,
+                    "max_tokens": (
+                        user["max_tokens"] if user["max_tokens"] is not None else settings.default_max_tokens
+                    ),
+                    "max_rpm": user["max_rpm"] if user["max_rpm"] is not None else settings.default_max_rpm,
+                    "max_concurrent": (
+                        user["max_concurrent"]
+                        if user["max_concurrent"] is not None
+                        else settings.default_max_concurrent
+                    ),
+                    "allowed_models": user["allowed_models"],
+                    "max_keys_per_user": self._max_keys_per_user,
+                },
+                "live": {
+                    "active_requests": self._active_per_user.get(user_id, 0),
+                    "rpm_used": rpm_used,
+                },
+                "by_model": by_model,
+                "by_key": keys,
+            }
+
     def get_dashboard_summary(self) -> dict[str, Any]:
         now = time.time()
         with self._lock:
             settings = self._load_settings()
             users = self.list_users()
             keys = self.list_keys()
+            by_model = self.list_model_usage()
 
             enabled_users = sum(1 for u in users if u["enabled"])
             active_keys = sum(
@@ -1170,6 +2109,8 @@ class AccessController:
                 for k in keys
                 if k["enabled"] and (k["expires_at"] is None or k["expires_at"] > now)
             )
+            total_reqs = sum(u["total_requests"] for u in users)
+            total_lat = sum(u["total_latency_ms"] for u in users)
 
             return {
                 "settings": settings.to_dict(),
@@ -1181,10 +2122,14 @@ class AccessController:
                     "active_keys": active_keys,
                     "active_requests": self._active_global,
                     "global_max_concurrent": settings.global_max_concurrent,
-                    "total_requests": sum(u["total_requests"] for u in users),
+                    "total_requests": total_reqs,
                     "total_prompt_tokens": sum(u["total_prompt_tokens"] for u in users),
                     "total_completion_tokens": sum(u["total_completion_tokens"] for u in users),
+                    "total_errors": sum(u["total_errors"] for u in users),
+                    "avg_latency_ms": round(total_lat / total_reqs, 2) if total_reqs > 0 else 0.0,
+                    "max_latency_ms": max((u["max_latency_ms"] for u in users), default=0.0),
                 },
                 "users": users,
                 "keys": keys,
+                "usage_by_model": by_model,
             }

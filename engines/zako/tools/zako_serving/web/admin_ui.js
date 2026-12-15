@@ -1023,6 +1023,8 @@
       submitBtn.textContent = "Save changes";
       usernameInput.value = user.username || "";
       usernameInput.disabled = true;
+      const emailInput = document.getElementById("u-email");
+      if (emailInput) emailInput.value = user.email || "";
       document.getElementById("u-role").value = (user.role || "user").toLowerCase();
       document.getElementById("u-enabled").checked = user.enabled !== undefined ? Boolean(user.enabled) : true;
       document.getElementById("u-max-ctx").value = user.max_ctx ?? "";
@@ -1037,6 +1039,8 @@
       submitBtn.textContent = "Create user";
       usernameInput.value = "";
       usernameInput.disabled = false;
+      const emailInput = document.getElementById("u-email");
+      if (emailInput) emailInput.value = "";
       document.getElementById("u-role").value = "user";
       document.getElementById("u-enabled").checked = true;
       document.getElementById("u-max-ctx").value = "";
@@ -1086,7 +1090,9 @@
       return;
     }
 
+    const emailRaw = ((document.getElementById("u-email") || {}).value || "").trim();
     const body = {
+      email: emailRaw || null,
       role,
       max_ctx: maxCtx,
       max_tokens: maxTokens,

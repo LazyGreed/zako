@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zako Account Portal</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/account/account_ui.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span class="brand-name">Zako Account</span>
+      <span id="role-pill" class="pill" hidden>user</span>
+    </div>
+    <nav class="nav-links">
+      <a href="/" class="nav-link">Chat</a>
+      <a id="admin-link" href="/admin" class="nav-link" hidden>Admin</a>
+      <button id="btn-logout" class="btn quiet" type="button" hidden>Sign out</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast" hidden></div>
+
+    <!-- Login View -->
+    <section id="view-login" class="card narrow">
+      <h1>Sign in</h1>
+      <p class="muted">Use your username or email and password. New accounts start with default password <code>zako666</code>.</p>
+      <form id="login-form" class="stack">
+        <label class="field">
+          <span>Username or email</span>
+          <input id="login-id" type="text" autocomplete="username" required placeholder="alice or alice@example.com">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-pw" type="password" autocomplete="current-password" required placeholder="••••••••">
+        </label>
+        <div id="login-error" class="err" hidden></div>
+        <button id="login-submit" class="btn primary" type="submit">Sign in</button>
+      </form>
+    </section>
+
+    <!-- Forced First-Login Password Change View -->
+    <section id="view-force-pw" class="card narrow" hidden>
+      <h1>Create a new password</h1>
+      <p class="muted">First-login security requirement: you must set a new password (min 6 chars, not <code>zako666</code>) before creating API keys or running inference.</p>
+      <form id="force-pw-form" class="stack">
+        <label class="field">
+          <span>Current password</span>
+          <input id="fpw-current" type="password" autocomplete="current-password" required placeholder="zako666">
+        </label>
+        <label class="field">
+          <span>New password</span>
+          <input id="fpw-new" type="password" autocomplete="new-password" minlength="6" required placeholder="At least 6 characters">
+        </label>
+        <label class="field">
+          <span>Confirm new password</span>
+          <input id="fpw-confirm" type="password" autocomplete="new-password" minlength="6" required>
+        </label>
+        <div id="fpw-error" class="err" hidden></div>
+        <button id="fpw-submit" class="btn primary" type="submit">Update password &amp; continue</button>
+      </form>
+    </section>
+
+    <!-- Main User Portal -->
+    <section id="view-portal" class="stack-lg" hidden>
+      <div class="head-row">
+        <div>
+          <h1 id="portal-welcome">Account</h1>
+          <p id="portal-sub" class="muted"></p>
+        </div>
+        <button id="btn-refresh" class="btn quiet" type="button">Refresh</button>
+      </div>
+
+      <!-- Summary KPI Grid -->
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-label">Total Requests</div><div id="kpi-reqs" class="kpi-val">0</div></div>
+        <div class="kpi"><div class="kpi-label">Input Tokens</div><div id="kpi-ptok" class="kpi-val">0</div></div>
+        <div class="kpi"><div class="kpi-label">Output Tokens</div><div id="kpi-ctok" class="kpi-val">0</div></div>
+        <div class="kpi"><div class="kpi-label">Errors</div><div id="kpi-errs" class="kpi-val">0</div></div>
+        <div class="kpi"><div class="kpi-label">Avg Latency</div><div id="kpi-avglat" class="kpi-val">0 ms</div></div>
+        <div class="kpi"><div class="kpi-label">Max Latency</div><div id="kpi-maxlat" class="kpi-val">0 ms</div></div>
+      </div>
+
+      <!-- Effective Quotas -->
+      <div class="card">
+        <h2>Effective Quotas &amp; Live Load</h2>
+        <div id="quotas-row" class="quota-chips"></div>
+      </div>
+
+      <!-- API Keys -->
+      <div class="card">
+        <div class="head-row">
+          <h2>My API Keys</h2>
+          <form id="create-key-form" class="inline-form">
+            <input id="new-key-name" type="text" placeholder="Key name (e.g. laptop)" required>
+            <button class="btn primary" type="submit">Create API key</button>
+          </form>
+        </div>
+        <div id="new-key-banner" class="secret-box" hidden>
+          <div><strong>Copy your new API key now</strong> — it will not be shown again:</div>
+          <div class="secret-row">
+            <code id="new-key-secret"></code>
+            <button id="btn-copy-key" class="btn quiet" type="button">Copy</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Prefix</th>
+                <th>Status</th>
+                <th class="num">Requests</th>
+                <th class="num">Prompt / Comp Tokens</th>
+                <th class="num">Errors</th>
+                <th class="num">Avg Latency</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="keys-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Per-Model Usage -->
+      <div class="card">
+        <h2>Usage by Model</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th class="num">Requests</th>
+                <th class="num">Input Tokens</th>
+                <th class="num">Output Tokens</th>
+                <th class="num">Errors</th>
+                <th class="num">Avg / Max Latency</th>
+              </tr>
+            </thead>
+            <tbody id="models-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Change Password -->
+      <div class="card narrow">
+        <h2>Change Password</h2>
+        <form id="change-pw-form" class="stack">
+          <label class="field"><span>Current password</span><input id="cpw-current" type="password" required></label>
+          <label class="field"><span>New password</span><input id="cpw-new" type="password" minlength="6" required></label>
+          <div id="cpw-error" class="err" hidden></div>
+          <button class="btn quiet" type="submit">Change password</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <script src="/account/account_ui.js" defer></script>
+</body>
+</html>

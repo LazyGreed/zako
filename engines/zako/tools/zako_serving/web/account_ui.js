@@ -1,0 +1,246 @@
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n) => Number(n || 0).toLocaleString();
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.hidden = false;
+    setTimeout(() => { el.hidden = true; }, 3500);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      const err = new Error(msg);
+      err.status = res.status;
+      err.code = data && data.error && data.error.code;
+      throw err;
+    }
+    return data;
+  }
+
+  function setView(name) {
+    $("view-login").hidden = name !== "login";
+    $("view-force-pw").hidden = name !== "force-pw";
+    $("view-portal").hidden = name !== "portal";
+    $("btn-logout").hidden = name === "login";
+    $("role-pill").hidden = name === "login";
+  }
+
+  function renderPortal(data) {
+    const u = data.user || {};
+    const q = data.quotas || {};
+    const live = data.live || {};
+    $("role-pill").textContent = u.role || "user";
+    $("admin-link").hidden = u.role !== "admin";
+    $("portal-welcome").textContent = u.username || "Account";
+    $("portal-sub").textContent = u.email ? `${u.email} · ${u.role}` : `${u.role}`;
+
+    $("kpi-reqs").textContent = fmt(u.total_requests);
+    $("kpi-ptok").textContent = fmt(u.total_prompt_tokens);
+    $("kpi-ctok").textContent = fmt(u.total_completion_tokens);
+    $("kpi-errs").textContent = fmt(u.total_errors);
+    $("kpi-avglat").textContent = `${Number(u.avg_latency_ms || 0).toFixed(1)} ms`;
+    $("kpi-maxlat").textContent = `${Number(u.max_latency_ms || 0).toFixed(1)} ms`;
+
+    const qRow = $("quotas-row");
+    qRow.innerHTML = "";
+    const chips = [
+      ["Max ctx", fmt(q.max_ctx)],
+      ["Max tokens", fmt(q.max_tokens)],
+      ["RPM", `${fmt(live.rpm_used)} / ${fmt(q.max_rpm)}`],
+      ["Concurrency", `${fmt(live.active_requests)} / ${fmt(q.max_concurrent)}`],
+      ["Models", Array.isArray(q.allowed_models) ? q.allowed_models.join(", ") : "*"],
+    ];
+    for (const [label, val] of chips) {
+      const div = document.createElement("div");
+      div.className = "chip";
+      div.innerHTML = `${label}: <strong></strong>`;
+      div.querySelector("strong").textContent = val;
+      qRow.appendChild(div);
+    }
+
+    const keysTbody = $("keys-tbody");
+    keysTbody.innerHTML = "";
+    const keys = Array.isArray(data.by_key) ? data.by_key : [];
+    if (keys.length === 0) {
+      keysTbody.innerHTML = '<tr><td colspan="8" class="muted">No API keys yet. Create one above.</td></tr>';
+    } else {
+      for (const k of keys) {
+        const tr = document.createElement("tr");
+        const tdName = document.createElement("td"); tdName.textContent = k.name;
+        const tdPref = document.createElement("td"); tdPref.innerHTML = "<code></code>"; tdPref.querySelector("code").textContent = k.key_prefix;
+        const tdStat = document.createElement("td"); tdStat.textContent = k.enabled ? "Active" : "Revoked";
+        const tdReq = document.createElement("td"); tdReq.className = "num"; tdReq.textContent = fmt(k.total_requests);
+        const tdTok = document.createElement("td"); tdTok.className = "num"; tdTok.textContent = `${fmt(k.total_prompt_tokens)} / ${fmt(k.total_completion_tokens)}`;
+        const tdErr = document.createElement("td"); tdErr.className = "num"; tdErr.textContent = fmt(k.total_errors);
+        const tdLat = document.createElement("td"); tdLat.className = "num"; tdLat.textContent = `${Number(k.avg_latency_ms || 0).toFixed(1)} ms`;
+        const tdAct = document.createElement("td");
+        if (k.enabled) {
+          const btn = document.createElement("button");
+          btn.className = "btn danger";
+          btn.type = "button";
+          btn.textContent = "Revoke";
+          btn.addEventListener("click", async () => {
+            try {
+              await api(`/api/me/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
+              showToast(`Revoked key "${k.name}"`);
+              await loadMe();
+            } catch (err) { showToast(err.message); }
+          });
+          tdAct.appendChild(btn);
+        } else {
+          tdAct.textContent = "—";
+        }
+        tr.append(tdName, tdPref, tdStat, tdReq, tdTok, tdErr, tdLat, tdAct);
+        keysTbody.appendChild(tr);
+      }
+    }
+
+    const modelsTbody = $("models-tbody");
+    modelsTbody.innerHTML = "";
+    const models = Array.isArray(data.by_model) ? data.by_model : [];
+    if (models.length === 0) {
+      modelsTbody.innerHTML = '<tr><td colspan="6" class="muted">No model usage recorded yet.</td></tr>';
+    } else {
+      for (const m of models) {
+        const tr = document.createElement("tr");
+        const c1 = document.createElement("td"); c1.textContent = m.model;
+        const c2 = document.createElement("td"); c2.className = "num"; c2.textContent = fmt(m.total_requests);
+        const c3 = document.createElement("td"); c3.className = "num"; c3.textContent = fmt(m.total_prompt_tokens);
+        const c4 = document.createElement("td"); c4.className = "num"; c4.textContent = fmt(m.total_completion_tokens);
+        const c5 = document.createElement("td"); c5.className = "num"; c5.textContent = fmt(m.total_errors);
+        const c6 = document.createElement("td"); c6.className = "num"; c6.textContent = `${Number(m.avg_latency_ms || 0).toFixed(1)} / ${Number(m.max_latency_ms || 0).toFixed(1)} ms`;
+        tr.append(c1, c2, c3, c4, c5, c6);
+        modelsTbody.appendChild(tr);
+      }
+    }
+  }
+
+  async function loadMe() {
+    try {
+      const data = await api("/api/me");
+      if (data.user && data.user.must_change_password) {
+        $("role-pill").textContent = data.user.role || "user";
+        setView("force-pw");
+      } else {
+        renderPortal(data);
+        setView("portal");
+      }
+    } catch (err) {
+      setView("login");
+    }
+  }
+
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("login-error").hidden = true;
+    try {
+      const res = await api("/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          identifier: $("login-id").value.trim(),
+          password: $("login-pw").value,
+        }),
+      });
+      if (res.must_change_password) {
+        $("fpw-current").value = $("login-pw").value;
+        setView("force-pw");
+      } else {
+        await loadMe();
+      }
+    } catch (err) {
+      $("login-error").textContent = err.message;
+      $("login-error").hidden = false;
+    }
+  });
+
+  $("force-pw-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("fpw-error").hidden = true;
+    const nw = $("fpw-new").value;
+    if (nw !== $("fpw-confirm").value) {
+      $("fpw-error").textContent = "Passwords do not match";
+      $("fpw-error").hidden = false;
+      return;
+    }
+    try {
+      await api("/auth/password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: $("fpw-current").value,
+          new_password: nw,
+        }),
+      });
+      showToast("Password updated!");
+      await loadMe();
+    } catch (err) {
+      $("fpw-error").textContent = err.message;
+      $("fpw-error").hidden = false;
+    }
+  });
+
+  $("create-key-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("new-key-name").value.trim();
+    if (!name) return;
+    try {
+      const res = await api("/api/me/keys", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      $("new-key-name").value = "";
+      $("new-key-secret").textContent = res.raw_key;
+      $("new-key-banner").hidden = false;
+      await loadMe();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-copy-key").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("new-key-secret").textContent);
+      showToast("Copied API key");
+    } catch (_) {}
+  });
+
+  $("change-pw-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("cpw-error").hidden = true;
+    try {
+      await api("/auth/password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: $("cpw-current").value,
+          new_password: $("cpw-new").value,
+        }),
+      });
+      $("cpw-current").value = "";
+      $("cpw-new").value = "";
+      showToast("Password changed");
+    } catch (err) {
+      $("cpw-error").textContent = err.message;
+      $("cpw-error").hidden = false;
+    }
+  });
+
+  $("btn-logout").addEventListener("click", async () => {
+    await api("/auth/logout", { method: "POST" }).catch(() => {});
+    $("new-key-banner").hidden = true;
+    setView("login");
+  });
+
+  $("btn-refresh").addEventListener("click", loadMe);
+
+  loadMe();
+})();

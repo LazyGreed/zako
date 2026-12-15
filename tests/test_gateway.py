@@ -872,3 +872,137 @@ def test_routing_evaluates_prompt_plus_effective_max_tokens() -> None:
     finally:
         ftc_backend.stop()
         dgx_backend.stop()
+
+
+def test_gateway_user_accounts_first_login_password_change_self_keys_and_usage() -> None:
+    """E2E gateway flow: admin creates user (username+email -> zako666), user logs in via cookie,
+    is blocked until password change, mints own API key, runs inference, views usage, revokes key."""
+    backend = _StubBackend("dgx", ["shared-model"])
+    try:
+        ac = AccessController(
+            ":memory:",
+            require_auth=True,
+            bootstrap_admin_key="zako_adm_portal_test",
+        )
+        router = ClusterRouter(
+            [BackendNode(name="dgx", url=backend.url, tier="capacity", max_ctx=262144)],
+            fast_ctx_threshold=32768,
+        )
+        gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+        gw_port = gateway.server_address[1]
+        gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        gw_thread.start()
+        try:
+            # 0. /account UI assets serve 200
+            for asset in ("/account", "/account/account_ui.css", "/account/account_ui.js"):
+                st, _, _ = _http_req(gw_port, "GET", asset)
+                assert st == 200
+
+            # 1. Admin creates user with username + email (default password zako666)
+            st, _, raw = _http_req(
+                gw_port,
+                "POST",
+                "/admin/api/users",
+                headers={"Authorization": "Bearer zako_adm_portal_test"},
+                body={"username": "koko", "email": "koko@example.com", "role": "user"},
+            )
+            assert st == 201
+            created = json.loads(raw)
+            assert created["email"] == "koko@example.com"
+            assert created["must_change_password"] is True
+
+            # 2. User logs in with default password zako666 -> gets HttpOnly session cookie + must_change_password
+            st, hdrs, raw = _http_req(
+                gw_port,
+                "POST",
+                "/auth/login",
+                body={"identifier": "koko", "password": "zako666"},
+            )
+            assert st == 200
+            login_body = json.loads(raw)
+            assert login_body["must_change_password"] is True
+            set_cookie = hdrs.get("set-cookie", "")
+            assert "zako_session=" in set_cookie and "HttpOnly" in set_cookie
+            cookie_val = set_cookie.split(";", 1)[0]
+
+            # 3. Before changing password, user is blocked from creating keys and inference
+            st, _, raw = _http_req(
+                gw_port,
+                "POST",
+                "/api/me/keys",
+                headers={"Cookie": cookie_val},
+                body={"name": "early-key"},
+            )
+            assert st == 403
+            assert json.loads(raw)["error"]["code"] == "password_change_required"
+
+            st, _, raw = _http_req(
+                gw_port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Cookie": cookie_val},
+                body={"model": "shared-model", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert st == 403
+            assert json.loads(raw)["error"]["code"] == "password_change_required"
+
+            # 4. User changes password on first login
+            st, _, raw = _http_req(
+                gw_port,
+                "POST",
+                "/auth/password",
+                headers={"Cookie": cookie_val},
+                body={"current_password": "zako666", "new_password": "KokoNewPassword123"},
+            )
+            assert st == 200
+            assert json.loads(raw)["must_change_password"] is False
+
+            # 5. User mints their own API key
+            st, _, raw = _http_req(
+                gw_port,
+                "POST",
+                "/api/me/keys",
+                headers={"Cookie": cookie_val},
+                body={"name": "my-cli-key"},
+            )
+            assert st == 201
+            key_res = json.loads(raw)
+            raw_key = key_res["raw_key"]
+            key_id = key_res["key"]["id"]
+
+            # 6. User runs inference using their own API key
+            st, _, raw = _http_req(
+                gw_port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {raw_key}"},
+                body={"model": "shared-model", "messages": [{"role": "user", "content": "hello"}]},
+            )
+            assert st == 200
+
+            # 7. User views their own usage (requests, tokens, errors, latency, per-model, per-key)
+            st, _, raw = _http_req(gw_port, "GET", "/api/me", headers={"Cookie": cookie_val})
+            assert st == 200
+            me = json.loads(raw)
+            assert me["user"]["total_requests"] == 1
+            assert me["user"]["total_errors"] == 0
+            assert me["user"]["avg_latency_ms"] >= 0.0
+            assert len(me["by_model"]) == 1
+            assert me["by_model"][0]["model"] == "shared-model"
+            assert len(me["by_key"]) == 1
+            assert me["by_key"][0]["total_requests"] == 1
+
+            # 8. User revokes their own key
+            st, _, raw = _http_req(
+                gw_port,
+                "DELETE",
+                f"/api/me/keys/{key_id}",
+                headers={"Cookie": cookie_val},
+            )
+            assert st == 200
+            assert json.loads(raw)["revoked"] is True
+        finally:
+            gateway.shutdown()
+            gateway.server_close()
+    finally:
+        backend.stop()

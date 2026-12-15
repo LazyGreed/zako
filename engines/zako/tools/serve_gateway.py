@@ -117,12 +117,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Bootstrap admin API key (used only when initializing a fresh auth DB)",
     )
-    _default_flush_usage = (os.environ.get("ZAKO_FLUSH_USAGE_ON_SHUTDOWN") or "").strip().lower() in ("1", "true", "yes", "on")
+    _env_flush_shutdown = os.environ.get("ZAKO_FLUSH_USAGE_ON_SHUTDOWN")
+    _default_flush_usage = not (
+        _env_flush_shutdown is not None
+        and _env_flush_shutdown.strip().lower() in ("0", "false", "no", "off")
+    )
     p.add_argument(
         "--flush-usage-on-shutdown",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=_default_flush_usage,
-        help="Flush in-memory usage counters to the auth SQLite DB on shutdown (env ZAKO_FLUSH_USAGE_ON_SHUTDOWN=1, default: disabled)",
+        help="Flush in-memory usage counters to the auth SQLite DB on graceful shutdown (default: enabled; disable with --no-flush-usage-on-shutdown or ZAKO_FLUSH_USAGE_ON_SHUTDOWN=0)",
+    )
+    _env_flush_interval = (os.environ.get("ZAKO_USAGE_FLUSH_INTERVAL") or "").strip()
+    try:
+        _default_flush_interval = float(_env_flush_interval) if _env_flush_interval else 5.0
+    except ValueError:
+        _default_flush_interval = 5.0
+    p.add_argument(
+        "--usage-flush-interval",
+        type=float,
+        default=_default_flush_interval,
+        help="Periodic batched SQLite WAL usage flush interval in seconds (default: 5.0; 0 disables periodic flushing)",
     )
     p.add_argument(
         "--allow-node-oversubscribe",
@@ -164,6 +179,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         db_path=auth_cfg.db_path,
         require_auth=auth_cfg.require_auth,
         bootstrap_admin_key=auth_cfg.bootstrap_admin_key,
+        flush_interval_s=args.usage_flush_interval,
+        flush_on_close=args.flush_usage_on_shutdown,
     )
 
     router = ClusterRouter(
