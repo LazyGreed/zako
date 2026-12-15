@@ -714,13 +714,13 @@ public:
     }
 
     template <typename ActT>
-    bool gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLinearNVFP4& w, float* Y, int B_mult16) {
+    bool gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLinearNVFP4& w, float* Y, int B_valid, int B_mult16) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
         if (!apx_nvfp4_prefill || B_mult16 <= 0 || (B_mult16 & 15) != 0 || (w.N & 15) != 0 || (w.K & 63) != 0) {
             return false;
         }
         uint8_t* d_x_fp4 = reinterpret_cast<uint8_t*>(d_x_bf16);
-        launch_quantize_to_nvfp4_swiz<ActT>(X, d_x_fp4, d_x_scale_swiz, B_mult16, w.K, stream);
+        launch_quantize_to_nvfp4_swiz<ActT>(X, d_x_fp4, d_x_scale_swiz, B_valid, w.K, stream);
         launch_swizzle_nvfp4_scales(w.weight_scale, d_w_scale_swiz, w.N, w.K >> 4, stream);
 
         cublasLtMatmulDesc_t opDesc = nullptr;
@@ -784,17 +784,12 @@ public:
 
     void gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B) {
         if (B >= 16) {
-            int b_main = B & ~15;
-            if (apx_nvfp4_prefill && gemm_nvfp4_lt_blackwell<float>(X, w, Y, b_main)) {
-                int rem = B - b_main;
-                if (rem > 0) {
-                    launch_gemm_nvfp4(
-                        X + static_cast<int64_t>(b_main) * w.K,
-                        w.weight_packed, w.weight_scale,
-                        Y + static_cast<int64_t>(b_main) * w.N,
-                        rem, w.N, w.K, w.inv_global_scale, 1.0f, false, stream);
+            int b_pad = (B + 15) & ~15;
+            if (apx_nvfp4_prefill && B >= 64 && b_pad <= chunk_cap) {
+                // Zero-remainder padded NVFP4 cublasLt: quantize_to_nvfp4_swiz handles B < b_pad via zero scales
+                if (gemm_nvfp4_lt_blackwell<float>(X, w, Y, B, b_pad)) {
+                    return;
                 }
-                return;
             }
             launch_f32_to_bf16(X, d_x_bf16, static_cast<int64_t>(B) * w.K, stream);
             launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
@@ -814,23 +809,10 @@ public:
     }
 
     void gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16, const DeviceLinearNVFP4& w, float* Y, int B) {
-        int b_main = B & ~15;
-        if (apx_nvfp4_prefill && b_main >= 16 && gemm_nvfp4_lt_blackwell<__nv_bfloat16>(X_bf16, w, Y, b_main)) {
-            int rem = B - b_main;
-            if (rem == 0) return;
-            launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
-            float alpha = 1.0f, beta = 0.0f;
-            CUBLAS_CHECK(cublasGemmEx(
-                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                w.N, rem, w.K,
-                &alpha,
-                d_w_bf16, CUDA_R_16BF, w.K,
-                X_bf16 + static_cast<int64_t>(b_main) * w.K, CUDA_R_16BF, w.K,
-                &beta,
-                Y + static_cast<int64_t>(b_main) * w.N, CUDA_R_32F, w.N,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (apx_nvfp4_prefill && B >= 128 && (B & 15) == 0 && gemm_nvfp4_lt_blackwell<__nv_bfloat16>(X_bf16, w, Y, B, B)) {
             return;
         }
+
         launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
         float alpha = 1.0f, beta = 0.0f;
         CUBLAS_CHECK(cublasGemmEx(
