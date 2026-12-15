@@ -205,6 +205,13 @@ public:
     float*         d_argmax_vals  = nullptr; // [256]
     int32_t*       d_argmax_idxs  = nullptr; // [256]
     int32_t*       d_argmax_out     = nullptr; // [1]
+    float*         d_topk_stage1_vals = nullptr; // [logits_batch_cap * kTopKBlocks * kTopKMax]
+    int32_t*       d_topk_stage1_idxs = nullptr; // [logits_batch_cap * kTopKBlocks * kTopKMax]
+    float*         d_topk_out_vals    = nullptr; // [logits_batch_cap * kTopKMax]
+    int32_t*       d_topk_out_idxs    = nullptr; // [logits_batch_cap * kTopKMax]
+    std::vector<float>   h_topk_vals;
+    std::vector<int32_t> h_topk_idxs;
+    bool           apx_gpu_topk       = true;
     float*         d_attn_split_m   = nullptr; // [16 * 16 * 16]
     float*         d_attn_split_l   = nullptr; // [16 * 16 * 16]
     float*         d_attn_split_out = nullptr; // [16 * 16 * 16 * max_head_dim]
@@ -607,6 +614,13 @@ public:
         d_argmax_vals    = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * 256);
         d_argmax_idxs    = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * 256);
         d_argmax_out     = alloc_gpu<int32_t>(logits_batch_cap);
+        d_topk_stage1_vals = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * kTopKBlocks * kTopKMax);
+        d_topk_stage1_idxs = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * kTopKBlocks * kTopKMax);
+        d_topk_out_vals    = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * kTopKMax);
+        d_topk_out_idxs    = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * kTopKMax);
+        if (const char* env_cpu_topk = std::getenv("ZAKO_GEMMA4_TOPK_CPU")) {
+            if (std::string(env_cpu_topk) == "1") apx_gpu_topk = false;
+        }
         int max_q_heads  = 16;
         for (const auto& dl : layers) {
             max_q_heads = std::max(max_q_heads, dl.q_proj.N / std::max(1, dl.head_dim));
@@ -1274,25 +1288,24 @@ public:
 
         const int eff_k = (sp.top_k > 0 && sp.top_k < vocab_size) ? sp.top_k : 0;
         if (eff_k > 0) {
-            // Fast O(V) min-heap of size eff_k
+            // Fast O(V) min-heap of size eff_k (tie-break by smaller id to match GPU topk_better)
             out.reserve(eff_k);
-            auto min_cmp = [](const ProbCand& a, const ProbCand& b) { return a.val > b.val; };
+            auto better = [](const ProbCand& a, const ProbCand& b) {
+                return (a.val > b.val) || (a.val == b.val && a.id < b.id);
+            };
             for (int i = 0; i < eff_k; ++i) {
                 out.push_back({i, row[i]});
             }
-            std::make_heap(out.begin(), out.end(), min_cmp);
-            float thresh = out.front().val;
+            std::make_heap(out.begin(), out.end(), better);
             for (int i = eff_k; i < vocab_size; ++i) {
-                float v = row[i];
-                if (v > thresh) {
-                    std::pop_heap(out.begin(), out.end(), min_cmp);
-                    out.back() = {i, v};
-                    std::push_heap(out.begin(), out.end(), min_cmp);
-                    thresh = out.front().val;
+                ProbCand cand{i, row[i]};
+                if (better(cand, out.front())) {
+                    std::pop_heap(out.begin(), out.end(), better);
+                    out.back() = cand;
+                    std::push_heap(out.begin(), out.end(), better);
                 }
             }
-            std::sort(out.begin(), out.end(),
-                      [](const ProbCand& a, const ProbCand& b) { return a.val > b.val; });
+            std::sort(out.begin(), out.end(), better);
         } else {
             float max_l = -1e30f;
             for (int i = 0; i < vocab_size; ++i) {
@@ -1367,6 +1380,91 @@ public:
         return dist.back().id;
     }
 
+    bool can_use_gpu_topk(const SamplingParams& sp) const {
+        return apx_gpu_topk
+            && sp.temp > 1e-6f
+            && sp.top_k > 0
+            && sp.top_k <= kTopKMax
+            && sp.top_k < cfg.vocab_size
+            && !sp.has_penalties();
+    }
+
+    static void build_dist_from_sorted_topk(
+        const float* vals,
+        const int32_t* idxs,
+        int K,
+        const SamplingParams& sp,
+        std::vector<ProbCand>& out)
+    {
+        out.clear();
+        out.reserve(K);
+        for (int i = 0; i < K; ++i) {
+            out.push_back({idxs[i], vals[i]});
+        }
+        if (out.empty()) return;
+
+        const float max_l = out[0].val;
+        const float inv_t = 1.0f / sp.temp;
+        double sum = 0.0;
+        for (auto& c : out) {
+            c.val = std::exp((c.val - max_l) * inv_t);
+            sum += static_cast<double>(c.val);
+        }
+        if (sum <= 0.0) {
+            out.resize(1);
+            out[0].val = 1.0f;
+            return;
+        }
+        const float inv_sum = static_cast<float>(1.0 / sum);
+        for (auto& c : out) c.val *= inv_sum;
+
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f && out.size() > 1) {
+            float p_cut = sp.min_p * out[0].val;
+            size_t keep = 1;
+            while (keep < out.size() && out[keep].val >= p_cut) keep++;
+            out.resize(keep);
+        }
+
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f && out.size() > 1) {
+            double cum = 0.0;
+            size_t keep = 0;
+            for (size_t i = 0; i < out.size(); ++i) {
+                cum += static_cast<double>(out[i].val);
+                keep = i + 1;
+                if (cum >= static_cast<double>(sp.top_p)) break;
+            }
+            out.resize(std::max<size_t>(1, keep));
+        }
+
+        double fsum = 0.0;
+        for (const auto& c : out) fsum += static_cast<double>(c.val);
+        if (fsum > 0.0) {
+            float inv_f = static_cast<float>(1.0 / fsum);
+            for (auto& c : out) c.val *= inv_f;
+        } else {
+            out.resize(1);
+            out[0].val = 1.0f;
+        }
+    }
+
+    void run_gpu_topk_batch(int B, int K) {
+        dim3 g1(kTopKBlocks, B);
+        topk64_stage1_kernel<<<g1, 256, 0, stream>>>(
+            d_logits, d_topk_stage1_vals, d_topk_stage1_idxs, cfg.vocab_size, K);
+        topk64_stage2_kernel<<<B, 256, 0, stream>>>(
+            d_topk_stage1_vals, d_topk_stage1_idxs, d_topk_out_vals, d_topk_out_idxs, K);
+        const size_t total = static_cast<size_t>(B) * K;
+        if (h_topk_vals.size() < total) {
+            h_topk_vals.resize(total);
+            h_topk_idxs.resize(total);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_vals.data(), d_topk_out_vals, total * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_topk_idxs.data(), d_topk_out_idxs, total * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
     int32_t sample_token(
         const SamplingParams& sp,
         uint64_t& rng_state,
@@ -1380,6 +1478,12 @@ public:
             CUDA_CHECK(cudaMemcpyAsync(&tok, d_argmax_out, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             return tok;
+        }
+
+        if (can_use_gpu_topk(sp)) {
+            run_gpu_topk_batch(1, sp.top_k);
+            build_dist_from_sorted_topk(h_topk_vals.data(), h_topk_idxs.data(), sp.top_k, sp, scratch_dist);
+            return sample_from_dist(scratch_dist, rng_state);
         }
 
         if (static_cast<int>(h_logits.size()) < cfg.vocab_size) {
@@ -1550,19 +1654,31 @@ public:
                     next_tok = target_preds[n_acc];
                 } else {
                     // Lossless speculative rejection sampling over filtered (top_k/top_p/min_p/penalty) target dist
-                    if (static_cast<int>(h_logits.size()) < B * cfg.vocab_size) {
-                        h_logits.resize(static_cast<size_t>(B) * cfg.vocab_size);
+                    const bool use_gpu_topk = can_use_gpu_topk(sp);
+                    if (use_gpu_topk) {
+                        run_gpu_topk_batch(B, sp.top_k);
+                    } else {
+                        if (static_cast<int>(h_logits.size()) < B * cfg.vocab_size) {
+                            h_logits.resize(static_cast<size_t>(B) * cfg.vocab_size);
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            h_logits.data(), d_logits,
+                            static_cast<size_t>(B) * cfg.vocab_size * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        h_logits.data(), d_logits,
-                        static_cast<size_t>(B) * cfg.vocab_size * sizeof(float),
-                        cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
 
                     int32_t bonus_or_resamp = 0;
                     for (int k = 0; k <= d_len; ++k) {
-                        float* row = h_logits.data() + static_cast<int64_t>(k) * cfg.vocab_size;
-                        build_filtered_dist(row, cfg.vocab_size, sp, token_counts, scratch_dist);
+                        if (use_gpu_topk) {
+                            const int64_t off = static_cast<int64_t>(k) * sp.top_k;
+                            build_dist_from_sorted_topk(
+                                h_topk_vals.data() + off, h_topk_idxs.data() + off,
+                                sp.top_k, sp, scratch_dist);
+                        } else {
+                            float* row = h_logits.data() + static_cast<int64_t>(k) * cfg.vocab_size;
+                            build_filtered_dist(row, cfg.vocab_size, sp, token_counts, scratch_dist);
+                        }
                         if (k == d_len) {
                             bonus_or_resamp = sample_from_dist(scratch_dist, rng);
                             break;
@@ -1715,6 +1831,8 @@ int main(int argc, char** argv) {
             default_sp.freq = std::strtof(argv[++i], nullptr);
         } else if (a == "--rep" && i + 1 < argc) {
             default_sp.rep = std::strtof(argv[++i], nullptr);
+        } else if (a == "--seed" && i + 1 < argc) {
+            default_sp.seed = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--serve-stdin") {
             serve_stdin = true;
         } else if (a == "--prompt-ids" && i + 1 < argc) {

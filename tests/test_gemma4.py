@@ -147,3 +147,8 @@ def test_gemma4_sampling_and_bos_contracts():
     assert 'k == "min_p"' in cu
     conv = (REPO_ROOT / "engines" / "zako" / "tools" / "zako_serving" / "conversation.py").read_text(encoding="utf-8")
     assert '"bos_token": self._bos_token' in conv
+    assert "topk64_stage1_kernel" in kernels
+    assert "topk64_stage2_kernel" in kernels
+    assert "run_gpu_topk_batch" in cu
+    assert "ZAKO_GEMMA4_TOPK_CPU" in cu
+    assert (REPO_ROOT / "scripts" / "bench_apx.py").exists()
