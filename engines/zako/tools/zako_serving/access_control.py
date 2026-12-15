@@ -566,6 +566,16 @@ class AccessController:
             """
         )
 
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
+            CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
+        """)
+
         # Safe additive schema migrations for existing SQLite WAL databases.
         user_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
         for col_name, col_def in (
@@ -1003,6 +1013,12 @@ class AccessController:
             ).fetchone()
             if row is None:
                 raise UnauthorizedError("Session user not found")
+            sid = payload.get("sid")
+            if not isinstance(sid, str) or not self._conn.execute(
+                "SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND expires_at > ?",
+                (sid, payload["uid"], int(time.time())),
+            ).fetchone():
+                raise UnauthorizedError("Session revoked or expired")
             if not bool(row["user_enabled"]):
                 raise ForbiddenError("User account is disabled")
             if require_super_admin and row["role"] != "super_admin":
@@ -1052,6 +1068,29 @@ class AccessController:
         role = actor.role if isinstance(actor, AuthContext) else actor
         if role is not None and role != "super_admin":
             raise ForbiddenError(message, error_code="super_admin_required")
+
+    def _issue_session_locked(self, user_id: str, role: str) -> str:
+        now = int(time.time())
+        sid = secrets.token_hex(32)
+        expires = now + self._session_ttl_s
+        self._conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        self._conn.execute(
+            "INSERT INTO sessions(id, user_id, expires_at) VALUES (?, ?, ?)",
+            (sid, user_id, expires),
+        )
+        return _sign_session_token(
+            self._session_secret,
+            {"uid": user_id, "role": role, "sid": sid, "iat": now, "exp": expires},
+        )
+
+    def revoke_session(self, token: str | None) -> None:
+        payload = _verify_session_token(self._session_secret, token)
+        if not payload or not isinstance(payload.get("sid"), str):
+            return
+        with self._lock:
+            self._conn.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?",
+                               (payload["sid"], payload.get("uid")))
+            self._conn.commit()
 
     def login(
         self,
@@ -1124,15 +1163,8 @@ class AccessController:
                     )
 
             dq.clear()
-            session_token = _sign_session_token(
-                self._session_secret,
-                {
-                    "uid": row["id"],
-                    "role": row["role"],
-                    "iat": int(time.time()),
-                    "exp": int(time.time()) + self._session_ttl_s,
-                },
-            )
+            session_token = self._issue_session_locked(row["id"], row["role"])
+            self._conn.commit()
             user_dict = self._fetch_user_dict(row["id"])
             assert user_dict is not None
             return {
@@ -1146,6 +1178,8 @@ class AccessController:
         user_id: str,
         current_password: str,
         new_password: str,
+        *,
+        renew_session: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(current_password, str) or not current_password:
             raise AccessControlError(
@@ -1161,7 +1195,7 @@ class AccessController:
             )
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, password_hash, must_change_password FROM users WHERE id = ?",
+                "SELECT id, role, password_hash, must_change_password FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
             if row is None:
@@ -1184,9 +1218,13 @@ class AccessController:
                 "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
                 (_hash_password(new_password), user_id),
             )
+            self._conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            token = self._issue_session_locked(user_id, row["role"]) if renew_session else None
             self._conn.commit()
             user_dict = self._fetch_user_dict(user_id)
             assert user_dict is not None
+            if token is not None:
+                user_dict["session_token"] = token
             return user_dict
 
     def change_admin_password(
@@ -1194,6 +1232,8 @@ class AccessController:
         user_id: str,
         current_password: str,
         new_password: str,
+        *,
+        renew_session: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute(
@@ -1211,7 +1251,7 @@ class AccessController:
                     "Admin or super_admin role required",
                     error_code="admin_required",
                 )
-            return self.change_password(user_id, current_password, new_password)
+            return self.change_password(user_id, current_password, new_password, renew_session=renew_session)
 
     def setup_totp(self, user_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1344,6 +1384,7 @@ class AccessController:
                 "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
                 (_hash_password(new_password), 1 if must_change_password else 0, user_id),
             )
+            self._conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             self._conn.commit()
             if cur.rowcount == 0:
                 raise AccessControlError(

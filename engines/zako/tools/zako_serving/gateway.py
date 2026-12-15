@@ -1674,6 +1674,8 @@ def make_gateway_handler(
 
                 if path == "/auth/logout":
                     self._drain_request_body()
+                    if access_controller is not None:
+                        access_controller.revoke_session(access_controller.extract_session_cookie(self.headers))
                     is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
                     clear_hdr = AccessController.build_clear_session_cookie_header(secure=is_https)
                     self._send_json(
@@ -1695,13 +1697,20 @@ def make_gateway_handler(
                         auth_ctx.user_id,
                         str(body.get("current_password") or ""),
                         str(body.get("new_password") or ""),
+renew_session=auth_ctx.auth_method == "session",
                     )
+                    token = updated_u.pop("session_token", None)
+                    headers = None
+                    if token:
+                        secure = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                        headers = {"Set-Cookie": access_controller.build_session_cookie_header(token, secure=secure)}
                     self._send_json(
                         200,
                         {
                             "user": updated_u,
                             "must_change_password": bool(updated_u["must_change_password"]),
                         },
+                        extra_headers=headers,
                     )
                     return
 
@@ -1819,8 +1828,14 @@ def make_gateway_handler(
                         auth_ctx.user_id,
                         str(body.get("current_password") or ""),
                         str(body.get("new_password") or ""),
+renew_session=auth_ctx.auth_method == "session",
                     )
-                    self._send_json(200, res)
+                    token = res.pop("session_token", None)
+                    headers = None
+                    if token:
+                        secure = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                        headers = {"Set-Cookie": access_controller.build_session_cookie_header(token, secure=secure)}
+                    self._send_json(200, res, extra_headers=headers)
                     return
 
                 if path == "/admin/api/super-admin/link":

@@ -947,7 +947,7 @@ def test_gateway_user_accounts_first_login_password_change_self_keys_and_usage()
             assert json.loads(raw)["error"]["code"] == "password_change_required"
 
             # 4. User changes password on first login
-            st, _, raw = _http_req(
+            st, headers, raw = _http_req(
                 gw_port,
                 "POST",
                 "/auth/password",
@@ -956,6 +956,7 @@ def test_gateway_user_accounts_first_login_password_change_self_keys_and_usage()
             )
             assert st == 200
             assert json.loads(raw)["must_change_password"] is False
+            cookie_val = headers["set-cookie"].split(";", 1)[0]
 
             # 5. User mints their own API key
             st, _, raw = _http_req(

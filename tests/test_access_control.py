@@ -70,7 +70,10 @@ def test_bootstrap_admin_and_reopen_persistence(tmp_path: Path) -> None:
         assert sess["user"]["role"] == "super_admin"
         assert sess["must_change_password"] is True
         ctrl.change_password(sess["user"]["id"], "admin", "new-strong-admin-pw")
-        ctx = ctrl.authenticate_session(sess["session_token"], require_admin=True)
+        with pytest.raises(UnauthorizedError):
+            ctrl.authenticate_session(sess["session_token"], require_admin=True)
+        renewed = ctrl.login("admin", "new-strong-admin-pw")
+        ctx = ctrl.authenticate_session(renewed["session_token"], require_admin=True)
         assert isinstance(ctx, AuthContext)
         assert ctx.username == "admin"
         assert ctx.role == "super_admin"
@@ -1097,3 +1100,32 @@ def test_calculate_model_resources_exported_from_access_control() -> None:
 
     assert "calculate_model_resources" in ac_mod.__all__
     assert ac_calc is mc_calc
+
+def test_session_revocation_and_password_rotation(tmp_path):
+    path = tmp_path / "access.db"
+    ctrl = AccessController(path)
+    try:
+        user = ctrl.login("admin", "admin")["user"]
+        ctrl.change_password(user["id"], "admin", "new-strong-admin-pw")
+        first = ctrl.login("admin", "new-strong-admin-pw")["session_token"]
+        second = ctrl.login("admin", "new-strong-admin-pw")["session_token"]
+        assert first != second
+        ctrl.revoke_session(first)
+        with pytest.raises(UnauthorizedError):
+            ctrl.authenticate_session(first)
+        assert ctrl.authenticate_session(second).user_id == user["id"]
+        updated = ctrl.change_password(user["id"], "new-strong-admin-pw", "another-strong-pw", renew_session=True)
+        token = updated["session_token"]
+        with pytest.raises(UnauthorizedError):
+            ctrl.authenticate_session(second)
+        assert ctrl.authenticate_session(token).user_id == user["id"]
+    finally:
+        ctrl.close()
+    ctrl = AccessController(path)
+    try:
+        assert ctrl.authenticate_session(token).user_id == user["id"]
+        ctrl.revoke_session(token)
+        with pytest.raises(UnauthorizedError):
+            ctrl.authenticate_session(token)
+    finally:
+        ctrl.close()
