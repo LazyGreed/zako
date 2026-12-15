@@ -966,4 +966,118 @@ inline void dequant_q5_k_row_f32(const uint8_t* src_row, int n_elems, float* dst
     }
 }
 
+
+// ============================================================================
+// APX v0.1.1 Phase 4: Static Adaptive Precision Execution Dispatch Table
+// Zero runtime autotune jitter; deterministic override via ZAKO_APX_FORCE=.
+// ============================================================================
+enum class ApxPrecision {
+    FP32,
+    BF16,
+    INT8_TC,
+    FP8_E4M3,
+    NVFP4_E2M1,
+    W4_GEMV,
+    KV_INT4,
+    KV_INT8,
+    KV_FP8,
+};
+
+enum class ApxOperator {
+    DENSE_LINEAR,
+    MOE_EXPERT,
+    ATTN_QKV_O,
+    LM_HEAD,
+    KV_CACHE,
+    NORM_SOFTMAX_ROUTER,
+};
+
+enum class ApxPhase {
+    DECODE_B1,
+    VERIFY_B_SMALL,
+    PREFILL,
+};
+
+inline const char* apx_precision_name(ApxPrecision p) {
+    switch (p) {
+        case ApxPrecision::FP32:       return "fp32";
+        case ApxPrecision::BF16:       return "bf16";
+        case ApxPrecision::INT8_TC:    return "int8_tc";
+        case ApxPrecision::FP8_E4M3:   return "fp8_e4m3";
+        case ApxPrecision::NVFP4_E2M1: return "nvfp4_e2m1";
+        case ApxPrecision::W4_GEMV:    return "w4_gemv";
+        case ApxPrecision::KV_INT4:    return "kv_int4";
+        case ApxPrecision::KV_INT8:    return "kv_int8";
+        case ApxPrecision::KV_FP8:     return "kv_fp8";
+    }
+    return "unknown";
+}
+
+inline ApxPrecision select_apx_precision(
+    HardwareTier tier,
+    ApxOperator op,
+    ApxPhase phase,
+    int batch_size,
+    int context_len = 0,
+    const char* force_env = nullptr)
+{
+    // Numerically sensitive reductions are unconditionally locked to FP32.
+    if (op == ApxOperator::NORM_SOFTMAX_ROUTER) {
+        return ApxPrecision::FP32;
+    }
+
+    // Deterministic override via ZAKO_APX_FORCE=bf16|int8|fp8|nvfp4|w4
+    if (force_env && force_env[0] != '\0') {
+        if (op == ApxOperator::KV_CACHE) {
+            if (contains_ci(force_env, "kv_int4") || contains_ci(force_env, "int4")) return ApxPrecision::KV_INT4;
+            if (contains_ci(force_env, "kv_int8") || contains_ci(force_env, "int8")) return ApxPrecision::KV_INT8;
+            if (contains_ci(force_env, "kv_fp8")  || contains_ci(force_env, "fp8"))  return ApxPrecision::KV_FP8;
+            if (contains_ci(force_env, "bf16"))                                      return ApxPrecision::BF16;
+        } else {
+            if (contains_ci(force_env, "bf16"))  return ApxPrecision::BF16;
+            if (contains_ci(force_env, "nvfp4")) return (tier == HardwareTier::RTX3050_6GB) ? ApxPrecision::INT8_TC : ApxPrecision::NVFP4_E2M1;
+            if (contains_ci(force_env, "fp8"))   return (tier == HardwareTier::RTX3050_6GB) ? ApxPrecision::INT8_TC : ApxPrecision::FP8_E4M3;
+            if (contains_ci(force_env, "int8"))  return ApxPrecision::INT8_TC;
+            if (contains_ci(force_env, "w4"))    return ApxPrecision::W4_GEMV;
+        }
+    }
+
+    // KV Cache context-threshold tiering (Phase 3)
+    if (op == ApxOperator::KV_CACHE) {
+        if (tier == HardwareTier::RTX3050_6GB) {
+            return (context_len >= 16384) ? ApxPrecision::KV_INT4 : ApxPrecision::KV_INT8;
+        }
+        return ApxPrecision::KV_FP8; // 1-byte FP8 on Blackwell (16GB 5070 Ti / 30GB GB10) up to 256K
+    }
+
+    // B=1 decode GEMV is memory-bandwidth bound: dequant-on-fly beats activation quant overhead
+    if (phase == ApxPhase::DECODE_B1 || batch_size <= 1) {
+        return ApxPrecision::W4_GEMV;
+    }
+
+    // LM-Head
+    if (op == ApxOperator::LM_HEAD) {
+        if (tier == HardwareTier::RTX3050_6GB) return ApxPrecision::INT8_TC;
+        return (batch_size >= 16) ? ApxPrecision::NVFP4_E2M1 : ApxPrecision::W4_GEMV;
+    }
+
+    // Ampere sm_86 (RTX 3050 6GB): INT8-TC crushes BF16 by 2.5-2.9x at B>=64
+    if (tier == HardwareTier::RTX3050_6GB) {
+        return (batch_size >= 64) ? ApxPrecision::INT8_TC : ApxPrecision::W4_GEMV;
+    }
+
+    // Blackwell sm_120a (RTX 5070 Ti) & sm_121a (DGX GB10)
+    if (op == ApxOperator::ATTN_QKV_O) {
+        return (batch_size >= 64) ? ApxPrecision::FP8_E4M3 : ApxPrecision::BF16;
+    }
+    if (op == ApxOperator::MOE_EXPERT) {
+        return (batch_size >= 32) ? ApxPrecision::NVFP4_E2M1 : ApxPrecision::BF16;
+    }
+    // DENSE_LINEAR
+    if (batch_size >= 64) {
+        return ApxPrecision::NVFP4_E2M1;
+    }
+    return (batch_size >= 16) ? ApxPrecision::BF16 : ApxPrecision::W4_GEMV;
+}
+
 } // namespace bw_contract

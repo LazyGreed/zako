@@ -1,6 +1,7 @@
 #include "gemma4_format.hpp"
 #include "gemma4_kernels.cuh"
 #include "gemma4_assistant.cuh"
+#include "../core/engine_contracts.hpp"
 
 #include <cublas_v2.h>
 #include <cublasLt.h>
@@ -644,13 +645,22 @@ public:
         {
             cudaDeviceProp dp{};
             CUDA_CHECK(cudaGetDeviceProperties(&dp, 0));
-            bool env_nvfp4_on = true;
+            const char* apx_force = std::getenv("ZAKO_APX_FORCE");
+            auto hw_prof = bw_contract::HardwareProfile::detect(
+                dp.totalGlobalMem >> 20, std::getenv("ZAKO_PROFILE"), dp.major, dp.minor, dp.integrated != 0);
+            auto dense_p = bw_contract::select_apx_precision(
+                hw_prof.tier, bw_contract::ApxOperator::DENSE_LINEAR, bw_contract::ApxPhase::PREFILL, 256, max_seq, apx_force);
+            auto attn_p = bw_contract::select_apx_precision(
+                hw_prof.tier, bw_contract::ApxOperator::ATTN_QKV_O, bw_contract::ApxPhase::PREFILL, 256, max_seq, apx_force);
+            bool env_nvfp4_on = (dense_p == bw_contract::ApxPrecision::NVFP4_E2M1);
             if (const char* e = std::getenv("ZAKO_GEMMA4_APX_NVFP4")) {
                 if (std::string(e) == "0") env_nvfp4_on = false;
+                else if (std::string(e) == "1") env_nvfp4_on = true;
             }
-            bool env_fp8_on = true;
+            bool env_fp8_on = (attn_p == bw_contract::ApxPrecision::FP8_E4M3);
             if (const char* e = std::getenv("ZAKO_GEMMA4_APX_FP8")) {
                 if (std::string(e) == "0") env_fp8_on = false;
+                else if (std::string(e) == "1") env_fp8_on = true;
             }
             if (dp.major >= 10 && (env_nvfp4_on || env_fp8_on)) {
                 if (cublasLtCreate(&cublas_lt) == CUBLAS_STATUS_SUCCESS) {

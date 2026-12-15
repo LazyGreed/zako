@@ -319,6 +319,28 @@ int main() {
         assert(std::fabs(out[32] - 34.25f) < 1e-6f);
     }
 
+
+    // 10. APX Phase 4 Static Dispatch Table & ZAKO_APX_FORCE overrides
+    {
+        // Numerically sensitive reductions ALWAYS locked FP32 even with ZAKO_APX_FORCE
+        assert(select_apx_precision(HardwareTier::GB10_30GB, ApxOperator::NORM_SOFTMAX_ROUTER, ApxPhase::PREFILL, 2048, 0, "nvfp4") == ApxPrecision::FP32);
+        // B=1 decode stays W4_GEMV across all tiers
+        assert(select_apx_precision(HardwareTier::RTX3050_6GB, ApxOperator::DENSE_LINEAR, ApxPhase::DECODE_B1, 1) == ApxPrecision::W4_GEMV);
+        assert(select_apx_precision(HardwareTier::GB10_30GB, ApxOperator::DENSE_LINEAR, ApxPhase::DECODE_B1, 1) == ApxPrecision::W4_GEMV);
+        // Prefill winners per arch
+        assert(select_apx_precision(HardwareTier::RTX3050_6GB, ApxOperator::DENSE_LINEAR, ApxPhase::PREFILL, 1024) == ApxPrecision::INT8_TC);
+        assert(select_apx_precision(HardwareTier::RTX5070TI_16GB, ApxOperator::DENSE_LINEAR, ApxPhase::PREFILL, 1024) == ApxPrecision::NVFP4_E2M1);
+        assert(select_apx_precision(HardwareTier::GB10_30GB, ApxOperator::ATTN_QKV_O, ApxPhase::PREFILL, 1024) == ApxPrecision::FP8_E4M3);
+        assert(select_apx_precision(HardwareTier::GB10_30GB, ApxOperator::MOE_EXPERT, ApxPhase::PREFILL, 32) == ApxPrecision::NVFP4_E2M1);
+        // KV cache tiering
+        assert(select_apx_precision(HardwareTier::RTX3050_6GB, ApxOperator::KV_CACHE, ApxPhase::DECODE_B1, 1, 8192) == ApxPrecision::KV_INT8);
+        assert(select_apx_precision(HardwareTier::RTX3050_6GB, ApxOperator::KV_CACHE, ApxPhase::DECODE_B1, 1, 24576) == ApxPrecision::KV_INT4);
+        assert(select_apx_precision(HardwareTier::GB10_30GB, ApxOperator::KV_CACHE, ApxPhase::DECODE_B1, 1, 262144) == ApxPrecision::KV_FP8);
+        // Deterministic ZAKO_APX_FORCE override
+        assert(select_apx_precision(HardwareTier::GB10_30GB, ApxOperator::DENSE_LINEAR, ApxPhase::PREFILL, 1024, 0, "bf16") == ApxPrecision::BF16);
+        assert(select_apx_precision(HardwareTier::RTX3050_6GB, ApxOperator::DENSE_LINEAR, ApxPhase::PREFILL, 1024, 0, "nvfp4") == ApxPrecision::INT8_TC);
+    }
+
     printf("test_contracts (multi-GPU rtx3050 + rtx5070ti + gb10-30gb + Q5_1/IQ4_NL PLE + Q5_K embed): ALL PASS\n");
     return 0;
 }
