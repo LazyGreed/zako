@@ -105,3 +105,11 @@ Subject to four hard constraints:
 | ---: | ---: | ---: | ---: | ---: |
 | `2,042` tok | `2,382.55 tok/s` | **`2,626.28 tok/s`** | **`+10.2%`** (PASS `>= 5%` gate) | `65.90 tok/s` |
 | `8,192` tok | `2,905.84 tok/s` | **`2,972.33 tok/s`** | **`+2.3%`** (FlashAttention-bound) | `65.58 tok/s` |
+
+### Phase 3 & Phase 4 — KV Tiering, Long-Context Bugfix & Static APX Dispatch (`ee2d6d4`, `69999b7`)
+
+- **Critical Long-Context Bug Fixed (`69999b7`):** `zako-gemma4` previously allocated sliding-window layers with `kv.cache_cap = sliding_window (1024)` while prefilling chunks up to `chunk_cap = 4096`, causing intra-chunk ring-buffer wraparound to overwrite earlier tokens before FlashAttention read them. Raising `kv.cache_cap = min(max_seq, sliding_window + chunk_cap)` eliminated the corruption cleanly.
+- **Khmer+English RAG NIAH Validation (DGX GB10 `sm_121a`, APX `FP8` + `NVFP4` prefill + `--kv fp8`):**
+  - `16,384` tokens (`needle_pos=10038`, depth `61.3%`): **`PASS=True | exact_match=True`** (`ZAKO-KHMER-256K-9472-ANGKOR`), `prefill=2,319.64 tok/s`, `TTFT=7.07s`.
+  - `FP8` KV vs `BF16` KV decode throughput at 16K: `+11.9%` faster (`63.70` vs `56.91 tok/s`) with identical greedy output.
+- **Static APX Dispatch Table (`ee2d6d4`, `engines/zako/csrc/core/engine_contracts.hpp`):** Encoded `select_apx_precision(tier, op, phase, batch_size, context_len, force_env)` across `RTX3050_6GB`, `RTX5070TI_16GB`, and `GB10_30GB` with locked `FP32` reductions, `INT4`/`INT8`/`FP8` KV tiering, and deterministic `ZAKO_APX_FORCE=` override, verified by `make -C engines/zako test` across all three hosts.
