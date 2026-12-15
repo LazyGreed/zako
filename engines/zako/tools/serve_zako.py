@@ -189,6 +189,8 @@ def build_pool_from_config(
         eff_max_seq = max_seq or _extract_max_seq_from_cmd(cmd)
         aliases = [str(a) for a in (cfg.get("aliases") or []) if a and str(a) != eff_model_id]
         evict_paths = cfg.get("evict_paths")
+        if evict_paths is None:
+            evict_paths = _extract_weight_paths_from_cmd(cmd)
 
         worker = EngineWorker(
             cmd,
@@ -219,6 +221,134 @@ def build_pool_from_config(
             )
         )
     return MultiModelRouter(contexts, default_model_id=default_model_id)
+
+
+def discover_auto_pool_entries(
+    *,
+    repo_root: Path,
+    models_dir: Path,
+    gpu_profile: str,
+    args: Any,
+) -> List[Dict[str, Any]]:
+    """Discover all runnable local models for `--track auto` multi-model serving.
+
+    Returns pool entry dicts for every discovered model whose engine binary and
+    tokenizer are present. Callers launch `MultiModelRouter` when >= 2 runnable
+    models are found and fall back to the single-model path otherwise.
+    """
+    discovered = _model_registry.discover_models(models_dir, gpu_profile=gpu_profile)
+    if len(discovered) < 2:
+        return []
+
+    default_sampling = {
+        "temperature": getattr(args, "default_temperature", None),
+        "think_temperature": getattr(args, "think_temp", None),
+        "top_p": getattr(args, "default_top_p", None),
+        "top_k": getattr(args, "default_top_k", None),
+        "min_p": getattr(args, "default_min_p", None),
+        "presence_penalty": getattr(args, "default_presence_penalty", None),
+        "repetition_penalty": getattr(args, "default_repetition_penalty", None),
+    }
+    has_static_sampling = any(v is not None for v in default_sampling.values())
+    prec_flag = "--fp4" if getattr(args, "fp4", False) else "--fp6"
+    idle_timeout_sec = max(0.0, float(getattr(args, "idle_timeout", 0.0) or 0.0))
+    pin = bool(getattr(args, "pin", False))
+    lazy_load = False if pin else bool(getattr(args, "lazy_load", False))
+
+    entries: List[Dict[str, Any]] = []
+    for spec in discovered:
+        tok_override = getattr(args, "tokenizer", None)
+        tok_dir = (
+            Path(tok_override)
+            if tok_override
+            else (
+                Path(spec.tokenizer_dir)
+                if spec.tokenizer_dir
+                else models_dir / "tokenizer-compat"
+            )
+        )
+        if not (tok_dir.is_dir() and (tok_dir / "tokenizer.json").exists()):
+            continue
+        eff_track = (
+            "gemma4"
+            if spec.family == _model_registry.FAMILY_GEMMA4 or spec.recommended_track == "gemma4"
+            else ("gb10" if gpu_profile == "gb10" and spec.recommended_track == "lamq14" else spec.recommended_track)
+        )
+        raw_kv = str(getattr(args, "kv", "int8") or "int8")
+        eff_kv = (
+            ("bf16" if raw_kv == "bf16" else "fp8")
+            if eff_track == "gemma4"
+            else raw_kv
+        )
+        try:
+            build_default_engine_cmd(
+                repo_root=repo_root,
+                models_dir=models_dir,
+                track=eff_track,
+                prec_flag=prec_flag,
+                max_seq=getattr(args, "max_seq", None),
+                kv_mode=eff_kv,
+                expert_profile=getattr(args, "expert_profile", None),
+                spec_mode=getattr(args, "mode", "hybrid"),
+                dflash_path=getattr(args, "dflash", None),
+                vram_target_mib=float(getattr(args, "vram_target_mib", 12350.0)),
+                model=spec.model_id,
+                ple_gguf=getattr(args, "ple_gguf", None),
+                lamq_experts=getattr(args, "lamq_experts", None),
+                lamq_meta=getattr(args, "lamq_meta", None),
+                router_mode=str(getattr(args, "router_mode", "stock") or "stock"),
+                max_slots=int(getattr(args, "max_slots", 1) or 1),
+                max_tokens=int(getattr(args, "max_tokens", DEFAULT_MAX_TOKENS) or DEFAULT_MAX_TOKENS),
+            )
+        except FileNotFoundError as exc:
+            print(f"[serve] Skipping discovered model '{spec.model_id}': {exc}", flush=True)
+            continue
+
+        entry: Dict[str, Any] = {
+            "model_id": spec.model_id,
+            "model": spec.model_id,
+            "track": eff_track,
+            "tokenizer": str(tok_dir),
+            "family": spec.family,
+            "weight_format": spec.weight_format,
+            "kv": eff_kv,
+            "mode": getattr(args, "mode", "hybrid"),
+            "max_slots": int(getattr(args, "max_slots", 1) or 1),
+            "max_queue": int(getattr(args, "max_queue", 16) or 16),
+            "max_tokens": int(getattr(args, "max_tokens", DEFAULT_MAX_TOKENS) or DEFAULT_MAX_TOKENS),
+            "fp4": bool(getattr(args, "fp4", False)),
+            "router_mode": str(getattr(args, "router_mode", "stock") or "stock"),
+            "vram_target_mib": float(getattr(args, "vram_target_mib", 12350.0)),
+            "sampling_preset": (
+                "gemma4"
+                if spec.family == _model_registry.FAMILY_GEMMA4
+                else str(getattr(args, "sampling_preset", "qwen4") or "qwen4")
+            ),
+            "reasoning_effort": (
+                getattr(args, "reasoning_effort", None)
+                if getattr(args, "reasoning_effort", None) is not None
+                else spec.recommended_reasoning_effort
+            ),
+            "lazy_load": lazy_load,
+            "pin": pin,
+            "idle_timeout_sec": idle_timeout_sec,
+        }
+        if getattr(args, "max_seq", None) is not None:
+            entry["max_seq"] = int(args.max_seq)
+        if getattr(args, "dflash", None):
+            entry["dflash"] = args.dflash
+        if getattr(args, "expert_profile", None):
+            entry["expert_profile"] = args.expert_profile
+        if getattr(args, "ple_gguf", None):
+            entry["ple_gguf"] = args.ple_gguf
+        if getattr(args, "lamq_experts", None):
+            entry["lamq_experts"] = args.lamq_experts
+        if getattr(args, "lamq_meta", None):
+            entry["lamq_meta"] = args.lamq_meta
+        if has_static_sampling:
+            entry["default_sampling"] = default_sampling
+        entries.append(entry)
+    return entries
 
 
 def resolve_default_models_dir(engine_dir: Optional[Path] = None) -> Path:
@@ -309,6 +439,9 @@ def main() -> None:
     args = ap.parse_args()
 
     models_dir = Path(args.models_dir)
+    pool_entries: Optional[List[Dict[str, Any]]] = None
+    cfg_default_model: Optional[str] = None
+    detected_gpu_prof_early: Optional[str] = None
     if args.pool_config:
         raw_pool = str(args.pool_config).strip()
         pool_path = Path(raw_pool)
@@ -326,8 +459,27 @@ def main() -> None:
             sys.exit("ERROR: --pool-config must be a JSON array or object containing a 'models' array.")
         if not isinstance(pool_entries, list) or not pool_entries:
             sys.exit("ERROR: --pool-config contains no model entries.")
+    elif (
+        args.track == "auto"
+        and not args.model
+        and not args.engine
+        and not args.engine_cmd
+        and not args.model_dir
+        and not args.model_id
+    ):
+        detected_gpu_prof_early = detect_gpu_profile()
+        auto_entries = discover_auto_pool_entries(
+            repo_root=repo_root,
+            models_dir=models_dir,
+            gpu_profile=detected_gpu_prof_early,
+            args=args,
+        )
+        if len(auto_entries) >= 2:
+            pool_entries = auto_entries
+            cfg_default_model = auto_entries[0]["model_id"]
 
-        detected_gpu_prof = detect_gpu_profile()
+    if pool_entries:
+        detected_gpu_prof = detected_gpu_prof_early or detect_gpu_profile()
         router = build_pool_from_config(
             pool_entries,
             repo_root=repo_root,

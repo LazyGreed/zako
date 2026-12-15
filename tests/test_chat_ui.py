@@ -108,3 +108,79 @@ def test_cache_source_and_missing_engine_stats():
     assert unavailable["cache_source"] == "unavailable"
     assert unavailable["cache_hit_rate"] is None
     assert unavailable["prefill_tps"] is None
+
+
+def test_gb10_nvidia_smi_na_and_auto_pool_discovery(tmp_path, monkeypatch):
+    import types
+    from zako_serving import configuration as cfg
+
+    monkeypatch.setattr(
+        cfg.subprocess,
+        "check_output",
+        lambda *a, **kw: "NVIDIA GB10, [N/A], 12.1\n",
+    )
+    assert cfg.detect_nvidia_gpu() == ("NVIDIA GB10", 0, 12)
+    assert cfg.detect_gpu_profile() == "gb10"
+
+    repo_root = tmp_path / "engine"
+    repo_root.mkdir()
+    (repo_root / "zako-core").write_text("#!/bin/sh\n")
+    (repo_root / "zako-gemma4").write_text("#!/bin/sh\n")
+
+    models_dir = tmp_path / "models"
+    qwen_dir = models_dir / "Swift-Qwen4-35B-A3B-Q4_K_XL"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "swift_q4kxl.q4iq").write_bytes(b"q4iq")
+    (qwen_dir / "tokenizer.json").write_text("{}")
+
+    gemma_dir = models_dir / "Gemma-4-26B-A4B-IT-NVFP4"
+    gemma_dir.mkdir(parents=True)
+    (gemma_dir / "gemma4_26b_a4b.g4fp4").write_bytes(b"g4fp4")
+    (gemma_dir / "tokenizer.json").write_text("{}")
+
+    ns = types.SimpleNamespace(
+        lazy_load=True,
+        idle_timeout=300.0,
+        pin=False,
+        kv="int8",
+        mode="hybrid",
+        max_slots=1,
+        max_queue=16,
+        max_tokens=32768,
+        max_seq=None,
+        fp4=False,
+        router_mode="stock",
+        vram_target_mib=12350.0,
+        sampling_preset="qwen4",
+        reasoning_effort=None,
+        tokenizer=None,
+        dflash=None,
+        expert_profile=None,
+        ple_gguf=None,
+        lamq_experts=None,
+        lamq_meta=None,
+    )
+    entries = srv.discover_auto_pool_entries(
+        repo_root=repo_root,
+        models_dir=models_dir,
+        gpu_profile="gb10",
+        args=ns,
+    )
+    ids = [e["model_id"] for e in entries]
+    assert "swift-qwen4-35b-a3b-q4iq" in ids
+    assert "gemma4-26b-a4b-it-nvfp4" in ids
+    by_id = {e["model_id"]: e for e in entries}
+    assert by_id["gemma4-26b-a4b-it-nvfp4"]["sampling_preset"] == "gemma4"
+    assert by_id["gemma4-26b-a4b-it-nvfp4"]["lazy_load"] is True
+    assert by_id["gemma4-26b-a4b-it-nvfp4"]["idle_timeout_sec"] == 300.0
+    assert by_id["swift-qwen4-35b-a3b-q4iq"]["sampling_preset"] == "qwen4"
+
+    # If zako-gemma4 binary is absent, it is cleanly skipped rather than crashing.
+    (repo_root / "zako-gemma4").unlink()
+    entries_single = srv.discover_auto_pool_entries(
+        repo_root=repo_root,
+        models_dir=models_dir,
+        gpu_profile="gb10",
+        args=ns,
+    )
+    assert [e["model_id"] for e in entries_single] == ["swift-qwen4-35b-a3b-q4iq"]

@@ -25,7 +25,10 @@ def detect_nvidia_gpu() -> Tuple[str, int, int]:
         ).strip().splitlines()[0]
         parts = [p.strip() for p in out.split(",")]
         name = parts[0]
-        vram_mb = int(float(parts[1]))
+        try:
+            vram_mb = int(float(parts[1]))
+        except ValueError:
+            vram_mb = 0
         cc_major = int(parts[2].split(".")[0])
         return name, vram_mb, cc_major
     except Exception:
