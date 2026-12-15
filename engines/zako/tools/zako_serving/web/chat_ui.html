@@ -102,5 +102,16 @@
       </footer>
     </main>
   </div>
+  <div id="confirm-overlay" class="modal-overlay" hidden>
+    <div id="confirm-dialog" class="modal-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+      <div class="modal-kicker">Confirm</div>
+      <h2 id="confirm-title" class="modal-title">Clear all conversations?</h2>
+      <p id="confirm-body" class="modal-body">This removes saved chat history in this browser tab. Prompts on the server are unaffected.</p>
+      <div class="modal-actions">
+        <button id="confirm-cancel" class="quiet" type="button">Cancel</button>
+        <button id="confirm-ok" class="modal-danger" type="button">Clear conversations</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

@@ -16,6 +16,7 @@ document.addEventListener("DOMContentLoaded", () => {
     welcome: $("welcome"), contextLine: $("context-line"), contextLabel: $("context-label"),
     contextProgress: $("context-progress"), contextPanel: $("context-panel"), form: $("composer"), prompt: $("prompt"),
     send: $("send"), stop: $("stop"), activity: $("activity"),
+    confirmOverlay: $("confirm-overlay"), confirmCancel: $("confirm-cancel"), confirmOk: $("confirm-ok"),
   };
   const THEME_KEY = "zako.chat.theme";
   const THINKING_KEY = "zako.chat.thinking";
@@ -370,6 +371,25 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  async function copyText(text) {
+    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.className = "sr-copy-buffer";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
   function flashButtonLabel(button, copiedText, originalText) {
     button.textContent = copiedText;
     clearTimeout(button._copyTimer);
@@ -450,10 +470,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const copyBtn = create("button", "code-copy", "Copy");
         copyBtn.type = "button";
         copyBtn.addEventListener("click", async () => {
-          try {
-            await navigator.clipboard.writeText(source);
-            flashButtonLabel(copyBtn, "Copied", "Copy");
-          } catch (_) { setActivity("Clipboard unavailable. Select the code to copy."); }
+          if (await copyText(source)) flashButtonLabel(copyBtn, "Copied", "Copy");
+          else setActivity("Clipboard unavailable. Select the code to copy.");
         });
         header.append(copyBtn);
         const pre = create("pre");
@@ -774,10 +792,8 @@ document.addEventListener("DOMContentLoaded", () => {
         if (message.content) {
           const copy = create("button", "quiet", "Copy response"); copy.type = "button";
           copy.addEventListener("click", async () => {
-            try {
-              await navigator.clipboard.writeText(message.content);
-              flashButtonLabel(copy, "Copied", "Copy response");
-            } catch (_) { setActivity("Clipboard unavailable. Select the text to copy."); }
+            if (await copyText(message.content)) flashButtonLabel(copy, "Copied", "Copy response");
+            else setActivity("Clipboard unavailable. Select the text to copy.");
           });
           actions.append(copy);
         }
@@ -824,12 +840,36 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.prompt.value = "";
     save(); render(); closeSidebar(); elements.prompt.focus(); setActivity("Ready");
   });
-  elements.clear.addEventListener("click", () => {
-    if (busy || !window.confirm("Clear all conversations in this browser tab?")) return;
+  function openClearConfirm() {
+    if (!elements.confirmOverlay) return;
+    elements.confirmOverlay.hidden = false;
+    elements.confirmCancel?.focus();
+  }
+  function closeClearConfirm() {
+    if (!elements.confirmOverlay) return;
+    elements.confirmOverlay.hidden = true;
+    elements.clear?.focus();
+  }
+  function doClearConversations() {
+    closeClearConfirm();
     const prev = current();
     chats = []; makeChat(prev?.model, prev?.thinking);
     elements.prompt.value = "";
     save(); render(); closeSidebar(); setActivity("Conversations cleared");
+  }
+  elements.clear.addEventListener("click", () => {
+    if (busy) return;
+    openClearConfirm();
+  });
+  elements.confirmCancel?.addEventListener("click", closeClearConfirm);
+  elements.confirmOk?.addEventListener("click", doClearConversations);
+  elements.confirmOverlay?.addEventListener("click", event => {
+    if (event.target === elements.confirmOverlay) closeClearConfirm();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && elements.confirmOverlay && !elements.confirmOverlay.hidden) {
+      closeClearConfirm();
+    }
   });
   elements.maxOutput.addEventListener("input", () => { current().maxOutput = elements.maxOutput.value; save(); });
   elements.refresh.addEventListener("click", loadModels);

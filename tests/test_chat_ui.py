@@ -231,5 +231,8 @@ def test_chat_ui_favicon_served():
     fav = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "favicon.svg").read_text(encoding="utf-8")
     http_py = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "http_adapter.py").read_text(encoding="utf-8")
     assert 'href="/favicon.svg"' in html
+    assert 'id="confirm-overlay"' in html
+    js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
+    assert "execCommand(\"copy\")" in js and "window.confirm" not in js
     assert "<svg" in fav and "<style" not in fav
     assert '"/favicon.svg"' in http_py and '"/favicon.ico"' in http_py

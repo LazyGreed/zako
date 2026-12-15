@@ -139,6 +139,9 @@ def test_gemma4_default_context_256k_and_max_tokens_32k(tmp_path: Path, monkeypa
 def test_gemma4_sampling_and_bos_contracts():
     cu = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "zako_gemma4.cu").read_text(encoding="utf-8")
     assert "build_filtered_dist" in cu
+    kernels = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "gemma4_kernels.cuh").read_text(encoding="utf-8")
+    assert "int half_head = head_dim >> 1;" in kernels
+    assert "vec[j + half_head]" in kernels
     assert 'k == "top_k"' in cu
     assert 'k == "top_p"' in cu
     assert 'k == "min_p"' in cu

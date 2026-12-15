@@ -204,22 +204,25 @@ __global__ void head_rmsnorm_rope_kernel(
     }
     __syncthreads();
 
-    // 2) RoPE (NeoX half-split layout: pair (j, j + rotary_dim/2))
-    //    For proportional RoPE (rotary_dim < head_dim), exponent denominator is head_dim!
+    // 2) RoPE (NeoX half-split layout: rotate_half pairs (j, j + head_dim/2))
+    //    For proportional RoPE (rotary_dim < head_dim), active freqs are j in [0, rotary_dim/2)
+    //    with denominator head_dim, paired across the full head half-split (j, j + head_dim/2),
+    //    leaving [rotary_dim/2, head_dim/2) and [head_dim/2 + rotary_dim/2, head_dim) unrotated.
     if (rotary_dim > 0) {
-        int half_rot = rotary_dim >> 1;
+        int half_rot  = rotary_dim >> 1;
+        int half_head = head_dim >> 1;
         int p_off = (d_pos != nullptr) ? *d_pos : pos_offset;
         float pos = static_cast<float>(p_off + b);
-        float denom = static_cast<float>(head_dim); // exact for both full (rotary==head_dim) and proportional RoPE
+        float denom = static_cast<float>(head_dim);
         for (int j = threadIdx.x; j < half_rot; j += blockDim.x) {
             float freq = powf(rope_theta, -2.0f * static_cast<float>(j) / denom);
             float angle = pos * freq;
             float c, s;
             __sincosf(angle, &s, &c);
             float x0 = vec[j];
-            float x1 = vec[j + half_rot];
-            vec[j]            = x0 * c - x1 * s;
-            vec[j + half_rot] = x1 * c + x0 * s;
+            float x1 = vec[j + half_head];
+            vec[j]             = x0 * c - x1 * s;
+            vec[j + half_head] = x1 * c + x0 * s;
         }
     }
 }
