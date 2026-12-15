@@ -297,6 +297,8 @@ public:
     uint64_t              weight_slab_bytes = 0;
 
     __nv_bfloat16*        d_embed_tokens    = nullptr; // [262144, 1024] (tied lm_head)
+    uint8_t*              d_lm_head_q4      = nullptr; // [262144, 512] Q4_0 packed
+    __half*               d_lm_head_scale   = nullptr; // [262144, 32]  Q4_0 scales
     __nv_bfloat16*        d_norm            = nullptr; // [1024]
     __nv_bfloat16*        d_pre_projection  = nullptr; // [1024, 5632]
     __nv_bfloat16*        d_post_projection = nullptr; // [2816, 1024]
@@ -335,6 +337,8 @@ public:
         d_weight_slab     = nullptr;
         weight_slab_bytes = 0;
         d_embed_tokens    = nullptr;
+        d_lm_head_q4      = nullptr;
+        d_lm_head_scale   = nullptr;
         d_norm            = nullptr;
         d_pre_projection  = nullptr;
         d_post_projection = nullptr;
@@ -489,6 +493,17 @@ public:
         d_attn_split_m   = alloc_gpu<float>(cfg.num_attention_heads * 16);
         d_attn_split_l   = alloc_gpu<float>(cfg.num_attention_heads * 16);
         d_attn_split_out = alloc_gpu<float>(static_cast<size_t>(cfg.num_attention_heads) * 16 * cfg.global_head_dim);
+        // Quantize assistant tied lm_head [vocab, 1024] BF16 (537 MB) -> Q4_0 (151 MB) on GPU
+        {
+            int n_groups = cfg.hidden_size >> 5;
+            d_lm_head_q4    = alloc_gpu<uint8_t>(static_cast<size_t>(cfg.vocab_size) * (cfg.hidden_size / 2));
+            d_lm_head_scale = alloc_gpu<__half>(static_cast<size_t>(cfg.vocab_size) * n_groups);
+            int64_t total_g = static_cast<int64_t>(cfg.vocab_size) * n_groups;
+            int qblocks = static_cast<int>((total_g + 255) / 256);
+            quantize_bf16_to_q4_kernel<<<qblocks, 256>>>(
+                d_embed_tokens, d_lm_head_q4, d_lm_head_scale, cfg.vocab_size, cfg.hidden_size);
+            GEMMA4_ASST_CUDA_CHECK(cudaDeviceSynchronize());
+        }
 
         loaded = true;
         return true;
@@ -617,8 +632,8 @@ public:
         // 5) Tied lm_head (`embed_tokens`) + greedy argmax (no softcap on assistant)
         constexpr int kWarpsPerBlock = 8;
         int grid = (cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
-        lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-            d_h_norm, d_embed_tokens, d_logits, cfg.vocab_size, D, cfg.final_logit_softcapping);
+        lm_head_q4_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_h_norm, d_lm_head_q4, d_lm_head_scale, d_logits, cfg.vocab_size, D, cfg.final_logit_softcapping);
 
         int32_t* tok_dst = (d_out_token_id != nullptr) ? d_out_token_id : d_argmax_out;
         argmax_block_kernel<<<256, 256, 0, stream>>>(d_logits, d_argmax_vals, d_argmax_idxs, cfg.vocab_size);

@@ -28,7 +28,7 @@
 | **RTX 3050 6 GB** | `sm_86` | `Cyber-Q4_K_M` + DFlash2 | `228 tok/s` *(24K)* | **`40.5 tok/s`** DFLASH; `40.0` HYBRID | **`46.0 tok/s`** | `4.60 GiB` ledger / `5,050 MiB` cap | `128/128 0-DIFF` |
 | **RTX 5070 Ti 16 GB** | `sm_120a` | `LAMQ-14.7GB` + DFlash2 | **`3,085 tok/s`** *(16K, NOSPEC)* | **`153–337 tok/s`** | **`82–235 tok/s`** | `11,082 / 11,412 MiB` | `0-DIFF` · `0` spills |
 | **DGX Spark GB10** | `sm_121a` | `Swift-Q4_K_XL` + DFlash2 | **`3,597 tok/s`** *(256K cold, HYBRID)* | **`125–129 tok/s`** *(32K)* | **`76 tok/s`** *(256K)* | `27,837 / 30,720 MiB unified` | `128/128 0-DIFF` · NIAH PASS |
-| **DGX Spark GB10** | `sm_121a` | `Gemma-4-26B-A4B-IT` NVFP4 + Assistant | **`1,602 tok/s`** *(6.5K)*; `108` *(256K)* | **`49–67 tok/s`** *(0–6.5K)*; `44.8` *(1K cont.)* | **`63.8 tok/s`** *(bilingual)* | `18.25 GiB` *(256K FP8 KV)* | `64/64 0-DIFF` · 256K needle `FAIL` |
+| **DGX Spark GB10** | `sm_121a` | `Gemma-4-26B-A4B-IT` NVFP4 + Q4 LM + FA2 | **`2,645 tok/s`** *(6.5K)*; **`2,286`** *(32K)* | **`55.4 tok/s`** NOSPEC · **`77.9`** HYBRID | **`55.2 tok/s`** *(bilingual)* | `18.8 GiB` *(256K FP8 KV)* | `64/64 0-DIFF` · `T>0` lossless |
 
 - **Long context:** profiles configure 256K (`262,144`) total context and up to 32K (`32,768`) output, subject to the total sequence budget; NIAH retrieval passes at **24K** (`sm_86`), **64K** (`sm_120a`, `409.5K tok/s` prefix-cached), and **64K / 128K** (`sm_121a`, `3,514 tok/s` prefill).
 - **Practical greedy decode (eight workloads; NOSPEC → HYBRID):** RTX 3050 24.46 → 39.17 tok/s (1.60×); RTX 5070 Ti 79.20 → 108.96 tok/s (1.38×). Selected peaks use different workloads, quantizations and cache conditions; no independent matched-engine baseline is established.

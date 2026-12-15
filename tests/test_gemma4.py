@@ -108,3 +108,8 @@ def test_gemma4_csrc_contracts():
     assert "verify_graph_exec" in cu
     assert "gemma4_attn_splitk_phase1_kernel" in kernels
     assert "lm_head_bf16_softcap_batch_kernel" in kernels
+    assert "lm_head_q4_softcap_kernel" in kernels
+    assert "lm_head_q4_softcap_batch_kernel" in kernels
+    assert "fa_online_softmax_kernel" in kernels
+    assert "flash_attention_prefill_cublas" in cu
+    assert "Unsupported --lm-head mode" in cu

@@ -147,8 +147,9 @@ class Gemma4Engine {
 public:
     Gemma4Config cfg;
     int          max_seq     = 8192;
-    bool         use_fp8_kv  = true;
-    int          chunk_cap   = 4096;
+    bool         use_fp8_kv    = true;
+    bool         use_q4_lmhead = true;
+    int          chunk_cap     = 4096;
 
     G4MmapFile             model_file;
     Gemma4AssistantDrafter assistant;
@@ -206,6 +207,20 @@ public:
     float*         d_attn_split_l   = nullptr; // [16 * 16 * 16]
     float*         d_attn_split_out = nullptr; // [16 * 16 * 16 * max_head_dim]
     cudaGraphExec_t verify_graph_exec[9] = {};   // CUDA graphs for B=2..8 spec verify
+    // Q4_0 quantized main lm_head (415 MB vs 1,476 MB BF16)
+    uint8_t*       d_lm_head_q4    = nullptr;
+    __half*        d_lm_head_scale = nullptr;
+    // cuBLAS BF16 TensorCore Tiled FlashAttention scratch (~52 MB)
+    static constexpr int kFaQBlk = 256;
+    static constexpr int kFaKBlk = 1024;
+    __nv_bfloat16* d_fa_q_bf16 = nullptr;
+    __nv_bfloat16* d_fa_k_bf16 = nullptr;
+    __nv_bfloat16* d_fa_v_bf16 = nullptr;
+    float*         d_fa_s_f32  = nullptr;
+    __nv_bfloat16* d_fa_p_bf16 = nullptr;
+    float*         d_fa_o_f32  = nullptr;
+    float*         d_fa_m_f32  = nullptr;
+    float*         d_fa_l_f32  = nullptr;
 
     std::vector<float> h_logits;
 
@@ -336,9 +351,10 @@ public:
     }
 
     bool load(const std::string& model_path, const std::string& assistant_path,
-              int max_seq_in, bool fp8_kv) {
+              int max_seq_in, bool fp8_kv, bool q4_lmhead = true) {
         max_seq    = std::max(64, max_seq_in);
         use_fp8_kv = fp8_kv;
+        use_q4_lmhead = q4_lmhead;
 
         std::string err;
         if (!model_file.open_file(model_path, &err)) {
@@ -596,6 +612,27 @@ public:
         d_attn_split_m   = alloc_gpu<float>(static_cast<size_t>(split_bh_cap) * 16);
         d_attn_split_l   = alloc_gpu<float>(static_cast<size_t>(split_bh_cap) * 16);
         d_attn_split_out = alloc_gpu<float>(static_cast<size_t>(split_bh_cap) * 16 * cfg.global_head_dim);
+        // cuBLAS BF16 TensorCore Tiled FlashAttention scratch
+        int max_kv_heads = 1;
+        for (const auto& dl : layers) max_kv_heads = std::max(max_kv_heads, dl.n_kv_heads);
+        d_fa_q_bf16 = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(max_q_heads) * kFaQBlk * cfg.global_head_dim);
+        d_fa_k_bf16 = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(max_kv_heads) * kFaKBlk * cfg.global_head_dim);
+        d_fa_v_bf16 = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(max_kv_heads) * kFaKBlk * cfg.global_head_dim);
+        d_fa_s_f32  = alloc_gpu<float>(static_cast<size_t>(max_q_heads) * kFaQBlk * kFaKBlk);
+        d_fa_p_bf16 = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(max_q_heads) * kFaQBlk * kFaKBlk);
+        d_fa_o_f32  = alloc_gpu<float>(static_cast<size_t>(max_q_heads) * kFaQBlk * cfg.global_head_dim);
+        d_fa_m_f32  = alloc_gpu<float>(static_cast<size_t>(max_q_heads) * kFaQBlk);
+        d_fa_l_f32  = alloc_gpu<float>(static_cast<size_t>(max_q_heads) * kFaQBlk);
+        if (use_q4_lmhead) {
+            int n_groups = cfg.hidden_size >> 5;
+            d_lm_head_q4    = alloc_gpu<uint8_t>(static_cast<size_t>(cfg.vocab_size) * (cfg.hidden_size / 2));
+            d_lm_head_scale = alloc_gpu<__half>(static_cast<size_t>(cfg.vocab_size) * n_groups);
+            int64_t total_g = static_cast<int64_t>(cfg.vocab_size) * n_groups;
+            int qblocks = static_cast<int>((total_g + 255) / 256);
+            quantize_bf16_to_q4_kernel<<<qblocks, 256, 0, stream>>>(
+                d_embed_tokens, d_lm_head_q4, d_lm_head_scale, cfg.vocab_size, cfg.hidden_size);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
 
         size_t mem_free = 0, mem_total = 0;
         cudaMemGetInfo(&mem_free, &mem_total);
@@ -659,6 +696,81 @@ public:
             v.use_fp8_kv = use_fp8_kv;
         }
         return v;
+    }
+
+    void flash_attention_prefill_cublas(
+        const DeviceLayer& dl, const LayerKVCache& kv,
+        int B, int n_q_heads, int pos_offset)
+    {
+        const int HD  = dl.head_dim;
+        const int gqa = n_q_heads / dl.n_kv_heads;
+        const float one  = 1.0f;
+        const float zero = 0.0f;
+
+        for (int q0 = 0; q0 < B; q0 += kFaQBlk) {
+            int qb  = std::min(kFaQBlk, B - q0);
+            int M_q = gqa * qb;
+            int total_rows = n_q_heads * qb;
+
+            fa_pack_q_bf16_kernel<<<total_rows, 256, 0, stream>>>(
+                d_q, d_fa_q_bf16, d_fa_o_f32, d_fa_m_f32, d_fa_l_f32,
+                q0, qb, n_q_heads, dl.n_kv_heads, HD, 1.0f);
+
+            int q_pos_min = pos_offset + q0;
+            int q_pos_max = pos_offset + q0 + qb - 1;
+            int k_start = (kv.is_sliding && q_pos_min >= cfg.sliding_window)
+                ? (q_pos_min - cfg.sliding_window + 1) : 0;
+            int k_end = q_pos_max;
+
+            for (int k0 = k_start; k0 <= k_end; k0 += kFaKBlk) {
+                int kb = std::min(kFaKBlk, k_end - k0 + 1);
+
+                if (use_fp8_kv) {
+                    fa_gather_kv_bf16_kernel<true><<<dl.n_kv_heads * kb, 256, 0, stream>>>(
+                        kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
+                        k0, kb, dl.n_kv_heads, HD, kv.cache_cap, kv.is_sliding,
+                        dl.k_scale, dl.v_scale);
+                } else {
+                    fa_gather_kv_bf16_kernel<false><<<dl.n_kv_heads * kb, 256, 0, stream>>>(
+                        kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
+                        k0, kb, dl.n_kv_heads, HD, kv.cache_cap, kv.is_sliding,
+                        1.0f, 1.0f);
+                }
+
+                // S[n_kv_heads, M_q, kb] = Q[n_kv_heads, M_q, HD] @ K[n_kv_heads, kb, HD]^T
+                CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    kb, M_q, HD,
+                    &one,
+                    d_fa_k_bf16, CUDA_R_16BF, HD, static_cast<long long>(kb) * HD,
+                    d_fa_q_bf16, CUDA_R_16BF, HD, static_cast<long long>(M_q) * HD,
+                    &zero,
+                    d_fa_s_f32,  CUDA_R_32F,  kb, static_cast<long long>(M_q) * kb,
+                    dl.n_kv_heads,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+                // Online softmax + causal/sliding mask + O rescale
+                fa_online_softmax_kernel<<<total_rows, 256, 0, stream>>>(
+                    d_fa_s_f32, d_fa_p_bf16, d_fa_o_f32, d_fa_m_f32, d_fa_l_f32,
+                    pos_offset, q0, qb, k0, kb, HD, cfg.sliding_window, kv.is_sliding);
+
+                // O[n_kv_heads, M_q, HD] += P[n_kv_heads, M_q, kb] @ V[n_kv_heads, kb, HD]
+                CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    HD, M_q, kb,
+                    &one,
+                    d_fa_v_bf16, CUDA_R_16BF, HD, static_cast<long long>(kb) * HD,
+                    d_fa_p_bf16, CUDA_R_16BF, kb, static_cast<long long>(M_q) * kb,
+                    &one,
+                    d_fa_o_f32,  CUDA_R_32F,  HD, static_cast<long long>(M_q) * HD,
+                    dl.n_kv_heads,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+
+            fa_finalize_out_kernel<<<total_rows, 256, 0, stream>>>(
+                d_fa_o_f32, d_fa_l_f32, d_attn_out,
+                q0, qb, n_q_heads, dl.n_kv_heads, HD);
+        }
     }
 
     void forward_device(int B, int pos_offset, const int32_t* pos_ptr, bool compute_logits, bool all_logits = false) {
@@ -729,7 +841,9 @@ public:
             }
 
             // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
-            if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
+            if (B >= 16 && pos_ptr == nullptr && (dl.head_dim == 256 || dl.head_dim == 512)) {
+                flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset);
+            } else if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
                 if (dl.head_dim == 256) {
                     int g_tiles = ((B + 7) / 8) * n_q_heads;
                     if (use_fp8_kv) {
@@ -965,16 +1079,30 @@ public:
                 constexpr int kWarpsPerBlock = 8;
                 int grid = (cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
                 if (B <= 8) {
-                    lm_head_bf16_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-                        d_h_norm, d_embed_tokens, d_logits,
-                        B, cfg.vocab_size, D, cfg.final_logit_softcapping);
+                    if (use_q4_lmhead) {
+                        lm_head_q4_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                            d_h_norm, d_lm_head_q4, d_lm_head_scale, d_logits,
+                            B, cfg.vocab_size, D, cfg.final_logit_softcapping);
+                    } else {
+                        lm_head_bf16_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                            d_h_norm, d_embed_tokens, d_logits,
+                            B, cfg.vocab_size, D, cfg.final_logit_softcapping);
+                    }
                 } else {
                     for (int b = 0; b < B; ++b) {
-                        lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-                            d_h_norm + static_cast<int64_t>(b) * D,
-                            d_embed_tokens,
-                            d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
-                            cfg.vocab_size, D, cfg.final_logit_softcapping);
+                        if (use_q4_lmhead) {
+                            lm_head_q4_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                                d_h_norm + static_cast<int64_t>(b) * D,
+                                d_lm_head_q4, d_lm_head_scale,
+                                d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
+                                cfg.vocab_size, D, cfg.final_logit_softcapping);
+                        } else {
+                            lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                                d_h_norm + static_cast<int64_t>(b) * D,
+                                d_embed_tokens,
+                                d_logits + static_cast<int64_t>(b) * cfg.vocab_size,
+                                cfg.vocab_size, D, cfg.final_logit_softcapping);
+                        }
                     }
                 }
             } else {
@@ -982,8 +1110,13 @@ public:
                 launch_rmsnorm(last_h, d_final_norm, d_h_norm, 1, D, cfg.rms_norm_eps, 1.0f, stream);
                 constexpr int kWarpsPerBlock = 8;
                 int grid = (cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
-                lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-                    d_h_norm, d_embed_tokens, d_logits, cfg.vocab_size, D, cfg.final_logit_softcapping);
+                if (use_q4_lmhead) {
+                    lm_head_q4_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_h_norm, d_lm_head_q4, d_lm_head_scale, d_logits, cfg.vocab_size, D, cfg.final_logit_softcapping);
+                } else {
+                    lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_h_norm, d_embed_tokens, d_logits, cfg.vocab_size, D, cfg.final_logit_softcapping);
+                }
             }
         }
     }
@@ -1211,7 +1344,7 @@ public:
                     break;
                 }
 
-                int target_g = (spec_rounds >= 3 && ema_acc < 0.48) ? std::min(2, max_g) : max_g;
+                int target_g = (spec_rounds >= 3 && ema_acc < 0.52) ? std::min(2, max_g) : max_g;
                 int cur_gamma = std::min(target_g, std::min(max_new - st.generated, max_seq - pos - 1));
                 if (skip_rounds > 0 || cur_gamma <= 0) {
                     if (skip_rounds > 0) skip_rounds--;
@@ -1325,7 +1458,7 @@ public:
                 if (d_len > 0) {
                     double r_acc = static_cast<double>(n_acc) / static_cast<double>(d_len);
                     ema_acc = 0.65 * ema_acc + 0.35 * r_acc;
-                    if (spec_rounds >= 3 && ema_acc < 0.32) {
+                    if (spec_rounds >= 3 && ema_acc < 0.44) {
                         skip_rounds = 6;
                     }
                 }
@@ -1390,6 +1523,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string assistant_path;
     std::string kv_mode      = "fp8";
+    std::string lm_head_mode = "q4";
     std::string default_mode = "auto";
     std::string prompt_csv;
     int         max_seq      = 8192;
@@ -1406,6 +1540,8 @@ int main(int argc, char** argv) {
             assistant_path = argv[++i];
         } else if (a == "--kv" && i + 1 < argc) {
             kv_mode = argv[++i];
+        } else if (a == "--lm-head" && i + 1 < argc) {
+            lm_head_mode = argv[++i];
         } else if (a == "--max-seq" && i + 1 < argc) {
             max_seq = std::atoi(argv[++i]);
         } else if (a == "--mode" && i + 1 < argc) {
@@ -1439,9 +1575,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[zako-gemma4] Unsupported --kv mode: %s (expected fp8 or bf16)\n", kv_mode.c_str());
         return 1;
     }
+    if (lm_head_mode != "q4" && lm_head_mode != "bf16") {
+        std::fprintf(stderr, "[zako-gemma4] Unsupported --lm-head mode: %s (expected q4 or bf16)\n", lm_head_mode.c_str());
+        return 1;
+    }
     bool use_fp8_kv = (kv_mode == "fp8");
+    bool use_q4_lmhead = (lm_head_mode == "q4");
     gemma4::Gemma4Engine engine;
-    if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv)) {
+    if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv, use_q4_lmhead)) {
         return 1;
     }
 
