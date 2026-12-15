@@ -46,9 +46,12 @@ from zako_serving.service import (
     GREEDY_SAMPLING, EFFORT_ALIASES, CONTEXT_SAFETY_MARGIN, ServerOverloadedError,
     ServiceUnavailableError, ServerContext, MultiModelRouter, _normalize_model_key,
 )
+from zako_serving.access_control import AccessController
 from zako_serving.http_adapter import SSE_TOOL_KEEPALIVE_INTERVAL_S, ZakoHTTPServer, make_handler
+from zako_serving.access_control import AccessController
 from zako_serving.configuration import (
-    DEFAULT_MAX_TOKENS, detect_nvidia_gpu, detect_nvidia_compute_cap, detect_gpu_profile,
+    DEFAULT_MAX_TOKENS, AuthConfig, resolve_auth_config, 
+    detect_nvidia_gpu, detect_nvidia_compute_cap, detect_gpu_profile,
     track_for_gpu_profile, _exe, _resolve_env_dflash, _synthesize_spec_from_path,
     _normalize_gemma4_kv, _resolve_gemma4_assistant_path, resolve_model_selection,
     build_default_engine_cmd,
@@ -368,6 +371,14 @@ def resolve_default_models_dir(engine_dir: Optional[Path] = None) -> Path:
     return git_root_models
 
 
+
+def _build_access_controller(auth_cfg):
+    return AccessController(
+        db_path=auth_cfg.db_path,
+        require_auth=auth_cfg.require_auth,
+        bootstrap_admin_key=auth_cfg.bootstrap_admin_key,
+    )
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     default_models_dir = resolve_default_models_dir(repo_root)
@@ -441,7 +452,29 @@ def main() -> None:
         default=None,
         help="Default model ID/alias when serving a multi-model pool (--pool-config)",
     )
+    ap.add_argument(
+        "--auth-db",
+        default=None,
+        help="Path to SQLite access-control DB (env ZAKO_AUTH_DB, default: ~/.config/zako/access.db)",
+    )
+    ap.add_argument(
+        "--require-auth",
+        action="store_true",
+        default=None,
+        help="Enforce API key authentication on /v1/* endpoints (env ZAKO_AUTH_ENABLED=1, default: disabled)",
+    )
+    ap.add_argument(
+        "--admin-key",
+        default=None,
+        help="Optional bootstrap admin API key when initializing a fresh access DB (env ZAKO_ADMIN_KEY)",
+    )
     args = ap.parse_args()
+
+    access_controller = _build_access_controller(
+        auth_db=args.auth_db,
+        require_auth=args.require_auth,
+        admin_key=args.admin_key,
+    )
 
     models_dir = Path(args.models_dir)
     pool_entries: Optional[List[Dict[str, Any]]] = None
@@ -494,7 +527,10 @@ def main() -> None:
             default_max_tokens=args.max_tokens,
             default_gpu_profile=detected_gpu_prof,
         )
-        httpd = ZakoHTTPServer((args.host, args.port), make_handler(router))
+        httpd = ZakoHTTPServer(
+            (args.host, args.port),
+            make_handler(router, access_controller=access_controller),
+        )
 
         def handle_pool_sig(signum: int, _frame: Any) -> None:
             print(f"\n[serve] Shutting down multi-model pool (signal {signum})...", flush=True)
@@ -505,7 +541,13 @@ def main() -> None:
         signal.signal(signal.SIGTERM, handle_pool_sig)
 
         ui_url = f"http://{args.host}:{args.port}"
+        admin_url = f"{ui_url}/admin"
         base_url = f"{ui_url}/v1"
+        if access_controller.bootstrap_admin_key:
+            print(
+                f"[auth] Bootstrap admin key created (save this!): {access_controller.bootstrap_admin_key}",
+                flush=True,
+            )
         model_lines = "\n".join(
             f"    - {mid}: {c.backend_desc} (pin={c.pin}, lazy={c.lazy_load}, idle={c.idle_timeout_sec:g}s)"
             for mid, c in router.contexts.items()
@@ -513,6 +555,7 @@ def main() -> None:
         print(
             f"\n=== zako multi-model router ready ===\n"
             f"  Chat UI  : {ui_url}\n"
+            f"  Admin UI : {admin_url}\n"
             f"  API / v1 : {base_url}\n"
             f"  Default  : {router.default_model_id}\n"
             f"  Models   :\n{model_lines}\n",
@@ -525,6 +568,7 @@ def main() -> None:
         finally:
             httpd.server_close()
             router.stop_all(evict=True)
+            access_controller.close()
         return
     resolved_spec: Optional[_model_registry.ModelSpec] = None
     resolved_track: Optional[str] = None
@@ -682,7 +726,10 @@ def main() -> None:
         evict_paths=_extract_weight_paths_from_cmd(cmd),
     )
 
-    httpd = ZakoHTTPServer((args.host, args.port), make_handler(ctx))
+    httpd = ZakoHTTPServer(
+        (args.host, args.port),
+        make_handler(ctx, access_controller=access_controller),
+    )
 
     def handle_sig(signum: int, _frame: Any) -> None:
         print(f"\n[serve] Shutting down (signal {signum})...", flush=True)
@@ -693,10 +740,17 @@ def main() -> None:
     signal.signal(signal.SIGTERM, handle_sig)
 
     ui_url = f"http://{args.host}:{args.port}"
+    admin_url = f"{ui_url}/admin"
     base_url = f"{ui_url}/v1"
+    if access_controller.bootstrap_admin_key:
+        print(
+            f"[auth] Bootstrap admin key created (save this!): {access_controller.bootstrap_admin_key}",
+            flush=True,
+        )
     print(
         f"\n=== zako ready ===\n"
         f"  Chat UI  : {ui_url}\n"
+        f"  Admin UI : {admin_url}\n"
         f"  API / v1 : {base_url}\n"
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
@@ -711,6 +765,7 @@ def main() -> None:
     finally:
         httpd.server_close()
         worker.stop()
+        access_controller.close()
 
 
 if __name__ == "__main__":

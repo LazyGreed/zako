@@ -9,6 +9,13 @@
 
 namespace gemma4 {
 
+#ifndef GEMMA4_KV_PAGE_TOKENS_DEFINED
+#define GEMMA4_KV_PAGE_TOKENS_DEFINED
+static constexpr int kGemma4KvPageTokens = 512;
+static constexpr int kGemma4KvPageShift  = 9;
+static constexpr int kGemma4KvPageMask   = kGemma4KvPageTokens - 1;
+#endif
+
 // ============================================================================
 // Device conversion helpers (FP8 E4M3, NVFP4 E2M1, BF16)
 // ============================================================================
@@ -240,7 +247,10 @@ __global__ void write_kv_cache_fp8_kernel(
     int B, int n_kv_heads, int head_dim,
     int pos_offset, int cache_cap, bool is_sliding,
     float inv_k_scale, float inv_v_scale,
-    const int32_t* __restrict__ d_pos = nullptr)
+    const int32_t* __restrict__ d_pos = nullptr,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr,
+    void* const*   __restrict__ d_v_page_ptrs = nullptr)
 {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t total = static_cast<int64_t>(B) * n_kv_heads * head_dim;
@@ -251,6 +261,17 @@ __global__ void write_kv_cache_fp8_kernel(
     int r  = static_cast<int>(idx % hd);
     int p_off = (d_pos != nullptr) ? *d_pos : pos_offset;
     int pos = p_off + b;
+    if (!is_sliding && d_page_table != nullptr && d_k_page_ptrs != nullptr) {
+        if (pos < 0 || (cache_cap > 0 && pos >= cache_cap)) return;
+        int32_t phys_pg = d_page_table[pos >> kGemma4KvPageShift];
+        if (phys_pg < 0) return;
+        int in_pg = pos & kGemma4KvPageMask;
+        int64_t dst = static_cast<int64_t>(in_pg) * hd + r;
+        static_cast<uint8_t*>(d_k_page_ptrs[phys_pg])[dst] = f32_to_fp8_e4m3(k_in[idx] * inv_k_scale);
+        void* v_pg = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : d_k_page_ptrs[phys_pg];
+        static_cast<uint8_t*>(v_pg)[dst] = f32_to_fp8_e4m3(v_in[idx] * inv_v_scale);
+        return;
+    }
     int slot = is_sliding ? (pos % cache_cap) : pos;
     if (slot < 0 || slot >= cache_cap) return;
 
@@ -266,7 +287,10 @@ __global__ void write_kv_cache_bf16_kernel(
     __nv_bfloat16* __restrict__ v_cache,
     int B, int n_kv_heads, int head_dim,
     int pos_offset, int cache_cap, bool is_sliding,
-    const int32_t* __restrict__ d_pos = nullptr)
+    const int32_t* __restrict__ d_pos = nullptr,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr,
+    void* const*   __restrict__ d_v_page_ptrs = nullptr)
 {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t total = static_cast<int64_t>(B) * n_kv_heads * head_dim;
@@ -277,6 +301,17 @@ __global__ void write_kv_cache_bf16_kernel(
     int r  = static_cast<int>(idx % hd);
     int p_off = (d_pos != nullptr) ? *d_pos : pos_offset;
     int pos = p_off + b;
+    if (!is_sliding && d_page_table != nullptr && d_k_page_ptrs != nullptr) {
+        if (pos < 0 || (cache_cap > 0 && pos >= cache_cap)) return;
+        int32_t phys_pg = d_page_table[pos >> kGemma4KvPageShift];
+        if (phys_pg < 0) return;
+        int in_pg = pos & kGemma4KvPageMask;
+        int64_t dst = static_cast<int64_t>(in_pg) * hd + r;
+        static_cast<__nv_bfloat16*>(d_k_page_ptrs[phys_pg])[dst] = __float2bfloat16(k_in[idx]);
+        void* v_pg = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : d_k_page_ptrs[phys_pg];
+        static_cast<__nv_bfloat16*>(v_pg)[dst] = __float2bfloat16(v_in[idx]);
+        return;
+    }
     int slot = is_sliding ? (pos % cache_cap) : pos;
     if (slot < 0 || slot >= cache_cap) return;
 
@@ -300,7 +335,10 @@ __global__ void gemma4_attention_kernel(
     int B, int n_q_heads, int n_kv_heads, int head_dim,
     int pos_offset, int cache_cap, int sliding_window, bool is_sliding,
     float attn_scale, float k_scale, float v_scale,
-    const int32_t* __restrict__ d_pos = nullptr)
+    const int32_t* __restrict__ d_pos = nullptr,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr,
+    void* const*   __restrict__ d_v_page_ptrs = nullptr)
 {
     int bh = blockIdx.x;
     int b  = bh / n_q_heads;
@@ -336,6 +374,7 @@ __global__ void gemma4_attention_kernel(
     const int kv_stride = n_kv_heads * head_dim;
     const int kv_head_off = kvh * head_dim;
 
+    const bool use_paged = (!is_sliding && d_page_table != nullptr && d_k_page_ptrs != nullptr);
     const uint8_t*       k_u8   = static_cast<const uint8_t*>(k_cache);
     const uint8_t*       v_u8   = static_cast<const uint8_t*>(v_cache);
     const __nv_bfloat16* k_bf16 = static_cast<const __nv_bfloat16*>(k_cache);
@@ -346,17 +385,34 @@ __global__ void gemma4_attention_kernel(
     int nwarps = (blockDim.x + 31) >> 5;
 
     for (int t = start_pos; t <= end_pos; ++t) {
-        int slot = is_sliding ? (t % cache_cap) : t;
+        int slot;
+        const uint8_t*       tk_u8   = k_u8;
+        const uint8_t*       tv_u8   = v_u8;
+        const __nv_bfloat16* tk_bf16 = k_bf16;
+        const __nv_bfloat16* tv_bf16 = v_bf16;
+        if (use_paged) {
+            int32_t phys_pg = d_page_table[t >> kGemma4KvPageShift];
+            if (phys_pg < 0) continue;
+            const void* kp = d_k_page_ptrs[phys_pg];
+            const void* vp = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : kp;
+            tk_u8   = static_cast<const uint8_t*>(kp);
+            tv_u8   = static_cast<const uint8_t*>(vp);
+            tk_bf16 = static_cast<const __nv_bfloat16*>(kp);
+            tv_bf16 = static_cast<const __nv_bfloat16*>(vp);
+            slot = t & kGemma4KvPageMask;
+        } else {
+            slot = is_sliding ? (t % cache_cap) : t;
+        }
         int64_t base = static_cast<int64_t>(slot) * kv_stride + kv_head_off;
 
         float dot = 0.0f;
         if constexpr (USE_FP8_KV) {
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                dot += q_sh[d] * (fp8_e4m3_to_f32(k_u8[base + d]) * k_scale);
+                dot += q_sh[d] * (fp8_e4m3_to_f32(tk_u8[base + d]) * k_scale);
             }
         } else {
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                dot += q_sh[d] * __bfloat162float(k_bf16[base + d]);
+                dot += q_sh[d] * __bfloat162float(tk_bf16[base + d]);
             }
         }
 
@@ -379,11 +435,11 @@ __global__ void gemma4_attention_kernel(
         if constexpr (USE_FP8_KV) {
             float pv_scale = p * v_scale;
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                acc_sh[d] = acc_sh[d] * alpha + pv_scale * fp8_e4m3_to_f32(v_u8[base + d]);
+                acc_sh[d] = acc_sh[d] * alpha + pv_scale * fp8_e4m3_to_f32(tv_u8[base + d]);
             }
         } else {
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                acc_sh[d] = acc_sh[d] * alpha + p * __bfloat162float(v_bf16[base + d]);
+                acc_sh[d] = acc_sh[d] * alpha + p * __bfloat162float(tv_bf16[base + d]);
             }
         }
         __syncthreads();
@@ -407,7 +463,10 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
     int B, int n_q_heads, int n_kv_heads,
     int pos_offset, int cache_cap, int sliding_window, bool is_sliding,
     float attn_scale, float k_scale, float v_scale,
-    const int32_t* __restrict__ d_pos = nullptr)
+    const int32_t* __restrict__ d_pos = nullptr,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr,
+    void* const*   __restrict__ d_v_page_ptrs = nullptr)
 {
     int tile_b = blockIdx.x / n_q_heads;
     int qh     = blockIdx.x % n_q_heads;
@@ -457,6 +516,7 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
         }
     }
 
+    const bool use_paged  = (!is_sliding && d_page_table != nullptr && d_k_page_ptrs != nullptr);
     const int kv_stride   = n_kv_heads * HEAD_DIM;
     const int kv_head_off = kvh * HEAD_DIM;
     const uint8_t*       k_u8   = static_cast<const uint8_t*>(k_cache);
@@ -465,15 +525,32 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
     const __nv_bfloat16* v_bf16 = static_cast<const __nv_bfloat16*>(v_cache);
 
     for (int t = start_pos + wid; t <= end_pos; t += 8) {
-        int slot = is_sliding ? (t % cache_cap) : t;
+        int slot;
+        const uint8_t*       tk_u8   = k_u8;
+        const uint8_t*       tv_u8   = v_u8;
+        const __nv_bfloat16* tk_bf16 = k_bf16;
+        const __nv_bfloat16* tv_bf16 = v_bf16;
+        if (use_paged) {
+            int32_t phys_pg = d_page_table[t >> kGemma4KvPageShift];
+            if (phys_pg < 0) continue;
+            const void* kp = d_k_page_ptrs[phys_pg];
+            const void* vp = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : kp;
+            tk_u8   = static_cast<const uint8_t*>(kp);
+            tv_u8   = static_cast<const uint8_t*>(vp);
+            tk_bf16 = static_cast<const __nv_bfloat16*>(kp);
+            tv_bf16 = static_cast<const __nv_bfloat16*>(vp);
+            slot = t & kGemma4KvPageMask;
+        } else {
+            slot = is_sliding ? (t % cache_cap) : t;
+        }
         int64_t base = static_cast<int64_t>(slot) * kv_stride + kv_head_off + d_base;
 
         float k_r[ELEMS];
         float v_r[ELEMS];
         if constexpr (USE_FP8_KV) {
             if constexpr (HEAD_DIM == 256) {
-                uint2 kp = *reinterpret_cast<const uint2*>(k_u8 + base);
-                uint2 vp = *reinterpret_cast<const uint2*>(v_u8 + base);
+                uint2 kp = *reinterpret_cast<const uint2*>(tk_u8 + base);
+                uint2 vp = *reinterpret_cast<const uint2*>(tv_u8 + base);
                 uint32_t k0 = kp.x, k1 = kp.y, v0 = vp.x, v1 = vp.y;
                 k_r[0] = fp8_e4m3_to_f32(k0 & 0xffu);         v_r[0] = fp8_e4m3_to_f32(v0 & 0xffu);
                 k_r[1] = fp8_e4m3_to_f32((k0 >> 8) & 0xffu);  v_r[1] = fp8_e4m3_to_f32((v0 >> 8) & 0xffu);
@@ -484,8 +561,8 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
                 k_r[6] = fp8_e4m3_to_f32((k1 >> 16) & 0xffu); v_r[6] = fp8_e4m3_to_f32((v1 >> 16) & 0xffu);
                 k_r[7] = fp8_e4m3_to_f32((k1 >> 24) & 0xffu); v_r[7] = fp8_e4m3_to_f32((v1 >> 24) & 0xffu);
             } else {
-                uint4 kp = *reinterpret_cast<const uint4*>(k_u8 + base);
-                uint4 vp = *reinterpret_cast<const uint4*>(v_u8 + base);
+                uint4 kp = *reinterpret_cast<const uint4*>(tk_u8 + base);
+                uint4 vp = *reinterpret_cast<const uint4*>(tv_u8 + base);
                 uint32_t kw[4] = {kp.x, kp.y, kp.z, kp.w};
                 uint32_t vw[4] = {vp.x, vp.y, vp.z, vp.w};
                 #pragma unroll
@@ -503,8 +580,8 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
         } else {
             #pragma unroll
             for (int i = 0; i < ELEMS; ++i) {
-                k_r[i] = __bfloat162float(k_bf16[base + i]);
-                v_r[i] = __bfloat162float(v_bf16[base + i]);
+                k_r[i] = __bfloat162float(tk_bf16[base + i]);
+                v_r[i] = __bfloat162float(tv_bf16[base + i]);
             }
         }
 
@@ -590,7 +667,10 @@ __global__ void gemma4_attn_splitk_phase1_kernel(
     int B, int n_q_heads, int n_kv_heads,
     int pos_offset, int cache_cap, int sliding_window, bool is_sliding,
     float attn_scale, float k_scale, float v_scale,
-    const int32_t* __restrict__ d_pos = nullptr)
+    const int32_t* __restrict__ d_pos = nullptr,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr,
+    void* const*   __restrict__ d_v_page_ptrs = nullptr)
 {
     int bh = blockIdx.x;
     int sp = blockIdx.y;
@@ -643,19 +723,37 @@ __global__ void gemma4_attn_splitk_phase1_kernel(
     const int kv_stride   = n_kv_heads * HEAD_DIM;
     const int kv_head_off = kvh * HEAD_DIM;
 
+    const bool use_paged  = (!is_sliding && d_page_table != nullptr && d_k_page_ptrs != nullptr);
     const uint8_t*       k_u8   = static_cast<const uint8_t*>(k_cache);
     const uint8_t*       v_u8   = static_cast<const uint8_t*>(v_cache);
     const __nv_bfloat16* k_bf16 = static_cast<const __nv_bfloat16*>(k_cache);
     const __nv_bfloat16* v_bf16 = static_cast<const __nv_bfloat16*>(v_cache);
 
     for (int t = t_beg + wid; t < t_end; t += 8) {
-        int slot = is_sliding ? (t % cache_cap) : t;
+        int slot;
+        const uint8_t*       tk_u8   = k_u8;
+        const uint8_t*       tv_u8   = v_u8;
+        const __nv_bfloat16* tk_bf16 = k_bf16;
+        const __nv_bfloat16* tv_bf16 = v_bf16;
+        if (use_paged) {
+            int32_t phys_pg = d_page_table[t >> kGemma4KvPageShift];
+            if (phys_pg < 0) continue;
+            const void* kp = d_k_page_ptrs[phys_pg];
+            const void* vp = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : kp;
+            tk_u8   = static_cast<const uint8_t*>(kp);
+            tv_u8   = static_cast<const uint8_t*>(vp);
+            tk_bf16 = static_cast<const __nv_bfloat16*>(kp);
+            tv_bf16 = static_cast<const __nv_bfloat16*>(vp);
+            slot = t & kGemma4KvPageMask;
+        } else {
+            slot = is_sliding ? (t % cache_cap) : t;
+        }
         int64_t base = static_cast<int64_t>(slot) * kv_stride + kv_head_off + d_base;
 
         float dot = 0.0f;
         if constexpr (USE_FP8_KV) {
             if constexpr (HEAD_DIM == 256) {
-                uint2 kp = *reinterpret_cast<const uint2*>(k_u8 + base);
+                uint2 kp = *reinterpret_cast<const uint2*>(tk_u8 + base);
                 uint32_t k0 = kp.x, k1 = kp.y;
                 dot += q_r[0] * fp8_e4m3_to_f32(k0 & 0xffu);
                 dot += q_r[1] * fp8_e4m3_to_f32((k0 >> 8) & 0xffu);
@@ -666,7 +764,7 @@ __global__ void gemma4_attn_splitk_phase1_kernel(
                 dot += q_r[6] * fp8_e4m3_to_f32((k1 >> 16) & 0xffu);
                 dot += q_r[7] * fp8_e4m3_to_f32((k1 >> 24) & 0xffu);
             } else {
-                uint4 kp = *reinterpret_cast<const uint4*>(k_u8 + base);
+                uint4 kp = *reinterpret_cast<const uint4*>(tk_u8 + base);
                 uint32_t words[4] = {kp.x, kp.y, kp.z, kp.w};
                 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
@@ -680,7 +778,7 @@ __global__ void gemma4_attn_splitk_phase1_kernel(
         } else {
             #pragma unroll
             for (int i = 0; i < ELEMS; ++i) {
-                dot += q_r[i] * __bfloat162float(k_bf16[base + i]);
+                dot += q_r[i] * __bfloat162float(tk_bf16[base + i]);
             }
         }
 
@@ -696,7 +794,7 @@ __global__ void gemma4_attn_splitk_phase1_kernel(
         if constexpr (USE_FP8_KV) {
             float pv_scale = p * v_scale;
             if constexpr (HEAD_DIM == 256) {
-                uint2 vp = *reinterpret_cast<const uint2*>(v_u8 + base);
+                uint2 vp = *reinterpret_cast<const uint2*>(tv_u8 + base);
                 uint32_t v0 = vp.x, v1 = vp.y;
                 acc_r[0] = acc_r[0] * alpha + pv_scale * fp8_e4m3_to_f32(v0 & 0xffu);
                 acc_r[1] = acc_r[1] * alpha + pv_scale * fp8_e4m3_to_f32((v0 >> 8) & 0xffu);
@@ -707,7 +805,7 @@ __global__ void gemma4_attn_splitk_phase1_kernel(
                 acc_r[6] = acc_r[6] * alpha + pv_scale * fp8_e4m3_to_f32((v1 >> 16) & 0xffu);
                 acc_r[7] = acc_r[7] * alpha + pv_scale * fp8_e4m3_to_f32((v1 >> 24) & 0xffu);
             } else {
-                uint4 vp = *reinterpret_cast<const uint4*>(v_u8 + base);
+                uint4 vp = *reinterpret_cast<const uint4*>(tv_u8 + base);
                 uint32_t words[4] = {vp.x, vp.y, vp.z, vp.w};
                 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
@@ -720,7 +818,7 @@ __global__ void gemma4_attn_splitk_phase1_kernel(
         } else {
             #pragma unroll
             for (int i = 0; i < ELEMS; ++i) {
-                acc_r[i] = acc_r[i] * alpha + p * __bfloat162float(v_bf16[base + i]);
+                acc_r[i] = acc_r[i] * alpha + p * __bfloat162float(tv_bf16[base + i]);
             }
         }
     }
@@ -2368,27 +2466,49 @@ __global__ void fa_gather_kv_bf16_kernel(
     __nv_bfloat16* __restrict__ k_out,   // [n_kv_heads, kb, HD]
     __nv_bfloat16* __restrict__ v_out,   // [n_kv_heads, kb, HD]
     int k0, int kb, int n_kv_heads, int HD,
-    int cache_cap, bool is_sliding, float k_scale, float v_scale)
+    int cache_cap, bool is_sliding, float k_scale, float v_scale,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr,
+    void* const*   __restrict__ d_v_page_ptrs = nullptr)
 {
     int idx = blockIdx.x; // [0 .. n_kv_heads * kb)
     int kvh = idx / kb;
     int ki  = idx % kb;
     int t   = k0 + ki;
-    int slot = is_sliding ? (t % cache_cap) : t;
+
+    const void* k_base = k_cache;
+    const void* v_base = v_cache;
+    int slot;
+    if (!is_sliding && d_page_table != nullptr && d_k_page_ptrs != nullptr) {
+        int32_t phys_pg = d_page_table[t >> kGemma4KvPageShift];
+        if (phys_pg < 0) {
+            int64_t dst_off = static_cast<int64_t>(idx) * HD;
+            for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+                k_out[dst_off + d] = __float2bfloat16(0.0f);
+                v_out[dst_off + d] = __float2bfloat16(0.0f);
+            }
+            return;
+        }
+        k_base = d_k_page_ptrs[phys_pg];
+        v_base = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : k_base;
+        slot = t & kGemma4KvPageMask;
+    } else {
+        slot = is_sliding ? (t % cache_cap) : t;
+    }
 
     int64_t src_off = (static_cast<int64_t>(slot) * n_kv_heads + kvh) * HD;
     int64_t dst_off = static_cast<int64_t>(idx) * HD;
 
     if constexpr (USE_FP8_KV) {
-        const uint8_t* ku = static_cast<const uint8_t*>(k_cache) + src_off;
-        const uint8_t* vu = static_cast<const uint8_t*>(v_cache) + src_off;
+        const uint8_t* ku = static_cast<const uint8_t*>(k_base) + src_off;
+        const uint8_t* vu = static_cast<const uint8_t*>(v_base) + src_off;
         for (int d = threadIdx.x; d < HD; d += blockDim.x) {
             k_out[dst_off + d] = __float2bfloat16(fp8_e4m3_to_f32(ku[d]) * k_scale);
             v_out[dst_off + d] = __float2bfloat16(fp8_e4m3_to_f32(vu[d]) * v_scale);
         }
     } else {
-        const __nv_bfloat16* kb_ptr = static_cast<const __nv_bfloat16*>(k_cache) + src_off;
-        const __nv_bfloat16* vb_ptr = static_cast<const __nv_bfloat16*>(v_cache) + src_off;
+        const __nv_bfloat16* kb_ptr = static_cast<const __nv_bfloat16*>(k_base) + src_off;
+        const __nv_bfloat16* vb_ptr = static_cast<const __nv_bfloat16*>(v_base) + src_off;
         for (int d = threadIdx.x; d < HD; d += blockDim.x) {
             k_out[dst_off + d] = kb_ptr[d];
             v_out[dst_off + d] = vb_ptr[d];

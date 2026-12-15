@@ -7,6 +7,7 @@
 #include "../core/engine_contracts.hpp"
 #include "../include/gpu_grammar_mask.cuh"
 #include "../include/serve_protocol.hpp"
+#include "../include/kv_page_pool.hpp"
 
 #include <cublas_v2.h>
 #include <cublasLt.h>
@@ -357,10 +358,13 @@ struct DeviceLayer {
 };
 
 struct LayerKVCache {
-    void* k_cache   = nullptr; // uint8_t* (FP8) or __nv_bfloat16* (BF16)
-    void* v_cache   = nullptr;
-    int   cache_cap = 0;
-    bool  is_sliding = true;
+    void*          k_cache       = nullptr; // uint8_t* (FP8) or __nv_bfloat16* (BF16)
+    void*          v_cache       = nullptr;
+    int            cache_cap     = 0;
+    bool           is_sliding    = true;
+    const int32_t* d_page_table  = nullptr;
+    void* const*   d_k_page_ptrs = nullptr;
+    void* const*   d_v_page_ptrs = nullptr;
 };
 
 class Gemma4Engine {
@@ -410,16 +414,34 @@ public:
     bool               uva_spill_active = false;
     size_t             vram_cap_bytes   = 0;
 
-    // Wave 1: GPU-side JSON grammar mask & 2-4 slot continuous batching
+    // Wave 1: GPU-side JSON grammar mask & continuous batching (up to 16 active / 48 parked)
     zako_grammar::GpuGrammarMaskBuffer     grammar_mask_buf;
     zako_grammar::JsonGrammarMask          single_grammar;
     std::vector<std::string>               vocab_pieces;
-    bool                                   vocab_loaded    = false;
+    bool                                   vocab_loaded      = false;
     std::string                            tokenizer_path;
-    int                                    max_batch_slots = 1;
+    int                                    max_batch_slots   = 1;
+    int                                    max_parked_slots  = 0;
+    int                                    total_kv_slots    = 1;
+    zako_kv::ParkedSlotScheduler           slot_scheduler;
     std::vector<std::vector<LayerKVCache>> slot_kv_caches;
     std::vector<Gemma4PrefixCache>         slot_prefix_caches;
-    cudaGraphExec_t                        slot_decode_graphs[4] = {};
+    std::vector<cudaGraphExec_t>           slot_decode_graphs;
+
+    // Dynamic Paged KV (512 tok/page) for global layers (shared Tier-0 VRAM + lazy Tier-1 mapped host RAM)
+    static constexpr int                   kMaxGlobalPhysPages = 16384;
+    bool                                   use_paged_global_kv = false;
+    int                                    global_vram_pages   = 0;
+    int                                    global_max_logical_pages = 0;
+    std::vector<int>                       global_layer_indices;
+    std::vector<size_t>                    global_layer_page_bytes;
+    zako_kv::PagedKvPool                   global_kv_pool;
+    int32_t*                               h_global_page_table = nullptr;
+    int32_t*                               d_global_page_table = nullptr;
+    std::vector<void**>                    h_k_page_ptrs;
+    std::vector<void**>                    h_v_page_ptrs;
+    std::vector<void* const*>              d_k_page_ptrs;
+    std::vector<void* const*>              d_v_page_ptrs;
 
     __nv_bfloat16* d_embed_tokens = nullptr;
     __nv_bfloat16* d_final_norm   = nullptr;
@@ -491,8 +513,8 @@ public:
 
     ~Gemma4Engine() {
         if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
-        for (int s = 0; s < 4; ++s) {
-            if (slot_decode_graphs[s]) cudaGraphExecDestroy(slot_decode_graphs[s]);
+        for (cudaGraphExec_t g : slot_decode_graphs) {
+            if (g) cudaGraphExecDestroy(g);
         }
         for (int b = 0; b < 9; ++b) {
             if (verify_graph_exec[b]) cudaGraphExecDestroy(verify_graph_exec[b]);
@@ -716,11 +738,15 @@ public:
     }
 
     bool load(const std::string& model_path, const std::string& assistant_path,
-              int max_seq_in, bool fp8_kv, bool q4_lmhead = true, int max_slots_in = 1) {
-        max_seq         = std::max(64, max_seq_in);
-        use_fp8_kv      = fp8_kv;
-        use_q4_lmhead   = q4_lmhead;
-        max_batch_slots = std::max(1, std::min(max_slots_in, zako_grammar::ContinuousBatchSlots::kMaxBatchSlots));
+              int max_seq_in, bool fp8_kv, bool q4_lmhead = true,
+              int max_slots_in = 1, int max_parked_slots_in = 0) {
+        max_seq          = std::max(64, max_seq_in);
+        use_fp8_kv       = fp8_kv;
+        use_q4_lmhead    = q4_lmhead;
+        max_batch_slots  = std::max(1, std::min(max_slots_in, zako_kv::ParkedSlotScheduler::kMaxActiveSlots));
+        max_parked_slots = std::max(0, std::min(max_parked_slots_in, zako_kv::ParkedSlotScheduler::kMaxParkedSlots));
+        total_kv_slots   = std::min(zako_kv::ParkedSlotScheduler::kMaxTotalSlots, max_batch_slots + max_parked_slots);
+        slot_scheduler.init(max_batch_slots, max_parked_slots);
 
         if (tokenizer_path.empty()) {
             size_t slash = model_path.find_last_of('/');
@@ -750,6 +776,12 @@ public:
                              assistant_path.c_str(), aerr.c_str());
                 return false;
             }
+        }
+
+        use_paged_global_kv = (!has_assistant || total_kv_slots > 1);
+        if (const char* env_pkv = std::getenv("ZAKO_GEMMA4_PAGED_KV")) {
+            if (std::string(env_pkv) == "0") use_paged_global_kv = false;
+            else if (std::string(env_pkv) == "1") use_paged_global_kv = true;
         }
 
         CUDA_CHECK(cudaStreamCreate(&stream));
@@ -823,8 +855,19 @@ public:
             est_max_kv_dim   = std::max(est_max_kv_dim, kn);
             est_max_q_heads  = std::max(est_max_q_heads, qn / std::max(1, hd));
             est_max_kv_heads = std::max(est_max_kv_heads, nkvh);
-            int cap = is_glob ? max_seq : std::min(max_seq, cfg.sliding_window + chunk_cap);
-            est_kv_bytes += static_cast<size_t>(max_batch_slots) * 2ULL * static_cast<size_t>(cap) * nkvh * hd * kv_elem_sz;
+            if (is_glob && use_paged_global_kv) {
+                const size_t vram_toks = static_cast<size_t>((max_seq + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens)
+                                       * static_cast<size_t>(kGemma4KvPageTokens);
+                est_kv_bytes += 2ULL * vram_toks * nkvh * hd * kv_elem_sz;
+            } else if (!is_glob) {
+                int cap = std::min(max_seq, cfg.sliding_window + chunk_cap);
+                const char* zev = std::getenv("ZAKO_ZERO_EXTRA_VRAM");
+                bool use_uva_extra = (zev == nullptr || std::string(zev) != "0");
+                size_t vram_slots = (total_kv_slots > 1 && use_uva_extra) ? 1ULL : static_cast<size_t>(total_kv_slots);
+                est_kv_bytes += vram_slots * 2ULL * static_cast<size_t>(cap) * nkvh * hd * kv_elem_sz;
+            } else {
+                est_kv_bytes += 2ULL * static_cast<size_t>(max_seq) * nkvh * hd * kv_elem_sz;
+            }
         }
 
         size_t est_scratch_bytes = 0;
@@ -867,9 +910,28 @@ public:
 
         layers.resize(cfg.num_hidden_layers);
         kv_caches.resize(cfg.num_hidden_layers);
-        if (max_batch_slots > 1) {
-            slot_kv_caches.assign(static_cast<size_t>(max_batch_slots),
+        slot_decode_graphs.assign(static_cast<size_t>(total_kv_slots), nullptr);
+        if (total_kv_slots > 1) {
+            slot_kv_caches.assign(static_cast<size_t>(total_kv_slots),
                                   std::vector<LayerKVCache>(cfg.num_hidden_layers));
+        }
+
+        global_layer_indices.clear();
+        global_layer_page_bytes.clear();
+        h_k_page_ptrs.clear();
+        h_v_page_ptrs.clear();
+        d_k_page_ptrs.clear();
+        d_v_page_ptrs.clear();
+        if (use_paged_global_kv) {
+            global_vram_pages = (max_seq + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens;
+            global_max_logical_pages = global_vram_pages;
+            const size_t pt_elems = static_cast<size_t>(total_kv_slots) * static_cast<size_t>(global_max_logical_pages);
+            CUDA_CHECK(cudaHostAlloc(&h_global_page_table, pt_elems * sizeof(int32_t), cudaHostAllocMapped));
+            CUDA_CHECK(cudaHostGetDevicePointer(&d_global_page_table, h_global_page_table, 0));
+            host_pinned_allocs.push_back(h_global_page_table);
+            for (size_t i = 0; i < pt_elems; ++i) {
+                h_global_page_table[i] = -1;
+            }
         }
 
         int max_q_dim  = 0;
@@ -1050,19 +1112,76 @@ public:
             }
 
             // Allocate KV cache for this layer.
-            // Zero-VRAM-increase continuous batching: partition global KV budget evenly across
-            // max_batch_slots (so total global KV VRAM == max_slots=1), and place extra sliding-window
-            // slot ring buffers (s >= 1) in zero-copy mapped UVA host memory when ZAKO_ZERO_EXTRA_VRAM!=0.
+            // Global layers use Dynamic Paged KV (512 tok/page): ONE shared Tier-0 VRAM pool
+            // (0 B extra VRAM vs max_slots==1) + lazy Tier-1 mapped pinned host RAM overflow.
+            // Sliding-window layers remain contiguous ring buffers (slots >= 1 in mapped UVA host RAM).
             LayerKVCache& kv = kv_caches[l];
-            kv.is_sliding = !dl.is_global;
-            const int slot_global_cap = (max_batch_slots > 1)
-                ? std::max(64, (max_seq / max_batch_slots) & ~15)
-                : max_seq;
-            kv.cache_cap  = kv.is_sliding ? std::min(max_seq, cfg.sliding_window + chunk_cap) : slot_global_cap;
+            kv.is_sliding    = !dl.is_global;
+            kv.d_page_table  = nullptr;
+            kv.d_k_page_ptrs = nullptr;
+            kv.d_v_page_ptrs = nullptr;
             size_t elem_sz = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
-            if (!kv.is_sliding && max_batch_slots > 1) {
+            if (!kv.is_sliding && use_paged_global_kv) {
+                kv.cache_cap = max_seq;
+                const size_t page_elems = static_cast<size_t>(kGemma4KvPageTokens) * dl.n_kv_heads * dl.head_dim;
+                const size_t page_bytes = page_elems * elem_sz;
+                const size_t pool_bytes = static_cast<size_t>(global_vram_pages) * page_bytes;
+                void* k_base = nullptr;
+                void* v_base = nullptr;
+                CUDA_CHECK(cudaMalloc(&k_base, pool_bytes));
+                CUDA_CHECK(cudaMalloc(&v_base, pool_bytes));
+                total_gpu_bytes += 2ULL * pool_bytes;
+                gpu_allocs.push_back(k_base);
+                gpu_allocs.push_back(v_base);
+
+                void** hk_ptrs = nullptr;
+                void** hv_ptrs = nullptr;
+                void*  dk_ptrs_raw = nullptr;
+                void*  dv_ptrs_raw = nullptr;
+                CUDA_CHECK(cudaHostAlloc(&hk_ptrs, static_cast<size_t>(kMaxGlobalPhysPages) * sizeof(void*), cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostAlloc(&hv_ptrs, static_cast<size_t>(kMaxGlobalPhysPages) * sizeof(void*), cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dk_ptrs_raw, hk_ptrs, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dv_ptrs_raw, hv_ptrs, 0));
+                host_pinned_allocs.push_back(hk_ptrs);
+                host_pinned_allocs.push_back(hv_ptrs);
+                std::memset(hk_ptrs, 0, static_cast<size_t>(kMaxGlobalPhysPages) * sizeof(void*));
+                std::memset(hv_ptrs, 0, static_cast<size_t>(kMaxGlobalPhysPages) * sizeof(void*));
+                for (int p = 0; p < global_vram_pages; ++p) {
+                    hk_ptrs[p] = static_cast<uint8_t*>(k_base) + static_cast<size_t>(p) * page_bytes;
+                    hv_ptrs[p] = static_cast<uint8_t*>(v_base) + static_cast<size_t>(p) * page_bytes;
+                }
+
+                global_layer_indices.push_back(l);
+                global_layer_page_bytes.push_back(page_bytes);
+                h_k_page_ptrs.push_back(hk_ptrs);
+                h_v_page_ptrs.push_back(hv_ptrs);
+                d_k_page_ptrs.push_back(reinterpret_cast<void* const*>(dk_ptrs_raw));
+                d_v_page_ptrs.push_back(reinterpret_cast<void* const*>(dv_ptrs_raw));
+
+                kv.k_cache       = k_base;
+                kv.v_cache       = v_base;
+                kv.d_page_table  = d_global_page_table;
+                kv.d_k_page_ptrs = d_k_page_ptrs.back();
+                kv.d_v_page_ptrs = d_v_page_ptrs.back();
+
+                if (total_kv_slots > 1) {
+                    for (int s = 0; s < total_kv_slots; ++s) {
+                        LayerKVCache& skv = slot_kv_caches[static_cast<size_t>(s)][l];
+                        skv.is_sliding    = false;
+                        skv.cache_cap     = max_seq;
+                        skv.k_cache       = k_base;
+                        skv.v_cache       = v_base;
+                        skv.d_page_table  = d_global_page_table
+                                          + static_cast<size_t>(s) * static_cast<size_t>(global_max_logical_pages);
+                        skv.d_k_page_ptrs = kv.d_k_page_ptrs;
+                        skv.d_v_page_ptrs = kv.d_v_page_ptrs;
+                    }
+                }
+            } else if (!kv.is_sliding && total_kv_slots > 1) {
+                const int slot_global_cap = std::max(64, (max_seq / total_kv_slots) & ~15);
+                kv.cache_cap = slot_global_cap;
                 size_t slot_elems  = static_cast<size_t>(slot_global_cap) * dl.n_kv_heads * dl.head_dim;
-                size_t total_elems = slot_elems * static_cast<size_t>(max_batch_slots);
+                size_t total_elems = slot_elems * static_cast<size_t>(total_kv_slots);
                 void* k_base = nullptr;
                 void* v_base = nullptr;
                 CUDA_CHECK(cudaMalloc(&k_base, total_elems * elem_sz));
@@ -1072,28 +1191,35 @@ public:
                 gpu_allocs.push_back(v_base);
                 kv.k_cache = k_base;
                 kv.v_cache = v_base;
-                for (int s = 0; s < max_batch_slots; ++s) {
+                for (int s = 0; s < total_kv_slots; ++s) {
                     LayerKVCache& skv = slot_kv_caches[static_cast<size_t>(s)][l];
-                    skv.is_sliding = false;
-                    skv.cache_cap  = slot_global_cap;
-                    skv.k_cache    = static_cast<uint8_t*>(k_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
-                    skv.v_cache    = static_cast<uint8_t*>(v_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
+                    skv.is_sliding    = false;
+                    skv.cache_cap     = slot_global_cap;
+                    skv.k_cache       = static_cast<uint8_t*>(k_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
+                    skv.v_cache       = static_cast<uint8_t*>(v_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
+                    skv.d_page_table  = nullptr;
+                    skv.d_k_page_ptrs = nullptr;
+                    skv.d_v_page_ptrs = nullptr;
                 }
             } else {
+                kv.cache_cap = kv.is_sliding ? std::min(max_seq, cfg.sliding_window + chunk_cap) : max_seq;
                 size_t kv_elems = static_cast<size_t>(kv.cache_cap) * dl.n_kv_heads * dl.head_dim;
                 CUDA_CHECK(cudaMalloc(&kv.k_cache, kv_elems * elem_sz));
                 CUDA_CHECK(cudaMalloc(&kv.v_cache, kv_elems * elem_sz));
                 total_gpu_bytes += 2ULL * kv_elems * elem_sz;
                 gpu_allocs.push_back(kv.k_cache);
                 gpu_allocs.push_back(kv.v_cache);
-                if (max_batch_slots > 1) {
+                if (total_kv_slots > 1) {
                     const char* zev = std::getenv("ZAKO_ZERO_EXTRA_VRAM");
                     bool use_uva_extra = (zev == nullptr || std::string(zev) != "0");
                     slot_kv_caches[0][l] = kv;
-                    for (int s = 1; s < max_batch_slots; ++s) {
+                    for (int s = 1; s < total_kv_slots; ++s) {
                         LayerKVCache& skv = slot_kv_caches[static_cast<size_t>(s)][l];
-                        skv.is_sliding = kv.is_sliding;
-                        skv.cache_cap  = kv.cache_cap;
+                        skv.is_sliding    = kv.is_sliding;
+                        skv.cache_cap     = kv.cache_cap;
+                        skv.d_page_table  = nullptr;
+                        skv.d_k_page_ptrs = nullptr;
+                        skv.d_v_page_ptrs = nullptr;
                         if (use_uva_extra) {
                             void* hk = nullptr;
                             void* hv = nullptr;
@@ -1115,13 +1241,67 @@ public:
             }
         }
 
+        if (use_paged_global_kv && !global_layer_indices.empty()) {
+            size_t bytes_per_page_all_layers = 0;
+            for (size_t pb : global_layer_page_bytes) {
+                bytes_per_page_all_layers += 2ULL * pb;
+            }
+            global_kv_pool.init(
+                kGemma4KvPageTokens,
+                total_kv_slots,
+                global_max_logical_pages,
+                global_vram_pages,
+                /*slab_pages=*/16,
+                bytes_per_page_all_layers,
+                [this](int32_t first_phys_page, int32_t num_pages) -> bool {
+                    if (first_phys_page < 0 || num_pages <= 0 ||
+                        first_phys_page + num_pages > kMaxGlobalPhysPages) {
+                        return false;
+                    }
+                    const size_t n_gl = global_layer_indices.size();
+                    std::vector<void*> newly_alloced;
+                    newly_alloced.reserve(n_gl * 2);
+                    for (size_t g = 0; g < n_gl; ++g) {
+                        const size_t pb = global_layer_page_bytes[g];
+                        const size_t slab_bytes = static_cast<size_t>(num_pages) * pb;
+                        void* hk = nullptr;
+                        void* hv = nullptr;
+                        void* dk = nullptr;
+                        void* dv = nullptr;
+                        if (cudaHostAlloc(&hk, slab_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                            for (void* p : newly_alloced) cudaFreeHost(p);
+                            return false;
+                        }
+                        newly_alloced.push_back(hk);
+                        if (cudaHostAlloc(&hv, slab_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                            for (void* p : newly_alloced) cudaFreeHost(p);
+                            return false;
+                        }
+                        newly_alloced.push_back(hv);
+                        if (cudaHostGetDevicePointer(&dk, hk, 0) != cudaSuccess ||
+                            cudaHostGetDevicePointer(&dv, hv, 0) != cudaSuccess) {
+                            for (void* p : newly_alloced) cudaFreeHost(p);
+                            return false;
+                        }
+                        for (int i = 0; i < num_pages; ++i) {
+                            h_k_page_ptrs[g][first_phys_page + i] = static_cast<uint8_t*>(dk) + static_cast<size_t>(i) * pb;
+                            h_v_page_ptrs[g][first_phys_page + i] = static_cast<uint8_t*>(dv) + static_cast<size_t>(i) * pb;
+                        }
+                    }
+                    for (void* p : newly_alloced) {
+                        host_pinned_allocs.push_back(p);
+                    }
+                    return true;
+                });
+        }
+
         // Configure in-place prefix KV cache (tracks sliding ring-buffer capacity)
         int sliding_cache_cap = std::min(max_seq, cfg.sliding_window + chunk_cap);
         prefix_cache.configure(cfg.sliding_window, sliding_cache_cap);
         prefix_cache.load_env_override();
-        if (max_batch_slots > 1) {
-            slot_prefix_caches.resize(static_cast<size_t>(max_batch_slots));
-            for (int s = 0; s < max_batch_slots; ++s) {
+        if (total_kv_slots > 1) {
+            slot_prefix_caches.resize(static_cast<size_t>(total_kv_slots));
+            for (int s = 0; s < total_kv_slots; ++s) {
                 slot_prefix_caches[static_cast<size_t>(s)].configure(cfg.sliding_window, sliding_cache_cap);
                 slot_prefix_caches[static_cast<size_t>(s)].load_env_override();
             }
@@ -1279,7 +1459,7 @@ public:
                              + static_cast<size_t>(max_kv_heads) * flash_decode_scratch.max_blocks * 8ULL;
         }
         // Wave 1: Allocate GPU grammar mask buffer (~32 KiB per slot)
-        CUDA_CHECK(grammar_mask_buf.allocate(cfg.vocab_size, std::max(1, max_batch_slots)));
+        CUDA_CHECK(grammar_mask_buf.allocate(cfg.vocab_size, std::max(1, total_kv_slots)));
         total_gpu_bytes += static_cast<size_t>(grammar_mask_buf.max_slots()) * grammar_mask_buf.slot_bytes();
 
         size_t mem_free = 0, mem_total = 0;
@@ -1288,10 +1468,12 @@ public:
         double total_gib  = static_cast<double>(mem_total) / (1024.0 * 1024.0 * 1024.0);
         double engine_gib = static_cast<double>(total_gpu_bytes) / (1024.0 * 1024.0 * 1024.0);
         double engine_mib = static_cast<double>(total_gpu_bytes) / (1024.0 * 1024.0);
+        size_t host_kv_cap_mib = use_paged_global_kv ? (global_kv_pool.mem_guard().cap_bytes() >> 20) : 0ULL;
         std::fprintf(stderr,
-            "[zako-gemma4] Loaded %s: layers=%d hidden=%d vocab=%d experts=%d(top-%d) kv=%s max_seq=%d slots=%d flash_decode=%d uva_spill=%d engine_vram=%.2fMiB(%.2fGiB) uva_host=%.2fMiB cap=%.2fMiB cuda_used=%.2f/%.2fGiB\n",
+            "[zako-gemma4] Loaded %s: layers=%d hidden=%d vocab=%d experts=%d(top-%d) kv=%s max_seq=%d slots=%d parked=%d paged_kv=%d host_kv_cap_mib=%zu flash_decode=%d uva_spill=%d engine_vram=%.2fMiB(%.2fGiB) uva_host=%.2fMiB cap=%.2fMiB cuda_used=%.2f/%.2fGiB\n",
             model_path.c_str(), cfg.num_hidden_layers, cfg.hidden_size, cfg.vocab_size,
-            cfg.num_experts, cfg.top_k_experts, use_fp8_kv ? "fp8" : "bf16", max_seq, max_batch_slots,
+            cfg.num_experts, cfg.top_k_experts, use_fp8_kv ? "fp8" : "bf16", max_seq,
+            max_batch_slots, max_parked_slots, use_paged_global_kv ? 1 : 0, host_kv_cap_mib,
             use_flash_decode ? 1 : 0, uva_spill_active ? 1 : 0,
             engine_mib, engine_gib,
             static_cast<double>(uva_allocator.uva_host_bytes) / (1024.0 * 1024.0),
@@ -1539,12 +1721,14 @@ public:
                     fa_gather_kv_bf16_kernel<true><<<dl.n_kv_heads * kb, 256, 0, stream>>>(
                         kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
                         k0, kb, dl.n_kv_heads, HD, kv.cache_cap, kv.is_sliding,
-                        dl.k_scale, dl.v_scale);
+                        dl.k_scale, dl.v_scale,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                 } else {
                     fa_gather_kv_bf16_kernel<false><<<dl.n_kv_heads * kb, 256, 0, stream>>>(
                         kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
                         k0, kb, dl.n_kv_heads, HD, kv.cache_cap, kv.is_sliding,
-                        1.0f, 1.0f);
+                        1.0f, 1.0f,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                 }
 
                 // S[n_kv_heads, M_q, kb] = Q[n_kv_heads, M_q, HD] @ K[n_kv_heads, kb, HD]^T
@@ -1639,14 +1823,16 @@ public:
                         static_cast<uint8_t*>(kv.v_cache),
                         B, dl.n_kv_heads, dl.head_dim,
                         pos_offset, kv.cache_cap, kv.is_sliding,
-                        inv_ks, inv_vs, pos_ptr);
+                        inv_ks, inv_vs, pos_ptr,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                 } else {
                     write_kv_cache_bf16_kernel<<<blocks, 256, 0, stream>>>(
                         d_k, d_v,
                         static_cast<__nv_bfloat16*>(kv.k_cache),
                         static_cast<__nv_bfloat16*>(kv.v_cache),
                         B, dl.n_kv_heads, dl.head_dim,
-                        pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr);
+                        pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                 }
             }
 
@@ -1660,7 +1846,8 @@ public:
                     pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                     use_fp8_kv,
                     1.0f, dl.k_scale, dl.v_scale,
-                    pos_ptr, stream));
+                    pos_ptr, stream, 0, -1,
+                    kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs));
             } else if (B >= 16 && pos_ptr == nullptr && (dl.head_dim == 256 || dl.head_dim == 512)) {
                 flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset);
             } else if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
@@ -1671,13 +1858,15 @@ public:
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     } else {
                         gemma4_attention_prefill_tiled_kernel<256, false, 8><<<g_tiles, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, 1.0f, 1.0f, pos_ptr);
+                            1.0f, 1.0f, 1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     }
                 } else {
                     int g_tiles = ((B + 3) / 4) * n_q_heads;
@@ -1686,13 +1875,15 @@ public:
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     } else {
                         gemma4_attention_prefill_tiled_kernel<512, false, 4><<<g_tiles, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, 1.0f, 1.0f, pos_ptr);
+                            1.0f, 1.0f, 1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     }
                 }
             } else if (dl.head_dim == 256 || dl.head_dim == 512) {
@@ -1705,13 +1896,15 @@ public:
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     } else {
                         gemma4_attn_splitk_phase1_kernel<256, false, kSplitK><<<g_p1, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, 1.0f, 1.0f, pos_ptr);
+                            1.0f, 1.0f, 1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     }
                     gemma4_attn_splitk_phase2_kernel<256, kSplitK><<<total_bh, 256, 0, stream>>>(
                         d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
@@ -1721,13 +1914,15 @@ public:
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                            1.0f, dl.k_scale, dl.v_scale, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     } else {
                         gemma4_attn_splitk_phase1_kernel<512, false, kSplitK><<<g_p1, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             B, n_q_heads, dl.n_kv_heads,
                             pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                            1.0f, 1.0f, 1.0f, pos_ptr);
+                            1.0f, 1.0f, 1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                     }
                     gemma4_attn_splitk_phase2_kernel<512, kSplitK><<<total_bh, 256, 0, stream>>>(
                         d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
@@ -1739,13 +1934,15 @@ public:
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads, dl.head_dim,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                        1.0f, dl.k_scale, dl.v_scale, pos_ptr);
+                        1.0f, dl.k_scale, dl.v_scale, pos_ptr,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                 } else {
                     gemma4_attention_kernel<false><<<B * n_q_heads, 256, smem_bytes, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads, dl.head_dim,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
-                        1.0f, 1.0f, 1.0f, pos_ptr);
+                        1.0f, 1.0f, 1.0f, pos_ptr,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
                 }
             }
 
@@ -1958,30 +2155,117 @@ public:
         CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
     }
 
+    void sync_global_page_table_row(int slot) {
+        if (!use_paged_global_kv || h_global_page_table == nullptr) return;
+        const int32_t* src = global_kv_pool.slot_page_table_row(slot);
+        if (src == nullptr) return;
+        int32_t* dst = h_global_page_table + static_cast<size_t>(slot) * static_cast<size_t>(global_max_logical_pages);
+        std::memcpy(dst, src, static_cast<size_t>(global_max_logical_pages) * sizeof(int32_t));
+    }
+
+    void cow_copy_global_page(int32_t dst_phys, int32_t src_phys) {
+        const size_t n_gl = global_layer_indices.size();
+        for (size_t g = 0; g < n_gl; ++g) {
+            const size_t pb = global_layer_page_bytes[g];
+            CUDA_CHECK(cudaMemcpyAsync(
+                h_k_page_ptrs[g][dst_phys], h_k_page_ptrs[g][src_phys],
+                pb, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                h_v_page_ptrs[g][dst_phys], h_v_page_ptrs[g][src_phys],
+                pb, cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+
+    bool ensure_global_kv_pages(int slot, int needed_tokens) {
+        if (!use_paged_global_kv) return true;
+        if (!global_kv_pool.ensure_slot_pages(slot, needed_tokens)) {
+            return false;
+        }
+        sync_global_page_table_row(slot);
+        return true;
+    }
+
+    bool prepare_global_write_range(int slot, int start_pos, int count) {
+        if (!use_paged_global_kv || count <= 0) return true;
+        const int needed_tokens = start_pos + count;
+        if (!global_kv_pool.ensure_slot_pages(slot, needed_tokens)) {
+            return false;
+        }
+        const int first_lg = std::max(0, start_pos >> kGemma4KvPageShift);
+        const int last_lg  = std::max(first_lg, (needed_tokens - 1) >> kGemma4KvPageShift);
+        bool synced_stream = false;
+        const int32_t* row = global_kv_pool.slot_page_table_row(slot);
+        for (int lg = first_lg; lg <= last_lg; ++lg) {
+            const int32_t cur_phys = (row != nullptr) ? row[lg] : -1;
+            if (cur_phys >= 0 && global_kv_pool.page_refcount(cur_phys) > 1U && !synced_stream) {
+                if (stream) CUDA_CHECK(cudaStreamSynchronize(stream));
+                synced_stream = true;
+            }
+            const int32_t w_phys = global_kv_pool.prepare_write_page(
+                slot, lg, [this](int32_t dst_phys, int32_t src_phys) {
+                    cow_copy_global_page(dst_phys, src_phys);
+                });
+            if (w_phys < 0) {
+                sync_global_page_table_row(slot);
+                return false;
+            }
+        }
+        sync_global_page_table_row(slot);
+        return true;
+    }
+
+    void dedup_or_register_cow_prefix_pages(int slot, const int32_t* tokens, int n_tokens) {
+        if (!use_paged_global_kv || tokens == nullptr || n_tokens < kGemma4KvPageTokens) return;
+        const int full_pages = n_tokens >> kGemma4KvPageShift;
+        uint64_t h = 0ULL;
+        bool table_changed = false;
+        for (int lg = 0; lg < full_pages; ++lg) {
+            h = zako_kv::hash_prefix_page(
+                h, tokens + static_cast<size_t>(lg) * static_cast<size_t>(kGemma4KvPageTokens),
+                static_cast<size_t>(kGemma4KvPageTokens));
+            if (global_kv_pool.attach_prefix_page(slot, lg, h)) {
+                table_changed = true;
+            } else {
+                global_kv_pool.register_prefix_page(slot, lg, h);
+            }
+        }
+        if (table_changed) {
+            sync_global_page_table_row(slot);
+        }
+    }
+
+    void release_global_kv_pages(int slot) {
+        if (!use_paged_global_kv) return;
+        if (stream) CUDA_CHECK(cudaStreamSynchronize(stream));
+        global_kv_pool.release_slot(slot);
+        sync_global_page_table_row(slot);
+    }
+
     void bind_slot_kv(int slot_id) {
-        if (max_batch_slots > 1 && slot_id >= 0 && slot_id < max_batch_slots) {
+        if (total_kv_slots > 1 && slot_id >= 0 && slot_id < total_kv_slots) {
             kv_caches = slot_kv_caches[static_cast<size_t>(slot_id)];
         }
     }
 
     void forward_decode_b1_slot(int slot_id, int32_t tok, int pos) {
-        if (max_batch_slots <= 1 || slot_id < 0 || slot_id >= max_batch_slots) {
+        if (total_kv_slots <= 1 || slot_id < 0 || slot_id >= total_kv_slots) {
             forward_decode_b1(tok, pos);
             return;
         }
         bind_slot_kv(slot_id);
-        if (slot_decode_graphs[slot_id] == nullptr) {
+        cudaGraphExec_t& gexec = slot_decode_graphs[static_cast<size_t>(slot_id)];
+        if (gexec == nullptr) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             cudaGraph_t graph = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
             forward_device(1, 0, d_pos, true);
             CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-            CUDA_CHECK(cudaGraphInstantiate(&slot_decode_graphs[slot_id], graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
         CUDA_CHECK(cudaMemcpyAsync(d_token_ids, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaGraphLaunch(slot_decode_graphs[slot_id], stream));
+        CUDA_CHECK(cudaGraphLaunch(gexec, stream));
     }
 
     bool ensure_vocab_loaded() {
@@ -2447,6 +2731,9 @@ public:
         if (n_prompt >= max_seq) n_prompt = max_seq - 1;
 
         int reuse_len = prefix_cache.compute_reuse_len(prompt_ids, n_prompt);
+        if (reuse_len == 0) {
+            release_global_kv_pages(0);
+        }
         st.cached_tokens = reuse_len;
         int pos = reuse_len;
         auto t_pf0 = std::chrono::steady_clock::now();
@@ -2455,16 +2742,24 @@ public:
             if (check_stdin_cancel(stream_protocol)) {
                 st.cancelled = true;
                 prefix_cache.reset();
+                release_global_kv_pages(0);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 return st;
             }
             int step = std::min(chunk_cap, n_prompt - pos);
             bool is_last = (pos + step == n_prompt);
+            if (!prepare_global_write_range(0, pos, step)) {
+                std::fprintf(stderr, "[zako-gemma4] OOM allocating global KV pages (pos=%d step=%d)\n", pos, step);
+                prefix_cache.reset();
+                release_global_kv_pages(0);
+                return st;
+            }
             forward_chunk(prompt_ids.data() + pos, step, pos, is_last, false);
             pos += step;
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         prefix_cache.commit_prefill(prompt_ids.data(), reuse_len, n_prompt);
+        dedup_or_register_cow_prefix_pages(0, prompt_ids.data(), n_prompt);
         auto t_pf1 = std::chrono::steady_clock::now();
         double pf_sec = std::chrono::duration<double>(t_pf1 - t_pf0).count();
         st.pf_tps = (pf_sec > 1e-9) ? (static_cast<double>(n_prompt) / pf_sec) : 0.0;
@@ -2514,6 +2809,10 @@ public:
                     break;
                 }
 
+                if (!prepare_global_write_range(0, pos, 1)) {
+                    std::fprintf(stderr, "[zako-gemma4] OOM allocating global KV page at pos=%d\n", pos);
+                    break;
+                }
                 forward_decode_b1(next_tok, pos);
                 prefix_cache.append_token(next_tok);
                 pos += 1;
@@ -2551,6 +2850,10 @@ public:
                 int cur_gamma = std::min(target_g, std::min(max_new - st.generated, max_seq - pos - 1));
                 if (skip_rounds > 0 || cur_gamma <= 0) {
                     if (skip_rounds > 0) skip_rounds--;
+                    if (!prepare_global_write_range(0, pos, 1)) {
+                        std::fprintf(stderr, "[zako-gemma4] OOM allocating global KV page at pos=%d\n", pos);
+                        break;
+                    }
                     forward_decode_b1(next_tok, pos);
                     prefix_cache.append_token(next_tok);
                     pos += 1;
@@ -2571,6 +2874,10 @@ public:
                     verify_ids[1 + k] = drafted[k];
                 }
                 int B = 1 + d_len;
+                if (!prepare_global_write_range(0, pos, B)) {
+                    std::fprintf(stderr, "[zako-gemma4] OOM allocating global KV pages at pos=%d B=%d\n", pos, B);
+                    break;
+                }
                 forward_verify_batch(verify_ids.data(), B, pos);
 
                 int n_acc = 0;
@@ -2734,15 +3041,24 @@ public:
     }
 
     int run_serve_batch(const SamplingParams& default_sp) {
-        zako_grammar::ContinuousBatchSlots batch_slots;
         std::vector<int32_t> eos_ids = {cfg.eos_token_id, cfg.eot_token_id};
-        const int slot_seq_cap = (max_batch_slots > 1)
-            ? std::max(64, (max_seq / max_batch_slots) & ~15)
-            : max_seq;
-        batch_slots.init(
-            max_batch_slots, slot_seq_cap,
-            vocab_loaded ? &vocab_pieces : nullptr,
-            &eos_ids);
+        const int slot_seq_cap = use_paged_global_kv
+            ? max_seq
+            : ((total_kv_slots > 1)
+                ? std::max(64, (max_seq / total_kv_slots) & ~15)
+                : max_seq);
+
+        slot_scheduler.init(max_batch_slots, max_parked_slots);
+        std::vector<zako_grammar::BatchSlotState> slots(static_cast<size_t>(total_kv_slots));
+        for (int sid = 0; sid < total_kv_slots; ++sid) {
+            auto& s = slots[static_cast<size_t>(sid)];
+            s.slot_id        = sid;
+            s.status         = zako_grammar::SlotStatus::IDLE;
+            s.kv_slot_offset = sid * slot_seq_cap;
+            if (vocab_loaded) {
+                s.grammar.init(vocab_pieces, eos_ids);
+            }
+        }
         bool slot_grammars_inited = vocab_loaded;
 
         struct SlotRuntime {
@@ -2756,7 +3072,7 @@ public:
             std::chrono::steady_clock::time_point t_dec0{};
             bool has_next_tok = false;
         };
-        std::vector<SlotRuntime> rt(static_cast<size_t>(max_batch_slots));
+        std::vector<SlotRuntime> rt(static_cast<size_t>(total_kv_slots));
 
         struct PendingReq {
             std::string rid;
@@ -2770,15 +3086,86 @@ public:
         auto ensure_slot_grammars = [&]() -> bool {
             if (slot_grammars_inited) return true;
             if (!ensure_vocab_loaded()) return false;
-            for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
-                batch_slots.slot(sid).grammar.init(vocab_pieces, eos_ids);
+            for (int sid = 0; sid < total_kv_slots; ++sid) {
+                slots[static_cast<size_t>(sid)].grammar.init(vocab_pieces, eos_ids);
             }
             slot_grammars_inited = true;
             return true;
         };
 
+        auto release_batch_slot = [&](int sid) {
+            if (sid < 0 || sid >= total_kv_slots) return;
+            auto& s = slots[static_cast<size_t>(sid)];
+            s.status = zako_grammar::SlotStatus::IDLE;
+            s.request_id.clear();
+            s.kv_len = 0;
+            s.cached_prefix_len = 0;
+            s.generated_tokens = 0;
+            s.prompt_tokens.clear();
+            s.generated_history.clear();
+            s.stop_tokens.clear();
+            s.finish_reason.clear();
+            s.grammar.reset(zako_grammar::GrammarMode::NONE, {});
+            slot_prefix_caches[static_cast<size_t>(sid)].reset();
+            release_global_kv_pages(sid);
+            slot_scheduler.release_slot(sid);
+        };
+
+        auto step_slot_token = [&](int sid, int32_t tok) -> bool {
+            auto& s = slots[static_cast<size_t>(sid)];
+            s.generated_history.push_back(tok);
+            s.generated_tokens += 1;
+            s.kv_len += 1;
+            if (s.grammar.mode() != zako_grammar::GrammarMode::NONE) {
+                s.grammar.advance(tok);
+                if (s.grammar.is_done()) {
+                    s.status = zako_grammar::SlotStatus::FINISHED;
+                    s.finish_reason = "stop";
+                    return true;
+                }
+            }
+            if (s.is_stop_token(tok)) {
+                s.status = zako_grammar::SlotStatus::FINISHED;
+                s.finish_reason = "stop";
+                return true;
+            }
+            if (s.generated_tokens >= s.max_new_tokens) {
+                s.status = zako_grammar::SlotStatus::FINISHED;
+                s.finish_reason = "length";
+                return true;
+            }
+            if (s.kv_len >= slot_seq_cap) {
+                s.status = zako_grammar::SlotStatus::FINISHED;
+                s.finish_reason = "length";
+                return true;
+            }
+            return false;
+        };
+
         auto admit_pending = [&]() {
-            while (!pending.empty() && batch_slots.has_free_slot()) {
+            while (!pending.empty() && slot_scheduler.active_count() < slot_scheduler.max_active()) {
+                const PendingReq& front = pending.front();
+                const int prompt_len = static_cast<int>(front.prompt.size());
+                if (use_paged_global_kv && prompt_len > 0 && prompt_len < slot_seq_cap) {
+                    const size_t needed_pages = static_cast<size_t>(
+                        (prompt_len + kGemma4KvPageTokens - 1) >> kGemma4KvPageShift);
+                    const size_t avail_pages =
+                        global_kv_pool.total_free_count() + global_kv_pool.max_expandable_pages();
+                    if (avail_pages < needed_pages) {
+                        if (slot_scheduler.active_count() > 0 || slot_scheduler.parked_count() > 0) {
+                            // Backpressure: wait for active/parked slots to finish and release pages
+                            break;
+                        }
+                        std::printf("ERR %s kv_oom\n", front.rid.c_str());
+                        std::fflush(stdout);
+                        pending.pop_front();
+                        continue;
+                    }
+                }
+
+                int sid = slot_scheduler.acquire_active();
+                if (sid < 0) break;
+
                 PendingReq req = std::move(pending.front());
                 pending.pop_front();
                 zako_grammar::GrammarMode gm = req.sp.grammar_mode;
@@ -2789,29 +3176,41 @@ public:
                         gm = zako_grammar::GrammarMode::NONE;
                     }
                 }
-                bw_contract::ServeSamplingParams csp{};
-                csp.temperature = req.sp.temp;
-                csp.top_p = req.sp.top_p;
-                csp.top_k = req.sp.top_k;
-                csp.min_p = req.sp.min_p;
-                csp.presence_penalty = req.sp.pres;
-                csp.frequency_penalty = req.sp.freq;
-                csp.repetition_penalty = req.sp.rep;
-                csp.seed  = req.sp.seed;
-                int sid = batch_slots.admit(
-                    req.rid, req.prompt, req.max_new, req.stops, csp, gm, req.sp.schema_keys);
-                if (sid >= 0) {
-                    auto& r = rt[static_cast<size_t>(sid)];
-                    r.sp = req.sp;
-                    r.sp.grammar_mode = gm;
-                    r.rng = (req.sp.seed == 0ULL) ? 0x9e3779b97f4a7c15ULL : req.sp.seed;
-                    r.token_counts.clear();
-                    r.scratch_dist.clear();
-                    r.next_tok = 0;
-                    r.pos = 0;
-                    r.pf_tps = 0.0;
-                    r.has_next_tok = false;
+                auto& s = slots[static_cast<size_t>(sid)];
+                s.status            = zako_grammar::SlotStatus::PREFILL;
+                s.request_id        = std::move(req.rid);
+                s.kv_len            = 0;
+                s.cached_prefix_len = 0;
+                s.max_new_tokens    = req.max_new;
+                s.generated_tokens  = 0;
+                s.prompt_tokens     = std::move(req.prompt);
+                s.generated_history.clear();
+                s.stop_tokens       = std::move(req.stops);
+                s.finish_reason.clear();
+                s.sampling.temperature        = req.sp.temp;
+                s.sampling.top_p              = req.sp.top_p;
+                s.sampling.top_k              = req.sp.top_k;
+                s.sampling.min_p              = req.sp.min_p;
+                s.sampling.presence_penalty   = req.sp.pres;
+                s.sampling.frequency_penalty  = req.sp.freq;
+                s.sampling.repetition_penalty = req.sp.rep;
+                s.sampling.seed               = req.sp.seed;
+                if (gm != zako_grammar::GrammarMode::NONE && slot_grammars_inited) {
+                    s.grammar.reset(gm, req.sp.schema_keys);
+                } else {
+                    s.grammar.reset(zako_grammar::GrammarMode::NONE, {});
                 }
+
+                auto& r = rt[static_cast<size_t>(sid)];
+                r.sp = req.sp;
+                r.sp.grammar_mode = gm;
+                r.rng = (req.sp.seed == 0ULL) ? 0x9e3779b97f4a7c15ULL : req.sp.seed;
+                r.token_counts.clear();
+                r.scratch_dist.clear();
+                r.next_tok = 0;
+                r.pos = 0;
+                r.pf_tps = 0.0;
+                r.has_next_tok = false;
             }
         };
 
@@ -2845,6 +3244,46 @@ public:
             std::string cmd;
             if (!(iss >> cmd)) return;
 
+            if (cmd == "PARK") {
+                std::string rid;
+                if (!(iss >> rid)) return;
+                for (int sid = 0; sid < total_kv_slots; ++sid) {
+                    auto& s = slots[static_cast<size_t>(sid)];
+                    if (s.is_active() && s.request_id == rid) {
+                        if (slot_scheduler.park_slot(sid)) {
+                            std::printf("PARKED %s\n", rid.c_str());
+                        } else {
+                            std::printf("ERR %s park_failed\n", rid.c_str());
+                        }
+                        std::fflush(stdout);
+                        return;
+                    }
+                }
+                std::printf("ERR %s not_found\n", rid.c_str());
+                std::fflush(stdout);
+                return;
+            }
+
+            if (cmd == "RESUME") {
+                std::string rid;
+                if (!(iss >> rid)) return;
+                for (int sid = 0; sid < total_kv_slots; ++sid) {
+                    auto& s = slots[static_cast<size_t>(sid)];
+                    if (s.is_active() && s.request_id == rid) {
+                        if (slot_scheduler.resume_slot(sid)) {
+                            std::printf("RESUMED %s\n", rid.c_str());
+                        } else {
+                            std::printf("ERR %s resume_failed\n", rid.c_str());
+                        }
+                        std::fflush(stdout);
+                        return;
+                    }
+                }
+                std::printf("ERR %s not_found\n", rid.c_str());
+                std::fflush(stdout);
+                return;
+            }
+
             if (cmd == "CANCEL") {
                 std::string rid;
                 if (!(iss >> rid)) return;
@@ -2857,8 +3296,8 @@ public:
                         return;
                     }
                 }
-                for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
-                    auto& s = batch_slots.slot(sid);
+                for (int sid = 0; sid < total_kv_slots; ++sid) {
+                    auto& s = slots[static_cast<size_t>(sid)];
                     if (s.is_active() && s.request_id == rid) {
                         auto& r = rt[static_cast<size_t>(sid)];
                         double dec_sec = r.has_next_tok
@@ -2869,8 +3308,7 @@ public:
                         std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d cancelled=1\n",
                                     rid.c_str(), s.generated_tokens, r.pf_tps, dec_tps, s.cached_prefix_len);
                         std::fflush(stdout);
-                        batch_slots.cancel(sid);
-                        batch_slots.release(sid);
+                        release_batch_slot(sid);
                         return;
                     }
                 }
@@ -2925,7 +3363,7 @@ public:
         };
 
         while (!quit_requested) {
-            bool has_work = (batch_slots.num_active() > 0) || !pending.empty();
+            bool has_work = (slot_scheduler.active_count() > 0) || !pending.empty();
             if (!stdin_eof) {
                 struct pollfd pfd{};
                 pfd.fd = STDIN_FILENO;
@@ -2953,14 +3391,14 @@ public:
 
             admit_pending();
 
-            if (batch_slots.num_active() == 0) {
+            if (slot_scheduler.active_count() == 0) {
                 if (stdin_eof && pending.empty()) {
                     if (!stdin_buf.empty()) {
                         std::string tail = std::move(stdin_buf);
                         stdin_buf.clear();
                         process_line(std::move(tail));
                         admit_pending();
-                        if (batch_slots.num_active() == 0 && pending.empty()) break;
+                        if (slot_scheduler.active_count() == 0 && pending.empty()) break;
                     } else {
                         break;
                     }
@@ -2968,18 +3406,19 @@ public:
                 continue;
             }
 
-            // 1) Prefill any slots in PREFILL state
-            for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
-                auto& s = batch_slots.slot(sid);
+            // 1) Prefill any ACTIVE slots in PREFILL state
+            for (int sid = 0; sid < total_kv_slots; ++sid) {
+                if (slot_scheduler.slot_state(sid) != zako_kv::ParkedSlotScheduler::SlotState::ACTIVE) continue;
+                auto& s = slots[static_cast<size_t>(sid)];
                 if (s.status != zako_grammar::SlotStatus::PREFILL) continue;
                 auto& r = rt[static_cast<size_t>(sid)];
                 bind_slot_kv(sid);
 
                 const int prompt_len = static_cast<int>(s.prompt_tokens.size());
-                if (prompt_len <= 0 || prompt_len >= max_seq) {
+                if (prompt_len <= 0 || prompt_len >= slot_seq_cap) {
                     std::printf("ERR %s prompt_too_long\n", s.request_id.c_str());
                     std::fflush(stdout);
-                    batch_slots.release(sid);
+                    release_batch_slot(sid);
                     continue;
                 }
 
@@ -2989,12 +3428,26 @@ public:
                 if (cached_len > 0 && cached_len >= prompt_len) {
                     cached_len = prompt_len - 1;
                 }
+                if (cached_len == 0) {
+                    release_global_kv_pages(sid);
+                }
                 int compute_tokens = prompt_len - cached_len;
                 auto t_pf0 = std::chrono::steady_clock::now();
                 int pos = cached_len;
+                bool prefill_oom = false;
                 while (pos < prompt_len) {
                     int c = std::min(chunk_cap, prompt_len - pos);
                     bool compute_last = (pos + c == prompt_len);
+                    if (!prepare_global_write_range(sid, pos, c)) {
+                        std::fprintf(stderr,
+                            "[zako-gemma4-batch] KV OOM during prefill rid=%s slot=%d pos=%d c=%d\n",
+                            s.request_id.c_str(), sid, pos, c);
+                        std::printf("ERR %s kv_oom\n", s.request_id.c_str());
+                        std::fflush(stdout);
+                        release_batch_slot(sid);
+                        prefill_oom = true;
+                        break;
+                    }
                     CUDA_CHECK(cudaMemcpyAsync(
                         d_token_ids, s.prompt_tokens.data() + pos,
                         static_cast<size_t>(c) * sizeof(int32_t),
@@ -3002,15 +3455,20 @@ public:
                     forward_device(c, pos, nullptr, compute_last);
                     pos += c;
                 }
+                if (prefill_oom) continue;
+
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
                 r.pf_tps = (pf_sec > 1e-9 && compute_tokens > 0)
                     ? (static_cast<double>(compute_tokens) / pf_sec) : 0.0;
                 pcache.commit_prefill(s.prompt_tokens.data(), cached_len, prompt_len);
+                dedup_or_register_cow_prefix_pages(sid, s.prompt_tokens.data(), prompt_len);
                 r.pos = prompt_len;
                 for (int32_t t : s.prompt_tokens) r.token_counts[t]++;
 
-                batch_slots.mark_prefill_done(sid, cached_len);
+                s.cached_prefix_len = cached_len;
+                s.kv_len            = prompt_len;
+                s.status            = zako_grammar::SlotStatus::DECODE;
                 zako_grammar::JsonGrammarMask* active_g =
                     (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
                 r.next_tok = sample_token_with_grammar(
@@ -3019,9 +3477,10 @@ public:
                 r.t_dec0 = std::chrono::steady_clock::now();
             }
 
-            // 2) One round-robin decode step across all active DECODE slots
-            for (int sid = 0; sid < batch_slots.max_slots(); ++sid) {
-                auto& s = batch_slots.slot(sid);
+            // 2) One round-robin decode step across all ACTIVE DECODE slots
+            for (int sid = 0; sid < total_kv_slots; ++sid) {
+                if (slot_scheduler.slot_state(sid) != zako_kv::ParkedSlotScheduler::SlotState::ACTIVE) continue;
+                auto& s = slots[static_cast<size_t>(sid)];
                 if (s.status != zako_grammar::SlotStatus::DECODE) continue;
                 auto& r = rt[static_cast<size_t>(sid)];
                 int32_t tok = r.next_tok;
@@ -3030,8 +3489,8 @@ public:
                 std::fflush(stdout);
                 r.token_counts[tok]++;
 
-                bool finished = batch_slots.step_token(sid, tok);
-                if (finished || r.pos + 1 >= max_seq) {
+                bool finished = step_slot_token(sid, tok);
+                if (finished || r.pos + 1 >= slot_seq_cap) {
                     double dec_sec = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - r.t_dec0).count();
                     double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
@@ -3044,7 +3503,23 @@ public:
                                 s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
                                 s.cached_prefix_len);
                     std::fflush(stdout);
-                    batch_slots.release(sid);
+                    release_batch_slot(sid);
+                    continue;
+                }
+
+                if (!prepare_global_write_range(sid, r.pos, 1)) {
+                    double dec_sec = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - r.t_dec0).count();
+                    double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
+                        ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
+                    std::fprintf(stderr,
+                        "[zako-gemma4-batch] KV OOM backpressure rid=%s slot=%d pos=%d\n",
+                        s.request_id.c_str(), sid, r.pos);
+                    std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d\n",
+                                s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
+                                s.cached_prefix_len);
+                    std::fflush(stdout);
+                    release_batch_slot(sid);
                     continue;
                 }
 
@@ -3095,7 +3570,8 @@ static void print_usage(const char* prog) {
         "  --schema-keys <csv>  Optional allowed JSON object keys (comma-separated)\n"
         "  --serve-stdin        Run persistent READY/GEN/T/DONE/QUIT stdin server\n"
         "  --serve-batch        Run multi-slot ADD/TOK/DONE/CANCEL batch stdin server\n"
-        "  --max-slots <int>    Concurrent batch slots 1..4 for --serve-batch (default: 2)\n"
+        "  --max-slots <int>    Concurrent active batch slots 1..16 for --serve-batch (default: 2)\n"
+        "  --max-parked-slots <int> Optional parked slots 0..48 for --serve-batch (default: 0, env ZAKO_MAX_PARKED_SLOTS)\n"
         "  --prompt-ids <csv>   One-shot prompt token IDs (non-serve mode)\n"
         "  --max-new <int>      One-shot max generated tokens (default: 64)\n",
         prog);
@@ -3116,6 +3592,8 @@ int main(int argc, char** argv) {
     int         gamma        = 4;
     int         max_slots    = 1;
     bool        max_slots_set = false;
+    int         max_parked_slots = 0;
+    bool        max_parked_set = false;
     gemma4::Gemma4Engine::SamplingParams default_sp{};
     bool        serve_stdin  = false;
     bool        serve_batch  = false;
@@ -3165,6 +3643,9 @@ int main(int argc, char** argv) {
         } else if (a == "--max-slots" && i + 1 < argc) {
             max_slots = std::atoi(argv[++i]);
             max_slots_set = true;
+        } else if (a == "--max-parked-slots" && i + 1 < argc) {
+            max_parked_slots = std::atoi(argv[++i]);
+            max_parked_set = true;
         } else if (a == "--prompt-ids" && i + 1 < argc) {
             prompt_csv = argv[++i];
         } else if (a == "--max-new" && i + 1 < argc) {
@@ -3197,13 +3678,19 @@ int main(int argc, char** argv) {
     if (serve_batch && !max_slots_set) {
         max_slots = 2;
     }
-    max_slots = std::max(1, std::min(max_slots, zako_grammar::ContinuousBatchSlots::kMaxBatchSlots));
+    if (!max_parked_set) {
+        if (const char* env_p = std::getenv("ZAKO_MAX_PARKED_SLOTS")) {
+            max_parked_slots = std::atoi(env_p);
+        }
+    }
+    max_slots = std::max(1, std::min(max_slots, zako_kv::ParkedSlotScheduler::kMaxActiveSlots));
+    max_parked_slots = std::max(0, std::min(max_parked_slots, zako_kv::ParkedSlotScheduler::kMaxParkedSlots));
 
     gemma4::Gemma4Engine engine;
     if (!tokenizer_arg.empty()) {
         engine.tokenizer_path = tokenizer_arg;
     }
-    if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv, use_q4_lmhead, max_slots)) {
+    if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv, use_q4_lmhead, max_slots, max_parked_slots)) {
         return 1;
     }
 

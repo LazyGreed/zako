@@ -2383,7 +2383,11 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     __nv_bfloat16* __restrict__ idx_k_raw_saved, // [B, 128] (nullable)
     const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
     const int* __restrict__ d_batch_pos = nullptr, const int* __restrict__ d_batch_kv_base = nullptr, int kv_base_imm = 0,
-    const int* __restrict__ d_kv_page_table = nullptr, int kv_page_stride = 0, const int* __restrict__ d_batch_slots = nullptr
+    const int* __restrict__ d_kv_page_table = nullptr, int kv_page_stride = 0, const int* __restrict__ d_batch_slots = nullptr,
+    void* const* __restrict__ d_k_page_ptrs = nullptr,
+    void* const* __restrict__ d_v_page_ptrs = nullptr,
+    half* const* __restrict__ d_ks_page_ptrs = nullptr,
+    half* const* __restrict__ d_vs_page_ptrs = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2391,11 +2395,15 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     int pos = (d_batch_pos != nullptr) ? d_batch_pos[b] : (base_pos + b);
     int kv_pos;
+    int phys_pg = -1;
+    const bool use_page_ptrs = (d_kv_page_table != nullptr && d_k_page_ptrs != nullptr);
     if (d_kv_page_table != nullptr) {
         const int* pt = (d_batch_slots != nullptr)
             ? (d_kv_page_table + (size_t)d_batch_slots[b] * kv_page_stride)
             : d_kv_page_table;
-        kv_pos = (pt[pos >> 8] << 8) | (pos & 255);
+        phys_pg = pt[pos >> 8];
+        int in_pg = pos & 255;
+        kv_pos = use_page_ptrs ? in_pg : ((phys_pg << 8) | in_pg);
     } else {
         kv_pos = ((d_batch_kv_base != nullptr) ? d_batch_kv_base[b] : kv_base_imm) + pos;
     }
@@ -2450,15 +2458,17 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             rope_cos_sin_64(pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
+        void* k_dst = use_page_ptrs ? d_k_page_ptrs[phys_pg] : k_cache;
+        half* ks_dst = (use_page_ptrs && d_ks_page_ptrs != nullptr) ? d_ks_page_ptrs[phys_pg] : k_scales;
         size_t base_k = (size_t)kv_pos * 2 + kh;
         if (kv_mode == 0) {
-            reinterpret_cast<__nv_bfloat16*>(k_cache)[base_k * 256 + d] = __float2bfloat16(x);
+            reinterpret_cast<__nv_bfloat16*>(k_dst)[base_k * 256 + d] = __float2bfloat16(x);
         } else if (kv_mode == 1) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
-            reinterpret_cast<int8_t*>(k_cache)[base_k * 256 + d] = (int8_t)q;
-            if ((d & 31) == 0) k_scales[base_k * 8 + (d >> 5)] = __float2half(sc);
+            reinterpret_cast<int8_t*>(k_dst)[base_k * 256 + d] = (int8_t)q;
+            if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2466,22 +2476,24 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
-                reinterpret_cast<uint8_t*>(k_cache)[base_k * 128 + (d >> 1)] = packed;
+                reinterpret_cast<uint8_t*>(k_dst)[base_k * 128 + (d >> 1)] = packed;
             }
-            if ((d & 31) == 0) k_scales[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
         }
     } else if (y < 20) {
         int vh = y - 18;
         float x = __bfloat162float(v_raw[((size_t)b * 2 + vh) * 256 + d]);
+        void* v_dst = (use_page_ptrs && d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : v_cache;
+        half* vs_dst = (use_page_ptrs && d_vs_page_ptrs != nullptr) ? d_vs_page_ptrs[phys_pg] : v_scales;
         size_t base_v = (size_t)kv_pos * 2 + vh;
         if (kv_mode == 0) {
-            reinterpret_cast<__nv_bfloat16*>(v_cache)[base_v * 256 + d] = __float2bfloat16(x);
+            reinterpret_cast<__nv_bfloat16*>(v_dst)[base_v * 256 + d] = __float2bfloat16(x);
         } else if (kv_mode == 1) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
-            reinterpret_cast<int8_t*>(v_cache)[base_v * 256 + d] = (int8_t)q;
-            if ((d & 31) == 0) v_scales[base_v * 8 + (d >> 5)] = __float2half(sc);
+            reinterpret_cast<int8_t*>(v_dst)[base_v * 256 + d] = (int8_t)q;
+            if ((d & 31) == 0) vs_dst[base_v * 8 + (d >> 5)] = __float2half(sc);
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2489,9 +2501,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
-                reinterpret_cast<uint8_t*>(v_cache)[base_v * 128 + (d >> 1)] = packed;
+                reinterpret_cast<uint8_t*>(v_dst)[base_v * 128 + (d >> 1)] = packed;
             }
-            if ((d & 31) == 0) v_scales[base_v * 8 + (d >> 5)] = __float2half(sc);
+            if ((d & 31) == 0) vs_dst[base_v * 8 + (d >> 5)] = __float2half(sc);
         }
     } else if (y < 24) {
         // idx_q head ih = y - 20 (all 256 threads hit __syncthreads cleanly!)
@@ -2645,7 +2657,11 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     const int* __restrict__ d_batch_pos = nullptr, const int* __restrict__ d_batch_kv_base = nullptr, int kv_base_imm = 0,
     const int* __restrict__ d_kv_page_table = nullptr, int kv_page_stride = 0, const int* __restrict__ d_batch_slots = nullptr,
     const void* __restrict__ K_tail = nullptr, const void* __restrict__ V_tail = nullptr,
-    const half* __restrict__ Ks_tail = nullptr, const half* __restrict__ Vs_tail = nullptr
+    const half* __restrict__ Ks_tail = nullptr, const half* __restrict__ Vs_tail = nullptr,
+    void* const* __restrict__ d_k_page_ptrs = nullptr,
+    void* const* __restrict__ d_v_page_ptrs = nullptr,
+    half* const* __restrict__ d_ks_page_ptrs = nullptr,
+    half* const* __restrict__ d_vs_page_ptrs = nullptr
 ) {
     int b    = blockIdx.x;
     int kh   = blockIdx.y; // 0 or 1
@@ -2715,12 +2731,33 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
         if (lane == 0) s_ok[wid] = ok ? 1 : 0;
 
         if (ok) {
-            int phys_pos = (slot_pt != nullptr) ? ((slot_pt[pos >> 8] << 8) | (pos & 255)) : (slot_kv_off + pos);
+            const void* k_src = K_cache;
+            const void* v_src = V_cache;
+            const half* ks_src = K_scales;
+            const half* vs_src = V_scales;
+            int phys_pos;
+            if (slot_pt != nullptr) {
+                int phys_pg = slot_pt[pos >> 8];
+                int in_pg = pos & 255;
+                if (d_k_page_ptrs != nullptr) {
+                    k_src = d_k_page_ptrs[phys_pg];
+                    v_src = d_v_page_ptrs[phys_pg];
+                    if constexpr (KV_MODE != 0) {
+                        ks_src = d_ks_page_ptrs[phys_pg];
+                        vs_src = d_vs_page_ptrs[phys_pg];
+                    }
+                    phys_pos = in_pg;
+                } else {
+                    phys_pos = (phys_pg << 8) | in_pg;
+                }
+            } else {
+                phys_pos = slot_kv_off + pos;
+            }
             size_t kv_base = (size_t)phys_pos * 2 + kh;
             float kf[8], vf[8];
             if constexpr (KV_MODE == 0) {
-                uint4 ku = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(K_cache) + kv_base * 256)[lane];
-                uint4 vu = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(V_cache) + kv_base * 256)[lane];
+                uint4 ku = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(k_src) + kv_base * 256)[lane];
+                uint4 vu = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(v_src) + kv_base * 256)[lane];
                 const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
                 const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
                 #pragma unroll
@@ -2730,10 +2767,10 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                     vf[2*j] = fv.x; vf[2*j+1] = fv.y;
                 }
             } else if constexpr (KV_MODE == 1) {
-                float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
-                float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
-                uint2 ku = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256)[lane];
-                uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256)[lane];
+                float ksc = __half2float(ks_src[kv_base * 8 + blk32]);
+                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
+                uint2 ku = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(k_src) + kv_base * 256)[lane];
+                uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(v_src) + kv_base * 256)[lane];
                 const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
                 const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
                 #pragma unroll
@@ -2743,10 +2780,10 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                 }
             } else {
                 const bool tl = (K_tail != nullptr && is_tl);
-                const half* Ksc_p = tl ? Ks_tail : K_scales;
-                const half* Vsc_p = tl ? Vs_tail : V_scales;
-                const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : K_cache);
-                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : V_cache);
+                const half* Ksc_p = tl ? Ks_tail : ks_src;
+                const half* Vsc_p = tl ? Vs_tail : vs_src;
+                const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(tl ? K_tail : k_src);
+                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(tl ? V_tail : v_src);
                 float ksc = __half2float(Ksc_p[kv_base * 8 + blk32]);
                 float vsc = __half2float(Vsc_p[kv_base * 8 + blk32]);
                 uint32_t kw = reinterpret_cast<const uint32_t*>(Kc_p + kv_base * 128)[lane];

@@ -1,11 +1,12 @@
 """Hardware detection, model selection and native engine command construction."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Mapping, Any, Dict, List, Optional, Tuple
 
 import model_registry as _model_registry
 
@@ -834,3 +835,35 @@ def build_default_engine_cmd(
         cmd.extend(["--expert-profile", prof])
     desc = f"iq3_xxs (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     return cmd, desc
+
+
+@dataclass(frozen=True)
+class AuthConfig:
+    """Resolved CLI / environment settings for API key access control."""
+
+    db_path: Optional[str] = None
+    require_auth: Optional[bool] = None
+    bootstrap_admin_key: Optional[str] = None
+
+
+def resolve_auth_config(
+    *,
+    auth_db: Optional[str] = None,
+    require_auth: Optional[bool] = None,
+    admin_key: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> AuthConfig:
+    """Resolve access-control settings with precedence: CLI > env > defaults."""
+    environ = os.environ if env is None else env
+    db = auth_db if auth_db is not None else (environ.get("ZAKO_AUTH_DB") or None)
+    key = admin_key if admin_key is not None else (environ.get("ZAKO_ADMIN_KEY") or None)
+    req: Optional[bool]
+    if require_auth is not None:
+        req = bool(require_auth)
+    else:
+        raw = environ.get("ZAKO_AUTH_ENABLED")
+        if raw is None or raw.strip() == "":
+            req = None
+        else:
+            req = raw.strip().lower() in ("1", "true", "yes", "on")
+    return AuthConfig(db_path=db, require_auth=req, bootstrap_admin_key=key)

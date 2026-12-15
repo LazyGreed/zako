@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import parse_qs, unquote
 
+from .access_control import AccessControlError, AccessController, AuthContext, RequestLease
 from .conversation import IncrementalDecoder, StreamingToolCallParser, _StopStringFilter, parse_qwen4_tool_call
 from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
 from .telemetry import build_chat_metrics, build_usage_payload
@@ -21,7 +25,12 @@ class ZakoHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_interval_s: Optional[float] = None):
+def make_handler(
+    ctx: Union[ServerContext, MultiModelRouter],
+    *,
+    keepalive_interval_s: Optional[float] = None,
+    access_controller: Optional[AccessController] = None,
+):
     if keepalive_interval_s is None:
         keepalive_interval_s = SSE_TOOL_KEEPALIVE_INTERVAL_S
     is_pool = isinstance(ctx, MultiModelRouter)
@@ -34,8 +43,8 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
 
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Requested-With")
 
         def _send_json(
             self,
@@ -80,6 +89,87 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 extra_headers=extra_headers,
             )
 
+        def _send_access_error(self, exc: AccessControlError) -> bool:
+            extra_headers: Optional[Dict[str, str]] = None
+            if exc.retry_after is not None:
+                extra_headers = {"Retry-After": str(max(1, math.ceil(exc.retry_after)))}
+            return self._send_json(exc.http_status, exc.to_dict(), extra_headers=extra_headers)
+
+        def _require_admin(self) -> Optional[AuthContext]:
+            if access_controller is None:
+                self._send_error(
+                    503,
+                    "Access control is not configured on this server",
+                    "server_error",
+                    "service_unavailable",
+                )
+                return None
+            token = access_controller.extract_bearer_token(self.headers)
+            try:
+                return access_controller.authenticate(token, require_admin=True)
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+                return None
+
+        def _authenticate_inference(self) -> Optional[AuthContext]:
+            assert access_controller is not None
+            token = access_controller.extract_bearer_token(self.headers)
+            try:
+                return access_controller.authenticate(token)
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+                return None
+
+        def _read_json_object(self) -> Optional[Dict[str, Any]]:
+            try:
+                raw_clen = self.headers.get("Content-Length")
+                if raw_clen is None:
+                    raise ValueError("Missing Content-Length header")
+                clen = int(raw_clen)
+                if clen < 0:
+                    raise ValueError("Negative Content-Length")
+                raw_body = self.rfile.read(clen)
+                body = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object")
+                return body
+            except Exception as e:
+                self._send_error(400, f"Invalid JSON body: {e}", "invalid_request_error", "invalid_json")
+                return None
+
+        @staticmethod
+        def _parse_expires_at(raw: Any) -> Optional[float]:
+            if raw is None:
+                return None
+            if isinstance(raw, bool):
+                raise AccessControlError(
+                    "expires_at must be a Unix timestamp, ISO-8601 string, or null",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
+            if isinstance(raw, (int, float)):
+                return float(raw)
+            if isinstance(raw, str):
+                s = raw.strip()
+                if not s:
+                    return None
+                try:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return dt.timestamp()
+                except ValueError as exc:
+                    raise AccessControlError(
+                        f"Invalid expires_at timestamp: {raw!r}",
+                        http_status=400,
+                        error_code="invalid_request",
+                    ) from exc
+            raise AccessControlError(
+                "expires_at must be a Unix timestamp, ISO-8601 string, or null",
+                http_status=400,
+                error_code="invalid_request",
+            )
+
         def do_OPTIONS(self) -> None:
             self.send_response(204)
             self._send_cors()
@@ -88,7 +178,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
 
         def do_GET(self) -> None:
             try:
-                path = self.path.split("?", 1)[0]
+                path, _, query_str = self.path.partition("?")
                 ui_assets = {
                     "/": ("chat_ui.html", "text/html; charset=utf-8"),
                     "/index.html": ("chat_ui.html", "text/html; charset=utf-8"),
@@ -97,12 +187,16 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     "/chat.js": ("chat_ui.js", "application/javascript; charset=utf-8"),
                     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
                     "/favicon.ico": ("favicon.svg", "image/svg+xml"),
+                    "/admin": ("admin_ui.html", "text/html; charset=utf-8"),
+                    "/admin/": ("admin_ui.html", "text/html; charset=utf-8"),
+                    "/admin/admin_ui.css": ("admin_ui.css", "text/css; charset=utf-8"),
+                    "/admin/admin_ui.js": ("admin_ui.js", "application/javascript; charset=utf-8"),
                 }
                 if path in ui_assets:
                     name, content_type = ui_assets[path]
                     ui_path = Path(__file__).resolve().parent / "web" / name
                     if not ui_path.is_file():
-                        self._send_error(404, "Chat asset not installed", code="not_found")
+                        self._send_error(404, "UI asset not installed", code="not_found")
                         return
                     raw = ui_path.read_bytes()
                     self.send_response(200)
@@ -119,11 +213,35 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     self.end_headers()
                     self.wfile.write(raw)
                     return
+                if path == "/admin/api/summary":
+                    if self._require_admin() is None:
+                        return
+                    assert access_controller is not None
+                    self._send_json(200, access_controller.get_dashboard_summary())
+                    return
+                if path == "/admin/api/users":
+                    if self._require_admin() is None:
+                        return
+                    assert access_controller is not None
+                    self._send_json(200, {"users": access_controller.list_users()})
+                    return
+                if path == "/admin/api/keys":
+                    if self._require_admin() is None:
+                        return
+                    assert access_controller is not None
+                    qs = parse_qs(query_str) if query_str else {}
+                    uid_list = qs.get("user_id")
+                    filter_uid = uid_list[0] if uid_list else None
+                    self._send_json(200, {"keys": access_controller.list_keys(user_id=filter_uid)})
+                    return
                 if path in ("/health", "/v1/health"):
                     status_code, snap = ctx.health_snapshot()
                     self._send_json(status_code, snap)
                     return
                 if path in ("/v1/models", "/models"):
+                    if access_controller is not None and access_controller.is_auth_enabled():
+                        if self._authenticate_inference() is None:
+                            return
                     if is_pool:
                         self._send_json(200, {
                             "object": "list",
@@ -154,8 +272,79 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     })
                     return
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
             except Exception as e:
                 sys.stderr.write(f"[error] GET failed: {e}\n")
+                self._send_error(500, str(e), "server_error", "internal_error")
+
+        def do_PATCH(self) -> None:
+            try:
+                path = self.path.split("?", 1)[0]
+                if path == "/admin/api/settings":
+                    if self._require_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    assert access_controller is not None
+                    updated = access_controller.update_settings(body)
+                    self._send_json(200, updated)
+                    return
+                if path.startswith("/admin/api/users/"):
+                    raw_uid = path[len("/admin/api/users/"):]
+                    if raw_uid and "/" not in raw_uid:
+                        if self._require_admin() is None:
+                            return
+                        body = self._read_json_object()
+                        if body is None:
+                            return
+                        assert access_controller is not None
+                        user_id = unquote(raw_uid)
+                        updated = access_controller.update_user(user_id, body)
+                        self._send_json(200, updated)
+                        return
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+            except Exception as e:
+                sys.stderr.write(f"[error] PATCH failed: {e}\n")
+                self._send_error(500, str(e), "server_error", "internal_error")
+
+        def do_DELETE(self) -> None:
+            try:
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/admin/api/users/"):
+                    raw_uid = path[len("/admin/api/users/"):]
+                    if raw_uid and "/" not in raw_uid:
+                        if self._require_admin() is None:
+                            return
+                        assert access_controller is not None
+                        user_id = unquote(raw_uid)
+                        deleted = access_controller.delete_user(user_id)
+                        if not deleted:
+                            self._send_error(404, f"User '{user_id}' not found", "invalid_request_error", "user_not_found")
+                            return
+                        self._send_json(200, {"deleted": True})
+                        return
+                if path.startswith("/admin/api/keys/"):
+                    raw_kid = path[len("/admin/api/keys/"):]
+                    if raw_kid and "/" not in raw_kid:
+                        if self._require_admin() is None:
+                            return
+                        assert access_controller is not None
+                        key_id = unquote(raw_kid)
+                        revoked = access_controller.revoke_key(key_id)
+                        if not revoked:
+                            self._send_error(404, f"API key '{key_id}' not found", "invalid_request_error", "key_not_found")
+                            return
+                        self._send_json(200, {"revoked": True})
+                        return
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+            except Exception as e:
+                sys.stderr.write(f"[error] DELETE failed: {e}\n")
                 self._send_error(500, str(e), "server_error", "internal_error")
 
         @staticmethod
@@ -197,6 +386,8 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             request_started = time.monotonic()
             try:
                 self._do_post_inner(request_started)
+            except AccessControlError as exc:
+                self._send_access_error(exc)
             except Exception as e:
                 sys.stderr.write(f"[error] POST failed: {e}\n")
                 self._send_error(500, str(e), "server_error", "internal_error")
@@ -225,6 +416,44 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
 
         def _do_post_inner(self, request_started: Optional[float] = None) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/admin/api/users":
+                if self._require_admin() is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                created_user = access_controller.create_user(
+                    username=body.get("username"),  # type: ignore[arg-type]
+                    role=body.get("role", "user"),
+                    max_ctx=body.get("max_ctx"),
+                    max_tokens=body.get("max_tokens"),
+                    max_rpm=body.get("max_rpm"),
+                    max_concurrent=body.get("max_concurrent"),
+                    allowed_models=body.get("allowed_models"),
+                    enabled=body.get("enabled", True),
+                )
+                self._send_json(201, created_user)
+                return
+            if path == "/admin/api/keys":
+                if self._require_admin() is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                raw_uid = body.get("user_id")
+                if not isinstance(raw_uid, str) or not raw_uid.strip():
+                    self._send_error(400, "Field 'user_id' must be a non-empty string", "invalid_request_error", "invalid_request")
+                    return
+                expires_at = self._parse_expires_at(body.get("expires_at"))
+                created_key = access_controller.create_key(
+                    user_id=raw_uid.strip(),
+                    name=body.get("name", "default"),
+                    expires_at=expires_at,
+                )
+                self._send_json(201, created_key)
+                return
             if path in ("/v1/context/inspect", "/context/inspect"):
                 ctrl = self._read_optional_ctrl_body()
                 if is_pool:
@@ -386,19 +615,14 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
                 return
 
-            try:
-                raw_clen = self.headers.get("Content-Length")
-                if raw_clen is None:
-                    raise ValueError("Missing Content-Length header")
-                clen = int(raw_clen)
-                if clen < 0:
-                    raise ValueError("Negative Content-Length")
-                raw_body = self.rfile.read(clen)
-                body = json.loads(raw_body.decode("utf-8"))
-                if not isinstance(body, dict):
-                    raise ValueError("Request body must be a JSON object")
-            except Exception as e:
-                self._send_error(400, f"Invalid JSON body: {e}", "invalid_request_error", "invalid_json")
+            auth_ctx: Optional[AuthContext] = None
+            if access_controller is not None and access_controller.is_auth_enabled():
+                auth_ctx = self._authenticate_inference()
+                if auth_ctx is None:
+                    return
+
+            body = self._read_json_object()
+            if body is None:
                 return
 
             if is_pool:
@@ -470,38 +694,64 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     self._send_error(400, str(e), "invalid_request_error", "invalid_prompt")
                     return
 
+                prompt_tok_count = len(prompt_ids)
                 try:
-                    eff_max_tokens = rctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
+                    eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens)
                 except ValueError as e:
                     self._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
                     return
 
-                try:
-                    rctx.acquire_slot()
-                except ServerOverloadedError as e:
-                    self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
-                    return
-                except ServiceUnavailableError as e:
-                    self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
-                    return
+                lease: Optional[RequestLease] = None
+                if auth_ctx is not None:
+                    assert access_controller is not None
+                    try:
+                        lease = access_controller.check_and_acquire(
+                            auth_ctx,
+                            model=model_name,
+                            prompt_tokens_est=prompt_tok_count,
+                            requested_max_tokens=max_tokens,
+                        )
+                    except AccessControlError as exc:
+                        self._send_access_error(exc)
+                        return
+                    eff_max_tokens = min(eff_max_tokens, lease.clamped_max_tokens)
 
-                req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
-                prompt_tok_count = len(prompt_ids)
+                reported_prompt_tokens = 0
+                reported_comp_tokens = 0
+                slot_acquired = False
                 try:
+                    try:
+                        rctx.acquire_slot()
+                        slot_acquired = True
+                    except ServerOverloadedError as e:
+                        self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
+                        return
+                    except ServiceUnavailableError as e:
+                        self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
+                        return
+
+                    req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
+                    reported_prompt_tokens = prompt_tok_count
                     if stream:
-                        self._handle_text_stream(
+                        reported_comp_tokens = self._handle_text_stream(
                             req_id, created, model_name, prompt_ids, prompt_tok_count,
                             eff_max_tokens, stop_strings, include_usage, prompt_text if echo else "",
                             req_sampling, rctx,
                         )
                     else:
-                        self._handle_text_non_stream(
+                        reported_comp_tokens = self._handle_text_non_stream(
                             req_id, created, model_name, prompt_ids, prompt_tok_count,
                             eff_max_tokens, stop_strings, prompt_text if echo else "",
                             req_sampling, rctx,
                         )
                 finally:
-                    rctx.release_slot()
+                    if slot_acquired:
+                        rctx.release_slot()
+                    if lease is not None:
+                        lease.release(
+                            prompt_tokens=reported_prompt_tokens,
+                            completion_tokens=reported_comp_tokens,
+                        )
                 return
 
             messages = body.get("messages")
@@ -528,39 +778,65 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 self._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
                 return
 
+            prompt_tok_count = len(prompt_ids)
             try:
-                eff_max_tokens = rctx.validate_prompt_bounds(len(prompt_ids), max_tokens)
+                eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens)
             except ValueError as e:
                 self._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
                 return
 
-            try:
-                rctx.acquire_slot()
-            except ServerOverloadedError as e:
-                self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
-                return
-            except ServiceUnavailableError as e:
-                self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
-                return
+            lease = None
+            if auth_ctx is not None:
+                assert access_controller is not None
+                try:
+                    lease = access_controller.check_and_acquire(
+                        auth_ctx,
+                        model=model_name,
+                        prompt_tokens_est=prompt_tok_count,
+                        requested_max_tokens=max_tokens,
+                    )
+                except AccessControlError as exc:
+                    self._send_access_error(exc)
+                    return
+                eff_max_tokens = min(eff_max_tokens, lease.clamped_max_tokens)
 
-            req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-            prompt_tok_count = len(prompt_ids)
+            reported_prompt_tokens = 0
+            reported_comp_tokens = 0
+            slot_acquired = False
             try:
+                try:
+                    rctx.acquire_slot()
+                    slot_acquired = True
+                except ServerOverloadedError as e:
+                    self._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
+                    return
+                except ServiceUnavailableError as e:
+                    self._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
+                    return
+
+                req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+                reported_prompt_tokens = prompt_tok_count
                 if stream:
-                    self._handle_stream(
+                    reported_comp_tokens = self._handle_stream(
                         req_id, created, model_name, prompt_ids, prompt_tok_count,
                         eff_max_tokens, starts_in_think, tools, stop_strings, include_usage,
                         req_sampling, rctx,
                         include_zako_metrics=include_zako_metrics, request_started=request_started,
                     )
                 else:
-                    self._handle_non_stream(
+                    reported_comp_tokens = self._handle_non_stream(
                         req_id, created, model_name, prompt_ids, prompt_tok_count,
                         eff_max_tokens, starts_in_think, tools, stop_strings,
                         req_sampling, rctx,
                     )
             finally:
-                rctx.release_slot()
+                if slot_acquired:
+                    rctx.release_slot()
+                if lease is not None:
+                    lease.release(
+                        prompt_tokens=reported_prompt_tokens,
+                        completion_tokens=reported_comp_tokens,
+                    )
 
         def _handle_text_stream(
             self,
@@ -575,7 +851,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             echo_prefix: str,
             req_sampling: Dict[str, Any],
             rctx: ServerContext,
-        ) -> None:
+        ) -> int:
             self.send_response(200)
             self._send_cors()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -632,7 +908,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 if client_alive:
                     err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "server_error"
                     self._send_sse({"error": {"message": str(e), "type": "server_error", "param": None, "code": err_code}})
-                return
+                return emitted_tok_count
 
             if client_alive and not stop_flt.triggered:
                 rem = dec.flush()
@@ -675,6 +951,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     client_alive = False
             if not client_alive:
                 rctx.record_cancelled()
+            return int(comp_tokens)
 
         def _handle_text_non_stream(
             self,
@@ -688,7 +965,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             echo_prefix: str,
             req_sampling: Dict[str, Any],
             rctx: ServerContext,
-        ) -> None:
+        ) -> int:
             out_ids: List[int] = []
             hit_eos_token = False
             emitted_tok_count = 0
@@ -708,10 +985,10 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             except ValueError as e:
                 err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "invalid_request"
                 self._send_error(400, str(e), "invalid_request_error", err_code)
-                return
+                return 0
             except Exception as e:
                 self._send_error(500, str(e), "server_error", "internal_error")
-                return
+                return 0
 
             text = rctx.tokenizer.decode(out_ids, skip_special_tokens=False) if out_ids else ""
             hit_stop_string = False
@@ -745,6 +1022,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     "decode_tokens_per_second": stats.get("decode_tps", 0.0),
                 },
             })
+            return int(comp_tokens)
 
         def _send_sse(self, obj: Dict[str, Any]) -> bool:
             chunk = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -780,7 +1058,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             rctx: ServerContext,
             include_zako_metrics: bool = False,
             request_started: Optional[float] = None,
-        ) -> None:
+        ) -> int:
             started = request_started if request_started is not None else time.monotonic()
             first_token_ms: Optional[float] = None
             done_reported = False
@@ -794,7 +1072,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 rctx.record_cancelled()
-                return
+                return 0
             self.close_connection = True
 
             # Initial role chunk
@@ -1051,11 +1329,13 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason} "
                     f"client_alive={client_alive}\n"
                 )
+                return int(comp_tokens)
             except Exception as e:
                 sys.stderr.write(f"[error] stream failed: {e}\n")
                 if client_alive:
                     err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "server_error"
                     self._send_sse({"error": {"message": str(e), "type": "server_error", "param": None, "code": err_code}})
+                return int(emitted_tok_count)
 
         def _handle_non_stream(
             self,
@@ -1070,7 +1350,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             stop_strings: List[str],
             req_sampling: Dict[str, Any],
             rctx: ServerContext,
-        ) -> None:
+        ) -> int:
             in_think = starts_in_think
             in_tool = False
             saw_think_end = False
@@ -1118,10 +1398,10 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             except ValueError as e:
                 err_code = "context_length_exceeded" if "context" in str(e).lower() or "overflow" in str(e).lower() else "invalid_request"
                 self._send_error(400, str(e), "invalid_request_error", err_code)
-                return
+                return 0
             except Exception as e:
                 self._send_error(500, str(e), "server_error", "internal_error")
-                return
+                return 0
 
             if cur_tool:
                 tool_blocks.append(cur_tool)
@@ -1195,5 +1475,6 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
                 f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
             )
+            return int(comp_tokens)
 
     return OpenAIHandler

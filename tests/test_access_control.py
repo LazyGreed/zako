@@ -1,0 +1,511 @@
+"""Unit and persistence tests for zako_serving.access_control."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engines" / "zako" / "tools"))
+
+from zako_serving.access_control import (
+    AccessControlError,
+    AccessController,
+    AuthContext,
+    ForbiddenError,
+    GlobalSettings,
+    LimitExceededError,
+    QuotaExceededError,
+    RequestLease,
+    UnauthorizedError,
+)
+
+
+class FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+# ----------------------------------------------------------------------
+# Bootstrap, Persistence & Auth Extraction
+# ----------------------------------------------------------------------
+
+
+def test_bootstrap_admin_and_reopen_persistence(tmp_path: Path) -> None:
+    db_path = tmp_path / "secure_dir" / "access.db"
+    ctrl = AccessController(db_path)
+    try:
+        assert ctrl.bootstrap_admin_key is not None
+        assert ctrl.bootstrap_admin_key.startswith("zako_adm_")
+        assert len(ctrl.bootstrap_admin_key) == len("zako_adm_") + 32
+        assert ctrl.is_auth_enabled() is False
+
+        # Parent directory permissions 0o700
+        mode = stat.S_IMODE(os.stat(db_path.parent).st_mode)
+        assert mode == 0o700
+
+        # WAL mode enabled for file-backed SQLite
+        journal = ctrl._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert str(journal).lower() == "wal"
+
+        # Bootstrap key authenticates as admin
+        ctx = ctrl.authenticate(ctrl.bootstrap_admin_key, require_admin=True)
+        assert isinstance(ctx, AuthContext)
+        assert ctx.username == "admin"
+        assert ctx.role == "admin"
+        assert ctx.allowed_models == ["*"]
+        raw_admin = ctrl.bootstrap_admin_key
+    finally:
+        ctrl.close()
+
+    # Re-opening existing DB does NOT re-bootstrap
+    ctrl2 = AccessController(db_path)
+    try:
+        assert ctrl2.bootstrap_admin_key is None
+        ctx2 = ctrl2.authenticate(raw_admin, require_admin=True)
+        assert ctx2.username == "admin"
+        assert ctx2.role == "admin"
+    finally:
+        ctrl2.close()
+
+
+def test_bootstrap_explicit_and_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZAKO_ADMIN_KEY", "zako_adm_" + "a" * 32)
+    monkeypatch.setenv("ZAKO_AUTH_ENABLED", "true")
+
+    ctrl_env = AccessController(":memory:")
+    try:
+        assert ctrl_env.bootstrap_admin_key == "zako_adm_" + "a" * 32
+        assert ctrl_env.is_auth_enabled() is True
+        ctx = ctrl_env.authenticate("zako_adm_" + "a" * 32, require_admin=True)
+        assert ctx.role == "admin"
+    finally:
+        ctrl_env.close()
+
+    # Explicit kwargs override env vars
+    ctrl_explicit = AccessController(
+        ":memory:",
+        require_auth=False,
+        bootstrap_admin_key="zako_adm_" + "b" * 32,
+    )
+    try:
+        assert ctrl_explicit.bootstrap_admin_key == "zako_adm_" + "b" * 32
+        assert ctrl_explicit.is_auth_enabled() is False
+    finally:
+        ctrl_explicit.close()
+
+
+def test_extract_bearer_token() -> None:
+    assert AccessController.extract_bearer_token({"Authorization": "Bearer zako_123"}) == "zako_123"
+    assert AccessController.extract_bearer_token({"authorization": "bearer  zako_abc "}) == "zako_abc"
+    assert AccessController.extract_bearer_token({"X-API-Key": "zako_xyz"}) == "zako_xyz"
+    assert AccessController.extract_bearer_token({"x-api-key": "  zako_lower  "}) == "zako_lower"
+    assert (
+        AccessController.extract_bearer_token(
+            {"Authorization": "Bearer primary", "X-API-Key": "secondary"}
+        )
+        == "primary"
+    )
+    assert AccessController.extract_bearer_token({"Authorization": "Basic abc"}) is None
+    assert AccessController.extract_bearer_token({}) is None
+
+
+def test_authenticate_errors_invalid_revoked_expired_and_role() -> None:
+    with AccessController(":memory:") as ctrl:
+        user = ctrl.create_user("alice", role="user")
+        created = ctrl.create_key(user["id"], name="alice-main")
+        alice_raw = created["raw_key"]
+        alice_key_id = created["key"]["id"]
+
+        # Missing / invalid keys -> 401
+        for bad in (None, "", "   ", "zako_invalid_token"):
+            with pytest.raises(UnauthorizedError) as exc_info:
+                ctrl.authenticate(bad)
+            assert exc_info.value.http_status == 401
+            assert exc_info.value.error_code == "unauthorized"
+
+        # Non-admin requesting require_admin -> 403
+        with pytest.raises(ForbiddenError) as exc_info:
+            ctrl.authenticate(alice_raw, require_admin=True)
+        assert exc_info.value.http_status == 403
+        assert exc_info.value.error_code == "forbidden"
+
+        # Valid user auth works
+        ctx = ctrl.authenticate(alice_raw)
+        assert ctx.user_id == user["id"]
+        assert ctx.role == "user"
+
+        # Expired key -> 401
+        exp_key = ctrl.create_key(user["id"], name="expired", expires_at=time.time() - 5.0)
+        with pytest.raises(UnauthorizedError) as exc_info:
+            ctrl.authenticate(exp_key["raw_key"])
+        assert exc_info.value.http_status == 401
+
+        # Disabled user -> 403
+        ctrl.update_user(user["id"], {"enabled": False})
+        with pytest.raises(ForbiddenError) as exc_info:
+            ctrl.authenticate(alice_raw)
+        assert exc_info.value.http_status == 403
+
+        # Re-enable user, then revoke key -> 401 immediately
+        ctrl.update_user(user["id"], {"enabled": True})
+        assert ctrl.authenticate(alice_raw).username == "alice"
+        assert ctrl.revoke_key(alice_key_id) is True
+        assert ctrl.revoke_key("nonexistent_key") is False
+        with pytest.raises(UnauthorizedError) as exc_info:
+            ctrl.authenticate(alice_raw)
+        assert exc_info.value.http_status == 401
+
+
+# ----------------------------------------------------------------------
+# Global Settings CRUD
+# ----------------------------------------------------------------------
+
+
+def test_global_settings_crud_and_validation() -> None:
+    with AccessController(":memory:") as ctrl:
+        defaults = ctrl.get_settings()
+        assert defaults == GlobalSettings().to_dict()
+
+        updated = ctrl.update_settings(
+            {
+                "auth_enabled": True,
+                "max_users": 32,
+                "default_max_ctx": 65536,
+                "default_max_tokens": 4096,
+                "default_max_rpm": 30,
+                "default_max_concurrent": 2,
+                "global_max_concurrent": 8,
+            }
+        )
+        assert updated["auth_enabled"] is True
+        assert updated["max_users"] == 32
+        assert updated["default_max_ctx"] == 65536
+        assert updated["default_max_tokens"] == 4096
+        assert updated["default_max_rpm"] == 30
+        assert updated["default_max_concurrent"] == 2
+        assert updated["global_max_concurrent"] == 8
+        assert ctrl.is_auth_enabled() is True
+
+        # Validation rejects invalid types / non-positive ints / unknown keys
+        for bad_patch in (
+            {"auth_enabled": "yes"},
+            {"max_users": 0},
+            {"max_users": -5},
+            {"default_max_rpm": True},
+            {"unknown_field": 123},
+        ):
+            with pytest.raises(AccessControlError) as exc_info:
+                ctrl.update_settings(bad_patch)
+            assert exc_info.value.http_status == 400
+
+
+# ----------------------------------------------------------------------
+# User CRUD, max_users Cap & Last-Admin Protection
+# ----------------------------------------------------------------------
+
+
+def test_user_crud_max_users_and_last_admin_protection() -> None:
+    with AccessController(":memory:") as ctrl:
+        ctrl.update_settings({"max_users": 3})  # 1 bootstrap admin already exists
+
+        users = ctrl.list_users()
+        assert len(users) == 1
+        admin_id = users[0]["id"]
+
+        # Duplicate username rejected with 400
+        with pytest.raises(AccessControlError) as exc_info:
+            ctrl.create_user("admin")
+        assert exc_info.value.http_status == 400
+
+        # Create 2 more users to hit max_users=3
+        u1 = ctrl.create_user(
+            "bob",
+            role="user",
+            max_ctx=8192,
+            max_tokens=1024,
+            max_rpm=10,
+            max_concurrent=2,
+            allowed_models=["qwen4-35b"],
+        )
+        u2 = ctrl.create_user("carol", role="user")
+
+        # 4th user exceeds max_users cap
+        with pytest.raises(LimitExceededError) as exc_info:
+            ctrl.create_user("dave")
+        assert exc_info.value.http_status == 400
+        assert exc_info.value.error_code == "max_users_exceeded"
+
+        # Last-admin protection: cannot disable, demote, or delete the only enabled admin
+        with pytest.raises(ForbiddenError):
+            ctrl.update_user(admin_id, {"enabled": False})
+        with pytest.raises(ForbiddenError):
+            ctrl.update_user(admin_id, {"role": "user"})
+        with pytest.raises(ForbiddenError):
+            ctrl.delete_user(admin_id)
+
+        # Promote carol to admin; now original admin CAN be demoted/disabled
+        ctrl.update_user(u2["id"], {"role": "admin"})
+        updated_admin = ctrl.update_user(admin_id, {"role": "user"})
+        assert updated_admin["role"] == "user"
+
+        # Now carol is the last enabled admin -> protected
+        with pytest.raises(ForbiddenError):
+            ctrl.delete_user(u2["id"])
+
+        # Per-user limit overrides resolve in AuthContext
+        bob_key = ctrl.create_key(u1["id"], name="bob-key")
+        bob_ctx = ctrl.authenticate(bob_key["raw_key"])
+        assert bob_ctx.eff_max_ctx == 8192
+        assert bob_ctx.eff_max_tokens == 1024
+        assert bob_ctx.eff_max_rpm == 10
+        assert bob_ctx.eff_max_concurrent == 2
+        assert bob_ctx.allowed_models == ["qwen4-35b"]
+
+        # Resetting override to None falls back to global default
+        ctrl.update_user(u1["id"], {"max_ctx": None, "allowed_models": ["*"]})
+        bob_ctx2 = ctrl.authenticate(bob_key["raw_key"])
+        assert bob_ctx2.eff_max_ctx == GlobalSettings().default_max_ctx
+        assert bob_ctx2.allowed_models == ["*"]
+
+        # Deleting bob cascades to his keys
+        assert len(ctrl.list_keys(u1["id"])) == 1
+        assert ctrl.delete_user(u1["id"]) is True
+        assert ctrl.delete_user(u1["id"]) is False
+        assert ctrl.list_keys(u1["id"]) == []
+        with pytest.raises(UnauthorizedError):
+            ctrl.authenticate(bob_key["raw_key"])
+
+
+# ----------------------------------------------------------------------
+# API Key Security (One-Time Raw Key & SHA-256 Hash Only)
+# ----------------------------------------------------------------------
+
+
+def test_key_storage_never_persists_raw_secret(tmp_path: Path) -> None:
+    db_path = tmp_path / "keys.db"
+    with AccessController(db_path) as ctrl:
+        user = ctrl.create_user("eve")
+        res = ctrl.create_key(user["id"], name="ci-key")
+        raw_key = res["raw_key"]
+        key_rec = res["key"]
+
+        assert raw_key.startswith("zako_")
+        assert len(raw_key) == len("zako_") + 32
+        assert key_rec["key_prefix"] == f"{raw_key[:14]}..."
+        assert "key_hash" not in key_rec
+        assert "raw_key" not in key_rec
+
+        # list_keys never exposes key_hash or raw_key
+        for listed in ctrl.list_keys():
+            assert "key_hash" not in listed
+            assert "raw_key" not in listed
+
+        # Verify SQLite stores SHA-256 digest and NEVER the raw key
+        expected_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute(
+                "SELECT key_hash, key_prefix FROM api_keys WHERE id = ?",
+                (key_rec["id"],),
+            ).fetchone()
+            assert row is not None
+            assert row[0] == expected_hash
+            assert raw_key not in row[1]
+
+            # Raw key string must not appear anywhere in api_keys table
+            all_rows = conn.execute("SELECT * FROM api_keys").fetchall()
+            assert raw_key not in json.dumps(all_rows)
+        finally:
+            conn.close()
+
+
+# ----------------------------------------------------------------------
+# Quota Enforcement: Models, Context, Clamping, RPM, Concurrency & Usage
+# ----------------------------------------------------------------------
+
+
+def test_check_and_acquire_models_ctx_and_clamping() -> None:
+    with AccessController(":memory:") as ctrl:
+        u = ctrl.create_user(
+            "frank",
+            max_ctx=1000,
+            max_tokens=400,
+            allowed_models=["qwen4-35b", "gemma4"],
+        )
+        raw = ctrl.create_key(u["id"])["raw_key"]
+        ctx = ctrl.authenticate(raw)
+
+        # Disallowed model -> 403
+        with pytest.raises(ForbiddenError) as exc_info:
+            ctrl.check_and_acquire(ctx, model="llama-999", prompt_tokens_est=100)
+        assert exc_info.value.http_status == 403
+
+        # Prompt exceeds eff_max_ctx -> 400
+        with pytest.raises(LimitExceededError) as exc_info:
+            ctrl.check_and_acquire(ctx, model="qwen4-35b", prompt_tokens_est=1001)
+        assert exc_info.value.http_status == 400
+        assert exc_info.value.error_code == "context_length_exceeded"
+
+        # Default requested_max_tokens -> clamped to eff_max_tokens (400)
+        with ctrl.check_and_acquire(ctx, model="qwen4-35b", prompt_tokens_est=200) as lease:
+            assert isinstance(lease, RequestLease)
+            assert lease.clamped_max_tokens == 400
+            assert lease.eff_max_ctx == 1000
+
+        # Requested exceeds eff_max_tokens -> clamped to 400
+        with ctrl.check_and_acquire(
+            ctx, model="gemma4", prompt_tokens_est=200, requested_max_tokens=9999
+        ) as lease:
+            assert lease.clamped_max_tokens == 400
+
+        # Remaining context smaller than eff_max_tokens -> clamped to eff_max_ctx - prompt
+        with ctrl.check_and_acquire(
+            ctx, model="qwen4-35b", prompt_tokens_est=850, requested_max_tokens=300
+        ) as lease:
+            assert lease.clamped_max_tokens == 150
+
+        # Exact boundary prompt == eff_max_ctx -> min clamp floor is 1
+        with ctrl.check_and_acquire(
+            ctx, model="qwen4-35b", prompt_tokens_est=1000, requested_max_tokens=50
+        ) as lease:
+            assert lease.clamped_max_tokens == 1
+
+
+def test_rpm_sliding_window_and_retry_after() -> None:
+    with AccessController(":memory:") as ctrl:
+        clock = FakeClock(5000.0)
+        ctrl._clock = clock
+
+        u = ctrl.create_user("grace", max_rpm=3, max_concurrent=10)
+        ctx = ctrl.authenticate(ctrl.create_key(u["id"])["raw_key"])
+
+        for _ in range(3):
+            lease = ctrl.check_and_acquire(ctx)
+            lease.release()
+            clock.advance(5.0)
+
+        # 4th request within 60s -> 429 with retry_after
+        with pytest.raises(QuotaExceededError) as exc_info:
+            ctrl.check_and_acquire(ctx)
+        assert exc_info.value.http_status == 429
+        assert exc_info.value.error_code == "rate_limit_exceeded"
+        assert exc_info.value.retry_after is not None
+        assert 40.0 <= exc_info.value.retry_after <= 46.0
+
+        # Advance past the first request's 60s window
+        clock.advance(46.0)
+        with ctrl.check_and_acquire(ctx) as lease:
+            assert lease.clamped_max_tokens > 0
+
+
+def test_per_user_and_global_concurrency_and_usage_accounting(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    ctrl = AccessController(db_path)
+    try:
+        ctrl.update_settings({"global_max_concurrent": 3})
+        u1 = ctrl.create_user("heidi", max_concurrent=2, max_rpm=100)
+        u2 = ctrl.create_user("ivan", max_concurrent=2, max_rpm=100)
+        k1 = ctrl.create_key(u1["id"], name="h-key")
+        k2 = ctrl.create_key(u2["id"], name="i-key")
+        ctx1 = ctrl.authenticate(k1["raw_key"])
+        ctx2 = ctrl.authenticate(k2["raw_key"])
+
+        l1 = ctrl.check_and_acquire(ctx1)
+        l2 = ctrl.check_and_acquire(ctx1)
+
+        # Per-user concurrency limit hit (2)
+        with pytest.raises(QuotaExceededError) as exc_info:
+            ctrl.check_and_acquire(ctx1)
+        assert exc_info.value.http_status == 429
+        assert exc_info.value.error_code == "concurrency_limit_exceeded"
+
+        # Second user takes 3rd global slot
+        l3 = ctrl.check_and_acquire(ctx2)
+
+        # Global concurrency limit hit (3)
+        with pytest.raises(QuotaExceededError) as exc_info:
+            ctrl.check_and_acquire(ctx2)
+        assert exc_info.value.http_status == 429
+        assert exc_info.value.error_code == "concurrency_limit_exceeded"
+
+        # Live active_requests visible in list_users and dashboard summary
+        summary_mid = ctrl.get_dashboard_summary()
+        assert summary_mid["stats"]["active_requests"] == 3
+        users_by_name = {u["username"]: u for u in summary_mid["users"]}
+        assert users_by_name["heidi"]["active_requests"] == 2
+        assert users_by_name["ivan"]["active_requests"] == 1
+
+        # Release leases with usage; double release is idempotent
+        l1.release(prompt_tokens=120, completion_tokens=45)
+        l1.release(prompt_tokens=999, completion_tokens=999)  # no-op
+        l2.release(prompt_tokens=80, completion_tokens=55)
+        l3.release(prompt_tokens=200, completion_tokens=100)
+
+        summary_done = ctrl.get_dashboard_summary()
+        assert summary_done["stats"]["active_requests"] == 0
+        assert summary_done["stats"]["total_requests"] == 3
+        assert summary_done["stats"]["total_prompt_tokens"] == 400
+        assert summary_done["stats"]["total_completion_tokens"] == 200
+        assert summary_done["stats"]["total_users"] == 3
+        assert summary_done["stats"]["enabled_users"] == 3
+        assert summary_done["stats"]["total_keys"] == 3
+        assert summary_done["stats"]["active_keys"] == 3
+    finally:
+        ctrl.close()
+
+    # Reopen DB to confirm usage counters persisted to SQLite
+    with AccessController(db_path) as ctrl2:
+        users_by_name = {u["username"]: u for u in ctrl2.list_users()}
+        assert users_by_name["heidi"]["total_requests"] == 2
+        assert users_by_name["heidi"]["total_prompt_tokens"] == 200
+        assert users_by_name["heidi"]["total_completion_tokens"] == 100
+        assert users_by_name["heidi"]["last_seen_at"] is not None
+
+        keys_by_name = {k["name"]: k for k in ctrl2.list_keys()}
+        assert keys_by_name["h-key"]["total_requests"] == 2
+        assert keys_by_name["h-key"]["last_used_at"] is not None
+        assert keys_by_name["i-key"]["total_requests"] == 1
+
+
+def test_thread_safe_concurrent_acquires_and_releases() -> None:
+    with AccessController(":memory:") as ctrl:
+        ctrl.update_settings({"global_max_concurrent": 10})
+        u = ctrl.create_user("worker", max_concurrent=10, max_rpm=500)
+        ctx = ctrl.authenticate(ctrl.create_key(u["id"])["raw_key"])
+
+        errors: list[Exception] = []
+
+        def _run() -> None:
+            try:
+                for _ in range(10):
+                    with ctrl.check_and_acquire(ctx) as lease:
+                        lease.release(prompt_tokens=10, completion_tokens=5)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_run) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        summary = ctrl.get_dashboard_summary()
+        assert summary["stats"]["active_requests"] == 0
+        assert summary["stats"]["total_requests"] == 80
+        assert summary["stats"]["total_prompt_tokens"] == 800
+        assert summary["stats"]["total_completion_tokens"] == 400

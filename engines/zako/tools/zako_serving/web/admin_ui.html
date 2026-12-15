@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Zako / Admin</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/admin/admin_ui.css">
+  <script defer src="/admin/admin_ui.js"></script>
+</head>
+<body>
+  <!-- Admin Key Authentication Gate -->
+  <div id="auth-gate" class="auth-gate">
+    <div class="auth-card" role="region" aria-labelledby="auth-heading">
+      <div class="auth-brand">
+        <span class="wordmark">zako<span>.</span></span>
+        <span class="eyebrow">Admin / Control</span>
+      </div>
+      <h1 id="auth-heading" class="auth-title">Admin sign in</h1>
+      <p class="auth-desc">Enter your Zako admin API key to manage global limits, users, and access keys. Stored only in this browser tab's session.</p>
+      <form id="auth-form" class="auth-form" novalidate>
+        <div class="field">
+          <label for="admin-key-input">Admin API key</label>
+          <div class="secret-input-wrap">
+            <input id="admin-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="zako_..." required>
+            <button id="toggle-key-vis" class="quiet icon-btn" type="button" aria-label="Show API key" aria-pressed="false">Show</button>
+          </div>
+        </div>
+        <p id="auth-error" class="form-error" role="alert" hidden></p>
+        <div class="auth-actions">
+          <button id="auth-submit" class="btn-primary" type="submit">Verify &amp; enter</button>
+          <a class="quiet-link" href="/">Back to Chat UI ↗</a>
+        </div>
+      </form>
+      <div class="auth-footer">
+        <button id="auth-theme-toggle" class="quiet" type="button" aria-label="Toggle color theme">Theme: Auto</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin Dashboard Shell -->
+  <div id="dashboard" class="dashboard" hidden>
+    <header class="topbar">
+      <div class="top-left">
+        <div class="brand-inline">
+          <span class="wordmark wordmark-sm">zako<span>.</span></span>
+          <span class="eyebrow">Admin</span>
+        </div>
+        <span id="auth-status-pill" class="status-pill" data-state="open" title="API key authentication enforcement">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="auth-status-text">Open</span>
+        </span>
+      </div>
+      <div class="top-right">
+        <button id="auto-refresh-toggle" class="btn-outline btn-sm" type="button" aria-pressed="true" title="Toggle automatic 5-second refresh">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="auto-refresh-label">Auto 5s</span>
+        </button>
+        <button id="refresh-btn" class="btn-outline btn-sm" type="button" title="Refresh now" aria-label="Refresh now">↻</button>
+        <button id="theme-toggle" class="btn-outline btn-sm" type="button" aria-label="Toggle color theme">Theme</button>
+        <a class="btn-outline btn-sm nav-link" href="/">Chat UI ↗</a>
+        <button id="sign-out-btn" class="btn-quiet btn-sm" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <main class="main-wrap">
+      <!-- KPI Summary Cards -->
+      <section class="kpi-grid" aria-label="System summary">
+        <article class="kpi-card">
+          <div class="eyebrow">Active requests</div>
+          <div id="kpi-active-val" class="kpi-value">0 / 0</div>
+          <div class="kpi-bar" aria-hidden="true"><div id="kpi-active-bar" class="kpi-bar-fill"></div></div>
+          <div id="kpi-active-sub" class="kpi-sub">Global concurrency limit</div>
+        </article>
+        <article class="kpi-card">
+          <div class="eyebrow">Users</div>
+          <div id="kpi-users-val" class="kpi-value">0 / 0</div>
+          <div id="kpi-users-sub" class="kpi-sub">0 total registered</div>
+        </article>
+        <article class="kpi-card">
+          <div class="eyebrow">Active API keys</div>
+          <div id="kpi-keys-val" class="kpi-value">0</div>
+          <div id="kpi-keys-sub" class="kpi-sub">0 total keys</div>
+        </article>
+        <article class="kpi-card">
+          <div class="eyebrow">Requests &amp; tokens</div>
+          <div id="kpi-reqs-val" class="kpi-value">0</div>
+          <div id="kpi-tokens-sub" class="kpi-sub">0 prompt · 0 completion</div>
+        </article>
+      </section>
+
+      <!-- Global Limits & Policy Panel -->
+      <section class="panel" id="panel-settings" aria-labelledby="settings-heading">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow"><span class="index-mark">01</span> / Policy</div>
+            <h2 id="settings-heading" class="panel-title">Global Limits &amp; Policy</h2>
+          </div>
+          <div class="panel-actions">
+            <span id="settings-dirty-pill" class="meta-badge" hidden>Unsaved changes</span>
+            <button id="reset-settings-btn" class="btn-quiet btn-sm" type="button" hidden>Revert</button>
+            <button id="save-settings-btn" class="btn-primary btn-sm" type="submit" form="settings-form">Save settings</button>
+          </div>
+        </div>
+        <form id="settings-form" class="settings-form">
+          <div class="toggle-banner">
+            <div class="toggle-copy">
+              <label for="setting-auth-enabled" class="toggle-title">Require API key authentication</label>
+              <p class="note">When enabled, inference endpoints reject requests without a valid active API key.</p>
+            </div>
+            <label class="switch" aria-label="Require API key authentication">
+              <input id="setting-auth-enabled" type="checkbox">
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="settings-grid">
+            <div class="field">
+              <label for="setting-max-users">Max users</label>
+              <input id="setting-max-users" type="number" min="1" step="1" required>
+            </div>
+            <div class="field">
+              <label for="setting-default-max-ctx">Default max context</label>
+              <input id="setting-default-max-ctx" type="number" min="1" step="1" required>
+            </div>
+            <div class="field">
+              <label for="setting-default-max-tokens">Default max output tokens</label>
+              <input id="setting-default-max-tokens" type="number" min="1" step="1" required>
+            </div>
+            <div class="field">
+              <label for="setting-default-max-rpm">Default max requests / min</label>
+              <input id="setting-default-max-rpm" type="number" min="1" step="1" required>
+            </div>
+            <div class="field">
+              <label for="setting-default-max-concurrent">Default max concurrent / user</label>
+              <input id="setting-default-max-concurrent" type="number" min="1" step="1" required>
+            </div>
+            <div class="field">
+              <label for="setting-global-max-concurrent">Global max concurrent</label>
+              <input id="setting-global-max-concurrent" type="number" min="1" step="1" required>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Users & Per-User Quotas Panel -->
+      <section class="panel" id="panel-users" aria-labelledby="users-heading">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow"><span class="index-mark">02</span> / Quotas</div>
+            <h2 id="users-heading" class="panel-title">Users &amp; Per-User Quotas <span id="users-count-badge" class="count-badge">0</span></h2>
+          </div>
+          <div class="panel-actions">
+            <button id="new-user-btn" class="btn-primary btn-sm" type="button">+ New user</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="users-table" class="data-table">
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Role</th>
+                <th>Enabled</th>
+                <th class="num">Max ctx</th>
+                <th class="num">Max tokens</th>
+                <th class="num">Max RPM</th>
+                <th class="num">Max conc.</th>
+                <th class="num">Active</th>
+                <th class="num">Reqs / Tokens</th>
+                <th class="actions-col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody">
+              <tr><td colspan="10" class="empty-cell">Loading users…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- API Keys Panel -->
+      <section class="panel" id="panel-keys" aria-labelledby="keys-heading">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow"><span class="index-mark">03</span> / Access</div>
+            <h2 id="keys-heading" class="panel-title">API Keys <span id="keys-count-badge" class="count-badge">0</span></h2>
+          </div>
+          <div class="panel-actions">
+            <label class="sr-only" for="keys-user-filter">Filter keys by user</label>
+            <select id="keys-user-filter" class="select-sm" aria-label="Filter keys by user">
+              <option value="">All users</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- One-time Secret Key Reveal Banner -->
+        <div id="key-reveal-banner" class="reveal-banner" role="status" aria-live="polite" hidden>
+          <div class="reveal-copy">
+            <div class="eyebrow reveal-eyebrow">New API key created — copy now</div>
+            <p class="reveal-warn">This secret key is shown only once and cannot be retrieved again after you dismiss this banner.</p>
+            <div class="reveal-secret-row">
+              <code id="key-reveal-value" class="reveal-code"></code>
+              <button id="key-reveal-copy" class="btn-primary btn-sm" type="button">Copy key</button>
+              <button id="key-reveal-dismiss" class="btn-outline btn-sm" type="button">Dismiss</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Create Key Inline Form -->
+        <form id="create-key-form" class="create-key-bar">
+          <div class="field-inline">
+            <label for="key-user-select">Owner</label>
+            <select id="key-user-select" required>
+              <option value="">Select user…</option>
+            </select>
+          </div>
+          <div class="field-inline field-grow">
+            <label for="key-name-input">Key label</label>
+            <input id="key-name-input" type="text" placeholder="e.g. prod-cli, laptop" maxlength="120" required>
+          </div>
+          <div class="field-inline">
+            <label for="key-expires-input">Expires (optional)</label>
+            <input id="key-expires-input" type="datetime-local">
+          </div>
+          <div class="field-inline field-submit">
+            <button id="create-key-btn" class="btn-primary btn-sm" type="submit">+ Create key</button>
+          </div>
+        </form>
+
+        <div class="table-wrap">
+          <table id="keys-table" class="data-table">
+            <thead>
+              <tr>
+                <th>Prefix</th>
+                <th>Owner</th>
+                <th>Label</th>
+                <th>Status</th>
+                <th>Created</th>
+                <th>Last used</th>
+                <th class="num">Requests</th>
+                <th class="actions-col">Action</th>
+              </tr>
+            </thead>
+            <tbody id="keys-tbody">
+              <tr><td colspan="8" class="empty-cell">Loading API keys…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer class="dash-footer">
+        <span id="last-updated">Not synced yet</span>
+        <span>Zako / Admin Control</span>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Create / Edit User Modal -->
+  <div id="user-modal-overlay" class="modal-overlay" hidden>
+    <div id="user-modal-dialog" class="modal-dialog modal-wide" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+      <div class="modal-head">
+        <div>
+          <div id="user-modal-kicker" class="modal-kicker">User</div>
+          <h2 id="user-modal-title" class="modal-title">New user</h2>
+        </div>
+        <button id="user-modal-close" class="quiet icon-btn" type="button" aria-label="Close dialog">×</button>
+      </div>
+      <form id="user-modal-form" class="modal-form">
+        <div class="modal-grid">
+          <div class="field">
+            <label for="u-username">Username</label>
+            <input id="u-username" type="text" autocomplete="off" spellcheck="false" placeholder="alice" required>
+          </div>
+          <div class="field">
+            <label for="u-role">Role</label>
+            <select id="u-role">
+              <option value="user">user</option>
+              <option value="admin">admin</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="modal-toggle-row">
+          <label for="u-enabled" class="toggle-title-sm">Account enabled</label>
+          <label class="switch">
+            <input id="u-enabled" type="checkbox" checked>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <div class="eyebrow modal-section-label">Quota overrides (leave blank to inherit global default)</div>
+        <div class="modal-grid">
+          <div class="field">
+            <label for="u-max-ctx">Max context</label>
+            <input id="u-max-ctx" type="number" min="1" step="1" placeholder="Default">
+          </div>
+          <div class="field">
+            <label for="u-max-tokens">Max output tokens</label>
+            <input id="u-max-tokens" type="number" min="1" step="1" placeholder="Default">
+          </div>
+          <div class="field">
+            <label for="u-max-rpm">Max requests / min</label>
+            <input id="u-max-rpm" type="number" min="1" step="1" placeholder="Default">
+          </div>
+          <div class="field">
+            <label for="u-max-concurrent">Max concurrent</label>
+            <input id="u-max-concurrent" type="number" min="1" step="1" placeholder="Default">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="u-allowed-models">Allowed models</label>
+          <input id="u-allowed-models" type="text" spellcheck="false" placeholder="* (or comma-separated model IDs)">
+          <p class="note">Use <code>*</code> for all models, or comma-separated model names.</p>
+        </div>
+
+        <p id="user-modal-error" class="form-error" role="alert" hidden></p>
+
+        <div class="modal-actions">
+          <button id="user-modal-cancel" class="btn-outline btn-sm" type="button">Cancel</button>
+          <button id="user-modal-submit" class="btn-primary btn-sm" type="submit">Create user</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirmation Modal -->
+  <div id="confirm-overlay" class="modal-overlay" hidden>
+    <div id="confirm-dialog" class="modal-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+      <div class="modal-kicker">Confirm</div>
+      <h2 id="confirm-title" class="modal-title">Confirm action</h2>
+      <p id="confirm-body" class="modal-body"></p>
+      <div class="modal-actions">
+        <button id="confirm-cancel" class="btn-outline btn-sm" type="button">Cancel</button>
+        <button id="confirm-ok" class="btn-danger btn-sm" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>

@@ -37,7 +37,8 @@ CORE_DEPS := csrc/core/engine_iq.cu \
              csrc/core/kernels_lamq_sm86.cuh \
              csrc/core/ggml_iq_common.cuh \
              csrc/core/ggml_iq_tables.cuh \
-             csrc/core/model_format_iq.hpp
+             csrc/core/model_format_iq.hpp \
+             csrc/include/kv_page_pool.hpp
 
 LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
                csrc/core/engine_contracts.hpp \
@@ -58,7 +59,8 @@ GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu \
                csrc/gemma4/gemma4_flash_decode.cuh \
                csrc/gemma4/gemma4_uva_spill.cuh \
                csrc/include/gpu_grammar_mask.cuh \
-               csrc/include/serve_protocol.hpp
+               csrc/include/serve_protocol.hpp \
+               csrc/include/kv_page_pool.hpp
 
 # Build zako-lamq14 and zako-gemma4 automatically on Blackwell (sm_120*, sm_121*)
 TARGETS := zako zako-core
@@ -96,7 +98,8 @@ test:
 	$(CXX) -O2 -std=c++17 -I csrc/include -I csrc/core ../../tests/test_hw_detect.cpp -o /tmp/zako_test_hw_detect && /tmp/zako_test_hw_detect
 	$(CXX) $(CXXFLAGS_CORE) -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core tests/test_gb10_and_ledger.cpp -o /tmp/zako_test_gb10_and_ledger && /tmp/zako_test_gb10_and_ledger
-	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_kv_page_pool.cpp -o /tmp/zako_test_kv_page_pool && /tmp/zako_test_kv_page_pool
+	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger /tmp/zako_test_kv_page_pool
 
 test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh

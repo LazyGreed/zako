@@ -13,6 +13,13 @@
 
 namespace gemma4 {
 
+#ifndef GEMMA4_KV_PAGE_TOKENS_DEFINED
+#define GEMMA4_KV_PAGE_TOKENS_DEFINED
+static constexpr int kGemma4KvPageTokens = 512;
+static constexpr int kGemma4KvPageShift  = 9;
+static constexpr int kGemma4KvPageMask   = kGemma4KvPageTokens - 1;
+#endif
+
 // ============================================================================
 // FlashDecoding Split-KV (GQA-Grouped) for Gemma 4 Long-Context Decode
 //
@@ -253,7 +260,9 @@ __global__ void gemma4_flash_decode_sparse_score_kernel(
     int B, int n_q_heads, int n_kv_heads,
     int pos_offset, int max_blocks,
     float attn_scale, float k_scale,
-    const int32_t* __restrict__ d_pos_ptr)
+    const int32_t* __restrict__ d_pos_ptr,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr)
 {
     constexpr int BLOCK_SZ = FlashDecodeScratch::kSparseBlockSize; // 64
     int bkv = blockIdx.y;
@@ -284,6 +293,7 @@ __global__ void gemma4_flash_decode_sparse_score_kernel(
         q_r[i] = q_ptr[d_base + i] * q_scale;
     }
 
+    const bool use_paged      = (d_page_table != nullptr && d_k_page_ptrs != nullptr);
     const int64_t kv_stride   = static_cast<int64_t>(n_kv_heads) * HEAD_DIM;
     const int64_t kv_head_off = static_cast<int64_t>(kvh) * HEAD_DIM;
     const uint8_t*       k_u8   = static_cast<const uint8_t*>(k_cache);
@@ -304,24 +314,35 @@ __global__ void gemma4_flash_decode_sparse_score_kernel(
         for (int s = 0; s < 2; ++s) {
             int t = t_start + s * 32 + 16;
             if (t >= total_len) break;
-            int64_t base = static_cast<int64_t>(t) * kv_stride + kv_head_off + d_base;
+            const uint8_t*       tk_u8   = k_u8;
+            const __nv_bfloat16* tk_bf16 = k_bf16;
+            int slot = t;
+            if (use_paged) {
+                int32_t phys_pg = d_page_table[t >> kGemma4KvPageShift];
+                if (phys_pg < 0) continue;
+                const void* kp = d_k_page_ptrs[phys_pg];
+                tk_u8   = static_cast<const uint8_t*>(kp);
+                tk_bf16 = static_cast<const __nv_bfloat16*>(kp);
+                slot = t & kGemma4KvPageMask;
+            }
+            int64_t base = static_cast<int64_t>(slot) * kv_stride + kv_head_off + d_base;
             float dot = 0.0f;
             if constexpr (FP8_KV) {
                 if constexpr (HEAD_DIM == 512) {
-                    uint4 raw = __ldg(reinterpret_cast<const uint4*>(k_u8 + base));
+                    uint4 raw = __ldg(reinterpret_cast<const uint4*>(tk_u8 + base));
                     uint4 h0, h1;
                     flash_decode_detail::fp8_u4_to_half8x2(raw, h0, h1);
                     dot = flash_decode_detail::dot_half8(q_r, h0)
                         + flash_decode_detail::dot_half8(q_r + 8, h1);
                 } else {
-                    uint2 raw = __ldg(reinterpret_cast<const uint2*>(k_u8 + base));
+                    uint2 raw = __ldg(reinterpret_cast<const uint2*>(tk_u8 + base));
                     uint4 h0  = flash_decode_detail::fp8_u2_to_half8(raw);
                     dot = flash_decode_detail::dot_half8(q_r, h0);
                 }
             } else {
                 #pragma unroll
                 for (int i = 0; i < ELEMS; ++i) {
-                    dot = fmaf(q_r[i], __bfloat162float(k_bf16[base + i]), dot);
+                    dot = fmaf(q_r[i], __bfloat162float(tk_bf16[base + i]), dot);
                 }
             }
             dot = flash_decode_detail::warp_reduce_sum(dot);
@@ -471,7 +492,10 @@ __global__ void __launch_bounds__(256, 2) gemma4_flash_decode_phase1_kernel(
     const int32_t* __restrict__ d_pos_ptr,
     const int32_t* __restrict__ d_selected_blocks = nullptr,
     const int32_t* __restrict__ d_num_selected    = nullptr,
-    int max_blocks = 0)
+    int max_blocks = 0,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    void* const*   __restrict__ d_k_page_ptrs = nullptr,
+    void* const*   __restrict__ d_v_page_ptrs = nullptr)
 {
     static_assert(HEAD_DIM == 256 || HEAD_DIM == 512, "HEAD_DIM must be 256 or 512");
     static_assert(GQA_GROUP == 1 || GQA_GROUP == 2 || GQA_GROUP == 4 || GQA_GROUP == 8,
@@ -569,6 +593,7 @@ __global__ void __launch_bounds__(256, 2) gemma4_flash_decode_phase1_kernel(
     __shared__ uint4 s_v[NUM_U4_PER_VEC][T_TILE][32];
     __shared__ uint8_t s_valid[T_TILE];
 
+    const bool use_paged      = (!is_sliding && d_page_table != nullptr && d_k_page_ptrs != nullptr);
     const int64_t kv_stride   = static_cast<int64_t>(n_kv_heads) * HEAD_DIM;
     const int64_t kv_head_off = static_cast<int64_t>(kvh) * HEAD_DIM;
     const uint8_t*       k_u8   = static_cast<const uint8_t*>(k_cache);
@@ -599,16 +624,39 @@ __global__ void __launch_bounds__(256, 2) gemma4_flash_decode_phase1_kernel(
             } else {
                 t = start_pos + w_idx;
             }
+
+            const uint8_t*       tk_u8   = k_u8;
+            const uint8_t*       tv_u8   = v_u8;
+            const __nv_bfloat16* tk_bf16 = k_bf16;
+            const __nv_bfloat16* tv_bf16 = v_bf16;
+            int slot = 0;
+            if (ok) {
+                if (use_paged) {
+                    int32_t phys_pg = d_page_table[t >> kGemma4KvPageShift];
+                    if (phys_pg < 0) {
+                        ok = false;
+                    } else {
+                        const void* kp = d_k_page_ptrs[phys_pg];
+                        const void* vp = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_pg] : kp;
+                        tk_u8   = static_cast<const uint8_t*>(kp);
+                        tv_u8   = static_cast<const uint8_t*>(vp);
+                        tk_bf16 = static_cast<const __nv_bfloat16*>(kp);
+                        tv_bf16 = static_cast<const __nv_bfloat16*>(vp);
+                        slot = t & kGemma4KvPageMask;
+                    }
+                } else {
+                    slot = is_sliding ? (t % cache_cap) : t;
+                }
+            }
             if (lane == 0) s_valid[wid] = ok ? 1 : 0;
 
             if (ok) {
-                const int slot = is_sliding ? (t % cache_cap) : t;
                 const int64_t row_off = static_cast<int64_t>(slot) * kv_stride + kv_head_off;
 
                 if constexpr (FP8_KV) {
                     if constexpr (HEAD_DIM == 512) {
-                        uint4 k_raw = __ldg(reinterpret_cast<const uint4*>(k_u8 + row_off + lane * 16));
-                        uint4 v_raw = __ldg(reinterpret_cast<const uint4*>(v_u8 + row_off + lane * 16));
+                        uint4 k_raw = __ldg(reinterpret_cast<const uint4*>(tk_u8 + row_off + lane * 16));
+                        uint4 v_raw = __ldg(reinterpret_cast<const uint4*>(tv_u8 + row_off + lane * 16));
                         uint4 kh0, kh1, vh0, vh1;
                         flash_decode_detail::fp8_u4_to_half8x2(k_raw, kh0, kh1);
                         flash_decode_detail::fp8_u4_to_half8x2(v_raw, vh0, vh1);
@@ -617,14 +665,14 @@ __global__ void __launch_bounds__(256, 2) gemma4_flash_decode_phase1_kernel(
                         s_v[0][wid][lane] = vh0;
                         s_v[1][wid][lane] = vh1;
                     } else {
-                        uint2 k_raw = __ldg(reinterpret_cast<const uint2*>(k_u8 + row_off + lane * 8));
-                        uint2 v_raw = __ldg(reinterpret_cast<const uint2*>(v_u8 + row_off + lane * 8));
+                        uint2 k_raw = __ldg(reinterpret_cast<const uint2*>(tk_u8 + row_off + lane * 8));
+                        uint2 v_raw = __ldg(reinterpret_cast<const uint2*>(tv_u8 + row_off + lane * 8));
                         s_k[0][wid][lane] = flash_decode_detail::fp8_u2_to_half8(k_raw);
                         s_v[0][wid][lane] = flash_decode_detail::fp8_u2_to_half8(v_raw);
                     }
                 } else {
-                    const uint4* k_u4 = reinterpret_cast<const uint4*>(k_bf16 + row_off);
-                    const uint4* v_u4 = reinterpret_cast<const uint4*>(v_bf16 + row_off);
+                    const uint4* k_u4 = reinterpret_cast<const uint4*>(tk_bf16 + row_off);
+                    const uint4* v_u4 = reinterpret_cast<const uint4*>(tv_bf16 + row_off);
                     if constexpr (HEAD_DIM == 512) {
                         s_k[0][wid][lane] = __ldg(k_u4 + lane);
                         s_k[1][wid][lane] = __ldg(k_u4 + 32 + lane);
@@ -922,10 +970,13 @@ inline cudaError_t launch_gemma4_flash_decode(
     int pos_offset, int cache_cap, int sliding_window, bool is_sliding,
     bool use_fp8_kv,
     float attn_scale, float k_scale, float v_scale,
-    const int32_t* d_pos_ptr = nullptr,
-    cudaStream_t   stream    = nullptr,
-    int num_splits_override  = 0,
-    int sparse_topk          = -1)
+    const int32_t* d_pos_ptr     = nullptr,
+    cudaStream_t   stream        = nullptr,
+    int num_splits_override      = 0,
+    int sparse_topk              = -1,
+    const int32_t* d_page_table  = nullptr,
+    void* const*   d_k_page_ptrs = nullptr,
+    void* const*   d_v_page_ptrs = nullptr)
 {
     if (head_dim != 256 && head_dim != 512) return cudaErrorInvalidValue;
     if (n_kv_heads <= 0 || (n_q_heads % n_kv_heads) != 0) return cudaErrorInvalidValue;
@@ -966,7 +1017,7 @@ inline cudaError_t launch_gemma4_flash_decode(
             gemma4_flash_decode_sparse_score_kernel<HD, FP8, GQA><<<g_sc, b_sc, 0, stream>>>( \
                 q, k_cache, scratch.d_block_scores,                                         \
                 B, n_q_heads, n_kv_heads, pos_offset, scratch.max_blocks,                   \
-                attn_scale, ks, d_pos_ptr)
+                attn_scale, ks, d_pos_ptr, d_page_table, d_k_page_ptrs)
 
         if (head_dim == 512) {
             if (use_fp8_kv) {
@@ -1013,7 +1064,8 @@ inline cudaError_t launch_gemma4_flash_decode(
             pos_offset, cache_cap, sliding_window, is_sliding,                              \
             attn_scale, ks, vs,                                                             \
             num_splits, scratch.max_splits,                                                 \
-            d_pos_ptr, sel_blks, num_sel, scratch.max_blocks)
+            d_pos_ptr, sel_blks, num_sel, scratch.max_blocks,                               \
+            d_page_table, d_k_page_ptrs, d_v_page_ptrs)
 
     if (head_dim == 512) {
         if (use_fp8_kv) {

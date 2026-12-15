@@ -12,7 +12,7 @@ document.addEventListener("DOMContentLoaded", () => {
     model: $("model"), modelValue: $("model-value"), modelMenu: $("model-menu"),
     thinking: $("thinking"), thinkingValue: $("thinking-value"), thinkingMenu: $("thinking-menu"),
     refresh: $("refresh"), connection: $("connection"), settings: $("settings"),
-    maxOutput: $("max-output"), thread: $("thread"), messages: $("messages"),
+    maxOutput: $("max-output"), apiKey: $("api-key"), thread: $("thread"), messages: $("messages"),
     welcome: $("welcome"), contextLine: $("context-line"), contextLabel: $("context-label"),
     contextProgress: $("context-progress"), contextPanel: $("context-panel"), form: $("composer"), prompt: $("prompt"),
     send: $("send"), stop: $("stop"), activity: $("activity"),
@@ -20,6 +20,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   const THEME_KEY = "zako.chat.theme";
   const THINKING_KEY = "zako.chat.thinking";
+  const API_KEY_STORAGE = "zako.chat.apiKey";
   const CHAT_KEY = "zako.chat.sessions.v1";
   const THINKING_MODES = ["auto", "off", "low", "high", "xhigh"];
   const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
@@ -37,6 +38,15 @@ document.addEventListener("DOMContentLoaded", () => {
   const id = () => globalThis.crypto?.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
   function readStorage(store, key) { try { return window[store].getItem(key); } catch (_) { return null; } }
   function writeStorage(store, key, value) { try { window[store].setItem(key, value); return true; } catch (_) { return false; } }
+  function removeStorage(store, key) { try { window[store].removeItem(key); return true; } catch (_) { return false; } }
+  function getApiKey() {
+    const raw = elements.apiKey ? elements.apiKey.value : readStorage("localStorage", API_KEY_STORAGE);
+    return typeof raw === "string" ? raw.trim() : "";
+  }
+  function authHeaders(extra = {}) {
+    const key = getApiKey();
+    return key ? {...extra, Authorization: "Bearer " + key} : {...extra};
+  }
   function create(tag, className, text) {
     const el = document.createElement(tag);
     if (className) el.className = className;
@@ -341,6 +351,7 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.thinking.disabled = active;
     elements.refresh.disabled = active || loadingModels;
     elements.maxOutput.disabled = active;
+    if (elements.apiKey) elements.apiKey.disabled = active;
     elements.newChat.disabled = active;
     elements.clear.disabled = active;
     elements.send.disabled = active || loadingModels || !modelInfo() || !elements.prompt.value.trim();
@@ -435,8 +446,13 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.connection.dataset.state = "loading";
     updateControls();
     try {
-      const response = await fetch("/v1/models", {cache: "no-store"});
-      if (!response.ok) throw new Error("Model list unavailable (HTTP " + response.status + ")");
+      const response = await fetch("/v1/models", {cache: "no-store", headers: authHeaders()});
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          throw new Error("Unauthorized (HTTP " + response.status + ") — set your API key in Settings");
+        }
+        throw new Error("Model list unavailable (HTTP " + response.status + ")");
+      }
       const payload = await response.json();
       models = Array.isArray(payload.data) ? payload.data.filter(m => m && typeof m.id === "string") : [];
       elements.connection.textContent = models.length ? "Connected" : "No models";
@@ -907,10 +923,12 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       const res = await fetch("/v1/context/inspect", {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
+        headers: authHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify(payload),
       });
-      if (res.ok && !elements.contextPanel.hidden) {
+      if (res.status === 401 || res.status === 403) {
+        setActivity("Unauthorized (HTTP " + res.status + ") — set your API key in Settings.");
+      } else if (res.ok && !elements.contextPanel.hidden) {
         renderContextPanel(await res.json());
       }
     } catch (_) { /* Keep fallback estimate on offline/legacy server. */ }
@@ -1024,6 +1042,17 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   elements.maxOutput.addEventListener("input", () => { current().maxOutput = elements.maxOutput.value; save(); });
+  if (elements.apiKey) {
+    elements.apiKey.value = readStorage("localStorage", API_KEY_STORAGE) || "";
+    elements.apiKey.addEventListener("input", () => {
+      const val = elements.apiKey.value.trim();
+      if (val) writeStorage("localStorage", API_KEY_STORAGE, val);
+      else removeStorage("localStorage", API_KEY_STORAGE);
+    });
+    elements.apiKey.addEventListener("change", () => {
+      if (!busy && !models.length) loadModels();
+    });
+  }
   elements.refresh.addEventListener("click", loadModels);
   elements.prompt.addEventListener("input", updateControls);
   elements.prompt.addEventListener("keydown", event => {
@@ -1133,12 +1162,16 @@ document.addEventListener("DOMContentLoaded", () => {
     function schedule() { if (!frame) frame = requestAnimationFrame(flush); }
     try {
       const response = await fetch("/v1/chat/completions", {
-        method: "POST", headers: {"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method: "POST", headers: authHeaders({"Content-Type": "application/json", "Accept": "text/event-stream"}),
         body: JSON.stringify(payload), signal: controller.signal,
       });
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
-        throw new Error(error.error?.message || "Request failed (HTTP " + response.status + ")");
+        const baseMsg = error.error?.message || "Request failed (HTTP " + response.status + ")";
+        if (response.status === 401 || response.status === 403) {
+          throw new Error(baseMsg + " — set your API key in Settings.");
+        }
+        throw new Error(baseMsg);
       }
       await consumeSSE(response, chunk => {
         if (chunk.error) throw new Error(chunk.error.message || "The engine returned an error.");

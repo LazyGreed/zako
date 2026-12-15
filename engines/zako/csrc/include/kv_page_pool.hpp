@@ -1,0 +1,788 @@
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <climits>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace zako_kv {
+
+// 64-bit SplitMix finalizer for prefix page hashing.
+inline uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// 64-bit FNV-1a + SplitMix rolling hash for a full KV token page chained from prev_hash.
+inline uint64_t hash_prefix_page(uint64_t prev_hash, const int32_t* tokens, size_t count) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL ^ splitmix64(prev_hash);
+    constexpr uint64_t kFnvPrime = 0x100000001b3ULL;
+    if (tokens != nullptr) {
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t tok = static_cast<uint64_t>(static_cast<uint32_t>(tokens[i]));
+            h ^= tok;
+            h *= kFnvPrime;
+        }
+    }
+    return splitmix64(h ^ static_cast<uint64_t>(count));
+}
+
+// Zero-NVMe Pinned Host Overflow Guard.
+// Reads /proc/meminfo MemAvailable and enforces both an explicit/auto host KV cap
+// and a free-RAM safety headroom so the Linux kernel never swaps or spills to NVMe.
+class MemAvailableGuard {
+public:
+    static constexpr size_t kKiB = 1024ULL;
+    static constexpr size_t kMiB = 1024ULL * 1024ULL;
+    static constexpr size_t kDefaultAutoCapMiB = 65536ULL;
+    static constexpr size_t kDefaultHeadroomMiB = 4096ULL;
+
+    MemAvailableGuard() { refresh_from_env(); }
+
+    // Deterministically parses MemAvailable from /proc/meminfo-formatted text (KiB -> bytes).
+    static size_t parse_meminfo_available_bytes(const std::string& meminfo_text) {
+        std::istringstream iss(meminfo_text);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.rfind("MemAvailable:", 0) == 0) {
+                const char* p = line.c_str() + 13; // strlen("MemAvailable:")
+                while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) {
+                    ++p;
+                }
+                if (*p == '\0' || *p == '-') {
+                    return 0;
+                }
+                char* end = nullptr;
+                const unsigned long long val = std::strtoull(p, &end, 10);
+                if (end == p) {
+                    return 0;
+                }
+                while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+                    ++end;
+                }
+                // /proc/meminfo reports MemAvailable in kB (KiB).
+                size_t mult = kKiB;
+                if (end[0] == 'M' || end[0] == 'm') {
+                    mult = kMiB;
+                } else if (end[0] == 'G' || end[0] == 'g') {
+                    mult = 1024ULL * kMiB;
+                } else if (end[0] == 'B' || end[0] == 'b') {
+                    mult = 1ULL;
+                }
+                if (val > static_cast<unsigned long long>(SIZE_MAX / mult)) {
+                    return SIZE_MAX;
+                }
+                return static_cast<size_t>(val) * mult;
+            }
+        }
+        return 0;
+    }
+
+    static size_t read_system_mem_available_bytes() {
+        std::ifstream ifs("/proc/meminfo");
+        if (!ifs.is_open()) {
+            return 0;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return parse_meminfo_available_bytes(oss.str());
+    }
+
+    // Re-reads ZAKO_HOST_KV_CAP_MIB and ZAKO_HOST_KV_HEADROOM_MIB from process environment.
+    void refresh_from_env() {
+        auto_cap_ = true;
+        cap_bytes_ = kDefaultAutoCapMiB * kMiB;
+        headroom_bytes_ = kDefaultHeadroomMiB * kMiB;
+
+        if (const char* cap_env = std::getenv("ZAKO_HOST_KV_CAP_MIB")) {
+            if (cap_env[0] != '\0') {
+                size_t parsed_mib = 0;
+                if (parse_nonneg_size(cap_env, parsed_mib)) {
+                    auto_cap_ = false;
+                    cap_bytes_ = mib_to_bytes_clamped(parsed_mib);
+                } else {
+                    // Fail closed on invalid cap value.
+                    auto_cap_ = false;
+                    cap_bytes_ = 0;
+                }
+            }
+        }
+
+        if (const char* hr_env = std::getenv("ZAKO_HOST_KV_HEADROOM_MIB")) {
+            if (hr_env[0] != '\0') {
+                size_t parsed_mib = 0;
+                if (parse_nonneg_size(hr_env, parsed_mib)) {
+                    headroom_bytes_ = mib_to_bytes_clamped(parsed_mib);
+                }
+            }
+        }
+    }
+
+    void configure(bool auto_mode, size_t cap_mib, size_t headroom_mib) noexcept {
+        auto_cap_ = auto_mode;
+        cap_bytes_ = auto_mode ? (kDefaultAutoCapMiB * kMiB) : mib_to_bytes_clamped(cap_mib);
+        headroom_bytes_ = mib_to_bytes_clamped(headroom_mib);
+    }
+
+    size_t remaining_budget_bytes(const size_t* avail_override = nullptr) const {
+        if (cap_bytes_ == 0) {
+            return 0;
+        }
+        const size_t cap_rem =
+            (host_bytes_allocated_ < cap_bytes_) ? (cap_bytes_ - host_bytes_allocated_) : 0;
+        if (cap_rem == 0) {
+            return 0;
+        }
+        const size_t avail =
+            (avail_override != nullptr) ? *avail_override : read_system_mem_available_bytes();
+        const size_t sys_rem = (avail > headroom_bytes_) ? (avail - headroom_bytes_) : 0;
+        return std::min(cap_rem, sys_rem);
+    }
+
+    bool can_allocate(size_t bytes, const size_t* avail_override = nullptr) const {
+        if (cap_bytes_ == 0) {
+            return false;
+        }
+        return bytes <= remaining_budget_bytes(avail_override);
+    }
+
+    void record_alloc(size_t bytes) noexcept {
+        if (bytes > SIZE_MAX - host_bytes_allocated_) {
+            host_bytes_allocated_ = SIZE_MAX;
+        } else {
+            host_bytes_allocated_ += bytes;
+        }
+    }
+
+    void record_free(size_t bytes) noexcept {
+        host_bytes_allocated_ =
+            (bytes >= host_bytes_allocated_) ? 0 : (host_bytes_allocated_ - bytes);
+    }
+
+    void reset_allocated() noexcept { host_bytes_allocated_ = 0; }
+
+    size_t cap_bytes() const noexcept { return cap_bytes_; }
+    size_t headroom_bytes() const noexcept { return headroom_bytes_; }
+    size_t host_allocated_bytes() const noexcept { return host_bytes_allocated_; }
+    bool is_auto_cap() const noexcept { return auto_cap_; }
+
+private:
+    static bool parse_nonneg_size(const char* s, size_t& out) noexcept {
+        if (s == nullptr) {
+            return false;
+        }
+        while (*s != '\0' && std::isspace(static_cast<unsigned char>(*s))) {
+            ++s;
+        }
+        if (*s == '\0' || *s == '-') {
+            return false;
+        }
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(s, &end, 10);
+        if (end == s) {
+            return false;
+        }
+        while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+            ++end;
+        }
+        if (*end != '\0') {
+            return false;
+        }
+        out = static_cast<size_t>(v);
+        return true;
+    }
+
+    static size_t mib_to_bytes_clamped(size_t mib) noexcept {
+        if (mib > SIZE_MAX / kMiB) {
+            return SIZE_MAX;
+        }
+        return mib * kMiB;
+    }
+
+    size_t host_bytes_allocated_ = 0;
+    size_t cap_bytes_ = kDefaultAutoCapMiB * kMiB;
+    size_t headroom_bytes_ = kDefaultHeadroomMiB * kMiB;
+    bool auto_cap_ = true;
+};
+
+// Two-tier Paged KV Pool (Tier-0 VRAM + lazy Tier-1 pinned host overflow) with
+// O(1) Copy-on-Write (CoW) prefix page sharing and zero-NVMe backpressure.
+class PagedKvPool {
+public:
+    using HostSlabAllocCallback = std::function<bool(int32_t first_phys_page, int32_t num_pages)>;
+    using PageCopyCallback = std::function<void(int32_t dst_phys, int32_t src_phys)>;
+    using MemAvailableReader = std::function<size_t()>;
+
+    PagedKvPool() = default;
+
+    void init(int32_t page_tokens,
+              int32_t max_slots,
+              int32_t max_logical_pages_per_slot,
+              int32_t vram_pages,
+              int32_t slab_pages,
+              size_t bytes_per_page_all_layers,
+              HostSlabAllocCallback on_alloc_host_slab = nullptr) {
+        page_tokens_ = std::max<int32_t>(1, page_tokens);
+        max_slots_ = std::max<int32_t>(1, max_slots);
+        max_logical_pages_per_slot_ = std::max<int32_t>(1, max_logical_pages_per_slot);
+        vram_pages_ = std::max<int32_t>(0, vram_pages);
+        slab_pages_ = std::max<int32_t>(0, slab_pages);
+        bytes_per_page_all_layers_ = bytes_per_page_all_layers;
+        on_alloc_host_slab_ = std::move(on_alloc_host_slab);
+
+        total_host_pages_ = 0;
+        mem_guard_.reset_allocated();
+
+        refcount_.assign(static_cast<size_t>(vram_pages_), 0U);
+        page_prefix_hash_.assign(static_cast<size_t>(vram_pages_), 0ULL);
+        page_has_prefix_hash_.assign(static_cast<size_t>(vram_pages_), 0U);
+
+        vram_free_pages_.clear();
+        vram_free_pages_.reserve(static_cast<size_t>(vram_pages_));
+        for (int32_t p = vram_pages_ - 1; p >= 0; --p) {
+            vram_free_pages_.push_back(p);
+        }
+
+        host_free_pages_.clear();
+
+        page_table_.assign(
+            static_cast<size_t>(max_slots_) * static_cast<size_t>(max_logical_pages_per_slot_),
+            -1);
+        slot_pages_.assign(static_cast<size_t>(max_slots_), {});
+        slot_reserved_pages_.assign(static_cast<size_t>(max_slots_), 0);
+        prefix_page_index_.clear();
+    }
+
+    MemAvailableGuard& mem_guard() noexcept { return mem_guard_; }
+    const MemAvailableGuard& mem_guard() const noexcept { return mem_guard_; }
+
+    // Optional deterministic MemAvailable provider (primarily for unit tests).
+    void set_mem_available_reader(MemAvailableReader reader) {
+        mem_available_reader_ = std::move(reader);
+    }
+
+    int32_t allocate_page() {
+        // Tier-0 VRAM first.
+        if (!vram_free_pages_.empty()) {
+            const int32_t p = vram_free_pages_.back();
+            vram_free_pages_.pop_back();
+            evict_prefix_entry(p);
+            refcount_[static_cast<size_t>(p)] = 1U;
+            return p;
+        }
+
+        // Tier-1 already-allocated pinned host overflow pages next.
+        if (!host_free_pages_.empty()) {
+            const int32_t p = host_free_pages_.back();
+            host_free_pages_.pop_back();
+            evict_prefix_entry(p);
+            refcount_[static_cast<size_t>(p)] = 1U;
+            return p;
+        }
+
+        // Lazy Tier-1 pinned host overflow slab expansion.
+        if (slab_pages_ <= 0 || bytes_per_page_all_layers_ == 0) {
+            return -1;
+        }
+        const size_t slab_bytes = static_cast<size_t>(slab_pages_) * bytes_per_page_all_layers_;
+
+        size_t avail_snapshot = 0;
+        const size_t* avail_ptr = nullptr;
+        if (mem_available_reader_) {
+            avail_snapshot = mem_available_reader_();
+            avail_ptr = &avail_snapshot;
+        }
+
+        if (!mem_guard_.can_allocate(slab_bytes, avail_ptr)) {
+            return -1;
+        }
+
+        const int32_t first_phys = static_cast<int32_t>(refcount_.size());
+        if (on_alloc_host_slab_ && !on_alloc_host_slab_(first_phys, slab_pages_)) {
+            return -1;
+        }
+
+        mem_guard_.record_alloc(slab_bytes);
+        const size_t new_total = refcount_.size() + static_cast<size_t>(slab_pages_);
+        refcount_.resize(new_total, 0U);
+        page_prefix_hash_.resize(new_total, 0ULL);
+        page_has_prefix_hash_.resize(new_total, 0U);
+        total_host_pages_ += slab_pages_;
+
+        // Push remaining pages of the new slab in descending order so lowest page pops first.
+        host_free_pages_.reserve(host_free_pages_.size() + static_cast<size_t>(slab_pages_ - 1));
+        for (int32_t p = first_phys + slab_pages_ - 1; p > first_phys; --p) {
+            host_free_pages_.push_back(p);
+        }
+
+        refcount_[static_cast<size_t>(first_phys)] = 1U;
+        return first_phys;
+    }
+
+    bool ensure_slot_pages(int slot, int needed_tokens) {
+        if (!valid_slot(slot)) {
+            return false;
+        }
+        if (needed_tokens <= 0) {
+            return true;
+        }
+        const int32_t needed_pages = (needed_tokens + page_tokens_ - 1) / page_tokens_;
+        if (needed_pages > max_logical_pages_per_slot_) {
+            return false;
+        }
+
+        auto& pages = slot_pages_[static_cast<size_t>(slot)];
+        while (static_cast<int32_t>(pages.size()) < needed_pages) {
+            const int32_t phys = allocate_page();
+            if (phys < 0) {
+                return false;
+            }
+            const int32_t logical_pg = static_cast<int32_t>(pages.size());
+            pages.push_back(phys);
+            page_table_at(slot, logical_pg) = phys;
+            slot_reserved_pages_[static_cast<size_t>(slot)] = static_cast<int32_t>(pages.size());
+        }
+        return true;
+    }
+
+    bool attach_prefix_page(int slot, int logical_pg, uint64_t page_hash) {
+        if (!valid_slot(slot) || !valid_logical_page(logical_pg)) {
+            return false;
+        }
+        const auto it = prefix_page_index_.find(page_hash);
+        if (it == prefix_page_index_.end()) {
+            return false;
+        }
+        const int32_t phys = it->second;
+        if (!valid_phys_page(phys) || refcount_[static_cast<size_t>(phys)] == 0U ||
+            !page_has_prefix_hash_[static_cast<size_t>(phys)] ||
+            page_prefix_hash_[static_cast<size_t>(phys)] != page_hash) {
+            prefix_page_index_.erase(it);
+            return false;
+        }
+
+        auto& pages = slot_pages_[static_cast<size_t>(slot)];
+        if (logical_pg < static_cast<int>(pages.size())) {
+            const int32_t old_phys = pages[static_cast<size_t>(logical_pg)];
+            if (old_phys == phys) {
+                return true;
+            }
+            if (old_phys >= 0) {
+                decrement_ref_and_recycle(old_phys);
+            }
+            ++refcount_[static_cast<size_t>(phys)];
+            pages[static_cast<size_t>(logical_pg)] = phys;
+            page_table_at(slot, logical_pg) = phys;
+            return true;
+        }
+
+        if (logical_pg > static_cast<int>(pages.size())) {
+            pages.resize(static_cast<size_t>(logical_pg), -1);
+        }
+        ++refcount_[static_cast<size_t>(phys)];
+        pages.push_back(phys);
+        page_table_at(slot, logical_pg) = phys;
+        slot_reserved_pages_[static_cast<size_t>(slot)] = static_cast<int32_t>(pages.size());
+        return true;
+    }
+
+    bool register_prefix_page(int slot, int logical_pg, uint64_t page_hash) {
+        if (!valid_slot(slot) || !valid_logical_page(logical_pg)) {
+            return false;
+        }
+        const auto& pages = slot_pages_[static_cast<size_t>(slot)];
+        if (logical_pg >= static_cast<int>(pages.size())) {
+            return false;
+        }
+        const int32_t phys = pages[static_cast<size_t>(logical_pg)];
+        if (!valid_phys_page(phys) || refcount_[static_cast<size_t>(phys)] == 0U) {
+            return false;
+        }
+
+        // If this physical page was indexed under a different hash, evict the old mapping first.
+        if (page_has_prefix_hash_[static_cast<size_t>(phys)] &&
+            page_prefix_hash_[static_cast<size_t>(phys)] != page_hash) {
+            evict_prefix_entry(phys);
+        }
+
+        page_prefix_hash_[static_cast<size_t>(phys)] = page_hash;
+        page_has_prefix_hash_[static_cast<size_t>(phys)] = 1U;
+        prefix_page_index_[page_hash] = phys;
+        return true;
+    }
+
+    // Ensures (slot, logical_pg) is exclusively owned before mutation.
+    // Returns writable physical page ID (>= 0), or -1 on invalid coordinates / allocation failure.
+    int32_t prepare_write_page(int slot, int logical_pg, const PageCopyCallback& copy_fn) {
+        if (!valid_slot(slot) || !valid_logical_page(logical_pg)) {
+            return -1;
+        }
+        auto& pages = slot_pages_[static_cast<size_t>(slot)];
+        if (logical_pg >= static_cast<int>(pages.size())) {
+            return -1;
+        }
+        const int32_t phys = pages[static_cast<size_t>(logical_pg)];
+        if (!valid_phys_page(phys) || refcount_[static_cast<size_t>(phys)] == 0U) {
+            return -1;
+        }
+
+        if (refcount_[static_cast<size_t>(phys)] > 1U) {
+            const int32_t p_new = allocate_page();
+            if (p_new < 0) {
+                return -1;
+            }
+            if (copy_fn) {
+                copy_fn(p_new, phys);
+            }
+            --refcount_[static_cast<size_t>(phys)];
+            pages[static_cast<size_t>(logical_pg)] = p_new;
+            page_table_at(slot, logical_pg) = p_new;
+            return p_new;
+        }
+
+        // Exclusively owned page is about to be mutated: evict any stale prefix hash entry.
+        evict_prefix_entry(phys);
+        return phys;
+    }
+
+    void release_slot(int slot) {
+        if (!valid_slot(slot)) {
+            return;
+        }
+        auto& pages = slot_pages_[static_cast<size_t>(slot)];
+        for (size_t logical_pg = 0; logical_pg < pages.size(); ++logical_pg) {
+            const int32_t phys = pages[logical_pg];
+            page_table_at(slot, static_cast<int>(logical_pg)) = -1;
+            if (phys >= 0) {
+                decrement_ref_and_recycle(phys);
+            }
+        }
+        pages.clear();
+        slot_reserved_pages_[static_cast<size_t>(slot)] = 0;
+    }
+
+    // Stats & inspection getters.
+    int32_t page_tokens() const noexcept { return page_tokens_; }
+    int32_t max_slots() const noexcept { return max_slots_; }
+    int32_t max_logical_pages_per_slot() const noexcept { return max_logical_pages_per_slot_; }
+    int32_t vram_pages() const noexcept { return vram_pages_; }
+    int32_t host_pages() const noexcept { return total_host_pages_; }
+    int32_t total_pages() const noexcept { return vram_pages_ + total_host_pages_; }
+    int32_t vram_free_count() const noexcept { return static_cast<int32_t>(vram_free_pages_.size()); }
+    int32_t host_free_count() const noexcept { return static_cast<int32_t>(host_free_pages_.size()); }
+    int32_t total_free_count() const noexcept { return vram_free_count() + host_free_count(); }
+
+    int32_t max_expandable_pages(const size_t* avail_override = nullptr) const {
+        if (slab_pages_ <= 0 || bytes_per_page_all_layers_ == 0) {
+            return 0;
+        }
+        const size_t slab_bytes = static_cast<size_t>(slab_pages_) * bytes_per_page_all_layers_;
+        size_t avail_snapshot = 0;
+        const size_t* ptr = avail_override;
+        if (ptr == nullptr && mem_available_reader_) {
+            avail_snapshot = mem_available_reader_();
+            ptr = &avail_snapshot;
+        }
+        const size_t rem = mem_guard_.remaining_budget_bytes(ptr);
+        const size_t slabs = rem / slab_bytes;
+        const size_t pages = slabs * static_cast<size_t>(slab_pages_);
+        return (pages > static_cast<size_t>(INT32_MAX)) ? INT32_MAX : static_cast<int32_t>(pages);
+    }
+
+    int32_t cow_shared_pages() const noexcept {
+        int32_t shared = 0;
+        for (uint32_t rc : refcount_) {
+            if (rc > 1U) {
+                ++shared;
+            }
+        }
+        return shared;
+    }
+
+    const int32_t* slot_page_table_row(int slot) const noexcept {
+        if (!valid_slot(slot)) {
+            return nullptr;
+        }
+        return page_table_.data() +
+               static_cast<size_t>(slot) * static_cast<size_t>(max_logical_pages_per_slot_);
+    }
+
+    const int32_t* page_table_data() const noexcept { return page_table_.data(); }
+
+    int32_t slot_reserved_pages(int slot) const noexcept {
+        return valid_slot(slot) ? slot_reserved_pages_[static_cast<size_t>(slot)] : 0;
+    }
+
+    uint32_t page_refcount(int32_t phys_page) const noexcept {
+        return valid_phys_page(phys_page) ? refcount_[static_cast<size_t>(phys_page)] : 0U;
+    }
+
+    bool is_host_page(int32_t phys_page) const noexcept {
+        return valid_phys_page(phys_page) && phys_page >= vram_pages_;
+    }
+
+private:
+    bool valid_slot(int slot) const noexcept { return slot >= 0 && slot < max_slots_; }
+
+    bool valid_logical_page(int logical_pg) const noexcept {
+        return logical_pg >= 0 && logical_pg < max_logical_pages_per_slot_;
+    }
+
+    bool valid_phys_page(int32_t phys_page) const noexcept {
+        return phys_page >= 0 && static_cast<size_t>(phys_page) < refcount_.size();
+    }
+
+    int32_t& page_table_at(int slot, int logical_pg) noexcept {
+        return page_table_[static_cast<size_t>(slot) *
+                               static_cast<size_t>(max_logical_pages_per_slot_) +
+                           static_cast<size_t>(logical_pg)];
+    }
+
+    void evict_prefix_entry(int32_t phys_page) {
+        if (!valid_phys_page(phys_page)) {
+            return;
+        }
+        const size_t idx = static_cast<size_t>(phys_page);
+        if (page_has_prefix_hash_[idx]) {
+            const uint64_t h = page_prefix_hash_[idx];
+            const auto it = prefix_page_index_.find(h);
+            if (it != prefix_page_index_.end() && it->second == phys_page) {
+                prefix_page_index_.erase(it);
+            }
+            page_has_prefix_hash_[idx] = 0U;
+            page_prefix_hash_[idx] = 0ULL;
+        }
+    }
+
+    void decrement_ref_and_recycle(int32_t phys_page) {
+        if (!valid_phys_page(phys_page)) {
+            return;
+        }
+        const size_t idx = static_cast<size_t>(phys_page);
+        if (refcount_[idx] == 0U) {
+            return;
+        }
+        --refcount_[idx];
+        if (refcount_[idx] == 0U) {
+            evict_prefix_entry(phys_page);
+            if (phys_page < vram_pages_) {
+                vram_free_pages_.push_back(phys_page);
+            } else {
+                host_free_pages_.push_back(phys_page);
+            }
+        }
+    }
+
+    int32_t page_tokens_ = 256;
+    int32_t max_slots_ = 0;
+    int32_t max_logical_pages_per_slot_ = 0;
+    int32_t vram_pages_ = 0;
+    int32_t slab_pages_ = 0;
+    int32_t total_host_pages_ = 0;
+    size_t bytes_per_page_all_layers_ = 0;
+
+    std::vector<uint32_t> refcount_;
+    std::vector<int32_t> vram_free_pages_;
+    std::vector<int32_t> host_free_pages_;
+    std::vector<int32_t> page_table_;
+    std::vector<std::vector<int32_t>> slot_pages_;
+    std::vector<int32_t> slot_reserved_pages_;
+    std::unordered_map<uint64_t, int32_t> prefix_page_index_;
+    std::vector<uint64_t> page_prefix_hash_;
+    std::vector<uint8_t> page_has_prefix_hash_;
+
+    HostSlabAllocCallback on_alloc_host_slab_;
+    MemAvailableReader mem_available_reader_;
+    MemAvailableGuard mem_guard_;
+};
+
+// 16-Active / 48-Parked Slot Scheduler (up to 64 concurrent resident KV sessions).
+class ParkedSlotScheduler {
+public:
+    static constexpr int kMaxTotalSlots = 64;
+    static constexpr int kMaxActiveSlots = 16;
+    static constexpr int kMaxParkedSlots = 48;
+
+    enum class SlotState : uint8_t {
+        FREE = 0,
+        ACTIVE = 1,
+        PARKED = 2,
+    };
+
+    ParkedSlotScheduler() { init(kMaxActiveSlots, kMaxParkedSlots); }
+
+    void init(int max_active, int max_parked) {
+        max_active_ = std::max(0, std::min(max_active, kMaxActiveSlots));
+        max_parked_ = std::max(0, std::min(max_parked, kMaxParkedSlots));
+        total_capacity_ = std::min(kMaxTotalSlots, max_active_ + max_parked_);
+
+        states_.assign(static_cast<size_t>(total_capacity_), SlotState::FREE);
+        slot_lane_.assign(static_cast<size_t>(total_capacity_), -1);
+        lane_owner_.assign(static_cast<size_t>(max_active_), -1);
+        active_count_ = 0;
+        parked_count_ = 0;
+    }
+
+    // Acquires a FREE logical slot and binds it to a free compute lane. Returns -1 if full.
+    int acquire_active() {
+        const int lane = find_free_lane();
+        if (lane < 0) {
+            return -1;
+        }
+        const int slot = find_free_slot();
+        if (slot < 0) {
+            return -1;
+        }
+        states_[static_cast<size_t>(slot)] = SlotState::ACTIVE;
+        slot_lane_[static_cast<size_t>(slot)] = lane;
+        lane_owner_[static_cast<size_t>(lane)] = slot;
+        ++active_count_;
+        return slot;
+    }
+
+    // Releases the compute lane while preserving the logical slot's KV pages in PARKED state.
+    bool park_slot(int logical_slot) {
+        if (!valid_slot(logical_slot)) {
+            return false;
+        }
+        if (states_[static_cast<size_t>(logical_slot)] != SlotState::ACTIVE) {
+            return false;
+        }
+        if (parked_count_ >= max_parked_) {
+            return false;
+        }
+        const int lane = slot_lane_[static_cast<size_t>(logical_slot)];
+        if (lane >= 0 && lane < max_active_) {
+            lane_owner_[static_cast<size_t>(lane)] = -1;
+        }
+        slot_lane_[static_cast<size_t>(logical_slot)] = -1;
+        states_[static_cast<size_t>(logical_slot)] = SlotState::PARKED;
+        --active_count_;
+        ++parked_count_;
+        return true;
+    }
+
+    // Acquires a free compute lane for a PARKED logical slot.
+    bool resume_slot(int logical_slot) {
+        if (!valid_slot(logical_slot)) {
+            return false;
+        }
+        if (states_[static_cast<size_t>(logical_slot)] != SlotState::PARKED) {
+            return false;
+        }
+        const int lane = find_free_lane();
+        if (lane < 0) {
+            return false;
+        }
+        states_[static_cast<size_t>(logical_slot)] = SlotState::ACTIVE;
+        slot_lane_[static_cast<size_t>(logical_slot)] = lane;
+        lane_owner_[static_cast<size_t>(lane)] = logical_slot;
+        --parked_count_;
+        ++active_count_;
+        return true;
+    }
+
+    // Releases either an ACTIVE or PARKED logical slot back to FREE.
+    bool release_slot(int logical_slot) {
+        if (!valid_slot(logical_slot)) {
+            return false;
+        }
+        const SlotState st = states_[static_cast<size_t>(logical_slot)];
+        if (st == SlotState::FREE) {
+            return false;
+        }
+        if (st == SlotState::ACTIVE) {
+            const int lane = slot_lane_[static_cast<size_t>(logical_slot)];
+            if (lane >= 0 && lane < max_active_) {
+                lane_owner_[static_cast<size_t>(lane)] = -1;
+            }
+            --active_count_;
+        } else if (st == SlotState::PARKED) {
+            --parked_count_;
+        }
+        slot_lane_[static_cast<size_t>(logical_slot)] = -1;
+        states_[static_cast<size_t>(logical_slot)] = SlotState::FREE;
+        return true;
+    }
+
+    int compute_lane(int logical_slot) const noexcept {
+        if (!valid_slot(logical_slot)) {
+            return -1;
+        }
+        return slot_lane_[static_cast<size_t>(logical_slot)];
+    }
+
+    SlotState slot_state(int logical_slot) const noexcept {
+        if (!valid_slot(logical_slot)) {
+            return SlotState::FREE;
+        }
+        return states_[static_cast<size_t>(logical_slot)];
+    }
+
+    int active_count() const noexcept { return active_count_; }
+    int parked_count() const noexcept { return parked_count_; }
+    int max_active() const noexcept { return max_active_; }
+    int max_parked() const noexcept { return max_parked_; }
+    int total_capacity() const noexcept { return total_capacity_; }
+
+    // Computes total K+V cache budget in bytes across num_users * seq_len * num_layers.
+    static uint64_t compute_kv_budget_bytes(int num_users,
+                                            int seq_len,
+                                            int num_layers,
+                                            int n_kv_heads,
+                                            int head_dim,
+                                            int bits_per_elem) noexcept {
+        if (num_users <= 0 || seq_len <= 0 || num_layers <= 0 || n_kv_heads <= 0 ||
+            head_dim <= 0 || bits_per_elem <= 0) {
+            return 0ULL;
+        }
+        const uint64_t total_elems = 2ULL * static_cast<uint64_t>(num_users) *
+                                     static_cast<uint64_t>(seq_len) *
+                                     static_cast<uint64_t>(num_layers) *
+                                     static_cast<uint64_t>(n_kv_heads) *
+                                     static_cast<uint64_t>(head_dim);
+        return (total_elems * static_cast<uint64_t>(bits_per_elem) + 7ULL) / 8ULL;
+    }
+
+private:
+    bool valid_slot(int slot) const noexcept { return slot >= 0 && slot < total_capacity_; }
+
+    int find_free_lane() const noexcept {
+        for (int i = 0; i < max_active_; ++i) {
+            if (lane_owner_[static_cast<size_t>(i)] < 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int find_free_slot() const noexcept {
+        for (int i = 0; i < total_capacity_; ++i) {
+            if (states_[static_cast<size_t>(i)] == SlotState::FREE) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int max_active_ = kMaxActiveSlots;
+    int max_parked_ = kMaxParkedSlots;
+    int total_capacity_ = kMaxTotalSlots;
+    int active_count_ = 0;
+    int parked_count_ = 0;
+
+    std::vector<SlotState> states_;
+    std::vector<int> slot_lane_;
+    std::vector<int> lane_owner_;
+};
+
+} // namespace zako_kv

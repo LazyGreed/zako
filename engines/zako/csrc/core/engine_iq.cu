@@ -58,6 +58,7 @@ static inline int zako_io_uring_enter(int fd, unsigned to_submit, unsigned min_c
 #include "model_format_iq.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_cold_moe.hpp"
+#include "../include/kv_page_pool.hpp"
 #include "lamq_rtr_common.hpp"
 #include "cpu_cold_lamq.hpp"
 #include "kernels_lamq_sm86.cuh"
@@ -500,19 +501,49 @@ struct Qwen4IQEngine {
         return use_lamq ? (size_t)h_lamq_entries[(size_t)l * NUM_EXPERTS + e].nbytes : layers[l].blob_bytes;
     }
 
-    // Wave 62 + Wave 115: Multi-user continuous batching slots + Dynamic Paged KV Pool
+    // Wave 62 + Wave 115 + Wave 118: Multi-user continuous batching slots + Shared Two-Tier Paged KV Pool
     static constexpr int KV_PAGE_TOKENS = 256;
+    static constexpr int kMaxPhysPages = 32768;
     int max_slots = 1;
+    int max_parked_slots = 0;
+    int total_slots = 1;
     int slot_max_seq = 262144;
     int cur_kv_base = 0;
     bool use_paged_kv = true;
     int kv_num_pages = 0;
     int cur_paged_slot = -1;
-    int* d_kv_page_table = nullptr; // [max_slots * kv_num_pages]
-    std::vector<int> h_kv_page_table;
-    std::vector<int> kv_free_pages;
-    std::vector<int> slot_kv_pages[16];
-    int slot_kv_reserved_pages[16]{};
+    int* h_kv_page_table_mapped = nullptr; // [total_slots * kv_num_pages] mapped pinned host ptr
+    int* d_kv_page_table = nullptr;        // device alias of h_kv_page_table_mapped
+    zako_kv::PagedKvPool kv_pool;
+    zako_kv::ParkedSlotScheduler slot_scheduler;
+    void**  h_k_page_ptrs[NUM_QSA_LAYERS]{};
+    void**  h_v_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  h_ks_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  h_vs_page_ptrs[NUM_QSA_LAYERS]{};
+    void**  d_k_page_ptrs[NUM_QSA_LAYERS]{};
+    void**  d_v_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  d_ks_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  d_vs_page_ptrs[NUM_QSA_LAYERS]{};
+    std::vector<void*> kv_host_slabs_owned;
+    std::vector<int> slot_kv_reserved_pages;
+
+    ~Qwen4IQEngine() {
+        for (void* p : kv_host_slabs_owned) {
+            if (p) cudaFreeHost(p);
+        }
+        kv_host_slabs_owned.clear();
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            if (h_k_page_ptrs[q])  { cudaFreeHost(h_k_page_ptrs[q]);  h_k_page_ptrs[q] = nullptr; }
+            if (h_v_page_ptrs[q])  { cudaFreeHost(h_v_page_ptrs[q]);  h_v_page_ptrs[q] = nullptr; }
+            if (h_ks_page_ptrs[q]) { cudaFreeHost(h_ks_page_ptrs[q]); h_ks_page_ptrs[q] = nullptr; }
+            if (h_vs_page_ptrs[q]) { cudaFreeHost(h_vs_page_ptrs[q]); h_vs_page_ptrs[q] = nullptr; }
+        }
+        if (h_kv_page_table_mapped) {
+            cudaFreeHost(h_kv_page_table_mapped);
+            h_kv_page_table_mapped = nullptr;
+            d_kv_page_table = nullptr;
+        }
+    }
     int64_t*       d_ple_prev_all = nullptr;
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
     float*         d_gdn_state_all[30]{};
@@ -2064,7 +2095,12 @@ struct Qwen4IQEngine {
     }
 
     void allocate_states_and_scratch(bool enable_wy) {
-        slot_max_seq = (max_slots > 1) ? ((max_seq / max_slots) & ~15) : max_seq;
+        max_slots = std::max(1, std::min(16, max_slots));
+        max_parked_slots = std::max(0, std::min(48, max_parked_slots));
+        total_slots = std::min(64, max_slots + max_parked_slots);
+        slot_scheduler.init(max_slots, max_parked_slots);
+        slot_kv_reserved_pages.assign((size_t)total_slots, 0);
+        slot_max_seq = (max_slots > 1 && !use_paged_kv) ? ((max_seq / max_slots) & ~15) : max_seq;
         kv_num_pages = max_seq / KV_PAGE_TOKENS;
         // Zero-extra-VRAM multi-slot policy: on unified-memory GPUs (e.g. GB10) or when
         // ZAKO_ZERO_EXTRA_VRAM=1 (override with ZAKO_ZERO_EXTRA_VRAM=0), keep per-slot
@@ -2085,10 +2121,6 @@ struct Qwen4IQEngine {
                 vram_alloc(d_ptr_out, bytes, tag);
             }
         };
-        if (max_slots > 1 && use_paged_kv && kv_num_pages > 0) {
-            alloc_slot_buf(&d_kv_page_table, (size_t)max_slots * kv_num_pages * sizeof(int), "d_kv_page_table");
-            init_kv_page_pool();
-        }
         alloc_slot_buf(&d_ple_prev_all, (size_t)max_slots * 2 * sizeof(int64_t), "d_ple_prev_all");
         alloc_slot_buf(&d_ple_conv_state_all, (size_t)max_slots * 9 * HC_DIM * sizeof(__nv_bfloat16), "d_ple_conv_state_all");
         d_ple_prev = d_ple_prev_all;
@@ -2145,6 +2177,10 @@ struct Qwen4IQEngine {
             vram_alloc(&d_idx_k_sc[q], (size_t)max_groups * sizeof(float), "d_idx_k_sc[q]");
             vram_alloc(&d_idx_tail[q], 3 * 128 * sizeof(__nv_bfloat16), "d_idx_tail[q]");
             vram_alloc(&d_idx_raw_save[q], (size_t)max_verify_T * 128 * sizeof(__nv_bfloat16), "d_idx_raw_save[q]");
+        }
+
+        if (total_slots > 1 && use_paged_kv && kv_num_pages > 0) {
+            init_kv_page_pool();
         }
 
         if (has_dflash) {
@@ -2388,30 +2424,208 @@ struct Qwen4IQEngine {
     }
 
     void bind_slot(int slot) {
-        d_ple_prev       = d_ple_prev_all + (size_t)slot * 2;
-        d_ple_conv_state = d_ple_conv_state_all + (size_t)slot * 9 * HC_DIM;
+        int lane = (slot >= 0 && slot < max_slots) ? slot : slot_scheduler.compute_lane(slot);
+        if (lane < 0 || lane >= max_slots) lane = (slot >= 0) ? (slot % max_slots) : 0;
+        d_ple_prev       = d_ple_prev_all + (size_t)lane * 2;
+        d_ple_conv_state = d_ple_conv_state_all + (size_t)lane * 9 * HC_DIM;
         for (int i = 0; i < 30; ++i) {
-            d_gdn_state[i]      = d_gdn_state_all[i] + (size_t)slot * (32ULL * 128ULL * 128ULL);
-            d_gdn_conv_state[i] = d_gdn_conv_state_all[i] + (size_t)slot * (3ULL * GDN_QKV_DIM);
+            d_gdn_state[i]      = d_gdn_state_all[i] + (size_t)lane * (32ULL * 128ULL * 128ULL);
+            d_gdn_conv_state[i] = d_gdn_conv_state_all[i] + (size_t)lane * (3ULL * GDN_QKV_DIM);
         }
-        cur_kv_base = slot * slot_max_seq;
+        cur_kv_base = lane * slot_max_seq;
+    }
+
+    size_t kv_data_bytes_per_page() const {
+        if (kv_mode == 0) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(__nv_bfloat16);
+        if (kv_mode == 1) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(int8_t);
+        return (size_t)KV_PAGE_TOKENS * 2 * 128 * sizeof(uint8_t);
+    }
+
+    size_t kv_scale_bytes_per_page() const {
+        return (kv_mode == 0) ? 0ULL : ((size_t)KV_PAGE_TOKENS * 2 * 8 * sizeof(half));
+    }
+
+    size_t kv_bytes_per_page_all_layers() const {
+        return (size_t)NUM_QSA_LAYERS * 2ULL * (kv_data_bytes_per_page() + kv_scale_bytes_per_page());
+    }
+
+    void sync_slot_kv_page_table(int slot) {
+        if (!h_kv_page_table_mapped || slot < 0 || slot >= total_slots) return;
+        const int32_t* row = kv_pool.slot_page_table_row(slot);
+        if (!row) return;
+        std::memcpy(h_kv_page_table_mapped + (size_t)slot * kv_num_pages,
+                    row, (size_t)kv_num_pages * sizeof(int32_t));
+    }
+
+    void copy_kv_phys_page(int32_t dst_phys, int32_t src_phys) {
+        if (dst_phys < 0 || src_phys < 0 || dst_phys >= kMaxPhysPages || src_phys >= kMaxPhysPages) return;
+        const size_t data_b = kv_data_bytes_per_page();
+        const size_t scale_b = kv_scale_bytes_per_page();
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            CUDA_CHECK(cudaMemcpyAsync(h_k_page_ptrs[q][dst_phys], h_k_page_ptrs[q][src_phys], data_b, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_v_page_ptrs[q][dst_phys], h_v_page_ptrs[q][src_phys], data_b, cudaMemcpyDefault, stream));
+            if (scale_b > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(h_ks_page_ptrs[q][dst_phys], h_ks_page_ptrs[q][src_phys], scale_b, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_vs_page_ptrs[q][dst_phys], h_vs_page_ptrs[q][src_phys], scale_b, cudaMemcpyDefault, stream));
+            }
+        }
+    }
+
+    bool prepare_slot_kv_write_page(int slot, int logical_pg) {
+        if (!d_kv_page_table || slot < 0 || slot >= total_slots || logical_pg < 0 || logical_pg >= kv_num_pages) return true;
+        const int32_t* row = kv_pool.slot_page_table_row(slot);
+        if (!row) return false;
+        const int32_t phys = row[logical_pg];
+        if (phys < 0) return false;
+        if (kv_pool.page_refcount(phys) <= 1U) return true;
+        const int32_t writable = kv_pool.prepare_write_page(
+            slot, logical_pg,
+            [this](int32_t dst_phys, int32_t src_phys) { copy_kv_phys_page(dst_phys, src_phys); });
+        if (writable < 0) return false;
+        sync_slot_kv_page_table(slot);
+        return true;
     }
 
     void init_kv_page_pool() {
-        h_kv_page_table.assign((size_t)max_slots * kv_num_pages, -1);
-        kv_free_pages.clear();
-        kv_free_pages.reserve(kv_num_pages);
-        // Push in descending order so pop_back() hands out lowest physical pages first (contiguous for solo user!)
-        for (int p = kv_num_pages - 1; p >= 0; --p) kv_free_pages.push_back(p);
-        for (int s = 0; s < 16; ++s) { slot_kv_pages[s].clear(); slot_kv_reserved_pages[s] = 0; }
-        if (d_kv_page_table) {
-            CUDA_CHECK(cudaMemcpy(d_kv_page_table, h_kv_page_table.data(),
-                                  h_kv_page_table.size() * sizeof(int), cudaMemcpyHostToDevice));
+        const size_t pt_bytes = (size_t)total_slots * kv_num_pages * sizeof(int);
+        if (!h_kv_page_table_mapped) {
+            CUDA_CHECK(cudaHostAlloc(&h_kv_page_table_mapped, pt_bytes, cudaHostAllocMapped));
+            CUDA_CHECK(cudaHostGetDevicePointer(&d_kv_page_table, h_kv_page_table_mapped, 0));
         }
+        const size_t data_b = kv_data_bytes_per_page();
+        const size_t scale_b = kv_scale_bytes_per_page();
+        const int vram_pages = std::min(kv_num_pages, kMaxPhysPages);
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            if (!h_k_page_ptrs[q]) {
+                CUDA_CHECK(cudaHostAlloc(&h_k_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(void*), cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(&d_k_page_ptrs[q], h_k_page_ptrs[q], 0));
+                std::memset(h_k_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(void*));
+            }
+            if (!h_v_page_ptrs[q]) {
+                CUDA_CHECK(cudaHostAlloc(&h_v_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(void*), cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(&d_v_page_ptrs[q], h_v_page_ptrs[q], 0));
+                std::memset(h_v_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(void*));
+            }
+            if (scale_b > 0) {
+                if (!h_ks_page_ptrs[q]) {
+                    CUDA_CHECK(cudaHostAlloc(&h_ks_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
+                    CUDA_CHECK(cudaHostGetDevicePointer(&d_ks_page_ptrs[q], h_ks_page_ptrs[q], 0));
+                    std::memset(h_ks_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
+                }
+                if (!h_vs_page_ptrs[q]) {
+                    CUDA_CHECK(cudaHostAlloc(&h_vs_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
+                    CUDA_CHECK(cudaHostGetDevicePointer(&d_vs_page_ptrs[q], h_vs_page_ptrs[q], 0));
+                    std::memset(h_vs_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
+                }
+            }
+            uint8_t* k_base = static_cast<uint8_t*>(d_k_cache[q]);
+            uint8_t* v_base = static_cast<uint8_t*>(d_v_cache[q]);
+            uint8_t* ks_base = (scale_b > 0) ? reinterpret_cast<uint8_t*>(d_k_scales[q]) : nullptr;
+            uint8_t* vs_base = (scale_b > 0) ? reinterpret_cast<uint8_t*>(d_v_scales[q]) : nullptr;
+            for (int p = 0; p < vram_pages; ++p) {
+                h_k_page_ptrs[q][p] = k_base + (size_t)p * data_b;
+                h_v_page_ptrs[q][p] = v_base + (size_t)p * data_b;
+                if (scale_b > 0) {
+                    h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(ks_base + (size_t)p * scale_b);
+                    h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(vs_base + (size_t)p * scale_b);
+                }
+            }
+        }
+
+        auto on_alloc_host_slab = [this](int32_t first_phys, int32_t num_pages) -> bool {
+            if (first_phys < 0 || num_pages <= 0 || first_phys + num_pages > kMaxPhysPages) {
+                return false;
+            }
+            const size_t db = kv_data_bytes_per_page();
+            const size_t sb = kv_scale_bytes_per_page();
+            const size_t slab_data_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * db;
+            const size_t slab_scale_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * sb;
+
+            void* h_data = nullptr;
+            void* d_data = nullptr;
+            if (cudaHostAlloc(&h_data, slab_data_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                return false;
+            }
+            if (cudaHostGetDevicePointer(&d_data, h_data, 0) != cudaSuccess) {
+                cudaFreeHost(h_data);
+                return false;
+            }
+
+            void* h_scales = nullptr;
+            void* d_scales = nullptr;
+            if (slab_scale_bytes > 0) {
+                if (cudaHostAlloc(&h_scales, slab_scale_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                    cudaFreeHost(h_data);
+                    return false;
+                }
+                if (cudaHostGetDevicePointer(&d_scales, h_scales, 0) != cudaSuccess) {
+                    cudaFreeHost(h_scales);
+                    cudaFreeHost(h_data);
+                    return false;
+                }
+            }
+
+            kv_host_slabs_owned.push_back(h_data);
+            if (h_scales) kv_host_slabs_owned.push_back(h_scales);
+
+            uint8_t* d_data_u8 = static_cast<uint8_t*>(d_data);
+            uint8_t* d_scales_u8 = static_cast<uint8_t*>(d_scales);
+            const size_t layer_data_stride = (size_t)num_pages * db;
+            const size_t layer_scale_stride = (size_t)num_pages * sb;
+
+            for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+                uint8_t* dk_base = d_data_u8 + (size_t)(2 * q) * layer_data_stride;
+                uint8_t* dv_base = d_data_u8 + (size_t)(2 * q + 1) * layer_data_stride;
+                uint8_t* dks_base = d_scales_u8 ? (d_scales_u8 + (size_t)(2 * q) * layer_scale_stride) : nullptr;
+                uint8_t* dvs_base = d_scales_u8 ? (d_scales_u8 + (size_t)(2 * q + 1) * layer_scale_stride) : nullptr;
+                for (int32_t i = 0; i < num_pages; ++i) {
+                    const int32_t p = first_phys + i;
+                    h_k_page_ptrs[q][p] = dk_base + (size_t)i * db;
+                    h_v_page_ptrs[q][p] = dv_base + (size_t)i * db;
+                    if (sb > 0) {
+                        h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(dks_base + (size_t)i * sb);
+                        h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(dvs_base + (size_t)i * sb);
+                    }
+                }
+            }
+            return true;
+        };
+
+        kv_pool.mem_guard().refresh_from_env();
+        kv_pool.init(
+            KV_PAGE_TOKENS,
+            total_slots,
+            kv_num_pages,
+            vram_pages,
+            16,
+            kv_bytes_per_page_all_layers(),
+            std::move(on_alloc_host_slab));
+        slot_kv_reserved_pages.assign((size_t)total_slots, 0);
+        std::memcpy(h_kv_page_table_mapped, kv_pool.page_table_data(), pt_bytes);
+
+        const size_t host_cap_mib = kv_pool.mem_guard().cap_bytes() / zako_kv::MemAvailableGuard::kMiB;
+        printf("[zako-kv] paged_kv=1 slot_max_seq=%d vram_pages=%d host_kv_cap_mib=%zu parked_slots=%d\n",
+               slot_max_seq, kv_pool.vram_pages(), host_cap_mib, max_parked_slots);
+    }
+
+    int kv_expandable_pages() const {
+        if (!d_kv_page_table) return 0;
+        const int avail_cap = std::max(0, kMaxPhysPages - (int)kv_pool.total_pages());
+        return std::min(avail_cap, (int)kv_pool.max_expandable_pages());
+    }
+
+    int kv_total_capacity_pages() const {
+        if (!d_kv_page_table) return kv_num_pages;
+        return (int)kv_pool.total_pages() + kv_expandable_pages();
+    }
+
+    int kv_total_free_and_expandable_pages() const {
+        if (!d_kv_page_table) return 0;
+        return (int)kv_pool.total_free_count() + kv_expandable_pages();
     }
 
     int kv_free_tokens() const {
-        return (int)kv_free_pages.size() * KV_PAGE_TOKENS;
+        return kv_total_free_and_expandable_pages() * KV_PAGE_TOKENS;
     }
 
     int kv_pages_needed_for(int tokens) const {
@@ -2420,50 +2634,26 @@ struct Qwen4IQEngine {
 
     int kv_total_reserved_pages() const {
         int tot = 0;
-        for (int s = 0; s < max_slots; ++s) tot += slot_kv_reserved_pages[s];
+        for (int s = 0; s < (int)slot_kv_reserved_pages.size(); ++s) tot += slot_kv_reserved_pages[s];
         return tot;
     }
 
     int kv_unreserved_pages() const {
-        return std::max(0, kv_num_pages - kv_total_reserved_pages());
+        return std::max(0, kv_total_capacity_pages() - kv_total_reserved_pages());
     }
 
     bool ensure_slot_kv_pages(int slot, int needed_tokens) {
-        if (!d_kv_page_table || slot < 0 || slot >= max_slots) return true;
-        int need = kv_pages_needed_for(needed_tokens);
-        if (need > kv_num_pages) return false;
-        auto& owned = slot_kv_pages[slot];
-        int old_n = (int)owned.size();
-        if (old_n >= need) return true;
-        int add = need - old_n;
-        if ((int)kv_free_pages.size() < add) return false;
-        for (int k = 0; k < add; ++k) {
-            int p = kv_free_pages.back();
-            kv_free_pages.pop_back();
-            int logical_pg = (int)owned.size();
-            owned.push_back(p);
-            h_kv_page_table[(size_t)slot * kv_num_pages + logical_pg] = p;
-        }
-        CUDA_CHECK(cudaMemcpyAsync(
-            d_kv_page_table + (size_t)slot * kv_num_pages + old_n,
-            h_kv_page_table.data() + (size_t)slot * kv_num_pages + old_n,
-            (size_t)add * sizeof(int), cudaMemcpyHostToDevice, stream));
+        if (!d_kv_page_table || slot < 0 || slot >= total_slots) return true;
+        if (!kv_pool.ensure_slot_pages(slot, needed_tokens)) return false;
+        sync_slot_kv_page_table(slot);
         return true;
     }
 
     void release_slot_kv_pages(int slot) {
-        if (!d_kv_page_table || slot < 0 || slot >= max_slots) return;
-        slot_kv_reserved_pages[slot] = 0;
-        auto& owned = slot_kv_pages[slot];
-        if (owned.empty()) return;
-        // Return pages in reverse so lowest page indices stay near the top of kv_free_pages
-        for (int i = (int)owned.size() - 1; i >= 0; --i) {
-            kv_free_pages.push_back(owned[i]);
-            h_kv_page_table[(size_t)slot * kv_num_pages + i] = -1;
-        }
-        owned.clear();
-        // Keep lowest free page at back() so solo/new users get contiguous low pages
-        std::sort(kv_free_pages.begin(), kv_free_pages.end(), std::greater<int>());
+        if (!d_kv_page_table || slot < 0 || slot >= total_slots) return;
+        if (slot < (int)slot_kv_reserved_pages.size()) slot_kv_reserved_pages[slot] = 0;
+        kv_pool.release_slot(slot);
+        sync_slot_kv_page_table(slot);
     }
 
     void reset_slot(int slot) {
@@ -2543,6 +2733,26 @@ struct Qwen4IQEngine {
         int64_t first_tok = 0;
         CUDA_CHECK(cudaMemcpyAsync(&first_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (d_kv_page_table != nullptr && n >= KV_PAGE_TOKENS) {
+            const int full_pages = n / KV_PAGE_TOKENS;
+            uint64_t prev_hash = 0ULL;
+            int32_t page_toks[KV_PAGE_TOKENS];
+            bool pt_dirty = false;
+            for (int pg = 0; pg < full_pages; ++pg) {
+                const int base = pg * KV_PAGE_TOKENS;
+                for (int j = 0; j < KV_PAGE_TOKENS; ++j) {
+                    page_toks[j] = static_cast<int32_t>(prompt_ids[base + j]);
+                }
+                const uint64_t h = zako_kv::hash_prefix_page(prev_hash, page_toks, KV_PAGE_TOKENS);
+                if (kv_pool.attach_prefix_page(slot, pg, h)) {
+                    pt_dirty = true;
+                } else {
+                    kv_pool.register_prefix_page(slot, pg, h);
+                }
+                prev_hash = h;
+            }
+            if (pt_dirty) sync_slot_kv_page_table(slot);
+        }
         auto t1 = std::chrono::high_resolution_clock::now();
         pf_sec = std::chrono::duration<double>(t1 - t0).count();
         out_pos = pos;
@@ -2557,7 +2767,8 @@ struct Qwen4IQEngine {
         for (int b = 0; b < B; ++b) {
             h_kv_base[b] = h_slots[b] * slot_max_seq;
             if (d_kv_page_table != nullptr) {
-                if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1)) {
+                if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1) ||
+                    !prepare_slot_kv_write_page(h_slots[b], h_pos[b] / KV_PAGE_TOKENS)) {
                     fprintf(stderr, "[FATAL] Paged KV pool exhausted in forward_batch_decode(slot=%d, pos=%d)\n",
                             h_slots[b], h_pos[b]);
                     exit(1);
@@ -3662,6 +3873,10 @@ struct Qwen4IQEngine {
                     kv_pt_slots = nullptr;
                 }
             }
+            void* const* k_ptrs_arg  = (d_kv_page_table != nullptr) ? d_k_page_ptrs[qi]  : nullptr;
+            void* const* v_ptrs_arg  = (d_kv_page_table != nullptr) ? d_v_page_ptrs[qi]  : nullptr;
+            half* const* ks_ptrs_arg = (d_kv_page_table != nullptr) ? d_ks_page_ptrs[qi] : nullptr;
+            half* const* vs_ptrs_arg = (d_kv_page_table != nullptr) ? d_vs_page_ptrs[qi] : nullptr;
             k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
                 d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
                 lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
@@ -3673,7 +3888,8 @@ struct Qwen4IQEngine {
                 is_multi_slot ? d_batch_pos : nullptr,
                 is_multi_slot ? d_batch_kv_base : nullptr,
                 is_multi_slot ? 0 : cur_kv_base,
-                kv_pt_arg, kv_pt_stride, kv_pt_slots);
+                kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
             if (!is_verify && !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr) {
                 k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
                     d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
@@ -3718,7 +3934,7 @@ struct Qwen4IQEngine {
             if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); tqsa_mid = now_sec(); prof_qsa_idx_ms += (tqsa_mid - pt0) * 1e3; }
 
             static const bool qsa_verify_f16tc = (std::getenv("QWEN4_QSA_VERIFY_F16TC") && atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
-            bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot && (cur_kv_base == 0 || kv_pt_arg != nullptr));
+            bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot && (cur_kv_base == 0 || (kv_pt_arg != nullptr && kv_pool.host_pages() == 0)));
             int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4)) : ((is_verify || B == 1) ? 16 : 1);
             bool can_stage_kv = (use_kv_stage && kv_in_uva && kv_mode == 2 && d_kv_stage_k != nullptr &&
                                  !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
@@ -3738,7 +3954,9 @@ struct Qwen4IQEngine {
                         k_qsa_splitkv_gqa8_iq<2><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
                             d_q_rot, d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, nullptr,
                             d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits,
-                            nullptr, nullptr, 0, nullptr, 0, nullptr);
+                            nullptr, nullptr, 0, nullptr, 0, nullptr,
+                            nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr);
                     }
                 } else {
                     int qt = (B <= kv_stage_max_qt) ? B : kv_stage_max_qt;
@@ -3777,7 +3995,8 @@ struct Qwen4IQEngine {
                                 d_part_l + (size_t)q0 * 16 * n_splits,
                                 tile_pos_ptr, pos_imm + q0, n_splits,
                                 nullptr, nullptr, 0, nullptr, 0, nullptr,
-                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi]);
+                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                                nullptr, nullptr, nullptr, nullptr);
                         }
                         k_qsa_union_clear_iq<<<1, 256, 0, stream>>>(
                             d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u);
@@ -3811,7 +4030,9 @@ struct Qwen4IQEngine {
                         is_multi_slot ? d_batch_pos : nullptr,
                         is_multi_slot ? d_batch_kv_base : nullptr,
                         is_multi_slot ? 0 : cur_kv_base,
-                        kv_pt_arg, kv_pt_stride, kv_pt_slots);
+                        kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                        nullptr, nullptr, nullptr, nullptr,
+                        k_ptrs_arg, v_ptrs_arg, nullptr, nullptr);
                 } else if (kv_mode == 1) {
                     k_qsa_splitkv_gqa8_iq<1><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -3819,7 +4040,9 @@ struct Qwen4IQEngine {
                         is_multi_slot ? d_batch_pos : nullptr,
                         is_multi_slot ? d_batch_kv_base : nullptr,
                         is_multi_slot ? 0 : cur_kv_base,
-                        kv_pt_arg, kv_pt_stride, kv_pt_slots);
+                        kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                        nullptr, nullptr, nullptr, nullptr,
+                        k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
                 } else {
                     k_qsa_splitkv_gqa8_iq<2><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -3827,7 +4050,9 @@ struct Qwen4IQEngine {
                         is_multi_slot ? d_batch_pos : nullptr,
                         is_multi_slot ? d_batch_kv_base : nullptr,
                         is_multi_slot ? 0 : cur_kv_base,
-                        kv_pt_arg, kv_pt_stride, kv_pt_slots);
+                        kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                        nullptr, nullptr, nullptr, nullptr,
+                        k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
                 }
             }
             k_qsa_splitkv_stage2_gate_q8<<<dim3(B, 16), 256, 0, stream>>>(
@@ -7454,6 +7679,10 @@ int main(int argc, char** argv) {
     bool serve_stdin = false;
     bool serve_batch = false;
     int max_slots = 1;
+    int max_parked_slots = 0;
+    if (const char* env_ps = std::getenv("ZAKO_MAX_PARKED_SLOTS"); env_ps && env_ps[0] != '\0') {
+        max_parked_slots = std::max(0, std::min(48, atoi(env_ps)));
+    }
     int bench_batch = 0;
     std::string residency_policy_arg = "";
     bool residency_policy_explicit = false;
@@ -7482,6 +7711,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--serve-batch")     serve_batch  = true;
         else if (a == "--max-slots")       max_slots    = std::max(1, std::min(16, std::stoi(next())));
+        else if (a == "--max-parked-slots") max_parked_slots = std::max(0, std::min(48, std::stoi(next())));
         else if (a == "--bench-batch")     bench_batch  = std::max(1, std::min(16, std::stoi(next())));
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
@@ -7524,7 +7754,9 @@ int main(int argc, char** argv) {
     Qwen4IQEngine eng;
     if (bench_batch > max_slots) max_slots = bench_batch;
     if (serve_batch && max_slots < 2) max_slots = 10;
-    eng.max_slots = max_slots;
+    eng.max_slots = std::max(1, std::min(16, max_slots));
+    eng.max_parked_slots = std::max(0, std::min(48, max_parked_slots));
+    eng.total_slots = std::min(64, eng.max_slots + eng.max_parked_slots);
     eng.df_vocab_limit = df_vocab;
     eng.disable_wy = no_wy;
     // Auto-discover sibling LAMQ 5.3-bit expert bundle when not explicitly disabled (ZAKO_NO_LAMQ=1)
@@ -7726,10 +7958,9 @@ int main(int argc, char** argv) {
         printf("READY %d %d\n", eng.max_slots, max_ctx_limit);
         fflush(stdout);
 
-        std::vector<bool> slot_busy(eng.max_slots, false);
         std::vector<Req> active;
         while (true) {
-            // 1. Admit pending requests into free slots (KV-page-aware dynamic admission!)
+            // 1. Admit pending requests into free slots (KV-page-aware dynamic admission with host overflow & MemAvailable backpressure!)
             while ((int)active.size() < eng.max_slots) {
                 Req next_r;
                 bool kv_wait = false;
@@ -7742,11 +7973,12 @@ int main(int argc, char** argv) {
                         int peak_toks = std::min(max_ctx_limit, (int)cand.prompt.size() + cand.max_new + 1);
                         int res_pg = eng.kv_pages_needed_for(peak_toks);
                         int prompt_pg = eng.kv_pages_needed_for((int)cand.prompt.size() + 2);
-                        if (res_pg > eng.kv_num_pages) {
+                        int total_cap_pg = eng.kv_total_capacity_pages();
+                        if (res_pg > eng.kv_num_pages || (active.empty() && res_pg > total_cap_pg)) {
                             next_r = std::move(pending.front());
                             pending.pop_front();
                             kv_impossible = true;
-                        } else if (eng.kv_unreserved_pages() < res_pg || (int)eng.kv_free_pages.size() < prompt_pg) {
+                        } else if (eng.kv_unreserved_pages() < res_pg || eng.kv_total_free_and_expandable_pages() < prompt_pg) {
                             kv_wait = true;
                         }
                     }
@@ -7761,15 +7993,15 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (kv_wait) break;
-                int free_sl = -1;
-                for (int s = 0; s < eng.max_slots; ++s) if (!slot_busy[s]) { free_sl = s; break; }
+                int free_sl = eng.slot_scheduler.acquire_active();
                 if (free_sl < 0) break;
-                slot_busy[free_sl] = true;
                 next_r.slot = free_sl;
                 next_r.cur_tok = eng.prefill_slot(free_sl, next_r.prompt, next_r.pos, next_r.pf_s);
                 if (eng.d_kv_page_table != nullptr) {
                     int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + next_r.max_new + 1);
-                    eng.slot_kv_reserved_pages[free_sl] = eng.kv_pages_needed_for(peak_toks);
+                    if (free_sl < (int)eng.slot_kv_reserved_pages.size()) {
+                        eng.slot_kv_reserved_pages[free_sl] = eng.kv_pages_needed_for(peak_toks);
+                    }
                 }
                 next_r.gen_cnt = 1;
                 next_r.t_dec0 = std::chrono::high_resolution_clock::now();
@@ -7780,7 +8012,7 @@ int main(int argc, char** argv) {
                     double pf_tps = (double)next_r.prompt.size() / std::max(1e-9, next_r.pf_s);
                     printf("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
                     eng.release_slot_kv_pages(free_sl);
-                    slot_busy[free_sl] = false;
+                    eng.slot_scheduler.release_slot(free_sl);
                 } else {
                     active.push_back(std::move(next_r));
                 }
@@ -7806,7 +8038,7 @@ int main(int argc, char** argv) {
                         double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
                         printf("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
                         eng.release_slot_kv_pages(r.slot);
-                        slot_busy[r.slot] = false;
+                        eng.slot_scheduler.release_slot(r.slot);
                         freed_any = true;
                     } else {
                         runnable.push_back(std::move(r));
@@ -7845,7 +8077,7 @@ int main(int argc, char** argv) {
                     double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
                     printf("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
                     eng.release_slot_kv_pages(r.slot);
-                    slot_busy[r.slot] = false;
+                    eng.slot_scheduler.release_slot(r.slot);
                 } else {
                     still_active.push_back(std::move(r));
                 }

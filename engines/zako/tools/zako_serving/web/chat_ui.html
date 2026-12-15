@@ -51,8 +51,12 @@
               <label for="max-output">Maximum output tokens</label>
               <input id="max-output" type="number" min="1" max="32768" step="1" placeholder="Server default">
               <p class="note">Leave blank to use the model's default. The server limits output to remaining context.</p>
+              <label for="api-key">API Key</label>
+              <input id="api-key" type="password" placeholder="zako_... (optional)" autocomplete="off" spellcheck="false">
+              <p class="note">Stored in this browser and sent as a Bearer token on API requests.</p>
             </div>
           </details>
+          <a href="/admin" class="nav-link" title="Admin Dashboard">Admin</a>
         </div>
       </header>
       <div class="thread" id="thread" tabindex="0" aria-label="Conversation">
