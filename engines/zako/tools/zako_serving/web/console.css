@@ -225,3 +225,13 @@ input:focus,select:focus,textarea:focus { border-color:var(--cobalt); outline-co
   .topbar-title { white-space:nowrap; }
   .topbar .status-pill { white-space:nowrap; }
 }
+
+/* Physical host reports, not one card per logical service. */
+.sysres-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr)); }
+.sysres-card-head { align-items:flex-start; flex-wrap:wrap; }
+.sysres-card-head > div:first-child { flex:1 1 140px; min-width:0; }
+.sysres-machine-name { overflow-wrap:anywhere; }
+.sysres-head-badges { flex-wrap:wrap; justify-content:flex-start; }
+.sysres-card .badge { white-space:normal; }
+.sysres-machine-meta { overflow-wrap:anywhere; }
+.worker-registration .cluster-node-bar { margin:0; padding:18px; border:0; background:transparent; }

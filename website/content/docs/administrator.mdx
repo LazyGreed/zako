@@ -62,6 +62,9 @@ Global defaults plus user-specific overrides determine effective context, genera
 
 ## Live worker state
 
+The overview and Workers page distinguish logical inference workers from reported physical hosts. A gateway and workers on the same host share one resource card; individual worker health, routing, capacity and controls remain separate in the worker registry. Reports are correlated by matching hostname, boot time (within two seconds), CPU cores, total memory and GPU inventory; a common hostname alone is insufficient. The newest matching sample is displayed, with each service's status and sample age. Missing or conflicting reports remain separate; this is conservative telemetry correlation, not a hardware identity guarantee. Never sum per-service resource readings as if they were independent machines.
+
+
 Infrastructure displays registered URL, tier, model discovery, context, capacity, health, active/queued work, sampled system resources, throughput, TTFT and prefix-cache metrics where available. Telemetry is sampled and may be missing or stale; unified-memory systems can report N/A instead of dedicated VRAM. Runtime counters are not historical time series.
 
 A model can be installed on disk, catalogued, discovered, unloaded, loaded, pinned, held, saturated or eligible. These are different states. Health HTTP 200 alone does not guarantee that any specific model can be routed. An unloaded lazy model may be healthy and cold-start on first request.

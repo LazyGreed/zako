@@ -244,22 +244,32 @@
               <div id="kpi-total-tokens-sub" class="kpi-sub">0 in · 0 out</div>
             </article>
           </div>
-          <!-- Realtime System Resources Grid -->
-          <div class="sub-block">
-            <div class="sub-head">
-              <div>
-                <span class="index-label">TELEMETRY</span>
-                <h3 class="sub-title">Live resources</h3>
-              </div>
-              <a href="#cluster" class="text-link" data-jump-view="cluster">View infrastructure →</a>
-            </div>
-            <div id="overview-sysres-grid" class="sysres-grid" aria-live="polite">
-              <div class="sysres-empty">Loading live system telemetry…</div>
-            </div>
-          </div>
-
           <!-- Active Models & Nodes Quick Status -->
           <div class="overview-split">
+            <div class="sub-block">
+              <div class="sub-head">
+                <div>
+                  <span class="index-label">CLUSTER</span>
+                  <h3 class="sub-title">Workers</h3>
+                </div>
+                <a href="#cluster" class="text-link" data-jump-view="cluster">View workers →</a>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Node</th>
+                      <th>Tier</th>
+                      <th>Active</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overview-nodes-tbody">
+                    <tr><td colspan="4" class="empty-cell">No worker nodes registered.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
             <div class="sub-block">
               <div class="sub-head">
                 <div>
@@ -285,29 +295,19 @@
               </div>
             </div>
 
-            <div class="sub-block">
-              <div class="sub-head">
-                <div>
-                  <span class="index-label">CLUSTER</span>
-                  <h3 class="sub-title">Workers</h3>
-                </div>
-                <a href="#cluster" class="text-link" data-jump-view="cluster">View workers →</a>
+          </div>
+
+          <!-- Realtime System Resources Grid -->
+          <div class="sub-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">TELEMETRY</span>
+                <h3 class="sub-title">Host resources</h3>
               </div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Node</th>
-                      <th>Tier</th>
-                      <th>Active</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody id="overview-nodes-tbody">
-                    <tr><td colspan="4" class="empty-cell">No worker nodes registered.</td></tr>
-                  </tbody>
-                </table>
-              </div>
+              <span id="overview-host-count" class="mono-meta">Awaiting telemetry</span>
+            </div>
+            <div id="overview-sysres-grid" class="sysres-grid" aria-live="polite">
+              <div class="sysres-empty">Loading live system telemetry…</div>
             </div>
           </div>
 
@@ -358,22 +358,44 @@
           <div class="sub-block">
             <div class="sub-head">
               <div>
-                <span class="index-label">LIVE TELEMETRY</span>
-                <h3 class="sub-title">Host &amp; Worker System Resources</h3>
+                <span class="index-label">TOPOLOGY</span>
+                <h3 class="sub-title">Registered Workers</h3>
               </div>
+            </div>
+            <div class="table-wrap">
+              <table id="cluster-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th>Node</th>
+                    <th>Tier</th>
+                    <th>Status</th>
+                    <th>Active / Max</th>
+                    <th>Max Context</th>
+                    <th>Models</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="cluster-tbody">
+                  <tr><td colspan="7" class="empty-cell">No worker nodes registered.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="sub-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">LIVE TELEMETRY</span>
+                <h3 class="sub-title">Host resources</h3>
+              </div>
+              <span id="cluster-host-count" class="mono-meta">Awaiting telemetry</span>
             </div>
             <div id="cluster-sysres-grid" class="sysres-grid" aria-live="polite">
               <div class="sysres-empty">Loading live system telemetry…</div>
             </div>
           </div>
 
-          <div class="sub-block">
-            <div class="sub-head">
-              <div>
-                <span class="index-label">REGISTER WORKER</span>
-                <h3 class="sub-title">Add Cluster Node</h3>
-              </div>
-            </div>
+          <details class="editor-disclosure worker-registration">
+            <summary><span><strong>Register a worker</strong><small>Add a logical inference endpoint to the gateway.</small></span><span class="disclosure-indicator" aria-hidden="true"></span></summary>
             <form id="add-node-form" class="inline-bar cluster-node-bar">
               <div class="field">
                 <label for="node-name-input">Node name</label>
@@ -403,34 +425,8 @@
                 <button id="add-node-btn" class="btn-primary btn-sm" type="submit">Add Node</button>
               </div>
             </form>
-          </div>
+          </details>
 
-          <div class="sub-block">
-            <div class="sub-head">
-              <div>
-                <span class="index-label">TOPOLOGY</span>
-                <h3 class="sub-title">Registered Workers</h3>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table id="cluster-table" class="data-table">
-                <thead>
-                  <tr>
-                    <th>Node</th>
-                    <th>Tier</th>
-                    <th>Status</th>
-                    <th>Active / Max</th>
-                    <th>Max Context</th>
-                    <th>Models</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="cluster-tbody">
-                  <tr><td colspan="7" class="empty-cell">No worker nodes registered.</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
         </section>
 
         <!-- 02 / MODELS -->

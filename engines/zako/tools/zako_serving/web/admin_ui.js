@@ -789,6 +789,42 @@
     return card;
   }
 
+  // Correlate reports conservatively: hostname alone is not a machine identity.
+  function hostReportsMatch(a, b) {
+    if (!a || !b || !a.hostname || a.hostname !== b.hostname) return false;
+    if (a.host_instance_id && b.host_instance_id) return a.host_instance_id === b.host_instance_id;
+    const fields = [a.timestamp, a.uptime_s, b.timestamp, b.uptime_s,
+      a.cpu?.cores, b.cpu?.cores, a.memory?.total_gib, b.memory?.total_gib];
+    if (!fields.every(v => typeof v === "number" && Number.isFinite(v))) return false;
+    if (Math.abs((a.timestamp - a.uptime_s) - (b.timestamp - b.uptime_s)) > 2) return false;
+    if (a.cpu.cores !== b.cpu.cores || a.memory.total_gib !== b.memory.total_gib) return false;
+    if (!Array.isArray(a.gpus) || !Array.isArray(b.gpus)) return false;
+    const fingerprint = sr => JSON.stringify(sr.gpus.map(g =>
+      [g.index, g.name, Boolean(g.unified_memory), g.memory_total_mib ?? null]));
+    return fingerprint(a) === fingerprint(b);
+  }
+
+  function groupTelemetryHosts(data) {
+    const groups = [];
+    const add = (service, report) => {
+      const group = report ? groups.find(g => g.reports.length &&
+        g.reports.every(r => hostReportsMatch(r, report))) : null;
+      if (group) {
+        group.services.push(service);
+        group.reports.push(report);
+        if ((report.timestamp ?? 0) > (group.sample.timestamp ?? 0)) group.sample = report;
+      } else {
+        groups.push({services: [service], reports: report ? [report] : [], sample: report || null});
+      }
+    };
+    if (data.host) add({name: "Gateway", status: "online", gateway: true}, data.host);
+    for (const n of (Array.isArray(data.nodes) ? data.nodes : [])) {
+      add({name: n.name || "Worker", status: String(n.status || "unknown").toLowerCase(),
+        tier: n.tier, gateway: false}, n.system_resources);
+    }
+    return groups;
+  }
+
   function renderSystemResources() {
     const grids = [
       document.getElementById("overview-sysres-grid"),
@@ -797,83 +833,48 @@
 
     const clockText = state.sysResUpdatedAt
       ? "Updated " + state.sysResUpdatedAt.toLocaleTimeString([], { hour12: false })
-      : state.sysResError
-        ? "Telemetry offline"
-        : "Telemetry —";
+      : state.sysResError ? "Telemetry offline" : "Telemetry —";
     ["overview-sysres-clock", "cluster-sysres-clock"].forEach((id) => {
       const node = document.getElementById(id);
       if (node) node.textContent = clockText;
     });
 
-    grids.forEach((grid) => {
+    const groups = state.sysRes ? groupTelemetryHosts(state.sysRes) : [];
+    const countText = state.sysRes ? groups.filter(g => g.sample).length +
+      " reported hosts" + (groups.some(g => !g.sample) ?
+        " · " + groups.filter(g => !g.sample).length + " worker reports missing" : "") : "Awaiting telemetry";
+    ["overview-host-count", "cluster-host-count"].forEach(id => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = countText;
+    });
+    grids.forEach(grid => {
       clearNode(grid);
-      if (!state.sysRes) {
-        grid.appendChild(
-          el("div", {
-            className: "sysres-empty",
-            textContent: state.sysResError
-              ? "System resources endpoint unavailable: " + state.sysResError
-              : "Waiting for live system telemetry…",
-          })
-        );
+      if (!groups.length) {
+        grid.appendChild(el("div", {className: "sysres-empty", textContent: state.sysResError
+          ? "System resources endpoint unavailable: " + state.sysResError
+          : state.sysRes ? "No host or worker telemetry reported." : "Waiting for live system telemetry…"}));
         return;
       }
-
-      const data = state.sysRes;
-      if (data.host) {
-        const h = data.host;
+      for (const group of groups) {
+        const sr = group.sample;
+        const services = group.services;
+        const badges = services.map(service => ({
+          text: service.name + " · " + service.status,
+          cls: ["healthy", "online"].includes(service.status) ? "badge-online" :
+            ["draining", "degraded"].includes(service.status) ? "badge-degraded" : "badge-offline",
+        }));
+        const healthy = services.some(service => ["healthy", "online"].includes(service.status));
+        const sampleAge = sr && Number.isFinite(sr.timestamp) ?
+          Math.max(0, Math.floor((Date.now() / 1000) - sr.timestamp)) : null;
         const sub = [
-          h.hostname || "localhost",
-          h.uptime_s !== undefined ? "up " + fmtUptime(h.uptime_s) : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        grid.appendChild(
-          buildTelemetryCard(
-            "Gateway Host",
-            sub,
-            [
-              { text: "HOST", cls: "badge-cobalt" },
-              { text: "online", cls: "badge-online" },
-            ],
-            h,
-            ""
-          )
-        );
-      }
-
-      const nodes = Array.isArray(data.nodes) ? data.nodes : [];
-      nodes.forEach((n) => {
-        const st = String(n.status || "unknown").toLowerCase();
-        const stCls =
-          st === "online" || st === "healthy"
-            ? "badge-online"
-            : st === "degraded" || st === "draining"
-              ? "badge-degraded"
-              : "badge-offline";
-        const cardCls =
-          st === "online" || st === "healthy"
-            ? ""
-            : st === "degraded" || st === "draining"
-              ? "is-degraded"
-              : "is-offline";
-        const sr = n.system_resources || null;
-        const subParts = [];
-        if (n.url) subParts.push(n.url);
-        if (sr && sr.uptime_s !== undefined) subParts.push("up " + fmtUptime(sr.uptime_s));
-        if (n.active_requests !== undefined) subParts.push(`${n.active_requests} active req`);
-        const badges = [];
-        if (n.tier) badges.push({ text: n.tier, cls: "" });
-        badges.push({ text: st, cls: stCls });
-        grid.appendChild(
-          buildTelemetryCard(n.name || "worker", subParts.join(" · "), badges, sr, cardCls)
-        );
-      });
-
-      if (!data.host && nodes.length === 0) {
-        grid.appendChild(
-          el("div", { className: "sysres-empty", textContent: "No host or worker telemetry reported." })
-        );
+          sr && sr.uptime_s !== undefined ? "Up " + fmtUptime(sr.uptime_s) : "",
+          sampleAge !== null ? (sampleAge > 30 ? "Last reported " + fmtUptime(sampleAge) + " ago" : "Sample " + sampleAge + "s ago") : "",
+        ].filter(Boolean).join(" · ");
+        const card = buildTelemetryCard(sr?.hostname || services[0].name,
+          sub || "No confirmed host telemetry", badges, sr, healthy ? "" : "is-offline");
+        card.dataset.hostReport = sr ? "present" : "missing";
+        card.dataset.services = services.map(service => service.name).join(",");
+        grid.appendChild(card);
       }
     });
   }

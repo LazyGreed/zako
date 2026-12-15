@@ -1,0 +1,56 @@
+"""Regression checks for the administrator's host/worker information architecture."""
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+WEB = Path(__file__).resolve().parents[1] / "engines/zako/tools/zako_serving/web"
+
+
+def test_host_telemetry_groups_only_matching_reports():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    source = (WEB / "admin_ui.js").read_text()
+    helpers = source[source.index("  function hostReportsMatch("):
+                     source.index("  function renderSystemResources(")]
+    checks = """
+const assert = require("node:assert/strict");
+const host = {
+  hostname: "dgx", timestamp: 10000.5, uptime_s: 500.5,
+  cpu: {cores:20}, memory:{total_gib:121.69},
+  gpus:[{index:0,name:"GB10",unified_memory:true}]
+};
+const worker = {...host,timestamp:10002,uptime_s:502};
+const other = {...host,hostname:"ftc",cpu:{cores:28}};
+const groups = groupTelemetryHosts({host,nodes:[
+  {name:"dgx",status:"healthy",system_resources:worker},
+  {name:"ftc",status:"healthy",system_resources:other},
+  {name:"unknown",status:"unhealthy",system_resources:null}
+]});
+assert.equal(groups.length,3);
+assert.deepEqual(groups[0].services.map(s=>s.name),["Gateway","dgx"]);
+assert.equal(groups[0].sample,worker);
+assert.equal(groups[1].sample,other);
+assert.equal(groups[2].sample,null);
+assert.equal(hostReportsMatch(host,{...worker,uptime_s:400}),false);
+assert.equal(hostReportsMatch(host,{...worker,memory:{total_gib:47}}),false);
+assert.equal(hostReportsMatch(host,{...worker,gpus:undefined}),false);
+assert.equal(hostReportsMatch(host,{...worker,timestamp:null}),false);
+assert.equal(hostReportsMatch({...host,host_instance_id:"one"},
+                              {...worker,host_instance_id:"two"}),false);
+assert.equal(hostReportsMatch({...host,host_instance_id:"one"},
+                              {...worker,host_instance_id:"one"}),true);
+assert.equal(groupTelemetryHosts({nodes:[]}).length,0);
+assert.equal(groupTelemetryHosts({host}).length,1);
+"""
+    subprocess.run([node, "-e", helpers + checks], check=True, timeout=10)
+
+
+def test_worker_registry_precedes_diagnostics_and_registration():
+    html = (WEB / "admin_ui.html").read_text()
+    assert html.index('id="overview-nodes-tbody"') < html.index('id="overview-sysres-grid"')
+    assert html.index('id="cluster-tbody"') < html.index('id="cluster-sysres-grid"')
+    assert html.index('id="cluster-sysres-grid"') < html.index('id="add-node-form"')
+    assert '<details class="editor-disclosure worker-registration">' in html
