@@ -421,7 +421,13 @@ def test_live_gateway_integration_auth_routing_streaming_failover_and_admin() ->
         assert json.loads(raw)["choices"][0]["message"]["content"] == "reply-from-dgx"
 
         # 5. Streaming SSE (stream: true) streams all chunks and updates usage in AccessController
-        before_users = {u["username"]: u for u in ac.list_users()}
+        # Wait briefly for prior handler thread's finally: lease.release() to commit
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            before_users = {u["username"]: u for u in ac.list_users()}
+            if before_users["alice"]["total_requests"] >= 2:
+                break
+            time.sleep(0.01)
         before_pt = before_users["alice"]["total_prompt_tokens"]
         before_ct = before_users["alice"]["total_completion_tokens"]
 
@@ -441,7 +447,12 @@ def test_live_gateway_integration_auth_routing_streaming_failover_and_admin() ->
         assert "from ftc!" in sse_text
         assert "data: [DONE]" in sse_text
 
-        after_users = {u["username"]: u for u in ac.list_users()}
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            after_users = {u["username"]: u for u in ac.list_users()}
+            if after_users["alice"]["total_requests"] >= 3:
+                break
+            time.sleep(0.01)
         assert after_users["alice"]["total_prompt_tokens"] == before_pt + 25
         assert after_users["alice"]["total_completion_tokens"] == before_ct + 11
 
