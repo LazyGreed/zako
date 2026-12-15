@@ -197,6 +197,7 @@ public:
     __nv_bfloat16* d_exp_act_bf16 = nullptr; // [chunk_cap * top_k * moe_intermediate]
     __nv_bfloat16* d_w_bf16       = nullptr; // reusable BF16 weight scratch for Tensor Core prefill
     __nv_bfloat16* d_x_bf16       = nullptr; // reusable BF16 activation scratch for Tensor Core prefill
+    float*         d_router_logits = nullptr; // [chunk_cap, num_experts]
     int32_t*       d_topk_ids     = nullptr; // [chunk_cap, top_k]
     float*         d_topk_weights = nullptr; // [chunk_cap, top_k]
     float*         d_logits       = nullptr; // [vocab_size]
@@ -598,6 +599,7 @@ public:
         d_x_bf16       = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * max_x_dim);
 
         logits_batch_cap = has_assistant ? 16 : 1;
+        d_router_logits  = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.num_experts);
         d_topk_ids       = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
         d_topk_weights   = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
         d_logits         = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * cfg.vocab_size);
@@ -955,9 +957,15 @@ public:
             // 8) MoE branch (Zero-CPU-sync GPU-native top-8 of 128 NVFP4 experts)
             if (dl.router_proj != nullptr && !dl.experts.empty()) {
                 launch_rmsnorm(d_h, dl.router_scale, d_h_norm, B, D, cfg.rms_norm_eps, inv_sqrt_d, stream);
-                moe_router_top8_of_128_kernel<<<B, 128, 0, stream>>>(
-                    d_h_norm, dl.router_proj, dl.router_per_expert_scale,
-                    d_topk_ids, d_topk_weights, B, D, cfg.num_experts, cfg.top_k_experts);
+                {
+                    constexpr int kRouterWarps = 8;
+                    dim3 g_r((cfg.num_experts + kRouterWarps - 1) / kRouterWarps, B);
+                    moe_router_logits_parallel_kernel<<<g_r, kRouterWarps * 32, 0, stream>>>(
+                        d_h_norm, dl.router_proj, d_router_logits, B, D, cfg.num_experts);
+                    moe_router_select_top8_kernel<<<B, 128, 0, stream>>>(
+                        d_router_logits, dl.router_per_expert_scale,
+                        d_topk_ids, d_topk_weights, B, cfg.num_experts, cfg.top_k_experts);
+                }
 
                 launch_rmsnorm(d_h, dl.pre_ff_layernorm_2, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
 
