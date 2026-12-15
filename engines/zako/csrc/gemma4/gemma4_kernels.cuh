@@ -2811,4 +2811,100 @@ inline void launch_quantize_to_nvfp4_swiz(
     quantize_to_nvfp4_swiz_kernel<T><<<blocks, 256, 0, stream>>>(X, dst_fp4, dst_scale_swiz, B, K);
 }
 
+
+// ============================================================================
+// APX Phase 2C: Blackwell Native FP8-E4M3 Dynamic Quant & Per-Channel Epilogue
+// ============================================================================
+__global__ void fp8_amax_reduce_kernel(
+    const float* __restrict__ X,
+    uint32_t* __restrict__ d_amax_u32,
+    int64_t total)
+{
+    float local_max = 0.0f;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float v = fabsf(X[i]);
+        if (v > local_max) local_max = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, off));
+    }
+    __shared__ float s_w[8];
+    int lane = threadIdx.x & 31;
+    int wid  = threadIdx.x >> 5;
+    if (lane == 0) s_w[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s_w[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+        }
+        if (lane == 0 && v > 0.0f) {
+            atomicMax(d_amax_u32, __float_as_uint(v));
+        }
+    }
+}
+
+__global__ void f32_to_fp8_quant_kernel(
+    const float* __restrict__ X,
+    uint8_t* __restrict__ dst_fp8,
+    const uint32_t* __restrict__ d_amax_u32,
+    float* __restrict__ d_x_scale,
+    int B, int B_pad, int K)
+{
+    float amax = __uint_as_float(*d_amax_u32);
+    float sc = amax * (1.0f / 448.0f);
+    if (sc < 1e-12f) sc = 1e-12f;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *d_x_scale = sc;
+    }
+    float inv_sc = 1.0f / sc;
+
+    int64_t total_pad = static_cast<int64_t>(B_pad) * K;
+    int64_t total_val = static_cast<int64_t>(B) * K;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total_pad;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        if (i < total_val) {
+            dst_fp8[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(X[i] * inv_sc, __NV_SATFINITE, __NV_E4M3));
+        } else {
+            dst_fp8[i] = 0u;
+        }
+    }
+}
+
+__global__ void mul_col_bf16_scale_kernel(
+    float* __restrict__ Y,
+    const __nv_bfloat16* __restrict__ scale,
+    int B, int N)
+{
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(B) * N;
+    if (idx >= total) return;
+    int n = static_cast<int>(idx % N);
+    Y[idx] *= __bfloat162float(scale[n]);
+}
+
+inline void launch_quantize_f32_to_fp8(
+    const float* X, uint8_t* dst_fp8, uint32_t* d_amax_u32, float* d_x_scale,
+    int B, int B_pad, int K, cudaStream_t stream)
+{
+    cudaMemsetAsync(d_amax_u32, 0, sizeof(uint32_t), stream);
+    int64_t total = static_cast<int64_t>(B) * K;
+    int blocks_r = static_cast<int>(std::min<int64_t>(256, (total + 255) / 256));
+    fp8_amax_reduce_kernel<<<blocks_r, 256, 0, stream>>>(X, d_amax_u32, total);
+    int64_t total_pad = static_cast<int64_t>(B_pad) * K;
+    int blocks_q = static_cast<int>(std::min<int64_t>(1024, (total_pad + 255) / 256));
+    f32_to_fp8_quant_kernel<<<blocks_q, 256, 0, stream>>>(X, dst_fp8, d_amax_u32, d_x_scale, B, B_pad, K);
+}
+
+inline void launch_mul_col_bf16_scale(
+    float* Y, const __nv_bfloat16* scale, int B, int N, cudaStream_t stream)
+{
+    int64_t total = static_cast<int64_t>(B) * N;
+    int blocks = static_cast<int>((total + 255) / 256);
+    mul_col_bf16_scale_kernel<<<blocks, 256, 0, stream>>>(Y, scale, B, N);
+}
+
 } // namespace gemma4

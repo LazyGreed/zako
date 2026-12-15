@@ -155,3 +155,5 @@ def test_gemma4_sampling_and_bos_contracts():
     assert "swizzle_nvfp4_scales_kernel" in kernels
     assert "quantize_to_nvfp4_swiz_kernel" in kernels
     assert "ZAKO_GEMMA4_APX_NVFP4" in cu
+    assert "fp8_amax_reduce_kernel" in kernels
+    assert "ZAKO_GEMMA4_APX_FP8" in cu

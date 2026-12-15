@@ -160,13 +160,21 @@ public:
 
     cudaStream_t    stream            = nullptr;
     cublasHandle_t  cublas            = nullptr;
-    cublasLtHandle_t cublas_lt        = nullptr;
-    bool            apx_nvfp4_prefill = false;
-    uint8_t*        d_w_scale_swiz    = nullptr;
-    uint8_t*        d_x_scale_swiz    = nullptr;
-    void*           d_lt_ws           = nullptr;
+    cublasLtHandle_t     cublas_lt         = nullptr;
+    cublasLtMatmulDesc_t lt_nvfp4_op_desc  = nullptr;
+    cublasLtMatmulDesc_t lt_fp8_op_desc    = nullptr;
+    bool                 apx_nvfp4_prefill = false;
+    bool                 apx_fp8_prefill   = false;
+    uint8_t*             d_w_scale_swiz    = nullptr;
+    uint8_t*             d_x_scale_swiz    = nullptr;
+    float*               d_exp_y_pad       = nullptr;
+    float*               d_one_f32         = nullptr;
+    float*               d_x_fp8_scale     = nullptr;
+    uint32_t*            d_x_fp8_amax_u32  = nullptr;
+    void*                d_lt_ws           = nullptr;
     static constexpr size_t kLtWsBytes = 32ULL << 20;
     std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> lt_nvfp4_algo_cache;
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> lt_fp8_algo_cache;
     cudaGraphExec_t decode_graph_exec = nullptr;
 
     // GPU allocations tracked for clean teardown
@@ -247,6 +255,8 @@ public:
             if (verify_graph_exec[b]) cudaGraphExecDestroy(verify_graph_exec[b]);
         }
         if (cublas) cublasDestroy(cublas);
+        if (lt_nvfp4_op_desc) cublasLtMatmulDescDestroy(lt_nvfp4_op_desc);
+        if (lt_fp8_op_desc) cublasLtMatmulDescDestroy(lt_fp8_op_desc);
         if (cublas_lt) cublasLtDestroy(cublas_lt);
         if (stream) cudaStreamDestroy(stream);
         for (void* p : gpu_allocs) {
@@ -634,19 +644,51 @@ public:
         {
             cudaDeviceProp dp{};
             CUDA_CHECK(cudaGetDeviceProperties(&dp, 0));
-            bool env_enable = true;
-            if (const char* env_nvfp4 = std::getenv("ZAKO_GEMMA4_APX_NVFP4")) {
-                if (std::string(env_nvfp4) == "0") env_enable = false;
+            bool env_nvfp4_on = true;
+            if (const char* e = std::getenv("ZAKO_GEMMA4_APX_NVFP4")) {
+                if (std::string(e) == "0") env_nvfp4_on = false;
             }
-            if (dp.major >= 10 && env_enable) {
+            bool env_fp8_on = true;
+            if (const char* e = std::getenv("ZAKO_GEMMA4_APX_FP8")) {
+                if (std::string(e) == "0") env_fp8_on = false;
+            }
+            if (dp.major >= 10 && (env_nvfp4_on || env_fp8_on)) {
                 if (cublasLtCreate(&cublas_lt) == CUBLAS_STATUS_SUCCESS) {
-                    size_t max_n_pad = ((std::max({cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size}) + 127) / 128) * 128;
-                    size_t max_k_pad = ((((std::max({cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size}) / 16) + 3) / 4) * 4);
-                    size_t max_b_pad = ((chunk_cap + 127) / 128) * 128;
-                    d_w_scale_swiz = alloc_gpu<uint8_t>(max_n_pad * max_k_pad);
-                    d_x_scale_swiz = alloc_gpu<uint8_t>(max_b_pad * max_k_pad);
-                    d_lt_ws        = alloc_gpu<uint8_t>(kLtWsBytes);
-                    apx_nvfp4_prefill = true;
+                    d_lt_ws = alloc_gpu<uint8_t>(kLtWsBytes);
+                    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+                    if (env_nvfp4_on) {
+                        size_t max_n_pad = ((std::max({cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size}) + 127) / 128) * 128;
+                        size_t max_k_pad = ((((std::max({cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size}) / 16) + 3) / 4) * 4);
+                        size_t max_b_pad = ((chunk_cap + 127) / 128) * 128;
+                        d_w_scale_swiz = alloc_gpu<uint8_t>(max_n_pad * max_k_pad);
+                        d_x_scale_swiz = alloc_gpu<uint8_t>(max_b_pad * max_k_pad);
+                        size_t exp_y_rows = static_cast<size_t>((chunk_cap + 15) & ~15);
+                        d_exp_y_pad    = alloc_gpu<float>(exp_y_rows * std::max(cfg.hidden_size, cfg.moe_intermediate_size));
+                        if (cublasLtMatmulDescCreate(&lt_nvfp4_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+                            cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+                            cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+                            cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+                            cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
+                            cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
+                            cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_scale_swiz, sizeof(d_w_scale_swiz));
+                            cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_scale_swiz, sizeof(d_x_scale_swiz));
+                            apx_nvfp4_prefill = true;
+                        }
+                    }
+                    if (env_fp8_on) {
+                        d_one_f32        = alloc_gpu<float>(1);
+                        d_x_fp8_scale    = alloc_gpu<float>(1);
+                        d_x_fp8_amax_u32 = alloc_gpu<uint32_t>(1);
+                        float one_val = 1.0f;
+                        CUDA_CHECK(cudaMemcpy(d_one_f32, &one_val, sizeof(float), cudaMemcpyHostToDevice));
+                        if (cublasLtMatmulDescCreate(&lt_fp8_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+                            cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+                            cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+                            cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_one_f32, sizeof(d_one_f32));
+                            cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_fp8_scale, sizeof(d_x_fp8_scale));
+                            apx_fp8_prefill = true;
+                        }
+                    }
                 }
             }
         }
@@ -694,8 +736,72 @@ public:
         return true;
     }
 
-    void gemm_f8_dispatch(const float* X, const DeviceLinearF8& w, float* Y, int B) {
+    bool gemm_f8_lt_blackwell(const float* X, const DeviceLinearF8& w, float* Y, int B_valid, int B_pad, bool reuse_x_fp8) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+        if (!apx_fp8_prefill || !lt_fp8_op_desc || B_pad <= 0 || (B_pad & 15) != 0 || (w.N & 15) != 0 || (w.K & 15) != 0) {
+            return false;
+        }
+        uint8_t* d_x_fp8 = reinterpret_cast<uint8_t*>(d_x_bf16);
+        if (!reuse_x_fp8) {
+            launch_quantize_f32_to_fp8(X, d_x_fp8, d_x_fp8_amax_u32, d_x_fp8_scale, B_valid, B_pad, w.K, stream);
+        }
+
+        cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+        cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_8F_E4M3, w.K, w.N, w.K);
+        cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8F_E4M3, w.K, B_pad, w.K);
+        cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F, w.N, B_pad, w.N);
+
+        uint64_t key = (static_cast<uint64_t>(w.N) << 40) | (static_cast<uint64_t>(B_pad) << 20) | static_cast<uint64_t>(w.K);
+        auto it = lt_fp8_algo_cache.find(key);
+        cublasLtMatmulAlgo_t algo{};
+        bool have_algo = (it != lt_fp8_algo_cache.end());
+        if (have_algo) {
+            algo = it->second;
+        } else {
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            size_t ws = kLtWsBytes;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            cublasLtMatmulHeuristicResult_t heur{};
+            int ret = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, lt_fp8_op_desc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+                algo = heur.algo;
+                lt_fp8_algo_cache.emplace(key, algo);
+                have_algo = true;
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+
+        bool ok = false;
+        if (have_algo) {
+            float alpha = 1.0f, beta = 0.0f;
+            ok = (cublasLtMatmul(
+                cublas_lt, lt_fp8_op_desc, &alpha,
+                w.weight, aDesc, d_x_fp8, bDesc, &beta,
+                Y, cDesc, Y, cDesc,
+                &algo, d_lt_ws, kLtWsBytes, stream) == CUBLAS_STATUS_SUCCESS);
+            if (ok) {
+                launch_mul_col_bf16_scale(Y, w.scale, B_valid, w.N, stream);
+            }
+        }
+        cublasLtMatrixLayoutDestroy(aDesc);
+        cublasLtMatrixLayoutDestroy(bDesc);
+        cublasLtMatrixLayoutDestroy(cDesc);
+        return ok;
+#else
+        (void)X; (void)w; (void)Y; (void)B_valid; (void)B_pad; (void)reuse_x_fp8;
+        return false;
+#endif
+    }
+
+    void gemm_f8_dispatch(const float* X, const DeviceLinearF8& w, float* Y, int B, bool reuse_x_fp8 = false) {
         if (B >= 16) {
+            int b_pad = (B + 15) & ~15;
+            if (apx_fp8_prefill && B >= 64 && b_pad <= chunk_cap) {
+                if (gemm_f8_lt_blackwell(X, w, Y, B, b_pad, reuse_x_fp8)) {
+                    return;
+                }
+            }
             launch_f32_to_bf16(X, d_x_bf16, static_cast<int64_t>(B) * w.K, stream);
             launch_dequant_f8_to_bf16(w.weight, w.scale, d_w_bf16, w.N, w.K, stream);
             float alpha = 1.0f, beta = 0.0f;
@@ -714,28 +820,18 @@ public:
     }
 
     template <typename ActT>
-    bool gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLinearNVFP4& w, float* Y, int B_valid, int B_mult16) {
+    bool gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLinearNVFP4& w, float* Y, int B_valid, int B_mult16, bool reuse_x_fp4 = false) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
-        if (!apx_nvfp4_prefill || B_mult16 <= 0 || (B_mult16 & 15) != 0 || (w.N & 15) != 0 || (w.K & 63) != 0) {
+        if (!apx_nvfp4_prefill || !lt_nvfp4_op_desc || B_mult16 <= 0 || (B_mult16 & 15) != 0 || (w.N & 15) != 0 || (w.K & 63) != 0) {
             return false;
         }
         uint8_t* d_x_fp4 = reinterpret_cast<uint8_t*>(d_x_bf16);
-        launch_quantize_to_nvfp4_swiz<ActT>(X, d_x_fp4, d_x_scale_swiz, B_valid, w.K, stream);
+        if (!reuse_x_fp4) {
+            launch_quantize_to_nvfp4_swiz<ActT>(X, d_x_fp4, d_x_scale_swiz, B_valid, w.K, stream);
+        }
         launch_swizzle_nvfp4_scales(w.weight_scale, d_w_scale_swiz, w.N, w.K >> 4, stream);
 
-        cublasLtMatmulDesc_t opDesc = nullptr;
         cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
-        if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
-
-        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-        cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
-        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
-        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_scale_swiz, sizeof(d_w_scale_swiz));
-        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_scale_swiz, sizeof(d_x_scale_swiz));
-
         cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_4F_E2M1, w.K, w.N, w.K);
         cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_4F_E2M1, w.K, B_mult16, w.K);
         cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F, w.N, B_mult16, w.N);
@@ -753,7 +849,7 @@ public:
             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
             cublasLtMatmulHeuristicResult_t heur{};
             int ret = 0;
-            if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+            if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, lt_nvfp4_op_desc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
                 algo = heur.algo;
                 lt_nvfp4_algo_cache.emplace(key, algo);
                 have_algo = true;
@@ -765,7 +861,7 @@ public:
         if (have_algo) {
             float alpha = w.inv_global_scale, beta = 0.0f;
             ok = (cublasLtMatmul(
-                cublas_lt, opDesc, &alpha,
+                cublas_lt, lt_nvfp4_op_desc, &alpha,
                 w.weight_packed, aDesc, d_x_fp4, bDesc, &beta,
                 Y, cDesc, Y, cDesc,
                 &algo, d_lt_ws, kLtWsBytes, stream) == CUBLAS_STATUS_SUCCESS);
@@ -774,10 +870,9 @@ public:
         cublasLtMatrixLayoutDestroy(aDesc);
         cublasLtMatrixLayoutDestroy(bDesc);
         cublasLtMatrixLayoutDestroy(cDesc);
-        cublasLtMatmulDescDestroy(opDesc);
         return ok;
 #else
-        (void)X; (void)w; (void)Y; (void)B_mult16;
+        (void)X; (void)w; (void)Y; (void)B_valid; (void)B_mult16; (void)reuse_x_fp4;
         return false;
 #endif
     }
@@ -808,9 +903,18 @@ public:
         }
     }
 
-    void gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16, const DeviceLinearNVFP4& w, float* Y, int B) {
-        if (apx_nvfp4_prefill && B >= 128 && (B & 15) == 0 && gemm_nvfp4_lt_blackwell<__nv_bfloat16>(X_bf16, w, Y, B, B)) {
-            return;
+    bool gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16, const DeviceLinearNVFP4& w, float* Y, int B, bool reuse_x_fp4 = false) {
+        int b_pad = (B + 15) & ~15;
+        if (apx_nvfp4_prefill && B >= 32 && b_pad <= ((chunk_cap + 15) & ~15)) {
+            float* dst = (b_pad == B) ? Y : d_exp_y_pad;
+            if (gemm_nvfp4_lt_blackwell<__nv_bfloat16>(X_bf16, w, dst, B, b_pad, reuse_x_fp4)) {
+                if (dst != Y) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        Y, dst, static_cast<size_t>(B) * w.N * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream));
+                }
+                return true;
+            }
         }
 
         launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
@@ -824,6 +928,7 @@ public:
             &beta,
             Y, CUDA_R_32F, w.N,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        return false;
     }
 
     Gemma4SharedKVView make_shared_kv_view(int layer_idx) const {
@@ -1131,13 +1236,13 @@ public:
                         if (cnt <= 0) continue;
                         int off = h_exp_offsets[eid];
                         const auto& eg = dl.experts[eid].gate;
-                        gemm_nvfp4_bf16in_dispatch(
+                        bool used_fp4 = gemm_nvfp4_bf16in_dispatch(
                             d_exp_x_bf16 + static_cast<int64_t>(off) * D, eg,
-                            d_exp_gate_buf + static_cast<int64_t>(off) * eg.N, cnt);
+                            d_exp_gate_buf + static_cast<int64_t>(off) * eg.N, cnt, false);
                         const auto& eu = dl.experts[eid].up;
                         gemm_nvfp4_bf16in_dispatch(
                             d_exp_x_bf16 + static_cast<int64_t>(off) * D, eu,
-                            d_exp_up_buf + static_cast<int64_t>(off) * eu.N, cnt);
+                            d_exp_up_buf + static_cast<int64_t>(off) * eu.N, cnt, used_fp4);
                     }
 
                     int64_t n_exp_act = static_cast<int64_t>(total_pairs) * cfg.moe_intermediate_size;
