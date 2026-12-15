@@ -582,7 +582,7 @@ public:
             // Allocate KV cache for this layer
             LayerKVCache& kv = kv_caches[l];
             kv.is_sliding = !dl.is_global;
-            kv.cache_cap  = kv.is_sliding ? std::min(max_seq, cfg.sliding_window) : max_seq;
+            kv.cache_cap  = kv.is_sliding ? std::min(max_seq, cfg.sliding_window + chunk_cap) : max_seq;
             size_t kv_elems = static_cast<size_t>(kv.cache_cap) * dl.n_kv_heads * dl.head_dim;
             size_t elem_sz  = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
             CUDA_CHECK(cudaMalloc(&kv.k_cache, kv_elems * elem_sz));
@@ -1050,10 +1050,10 @@ public:
             launch_rmsnorm(d_h, dl.input_layernorm, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
 
             // 2) Q, K, V projections (F8_E4M3; Tensor Core BF16 GEMM for B >= 16)
-            gemm_f8_dispatch(d_h_norm, dl.q_proj, d_q, B);
-            gemm_f8_dispatch(d_h_norm, dl.k_proj, d_k, B);
+            gemm_f8_dispatch(d_h_norm, dl.q_proj, d_q, B, false);
+            gemm_f8_dispatch(d_h_norm, dl.k_proj, d_k, B, true);
             if (dl.v_proj.weight != nullptr) {
-                gemm_f8_dispatch(d_h_norm, dl.v_proj, d_v, B);
+                gemm_f8_dispatch(d_h_norm, dl.v_proj, d_v, B, true);
             } else {
                 // Global K==V: copy un-normed K projection output into V before K-norm/RoPE
                 CUDA_CHECK(cudaMemcpyAsync(
