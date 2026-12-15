@@ -192,6 +192,8 @@
           node.className = v;
         } else if (k === "textContent") {
           node.textContent = String(v);
+        } else if (k === "style" && typeof v === "object") {
+          Object.assign(node.style, v);
         } else if (k === "dataset") {
           for (const [dk, dv] of Object.entries(v)) {
             if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
@@ -660,13 +662,16 @@
   }
 
   function buildMetricRow(label, rightText, pct) {
-    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const reported = pct !== null && pct !== undefined && Number.isFinite(Number(pct));
+    const clamped = reported ? Math.max(0, Math.min(100, Number(pct))) : 0;
     return el("div", { className: "sysres-row" }, [
       el("div", { className: "sysres-row-top" }, [
         el("span", { className: "sysres-metric-label", textContent: label }),
         el("span", { className: "sysres-val", textContent: rightText }),
       ]),
-      el("div", { className: "sysres-bar" }, [
+      el("div", { className: "sysres-bar", dataset: { reported: String(reported) },
+        ...(reported ? {role: "meter", "aria-label": label, "aria-valuemin": "0",
+          "aria-valuemax": "100", "aria-valuenow": String(clamped)} : {"aria-hidden": "true"}) }, [
         el("div", { className: barClassForPct(clamped), style: { width: clamped.toFixed(1) + "%" } }),
       ]),
     ]);
@@ -760,8 +765,8 @@
         if (g.unified_memory) {
           const usedGiB = g.memory_used_mib ? (Number(g.memory_used_mib) / 1024).toFixed(1) : null;
           const vramTxt = usedGiB ? `${usedGiB} GiB · Unified Memory` : "Unified Memory (shared RAM)";
-          const vramPct = Number(g.memory_pct) || (sr.memory ? Number(sr.memory.percent) || 0 : 0);
-          bars.appendChild(buildMetricRow("VRAM", vramTxt, vramPct));
+          // Shared system RAM is not dedicated VRAM utilization.
+          bars.appendChild(buildMetricRow("VRAM", vramTxt, null));
         } else {
           const usedGiB = (Number(g.memory_used_mib) || 0) / 1024;
           const totalGiB = (Number(g.memory_total_mib) || 0) / 1024;
@@ -1011,7 +1016,12 @@
     const nodes = Array.isArray(state.cluster?.nodes) ? state.cluster.nodes : [];
     const ready = nodes.filter(n => n.enabled !== false && n.healthy === true && !n.draining && !n.operator_hold);
     const held = nodes.filter(n => n.operator_hold || n.draining);
-    const availableSlots = ready.reduce((sum, n) => sum + Math.max(0, Number(n.effective_concurrency ?? n.max_concurrent ?? 0) - Number(n.active_requests ?? 0)), 0);
+    const stats = state.summary.stats || {};
+    const settings = state.summary.settings || {};
+    const activeReq = Number(stats.active_requests || 0);
+    const globalMax = Number(stats.global_max_concurrent ?? settings.global_max_concurrent ?? 0);
+    const workerFree = ready.reduce((sum, n) => sum + Math.max(0, Number(n.effective_concurrency ?? n.max_concurrent ?? 0) - Number(n.active_requests ?? 0)), 0);
+    const availableSlots = globalMax > 0 ? Math.min(workerFree, Math.max(0, globalMax - activeReq)) : workerFree;
     if (!state.cluster) {
       healthLabel.textContent = "Cluster state unavailable";
       healthDetail.textContent = "No cluster status has been reported.";
@@ -1021,16 +1031,11 @@
       healthDetail.textContent = "Register a worker to begin routing inference.";
       healthDot.dataset.health = "warn";
     } else {
-      healthLabel.textContent = ready.length === nodes.length ? "All workers available" : ready.length ? "Reduced routing capacity" : "No eligible workers";
-      healthDetail.textContent = ready.length + " / " + nodes.length + " eligible · " + availableSlots + " free gateway slots" + (held.length ? " · " + held.length + " held or draining" : "");
-      healthDot.dataset.health = ready.length === nodes.length ? "ok" : ready.length ? "warn" : "down";
+      healthLabel.textContent = !ready.length ? "No eligible workers" : !availableSlots ? "Gateway capacity exhausted" : ready.length === nodes.length ? "All workers available" : "Reduced routing capacity";
+      healthDetail.textContent = ready.length + " / " + nodes.length + " eligible · " + availableSlots + " free gateway slots" + (availableSlots < workerFree ? " (global limit)" : "") + (held.length ? " · " + held.length + " held or draining" : "");
+      healthDot.dataset.health = !ready.length ? "down" : !availableSlots || ready.length !== nodes.length ? "warn" : "ok";
     }
 
-    const stats = state.summary.stats || {};
-    const settings = state.summary.settings || {};
-
-    const activeReq = Number(stats.active_requests || 0);
-    const globalMax = Number(stats.global_max_concurrent ?? settings.global_max_concurrent ?? 0);
     document.getElementById("kpi-active-val").textContent =
       fmtInt(activeReq) + " / " + fmtInt(globalMax);
     const pct = globalMax > 0 ? Math.min(100, Math.round((activeReq / globalMax) * 100)) : 0;
@@ -2542,6 +2547,13 @@
     if (sideUser) {
       const u = state.currentUser;
       sideUser.textContent = u ? `${u.username || u.email || "admin"} · ${u.role || "admin"}` : "";
+    }
+    const headerUser = document.getElementById("topbar-admin-badge");
+    if (headerUser) {
+      const u = state.currentUser;
+      headerUser.hidden = !u;
+      headerUser.textContent = u ? (u.username || u.email || "admin") : "";
+      headerUser.title = u ? (u.role || "admin") : "Current administrator";
     }
     const badge = document.getElementById("admin-2fa-status");
     const disabledActions = document.getElementById("admin-2fa-disabled-actions");
