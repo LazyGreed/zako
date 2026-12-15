@@ -366,11 +366,80 @@ static void test_parked_slot_scheduler() {
     assert(ParkedSlotScheduler::compute_kv_budget_bytes(0, 131072, 18, 2, 256, 4) == 0ULL);
 }
 
+static void test_zero_nvme_telemetry_and_pool_writes() {
+    // 1. Deterministic /proc/self/io write_bytes parsing (must not match cancelled_write_bytes).
+    const std::string fake_proc_io =
+        "rchar: 123456\n"
+        "wchar: 7890\n"
+        "syscr: 42\n"
+        "syscw: 7\n"
+        "read_bytes: 4096\n"
+        "cancelled_write_bytes: 999999\n"
+        "write_bytes: 8192\n";
+    assert(parse_proc_io_write_bytes(fake_proc_io) == 8192ULL);
+    assert(parse_proc_io_write_bytes("write_bytes: 0\n") == 0ULL);
+    assert(parse_proc_io_write_bytes("cancelled_write_bytes: 4096\n") == 0ULL);
+    assert(parse_proc_io_write_bytes("write_bytes: -128\n") == 0ULL);
+    assert(parse_proc_io_write_bytes("") == 0ULL);
+
+    // 2. Deterministic /proc/vmstat pswpout parsing.
+    const std::string fake_vmstat =
+        "nr_free_pages 500000\n"
+        "pswpin 12\n"
+        "pswpout_extra 999\n"
+        "pswpout 3456\n";
+    assert(parse_vmstat_pswpout(fake_vmstat) == 3456ULL);
+    assert(parse_vmstat_pswpout("pswpout 0\n") == 0ULL);
+    assert(parse_vmstat_pswpout("pswpin 10\n") == 0ULL);
+    assert(parse_vmstat_pswpout("pswpout -5\n") == 0ULL);
+    assert(parse_vmstat_pswpout("") == 0ULL);
+
+    // 3. ZAKO_NO_NVME_WRITES env var helper: true by default (unset or != "0"), false only if "0".
+    unsetenv("ZAKO_NO_NVME_WRITES");
+    assert(is_no_nvme_writes_enabled());
+    setenv("ZAKO_NO_NVME_WRITES", "1", 1);
+    assert(is_no_nvme_writes_enabled());
+    setenv("ZAKO_NO_NVME_WRITES", "true", 1);
+    assert(is_no_nvme_writes_enabled());
+    setenv("ZAKO_NO_NVME_WRITES", "0", 1);
+    assert(!is_no_nvme_writes_enabled());
+    unsetenv("ZAKO_NO_NVME_WRITES");
+
+    // 4. Live reads on Linux + verify kv_page_pool operations produce 0 additional write_bytes.
+    const uint64_t pswpout_before = read_vmstat_pswpout();
+    (void)pswpout_before;
+    const uint64_t write_bytes_before = read_proc_self_write_bytes();
+
+    PagedKvPool pool;
+    pool.init(/*page_tokens=*/256,
+              /*max_slots=*/8,
+              /*max_logical_pages_per_slot=*/16,
+              /*vram_pages=*/4,
+              /*slab_pages=*/4,
+              /*bytes_per_page_all_layers=*/1024,
+              [](int32_t, int32_t) -> bool { return true; });
+    size_t avail = 16ULL * kGiB;
+    pool.set_mem_available_reader([&]() { return avail; });
+    assert(pool.ensure_slot_pages(0, 1536)); // 6 pages: 4 VRAM + 2 host slab pages
+    const std::vector<int32_t> toks(256, 7);
+    const uint64_t h = hash_prefix_page(0ULL, toks.data(), toks.size());
+    assert(pool.register_prefix_page(0, 0, h));
+    assert(pool.attach_prefix_page(1, 0, h));
+    const int32_t cow_p = pool.prepare_write_page(1, 0, [](int32_t, int32_t) {});
+    assert(cow_p >= 0);
+    pool.release_slot(0);
+    pool.release_slot(1);
+
+    const uint64_t write_bytes_after = read_proc_self_write_bytes();
+    assert(write_bytes_after == write_bytes_before);
+}
+
 int main() {
     test_mem_available_guard();
     test_vram_first_and_lazy_host_overflow();
     test_cow_prefix_sharing_and_release();
     test_parked_slot_scheduler();
+    test_zero_nvme_telemetry_and_pool_writes();
     std::printf("test_kv_page_pool: ALL TESTS PASSED\n");
     return 0;
 }

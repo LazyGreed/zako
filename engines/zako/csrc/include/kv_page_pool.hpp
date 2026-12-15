@@ -36,6 +36,91 @@ inline uint64_t hash_prefix_page(uint64_t prev_hash, const int32_t* tokens, size
     return splitmix64(h ^ static_cast<uint64_t>(count));
 }
 
+// ============================================================================
+// Deterministic Zero-NVMe Telemetry Helpers
+// ============================================================================
+
+// Parses `write_bytes: <N>` from /proc/self/io-formatted text.
+inline uint64_t parse_proc_io_write_bytes(const std::string& proc_io_text) {
+    std::istringstream iss(proc_io_text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (line.rfind("write_bytes:", 0) == 0) {
+            const char* p = line.c_str() + 12; // strlen("write_bytes:")
+            while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) {
+                ++p;
+            }
+            if (*p == '\0' || *p == '-') {
+                return 0ULL;
+            }
+            char* end = nullptr;
+            const unsigned long long val = std::strtoull(p, &end, 10);
+            if (end == p) {
+                return 0ULL;
+            }
+            return static_cast<uint64_t>(val);
+        }
+    }
+    return 0ULL;
+}
+
+// Reads /proc/self/io and returns write_bytes (0 if unreadable).
+inline uint64_t read_proc_self_write_bytes() {
+    std::ifstream ifs("/proc/self/io");
+    if (!ifs.is_open()) {
+        return 0ULL;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return parse_proc_io_write_bytes(oss.str());
+}
+
+// Parses `pswpout <N>` from /proc/vmstat-formatted text.
+inline uint64_t parse_vmstat_pswpout(const std::string& vmstat_text) {
+    std::istringstream iss(vmstat_text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (line.rfind("pswpout", 0) == 0 && line.size() > 7 &&
+            std::isspace(static_cast<unsigned char>(line[7]))) {
+            const char* p = line.c_str() + 7; // strlen("pswpout")
+            while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) {
+                ++p;
+            }
+            if (*p == '\0' || *p == '-') {
+                return 0ULL;
+            }
+            char* end = nullptr;
+            const unsigned long long val = std::strtoull(p, &end, 10);
+            if (end == p) {
+                return 0ULL;
+            }
+            return static_cast<uint64_t>(val);
+        }
+    }
+    return 0ULL;
+}
+
+// Reads /proc/vmstat and returns pswpout (0 if unreadable).
+inline uint64_t read_vmstat_pswpout() {
+    std::ifstream ifs("/proc/vmstat");
+    if (!ifs.is_open()) {
+        return 0ULL;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return parse_vmstat_pswpout(oss.str());
+}
+
+// Returns true by default when ZAKO_NO_NVME_WRITES is unset or != "0",
+// and false only when explicitly set to "0".
+inline bool is_no_nvme_writes_enabled() {
+    const char* env = std::getenv("ZAKO_NO_NVME_WRITES");
+    if (env == nullptr) {
+        return true;
+    }
+    return std::string(env) != "0";
+}
+
 // Zero-NVMe Pinned Host Overflow Guard.
 // Reads /proc/meminfo MemAvailable and enforces both an explicit/auto host KV cap
 // and a free-RAM safety headroom so the Linux kernel never swaps or spills to NVMe.

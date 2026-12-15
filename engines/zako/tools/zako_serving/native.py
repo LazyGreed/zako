@@ -53,6 +53,12 @@ def _engine_subprocess_env(
             if v is not None:
                 env[str(k)] = str(v)
 
+    env.setdefault("CUDA_CACHE_DISABLE", "1")
+    env.setdefault("ZAKO_NO_NVME_WRITES", "1")
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        env.setdefault("TMPDIR", "/dev/shm")
+
     existing = [x for x in env.get("LD_LIBRARY_PATH", "").split(":") if x]
     candidates = [
         "/usr/local/cuda/lib64",

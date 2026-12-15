@@ -1180,6 +1180,14 @@ inline CacheLoadStatus validate_cache_entry(
 }
 
 inline bool save_cache_file(const std::string& path, AutotuneCacheEntry entry) {
+    const char* env = std::getenv("ZAKO_NO_NVME_WRITES");
+    if (env != nullptr && std::string(env) != "0") {
+        const bool is_ramfs =
+            (path.rfind("/dev/shm/", 0) == 0) || (path.rfind("/run/", 0) == 0);
+        if (!is_ramfs) {
+            return false;
+        }
+    }
     if (entry.cache_key.empty()) {
         entry.cache_key = entry.identity.compute_cache_key();
     }

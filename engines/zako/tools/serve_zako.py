@@ -17,6 +17,13 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+os.environ.setdefault("CUDA_CACHE_DISABLE", "1")
+os.environ.setdefault("ZAKO_NO_NVME_WRITES", "1")
+if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+    os.environ.setdefault("TMPDIR", "/dev/shm")
+
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 
 _TOOLS_DIR = Path(__file__).resolve().parent

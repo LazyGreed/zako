@@ -224,12 +224,22 @@ class AccessController:
         *,
         require_auth: bool | None = None,
         bootstrap_admin_key: str | None = None,
+        no_nvme_writes: bool | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._clock: Callable[[], float] = time.monotonic
         self._active_per_user: dict[str, int] = {}
         self._active_global: int = 0
         self._rpm_windows: dict[str, collections.deque[float]] = {}
+        self._user_usage_ram: dict[str, dict[str, Any]] = {}
+        self._key_usage_ram: dict[str, dict[str, Any]] = {}
+        if no_nvme_writes is not None:
+            self._no_nvme_writes = bool(no_nvme_writes)
+        else:
+            env_nvme = os.environ.get("ZAKO_NO_NVME_WRITES")
+            self._no_nvme_writes = not (
+                env_nvme is not None and env_nvme.strip().lower() in _FALSY_ENV
+            )
         self.bootstrap_admin_key: str | None = None
 
         if db_path is None:
@@ -257,6 +267,7 @@ class AccessController:
 
         self._conn = sqlite3.connect(self._db_target, check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA temp_store = MEMORY")
 
         with self._lock:
             self._init_db()
@@ -610,6 +621,34 @@ class AccessController:
                 self._active_per_user[user_id] = current - 1
             self._active_global = max(0, self._active_global - 1)
 
+            if self._no_nvme_writes:
+                u_ram = self._user_usage_ram.get(user_id)
+                if u_ram is None:
+                    self._user_usage_ram[user_id] = {
+                        "total_requests": 1,
+                        "total_prompt_tokens": prompt_tokens,
+                        "total_completion_tokens": completion_tokens,
+                        "last_seen_at": now,
+                    }
+                else:
+                    u_ram["total_requests"] += 1
+                    u_ram["total_prompt_tokens"] += prompt_tokens
+                    u_ram["total_completion_tokens"] += completion_tokens
+                    prev_seen = u_ram["last_seen_at"]
+                    u_ram["last_seen_at"] = now if prev_seen is None else max(prev_seen, now)
+
+                k_ram = self._key_usage_ram.get(key_id)
+                if k_ram is None:
+                    self._key_usage_ram[key_id] = {
+                        "total_requests": 1,
+                        "last_used_at": now,
+                    }
+                else:
+                    k_ram["total_requests"] += 1
+                    prev_used = k_ram["last_used_at"]
+                    k_ram["last_used_at"] = now if prev_used is None else max(prev_used, now)
+                return
+
             self._conn.execute(
                 """
                 UPDATE users
@@ -631,6 +670,65 @@ class AccessController:
                 (now, key_id),
             )
             self._conn.commit()
+
+    def flush_usage_to_db(self) -> None:
+        """Explicitly flush accumulated in-RAM usage deltas to SQLite."""
+        with self._lock:
+            if not self._user_usage_ram and not self._key_usage_ram:
+                return
+            for user_id, delta in self._user_usage_ram.items():
+                seen = delta["last_seen_at"]
+                self._conn.execute(
+                    """
+                    UPDATE users
+                    SET total_requests = total_requests + ?,
+                        total_prompt_tokens = total_prompt_tokens + ?,
+                        total_completion_tokens = total_completion_tokens + ?,
+                        last_seen_at = CASE
+                            WHEN ? IS NULL THEN last_seen_at
+                            WHEN last_seen_at IS NULL THEN ?
+                            WHEN ? > last_seen_at THEN ?
+                            ELSE last_seen_at
+                        END
+                    WHERE id = ?
+                    """,
+                    (
+                        delta["total_requests"],
+                        delta["total_prompt_tokens"],
+                        delta["total_completion_tokens"],
+                        seen,
+                        seen,
+                        seen,
+                        seen,
+                        user_id,
+                    ),
+                )
+            for key_id, delta in self._key_usage_ram.items():
+                used = delta["last_used_at"]
+                self._conn.execute(
+                    """
+                    UPDATE api_keys
+                    SET total_requests = total_requests + ?,
+                        last_used_at = CASE
+                            WHEN ? IS NULL THEN last_used_at
+                            WHEN last_used_at IS NULL THEN ?
+                            WHEN ? > last_used_at THEN ?
+                            ELSE last_used_at
+                        END
+                    WHERE id = ?
+                    """,
+                    (
+                        delta["total_requests"],
+                        used,
+                        used,
+                        used,
+                        used,
+                        key_id,
+                    ),
+                )
+            self._conn.commit()
+            self._user_usage_ram.clear()
+            self._key_usage_ram.clear()
 
     # ------------------------------------------------------------------
     # Admin CRUD API
@@ -678,6 +776,18 @@ class AccessController:
             allowed_models = json.loads(row["allowed_models"])
         except (TypeError, json.JSONDecodeError):
             allowed_models = ["*"]
+        total_requests = row["total_requests"]
+        total_prompt_tokens = row["total_prompt_tokens"]
+        total_completion_tokens = row["total_completion_tokens"]
+        last_seen_at = row["last_seen_at"]
+        ram = self._user_usage_ram.get(user_id)
+        if ram is not None:
+            total_requests += ram["total_requests"]
+            total_prompt_tokens += ram["total_prompt_tokens"]
+            total_completion_tokens += ram["total_completion_tokens"]
+            ram_seen = ram["last_seen_at"]
+            if ram_seen is not None:
+                last_seen_at = ram_seen if last_seen_at is None else max(last_seen_at, ram_seen)
         return {
             "id": user_id,
             "username": row["username"],
@@ -688,11 +798,11 @@ class AccessController:
             "max_rpm": row["max_rpm"],
             "max_concurrent": row["max_concurrent"],
             "allowed_models": allowed_models,
-            "total_requests": row["total_requests"],
-            "total_prompt_tokens": row["total_prompt_tokens"],
-            "total_completion_tokens": row["total_completion_tokens"],
+            "total_requests": total_requests,
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
             "created_at": row["created_at"],
-            "last_seen_at": row["last_seen_at"],
+            "last_seen_at": last_seen_at,
             "key_count": row["key_count"],
             "active_requests": self._active_per_user.get(user_id, 0),
         }
@@ -906,15 +1016,30 @@ class AccessController:
                 if self._count_enabled_admins() <= 1:
                     raise ForbiddenError("Cannot delete the last enabled admin")
 
+            key_rows = self._conn.execute(
+                "SELECT id FROM api_keys WHERE user_id = ?", (user_id,)
+            ).fetchall()
             self._conn.execute("DELETE FROM api_keys WHERE user_id = ?", (user_id,))
             self._conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
             self._conn.commit()
             self._rpm_windows.pop(user_id, None)
+            self._user_usage_ram.pop(user_id, None)
+            for krow in key_rows:
+                self._key_usage_ram.pop(krow["id"], None)
             return True
 
     def _serialize_key_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        key_id = row["id"]
+        total_requests = row["total_requests"]
+        last_used_at = row["last_used_at"]
+        ram = self._key_usage_ram.get(key_id)
+        if ram is not None:
+            total_requests += ram["total_requests"]
+            ram_used = ram["last_used_at"]
+            if ram_used is not None:
+                last_used_at = ram_used if last_used_at is None else max(last_used_at, ram_used)
         return {
-            "id": row["id"],
+            "id": key_id,
             "user_id": row["user_id"],
             "username": row["username"],
             "name": row["name"],
@@ -922,8 +1047,8 @@ class AccessController:
             "enabled": bool(row["enabled"]),
             "created_at": row["created_at"],
             "expires_at": row["expires_at"],
-            "last_used_at": row["last_used_at"],
-            "total_requests": row["total_requests"],
+            "last_used_at": last_used_at,
+            "total_requests": total_requests,
         }
 
     def list_keys(self, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -1029,6 +1154,7 @@ class AccessController:
                 (key_id,),
             )
             self._conn.commit()
+            self._key_usage_ram.pop(key_id, None)
             return cur.rowcount > 0
 
     def get_dashboard_summary(self) -> dict[str, Any]:

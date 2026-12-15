@@ -414,7 +414,7 @@ def test_rpm_sliding_window_and_retry_after() -> None:
 
 def test_per_user_and_global_concurrency_and_usage_accounting(tmp_path: Path) -> None:
     db_path = tmp_path / "usage.db"
-    ctrl = AccessController(db_path)
+    ctrl = AccessController(db_path, no_nvme_writes=False)
     try:
         ctrl.update_settings({"global_max_concurrent": 3})
         u1 = ctrl.create_user("heidi", max_concurrent=2, max_rpm=100)
@@ -509,3 +509,71 @@ def test_thread_safe_concurrent_acquires_and_releases() -> None:
         assert summary["stats"]["total_requests"] == 80
         assert summary["stats"]["total_prompt_tokens"] == 800
         assert summary["stats"]["total_completion_tokens"] == 400
+
+
+def test_zero_nvme_writes_during_inference(tmp_path: Path) -> None:
+    db_path = tmp_path / "access.db"
+    watched = (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    )
+
+    def _snapshot() -> dict[str, tuple[int, int] | None]:
+        out: dict[str, tuple[int, int] | None] = {}
+        for p in watched:
+            if p.exists():
+                st = p.stat()
+                out[p.name] = (st.st_mtime_ns, st.st_size)
+            else:
+                out[p.name] = None
+        return out
+
+    ctrl = AccessController(db_path)
+    try:
+        # PRAGMA temp_store = MEMORY (2)
+        assert ctrl._conn.execute("PRAGMA temp_store").fetchone()[0] == 2
+        assert ctrl._no_nvme_writes is True
+
+        user = ctrl.create_user("nvme_guard", max_rpm=1000, max_concurrent=16)
+        created = ctrl.create_key(user["id"], name="nvme-key")
+        ctx = ctrl.authenticate(created["raw_key"])
+
+        # Checkpoint and record baseline (mtime_ns, size) after admin setup
+        ctrl._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        before = _snapshot()
+
+        for _ in range(50):
+            lease = ctrl.check_and_acquire(ctx, prompt_tokens_est=100)
+            lease.release(prompt_tokens=100, completion_tokens=50)
+
+        after = _snapshot()
+        assert after == before
+
+        summary = ctrl.get_dashboard_summary()
+        assert summary["stats"]["total_requests"] == 50
+        assert summary["stats"]["total_prompt_tokens"] == 5000
+        assert summary["stats"]["total_completion_tokens"] == 2500
+
+        users_by_name = {u["username"]: u for u in ctrl.list_users()}
+        assert users_by_name["nvme_guard"]["total_requests"] == 50
+        assert users_by_name["nvme_guard"]["total_prompt_tokens"] == 5000
+        assert users_by_name["nvme_guard"]["total_completion_tokens"] == 2500
+        assert users_by_name["nvme_guard"]["last_seen_at"] is not None
+
+        keys_by_name = {k["name"]: k for k in ctrl.list_keys()}
+        assert keys_by_name["nvme-key"]["total_requests"] == 50
+        assert keys_by_name["nvme-key"]["last_used_at"] is not None
+
+        # Explicit flush persists RAM deltas to SQLite
+        ctrl.flush_usage_to_db()
+    finally:
+        ctrl.close()
+
+    with AccessController(db_path) as ctrl2:
+        users_by_name = {u["username"]: u for u in ctrl2.list_users()}
+        assert users_by_name["nvme_guard"]["total_requests"] == 50
+        assert users_by_name["nvme_guard"]["total_prompt_tokens"] == 5000
+        assert users_by_name["nvme_guard"]["total_completion_tokens"] == 2500
+        keys_by_name = {k["name"]: k for k in ctrl2.list_keys()}
+        assert keys_by_name["nvme-key"]["total_requests"] == 50
