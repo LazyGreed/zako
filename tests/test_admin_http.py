@@ -460,3 +460,24 @@ def test_resolve_auth_config_precedence():
     assert cfg_default.db_path is None
     assert cfg_default.require_auth is None
     assert cfg_default.bootstrap_admin_key is None
+
+
+def test_admin_api_flush(admin_server):
+    port, _ctx, ac = admin_server
+
+    # Missing key -> 401
+    status, _hdrs, err = _request_json(port, "POST", "/admin/api/flush")
+    assert status == 401
+    assert err["error"]["code"] == "unauthorized"
+
+    # Non-admin user key -> 403
+    user = ac.create_user("flush_user", role="user")
+    user_key = ac.create_key(user["id"], name="flush-user-key")["raw_key"]
+    status, _hdrs, err = _request_json(port, "POST", "/admin/api/flush", token=user_key)
+    assert status == 403
+    assert err["error"]["code"] == "forbidden"
+
+    # Valid admin key -> 200 {"flushed": True}
+    status, _hdrs, resp = _request_json(port, "POST", "/admin/api/flush", token=ADMIN_KEY)
+    assert status == 200
+    assert resp == {"flushed": True}

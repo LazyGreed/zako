@@ -29,6 +29,7 @@ from .access_control import AccessControlError, AccessController, AuthContext, R
 
 __all__ = [
     "BackendNode",
+    "ClusterSaturatedError",
     "parse_node_spec",
     "extract_prefix_key",
     "estimate_prompt_tokens",
@@ -41,6 +42,11 @@ __all__ = [
 _VALID_TIERS = frozenset({"fast", "capacity", "auto"})
 _TRUTHY_STR = frozenset({"1", "true", "yes", "on"})
 _FALSY_STR = frozenset({"0", "false", "no", "off"})
+_CODE_SYMBOL_CHARS = frozenset("{}[]();:<>/*=+-_\\|&^%$#@~`\"'")
+
+
+class ClusterSaturatedError(RuntimeError):
+    """Raised when all eligible backend nodes are at max_concurrent capacity."""
 
 
 @dataclass
@@ -273,6 +279,10 @@ def extract_prefix_key(body: Dict[str, Any], *, max_chars: int = 2048) -> str:
 
     Multi-turn conversations and shared system prompts produce the same prefix
     key so Tier-B HRW hashing pins them to the same backend for CoW KV reuse.
+    Even when a shared system prompt exceeds `max_chars`, a short discriminator
+    from the first user turn (up to 256 chars) and/or `body["user"]` is
+    appended so distinct conversations spread across nodes while multi-turn
+    follow-ups of the same conversation remain sticky.
     """
     if not isinstance(body, dict) or max_chars <= 0:
         return ""
@@ -280,6 +290,7 @@ def extract_prefix_key(body: Dict[str, Any], *, max_chars: int = 2048) -> str:
     model = str(body.get("model") or "").strip()
     chunks: List[str] = []
     acc = 0
+    first_user_text = ""
 
     raw_messages = body.get("messages")
     if isinstance(raw_messages, list) and raw_messages:
@@ -288,10 +299,13 @@ def extract_prefix_key(body: Dict[str, Any], *, max_chars: int = 2048) -> str:
                 continue
             role = str(msg.get("role") or "").strip()
             text = _extract_message_text(msg.get("content"))
-            seg = f"{role}:{text}\n"
-            chunks.append(seg)
-            acc += len(seg)
-            if acc >= max_chars:
+            if not first_user_text and role.lower() == "user" and text:
+                first_user_text = text[:256]
+            if acc < max_chars:
+                seg = f"{role}:{text}\n"
+                chunks.append(seg)
+                acc += len(seg)
+            elif first_user_text:
                 break
     elif "prompt" in body and body["prompt"] is not None:
         raw_prompt = body["prompt"]
@@ -308,47 +322,86 @@ def extract_prefix_key(body: Dict[str, Any], *, max_chars: int = 2048) -> str:
     prefix_text = "".join(chunks)[:max_chars]
     if not prefix_text:
         return ""
+
+    session_user = str(body.get("user") or "").strip()[:256]
+    disc_parts: List[str] = []
+    if session_user:
+        disc_parts.append(f"uid:{session_user}")
+    if first_user_text:
+        disc_parts.append(f"u0:{first_user_text}")
+    if disc_parts:
+        return f"{model}|{prefix_text}|{'|'.join(disc_parts)}"
     return f"{model}|{prefix_text}"
 
 
+def _estimate_text_tokens(text: str) -> float:
+    """Script-aware token estimator for multilingual (Khmer/CJK), code, and ASCII prose."""
+    if not text:
+        return 0.0
+    total = 0.0
+    code_syms = _CODE_SYMBOL_CHARS
+    for ch in text:
+        if ord(ch) >= 0x80:
+            total += 1.0
+        elif ch.isdigit() or ch in code_syms:
+            total += 0.4
+        else:
+            total += 0.25
+    return total
+
+
 def estimate_prompt_tokens(body: Dict[str, Any]) -> int:
-    """Fast heuristic prompt token estimate (~len(text) // 4) for routing and quotas."""
+    """Fast script-aware prompt token estimator for routing and quotas."""
     if not isinstance(body, dict):
         return 0
-    total_chars = 0
+    total = 0.0
+    has_content = False
     raw_messages = body.get("messages")
     if isinstance(raw_messages, list):
         for msg in raw_messages:
             if not isinstance(msg, dict):
                 continue
-            total_chars += len(str(msg.get("role") or ""))
-            total_chars += len(_extract_message_text(msg.get("content")))
+            has_content = True
+            total += 4.0  # per-message framing overhead
+            role = str(msg.get("role") or "")
+            if role:
+                total += _estimate_text_tokens(role)
+            content_text = _extract_message_text(msg.get("content"))
+            if content_text:
+                total += _estimate_text_tokens(content_text)
             tool_calls = msg.get("tool_calls")
             if tool_calls:
                 try:
-                    total_chars += len(json.dumps(tool_calls, ensure_ascii=False))
+                    total += _estimate_text_tokens(json.dumps(tool_calls, ensure_ascii=False))
                 except Exception:
                     pass
     elif "prompt" in body and body["prompt"] is not None:
         raw_prompt = body["prompt"]
         if isinstance(raw_prompt, str):
-            total_chars += len(raw_prompt)
+            if raw_prompt:
+                has_content = True
+                total += _estimate_text_tokens(raw_prompt)
         elif isinstance(raw_prompt, list):
             for item in raw_prompt:
                 if isinstance(item, str):
-                    total_chars += len(item)
+                    if item:
+                        has_content = True
+                        total += _estimate_text_tokens(item)
                 elif isinstance(item, list):
                     # Token-ID list
                     return len(item)
     tools = body.get("tools")
     if isinstance(tools, list) and tools:
         try:
-            total_chars += len(json.dumps(tools, ensure_ascii=False))
+            serialized_tools = json.dumps(tools, ensure_ascii=False)
+            if serialized_tools:
+                has_content = True
+                total += _estimate_text_tokens(serialized_tools)
         except Exception:
             pass
-    if total_chars <= 0:
+    if not has_content or total <= 0.0:
         return 0
-    return max(1, total_chars // 4)
+    return max(1, int(math.ceil(total)))
 
 
 def _open_http_connection(
@@ -380,12 +433,14 @@ class ClusterRouter:
         fast_ctx_threshold: int = 32768,
         health_interval_s: float = 10.0,
         probe_timeout_s: float = 3.0,
+        strict_node_concurrency: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         self._nodes: Dict[str, BackendNode] = {}
         self.fast_ctx_threshold = max(1, int(fast_ctx_threshold))
         self.health_interval_s = max(0.5, float(health_interval_s))
         self.probe_timeout_s = max(0.2, float(probe_timeout_s))
+        self.strict_node_concurrency = bool(strict_node_concurrency)
 
         self._stop_event = threading.Event()
         self._health_thread: Optional[threading.Thread] = None
@@ -429,6 +484,7 @@ class ClusterRouter:
             return {
                 "fast_ctx_threshold": self.fast_ctx_threshold,
                 "health_interval_s": self.health_interval_s,
+                "strict_node_concurrency": self.strict_node_concurrency,
                 "total_nodes": len(nodes_list),
                 "healthy_nodes": healthy_count,
                 "active_requests": active_total,
@@ -479,8 +535,16 @@ class ClusterRouter:
             non_saturated = [
                 n for n in ctx_capable if n.active_requests < n.max_concurrent
             ]
-            pool = non_saturated if non_saturated else ctx_capable
-            saturated_fallback = not non_saturated
+            if not non_saturated:
+                if self.strict_node_concurrency:
+                    raise ClusterSaturatedError(
+                        "All eligible backend nodes are at max_concurrent capacity"
+                    )
+                pool = ctx_capable
+                saturated_fallback = True
+            else:
+                pool = non_saturated
+                saturated_fallback = False
 
             ctx_overflow = prompt_est > self.fast_ctx_threshold
             if ctx_overflow:
@@ -1183,6 +1247,14 @@ def make_gateway_handler(
                     self._send_json(200, {"nodes": router.probe_all()})
                     return
 
+                if path == "/admin/api/flush":
+                    if self._require_admin() is None:
+                        return
+                    assert access_controller is not None
+                    access_controller.flush_usage_to_db()
+                    self._send_json(200, {"flushed": True})
+                    return
+
                 if path in ("/v1/chat/completions", "/v1/completions"):
                     self._handle_inference_proxy(path)
                     return
@@ -1263,6 +1335,15 @@ def make_gateway_handler(
                             prefix_key=prefix_key,
                             exclude=tried,
                         )
+                    except ClusterSaturatedError as exc:
+                        self._send_error(
+                            429,
+                            str(exc),
+                            "rate_limit_error",
+                            "cluster_saturated",
+                            extra_headers={"Retry-After": "1"},
+                        )
+                        return
                     except LookupError as exc:
                         if last_exc is not None:
                             self._send_error(

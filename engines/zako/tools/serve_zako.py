@@ -475,6 +475,13 @@ def main() -> None:
         default=None,
         help="Optional bootstrap admin API key when initializing a fresh access DB (env ZAKO_ADMIN_KEY)",
     )
+    _default_flush_usage = (os.environ.get("ZAKO_FLUSH_USAGE_ON_SHUTDOWN") or "").strip().lower() in ("1", "true", "yes", "on")
+    ap.add_argument(
+        "--flush-usage-on-shutdown",
+        action="store_true",
+        default=_default_flush_usage,
+        help="Flush in-memory usage counters to the auth SQLite DB on shutdown (env ZAKO_FLUSH_USAGE_ON_SHUTDOWN=1, default: disabled)",
+    )
     args = ap.parse_args()
 
     access_controller = _build_access_controller(
@@ -575,6 +582,8 @@ def main() -> None:
         finally:
             httpd.server_close()
             router.stop_all(evict=True)
+            if args.flush_usage_on_shutdown:
+                access_controller.flush_usage_to_db()
             access_controller.close()
         return
     resolved_spec: Optional[_model_registry.ModelSpec] = None
@@ -772,6 +781,8 @@ def main() -> None:
     finally:
         httpd.server_close()
         worker.stop()
+        if args.flush_usage_on_shutdown:
+            access_controller.flush_usage_to_db()
         access_controller.close()
 
 

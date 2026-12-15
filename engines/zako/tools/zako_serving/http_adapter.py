@@ -454,6 +454,13 @@ def make_handler(
                 )
                 self._send_json(201, created_key)
                 return
+            if path == "/admin/api/flush":
+                if self._require_admin() is None:
+                    return
+                assert access_controller is not None
+                access_controller.flush_usage_to_db()
+                self._send_json(200, {"flushed": True})
+                return
             if path in ("/v1/context/inspect", "/context/inspect"):
                 ctrl = self._read_optional_ctrl_body()
                 if is_pool:

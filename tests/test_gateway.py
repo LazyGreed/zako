@@ -20,6 +20,7 @@ from zako_serving.access_control import AccessController
 from zako_serving.gateway import (
     BackendNode,
     ClusterRouter,
+    ClusterSaturatedError,
     create_gateway_server,
     estimate_prompt_tokens,
     extract_prefix_key,
@@ -520,9 +521,185 @@ def test_live_gateway_integration_auth_routing_streaming_failover_and_admin() ->
         status, _, raw = _http_req(gw_port, "GET", "/admin/api/summary", headers=admin_hdrs)
         assert status == 200
         assert json.loads(raw)["stats"]["total_users"] == 2
+
+        # POST /admin/api/flush: 403 for non-admin, 200 {"flushed": True} for admin
+        status, _, _ = _http_req(gw_port, "POST", "/admin/api/flush", headers=user_hdrs)
+        assert status == 403
+
+        status, _, raw = _http_req(gw_port, "POST", "/admin/api/flush", headers=admin_hdrs)
+        assert status == 200
+        assert json.loads(raw) == {"flushed": True}
     finally:
         gateway.shutdown()
         gateway.server_close()
         ftc_backend.stop()
         dgx_backend.stop()
         ac.close()
+
+
+# ----------------------------------------------------------------------
+# Audit Fix Tests: #1 (/admin/api/flush), #2 (Multilingual tokens),
+#                  #3 (Session/User-Turn prefix key), #6 (Hard concurrency)
+# ----------------------------------------------------------------------
+
+
+def test_estimate_prompt_tokens_multilingual_code_and_khmer_routing() -> None:
+    khmer_sample = "សួស្តីពិភពលោក" * 2000  # 26,000 Khmer chars
+    cjk_sample = "你好世界人工智能" * 2000  # 16,000 CJK chars
+    code_sample = "def f(x): return {k: v*2 + (x[0] & 0xff) for k, v in enumerate(x)};\n" * 400
+    english_sample = "the quick brown fox jumps over the lazy dog in the morning sun " * 412
+
+    # Same-length comparison: Khmer/CJK > dense code > English prose
+    n = 4000
+    est_khmer_n = estimate_prompt_tokens({"prompt": khmer_sample[:n]})
+    est_cjk_n = estimate_prompt_tokens({"prompt": cjk_sample[:n]})
+    est_code_n = estimate_prompt_tokens({"prompt": code_sample[:n]})
+    est_eng_n = estimate_prompt_tokens({"prompt": english_sample[:n]})
+
+    assert est_khmer_n == n  # 1.0 token/char for non-ASCII Khmer
+    assert est_cjk_n == n    # 1.0 token/char for non-ASCII CJK
+    assert est_khmer_n > est_code_n > est_eng_n
+    assert est_eng_n == n // 4  # 0.25 token/char for plain ASCII prose
+
+    # Full "សួស្តីពិភពលោក" * 2000 message includes +4 framing overhead
+    est_khmer_msg = estimate_prompt_tokens(
+        {"messages": [{"role": "user", "content": khmer_sample}]}
+    )
+    assert est_khmer_msg >= len(khmer_sample) + 4
+
+    # 40K-char Khmer prompt estimates >= 35,000 tokens and routes to dgx (capacity), not ftc (fast)
+    khmer_40k = ("សួស្តីពិភពលោក" * 3200)[:40_000]
+    est_40k = estimate_prompt_tokens({"messages": [{"role": "user", "content": khmer_40k}]})
+    assert est_40k >= 35_000
+
+    ftc = BackendNode(
+        name="ftc",
+        url="http://127.0.0.1:18201",
+        tier="fast",
+        max_ctx=32768,
+        max_concurrent=4,
+    )
+    dgx = BackendNode(
+        name="dgx",
+        url="http://127.0.0.1:18202",
+        tier="capacity",
+        max_ctx=262144,
+        max_concurrent=8,
+    )
+    router = ClusterRouter([ftc, dgx], fast_ctx_threshold=32768)
+    node, reason = router.select_node(model="qwen4", prompt_tokens_est=est_40k, prefix_key="khmer")
+    assert node.name == "dgx"
+    assert "capacity" in reason and "ctx_overflow" in reason
+
+    # Empty body still returns 0
+    assert estimate_prompt_tokens({}) == 0
+    assert estimate_prompt_tokens({"prompt": ""}) == 0
+
+
+def test_extract_prefix_key_long_shared_system_prompt_session_discrimination() -> None:
+    shared_sys = "System policy and instructions. " * 100  # 3200 chars > default max_chars=2048
+    assert len(shared_sys) >= 3000
+
+    conv_a_turn1 = {
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Draft a Phnom Penh fintech compliance checklist."},
+        ],
+    }
+    conv_a_turn2 = {
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Draft a Phnom Penh fintech compliance checklist."},
+            {"role": "assistant", "content": "Sure, here is the checklist..."},
+            {"role": "user", "content": "Now translate section 2 into Khmer."},
+        ],
+    }
+    conv_b_turn1 = {
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Debug a CUDA paged attention kernel crash."},
+        ],
+    }
+
+    key_a1 = extract_prefix_key(conv_a_turn1)
+    key_a2 = extract_prefix_key(conv_a_turn2)
+    key_b1 = extract_prefix_key(conv_b_turn1)
+
+    # Same conversation multi-turn keeps identical prefix key for CoW KV reuse
+    assert key_a1 == key_a2
+    # Distinct conversations sharing a 3000+ char system prompt get different keys
+    assert key_a1 != key_b1
+
+    # Distinct body["user"] also discriminates even with identical messages
+    conv_user_1 = dict(conv_a_turn1, user="session-alpha")
+    conv_user_2 = dict(conv_a_turn1, user="session-beta")
+    assert extract_prefix_key(conv_user_1) != extract_prefix_key(conv_user_2)
+
+
+def test_strict_node_concurrency_and_live_429() -> None:
+    backend = _StubBackend("ftc", ["qwen4"])
+    try:
+        # 1. Unit test: strict_node_concurrency=True (default) raises ClusterSaturatedError
+        strict_node = BackendNode(
+            name="ftc",
+            url=backend.url,
+            tier="fast",
+            max_ctx=32768,
+            max_concurrent=1,
+        )
+        strict_router = ClusterRouter([strict_node], fast_ctx_threshold=32768)
+        assert strict_router.strict_node_concurrency is True
+        assert strict_router.get_cluster_status()["strict_node_concurrency"] is True
+
+        strict_router.acquire_node("ftc")
+        with pytest.raises(ClusterSaturatedError):
+            strict_router.select_node(model="qwen4", prompt_tokens_est=128)
+
+        # 2. Unit test: strict_node_concurrency=False falls back to saturated node
+        soft_node = BackendNode(
+            name="ftc",
+            url=backend.url,
+            tier="fast",
+            max_ctx=32768,
+            max_concurrent=1,
+        )
+        soft_router = ClusterRouter(
+            [soft_node], fast_ctx_threshold=32768, strict_node_concurrency=False
+        )
+        assert soft_router.get_cluster_status()["strict_node_concurrency"] is False
+        soft_router.acquire_node("ftc")
+        chosen, reason = soft_router.select_node(model="qwen4", prompt_tokens_est=128)
+        assert chosen.name == "ftc"
+        assert "saturated" in reason
+        soft_router.release_node("ftc")
+
+        # 3. Live gateway returns HTTP 429 + Retry-After: 1 when saturated
+        gateway = create_gateway_server("127.0.0.1", 0, strict_router, access_controller=None)
+        gw_port = gateway.server_address[1]
+        gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        gw_thread.start()
+        try:
+            payload = {
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "Hello"}],
+            }
+            status, hdrs, raw = _http_req(gw_port, "POST", "/v1/chat/completions", body=payload)
+            assert status == 429
+            assert hdrs.get("retry-after") == "1"
+            err = json.loads(raw)["error"]
+            assert err["type"] == "rate_limit_error"
+            assert err["code"] == "cluster_saturated"
+
+            # Releasing the active slot allows requests again
+            strict_router.release_node("ftc")
+            status, _, raw = _http_req(gw_port, "POST", "/v1/chat/completions", body=payload)
+            assert status == 200
+            assert json.loads(raw)["choices"][0]["message"]["content"] == "reply-from-ftc"
+        finally:
+            gateway.shutdown()
+            gateway.server_close()
+    finally:
+        backend.stop()

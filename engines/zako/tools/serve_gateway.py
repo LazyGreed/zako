@@ -117,6 +117,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Bootstrap admin API key (used only when initializing a fresh auth DB)",
     )
+    _default_flush_usage = (os.environ.get("ZAKO_FLUSH_USAGE_ON_SHUTDOWN") or "").strip().lower() in ("1", "true", "yes", "on")
+    p.add_argument(
+        "--flush-usage-on-shutdown",
+        action="store_true",
+        default=_default_flush_usage,
+        help="Flush in-memory usage counters to the auth SQLite DB on shutdown (env ZAKO_FLUSH_USAGE_ON_SHUTDOWN=1, default: disabled)",
+    )
+    p.add_argument(
+        "--allow-node-oversubscribe",
+        action="store_true",
+        default=False,
+        help="Allow routing requests to a node even when it is at max_concurrent (disables strict_node_concurrency)",
+    )
     return p
 
 
@@ -157,6 +170,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         nodes=nodes,
         fast_ctx_threshold=fast_ctx_threshold,
         health_interval_s=health_interval,
+        strict_node_concurrency=not args.allow_node_oversubscribe,
     )
     if nodes:
         router.probe_all()
@@ -209,6 +223,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     finally:
         router.stop_health_loop()
         server.server_close()
+        if args.flush_usage_on_shutdown:
+            access_controller.flush_usage_to_db()
         access_controller.close()
     return 0
 
