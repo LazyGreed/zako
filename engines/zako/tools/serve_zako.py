@@ -484,11 +484,12 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    access_controller = _build_access_controller(
+    auth_cfg = resolve_auth_config(
         auth_db=args.auth_db,
         require_auth=args.require_auth,
         admin_key=args.admin_key,
     )
+    access_controller = _build_access_controller(auth_cfg)
 
     models_dir = Path(args.models_dir)
     pool_entries: Optional[List[Dict[str, Any]]] = None
