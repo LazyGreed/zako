@@ -24,6 +24,14 @@ All four hardware profiles were re-benchmarked at `--max-seq 262144` (256K conte
 - **Phase 2C (Blackwell FP8-E4M3 QKV/O + Padded NVFP4 MoE Prefill):** **+10.2%** 2K prefill speedup (`2,382.55 → 2,626.28 tok/s`).
 - **Phase 3 (Sliding-Window KV Fix + Static APX Dispatch):** 16K Khmer+English RAG NIAH **`PASS=True | exact_match=True`** (`2,319.64 tok/s`, TTFT `7.07s`); FP8 KV gives **+11.9%** decode over BF16 KV (`63.70` vs `56.91 tok/s`). Full details in [APX v0.1.1 Spec](/docs/apx-v011).
 
+### v0.1.2 Verified Feature Receipts
+
+- **Gemma 4 Prefix KV Caching (`zako-gemma4`, DGX GB10 `sm_121a`):** Multi-turn KV reuse with sliding-window ring-buffer overwrite guard (`ZAKO_GEMMA4_PREFIX_CACHE=0` toggle) and OpenAI `usage.prompt_tokens_details.cached_tokens` reporting: **4.53x–6.54x faster Turn-2 TTFT** (`10,297 tok/s` cached prefill, `cached_tokens=1386`), **32/32 0-DIFF**.
+- **Gemma 4 Long-Context FlashDecoding Split-KV (`gemma4_flash_decode.cuh`, DGX GB10 `sm_121a` @ 250K ctx):** GQA-8 grouped CTA + vectorized `uint4` FP8/BF16 loads + CUDA-graph-safe split-KV online softmax: **2.06x faster** exact single-layer FP8 decode (`4.702 ms -> 2.280 ms`, **224.6 GB/s** = 82% of GB10 raw DRAM roof), plus optional `ZAKO_GEMMA4_SPARSE_TOPK=64` block-max sparse mode (`0.159 ms`, **29.51x**).
+- **Gemma 4 on RTX 5070 Ti `sm_120a` via UVA Cold-Expert Spill (`gemma4_uva_spill.cuh`):** Fits `14.68 GiB` NVFP4 weights inside RTX 5070 Ti's `11,412 MiB` VRAM cap (`11,408.96 MiB` planned: 59–66% hot experts in GDDR7 VRAM, 34–41% cold experts in mapped UVA pinned host RAM), **0-DIFF bit-exact** on production NVFP4 MoE kernels.
+- **GPU-Side JSON/Grammar Constrained Decoding + 2–4 Slot Continuous Batching (`gpu_grammar_mask.cuh`, `zako_serving`):** Fused bitmask masking inside Phase 1 GPU Top-64 (zero full-vocab D2H transfer), OpenAI `response_format` (`json_object` / `json_schema`), and `--serve-batch --max-slots 2..4` continuous batching.
+- **Qwen4 (`zako-lamq14`, RTX 5070 Ti `sm_120a`) GPU Top-64 + `select_apx_precision()`:** Ported Phase 1 GPU Top-64 (`+0.00 MiB` VRAM, **64/64 0-DIFF**, **+17.7%** sampled decode `70.88 -> 83.45 tok/s`) and Phase 3/4 static APX precision dispatch with `ZAKO_APX_FORCE`.
+
 ## Live receipts — 2026-12-14 (post-release)
 
 These checked-in live-run artifacts supplement, not replace, the historical v0.1.0 certificates below. The cross-engine harness used 16,384 maximum sequence length, single-stream serving, and 256 maximum new tokens (128 on GB10). No new 256K certification or independent engine comparison is implied.

@@ -48,6 +48,12 @@ For remote access, put the existing API and chat behind your authenticated rever
   - `PrefixCacheTracker` tracks multi-session LRU prefix reuse (`ZAKO_PREFIX_CACHE=1`, `ZAKO_PREFIX_CACHE_SESSIONS=8`) and surfaces live hit/miss and `cached_tokens_total` / `last_cached_tokens` counters in `GET /health` under `prefix_cache`.
 - **Cooperative Stdin `CANCEL` (`engine_restarts=0`):** Mid-stream SSE client disconnect sends cooperative `CANCEL` over stdin to both `zako-core` and `zako-lamq14`, aborting active generation cleanly while preserving the warm KV prefix cache with `0` worker restarts.
 
+## v0.1.2 Serving Upgrades (Grammar Masking, Continuous Batching & Gemma 4 Prefix Cache)
+
+- **Gemma 4 Multi-Turn Prefix KV Caching (`zako-gemma4`):** Reuses multi-turn KV state with a sliding-window ring-buffer overwrite guard and reports `cached_tokens` directly into OpenAI `usage.prompt_tokens_details.cached_tokens`. Set `ZAKO_GEMMA4_PREFIX_CACHE=0` to disable. Verified on DGX GB10: **4.53x–6.54x faster Turn-2 TTFT** (`10,297 tok/s` cached prefill, `cached_tokens=1386`), **32/32 0-DIFF**.
+- **GPU-Side JSON/Grammar Constrained Decoding (`gpu_grammar_mask.cuh`, `zako_serving`):** Accepts OpenAI `response_format` (`{"type": "json_object"}` and `{"type": "json_schema", ...}`) and applies fused bitmask masking directly inside Phase 1's GPU Top-64 kernel with zero full-vocab D2H transfer.
+- **2–4 Slot Continuous Batching (`--serve-batch --max-slots 2..4`):** Enables concurrent multi-slot request scheduling in `zako_serving` for multi-agent coding harnesses without spinning up duplicate model copies.
+
 ## Systemd User Service (`deploy/zako-serve.service`)
 
 Install and run `zako serve` as a managed Linux user service using [`deploy/zako-serve.service`](https://github.com/LazyGreed/zako/blob/main/deploy/zako-serve.service):

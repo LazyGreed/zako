@@ -400,3 +400,8 @@ To eliminate the duplicate 248K LM-head pass, `8 MB` FP32 D2H transfer, and sing
 - **Branchless E2M1 + Shared Caching + Batched FP8 Verify:** Bit-twiddled `e2m1_nibble_to_f32` (avoids `s_fp8`/`s_lut2` shared-memory bank conflicts), `__shared__ s_x` / `s_act[8*704]` caching, `uint4` FP8 loads, and `gemm_f8_e4m3_batch_kernel<8>` (reads FP8 attention weights once across `B = 2..8` verify tokens).
 - **Verified GB10 (`sm_121a`, `6079174`):** `nospec` (`T=0`) **`55.4 → 70.4 tok/s`** (`+27%`); `hybrid` EN (`T=0`) **`53.0 → 87.5 tok/s`** (`+65%`, `0/64 DIFF`); `hybrid` bilingual KH/EN (`T=0`) **`52.8 → 101.3 tok/s`** (`+92%`, `0/64 DIFF`); `16K` `nospec` **`2,720 tok/s` pf / `62.5 tok/s` dec**.
 - **Strict CLI & Regression Suite:** Rejects invalid `--kv` or missing `--assistant` paths (fail-fast instead of silent fallback), covered by `tests/test_gemma4.py` (`4/4` pass).
+
+#### `zako-gemma4` `v0.1.2` (Prefix KV Caching & 250K FlashDecoding Split-KV)
+
+- **Multi-Turn Prefix KV Caching (`zako-gemma4`):** Reuses KV state across turns with a sliding-window ring-buffer overwrite guard (`ZAKO_GEMMA4_PREFIX_CACHE=0` toggle) and reports `cached_tokens` into OpenAI `usage.prompt_tokens_details.cached_tokens`. Verified on DGX GB10: **4.53x–6.54x faster Turn-2 TTFT** (`10,297 tok/s` cached prefill, `cached_tokens=1386`), **32/32 0-DIFF**.
+- **Long-Context FlashDecoding Split-KV (`gemma4_flash_decode.cuh`):** GQA-8 grouped CTA + vectorized `uint4` FP8/BF16 loads + CUDA-graph-safe split-KV online softmax. Verified on DGX GB10 at 250K context: **2.06x faster** exact single-layer FP8 decode (`4.702 ms -> 2.280 ms`, **224.6 GB/s** = 82% of GB10 raw DRAM roof), plus optional `ZAKO_GEMMA4_SPARSE_TOPK=64` block-max sparse mode (`0.159 ms`, **29.51x**).

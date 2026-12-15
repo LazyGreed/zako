@@ -1,6 +1,6 @@
 {
   "name": "zako",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Native C++17/CUDA inference for Qwen4 and Gemma 4 under explicit hardware and memory budgets.",
   "tagline": "Local inference, within your hardware budget.",
   "port": 8989,
@@ -55,10 +55,10 @@
   ],
   "measurement_note": "Pinned v0.1.1 cross-host matrix measured with --max-seq 262144 (256K context) and max_tokens=32768 (32K output budget) on the same real architecture+coding prompt (1,588 Qwen / 1,649 Gemma tokens) terminating naturally at EOS. APX v0.1.1 (2-stage GPU Top-64 sampling + Blackwell native FP8/NVFP4 cublasLt kernels + static precision dispatch) is active on Gemma 4. Throughput in tokens/s; memory reports each backend's allocation ledger.",
   "features": [
-    "Hardware-specific CUDA kernels, APX v0.1.1 Blackwell FP8/NVFP4 dispatch, GPU Top-64 sampling, and strict VRAM/RAM budgets.",
-    "Full 256K (262,144) context and 32K (32,768) max-token serving across RTX 3050 6 GB, RTX 5070 Ti 16 GB, and DGX Spark GB10.",
-    "Qwen DFlash2 speculative decoding and prefix caching; native Gemma 4 assistant MTP with FP8 KV cache on GB10.",
-    "OpenAI-compatible streaming API, local browser chat, model pools, idle unload, and live server-measured telemetry."
+    "Hardware-specific CUDA kernels, APX Blackwell FP8/NVFP4 dispatch (select_apx_precision() + ZAKO_APX_FORCE), GPU Top-64 sampling (Gemma 4 & Qwen4 zako-lamq14), and strict VRAM/RAM budgets.",
+    "Full 256K (262,144) context and 32K (32,768) max-token serving across RTX 3050 6 GB, RTX 5070 Ti 16 GB, and DGX Spark GB10, including Gemma 4 on RTX 5070 Ti (sm_120a) via UVA cold-expert spill.",
+    "Qwen DFlash2 speculative decoding and prefix caching; native Gemma 4 assistant MTP, multi-turn prefix KV caching, and 250K FlashDecoding Split-KV on GB10.",
+    "OpenAI-compatible streaming API with GPU-side JSON/grammar constrained decoding (response_format), 2–4 slot continuous batching (--serve-batch --max-slots 2..4), local browser chat, model pools, idle unload, and live server-measured telemetry."
   ],
   "setup": "git clone https://github.com/LazyGreed/zako.git\ncd zako\nuv sync --locked --no-dev",
   "serve": "uv run --locked --no-dev python engines/zako/tools/serve_zako.py --track auto --lazy-load --idle-timeout 300",
