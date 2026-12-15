@@ -104,6 +104,7 @@
           <span class="brand-wordmark">zako<span>.</span></span>
           <span class="index-label">Account</span>
         </div>
+        <button type="button" class="icon-btn desktop-sidebar-toggle" id="desktop-sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true" title="Toggle sidebar"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="12" height="10"/><path d="M6 3v10"/></svg></button>
         <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close navigation">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3L3 13"/></svg>
         </button>
@@ -133,10 +134,7 @@
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l5.2 2v4.1c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V3.8L8 1.8z"/><path d="M5.8 8l1.5 1.5L10.4 6.4"/></svg>
             <span class="nav-text">Security &amp; 2FA</span>
           </a>
-          <a href="#password" class="side-link" data-view="password">
-            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="7" width="10" height="7"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>
-            <span class="nav-text">Password</span>
-          </a>
+
         </div>
       </nav>
 
@@ -263,7 +261,7 @@
               </div>
             </div>
 
-            <form id="create-key-form" class="inline-bar">
+            <details class="editor-disclosure"><summary><span><strong>Create API key</strong><small>Generate a one-time credential for your client.</small></span><span class="disclosure-indicator"></span></summary><form id="create-key-form" class="inline-bar">
               <label class="field">
                 <span>New key label</span>
                 <input id="new-key-name" type="text" placeholder="e.g. laptop-cli, vscode" maxlength="120" required>
@@ -271,22 +269,13 @@
               <div class="field-submit">
                 <button class="btn primary btn-sm" type="submit">Create API Key</button>
               </div>
-            </form>
+            </form></details>
 
             <div class="table-wrap">
               <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Prefix</th>
-                    <th>Status</th>
-                    <th>Created</th>
-                    <th>Last Used</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
+<thead><tr><th scope="col">Name</th><th scope="col">Prefix</th><th scope="col">Status</th><th scope="col">Requests</th><th scope="col">Input / output tokens</th><th scope="col">Errors</th><th scope="col">Avg latency</th><th scope="col">Actions</th></tr></thead>
                 <tbody id="keys-tbody">
-                  <tr><td colspan="6" class="empty-cell">No API keys yet.</td></tr>
+                  <tr><td colspan="8" class="empty-cell">No API keys yet.</td></tr>
                 </tbody>
               </table>
             </div>
@@ -302,6 +291,7 @@
               </div>
             </div>
 
+            <div class="usage-summary" aria-label="Model usage totals"><div><span>Models used</span><strong id="usage-model-count">0</strong></div><div><span>Requests</span><strong id="usage-model-requests">0</strong></div><div><span>Total tokens</span><strong id="usage-model-tokens">0</strong></div><div><span>Errors</span><strong id="usage-model-errors">0</strong></div></div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -309,12 +299,13 @@
                     <th>Model</th>
                     <th>Requests</th>
                     <th>Prompt Tokens</th>
-                    <th>Completion Tokens</th>
+                    <th>Output tokens</th>
                     <th>Errors</th>
+                    <th>Avg / max latency</th>
                   </tr>
                 </thead>
                 <tbody id="models-tbody">
-                  <tr><td colspan="5" class="empty-cell">No usage recorded yet.</td></tr>
+                  <tr><td colspan="6" class="empty-cell">No usage recorded yet.</td></tr>
                 </tbody>
               </table>
             </div>

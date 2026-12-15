@@ -21,7 +21,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const THEME_KEY = "zako.theme";
   const THINKING_KEY = "zako.chat.thinking";
   const API_KEY_STORAGE = "zako.chat.apiKey";
-  const CHAT_KEY = "zako.chat.sessions.v1";
+  let CHAT_KEY = "zako.chat.sessions.v2";
   const THINKING_MODES = ["auto", "off", "low", "high", "xhigh"];
   const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
   const finite = n => typeof n === "number" && Number.isFinite(n);
@@ -39,14 +39,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function readStorage(store, key) { try { return window[store].getItem(key); } catch (_) { return null; } }
   function writeStorage(store, key, value) { try { window[store].setItem(key, value); return true; } catch (_) { return false; } }
   function removeStorage(store, key) { try { window[store].removeItem(key); return true; } catch (_) { return false; } }
-  function getApiKey() {
-    const raw = elements.apiKey ? elements.apiKey.value : readStorage("sessionStorage", API_KEY_STORAGE);
-    return typeof raw === "string" ? raw.trim() : "";
-  }
-  function authHeaders(extra = {}) {
-    const key = getApiKey();
-    return key ? {...extra, Authorization: "Bearer " + key} : {...extra};
-  }
+  function authHeaders(extra = {}) { return {...extra}; }
   function create(tag, className, text) {
     const el = document.createElement(tag);
     if (className) el.className = className;
@@ -160,6 +153,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let busy = null;
   let loadingModels = false;
   let openPicker = null;
+  function restoreChats() {
   try {
     const saved = JSON.parse(readStorage("sessionStorage", CHAT_KEY) || "null");
     if (saved && Array.isArray(saved.chats)) {
@@ -173,6 +167,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
   } catch (_) { /* Session storage is optional. */ }
+  }
   function current() { return chats.find(c => c.id === selected); }
   function save() { writeStorage("sessionStorage", CHAT_KEY, JSON.stringify({chats, selected})); }
   function makeChat(model = models[0]?.id || "", thinking = savedThinkingDefault()) {
@@ -265,7 +260,15 @@ document.addEventListener("DOMContentLoaded", () => {
     save(); renderThinking();
   });
 
+  const app = document.querySelector(".app");
+  try { if(localStorage.getItem("zako.chat.sidebar")==="collapsed") app.classList.add("chat-sidebar-collapsed"); }catch{}
   elements.menu.addEventListener("click", () => {
+    if (matchMedia("(min-width:901px)").matches) {
+      const collapsed=app.classList.toggle("chat-sidebar-collapsed");
+      elements.menu.setAttribute("aria-expanded",String(!collapsed));
+      try{localStorage.setItem("zako.chat.sidebar",collapsed?"collapsed":"open")}catch{}
+      return;
+    }
     const open = elements.sidebar.classList.toggle("is-open");
     elements.menu.setAttribute("aria-expanded", String(open));
     if (open) elements.newChat.focus();
@@ -437,7 +440,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     elements.maxOutput.value = chat.maxOutput || "";
     const defaultMax = modelInfo(chat)?.max_output_tokens;
-    elements.maxOutput.placeholder = finite(defaultMax) ? fmt(defaultMax) + " (default)" : "Server default";
+    elements.maxOutput.max = finite(defaultMax) ? String(defaultMax) : "32768";
+    elements.maxOutput.placeholder = finite(defaultMax) ? fmt(defaultMax) + " max" : "Server default";
     renderThinking();
   }
   async function loadModels() {
@@ -450,7 +454,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const response = await fetch("/v1/models", {cache: "no-store", headers: authHeaders()});
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          throw new Error("Unauthorized (HTTP " + response.status + ") — set your API key in Settings");
+          location.replace("/account?next=%2Fchat");
+          return;
         }
         throw new Error("Model list unavailable (HTTP " + response.status + ")");
       }
@@ -1229,5 +1234,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
   elements.form.addEventListener("submit", generate);
-  render(); loadModels();
+  async function startPlayground() {
+    try {
+      const response = await fetch("/api/me",{cache:"no-store",credentials:"same-origin"});
+      if (!response.ok) throw new Error("Sign in required");
+      const data = await response.json();
+      if (!data.user?.id || data.user.must_change_password) throw new Error("Sign in required");
+      CHAT_KEY += ":" + data.user.id;
+      removeStorage("localStorage", API_KEY_STORAGE);
+      removeStorage("sessionStorage", API_KEY_STORAGE);
+      restoreChats();
+      render();
+      await loadModels();
+    } catch { location.replace("/account?next=%2Fchat"); }
+  }
+  startPlayground();
 });

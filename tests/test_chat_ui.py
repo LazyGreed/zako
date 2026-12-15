@@ -6,10 +6,10 @@ import json
 from test_serve_zako import _http_json, _start_test_server, _stop_test_server, srv
 
 
-def get(port, path):
+def get(port, path, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers=headers or {})
         resp = conn.getresponse()
         return resp.status, dict(resp.getheaders()), resp.read()
     finally:
@@ -38,8 +38,15 @@ def chat(port, options):
 
 
 def test_chat_static_routes_and_model_metadata():
-    server, ctx, thread, port = _start_test_server(max_seq=128)
+    from zako_serving.access_control import AccessController
+    ac = AccessController(":memory:", require_auth=True)
+    uid = ac.login("admin", "admin")["user"]["id"]
+    ac.change_password(uid,"admin","fixture-browser-password")
+    session = ac.login("admin","fixture-browser-password")["session_token"]
+    headers = {"Cookie":"zako_session="+session}
+    server, ctx, thread, port = _start_test_server(max_seq=128,access_controller=ac)
     try:
+        assert get(port,"/chat")[0] == 302
         for path, mime, marker in [
             ("/", "text/html", b'id="composer"'),
             ("/", "text/html", b'id="model-menu"'),
@@ -50,20 +57,22 @@ def test_chat_static_routes_and_model_metadata():
             ("/chat.js", "application/javascript", b"include_zako_metrics"),
             ("/chat.js", "application/javascript", b"reasoning_effort"),
         ]:
-            code, headers, raw = get(port, path)
+            code, response_headers, raw = get(port, path, headers)
             assert code == 200
-            assert headers["Content-Type"].startswith(mime)
-            assert headers["X-Content-Type-Options"] == "nosniff"
-            assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+            assert response_headers["Content-Type"].startswith(mime)
+            assert response_headers["X-Content-Type-Options"] == "nosniff"
+            assert "frame-ancestors 'none'" in response_headers["Content-Security-Policy"]
             assert marker in raw
         assert get(port, "/../serve_zako.py")[0] == 404
-        code, _, models = _http_json(port, "GET", "/v1/models")
+        code, _, raw = get(port, "/v1/models", headers)
+        models = json.loads(raw)
         assert code == 200
         assert models["data"][0]["context_window"] == 128
         assert models["data"][0]["max_output_tokens"] == 32
         assert models["data"][0]["default_reasoning_effort"] in ("off", "low", "high", "xhigh")
     finally:
         _stop_test_server(server, ctx, thread)
+        ac.close()
 
 
 def test_opt_in_stream_metrics_and_legacy_sse():
@@ -187,7 +196,12 @@ def test_gb10_nvidia_smi_na_and_auto_pool_discovery(tmp_path, monkeypatch):
 
 
 def test_context_inspect_endpoint_and_table_ui_assets():
-    server, ctx, thread, port = _start_test_server(max_seq=256)
+    from zako_serving.access_control import AccessController
+    ac = AccessController(":memory:", require_auth=False)
+    uid = ac.login("admin","admin")["user"]["id"]
+    ac.change_password(uid,"admin","fixture-ui-password")
+    cookie = {"Cookie":"zako_session="+ac.login("admin","fixture-ui-password")["session_token"]}
+    server, ctx, thread, port = _start_test_server(max_seq=256,access_controller=ac)
     try:
         code, _, data = _http_json(
             port,
@@ -213,7 +227,7 @@ def test_context_inspect_endpoint_and_table_ui_assets():
         assert data["messages"][0]["role"] == "user"
         assert data["messages"][1]["role"] == "assistant"
 
-        _, _, html = get(port, "/")
+        _, _, html = get(port, "/", cookie)
         _, _, css = get(port, "/chat.css")
         _, _, js = get(port, "/chat.js")
         assert b'id="context-panel"' in html
@@ -222,6 +236,7 @@ def test_context_inspect_endpoint_and_table_ui_assets():
         assert b"/v1/context/inspect" in js
     finally:
         _stop_test_server(server, ctx, thread)
+        ac.close()
 
 
 def test_chat_ui_favicon_served():
@@ -247,9 +262,14 @@ def test_chat_ui_loose_ordered_list_numbering():
 
 
 def test_chat_ui_mermaid_rendering_and_csp():
-    server, ctx, thread, port = _start_test_server(max_seq=128)
+    from zako_serving.access_control import AccessController
+    ac = AccessController(":memory:", require_auth=False)
+    uid = ac.login("admin","admin")["user"]["id"]
+    ac.change_password(uid,"admin","fixture-ui-password")
+    cookie = {"Cookie":"zako_session="+ac.login("admin","fixture-ui-password")["session_token"]}
+    server, ctx, thread, port = _start_test_server(max_seq=128,access_controller=ac)
     try:
-        status, headers, html = get(port, "/")
+        status, headers, html = get(port, "/", cookie)
         assert status == 200
         csp = headers["Content-Security-Policy"]
         assert "https://cdn.jsdelivr.net" in csp
@@ -272,3 +292,4 @@ def test_chat_ui_mermaid_rendering_and_csp():
         assert ".mermaid-stage" in css
     finally:
         _stop_test_server(server, ctx, thread)
+        ac.close()

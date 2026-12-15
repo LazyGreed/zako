@@ -1479,8 +1479,18 @@ def test_operator_controls_persist_and_enforce_rbac(tmp_path):
         st, older = req("GET","/admin/api/operations/audit?before="+str(audit["next_before"]))
         assert st == 200
         assert all(row["id"] < audit["next_before"] for row in older["events"])
-        for path in ("/docs","/docs/operations","/docs/api","/docs/cli","/docs/architecture","/docs/models","/docs/benchmarks","/docs/research","/docs/provenance","/docs/serving","/docs/docs.css","/docs/docs.js"):
-            status, headers, raw = _http_req(port,"GET",path)
+        assert _http_req(port,"GET","/docs")[0] == 302
+        assert _http_req(port,"GET","/chat",headers=admin)[0] == 302
+        uid = ac.login("admin","admin")["user"]["id"]
+        ac.change_password(uid,"admin","fixture-docs-password")
+        super_cookie = {"Cookie":"zako_session="+ac.login("admin","fixture-docs-password")["session_token"]}
+        user = ac.create_user("docs-reader",role="user",password="fixture-reader-password",must_change_password=False)
+        user_cookie = {"Cookie":"zako_session="+ac.login("docs-reader","fixture-reader-password")["session_token"]}
+        assert _http_req(port,"GET","/docs/operations",headers=user_cookie)[0] == 403
+        status, _, raw = _http_req(port,"GET","/docs",headers=user_cookie)
+        assert status == 200 and b"User guide" in raw and b'href="/docs/operations"' not in raw
+        for path in ("/docs","/docs/user","/docs/admin","/docs/super-admin","/docs/operations","/docs/api","/docs/cli","/docs/architecture","/docs/models","/docs/benchmarks","/docs/research","/docs/provenance","/docs/serving","/docs/docs.css","/docs/docs.js","/chat"):
+            status, headers, raw = _http_req(port,"GET",path,headers=super_cookie)
             assert status == 200 and raw, path
         assert _http_req(port,"GET","/docs/../access_control.py")[0] == 404
     finally:
@@ -1498,3 +1508,13 @@ def test_operator_controls_persist_and_enforce_rbac(tmp_path):
         assert reopened.list_operator_events()
     finally:
         reopened.close()
+
+def test_model_specific_context_limit_in_mixed_pool():
+    node=BackendNode("mixed","http://127.0.0.1:1",max_ctx=262144,
+                     models=["short","long"])
+    node.discovered_metadata={"short":{"context_window":65536},
+                              "long":{"context_window":262144}}
+    router=ClusterRouter([node])
+    assert router.select_node(model="long",prompt_tokens_est=100000,max_tokens=100)[0] is node
+    with pytest.raises(LookupError):
+        router.select_node(model="short",prompt_tokens_est=100000,max_tokens=100)

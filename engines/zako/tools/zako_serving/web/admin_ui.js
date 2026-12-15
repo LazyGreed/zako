@@ -743,7 +743,7 @@
       gpus.forEach((g, idx) => {
         const gIndex = g.index !== undefined ? g.index : idx;
         const gName = g.name || `GPU ${gIndex}`;
-        const utilPct = Number(g.utilization_pct) || 0;
+        const utilPct = g.utilization_pct == null ? null : Number(g.utilization_pct);
         const statsParts = [];
         if (g.temperature_c !== undefined && g.temperature_c !== null) {
           statsParts.push(`${Math.round(Number(g.temperature_c))}°C`);
@@ -755,27 +755,22 @@
         const gpuBox = el("div", { className: "sysres-gpu-item" }, [
           el("div", { className: "sysres-gpu-head" }, [
             el("span", { className: "sysres-gpu-name", textContent: `GPU ${gIndex} · ${gName}` }),
-            el("span", { className: "sysres-gpu-stats", textContent: statsParts.join(" · ") || "Active" }),
+            el("span", { className: "sysres-gpu-stats", textContent: (g.sample_stale ? "Stale · " : "") + (statsParts.join(" · ") || "Not reported") }),
           ]),
         ]);
 
         const bars = el("div", { className: "sysres-gpu-bars" });
-        bars.appendChild(buildMetricRow("Util", `${fmtNum1(utilPct)}%`, utilPct));
+        bars.appendChild(buildMetricRow("Utilization", utilPct == null ? "Not reported" : fmtNum1(utilPct)+"%", utilPct));
 
         if (g.unified_memory) {
-          const usedGiB = g.memory_used_mib ? (Number(g.memory_used_mib) / 1024).toFixed(1) : null;
-          const vramTxt = usedGiB ? `${usedGiB} GiB · Unified Memory` : "Unified Memory (shared RAM)";
+          const usedGiB = g.memory_used_mib != null ? (Number(g.memory_used_mib) / 1024).toFixed(1) : null;
+          const vramTxt = usedGiB !== null ? `${usedGiB} GiB · Unified Memory` : "Unified Memory (shared RAM)";
           // Shared system RAM is not dedicated VRAM utilization.
           bars.appendChild(buildMetricRow("VRAM", vramTxt, null));
         } else {
           const usedGiB = (Number(g.memory_used_mib) || 0) / 1024;
           const totalGiB = (Number(g.memory_total_mib) || 0) / 1024;
-          const memPct =
-            g.memory_pct !== undefined && g.memory_pct !== null
-              ? Number(g.memory_pct)
-              : totalGiB > 0
-                ? (usedGiB / totalGiB) * 100
-                : 0;
+          const memPct = g.memory_pct != null ? Number(g.memory_pct) : null;
           bars.appendChild(
             buildMetricRow("VRAM", `${usedGiB.toFixed(1)} / ${totalGiB.toFixed(1)} GiB (${fmtNum1(memPct)}%)`, memPct)
           );
@@ -1411,7 +1406,7 @@
         clearNode(tbody);
         tbody.appendChild(
           el("tr", null, el("td", {
-            colspan: "15",
+            colspan: "11",
             className: "empty-cell",
             textContent: "Cluster routing not configured on this server.",
           }))
@@ -1452,7 +1447,7 @@
           "tr",
           null,
           el("td", {
-            colspan: "15",
+            colspan: "11",
             className: "empty-cell",
             textContent: "No cluster nodes configured.",
           })
@@ -1531,7 +1526,7 @@
       });
 
       const activeReqs = Number(node.active_requests || 0);
-      const maxConc = Number(node.max_concurrent || 0);
+      const maxConc = Number(node.effective_concurrency ?? node.max_concurrent ?? 0);
       const concCell = el("td", {
         className: "num",
         textContent: fmtInt(activeReqs) + " / " + fmtInt(maxConc),
@@ -1651,21 +1646,15 @@
         onClick: () => confirmRemoveNode(node),
       });
 
+      nameCell.appendChild(el("div", {className:"user-cell-sub",textContent:url,title:url}));
+      const stackCell = (...pairs) => el("td",null,el("div",{className:"cell-stack"},pairs.map(([label,cell]) =>
+        el("div",null,[el("span",{className:"muted",textContent:label+" "}),el("span",{textContent:cell.textContent})]))));
       const tr = el("tr", null, [
-        nameCell,
-        urlCell,
-        tierCell,
-        statusCell,
-        maxCtxCell,
-        concCell,
-        queueCell,
-        tpsCell,
-        ttftCell,
-        utilCell,
-        cacheHitCell,
-        memCell,
-        reqsCell,
-        modelsCell,
+        nameCell, tierCell, statusCell, maxCtxCell,
+        stackCell(["Active",concCell],["Queued",queueCell]),
+        stackCell(["tok/s",tpsCell],["TTFT ms",ttftCell]),
+        stackCell(["Cache",cacheHitCell],["Slots",utilCell]),
+        memCell, reqsCell, modelsCell,
         el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [drainBtn, removeBtn])),
       ]);
       tbody.appendChild(tr);
@@ -2533,27 +2522,6 @@
       headerUser.textContent = u ? (u.username || u.email || "admin") : "";
       headerUser.title = u ? (u.role || "admin") : "Current administrator";
     }
-    const badge = document.getElementById("admin-2fa-status");
-    const disabledActions = document.getElementById("admin-2fa-disabled-actions");
-    const setupBox = document.getElementById("admin-totp-setup-box");
-    const disableForm = document.getElementById("admin-totp-disable-form");
-    if (!badge || !disabledActions || !setupBox || !disableForm) return;
-
-    const enabled = Boolean(
-      state.currentUser && (state.currentUser.totp_enabled || state.currentUser.two_factor_enabled)
-    );
-    if (enabled) {
-      badge.textContent = "2FA Enabled";
-      badge.className = "badge badge-hot";
-      disabledActions.hidden = true;
-      setupBox.hidden = true;
-      disableForm.hidden = false;
-    } else {
-      badge.textContent = "2FA Disabled";
-      badge.className = "badge badge-user";
-      disabledActions.hidden = false;
-      disableForm.hidden = true;
-    }
   }
 
   // --- Boot & Event Wiring ---
@@ -2670,6 +2638,15 @@
   }
 
   function init() {
+    const shell = document.querySelector(".dash-shell");
+    const sidebarToggle = document.getElementById("desktop-sidebar-toggle");
+    if (shell && sidebarToggle) {
+      const key = "zako.sidebar."+'admin';
+      const apply = value => {shell.classList.toggle("sidebar-collapsed",value);sidebarToggle.setAttribute("aria-expanded",String(!value));sidebarToggle.setAttribute("aria-label",value?"Expand sidebar":"Collapse sidebar");};
+      try {apply(localStorage.getItem(key)==="1");} catch {}
+      sidebarToggle.addEventListener("click",()=>{const next=!shell.classList.contains("sidebar-collapsed");apply(next);try{localStorage.setItem(key,next?"1":"0")}catch{}});
+      document.querySelectorAll(".side-link").forEach(link=>{if(!link.title)link.title=link.textContent.trim();});
+    }
     initOperations();
     const endpoint = document.getElementById("gateway-base-url");
     if (endpoint) endpoint.textContent = window.location.origin + "/v1";
@@ -2810,23 +2787,6 @@
       }
     });
 
-    // 2FA Copy Secret button
-    const copySecretBtn = document.getElementById("admin-btn-copy-secret");
-    if (copySecretBtn) {
-      copySecretBtn.addEventListener("click", async () => {
-        const secretEl = document.getElementById("admin-totp-secret-text");
-        const val = secretEl ? secretEl.textContent.trim() : "";
-        if (!val) return;
-        try {
-          if (!await copyText(val)) throw new Error("Clipboard unavailable");
-          showToast("2FA secret copied to clipboard.", "ok");
-        } catch {
-          showToast("Copy failed — select secret manually.", "error");
-        }
-      });
-    }
-
-    // Password + 2-step TOTP login form (no API-key tab)
     const loginForm = document.getElementById("auth-login-form");
 
     if (loginForm) {
@@ -2944,76 +2904,6 @@
           showToast("Admin password updated.", "ok");
         } catch (err) {
           errEl.textContent = err.message || "Failed to update password.";
-          errEl.hidden = false;
-        }
-      });
-    }
-
-    const admin2faSetupBtn = document.getElementById("admin-btn-2fa-setup");
-    if (admin2faSetupBtn) {
-      admin2faSetupBtn.addEventListener("click", async () => {
-        const errEl = document.getElementById("admin-totp-setup-error");
-        errEl.hidden = true;
-        admin2faSetupBtn.disabled = true;
-        try {
-          const res = await apiRequest("POST", "/api/me/2fa/setup", {});
-          document.getElementById("admin-totp-qr-img").src = res.qr_svg_data_uri || res.qr_data_url || res.qr_code || res.qr_url || "";
-          document.getElementById("admin-totp-secret-text").textContent = res.secret || res.totp_secret || "";
-          document.getElementById("admin-totp-verify-code").value = "";
-          document.getElementById("admin-totp-setup-box").hidden = false;
-          document.getElementById("admin-totp-verify-code").focus();
-        } catch (err) {
-          showToast("2FA setup failed: " + err.message, "error");
-        } finally {
-          admin2faSetupBtn.disabled = false;
-        }
-      });
-    }
-
-    const admin2faEnableForm = document.getElementById("admin-totp-enable-form");
-    if (admin2faEnableForm) {
-      admin2faEnableForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const errEl = document.getElementById("admin-totp-setup-error");
-        errEl.hidden = true;
-        const code = document.getElementById("admin-totp-verify-code").value.trim();
-        if (!code) return;
-        try {
-          await apiRequest("POST", "/api/me/2fa/enable", { code, totp_code: code });
-          document.getElementById("admin-totp-setup-box").hidden = true;
-          document.getElementById("admin-totp-verify-code").value = "";
-          showToast("Admin 2FA enabled.", "ok");
-          await loadAdminMe();
-        } catch (err) {
-          errEl.textContent = err.message || "Invalid 2FA code.";
-          errEl.hidden = false;
-        }
-      });
-    }
-
-    const admin2faDisableForm = document.getElementById("admin-totp-disable-form");
-    if (admin2faDisableForm) {
-      admin2faDisableForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const errEl = document.getElementById("admin-totp-disable-error");
-        errEl.hidden = true;
-        const val = document.getElementById("admin-totp-disable-code").value.trim();
-        const payload = {};
-        if (val) {
-          if (/^[0-9]{6}$/.test(val)) {
-            payload.code = val;
-            payload.totp_code = val;
-          } else {
-            payload.password = val;
-          }
-        }
-        try {
-          await apiRequest("POST", "/api/me/2fa/disable", payload);
-          document.getElementById("admin-totp-disable-code").value = "";
-          showToast("Admin 2FA disabled.", "ok");
-          await loadAdminMe();
-        } catch (err) {
-          errEl.textContent = err.message || "Failed to disable 2FA.";
           errEl.hidden = false;
         }
       });

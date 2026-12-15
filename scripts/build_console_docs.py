@@ -24,6 +24,8 @@ PAGES = [
 ]
 LINKS = {Path(source).name: "/docs/" + slug for slug, _, source, _ in PAGES if source}
 FENCE = chr(96) * 3
+DOC_ROLES = {"operations":"super_admin","serving":"admin","api":"admin","cli":"admin"}
+
 
 
 def inline(value):
@@ -196,17 +198,17 @@ def cli_reference():
 
 
 def page_html(slug,title,body,toc):
-    nav=""
+    nav='<a data-doc-role="user" href="/docs/user">User guide</a><a data-doc-role="admin" href="/docs/admin">Administrator guide</a><a data-doc-role="super_admin" href="/docs/super-admin">Super-admin guide</a>'
     for group in ("Operate","Reference","Evidence"):
         nav+=f'<h3>{group}</h3>'
         for s,t,_,g in PAGES:
             if g==group:
                 current=' aria-current="page"' if s==slug else ""
-                nav+=f'<a href="/docs/{s}"{current}>{html.escape(t)}</a>'
+                nav+=f'<a data-doc-role="{DOC_ROLES.get(s,"user")}" href="/docs/{s}"{current}>{html.escape(t)}</a>'
     toc_html="".join(f'<a class="depth-{depth}" href="#{ident}">{html.escape(label)}</a>' for ident,label,depth in toc if depth<=3)
     return f'''<!doctype html>
 <html lang="en" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>{html.escape(title)} · Zako Docs</title><link rel="icon" href="/favicon.svg"><script src="/theme_init.js"></script><link rel="stylesheet" href="/docs/docs.css"></head>
-<body><a class="skip" href="#main">Skip to content</a><header class="docs-top"><a href="/docs" class="brand">zako<span>.</span> <small>docs</small></a><button id="docs-menu" type="button" aria-expanded="false" aria-controls="docs-nav">Contents</button><div class="docs-actions"><a href="/admin">Admin</a><a href="/account">Account</a><a href="/chat">Playground</a><select id="docs-theme" aria-label="Theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div></header>
+<body><a class="skip" href="#main">Skip to content</a><header class="docs-top"><a href="/docs" class="brand">zako<span>.</span> <small>docs</small></a><button id="docs-menu" type="button" aria-expanded="false" aria-controls="docs-nav">Contents</button><div class="docs-actions"><a data-doc-role="admin" href="/admin">Admin</a><a href="/account">Account</a><a href="/chat">Playground</a><select id="docs-theme" aria-label="Theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div></header>
 <div class="docs-layout"><nav id="docs-nav" aria-label="Documentation"><a class="doc-home" href="/docs">Documentation home</a>{nav}</nav>
 <main id="main"><div class="doc-kicker">ZAKO / DOCUMENTATION</div><h1>{html.escape(title)}</h1>{body}<footer>Generated from repository documentation and serving interfaces. <a href="/docs">All documentation</a></footer></main>
 <aside aria-label="On this page"><strong>On this page</strong>{toc_html}</aside></div><script src="/docs/docs.js"></script></body></html>
@@ -219,9 +221,17 @@ def build():
         raw=(ROOT/source).read_text() if source else api_reference() if slug=="api" else cli_reference()
         body,toc=render_markdown(raw)
         docs[slug+".html"]=page_html(slug,title,body,toc)
-    cards="".join(f'<a class="doc-card" href="/docs/{slug}"><small>{group}</small><strong>{html.escape(title)}</strong><span>Read reference</span></a>' for slug,title,_,group in PAGES)
-    home='<p class="lead">Operate, troubleshoot and understand Zako from the running gateway. Start with the administrator handbook, then use source-derived API and configuration references.</p><label class="doc-search">Find a page<input id="doc-search" type="search" placeholder="Search topics"></label><div class="doc-cards">'+cards+'</div><p>For sensitive operations, sign in to the gateway. Documentation contains no host credentials or live user data.</p>'
+    cards="".join(f'<a data-doc-role="{DOC_ROLES.get(slug,"user")}" class="doc-card" href="/docs/{slug}"><small>{group}</small><strong>{html.escape(title)}</strong><span>Read reference</span></a>' for slug,title,_,group in PAGES)
+    home='<p class="lead">Operate, troubleshoot and understand Zako from the running gateway. Choose the guide for your role; reference pages describe the implementation.</p><label class="doc-search">Find a page<input id="doc-search" type="search" placeholder="Search topics"></label><div class="doc-cards">'+cards+'</div><p>For sensitive operations, sign in to the gateway. Documentation contains no host credentials or live user data.</p>'
     docs["index.html"]=page_html("index","Infrastructure documentation",home,[])
+    guides = {
+        "user": ("User guide", "<p>Connect Pi or the OpenAI Python package to your gateway's /v1 endpoint. Sign in to Account, create an API key, and select a model permitted by your account. Playground uses your browser session. Inspect /v1/models for your actual context, output and request limits. Keep API keys private; revoke and rotate them from Account. HTTP 401 means authenticate, 403 means check onboarding or policy, 429 means wait or reduce concurrency. Contact an administrator for unavailable models or larger quotas.</p>"),
+        "admin": ("Administrator guide", "<p>Manage accounts, keys, allowed models, quotas, usage and worker health in Admin. Use the serving, CLI and API references for deployment and integration. Model catalog values are estimates; worker runtime metadata is authoritative. Super-admin controls are intentionally separate.</p>"),
+        "super-admin": ("Super-admin guide", "<p>Manage privileged routing holds, node limits, sessions, operator audit, backups and recovery. Read the administrator handbook before maintenance. Use the account security page for your own password and TOTP; revoke account sessions separately from API keys.</p>"),
+    }
+    for slug,(title,intro) in guides.items():
+        docs[slug+".html"] = page_html(slug,title,intro+home,[])
+
     return docs
 
 

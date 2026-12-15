@@ -10,6 +10,8 @@ def test_serving_dependency_direction():
     package = Path(conversation.__file__).parent
     allowed = {
         "http_transport": set(),
+        "model_discovery": set(),
+        "web_access": {"access_control"},
         "totp": set(),
         "model_configs": set(),
         "access_control": {"totp", "model_configs"},
@@ -19,8 +21,8 @@ def test_serving_dependency_direction():
         "native": {"telemetry"},
         "service": {"conversation", "native", "telemetry"},
         "operator_api": {"access_control"},
-        "http_adapter": {"operator_api", "access_control", "conversation", "http_transport", "service", "telemetry"},
-        "gateway": {"operator_api", "access_control", "configuration", "http_transport", "telemetry"},
+        "http_adapter": {"web_access", "model_discovery", "operator_api", "access_control", "conversation", "http_transport", "service", "telemetry"},
+        "gateway": {"web_access", "model_discovery", "operator_api", "access_control", "configuration", "http_transport", "telemetry"},
     }
     for name, dependencies in allowed.items():
         tree = ast.parse((package / f"{name}.py").read_text())

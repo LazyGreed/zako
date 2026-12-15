@@ -20,11 +20,12 @@
     "sec-keys": "keys",
     "sec-models": "usage",
     "card-2fa": "security",
-    "card-change-pw": "password",
+    "card-change-pw": "security",
   };
 
   function resolveViewName(raw) {
     const cleaned = String(raw || "").replace(/^#/, "").trim().toLowerCase();
+    if (cleaned === "password") return "security";
     if (VIEW_META[cleaned]) return cleaned;
     if (LEGACY_HASH_MAP[cleaned]) return LEGACY_HASH_MAP[cleaned];
     return "overview";
@@ -308,13 +309,17 @@
 
     const modelsTbody = $("models-tbody");
     modelsTbody.innerHTML = "";
-    const models = Array.isArray(data.by_model) ? data.by_model : [];
+    const models = Array.isArray(data.by_model) ? [...data.by_model].sort((a,b)=>Number(b.total_requests||0)-Number(a.total_requests||0)) : [];
+    $("usage-model-count").textContent=fmt(models.length);
+    $("usage-model-requests").textContent=fmt(models.reduce((s,m)=>s+Number(m.total_requests||0),0));
+    $("usage-model-tokens").textContent=fmt(models.reduce((s,m)=>s+Number(m.total_prompt_tokens||0)+Number(m.total_completion_tokens||0),0));
+    $("usage-model-errors").textContent=fmt(models.reduce((s,m)=>s+Number(m.total_errors||0),0));
     if (models.length === 0) {
       modelsTbody.innerHTML = '<tr><td colspan="6" class="muted">No model usage recorded yet.</td></tr>';
     } else {
       for (const m of models) {
         const tr = document.createElement("tr");
-        const c1 = document.createElement("td"); c1.textContent = m.model;
+        const c1 = document.createElement("td"); c1.textContent = m.model || m.model_id || "Unknown model";
         const c2 = document.createElement("td"); c2.className = "num"; c2.textContent = fmt(m.total_requests);
         const c3 = document.createElement("td"); c3.className = "num"; c3.textContent = fmt(m.total_prompt_tokens);
         const c4 = document.createElement("td"); c4.className = "num"; c4.textContent = fmt(m.total_completion_tokens);
@@ -344,6 +349,11 @@
       return;
     }
     try {
+      const next = new URLSearchParams(location.search).get("next");
+      if (next === "/chat" || next === "/docs" || /^\/docs\/[a-z-]+$/.test(next || "")) {
+        location.replace(next);
+        return;
+      }
       renderPortal(data);
       setView("portal");
     } catch (err) {
@@ -632,5 +642,14 @@
 
   initThemeAndSidebar();
   initClientGuide();
+  const shell = document.querySelector(".dash-shell");
+    const sidebarToggle = document.getElementById("desktop-sidebar-toggle");
+    if (shell && sidebarToggle) {
+      const key = "zako.sidebar."+'account';
+      const apply = value => {shell.classList.toggle("sidebar-collapsed",value);sidebarToggle.setAttribute("aria-expanded",String(!value));sidebarToggle.setAttribute("aria-label",value?"Expand sidebar":"Collapse sidebar");};
+      try {apply(localStorage.getItem(key)==="1");} catch {}
+      sidebarToggle.addEventListener("click",()=>{const next=!shell.classList.contains("sidebar-collapsed");apply(next);try{localStorage.setItem(key,next?"1":"0")}catch{}});
+      document.querySelectorAll(".side-link").forEach(link=>{if(!link.title)link.title=link.textContent.trim();});
+    }
   loadMe();
 })();

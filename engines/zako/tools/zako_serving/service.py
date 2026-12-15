@@ -811,6 +811,10 @@ class MultiModelRouter:
                 "engine_loaded": lc["engine_loaded"],
                 "context_window": c.max_seq,
                 "max_output_tokens": min(32768, c.default_max_tokens),
+                "default_max_tokens": c.default_max_tokens,
+                "max_concurrent": c.max_concurrent,
+                "context_safety_margin": c.context_safety_margin,
+                "metadata_source": "worker",
                 "default_reasoning_effort": c.default_reasoning_effort,
             }
             if c.model_aliases:

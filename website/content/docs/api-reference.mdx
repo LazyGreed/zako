@@ -101,3 +101,10 @@ Context window includes input plus generation. Gateway estimates are approximate
 | 503 | Unavailable / no eligible capacity | Check health, holds, context, config and startup |
 
 All request fields in this page are a practical guide; the generated inventory below reflects recognized route branches. The installed source and runtime validation remain authoritative for optional fields, exact error codes and backend-specific behavior.
+
+
+## Authorized model discovery
+
+GET /v1/models returns OpenAI-compatible model entries, filtered by the caller’s exact model allowlist. Worker-reported context_window, max_output_tokens, default_max_tokens, track, family, weight_format, max_concurrent and other available runtime metadata are retained by gateway polling. Effective account limits are applied; the limits object describes the account’s context, output, RPM and concurrency ceilings. Gateway worker_count and available_slots describe sampled eligible routing capacity, not a reservation. Missing backend metadata is omitted; node advertisements are marked metadata_source=node_advertisement. A catalog record or file on disk is not a live model. The context limit includes input and output. Actual admissible output depends on tokenization and remaining context.
+
+The browser playground requires a valid account session and uses that session for inference. API keys remain for SDKs and harnesses. Built-in docs have user, admin and super-admin sections enforced by session role; public repository documentation remains public.

@@ -154,6 +154,7 @@ def _start_test_server(
     idle_timeout_sec: float = 0.0,
     lazy_load: bool = False,
     batch_mode: bool = False,
+    access_controller=None,
 ) -> Tuple[srv.ZakoHTTPServer, srv.ServerContext, threading.Thread, int]:
     env_prefix = []
     if startup_delay > 0:
@@ -189,7 +190,7 @@ def _start_test_server(
         idle_timeout_sec=idle_timeout_sec,
         lazy_load=lazy_load,
     )
-    httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx))
+    httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx, access_controller=access_controller))
     port = httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()

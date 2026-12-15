@@ -103,6 +103,7 @@
           <span class="brand-wordmark">zako<span>.</span></span>
           <span class="console-brand-caption">Infrastructure</span>
         </div>
+        <button type="button" class="icon-btn desktop-sidebar-toggle" id="desktop-sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true" title="Toggle sidebar"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="12" height="10"/><path d="M6 3v10"/></svg></button>
         <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close navigation">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3L3 13"/></svg>
         </button>
@@ -151,10 +152,7 @@
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/><circle cx="6" cy="4" r="1.7" fill="var(--paper)"/><circle cx="10" cy="8" r="1.7" fill="var(--paper)"/><circle cx="5" cy="12" r="1.7" fill="var(--paper)"/></svg>
             <span class="nav-text">Operations</span>
           </a>
-          <a href="#security" class="side-link" data-view="security">
-            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l5.2 2v4.1c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V3.8L8 1.8z"/><path d="M5.8 8l1.5 1.5L10.4 6.4"/></svg>
-            <span class="nav-text">Security</span>
-          </a>
+          <a href="/account#security" class="side-link" title="Account security"><svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="7" width="10" height="7"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span class="nav-text">Account security</span></a>
         </div>
       </nav>
 
@@ -364,19 +362,9 @@
             </div>
             <div class="table-wrap">
               <table id="cluster-table" class="data-table">
-                <thead>
-                  <tr>
-                    <th>Node</th>
-                    <th>Tier</th>
-                    <th>Status</th>
-                    <th>Active / Max</th>
-                    <th>Max Context</th>
-                    <th>Models</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
+                <thead><tr><th scope="col">Worker / endpoint</th><th scope="col">Tier</th><th scope="col">Status</th><th scope="col">Context</th><th scope="col">Load / queue</th><th scope="col">Performance</th><th scope="col">Cache / utilization</th><th scope="col">Memory available</th><th scope="col">Requests / errors</th><th scope="col">Models</th><th scope="col">Actions</th></tr></thead>
                 <tbody id="cluster-tbody">
-                  <tr><td colspan="7" class="empty-cell">No worker nodes registered.</td></tr>
+                  <tr><td colspan="11" class="empty-cell">No worker nodes registered.</td></tr>
                 </tbody>
               </table>
             </div>
@@ -621,7 +609,7 @@
             </div>
           </div>
 
-          <form id="create-key-form" class="inline-bar create-key-bar">
+          <details class="editor-disclosure"><summary><span><strong>Create API key</strong><small>Choose an account, name and optional expiry.</small></span><span class="disclosure-indicator"></span></summary><form id="create-key-form" class="inline-bar create-key-bar">
             <div class="field">
               <label for="key-user-select">Owner</label>
               <select id="key-user-select" required>
@@ -639,22 +627,13 @@
             <div class="field field-submit">
               <button id="create-key-btn" class="btn-primary btn-sm" type="submit">Create Key</button>
             </div>
-          </form>
+          </form></details>
 
           <div class="table-wrap">
             <table id="keys-table" class="data-table">
-              <thead>
-                <tr>
-                  <th>Name / Prefix</th>
-                  <th>Owner</th>
-                  <th>Status</th>
-                  <th>Requests / Tokens</th>
-                  <th>Last Used / Expires</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
+              <thead><tr><th scope="col">Prefix</th><th scope="col">Owner</th><th scope="col">Label</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Requests</th><th scope="col">Actions</th></tr></thead>
               <tbody id="keys-tbody">
-                <tr><td colspan="6" class="empty-cell">No API keys found.</td></tr>
+                <tr><td colspan="8" class="empty-cell">No API keys found.</td></tr>
               </tbody>
             </table>
           </div>
@@ -675,19 +654,9 @@
 
           <div class="table-wrap">
             <table id="users-table" class="data-table">
-              <thead>
-                <tr>
-                  <th>User</th>
-                  <th>Role</th>
-                  <th>Enabled</th>
-                  <th>Quotas (Ctx / Tok / RPM / Conc)</th>
-                  <th>Allowed Models</th>
-                  <th>Usage</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
+              <thead><tr><th scope="col">Account</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Context</th><th scope="col">Output</th><th scope="col">RPM</th><th scope="col">Slots</th><th scope="col">Active</th><th scope="col">Requests / errors</th><th scope="col">Actions</th></tr></thead>
               <tbody id="users-tbody">
-                <tr><td colspan="7" class="empty-cell">No users registered.</td></tr>
+                <tr><td colspan="10" class="empty-cell">No users registered.</td></tr>
               </tbody>
             </table>
           </div>
@@ -763,69 +732,8 @@
         </section>
 
         <section class="panel view-panel" id="panel-security" data-view="security" aria-labelledby="security-heading" hidden>
-          <div class="panel-head">
-            <div>
-              <h2 id="security-heading" class="panel-title">Security</h2>
-            </div>
-            <div class="panel-actions">
-              <span id="admin-2fa-status" class="badge badge-user">2FA Disabled</span>
-            </div>
-          </div>
-
-          <div class="security-grid">
-            <form id="admin-pw-form" class="security-box">
-              <span class="index-label">CREDENTIALS</span>
-              <h3 class="sub-title">Change Admin Password</h3>
-              <div class="field">
-                <label for="admin-pw-current">Current password</label>
-                <input id="admin-pw-current" type="password" autocomplete="current-password" required>
-              </div>
-              <div class="field">
-                <label for="admin-pw-new">New password (min 6 characters)</label>
-                <input id="admin-pw-new" type="password" autocomplete="new-password" minlength="6" required>
-              </div>
-              <p id="admin-pw-error" class="form-error" role="alert" hidden></p>
-              <div class="form-actions">
-                <button id="admin-pw-submit" class="btn-primary btn-sm" type="submit">Update password</button>
-              </div>
-            </form>
-
-            <div id="admin-2fa-box" class="security-box">
-              <span class="index-label">TWO-FACTOR AUTHENTICATION</span>
-              <h3 class="sub-title">TOTP Authenticator</h3>
-              <p class="muted-text">Protect administrator login with an RFC 6238 authenticator app.</p>
-
-              <div id="admin-2fa-disabled-actions">
-                <button id="admin-btn-2fa-setup" class="btn-primary btn-sm" type="button">Setup 2FA (QR Code)</button>
-              </div>
-
-              <div id="admin-totp-setup-box" class="admin-totp-setup" hidden>
-                <div class="qr-frame">
-                  <img id="admin-totp-qr-img" alt="Admin 2FA QR Code" width="184" height="184">
-                </div>
-                <div class="secret-row">
-                  <code id="admin-totp-secret-text" class="reveal-code"></code>
-                  <button id="admin-btn-copy-secret" class="btn-outline btn-xs" type="button">Copy Secret</button>
-                </div>
-                <form id="admin-totp-enable-form" class="inline-form-row">
-                  <input id="admin-totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required placeholder="6-digit code">
-                  <button id="admin-btn-2fa-enable" class="btn-primary btn-sm" type="submit">Verify &amp; Enable</button>
-                </form>
-                <p id="admin-totp-setup-error" class="form-error" role="alert" hidden></p>
-              </div>
-
-              <form id="admin-totp-disable-form" class="security-box-inner" hidden>
-                <div class="field">
-                  <label for="admin-totp-disable-code">Confirm with password or 6-digit code</label>
-                  <input id="admin-totp-disable-code" type="text" autocomplete="off" placeholder="Password or 6-digit code">
-                </div>
-                <p id="admin-totp-disable-error" class="form-error" role="alert" hidden></p>
-                <div class="form-actions">
-                  <button id="admin-btn-2fa-disable" class="btn-danger btn-sm" type="submit">Disable 2FA</button>
-                </div>
-              </form>
-            </div>
-          </div>
+          <div class="panel-head"><div><h2 id="security-heading" class="panel-title">Security</h2><p class="workspace-description">Account credentials are managed in your personal account.</p></div></div>
+          <div class="security-box"><h3 class="sub-title">Password and two-factor authentication</h3><p>Review your own credentials in Account. Administrative session revocation and audit history are available in Operations.</p><div class="row-actions"><a class="btn-primary btn-sm" href="/account#security">Account security</a><a class="btn-outline btn-sm" href="#operations" data-jump-view="operations">Operations</a></div></div>
         </section>
 
       </main>

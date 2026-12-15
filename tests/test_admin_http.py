@@ -192,14 +192,14 @@ def test_admin_static_assets_and_public_routes(admin_server):
         assert expected_ct in headers.get("content-type", "")
         assert len(raw) > 0
 
-    # Health and Chat UI remain accessible without auth even when auth_enabled=True
+    # Health remains public; chat requires a signed-in browser session
     status, _hdrs, health = _request_json(port, "GET", "/health")
     assert status == 200
     assert health["status"] == "ok"
 
-    status, _hdrs, raw = _request(port, "GET", "/")
-    assert status == 200
-    assert len(raw) > 0
+    status, hdrs, raw = _request(port, "GET", "/")
+    assert status == 302
+    assert hdrs["location"].startswith("/account?next=")
 
     # Cross-origin administrative preflights never grant access
     status, headers, _raw = _request(port, "OPTIONS", "/admin/api/settings")

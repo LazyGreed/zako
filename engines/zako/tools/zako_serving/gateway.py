@@ -34,6 +34,8 @@ from .access_control import (
     RequestLease,
     calculate_model_resources,
 )
+from .web_access import authorize_page, filter_documentation
+from .model_discovery import public_model, positive_int
 from .http_transport import drain_request_body, read_json_body, validate_request_framing, send_inference_cors
 from .operator_api import handle_operator_read, handle_operator_write
 from .telemetry import collect_system_resources
@@ -81,6 +83,7 @@ class BackendNode:
     total_requests: int = 0
     total_errors: int = 0
     discovered_models: List[str] = field(default_factory=list)
+    discovered_metadata: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_check_ts: float = 0.0
     last_error: Optional[str] = None
 
@@ -158,6 +161,11 @@ class BackendNode:
     @property
     def effective_concurrency(self) -> int:
         return min(self.max_concurrent, self.operator_concurrency_cap) if self.operator_concurrency_cap is not None else self.max_concurrent
+
+    def context_limit(self, model: str) -> int:
+        info = self.discovered_metadata.get(model) or {}
+        value = positive_int(info.get("context_window"))
+        return min(self.max_ctx, value) if value else self.max_ctx
 
     def supports_model(self, model: str) -> bool:
         """Return True if this node can serve the requested model ID."""
@@ -595,6 +603,7 @@ class ClusterRouter:
                 node._recent_prefixes = existing._recent_prefixes
                 if not node.discovered_models and existing.discovered_models:
                     node.discovered_models = list(existing.discovered_models)
+                node.discovered_metadata = dict(existing.discovered_metadata)
                 if node.system_resources is None and isinstance(existing.system_resources, dict):
                     node.system_resources = dict(existing.system_resources)
             self._apply_node_policy(node)
@@ -756,7 +765,7 @@ class ClusterRouter:
             if not eligible:
                 raise LookupError("No healthy backend nodes available")
 
-            ctx_capable = [n for n in eligible if required_ctx <= n.max_ctx]
+            ctx_capable = [n for n in eligible if required_ctx <= n.context_limit(model)]
             if not ctx_capable:
                 raise LookupError("No healthy backend supports requested context length")
 
@@ -887,6 +896,7 @@ class ClusterRouter:
         rtt_ms: Optional[float] = None
         last_error: Optional[str] = None
         discovered: Optional[List[str]] = None
+        discovered_metadata: Optional[Dict[str, Dict[str, Any]]] = None
         probed_sys_res: Optional[Dict[str, Any]] = None
 
         conn: Optional[http.client.HTTPConnection] = None
@@ -936,6 +946,10 @@ class ClusterRouter:
                             if isinstance(item, dict) and item.get("id")
                         ]
                         discovered = ids
+                        discovered_metadata = {
+                            str(item["id"]).strip(): public_model(item)
+                            for item in data if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+                        }
             except Exception:
                 pass
             finally:
@@ -953,6 +967,7 @@ class ClusterRouter:
             node.last_error = last_error
             if discovered is not None:
                 node.discovered_models = discovered
+                node.discovered_metadata = discovered_metadata or {}
             if probed_sys_res is not None:
                 node.system_resources = probed_sys_res
         return healthy
@@ -1026,6 +1041,7 @@ class ClusterRouter:
                     ]
                     with self._lock:
                         node.discovered_models = [str(e["id"]).strip() for e in entries]
+                        node.discovered_metadata = {str(e["id"]).strip(): public_model(e) for e in entries if isinstance(e.get("id"),str)}
                     return entries
         except Exception:
             pass
@@ -1096,6 +1112,9 @@ def make_gateway_handler(
         "/theme_init.js": ("theme_init.js", "application/javascript; charset=utf-8"),
         "/docs": ("docs/index.html", "text/html; charset=utf-8"),
         "/docs/": ("docs/index.html", "text/html; charset=utf-8"),
+        "/docs/user": ("docs/user.html", "text/html; charset=utf-8"),
+        "/docs/admin": ("docs/admin.html", "text/html; charset=utf-8"),
+        "/docs/super-admin": ("docs/super-admin.html", "text/html; charset=utf-8"),
         "/docs/operations": ("docs/operations.html", "text/html; charset=utf-8"),
         "/docs/serving": ("docs/serving.html", "text/html; charset=utf-8"),
         "/docs/api": ("docs/api.html", "text/html; charset=utf-8"),
@@ -1339,12 +1358,19 @@ def make_gateway_handler(
                 if handle_operator_read(self, access_controller, path, query_str, router):
                     return
                 if path in ui_assets:
+                    role = authorize_page(self, access_controller, path)
+                    if role is None:
+                        return
                     name, content_type = ui_assets[path]
+                    if path in ("/docs", "/docs/"):
+                        name = "docs/" + {"user":"user","admin":"admin","super_admin":"super-admin"}.get(role,"user") + ".html"
                     ui_path = web_dir / name
                     if not ui_path.is_file():
                         self._send_error(404, "UI asset not installed", code="not_found")
                         return
                     raw = ui_path.read_bytes()
+                    if name.startswith("docs/") and name.endswith(".html"):
+                        raw = filter_documentation(raw, role)
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(raw)))
@@ -1455,10 +1481,12 @@ def make_gateway_handler(
                     return
 
                 if path in ("/v1/models", "/models"):
+                    auth = None
                     if access_controller is not None and access_controller.is_auth_enabled():
-                        if self._authenticate_inference() is None:
+                        auth = self._authenticate_inference()
+                        if auth is None:
                             return
-                    self._handle_list_models()
+                    self._handle_list_models(auth)
                     return
 
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
@@ -1507,42 +1535,43 @@ def make_gateway_handler(
                 "nodes": node_entries,
             }
 
-        def _handle_list_models(self) -> None:
-            merged: Dict[str, Dict[str, Any]] = {}
-            now = int(time.time())
+        def _handle_list_models(self, auth=None) -> None:
+            candidates: Dict[str, List[Dict[str, Any]]] = {}
             with router._lock:
-                healthy_nodes = [
-                    n for n in router._nodes.values() if n.enabled and n.healthy
-                ]
-
-            for node in healthy_nodes:
-                if node.discovered_models:
-                    for mid in node.discovered_models:
-                        if mid not in merged:
-                            merged[mid] = {
-                                "id": mid,
-                                "object": "model",
-                                "created": now,
-                                "owned_by": "zako",
-                            }
-                else:
-                    live = router.fetch_live_models(node)
-                    if live:
-                        for entry in live:
-                            mid = str(entry["id"]).strip()
-                            if mid and mid not in merged:
-                                merged[mid] = entry
-                    else:
-                        for mid in node.models:
-                            if mid != "*" and mid not in merged:
-                                merged[mid] = {
-                                    "id": mid,
-                                    "object": "model",
-                                    "created": now,
-                                    "owned_by": "zako",
-                                }
-
-            self._send_json(200, {"object": "list", "data": list(merged.values())})
+                nodes = [n for n in router._nodes.values()
+                         if n.enabled and n.healthy and not n.draining and not n.operator_hold]
+            for node in nodes:
+                # Polling retains metadata; use a live query only before first successful discovery.
+                entries = [v for k,v in node.discovered_metadata.items() if not node.discovered_models or k in node.discovered_models]
+                if not entries:
+                    entries = router.fetch_live_models(node)
+                if not entries:
+                    entries = [{"id":mid,"metadata_source":"node_advertisement"}
+                               for mid in node.discovered_models or node.models if mid != "*"]
+                for entry in entries:
+                    if not entry:
+                        continue
+                    mid = entry.get("id")
+                    if not isinstance(mid,str) or not mid or mid == "*" or not node.supports_model(mid) or (node.discovered_models and mid not in node.discovered_models):
+                        continue
+                    ctx = positive_int(entry.get("context_window"))
+                    entry = {**entry, "context_window": min(ctx, node.max_ctx) if ctx else node.max_ctx,
+                             "max_concurrent":min(positive_int(entry.get("max_concurrent")) or node.effective_concurrency, node.effective_concurrency),
+                             "available_slots":max(0,node.effective_concurrency-node.active_requests),
+                             "metadata_source":entry.get("metadata_source","worker"),
+                             "routing_eligible":True}
+                    scoped = public_model(entry,auth)
+                    if scoped is not None:
+                        candidates.setdefault(mid,[]).append(scoped)
+            merged = []
+            for mid, entries in sorted(candidates.items()):
+                # Keep model-specific limits from one coherent worker capability set.
+                best = max(entries,key=lambda e:(e.get("context_window") or 0,e.get("max_output_tokens") or 0))
+                best = dict(best,worker_count=len(entries),available_slots=sum(e["available_slots"] for e in entries))
+                if auth is not None:
+                    best["available_slots"] = min(best["available_slots"],auth.eff_max_concurrent)
+                merged.append(best)
+            self._send_json(200, {"object":"list","data":merged})
 
         def do_PATCH(self) -> None:
             self._operator_actor = None

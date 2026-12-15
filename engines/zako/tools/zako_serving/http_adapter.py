@@ -22,6 +22,8 @@ from .access_control import (
     calculate_model_resources,
 )
 from .conversation import IncrementalDecoder, StreamingToolCallParser, _StopStringFilter, parse_qwen4_tool_call
+from .web_access import authorize_page, filter_documentation
+from .model_discovery import context_model, public_model
 from .http_transport import drain_request_body, read_json_body, validate_request_framing, send_inference_cors
 from .operator_api import handle_operator_read, handle_operator_write
 from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
@@ -342,6 +344,9 @@ def make_handler(
                     "/theme_init.js": ("theme_init.js", "application/javascript; charset=utf-8"),
                     "/docs": ("docs/index.html", "text/html; charset=utf-8"),
                     "/docs/": ("docs/index.html", "text/html; charset=utf-8"),
+                    "/docs/user": ("docs/user.html", "text/html; charset=utf-8"),
+                    "/docs/admin": ("docs/admin.html", "text/html; charset=utf-8"),
+                    "/docs/super-admin": ("docs/super-admin.html", "text/html; charset=utf-8"),
                     "/docs/operations": ("docs/operations.html", "text/html; charset=utf-8"),
                     "/docs/serving": ("docs/serving.html", "text/html; charset=utf-8"),
                     "/docs/api": ("docs/api.html", "text/html; charset=utf-8"),
@@ -358,12 +363,19 @@ def make_handler(
                 if handle_operator_read(self, access_controller, path, query_str):
                     return
                 if path in ui_assets:
+                    role = authorize_page(self, access_controller, path)
+                    if role is None:
+                        return
                     name, content_type = ui_assets[path]
+                    if path in ("/docs", "/docs/"):
+                        name = "docs/" + {"user":"user","admin":"admin","super_admin":"super-admin"}.get(role,"user") + ".html"
                     ui_path = Path(__file__).resolve().parent / "web" / name
                     if not ui_path.is_file():
                         self._send_error(404, "UI asset not installed", code="not_found")
                         return
                     raw = ui_path.read_bytes()
+                    if name.startswith("docs/") and name.endswith(".html"):
+                        raw = filter_documentation(raw, role)
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(raw)))
@@ -472,37 +484,14 @@ def make_handler(
                 if path in ("/v1/models", "/models"):
                     if not self._check_worker_secret():
                         return
+                    auth = None
                     if not is_cluster_worker and access_controller is not None and access_controller.is_auth_enabled():
-                        if self._authenticate_inference() is None:
+                        auth = self._authenticate_inference()
+                        if auth is None:
                             return
-                    if is_pool:
-                        self._send_json(200, {
-                            "object": "list",
-                            "data": ctx.list_models(),
-                        })
-                        return
-                    now = int(time.time())
-                    model_entry: Dict[str, Any] = {
-                        "id": ctx.model_id,
-                        "object": "model",
-                        "created": now,
-                        "owned_by": "zako",
-                        "context_window": ctx.max_seq,
-                        "max_output_tokens": min(32768, ctx.default_max_tokens),
-                        "default_reasoning_effort": ctx.default_reasoning_effort,
-                    }
-                    if ctx.model_aliases:
-                        model_entry["aliases"] = list(ctx.model_aliases)
-                    if ctx.resolved_track:
-                        model_entry["track"] = ctx.resolved_track
-                    if ctx.resolved_family:
-                        model_entry["family"] = ctx.resolved_family
-                    if ctx.resolved_weight_format:
-                        model_entry["weight_format"] = ctx.resolved_weight_format
-                    self._send_json(200, {
-                        "object": "list",
-                        "data": [model_entry],
-                    })
+                    entries = ctx.list_models() if is_pool else [context_model(ctx)]
+                    self._send_json(200, {"object":"list","data":[item for e in entries
+                        if (item := public_model(e,auth)) is not None]})
                     return
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
             except AccessControlError as exc:

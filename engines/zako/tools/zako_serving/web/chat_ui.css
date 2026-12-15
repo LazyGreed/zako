@@ -347,3 +347,48 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
 .account-link { text-decoration: none; white-space: nowrap; }
 .account-link:hover { color: var(--cobalt-deep); }
 @media (max-width: 600px) { .account-link { padding-inline: 4px; } }
+
+/* Chat workspace: familiar interaction geometry, original Living Notebook tokens. */
+.app { grid-template-columns:240px minmax(0,1fr); }
+.sidebar { padding:16px 12px; gap:12px; }
+.sidebar .brand { padding:4px 4px 8px; }
+.sidebar .brand .eyebrow { display:none; }
+.wordmark { font-size:27px; }
+.new-chat { background:transparent; border:0; border-radius:8px; padding:11px; font-weight:600; }
+.history-item .history-select { border:0; border-radius:8px; padding:9px 10px; }
+.history-item .history-select[aria-current="true"] { background:var(--paper); border-left:0; }
+.topbar { min-height:58px; border-bottom:0; padding:9px 20px; }
+.menu { display:inline-flex; align-items:center; justify-content:center; min-width:34px; height:34px; border:0; border-radius:7px; }
+.model-field > .eyebrow { display:none; }
+.model-trigger { border:0; font-size:17px; font-weight:650; }
+.thread { scrollbar-gutter:stable; }
+.reading-column { width:min(100%,800px); padding-inline:22px; }
+.welcome { text-align:center; padding:clamp(40px,18vh,170px) 0 34px; }
+.welcome h1 { font:600 clamp(26px,4vw,36px)/1.2 var(--sans); letter-spacing:-.04em; margin:0 0 12px; }
+.welcome p { margin:0 auto; font-size:14px; }
+.suggestions { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-top:24px; }
+.suggestions button { border:1px solid var(--rules); border-radius:10px; padding:11px; font-size:13px; }
+.message.user { border:0; border-radius:18px; padding:12px 17px; max-width:80%; }
+.message.user .message-label { display:none; }
+.message.assistant { border:0; padding:8px 0 18px; }
+.message.assistant .message-label { color:var(--graphite); margin-bottom:8px; }
+.message.assistant .body { font-size:16px; line-height:1.65; }
+.composer-area { border:0; padding:8px 0 14px; }
+.composer { border:1px solid var(--rules); border-radius:22px; }
+.composer textarea { min-height:52px; padding:14px 17px 6px; resize:none; }
+.composer-actions { border:0; padding:6px 10px 10px; }
+.send { border-radius:50%; min-width:40px; min-height:40px; padding:8px; }
+.footer-note { justify-content:center; text-align:center; font-size:11px; }
+.footer-note > span:last-child { display:none; }
+@media(min-width:901px) {
+ .app.chat-sidebar-collapsed { grid-template-columns:minmax(0,1fr); }
+ .app.chat-sidebar-collapsed .sidebar { display:none; }
+}
+@media(max-width:900px) { .app { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:600px) {
+ .reading-column { padding-inline:14px; }
+ .welcome { padding-top:clamp(24px,12vh,80px); }
+ .suggestions { grid-template-columns:1fr; }
+ .topbar { padding:8px 10px; }
+ .message.user { max-width:90%; }
+}

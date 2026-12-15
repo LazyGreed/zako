@@ -13,7 +13,7 @@
   <div class="app">
     <aside class="sidebar" id="sidebar" aria-label="Conversation history">
       <div class="brand"><button id="close-sidebar" class="close-sidebar" type="button" aria-label="Close conversations">×</button><span class="wordmark">zako<span>.</span></span><span class="eyebrow">Local inference<br>Playground</span></div>
-      <button class="new-chat" id="new-chat" type="button"><span>New conversation</span><span aria-hidden="true">＋</span></button>
+      <button class="new-chat" id="new-chat" type="button"><span>New chat</span><span aria-hidden="true">＋</span></button>
       <div class="section-label">Conversations</div>
       <nav id="history" class="history" aria-label="Saved conversations"></nav>
       <div class="sidebar-bottom">
@@ -53,9 +53,7 @@
               <label for="max-output">Maximum output tokens</label>
               <input id="max-output" type="number" min="1" max="32768" step="1" placeholder="Server default">
               <p class="note">Leave blank to use the model's default. The server limits output to remaining context.</p>
-              <label for="api-key">API Key</label>
-              <input id="api-key" type="password" placeholder="zako_... (optional)" autocomplete="off" spellcheck="false">
-              <p class="note">Stored for this tab session and sent as a Bearer token on API requests.</p>
+              <p class="note">Inference uses your signed-in account and its assigned limits. <a href="/account#keys">Manage API keys</a> for external clients.</p>
             </div>
           </details>
         </div>
@@ -63,9 +61,9 @@
       <div class="thread" id="thread" tabindex="0" aria-label="Conversation">
         <div class="reading-column" id="messages">
           <section class="welcome" id="welcome">
-            <div class="eyebrow"><span class="index-mark">01</span> / Inference playground</div>
-            <h1>Test your <em>model</em><span>.</span></h1>
-            <p>Inspect model responses, reasoning, context usage and streaming performance. Conversations stay in this browser.</p>
+
+            <h1>What can I help with?</h1>
+            <p>Choose a model and start a conversation.</p>
             <div class="suggestions" aria-label="Example prompts">
               <button type="button" data-prompt="Explain how speculative decoding works in three concise steps.">Test reasoning <span aria-hidden="true">↗</span></button>
               <button type="button" data-prompt="Write a Python function that merges two sorted lists. Include a small test.">Test coding <span aria-hidden="true">↗</span></button>
