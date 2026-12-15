@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Zako / Chat</title>
+  <title>Zako / Playground</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="/chat.js"></script>
   <link rel="stylesheet" href="/chat.css">
@@ -12,7 +12,7 @@
 <body>
   <div class="app">
     <aside class="sidebar" id="sidebar" aria-label="Conversation history">
-      <div class="brand"><button id="close-sidebar" class="close-sidebar" type="button" aria-label="Close conversations">×</button><span class="wordmark">zako<span>.</span></span><span class="eyebrow">Local inference<br>Chat / 01</span></div>
+      <div class="brand"><button id="close-sidebar" class="close-sidebar" type="button" aria-label="Close conversations">×</button><span class="wordmark">zako<span>.</span></span><span class="eyebrow">Local inference<br>Playground</span></div>
       <button class="new-chat" id="new-chat" type="button"><span>New conversation</span><span aria-hidden="true">＋</span></button>
       <div class="section-label">Conversations</div>
       <nav id="history" class="history" aria-label="Saved conversations"></nav>
@@ -61,13 +61,13 @@
       <div class="thread" id="thread" tabindex="0" aria-label="Conversation">
         <div class="reading-column" id="messages">
           <section class="welcome" id="welcome">
-            <div class="eyebrow"><span class="index-mark">01</span> / A workspace for thinking</div>
-            <h1>Make room<br>for <em>thought</em><span>.</span></h1>
-            <p>Ask a question, work through a problem, or start with a rough idea.</p>
+            <div class="eyebrow"><span class="index-mark">01</span> / Inference playground</div>
+            <h1>Test your <em>model</em><span>.</span></h1>
+            <p>Inspect model responses, reasoning, context usage and streaming performance. Conversations stay in this browser.</p>
             <div class="suggestions" aria-label="Example prompts">
-              <button type="button" data-prompt="Explain a complex topic in simple terms.">Explain a concept <span aria-hidden="true">↗</span></button>
-              <button type="button" data-prompt="Help me write a concise, clear draft. Ask me what I want to write first.">Work on a draft <span aria-hidden="true">↗</span></button>
-              <button type="button" data-prompt="Help me reason through a technical problem step by step. Ask me for the details first.">Solve a problem <span aria-hidden="true">↗</span></button>
+              <button type="button" data-prompt="Explain how speculative decoding works in three concise steps.">Test reasoning <span aria-hidden="true">↗</span></button>
+              <button type="button" data-prompt="Write a Python function that merges two sorted lists. Include a small test.">Test coding <span aria-hidden="true">↗</span></button>
+              <button type="button" data-prompt="Return a JSON object with fields name, capabilities and limitations. Do not use Markdown.">Test JSON <span aria-hidden="true">↗</span></button>
             </div>
           </section>
         </div>

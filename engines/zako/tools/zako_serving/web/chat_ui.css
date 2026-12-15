@@ -335,3 +335,11 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
 :root[data-theme="dark"] .mermaid-status.is-error {color:#f87171;}
 .mermaid-block[data-view="source"] .mermaid-stage {display:none;}
 .mermaid-block[data-view="diagram"] pre {display:none;}
+
+/* Developer playground, not a marketing landing page. */
+.welcome { padding-top: clamp(28px, 9vh, 88px); }
+.welcome h1 { font-size: clamp(36px, 5vw, 62px); }
+.suggestions button { min-height: 48px; }
+.history-item .history-delete { opacity: .7; }
+@media (pointer: coarse) { .history-item .history-delete { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }

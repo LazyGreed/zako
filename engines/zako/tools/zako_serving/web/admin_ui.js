@@ -581,6 +581,16 @@
     }
   }
 
+  // Polling must not replace focused controls or interrupt a modal interaction.
+  function isEditingConsole() {
+    const focused = document.activeElement;
+    return Boolean(
+      document.querySelector(".modal-overlay:not([hidden])") ||
+      (focused && focused.closest(".main-wrap") &&
+        focused.matches("input, select, textarea, button, [contenteditable=true]"))
+    );
+  }
+
   function syncAutoRefresh() {
     stopAutoRefresh();
     const btn = document.getElementById("auto-refresh-toggle");
@@ -590,7 +600,7 @@
 
     if (state.autoRefresh && state.authenticated) {
       state.refreshTimer = window.setInterval(() => {
-        if (!document.hidden) {
+        if (!document.hidden && !isEditingConsole()) {
           refreshSummary(true);
         }
       }, AUTO_REFRESH_MS);
@@ -969,7 +979,8 @@
       ]);
       state.summary = data;
       state.lastUpdatedAt = new Date();
-      renderAll();
+      if (!silent || !isEditingConsole()) renderAll();
+      else renderFooterTimestamp();
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
         signOut("Session expired or admin key revoked (" + err.status + "). Please sign in again.");
