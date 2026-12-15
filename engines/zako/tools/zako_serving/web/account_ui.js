@@ -92,6 +92,51 @@
     setTimeout(() => { el.hidden = true; }, 3500);
   }
 
+  async function copyText(value) {
+    if (navigator.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(value); return true; } catch { /* HTTP fallback */ }
+    }
+    const previous = document.activeElement;
+    const input = document.createElement("textarea");
+    input.className = "sr-only";
+    input.value = value;
+    input.readOnly = true;
+    document.body.appendChild(input);
+    input.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch { /* Manual copy remains available. */ }
+    finally { input.remove(); previous?.focus(); }
+    return copied;
+  }
+
+  function initClientGuide() {
+    const url = window.location.origin + "/v1";
+    $("client-base-url").value = url;
+    $("python-quickstart").textContent = [
+      "from openai import OpenAI",
+      "client = OpenAI(base_url=" + JSON.stringify(url) + ")",
+      "models = client.models.list().data",
+      "print([m.id for m in models])",
+      "# Replace with your preferred model ID.",
+      "reply = client.chat.completions.create(",
+      "    model=models[0].id,",
+      '    messages=[{"role": "user", "content": "Hello"}],',
+      ")",
+      "print(reply.choices[0].message.content)",
+    ].join("\n");
+    $("pi-quickstart").textContent = JSON.stringify({ providers: { zako: {
+      baseUrl: url, apiKey: "OPENAI_API_KEY", api: "openai-completions",
+      models: [{ id: "REPLACE_WITH_MODEL_ID", input: ["text"], contextWindow: 32768, maxTokens: 4096 }],
+    } } }, null, 2);
+    for (const [button, source] of [["copy-base-url", "client-base-url"], ["copy-python-quickstart", "python-quickstart"], ["copy-pi-quickstart", "pi-quickstart"]]) {
+      $(button).addEventListener("click", async () => {
+        const node = $(source);
+        const copied = await copyText(node.value || node.textContent);
+        showToast(copied ? "Copied to clipboard" : "Clipboard unavailable; select and copy manually.");
+      });
+    }
+  }
+
   async function api(url, opts = {}) {
     const headers = { Accept: "application/json", ...(opts.headers || {}) };
     if (opts.body !== undefined && !headers["Content-Type"]) {
@@ -383,9 +428,9 @@
 
   $("btn-copy-key").addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText($("new-key-secret").textContent);
-      showToast("Copied API key");
-    } catch (_) {}
+      const copied = await copyText($("new-key-secret").textContent);
+      showToast(copied ? "Copied API key" : "Clipboard unavailable; select and copy manually.");
+    } catch { showToast("Copy failed; select and copy manually."); }
   });
 
   $("change-pw-form").addEventListener("submit", async (e) => {
@@ -559,8 +604,8 @@
         const val = ($("totp-secret-text") && $("totp-secret-text").textContent || "").trim();
         if (!val) return;
         try {
-          await navigator.clipboard.writeText(val);
-          showToast("2FA secret copied to clipboard");
+          const copied = await copyText(val);
+          showToast(copied ? "2FA secret copied to clipboard" : "Copy failed; select secret manually.");
         } catch {
           showToast("Copy failed — select secret manually");
         }
@@ -571,5 +616,6 @@
   }
 
   initThemeAndSidebar();
+  initClientGuide();
   loadMe();
 })();

@@ -641,3 +641,14 @@ body { font-size: 14px; line-height: 1.5; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+
+.connection-guide { display: grid; gap: 14px; padding: 18px; border: 1px solid var(--rules); background: var(--paper-alt); min-width: 0; }
+.connection-guide h3 { margin: 0 0 4px; font-size: 16px; }
+.connection-guide p { margin: 0; color: var(--graphite); }
+.connection-endpoint label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+.copy-row { display: flex; gap: 8px; align-items: stretch; }
+.copy-row input { flex: 1; min-width: 0; font-family: var(--font-mono); }
+.connection-guide details { border-top: 1px solid var(--rules); padding-top: 10px; min-width: 0; }
+.connection-guide summary { cursor: pointer; font-weight: 600; }
+.connection-guide details p { margin-top: 10px; }
+.connection-guide pre { overflow-x: auto; max-width: 100%; background: var(--paper); padding: 12px; font: 12px/1.6 var(--font-mono); }
