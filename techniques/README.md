@@ -6,7 +6,7 @@ Focused engineering notes covering accepted mechanisms and falsified hypotheses 
 
 ## Accepted Mechanisms
 
-- [`lamq_14_7gb_256k.md`](lamq_14_7gb_256k.md) — Historical `LookAtMyQuant-14.7GB` (`262K`) bring-up log (superseded by [`docs/03-blackwell-sm120-research.md`](../docs/03-blackwell-sm120-research.md) and [`docs/LAMQ14_P0_P1_P2_REPORT.md`](../docs/LAMQ14_P0_P1_P2_REPORT.md) for current C++/CUDA `< 10 GiB` RSS results).
+- [`lamq_14_7gb_256k.md`](lamq_14_7gb_256k.md) — Historical `LookAtMyQuant-14.7GB` (`262K`) bring-up log (superseded by [`docs/03-blackwell-sm120-research.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/03-blackwell-sm120-research.md) and [`docs/LAMQ14_P0_P1_P2_REPORT.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/LAMQ14_P0_P1_P2_REPORT.md) for current C++/CUDA `< 10 GiB` RSS results).
 - [`hybrid-cpu-gpu-moe-offload.md`](hybrid-cpu-gpu-moe-offload.md) — Hybrid GDDR + AVX-VNNI MoE offload, zero-copy `cudaHostAllocMapped`, and LPT work-stealing.
 - [`dflash2-block-speculative-decoding.md`](dflash2-block-speculative-decoding.md) — `Q4_0` DFlash2 drafter mega-graph, confidence-gated adaptive `vt`, and `0-DIFF` greedy parity.
 - [`gdn-register-resident-recurrence.md`](gdn-register-resident-recurrence.md) — Single-pass register-resident Gated DeltaNet recurrence across all 30 GDN layers.
@@ -20,4 +20,4 @@ Focused engineering notes covering accepted mechanisms and falsified hypotheses 
 - [`rejected-host-ram-and-cold-gpu-pct-knobs.md`](rejected-host-ram-and-cold-gpu-pct-knobs.md) — Static host-RAM / cold-GPU split knobs underperformed dynamic residency.
 - [`rejected-tree-spec-and-4width-verify-grid.md`](rejected-tree-spec-and-4width-verify-grid.md) — Tree speculation and 4-width verify grids added more verification latency than acceptance gain.
 
-- **Blackwell NVFP4 (`E2M1`) requantization** — Rejected in [`docs/LAMQ14_P0_P1_P2_REPORT.md`](../docs/LAMQ14_P0_P1_P2_REPORT.md) (degrades RTR3/RTR4 quality while `T = 1..8` decode is GDDR7/PCIe UVA bandwidth-bound).
+- **Blackwell NVFP4 (`E2M1`) requantization** — Rejected in [`docs/LAMQ14_P0_P1_P2_REPORT.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/LAMQ14_P0_P1_P2_REPORT.md) (degrades RTR3/RTR4 quality while `T = 1..8` decode is GDDR7/PCIe UVA bandwidth-bound).

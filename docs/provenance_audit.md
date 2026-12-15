@@ -1,4 +1,6 @@
-# Zako Source Provenance and Attribution Audit
+# Source provenance
+
+Historical audit evidence; not a certification of later changes. Retain attribution and third-party notices when changing the engine.
 
 - **Audited Zako Commit:** `4a75089aeaaedde39cd34730412e42bc30578458` (`2026-12-14T13:09:23+07:00`)
 - **Audit Generated (UTC):** `2026-12-14T06:36:58.480525+00:00`

@@ -6,15 +6,7 @@
     "serving-and-clients",
     "benchmarks",
     "architecture",
-    "techniques",
-    "apx-v011",
-    "---Hardware research---",
-    "ampere-sm86",
-    "blackwell-sm120",
-    "gb10-sm121a-dgx",
-    "---Research & provenance---",
     "research-note",
-    "lamq14-report",
     "provenance"
   ]
 }

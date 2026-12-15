@@ -1,4 +1,4 @@
-> **Historical Bring-Up Log:** This file records early bring-up waves under the legacy `<= 15 GiB` host RAM budget. For current native C++/CUDA `zako-lamq14` results under the enforced `< 10 GiB` RSS / `<= 70%` NVML VRAM budgets, see [`docs/03-blackwell-sm120-research.md`](../docs/03-blackwell-sm120-research.md) and [`docs/LAMQ14_P0_P1_P2_REPORT.md`](../docs/LAMQ14_P0_P1_P2_REPORT.md).
+> **Historical Bring-Up Log:** This file records early bring-up waves under the legacy `<= 15 GiB` host RAM budget. For current native C++/CUDA `zako-lamq14` results under the enforced `< 10 GiB` RSS / `<= 70%` NVML VRAM budgets, see [`docs/03-blackwell-sm120-research.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/03-blackwell-sm120-research.md) and [`docs/LAMQ14_P0_P1_P2_REPORT.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/LAMQ14_P0_P1_P2_REPORT.md).
 
 # LookAtMyQuant-14.7GB (`262,144` ctx / `32,768` max gen) on RTX 5070 Ti
 

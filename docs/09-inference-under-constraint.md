@@ -1,4 +1,6 @@
-# Research Note 001 — Inference Under Constraint
+# Inference under constraint
+
+Research questions and measurement methodology. Use the benchmark guide for recorded results and the architecture guide for implementation contracts.
 
 The Living Notebook article synthesizes the mechanisms and evidence behind Zako v0.1.0. It is written for readers who want to understand why the engine works, not only how to run it.
 
@@ -37,7 +39,7 @@ Sweep memory budgets with matched weights, ablate adaptive verification, replay 
 
 - [Architecture](01-architecture.md)
 - [Benchmarks and reproduction](04-benchmarks.md)
-- [Optimization techniques](08-techniques.md)
+- [Optimization techniques](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/08-techniques.md)
 - [Serving and clients](06-serving-and-clients.md)
 - [RTX 3050 certificate](release_cert_256k_sm86.json)
 - [RTX 5070 Ti certificate](release_cert_256k_sm120.json)

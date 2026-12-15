@@ -1,4 +1,6 @@
-# Benchmarks & Reproduction (`v0.1.1`)
+# Benchmarks and reproduction
+
+Measurements are pinned to the stated commits, hardware, model formats and workloads. Configured context/output budgets are not equivalent to processing a full context or generating the entire output budget. Compare like-for-like; historical results are not fresh measurements of the current cluster.
 
 > **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#benchmarks) explains practical workload measurements, benchmark interpretation and evidence limits. The historical certification and newer live receipts are reported separately.
 
@@ -17,7 +19,7 @@ All four hardware profiles were re-benchmarked at `--max-seq 262144` (256K conte
 
 - **Phase 1 (GPU Top-64 Sampling):** `189/189` `0-DIFF` in `auto` mode (`69.99 tok/s`, `acc=0.579`) and `240/240` `0-DIFF` in `nospec`, cutting decode energy by **-22.6%** (`0.3906 → 0.3022 J/tok`).
 - **Phase 2C (Blackwell FP8-E4M3 QKV/O + Padded NVFP4 MoE Prefill):** **+10.2%** 2K prefill speedup (`2,382.55 → 2,626.28 tok/s`).
-- **Phase 3 (Sliding-Window KV Fix + Static APX Dispatch):** 16K Khmer+English RAG NIAH **`PASS=True | exact_match=True`** (`2,319.64 tok/s`, TTFT `7.07s`); FP8 KV gives **+11.9%** decode over BF16 KV (`63.70` vs `56.91 tok/s`). Full details in [APX v0.1.1 Spec](08-apx-v011-spec.md).
+- **Phase 3 (Sliding-Window KV Fix + Static APX Dispatch):** 16K Khmer+English RAG NIAH **`PASS=True | exact_match=True`** (`2,319.64 tok/s`, TTFT `7.07s`); FP8 KV gives **+11.9%** decode over BF16 KV (`63.70` vs `56.91 tok/s`). Full details in [APX v0.1.1 Spec](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/08-apx-v011-spec.md).
 
 ### v0.1.2 Verified Feature Receipts
 
@@ -110,9 +112,9 @@ See [provenance_audit.md](provenance_audit.md) and [provenance_audit.json](prove
 All historical `v0.1.0` measured results below are captured under `262,144` context and `32,768` max output with hardware contracts enforced (`gb10-30gb`: `<= 30,720 MiB` unified, `<= 8` threads; `rtx5070ti`: `<= 11,412 MiB` VRAM, `<= 10,000 MiB` RAM, `<= 12` threads; `rtx3050`: `<= 5.69 GiB` / `<= 5,050 MiB` cert VRAM, `<= 10,000 MiB` RAM, `<= 8` threads).
 
 Source certificates & live verification logs:
-- [`07-gb10-sm121a-dgx.md`](07-gb10-sm121a-dgx.md) — DGX Spark GB10 (`sm_121a`, `aarch64`, `8864719`, `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
-- [`03-blackwell-sm120-research.md`](03-blackwell-sm120-research.md), [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `8864719` Wave 18, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
-- [`02-ampere-sm86-research.md`](02-ampere-sm86-research.md), [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `8864719` / `930b98a`, `zako-core` + `DFlash2`, 6/6 gates PASS)
+- [`07-gb10-sm121a-dgx.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/07-gb10-sm121a-dgx.md) — DGX Spark GB10 (`sm_121a`, `aarch64`, `8864719`, `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
+- [`03-blackwell-sm120-research.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/03-blackwell-sm120-research.md), [`release_cert_256k_sm120.json`](release_cert_256k_sm120.json) & [`eval_v010_sm120.json`](eval_v010_sm120.json) — RTX 5070 Ti 16 GB (`sm_120a`, `8864719` Wave 18, `zako-lamq14` + M4 `v4`, 6/6 gates PASS)
+- [`02-ampere-sm86-research.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/02-ampere-sm86-research.md), [`release_cert_256k_sm86.json`](release_cert_256k_sm86.json) & [`eval_v010_sm86.json`](eval_v010_sm86.json) — RTX 3050 Laptop 6 GB (`sm_86`, `8864719` / `930b98a`, `zako-core` + `DFlash2`, 6/6 gates PASS)
 
 **Interpretation and provenance.** Configured 256K capacity and 32K output limits do not imply a simultaneous 256K prompt plus 32K completion. Prefill comparisons mix lengths, quantizations, cache states and decoding modes. Prefer same-profile NOSPEC/HYBRID comparisons; the eight-workload mean excludes the synthetic lookup ceiling. Cached prefix throughput is state reuse, not fresh-token computation. The historical RTX 5070 Ti certificate identifies a dirty checkout at e48e95e; both discrete-profile certificates predate the current website snapshot. Finite distribution tests do not prove equivalence across every sampling configuration. No independent matched-engine baseline has been established; see the live cross-engine harness receipts above.
 
@@ -284,3 +286,12 @@ HOST=0.0.0.0 PORT=8989 TRACK=dgx-dual ./scripts/launch.sh
 - **Theoretical Ceilings / Aspirational Targets:** `200 tok/s` practical non-repetitive decode target (currently `136–155.9 tok/s` on `sm_120a` held-out/quality and `153.5–337.1 tok/s` Wave 18 `HYBRID` `T=0`; `98.1–160.4 tok/s` on GB10 `sm_121a`; `40.0–57.1 tok/s` on `sm_86`), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
 - **Out-of-Scope for `v0.1.0`:**
   - Independent third-party LLM engine baseline on identical hardware (`ollama` on FTC only has `embeddinggemma-2:270m-q8_0-text`).
+
+## Historical hardware investigations
+
+Detailed research snapshots are retained in Git history rather than duplicated in the active documentation.
+
+- [02-ampere-sm86-research](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/02-ampere-sm86-research.md) — historical snapshot.
+- [03-blackwell-sm120-research](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/03-blackwell-sm120-research.md) — historical snapshot.
+- [07-gb10-sm121a-dgx](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/07-gb10-sm121a-dgx.md) — historical snapshot.
+- [LAMQ14_P0_P1_P2_REPORT](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/LAMQ14_P0_P1_P2_REPORT.md) — historical snapshot.

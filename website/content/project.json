@@ -1,8 +1,8 @@
 {
   "name": "zako",
   "version": "0.1.2",
-  "description": "Native C++17/CUDA inference for Qwen4 and Gemma 4 under explicit hardware and memory budgets.",
-  "tagline": "Local inference, within your hardware budget.",
+  "description": "Native C++/CUDA inference and distributed serving for Qwen4 and Gemma 4.",
+  "tagline": "Local inference. Independent GPU workers. One gateway.",
   "port": 8989,
   "repo": "https://github.com/LazyGreed/zako",
   "website": "https://zako.kosal.dev",
@@ -53,12 +53,13 @@
       "memory": "14.68 GiB weights + 802 MiB assistant + 2.09 GiB FP8 KV"
     }
   ],
-  "measurement_note": "Pinned v0.1.1 cross-host matrix measured with --max-seq 262144 (256K context) and max_tokens=32768 (32K output budget) on the same real architecture+coding prompt (1,588 Qwen / 1,649 Gemma tokens) terminating naturally at EOS. APX v0.1.1 (2-stage GPU Top-64 sampling + Blackwell native FP8/NVFP4 cublasLt kernels + static precision dispatch) is active on Gemma 4. Throughput in tokens/s; memory reports each backend's allocation ledger.",
+  "measurement_note": "Historical v0.1.1 cross-host matrix: configured 262,144-token context and 32,768-token output budget; architecture/coding prompt (1,588 Qwen / 1,649 Gemma tokens), natural EOS. Not a full-context or 32K-output run. Memory is backend-specific allocation accounting; see benchmarks for separate full-length tests and receipts.",
   "features": [
-    "Hardware-specific CUDA kernels, APX Blackwell FP8/NVFP4 dispatch (select_apx_precision() + ZAKO_APX_FORCE), GPU Top-64 sampling (Gemma 4 & Qwen4 zako-lamq14), and strict VRAM/RAM budgets.",
-    "Full 256K (262,144) context and 32K (32,768) max-token serving across RTX 3050 6 GB, RTX 5070 Ti 16 GB, and DGX Spark GB10, including Gemma 4 on RTX 5070 Ti (sm_120a) via UVA cold-expert spill.",
-    "Qwen DFlash2 speculative decoding and prefix caching; native Gemma 4 assistant MTP, multi-turn prefix KV caching, and 250K FlashDecoding Split-KV on GB10.",
-    "OpenAI-compatible streaming API with GPU-side JSON/grammar constrained decoding (response_format), 2–4 slot continuous batching (--serve-batch --max-slots 2..4), local browser chat, model pools, idle unload, and live server-measured telemetry."
+    "Native CUDA backends for Ampere, Blackwell and GB10; model-specific quantization and memory budgets.",
+    "Qwen DFlash2 and Gemma MTP speculation, prefix caching, continuous batching and constrained decoding on supported paths.",
+    "OpenAI-compatible streaming API and browser chat; lazy model loading and server telemetry.",
+    "Distributed gateway with dynamic registration, heartbeats, capacity-aware routing, worker authentication and rolling drain.",
+    "Centralized accounts and API keys; SQLite WAL usage counters flushed every 60 seconds by default. Worker KV and chat state are not persisted by the gateway."
   ],
   "setup": "git clone https://github.com/LazyGreed/zako.git\ncd zako\nuv sync --locked --no-dev",
   "serve": "uv run --locked --no-dev python engines/zako/tools/serve_zako.py --track auto --lazy-load --idle-timeout 300",
@@ -73,8 +74,8 @@
     {
       "slug": "serving-and-clients",
       "path": "docs/06-serving-and-clients.md",
-      "title": "Serving & chat",
-      "description": "Server options, browser UI, telemetry, lifecycle and clients."
+      "title": "Serving and deployment",
+      "description": "Standalone, gateway, workers, accounts, storage and operations."
     },
     {
       "slug": "benchmarks",
@@ -86,49 +87,13 @@
       "slug": "architecture",
       "path": "docs/01-architecture.md",
       "title": "Architecture",
-      "description": "Native engines, routing and memory contracts."
-    },
-    {
-      "slug": "techniques",
-      "path": "docs/08-techniques.md",
-      "title": "Techniques",
-      "description": "Kernels, cache, speculation and execution strategies."
-    },
-    {
-      "slug": "apx-v011",
-      "path": "docs/08-apx-v011-spec.md",
-      "title": "APX v0.1.1",
-      "description": "GPU Top-64 sampling, Blackwell FP8/NVFP4 cublasLt kernels and static dispatch."
-    },
-    {
-      "slug": "ampere-sm86",
-      "path": "docs/02-ampere-sm86-research.md",
-      "title": "Ampere / sm_86",
-      "description": "RTX 3050 research and receipts."
-    },
-    {
-      "slug": "blackwell-sm120",
-      "path": "docs/03-blackwell-sm120-research.md",
-      "title": "Blackwell / sm_120a",
-      "description": "RTX 5070 Ti research and receipts."
-    },
-    {
-      "slug": "gb10-sm121a-dgx",
-      "path": "docs/07-gb10-sm121a-dgx.md",
-      "title": "GB10 / sm_121a",
-      "description": "DGX Spark, Swift and Gemma research."
+      "description": "Request lifecycle, native kernels, cache and resource contracts."
     },
     {
       "slug": "research-note",
       "path": "docs/09-inference-under-constraint.md",
       "title": "Inference under constraint",
       "description": "Research notebook and methodological context."
-    },
-    {
-      "slug": "lamq14-report",
-      "path": "docs/LAMQ14_P0_P1_P2_REPORT.md",
-      "title": "LAMQ14 report",
-      "description": "Historical P0/P1/P2 results."
     },
     {
       "slug": "provenance",
