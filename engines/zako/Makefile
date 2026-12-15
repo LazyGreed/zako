@@ -93,7 +93,7 @@ test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh
 
 clean:
-	rm -f zako zako-core zako-lamq14
+	rm -f zako zako-core zako-lamq14 zako-gemma4
 
 test_expert_residency:
 	@echo "=== Running expert residency unit tests ==="

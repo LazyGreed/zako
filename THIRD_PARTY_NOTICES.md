@@ -74,7 +74,7 @@ published formats and algorithms:
   `zako` implements a 5-layer quantized block drafter and hybrid speculative
   verification loop based on the DFlash2 speculative decoding architecture.
 - **OpenAI GPT-2 Byte-Level BPE Mapping (`bytes_to_unicode`):**
-  `engines/zako/tools/serve_zako.py` (lines 1116–1123, 2599–2606) and
+  `engines/zako/tools/zako_serving/conversation.py` (formerly `serve_zako.py`) and
   `scripts/bench_p2_matrix.py` (lines 55–64) implement the published GPT-2 /
   Qwen byte-to-Unicode reversible BPE alphabet mapping for tokenizer decoding
   compatibility.

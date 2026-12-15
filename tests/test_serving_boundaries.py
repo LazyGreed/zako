@@ -1,0 +1,43 @@
+"""Prevent serving domains from acquiring reverse transport/CLI dependencies."""
+import ast
+from pathlib import Path
+
+from test_serve_zako import srv
+from zako_serving import configuration, conversation, http_adapter, native, service, telemetry
+
+
+def test_serving_dependency_direction():
+    package = Path(conversation.__file__).parent
+    allowed = {
+        "configuration": set(),
+        "conversation": set(),
+        "telemetry": set(),
+        "native": {"telemetry"},
+        "service": {"conversation", "native", "telemetry"},
+        "http_adapter": {"conversation", "service", "telemetry"},
+    }
+    for name, dependencies in allowed.items():
+        tree = ast.parse((package / f"{name}.py").read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                assert node.module != "serve_zako", name
+                if node.level:
+                    assert node.module in dependencies, (name, node.module)
+                elif node.module and node.module.startswith("zako_serving."):
+                    assert node.module.split(".")[1] in dependencies, (name, node.module)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "serve_zako", name
+                    if alias.name.startswith("zako_serving."):
+                        assert alias.name.split(".")[1] in dependencies, (name, alias.name)
+
+
+def test_legacy_entrypoint_exports_canonical_implementations():
+    assert srv.EngineWorker is native.EngineWorker
+    assert srv.ServerContext is service.ServerContext
+    assert srv.MultiModelRouter is service.MultiModelRouter
+    assert srv.PrefixCacheTracker is telemetry.PrefixCacheTracker
+    assert srv.build_default_engine_cmd is configuration.build_default_engine_cmd
+    assert srv.load_qwen4_tokenizer is conversation.load_qwen4_tokenizer
+    assert srv.make_handler is http_adapter.make_handler
+    assert srv.ZakoHTTPServer is http_adapter.ZakoHTTPServer

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engines" / "zako" / "tools"))
 import serve_zako as srv
+from zako_serving import configuration as serving_configuration
 
 
 class FakeTokenizer:
@@ -775,7 +776,7 @@ class TestDflashOverridePrecedence(unittest.TestCase):
         custom_df = "/tmp/custom_coding_dflash2.q4iq"
         with tempfile.TemporaryDirectory() as td:
             repo_root, models_dir = self._make_fake_layout(Path(td))
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("RTX 3050", 6144.0, 8)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("RTX 3050", 6144.0, 8)):
                 for track in ("core", "iq3_xxs", "nvfp4", "lamq14"):
                     cmd, _ = srv.build_default_engine_cmd(
                         repo_root=repo_root,
@@ -815,7 +816,7 @@ class TestDflashOverridePrecedence(unittest.TestCase):
                 "nvfp4": str(models_dir / "nvfp4" / "dflash2.q4b"),
                 "lamq14": str(models_dir / "DFlash2" / "dflash2_q4.q4iq"),
             }
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("RTX 3050", 6144.0, 8)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("RTX 3050", 6144.0, 8)):
                 for track, exp_df in expected.items():
                     for empty_val in (None, "", "   "):
                         cmd, _ = srv.build_default_engine_cmd(
@@ -965,7 +966,7 @@ class TestUnifiedRegistryServeWiring(unittest.TestCase):
             repo_root, models_dir = self._make_unified_layout(Path(td))
 
             # sm_86 -> core (Cyber-Q4_K_M + LAMQ-5.3 hot overlay)
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 3050 Laptop GPU", 6144, 8)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 3050 Laptop GPU", 6144, 8)):
                 cmd, desc = srv.build_default_engine_cmd(
                     repo_root=repo_root, models_dir=models_dir, track="auto",
                     prec_flag="--fp6", max_seq=262144, kv_mode="int4",
@@ -977,7 +978,7 @@ class TestUnifiedRegistryServeWiring(unittest.TestCase):
                 self.assertIn("core (", desc)
 
             # sm_120a -> lamq14 (prefers v4 drafter)
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 5070 Ti", 16384, 12)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 5070 Ti", 16384, 12)):
                 cmd, desc = srv.build_default_engine_cmd(
                     repo_root=repo_root, models_dir=models_dir, track="auto",
                     prec_flag="--fp6", max_seq=262144, kv_mode="int8",
@@ -989,7 +990,7 @@ class TestUnifiedRegistryServeWiring(unittest.TestCase):
                 self.assertIn("lamq14 (", desc)
 
             # gb10 -> gb10 track
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
                 cmd, desc = srv.build_default_engine_cmd(
                     repo_root=repo_root, models_dir=models_dir, track="auto",
                     prec_flag="--fp6", max_seq=262144, kv_mode="int8",
@@ -1003,7 +1004,7 @@ class TestUnifiedRegistryServeWiring(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             repo_root, models_dir = self._make_unified_layout(Path(td))
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 3050 Laptop GPU", 6144, 8)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 3050 Laptop GPU", 6144, 8)):
                 # Explicit --model lamq14 even on sm_86 selects lamq14 track & model dir
                 spec, trk, _prof, df = srv.resolve_model_selection(models_dir, model_arg="lamq14", track="auto", env={})
                 self.assertIsNotNone(spec)
@@ -1047,7 +1048,7 @@ class TestUnifiedRegistryServeWiring(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             repo_root, models_dir = self._make_unified_layout(Path(td))
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 5070 Ti", 16384, 12)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("NVIDIA GeForce RTX 5070 Ti", 16384, 12)):
                 # 1. Registry default picks v4 > v3 > dflash2_q4.q4iq
                 cmd_reg, _ = srv.build_default_engine_cmd(
                     repo_root=repo_root, models_dir=models_dir, track="lamq14",
@@ -1229,7 +1230,7 @@ class TestGB10SwiftQ4IQRouting(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             repo_root, models_dir, swift_dir = self._make_gb10_swift_layout(Path(td), include_lamq14=False)
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
                 for track in ("auto", "gb10"):
                     spec, resolved_track, prof, _ = srv.resolve_model_selection(
                         models_dir, model_arg=None, track=track, env={}
@@ -1269,7 +1270,7 @@ class TestGB10SwiftQ4IQRouting(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             repo_root, models_dir, swift_dir = self._make_gb10_swift_layout(Path(td), include_lamq14=True)
-            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
+            with mock.patch.object(serving_configuration, "detect_nvidia_gpu", return_value=("NVIDIA GB10", 131072, 12)):
                 # Default on GB10 with LAMQ14 present -> zako-gb10 / zako-lamq14
                 cmd_lamq, desc_lamq = srv.build_default_engine_cmd(
                     repo_root=repo_root,
@@ -2408,23 +2409,22 @@ class TestStreamingToolCallParser(unittest.TestCase):
             default_max_tokens=64,
             backend_desc="scripted",
         )
-        httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx))
+        httpd = srv.ZakoHTTPServer(("127.0.0.1", 0), srv.make_handler(ctx, keepalive_interval_s=0.05))
         port = httpd.server_address[1]
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
         t.start()
         try:
-            with unittest.mock.patch.object(srv, "SSE_TOOL_KEEPALIVE_INTERVAL_S", 0.05):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
-                body = json.dumps({
-                    "model": "zako-stream-tc-test",
-                    "messages": [{"role": "user", "content": "do two tools"}],
-                    "stream": True,
-                }).encode("utf-8")
-                conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
-                resp = conn.getresponse()
-                self.assertEqual(resp.status, 200)
-                raw = resp.read().decode("utf-8")
-                conn.close()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            body = json.dumps({
+                "model": "zako-stream-tc-test",
+                "messages": [{"role": "user", "content": "do two tools"}],
+                "stream": True,
+            }).encode("utf-8")
+            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            raw = resp.read().decode("utf-8")
+            conn.close()
         finally:
             ctx.begin_shutdown()
             httpd.shutdown()

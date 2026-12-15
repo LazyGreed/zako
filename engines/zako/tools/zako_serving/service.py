@@ -1,0 +1,759 @@
+"""Model runtime lifecycle, admission control, sampling and model pool routing."""
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
+
+import model_registry as _model_registry
+from .conversation import (
+    STOP_TOKEN_EOS, STOP_TOKEN_IM_END, TOK_THINK_END, TOK_THINK_START,
+    TOK_TOOL_CALL_END, TOK_TOOL_CALL_START, normalize_messages_for_qwen4,
+)
+from .native import EngineWorker, _current_rss_mib, _extract_weight_paths_from_cmd, evict_page_cache
+from .telemetry import PrefixCacheTracker
+
+
+QWEN4_THINKING_SAMPLING: Dict[str, Any] = dict(_model_registry.QWEN4_THINKING_SAMPLING)
+QWEN4_NON_THINKING_SAMPLING: Dict[str, Any] = dict(_model_registry.QWEN4_NON_THINKING_SAMPLING)
+GEMMA4_DEFAULT_SAMPLING: Dict[str, Any] = dict(_model_registry.GEMMA4_DEFAULT_SAMPLING)
+GREEDY_SAMPLING: Dict[str, Any] = dict(_model_registry.GREEDY_SAMPLING)
+EFFORT_ALIASES: Dict[str, str] = {
+    "off": "off",
+    "none": "off",
+    "disabled": "off",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+
+
+CONTEXT_SAFETY_MARGIN = 16
+
+
+class ServerOverloadedError(RuntimeError):
+    """Raised when the bounded request queue is saturated (HTTP 429)."""
+
+
+class ServiceUnavailableError(RuntimeError):
+    """Raised when the server or engine is shutting down or unavailable (HTTP 503)."""
+
+class ServerContext:
+    def __init__(
+        self,
+        worker: EngineWorker,
+        tokenizer: Any,
+        model_id: str,
+        default_reasoning_effort: str,
+        default_max_tokens: int,
+        backend_desc: str,
+        default_sampling: Optional[Dict[str, Any]] = None,
+        sampling_preset: str = "qwen4",
+        max_queue: int = 16,
+        max_seq: Optional[int] = None,
+        context_safety_margin: int = CONTEXT_SAFETY_MARGIN,
+        model_aliases: Optional[List[str]] = None,
+        resolved_track: Optional[str] = None,
+        resolved_family: Optional[str] = None,
+        resolved_weight_format: Optional[str] = None,
+        idle_timeout_sec: float = 0.0,
+        lazy_load: bool = False,
+        pin: bool = False,
+        evict_paths: Optional[List[str]] = None,
+    ):
+        self.worker = worker
+        self.tokenizer = tokenizer
+        self.model_id = model_id
+        self.model_aliases: List[str] = list(model_aliases or [])
+        self.resolved_track = resolved_track
+        self.resolved_family = resolved_family
+        self.resolved_weight_format = resolved_weight_format
+        self.default_reasoning_effort = default_reasoning_effort
+        self.default_max_tokens = default_max_tokens
+        self.backend_desc = backend_desc
+        self.sampling_preset = sampling_preset
+        self.default_sampling: Dict[str, Any] = {
+            k: v for k, v in (default_sampling or {}).items() if v is not None
+        }
+        self.max_queue = max(0, int(max_queue))
+        self.max_concurrent = (
+            max(1, int(getattr(worker, "max_inflight", 1)))
+            if getattr(worker, "batch_mode", False)
+            else 1
+        )
+        self.max_seq = int(max_seq) if max_seq is not None and int(max_seq) > 0 else None
+        self.context_safety_margin = max(0, int(context_safety_margin))
+        self.pin = bool(pin)
+        self.idle_timeout_sec = max(0.0, float(idle_timeout_sec or 0.0))
+        self.lazy_load = False if self.pin else bool(lazy_load)
+        self.evict_paths: List[str] = (
+            list(evict_paths)
+            if evict_paths is not None
+            else _extract_weight_paths_from_cmd(getattr(worker, "cmd", ()))
+        )
+        self.page_cache_evictions: int = 0
+
+        # Lock ordering invariant: whenever both locks are needed, ALWAYS acquire
+        # _lifecycle_lock before _req_lock (never _req_lock -> _lifecycle_lock).
+        self._req_lock = threading.Lock()
+        self._req_cond = threading.Condition(self._req_lock)
+        self._active_requests = 0
+        self._queued_requests = 0
+        self._requests_total = 0
+        self._requests_cancelled = 0
+        self._shutting_down = False
+
+        # Dynamic allocation / scale-to-zero lifecycle state
+        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_cond = threading.Condition(self._lifecycle_lock)
+        initially_ready = worker.is_ready() if hasattr(worker, "is_ready") else True
+        self.engine_state: str = "loaded" if initially_ready else "unloaded"
+        self._unloading: bool = False
+        self._intentionally_unloaded: bool = self.lazy_load and not initially_ready
+        self.last_activity_monotonic: float = time.monotonic()
+        self.load_count: int = 1 if initially_ready else 0
+        self.unload_count: int = 0
+        self._watchdog_stop_ev = threading.Event()
+        self._watchdog_thread: Optional[threading.Thread] = None
+
+        # Multi-session prompt prefix-cache telemetry & LRU tracker
+        _pc_enabled = (os.environ.get("ZAKO_PREFIX_CACHE") or "1").strip().lower() not in ("0", "false", "no", "off")
+        _pc_sessions_raw = (os.environ.get("ZAKO_PREFIX_CACHE_SESSIONS") or "8").strip()
+        try:
+            _pc_sessions = max(0, int(_pc_sessions_raw))
+        except ValueError:
+            _pc_sessions = 8
+        self.prefix_cache = PrefixCacheTracker(
+            max_entries=_pc_sessions,
+            min_prefix_tokens=1,
+            enabled=_pc_enabled,
+        )
+
+        # Resolve special token IDs dynamically from tokenizer (Qwen4 or Gemma 4)
+        def tok_id(tok_str: str, fallback: int) -> int:
+            v = tokenizer.convert_tokens_to_ids(tok_str)
+            return int(v) if isinstance(v, int) and v >= 0 else fallback
+
+        self._is_gemma4 = (
+            resolved_family == _model_registry.FAMILY_GEMMA4
+            or (tok_id("<turn|>", -1) >= 0 and tok_id("<|im_end|>", -1) < 0)
+        )
+        if self._is_gemma4:
+            self.id_im_end = tok_id("<turn|>", 106)
+            self.id_eos = tok_id("<eos>", 1)
+            self.id_think_start = tok_id("<|channel>", 100)
+            self.id_think_end = tok_id("<channel|>", 101)
+            self.id_tc_start = tok_id("<|tool_call>", 48)
+            self.id_tc_end = tok_id("<tool_call|>", 49)
+        else:
+            self.id_im_end = tok_id("<|im_end|>", STOP_TOKEN_IM_END)
+            self.id_eos = tok_id("<|endoftext|>", STOP_TOKEN_EOS)
+            self.id_think_start = tok_id("<think>", TOK_THINK_START)
+            self.id_think_end = tok_id("</think>", TOK_THINK_END)
+            self.id_tc_start = tok_id("<tool_call>", TOK_TOOL_CALL_START)
+            self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
+        self.stop_ids = sorted({self.id_im_end, self.id_eos})
+
+        if self.idle_timeout_sec > 0.0 and not self.pin:
+            self._watchdog_thread = threading.Thread(
+                target=self._idle_watchdog_loop,
+                name=f"zako-idle-watchdog-{self.model_id}",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    @property
+    def active_requests(self) -> int:
+        with self._req_lock:
+            return self._active_requests
+
+    def ensure_engine_loaded(self) -> None:
+        """Single-flight cold-start: spawns engine subprocess if unloaded, or waits if loading."""
+        with self._lifecycle_cond:
+            while self.engine_state == "loading" or self._unloading:
+                if self._shutting_down:
+                    raise ServiceUnavailableError("Server is shutting down")
+                self._lifecycle_cond.wait(timeout=0.5)
+            if self._shutting_down:
+                raise ServiceUnavailableError("Server is shutting down")
+            worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
+            if self.engine_state == "loaded" and worker_ready:
+                self.last_activity_monotonic = time.monotonic()
+                return
+            self.engine_state = "loading"
+            self._intentionally_unloaded = False
+
+        try:
+            self.worker.start()
+        except Exception:
+            with self._lifecycle_cond:
+                self.engine_state = "unloaded"
+                self._lifecycle_cond.notify_all()
+            raise
+
+        with self._lifecycle_cond:
+            self.engine_state = "loaded"
+            self.load_count += 1
+            self.last_activity_monotonic = time.monotonic()
+            self._lifecycle_cond.notify_all()
+
+    def unload_engine(self, reason: str = "manual", force: bool = False) -> Tuple[bool, str]:
+        """Cleanly unload engine subprocess if idle. Returns (ok, status_or_reason)."""
+        with self._lifecycle_cond:
+            if self.pin and not force and reason != "shutdown":
+                return False, f"Model '{self.model_id}' is pinned warm"
+            if self.engine_state == "loading":
+                return False, "Engine is currently loading"
+            if self._unloading:
+                return False, "Engine is currently unloading"
+            with self._req_lock:
+                busy = (self._active_requests > 0 or self._queued_requests > 0)
+            if busy:
+                return False, "Engine has active requests"
+            worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else False
+            if self.engine_state == "unloaded" and not worker_ready:
+                self._intentionally_unloaded = True
+                return True, "already_unloaded"
+            self._unloading = True
+
+        evicted = 0
+        try:
+            print(f"[serve] Unloading engine '{self.model_id}' (reason={reason})...", flush=True)
+            self.worker.stop()
+            self.prefix_cache.invalidate()
+            if self.evict_paths:
+                evicted = evict_page_cache(self.evict_paths)
+        finally:
+            with self._lifecycle_cond:
+                self._unloading = False
+                self.engine_state = "unloaded"
+                self.unload_count += 1
+                self.page_cache_evictions += evicted
+                self._intentionally_unloaded = True
+                self._lifecycle_cond.notify_all()
+        return True, "unloaded"
+
+    def _idle_watchdog_loop(self) -> None:
+        poll_interval = min(1.0, max(0.05, self.idle_timeout_sec / 4.0))
+        while not self._watchdog_stop_ev.wait(timeout=poll_interval):
+            should_unload = False
+            with self._lifecycle_cond:
+                if self._shutting_down or self.pin:
+                    return
+                if self.engine_state == "loaded" and not self._unloading:
+                    with self._req_lock:
+                        busy = (self._active_requests > 0 or self._queued_requests > 0)
+                    if not busy:
+                        idle_for = time.monotonic() - self.last_activity_monotonic
+                        if idle_for >= self.idle_timeout_sec:
+                            self._unloading = True
+                            should_unload = True
+            if should_unload:
+                evicted = 0
+                try:
+                    print(
+                        f"[serve] Idle timeout ({self.idle_timeout_sec:.2f}s) reached for '{self.model_id}'; unloading engine...",
+                        flush=True,
+                    )
+                    self.worker.stop()
+                    self.prefix_cache.invalidate()
+                    if self.evict_paths:
+                        evicted = evict_page_cache(self.evict_paths)
+                finally:
+                    with self._lifecycle_cond:
+                        self._unloading = False
+                        self.engine_state = "unloaded"
+                        self.unload_count += 1
+                        self.page_cache_evictions += evicted
+                        self._intentionally_unloaded = True
+                        self._lifecycle_cond.notify_all()
+
+    def acquire_slot(self, timeout_s: Optional[float] = None) -> None:
+        with self._req_cond:
+            if self._shutting_down:
+                raise ServiceUnavailableError("Server is shutting down")
+            if self._active_requests < self.max_concurrent:
+                self._active_requests += 1
+                self._requests_total += 1
+            else:
+                if self._queued_requests >= self.max_queue:
+                    raise ServerOverloadedError(
+                        f"Server overloaded: {self._active_requests} active, "
+                        f"{self._queued_requests}/{self.max_queue} queued requests"
+                    )
+                self._queued_requests += 1
+                try:
+                    deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
+                    while self._active_requests >= self.max_concurrent:
+                        if self._shutting_down:
+                            raise ServiceUnavailableError("Server is shutting down")
+                        if deadline is not None:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                raise ServerOverloadedError("Request timed out waiting in queue")
+                            self._req_cond.wait(timeout=rem)
+                        else:
+                            self._req_cond.wait(timeout=0.5)
+                    self._active_requests += 1
+                    self._requests_total += 1
+                finally:
+                    self._queued_requests -= 1
+
+        try:
+            self.ensure_engine_loaded()
+        except Exception:
+            with self._req_cond:
+                if self._active_requests > 0:
+                    self._active_requests -= 1
+                self._req_cond.notify()
+            raise
+
+    def release_slot(self) -> None:
+        with self._lifecycle_lock:
+            self.last_activity_monotonic = time.monotonic()
+        with self._req_cond:
+            if self._active_requests > 0:
+                self._active_requests -= 1
+            self._req_cond.notify()
+
+    def begin_shutdown(self) -> None:
+        self._watchdog_stop_ev.set()
+        with self._lifecycle_cond:
+            self._shutting_down = True
+            self._lifecycle_cond.notify_all()
+        with self._req_cond:
+            self._shutting_down = True
+            self._req_cond.notify_all()
+        wt = self._watchdog_thread
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=2.0)
+
+    def record_cancelled(self) -> None:
+        with self._req_lock:
+            self._requests_cancelled += 1
+
+    def queue_stats(self) -> Dict[str, int]:
+        with self._req_lock:
+            return {
+                "active_requests": self._active_requests,
+                "queued_requests": self._queued_requests,
+                "requests_active": self._active_requests,
+                "queue_depth": self._queued_requests,
+                "requests_total": self._requests_total,
+                "requests_cancelled": self._requests_cancelled,
+                "max_concurrent": self.max_concurrent,
+                "max_queue": self.max_queue,
+            }
+
+    def lifecycle_snapshot(self) -> Dict[str, Any]:
+        with self._lifecycle_lock:
+            state = self.engine_state
+            load_count = self.load_count
+            unload_count = self.unload_count
+            last_act = self.last_activity_monotonic
+            intentionally_unloaded = self._intentionally_unloaded
+        qstats = self.queue_stats()
+        worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
+        effective_state = state
+        if state == "loaded" and not worker_ready:
+            effective_state = "unloaded"
+        idle_seconds = 0.0 if qstats["active_requests"] > 0 else round(max(0.0, time.monotonic() - last_act), 3)
+        return {
+            "engine_state": effective_state,
+            "engine_loaded": effective_state == "loaded" and bool(worker_ready),
+            "pin": self.pin,
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "lazy_load": self.lazy_load,
+            "idle_seconds": idle_seconds,
+            "load_count": load_count,
+            "unload_count": unload_count,
+            "page_cache_evictions": self.page_cache_evictions,
+            "active_requests": qstats["active_requests"],
+            "_worker_ready": bool(worker_ready),
+            "_intentionally_unloaded": intentionally_unloaded,
+            "_qstats": qstats,
+        }
+
+    def health_snapshot(self) -> Tuple[int, Dict[str, Any]]:
+        lc = self.lifecycle_snapshot()
+        worker_ready = lc["_worker_ready"]
+        intentionally_unloaded = lc["_intentionally_unloaded"]
+        qstats = lc["_qstats"]
+        engine_state = lc["engine_state"]
+        engine_loaded = lc["engine_loaded"]
+        dynamic_mode = self.lazy_load or self.idle_timeout_sec > 0.0 or intentionally_unloaded
+
+        if self._shutting_down:
+            ready = False
+            backend_status = "shutting_down"
+        elif engine_state == "loading":
+            ready = True
+            backend_status = "loading"
+        elif worker_ready:
+            ready = True
+            backend_status = (
+                self.worker.backend_status()
+                if hasattr(self.worker, "backend_status")
+                else "ready"
+            )
+        elif dynamic_mode:
+            ready = True
+            backend_status = "unloaded"
+        else:
+            ready = False
+            backend_status = (
+                self.worker.backend_status()
+                if hasattr(self.worker, "backend_status")
+                else "stopped"
+            )
+
+        payload: Dict[str, Any] = {
+            "status": "ok" if ready else "unavailable",
+            "ready": ready,
+            "engine_loaded": engine_loaded,
+            "engine_state": engine_state,
+            "pin": self.pin,
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "lazy_load": self.lazy_load,
+            "idle_seconds": lc["idle_seconds"],
+            "load_count": lc["load_count"],
+            "unload_count": lc["unload_count"],
+            "page_cache_evictions": lc["page_cache_evictions"],
+            "model": self.model_id,
+            "backend": self.backend_desc,
+            "backend_status": backend_status,
+            "rss_mib": _current_rss_mib(),
+            "engine_restarts": int(getattr(self.worker, "restarts", 0)),
+            "prefix_cache": self.prefix_cache.snapshot(),
+            **qstats,
+            "max_seq": self.max_seq,
+        }
+        return (200 if ready else 503), payload
+
+    def record_prefix_cache(self, prompt_ids: List[int], stats: Dict[str, Any]) -> int:
+        engine_cached = stats.get("cached_tokens") if isinstance(stats, dict) else None
+        restarts = int(getattr(self.worker, "restarts", 0))
+        return self.prefix_cache.observe(
+            prompt_ids,
+            engine_cached_tokens=engine_cached,
+            worker_restarts=restarts,
+        )
+
+    def validate_prompt_bounds(self, prompt_len: int, max_tokens: int) -> int:
+        if prompt_len <= 0:
+            raise ValueError("Prompt encoded to zero tokens")
+        if self.max_seq is None:
+            return max_tokens
+        margin = self.context_safety_margin if self.max_seq > self.context_safety_margin else 0
+        prompt_limit = self.max_seq - margin
+        if prompt_len >= prompt_limit:
+            raise ValueError(
+                f"Prompt length ({prompt_len} tokens) exceeds maximum context length "
+                f"({prompt_limit} usable of max_seq={self.max_seq})"
+            )
+        avail = max(1, prompt_limit - prompt_len)
+        return min(max_tokens, avail)
+
+    @staticmethod
+    def _parse_float(val: Any, name: str) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"`{name}` must be a number")
+        f = float(val)
+        if f != f or f in (float("inf"), float("-inf")):
+            raise ValueError(f"`{name}` must be finite")
+        return f
+
+    @staticmethod
+    def _parse_int(val: Any, name: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"`{name}` must be an integer")
+        return int(val)
+
+    def resolve_sampling(self, body: Dict[str, Any], is_thinking: bool = True) -> Dict[str, Any]:
+        if self.sampling_preset == "qwen4":
+            base = dict(QWEN4_THINKING_SAMPLING if is_thinking else QWEN4_NON_THINKING_SAMPLING)
+        elif self.sampling_preset == "gemma4":
+            base = dict(GEMMA4_DEFAULT_SAMPLING)
+        else:
+            base = dict(GREEDY_SAMPLING)
+        base.update(self.default_sampling)
+        has_temp = ("temperature" in body and body["temperature"] is not None)
+        temp = self._parse_float(body["temperature"], "temperature") if has_temp else float(base["temperature"])
+        if temp < 0.0:
+            raise ValueError("`temperature` must be >= 0")
+        raw_think_temp = body.get("think_temperature")
+        if raw_think_temp is None and "think_temp" in body:
+            raw_think_temp = body.get("think_temp")
+        if raw_think_temp is None:
+            raw_think_temp = base.get("think_temperature")
+        think_temp: Optional[float] = None
+        if raw_think_temp is not None:
+            think_temp = self._parse_float(raw_think_temp, "think_temperature")
+            if think_temp < 0.0:
+                raise ValueError("`think_temperature` must be >= 0")
+            if not is_thinking:
+                think_temp = None
+        raw_seed = body.get("seed")
+        seed = self._parse_int(raw_seed, "seed") if raw_seed is not None else None
+        # Explicit temperature=0 with no explicit penalties and no think_temperature preserves exact 0-DIFF greedy contract
+        explicit_penalties = any(
+            body.get(k) is not None for k in ("presence_penalty", "frequency_penalty", "repetition_penalty")
+        )
+        if has_temp and temp == 0.0 and not explicit_penalties and think_temp is None:
+            return dict(GREEDY_SAMPLING, seed=seed, think_temperature=None, starts_in_think=bool(is_thinking))
+        top_p = self._parse_float(body["top_p"], "top_p") if body.get("top_p") is not None else float(base["top_p"])
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError("`top_p` must be in (0, 1]")
+        top_k = self._parse_int(body["top_k"], "top_k") if body.get("top_k") is not None else int(base["top_k"])
+        if top_k < 0:
+            raise ValueError("`top_k` must be >= 0")
+        min_p = self._parse_float(body["min_p"], "min_p") if body.get("min_p") is not None else float(base.get("min_p", 0.0))
+        if not (0.0 <= min_p <= 1.0):
+            raise ValueError("`min_p` must be in [0, 1]")
+        pres = self._parse_float(body["presence_penalty"], "presence_penalty") if body.get("presence_penalty") is not None else float(base["presence_penalty"])
+        freq = self._parse_float(body["frequency_penalty"], "frequency_penalty") if body.get("frequency_penalty") is not None else float(base["frequency_penalty"])
+        rep = self._parse_float(body["repetition_penalty"], "repetition_penalty") if body.get("repetition_penalty") is not None else float(base["repetition_penalty"])
+        if rep <= 0.0:
+            raise ValueError("`repetition_penalty` must be > 0")
+        return {
+            "temperature": temp,
+            "top_p": top_p,
+            "top_k": top_k,
+            "min_p": min_p,
+            "think_temperature": think_temp,
+            "starts_in_think": bool(is_thinking),
+            "presence_penalty": pres,
+            "frequency_penalty": freq,
+            "repetition_penalty": rep,
+            "seed": seed,
+        }
+
+    def resolve_thinking_config(self, body: Dict[str, Any]) -> Tuple[Optional[str], Optional[bool], Optional[bool]]:
+        ctk = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
+        reasoning_obj = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+        thinking_obj = body.get("thinking") if isinstance(body.get("thinking"), dict) else {}
+
+        raw_effort = (
+            body.get("reasoning_effort")
+            or reasoning_obj.get("effort")
+            or ctk.get("reasoning_effort")
+        )
+        effort: Optional[str] = None
+        if isinstance(raw_effort, str) and raw_effort.strip():
+            effort = EFFORT_ALIASES.get(raw_effort.strip().lower())
+
+        enable_thinking = ctk.get("enable_thinking")
+        if enable_thinking is None and "enable_thinking" in body:
+            enable_thinking = body.get("enable_thinking")
+        if enable_thinking is None and thinking_obj:
+            t_type = str(thinking_obj.get("type", "")).strip().lower()
+            if t_type == "disabled":
+                enable_thinking = False
+            elif t_type in ("enabled", "adaptive"):
+                enable_thinking = True
+
+        preserve_thinking = ctk.get("preserve_thinking")
+        if preserve_thinking is None and "preserve_thinking" in body:
+            preserve_thinking = body.get("preserve_thinking")
+        return effort, enable_thinking, preserve_thinking
+
+    def encode_chat(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+        body: Dict[str, Any],
+    ) -> Tuple[List[int], bool]:
+        """Encode OpenAI chat messages using Qwen4's exact Jinja template. Returns (ids, starts_in_think)."""
+        norm_msgs = normalize_messages_for_qwen4(messages)
+        effort, enable_thinking, preserve_thinking = self.resolve_thinking_config(body)
+
+        kwargs: Dict[str, Any] = {
+            "add_generation_prompt": True,
+            "tokenize": True,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        if isinstance(preserve_thinking, bool):
+            kwargs["preserve_thinking"] = preserve_thinking
+
+        if self._is_gemma4:
+            if enable_thinking is not None:
+                kwargs["enable_thinking"] = bool(enable_thinking)
+            elif effort is not None:
+                kwargs["enable_thinking"] = effort != "off"
+            else:
+                kwargs["enable_thinking"] = self.default_reasoning_effort != "off"
+            # Gemma 4 emits <|channel>thought\n...<channel|> inside generated output.
+            starts_in_think = False
+        elif enable_thinking is False or effort == "off":
+            kwargs["enable_thinking"] = False
+            starts_in_think = False
+        elif effort in ("xhigh", "high", "low"):
+            kwargs["reasoning_effort"] = effort
+            starts_in_think = True
+        elif enable_thinking is True:
+            kwargs["enable_thinking"] = True
+            if self.default_reasoning_effort in ("xhigh", "high", "low"):
+                kwargs["reasoning_effort"] = self.default_reasoning_effort
+            starts_in_think = True
+        else:
+            if self.default_reasoning_effort == "off":
+                kwargs["enable_thinking"] = False
+                starts_in_think = False
+            else:
+                kwargs["reasoning_effort"] = self.default_reasoning_effort
+                starts_in_think = True
+
+        encoded = self.tokenizer.apply_chat_template(norm_msgs, **kwargs)
+        # Newer transformers may return BatchEncoding or dict with 'input_ids'
+        if hasattr(encoded, "get") and "input_ids" in encoded:
+            ids = list(encoded["input_ids"])
+        elif isinstance(encoded, dict) and "input_ids" in encoded:
+            ids = list(encoded["input_ids"])
+        else:
+            ids = list(encoded)
+        return [int(x) for x in ids], starts_in_think
+
+
+def _normalize_model_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+
+
+class MultiModelRouter:
+    """Multi-worker pool router dispatching OpenAI requests to per-model ServerContext instances."""
+
+    def __init__(
+        self,
+        contexts: Sequence[ServerContext],
+        default_model_id: Optional[str] = None,
+    ) -> None:
+        if not contexts:
+            raise ValueError("MultiModelRouter requires at least one ServerContext")
+        self.contexts: "OrderedDict[str, ServerContext]" = OrderedDict()
+        self._alias_map: Dict[str, ServerContext] = {}
+        for c in contexts:
+            if c.model_id in self.contexts:
+                raise ValueError(f"Duplicate model_id in pool: '{c.model_id}'")
+            self.contexts[c.model_id] = c
+            self._register_aliases(c)
+
+        if default_model_id:
+            self.default_model_id = self.resolve(default_model_id).model_id
+        else:
+            self.default_model_id = next(iter(self.contexts.keys()))
+        self._shutting_down = False
+
+    def _register_aliases(self, c: ServerContext) -> None:
+        keys = [c.model_id] + list(c.model_aliases or [])
+        for raw in keys:
+            if not raw:
+                continue
+            low = raw.strip().lower()
+            norm = _normalize_model_key(raw)
+            if low and low not in self._alias_map:
+                self._alias_map[low] = c
+            if norm and norm not in self._alias_map:
+                self._alias_map[norm] = c
+
+    @property
+    def default_context(self) -> ServerContext:
+        return self.contexts[self.default_model_id]
+
+    @property
+    def model_id(self) -> str:
+        return self.default_model_id
+
+    def resolve(self, model_name: Optional[str] = None) -> ServerContext:
+        if not model_name or not str(model_name).strip():
+            return self.contexts[self.default_model_id]
+        raw = str(model_name).strip()
+        if raw in self.contexts:
+            return self.contexts[raw]
+        low = raw.lower()
+        if low in self._alias_map:
+            return self._alias_map[low]
+        norm = _normalize_model_key(raw)
+        if norm in self._alias_map:
+            return self._alias_map[norm]
+        avail = ", ".join(self.contexts.keys())
+        raise KeyError(f"Unknown model '{raw}'. Available models: {avail}")
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        now = int(time.time())
+        entries: List[Dict[str, Any]] = []
+        for c in self.contexts.values():
+            lc = c.lifecycle_snapshot()
+            entry: Dict[str, Any] = {
+                "id": c.model_id,
+                "object": "model",
+                "created": now,
+                "owned_by": "zako",
+                "pin": c.pin,
+                "lazy_load": c.lazy_load,
+                "idle_timeout_sec": c.idle_timeout_sec,
+                "engine_state": lc["engine_state"],
+                "engine_loaded": lc["engine_loaded"],
+                "context_window": c.max_seq,
+                "max_output_tokens": min(32768, c.default_max_tokens),
+            }
+            if c.model_aliases:
+                entry["aliases"] = list(c.model_aliases)
+            if c.resolved_track:
+                entry["track"] = c.resolved_track
+            if c.resolved_family:
+                entry["family"] = c.resolved_family
+            if c.resolved_weight_format:
+                entry["weight_format"] = c.resolved_weight_format
+            entries.append(entry)
+        return entries
+
+    def health_snapshot(self) -> Tuple[int, Dict[str, Any]]:
+        per_model: Dict[str, Dict[str, Any]] = {}
+        all_ready = not self._shutting_down
+        total_active = 0
+        total_queued = 0
+        total_requests = 0
+        total_cancelled = 0
+        for mid, c in self.contexts.items():
+            code, snap = c.health_snapshot()
+            per_model[mid] = snap
+            if code != 200:
+                all_ready = False
+            total_active += int(snap.get("active_requests", 0))
+            total_queued += int(snap.get("queued_requests", 0))
+            total_requests += int(snap.get("requests_total", 0))
+            total_cancelled += int(snap.get("requests_cancelled", 0))
+
+        payload: Dict[str, Any] = {
+            "status": "ok" if all_ready else "unavailable",
+            "ready": all_ready,
+            "mode": "multi-model",
+            "model": self.default_model_id,
+            "default_model": self.default_model_id,
+            "models": per_model,
+            "active_requests": total_active,
+            "queued_requests": total_queued,
+            "requests_active": total_active,
+            "queue_depth": total_queued,
+            "requests_total": total_requests,
+            "requests_cancelled": total_cancelled,
+            "rss_mib": _current_rss_mib(),
+        }
+        return (200 if all_ready else 503), payload
+
+    def begin_shutdown(self) -> None:
+        self._shutting_down = True
+        for c in self.contexts.values():
+            c.begin_shutdown()
+
+    def stop_all(self, evict: bool = False) -> None:
+        for c in self.contexts.values():
+            c.worker.stop()
+            if evict and c.evict_paths:
+                evict_page_cache(c.evict_paths)

@@ -1,0 +1,649 @@
+"""Native process transport, resource observation and model weight eviction."""
+from __future__ import annotations
+
+import os
+import queue
+import select
+import shlex
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+import model_registry as _model_registry
+from .telemetry import _parse_done_kv_extras
+
+
+GB10_MAX_CPU_THREADS = 8
+
+def _current_rss_mib() -> float:
+    """Return live process RSS in MiB (Linux /proc/self/status with getrusage fallback)."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / 1024.0, 2)
+    except OSError:
+        pass
+    try:
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports KiB, macOS reports bytes
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        return round(ru / divisor, 2)
+    except Exception:
+        return 0.0
+
+
+def _engine_subprocess_env(
+    base_env: Optional[Dict[str, str]] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+    gpu_profile: Optional[str] = None,
+    max_cpu_threads: Optional[int] = None,
+) -> Dict[str, str]:
+    """Return subprocess env with CUDA lib64 dirs, profile defaults, and CPU thread cap."""
+    env = dict(os.environ if base_env is None else base_env)
+    if extra_env:
+        for k, v in extra_env.items():
+            if v is not None:
+                env[str(k)] = str(v)
+
+    existing = [x for x in env.get("LD_LIBRARY_PATH", "").split(":") if x]
+    candidates = [
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda/targets/x86_64-linux/lib",
+    ]
+    cuda_root = Path("/usr/local")
+    if cuda_root.is_dir():
+        for d in sorted(cuda_root.glob("cuda-*/lib64"), reverse=True):
+            candidates.append(str(d))
+    for c in candidates:
+        if c not in existing and os.path.isdir(c):
+            existing.append(c)
+    if existing:
+        env["LD_LIBRARY_PATH"] = ":".join(existing)
+
+    norm_prof = _model_registry.normalize_gpu_profile(gpu_profile) if gpu_profile else ""
+    eff_thread_cap = max_cpu_threads
+    if norm_prof == "gb10":
+        if not (env.get("ZAKO_PROFILE") or "").strip():
+            env["ZAKO_PROFILE"] = "gb10"
+        eff_thread_cap = (
+            min(eff_thread_cap, GB10_MAX_CPU_THREADS)
+            if eff_thread_cap is not None
+            else GB10_MAX_CPU_THREADS
+        )
+
+    if eff_thread_cap is not None and eff_thread_cap > 0:
+        raw_omp = (env.get("OMP_NUM_THREADS") or "").strip()
+        try:
+            cur_omp = int(raw_omp) if raw_omp else 0
+        except ValueError:
+            cur_omp = 0
+        if cur_omp <= 0 or cur_omp > eff_thread_cap:
+            env["OMP_NUM_THREADS"] = str(eff_thread_cap)
+
+    return env
+
+class EngineWorker:
+    """Thread-safe manager around `--serve-stdin` or concurrent `--serve-batch` CUDA engine.
+    Enforces explicit lifecycle, bounded queues, request deadlines, and cancellation."""
+
+    def __init__(
+        self,
+        cmd: List[str],
+        default_mode: str = "hybrid",
+        startup_timeout_s: float = 180.0,
+        request_timeout_s: float = 600.0,
+        max_queue_size: int = 4096,
+        max_inflight: int = 64,
+        auto_start: bool = True,
+        extra_env: Optional[Dict[str, str]] = None,
+        gpu_profile: Optional[str] = None,
+        max_cpu_threads: Optional[int] = None,
+    ):
+        self.cmd = cmd
+        self.default_mode = default_mode
+        self.batch_mode = "--serve-batch" in cmd
+        self.startup_timeout_s = startup_timeout_s
+        self.request_timeout_s = request_timeout_s
+        self.max_queue_size = max_queue_size
+        self.max_inflight = max_inflight
+        self.extra_env = dict(extra_env) if extra_env else None
+        self.gpu_profile = gpu_profile
+        self.max_cpu_threads = max_cpu_threads
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.lock = threading.Lock()
+        self._q_lock = threading.Lock()
+        self._queues: Dict[str, "queue.Queue[Tuple[str, Any]]"] = {}
+        self._stop_ev = threading.Event()
+        self._reader_thread: Optional[threading.Thread] = None
+        self._stdout_buf = bytearray()
+        self._start_count = 0
+        self.restarts = 0
+        if auto_start:
+            self.start()
+
+    def _read_line_fd(
+        self,
+        fd: int,
+        deadline: Optional[float],
+        cancel_event: Optional[threading.Event] = None,
+        poll_s: float = 0.25,
+    ) -> Optional[str]:
+        """Read one newline-delimited line directly from fd without TextIOWrapper/select buffering deadlocks."""
+        while True:
+            nl = self._stdout_buf.find(b"\n")
+            if nl != -1:
+                raw = bytes(self._stdout_buf[: nl + 1])
+                del self._stdout_buf[: nl + 1]
+                return raw.decode("utf-8", errors="replace")
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            timeout = poll_s
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Engine read deadline exceeded")
+                timeout = min(poll_s, rem)
+            ready, _, _ = select.select([fd], [], [], timeout)
+            if not ready:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if self._stdout_buf:
+                    raw = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return raw.decode("utf-8", errors="replace")
+                return ""
+            self._stdout_buf.extend(chunk)
+
+    @staticmethod
+    def _readline_with_deadline(
+        stream: Any,
+        deadline: float,
+        cancel_event: Optional[threading.Event] = None,
+        poll_s: float = 0.25,
+    ) -> Optional[str]:
+        """Read one line without unbounded blocking; raises TimeoutError on deadline or returns None on cancel."""
+        fd = stream.fileno()
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Engine read deadline exceeded")
+            ready, _, _ = select.select([fd], [], [], min(poll_s, rem))
+            if ready:
+                return stream.readline()
+
+    def _enqueue_bounded(self, q: "queue.Queue[Tuple[str, Any]]", item: Tuple[str, Any]) -> None:
+        try:
+            q.put(item, timeout=1.0)
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(item)
+            except queue.Full:
+                pass
+
+    def _fail_all_queues(self, reason: str) -> None:
+        with self._q_lock:
+            for q in self._queues.values():
+                self._enqueue_bounded(q, ("err", reason))
+            self._queues.clear()
+
+    def _batch_reader_loop(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        fd = proc.stdout.fileno()
+        while not self._stop_ev.is_set():
+            try:
+                line = self._read_line_fd(fd, deadline=None, cancel_event=self._stop_ev, poll_s=0.25)
+            except (ValueError, OSError):
+                break
+            if line is None or line == "":
+                break
+            s = line.strip()
+            if not s:
+                continue
+            parts = s.split()
+            tag = parts[0]
+            if tag == "TOK" and len(parts) >= 3:
+                rid, tid = parts[1], int(parts[2])
+                with self._q_lock:
+                    q = self._queues.get(rid)
+                if q is not None:
+                    self._enqueue_bounded(q, ("tokens", [tid]))
+            elif tag == "DONE" and len(parts) >= 2:
+                rid = parts[1]
+                stats: Dict[str, Any] = {
+                    "completion_tokens": int(parts[2]) if len(parts) > 2 and "=" not in parts[2] else 0,
+                    "prefill_tps": float(parts[3]) if len(parts) > 3 and "=" not in parts[3] else 0.0,
+                    "decode_tps": float(parts[4]) if len(parts) > 4 and "=" not in parts[4] else 0.0,
+                    "avg_accept": 1.0,
+                }
+                stats.update(_parse_done_kv_extras(parts, 2))
+                with self._q_lock:
+                    q = self._queues.pop(rid, None)
+                if q is not None:
+                    self._enqueue_bounded(q, ("done", stats))
+            elif tag == "ERR" and len(parts) >= 2:
+                rid = parts[1]
+                msg = " ".join(parts[2:]) if len(parts) > 2 else "engine error"
+                with self._q_lock:
+                    q = self._queues.pop(rid, None)
+                if q is not None:
+                    self._enqueue_bounded(q, ("err", msg))
+        self._fail_all_queues("Engine process exited unexpectedly")
+
+    def start(self) -> None:
+        self.stop()
+        self._stop_ev.clear()
+        self._stdout_buf.clear()
+        print(f"[serve] Starting engine: {' '.join(shlex.quote(c) for c in self.cmd)}", flush=True)
+        self.proc = subprocess.Popen(
+            self.cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            text=True,
+            bufsize=1,
+            env=_engine_subprocess_env(
+                extra_env=self.extra_env,
+                gpu_profile=self.gpu_profile,
+                max_cpu_threads=self.max_cpu_threads,
+            ),
+        )
+        assert self.proc.stdout is not None
+        stdout_fd = self.proc.stdout.fileno()
+        deadline = time.monotonic() + self.startup_timeout_s
+        while True:
+            try:
+                line = self._read_line_fd(stdout_fd, deadline, self._stop_ev)
+            except TimeoutError:
+                self.stop()
+                raise TimeoutError(f"Engine did not emit READY within {self.startup_timeout_s:.1f}s")
+            if line is None:
+                self.stop()
+                raise RuntimeError("Engine startup cancelled")
+            if line == "":
+                rc = self.proc.wait()
+                self.proc = None
+                raise RuntimeError(f"Engine exited before READY (rc={rc})")
+            s = line.strip()
+            if s == "READY" or s.startswith("READY "):
+                if self._start_count > 0:
+                    self.restarts += 1
+                self._start_count += 1
+                print(f"[serve] Engine {s} (batch_mode={self.batch_mode}).", flush=True)
+                if self.batch_mode:
+                    self._reader_thread = threading.Thread(target=self._batch_reader_loop, daemon=True)
+                    self._reader_thread.start()
+                return
+            if s:
+                print(f"[engine] {s}", flush=True)
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        self._fail_all_queues("Engine worker stopped")
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write("QUIT\n")
+                        proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            for s in (proc.stdin, proc.stdout):
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+        rt = self._reader_thread
+        self._reader_thread = None
+        if rt is not None and rt.is_alive() and rt is not threading.current_thread():
+            rt.join(timeout=2.0)
+
+    def is_ready(self) -> bool:
+        proc = self.proc
+        return proc is not None and proc.poll() is None and not self._stop_ev.is_set()
+
+    def backend_status(self) -> str:
+        proc = self.proc
+        if proc is None:
+            return "stopped"
+        if proc.poll() is None:
+            return "ready"
+        return "crashed"
+
+    def stream_tokens(
+        self,
+        prompt_ids: List[int],
+        max_new: int,
+        stop_ids: List[int],
+        mode: Optional[str] = None,
+        timeout_s: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
+        sampling: Optional[Dict[str, Any]] = None,
+    ) -> Iterable[Tuple[str, Any]]:
+        stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
+        prompt_csv = ",".join(str(x) for x in prompt_ids)
+        deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.request_timeout_s)
+        if self.batch_mode:
+            rid = uuid.uuid4().hex[:12]
+            q: "queue.Queue[Tuple[str, Any]]" = queue.Queue(maxsize=self.max_queue_size)
+            with self._q_lock:
+                if len(self._queues) >= self.max_inflight:
+                    raise RuntimeError(f"Server overloaded: {self.max_inflight} inflight requests")
+                self._queues[rid] = q
+            req_line = f"ADD {rid} {max_new} {stops_csv} {prompt_csv}\n"
+            try:
+                with self.lock:
+                    if self.proc is None or self.proc.poll() is not None:
+                        self.start()
+                    assert self.proc is not None and self.proc.stdin is not None
+                    self.proc.stdin.write(req_line)
+                    self.proc.stdin.flush()
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(f"Request {rid} exceeded deadline")
+                    try:
+                        ev, payload = q.get(timeout=min(0.25, rem))
+                    except queue.Empty:
+                        continue
+                    if ev == "err":
+                        raise ValueError(str(payload))
+                    yield (ev, payload)
+                    if ev == "done":
+                        return
+            finally:
+                with self._q_lock:
+                    self._queues.pop(rid, None)
+
+        use_mode = mode or self.default_mode
+        sp_suffix = ""
+        if sampling:
+            kv_parts: List[str] = []
+            temp = float(sampling.get("temperature", 0.0) or 0.0)
+            top_p = float(sampling.get("top_p", 1.0) if sampling.get("top_p") is not None else 1.0)
+            top_k = int(sampling.get("top_k", 0) or 0)
+            min_p = float(sampling.get("min_p", 0.0) or 0.0)
+            raw_think_temp = sampling.get("think_temperature")
+            think_temp = float(raw_think_temp) if raw_think_temp is not None else None
+            starts_in_think = bool(sampling.get("starts_in_think", False))
+            pres = float(sampling.get("presence_penalty", 0.0) or 0.0)
+            freq = float(sampling.get("frequency_penalty", 0.0) or 0.0)
+            rep = float(sampling.get("repetition_penalty", 1.0) if sampling.get("repetition_penalty") is not None else 1.0)
+            seed = sampling.get("seed")
+            cmd0 = Path(self.cmd[0]).name.lower() if self.cmd else ""
+            supports_think_temp = ("qwen4_fast" not in cmd0 or "qwen4_fast_iq" in cmd0)
+            has_nonzero_temp = temp > 0.0 or (
+                supports_think_temp and think_temp is not None and think_temp > 0.0
+            )
+            if has_nonzero_temp:
+                kv_parts.append(f"temp={temp:g}")
+                if 0.0 < top_p < 1.0:
+                    kv_parts.append(f"top_p={top_p:g}")
+                if top_k > 0:
+                    kv_parts.append(f"top_k={top_k}")
+                if min_p > 0.0:
+                    kv_parts.append(f"min_p={min_p:g}")
+            if supports_think_temp and think_temp is not None:
+                kv_parts.append(f"think_temp={think_temp:g}")
+                if starts_in_think:
+                    kv_parts.append("in_think=1")
+            if pres != 0.0:
+                kv_parts.append(f"pres={pres:g}")
+            if freq != 0.0:
+                kv_parts.append(f"freq={freq:g}")
+            if rep != 1.0 and rep > 0.0:
+                kv_parts.append(f"rep={rep:g}")
+            if seed is not None:
+                try:
+                    kv_parts.append(f"seed={int(seed) & 0xFFFFFFFFFFFFFFFF}")
+                except Exception:
+                    pass
+            if kv_parts:
+                sp_suffix = " " + " ".join(kv_parts)
+        req_line = f"GEN {use_mode} {max_new} {stops_csv} {prompt_csv}{sp_suffix}\n"
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                self.start()
+            assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+            try:
+                self.proc.stdin.write(req_line)
+                self.proc.stdin.flush()
+            except BrokenPipeError:
+                self.start()
+                assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+                self.proc.stdin.write(req_line)
+                self.proc.stdin.flush()
+
+            stdout_fd = self.proc.stdout.fileno()
+            turn_finished = False
+            try:
+                while True:
+                    try:
+                        line = self._read_line_fd(stdout_fd, deadline, cancel_event)
+                    except TimeoutError:
+                        turn_finished = True
+                        self.stop()
+                        raise TimeoutError("Single-user generation exceeded deadline; worker restarted")
+                    if line is None:
+                        # Cooperative CANCEL keeps warm engine + prefix KV cache intact!
+                        cancelled_clean = False
+                        if self.proc is not None and self.proc.poll() is None and self.proc.stdin is not None:
+                            try:
+                                self.proc.stdin.write("CANCEL\n")
+                                self.proc.stdin.flush()
+                                c_deadline = time.monotonic() + 2.0
+                                while True:
+                                    cline = self._read_line_fd(stdout_fd, c_deadline, None)
+                                    if not cline:
+                                        break
+                                    cs = cline.strip()
+                                    if cs.startswith("DONE ") or cs.startswith("ERR "):
+                                        cancelled_clean = True
+                                        break
+                            except Exception:
+                                cancelled_clean = False
+                        turn_finished = True
+                        if not cancelled_clean:
+                            self.stop()
+                        return
+                    if line == "":
+                        turn_finished = True
+                        rc = self.proc.wait()
+                        self.proc = None
+                        raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if s.startswith("T "):
+                        ids = [int(x) for x in s[2:].split(",") if x]
+                        yield ("tokens", ids)
+                    elif s.startswith("DONE "):
+                        turn_finished = True
+                        parts = s.split()
+                        stats: Dict[str, Any] = {
+                            "completion_tokens": int(parts[1]) if len(parts) > 1 and "=" not in parts[1] else 0,
+                            "prefill_tps": float(parts[2]) if len(parts) > 2 and "=" not in parts[2] else 0.0,
+                            "decode_tps": float(parts[3]) if len(parts) > 3 and "=" not in parts[3] else 0.0,
+                            "avg_accept": float(parts[4]) if len(parts) > 4 and "=" not in parts[4] else 1.0,
+                        }
+                        stats.update(_parse_done_kv_extras(parts, 1))
+                        yield ("done", stats)
+                        return
+                    elif s.startswith("ERR "):
+                        turn_finished = True
+                        raise ValueError(s[4:])
+            finally:
+                # If caller exited early (e.g. client disconnect / GeneratorExit), drain remaining
+                # engine output up to DONE/ERR before releasing self.lock so --serve-stdin stays synced.
+                if not turn_finished and self.proc is not None and self.proc.poll() is None:
+                    if self.proc.stdin is not None:
+                        try:
+                            self.proc.stdin.write("CANCEL\n")
+                            self.proc.stdin.flush()
+                        except Exception:
+                            pass
+                    drain_deadline = min(deadline, time.monotonic() + 2.0)
+                    if True:
+                        try:
+                            while True:
+                                dline = self._read_line_fd(stdout_fd, drain_deadline, None)
+                                if not dline:
+                                    self.stop()
+                                    break
+                                ds = dline.strip()
+                                if ds.startswith("DONE ") or ds.startswith("ERR "):
+                                    break
+                        except Exception:
+                            self.stop()
+
+def _extract_max_seq_from_cmd(cmd: List[str]) -> Optional[int]:
+    for i, tok in enumerate(cmd):
+        if tok == "--max-seq" and i + 1 < len(cmd):
+            try:
+                val = int(cmd[i + 1])
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return None
+
+
+_WEIGHT_CMD_FLAGS = frozenset({
+    "--model",
+    "--model-dir",
+    "--ple-gguf",
+    "--dflash",
+    "--assistant",
+    "--lamq-experts",
+    "--lamq-meta",
+    "--expert-profile",
+})
+_WEIGHT_FILE_SUFFIXES = frozenset({
+    ".q4iq",
+    ".gguf",
+    ".q4b",
+    ".g4fp4",
+    ".safetensors",
+    ".bin",
+})
+
+
+def _extract_weight_paths_from_cmd(cmd: Sequence[str]) -> List[str]:
+    """Extract weight/drafter file or directory paths referenced by an engine command."""
+    paths: List[str] = []
+    seen: set[str] = set()
+    items = list(cmd or ())
+    for idx, tok in enumerate(items):
+        if tok in _WEIGHT_CMD_FLAGS and idx + 1 < len(items):
+            val = items[idx + 1]
+            if val and val not in seen:
+                seen.add(val)
+                paths.append(val)
+    return paths
+
+
+def evict_page_cache(paths: Iterable[Union[str, Path]]) -> int:
+    """Drop OS page cache for weight files via posix_fadvise(POSIX_FADV_DONTNEED).
+
+    Safe no-op on platforms without os.posix_fadvise or for missing/unreadable paths.
+    Returns the number of files advised.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return 0
+
+    targets: List[Path] = []
+    seen: set[str] = set()
+
+    def _add_file(p: Path) -> None:
+        try:
+            if not p.is_file():
+                return
+            key = str(p.resolve())
+        except OSError:
+            return
+        if key not in seen:
+            seen.add(key)
+            targets.append(p)
+
+    for raw in paths or ():
+        if not raw:
+            continue
+        p = Path(raw)
+        try:
+            if p.is_file():
+                _add_file(p)
+            elif p.is_dir():
+                for child in sorted(p.iterdir()):
+                    if child.is_file() and child.suffix.lower() in _WEIGHT_FILE_SUFFIXES:
+                        _add_file(child)
+        except OSError:
+            continue
+
+    advised = 0
+    for target in targets:
+        fd: Optional[int] = None
+        try:
+            fd = os.open(str(target), os.O_RDONLY)
+            fadvise(fd, 0, 0, dontneed)
+            advised += 1
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return advised

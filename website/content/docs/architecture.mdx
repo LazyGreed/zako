@@ -35,6 +35,37 @@ The two Qwen tracks share memory contracts and speculative verification machiner
 +-------------------------------------+ +---------------------------------+
 ```
 
+## Repository boundaries
+
+The native engine owns inference and hardware constraints; Python owns serving and model lifecycle. Keep these boundaries explicit instead of adding generic framework layers.
+
+| Area | Responsibility |
+| --- | --- |
+| `engines/zako/csrc/` | Native kernels, model formats, allocation contracts and GPU execution. |
+| `engines/zako/tools/model_registry.py` | Checkpoint identities, formats and hardware-profile selection. |
+| `engines/zako/tools/serve_zako.py` | Stable CLI, process composition, model-pool wiring and compatibility exports. |
+| `engines/zako/tools/zako_serving/` | Serving domains and transport adapters (see below). |
+| `scripts/` and `benchmarks/` | Evaluation, reproduction, tuning and developer commands; not runtime dependencies. |
+| `profiles/` | Explicit hardware budgets and routing data. |
+| `tests/` | Contract, regression and integration tests. |
+| `docs/`, `techniques/` | Canonical documentation, experiments and historical receipts. |
+| `website/` | Documentation presentation, generated from canonical sources. |
+
+### Serving modules
+
+| Module | Owns |
+| --- | --- |
+| `configuration.py` | Hardware discovery, model resolution and engine command construction. |
+| `conversation.py` | Message normalization, tokenizers, tool-call parsing and incremental decoding. |
+| `telemetry.py` | Native DONE extras, usage accounting, cache provenance and metrics. |
+| `native.py` | Subprocess lifecycle, stdin protocol, cancellation and resource observation. |
+| `service.py` | Admission control, runtime state, model pool routing and request policy. |
+| `http_adapter.py` + `web/` | HTTP/SSE endpoints, API envelopes and browser client. |
+
+Dependency direction: the CLI assembles components; HTTP calls the serving service; the service uses conversation, telemetry and native transport. Native transport uses telemetry. Configuration, conversation and telemetry never import HTTP or the composition root. Concrete components are injected at construction; no container, service locator or speculative abstraction is required.
+
+Keep behavior changes separate from file moves. Use the existing native contracts and protocol rather than reproducing their rules in the UI. Verify with the CPU contracts, Python tests and documentation build before changing kernel behavior. Historical benchmark and provenance reports describe the recorded revision; their original paths and measurements are not rewritten by refactoring.
+
 ## 1. Hardware Contracts (`engine_contracts.hpp` & `hw_detect.hpp`)
 
 `HardwareProfile::detect(vram_total_mb, getenv("ZAKO_PROFILE"))` resolves the active profile (`rtx3050-6gb`, `rtx5070ti-16gb`, or `gb10-30gb`) before allocating GPU or host buffers. Unsupported compute capabilities (`< sm_80`), unknown `ZAKO_PROFILE` overrides, and context overflows fail closed.
