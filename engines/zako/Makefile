@@ -80,6 +80,9 @@ zako-lamq14: $(LAMQ14_DEPS)
 zako-gemma4: $(GEMMA4_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lpthread
 
+zako-apx-bench: csrc/apx/bench_apx_gemm.cu
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/apx/bench_apx_gemm.cu -lcublas -lcublasLt
+
 core: zako zako-core
 lamq14: zako zako-lamq14
 
@@ -94,7 +97,7 @@ test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh
 
 clean:
-	rm -f zako zako-core zako-lamq14 zako-gemma4
+	rm -f zako zako-core zako-lamq14 zako-gemma4 zako-apx-bench
 
 test_expert_residency:
 	@echo "=== Running expert residency unit tests ==="
