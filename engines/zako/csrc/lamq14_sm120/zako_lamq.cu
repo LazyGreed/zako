@@ -636,9 +636,23 @@ public:
     float* d_scand_v = nullptr;         // [MAX_VERIFY_T, SAMPLE_CAND_CAP] GPU filtered logits
     int*   d_scand_i = nullptr;         // [MAX_VERIFY_T, SAMPLE_CAND_CAP] GPU filtered token IDs
     int*   d_scand_cnt = nullptr;       // [MAX_VERIFY_T] candidate counts (-1 on overflow)
+    float*   d_topk64_stage1_v = nullptr; // [MAX_VERIFY_T, 64, 64] aliases d_w_dequant (0 extra VRAM)
+    int32_t* d_topk64_stage1_i = nullptr; // [MAX_VERIFY_T, 64, 64] aliases d_w_dequant (0 extra VRAM)
     float* h_scand_v_pin = nullptr;
     int*   h_scand_i_pin = nullptr;
     int*   h_scand_cnt_pin = nullptr;
+
+    // APX Phase 1/3/4: Static precision dispatch plan + GPU Top-64 toggle
+    bw_contract::HardwareProfile hw_profile;
+    bw_contract::ApxPrecision apx_dense_prefill = bw_contract::ApxPrecision::NVFP4_E2M1;
+    bw_contract::ApxPrecision apx_attn_prefill  = bw_contract::ApxPrecision::FP8_E4M3;
+    bw_contract::ApxPrecision apx_moe_prefill   = bw_contract::ApxPrecision::NVFP4_E2M1;
+    bw_contract::ApxPrecision apx_lm_prefill    = bw_contract::ApxPrecision::NVFP4_E2M1;
+    bw_contract::ApxPrecision apx_kv_cache      = bw_contract::ApxPrecision::KV_FP8;
+    bw_contract::ApxPrecision apx_dense_decode  = bw_contract::ApxPrecision::W4_GEMV;
+    bool apx_force_bf16 = false;
+    bool apx_force_w4   = false;
+    bool apx_gpu_topk   = true;
 
     // CUDA Graph for T=1 decode
     cudaGraph_t decode_graph = nullptr;
@@ -994,6 +1008,27 @@ public:
             fprintf(stderr, "[FATAL] Unsupported --max-seq %d (valid range: 1..262144).\n", max_seq);
             std::exit(1);
         }
+        // APX Phase 3/4: Detect hardware tier & select static precision dispatch plan
+        hw_profile = bw_contract::HardwareProfile::detect(
+            prop.totalGlobalMem >> 20, std::getenv("ZAKO_PROFILE"), prop.major, prop.minor, prop.integrated != 0);
+        const char* apx_force = std::getenv("ZAKO_APX_FORCE");
+        apx_dense_prefill = bw_contract::select_apx_precision(
+            hw_profile.tier, bw_contract::ApxOperator::DENSE_LINEAR, bw_contract::ApxPhase::PREFILL, 256, max_seq, apx_force);
+        apx_attn_prefill = bw_contract::select_apx_precision(
+            hw_profile.tier, bw_contract::ApxOperator::ATTN_QKV_O, bw_contract::ApxPhase::PREFILL, 256, max_seq, apx_force);
+        apx_moe_prefill = bw_contract::select_apx_precision(
+            hw_profile.tier, bw_contract::ApxOperator::MOE_EXPERT, bw_contract::ApxPhase::PREFILL, 256, max_seq, apx_force);
+        apx_lm_prefill = bw_contract::select_apx_precision(
+            hw_profile.tier, bw_contract::ApxOperator::LM_HEAD, bw_contract::ApxPhase::PREFILL, 256, max_seq, apx_force);
+        apx_kv_cache = bw_contract::select_apx_precision(
+            hw_profile.tier, bw_contract::ApxOperator::KV_CACHE, bw_contract::ApxPhase::DECODE_B1, 1, max_seq, apx_force);
+        apx_dense_decode = bw_contract::select_apx_precision(
+            hw_profile.tier, bw_contract::ApxOperator::DENSE_LINEAR, bw_contract::ApxPhase::DECODE_B1, 1, max_seq, apx_force);
+        apx_force_bf16 = (apx_force && bw_contract::contains_ci(apx_force, "bf16"));
+        apx_force_w4   = (apx_force && bw_contract::contains_ci(apx_force, "w4"));
+        if (const char* env_cpu_topk = std::getenv("ZAKO_CPU_TOPK")) {
+            if (std::string(env_cpu_topk) == "1") apx_gpu_topk = false;
+        }
         double total_vram_mib = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
         double max_allowed_target = std::min(12350.0, total_vram_mib * 0.76);
         if (vram_target_mib <= 0.0 || vram_target_mib > max_allowed_target) {
@@ -1149,6 +1184,10 @@ public:
         d_scand_v    = (float*)gpu_alloc_zero((size_t)MAX_VERIFY_T * SAMPLE_CAND_CAP * 4);
         d_scand_i    = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * SAMPLE_CAND_CAP * 4);
         d_scand_cnt  = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 4);
+        // APX Phase 1: Alias 512 KiB Top-64 stage-1 scratch into 32 MiB d_w_dequant (idle during sampling, 0 extra VRAM)
+        d_topk64_stage1_v = reinterpret_cast<float*>(d_w_dequant);
+        d_topk64_stage1_i = reinterpret_cast<int32_t*>(
+            d_topk64_stage1_v + (size_t)MAX_VERIFY_T * lamq::kLamqTopKBlocks * lamq::kLamqTopKMax);
         d_out_tok    = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 4);
         d_pos_t1     = (int*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 4);
         d_exp_counts = (uint32_t*)gpu_alloc_zero(40 * 256 * 4);
@@ -1306,6 +1345,17 @@ public:
             ewma_initialized = true;
         }
         lamq_alloc_ledger().print_summary("startup");
+        fprintf(stderr, "[APX] tier=%s dense=%s attn=%s moe=%s lm=%s kv=%s decode=%s gpu_topk=%d%s%s\n",
+                hw_profile.name,
+                bw_contract::apx_precision_name(apx_dense_prefill),
+                bw_contract::apx_precision_name(apx_attn_prefill),
+                bw_contract::apx_precision_name(apx_moe_prefill),
+                bw_contract::apx_precision_name(apx_lm_prefill),
+                bw_contract::apx_precision_name(apx_kv_cache),
+                bw_contract::apx_precision_name(apx_dense_decode),
+                apx_gpu_topk ? 1 : 0,
+                (apx_force && apx_force[0]) ? " force=" : "",
+                (apx_force && apx_force[0]) ? apx_force : "");
         fprintf(stderr, "[zako-lamq] Loaded 40L in %.2fs | VRAM=%.1f MiB (dense=%.1f, target=%.1f) | RSS=%.2f GiB | MoE sides: %d VRAM / %d UVA (%.1f%% VRAM)\n",
                 dt, get_vram_used_mib(), vram_after_dense, vram_target_mib, rss_now,
                 total_experts_vram, total_experts_uva,
@@ -1516,6 +1566,7 @@ public:
             return;
         }
         if (T == 1) { dispatch_dense_batched<__nv_bfloat16, 1>(lin, x, y_bf16, 1, stream, d_f32_a, x_already_rot); return; }
+        if (apx_force_bf16) { run_dense_tc<__nv_bfloat16>(lin, x, y_bf16, T, x_already_rot); return; }
         if (T >= 2 && T <= 8) { dispatch_dense_batched<__nv_bfloat16, 8>(lin, x, y_bf16, T, stream, d_f32_a, x_already_rot); return; }
         if (T >= 9 && T <= 16) { dispatch_dense_batched<__nv_bfloat16, 16>(lin, x, y_bf16, T, stream, d_f32_a, x_already_rot); return; }
         run_dense_tc<__nv_bfloat16>(lin, x, y_bf16, T, x_already_rot);
@@ -2889,11 +2940,11 @@ public:
             run_hc(final_mixer, d_h, d_h_in, nullptr, T);
             static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 32;
             static int lm_tc_samp_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 4;
-            if (need_logits == 0 && T >= lm_tc_min_t) {
+            if (!apx_force_w4 && need_logits == 0 && T >= lm_tc_min_t) {
                 run_lm_head_argmax_tc(d_h_in, d_out_tok, T);
-            } else if (need_logits == 2 && T >= lm_tc_samp_min_t) {
+            } else if (!apx_force_w4 && need_logits == 2 && T >= lm_tc_samp_min_t) {
                 run_lm_head_topk32_tc(d_h_in, d_scand_v, d_scand_i, T);
-            } else if (need_logits != 0 && T >= lm_tc_samp_min_t) {
+            } else if (!apx_force_w4 && need_logits != 0 && T >= lm_tc_samp_min_t) {
                 run_lm_head_scatter_tc(d_h_in, d_logits, nullptr, T);
             } else {
                 run_lm_head_batched(d_h_in, d_logits, T);
@@ -3370,14 +3421,16 @@ public:
             float v = logits[i];
             if (v >= cut) cands.push_back({v, i});
         }
+        auto cand_better = [](const Cand& a, const Cand& b) {
+            return (a.v > b.v) || (a.v == b.v && a.id < b.id);
+        };
         if ((int)cands.size() > k) {
-            std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
-                             [](const Cand& a, const Cand& b){ return a.v > b.v; });
+            std::nth_element(cands.begin(), cands.begin() + k, cands.end(), cand_better);
             cands.resize(k);
         } else if (cands.empty()) {
             cands.push_back({max_logit, 0});
         }
-        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b){ return a.v > b.v; });
+        std::sort(cands.begin(), cands.end(), cand_better);
 
         float inv_t = 1.0f / eff_temp;
         float max_v = cands[0].v;
@@ -3472,6 +3525,79 @@ public:
         }
     }
 
+    bool can_use_gpu_topk64(const SamplingParams& sp, float eff_temp) const {
+        return apx_gpu_topk
+            && eff_temp > 1e-6f
+            && sp.top_k > 0
+            && sp.top_k <= lamq::kLamqTopKMax
+            && sp.top_k < VOCAB
+            && !sp.has_penalties();
+    }
+
+    static void build_dist_from_sorted_topk(
+        const float* vals,
+        const int32_t* ids,
+        int K,
+        const SamplingParams& sp,
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
+    ) {
+        out_dist.clear();
+        if (K <= 0) return;
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 1e-6f) {
+            out_dist.push_back({ids[0], 1.0});
+            return;
+        }
+        const float max_v = vals[0];
+        const float cut = max_v - 20.0f * eff_temp;
+        int n_keep = 0;
+        while (n_keep < K && vals[n_keep] >= cut) ++n_keep;
+        if (n_keep == 0) n_keep = 1;
+
+        const float inv_t = 1.0f / eff_temp;
+        std::vector<double> probs((size_t)n_keep);
+        double sum_p = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            probs[i] = std::exp((double)(vals[i] - max_v) * inv_t);
+            sum_p += probs[i];
+        }
+        for (double& x : probs) x /= sum_p;
+
+        size_t keep = (size_t)n_keep;
+        if (sp.min_p > 0.0f) {
+            double thresh = (double)sp.min_p * probs[0];
+            keep = 1;
+            while (keep < (size_t)n_keep && probs[keep] >= thresh) ++keep;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            size_t np = 0;
+            for (; np < keep; ++np) {
+                cum += probs[np];
+                if (cum >= (double)sp.top_p) { ++np; break; }
+            }
+            keep = std::max<size_t>(1, np);
+        }
+        double total = 0.0;
+        for (size_t i = 0; i < keep; ++i) total += probs[i];
+        out_dist.reserve(keep);
+        for (size_t i = 0; i < keep; ++i) {
+            out_dist.push_back({ids[i], probs[i] / total});
+        }
+    }
+
+    void run_gpu_topk64_batch(int B, int K) {
+        dim3 g1(lamq::kLamqTopKBlocks, B);
+        lamq::lamq_topk64_stage1_kernel<<<g1, 256, 0, stream>>>(
+            d_logits, d_topk64_stage1_v, d_topk64_stage1_i, VOCAB, K);
+        lamq::lamq_topk64_stage2_kernel<<<B, 256, 0, stream>>>(
+            d_topk64_stage1_v, d_topk64_stage1_i, d_scand_v, d_scand_i, K);
+        const size_t total = (size_t)B * K;
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, total * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, total * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    }
+
     void launch_filter_logits_gpu(int n_rows, float temperature) {
         qwen4_filter_logits_kernel<<<n_rows, 256, 0, stream>>>(
             d_logits, VOCAB, 20.0f * temperature, d_scand_v, d_scand_i, d_scand_cnt);
@@ -3525,7 +3651,11 @@ public:
             return *h_out_tok_pin;
         }
         std::vector<CandProb> dist;
-        if (!sp.has_penalties() && eff_temp > 1e-6f) {
+        if (can_use_gpu_topk64(sp, eff_temp)) {
+            run_gpu_topk64_batch(1, sp.top_k);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            build_dist_from_sorted_topk(h_scand_v_pin, h_scand_i_pin, sp.top_k, sp, dist, in_think);
+        } else if (apx_gpu_topk && !sp.has_penalties() && eff_temp > 1e-6f) {
             launch_filter_logits_gpu(1, eff_temp);
             CUDA_CHECK(cudaStreamSynchronize(stream));
             build_dist_from_gpu_row(0, sp, token_counts, dist, in_think);
@@ -4629,8 +4759,9 @@ public:
             // 3. CUDA-Graphed Batched Verify (greedy skips d_logits scatter; sampled uses need_logits=true)
             auto tv0 = std::chrono::steady_clock::now();
             static bool prof_ver_env = (std::getenv("ZAKO_PROF_VER") != nullptr);
-            const bool gpu_topk32_ver = (need_sample && !sp.has_penalties() && sp.top_k > 0 && sp.top_k <= 32 &&
+            const bool gpu_topk32_ver = (apx_gpu_topk && need_sample && !sp.has_penalties() && sp.top_k > 0 && sp.top_k <= 32 &&
                                          spec_sample_graphs_ready && (T == 4 || T == 8));
+            const bool gpu_topk64_ver = (!gpu_topk32_ver && need_sample && can_use_gpu_topk64(sp, filter_temp));
             if (need_sample) {
                 if (gpu_topk32_ver) {
                     CUDA_CHECK(cudaGraphLaunch((T == 4) ? graph_ver_t4_topk32 : graph_ver_t8_topk32, stream));
@@ -4643,8 +4774,10 @@ public:
                         CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, (size_t)T * 4, cudaMemcpyHostToDevice, stream));
                         run_body(T, 0, d_pos_t1, true, true, false, /*need_logits=*/1);
                     }
-                    const bool gpu_fast_ver = (!sp.has_penalties() && filter_temp > 1e-6f);
-                    if (gpu_fast_ver) {
+                    const bool gpu_fast_ver = (apx_gpu_topk && !gpu_topk64_ver && !sp.has_penalties() && filter_temp > 1e-6f);
+                    if (gpu_topk64_ver) {
+                        run_gpu_topk64_batch(T, sp.top_k);
+                    } else if (gpu_fast_ver) {
                         launch_filter_logits_gpu(T, filter_temp);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_logits_spec_pin, d_logits, (size_t)T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -4675,10 +4808,11 @@ public:
                     n_acc++;
                 }
             } else {
-                const bool gpu_fast_ver = (!sp.has_penalties() && filter_temp > 1e-6f);
+                const bool gpu_fast_ver = (apx_gpu_topk && !gpu_topk32_ver && !gpu_topk64_ver && !sp.has_penalties() && filter_temp > 1e-6f);
                 bool rejected = false;
                 for (int t = 0; t < T - 1; ++t) {
                     if (gpu_topk32_ver) build_target_dist_from_cands(h_scand_v_pin + (size_t)t * 32, h_scand_i_pin + (size_t)t * 32, 32, sp, p_dist, in_think);
+                    else if (gpu_topk64_ver) build_dist_from_sorted_topk(h_scand_v_pin + (size_t)t * sp.top_k, h_scand_i_pin + (size_t)t * sp.top_k, sp.top_k, sp, p_dist, in_think);
                     else if (gpu_fast_ver) build_dist_from_gpu_row(t, sp, token_counts, p_dist, in_think);
                     else build_target_dist(h_logits_spec_pin + (size_t)t * VOCAB, sp, token_counts, p_dist, in_think);
                     int x = (int)draft[t + 1];
@@ -4715,6 +4849,7 @@ public:
                 }
                 if (!rejected) {
                     if (gpu_topk32_ver) build_target_dist_from_cands(h_scand_v_pin + (size_t)(T - 1) * 32, h_scand_i_pin + (size_t)(T - 1) * 32, 32, sp, p_dist, in_think);
+                    else if (gpu_topk64_ver) build_dist_from_sorted_topk(h_scand_v_pin + (size_t)(T - 1) * sp.top_k, h_scand_i_pin + (size_t)(T - 1) * sp.top_k, sp.top_k, sp, p_dist, in_think);
                     else if (gpu_fast_ver) build_dist_from_gpu_row(T - 1, sp, token_counts, p_dist, in_think);
                     else build_target_dist(h_logits_spec_pin + (size_t)(T - 1) * VOCAB, sp, token_counts, p_dist, in_think);
                     next_tok = sample_from_dist(p_dist, rng);

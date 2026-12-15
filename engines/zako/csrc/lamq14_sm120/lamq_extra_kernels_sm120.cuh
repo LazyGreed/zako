@@ -605,4 +605,189 @@ __global__ void lamq_nvfp4r_gemv_n256_sm120_kernel(
     if (blk == 0) y[row] = acc * outer[0];
 }
 
+// ============================================================================
+// APX Phase 1: 2-Stage GPU Top-64 Kernel over VOCAB logits
+// Eliminates full-vocab (~1 MiB) D2H copy per token; copies only K*8 <= 512 B.
+// ============================================================================
+static constexpr int kLamqTopKBlocks = 64;
+static constexpr int kLamqTopKMax    = 64;
+
+__device__ __forceinline__ bool lamq_topk_better(float v1, int32_t i1, float v2, int32_t i2) {
+    return (v1 > v2) || (v1 == v2 && i1 < i2);
+}
+
+// Grid: (kLamqTopKBlocks, B), Block: 256
+// Each block extracts the exact sorted top-K from its contiguous slice of N logits.
+__global__ void lamq_topk64_stage1_kernel(
+    const float* __restrict__ logits,     // [B, N]
+    float*       __restrict__ stage_vals, // [B, kLamqTopKBlocks * K]
+    int32_t*     __restrict__ stage_idxs, // [B, kLamqTopKBlocks * K]
+    int N, int K)
+{
+    const int b    = blockIdx.y;
+    const int blk  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+
+    const float* row = logits + static_cast<int64_t>(b) * N;
+    const int slice_len = (N + kLamqTopKBlocks - 1) / kLamqTopKBlocks;
+    const int start = blk * slice_len;
+    const int end   = min(N, start + slice_len);
+
+    // Up to 20 registers/thread handles N up to 64 * 256 * 20 = 327,680 (Qwen4 vocab=248,320 -> 16/thread)
+    constexpr int kMaxReg = 20;
+    float   rv[kMaxReg];
+    int32_t ri[kMaxReg];
+    int count = 0;
+    for (int idx = start + tid; idx < end && count < kMaxReg; idx += 256) {
+        rv[count] = row[idx];
+        ri[count] = idx;
+        count++;
+    }
+
+    __shared__ float   s_wv[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ int32_t s_win_idx;
+
+    const int64_t out_base = (static_cast<int64_t>(b) * kLamqTopKBlocks + blk) * K;
+    for (int k = 0; k < K; ++k) {
+        float   bv = -1e30f;
+        int32_t bi = 0x7fffffff;
+        int     bslot = -1;
+        for (int r = 0; r < count; ++r) {
+            if (lamq_topk_better(rv[r], ri[r], bv, bi)) {
+                bv = rv[r];
+                bi = ri[r];
+                bslot = r;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float   ov = __shfl_down_sync(0xffffffffu, bv, off);
+            int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (lamq_topk_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wv[wid] = bv;
+            s_wi[wid] = bi;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float   fv = (lane < 8) ? s_wv[lane] : -1e30f;
+            int32_t fi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float   ov = __shfl_down_sync(0xffffffffu, fv, off);
+                int32_t oi = __shfl_down_sync(0xffffffffu, fi, off);
+                if (lamq_topk_better(ov, oi, fv, fi)) {
+                    fv = ov;
+                    fi = oi;
+                }
+            }
+            if (lane == 0) {
+                stage_vals[out_base + k] = fv;
+                stage_idxs[out_base + k] = fi;
+                s_win_idx = fi;
+            }
+        }
+        __syncthreads();
+
+        if (bslot >= 0 && ri[bslot] == s_win_idx) {
+            rv[bslot] = -1e30f;
+            ri[bslot] = 0x7fffffff;
+        }
+    }
+}
+
+// Grid: (B), Block: 256
+// Reduces kLamqTopKBlocks * K (<= 4096) candidates to exact sorted top-K per row.
+__global__ void lamq_topk64_stage2_kernel(
+    const float*   __restrict__ stage_vals, // [B, kLamqTopKBlocks * K]
+    const int32_t* __restrict__ stage_idxs, // [B, kLamqTopKBlocks * K]
+    float*         __restrict__ out_vals,   // [B, K]
+    int32_t*       __restrict__ out_idxs,   // [B, K]
+    int K)
+{
+    const int b    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+    const int M    = kLamqTopKBlocks * K; // <= 4096 -> <= 16 per thread
+
+    const float*   sv = stage_vals + static_cast<int64_t>(b) * M;
+    const int32_t* si = stage_idxs + static_cast<int64_t>(b) * M;
+
+    constexpr int kMaxReg = 16;
+    float   rv[kMaxReg];
+    int32_t ri[kMaxReg];
+    int count = 0;
+    for (int idx = tid; idx < M && count < kMaxReg; idx += 256) {
+        rv[count] = sv[idx];
+        ri[count] = si[idx];
+        count++;
+    }
+
+    __shared__ float   s_wv[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ int32_t s_win_idx;
+
+    const int64_t out_base = static_cast<int64_t>(b) * K;
+    for (int k = 0; k < K; ++k) {
+        float   bv = -1e30f;
+        int32_t bi = 0x7fffffff;
+        int     bslot = -1;
+        for (int r = 0; r < count; ++r) {
+            if (lamq_topk_better(rv[r], ri[r], bv, bi)) {
+                bv = rv[r];
+                bi = ri[r];
+                bslot = r;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float   ov = __shfl_down_sync(0xffffffffu, bv, off);
+            int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (lamq_topk_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wv[wid] = bv;
+            s_wi[wid] = bi;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float   fv = (lane < 8) ? s_wv[lane] : -1e30f;
+            int32_t fi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float   ov = __shfl_down_sync(0xffffffffu, fv, off);
+                int32_t oi = __shfl_down_sync(0xffffffffu, fi, off);
+                if (lamq_topk_better(ov, oi, fv, fi)) {
+                    fv = ov;
+                    fi = oi;
+                }
+            }
+            if (lane == 0) {
+                out_vals[out_base + k] = fv;
+                out_idxs[out_base + k] = fi;
+                s_win_idx = fi;
+            }
+        }
+        __syncthreads();
+
+        if (bslot >= 0 && ri[bslot] == s_win_idx) {
+            rv[bslot] = -1e30f;
+            ri[bslot] = 0x7fffffff;
+        }
+    }
+}
+
 } // namespace lamq
