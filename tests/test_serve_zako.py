@@ -2160,7 +2160,7 @@ class TestPrefixCacheAndService(unittest.TestCase):
             "[Service]",
             "[Install]",
             "serve_gateway.py",
-            "ZAKO_USAGE_FLUSH_INTERVAL=60.0",
+            "ZAKO_USAGE_FLUSH_INTERVAL=10.0",
             "CUDA_CACHE_DISABLE=1",
             "CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache",
             "Restart=on-failure",

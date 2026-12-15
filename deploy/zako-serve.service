@@ -15,6 +15,8 @@
 #   journalctl --user -u zako-serve.service -f
 
 [Unit]
+StartLimitIntervalSec=120
+StartLimitBurst=5
 Description=Zako Native LLM Inference Server (OpenAI-compatible API)
 After=network-online.target
 Wants=network-online.target
@@ -44,8 +46,6 @@ ExecStart=/usr/bin/uv run --project %h/gemini-workspace/zako --locked --no-dev p
 
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=120
-StartLimitBurst=5
 TimeoutStartSec=120
 TimeoutStopSec=30
 KillMode=mixed

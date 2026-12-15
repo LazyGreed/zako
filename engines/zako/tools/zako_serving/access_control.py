@@ -46,7 +46,7 @@ DEFAULT_USER_PASSWORD = "zako666"
 DEFAULT_ADMIN_PASSWORD = "admin"
 SESSION_COOKIE_NAME = "zako_session"
 DEFAULT_SESSION_TTL_S = 86400 * 7
-DEFAULT_USAGE_FLUSH_INTERVAL_S: float = 60.0
+DEFAULT_USAGE_FLUSH_INTERVAL_S: float = 10.0
 DEFAULT_MAX_KEYS_PER_USER = 10
 LOGIN_RATE_LIMIT_MAX = 10
 LOGIN_RATE_LIMIT_WINDOW_S = 300.0
@@ -668,7 +668,10 @@ class AccessController:
         self._conn.commit()
 
     def _bootstrap_admin(self, bootstrap_admin_key: str | None) -> None:
-        admin_pw = (os.environ.get("ZAKO_ADMIN_PASSWORD") or "").strip() or DEFAULT_ADMIN_PASSWORD
+        env_pw = (os.environ.get("ZAKO_ADMIN_PASSWORD") or "").strip()
+        explicit_key = (bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or "").strip()
+        admin_pw = env_pw or DEFAULT_ADMIN_PASSWORD
+        must_change = 0 if (env_pw or explicit_key) else 1
         row = self._conn.execute(
             """
             SELECT id, password_hash FROM users
@@ -680,8 +683,8 @@ class AccessController:
         if row is not None:
             if not row["password_hash"]:
                 self._conn.execute(
-                    "UPDATE users SET password_hash = ? WHERE id = ?",
-                    (_hash_password(admin_pw), row["id"]),
+                    "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
+                    (_hash_password(admin_pw), must_change, row["id"]),
                 )
                 self._conn.commit()
             self.bootstrap_admin_key = None
@@ -696,9 +699,9 @@ class AccessController:
                 role, enabled, max_ctx, max_tokens, max_rpm,
                 max_concurrent, allowed_models, total_requests,
                 total_prompt_tokens, total_completion_tokens, created_at, last_seen_at
-            ) VALUES (?, 'admin', 'admin@local', ?, 0, 'admin', 1, NULL, NULL, NULL, NULL, '["*"]', 0, 0, 0, ?, NULL)
+            ) VALUES (?, 'admin', 'admin@local', ?, ?, 'super_admin', 1, NULL, NULL, NULL, NULL, '["*"]', 0, 0, 0, ?, NULL)
             """,
-            (user_id, _hash_password(admin_pw), now),
+            (user_id, _hash_password(admin_pw), must_change, now),
         )
 
         raw_key = (bootstrap_admin_key or os.environ.get("ZAKO_ADMIN_KEY") or "").strip()

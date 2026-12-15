@@ -246,7 +246,7 @@ TRACK=dgx-dual ./scripts/launch.sh
 | **Chat history** | Browser storage (`localStorage` / client-provided `messages[]`) |
 | **KV cache** | VRAM + pinned host RAM only (no NVMe spill / no swap) |
 | **Model weights** | NVMe reads allowed (read-only) |
-| **Usage counters** | RAM accumulation + batched SQLite WAL flush every **60 seconds** (`--usage-flush-interval 60.0`, `ZAKO_USAGE_FLUSH_INTERVAL`) and on graceful shutdown (`--flush-usage-on-shutdown`, enabled by default) |
+| **Usage counters** | RAM accumulation + batched SQLite WAL flush every **10 seconds** (`--usage-flush-interval 10.0`, `ZAKO_USAGE_FLUSH_INTERVAL`) and on graceful shutdown (`--flush-usage-on-shutdown`, enabled by default) |
 | **Accounts and API keys** | Immediate SQLite WAL persistence on mutation |
 | **CUDA JIT cache** | Disabled (`CUDA_CACHE_DISABLE=1`) or tmpfs (`CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache`) |
 
@@ -264,14 +264,14 @@ TRACK=dgx-dual ./scripts/launch.sh
   - Users can sign in, change their password, create their own API keys (`POST /api/me/keys`, capped at `max_keys_per_user`, raw secret displayed once), revoke their own keys (`DELETE /api/me/keys/<id>`, ownership-enforced), and inspect their live + persisted usage (`GET /api/me`).
   - Users can never modify their own `role`, `enabled`, or quota limits (`max_ctx`, `max_tokens`, `max_rpm`, `max_concurrent`, `allowed_models`).
 
-## 2. Usage Accounting & 60-Second (1-Minute) Batched SQLite WAL Persistence
+## 2. Usage Accounting & 10-Second Batched SQLite WAL Persistence
 
 - **RAM Accumulation**: During request handling, `AccessController` accumulates deltas exclusively in RAM (`_user_usage_ram`, `_key_usage_ram`, `_model_usage_ram`) with zero per-request disk I/O.
 - **Tracked Dimensions & Metrics**:
   - **Per-user** (`users`), **per-API-key** (`api_keys`), and **per-user-per-model** (`usage_by_model`).
   - Persists `total_requests`, `total_prompt_tokens`, `total_completion_tokens`, `total_errors`, `total_latency_ms`, `avg_latency_ms`, `max_latency_ms`, and `last_seen_at` / `last_used_at`.
 - **Batched Flush Policy**:
-  - Both `zako-gateway` and standalone `serve_zako.py` default to a background daemon flusher every **60 seconds (1 minute)** (`flush_interval_s=60.0`, `--usage-flush-interval 60.0`, env `ZAKO_USAGE_FLUSH_INTERVAL`), committing all pending user, key, and model deltas in a **single SQLite WAL transaction** (no-op / `0 B` written when idle).
+  - Both `zako-gateway` and standalone `serve_zako.py` default to a background daemon flusher every **60 seconds (1 minute)** (`flush_interval_s=60.0`, `--usage-flush-interval 10.0`, env `ZAKO_USAGE_FLUSH_INTERVAL`), committing all pending user, key, and model deltas in a **single SQLite WAL transaction** (no-op / `0 B` written when idle).
   - **Graceful shutdown flushing is enabled by default** (`flush_on_close=True`, `--flush-usage-on-shutdown`, opt-out via `--no-flush-usage-on-shutdown` or `ZAKO_FLUSH_USAGE_ON_SHUTDOWN=0`), and `AccessController.close()` flushes pending RAM deltas before closing SQLite.
   - **Rationale**: Absolute zero writes is not pursued for usage counters; the endurance cost of a 1-minute batched WAL flush is trivial compared with losing usage records after a crash.
 
@@ -342,7 +342,7 @@ Production `systemd --user` unit templates live under `deploy/` and load per-hos
 
 | Unit Template | Entrypoint & Role | Target Host(s) | Environment File |
 | --- | --- | --- | --- |
-| `deploy/zako-gateway.service` | `serve_gateway.py` centralized RBAC, router & SQLite WAL (`ZAKO_USAGE_FLUSH_INTERVAL=60.0`, CUDA JIT cache disabled / `/dev/shm/zako-cuda-cache`) | **DGX** | `~/.config/zako/gateway.env` |
+| `deploy/zako-gateway.service` | `serve_gateway.py` centralized RBAC, router & SQLite WAL (`ZAKO_USAGE_FLUSH_INTERVAL=10.0`, CUDA JIT cache disabled / `/dev/shm/zako-cuda-cache`) | **DGX** | `~/.config/zako/gateway.env` |
 | `deploy/zako-worker.service` | `serve_zako.py --gateway-url ...` stateless inference worker (`CUDA_CACHE_DISABLE=1`, `/dev/shm/zako-cuda-cache`) | **DGX**, **FTC** | `~/.config/zako/worker.env` |
 | `deploy/zako-serve.service` | Standalone single-node `serve_zako.py` OpenAI-compatible HTTP/SSE server | Single-node hosts | `~/.config/zako/serve.env` |
 
@@ -356,3 +356,14 @@ systemctl --user enable --now zako-gateway.service
 ```
 
 The write figures above are recorded workload observations, not a guarantee of physical NAND writes. System logs, filesystem metadata, swap and other services can still write. A sudden crash can lose unflushed usage; graceful shutdown is distinct from power loss. The gateway database is a single persistence dependency, not replicated consensus storage.
+
+## 8. Authentication, RBAC, 2FA, Model Config & Hardening
+
+- **Bootstrap Admin (`super_admin`)**: On a fresh database, `zako-gateway` creates the default `admin` account with role `super_admin` and password `admin` (`ZAKO_ADMIN_PASSWORD` overrides). When using the default password without an explicit `ZAKO_ADMIN_PASSWORD` or `ZAKO_ADMIN_KEY`, `must_change_password=1` is enforced on first interactive login and **no** bootstrap API key is auto-minted.
+- **Role Hierarchy**: `super_admin` > `admin` > `user`. Only `super_admin` can create, promote, demote, or delete `admin`/`super_admin` accounts or link/promote an account via `POST /admin/api/super-admin/link`. Admins change their own password via `POST /admin/api/password` (or `/auth/password`).
+- **Password + TOTP 2FA Login (`/admin`, `/account`)**: Both web dashboards use the Living Notebook design system (left sidebar navigation, vertical reading order, System/Light/Dark 3-state theme preference) and authenticate strictly via username/email + password session cookies (`POST /auth/login`). When RFC 6238 TOTP 2FA is enabled (`POST /api/me/2fa/{setup,enable,disable}` with pure-stdlib QR SVG enrollment), the 6-digit TOTP input appears only after username/password verification succeeds (`401 totp_required`).
+- **Per-Model Configuration & Resource Calculator**: Configure per-model limits, `keep_hot` (default `false` / `on_demand`, `idle_timeout_sec=300`), and live VRAM/KV/DFlash/overhead/headroom estimates via `/admin/api/models*` and LiteLLM-compatible `/model/{info,new,update,delete}` endpoints.
+- **Network & Worker Hardening**:
+  - `serve_gateway.py` and `deploy/zako-gateway.service` bind to `127.0.0.1` by default (override `ZAKO_GATEWAY_HOST` explicitly to a private Tailscale/LAN interface in `~/.config/zako/gateway.env`).
+  - `_require_worker_secret()` fails closed (`503 worker_secret_not_configured`) when `ZAKO_WORKER_SECRET` is unset.
+  - All `deploy/zako-*.service` templates place `StartLimitIntervalSec` and `StartLimitBurst` under `[Unit]` and contain no hardcoded host IPs.

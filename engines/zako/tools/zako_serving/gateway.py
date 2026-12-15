@@ -1079,7 +1079,13 @@ def make_gateway_handler(
 
         def _require_worker_secret(self) -> bool:
             if not effective_worker_secret:
-                return True
+                self._send_error(
+                    503,
+                    "Worker registration secret (ZAKO_WORKER_SECRET) is not configured on this gateway",
+                    "server_error",
+                    "worker_secret_not_configured",
+                )
+                return False
             provided = self.headers.get("X-Zako-Worker-Secret") or ""
             if not provided or not hmac.compare_digest(provided, effective_worker_secret):
                 self._send_error(

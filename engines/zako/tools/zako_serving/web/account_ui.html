@@ -34,7 +34,7 @@
       </div>
 
       <h1 id="login-heading" class="auth-title">Sign in</h1>
-      <p class="muted">Authenticate with your username or email, password, and 2FA code if enabled.</p>
+      <p class="muted">Authenticate with your username or email and password.</p>
 
       <form id="login-form" class="v-stack" novalidate>
         <label class="field">
@@ -45,8 +45,8 @@
           <span>Password</span>
           <input id="login-pw" type="password" autocomplete="current-password" required placeholder="••••••••">
         </label>
-        <label id="login-totp-wrap" class="field">
-          <span>2FA authenticator code <em class="field-opt">(required if 2FA enabled)</em></span>
+        <label id="login-totp-wrap" class="field" hidden>
+          <span>2FA authenticator code</span>
           <input id="login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
         </label>
         <div id="login-error" class="error-box" role="alert" hidden></div>

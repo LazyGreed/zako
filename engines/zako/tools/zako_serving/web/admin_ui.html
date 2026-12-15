@@ -31,7 +31,7 @@
         </fieldset>
       </div>
       <h1 id="auth-heading" class="auth-title">Admin sign in</h1>
-      <p class="auth-desc">Sign in with your admin username or email, password, and 2FA code if enabled.</p>
+      <p class="auth-desc">Sign in with your admin username or email and password.</p>
       <form id="auth-login-form" class="auth-form" novalidate>
         <div class="field">
           <label for="admin-login-id">Username or email</label>
@@ -41,14 +41,47 @@
           <label for="admin-login-pw">Password</label>
           <input id="admin-login-pw" type="password" autocomplete="current-password" placeholder="••••••••" required>
         </div>
-        <div id="admin-login-totp-wrap" class="field">
-          <label for="admin-login-totp">2FA authenticator code <span class="field-opt">(required if 2FA enabled)</span></label>
+        <div id="admin-login-totp-wrap" class="field" hidden>
+          <label for="admin-login-totp">2FA authenticator code</label>
           <input id="admin-login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
         </div>
         <p id="admin-login-error" class="form-error" role="alert" hidden></p>
         <div class="auth-actions">
           <button id="admin-login-submit" class="btn-primary" type="submit">Sign in</button>
           <a class="quiet-link" href="/account">Account Portal ↗</a>
+        </div>
+      </form>
+    </div>
+  </div>
+
+
+  <!-- Forced Password Change Gate (first-login default password) -->
+  <div id="admin-force-pw" class="auth-gate" hidden>
+    <div class="auth-card" role="region" aria-labelledby="admin-fpw-heading">
+      <div class="auth-header">
+        <div class="auth-brand">
+          <span class="wordmark">zako<span>.</span></span>
+          <span class="eyebrow">Security Action</span>
+        </div>
+      </div>
+      <h1 id="admin-fpw-heading" class="auth-title">Set a new admin password</h1>
+      <p class="auth-desc">You signed in with the default bootstrap password. Set a new password (min 6 characters) before entering the admin dashboard.</p>
+      <form id="admin-fpw-form" class="auth-form" novalidate>
+        <div class="field">
+          <label for="admin-fpw-current">Current password</label>
+          <input id="admin-fpw-current" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="field">
+          <label for="admin-fpw-new">New password</label>
+          <input id="admin-fpw-new" type="password" autocomplete="new-password" minlength="6" required>
+        </div>
+        <div class="field">
+          <label for="admin-fpw-confirm">Confirm new password</label>
+          <input id="admin-fpw-confirm" type="password" autocomplete="new-password" minlength="6" required>
+        </div>
+        <p id="admin-fpw-error" class="form-error" role="alert" hidden></p>
+        <div class="auth-actions">
+          <button id="admin-fpw-submit" class="btn-primary" type="submit">Update password &amp; continue</button>
         </div>
       </form>
     </div>

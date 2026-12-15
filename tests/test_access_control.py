@@ -61,14 +61,16 @@ def test_bootstrap_admin_and_reopen_persistence(tmp_path: Path) -> None:
         journal = ctrl._conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert str(journal).lower() == "wal"
 
-        # Default admin/admin login authenticates as admin without needing an API key
+        # Default admin/admin login authenticates as super_admin with must_change_password=True
         sess = ctrl.login("admin", "admin")
         assert sess["user"]["username"] == "admin"
-        assert sess["user"]["role"] == "admin"
+        assert sess["user"]["role"] == "super_admin"
+        assert sess["must_change_password"] is True
+        ctrl.change_password(sess["user"]["id"], "admin", "new-strong-admin-pw")
         ctx = ctrl.authenticate_session(sess["session_token"], require_admin=True)
         assert isinstance(ctx, AuthContext)
         assert ctx.username == "admin"
-        assert ctx.role == "admin"
+        assert ctx.role == "super_admin"
         assert ctx.allowed_models == ["*"]
     finally:
         ctrl.close()
@@ -78,9 +80,9 @@ def test_bootstrap_admin_and_reopen_persistence(tmp_path: Path) -> None:
     try:
         assert ctrl2.bootstrap_admin_key is None
         assert ctrl2.list_keys() == []
-        sess2 = ctrl2.login("admin", "admin")
+        sess2 = ctrl2.login("admin", "new-strong-admin-pw")
         assert sess2["user"]["username"] == "admin"
-        assert sess2["user"]["role"] == "admin"
+        assert sess2["user"]["role"] == "super_admin"
     finally:
         ctrl2.close()
 
@@ -94,7 +96,7 @@ def test_bootstrap_explicit_and_env_overrides(monkeypatch: pytest.MonkeyPatch) -
         assert ctrl_env.bootstrap_admin_key == "zako_adm_" + "a" * 32
         assert ctrl_env.is_auth_enabled() is True
         ctx = ctrl_env.authenticate("zako_adm_" + "a" * 32, require_admin=True)
-        assert ctx.role == "admin"
+        assert ctx.role == "super_admin"
     finally:
         ctrl_env.close()
 
@@ -261,7 +263,7 @@ def test_user_crud_max_users_and_last_admin_protection() -> None:
             ctrl.delete_user(admin_id)
 
         # Promote carol to admin; now original admin CAN be demoted/disabled
-        ctrl.update_user(u2["id"], {"role": "admin"})
+        ctrl.update_user(u2["id"], {"role": "super_admin"})
         updated_admin = ctrl.update_user(admin_id, {"role": "user"})
         assert updated_admin["role"] == "user"
 
@@ -682,13 +684,13 @@ def test_default_usage_flush_interval_is_60s_across_cli_and_controller(
 
     ctrl = AccessController(tmp_path / "default_flush.db")
     try:
-        assert ctrl._flush_interval_s == 60.0
+        assert ctrl._flush_interval_s == 10.0
         assert ctrl._flush_on_close is True
     finally:
         ctrl.close()
 
     gw_args = serve_gateway.build_arg_parser().parse_args([])
-    assert gw_args.usage_flush_interval == 60.0
+    assert gw_args.usage_flush_interval == 10.0
     assert gw_args.flush_usage_on_shutdown is True
 
     monkeypatch.setenv("ZAKO_USAGE_FLUSH_INTERVAL", "120")
@@ -703,7 +705,7 @@ def test_default_usage_flush_interval_is_60s_across_cli_and_controller(
     )
     zako_ctrl = serve_zako._build_access_controller(auth_cfg)
     try:
-        assert zako_ctrl._flush_interval_s == 60.0
+        assert zako_ctrl._flush_interval_s == 10.0
         assert zako_ctrl._flush_on_close is True
     finally:
         zako_ctrl.close()
@@ -802,9 +804,9 @@ def test_super_admin_linking_rbac_password_and_2fa(tmp_path: Path) -> None:
 
     ctrl = AccessController(tmp_path / "rbac.db", bootstrap_admin_key="adm_test_key")
     try:
-        # Default bootstrap admin starts as 'admin'
+        # Default bootstrap admin starts as 'super_admin'
         admin_ctx = ctrl.authenticate("adm_test_key")
-        assert admin_ctx.role == "admin"
+        assert admin_ctx.role == "super_admin"
 
         # Create a regular user and link admin -> promote to super_admin
         alice = ctrl.create_user("alice", role="user", password="alice-password-123")

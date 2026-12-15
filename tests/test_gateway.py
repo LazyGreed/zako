@@ -1043,12 +1043,20 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
         assert st == 200
         assert json.loads(raw)["linked_user"]["role"] == "super_admin"
 
-        # 2. Regular admin (original 'admin' user) cannot add another admin -> 403
+        # 2. Regular admin (non-super_admin) cannot add another admin -> 403
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/users",
+            headers={"Authorization": "Bearer gw_adm_key"},
+            body={"username": "reg_admin", "password": "reg-admin-pw-123", "role": "admin"},
+        )
+        assert st == 201
         st, hdrs, _ = _http_req(
             gw_port,
             "POST",
             "/auth/login",
-            body={"username": "admin", "password": "admin"},
+            body={"username": "reg_admin", "password": "reg-admin-pw-123"},
         )
         assert st == 200
         reg_admin_cookie = hdrs["set-cookie"].split(";")[0]
@@ -1062,13 +1070,23 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
         assert st == 403
         assert json.loads(raw)["error"]["code"] == "super_admin_required"
 
+        # Fail-closed _require_worker_secret when gateway has no worker_secret configured -> 503
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/internal/cluster/heartbeat",
+            body={"name": "rogue", "url": "http://127.0.0.1:9999"},
+        )
+        assert st == 503
+        assert json.loads(raw)["error"]["code"] == "worker_secret_not_configured"
+
         # 3. Change admin password via /admin/api/password
         st, _, raw = _http_req(
             gw_port,
             "POST",
             "/admin/api/password",
             headers={"Cookie": reg_admin_cookie},
-            body={"current_password": "admin", "new_password": "brand-new-admin-pw"},
+            body={"current_password": "reg-admin-pw-123", "new_password": "brand-new-admin-pw"},
         )
         assert st == 200
         assert json.loads(raw)["must_change_password"] is False

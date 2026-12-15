@@ -572,10 +572,12 @@ def make_handler(
                     return
                 identifier = body.get("identifier") or body.get("username") or body.get("email") or ""
                 client_ip = self.client_address[0] if self.client_address else ""
+                totp_raw = body.get("totp_code") or body.get("code")
                 res = access_controller.login(
                     str(identifier),
                     str(body.get("password") or ""),
                     client_ip=client_ip,
+                    totp_code=str(totp_raw).strip() if totp_raw is not None else None,
                 )
                 is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
                 cookie_hdr = access_controller.build_session_cookie_header(res["session_token"], secure=is_https)

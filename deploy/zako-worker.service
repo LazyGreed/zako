@@ -6,7 +6,7 @@
 #   # Create ~/.config/zako/worker.env with cluster & node overrides:
 #   #   cat <<'EOF' > ~/.config/zako/worker.env
 #   #   ZAKO_UV_BIN=/usr/bin/uv
-#   #   ZAKO_GATEWAY_URL=http://100.64.0.1:8990
+#   #   ZAKO_GATEWAY_URL=http://127.0.0.1:8990
 #   #   ZAKO_NODE_NAME=gpu-node-01
 #   #   ZAKO_NODE_TIER=auto
 #   #   ZAKO_ADVERTISE_URL=http://100.x.x.x:8989
@@ -18,6 +18,8 @@
 #   journalctl --user -u zako-worker.service -f
 
 [Unit]
+StartLimitIntervalSec=120
+StartLimitBurst=5
 Description=Zako Distributed Inference Worker (Stateless GPU Node)
 After=network-online.target
 Wants=network-online.target
@@ -28,9 +30,9 @@ WorkingDirectory=%h/gemini-workspace/zako
 
 # Default worker & durability parameters (override in ~/.config/zako/worker.env)
 Environment=ZAKO_UV_BIN=/usr/bin/uv
-Environment=ZAKO_HOST=0.0.0.0
+Environment=ZAKO_HOST=127.0.0.1
 Environment=ZAKO_PORT=8989
-Environment=ZAKO_GATEWAY_URL=http://100.64.0.1:8990
+Environment=ZAKO_GATEWAY_URL=http://127.0.0.1:8990
 Environment=ZAKO_NODE_TIER=auto
 Environment=ZAKO_HEARTBEAT_INTERVAL=5.0
 Environment=ZAKO_PREFIX_CACHE=1
@@ -47,8 +49,6 @@ ExecStart=/bin/sh -c 'exec "${ZAKO_UV_BIN:-/usr/bin/uv}" run --project "$PWD" --
 
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=120
-StartLimitBurst=5
 TimeoutStartSec=180
 TimeoutStopSec=45
 KillMode=mixed

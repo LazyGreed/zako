@@ -290,6 +290,8 @@
     const errEl = document.getElementById("admin-login-error");
     const input = document.getElementById("admin-login-id");
 
+    const fpwGate = document.getElementById("admin-force-pw");
+    if (fpwGate) fpwGate.hidden = true;
     dash.hidden = true;
     gate.hidden = false;
 
@@ -332,7 +334,7 @@
     if (pwInput) pwInput.value = "";
     const totpWrap = document.getElementById("admin-login-totp-wrap");
     const totpInput = document.getElementById("admin-login-totp");
-    if (totpWrap) totpWrap.classList.remove("is-required-highlight");
+    if (totpWrap) { totpWrap.hidden = true; totpWrap.classList.remove("is-required-highlight"); }
     if (totpInput) totpInput.value = "";
     showAuthGate(reason || "");
   }
@@ -2090,13 +2092,25 @@
         submitBtn.disabled = true;
         submitBtn.textContent = "Signing in…";
         try {
-          await apiRequest("POST", "/auth/login", payload, "");
+          const loginRes = await apiRequest("POST", "/auth/login", payload, "");
           document.getElementById("admin-login-totp").value = "";
+          document.getElementById("admin-login-totp-wrap").hidden = true;
           document.getElementById("admin-login-totp-wrap").classList.remove("is-required-highlight");
+          if (loginRes && loginRes.must_change_password) {
+            document.getElementById("auth-gate").hidden = true;
+            document.getElementById("dashboard").hidden = true;
+            const fpwGate = document.getElementById("admin-force-pw");
+            const curInput = document.getElementById("admin-fpw-current");
+            if (curInput) curInput.value = password;
+            if (fpwGate) fpwGate.hidden = false;
+            const newInput = document.getElementById("admin-fpw-new");
+            if (newInput) newInput.focus();
+            return;
+          }
           await verifySessionAndEnter(false);
         } catch (err) {
           if (err.code === "totp_required") {
-            document.getElementById("admin-login-totp-wrap").classList.add("is-required-highlight");
+            document.getElementById("admin-login-totp-wrap").hidden = false; document.getElementById("admin-login-totp-wrap").classList.add("is-required-highlight");
             errEl.textContent = err.message || "Enter your 6-digit 2FA code.";
             errEl.hidden = false;
             document.getElementById("admin-login-totp").focus();
@@ -2107,6 +2121,44 @@
         } finally {
           submitBtn.disabled = false;
           submitBtn.textContent = "Sign in";
+        }
+      });
+    }
+
+
+    const adminFpwForm = document.getElementById("admin-fpw-form");
+    if (adminFpwForm) {
+      adminFpwForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("admin-fpw-error");
+        const btn = document.getElementById("admin-fpw-submit");
+        errEl.hidden = true;
+        const cur = document.getElementById("admin-fpw-current").value;
+        const nw = document.getElementById("admin-fpw-new").value;
+        const cf = document.getElementById("admin-fpw-confirm").value;
+        if (nw.length < 6) {
+          errEl.textContent = "New password must be at least 6 characters.";
+          errEl.hidden = false;
+          return;
+        }
+        if (nw !== cf) {
+          errEl.textContent = "Passwords do not match.";
+          errEl.hidden = false;
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await apiRequest("POST", "/auth/password", { current_password: cur, new_password: nw }, "");
+          document.getElementById("admin-fpw-current").value = "";
+          document.getElementById("admin-fpw-new").value = "";
+          document.getElementById("admin-fpw-confirm").value = "";
+          document.getElementById("admin-force-pw").hidden = true;
+          await verifySessionAndEnter(false);
+        } catch (err) {
+          errEl.textContent = err.message || "Failed to update password.";
+          errEl.hidden = false;
+        } finally {
+          btn.disabled = false;
         }
       });
     }

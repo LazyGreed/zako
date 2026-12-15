@@ -74,7 +74,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="serve_gateway.py",
         description="Zako Tier-A/B heterogeneous cluster gateway (zako-gateway)",
     )
-    p.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8990, help="Bind port (default: 8990)")
     p.add_argument(
         "--node",
@@ -82,7 +82,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help=(
             "Backend node spec (repeatable), e.g. "
-            "name=ftc,url=http://100.64.0.2:8989,tier=fast,max_ctx=32768,max_concurrent=4"
+            "name=ftc,url=http://<worker-host>:8989,tier=fast,max_ctx=32768,max_concurrent=4"
         ),
     )
     p.add_argument(

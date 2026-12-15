@@ -181,7 +181,7 @@
         body: JSON.stringify(payload),
       });
       $("login-totp").value = "";
-      $("login-totp-wrap").classList.remove("is-required-highlight");
+      $("login-totp-wrap").hidden = true; $("login-totp-wrap").classList.remove("is-required-highlight");
       if (res.must_change_password) {
         $("fpw-current").value = $("login-pw").value;
         setView("force-pw");
@@ -190,7 +190,7 @@
       }
     } catch (err) {
       if (err.code === "totp_required") {
-        $("login-totp-wrap").classList.add("is-required-highlight");
+        $("login-totp-wrap").hidden = false; $("login-totp-wrap").classList.add("is-required-highlight");
         $("login-error").textContent = err.message || "Enter your 6-digit 2FA code to continue.";
         $("login-error").hidden = false;
         $("login-totp").focus();
@@ -349,7 +349,7 @@
     $("new-key-banner").hidden = true;
     $("totp-setup-box").hidden = true;
     $("login-totp").value = "";
-    $("login-totp-wrap").classList.remove("is-required-highlight");
+    $("login-totp-wrap").hidden = true; $("login-totp-wrap").classList.remove("is-required-highlight");
     setView("login");
   });
 
