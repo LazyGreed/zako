@@ -701,6 +701,7 @@ class MultiModelRouter:
                 "engine_loaded": lc["engine_loaded"],
                 "context_window": c.max_seq,
                 "max_output_tokens": min(32768, c.default_max_tokens),
+                "default_reasoning_effort": c.default_reasoning_effort,
             }
             if c.model_aliases:
                 entry["aliases"] = list(c.model_aliases)

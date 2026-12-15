@@ -135,6 +135,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                         "owned_by": "zako",
                         "context_window": ctx.max_seq,
                         "max_output_tokens": min(32768, ctx.default_max_tokens),
+                        "default_reasoning_effort": ctx.default_reasoning_effort,
                     }
                     if ctx.model_aliases:
                         model_entry["aliases"] = list(ctx.model_aliases)

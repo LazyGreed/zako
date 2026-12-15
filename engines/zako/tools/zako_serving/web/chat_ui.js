@@ -8,17 +8,28 @@ document.addEventListener("DOMContentLoaded", () => {
   const $ = id => document.getElementById(id);
   const elements = {
     sidebar: $("sidebar"), history: $("history"), newChat: $("new-chat"),
-    clear: $("clear-history"), menu: $("menu"), model: $("model"), refresh: $("refresh"),
-    connection: $("connection"), maxOutput: $("max-output"), thread: $("thread"),
-    messages: $("messages"), welcome: $("welcome"), contextLine: $("context-line"),
-    contextLabel: $("context-label"), contextProgress: $("context-progress"),
-    form: $("composer"), prompt: $("prompt"), send: $("send"), stop: $("stop"), activity: $("activity"),
+    clear: $("clear-history"), menu: $("menu"),
+    model: $("model"), modelValue: $("model-value"), modelMenu: $("model-menu"),
+    thinking: $("thinking"), thinkingValue: $("thinking-value"), thinkingMenu: $("thinking-menu"),
+    refresh: $("refresh"), connection: $("connection"), settings: $("settings"),
+    maxOutput: $("max-output"), thread: $("thread"), messages: $("messages"),
+    welcome: $("welcome"), contextLine: $("context-line"), contextLabel: $("context-label"),
+    contextProgress: $("context-progress"), form: $("composer"), prompt: $("prompt"),
+    send: $("send"), stop: $("stop"), activity: $("activity"),
   };
   const THEME_KEY = "zako.chat.theme";
+  const THINKING_KEY = "zako.chat.thinking";
   const CHAT_KEY = "zako.chat.sessions.v1";
+  const THINKING_MODES = ["auto", "off", "low", "high", "xhigh"];
   const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
   const finite = n => typeof n === "number" && Number.isFinite(n);
   const fmt = n => finite(n) ? number.format(n) : "—";
+  const compactCtx = n => {
+    if (!finite(n) || n <= 0) return "";
+    if (n >= 1024 && n % 1024 === 0) return (n / 1024) + "K ctx";
+    if (n >= 1000) return number.format(n / 1000) + "K ctx";
+    return n + " ctx";
+  };
   const seconds = n => finite(n) ? (n < 1000 ? fmt(n) + " ms" : fmt(n / 1000) + " s") : "—";
   const rate = n => finite(n) ? fmt(n) + " tok/s" : "—";
   const percentage = n => finite(n) ? fmt(n * 100) + "%" : "—";
@@ -44,17 +55,24 @@ document.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => setTheme(btn.dataset.themeChoice));
   });
 
+  function savedThinkingDefault() {
+    const v = readStorage("localStorage", THINKING_KEY);
+    return THINKING_MODES.includes(v) ? v : "auto";
+  }
+
   let chats = [];
   let selected = null;
   let models = [];
   let busy = null;
   let loadingModels = false;
+  let openPicker = null;
   try {
     const saved = JSON.parse(readStorage("sessionStorage", CHAT_KEY) || "null");
     if (saved && Array.isArray(saved.chats)) {
       chats = saved.chats.filter(c => c && typeof c.id === "string" && Array.isArray(c.messages));
       selected = saved.selected;
       for (const chat of chats) {
+        if (!THINKING_MODES.includes(chat.thinking)) chat.thinking = savedThinkingDefault();
         for (const message of chat.messages) {
           if (message.status === "streaming") message.status = "stopped";
         }
@@ -63,8 +81,8 @@ document.addEventListener("DOMContentLoaded", () => {
   } catch (_) { /* Session storage is optional. */ }
   function current() { return chats.find(c => c.id === selected); }
   function save() { writeStorage("sessionStorage", CHAT_KEY, JSON.stringify({chats, selected})); }
-  function makeChat(model = models[0]?.id || "") {
-    const c = {id: id(), model, title: "New conversation", messages: [], maxOutput: ""};
+  function makeChat(model = models[0]?.id || "", thinking = savedThinkingDefault()) {
+    const c = {id: id(), model, thinking: THINKING_MODES.includes(thinking) ? thinking : "auto", title: "New conversation", messages: [], maxOutput: ""};
     chats.unshift(c);
     selected = c.id;
     return c;
@@ -75,6 +93,77 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.sidebar.classList.remove("is-open");
     elements.menu.setAttribute("aria-expanded", "false");
   }
+  function closeSettings() {
+    if (elements.settings?.open) elements.settings.open = false;
+  }
+
+  // Unified themed dropdown controller (ARIA combobox + listbox, keyboard + click-outside)
+  const pickers = {};
+  function closePicker(name, restoreFocus = false) {
+    const p = name ? pickers[name] : openPicker ? pickers[openPicker] : null;
+    if (!p || p.menu.hidden) return;
+    p.menu.hidden = true;
+    p.trigger.setAttribute("aria-expanded", "false");
+    if (openPicker === p.name) openPicker = null;
+    if (restoreFocus) p.trigger.focus();
+  }
+  function focusOption(menu, idx) {
+    const opts = [...menu.querySelectorAll(".dropdown-option:not(:disabled)")];
+    if (!opts.length) return;
+    const clamped = ((idx % opts.length) + opts.length) % opts.length;
+    opts.forEach((o, i) => o.classList.toggle("is-focused", i === clamped));
+    opts[clamped].focus();
+  }
+  function registerPicker(name, trigger, menu, onSelect) {
+    const state = {name, trigger, menu, onSelect};
+    pickers[name] = state;
+    function open() {
+      if (trigger.disabled) return;
+      if (openPicker && openPicker !== name) closePicker(openPicker);
+      closeSettings();
+      menu.hidden = false;
+      trigger.setAttribute("aria-expanded", "true");
+      openPicker = name;
+      const opts = [...menu.querySelectorAll(".dropdown-option:not(:disabled)")];
+      const activeIdx = Math.max(0, opts.findIndex(o => o.getAttribute("aria-selected") === "true"));
+      if (opts.length) focusOption(menu, activeIdx);
+    }
+    trigger.addEventListener("click", () => {
+      if (menu.hidden) open(); else closePicker(name, true);
+    });
+    trigger.addEventListener("keydown", event => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        if (menu.hidden) open();
+      }
+    });
+    menu.addEventListener("keydown", event => {
+      const opts = [...menu.querySelectorAll(".dropdown-option:not(:disabled)")];
+      const idx = opts.indexOf(document.activeElement);
+      if (event.key === "ArrowDown") { event.preventDefault(); focusOption(menu, idx + 1); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); focusOption(menu, idx - 1); }
+      else if (event.key === "Home") { event.preventDefault(); focusOption(menu, 0); }
+      else if (event.key === "End") { event.preventDefault(); focusOption(menu, opts.length - 1); }
+      else if (event.key === "Escape") { event.preventDefault(); closePicker(name, true); }
+      else if (event.key === "Tab") { closePicker(name, false); }
+    });
+    return state;
+  }
+
+  registerPicker("model", elements.model, elements.modelMenu, value => {
+    const chat = current();
+    if (!chat || busy) return;
+    chat.model = value;
+    save(); chooseModel(); updateContext(); updateControls();
+  });
+  registerPicker("thinking", elements.thinking, elements.thinkingMenu, value => {
+    const chat = current();
+    if (!chat || busy || !THINKING_MODES.includes(value)) return;
+    chat.thinking = value;
+    writeStorage("localStorage", THINKING_KEY, value);
+    save(); renderThinking();
+  });
+
   elements.menu.addEventListener("click", () => {
     const open = elements.sidebar.classList.toggle("is-open");
     elements.menu.setAttribute("aria-expanded", String(open));
@@ -82,18 +171,80 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("close-sidebar")?.addEventListener("click", () => { closeSidebar(); elements.menu.focus(); });
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && elements.sidebar.classList.contains("is-open")) {
-      closeSidebar(); elements.menu.focus();
+    if (event.key === "Escape") {
+      if (openPicker) { closePicker(openPicker, true); return; }
+      if (elements.settings?.open) { closeSettings(); elements.settings.querySelector("summary")?.focus(); return; }
+      if (elements.sidebar.classList.contains("is-open")) { closeSidebar(); elements.menu.focus(); }
     }
   });
   document.addEventListener("pointerdown", event => {
+    if (openPicker) {
+      const p = pickers[openPicker];
+      if (p && !p.menu.contains(event.target) && !p.trigger.contains(event.target)) closePicker(openPicker);
+    }
+    if (elements.settings?.open && !elements.settings.contains(event.target)) closeSettings();
     if (elements.sidebar.classList.contains("is-open") &&
         !elements.sidebar.contains(event.target) && !elements.menu.contains(event.target)) closeSidebar();
   });
+
   function modelInfo(chat = current()) { return models.find(m => m.id === chat?.model); }
+  function isGemma4(info) {
+    return info?.family === "gemma4" || (typeof info?.id === "string" && info.id.toLowerCase().includes("gemma4"));
+  }
+  function thinkingOptionsFor(info) {
+    const srvDefault = info?.default_reasoning_effort;
+    const autoMeta = srvDefault ? ("Server default · " + srvDefault) : "Use server default";
+    if (isGemma4(info)) {
+      return [
+        {value: "auto", label: "Auto", meta: autoMeta},
+        {value: "off", label: "Off", meta: "Direct answer, no thought block"},
+        {value: "high", label: "On", meta: "Enable thinking channel"},
+      ];
+    }
+    return [
+      {value: "auto", label: "Auto", meta: autoMeta},
+      {value: "off", label: "Off", meta: "Direct answer, no thinking"},
+      {value: "low", label: "Low", meta: "Brief reasoning pass"},
+      {value: "high", label: "High", meta: "Thorough reasoning pass"},
+      {value: "xhigh", label: "Max", meta: "Deepest reasoning (xhigh)"},
+    ];
+  }
+  function renderThinking() {
+    const chat = current();
+    const info = modelInfo(chat);
+    const options = thinkingOptionsFor(info);
+    let mode = chat?.thinking || "auto";
+    if (isGemma4(info) && (mode === "low" || mode === "xhigh")) mode = "high";
+    const activeOpt = options.find(o => o.value === mode) || options[0];
+    const effective = mode === "auto" ? (info?.default_reasoning_effort || "high") : mode;
+    elements.thinkingValue.textContent = activeOpt.label;
+    elements.thinking.dataset.thinking = mode;
+    elements.thinking.dataset.thinkingActive = String(effective !== "off");
+    elements.thinking.title = "Thinking mode: " + activeOpt.label + " (" + activeOpt.meta + ")";
+
+    elements.thinkingMenu.replaceChildren();
+    for (const opt of options) {
+      const btn = create("button", "dropdown-option");
+      btn.type = "button";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(opt.value === activeOpt.value));
+      const main = create("span", "option-main");
+      main.append(create("span", "option-title", opt.label), create("span", "option-meta", opt.meta));
+      const check = create("span", "option-check", "✓");
+      check.setAttribute("aria-hidden", "true");
+      btn.append(main, check);
+      btn.addEventListener("click", () => {
+        pickers.thinking.onSelect(opt.value);
+        closePicker("thinking", true);
+      });
+      elements.thinkingMenu.append(btn);
+    }
+  }
+
   function updateControls() {
     const active = !!busy;
     elements.model.disabled = active || loadingModels || !models.length;
+    elements.thinking.disabled = active;
     elements.refresh.disabled = active || loadingModels;
     elements.maxOutput.disabled = active;
     elements.newChat.disabled = active;
@@ -102,11 +253,13 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.stop.hidden = !active;
     elements.stop.disabled = !!busy?.controller.signal.aborted;
     elements.history.querySelectorAll("button").forEach(b => b.disabled = active);
+    if (active && openPicker) closePicker(openPicker);
   }
   function renderHistory() {
     elements.history.replaceChildren();
     for (const chat of chats) {
-      const button = create("button", "", chat.title || "New conversation");
+      const row = create("div", "history-item");
+      const button = create("button", "history-select", chat.title || "New conversation");
       button.type = "button";
       button.title = chat.title || "New conversation";
       button.setAttribute("aria-current", String(chat.id === selected));
@@ -117,24 +270,69 @@ document.addEventListener("DOMContentLoaded", () => {
         save(); render();
         setActivity("Ready"); closeSidebar();
       });
-      elements.history.append(button);
+      const del = create("button", "history-delete", "×");
+      del.type = "button";
+      del.title = "Delete conversation";
+      del.setAttribute("aria-label", "Delete conversation " + (chat.title || "New conversation"));
+      del.addEventListener("click", event => {
+        event.stopPropagation();
+        if (busy) return;
+        const idx = chats.findIndex(c => c.id === chat.id);
+        if (idx === -1) return;
+        const fallbackModel = chat.model;
+        chats.splice(idx, 1);
+        if (!chats.length) makeChat(fallbackModel);
+        else if (selected === chat.id) selected = chats[Math.min(idx, chats.length - 1)].id;
+        save(); render(); setActivity("Conversation removed");
+      });
+      row.append(button, del);
+      elements.history.append(row);
     }
     updateControls();
+  }
+  function modelMetaLine(model) {
+    const parts = [];
+    const ctx = compactCtx(model.context_window);
+    if (ctx) parts.push(ctx);
+    if (model.weight_format) parts.push(model.weight_format);
+    else if (model.family) parts.push(model.family);
+    if (model.engine_state) parts.push(model.engine_state);
+    return parts.join(" · ");
   }
   function chooseModel() {
     const chat = current();
     if (!chat) return;
-    elements.model.replaceChildren();
+    elements.modelMenu.replaceChildren();
     if (!models.length) {
-      elements.model.append(new Option(loadingModels ? "Connecting…" : "No models available", ""));
+      elements.modelValue.textContent = loadingModels ? "Connecting…" : "No models available";
+      elements.modelMenu.append(create("div", "dropdown-empty", loadingModels ? "Connecting to server…" : "No models available"));
+      renderThinking();
       return;
     }
     if (!modelInfo(chat)) chat.model = models[0].id;
-    for (const model of models) elements.model.append(new Option(model.id, model.id));
-    elements.model.value = chat.model;
+    elements.modelValue.textContent = chat.model;
+    for (const model of models) {
+      const btn = create("button", "dropdown-option");
+      btn.type = "button";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(model.id === chat.model));
+      const main = create("span", "option-main");
+      main.append(create("span", "option-title", model.id));
+      const meta = modelMetaLine(model);
+      if (meta) main.append(create("span", "option-meta", meta));
+      const check = create("span", "option-check", "✓");
+      check.setAttribute("aria-hidden", "true");
+      btn.append(main, check);
+      btn.addEventListener("click", () => {
+        pickers.model.onSelect(model.id);
+        closePicker("model", true);
+      });
+      elements.modelMenu.append(btn);
+    }
     elements.maxOutput.value = chat.maxOutput || "";
     const defaultMax = modelInfo(chat)?.max_output_tokens;
     elements.maxOutput.placeholder = finite(defaultMax) ? fmt(defaultMax) + " (default)" : "Server default";
+    renderThinking();
   }
   async function loadModels() {
     if (busy || loadingModels) return;
@@ -159,6 +357,12 @@ document.addEventListener("DOMContentLoaded", () => {
       loadingModels = false;
       chooseModel(); updateContext(); updateControls(); save();
     }
+  }
+
+  function flashButtonLabel(button, copiedText, originalText) {
+    button.textContent = copiedText;
+    clearTimeout(button._copyTimer);
+    button._copyTimer = setTimeout(() => { button.textContent = originalText; }, 1600);
   }
 
   // Deliberately render a small Markdown subset with DOM text nodes, never model-supplied HTML.
@@ -198,10 +402,26 @@ document.addEventListener("DOMContentLoaded", () => {
         i++;
         while (i < lines.length && !/^\s*\x60{3}\s*$/.test(lines[i])) block.push(lines[i++]);
         if (i < lines.length) i++;
+        const source = block.join("\n");
+        const wrapper = create("div", "code-block");
+        const header = create("div", "code-header");
+        header.append(create("span", "", lang || "code"));
+        const copyBtn = create("button", "code-copy", "Copy");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(source);
+            flashButtonLabel(copyBtn, "Copied", "Copy");
+          } catch (_) { setActivity("Clipboard unavailable. Select the code to copy."); }
+        });
+        header.append(copyBtn);
         const pre = create("pre");
-        const code = create("code", "", block.join("\n"));
+        const code = create("code", "", source);
         if (lang) pre.setAttribute("aria-label", lang + " code");
-        pre.append(code); target.append(pre); continue;
+        pre.append(code);
+        wrapper.append(header, pre);
+        target.append(wrapper);
+        continue;
       }
       const heading = /^(#{1,6})\s+(.+)$/.exec(line);
       if (heading) {
@@ -296,7 +516,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (message.role === "assistant") {
       reasoning = create("details", "reasoning");
       reasoning.hidden = !message.reasoning;
-      reasoning.append(create("summary", "", "Reasoning"));
+      reasoning.append(create("summary", "", message.status === "streaming" && !message.content ? "Thinking…" : "Reasoning"));
       reasoningBody = create("pre"); reasoningText = document.createTextNode(message.reasoning || "");
       reasoningBody.append(reasoningText); reasoning.append(reasoningBody); article.append(reasoning);
     }
@@ -313,8 +533,10 @@ document.addEventListener("DOMContentLoaded", () => {
         if (message.content) {
           const copy = create("button", "quiet", "Copy response"); copy.type = "button";
           copy.addEventListener("click", async () => {
-            try { await navigator.clipboard.writeText(message.content); copy.textContent = "Copied"; }
-            catch (_) { setActivity("Clipboard unavailable. Select the text to copy."); }
+            try {
+              await navigator.clipboard.writeText(message.content);
+              flashButtonLabel(copy, "Copied", "Copy response");
+            } catch (_) { setActivity("Clipboard unavailable. Select the text to copy."); }
           });
           actions.append(copy);
         }
@@ -357,16 +579,16 @@ document.addEventListener("DOMContentLoaded", () => {
   elements.newChat.addEventListener("click", () => {
     if (busy) return;
     const prev = current();
-    if (prev?.messages.length) makeChat(prev.model);
-    elements.prompt.value = ""; save(); render(); closeSidebar(); elements.prompt.focus(); setActivity("Ready");
+    if (prev?.messages.length) makeChat(prev.model, prev.thinking);
+    elements.prompt.value = "";
+    save(); render(); closeSidebar(); elements.prompt.focus(); setActivity("Ready");
   });
   elements.clear.addEventListener("click", () => {
     if (busy || !window.confirm("Clear all conversations in this browser tab?")) return;
-    const model = current()?.model;
-    chats = []; makeChat(model); elements.prompt.value = ""; save(); render(); closeSidebar(); setActivity("Conversations cleared");
-  });
-  elements.model.addEventListener("change", () => {
-    current().model = elements.model.value; save(); updateContext(); chooseModel(); updateControls();
+    const prev = current();
+    chats = []; makeChat(prev?.model, prev?.thinking);
+    elements.prompt.value = "";
+    save(); render(); closeSidebar(); setActivity("Conversations cleared");
   });
   elements.maxOutput.addEventListener("input", () => { current().maxOutput = elements.maxOutput.value; save(); });
   elements.refresh.addEventListener("click", loadModels);
@@ -436,6 +658,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const payload = {model: chat.model, messages: requestHistory(chat), stream: true,
       stream_options: {include_usage: true, include_zako_metrics: true}};
     if (elements.maxOutput.value) payload.max_completion_tokens = Number(elements.maxOutput.value);
+    if (chat.thinking && chat.thinking !== "auto") {
+      payload.reasoning_effort = chat.thinking;
+      payload.enable_thinking = chat.thinking !== "off";
+    }
     const reply = {role: "assistant", model: chat.model, content: "", reasoning: "", status: "streaming", metrics: null};
     chat.messages.push(reply);
     const controller = new AbortController();
@@ -445,6 +671,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const article = elements.messages.lastElementChild;
     const body = article.querySelector(".body");
     const reasoning = article.querySelector(".reasoning");
+    const reasoningSummary = reasoning.querySelector("summary");
     const reasonBody = reasoning.querySelector("pre");
     const messageState = article.querySelector(".message-state");
     let pendingText = "", pendingReason = "", frame = 0;
@@ -453,8 +680,21 @@ document.addEventListener("DOMContentLoaded", () => {
     function flush() {
       frame = 0;
       const follow = nearBottom();
-      if (pendingText) { body.append(document.createTextNode(pendingText)); pendingText = ""; }
-      if (pendingReason) { reasoning.hidden = false; reasonBody.append(document.createTextNode(pendingReason)); pendingReason = ""; }
+      if (pendingReason) {
+        reasoning.hidden = false;
+        reasoning.classList.add("is-thinking");
+        reasoningSummary.textContent = "Thinking…";
+        reasonBody.append(document.createTextNode(pendingReason));
+        pendingReason = "";
+      }
+      if (pendingText) {
+        if (reasoning.classList.contains("is-thinking")) {
+          reasoning.classList.remove("is-thinking");
+          reasoningSummary.textContent = "Reasoning";
+        }
+        body.append(document.createTextNode(pendingText));
+        pendingText = "";
+      }
       if (follow) bottom();
     }
     function schedule() { if (!frame) frame = requestAnimationFrame(flush); }
@@ -496,7 +736,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if ((content || thought) && clientFirst === null) {
           clientFirst = performance.now() - started;
           if (!finite(reply.metrics?.ttft_ms)) setActivity("Generating · first streamed text in " + seconds(clientFirst));
-          messageState.textContent = "Generating…";
+          messageState.textContent = thought && !content ? "Thinking…" : "Generating…";
         }
         if (content) { reply.content += content; pendingText += content; }
         if (thought) { reply.reasoning += thought; pendingReason += thought; }

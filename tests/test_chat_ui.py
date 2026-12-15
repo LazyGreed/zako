@@ -42,9 +42,13 @@ def test_chat_static_routes_and_model_metadata():
     try:
         for path, mime, marker in [
             ("/", "text/html", b'id="composer"'),
+            ("/", "text/html", b'id="model-menu"'),
+            ("/", "text/html", b'id="thinking-menu"'),
             ("/chat", "text/html", b'data-theme-choice="system"'),
             ("/chat.css", "text/css", b"prefers-color-scheme"),
+            ("/chat.css", "text/css", b".dropdown-menu"),
             ("/chat.js", "application/javascript", b"include_zako_metrics"),
+            ("/chat.js", "application/javascript", b"reasoning_effort"),
         ]:
             code, headers, raw = get(port, path)
             assert code == 200
@@ -57,6 +61,7 @@ def test_chat_static_routes_and_model_metadata():
         assert code == 200
         assert models["data"][0]["context_window"] == 128
         assert models["data"][0]["max_output_tokens"] == 32
+        assert models["data"][0]["default_reasoning_effort"] in ("off", "low", "high", "xhigh")
     finally:
         _stop_test_server(server, ctx, thread)
 

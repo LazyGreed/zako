@@ -30,12 +30,21 @@
       <header class="topbar">
         <div class="top-left">
           <button id="menu" class="menu" type="button" aria-label="Toggle conversations" aria-expanded="false" aria-controls="sidebar">☰</button>
-          <label class="model-field"><span class="eyebrow">Model</span><select id="model" aria-label="Select model" disabled><option>Connecting…</option></select></label>
+          <div class="model-field">
+            <span class="eyebrow" id="model-label">Model</span>
+            <div class="picker model-picker">
+              <button id="model" class="picker-trigger model-trigger" type="button" role="combobox" aria-labelledby="model-label model-value" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-menu" disabled>
+                <span id="model-value" class="picker-value">Connecting…</span>
+                <svg class="picker-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2.5 4.25 6 7.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+              </button>
+              <div id="model-menu" class="dropdown-menu" role="listbox" aria-labelledby="model-label" hidden></div>
+            </div>
+          </div>
         </div>
         <div class="top-right">
           <button id="refresh" class="quiet refresh" type="button" title="Refresh available models" aria-label="Refresh available models">↻</button>
           <span id="connection" class="connection" role="status">Connecting</span>
-          <details class="settings">
+          <details id="settings" class="settings">
             <summary>Settings</summary>
             <div class="settings-panel">
               <label for="max-output">Maximum output tokens</label>
@@ -67,7 +76,20 @@
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message</label>
             <textarea id="prompt" placeholder="Ask anything…" rows="2" spellcheck="true" required></textarea>
-            <div class="composer-actions"><span class="note desktop-hint">Enter to send · Shift + Enter for a new line</span><button id="stop" class="stop" type="button" hidden>Stop</button><button id="send" class="send" type="submit" disabled>Send <span aria-hidden="true">↑</span></button></div>
+            <div class="composer-actions">
+              <div class="picker thinking-picker">
+                <button id="thinking" class="picker-trigger thinking-trigger" type="button" role="combobox" aria-label="Thinking mode" aria-haspopup="listbox" aria-expanded="false" aria-controls="thinking-menu" data-thinking="auto">
+                  <span class="thinking-dot" aria-hidden="true"></span>
+                  <span class="thinking-prefix">Thinking</span>
+                  <span id="thinking-value" class="picker-value">Auto</span>
+                  <svg class="picker-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2.5 4.25 6 7.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+                </button>
+                <div id="thinking-menu" class="dropdown-menu dropdown-up" role="listbox" aria-label="Thinking mode" hidden></div>
+              </div>
+              <span class="note desktop-hint">Enter to send · Shift + Enter for new line</span>
+              <button id="stop" class="stop" type="button" hidden>Stop</button>
+              <button id="send" class="send" type="submit" disabled>Send <span aria-hidden="true">↑</span></button>
+            </div>
           </form>
           <div class="footer-note"><span id="activity" role="status" aria-live="polite">Loading models…</span><span>Zako / Local inference</span></div>
         </div>
