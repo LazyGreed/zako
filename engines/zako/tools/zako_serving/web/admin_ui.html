@@ -8,6 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="/theme_init.js"></script>
   <link rel="stylesheet" href="/admin/admin_ui.css">
+  <link rel="stylesheet" href="/console.css">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
@@ -148,7 +149,7 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-links">
-          <a class="sidebar-util-link" href="/chat">Chat UI ↗</a>
+          <a class="sidebar-util-link" href="/chat">Playground ↗</a>
           <a class="sidebar-util-link" href="/account">Account ↗</a>
         </div>
         <div class="sidebar-identity">
@@ -165,7 +166,7 @@
           <button id="mobile-nav-toggle" class="icon-btn mobile-only" type="button" aria-label="Open navigation" aria-expanded="false">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
           </button>
-          <h1 id="active-view-title" class="topbar-title">00 / Overview</h1>
+          <h1 id="active-view-title" class="topbar-title">Overview</h1>
           <span id="auth-status-pill" class="status-pill" data-state="open" title="API key authentication enforcement">
             <span class="status-dot" aria-hidden="true"></span>
             <span id="auth-status-text">Open</span>
@@ -227,6 +228,12 @@
               <div id="kpi-models-val" class="kpi-value">0</div>
               <div id="kpi-models-sub" class="kpi-sub">0 enabled in catalog</div>
             </article>
+          </div>
+
+          <div class="gateway-connect">
+            <div><h3>Connect a client</h3><p>Use this base URL with Pi or the OpenAI SDK. Manage credentials under API keys.</p></div>
+            <div class="gateway-url"><code id="gateway-base-url"></code><button id="copy-gateway-url" class="btn-outline btn-sm" type="button">Copy URL</button></div>
+            <a href="#keys" class="btn-primary btn-sm" data-jump-view="keys">Manage keys</a>
           </div>
 
           <!-- Secondary Operational Strip (Concurrency, Users, Keys) -->

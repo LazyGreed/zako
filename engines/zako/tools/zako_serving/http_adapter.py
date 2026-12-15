@@ -327,6 +327,7 @@ def make_handler(
                     "/account/account_ui.css": ("account_ui.css", "text/css; charset=utf-8"),
                     "/account/account_ui.js": ("account_ui.js", "application/javascript; charset=utf-8"),
                     "/theme_init.js": ("theme_init.js", "application/javascript; charset=utf-8"),
+                    "/console.css": ("console.css", "text/css; charset=utf-8"),
                 }
                 if path in ui_assets:
                     name, content_type = ui_assets[path]

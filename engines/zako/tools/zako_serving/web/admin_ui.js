@@ -33,13 +33,13 @@
   };
 
   const VIEW_TITLES = {
-    overview: "00 / Overview",
-    cluster: "01 / Resources & Nodes",
-    models: "02 / Models",
-    keys: "03 / API Keys",
-    users: "04 / Users",
-    policy: "05 / Policy",
-    security: "06 / Security & 2FA",
+    overview: "Overview",
+    cluster: "Infrastructure",
+    models: "Models",
+    keys: "API keys",
+    users: "Users",
+    policy: "Policy",
+    security: "Security",
   };
 
   const VIEW_ALIASES = {
@@ -500,44 +500,6 @@
       state.currentUser = null;
     }
     renderAdminSecurityStatus();
-  }
-
-  async function verifyAndEnter(candidateKey) {
-    const submitBtn = document.getElementById("auth-submit");
-    const errEl = document.getElementById("auth-error");
-    errEl.hidden = true;
-    submitBtn.disabled = true;
-    submitBtn.textContent = "Verifying…";
-
-    try {
-      const data = await apiRequest("GET", "/admin/api/summary", undefined, candidateKey);
-      state.adminKey = candidateKey;
-      state.authenticated = true;
-      state.authMode = "key";
-      writeStorage("sessionStorage", SESSION_KEY, candidateKey);
-      state.settingsDirty = false;
-      state.summary = data;
-      state.lastUpdatedAt = new Date();
-      await Promise.all([
-        fetchCluster(candidateKey, true),
-        fetchModels(candidateKey, true),
-        loadAdminMe(candidateKey),
-      ]);
-      renderAll();
-      showDashboard();
-    } catch (err) {
-      let msg = err.message || "Authentication failed.";
-      if (err.status === 401) {
-        msg = "401 Unauthorized — invalid or revoked API key.";
-      } else if (err.status === 403) {
-        msg = "403 Forbidden — this key does not have admin privileges.";
-      }
-      writeStorage("sessionStorage", SESSION_KEY, null);
-      showAuthGate(msg);
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = "Verify & enter";
-    }
   }
 
   async function verifySessionAndEnter(silent) {
@@ -2568,6 +2530,13 @@
 
   // --- Boot & Event Wiring ---
   function init() {
+    const endpoint = document.getElementById("gateway-base-url");
+    if (endpoint) endpoint.textContent = window.location.origin + "/v1";
+    const copyEndpoint = document.getElementById("copy-gateway-url");
+    if (copyEndpoint) copyEndpoint.addEventListener("click", async () => {
+      const ok = await copyText(endpoint.textContent);
+      showToast(ok ? "Base URL copied." : "Select and copy the URL manually.", ok ? "ok" : "error");
+    });
     updateThemeButtons();
 
     // 3-state theme radio group + cross-tab sync

@@ -1,7 +1,7 @@
 "use strict";
 // Apply explicit preference before CSS/first paint; OS theme is the fallback.
 try {
-  const theme = localStorage.getItem("zako.chat.theme");
+  const theme = localStorage.getItem("zako.theme") || localStorage.getItem("zako.chat.theme");
   if (["system", "light", "dark"].includes(theme)) document.documentElement.dataset.theme = theme;
 } catch (_) {}
 document.addEventListener("DOMContentLoaded", () => {
@@ -18,7 +18,7 @@ document.addEventListener("DOMContentLoaded", () => {
     send: $("send"), stop: $("stop"), activity: $("activity"),
     confirmOverlay: $("confirm-overlay"), confirmCancel: $("confirm-cancel"), confirmOk: $("confirm-ok"),
   };
-  const THEME_KEY = "zako.chat.theme";
+  const THEME_KEY = "zako.theme";
   const THINKING_KEY = "zako.chat.thinking";
   const API_KEY_STORAGE = "zako.chat.apiKey";
   const CHAT_KEY = "zako.chat.sessions.v1";
@@ -143,7 +143,8 @@ document.addEventListener("DOMContentLoaded", () => {
     writeStorage("localStorage", THEME_KEY, theme);
     rerenderMermaidBlocks();
   }
-  setTheme(readStorage("localStorage", THEME_KEY) || "system");
+  setTheme(readStorage("localStorage", THEME_KEY) || readStorage("localStorage", "zako.chat.theme") || "system");
+  window.addEventListener("storage", e => { if (e.key === THEME_KEY) setTheme(e.newValue || "system"); });
   document.querySelectorAll("[data-theme-choice]").forEach(btn => {
     btn.addEventListener("click", () => setTheme(btn.dataset.themeChoice));
   });

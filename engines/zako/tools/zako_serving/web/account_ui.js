@@ -7,11 +7,11 @@
   let cachedKeys = [];
 
   const VIEW_META = {
-    overview: "00 Overview",
-    keys: "01 API Keys",
-    usage: "02 Usage",
-    security: "03 2FA Security",
-    password: "04 Password",
+    overview: "Overview",
+    keys: "API keys",
+    usage: "Usage",
+    security: "Security",
+    password: "Password",
   };
 
   const LEGACY_HASH_MAP = {
@@ -203,7 +203,7 @@
     const keysTbody = $("keys-tbody");
     const searchInput = $("keys-search");
     const navKeysEl = $("nav-count-keys");
-    if (navKeysEl) navKeysEl.textContent = String(allKeys.length);
+    if (navKeysEl) navKeysEl.textContent = String(cachedKeys.length);
     const countEl = $("keys-count");
     const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
 
@@ -325,17 +325,30 @@
   }
 
   async function loadMe() {
+    let data;
     try {
-      const data = await api("/api/me");
-      if (data.user && data.user.must_change_password) {
-        $("role-pill").textContent = data.user.role || "user";
-        setView("force-pw");
-      } else {
-        renderPortal(data);
-        setView("portal");
-      }
+      data = await api("/api/me");
     } catch (err) {
       setView("login");
+      if (err.status !== 401 && err.status !== 403) {
+        $("login-error").textContent = "Account service unavailable: " + err.message;
+        $("login-error").hidden = false;
+      }
+      return;
+    }
+    if (data.user?.must_change_password) {
+      $("role-pill").textContent = data.user.role || "user";
+      setView("force-pw");
+      return;
+    }
+    try {
+      renderPortal(data);
+      setView("portal");
+    } catch (err) {
+      setView("login");
+      $("login-error").textContent = "Account data could not be displayed. Refresh or contact your administrator.";
+      $("login-error").hidden = false;
+      console.error("Account rendering failed", err);
     }
   }
 
