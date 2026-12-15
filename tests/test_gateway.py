@@ -1,0 +1,517 @@
+"""Unit and live HTTP integration tests for zako_serving.gateway (zako-gateway)."""
+from __future__ import annotations
+
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+
+_TOOLS_DIR = Path(__file__).resolve().parent.parent / "engines" / "zako" / "tools"
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+
+from zako_serving.access_control import AccessController
+from zako_serving.gateway import (
+    BackendNode,
+    ClusterRouter,
+    create_gateway_server,
+    estimate_prompt_tokens,
+    extract_prefix_key,
+    parse_node_spec,
+)
+
+
+# ----------------------------------------------------------------------
+# Unit Tests: parse_node_spec, BackendNode, extract_prefix_key
+# ----------------------------------------------------------------------
+
+
+def test_parse_node_spec_and_serialization() -> None:
+    node = parse_node_spec(
+        "name=ftc,url=http://100.64.0.2:8989/,tier=fast,"
+        "max_ctx=32768,max_concurrent=4,weight=2,models=qwen4|gemma4,api_key=secret_123"
+    )
+    assert node.name == "ftc"
+    assert node.url == "http://100.64.0.2:8989"
+    assert node.tier == "fast"
+    assert node.max_ctx == 32768
+    assert node.max_concurrent == 4
+    assert node.weight == 2
+    assert node.models == ["qwen4", "gemma4"]
+    assert node.api_key == "secret_123"
+    assert node.supports_model("qwen4")
+    assert node.supports_model("gemma4")
+    assert not node.supports_model("llama3")
+
+    d = node.to_dict()
+    assert "api_key" not in d
+    assert d["has_api_key"] is True
+    assert d["name"] == "ftc"
+    assert d["tier"] == "fast"
+
+    with pytest.raises(ValueError):
+        parse_node_spec("url=http://127.0.0.1:8000")
+    with pytest.raises(ValueError):
+        parse_node_spec("name=bad,url=http://127.0.0.1:8000,tier=invalid")
+
+
+def test_extract_prefix_key_determinism_and_multiturn_stickiness() -> None:
+    sys_prompt = "You are a helpful coding assistant. " * 80  # > 2048 chars
+    turn1 = {
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "Write quicksort"},
+        ],
+    }
+    turn2 = {
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "Write quicksort"},
+            {"role": "assistant", "content": "Here is quicksort..."},
+            {"role": "user", "content": "Now make it iterative"},
+        ],
+    }
+    k1 = extract_prefix_key(turn1)
+    k2 = extract_prefix_key(turn2)
+    assert k1 == k2
+    assert k1.startswith("qwen4-35b-a3b|")
+
+    # Different model yields different key
+    turn_other_model = dict(turn1, model="gemma4-26b")
+    assert extract_prefix_key(turn_other_model) != k1
+
+    # Raw completions prompt works deterministically
+    pk_a = extract_prefix_key({"model": "qwen4", "prompt": "def fib(n):"})
+    pk_b = extract_prefix_key({"model": "qwen4", "prompt": "def fib(n):"})
+    assert pk_a == pk_b and pk_a == "qwen4|def fib(n):"
+
+    assert extract_prefix_key({}) == ""
+
+
+# ----------------------------------------------------------------------
+# Unit Tests: Tier-A Routing (Context, Saturation, Unhealthy Failover)
+# ----------------------------------------------------------------------
+
+
+def test_tier_a_routing_context_saturation_and_failover() -> None:
+    ftc = BackendNode(
+        name="ftc",
+        url="http://127.0.0.1:18001",
+        tier="fast",
+        max_ctx=32768,
+        max_concurrent=2,
+    )
+    dgx = BackendNode(
+        name="dgx",
+        url="http://127.0.0.1:18002",
+        tier="capacity",
+        max_ctx=262144,
+        max_concurrent=8,
+    )
+    router = ClusterRouter([ftc, dgx], fast_ctx_threshold=32768)
+
+    # 1. Short ctx -> fast tier (ftc)
+    node, reason = router.select_node(model="qwen4", prompt_tokens_est=1024, prefix_key="k1")
+    assert node.name == "ftc"
+    assert "fast" in reason
+
+    # 2. Long ctx > 32768 -> capacity tier (dgx)
+    node, reason = router.select_node(model="qwen4", prompt_tokens_est=65536, prefix_key="k1")
+    assert node.name == "dgx"
+    assert "capacity" in reason and "ctx_overflow" in reason
+
+    # 3. Saturate ftc -> short ctx spills to dgx
+    router.acquire_node("ftc")
+    router.acquire_node("ftc")
+    node, reason = router.select_node(model="qwen4", prompt_tokens_est=512, prefix_key="k1")
+    assert node.name == "dgx"
+    assert "capacity" in reason
+    router.release_node("ftc")
+    router.release_node("ftc")
+
+    # 4. ftc unhealthy -> short ctx fails over to dgx
+    ftc.healthy = False
+    node, reason = router.select_node(model="qwen4", prompt_tokens_est=512, prefix_key="k1")
+    assert node.name == "dgx"
+
+    # 5. Context exceeding all healthy nodes raises LookupError
+    with pytest.raises(LookupError, match="context length"):
+        router.select_node(model="qwen4", prompt_tokens_est=500_000)
+
+
+# ----------------------------------------------------------------------
+# Unit Tests: Tier-B Prefix-Sticky HRW Hashing
+# ----------------------------------------------------------------------
+
+
+def test_tier_b_prefix_sticky_hrw_and_failover() -> None:
+    nodes = [
+        BackendNode(name=f"fast-{i}", url=f"http://127.0.0.1:{18100 + i}", tier="fast", max_ctx=32768)
+        for i in range(4)
+    ]
+    router = ClusterRouter(nodes, fast_ctx_threshold=32768)
+
+    # Same prefix consistently maps to the exact same node
+    prefix = "qwen4|system:You are a Rust compiler expert."
+    pinned, reason = router.select_node(model="qwen4", prompt_tokens_est=256, prefix_key=prefix)
+    assert "sticky" in reason
+    for _ in range(15):
+        again, _ = router.select_node(model="qwen4", prompt_tokens_est=256, prefix_key=prefix)
+        assert again.name == pinned.name
+
+    # Diverse prefixes distribute across multiple nodes
+    chosen_names = {
+        router.select_node(
+            model="qwen4", prompt_tokens_est=128, prefix_key=f"qwen4|session-{i}"
+        )[0].name
+        for i in range(40)
+    }
+    assert len(chosen_names) >= 3
+
+    # Marking pinned node unhealthy deterministically fails over to another fast node
+    pinned.healthy = False
+    backup, _ = router.select_node(model="qwen4", prompt_tokens_est=256, prefix_key=prefix)
+    assert backup.name != pinned.name
+    for _ in range(10):
+        again_backup, _ = router.select_node(model="qwen4", prompt_tokens_est=256, prefix_key=prefix)
+        assert again_backup.name == backup.name
+
+
+# ----------------------------------------------------------------------
+# Live Ephemeral HTTP Integration Tests
+# ----------------------------------------------------------------------
+
+
+class _StubBackend:
+    """Minimal OpenAI-compatible HTTP backend for live gateway integration tests."""
+
+    def __init__(self, node_name: str, model_ids: List[str]) -> None:
+        self.node_name = node_name
+        self.model_ids = list(model_ids)
+        self.received_bodies: List[Dict[str, Any]] = []
+        self._lock = threading.Lock()
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    self._send_json(200, {"status": "ok", "node": parent.node_name})
+                    return
+                if self.path == "/v1/models":
+                    self._send_json(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [
+                                {"id": mid, "object": "model", "owned_by": parent.node_name}
+                                for mid in parent.model_ids
+                            ],
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                with parent._lock:
+                    parent.received_bodies.append(body)
+
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    chunks = [
+                        {
+                            "id": "chatcmpl-stream-1",
+                            "object": "chat.completion.chunk",
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello "}, "finish_reason": None}],
+                        },
+                        {
+                            "id": "chatcmpl-stream-1",
+                            "object": "chat.completion.chunk",
+                            "choices": [{"index": 0, "delta": {"content": f"from {parent.node_name}!"}, "finish_reason": "stop"}],
+                        },
+                        {
+                            "id": "chatcmpl-stream-1",
+                            "object": "chat.completion.chunk",
+                            "choices": [],
+                            "usage": {"prompt_tokens": 25, "completion_tokens": 11, "total_tokens": 36},
+                        },
+                    ]
+                    for ch in chunks:
+                        self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                self._send_json(
+                    200,
+                    {
+                        "id": f"chatcmpl-{parent.node_name}",
+                        "object": "chat.completion",
+                        "model": body.get("model", parent.model_ids[0]),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": f"reply-from-{parent.node_name}",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 42, "completion_tokens": 17, "total_tokens": 59},
+                    },
+                )
+
+        class _Server(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.server = _Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _http_req(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+    try:
+        hdrs = dict(headers or {})
+        raw_body: Optional[bytes] = None
+        if body is not None:
+            raw_body = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+            hdrs["Content-Length"] = str(len(raw_body))
+        conn.request(method, path, body=raw_body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, data
+    finally:
+        conn.close()
+
+
+def test_live_gateway_integration_auth_routing_streaming_failover_and_admin() -> None:
+    ftc_backend = _StubBackend("ftc", ["qwen4-35b-a3b", "shared-model"])
+    dgx_backend = _StubBackend("dgx", ["shared-model", "gemma4-26b"])
+
+    ac = AccessController(
+        ":memory:",
+        require_auth=True,
+        bootstrap_admin_key="zako_adm_gwtest",
+    )
+    user = ac.create_user(username="alice", role="user", max_tokens=256)
+    user_key = ac.create_key(user["id"], name="alice-key")["raw_key"]
+
+    router = ClusterRouter(
+        [
+            BackendNode(
+                name="ftc",
+                url=ftc_backend.url,
+                tier="fast",
+                max_ctx=32768,
+                max_concurrent=4,
+            ),
+            BackendNode(
+                name="dgx",
+                url=dgx_backend.url,
+                tier="capacity",
+                max_ctx=262144,
+                max_concurrent=8,
+            ),
+        ],
+        fast_ctx_threshold=32768,
+    )
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gateway.server_address[1]
+    gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gw_thread.start()
+
+    admin_hdrs = {"Authorization": "Bearer zako_adm_gwtest"}
+    user_hdrs = {"Authorization": f"Bearer {user_key}"}
+
+    try:
+        # 1. Gateway health & static UI
+        status, _, raw = _http_req(gw_port, "GET", "/health")
+        assert status == 200
+        health = json.loads(raw)
+        assert health["role"] == "gateway"
+        assert health["healthy_nodes"] == 2
+        assert health["total_nodes"] == 2
+
+        status, _, _ = _http_req(gw_port, "GET", "/admin")
+        assert status == 200
+
+        # 2. Auth enforcement: 401 without key, 200 with user key
+        status, _, _ = _http_req(gw_port, "GET", "/v1/models")
+        assert status == 401
+
+        status, _, raw = _http_req(gw_port, "GET", "/v1/models", headers=user_hdrs)
+        assert status == 200
+        model_ids = {m["id"] for m in json.loads(raw)["data"]}
+        assert model_ids == {"qwen4-35b-a3b", "shared-model", "gemma4-26b"}
+
+        # 3. Short prompt -> X-Zako-Node: ftc, with clamped max_tokens injected
+        short_payload = {
+            "model": "shared-model",
+            "messages": [{"role": "user", "content": "Say hi"}],
+            "max_tokens": 9999,
+        }
+        status, hdrs, raw = _http_req(
+            gw_port, "POST", "/v1/chat/completions", body=short_payload, headers=user_hdrs
+        )
+        assert status == 200
+        assert hdrs["x-zako-node"] == "ftc"
+        assert "fast" in hdrs["x-zako-route"]
+        assert json.loads(raw)["choices"][0]["message"]["content"] == "reply-from-ftc"
+        assert ftc_backend.received_bodies[-1]["max_tokens"] == 256
+
+        # 4. Long prompt (> 32768 tokens est -> > 131072 chars) -> X-Zako-Node: dgx
+        long_text = "x" * (35_000 * 4)
+        assert estimate_prompt_tokens({"messages": [{"role": "user", "content": long_text}]}) > 32768
+        long_payload = {
+            "model": "shared-model",
+            "messages": [{"role": "user", "content": long_text}],
+        }
+        status, hdrs, raw = _http_req(
+            gw_port, "POST", "/v1/chat/completions", body=long_payload, headers=user_hdrs
+        )
+        assert status == 200
+        assert hdrs["x-zako-node"] == "dgx"
+        assert "capacity" in hdrs["x-zako-route"]
+        assert json.loads(raw)["choices"][0]["message"]["content"] == "reply-from-dgx"
+
+        # 5. Streaming SSE (stream: true) streams all chunks and updates usage in AccessController
+        before_users = {u["username"]: u for u in ac.list_users()}
+        before_pt = before_users["alice"]["total_prompt_tokens"]
+        before_ct = before_users["alice"]["total_completion_tokens"]
+
+        stream_payload = {
+            "model": "shared-model",
+            "messages": [{"role": "user", "content": "Stream hello"}],
+            "stream": True,
+        }
+        status, hdrs, raw = _http_req(
+            gw_port, "POST", "/v1/chat/completions", body=stream_payload, headers=user_hdrs
+        )
+        assert status == 200
+        assert hdrs["x-zako-node"] == "ftc"
+        assert "text/event-stream" in hdrs["content-type"]
+        sse_text = raw.decode("utf-8")
+        assert "Hello " in sse_text
+        assert "from ftc!" in sse_text
+        assert "data: [DONE]" in sse_text
+
+        after_users = {u["username"]: u for u in ac.list_users()}
+        assert after_users["alice"]["total_prompt_tokens"] == before_pt + 25
+        assert after_users["alice"]["total_completion_tokens"] == before_ct + 11
+
+        # 6. Live failover: stop ftc backend -> next short prompt fails over cleanly to dgx
+        ftc_backend.stop()
+        status, hdrs, raw = _http_req(
+            gw_port, "POST", "/v1/chat/completions", body=short_payload, headers=user_hdrs
+        )
+        assert status == 200
+        assert hdrs["x-zako-node"] == "dgx"
+        assert "failover" in hdrs["x-zako-route"]
+        assert json.loads(raw)["choices"][0]["message"]["content"] == "reply-from-dgx"
+        assert router.get_node("ftc").healthy is False
+
+        # 7. Admin cluster endpoints: 403 for non-admin, 200/201 for admin
+        status, _, _ = _http_req(gw_port, "GET", "/admin/api/cluster", headers=user_hdrs)
+        assert status == 403
+
+        status, _, raw = _http_req(gw_port, "GET", "/admin/api/cluster", headers=admin_hdrs)
+        assert status == 200
+        cluster = json.loads(raw)
+        assert cluster["total_nodes"] == 2
+        assert cluster["healthy_nodes"] == 1
+
+        # POST /admin/api/cluster/nodes
+        status, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/cluster/nodes",
+            body={
+                "name": "spare",
+                "url": dgx_backend.url,
+                "tier": "auto",
+                "max_ctx": 65536,
+                "max_concurrent": 4,
+            },
+            headers=admin_hdrs,
+        )
+        assert status == 201
+        assert json.loads(raw)["name"] == "spare"
+
+        # POST /admin/api/cluster/probe
+        status, _, raw = _http_req(
+            gw_port, "POST", "/admin/api/cluster/probe", headers=admin_hdrs
+        )
+        assert status == 200
+        probed = {n["name"]: n for n in json.loads(raw)["nodes"]}
+        assert probed["ftc"]["healthy"] is False
+        assert probed["dgx"]["healthy"] is True
+        assert probed["spare"]["healthy"] is True
+
+        # DELETE /admin/api/cluster/nodes/<name>
+        status, _, raw = _http_req(
+            gw_port, "DELETE", "/admin/api/cluster/nodes/spare", headers=admin_hdrs
+        )
+        assert status == 200
+        assert json.loads(raw)["deleted"] is True
+
+        status, _, _ = _http_req(
+            gw_port, "DELETE", "/admin/api/cluster/nodes/nonexistent", headers=admin_hdrs
+        )
+        assert status == 404
+
+        # Standard RBAC admin endpoint sanity check
+        status, _, raw = _http_req(gw_port, "GET", "/admin/api/summary", headers=admin_hdrs)
+        assert status == 200
+        assert json.loads(raw)["stats"]["total_users"] == 2
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        ftc_backend.stop()
+        dgx_backend.stop()
+        ac.close()

@@ -1,0 +1,1420 @@
+"""Tier-A/B decoupled heterogeneous cluster router (zako-gateway) for Zako.
+
+Routes OpenAI-compatible inference traffic across heterogeneous backend nodes
+(e.g. fast low-latency GPU tier vs. high-capacity long-context tier) with:
+- Tier-A context-length & saturation routing
+- Tier-B prefix-sticky Highest Random Weight (HRW) rendezvous hashing for CoW KV reuse
+- Automatic pre-response failover and background health/model probing
+- Full AccessController RBAC, quota enforcement, and Admin API integration
+
+Zero external dependencies: imports only Python stdlib and `.access_control`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .access_control import AccessControlError, AccessController, AuthContext, RequestLease
+
+__all__ = [
+    "BackendNode",
+    "parse_node_spec",
+    "extract_prefix_key",
+    "estimate_prompt_tokens",
+    "ClusterRouter",
+    "ZakoGatewayServer",
+    "make_gateway_handler",
+    "create_gateway_server",
+]
+
+_VALID_TIERS = frozenset({"fast", "capacity", "auto"})
+_TRUTHY_STR = frozenset({"1", "true", "yes", "on"})
+_FALSY_STR = frozenset({"0", "false", "no", "off"})
+
+
+@dataclass
+class BackendNode:
+    """Configuration and live health/load state for a single Zako backend node."""
+
+    name: str
+    url: str
+    tier: str = "auto"
+    max_ctx: int = 262144
+    max_concurrent: int = 8
+    models: List[str] = field(default_factory=lambda: ["*"])
+    weight: int = 1
+    api_key: Optional[str] = None
+    enabled: bool = True
+
+    # Runtime state
+    healthy: bool = True
+    last_rtt_ms: Optional[float] = None
+    active_requests: int = 0
+    total_requests: int = 0
+    total_errors: int = 0
+    discovered_models: List[str] = field(default_factory=list)
+    last_check_ts: float = 0.0
+    last_error: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ValueError("BackendNode.name must be a non-empty string")
+        raw_url = str(self.url).strip().rstrip("/")
+        if not raw_url:
+            raise ValueError("BackendNode.url must be a non-empty URL")
+        parsed = urlsplit(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid BackendNode.url: {self.url!r}")
+        self.url = raw_url
+
+        self.tier = str(self.tier or "auto").strip().lower()
+        if self.tier not in _VALID_TIERS:
+            raise ValueError(
+                f"Invalid tier {self.tier!r}; expected one of {sorted(_VALID_TIERS)}"
+            )
+
+        if isinstance(self.max_ctx, bool) or int(self.max_ctx) < 1:
+            raise ValueError("BackendNode.max_ctx must be a positive integer")
+        self.max_ctx = int(self.max_ctx)
+
+        if isinstance(self.max_concurrent, bool) or int(self.max_concurrent) < 1:
+            raise ValueError("BackendNode.max_concurrent must be a positive integer")
+        self.max_concurrent = int(self.max_concurrent)
+
+        if isinstance(self.weight, bool) or int(self.weight) < 1:
+            raise ValueError("BackendNode.weight must be a positive integer")
+        self.weight = int(self.weight)
+
+        if not self.models:
+            self.models = ["*"]
+        else:
+            self.models = [str(m).strip() for m in self.models if str(m).strip()] or ["*"]
+
+        if self.api_key is not None:
+            cleaned_key = str(self.api_key).strip()
+            self.api_key = cleaned_key if cleaned_key else None
+
+        self.enabled = bool(self.enabled)
+
+    def supports_model(self, model: str) -> bool:
+        """Return True if this node can serve the requested model ID."""
+        if not model or not str(model).strip():
+            return True
+        target = str(model).strip()
+        if "*" in self.models:
+            return True
+        if target in self.models:
+            return True
+        if target in self.discovered_models:
+            return True
+        return False
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize node metadata and live runtime status without exposing api_key."""
+        return {
+            "name": self.name,
+            "url": self.url,
+            "tier": self.tier,
+            "max_ctx": self.max_ctx,
+            "max_concurrent": self.max_concurrent,
+            "models": list(self.models),
+            "weight": self.weight,
+            "has_api_key": self.api_key is not None,
+            "enabled": self.enabled,
+            "healthy": self.healthy,
+            "last_rtt_ms": round(self.last_rtt_ms, 2) if self.last_rtt_ms is not None else None,
+            "active_requests": self.active_requests,
+            "total_requests": self.total_requests,
+            "total_errors": self.total_errors,
+            "discovered_models": list(self.discovered_models),
+            "last_check_ts": self.last_check_ts,
+            "last_error": self.last_error,
+        }
+
+
+def _parse_bool_str(key: str, raw: str) -> bool:
+    low = raw.strip().lower()
+    if low in _TRUTHY_STR:
+        return True
+    if low in _FALSY_STR:
+        return False
+    raise ValueError(f"Invalid boolean value for '{key}': {raw!r}")
+
+
+def parse_node_spec(spec: str) -> BackendNode:
+    """Parse comma-separated `key=val` backend node spec into a BackendNode.
+
+    Example:
+        name=ftc,url=http://100.64.0.2:8989,tier=fast,max_ctx=32768,max_concurrent=4
+    """
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("Node spec must be a non-empty string")
+
+    raw_fields: Dict[str, str] = {}
+    for token in spec.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"Malformed node spec segment (expected key=value): {part!r}")
+        k, v = part.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if not key:
+            raise ValueError(f"Empty key in node spec segment: {part!r}")
+        raw_fields[key] = val
+
+    allowed_keys = {
+        "name",
+        "url",
+        "tier",
+        "max_ctx",
+        "max_concurrent",
+        "models",
+        "weight",
+        "api_key",
+        "enabled",
+    }
+    unknown = set(raw_fields.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"Unknown node spec key(s): {', '.join(sorted(unknown))}")
+
+    if "name" not in raw_fields or not raw_fields["name"]:
+        raise ValueError("Node spec requires 'name'")
+    if "url" not in raw_fields or not raw_fields["url"]:
+        raise ValueError("Node spec requires 'url'")
+
+    kwargs: Dict[str, Any] = {
+        "name": raw_fields["name"],
+        "url": raw_fields["url"],
+    }
+    if "tier" in raw_fields:
+        kwargs["tier"] = raw_fields["tier"]
+    if "max_ctx" in raw_fields:
+        kwargs["max_ctx"] = int(raw_fields["max_ctx"])
+    if "max_concurrent" in raw_fields:
+        kwargs["max_concurrent"] = int(raw_fields["max_concurrent"])
+    if "weight" in raw_fields:
+        kwargs["weight"] = int(raw_fields["weight"])
+    if "api_key" in raw_fields:
+        kwargs["api_key"] = raw_fields["api_key"] or None
+    if "enabled" in raw_fields:
+        kwargs["enabled"] = _parse_bool_str("enabled", raw_fields["enabled"])
+    if "models" in raw_fields:
+        sep = "|" if "|" in raw_fields["models"] else ";"
+        parsed_models = [m.strip() for m in raw_fields["models"].split(sep) if m.strip()]
+        kwargs["models"] = parsed_models or ["*"]
+
+    return BackendNode(**kwargs)
+
+
+def _node_from_json(payload: Dict[str, Any]) -> BackendNode:
+    """Build a BackendNode from a JSON object (used by config files and Admin API)."""
+    if not isinstance(payload, dict):
+        raise ValueError("Node definition must be a JSON object")
+    if "name" not in payload or not str(payload.get("name") or "").strip():
+        raise ValueError("Field 'name' is required")
+    if "url" not in payload or not str(payload.get("url") or "").strip():
+        raise ValueError("Field 'url' is required")
+
+    models_raw = payload.get("models")
+    if models_raw is None:
+        models = ["*"]
+    elif isinstance(models_raw, str):
+        models = [m.strip() for m in models_raw.split(",") if m.strip()] or ["*"]
+    elif isinstance(models_raw, list):
+        models = [str(m).strip() for m in models_raw if str(m).strip()] or ["*"]
+    else:
+        raise ValueError("Field 'models' must be a list of strings")
+
+    return BackendNode(
+        name=str(payload["name"]),
+        url=str(payload["url"]),
+        tier=str(payload.get("tier", "auto")),
+        max_ctx=int(payload.get("max_ctx", 262144)),
+        max_concurrent=int(payload.get("max_concurrent", 8)),
+        models=models,
+        weight=int(payload.get("weight", 1)),
+        api_key=payload.get("api_key"),
+        enabled=bool(payload.get("enabled", True)),
+    )
+
+
+def _extract_message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return ""
+
+
+def extract_prefix_key(body: Dict[str, Any], *, max_chars: int = 2048) -> str:
+    """Build a deterministic prefix key from model + early messages/prompt.
+
+    Multi-turn conversations and shared system prompts produce the same prefix
+    key so Tier-B HRW hashing pins them to the same backend for CoW KV reuse.
+    """
+    if not isinstance(body, dict) or max_chars <= 0:
+        return ""
+
+    model = str(body.get("model") or "").strip()
+    chunks: List[str] = []
+    acc = 0
+
+    raw_messages = body.get("messages")
+    if isinstance(raw_messages, list) and raw_messages:
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip()
+            text = _extract_message_text(msg.get("content"))
+            seg = f"{role}:{text}\n"
+            chunks.append(seg)
+            acc += len(seg)
+            if acc >= max_chars:
+                break
+    elif "prompt" in body and body["prompt"] is not None:
+        raw_prompt = body["prompt"]
+        if isinstance(raw_prompt, str):
+            chunks.append(raw_prompt[:max_chars])
+        elif isinstance(raw_prompt, list):
+            for item in raw_prompt:
+                if isinstance(item, str):
+                    chunks.append(item)
+                    acc += len(item)
+                    if acc >= max_chars:
+                        break
+
+    prefix_text = "".join(chunks)[:max_chars]
+    if not prefix_text:
+        return ""
+    return f"{model}|{prefix_text}"
+
+
+def estimate_prompt_tokens(body: Dict[str, Any]) -> int:
+    """Fast heuristic prompt token estimate (~len(text) // 4) for routing and quotas."""
+    if not isinstance(body, dict):
+        return 0
+    total_chars = 0
+    raw_messages = body.get("messages")
+    if isinstance(raw_messages, list):
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            total_chars += len(str(msg.get("role") or ""))
+            total_chars += len(_extract_message_text(msg.get("content")))
+            tool_calls = msg.get("tool_calls")
+            if tool_calls:
+                try:
+                    total_chars += len(json.dumps(tool_calls, ensure_ascii=False))
+                except Exception:
+                    pass
+    elif "prompt" in body and body["prompt"] is not None:
+        raw_prompt = body["prompt"]
+        if isinstance(raw_prompt, str):
+            total_chars += len(raw_prompt)
+        elif isinstance(raw_prompt, list):
+            for item in raw_prompt:
+                if isinstance(item, str):
+                    total_chars += len(item)
+                elif isinstance(item, list):
+                    # Token-ID list
+                    return len(item)
+    tools = body.get("tools")
+    if isinstance(tools, list) and tools:
+        try:
+            total_chars += len(json.dumps(tools, ensure_ascii=False))
+        except Exception:
+            pass
+    if total_chars <= 0:
+        return 0
+    return max(1, total_chars // 4)
+
+
+def _open_http_connection(
+    url: str, timeout: float
+) -> Tuple[http.client.HTTPConnection, str]:
+    """Open an HTTPConnection or HTTPSConnection for `url` and return (conn, base_path)."""
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"URL missing hostname: {url!r}")
+    port = parsed.port
+    base_path = parsed.path.rstrip("/")
+    if parsed.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port=port, timeout=timeout
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+    return conn, base_path
+
+
+class ClusterRouter:
+    """Thread-safe Tier-A/B cluster router with health probing and HRW stickiness."""
+
+    def __init__(
+        self,
+        nodes: Optional[List[BackendNode]] = None,
+        *,
+        fast_ctx_threshold: int = 32768,
+        health_interval_s: float = 10.0,
+        probe_timeout_s: float = 3.0,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._nodes: Dict[str, BackendNode] = {}
+        self.fast_ctx_threshold = max(1, int(fast_ctx_threshold))
+        self.health_interval_s = max(0.5, float(health_interval_s))
+        self.probe_timeout_s = max(0.2, float(probe_timeout_s))
+
+        self._stop_event = threading.Event()
+        self._health_thread: Optional[threading.Thread] = None
+
+        if nodes:
+            for node in nodes:
+                self.add_node(node)
+
+    # ------------------------------------------------------------------
+    # Node CRUD & Status
+    # ------------------------------------------------------------------
+
+    def add_node(self, node: BackendNode) -> Dict[str, Any]:
+        if not isinstance(node, BackendNode):
+            raise TypeError("node must be a BackendNode instance")
+        with self._lock:
+            if node.name in self._nodes:
+                raise ValueError(f"Node '{node.name}' already exists")
+            self._nodes[node.name] = node
+            return node.to_dict()
+
+    def remove_node(self, name: str) -> bool:
+        with self._lock:
+            return self._nodes.pop(name, None) is not None
+
+    def get_node(self, name: str) -> Optional[BackendNode]:
+        with self._lock:
+            return self._nodes.get(name)
+
+    def list_nodes(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [n.to_dict() for n in self._nodes.values()]
+
+    def get_cluster_status(self) -> Dict[str, Any]:
+        with self._lock:
+            nodes_list = list(self._nodes.values())
+            healthy_count = sum(1 for n in nodes_list if n.enabled and n.healthy)
+            active_total = sum(n.active_requests for n in nodes_list)
+            total_reqs = sum(n.total_requests for n in nodes_list)
+            total_errs = sum(n.total_errors for n in nodes_list)
+            return {
+                "fast_ctx_threshold": self.fast_ctx_threshold,
+                "health_interval_s": self.health_interval_s,
+                "total_nodes": len(nodes_list),
+                "healthy_nodes": healthy_count,
+                "active_requests": active_total,
+                "total_requests": total_reqs,
+                "total_errors": total_errs,
+                "nodes": [n.to_dict() for n in nodes_list],
+            }
+
+    # ------------------------------------------------------------------
+    # Tier-A + Tier-B Selection & Load Accounting
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _hrw_score(prefix_key: str, node: BackendNode) -> float:
+        digest = hashlib.sha256(f"{prefix_key}:{node.name}".encode("utf-8")).digest()
+        # Uniform in (0, 1] scaled by effective weight / (1 + active_requests)
+        unit = (int.from_bytes(digest[:8], "big") + 1) / float((1 << 64) + 1)
+        return unit * (float(node.weight) / float(1 + max(0, node.active_requests)))
+
+    def select_node(
+        self,
+        *,
+        model: str = "",
+        prompt_tokens_est: int = 0,
+        prefix_key: str = "",
+        exclude: Optional[Set[str]] = None,
+    ) -> Tuple[BackendNode, str]:
+        """Select the best backend node using Tier-A context/saturation + Tier-B HRW."""
+        excluded = exclude or set()
+        prompt_est = max(0, int(prompt_tokens_est))
+
+        with self._lock:
+            eligible = [
+                n
+                for n in self._nodes.values()
+                if n.enabled
+                and n.healthy
+                and n.name not in excluded
+                and n.supports_model(model)
+            ]
+            if not eligible:
+                raise LookupError("No healthy backend nodes available")
+
+            ctx_capable = [n for n in eligible if prompt_est <= n.max_ctx]
+            if not ctx_capable:
+                raise LookupError("No healthy backend supports requested context length")
+
+            non_saturated = [
+                n for n in ctx_capable if n.active_requests < n.max_concurrent
+            ]
+            pool = non_saturated if non_saturated else ctx_capable
+            saturated_fallback = not non_saturated
+
+            ctx_overflow = prompt_est > self.fast_ctx_threshold
+            if ctx_overflow:
+                tier_order = ("capacity", "auto", "fast")
+            else:
+                tier_order = ("fast", "auto", "capacity")
+
+            chosen_tier = ""
+            tier_candidates: List[BackendNode] = []
+            for tier_name in tier_order:
+                cands = [n for n in pool if n.tier == tier_name]
+                if cands:
+                    chosen_tier = tier_name
+                    tier_candidates = cands
+                    break
+
+            assert tier_candidates, "pool was non-empty so at least one tier must match"
+
+            if prefix_key:
+                chosen = max(
+                    tier_candidates,
+                    key=lambda n: (self._hrw_score(prefix_key, n), n.name),
+                )
+                strategy_tag = "sticky"
+            else:
+                chosen = min(
+                    tier_candidates,
+                    key=lambda n: (
+                        float(1 + max(0, n.active_requests)) / float(n.weight),
+                        n.active_requests,
+                        n.last_rtt_ms if n.last_rtt_ms is not None else 0.0,
+                        n.name,
+                    ),
+                )
+                strategy_tag = "least_loaded"
+
+            if excluded:
+                reason = f"failover:{chosen_tier}"
+            elif ctx_overflow:
+                reason = f"tier:{chosen_tier}+ctx_overflow"
+            elif chosen_tier != tier_order[0]:
+                reason = f"spill:{chosen_tier}+{strategy_tag}"
+            elif saturated_fallback:
+                reason = f"tier:{chosen_tier}+saturated"
+            else:
+                reason = f"tier:{chosen_tier}+{strategy_tag}"
+
+            return chosen, reason
+
+    def acquire_node(self, node_name: str) -> None:
+        with self._lock:
+            node = self._nodes.get(node_name)
+            if node is not None:
+                node.active_requests += 1
+
+    def release_node(self, node_name: str, *, ok: bool = True) -> None:
+        with self._lock:
+            node = self._nodes.get(node_name)
+            if node is not None:
+                node.active_requests = max(0, node.active_requests - 1)
+                node.total_requests += 1
+                if not ok:
+                    node.total_errors += 1
+
+    def mark_unhealthy(self, node_name: str, error: Optional[str] = None) -> None:
+        with self._lock:
+            node = self._nodes.get(node_name)
+            if node is not None:
+                node.healthy = False
+                node.last_check_ts = time.time()
+                if error:
+                    node.last_error = error
+
+    # ------------------------------------------------------------------
+    # Health & Model Probing
+    # ------------------------------------------------------------------
+
+    def probe_node(self, node: BackendNode) -> bool:
+        """Probe GET <url>/health and GET <url>/v1/models on a backend node."""
+        headers: Dict[str, str] = {"Accept": "application/json"}
+        if node.api_key:
+            headers["Authorization"] = f"Bearer {node.api_key}"
+
+        t0 = time.monotonic()
+        healthy = False
+        rtt_ms: Optional[float] = None
+        last_error: Optional[str] = None
+        discovered: Optional[List[str]] = None
+
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn, base_path = _open_http_connection(node.url, timeout=self.probe_timeout_s)
+            conn.request("GET", f"{base_path}/health", headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            rtt_ms = (time.monotonic() - t0) * 1000.0
+            if 200 <= resp.status < 300:
+                healthy = True
+            else:
+                last_error = f"HTTP {resp.status} from /health"
+        except Exception as exc:
+            last_error = str(exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if healthy:
+            mconn: Optional[http.client.HTTPConnection] = None
+            try:
+                mconn, base_path = _open_http_connection(
+                    node.url, timeout=self.probe_timeout_s
+                )
+                mconn.request("GET", f"{base_path}/v1/models", headers=headers)
+                mresp = mconn.getresponse()
+                raw = mresp.read()
+                if 200 <= mresp.status < 300:
+                    parsed = json.loads(raw.decode("utf-8"))
+                    data = parsed.get("data") if isinstance(parsed, dict) else None
+                    if isinstance(data, list):
+                        ids = [
+                            str(item["id"]).strip()
+                            for item in data
+                            if isinstance(item, dict) and item.get("id")
+                        ]
+                        discovered = ids
+            except Exception:
+                pass
+            finally:
+                if mconn is not None:
+                    try:
+                        mconn.close()
+                    except Exception:
+                        pass
+
+        now = time.time()
+        with self._lock:
+            node.healthy = healthy
+            node.last_rtt_ms = rtt_ms
+            node.last_check_ts = now
+            node.last_error = last_error
+            if discovered is not None:
+                node.discovered_models = discovered
+        return healthy
+
+    def probe_all(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            nodes = list(self._nodes.values())
+        for node in nodes:
+            if node.enabled:
+                self.probe_node(node)
+        with self._lock:
+            return [n.to_dict() for n in self._nodes.values()]
+
+    def _health_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.probe_all()
+            except Exception:
+                pass
+            self._stop_event.wait(self.health_interval_s)
+
+    def start_health_loop(self) -> None:
+        with self._lock:
+            if self._health_thread is not None and self._health_thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._health_thread = threading.Thread(
+                target=self._health_loop,
+                name="zako-gateway-health",
+                daemon=True,
+            )
+            self._health_thread.start()
+
+    def stop_health_loop(self) -> None:
+        self._stop_event.set()
+        thread = self._health_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._health_thread = None
+
+    def fetch_live_models(self, node: BackendNode) -> List[Dict[str, Any]]:
+        """Query GET <url>/v1/models on a node and return model objects."""
+        headers: Dict[str, str] = {"Accept": "application/json"}
+        if node.api_key:
+            headers["Authorization"] = f"Bearer {node.api_key}"
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn, base_path = _open_http_connection(node.url, timeout=self.probe_timeout_s)
+            conn.request("GET", f"{base_path}/v1/models", headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if 200 <= resp.status < 300:
+                parsed = json.loads(raw.decode("utf-8"))
+                data = parsed.get("data") if isinstance(parsed, dict) else None
+                if isinstance(data, list):
+                    entries = [
+                        item for item in data if isinstance(item, dict) and item.get("id")
+                    ]
+                    with self._lock:
+                        node.discovered_models = [str(e["id"]).strip() for e in entries]
+                    return entries
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return []
+
+
+# ----------------------------------------------------------------------
+# HTTP Gateway Server
+# ----------------------------------------------------------------------
+
+
+class ZakoGatewayServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _extract_usage_from_obj(obj: Any) -> Tuple[Optional[int], Optional[int]]:
+    if not isinstance(obj, dict):
+        return None, None
+    usage = obj.get("usage")
+    if not isinstance(usage, dict):
+        return None, None
+    pt = usage.get("prompt_tokens")
+    ct = usage.get("completion_tokens")
+    p_val = int(pt) if isinstance(pt, (int, float)) and not isinstance(pt, bool) else None
+    c_val = int(ct) if isinstance(ct, (int, float)) and not isinstance(ct, bool) else None
+    return p_val, c_val
+
+
+def make_gateway_handler(
+    router: ClusterRouter,
+    access_controller: Optional[AccessController] = None,
+    *,
+    upstream_timeout_s: float = 300.0,
+) -> type[BaseHTTPRequestHandler]:
+    """Construct a BaseHTTPRequestHandler bound to `router` and `access_controller`."""
+
+    web_dir = Path(__file__).resolve().parent / "web"
+    ui_assets: Dict[str, Tuple[str, str]] = {
+        "/": ("chat_ui.html", "text/html; charset=utf-8"),
+        "/index.html": ("chat_ui.html", "text/html; charset=utf-8"),
+        "/chat": ("chat_ui.html", "text/html; charset=utf-8"),
+        "/chat.css": ("chat_ui.css", "text/css; charset=utf-8"),
+        "/chat_ui.css": ("chat_ui.css", "text/css; charset=utf-8"),
+        "/chat.js": ("chat_ui.js", "application/javascript; charset=utf-8"),
+        "/chat_ui.js": ("chat_ui.js", "application/javascript; charset=utf-8"),
+        "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+        "/favicon.ico": ("favicon.svg", "image/svg+xml"),
+        "/admin": ("admin_ui.html", "text/html; charset=utf-8"),
+        "/admin/": ("admin_ui.html", "text/html; charset=utf-8"),
+        "/admin/admin_ui.css": ("admin_ui.css", "text/css; charset=utf-8"),
+        "/admin/admin_ui.js": ("admin_ui.js", "application/javascript; charset=utf-8"),
+    }
+
+    class GatewayHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[gateway] {self.address_string()} - {fmt % args}\n")
+
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-API-Key, X-Requested-With",
+            )
+
+        def _send_json(
+            self,
+            code: int,
+            payload: Dict[str, Any],
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> bool:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            try:
+                self.send_response(code)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return False
+
+        def _send_error(
+            self,
+            status_code: int,
+            message: str,
+            err_type: str = "invalid_request_error",
+            code: Optional[str] = None,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> bool:
+            return self._send_json(
+                status_code,
+                {
+                    "error": {
+                        "message": message,
+                        "type": err_type,
+                        "param": None,
+                        "code": code,
+                    }
+                },
+                extra_headers=extra_headers,
+            )
+
+        def _send_access_error(self, exc: AccessControlError) -> bool:
+            extra_headers: Optional[Dict[str, str]] = None
+            if exc.retry_after is not None:
+                extra_headers = {"Retry-After": str(max(1, math.ceil(exc.retry_after)))}
+            return self._send_json(exc.http_status, exc.to_dict(), extra_headers=extra_headers)
+
+        def _require_admin(self) -> Optional[AuthContext]:
+            if access_controller is None:
+                self._send_error(
+                    503,
+                    "Access control is not configured on this gateway",
+                    "server_error",
+                    "service_unavailable",
+                )
+                return None
+            token = access_controller.extract_bearer_token(self.headers)
+            try:
+                return access_controller.authenticate(token, require_admin=True)
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+                return None
+
+        def _authenticate_inference(self) -> Optional[AuthContext]:
+            assert access_controller is not None
+            token = access_controller.extract_bearer_token(self.headers)
+            try:
+                return access_controller.authenticate(token)
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+                return None
+
+        def _read_json_object(self) -> Optional[Dict[str, Any]]:
+            try:
+                raw_clen = self.headers.get("Content-Length")
+                if raw_clen is None:
+                    raise ValueError("Missing Content-Length header")
+                clen = int(raw_clen)
+                if clen < 0:
+                    raise ValueError("Negative Content-Length")
+                raw_body = self.rfile.read(clen)
+                body = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object")
+                return body
+            except Exception as exc:
+                self._send_error(
+                    400, f"Invalid JSON body: {exc}", "invalid_request_error", "invalid_json"
+                )
+                return None
+
+        @staticmethod
+        def _parse_expires_at(raw: Any) -> Optional[float]:
+            if raw is None:
+                return None
+            if isinstance(raw, bool):
+                raise AccessControlError(
+                    "expires_at must be a Unix timestamp, ISO-8601 string, or null",
+                    http_status=400,
+                    error_code="invalid_request",
+                )
+            if isinstance(raw, (int, float)):
+                return float(raw)
+            if isinstance(raw, str):
+                s = raw.strip()
+                if not s:
+                    return None
+                try:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return dt.timestamp()
+                except ValueError as exc:
+                    raise AccessControlError(
+                        f"Invalid expires_at timestamp: {raw!r}",
+                        http_status=400,
+                        error_code="invalid_request",
+                    ) from exc
+            raise AccessControlError(
+                "expires_at must be a Unix timestamp, ISO-8601 string, or null",
+                http_status=400,
+                error_code="invalid_request",
+            )
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            try:
+                path, _, query_str = self.path.partition("?")
+                if path in ui_assets:
+                    name, content_type = ui_assets[path]
+                    ui_path = web_dir / name
+                    if not ui_path.is_file():
+                        self._send_error(404, "UI asset not installed", code="not_found")
+                        return
+                    raw = ui_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header(
+                        "Content-Security-Policy",
+                        "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; "
+                        "style-src 'self' 'unsafe-inline'; "
+                        "connect-src 'self'; img-src 'self' data:; "
+                        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+                    )
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if path in ("/health", "/v1/health"):
+                    status = router.get_cluster_status()
+                    healthy_nodes = status["healthy_nodes"]
+                    total_nodes = status["total_nodes"]
+                    is_ok = healthy_nodes >= 1 or total_nodes == 0
+                    self._send_json(
+                        200 if is_ok else 503,
+                        {
+                            "status": "ok" if is_ok else "degraded",
+                            "role": "gateway",
+                            "healthy_nodes": healthy_nodes,
+                            "total_nodes": total_nodes,
+                        },
+                    )
+                    return
+
+                if path == "/admin/api/summary":
+                    if self._require_admin() is None:
+                        return
+                    assert access_controller is not None
+                    self._send_json(200, access_controller.get_dashboard_summary())
+                    return
+
+                if path == "/admin/api/users":
+                    if self._require_admin() is None:
+                        return
+                    assert access_controller is not None
+                    self._send_json(200, {"users": access_controller.list_users()})
+                    return
+
+                if path == "/admin/api/keys":
+                    if self._require_admin() is None:
+                        return
+                    assert access_controller is not None
+                    qs = parse_qs(query_str) if query_str else {}
+                    uid_list = qs.get("user_id")
+                    filter_uid = uid_list[0] if uid_list else None
+                    self._send_json(
+                        200, {"keys": access_controller.list_keys(user_id=filter_uid)}
+                    )
+                    return
+
+                if path == "/admin/api/cluster":
+                    if self._require_admin() is None:
+                        return
+                    self._send_json(200, router.get_cluster_status())
+                    return
+
+                if path in ("/v1/models", "/models"):
+                    if access_controller is not None and access_controller.is_auth_enabled():
+                        if self._authenticate_inference() is None:
+                            return
+                    self._handle_list_models()
+                    return
+
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+            except Exception as exc:
+                sys.stderr.write(f"[gateway] GET failed: {exc}\n")
+                self._send_error(500, str(exc), "server_error", "internal_error")
+
+        def _handle_list_models(self) -> None:
+            merged: Dict[str, Dict[str, Any]] = {}
+            now = int(time.time())
+            with router._lock:
+                healthy_nodes = [
+                    n for n in router._nodes.values() if n.enabled and n.healthy
+                ]
+
+            for node in healthy_nodes:
+                if node.discovered_models:
+                    for mid in node.discovered_models:
+                        if mid not in merged:
+                            merged[mid] = {
+                                "id": mid,
+                                "object": "model",
+                                "created": now,
+                                "owned_by": "zako",
+                            }
+                else:
+                    live = router.fetch_live_models(node)
+                    if live:
+                        for entry in live:
+                            mid = str(entry["id"]).strip()
+                            if mid and mid not in merged:
+                                merged[mid] = entry
+                    else:
+                        for mid in node.models:
+                            if mid != "*" and mid not in merged:
+                                merged[mid] = {
+                                    "id": mid,
+                                    "object": "model",
+                                    "created": now,
+                                    "owned_by": "zako",
+                                }
+
+            self._send_json(200, {"object": "list", "data": list(merged.values())})
+
+        def do_PATCH(self) -> None:
+            try:
+                path = self.path.split("?", 1)[0]
+                if path == "/admin/api/settings":
+                    if self._require_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    assert access_controller is not None
+                    self._send_json(200, access_controller.update_settings(body))
+                    return
+
+                if path.startswith("/admin/api/users/"):
+                    raw_uid = path[len("/admin/api/users/") :]
+                    if raw_uid and "/" not in raw_uid:
+                        if self._require_admin() is None:
+                            return
+                        body = self._read_json_object()
+                        if body is None:
+                            return
+                        assert access_controller is not None
+                        updated = access_controller.update_user(unquote(raw_uid), body)
+                        self._send_json(200, updated)
+                        return
+
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+            except Exception as exc:
+                sys.stderr.write(f"[gateway] PATCH failed: {exc}\n")
+                self._send_error(500, str(exc), "server_error", "internal_error")
+
+        def do_DELETE(self) -> None:
+            try:
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/admin/api/users/"):
+                    raw_uid = path[len("/admin/api/users/") :]
+                    if raw_uid and "/" not in raw_uid:
+                        if self._require_admin() is None:
+                            return
+                        assert access_controller is not None
+                        user_id = unquote(raw_uid)
+                        if not access_controller.delete_user(user_id):
+                            self._send_error(
+                                404,
+                                f"User '{user_id}' not found",
+                                "invalid_request_error",
+                                "user_not_found",
+                            )
+                            return
+                        self._send_json(200, {"deleted": True})
+                        return
+
+                if path.startswith("/admin/api/keys/"):
+                    raw_kid = path[len("/admin/api/keys/") :]
+                    if raw_kid and "/" not in raw_kid:
+                        if self._require_admin() is None:
+                            return
+                        assert access_controller is not None
+                        key_id = unquote(raw_kid)
+                        if not access_controller.revoke_key(key_id):
+                            self._send_error(
+                                404,
+                                f"API key '{key_id}' not found",
+                                "invalid_request_error",
+                                "key_not_found",
+                            )
+                            return
+                        self._send_json(200, {"revoked": True})
+                        return
+
+                if path.startswith("/admin/api/cluster/nodes/"):
+                    raw_name = path[len("/admin/api/cluster/nodes/") :]
+                    if raw_name and "/" not in raw_name:
+                        if self._require_admin() is None:
+                            return
+                        name = unquote(raw_name)
+                        if not router.remove_node(name):
+                            self._send_error(
+                                404,
+                                f"Node '{name}' not found",
+                                "invalid_request_error",
+                                "node_not_found",
+                            )
+                            return
+                        self._send_json(200, {"deleted": True, "name": name})
+                        return
+
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+            except Exception as exc:
+                sys.stderr.write(f"[gateway] DELETE failed: {exc}\n")
+                self._send_error(500, str(exc), "server_error", "internal_error")
+
+        def do_POST(self) -> None:
+            try:
+                path = self.path.split("?", 1)[0]
+                if path == "/admin/api/users":
+                    if self._require_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    assert access_controller is not None
+                    created_user = access_controller.create_user(
+                        username=body.get("username"),  # type: ignore[arg-type]
+                        role=body.get("role", "user"),
+                        max_ctx=body.get("max_ctx"),
+                        max_tokens=body.get("max_tokens"),
+                        max_rpm=body.get("max_rpm"),
+                        max_concurrent=body.get("max_concurrent"),
+                        allowed_models=body.get("allowed_models"),
+                        enabled=body.get("enabled", True),
+                    )
+                    self._send_json(201, created_user)
+                    return
+
+                if path == "/admin/api/keys":
+                    if self._require_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    assert access_controller is not None
+                    raw_uid = body.get("user_id")
+                    if not isinstance(raw_uid, str) or not raw_uid.strip():
+                        self._send_error(
+                            400,
+                            "Field 'user_id' must be a non-empty string",
+                            "invalid_request_error",
+                            "invalid_request",
+                        )
+                        return
+                    expires_at = self._parse_expires_at(body.get("expires_at"))
+                    created_key = access_controller.create_key(
+                        user_id=raw_uid.strip(),
+                        name=body.get("name", "default"),
+                        expires_at=expires_at,
+                    )
+                    self._send_json(201, created_key)
+                    return
+
+                if path == "/admin/api/cluster/nodes":
+                    if self._require_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    try:
+                        node = _node_from_json(body)
+                        added = router.add_node(node)
+                    except ValueError as exc:
+                        self._send_error(
+                            400, str(exc), "invalid_request_error", "invalid_node"
+                        )
+                        return
+                    self._send_json(201, added)
+                    return
+
+                if path == "/admin/api/cluster/probe":
+                    if self._require_admin() is None:
+                        return
+                    self._send_json(200, {"nodes": router.probe_all()})
+                    return
+
+                if path in ("/v1/chat/completions", "/v1/completions"):
+                    self._handle_inference_proxy(path)
+                    return
+
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+            except Exception as exc:
+                sys.stderr.write(f"[gateway] POST failed: {exc}\n")
+                self._send_error(500, str(exc), "server_error", "internal_error")
+
+        def _handle_inference_proxy(self, path: str) -> None:
+            auth_ctx: Optional[AuthContext] = None
+            if access_controller is not None and access_controller.is_auth_enabled():
+                auth_ctx = self._authenticate_inference()
+                if auth_ctx is None:
+                    return
+
+            body = self._read_json_object()
+            if body is None:
+                return
+
+            model = str(body.get("model") or "").strip()
+            prompt_tokens_est = estimate_prompt_tokens(body)
+            prefix_key = extract_prefix_key(body)
+            is_stream = bool(body.get("stream", False))
+
+            requested_max_tokens: Optional[int] = None
+            if body.get("max_completion_tokens") is not None:
+                raw_mt = body["max_completion_tokens"]
+                if isinstance(raw_mt, bool) or not isinstance(raw_mt, int) or raw_mt < 1:
+                    self._send_error(
+                        400,
+                        "`max_completion_tokens` must be a positive integer",
+                        "invalid_request_error",
+                        "invalid_request",
+                    )
+                    return
+                requested_max_tokens = raw_mt
+            elif body.get("max_tokens") is not None:
+                raw_mt = body["max_tokens"]
+                if isinstance(raw_mt, bool) or not isinstance(raw_mt, int) or raw_mt < 1:
+                    self._send_error(
+                        400,
+                        "`max_tokens` must be a positive integer",
+                        "invalid_request_error",
+                        "invalid_request",
+                    )
+                    return
+                requested_max_tokens = raw_mt
+
+            lease: Optional[RequestLease] = None
+            forwarded_body = dict(body)
+            if auth_ctx is not None and access_controller is not None:
+                lease = access_controller.check_and_acquire(
+                    auth_ctx,
+                    model=model,
+                    prompt_tokens_est=prompt_tokens_est,
+                    requested_max_tokens=requested_max_tokens,
+                )
+                forwarded_body["max_tokens"] = lease.clamped_max_tokens
+                if "max_completion_tokens" in forwarded_body and forwarded_body["max_completion_tokens"] is not None:
+                    forwarded_body["max_completion_tokens"] = lease.clamped_max_tokens
+
+            recorded_prompt_tokens = prompt_tokens_est
+            recorded_completion_tokens = 0
+            try:
+                encoded_body = json.dumps(forwarded_body, ensure_ascii=False).encode("utf-8")
+                tried: Set[str] = set()
+                max_attempts = 3
+                last_exc: Optional[Exception] = None
+
+                for _attempt in range(max_attempts):
+                    try:
+                        node, reason = router.select_node(
+                            model=model,
+                            prompt_tokens_est=prompt_tokens_est,
+                            prefix_key=prefix_key,
+                            exclude=tried,
+                        )
+                    except LookupError as exc:
+                        if last_exc is not None:
+                            self._send_error(
+                                502,
+                                f"All backend nodes failed: {last_exc}",
+                                "server_error",
+                                "bad_gateway",
+                            )
+                        else:
+                            msg = str(exc)
+                            status_code = 400 if "context length" in msg.lower() else 503
+                            err_code = (
+                                "context_length_exceeded"
+                                if status_code == 400
+                                else "service_unavailable"
+                            )
+                            self._send_error(
+                                status_code,
+                                msg,
+                                "invalid_request_error" if status_code == 400 else "server_error",
+                                err_code,
+                            )
+                        return
+
+                    router.acquire_node(node.name)
+                    conn: Optional[http.client.HTTPConnection] = None
+                    upstream_ok = False
+                    response_started = False
+                    try:
+                        conn, base_path = _open_http_connection(
+                            node.url, timeout=upstream_timeout_s
+                        )
+                        fwd_headers: Dict[str, str] = {
+                            "Content-Type": "application/json",
+                            "Content-Length": str(len(encoded_body)),
+                            "Accept": "text/event-stream" if is_stream else "application/json",
+                        }
+                        if node.api_key:
+                            fwd_headers["Authorization"] = f"Bearer {node.api_key}"
+
+                        conn.request("POST", f"{base_path}{path}", body=encoded_body, headers=fwd_headers)
+                        resp = conn.getresponse()
+
+                        # Response received from backend — no more failover retries.
+                        response_started = True
+                        upstream_ok = 200 <= resp.status < 500
+                        upstream_ct = resp.getheader("Content-Type") or (
+                            "text/event-stream; charset=utf-8"
+                            if is_stream
+                            else "application/json; charset=utf-8"
+                        )
+
+                        if is_stream and (
+                            "text/event-stream" in upstream_ct.lower()
+                            or (200 <= resp.status < 300)
+                        ):
+                            self.send_response(resp.status)
+                            self._send_cors()
+                            self.send_header("Content-Type", upstream_ct)
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Connection", "close")
+                            self.send_header("X-Zako-Node", node.name)
+                            self.send_header("X-Zako-Route", reason)
+                            self.end_headers()
+                            self.close_connection = True
+
+                            while True:
+                                line = resp.readline()
+                                if not line:
+                                    break
+                                self.wfile.write(line)
+                                self.wfile.flush()
+                                if line.startswith(b"data:"):
+                                    payload_bytes = line[5:].strip()
+                                    if payload_bytes and payload_bytes != b"[DONE]":
+                                        try:
+                                            chunk_obj = json.loads(payload_bytes.decode("utf-8"))
+                                            pt, ct = _extract_usage_from_obj(chunk_obj)
+                                            if pt is not None:
+                                                recorded_prompt_tokens = pt
+                                            if ct is not None:
+                                                recorded_completion_tokens = ct
+                                        except Exception:
+                                            pass
+                            return
+
+                        raw_resp = resp.read()
+                        try:
+                            resp_obj = json.loads(raw_resp.decode("utf-8"))
+                            pt, ct = _extract_usage_from_obj(resp_obj)
+                            if pt is not None:
+                                recorded_prompt_tokens = pt
+                            if ct is not None:
+                                recorded_completion_tokens = ct
+                        except Exception:
+                            pass
+
+                        self.send_response(resp.status)
+                        self._send_cors()
+                        self.send_header("Content-Type", upstream_ct)
+                        self.send_header("Content-Length", str(len(raw_resp)))
+                        self.send_header("X-Zako-Node", node.name)
+                        self.send_header("X-Zako-Route", reason)
+                        self.end_headers()
+                        self.wfile.write(raw_resp)
+                        self.wfile.flush()
+                        return
+
+                    except (OSError, http.client.HTTPException) as exc:
+                        if response_started:
+                            # Client disconnect or mid-stream break: do not retry.
+                            return
+                        last_exc = exc
+                        tried.add(node.name)
+                        router.mark_unhealthy(node.name, str(exc))
+                        continue
+                    finally:
+                        router.release_node(node.name, ok=upstream_ok)
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+
+                self._send_error(
+                    502,
+                    f"All backend retry attempts failed: {last_exc}",
+                    "server_error",
+                    "bad_gateway",
+                )
+            finally:
+                if lease is not None:
+                    lease.release(
+                        prompt_tokens=recorded_prompt_tokens,
+                        completion_tokens=recorded_completion_tokens,
+                    )
+
+    return GatewayHandler
+
+
+def create_gateway_server(
+    host: str,
+    port: int,
+    router: ClusterRouter,
+    access_controller: Optional[AccessController] = None,
+    *,
+    upstream_timeout_s: float = 300.0,
+) -> ZakoGatewayServer:
+    """Create a configured ZakoGatewayServer ready to `serve_forever()`."""
+    handler_cls = make_gateway_handler(
+        router,
+        access_controller,
+        upstream_timeout_s=upstream_timeout_s,
+    )
+    return ZakoGatewayServer((host, port), handler_cls)

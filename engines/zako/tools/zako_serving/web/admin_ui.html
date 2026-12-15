@@ -247,6 +247,72 @@
         </div>
       </section>
 
+      <!-- Cluster Nodes (Decoupled Routing) Panel -->
+      <section class="panel" id="panel-cluster" aria-labelledby="cluster-heading" hidden>
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow"><span class="index-mark">04</span> / Cluster</div>
+            <h2 id="cluster-heading" class="panel-title">Cluster Nodes (Decoupled Routing) <span id="cluster-count-badge" class="count-badge">0 / 0</span></h2>
+          </div>
+          <div class="panel-actions">
+            <span id="cluster-threshold-badge" class="count-badge cluster-threshold-badge" title="Fast-tier prompt context threshold">Fast ctx &le; —</span>
+            <button id="probe-cluster-btn" class="btn-outline btn-sm" type="button">Probe All</button>
+          </div>
+        </div>
+
+        <!-- Inline Add Node Form -->
+        <form id="add-node-form" class="create-key-bar cluster-node-bar">
+          <div class="field-inline">
+            <label for="node-name-input">Name</label>
+            <input id="node-name-input" type="text" placeholder="e.g. ftc-5070ti" maxlength="120" autocomplete="off" spellcheck="false" required>
+          </div>
+          <div class="field-inline field-grow">
+            <label for="node-url-input">URL</label>
+            <input id="node-url-input" type="url" placeholder="http://10.0.0.2:8080" autocomplete="off" spellcheck="false" required>
+          </div>
+          <div class="field-inline field-compact">
+            <label for="node-tier-select">Tier</label>
+            <select id="node-tier-select" required>
+              <option value="auto">auto</option>
+              <option value="fast">fast</option>
+              <option value="capacity">capacity</option>
+            </select>
+          </div>
+          <div class="field-inline field-compact">
+            <label for="node-max-ctx-input">Max ctx</label>
+            <input id="node-max-ctx-input" type="number" min="1" step="1" value="65536" required>
+          </div>
+          <div class="field-inline field-compact">
+            <label for="node-max-concurrent-input">Max conc.</label>
+            <input id="node-max-concurrent-input" type="number" min="1" step="1" value="16" required>
+          </div>
+          <div class="field-inline field-submit">
+            <button id="add-node-btn" class="btn-primary btn-sm" type="submit">+ Add Node</button>
+          </div>
+        </form>
+
+        <div class="table-wrap">
+          <table id="cluster-table" class="data-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>URL</th>
+                <th>Tier</th>
+                <th>Status</th>
+                <th class="num">Max ctx</th>
+                <th class="num">Active / Max</th>
+                <th class="num">Reqs / Errors</th>
+                <th>Models</th>
+                <th class="actions-col">Action</th>
+              </tr>
+            </thead>
+            <tbody id="cluster-tbody">
+              <tr><td colspan="9" class="empty-cell">No cluster nodes configured.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <footer class="dash-footer">
         <span id="last-updated">Not synced yet</span>
         <span>Zako / Admin Control</span>

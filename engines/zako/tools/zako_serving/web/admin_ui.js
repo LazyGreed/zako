@@ -8,6 +8,7 @@
   const state = {
     adminKey: "",
     summary: null,
+    cluster: null,
     autoRefresh: true,
     refreshTimer: null,
     refreshInFlight: false,
@@ -314,12 +315,32 @@
   function signOut(reason) {
     state.adminKey = "";
     state.summary = null;
+    state.cluster = null;
     state.settingsDirty = false;
     writeStorage("sessionStorage", SESSION_KEY, null);
     hideKeyRevealBanner();
+    const clusterPanel = document.getElementById("panel-cluster");
+    if (clusterPanel) clusterPanel.hidden = true;
     const input = document.getElementById("admin-key-input");
     if (input) input.value = "";
     showAuthGate(reason || "");
+  }
+
+  async function fetchCluster(keyOverride, silent) {
+    try {
+      const data = await apiRequest("GET", "/admin/api/cluster", undefined, keyOverride);
+      state.cluster = data;
+      return true;
+    } catch (err) {
+      if (err.status === 404) {
+        state.cluster = null;
+        return false;
+      }
+      if (!silent && err.status !== 401 && err.status !== 403) {
+        showToast("Cluster refresh failed: " + err.message, "error");
+      }
+      return false;
+    }
   }
 
   async function verifyAndEnter(candidateKey) {
@@ -336,6 +357,7 @@
       state.settingsDirty = false;
       state.summary = data;
       state.lastUpdatedAt = new Date();
+      await fetchCluster(candidateKey, true);
       renderAll();
       showDashboard();
     } catch (err) {
@@ -384,7 +406,10 @@
     if (refreshBtn && !silent) refreshBtn.disabled = true;
 
     try {
-      const data = await apiRequest("GET", "/admin/api/summary");
+      const [data] = await Promise.all([
+        apiRequest("GET", "/admin/api/summary"),
+        fetchCluster(undefined, true),
+      ]);
       state.summary = data;
       state.lastUpdatedAt = new Date();
       renderAll();
@@ -413,6 +438,7 @@
     renderUsersTable();
     renderKeyUserSelectors();
     renderKeysTable();
+    renderClusterPanel();
     renderFooterTimestamp();
   }
 
@@ -725,6 +751,176 @@
         el("td", { className: "muted-cell", title: lastUsed.title, textContent: lastUsed.text }),
         el("td", { className: "num", textContent: fmtInt(reqCount) }),
         el("td", { className: "actions-col" }, revokeBtn),
+      ]);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderClusterPanel() {
+    const panel = document.getElementById("panel-cluster");
+    if (!panel) return;
+    if (!state.cluster) {
+      panel.hidden = true;
+      return;
+    }
+
+    panel.hidden = false;
+    const nodes = Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
+    const healthyCount =
+      state.cluster.healthy_nodes !== undefined
+        ? Number(state.cluster.healthy_nodes)
+        : nodes.filter((n) => Boolean(n.healthy)).length;
+    const totalCount =
+      state.cluster.total_nodes !== undefined
+        ? Number(state.cluster.total_nodes)
+        : nodes.length;
+
+    const countBadge = document.getElementById("cluster-count-badge");
+    if (countBadge) {
+      countBadge.textContent = fmtInt(healthyCount) + " / " + fmtInt(totalCount) + " healthy";
+    }
+
+    const thresholdBadge = document.getElementById("cluster-threshold-badge");
+    if (thresholdBadge) {
+      const threshold = state.cluster.fast_ctx_threshold;
+      thresholdBadge.textContent =
+        "Fast ctx ≤ " +
+        (threshold !== undefined && threshold !== null ? fmtInt(threshold) : "—");
+    }
+
+    const tbody = document.getElementById("cluster-tbody");
+    if (!tbody) return;
+    clearNode(tbody);
+
+    if (nodes.length === 0) {
+      tbody.appendChild(
+        el(
+          "tr",
+          null,
+          el("td", {
+            colspan: "9",
+            className: "empty-cell",
+            textContent: "No cluster nodes configured.",
+          })
+        )
+      );
+      return;
+    }
+
+    for (const node of nodes) {
+      const name = node.name || "—";
+      const url = node.url || "—";
+      const tier = String(node.tier || "auto").toLowerCase();
+      const tierClass =
+        tier === "fast"
+          ? "badge-tier-fast"
+          : tier === "capacity"
+            ? "badge-tier-capacity"
+            : "badge-tier-auto";
+      const healthy = Boolean(node.healthy);
+      const hasRtt =
+        node.last_rtt_ms !== null &&
+        node.last_rtt_ms !== undefined &&
+        Number.isFinite(Number(node.last_rtt_ms));
+      const rttText = hasRtt ? Math.round(Number(node.last_rtt_ms)) + " ms" : "";
+      const lastErr = node.last_error ? String(node.last_error) : "";
+
+      const nameCell = el("td", null, [
+        el("div", { className: "user-cell-name", textContent: name }),
+        node.enabled === false
+          ? el("div", { className: "user-cell-sub", textContent: "disabled" })
+          : null,
+      ]);
+
+      const urlCell = el("td", { className: "mono-cell", textContent: url });
+
+      const tierCell = el(
+        "td",
+        null,
+        el("span", { className: "badge " + tierClass, textContent: tier })
+      );
+
+      const statusPill = el(
+        "span",
+        {
+          className: "node-status-pill",
+          dataset: { healthy: String(healthy) },
+          title: lastErr || (healthy ? "Healthy" : "Unhealthy"),
+        },
+        [
+          el("span", { className: "status-dot", "aria-hidden": "true" }),
+          el("span", { textContent: healthy ? "Healthy" : "Unhealthy" }),
+          rttText ? el("span", { className: "node-rtt", textContent: rttText }) : null,
+        ]
+      );
+
+      const statusCell = el("td", null, [
+        statusPill,
+        !healthy && lastErr
+          ? el("div", { className: "node-error-sub", title: lastErr, textContent: lastErr })
+          : null,
+      ]);
+
+      const maxCtxCell = el("td", {
+        className: "num",
+        textContent:
+          node.max_ctx !== undefined && node.max_ctx !== null ? fmtInt(node.max_ctx) : "—",
+      });
+
+      const activeReqs = Number(node.active_requests || 0);
+      const maxConc = Number(node.max_concurrent || 0);
+      const concCell = el("td", {
+        className: "num",
+        textContent: fmtInt(activeReqs) + " / " + fmtInt(maxConc),
+      });
+
+      const totalReqs = Number(node.total_requests || 0);
+      const totalErrs = Number(node.total_errors || 0);
+      const reqsCell = el(
+        "td",
+        {
+          className: "num",
+          title: fmtInt(totalReqs) + " requests · " + fmtInt(totalErrs) + " errors",
+        },
+        [
+          fmtCompact(totalReqs) + " / ",
+          el("span", {
+            className: totalErrs > 0 ? "err-count" : "",
+            textContent: fmtInt(totalErrs),
+          }),
+        ]
+      );
+
+      const rawModels =
+        Array.isArray(node.discovered_models) && node.discovered_models.length > 0
+          ? node.discovered_models
+          : Array.isArray(node.models)
+            ? node.models
+            : [];
+      const modelsText = rawModels.length > 0 ? rawModels.join(", ") : "—";
+      const modelsCell = el("td", {
+        className: "models-cell",
+        title: modelsText,
+        textContent: modelsText,
+      });
+
+      const removeBtn = el("button", {
+        type: "button",
+        className: "btn-danger-ghost btn-xs",
+        textContent: "Remove",
+        onClick: () => confirmRemoveNode(node),
+      });
+
+      const tr = el("tr", null, [
+        nameCell,
+        urlCell,
+        tierCell,
+        statusCell,
+        maxCtxCell,
+        concCell,
+        reqsCell,
+        modelsCell,
+        el("td", { className: "actions-col" }, removeBtn),
       ]);
       tbody.appendChild(tr);
     }
@@ -1085,6 +1281,105 @@
     });
   }
 
+  // --- Cluster actions ---
+  async function handleProbeCluster() {
+    const btn = document.getElementById("probe-cluster-btn");
+    if (!btn) return;
+    btn.disabled = true;
+    btn.textContent = "Probing…";
+    try {
+      const res = await apiRequest("POST", "/admin/api/cluster/probe");
+      if (state.cluster && res && Array.isArray(res.nodes)) {
+        state.cluster.nodes = res.nodes;
+        state.cluster.total_nodes = res.nodes.length;
+        state.cluster.healthy_nodes = res.nodes.filter((n) => Boolean(n.healthy)).length;
+      }
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+      showToast("Cluster probe complete.", "ok");
+    } catch (err) {
+      showToast("Cluster probe failed: " + err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Probe All";
+    }
+  }
+
+  async function handleAddNode(e) {
+    e.preventDefault();
+    const nameInput = document.getElementById("node-name-input");
+    const urlInput = document.getElementById("node-url-input");
+    const tierSelect = document.getElementById("node-tier-select");
+    const maxCtxInput = document.getElementById("node-max-ctx-input");
+    const maxConcInput = document.getElementById("node-max-concurrent-input");
+    const btn = document.getElementById("add-node-btn");
+
+    const name = nameInput.value.trim();
+    const url = urlInput.value.trim();
+    const tier = tierSelect.value;
+    const maxCtx = Number(maxCtxInput.value);
+    const maxConcurrent = Number(maxConcInput.value);
+
+    if (!name) {
+      showToast("Enter a node name.", "error");
+      nameInput.focus();
+      return;
+    }
+    if (!url) {
+      showToast("Enter a node URL.", "error");
+      urlInput.focus();
+      return;
+    }
+    if (!Number.isInteger(maxCtx) || maxCtx < 1) {
+      showToast("Max ctx must be a positive integer.", "error");
+      maxCtxInput.focus();
+      return;
+    }
+    if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
+      showToast("Max concurrent must be a positive integer.", "error");
+      maxConcInput.focus();
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "Adding…";
+    try {
+      await apiRequest("POST", "/admin/api/cluster/nodes", {
+        name,
+        url,
+        tier,
+        max_ctx: maxCtx,
+        max_concurrent: maxConcurrent,
+      });
+      nameInput.value = "";
+      urlInput.value = "";
+      showToast("Node " + name + " added.", "ok");
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+    } catch (err) {
+      showToast("Failed to add node: " + err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "+ Add Node";
+    }
+  }
+
+  function confirmRemoveNode(node) {
+    const name = node.name || "";
+    if (!name) return;
+    openConfirmModal({
+      title: "Remove node " + name + "?",
+      body: "Traffic will no longer be routed to " + (node.url || name) + ".",
+      confirmLabel: "Remove node",
+      onConfirm: async () => {
+        await apiRequest("DELETE", "/admin/api/cluster/nodes/" + encodeURIComponent(name));
+        showToast("Removed node " + name + ".", "ok");
+        await fetchCluster(undefined, true);
+        renderClusterPanel();
+      },
+    });
+  }
+
   // --- Confirm Modal ---
   function openConfirmModal(opts) {
     state.confirmAction = opts.onConfirm;
@@ -1198,6 +1493,10 @@
     document.getElementById("create-key-form").addEventListener("submit", handleCreateKey);
     document.getElementById("key-reveal-copy").addEventListener("click", copyRevealedKey);
     document.getElementById("key-reveal-dismiss").addEventListener("click", hideKeyRevealBanner);
+
+    // Cluster panel
+    document.getElementById("probe-cluster-btn").addEventListener("click", handleProbeCluster);
+    document.getElementById("add-node-form").addEventListener("submit", handleAddNode);
 
     // Confirm modal
     document.getElementById("confirm-cancel").addEventListener("click", closeConfirmModal);

@@ -849,6 +849,98 @@ code {
   background: var(--warn-bg);
 }
 
+.badge-tier-fast {
+  border-color: var(--cobalt);
+  color: var(--cobalt-deep);
+  background: color-mix(in srgb, var(--cobalt) 10%, var(--paper));
+}
+
+.badge-tier-capacity {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: var(--warn-bg);
+}
+
+.badge-tier-auto {
+  color: var(--graphite);
+  background: var(--paper-alt);
+}
+
+.cluster-threshold-badge {
+  border-color: var(--cobalt);
+  color: var(--cobalt-deep);
+  background: color-mix(in srgb, var(--cobalt) 8%, var(--paper));
+}
+
+.node-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 2px;
+  border: 1px solid var(--rules);
+  font: 600 11px/1.25 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.node-status-pill[data-healthy="true"] {
+  border-color: var(--ok);
+  color: var(--ok);
+  background: var(--ok-bg);
+}
+
+.node-status-pill[data-healthy="true"] .status-dot {
+  background: var(--ok);
+}
+
+.node-status-pill[data-healthy="false"] {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.node-status-pill[data-healthy="false"] .status-dot {
+  background: var(--danger);
+}
+
+.node-rtt {
+  font-weight: 500;
+  text-transform: none;
+  opacity: 0.85;
+}
+
+.node-error-sub {
+  font: 400 11px/1.35 var(--mono);
+  color: var(--danger);
+  margin-top: 3px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.models-cell {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--graphite);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.err-count {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.field-compact {
+  min-width: 112px;
+  max-width: 140px;
+}
+
 .mono-cell {
   font-family: var(--mono);
   font-size: 12.5px;
@@ -1096,8 +1188,10 @@ code {
     flex-direction: column;
     align-items: stretch;
   }
-  .field-inline {
+  .field-inline,
+  .field-compact {
     min-width: 0;
+    max-width: none;
   }
 }
 
