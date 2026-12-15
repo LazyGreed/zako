@@ -11,10 +11,17 @@
   <link rel="stylesheet" href="/console.css">
 </head>
 <body>
+  <div id="session-check" class="session-check" role="status" aria-live="polite">
+    <div class="session-check-brand">zako<span>.</span></div>
+    <span class="session-check-line" aria-hidden="true"></span>
+    <p>Checking your session</p>
+    <noscript>JavaScript is required. <a href="/docs">Read the documentation.</a></noscript>
+  </div>
+
   <a class="skip-link" href="#main-content">Skip to content</a>
 
   <!-- AUTH GATE (Password + 2-step TOTP only) -->
-  <div id="auth-gate" class="auth-gate">
+  <div id="auth-gate" class="auth-gate" hidden>
     <main class="auth-card" aria-labelledby="auth-heading">
       <div class="auth-top">
         <div class="brand-mark">
@@ -140,6 +147,10 @@
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/><circle cx="5.5" cy="4" r="1.4" fill="var(--paper-alt)"/><circle cx="10.5" cy="8" r="1.4" fill="var(--paper-alt)"/><circle cx="6.5" cy="12" r="1.4" fill="var(--paper-alt)"/></svg>
             <span class="nav-text">Policy</span>
           </a>
+          <a href="#operations" class="side-link" data-view="operations">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/><circle cx="6" cy="4" r="1.7" fill="var(--paper)"/><circle cx="10" cy="8" r="1.7" fill="var(--paper)"/><circle cx="5" cy="12" r="1.7" fill="var(--paper)"/></svg>
+            <span class="nav-text">Operations</span>
+          </a>
           <a href="#security" class="side-link" data-view="security">
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l5.2 2v4.1c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V3.8L8 1.8z"/><path d="M5.8 8l1.5 1.5L10.4 6.4"/></svg>
             <span class="nav-text">Security &amp; 2FA</span>
@@ -149,6 +160,7 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-links">
+          <a class="sidebar-util-link" href="/docs">Documentation</a>
           <a class="sidebar-util-link" href="/chat">Playground ↗</a>
           <a class="sidebar-util-link" href="/account">Account ↗</a>
         </div>
@@ -743,6 +755,24 @@
         </section>
 
         <!-- 06 / SECURITY & 2FA -->
+        <section class="panel view-panel" id="panel-operations" data-view="operations" aria-labelledby="ops-heading" hidden>
+          <div class="panel-head"><div><span class="index-label">CONTROL PLANE</span><h2 id="ops-heading" class="panel-title">Operations</h2><p class="muted">Routing, maintenance, sessions and audit history.</p></div>
+            <div class="panel-actions"><button class="btn-outline btn-sm" id="ops-refresh" type="button">Refresh</button><a class="btn-outline btn-sm" href="/docs/operations">Runbook</a></div></div>
+          <p id="ops-status" class="muted" role="status">Loading controls…</p>
+          <div class="ops-section">
+            <div class="ops-section-head"><div><h3>Worker routing policies</h3><p>Holds persist across gateway restarts and worker heartbeats. Live capacity remains worker-owned.</p></div></div>
+            <div id="ops-nodes" class="ops-nodes"></div>
+          </div>
+          <div class="ops-section">
+            <div class="ops-section-head"><div><h3>Active sessions</h3><p>Revocation takes effect on the next authenticated request. API keys are managed separately.</p></div><button id="ops-export" class="btn-outline btn-sm" type="button">Export snapshot</button></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Account</th><th>Role</th><th>Expires</th><th>Action</th></tr></thead><tbody id="ops-sessions"></tbody></table></div>
+          </div>
+          <div class="ops-section">
+            <div class="ops-section-head"><div><h3>Operator audit trail</h3><p>Authenticated administration mutations, retained locally. No request bodies or credentials.</p></div><button id="ops-older" class="btn-outline btn-sm" type="button">Older events</button></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Actor</th><th>Operation</th><th>HTTP</th></tr></thead><tbody id="ops-audit"></tbody></table></div>
+          </div>
+        </section>
+
         <section class="panel view-panel" id="panel-security" data-view="security" aria-labelledby="security-heading" hidden>
           <div class="panel-head">
             <div>

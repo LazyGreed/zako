@@ -577,6 +577,25 @@ class AccessController:
             CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
         """)
 
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS operator_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                actor_id TEXT NOT NULL,
+                actor_name TEXT NOT NULL,
+                method TEXT NOT NULL,
+                route TEXT NOT NULL,
+                status INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS node_policies (
+                node_name TEXT PRIMARY KEY,
+                hold INTEGER NOT NULL DEFAULT 0,
+                weight INTEGER,
+                concurrency_cap INTEGER,
+                updated_at REAL NOT NULL
+            );
+        """)
+
         # Safe additive schema migrations for existing SQLite WAL databases.
         user_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
         for col_name, col_def in (
@@ -1093,6 +1112,80 @@ class AccessController:
             self._conn.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?",
                                (payload["sid"], payload.get("uid")))
             self._conn.commit()
+
+    def list_sessions(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            sql = """SELECT s.id, s.user_id, s.expires_at, u.username, u.role
+                     FROM sessions s JOIN users u ON u.id = s.user_id
+                     WHERE s.expires_at > ?"""
+            args: list[Any] = [int(time.time())]
+            if user_id is not None:
+                sql += " AND s.user_id = ?"
+                args.append(user_id)
+            return [dict(r) for r in self._conn.execute(sql + " ORDER BY s.expires_at DESC", args)]
+
+    def revoke_user_sessions(self, user_id: str) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            self._conn.commit()
+            return cur.rowcount
+
+    def revoke_session_by_id(self, session_id: str, user_id: str | None = None) -> bool:
+        with self._lock:
+            if user_id is None:
+                cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            else:
+                cur = self._conn.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?",
+                                         (session_id, user_id))
+            self._conn.commit()
+            return bool(cur.rowcount)
+
+    def record_operator_event(self, actor: AuthContext, method: str, route: str, status: int) -> None:
+        # Never persist request bodies, authorization headers, query strings, or credentials.
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO operator_events(timestamp,actor_id,actor_name,method,route,status) VALUES (?,?,?,?,?,?)",
+                (time.time(), actor.user_id, actor.username, method[:12], route[:512], status),
+            )
+            self._conn.execute("DELETE FROM operator_events WHERE id <= "
+                               "(SELECT COALESCE(MAX(id),0)-10000 FROM operator_events)")
+            self._conn.commit()
+
+    def list_operator_events(self, limit: int = 100, before: int | None = None) -> list[dict[str, Any]]:
+        limit = max(1, min(500, int(limit)))
+        with self._lock:
+            sql = "SELECT id,timestamp,actor_id,actor_name,method,route,status FROM operator_events"
+            if before is None:
+                rows = self._conn.execute(sql + " ORDER BY id DESC LIMIT ?", (limit,))
+            else:
+                rows = self._conn.execute(sql + " WHERE id < ? ORDER BY id DESC LIMIT ?", (before, limit))
+            return [dict(r) for r in rows]
+
+    def list_node_policies(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {r["node_name"]: {"hold": bool(r["hold"]), "weight": r["weight"],
+                                     "concurrency_cap": r["concurrency_cap"], "updated_at": r["updated_at"]}
+                    for r in self._conn.execute("SELECT * FROM node_policies")}
+
+    def set_node_policy(self, name: str, patch: dict[str, Any]) -> dict[str, Any]:
+        if not patch or set(patch) - {"hold", "weight", "concurrency_cap"}:
+            raise AccessControlError("Expected hold, weight or concurrency_cap", http_status=400,
+                                     error_code="invalid_node_policy")
+        if "hold" in patch and not isinstance(patch["hold"], bool):
+            raise AccessControlError("hold must be boolean", http_status=400, error_code="invalid_node_policy")
+        for key, maximum in (("weight", 100), ("concurrency_cap", 4096)):
+            if key in patch and patch[key] is not None and (type(patch[key]) is not int or not 1 <= patch[key] <= maximum):
+                raise AccessControlError(f"{key} must be null or an integer 1..{maximum}",
+                                         http_status=400, error_code="invalid_node_policy")
+        with self._lock:
+            old = self.list_node_policies().get(name, {"hold": False, "weight": None, "concurrency_cap": None})
+            result = {**old, **patch, "updated_at": time.time()}
+            self._conn.execute("""INSERT INTO node_policies(node_name,hold,weight,concurrency_cap,updated_at)
+                VALUES (?,?,?,?,?) ON CONFLICT(node_name) DO UPDATE SET hold=excluded.hold,
+                weight=excluded.weight, concurrency_cap=excluded.concurrency_cap, updated_at=excluded.updated_at""",
+                (name, int(result["hold"]), result["weight"], result["concurrency_cap"], result["updated_at"]))
+            self._conn.commit()
+            return result
 
     def _auth_attempt_locked(self, key: str, *, limit: int = LOGIN_RATE_LIMIT_MAX) -> None:
         now = self._clock()

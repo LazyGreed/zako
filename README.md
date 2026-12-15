@@ -64,6 +64,8 @@ Historical v0.1.1 cross-host matrix: configured 262,144-token context and 32,768
 
 - [Models & weights](docs/05-models-and-formats.md) — Supported checkpoints, packing and directory layout.
 - [Serving and deployment](docs/06-serving-and-clients.md) — Standalone, gateway, workers, accounts, storage and operations.
+- [Administrator handbook](docs/07-administrator.md) — Control plane, access, routing, audit, recovery and operating procedures.
+- [HTTP API payloads](docs/08-api-reference.md) — Authentication, administration, cluster and inference request semantics.
 - [Benchmarks](docs/04-benchmarks.md) — Recorded measurements, reproduction commands and release gates.
 - [Architecture](docs/01-architecture.md) — Request lifecycle, native kernels, cache and resource contracts.
 - [Inference under constraint](docs/09-inference-under-constraint.md) — Research notebook and methodological context.

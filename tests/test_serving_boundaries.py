@@ -18,8 +18,9 @@ def test_serving_dependency_direction():
         "telemetry": set(),
         "native": {"telemetry"},
         "service": {"conversation", "native", "telemetry"},
-        "http_adapter": {"access_control", "conversation", "http_transport", "service", "telemetry"},
-        "gateway": {"access_control", "configuration", "http_transport", "telemetry"},
+        "operator_api": {"access_control"},
+        "http_adapter": {"operator_api", "access_control", "conversation", "http_transport", "service", "telemetry"},
+        "gateway": {"operator_api", "access_control", "configuration", "http_transport", "telemetry"},
     }
     for name, dependencies in allowed.items():
         tree = ast.parse((package / f"{name}.py").read_text())

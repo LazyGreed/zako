@@ -78,6 +78,18 @@
       "description": "Standalone, gateway, workers, accounts, storage and operations."
     },
     {
+      "slug": "administrator",
+      "path": "docs/07-administrator.md",
+      "title": "Administrator handbook",
+      "description": "Control plane, access, routing, audit, recovery and operating procedures."
+    },
+    {
+      "slug": "api-reference",
+      "path": "docs/08-api-reference.md",
+      "title": "HTTP API payloads",
+      "description": "Authentication, administration, cluster and inference request semantics."
+    },
+    {
       "slug": "benchmarks",
       "path": "docs/04-benchmarks.md",
       "title": "Benchmarks",

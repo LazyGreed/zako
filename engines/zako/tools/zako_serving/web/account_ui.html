@@ -11,12 +11,19 @@
   <link rel="stylesheet" href="/console.css">
 </head>
 <body>
+  <div id="session-check" class="session-check" role="status" aria-live="polite">
+    <div class="session-check-brand">zako<span>.</span></div>
+    <span class="session-check-line" aria-hidden="true"></span>
+    <p>Checking your session</p>
+    <noscript>JavaScript is required. <a href="/docs">Read the documentation.</a></noscript>
+  </div>
+
   <a class="skip-link" href="#main-content">Skip to content</a>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <!-- LOGIN VIEW (Password + 2-step TOTP only) -->
-  <section id="view-login" class="auth-gate" aria-labelledby="login-heading">
+  <section id="view-login" class="auth-gate" hidden aria-labelledby="login-heading">
     <div class="auth-card">
       <div class="auth-top">
         <div class="brand-mark">
@@ -135,6 +142,7 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-links">
+          <a class="sidebar-util-link" href="/docs">Documentation</a>
           <a class="sidebar-util-link" href="/chat">Playground ↗</a>
           <a id="admin-link" class="sidebar-util-link" href="/admin" hidden>Admin Console ↗</a>
         </div>

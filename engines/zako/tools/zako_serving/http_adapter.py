@@ -23,6 +23,7 @@ from .access_control import (
 )
 from .conversation import IncrementalDecoder, StreamingToolCallParser, _StopStringFilter, parse_qwen4_tool_call
 from .http_transport import drain_request_body, read_json_body
+from .operator_api import handle_operator_read, handle_operator_write
 from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
 from .telemetry import build_chat_metrics, build_usage_payload, collect_system_resources
 
@@ -164,6 +165,15 @@ def make_handler(
             extra_headers: Optional[Dict[str, str]] = None,
         ) -> bool:
             self._drain_request_body()
+            actor = getattr(self, "_operator_actor", None)
+            route = self.path.split("?", 1)[0]
+            if actor is not None and access_controller is not None and self.command in ("POST", "PATCH", "DELETE") and (
+                    route.startswith("/admin/api/") or route.startswith("/model/")):
+                self._operator_actor = None
+                try:
+                    access_controller.record_operator_event(actor, self.command, route, code)
+                except Exception as exc:
+                    sys.stderr.write(f"[audit] Failed to record operator event: {type(exc).__name__}\n")
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(code)
@@ -221,7 +231,9 @@ def make_handler(
                 )
                 return None
             try:
-                return access_controller.authenticate_request(self.headers, require_admin=True)
+                auth_ctx = access_controller.authenticate_request(self.headers, require_admin=True)
+                self._operator_actor = auth_ctx
+                return auth_ctx
             except AccessControlError as exc:
                 self._send_access_error(exc)
                 return None
@@ -306,6 +318,7 @@ def make_handler(
             self.end_headers()
 
         def do_GET(self) -> None:
+            self._operator_actor = None
             try:
                 path, _, query_str = self.path.partition("?")
                 if not self._allow_worker_route(path):
@@ -327,8 +340,23 @@ def make_handler(
                     "/account/account_ui.css": ("account_ui.css", "text/css; charset=utf-8"),
                     "/account/account_ui.js": ("account_ui.js", "application/javascript; charset=utf-8"),
                     "/theme_init.js": ("theme_init.js", "application/javascript; charset=utf-8"),
+                    "/docs": ("docs/index.html", "text/html; charset=utf-8"),
+                    "/docs/": ("docs/index.html", "text/html; charset=utf-8"),
+                    "/docs/operations": ("docs/operations.html", "text/html; charset=utf-8"),
+                    "/docs/serving": ("docs/serving.html", "text/html; charset=utf-8"),
+                    "/docs/api": ("docs/api.html", "text/html; charset=utf-8"),
+                    "/docs/cli": ("docs/cli.html", "text/html; charset=utf-8"),
+                    "/docs/architecture": ("docs/architecture.html", "text/html; charset=utf-8"),
+                    "/docs/models": ("docs/models.html", "text/html; charset=utf-8"),
+                    "/docs/benchmarks": ("docs/benchmarks.html", "text/html; charset=utf-8"),
+                    "/docs/research": ("docs/research.html", "text/html; charset=utf-8"),
+                    "/docs/provenance": ("docs/provenance.html", "text/html; charset=utf-8"),
+                    "/docs/docs.css": ("docs/docs.css", "text/css; charset=utf-8"),
+                    "/docs/docs.js": ("docs/docs.js", "application/javascript; charset=utf-8"),
                     "/console.css": ("console.css", "text/css; charset=utf-8"),
                 }
+                if handle_operator_read(self, access_controller, path, query_str):
+                    return
                 if path in ui_assets:
                     name, content_type = ui_assets[path]
                     ui_path = Path(__file__).resolve().parent / "web" / name
@@ -484,6 +512,7 @@ def make_handler(
                 self._send_error(500, str(e), "server_error", "internal_error")
 
         def do_PATCH(self) -> None:
+            self._operator_actor = None
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
@@ -537,6 +566,7 @@ def make_handler(
                 self._drain_request_body()
 
         def do_DELETE(self) -> None:
+            self._operator_actor = None
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
@@ -647,6 +677,7 @@ def make_handler(
             raise ValueError("`stop` must be a string or list of strings")
 
         def do_POST(self) -> None:
+            self._operator_actor = None
             self._body_consumed = False
             request_started = time.monotonic()
             try:
@@ -687,6 +718,8 @@ def make_handler(
         def _do_post_inner(self, request_started: Optional[float] = None) -> None:
             path = self.path.split("?", 1)[0]
             if not self._allow_worker_route(path):
+                return
+            if handle_operator_write(self, access_controller, path):
                 return
             if path == "/auth/login":
                 if access_controller is None:

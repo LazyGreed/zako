@@ -144,6 +144,7 @@
     }
     const res = await fetch(url, {
       credentials: "same-origin",
+      ...(typeof AbortSignal.timeout === "function" && url === "/api/me" ? {signal: AbortSignal.timeout(15000)} : {}),
       ...opts,
       headers,
     });
@@ -169,6 +170,7 @@
   }
 
   function setView(name) {
+    $("session-check").hidden = true;
     $("view-login").hidden = name !== "login";
     $("view-force-pw").hidden = name !== "force-pw";
     $("view-portal").hidden = name !== "portal";

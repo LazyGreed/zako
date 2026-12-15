@@ -1,0 +1,161 @@
+# Administrator handbook
+
+## Control plane and deployment modes
+
+The gateway owns accounts, API keys, browser sessions, policy, aggregated usage and routing. Workers own actual model files, model process lifecycle, physical GPU and RAM allocation, context length, native slots, KV precision and runtime flags. The model catalog is a planner, not a deployment controller. Updating an entry does not start or download a model or modify worker arguments.
+
+| Surface | Purpose |
+| --- | --- |
+| /admin | Overview, infrastructure, models, accounts, API keys, policy, security, operations |
+| /account | Self-service credentials, usage, TOTP, password and client setup |
+| /chat | OpenAI-compatible inference playground |
+| /docs | Local reference and operating procedures |
+| Gateway | Default port 8990 |
+| Standalone / worker | Default port 8989 |
+
+Only expose the gateway to inference clients in a cluster. Direct workers belong on a private network. Administrative routes on cluster workers return 404 by design. The shared machine credential is not a user API key. Use TLS for browser credentials; do not trust arbitrary client-provided proxy headers.
+
+## Identity and credentials
+
+### Roles and onboarding
+
+| Role | Access |
+| --- | --- |
+| User | Own account, usage, keys, password, TOTP and allowed inference |
+| Admin | Authorized user, key, catalog, policy and operational administration |
+| Super-admin | Additional privileged operations including persistent routing controls, session revocation, audit and snapshot export |
+
+Public self-registration is disabled. Provision accounts with unique usernames, optional email, strong temporary passwords and forced first-login change. Do not expose an installation with default credentials. A forced-password session can access its own account and password change but not normal protected inference or management. Refresh during onboarding resumes the required-password state.
+
+Server role checks are authoritative. Disabling an account blocks subsequent authenticated requests; already-admitted work may finish. Do not delete/demote the last enabled super-admin. Deletion is destructive; export necessary records first. Review the exact user management endpoints in API Reference.
+
+### Sessions, password and two-factor authentication
+
+Sessions use signed HttpOnly cookies backed by a persistent registry. Logout revokes the current session; password changes and admin resets revoke old sessions. Interactive changes rotate the current cookie. Existing legacy stateless cookies are invalid. Session lifetime is separate from key expiry.
+
+Initial navigation shows a session-check state, not login, until the account lookup resolves. A 401 means sign in again. A 403 can mean wrong role or forced password change. On errors check cookie origin, expiration, browser console and running service version.
+
+To enable TOTP, generate the secret, scan its QR code and submit the current six-digit code. The accepted time step is consumed; wait for a new code before login or disable. One 30-second step on either side is accepted if not consumed. Replay protection persists across restarts. Synchronize server/authenticator clocks. Login, password and TOTP verification are rate-limited; respect Retry-After. Limits are process-local and socket-peer IP may represent multiple clients behind a proxy. No recovery-code generator is implemented; follow authorized account recovery procedures.
+
+### API keys and client setup
+
+Create one key per client/service; choose descriptive names and appropriate expiry. Plaintext is revealed once. Persist only in a secret store; the server stores hashes. Rotate by creating a replacement, switching clients, testing, then revoking the old key. API keys and browser sessions are revoked independently. The playground stores its entered API key for the tab session, not permanent localStorage. The browser clipboard may be restricted on HTTP; use fallback or select/copy manually.
+
+Use your reachable gateway origin plus /v1 as the OpenAI SDK base URL, the key as an Authorization bearer header and an exact model ID from the authorized model list. Never share machine secrets with user clients. API key metadata does not expose the raw key.
+
+## Limits and usage
+
+Global defaults plus user-specific overrides determine effective context, generated-token, request-rate and concurrency limits. Allowed models restrict access. Global concurrency, selected worker capacity and physical hardware further constrain requests. The gateway estimates input tokens for routing; actual native tokenization is authoritative. Context includes input plus generated tokens. Catalog RPM/TPM, residency and resource fields are planning metadata unless independently enforced by runtime configuration.
+
+- Use exact served model IDs; aliases depend on the registered model metadata.
+- A configured context limit is not a promise that every worker supports it.
+- HTTP 429 can reflect rate/quota or saturated concurrency. Back off and reduce concurrency.
+- Already admitted work can continue after limits are lowered or credentials revoked.
+- Streaming holds a slot until completion/release. Avoid retry storms after disconnect.
+- Usage is aggregate counters, not stored chat history. Default flush interval is 10 s; abrupt failure can lose the unflushed tail. Manual flush is available.
+- Changes to credentials, sessions and routing policies are immediate DB writes, independent of batched inference usage.
+
+## Live worker state
+
+Infrastructure displays registered URL, tier, model discovery, context, capacity, health, active/queued work, sampled system resources, throughput, TTFT and prefix-cache metrics where available. Telemetry is sampled and may be missing or stale; unified-memory systems can report N/A instead of dedicated VRAM. Runtime counters are not historical time series.
+
+A model can be installed on disk, catalogued, discovered, unloaded, loaded, pinned, held, saturated or eligible. These are different states. Health HTTP 200 alone does not guarantee that any specific model can be routed. An unloaded lazy model may be healthy and cold-start on first request.
+
+## Persistent routing controls
+
+Open Operations as a super-admin. Regular admins may read effective policy but cannot change it.
+
+| Control | Behavior |
+| --- | --- |
+| Hold routing | Exclude node from new gateway dispatch; existing requests continue |
+| Resume routing | Remove the operator hold, without overriding worker health/drain/disabled state |
+| Weight | 1–100; blank/null inherits advertised worker weight |
+| Slot cap | 1–4096; blank/null inherits worker capacity |
+| Effective slots | Minimum of configured cap and physical reported capacity |
+
+Policies are persisted by node name and applied on startup, registration and heartbeat. Offline saved policies remain visible. Reusing a node name inherits its policy. Weight is a relative preference inside the selected eligible tier, not a fixed traffic percentage. Context, model compatibility, affinity and load still determine routing. Explicit cap remains hard even in relaxed routing. Changing the cap cannot resize GPU allocations or create new physical capacity.
+
+Manual node registration is runtime state unless defined in durable gateway configuration or re-registered by its worker. Removing a dynamic worker may only be temporary. An operator hold is the durable routing maintenance lock.
+
+### Rolling maintenance procedure
+
+1. Hold the node. Confirm alternative eligible capacity for the affected model/context/tenant.
+2. Wait for active and queued work to reach zero; verify worker logs and native status. Direct worker clients are outside gateway admission.
+3. Update the approved host config, native binary or model artifact using existing deployment tooling.
+4. Restart the service on the host. Watch startup, registration and model discovery. Cold start may take tens of seconds or more.
+5. Verify actual runtime model format, context, KV mode, slots, health and representative authorized inference.
+6. Resume routing only after validation. Compare latency, throughput, memory and error rate to baseline.
+7. On failure keep hold, roll back host config/binaries, retest. Holding the last eligible node intentionally stops new inference.
+
+### Model catalog and lifecycle
+
+Record model identity, quantization, tier, maximum context/output, slots, KV mode, weights size, layers, KV heads, head dimension, drafter allocation, overhead, host capacity, residency assumptions and idle timeout. The planner estimates memory; it does not measure live CUDA allocations. GGUF file size alone is not peak memory. Compare plan with live worker fields. GPU and RAM limits, packing, draft models and allocator behavior matter.
+
+Native load/unload are worker/standalone lifecycle operations; the cluster gateway does not currently proxy remote model lifecycle administration. Hold a node and use its approved host service or standalone procedure. Do not weaken worker isolation. Busy or pinned engines may reject unload with 409. Cold-start failure can return 503. Pin/lazy/idle behavior is actual worker configuration, not the catalog. Inspect mapped weights, page cache and process state separately if memory stays resident.
+
+## Operations audit, sessions and export
+
+A super-admin can revoke individual sessions or every session for an account. Revoking your own session takes effect on subsequent authenticated calls. Revoke API keys separately where needed.
+
+The operator audit log records authenticated admin mutations with actor, time, method, route and HTTP status. Request bodies, query strings, raw credentials and cookies are excluded. Local retention is bounded to the latest 10,000 IDs. Page backward with an exclusive before-ID cursor. It is best-effort, not tamper-evident or compliance-grade, and does not record all inference, failed logins or external host changes. Preserve service journals or integrate external log collection where required.
+
+Export snapshot returns sanitized JSON metadata: accounts, keys, settings, catalog, usage, cluster and node policy. It omits raw keys, password hashes, signing secrets, TOTP secrets and cookies. It still contains sensitive user and infrastructure data. Restrict access and storage. This export is NOT a restorable database backup.
+
+## Operator API examples
+
+Admin requests use an authenticated session or admin bearer. Super-admin is required for persistent routing mutation, session inspection/revocation, audit and export.
+
+| Method | Endpoint | Body / result |
+| --- | --- | --- |
+| GET | /admin/api/operations/overview | Role, nodes, saved policies; cluster_supported |
+| POST | /admin/api/operations/node-policy | {"node":"worker-name","hold":true} |
+| POST | /admin/api/operations/node-policy | {"node":"worker-name","weight":2,"concurrency_cap":1} |
+| POST | /admin/api/operations/node-policy | {"node":"worker-name","weight":null,"concurrency_cap":null} |
+| POST | /admin/api/operations/node-policy | {"node":"worker-name","hold":false} |
+| GET | /admin/api/operations/sessions | Active session metadata |
+| POST | /admin/api/operations/sessions/revoke | {"id":"session-id-from-list"} |
+| POST | /admin/api/operations/sessions/revoke-user | {"user_id":"account-id-from-users"} |
+| GET | /admin/api/operations/audit?limit=100 | Latest events; max 500 per page |
+| GET | /admin/api/operations/audit?before=123&limit=100 | Older events |
+| GET | /admin/api/operations/export | JSON reporting snapshot |
+
+Reject unknown node policy fields, malformed types or out-of-range limits. An unknown name returns 404 unless there is an existing saved policy. Revoking an expired or missing session can return a false/zero no-op result. Session IDs are revocation handles, not bearer credentials. Do not publish them.
+
+## Backup, upgrades and recovery
+
+Keep the config directory private (0700), database, WAL/SHM and environment files at 0600, service UMask 0077. Preserve ownership. A consistent backup of live SQLite must include committed WAL changes: use SQLite's online backup mechanism or a clean service stop. Do not copy only the main database while active. Treat DB backups as credential-bearing confidential data; encrypt and restrict them. JSON export is not a backup.
+
+Before upgrading, record source commit and binary versions, take a consistent backup and preserve per-host deployment config. Test additive schema migrations in staging. Pulling a repo does not restart Python. Restart compatible services and validate asset routes, model discovery, routing and inference. A source rollback alone may not reverse schema changes; restore a compatible backup if required. Never overwrite an active gateway DB. Rotating signing material invalidates browser sessions. Rotate worker secrets across gateway and workers together.
+
+Do not mirror gateway identity state by blindly copying worker databases. Single-gateway SQLite is not a multi-gateway HA architecture. Cross-gateway quotas and sessions need explicit shared authority.
+
+## Troubleshooting matrix
+
+| Symptom | Action |
+| --- | --- |
+| Login keeps appearing | Check cookie origin, expiry, role, onboarding, browser console; refresh current assets |
+| Worker model polls 401 | Check matching nonempty machine credential, header and running version; never disable checks |
+| 403 password_change_required | Finish onboarding, use rotated cookie |
+| 403 super_admin_required | Use authorized super-admin |
+| TOTP rejected | Next unused step, synchronized clock, correct secret/account; obey rate limit |
+| Worker admin route 404 | Expected; access gateway |
+| Model missing/404 | Check exact ID, aliases, allowlist, registration and discovery |
+| Engine busy/pinned 409 | Hold and drain; inspect lifecycle |
+| 429 | Distinguish quota, RPM, tenant/global/worker concurrency; wait |
+| 503 | No eligible capacity, startup, hold or config; inspect gateway and worker health |
+| 502 / timeout | Inspect journals/network and engine; outcome can be uncertain |
+| Healthy but inference fails | Check model, context, slots, hold, tier and native state |
+| Catalog/runtime drift | Update planner or deliberately change deployment |
+| Stale UI after pull | Restart running service, verify assets |
+| GPU N/A | Check driver, permissions, unified-memory behavior and sampling |
+| OOM | Reduce context/slots or model/draft residency, test actual workload |
+| Usage missing after crash | Confirm DB and flush cadence; unflushed tail may be lost |
+| Removed worker returns | Dynamic registration; hold or change host deployment |
+| Clipboard/CORS | Same origin, HTTPS/private network, manual clipboard fallback |
+| Docs 404 | Check deployed commit and generated assets; use gateway not worker |
+| Backup/export confusion | DB backup contains credentials; JSON is sanitized metadata only |
+
+## Explicit boundaries
+
+The console does not provide arbitrary host shell execution, remote filesystem browsing, package deployment, a secret manager, OIDC/SSO, billing, durable time-series monitoring, automated provisioning or multi-gateway HA. Use approved host tooling for these. No general claim of exhaustive security, reliability or hardware certification is implied.
+

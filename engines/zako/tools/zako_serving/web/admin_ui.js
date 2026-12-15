@@ -40,6 +40,7 @@
     users: "Users",
     policy: "Policy",
     security: "Security",
+    operations: "Operations",
   };
 
   const VIEW_ALIASES = {
@@ -60,6 +61,8 @@
     "panel-settings": "policy",
     security: "security",
     "panel-security": "security",
+    operations: "operations",
+    "panel-operations": "operations",
   };
 
   function resolveViewFromHash(rawHash) {
@@ -86,6 +89,8 @@
       if (active) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     });
+
+    if (view === "operations" && state.authenticated) refreshOperations();
 
     const titleEl = document.getElementById("active-view-title");
     if (titleEl) {
@@ -351,6 +356,7 @@
       resp = await fetch(path, {
         method,
         credentials: "same-origin",
+        ...(typeof AbortSignal.timeout === "function" && method === "GET" && ["/api/me","/admin/api/summary"].includes(path) ? {signal: AbortSignal.timeout(15000)} : {}),
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
@@ -390,6 +396,7 @@
 
   // --- Auth Gate / Session ---
   function showAuthGate(errorMsg) {
+    document.getElementById("session-check").hidden = true;
     stopAutoRefresh();
     const gate = document.getElementById("auth-gate");
     const dash = document.getElementById("dashboard");
@@ -414,6 +421,7 @@
   }
 
   function showDashboard() {
+    document.getElementById("session-check").hidden = true;
     document.getElementById("auth-gate").hidden = true;
     document.getElementById("dashboard").hidden = false;
     setActiveView(resolveViewFromHash(window.location.hash), { updateHash: false });
@@ -429,6 +437,7 @@
     state.authMode = "key";
     state.currentUser = null;
     state.summary = null;
+    for (const id of ["ops-nodes","ops-sessions","ops-audit"]) document.getElementById(id)?.replaceChildren();
     state.cluster = null;
     state.models = [];
     state.sysRes = null;
@@ -504,6 +513,15 @@
 
   async function verifySessionAndEnter(silent) {
     try {
+      // Handle a restored first-login session without briefly showing the sign-in form.
+      const me = await apiRequest("GET", "/api/me", undefined, "");
+      if (me.user?.must_change_password && ["admin", "super_admin"].includes(me.user.role)) {
+        document.getElementById("session-check").hidden = true;
+        document.getElementById("auth-gate").hidden = true;
+        document.getElementById("dashboard").hidden = true;
+        document.getElementById("admin-force-pw").hidden = false;
+        return true;
+      }
       const data = await apiRequest("GET", "/admin/api/summary", undefined, "");
       state.adminKey = "";
       state.authenticated = true;
@@ -531,6 +549,9 @@
           errEl.hidden = false;
         }
       }
+      if (silent && err.status !== 401) showAuthGate(err.status === 403
+        ? "This account cannot administer the gateway."
+        : "Session check failed. " + (err.message || "Try refreshing."));
       return false;
     }
   }
@@ -1475,7 +1496,7 @@
         : null;
 
       const statusCell = el("td", null, [
-        el("div", { className: "row-actions" }, [statusPill, drainingBadge]),
+        el("div", { className: "row-actions" }, [statusPill, drainingBadge, node.operator_hold ? el("span",{className:"badge badge-expired",textContent:"Operator hold"}) : null]),
         !healthy && lastErr
           ? el("div", { className: "node-error-sub", title: lastErr, textContent: lastErr })
           : null,
@@ -2529,7 +2550,120 @@
   }
 
   // --- Boot & Event Wiring ---
+  let opsCursor = null;
+  let opsLoading = false;
+  function opsMessage(msg) { document.getElementById("ops-status").textContent = msg; }
+  function opsEmpty(target, cols, text) {
+    target.replaceChildren(el("tr", null, el("td", {colspan: String(cols), className:"empty-cell", textContent:text})));
+  }
+  async function opsMutation(path, body, button, message) {
+    button.disabled = true;
+    opsMessage(message);
+    try {
+      await apiRequest("POST", "/admin/api/operations/" + path, body);
+      showToast("Operation completed.", "ok");
+      await refreshOperations();
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+    } catch (err) {
+      opsMessage(err.message);
+      showToast(err.message, "error");
+    } finally { button.disabled = false; }
+  }
+  function renderOperationNodes(data) {
+    const root = document.getElementById("ops-nodes");
+    root.replaceChildren();
+    if (!data.cluster_supported) {
+      root.append(el("p", {className:"muted",textContent:"Standalone server: cluster routing controls are not available."}));
+      return;
+    }
+    const live = new Map((data.nodes || []).map(node => [node.name, node]));
+    const names = [...new Set([...live.keys(), ...Object.keys(data.node_policies || {})])].sort();
+    if (!names.length) { root.append(el("p",{className:"muted",textContent:"No workers registered."})); return; }
+    const privileged = data.role === "super_admin";
+    for (const name of names) {
+      const n = live.get(name), policy = data.node_policies?.[name] || {};
+      const hold = Boolean(n?.operator_hold || policy.hold);
+      const weight = el("input", {type:"number",min:"1",max:"100",placeholder:"Worker default",value:policy.weight ?? "", "aria-label":"Routing weight for " + name});
+      const cap = el("input", {type:"number",min:"1",max:"4096",placeholder:"Worker default",value:policy.concurrency_cap ?? "", "aria-label":"Concurrency cap for " + name});
+      weight.disabled = cap.disabled = !privileged;
+      const save = el("button",{type:"button",className:"btn-primary btn-sm",textContent:"Apply routing policy"});
+      const toggle = el("button",{type:"button",className:"btn-outline btn-sm",textContent:hold?"Resume routing":"Hold routing"});
+      save.disabled=toggle.disabled=!privileged;
+      toggle.addEventListener("click",()=>opsMutation("node-policy",{node:name,hold:!hold},toggle,"Updating routing hold…"));
+      save.addEventListener("click",()=>{
+        const w = weight.value === "" ? null : Number(weight.value);
+        const c = cap.value === "" ? null : Number(cap.value);
+        if ((w!==null && (!Number.isInteger(w)||w<1||w>100)) || (c!==null && (!Number.isInteger(c)||c<1||c>4096))) return opsMessage("Weight must be 1–100; cap must be 1–4096.");
+        opsMutation("node-policy",{node:name,weight:w,concurrency_cap:c},save,"Saving policy…");
+      });
+      const status = !n ? "Offline / saved policy" : hold ? "Held" : n.draining ? "Worker draining" : n.healthy ? "Ready" : "Unhealthy";
+      root.append(el("article",{className:"ops-node"},[
+        el("div",{className:"ops-node-head"},[el("div",null,[el("h4",{textContent:name}),el("p",{className:"muted",textContent:n?.url||"Waiting for worker registration"})]),el("span",{className:"badge",textContent:status})]),
+        el("div",{className:"ops-node-stats"},[el("span",{textContent:(n?.active_requests??"—")+" active"}),el("span",{textContent:(n?.queue_depth??"—")+" queued"}),el("span",{textContent:(n?.effective_concurrency??"—")+" effective slots"}),el("span",{textContent:"weight "+(n?.effective_weight??policy.weight??"—")})]),
+        el("div",{className:"ops-controls"},[el("label",null,["Weight",weight]),el("label",null,["Gateway slot cap",cap]),save,toggle])
+      ]));
+    }
+  }
+  function renderOpsSessions(rows) {
+    const root=document.getElementById("ops-sessions");
+    if (!rows.length) { opsEmpty(root,4,"No active sessions.");return; }
+    root.replaceChildren();
+    for (const session of rows) {
+      const one=el("button",{type:"button",className:"btn-outline btn-xs",textContent:"Revoke"});
+      const all=el("button",{type:"button",className:"btn-danger-ghost btn-xs",textContent:"Revoke account sessions"});
+      one.addEventListener("click",()=>{if(window.confirm("Revoke this session?"))opsMutation("sessions/revoke",{id:session.id},one,"Revoking session…");});
+      all.addEventListener("click",()=>{if(window.confirm("Sign out every session for "+session.username+"?"))opsMutation("sessions/revoke-user",{user_id:session.user_id},all,"Revoking account sessions…");});
+      root.append(el("tr",null,[el("td",{textContent:session.username}),el("td",{textContent:session.role}),el("td",{textContent:new Date(session.expires_at*1000).toLocaleString()}),el("td",null,el("div",{className:"row-actions"},[one,all]))]));
+    }
+  }
+  async function loadOpsAudit(older=false) {
+    const root=document.getElementById("ops-audit"), next=document.getElementById("ops-older");
+    const data=await apiRequest("GET","/admin/api/operations/audit?limit=100"+(older&&opsCursor?"&before="+opsCursor:""));
+    const rows=data.events||[];
+    if (!older) root.replaceChildren();
+    if (!rows.length&&!older) {opsEmpty(root,4,"No operator events recorded yet.");}
+    for (const event of rows) root.append(el("tr",null,[el("td",{textContent:new Date(event.timestamp*1000).toLocaleString()}),el("td",{textContent:event.actor_name}),el("td",{className:"mono",textContent:event.method+" "+event.route}),el("td",{textContent:String(event.status)})]));
+    opsCursor=data.next_before; next.disabled=!opsCursor||rows.length<100;
+  }
+  async function refreshOperations() {
+    if (opsLoading) return;
+    opsLoading=true;
+    opsMessage("Refreshing…");
+    try {
+      const data=await apiRequest("GET","/admin/api/operations/overview");
+      renderOperationNodes(data);
+      const privileged=data.role==="super_admin";
+      document.getElementById("ops-export").disabled=!privileged;
+      document.getElementById("ops-older").disabled=!privileged;
+      if (privileged) {
+        const sessions=await apiRequest("GET","/admin/api/operations/sessions");
+        renderOpsSessions(sessions.sessions||[]);
+        await loadOpsAudit();
+      } else {
+        opsEmpty(document.getElementById("ops-sessions"),4,"Super-admin access required.");
+        opsEmpty(document.getElementById("ops-audit"),4,"Super-admin access required.");
+      }
+      opsMessage("Last refreshed "+new Date().toLocaleTimeString()+".");
+    } catch(err) { opsMessage(err.message); }
+    finally {opsLoading=false;}
+  }
+  function initOperations() {
+    document.getElementById("ops-refresh").addEventListener("click",refreshOperations);
+    document.getElementById("ops-older").addEventListener("click",()=>loadOpsAudit(true).catch(e=>opsMessage(e.message)));
+    document.getElementById("ops-export").addEventListener("click",async()=>{
+      try {
+        const data=await apiRequest("GET","/admin/api/operations/export");
+        const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+        const link=el("a",{href:url,download:"zako-operations-"+new Date().toISOString().slice(0,10)+".json"});
+        document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+        showToast("Snapshot exported. Keep account and usage data private.","ok");
+      } catch(err) {opsMessage(err.message);}
+    });
+  }
+
   function init() {
+    initOperations();
     const endpoint = document.getElementById("gateway-base-url");
     if (endpoint) endpoint.textContent = window.location.origin + "/v1";
     const copyEndpoint = document.getElementById("copy-gateway-url");
@@ -2880,7 +3014,7 @@
     // Session-only authentication (username/password + TOTP)
     writeStorage("sessionStorage", SESSION_KEY, null);
     verifySessionAndEnter(true).then((ok) => {
-      if (!ok) showAuthGate("");
+      if (!ok && !document.getElementById("session-check").hidden) showAuthGate("");
     });
   }
 

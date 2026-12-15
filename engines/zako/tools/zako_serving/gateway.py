@@ -35,6 +35,7 @@ from .access_control import (
     calculate_model_resources,
 )
 from .http_transport import drain_request_body, read_json_body
+from .operator_api import handle_operator_read, handle_operator_write
 from .telemetry import collect_system_resources
 
 __all__ = [
@@ -89,6 +90,10 @@ class BackendNode:
     ram_available_mib: float = 0.0
     queue_depth: int = 0
     draining: bool = False
+    operator_hold: bool = False
+    operator_weight: Optional[int] = None
+    operator_concurrency_cap: Optional[int] = None
+
     last_heartbeat_at: Optional[float] = None
     heartbeat_ttl_s: float = 20.0
     system_resources: Optional[Dict[str, Any]] = None
@@ -146,6 +151,14 @@ class BackendNode:
 
         self.enabled = bool(self.enabled)
 
+    @property
+    def effective_weight(self) -> int:
+        return self.operator_weight if self.operator_weight is not None else self.weight
+
+    @property
+    def effective_concurrency(self) -> int:
+        return min(self.max_concurrent, self.operator_concurrency_cap) if self.operator_concurrency_cap is not None else self.max_concurrent
+
     def supports_model(self, model: str) -> bool:
         """Return True if this node can serve the requested model ID."""
         if not model or not str(model).strip():
@@ -184,9 +197,14 @@ class BackendNode:
             "ram_available_mib": round(float(self.ram_available_mib), 2),
             "queue_depth": self.queue_depth,
             "draining": self.draining,
+            "operator_hold": self.operator_hold,
+            "operator_weight": self.operator_weight,
+            "operator_concurrency_cap": self.operator_concurrency_cap,
+            "effective_weight": self.effective_weight,
+            "effective_concurrency": self.effective_concurrency,
             "last_heartbeat_at": self.last_heartbeat_at,
             "system_resources": dict(self.system_resources) if isinstance(self.system_resources, dict) else None,
-            "utilization": round(self.active_requests / max(1, self.max_concurrent), 4),
+            "utilization": round(self.active_requests / max(1, self.effective_concurrency), 4),
             "avg_tps": (
                 round(self.total_completion_tokens / self.total_decode_s, 2)
                 if self.total_decode_s > 0
@@ -503,6 +521,7 @@ class ClusterRouter:
     ) -> None:
         self._lock = threading.RLock()
         self._nodes: Dict[str, BackendNode] = {}
+        self._node_policies: Dict[str, Dict[str, Any]] = {}
         self.fast_ctx_threshold = max(1, int(fast_ctx_threshold))
         self.health_interval_s = max(0.5, float(health_interval_s))
         self.probe_timeout_s = max(0.2, float(probe_timeout_s))
@@ -520,12 +539,36 @@ class ClusterRouter:
     # Node CRUD & Status
     # ------------------------------------------------------------------
 
+    def _apply_node_policy(self, node: BackendNode) -> None:
+        policy = self._node_policies.get(node.name, {})
+        node.operator_hold = bool(policy.get("hold", False))
+        node.operator_weight = policy.get("weight")
+        node.operator_concurrency_cap = policy.get("concurrency_cap")
+
+    def load_node_policies(self, policies: Dict[str, Dict[str, Any]]) -> None:
+        with self._lock:
+            self._node_policies = dict(policies)
+            for node in self._nodes.values():
+                self._apply_node_policy(node)
+
+    def set_node_policy(self, name: str, policy: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            previous = self._node_policies.get(name)
+            if previous is None or policy.get("updated_at", 0) >= previous.get("updated_at", 0):
+                self._node_policies[name] = dict(policy)
+            node = self._nodes.get(name)
+            if node is None:
+                return None
+            self._apply_node_policy(node)
+            return node.to_dict()
+
     def add_node(self, node: BackendNode) -> Dict[str, Any]:
         if not isinstance(node, BackendNode):
             raise TypeError("node must be a BackendNode instance")
         with self._lock:
             if node.name in self._nodes:
                 raise ValueError(f"Node '{node.name}' already exists")
+            self._apply_node_policy(node)
             self._nodes[node.name] = node
             return node.to_dict()
 
@@ -554,6 +597,7 @@ class ClusterRouter:
                     node.discovered_models = list(existing.discovered_models)
                 if node.system_resources is None and isinstance(existing.system_resources, dict):
                     node.system_resources = dict(existing.system_resources)
+            self._apply_node_policy(node)
             self._nodes[node.name] = node
             return node.to_dict()
 
@@ -663,6 +707,8 @@ class ClusterRouter:
                 "strict_node_concurrency": self.strict_node_concurrency,
                 "total_nodes": len(nodes_list),
                 "healthy_nodes": healthy_count,
+                "eligible_nodes": sum(1 for n in nodes_list if n.enabled and n.healthy and not n.draining and not n.operator_hold),
+                "held_nodes": sum(1 for n in nodes_list if n.operator_hold),
                 "active_requests": active_total,
                 "total_requests": total_reqs,
                 "total_errors": total_errs,
@@ -679,7 +725,7 @@ class ClusterRouter:
         # Uniform in (0, 1] scaled by effective weight / (1 + eff_load)
         unit = (int.from_bytes(digest[:8], "big") + 1) / float((1 << 64) + 1)
         eff_load = max(0, node.active_requests) + max(0, node.queue_depth)
-        return unit * (float(node.weight) / float(1 + eff_load))
+        return unit * (float(node.effective_weight) / float(1 + eff_load))
 
     def select_node(
         self,
@@ -703,6 +749,7 @@ class ClusterRouter:
                 if n.enabled
                 and n.healthy
                 and not n.draining
+                and not n.operator_hold
                 and n.name not in excluded
                 and n.supports_model(model)
             ]
@@ -714,14 +761,17 @@ class ClusterRouter:
                 raise LookupError("No healthy backend supports requested context length")
 
             non_saturated = [
-                n for n in ctx_capable if n.active_requests < n.max_concurrent
+                n for n in ctx_capable if n.active_requests < n.effective_concurrency
             ]
             if not non_saturated:
                 if self.strict_node_concurrency:
                     raise ClusterSaturatedError(
                         "All eligible backend nodes are at max_concurrent capacity"
                     )
-                pool = ctx_capable
+                pool = [n for n in ctx_capable if n.operator_concurrency_cap is None
+                        or n.active_requests < n.operator_concurrency_cap]
+                if not pool:
+                    raise ClusterSaturatedError("All eligible nodes reached operator concurrency caps")
                 saturated_fallback = True
             else:
                 pool = non_saturated
@@ -754,7 +804,7 @@ class ClusterRouter:
                 chosen = min(
                     tier_candidates,
                     key=lambda n: (
-                        float(1 + max(0, n.active_requests) + max(0, n.queue_depth)) / float(n.weight),
+                        float(1 + max(0, n.active_requests) + max(0, n.queue_depth)) / float(n.effective_weight),
                         max(0, n.active_requests) + max(0, n.queue_depth),
                         n.last_rtt_ms if n.last_rtt_ms is not None else 0.0,
                         n.name,
@@ -1021,6 +1071,8 @@ def make_gateway_handler(
 ) -> type[BaseHTTPRequestHandler]:
     """Construct a BaseHTTPRequestHandler bound to `router` and `access_controller`."""
 
+    if access_controller is not None:
+        router.load_node_policies(access_controller.list_node_policies())
     effective_worker_secret = str(worker_secret or router.worker_secret or "")
     web_dir = Path(__file__).resolve().parent / "web"
     ui_assets: Dict[str, Tuple[str, str]] = {
@@ -1042,6 +1094,19 @@ def make_gateway_handler(
         "/account/account_ui.css": ("account_ui.css", "text/css; charset=utf-8"),
         "/account/account_ui.js": ("account_ui.js", "application/javascript; charset=utf-8"),
         "/theme_init.js": ("theme_init.js", "application/javascript; charset=utf-8"),
+        "/docs": ("docs/index.html", "text/html; charset=utf-8"),
+        "/docs/": ("docs/index.html", "text/html; charset=utf-8"),
+        "/docs/operations": ("docs/operations.html", "text/html; charset=utf-8"),
+        "/docs/serving": ("docs/serving.html", "text/html; charset=utf-8"),
+        "/docs/api": ("docs/api.html", "text/html; charset=utf-8"),
+        "/docs/cli": ("docs/cli.html", "text/html; charset=utf-8"),
+        "/docs/architecture": ("docs/architecture.html", "text/html; charset=utf-8"),
+        "/docs/models": ("docs/models.html", "text/html; charset=utf-8"),
+        "/docs/benchmarks": ("docs/benchmarks.html", "text/html; charset=utf-8"),
+        "/docs/research": ("docs/research.html", "text/html; charset=utf-8"),
+        "/docs/provenance": ("docs/provenance.html", "text/html; charset=utf-8"),
+        "/docs/docs.css": ("docs/docs.css", "text/css; charset=utf-8"),
+        "/docs/docs.js": ("docs/docs.js", "application/javascript; charset=utf-8"),
         "/console.css": ("console.css", "text/css; charset=utf-8"),
     }
 
@@ -1071,6 +1136,15 @@ def make_gateway_handler(
             extra_headers: Optional[Dict[str, str]] = None,
         ) -> bool:
             self._drain_request_body()
+            actor = getattr(self, "_operator_actor", None)
+            route = self.path.split("?", 1)[0]
+            if actor is not None and access_controller is not None and self.command in ("POST", "PATCH", "DELETE") and (
+                    route.startswith("/admin/api/") or route.startswith("/model/")):
+                self._operator_actor = None
+                try:
+                    access_controller.record_operator_event(actor, self.command, route, code)
+                except Exception as exc:
+                    sys.stderr.write(f"[audit] Failed to record operator event: {type(exc).__name__}\n")
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(code)
@@ -1157,6 +1231,7 @@ def make_gateway_handler(
                         "admin_required",
                     )
                     return None
+                self._operator_actor = auth_ctx
                 return auth_ctx
             except AccessControlError as exc:
                 self._send_access_error(exc)
@@ -1258,8 +1333,11 @@ def make_gateway_handler(
             self.end_headers()
 
         def do_GET(self) -> None:
+            self._operator_actor = None
             try:
                 path, _, query_str = self.path.partition("?")
+                if handle_operator_read(self, access_controller, path, query_str, router):
+                    return
                 if path in ui_assets:
                     name, content_type = ui_assets[path]
                     ui_path = web_dir / name
@@ -1467,6 +1545,7 @@ def make_gateway_handler(
             self._send_json(200, {"object": "list", "data": list(merged.values())})
 
         def do_PATCH(self) -> None:
+            self._operator_actor = None
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
@@ -1522,6 +1601,7 @@ def make_gateway_handler(
                 self._drain_request_body()
 
         def do_DELETE(self) -> None:
+            self._operator_actor = None
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
@@ -1630,9 +1710,12 @@ def make_gateway_handler(
                 self._drain_request_body()
 
         def do_POST(self) -> None:
+            self._operator_actor = None
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
+                if handle_operator_write(self, access_controller, path):
+                    return
                 if path == "/auth/login":
                     if access_controller is None:
                         self._send_error(
@@ -1963,6 +2046,24 @@ renew_session=auth_ctx.auth_method == "session",
                         expires_at=expires_at,
                     )
                     self._send_json(201, created_key)
+                    return
+
+                if path == "/admin/api/operations/node-policy":
+                    if self._require_super_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    name = body.get("node")
+                    if not isinstance(name, str) or not name or len(name) > 128:
+                        raise AccessControlError("Valid node name required", http_status=400,
+                                                 error_code="invalid_node_policy")
+                    assert access_controller is not None
+                    if router.get_node(name) is None and name not in access_controller.list_node_policies():
+                        raise AccessControlError("Unknown node", http_status=404, error_code="node_not_found")
+                    policy = access_controller.set_node_policy(name, {k:v for k,v in body.items() if k != "node"})
+                    node = router.set_node_policy(name, policy)
+                    self._send_json(200, {"node": node, "policy": policy})
                     return
 
                 if path == "/admin/api/cluster/nodes":

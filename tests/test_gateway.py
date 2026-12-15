@@ -1424,3 +1424,77 @@ def test_gateway_system_resources_and_worker_telemetry(tmp_path: Path) -> None:
         worker_srv.shutdown()
         worker_srv.server_close()
         ctrl.close()
+
+def test_operator_controls_persist_and_enforce_rbac(tmp_path):
+    from zako_serving.access_control import UnauthorizedError
+    db = tmp_path / "operator.db"
+    ac = AccessController(db, bootstrap_admin_key="fixture-admin-key")
+    node = BackendNode("node-a", "http://127.0.0.1:1", max_concurrent=4, models=["model-a"])
+    router = ClusterRouter([node], strict_node_concurrency=False)
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    port = gateway.server_address[1]
+    thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    thread.start()
+    admin = {"Authorization": "Bearer fixture-admin-key"}
+    def req(method, path, body=None, headers=admin):
+        st, _, raw = _http_req(port, method, path, body=body, headers=headers)
+        return st, json.loads(raw)
+    try:
+        assert req("GET","/admin/api/operations/overview",headers={})[0] == 401
+        regular = ac.create_user("operator", role="admin", password="fixture-operator-password", must_change_password=False)
+        regular_key = ac.create_key(regular["id"], "fixture")["raw_key"]
+        regular_headers = {"Authorization": "Bearer " + regular_key}
+        assert req("GET","/admin/api/operations/overview",headers=regular_headers)[0] == 200
+        assert req("GET","/admin/api/operations/sessions",headers=regular_headers)[0] == 403
+        assert req("POST","/admin/api/operations/node-policy",{"node":"node-a","hold":True},regular_headers)[0] == 403
+        assert req("POST","/admin/api/operations/node-policy",{"node":"node-a","weight":101})[0] == 400
+        assert req("POST","/admin/api/operations/node-policy",{"node":"node-a","hold":True,"weight":3,"concurrency_cap":1})[0] == 200
+        router.heartbeat_node("node-a",draining=False)
+        assert router.get_node("node-a").operator_hold
+        with pytest.raises(LookupError):
+            router.select_node(model="model-a")
+        router.register_node(BackendNode("node-a","http://127.0.0.1:1",max_concurrent=4,models=["model-a"]))
+        assert router.get_node("node-a").operator_hold
+        assert req("POST","/admin/api/operations/node-policy",{"node":"node-a","hold":False})[0] == 200
+        assert router.get_node("node-a").effective_weight == 3
+        assert router.get_node("node-a").effective_concurrency == 1
+        router.acquire_node("node-a")
+        with pytest.raises(ClusterSaturatedError):
+            router.select_node(model="model-a")
+        router.release_node("node-a")
+        session = ac.login("operator","fixture-operator-password")["session_token"]
+        st, sessions = req("GET","/admin/api/operations/sessions")
+        assert st == 200
+        sid = next(row["id"] for row in sessions["sessions"] if row["user_id"] == regular["id"])
+        assert req("POST","/admin/api/operations/sessions/revoke",{"id":sid}) == (200, {"revoked":True})
+        with pytest.raises(UnauthorizedError):
+            ac.authenticate_session(session)
+        st, snapshot = req("GET","/admin/api/operations/export")
+        assert st == 200 and "users" in snapshot and "node_policies" in snapshot
+        serialized = json.dumps(snapshot)
+        assert "fixture-admin-key" not in serialized and "fixture-operator-password" not in serialized
+        st, audit = req("GET","/admin/api/operations/audit?limit=3")
+        assert st == 200 and len(audit["events"]) == 3
+        assert all("timestamp" in row and "route" in row for row in audit["events"])
+        st, older = req("GET","/admin/api/operations/audit?before="+str(audit["next_before"]))
+        assert st == 200
+        assert all(row["id"] < audit["next_before"] for row in older["events"])
+        for path in ("/docs","/docs/operations","/docs/api","/docs/cli","/docs/architecture","/docs/models","/docs/benchmarks","/docs/research","/docs/provenance","/docs/serving","/docs/docs.css","/docs/docs.js"):
+            status, headers, raw = _http_req(port,"GET",path)
+            assert status == 200 and raw, path
+        assert _http_req(port,"GET","/docs/../access_control.py")[0] == 404
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        thread.join(timeout=2)
+        ac.close()
+    reopened=AccessController(db)
+    try:
+        restored=ClusterRouter([BackendNode("node-a","http://127.0.0.1:1",max_concurrent=4)])
+        restored.load_node_policies(reopened.list_node_policies())
+        assert restored.get_node("node-a").effective_weight == 3
+        assert restored.get_node("node-a").effective_concurrency == 1
+        assert not restored.get_node("node-a").operator_hold
+        assert reopened.list_operator_events()
+    finally:
+        reopened.close()

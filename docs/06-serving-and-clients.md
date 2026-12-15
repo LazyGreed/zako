@@ -1,5 +1,7 @@
 # Serving and deployment
 
+Read the [administrator handbook](07-administrator.md) for current operator controls, sessions, security, recovery and persistent maintenance holds. The built-in documentation is served at /docs on the gateway and standalone service.
+
 ## Choose a topology
 
 | Mode | Entry point | Default port |
@@ -52,6 +54,8 @@ The `zako_metrics` extension reports a `phase` of `prefill` (prompt size and lim
 For remote access, put the existing API and chat behind your authenticated reverse proxy or private tunnel. The browser client does not introduce authentication or change the server's bind address.
 
 ## Endpoints
+
+The engine and context-inspection control routes are standalone/local interfaces. Cluster workers expose only their explicit worker allowlist, and the gateway does not proxy these lifecycle actions. Use the administrator handbook's held-node procedure for maintenance.
 
 | Method & Path | Behavior |
 | :--- | :--- |
@@ -255,7 +259,7 @@ TRACK=dgx-dual ./scripts/launch.sh
 ## 1. Account Model & RBAC (Centralized in `zako-gateway`)
 
 - **Database**: SQLite in WAL mode (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA temp_store = MEMORY`). No external database (no PostgreSQL).
-- **Roles**: `admin` and `user` (`users.role`). Public self-registration is disabled; admins provision accounts.
+- **Roles**: super_admin, admin and user (`users.role`). Public self-registration is disabled; admins provision accounts.
 - **User Provisioning & Forced First-Login Password Change**:
   - Admins create users via `/admin` (`POST /admin/api/users`) with `username` and `email`.
   - Default initial password is **`zako666`** (stored as per-user salted `hashlib.scrypt` hash; never plaintext), with `must_change_password = 1`.
@@ -271,7 +275,7 @@ TRACK=dgx-dual ./scripts/launch.sh
   - **Per-user** (`users`), **per-API-key** (`api_keys`), and **per-user-per-model** (`usage_by_model`).
   - Persists `total_requests`, `total_prompt_tokens`, `total_completion_tokens`, `total_errors`, `total_latency_ms`, `avg_latency_ms`, `max_latency_ms`, and `last_seen_at` / `last_used_at`.
 - **Batched Flush Policy**:
-  - Both `zako-gateway` and standalone `serve_zako.py` default to a background daemon flusher every **60 seconds (1 minute)** (`flush_interval_s=60.0`, `--usage-flush-interval 10.0`, env `ZAKO_USAGE_FLUSH_INTERVAL`), committing all pending user, key, and model deltas in a **single SQLite WAL transaction** (no-op / `0 B` written when idle).
+  - Both `zako-gateway` and standalone `serve_zako.py` default to a background daemon flusher every **10 seconds** (`flush_interval_s=10.0`, `--usage-flush-interval 10.0`, env `ZAKO_USAGE_FLUSH_INTERVAL`), committing all pending user, key, and model deltas in a **single SQLite WAL transaction** (no-op / `0 B` written when idle).
   - **Graceful shutdown flushing is enabled by default** (`flush_on_close=True`, `--flush-usage-on-shutdown`, opt-out via `--no-flush-usage-on-shutdown` or `ZAKO_FLUSH_USAGE_ON_SHUTDOWN=0`), and `AccessController.close()` flushes pending RAM deltas before closing SQLite.
   - **Rationale**: Absolute zero writes is not pursued for usage counters; the endurance cost of a 1-minute batched WAL flush is trivial compared with losing usage records after a crash.
 
@@ -279,7 +283,7 @@ TRACK=dgx-dual ./scripts/launch.sh
 
 - **Inference Workers (`serve_zako.py`, `zako-core`, `zako-gemma4`)**:
   - **Cluster worker mode (`--gateway-url`)**: `zako-gateway` owns usage accounting, so stateless `serve_zako.py` workers accumulate zero usage deltas and the periodic flusher is a **`0 B` no-op** during inference.
-  - **Standalone mode (`serve_zako.py` without `--gateway-url`)**: Defaults to `flush_interval_s=60.0` + `flush_on_close=True` (1-minute batched SQLite WAL flush + shutdown flush).
+  - **Standalone mode (`serve_zako.py` without `--gateway-url`)**: Defaults to 10-second batched SQLite WAL usage flush + shutdown flush.
   - `CUDA_CACHE_DISABLE=1` (or tmpfs via `CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache`), `PYTHONDONTWRITEBYTECODE=1`, `TMPDIR=/dev/shm`, `ZAKO_NO_NVME_WRITES=1`.
   - Model weights use read-only NVMe reads; autotuning persistence (`autotune.hpp`) is restricted to initialization and guarded against runtime disk writes.
 - **KV Cache & Prefix Cache (VRAM + RAM Only)**:
@@ -312,7 +316,7 @@ TRACK=dgx-dual ./scripts/launch.sh
 ## 6. Distributed Cluster Architecture, Rolling Upgrades & Failover
 
 - **Control Plane vs. Stateless Workers**:
-  - **`zako-gateway`** is the centralized control plane owning RBAC, API key verification, quota/RPM enforcement, and 60-second (1-minute) batched SQLite WAL usage accounting (`AccessController`, single writer, `flush_interval_s=60.0`, `flush_on_close=True`).
+  - **`zako-gateway`** is the centralized control plane owning RBAC, API key verification, quota/RPM enforcement, and 10-second batched SQLite WAL usage accounting (`AccessController`, single writer, `flush_interval_s=10.0`, `flush_on_close=True`).
   - **Inference workers (`serve_zako.py`, `zako-core`, `zako-gemma4`)** are stateless and independently restartable with zero NVMe writes during inference: under `--gateway-url`, `zako-gateway` owns usage accounting so the worker accumulates zero usage deltas and its periodic flusher is a `0 B` no-op (standalone `serve_zako.py` defaults to `flush_interval_s=60.0` + `flush_on_close=True`), retaining only ephemeral KV/prefix caches in VRAM + pinned host RAM.
 - **Dynamic Worker Lifecycle & Zero-Downtime Rolling Upgrades**:
   - **Registration (`POST /internal/cluster/register`)**: Workers self-register their endpoint, tier, `max_ctx`, `max_concurrent`, and served models on startup.
