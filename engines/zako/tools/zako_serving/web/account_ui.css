@@ -319,6 +319,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
   background: var(--paper);
 }
 .side-link.is-active,
+.side-link[aria-current="page"],
 .side-link[aria-current="location"] {
   color: var(--ink);
   background: var(--paper);
@@ -326,6 +327,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
   font-weight: 600;
 }
 .side-link.is-active .idx,
+.side-link[aria-current="page"] .idx,
 .side-link[aria-current="location"] .idx { color: var(--cobalt-deep); }
 
 .sidebar-footer {
@@ -364,6 +366,10 @@ button, input, textarea, select { font: inherit; color: inherit; }
   gap: 16px;
   flex-wrap: wrap;
 }
+.topbar-view-name {
+  color: var(--ink);
+  font-weight: 500;
+}
 .topbar-right {
   display: flex;
   align-items: center;
@@ -378,18 +384,43 @@ button, input, textarea, select { font: inherit; color: inherit; }
   padding: 32px 32px 80px;
   display: flex;
   flex-direction: column;
-  gap: 48px;
+  gap: 32px;
+}
+
+.dash-view {
+  display: flex;
+  flex-direction: column;
+  gap: 40px;
 }
 
 .dash-section {
   display: flex;
   flex-direction: column;
   gap: 20px;
-  padding-bottom: 40px;
+  padding-bottom: 36px;
   border-bottom: 1px solid var(--rules);
   scroll-margin-top: 72px;
 }
-.dash-section:last-child { border-bottom: none; }
+.dash-section:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+/* Table Filter Toolbar */
+.table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.search-field {
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+.search-field input {
+  min-height: 40px;
+}
 
 .section-head {
   display: flex;
@@ -658,6 +689,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
     padding: 8px 10px;
   }
   .side-link.is-active,
+  .side-link[aria-current="page"],
   .side-link[aria-current="location"] {
     border-left-color: transparent;
     border-bottom-color: var(--cobalt);

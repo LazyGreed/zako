@@ -103,13 +103,13 @@
       </div>
 
       <nav class="sidebar-nav" aria-label="Admin sections">
-        <a href="#sec-overview" class="side-link is-active" aria-current="location"><span class="idx">00</span> Overview</a>
-        <a href="#panel-settings" class="side-link"><span class="idx">01</span> Policy</a>
-        <a href="#panel-users" class="side-link"><span class="idx">02</span> Users</a>
-        <a href="#panel-keys" class="side-link"><span class="idx">03</span> API Keys</a>
-        <a href="#panel-cluster" class="side-link"><span class="idx">04</span> Cluster</a>
-        <a href="#panel-models" class="side-link"><span class="idx">05</span> Models</a>
-        <a href="#panel-security" class="side-link"><span class="idx">06</span> Security</a>
+        <a href="#overview" class="side-link is-active" data-view="overview" aria-current="page"><span class="idx">00</span> Overview</a>
+        <a href="#models" class="side-link" data-view="models"><span class="idx">01</span> Models</a>
+        <a href="#keys" class="side-link" data-view="keys"><span class="idx">02</span> API Keys</a>
+        <a href="#users" class="side-link" data-view="users"><span class="idx">03</span> Users</a>
+        <a href="#cluster" class="side-link" data-view="cluster"><span class="idx">04</span> Cluster</a>
+        <a href="#policy" class="side-link" data-view="policy"><span class="idx">05</span> Policy</a>
+        <a href="#security" class="side-link" data-view="security"><span class="idx">06</span> Security</a>
       </nav>
 
       <div class="sidebar-footer">
@@ -122,7 +122,9 @@
     <div class="dash-body">
       <header class="topbar">
         <div class="top-left">
-          <span class="eyebrow">Admin / Control Plane</span>
+          <span class="eyebrow topbar-crumb-root">Admin</span>
+          <span class="topbar-crumb-sep" aria-hidden="true">/</span>
+          <span id="active-view-title" class="eyebrow topbar-crumb-active">00 / Overview</span>
         </div>
         <div class="top-right">
           <button id="auto-refresh-toggle" class="btn-outline btn-sm" type="button" aria-pressed="true" title="Toggle automatic 5-second refresh">
@@ -141,35 +143,43 @@
 
       <main id="main-content" class="main-wrap">
       <!-- KPI Summary Cards -->
-      <section id="sec-overview" class="kpi-grid" aria-label="System summary">
-        <article class="kpi-card">
-          <div class="eyebrow">Active requests</div>
-          <div id="kpi-active-val" class="kpi-value">0 / 0</div>
-          <div class="kpi-bar" aria-hidden="true"><div id="kpi-active-bar" class="kpi-bar-fill"></div></div>
-          <div id="kpi-active-sub" class="kpi-sub">Global concurrency limit</div>
-        </article>
-        <article class="kpi-card">
-          <div class="eyebrow">Users</div>
-          <div id="kpi-users-val" class="kpi-value">0 / 0</div>
-          <div id="kpi-users-sub" class="kpi-sub">0 total registered</div>
-        </article>
-        <article class="kpi-card">
-          <div class="eyebrow">Active API keys</div>
-          <div id="kpi-keys-val" class="kpi-value">0</div>
-          <div id="kpi-keys-sub" class="kpi-sub">0 total keys</div>
-        </article>
-        <article class="kpi-card">
-          <div class="eyebrow">Requests &amp; tokens</div>
-          <div id="kpi-reqs-val" class="kpi-value">0</div>
-          <div id="kpi-tokens-sub" class="kpi-sub">0 prompt · 0 completion</div>
-        </article>
+      <section id="sec-overview" class="panel view-panel is-active" data-view="overview" aria-labelledby="overview-heading">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow"><span class="index-mark">00</span> / Overview</div>
+            <h2 id="overview-heading" class="panel-title">Control Plane Summary</h2>
+          </div>
+        </div>
+        <div class="kpi-grid" aria-label="System summary">
+          <article class="kpi-card">
+            <div class="eyebrow">Active requests</div>
+            <div id="kpi-active-val" class="kpi-value">0 / 0</div>
+            <div class="kpi-bar" aria-hidden="true"><div id="kpi-active-bar" class="kpi-bar-fill"></div></div>
+            <div id="kpi-active-sub" class="kpi-sub">Global concurrency limit</div>
+          </article>
+          <article class="kpi-card">
+            <div class="eyebrow">Users</div>
+            <div id="kpi-users-val" class="kpi-value">0 / 0</div>
+            <div id="kpi-users-sub" class="kpi-sub">0 total registered</div>
+          </article>
+          <article class="kpi-card">
+            <div class="eyebrow">Active API keys</div>
+            <div id="kpi-keys-val" class="kpi-value">0</div>
+            <div id="kpi-keys-sub" class="kpi-sub">0 total keys</div>
+          </article>
+          <article class="kpi-card">
+            <div class="eyebrow">Requests &amp; tokens</div>
+            <div id="kpi-reqs-val" class="kpi-value">0</div>
+            <div id="kpi-tokens-sub" class="kpi-sub">0 prompt · 0 completion</div>
+          </article>
+        </div>
       </section>
 
       <!-- Global Limits & Policy Panel -->
-      <section class="panel" id="panel-settings" aria-labelledby="settings-heading">
+      <section class="panel view-panel" id="panel-settings" data-view="policy" aria-labelledby="settings-heading" hidden>
         <div class="panel-head">
           <div>
-            <div class="eyebrow"><span class="index-mark">01</span> / Policy</div>
+            <div class="eyebrow"><span class="index-mark">05</span> / Policy</div>
             <h2 id="settings-heading" class="panel-title">Global Limits &amp; Policy</h2>
           </div>
           <div class="panel-actions">
@@ -219,13 +229,15 @@
       </section>
 
       <!-- Users & Per-User Quotas Panel -->
-      <section class="panel" id="panel-users" aria-labelledby="users-heading">
+      <section class="panel view-panel" id="panel-users" data-view="users" aria-labelledby="users-heading" hidden>
         <div class="panel-head">
           <div>
-            <div class="eyebrow"><span class="index-mark">02</span> / Quotas</div>
+            <div class="eyebrow"><span class="index-mark">03</span> / Users</div>
             <h2 id="users-heading" class="panel-title">Users &amp; Per-User Quotas <span id="users-count-badge" class="count-badge">0</span></h2>
           </div>
           <div class="panel-actions">
+            <label class="sr-only" for="users-search">Search users</label>
+            <input id="users-search" class="search-input" type="search" placeholder="Search user, email, role…" aria-label="Search users" autocomplete="off" spellcheck="false">
             <button id="new-user-btn" class="btn-primary btn-sm" type="button">+ New user</button>
           </div>
         </div>
@@ -253,13 +265,15 @@
       </section>
 
       <!-- API Keys Panel -->
-      <section class="panel" id="panel-keys" aria-labelledby="keys-heading">
+      <section class="panel view-panel" id="panel-keys" data-view="keys" aria-labelledby="keys-heading" hidden>
         <div class="panel-head">
           <div>
-            <div class="eyebrow"><span class="index-mark">03</span> / Access</div>
+            <div class="eyebrow"><span class="index-mark">02</span> / API Keys</div>
             <h2 id="keys-heading" class="panel-title">API Keys <span id="keys-count-badge" class="count-badge">0</span></h2>
           </div>
           <div class="panel-actions">
+            <label class="sr-only" for="keys-search">Search API keys</label>
+            <input id="keys-search" class="search-input" type="search" placeholder="Search name, prefix, owner…" aria-label="Search API keys" autocomplete="off" spellcheck="false">
             <label class="sr-only" for="keys-user-filter">Filter keys by user</label>
             <select id="keys-user-filter" class="select-sm" aria-label="Filter keys by user">
               <option value="">All users</option>
@@ -323,7 +337,7 @@
       </section>
 
       <!-- Cluster Nodes (Decoupled Routing) Panel -->
-      <section class="panel" id="panel-cluster" aria-labelledby="cluster-heading" hidden>
+      <section class="panel view-panel" id="panel-cluster" data-view="cluster" aria-labelledby="cluster-heading" hidden>
         <div class="panel-head">
           <div>
             <div class="eyebrow"><span class="index-mark">04</span> / Cluster</div>
@@ -395,15 +409,40 @@
       </section>
 
       <!-- Per-Model Config & Resource Calculator Panel -->
-      <section class="panel" id="panel-models" aria-labelledby="models-heading">
+      <section class="panel view-panel" id="panel-models" data-view="models" aria-labelledby="models-heading" hidden>
         <div class="panel-head">
           <div>
-            <div class="eyebrow"><span class="index-mark">05</span> / Models</div>
-            <h2 id="models-heading" class="panel-title">Model Config &amp; Resource Calculator <span id="models-count-badge" class="count-badge">0</span></h2>
+            <div class="eyebrow"><span class="index-mark">01</span> / Models</div>
+            <h2 id="models-heading" class="panel-title">Models &amp; Resource Calculator <span id="models-count-badge" class="count-badge">0</span></h2>
           </div>
           <div class="panel-actions">
             <button id="mc-reset-btn" class="btn-outline btn-sm" type="button">New / Reset</button>
           </div>
+        </div>
+
+        <div class="table-wrap models-table-wrap">
+          <table id="models-table" class="data-table">
+            <thead>
+              <tr>
+                <th>Model ID</th>
+                <th>Track / Quant</th>
+                <th>KV Mode</th>
+                <th class="num">Max Ctx × Slots</th>
+                <th class="num">Weights</th>
+                <th class="num">Est. KV</th>
+                <th class="num">Est. Total VRAM</th>
+                <th class="num">RPM / TPM</th>
+                <th class="actions-col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="models-tbody">
+              <tr><td colspan="9" class="empty-cell">No models configured.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="subpanel-divider">
+          <div class="eyebrow">Model Config Editor</div>
         </div>
 
         <form id="model-config-form" class="model-calc-layout">
@@ -509,34 +548,31 @@
               <div class="mc-calc-stat mc-calc-total"><span>Total Est. GiB</span><strong id="calc-total-est-gib">0.00</strong></div>
               <div class="mc-calc-stat"><span>Host Fit / Util %</span><strong id="calc-host-fit">—</strong></div>
             </div>
+            <div class="vram-breakdown" aria-label="VRAM breakdown">
+              <div class="vram-breakdown-head">
+                <span class="eyebrow">VRAM Breakdown</span>
+                <span id="vram-breakdown-summary" class="vram-breakdown-summary">0.00 / 24.00 GiB (0.0%)</span>
+              </div>
+              <div id="vram-breakdown-bar" class="vram-stack-bar" role="img" aria-label="Stacked VRAM allocation">
+                <div id="vram-seg-weights" class="vram-seg vram-seg-weights" title="Weights"></div>
+                <div id="vram-seg-kv" class="vram-seg vram-seg-kv" title="KV Cache"></div>
+                <div id="vram-seg-dflash" class="vram-seg vram-seg-dflash" title="DFlash"></div>
+                <div id="vram-seg-overhead" class="vram-seg vram-seg-overhead" title="Overhead"></div>
+              </div>
+              <div id="vram-breakdown-legend" class="vram-legend">
+                <span class="vram-legend-item"><i class="vram-swatch vram-seg-weights" aria-hidden="true"></i>Weights <strong id="vram-leg-weights">0.00 GiB (0%)</strong></span>
+                <span class="vram-legend-item"><i class="vram-swatch vram-seg-kv" aria-hidden="true"></i>KV Cache <strong id="vram-leg-kv">0.00 GiB (0%)</strong></span>
+                <span class="vram-legend-item"><i class="vram-swatch vram-seg-dflash" aria-hidden="true"></i>DFlash <strong id="vram-leg-dflash">0.00 GiB (0%)</strong></span>
+                <span class="vram-legend-item"><i class="vram-swatch vram-seg-overhead" aria-hidden="true"></i>Overhead <strong id="vram-leg-overhead">0.00 GiB (0%)</strong></span>
+              </div>
+            </div>
             <div class="kpi-bar" aria-hidden="true"><div id="calc-fit-bar" class="kpi-bar-fill"></div></div>
           </aside>
         </form>
-
-        <div class="table-wrap">
-          <table id="models-table" class="data-table">
-            <thead>
-              <tr>
-                <th>Model ID</th>
-                <th>Track / Quant</th>
-                <th>KV Mode</th>
-                <th class="num">Max Ctx × Slots</th>
-                <th class="num">Weights</th>
-                <th class="num">Est. KV</th>
-                <th class="num">Est. Total VRAM</th>
-                <th class="num">RPM / TPM</th>
-                <th class="actions-col">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="models-tbody">
-              <tr><td colspan="9" class="empty-cell">No models configured.</td></tr>
-            </tbody>
-          </table>
-        </div>
       </section>
 
       <!-- Admin Security Panel -->
-      <section class="panel" id="panel-security" aria-labelledby="security-heading">
+      <section class="panel view-panel" id="panel-security" data-view="security" aria-labelledby="security-heading" hidden>
         <div class="panel-head">
           <div>
             <div class="eyebrow"><span class="index-mark">06</span> / Security</div>

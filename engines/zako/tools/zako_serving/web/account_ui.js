@@ -4,6 +4,64 @@
   const $ = (id) => document.getElementById(id);
   const fmt = (n) => Number(n || 0).toLocaleString();
 
+  let cachedKeys = [];
+
+  const VIEW_META = {
+    overview: "00 Overview",
+    keys: "01 API Keys",
+    usage: "02 Usage",
+    security: "03 2FA Security",
+    password: "04 Password",
+  };
+
+  const LEGACY_HASH_MAP = {
+    "sec-overview": "overview",
+    "sec-quotas": "overview",
+    "sec-keys": "keys",
+    "sec-models": "usage",
+    "card-2fa": "security",
+    "card-change-pw": "password",
+  };
+
+  function resolveViewName(raw) {
+    const cleaned = String(raw || "").replace(/^#/, "").trim().toLowerCase();
+    if (VIEW_META[cleaned]) return cleaned;
+    if (LEGACY_HASH_MAP[cleaned]) return LEGACY_HASH_MAP[cleaned];
+    return "overview";
+  }
+
+  function setActiveDashboardView(viewName, opts = {}) {
+    const { updateHash = false, scrollTop = false } = opts;
+    const target = resolveViewName(viewName);
+
+    document.querySelectorAll("[data-view-panel]").forEach((panel) => {
+      panel.hidden = panel.dataset.viewPanel !== target;
+    });
+
+    document.querySelectorAll(".sidebar-nav .side-link[data-view]").forEach((link) => {
+      const active = link.dataset.view === target;
+      link.classList.toggle("is-active", active);
+      if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+
+    const titleEl = $("account-view-title");
+    if (titleEl) {
+      titleEl.textContent = VIEW_META[target];
+    }
+
+    if (updateHash) {
+      const nextHash = `#${target}`;
+      if (window.location.hash !== nextHash) {
+        window.location.hash = nextHash;
+      }
+    }
+
+    if (scrollTop) {
+      window.scrollTo({ top: 0 });
+    }
+  }
+
   function showToast(msg) {
     const el = $("toast");
     el.textContent = msg;
@@ -34,6 +92,9 @@
     $("view-portal").hidden = name !== "portal";
     $("btn-logout").hidden = name === "login";
     $("role-pill").hidden = name === "login";
+    if (name === "portal") {
+      setActiveDashboardView(window.location.hash, { updateHash: false, scrollTop: false });
+    }
   }
 
   function render2faStatus(enabled) {
@@ -44,15 +105,79 @@
 
     if (enabled) {
       badge.textContent = "Enabled";
-      badge.className = "pill pill-ok";
+      badge.className = "status-tag enabled";
       disabledActions.hidden = true;
       setupBox.hidden = true;
       disableForm.hidden = false;
     } else {
       badge.textContent = "Disabled";
-      badge.className = "pill pill-muted";
+      badge.className = "status-tag";
       disabledActions.hidden = false;
       disableForm.hidden = true;
+    }
+  }
+
+  function renderKeysTable() {
+    const keysTbody = $("keys-tbody");
+    const searchInput = $("keys-search");
+    const countEl = $("keys-count");
+    const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
+
+    const filtered = q
+      ? cachedKeys.filter((k) => {
+          const name = String(k.name || "").toLowerCase();
+          const prefix = String(k.key_prefix || "").toLowerCase();
+          const status = k.enabled ? "active" : "revoked";
+          return name.includes(q) || prefix.includes(q) || status.includes(q);
+        })
+      : cachedKeys;
+
+    if (countEl) {
+      if (q) {
+        countEl.textContent = `${filtered.length} / ${cachedKeys.length} keys`;
+      } else {
+        countEl.textContent = `${cachedKeys.length} ${cachedKeys.length === 1 ? "key" : "keys"}`;
+      }
+    }
+
+    keysTbody.innerHTML = "";
+    if (cachedKeys.length === 0) {
+      keysTbody.innerHTML = '<tr><td colspan="8" class="muted">No API keys yet. Create one above.</td></tr>';
+      return;
+    }
+    if (filtered.length === 0) {
+      keysTbody.innerHTML = '<tr><td colspan="8" class="muted">No API keys match your filter.</td></tr>';
+      return;
+    }
+
+    for (const k of filtered) {
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td"); tdName.textContent = k.name;
+      const tdPref = document.createElement("td"); tdPref.innerHTML = '<code class="mono-code"></code>'; tdPref.querySelector("code").textContent = k.key_prefix;
+      const tdStat = document.createElement("td"); tdStat.textContent = k.enabled ? "Active" : "Revoked";
+      const tdReq = document.createElement("td"); tdReq.className = "num"; tdReq.textContent = fmt(k.total_requests);
+      const tdTok = document.createElement("td"); tdTok.className = "num"; tdTok.textContent = `${fmt(k.total_prompt_tokens)} / ${fmt(k.total_completion_tokens)}`;
+      const tdErr = document.createElement("td"); tdErr.className = "num"; tdErr.textContent = fmt(k.total_errors);
+      const tdLat = document.createElement("td"); tdLat.className = "num"; tdLat.textContent = `${Number(k.avg_latency_ms || 0).toFixed(1)} ms`;
+      const tdAct = document.createElement("td"); tdAct.className = "num";
+      if (k.enabled) {
+        const btn = document.createElement("button");
+        btn.className = "btn danger btn-sm";
+        btn.type = "button";
+        btn.textContent = "Revoke";
+        btn.addEventListener("click", async () => {
+          try {
+            await api(`/api/me/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
+            showToast(`Revoked key "${k.name}"`);
+            await loadMe();
+          } catch (err) { showToast(err.message); }
+        });
+        tdAct.appendChild(btn);
+      } else {
+        tdAct.textContent = "—";
+      }
+      tr.append(tdName, tdPref, tdStat, tdReq, tdTok, tdErr, tdLat, tdAct);
+      keysTbody.appendChild(tr);
     }
   }
 
@@ -92,42 +217,8 @@
       qRow.appendChild(div);
     }
 
-    const keysTbody = $("keys-tbody");
-    keysTbody.innerHTML = "";
-    const keys = Array.isArray(data.by_key) ? data.by_key : [];
-    if (keys.length === 0) {
-      keysTbody.innerHTML = '<tr><td colspan="8" class="muted">No API keys yet. Create one above.</td></tr>';
-    } else {
-      for (const k of keys) {
-        const tr = document.createElement("tr");
-        const tdName = document.createElement("td"); tdName.textContent = k.name;
-        const tdPref = document.createElement("td"); tdPref.innerHTML = "<code></code>"; tdPref.querySelector("code").textContent = k.key_prefix;
-        const tdStat = document.createElement("td"); tdStat.textContent = k.enabled ? "Active" : "Revoked";
-        const tdReq = document.createElement("td"); tdReq.className = "num"; tdReq.textContent = fmt(k.total_requests);
-        const tdTok = document.createElement("td"); tdTok.className = "num"; tdTok.textContent = `${fmt(k.total_prompt_tokens)} / ${fmt(k.total_completion_tokens)}`;
-        const tdErr = document.createElement("td"); tdErr.className = "num"; tdErr.textContent = fmt(k.total_errors);
-        const tdLat = document.createElement("td"); tdLat.className = "num"; tdLat.textContent = `${Number(k.avg_latency_ms || 0).toFixed(1)} ms`;
-        const tdAct = document.createElement("td");
-        if (k.enabled) {
-          const btn = document.createElement("button");
-          btn.className = "btn danger";
-          btn.type = "button";
-          btn.textContent = "Revoke";
-          btn.addEventListener("click", async () => {
-            try {
-              await api(`/api/me/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
-              showToast(`Revoked key "${k.name}"`);
-              await loadMe();
-            } catch (err) { showToast(err.message); }
-          });
-          tdAct.appendChild(btn);
-        } else {
-          tdAct.textContent = "—";
-        }
-        tr.append(tdName, tdPref, tdStat, tdReq, tdTok, tdErr, tdLat, tdAct);
-        keysTbody.appendChild(tr);
-      }
-    }
+    cachedKeys = Array.isArray(data.by_key) ? data.by_key : [];
+    renderKeysTable();
 
     const modelsTbody = $("models-tbody");
     modelsTbody.innerHTML = "";
@@ -164,6 +255,11 @@
     }
   }
 
+  const keysSearch = $("keys-search");
+  if (keysSearch) {
+    keysSearch.addEventListener("input", renderKeysTable);
+  }
+
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("login-error").hidden = true;
@@ -181,7 +277,8 @@
         body: JSON.stringify(payload),
       });
       $("login-totp").value = "";
-      $("login-totp-wrap").hidden = true; $("login-totp-wrap").classList.remove("is-required-highlight");
+      $("login-totp-wrap").hidden = true;
+      $("login-totp-wrap").classList.remove("is-required-highlight");
       if (res.must_change_password) {
         $("fpw-current").value = $("login-pw").value;
         setView("force-pw");
@@ -190,7 +287,8 @@
       }
     } catch (err) {
       if (err.code === "totp_required") {
-        $("login-totp-wrap").hidden = false; $("login-totp-wrap").classList.add("is-required-highlight");
+        $("login-totp-wrap").hidden = false;
+        $("login-totp-wrap").classList.add("is-required-highlight");
         $("login-error").textContent = err.message || "Enter your 6-digit 2FA code to continue.";
         $("login-error").hidden = false;
         $("login-totp").focus();
@@ -277,7 +375,7 @@
     btn.disabled = true;
     try {
       const res = await api("/api/me/2fa/setup", { method: "POST", body: JSON.stringify({}) });
-      $("totp-qr-img").src = res.qr_data_url || res.qr_code || res.qr_url || "";
+      $("totp-qr-img").src = res.qr_svg_data_uri || res.qr_data_url || res.qr_code || res.qr_url || "";
       $("totp-secret-text").textContent = res.secret || res.totp_secret || "";
       $("totp-verify-code").value = "";
       $("totp-setup-box").hidden = false;
@@ -349,13 +447,12 @@
     $("new-key-banner").hidden = true;
     $("totp-setup-box").hidden = true;
     $("login-totp").value = "";
-    $("login-totp-wrap").hidden = true; $("login-totp-wrap").classList.remove("is-required-highlight");
+    $("login-totp-wrap").hidden = true;
+    $("login-totp-wrap").classList.remove("is-required-highlight");
     setView("login");
   });
 
   $("btn-refresh").addEventListener("click", loadMe);
-
-  loadMe();
 
   // --- Living Notebook Theme Preference (System / Light / Dark) ---
   const THEME_KEY = "zako.theme";
@@ -391,20 +488,22 @@
       }
     });
 
-    const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link"));
-    function setActiveLink(hash) {
-      sideLinks.forEach((a) => {
-        const active = a.getAttribute("href") === hash;
-        a.classList.toggle("is-active", active);
-        if (active) a.setAttribute("aria-current", "location");
-        else a.removeAttribute("aria-current");
+    const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link[data-view]"));
+    sideLinks.forEach((link) => {
+      link.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        const view = link.dataset.view;
+        setActiveDashboardView(view, { updateHash: true, scrollTop: true });
       });
-    }
-    sideLinks.forEach((a) => {
-      a.addEventListener("click", () => setActiveLink(a.getAttribute("href")));
     });
+
+    window.addEventListener("hashchange", () => {
+      setActiveDashboardView(window.location.hash, { updateHash: false, scrollTop: true });
+    });
+
+    setActiveDashboardView(window.location.hash, { updateHash: false, scrollTop: false });
   }
 
   initThemeAndSidebar();
-
+  loadMe();
 })();

@@ -1615,11 +1615,12 @@ def make_gateway_handler(
                         or ""
                     )
                     client_ip = self.client_address[0] if self.client_address else ""
+                    totp_raw = body.get("totp_code") or body.get("code")
                     res = access_controller.login(
                         str(identifier),
                         str(body.get("password") or ""),
                         client_ip=client_ip,
-                        totp_code=body.get("totp_code"),
+                        totp_code=str(totp_raw).strip() if totp_raw is not None else None,
                     )
                     is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
                     cookie_hdr = access_controller.build_session_cookie_header(

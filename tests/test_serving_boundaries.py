@@ -17,7 +17,7 @@ def test_serving_dependency_direction():
         "telemetry": set(),
         "native": {"telemetry"},
         "service": {"conversation", "native", "telemetry"},
-        "http_adapter": {"access_control", "conversation", "service", "telemetry"},
+        "http_adapter": {"access_control", "conversation", "model_configs", "service", "telemetry"},
         "gateway": {"access_control", "configuration", "model_configs"},
     }
     for name, dependencies in allowed.items():

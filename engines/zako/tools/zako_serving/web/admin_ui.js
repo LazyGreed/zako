@@ -22,7 +22,82 @@
     confirmAction: null,
     lastUpdatedAt: null,
     calcTimer: null,
+    activeView: "overview",
   };
+
+  const VIEW_TITLES = {
+    overview: "00 / Overview",
+    models: "01 / Models",
+    keys: "02 / API Keys",
+    users: "03 / Users",
+    cluster: "04 / Cluster",
+    policy: "05 / Policy",
+    security: "06 / Security",
+  };
+
+  const VIEW_ALIASES = {
+    overview: "overview",
+    "sec-overview": "overview",
+    models: "models",
+    "panel-models": "models",
+    keys: "keys",
+    "panel-keys": "keys",
+    users: "users",
+    "panel-users": "users",
+    cluster: "cluster",
+    "panel-cluster": "cluster",
+    policy: "policy",
+    settings: "policy",
+    "panel-settings": "policy",
+    security: "security",
+    "panel-security": "security",
+  };
+
+  function resolveViewFromHash(rawHash) {
+    const key = String(rawHash || "").replace(/^#/, "").trim().toLowerCase();
+    return VIEW_ALIASES[key] || "overview";
+  }
+
+  function setActiveView(viewName, opts) {
+    const options = opts || {};
+    const view = VIEW_ALIASES[String(viewName || "").toLowerCase()] || "overview";
+    state.activeView = view;
+
+    const panels = document.querySelectorAll(".view-panel[data-view]");
+    panels.forEach((panel) => {
+      const active = panel.dataset.view === view;
+      panel.hidden = !active;
+      panel.classList.toggle("is-active", active);
+    });
+
+    const links = document.querySelectorAll(".sidebar-nav .side-link[data-view]");
+    links.forEach((link) => {
+      const active = link.dataset.view === view;
+      link.classList.toggle("is-active", active);
+      if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+
+    const titleEl = document.getElementById("active-view-title");
+    if (titleEl) {
+      titleEl.textContent = VIEW_TITLES[view] || VIEW_TITLES.overview;
+    }
+
+    if (options.updateHash !== false) {
+      const nextHash = "#" + view;
+      if (window.location.hash !== nextHash) {
+        try {
+          window.history.replaceState(null, "", nextHash);
+        } catch {
+          window.location.hash = nextHash;
+        }
+      }
+    }
+
+    if (options.scrollTop) {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }
 
   // --- Safe storage helpers ---
   function readStorage(kind, key) {
@@ -313,6 +388,7 @@
   function showDashboard() {
     document.getElementById("auth-gate").hidden = true;
     document.getElementById("dashboard").hidden = false;
+    setActiveView(resolveViewFromHash(window.location.hash), { updateHash: false });
     syncAutoRefresh();
   }
 
@@ -331,8 +407,6 @@
       apiRequest("POST", "/auth/logout", undefined).catch(() => {});
     }
     hideKeyRevealBanner();
-    const clusterPanel = document.getElementById("panel-cluster");
-    if (clusterPanel) clusterPanel.hidden = true;
     const pwInput = document.getElementById("admin-login-pw");
     if (pwInput) pwInput.value = "";
     const totpWrap = document.getElementById("admin-login-totp-wrap");
@@ -385,7 +459,9 @@
   async function loadAdminMe(keyOverride) {
     try {
       const me = await apiRequest("GET", "/api/me", undefined, keyOverride);
-      state.currentUser = (me && me.user) ? me.user : me;
+      state.currentUser = (me && me.user)
+        ? { ...me.user, totp_enabled: Boolean(me.user.totp_enabled || me.user.two_factor_enabled || me.totp_enabled) }
+        : me;
     } catch {
       state.currentUser = null;
     }
@@ -623,20 +699,35 @@
   function renderUsersTable() {
     const tbody = document.getElementById("users-tbody");
     const badge = document.getElementById("users-count-badge");
+    const searchEl = document.getElementById("users-search");
+    const query = searchEl ? searchEl.value.trim().toLowerCase() : "";
     const users = Array.isArray(state.summary.users) ? state.summary.users : [];
     const settings = state.summary.settings || {};
 
-    badge.textContent = String(users.length);
+    const filtered = query
+      ? users.filter((u) => {
+          const uname = String(u.username || "").toLowerCase();
+          const email = String(u.email || "").toLowerCase();
+          const role = String(u.role || "user").toLowerCase();
+          return uname.includes(query) || email.includes(query) || role.includes(query);
+        })
+      : users;
+
+    badge.textContent = query ? filtered.length + " / " + users.length : String(users.length);
     clearNode(tbody);
 
-    if (users.length === 0) {
+    if (filtered.length === 0) {
       tbody.appendChild(
-        el("tr", null, el("td", { colspan: "10", className: "empty-cell", textContent: "No users yet." }))
+        el("tr", null, el("td", {
+          colspan: "10",
+          className: "empty-cell",
+          textContent: query ? "No users match your search." : "No users yet.",
+        }))
       );
       return;
     }
 
-    for (const u of users) {
+    for (const u of filtered) {
       const uid = normalizeUserId(u);
       const role = String(u.role || "user").toLowerCase();
       const enabled = u.enabled !== undefined ? Boolean(u.enabled) : true;
@@ -793,6 +884,8 @@
     const tbody = document.getElementById("keys-tbody");
     const badge = document.getElementById("keys-count-badge");
     const filterUid = document.getElementById("keys-user-filter").value;
+    const searchEl = document.getElementById("keys-search");
+    const query = searchEl ? searchEl.value.trim().toLowerCase() : "";
     const users = Array.isArray(state.summary.users) ? state.summary.users : [];
     const keys = Array.isArray(state.summary.keys) ? state.summary.keys : [];
 
@@ -801,11 +894,19 @@
       userMap.set(String(normalizeUserId(u)), u.username || String(normalizeUserId(u)));
     }
 
-    const filtered = filterUid
-      ? keys.filter((k) => String(k.user_id) === filterUid)
-      : keys;
+    const filtered = keys.filter((k) => {
+      if (filterUid && String(k.user_id) !== filterUid) return false;
+      if (query) {
+        const name = String(k.name || "").toLowerCase();
+        const prefix = String(k.key_prefix || k.prefix || "").toLowerCase();
+        const owner = String(k.username || userMap.get(String(k.user_id)) || k.user_id || "").toLowerCase();
+        if (!name.includes(query) && !prefix.includes(query) && !owner.includes(query)) return false;
+      }
+      return true;
+    });
 
-    badge.textContent = filterUid ? filtered.length + " / " + keys.length : String(keys.length);
+    const hasFilter = Boolean(filterUid || query);
+    badge.textContent = hasFilter ? filtered.length + " / " + keys.length : String(keys.length);
     clearNode(tbody);
 
     if (filtered.length === 0) {
@@ -816,7 +917,11 @@
           el("td", {
             colspan: "8",
             className: "empty-cell",
-            textContent: filterUid ? "No API keys for this user." : "No API keys created yet.",
+            textContent: query
+              ? "No API keys match your search."
+              : filterUid
+                ? "No API keys for this user."
+                : "No API keys created yet.",
           })
         )
       );
@@ -865,11 +970,23 @@
     const panel = document.getElementById("panel-cluster");
     if (!panel) return;
     if (!state.cluster) {
-      panel.hidden = true;
+      const countBadge = document.getElementById("cluster-count-badge");
+      if (countBadge) countBadge.textContent = "0 / 0";
+      const thresholdBadge = document.getElementById("cluster-threshold-badge");
+      if (thresholdBadge) thresholdBadge.textContent = "Fast ctx ≤ —";
+      const tbody = document.getElementById("cluster-tbody");
+      if (tbody) {
+        clearNode(tbody);
+        tbody.appendChild(
+          el("tr", null, el("td", {
+            colspan: "15",
+            className: "empty-cell",
+            textContent: "Cluster routing not configured on this server.",
+          }))
+        );
+      }
       return;
     }
-
-    panel.hidden = false;
     const nodes = Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
     const healthyCount =
       state.cluster.healthy_nodes !== undefined
@@ -1344,13 +1461,10 @@
 
   // --- API Key actions ---
   function jumpToCreateKeyForUser(uid) {
+    setActiveView("keys", { updateHash: true, scrollTop: true });
     const sel = document.getElementById("key-user-select");
     const nameInput = document.getElementById("key-name-input");
-    const panel = document.getElementById("panel-keys");
     if (sel) sel.value = String(uid);
-    if (panel && panel.scrollIntoView) {
-      panel.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
     if (nameInput) nameInput.focus();
   }
 
@@ -1730,9 +1844,10 @@
 
     const fitEl = document.getElementById("calc-host-fit");
     const barEl = document.getElementById("calc-fit-bar");
+    let fitKind = "";
     if (hostVram > 0) {
       const fitLabel = utilPct > 100 ? "Exceeds" : utilPct > 85 ? "Tight" : "Fits";
-      const fitKind = utilPct > 100 ? "danger" : utilPct > 85 ? "warn" : "ok";
+      fitKind = utilPct > 100 ? "danger" : utilPct > 85 ? "warn" : "ok";
       fitEl.textContent = fitLabel + " (" + utilPct.toFixed(1) + "%)";
       barEl.style.width = Math.min(100, Math.max(0, utilPct)).toFixed(1) + "%";
       barEl.dataset.fit = fitKind;
@@ -1740,6 +1855,46 @@
       fitEl.textContent = "—";
       barEl.style.width = "0%";
       delete barEl.dataset.fit;
+    }
+
+    // Stacked VRAM Breakdown Bar (Weights + KV Cache + DFlash + Overhead)
+    const dflash = Math.max(0, Number(calc.dflash_gib ?? payload.dflash_gib ?? 0));
+    const pureOverhead = Math.abs((weights + totalKv + dflash + overhead) - totalEst) < 0.05
+      ? Math.max(0, overhead)
+      : Math.max(0, totalEst - weights - totalKv - dflash);
+
+    const barDenom = hostVram > 0 ? Math.max(hostVram, totalEst) : (totalEst > 0 ? totalEst : 1);
+    const pctDenom = hostVram > 0 ? hostVram : (totalEst > 0 ? totalEst : 1);
+
+    const segs = [
+      { segId: "vram-seg-weights", legId: "vram-leg-weights", val: Math.max(0, weights) },
+      { segId: "vram-seg-kv", legId: "vram-leg-kv", val: Math.max(0, totalKv) },
+      { segId: "vram-seg-dflash", legId: "vram-leg-dflash", val: dflash },
+      { segId: "vram-seg-overhead", legId: "vram-leg-overhead", val: pureOverhead },
+    ];
+    for (const s of segs) {
+      const segEl = document.getElementById(s.segId);
+      const legEl = document.getElementById(s.legId);
+      const barPct = barDenom > 0 ? (s.val / barDenom) * 100 : 0;
+      const hostPct = pctDenom > 0 ? (s.val / pctDenom) * 100 : 0;
+      if (segEl) segEl.style.width = Math.min(100, Math.max(0, barPct)).toFixed(2) + "%";
+      if (legEl) legEl.textContent = s.val.toFixed(2) + " GiB (" + hostPct.toFixed(1) + "%)";
+    }
+
+    const stackBar = document.getElementById("vram-breakdown-bar");
+    if (stackBar) {
+      stackBar.classList.toggle("is-over-budget", hostVram > 0 && totalEst > hostVram);
+    }
+    const summaryEl = document.getElementById("vram-breakdown-summary");
+    if (summaryEl) {
+      if (hostVram > 0) {
+        summaryEl.textContent =
+          totalEst.toFixed(2) + " / " + hostVram.toFixed(2) + " GiB (" + utilPct.toFixed(1) + "%)";
+        summaryEl.dataset.fit = fitKind;
+      } else {
+        summaryEl.textContent = totalEst.toFixed(2) + " GiB total";
+        delete summaryEl.dataset.fit;
+      }
     }
   }
 
@@ -1799,8 +1954,9 @@
     document.getElementById("m-keep-hot").checked = Boolean(m.keep_hot);
     document.getElementById("mc-enabled").checked = m.enabled !== undefined ? Boolean(m.enabled) : true;
     recalculateModelResources();
-    const panel = document.getElementById("panel-models");
-    if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: "smooth", block: "start" });
+    setActiveView("models", { updateHash: true });
+    const formEl = document.getElementById("model-config-form");
+    if (formEl && formEl.scrollIntoView) formEl.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function resetModelForm() {
@@ -1985,19 +2141,18 @@
       }
     });
 
-    // Sidebar active link highlighting
-    const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link"));
+    // LiteLLM-style tabbed sidebar navigation + hash routing
+    const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link[data-view]"));
     sideLinks.forEach((a) => {
-      a.addEventListener("click", () => {
-        const target = a.getAttribute("href");
-        sideLinks.forEach((el) => {
-          const active = el.getAttribute("href") === target;
-          el.classList.toggle("is-active", active);
-          if (active) el.setAttribute("aria-current", "location");
-          else el.removeAttribute("aria-current");
-        });
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        setActiveView(a.dataset.view, { updateHash: true, scrollTop: true });
       });
     });
+    window.addEventListener("hashchange", () => {
+      setActiveView(resolveViewFromHash(window.location.hash), { updateHash: false });
+    });
+    setActiveView(resolveViewFromHash(window.location.hash), { updateHash: false });
 
     document.getElementById("auto-refresh-toggle").addEventListener("click", () => {
       state.autoRefresh = !state.autoRefresh;
@@ -2025,6 +2180,8 @@
     });
 
     // Users panel & modal
+    const usersSearchEl = document.getElementById("users-search");
+    if (usersSearchEl) usersSearchEl.addEventListener("input", renderUsersTable);
     document.getElementById("new-user-btn").addEventListener("click", () => openUserModal(null));
     document.getElementById("user-modal-close").addEventListener("click", closeUserModal);
     document.getElementById("user-modal-cancel").addEventListener("click", closeUserModal);
@@ -2034,6 +2191,8 @@
     });
 
     // Keys panel
+    const keysSearchEl = document.getElementById("keys-search");
+    if (keysSearchEl) keysSearchEl.addEventListener("input", renderKeysTable);
     document.getElementById("keys-user-filter").addEventListener("change", renderKeysTable);
     document.getElementById("create-key-form").addEventListener("submit", handleCreateKey);
     document.getElementById("key-reveal-copy").addEventListener("click", copyRevealedKey);
@@ -2207,7 +2366,7 @@
         admin2faSetupBtn.disabled = true;
         try {
           const res = await apiRequest("POST", "/api/me/2fa/setup", {});
-          document.getElementById("admin-totp-qr-img").src = res.qr_data_url || res.qr_code || res.qr_url || "";
+          document.getElementById("admin-totp-qr-img").src = res.qr_svg_data_uri || res.qr_data_url || res.qr_code || res.qr_url || "";
           document.getElementById("admin-totp-secret-text").textContent = res.secret || res.totp_secret || "";
           document.getElementById("admin-totp-verify-code").value = "";
           document.getElementById("admin-totp-setup-box").hidden = false;

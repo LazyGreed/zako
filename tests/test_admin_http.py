@@ -481,3 +481,143 @@ def test_admin_api_flush(admin_server):
     status, _hdrs, resp = _request_json(port, "POST", "/admin/api/flush", token=ADMIN_KEY)
     assert status == 200
     assert resp == {"flushed": True}
+
+
+def test_admin_http_2fa_lifecycle_and_admin_parity(admin_server):
+    from zako_serving.totp import compute_totp_code
+
+    port, _ctx, ac = admin_server
+    user = ac.create_user(
+        "totp_user",
+        password="totp-password-123",
+        must_change_password=False,
+        role="user",
+    )
+
+    def _raw_req(
+        method: str,
+        path: str,
+        *,
+        body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+        try:
+            hdrs = dict(headers or {})
+            payload: Optional[bytes] = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+                hdrs["Content-Length"] = str(len(payload))
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_hdrs, json.loads(raw.decode("utf-8"))
+        finally:
+            conn.close()
+
+    # Login -> session cookie
+    st, hdrs, data = _raw_req(
+        "POST",
+        "/auth/login",
+        body={"username": "totp_user", "password": "totp-password-123"},
+    )
+    assert st == 200
+    assert data["user"]["id"] == user["id"]
+    cookie = hdrs["set-cookie"].split(";")[0]
+
+    # POST /api/me/2fa/setup with empty body (no Content-Length)
+    st, _, setup1 = _raw_req("POST", "/api/me/2fa/setup", headers={"Cookie": cookie})
+    assert st == 200
+    assert setup1["secret"]
+
+    # POST /api/me/2fa/setup with explicit Content-Length: 0
+    st, _, setup2 = _raw_req(
+        "POST",
+        "/api/me/2fa/setup",
+        headers={"Cookie": cookie, "Content-Length": "0"},
+    )
+    assert st == 200
+    secret = setup2["secret"]
+    assert secret
+
+    # POST /api/me/2fa/enable
+    st, _, en = _raw_req(
+        "POST",
+        "/api/me/2fa/enable",
+        headers={"Cookie": cookie},
+        body={"code": compute_totp_code(secret)},
+    )
+    assert st == 200
+    assert en["totp_enabled"] is True
+
+    # Login without TOTP -> 401 totp_required; with TOTP -> 200
+    st, _, err = _raw_req(
+        "POST",
+        "/auth/login",
+        body={"username": "totp_user", "password": "totp-password-123"},
+    )
+    assert st == 401
+    assert err["error"]["code"] == "totp_required"
+
+    st, hdrs, _ = _raw_req(
+        "POST",
+        "/auth/login",
+        body={
+            "username": "totp_user",
+            "password": "totp-password-123",
+            "totp_code": compute_totp_code(secret),
+        },
+    )
+    assert st == 200
+    cookie = hdrs["set-cookie"].split(";")[0]
+
+    # POST /api/me/2fa/disable
+    st, _, dis = _raw_req(
+        "POST",
+        "/api/me/2fa/disable",
+        headers={"Cookie": cookie},
+        body={"code": compute_totp_code(secret)},
+    )
+    assert st == 200
+    assert dis["totp_enabled"] is False
+
+    # Login without TOTP succeeds again
+    st, _, _ = _raw_req(
+        "POST",
+        "/auth/login",
+        body={"username": "totp_user", "password": "totp-password-123"},
+    )
+    assert st == 200
+
+    # Admin model config + calculator + summary parity on standalone http_adapter
+    st, _, created = _request_json(
+        port,
+        "POST",
+        "/admin/api/models",
+        body={"model_id": "qwen4-standalone", "weights_gib": 16.0, "max_ctx": 32768},
+        token=ADMIN_KEY,
+    )
+    assert st == 201
+    assert created["model_id"] == "qwen4-standalone"
+
+    st, _, listed = _request_json(port, "GET", "/admin/api/models", token=ADMIN_KEY)
+    assert st == 200
+    assert any(m["model_id"] == "qwen4-standalone" for m in listed["models"])
+
+    st, _, calc = _request_json(
+        port,
+        "POST",
+        "/admin/api/models/calculate",
+        body={"weights_gib": 16.0, "max_ctx": 32768},
+        token=ADMIN_KEY,
+    )
+    assert st == 200
+    assert "resources" in calc
+
+    st, _, deleted = _request_json(
+        port, "DELETE", "/admin/api/models/qwen4-standalone", token=ADMIN_KEY
+    )
+    assert st == 200
+    assert deleted["deleted"] is True

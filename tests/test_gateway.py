@@ -1101,7 +1101,16 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
         assert st == 200
         boss_cookie = hdrs["set-cookie"].split(";")[0]
 
+        # Empty body with no Content-Length and with Content-Length: 0 must both succeed
         st, _, raw = _http_req(gw_port, "POST", "/api/me/2fa/setup", headers={"Cookie": boss_cookie})
+        assert st == 200
+        assert json.loads(raw)["secret"]
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/api/me/2fa/setup",
+            headers={"Cookie": boss_cookie, "Content-Length": "0"},
+        )
         assert st == 200
         secret = json.loads(raw)["secret"]
 
@@ -1181,6 +1190,25 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
         calc = json.loads(raw)["resources"]
         assert calc["keep_hot"] is False
         assert calc["residency_mode"] == "on_demand"
+
+        # 7. Boss disables 2FA and can log in again without TOTP
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/api/me/2fa/disable",
+            headers={"Cookie": boss_cookie},
+            body={"code": compute_totp_code(secret)},
+        )
+        assert st == 200
+        assert json.loads(raw)["totp_enabled"] is False
+
+        st, _, _ = _http_req(
+            gw_port,
+            "POST",
+            "/auth/login",
+            body={"username": "boss", "password": "boss-password-123"},
+        )
+        assert st == 200
     finally:
         gateway.shutdown()
         gateway.server_close()

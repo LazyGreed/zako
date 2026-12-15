@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import parse_qs, unquote
 
 from .access_control import AccessControlError, AccessController, AuthContext, RequestLease
+from .model_configs import calculate_model_resources
 from .conversation import IncrementalDecoder, StreamingToolCallParser, _StopStringFilter, parse_qwen4_tool_call
 from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
 from .telemetry import build_chat_metrics, build_usage_payload
@@ -387,10 +388,25 @@ def make_handler(
                     self._send_json(200, {"keys": access_controller.list_keys(user_id=auth_ctx.user_id)})
                     return
                 if path == "/admin/api/summary":
+                    auth_ctx = self._require_admin()
+                    if auth_ctx is None:
+                        return
+                    assert access_controller is not None
+                    summary = dict(access_controller.get_dashboard_summary())
+                    summary["current_user"] = {
+                        "id": auth_ctx.user_id,
+                        "username": auth_ctx.username,
+                        "role": auth_ctx.role,
+                        "totp_enabled": bool(getattr(auth_ctx, "totp_enabled", False)),
+                    }
+                    summary["models"] = access_controller.list_model_configs()
+                    self._send_json(200, summary)
+                    return
+                if path in ("/admin/api/models", "/model/info"):
                     if self._require_admin() is None:
                         return
                     assert access_controller is not None
-                    self._send_json(200, access_controller.get_dashboard_summary())
+                    self._send_json(200, {"models": access_controller.list_model_configs()})
                     return
                 if path == "/admin/api/users":
                     if self._require_admin() is None:
@@ -483,6 +499,21 @@ def make_handler(
                         updated = access_controller.update_user(user_id, body)
                         self._send_json(200, updated)
                         return
+                if path.startswith("/admin/api/models/"):
+                    raw_mid = path[len("/admin/api/models/"):]
+                    if raw_mid and "/" not in raw_mid:
+                        if self._require_admin() is None:
+                            return
+                        body = self._read_json_object()
+                        if body is None:
+                            return
+                        assert access_controller is not None
+                        model_id = unquote(raw_mid)
+                        self._send_json(
+                            200,
+                            access_controller.upsert_model_config({**body, "model_id": model_id}),
+                        )
+                        return
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
             except AccessControlError as exc:
                 self._send_access_error(exc)
@@ -508,6 +539,27 @@ def make_handler(
                             self._send_error(404, f"User '{user_id}' not found", "invalid_request_error", "user_not_found")
                             return
                         self._send_json(200, {"deleted": True})
+                        return
+                if path.startswith("/admin/api/models/"):
+                    raw_mid = path[len("/admin/api/models/"):]
+                    if raw_mid and "/" not in raw_mid:
+                        if self._require_admin() is None:
+                            return
+                        assert access_controller is not None
+                        model_id = unquote(raw_mid)
+                        deleted = access_controller.delete_model_config(model_id)
+                        if deleted is False:
+                            self._send_error(
+                                404,
+                                f"Model '{model_id}' not found",
+                                "invalid_request_error",
+                                "model_not_found",
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            deleted if isinstance(deleted, dict) else {"deleted": True, "model_id": model_id},
+                        )
                         return
                 if path.startswith("/api/me/keys/"):
                     raw_kid = path[len("/api/me/keys/"):]
@@ -680,6 +732,45 @@ def make_handler(
                 )
                 self._send_json(201, created_key)
                 return
+            if path == "/api/me/2fa/setup":
+                auth_ctx = self._require_user(allow_password_change_pending=True)
+                if auth_ctx is None:
+                    return
+                assert access_controller is not None
+                self._send_json(200, access_controller.setup_totp(auth_ctx.user_id))
+                return
+            if path == "/api/me/2fa/enable":
+                auth_ctx = self._require_user(allow_password_change_pending=True)
+                if auth_ctx is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                self._send_json(
+                    200,
+                    access_controller.enable_totp(
+                        auth_ctx.user_id, str(body.get("code") or "")
+                    ),
+                )
+                return
+            if path == "/api/me/2fa/disable":
+                auth_ctx = self._require_user(allow_password_change_pending=False)
+                if auth_ctx is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                self._send_json(
+                    200,
+                    access_controller.disable_totp(
+                        auth_ctx.user_id,
+                        code=body.get("code"),
+                        password=body.get("password"),
+                    ),
+                )
+                return
             if path.startswith("/admin/api/users/") and path.endswith("/reset-password"):
                 if self._require_admin() is None:
                     return
@@ -718,6 +809,117 @@ def make_handler(
                     enabled=body.get("enabled", True),
                 )
                 self._send_json(201, created_user)
+                return
+            if path == "/admin/api/password":
+                auth_ctx = self._require_admin()
+                if auth_ctx is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                res = access_controller.change_admin_password(
+                    auth_ctx.user_id,
+                    str(body.get("current_password") or ""),
+                    str(body.get("new_password") or ""),
+                )
+                self._send_json(200, res)
+                return
+            if path == "/admin/api/super-admin/link":
+                auth_ctx = self._require_admin()
+                if auth_ctx is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                res = access_controller.link_admin_to_account(
+                    str(body.get("user_id") or ""),
+                    actor_role=auth_ctx.role,
+                )
+                self._send_json(200, res)
+                return
+            if path in ("/admin/api/models", "/model/new"):
+                if self._require_admin() is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                self._send_json(201, access_controller.upsert_model_config(body))
+                return
+            if path == "/model/update":
+                if self._require_admin() is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                model_id = str(
+                    body.get("model_id") or body.get("model_name") or body.get("id") or ""
+                ).strip()
+                if not model_id:
+                    self._send_error(
+                        400,
+                        "Field 'model_id' is required",
+                        "invalid_request_error",
+                        "invalid_request",
+                    )
+                    return
+                self._send_json(
+                    200,
+                    access_controller.upsert_model_config({**body, "model_id": model_id}),
+                )
+                return
+            if path == "/model/delete":
+                if self._require_admin() is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                assert access_controller is not None
+                model_id = str(
+                    body.get("model_id") or body.get("id") or body.get("model_name") or ""
+                ).strip()
+                if not model_id:
+                    self._send_error(
+                        400,
+                        "Field 'model_id' is required",
+                        "invalid_request_error",
+                        "invalid_request",
+                    )
+                    return
+                deleted = access_controller.delete_model_config(model_id)
+                if deleted is False:
+                    self._send_error(
+                        404,
+                        f"Model '{model_id}' not found",
+                        "invalid_request_error",
+                        "model_not_found",
+                    )
+                    return
+                self._send_json(
+                    200,
+                    deleted if isinstance(deleted, dict) else {"deleted": True, "model_id": model_id},
+                )
+                return
+            if path == "/admin/api/models/calculate":
+                if self._require_admin() is None:
+                    return
+                body = self._read_json_object()
+                if body is None:
+                    return
+                try:
+                    resources = calculate_model_resources(body)
+                except (ValueError, TypeError) as exc:
+                    self._send_error(
+                        400,
+                        str(exc),
+                        "invalid_request_error",
+                        "invalid_request",
+                    )
+                    return
+                self._send_json(200, {"resources": resources})
                 return
             if path == "/admin/api/keys":
                 if self._require_admin() is None:

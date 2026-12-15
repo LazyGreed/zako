@@ -1590,6 +1590,7 @@ body {
   background: var(--paper);
 }
 .side-link.is-active,
+.side-link[aria-current="page"],
 .side-link[aria-current="location"] {
   color: var(--ink);
   background: var(--paper);
@@ -1597,6 +1598,7 @@ body {
   font-weight: 600;
 }
 .side-link.is-active .idx,
+.side-link[aria-current="page"] .idx,
 .side-link[aria-current="location"] .idx { color: var(--cobalt-deep); }
 
 .sidebar-footer {
@@ -1726,6 +1728,7 @@ body {
     padding: 8px 10px;
   }
   .side-link.is-active,
+  .side-link[aria-current="page"],
   .side-link[aria-current="location"] {
     border-left-color: transparent;
     border-bottom-color: var(--cobalt);
@@ -1745,5 +1748,186 @@ body {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+/* ============================================================================
+   LiteLLM-Style Tabbed Views, Search Filters & Stacked VRAM Breakdown Bar
+   (Living Notebook: flat square border-radius: 0, zero box-shadows)
+   ============================================================================ */
+
+.view-panel {
+  display: none;
+}
+.view-panel.is-active:not([hidden]) {
+  display: block;
+}
+
+.topbar .top-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.topbar-crumb-root {
+  color: var(--graphite);
+}
+.topbar-crumb-sep {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--rules);
+}
+.topbar-crumb-active {
+  color: var(--ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Inline Search Inputs for Users & API Keys */
+.search-input {
+  appearance: none;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  box-shadow: none;
+  font: 400 0.85rem/1.2 var(--sans);
+  padding: 6px 10px;
+  min-height: 34px;
+  width: 240px;
+  max-width: 100%;
+  transition: border-color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out);
+}
+.search-input::placeholder {
+  color: var(--graphite);
+}
+.search-input:focus {
+  outline: none;
+  border-color: var(--cobalt);
+  background: var(--paper-alt);
+}
+.search-input:focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: -2px;
+}
+
+/* Strict Vertical Reading Order inside Models & Security views */
+.model-calc-layout,
+.security-split {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 20px !important;
+  border-bottom: none;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.models-table-wrap {
+  margin-bottom: 24px;
+}
+
+.subpanel-divider {
+  padding-top: 18px;
+  margin-bottom: 14px;
+  border-top: 1px solid var(--rules);
+}
+
+.mc-calc-preview,
+.mc-calc-stat,
+.security-box {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.mc-calc-stat strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.security-split > * {
+  max-width: 640px;
+  width: 100%;
+}
+
+/* Stacked VRAM Breakdown Bar */
+.vram-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--rules);
+}
+
+.vram-breakdown-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.vram-breakdown-summary {
+  font: 500 0.8rem/1.2 var(--mono);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.vram-breakdown-summary[data-fit="warn"] { color: var(--warn); }
+.vram-breakdown-summary[data-fit="danger"] { color: var(--danger); }
+.vram-breakdown-summary[data-fit="ok"] { color: var(--ok); }
+
+.vram-stack-bar {
+  display: flex;
+  width: 100%;
+  height: 14px;
+  background: var(--paper);
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  overflow: hidden;
+}
+.vram-stack-bar.is-over-budget {
+  border-color: var(--danger);
+}
+
+.vram-seg {
+  height: 100%;
+  width: 0%;
+  flex-shrink: 0;
+  transition: width 160ms var(--ease-out);
+}
+.vram-seg-weights { background: var(--cobalt); }
+.vram-seg-kv { background: var(--ok); }
+.vram-seg-dflash { background: var(--warn); }
+.vram-seg-overhead { background: var(--graphite); }
+
+.vram-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font: 400 0.78rem/1.3 var(--mono);
+  color: var(--graphite);
+  font-variant-numeric: tabular-nums;
+}
+
+.vram-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vram-legend-item strong {
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.vram-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 0;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .search-input {
+    width: 100%;
   }
 }
