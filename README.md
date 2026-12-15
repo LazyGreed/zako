@@ -6,7 +6,7 @@
 
 [Website](https://zako.kosal.dev) · [Documentation](https://zako.kosal.dev/docs) · [Benchmarks](docs/04-benchmarks.md) · [Research](https://zako.kosal.dev/research/inference-under-constraint)
 
-Native inference · NVIDIA CUDA · OpenAI-compatible API · v0.1.1
+Native inference · NVIDIA CUDA · OpenAI-compatible API · v0.1.2
 
 ## Quickstart
 
@@ -75,10 +75,18 @@ Pinned v0.1.1 cross-host matrix measured with --max-seq 262144 (256K context) an
 
 ## What is included
 
-- Hardware-specific CUDA kernels, APX v0.1.1 Blackwell FP8/NVFP4 dispatch, GPU Top-64 sampling, and strict VRAM/RAM budgets.
-- Full 256K (262,144) context and 32K (32,768) max-token serving across RTX 3050 6 GB, RTX 5070 Ti 16 GB, and DGX Spark GB10.
-- Qwen DFlash2 speculative decoding and prefix caching; native Gemma 4 assistant MTP with FP8 KV cache on GB10.
-- OpenAI-compatible streaming API, local browser chat, model pools, idle unload, and live server-measured telemetry.
+- Hardware-specific CUDA kernels, APX Blackwell FP8/NVFP4 dispatch (`select_apx_precision()` + `ZAKO_APX_FORCE`), GPU Top-64 sampling (Gemma 4 & Qwen4 `zako-lamq14`), and strict VRAM/RAM budgets.
+- Full 256K (262,144) context and 32K (32,768) max-token serving across RTX 3050 6 GB, RTX 5070 Ti 16 GB, and DGX Spark GB10, including Gemma 4 on RTX 5070 Ti (`sm_120a`) via UVA cold-expert spill.
+- Qwen DFlash2 speculative decoding and prefix caching; native Gemma 4 assistant MTP, multi-turn prefix KV caching, and 250K FlashDecoding Split-KV on GB10.
+- OpenAI-compatible streaming API with GPU-side JSON/grammar constrained decoding (`response_format`), 2–4 slot continuous batching (`--serve-batch --max-slots 2..4`), local browser chat, model pools, idle unload, and live server-measured telemetry.
+
+### What's new in v0.1.2
+
+- **Gemma 4 Prefix KV Caching (`zako-gemma4`)**: Multi-turn KV reuse with a sliding-window ring-buffer overwrite guard, `ZAKO_GEMMA4_PREFIX_CACHE=0` toggle, and `cached_tokens` reporting into OpenAI `usage.prompt_tokens_details.cached_tokens`. Verified on DGX GB10: **4.53x–6.54x faster Turn-2 TTFT** (`10,297 tok/s` cached prefill, `cached_tokens=1386`), **32/32 0-DIFF**.
+- **Gemma 4 Long-Context FlashDecoding Split-KV (`gemma4_flash_decode.cuh`)**: GQA-8 grouped CTA + vectorized `uint4` FP8/BF16 loads + CUDA-graph-safe split-KV online softmax. Verified on DGX GB10 at 250K context: **2.06x faster** exact single-layer FP8 decode (`4.702 ms -> 2.280 ms`, **224.6 GB/s** = 82% of GB10 raw DRAM roof), plus optional `ZAKO_GEMMA4_SPARSE_TOPK=64` block-max sparse mode (`0.159 ms`, **29.51x**).
+- **Gemma 4 on RTX 5070 Ti `sm_120a` via UVA Cold-Expert Spill (`gemma4_uva_spill.cuh`)**: Fits 14.68 GiB NVFP4 weights inside RTX 5070 Ti's `11,412 MiB` VRAM cap (`11,408.96 MiB` planned: 59–66% hot experts in GDDR7 VRAM, 34–41% cold experts in mapped UVA pinned host RAM), **0-DIFF bit-exact** on production NVFP4 MoE kernels.
+- **GPU-Side JSON/Grammar Constrained Decoding + 2–4 Slot Continuous Batching (`gpu_grammar_mask.cuh`, `zako_serving`)**: Fused bitmask masking directly inside Phase 1's GPU Top-64 kernel (zero full-vocab D2H transfer), OpenAI `response_format` (`json_object` / `json_schema`), and `--serve-batch --max-slots 2..4` continuous batching for multi-agent coding harnesses.
+- **Qwen4 (`zako-lamq14`) GPU Top-64 + `select_apx_precision()`**: Ported Phase 1 GPU Top-64 (`+0.00 MiB` VRAM, **64/64 0-DIFF**, **+17.7%** sampled decode `70.88 -> 83.45 tok/s` on RTX 5070 Ti `sm_120a`) and Phase 3/4 static APX precision dispatch with `ZAKO_APX_FORCE`.
 
 Chat is served at the root URL and needs no separate frontend. System, Light and Dark themes; model selection, streaming, browser-tab history and expandable performance details.
 

@@ -297,3 +297,10 @@ Wave 18 eliminates the `+DFlash2` prefill bottleneck on top of `930b98a` (`df21a
 | Decode `HYBRID` (`T=1.0, top_p=0.95, top_k=20, min_p=0.0`) | 233.37 tok/s (`6.538x`) | **234.53 tok/s (`6.538x`)** | **+0.50%** |
 
 - **Hardware Caps Verified**: `STACK:0 LOCAL:0` on all new/modified kernels (`df_dequant_q4_0_slice_bf16_sm120_kernel` 18 regs, `df_plain_rmsnorm_f32_to_bf16_sm120_kernel` 33 regs, `df_store_ctx_kv_sm120_kernel` 26 regs), `4/4 test-gpu` PASS (`0-DIFF`), Peak VRAM `11,082.4 MiB` (decode) / `11,066.4 MiB` (64K) (`<= 11,412 MiB` cap, `0.0 MiB` delta), Peak RSS `7,896.1 MiB` (64K) / `6,848.3 MiB` (16K) (`<= 10,000 MiB` cap).
+
+---
+
+## `v0.1.2` on RTX 5070 Ti (`sm_120a`): Gemma 4 UVA Cold-Expert Spill & Qwen4 GPU Top-64 + APX
+
+- **Gemma 4 via UVA Cold-Expert Spill (`gemma4_uva_spill.cuh`):** Fits `14.68 GiB` NVFP4 weights inside RTX 5070 Ti's `11,412 MiB` VRAM cap (`11,408.96 MiB` planned: 59–66% hot experts in GDDR7 VRAM, 34–41% cold experts in mapped UVA pinned host RAM), **0-DIFF bit-exact** on production NVFP4 MoE kernels.
+- **Qwen4 (`zako-lamq14`) GPU Top-64 + `select_apx_precision()`:** Ported Phase 1 GPU Top-64 (`+0.00 MiB` VRAM, **64/64 0-DIFF**, **+17.7%** sampled decode `70.88 -> 83.45 tok/s` on RTX 5070 Ti `sm_120a`) and Phase 3/4 static APX precision dispatch with `ZAKO_APX_FORCE`.
