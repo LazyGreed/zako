@@ -96,3 +96,22 @@
 | --- | --- | --- | --- |
 | **DGX** | `100.64.0.1` | Main `zako-gateway` (RBAC + SQLite WAL) + `capacity` worker | `256K` max context (`sm_121a` GB10 unified RAM) |
 | **FTC** | `100.64.0.2` | Extended `fast` worker | `32K` max context (`sm_120a` RTX 5070 Ti) |
+
+## 7. Production `systemd` User Unit Templates
+
+Production `systemd --user` unit templates live under `deploy/` and load per-host overrides from `~/.config/zako/*.env`:
+
+| Unit Template | Entrypoint & Role | Target Host(s) | Environment File |
+| --- | --- | --- | --- |
+| `deploy/zako-gateway.service` | `serve_gateway.py` centralized RBAC, router & SQLite WAL (`ZAKO_USAGE_FLUSH_INTERVAL=60.0`, CUDA JIT cache disabled / `/dev/shm/zako-cuda-cache`) | **DGX** | `~/.config/zako/gateway.env` |
+| `deploy/zako-worker.service` | `serve_zako.py --gateway-url ...` stateless inference worker (`CUDA_CACHE_DISABLE=1`, `/dev/shm/zako-cuda-cache`) | **DGX**, **FTC** | `~/.config/zako/worker.env` |
+| `deploy/zako-serve.service` | Standalone single-node `serve_zako.py` OpenAI-compatible HTTP/SSE server | Single-node hosts | `~/.config/zako/serve.env` |
+
+Install and activate a unit on a target host:
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.config/zako
+cp deploy/zako-gateway.service ~/.config/systemd/user/   # or zako-worker.service / zako-serve.service
+systemctl --user daemon-reload
+systemctl --user enable --now zako-gateway.service
+```

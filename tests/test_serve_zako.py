@@ -2149,6 +2149,39 @@ class TestPrefixCacheAndService(unittest.TestCase):
         self.assertIn("uv run", txt)
         self.assertIn("Restart=on-failure", txt)
 
+    def test_systemd_cluster_unit_templates_present(self) -> None:
+        deploy_dir = Path(__file__).resolve().parent.parent / "deploy"
+
+        gw_svc = deploy_dir / "zako-gateway.service"
+        self.assertTrue(gw_svc.is_file(), f"missing {gw_svc}")
+        gw_txt = gw_svc.read_text(encoding="utf-8")
+        for token in (
+            "[Unit]",
+            "[Service]",
+            "[Install]",
+            "serve_gateway.py",
+            "ZAKO_USAGE_FLUSH_INTERVAL=60.0",
+            "CUDA_CACHE_DISABLE=1",
+            "CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache",
+            "Restart=on-failure",
+        ):
+            self.assertIn(token, gw_txt)
+
+        wk_svc = deploy_dir / "zako-worker.service"
+        self.assertTrue(wk_svc.is_file(), f"missing {wk_svc}")
+        wk_txt = wk_svc.read_text(encoding="utf-8")
+        for token in (
+            "[Unit]",
+            "[Service]",
+            "[Install]",
+            "serve_zako.py",
+            "--gateway-url",
+            "CUDA_CACHE_DISABLE=1",
+            "CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache",
+            "Restart=on-failure",
+        ):
+            self.assertIn(token, wk_txt)
+
 class TestStreamingToolCallParser(unittest.TestCase):
     """Unit & SSE integration tests for incremental StreamingToolCallParser + keepalives."""
 

@@ -31,6 +31,13 @@ Environment=ZAKO_PORT=8989
 Environment=ZAKO_PREFIX_CACHE=1
 Environment=ZAKO_PREFIX_CACHE_SESSIONS=8
 Environment=ZAKO_EXTRA_ARGS=
+Environment=CUDA_CACHE_DISABLE=1
+Environment=CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=ZAKO_NO_NVME_WRITES=1
+Environment=TMPDIR=/dev/shm
+Environment=ZAKO_USAGE_FLUSH_INTERVAL=60.0
+Environment=ZAKO_FLUSH_USAGE_ON_SHUTDOWN=1
 EnvironmentFile=-%h/.config/zako/serve.env
 
 ExecStart=/usr/bin/uv run --project %h/gemini-workspace/zako --locked --no-dev python engines/zako/tools/serve_zako.py --host ${ZAKO_HOST} --port ${ZAKO_PORT} ${ZAKO_EXTRA_ARGS}
