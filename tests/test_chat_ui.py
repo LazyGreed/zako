@@ -222,3 +222,14 @@ def test_context_inspect_endpoint_and_table_ui_assets():
         assert b"/v1/context/inspect" in js
     finally:
         _stop_test_server(server, ctx, thread)
+
+
+def test_chat_ui_favicon_served():
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[1]
+    html = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.html").read_text(encoding="utf-8")
+    fav = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "favicon.svg").read_text(encoding="utf-8")
+    http_py = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "http_adapter.py").read_text(encoding="utf-8")
+    assert 'href="/favicon.svg"' in html
+    assert "<svg" in fav and "<style" not in fav
+    assert '"/favicon.svg"' in http_py and '"/favicon.ico"' in http_py

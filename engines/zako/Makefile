@@ -52,7 +52,8 @@ LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
 
 GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu \
                csrc/gemma4/gemma4_format.hpp \
-               csrc/gemma4/gemma4_kernels.cuh
+               csrc/gemma4/gemma4_kernels.cuh \
+               csrc/gemma4/gemma4_assistant.cuh
 
 # Build zako-lamq14 automatically on Blackwell (sm_120*, sm_121*)
 TARGETS := zako zako-core

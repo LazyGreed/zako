@@ -616,7 +616,7 @@ def build_default_engine_cmd(
             raise FileNotFoundError(
                 f"Gemma 4 engine binary not found: {binary}. Build `zako-gemma4` first."
             )
-        seq = max_seq or 131072
+        seq = max_seq or 262144
         kv = _normalize_gemma4_kv(kv_mode)
         model_target = (
             resolved_spec.model_file

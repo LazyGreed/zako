@@ -511,6 +511,24 @@ class LightweightQwen4Tokenizer:
         import jinja2
 
         self._tok = Tokenizer.from_file(str(tok_dir / "tokenizer.json"))
+        self._bos_token = ""
+        self._eos_token = ""
+        tc_path = tok_dir / "tokenizer_config.json"
+        if tc_path.is_file():
+            try:
+                tc = json.loads(tc_path.read_text(encoding="utf-8"))
+                raw_bos = tc.get("bos_token")
+                raw_eos = tc.get("eos_token")
+                if isinstance(raw_bos, dict):
+                    raw_bos = raw_bos.get("content")
+                if isinstance(raw_eos, dict):
+                    raw_eos = raw_eos.get("content")
+                if isinstance(raw_bos, str):
+                    self._bos_token = raw_bos
+                if isinstance(raw_eos, str):
+                    self._eos_token = raw_eos
+            except Exception:
+                pass
         tpl_text = (tok_dir / "chat_template.jinja").read_text(encoding="utf-8")
         # Strip HF training-only {% generation %} markers for inference rendering
         tpl_text = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tpl_text)
@@ -546,14 +564,17 @@ class LightweightQwen4Tokenizer:
         reasoning_effort: Optional[str] = None,
         **_extra: Any,
     ) -> Any:
-        rendered = self._tpl.render(
-            messages=messages,
-            tools=tools or [],
-            add_generation_prompt=add_generation_prompt,
-            enable_thinking=enable_thinking,
-            reasoning_effort=reasoning_effort,
-            **_extra,
-        )
+        tpl_vars: Dict[str, Any] = {
+            "messages": messages,
+            "tools": tools or [],
+            "add_generation_prompt": add_generation_prompt,
+            "enable_thinking": enable_thinking,
+            "reasoning_effort": reasoning_effort,
+            "bos_token": self._bos_token,
+            "eos_token": self._eos_token,
+        }
+        tpl_vars.update(_extra)
+        rendered = self._tpl.render(**tpl_vars)
         if not tokenize:
             return rendered
         return self._tok.encode(rendered, add_special_tokens=False).ids
@@ -566,6 +587,24 @@ class PurePythonQwen4Tokenizer:
         import jinja2
 
         data = json.loads((tok_dir / "tokenizer.json").read_text(encoding="utf-8"))
+        self._bos_token = ""
+        self._eos_token = "<|im_end|>"
+        tc_path = tok_dir / "tokenizer_config.json"
+        if tc_path.is_file():
+            try:
+                tc = json.loads(tc_path.read_text(encoding="utf-8"))
+                raw_bos = tc.get("bos_token")
+                raw_eos = tc.get("eos_token")
+                if isinstance(raw_bos, dict):
+                    raw_bos = raw_bos.get("content")
+                if isinstance(raw_eos, dict):
+                    raw_eos = raw_eos.get("content")
+                if isinstance(raw_bos, str):
+                    self._bos_token = raw_bos
+                if isinstance(raw_eos, str):
+                    self._eos_token = raw_eos
+            except Exception:
+                pass
         self.vocab: Dict[str, int] = dict(data["model"]["vocab"])
         self.added: Dict[str, int] = {}
         for at in data.get("added_tokens", []):
@@ -703,8 +742,8 @@ class PurePythonQwen4Tokenizer:
             "enable_thinking": enable_thinking,
             "reasoning_effort": reasoning_effort,
             "preserve_thinking": preserve_thinking,
-            "bos_token": "",
-            "eos_token": "<|im_end|>",
+            "bos_token": self._bos_token,
+            "eos_token": self._eos_token,
         }
         tpl_vars.update(kwargs)
         rendered = self._tpl.render(**tpl_vars)

@@ -13,6 +13,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <poll.h>
 #include <unistd.h>
@@ -1202,8 +1203,177 @@ public:
         return false;
     }
 
-    int32_t sample_token(float temp, uint64_t& rng_state) {
-        if (temp <= 1e-6f) {
+    struct SamplingParams {
+        float    temp   = 0.0f;
+        float    top_p  = 1.0f;
+        int      top_k  = 0;
+        float    min_p  = 0.0f;
+        float    pres   = 0.0f;
+        float    freq   = 0.0f;
+        float    rep    = 1.0f;
+        uint64_t seed   = 42ULL;
+
+        bool has_penalties() const {
+            return pres != 0.0f || freq != 0.0f || (rep != 1.0f && rep > 0.0f);
+        }
+        bool is_greedy() const {
+            return temp <= 1e-6f && !has_penalties();
+        }
+    };
+
+    struct ProbCand {
+        int32_t id;
+        float   val;
+    };
+
+    static void apply_penalties(
+        float* row,
+        int vocab_size,
+        const SamplingParams& sp,
+        const std::unordered_map<int32_t, int>& counts)
+    {
+        if (!sp.has_penalties() || counts.empty()) return;
+        for (const auto& kv : counts) {
+            int32_t tid = kv.first;
+            int c = kv.second;
+            if (tid < 0 || tid >= vocab_size || c <= 0) continue;
+            float l = row[tid];
+            if (sp.rep != 1.0f && sp.rep > 0.0f) {
+                l = (l > 0.0f) ? (l / sp.rep) : (l * sp.rep);
+            }
+            if (sp.pres != 0.0f) l -= sp.pres;
+            if (sp.freq != 0.0f) l -= sp.freq * static_cast<float>(c);
+            row[tid] = l;
+        }
+    }
+
+    // Build filtered target probability distribution (top_k -> softmax -> min_p -> top_p).
+    // Returns normalized candidates sorted by descending probability.
+    static void build_filtered_dist(
+        float* row,
+        int vocab_size,
+        const SamplingParams& sp,
+        const std::unordered_map<int32_t, int>& counts,
+        std::vector<ProbCand>& out)
+    {
+        out.clear();
+        apply_penalties(row, vocab_size, sp, counts);
+
+        if (sp.temp <= 1e-6f) {
+            int32_t best_id = 0;
+            float best_l = -1e30f;
+            for (int i = 0; i < vocab_size; ++i) {
+                if (row[i] > best_l) {
+                    best_l = row[i];
+                    best_id = i;
+                }
+            }
+            out.push_back({best_id, 1.0f});
+            return;
+        }
+
+        const int eff_k = (sp.top_k > 0 && sp.top_k < vocab_size) ? sp.top_k : 0;
+        if (eff_k > 0) {
+            // Fast O(V) min-heap of size eff_k
+            out.reserve(eff_k);
+            auto min_cmp = [](const ProbCand& a, const ProbCand& b) { return a.val > b.val; };
+            for (int i = 0; i < eff_k; ++i) {
+                out.push_back({i, row[i]});
+            }
+            std::make_heap(out.begin(), out.end(), min_cmp);
+            float thresh = out.front().val;
+            for (int i = eff_k; i < vocab_size; ++i) {
+                float v = row[i];
+                if (v > thresh) {
+                    std::pop_heap(out.begin(), out.end(), min_cmp);
+                    out.back() = {i, v};
+                    std::push_heap(out.begin(), out.end(), min_cmp);
+                    thresh = out.front().val;
+                }
+            }
+            std::sort(out.begin(), out.end(),
+                      [](const ProbCand& a, const ProbCand& b) { return a.val > b.val; });
+        } else {
+            float max_l = -1e30f;
+            for (int i = 0; i < vocab_size; ++i) {
+                if (row[i] > max_l) max_l = row[i];
+            }
+            // Keep all logits within 20*T of max (exp(-20) ~ 2e-9)
+            float cutoff = max_l - 20.0f * sp.temp;
+            out.reserve(512);
+            for (int i = 0; i < vocab_size; ++i) {
+                if (row[i] >= cutoff) out.push_back({i, row[i]});
+            }
+            if (out.empty()) out.push_back({0, row[0]});
+            std::sort(out.begin(), out.end(),
+                      [](const ProbCand& a, const ProbCand& b) { return a.val > b.val; });
+        }
+
+        const float max_l = out[0].val;
+        const float inv_t = 1.0f / sp.temp;
+        double sum = 0.0;
+        for (auto& c : out) {
+            c.val = std::exp((c.val - max_l) * inv_t);
+            sum += static_cast<double>(c.val);
+        }
+        if (sum <= 0.0) {
+            out.resize(1);
+            out[0].val = 1.0f;
+            return;
+        }
+        const float inv_sum = static_cast<float>(1.0 / sum);
+        for (auto& c : out) c.val *= inv_sum;
+
+        // min_p filter (relative to top probability)
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f && out.size() > 1) {
+            float p_cut = sp.min_p * out[0].val;
+            size_t keep = 1;
+            while (keep < out.size() && out[keep].val >= p_cut) keep++;
+            out.resize(keep);
+        }
+
+        // top_p (nucleus) filter
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f && out.size() > 1) {
+            double cum = 0.0;
+            size_t keep = 0;
+            for (size_t i = 0; i < out.size(); ++i) {
+                cum += static_cast<double>(out[i].val);
+                keep = i + 1;
+                if (cum >= static_cast<double>(sp.top_p)) break;
+            }
+            out.resize(std::max<size_t>(1, keep));
+        }
+
+        // Renormalize surviving distribution
+        double fsum = 0.0;
+        for (const auto& c : out) fsum += static_cast<double>(c.val);
+        if (fsum > 0.0) {
+            float inv_f = static_cast<float>(1.0 / fsum);
+            for (auto& c : out) c.val *= inv_f;
+        } else {
+            out.resize(1);
+            out[0].val = 1.0f;
+        }
+    }
+
+    static int32_t sample_from_dist(const std::vector<ProbCand>& dist, uint64_t& rng_state) {
+        if (dist.size() <= 1) return dist.empty() ? 0 : dist[0].id;
+        double target = next_rand01(rng_state);
+        double cdf = 0.0;
+        for (const auto& c : dist) {
+            cdf += static_cast<double>(c.val);
+            if (cdf >= target) return c.id;
+        }
+        return dist.back().id;
+    }
+
+    int32_t sample_token(
+        const SamplingParams& sp,
+        uint64_t& rng_state,
+        const std::unordered_map<int32_t, int>& counts,
+        std::vector<ProbCand>& scratch_dist)
+    {
+        if (sp.is_greedy()) {
             argmax_block_kernel<<<256, 256, 0, stream>>>(d_logits, d_argmax_vals, d_argmax_idxs, cfg.vocab_size);
             argmax_final_kernel<<<1, 256, 0, stream>>>(d_argmax_vals, d_argmax_idxs, d_argmax_out, 256);
             int32_t tok = 0;
@@ -1212,36 +1382,15 @@ public:
             return tok;
         }
 
-        if (static_cast<int>(h_logits.size()) != cfg.vocab_size) {
+        if (static_cast<int>(h_logits.size()) < cfg.vocab_size) {
             h_logits.resize(cfg.vocab_size);
         }
         CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), d_logits, cfg.vocab_size * sizeof(float),
                                    cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        float max_l = -1e30f;
-        for (int i = 0; i < cfg.vocab_size; ++i) {
-            if (h_logits[i] > max_l) max_l = h_logits[i];
-        }
-        double sum = 0.0;
-        float inv_t = 1.0f / temp;
-        for (int i = 0; i < cfg.vocab_size; ++i) {
-            float p = std::exp((h_logits[i] - max_l) * inv_t);
-            h_logits[i] = p;
-            sum += static_cast<double>(p);
-        }
-        // xorshift64*
-        rng_state ^= rng_state >> 12;
-        rng_state ^= rng_state << 25;
-        rng_state ^= rng_state >> 27;
-        double u = static_cast<double>((rng_state * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);
-        double target = u * sum;
-        double cdf = 0.0;
-        for (int i = 0; i < cfg.vocab_size; ++i) {
-            cdf += static_cast<double>(h_logits[i]);
-            if (cdf >= target) return i;
-        }
-        return cfg.vocab_size - 1;
+        build_filtered_dist(h_logits.data(), cfg.vocab_size, sp, counts, scratch_dist);
+        return sample_from_dist(scratch_dist, rng_state);
     }
 
     struct GenStats {
@@ -1264,8 +1413,7 @@ public:
         const std::vector<int32_t>& prompt_ids,
         int max_new,
         const std::unordered_set<int32_t>& stops,
-        float temp,
-        uint64_t seed,
+        const SamplingParams& sp,
         bool stream_protocol,
         const std::string& mode = "auto",
         int gamma = 4)
@@ -1294,7 +1442,9 @@ public:
         double pf_sec = std::chrono::duration<double>(t_pf1 - t_pf0).count();
         st.pf_tps = (pf_sec > 1e-9) ? (static_cast<double>(n_prompt) / pf_sec) : 0.0;
 
-        uint64_t rng = seed ? seed : 42ULL;
+        uint64_t rng = sp.seed ? sp.seed : 42ULL;
+        std::unordered_map<int32_t, int> token_counts;
+        std::vector<ProbCand> scratch_dist;
         auto t_dec0 = std::chrono::steady_clock::now();
 
         auto emit_tok = [&](int32_t tok, bool is_last_tok) {
@@ -1308,10 +1458,11 @@ public:
 
         const bool use_spec = has_assistant && (mode != "nospec" && mode != "NOSPEC") && (gamma > 0);
 
-        int32_t next_tok = sample_token(temp, rng);
+        int32_t next_tok = sample_token(sp, rng, token_counts, scratch_dist);
         if (!use_spec) {
             for (int step = 0; step < max_new && pos < max_seq; ++step) {
                 emit_tok(next_tok, (step + 1 >= max_new));
+                token_counts[next_tok]++;
                 st.generated++;
 
                 if (stops.find(next_tok) != stops.end()) break;
@@ -1323,7 +1474,7 @@ public:
 
                 forward_decode_b1(next_tok, pos);
                 pos += 1;
-                next_tok = sample_token(temp, rng);
+                next_tok = sample_token(sp, rng, token_counts, scratch_dist);
             }
             st.acc = 1.0;
         } else {
@@ -1343,6 +1494,7 @@ public:
 
             while (st.generated < max_new && pos < max_seq) {
                 emit_tok(next_tok, (st.generated + 1 >= max_new));
+                token_counts[next_tok]++;
                 st.generated++;
 
                 if (stops.find(next_tok) != stops.end()) break;
@@ -1358,7 +1510,7 @@ public:
                     if (skip_rounds > 0) skip_rounds--;
                     forward_decode_b1(next_tok, pos);
                     pos += 1;
-                    next_tok = sample_token(temp, rng);
+                    next_tok = sample_token(sp, rng, token_counts, scratch_dist);
                     h_backbone_ptr = d_h_norm;
                     continue;
                 }
@@ -1379,12 +1531,13 @@ public:
 
                 int n_acc = 0;
                 bool hit_stop = false;
-                if (temp <= 1e-6f) {
+                if (sp.is_greedy()) {
                     argmax_batch(B, target_preds.data());
                     for (int k = 0; k < d_len; ++k) {
                         if (drafted[k] == target_preds[k]) {
                             n_acc++;
                             emit_tok(drafted[k], (st.generated + 1 >= max_new));
+                            token_counts[drafted[k]]++;
                             st.generated++;
                             if (stops.find(drafted[k]) != stops.end() || st.generated >= max_new) {
                                 hit_stop = true;
@@ -1396,7 +1549,7 @@ public:
                     }
                     next_tok = target_preds[n_acc];
                 } else {
-                    // Lossless speculative rejection sampling for T > 0 (greedy draft q(d)=1)
+                    // Lossless speculative rejection sampling over filtered (top_k/top_p/min_p/penalty) target dist
                     if (static_cast<int>(h_logits.size()) < B * cfg.vocab_size) {
                         h_logits.resize(static_cast<size_t>(B) * cfg.vocab_size);
                     }
@@ -1406,36 +1559,28 @@ public:
                         cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-                    float inv_t = 1.0f / temp;
                     int32_t bonus_or_resamp = 0;
                     for (int k = 0; k <= d_len; ++k) {
                         float* row = h_logits.data() + static_cast<int64_t>(k) * cfg.vocab_size;
-                        float max_l = -1e30f;
-                        for (int i = 0; i < cfg.vocab_size; ++i) {
-                            if (row[i] > max_l) max_l = row[i];
-                        }
-                        double sum = 0.0;
-                        for (int i = 0; i < cfg.vocab_size; ++i) {
-                            float p_v = std::exp((row[i] - max_l) * inv_t);
-                            row[i] = p_v;
-                            sum += static_cast<double>(p_v);
-                        }
+                        build_filtered_dist(row, cfg.vocab_size, sp, token_counts, scratch_dist);
                         if (k == d_len) {
-                            // All d_len accepted: sample bonus token from row[d_len]
-                            double target = next_rand01(rng) * sum;
-                            double cdf = 0.0;
-                            bonus_or_resamp = cfg.vocab_size - 1;
-                            for (int i = 0; i < cfg.vocab_size; ++i) {
-                                cdf += static_cast<double>(row[i]);
-                                if (cdf >= target) { bonus_or_resamp = i; break; }
-                            }
+                            bonus_or_resamp = sample_from_dist(scratch_dist, rng);
                             break;
                         }
                         int32_t d_tok = drafted[k];
-                        double p_d = (sum > 0.0) ? (static_cast<double>(row[d_tok]) / sum) : 0.0;
-                        if (next_rand01(rng) < p_d) {
+                        double p_d = 0.0;
+                        int d_idx = -1;
+                        for (int ci = 0; ci < static_cast<int>(scratch_dist.size()); ++ci) {
+                            if (scratch_dist[ci].id == d_tok) {
+                                p_d = static_cast<double>(scratch_dist[ci].val);
+                                d_idx = ci;
+                                break;
+                            }
+                        }
+                        if (p_d > 0.0 && next_rand01(rng) < p_d) {
                             n_acc++;
                             emit_tok(d_tok, (st.generated + 1 >= max_new));
+                            token_counts[d_tok]++;
                             st.generated++;
                             if (stops.find(d_tok) != stops.end() || st.generated >= max_new) {
                                 hit_stop = true;
@@ -1443,17 +1588,17 @@ public:
                             }
                         } else {
                             // Reject: sample from normalized (p_target - one_hot(d_tok))_+
-                            double rem_sum = sum - static_cast<double>(row[d_tok]);
-                            row[d_tok] = 0.0f;
-                            if (rem_sum <= 1e-12) {
+                            double rem_sum = 1.0 - p_d;
+                            if (d_idx >= 0) scratch_dist[d_idx].val = 0.0f;
+                            if (rem_sum <= 1e-9) {
                                 bonus_or_resamp = d_tok;
                             } else {
                                 double target = next_rand01(rng) * rem_sum;
                                 double cdf = 0.0;
-                                bonus_or_resamp = cfg.vocab_size - 1;
-                                for (int i = 0; i < cfg.vocab_size; ++i) {
-                                    cdf += static_cast<double>(row[i]);
-                                    if (cdf >= target) { bonus_or_resamp = i; break; }
+                                bonus_or_resamp = scratch_dist.back().id;
+                                for (const auto& c : scratch_dist) {
+                                    cdf += static_cast<double>(c.val);
+                                    if (cdf >= target) { bonus_or_resamp = c.id; break; }
                                 }
                             }
                             break;
@@ -1537,7 +1682,7 @@ int main(int argc, char** argv) {
     int         max_seq      = 8192;
     int         max_new      = 64;
     int         gamma        = 4;
-    float       default_temp = 0.0f;
+    gemma4::Gemma4Engine::SamplingParams default_sp{};
     bool        serve_stdin  = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -1557,7 +1702,19 @@ int main(int argc, char** argv) {
         } else if (a == "--gamma" && i + 1 < argc) {
             gamma = std::atoi(argv[++i]);
         } else if (a == "--temp" && i + 1 < argc) {
-            default_temp = std::strtof(argv[++i], nullptr);
+            default_sp.temp = std::strtof(argv[++i], nullptr);
+        } else if (a == "--top-p" && i + 1 < argc) {
+            default_sp.top_p = std::strtof(argv[++i], nullptr);
+        } else if (a == "--top-k" && i + 1 < argc) {
+            default_sp.top_k = std::atoi(argv[++i]);
+        } else if (a == "--min-p" && i + 1 < argc) {
+            default_sp.min_p = std::strtof(argv[++i], nullptr);
+        } else if (a == "--pres" && i + 1 < argc) {
+            default_sp.pres = std::strtof(argv[++i], nullptr);
+        } else if (a == "--freq" && i + 1 < argc) {
+            default_sp.freq = std::strtof(argv[++i], nullptr);
+        } else if (a == "--rep" && i + 1 < argc) {
+            default_sp.rep = std::strtof(argv[++i], nullptr);
         } else if (a == "--serve-stdin") {
             serve_stdin = true;
         } else if (a == "--prompt-ids" && i + 1 < argc) {
@@ -1622,16 +1779,21 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            float req_temp = default_temp;
-            uint64_t req_seed = 42ULL;
+            gemma4::Gemma4Engine::SamplingParams req_sp = default_sp;
             std::string kv_tok;
             while (iss >> kv_tok) {
                 size_t eq = kv_tok.find('=');
                 if (eq == std::string::npos) continue;
                 std::string k = kv_tok.substr(0, eq);
                 std::string v = kv_tok.substr(eq + 1);
-                if (k == "temp" || k == "temperature") req_temp = std::strtof(v.c_str(), nullptr);
-                else if (k == "seed") req_seed = std::strtoull(v.c_str(), nullptr, 10);
+                if (k == "temp" || k == "temperature") req_sp.temp = std::strtof(v.c_str(), nullptr);
+                else if (k == "top_p") req_sp.top_p = std::strtof(v.c_str(), nullptr);
+                else if (k == "top_k") req_sp.top_k = std::atoi(v.c_str());
+                else if (k == "min_p") req_sp.min_p = std::strtof(v.c_str(), nullptr);
+                else if (k == "pres" || k == "presence_penalty") req_sp.pres = std::strtof(v.c_str(), nullptr);
+                else if (k == "freq" || k == "frequency_penalty") req_sp.freq = std::strtof(v.c_str(), nullptr);
+                else if (k == "rep" || k == "repetition_penalty") req_sp.rep = std::strtof(v.c_str(), nullptr);
+                else if (k == "seed") req_sp.seed = std::strtoull(v.c_str(), nullptr, 10);
             }
 
             std::vector<int32_t> pids;
@@ -1655,7 +1817,7 @@ int main(int argc, char** argv) {
             std::string active_mode = (req_mode == "auto" || req_mode == "-" || req_mode.empty())
                 ? default_mode
                 : req_mode;
-            auto st = engine.generate(pids, req_max_new, stops, req_temp, req_seed, true, active_mode, gamma);
+            auto st = engine.generate(pids, req_max_new, stops, req_sp, true, active_mode, gamma);
             std::fprintf(stderr, "[zako-gemma4] GEN mode=%s n=%d pf=%.2f dec=%.2f acc=%.3f avg_accept=%.2f\n",
                          active_mode.c_str(), st.generated, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
             std::printf("DONE %d %.2f %.2f %.3f%s\n", st.generated, st.pf_tps, st.dec_tps, st.acc, st.cancelled ? " cancelled=1" : "");
@@ -1676,7 +1838,7 @@ int main(int argc, char** argv) {
     }
 
     std::unordered_set<int32_t> stops = {engine.cfg.eos_token_id, engine.cfg.eot_token_id};
-    auto st = engine.generate(pids, max_new, stops, default_temp, 42ULL, false, default_mode, gamma);
+    auto st = engine.generate(pids, max_new, stops, default_sp, false, default_mode, gamma);
     std::fprintf(stderr, "[zako-gemma4] DONE n=%d pf=%.2f tok/s dec=%.2f tok/s acc=%.3f avg_accept=%.2f\n",
                  st.generated, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
     return 0;

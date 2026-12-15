@@ -70,7 +70,7 @@ def test_gemma4_pool_config_translates_flags_and_rejects_bad_kv(tmp_path: Path, 
             "track": "gemma4",
             "family": "gemma4-26b-a4b",
             "kv": "fp8",
-            "max_seq": 131072,
+            "max_seq": 262144,
             "pin": False,
             "lazy_load": True,
         }
@@ -113,3 +113,34 @@ def test_gemma4_csrc_contracts():
     assert "fa_online_softmax_kernel" in kernels
     assert "flash_attention_prefill_cublas" in cu
     assert "Unsupported --lm-head mode" in cu
+
+
+def test_gemma4_default_context_256k_and_max_tokens_32k(tmp_path: Path, monkeypatch):
+    import zako_serving.configuration as scfg
+    g4_bin = tmp_path / "zako-gemma4"
+    g4_bin.write_bytes(b"#!/bin/sh\n")
+    g4_dir = tmp_path / "models" / "Gemma-4-26B-A4B-IT-NVFP4"
+    g4_dir.mkdir(parents=True)
+    (g4_dir / "gemma4_26b_a4b.g4fp4").write_bytes(b"G4FP")
+    cmd, desc = scfg.build_default_engine_cmd(
+        repo_root=tmp_path,
+        models_dir=tmp_path / "models",
+        track="gemma4",
+        prec_flag="auto",
+        max_seq=None,
+        kv_mode="auto",
+        expert_profile=None,
+    )
+    assert "--max-seq" in cmd
+    assert cmd[cmd.index("--max-seq") + 1] == "262144"
+    assert scfg.DEFAULT_MAX_TOKENS == 32768
+
+
+def test_gemma4_sampling_and_bos_contracts():
+    cu = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "zako_gemma4.cu").read_text(encoding="utf-8")
+    assert "build_filtered_dist" in cu
+    assert 'k == "top_k"' in cu
+    assert 'k == "top_p"' in cu
+    assert 'k == "min_p"' in cu
+    conv = (REPO_ROOT / "engines" / "zako" / "tools" / "zako_serving" / "conversation.py").read_text(encoding="utf-8")
+    assert '"bos_token": self._bos_token' in conv

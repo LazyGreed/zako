@@ -95,6 +95,8 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     "/chat": ("chat_ui.html", "text/html; charset=utf-8"),
                     "/chat.css": ("chat_ui.css", "text/css; charset=utf-8"),
                     "/chat.js": ("chat_ui.js", "application/javascript; charset=utf-8"),
+                    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+                    "/favicon.ico": ("favicon.svg", "image/svg+xml"),
                 }
                 if path in ui_assets:
                     name, content_type = ui_assets[path]
@@ -806,6 +808,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
 
             in_think = starts_in_think
             in_tool = False
+            gemma_think_hdr_buf: Optional[str] = None
             just_left_think = False
             think_dec = IncrementalDecoder(rctx.tokenizer)
             content_dec = IncrementalDecoder(rctx.tokenizer)
@@ -896,9 +899,19 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
 
                         if tid == rctx.id_think_start:
                             in_think = True
+                            gemma_think_hdr_buf = "" if rctx._is_gemma4 else None
                             continue
                         if tid == rctx.id_think_end and in_think:
                             rem = think_dec.flush()
+                            if gemma_think_hdr_buf is not None:
+                                rem = gemma_think_hdr_buf + (rem or "")
+                                gemma_think_hdr_buf = None
+                                if rem.startswith("thought\r\n"):
+                                    rem = rem[9:]
+                                elif rem.startswith("thought\n"):
+                                    rem = rem[8:]
+                                elif rem == "thought":
+                                    rem = ""
                             if rem:
                                 emit_delta({"reasoning_content": rem})
                             think_dec.reset()
@@ -923,7 +936,19 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                         if in_think:
                             piece = think_dec.push(tid)
                             if piece:
-                                emit_delta({"reasoning_content": piece})
+                                if gemma_think_hdr_buf is not None:
+                                    gemma_think_hdr_buf += piece
+                                    if "\n" in gemma_think_hdr_buf or len(gemma_think_hdr_buf) >= 16:
+                                        buf = gemma_think_hdr_buf
+                                        gemma_think_hdr_buf = None
+                                        if buf.startswith("thought\r\n"):
+                                            buf = buf[9:]
+                                        elif buf.startswith("thought\n"):
+                                            buf = buf[8:]
+                                        if buf:
+                                            emit_delta({"reasoning_content": buf})
+                                else:
+                                    emit_delta({"reasoning_content": piece})
                         else:
                             piece = content_dec.push(tid)
                             if just_left_think and piece:
@@ -939,6 +964,15 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 if client_alive:
                     if in_think:
                         rem = think_dec.flush()
+                        if gemma_think_hdr_buf is not None:
+                            rem = gemma_think_hdr_buf + (rem or "")
+                            gemma_think_hdr_buf = None
+                            if rem.startswith("thought\r\n"):
+                                rem = rem[9:]
+                            elif rem.startswith("thought\n"):
+                                rem = rem[8:]
+                            elif rem == "thought":
+                                rem = ""
                         if rem:
                             emit_delta({"reasoning_content": rem})
                     elif in_tool and tool_parser is not None:
@@ -1085,7 +1119,18 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
             if cur_tool:
                 tool_blocks.append(cur_tool)
 
-            reasoning_text = rctx.tokenizer.decode(think_ids, skip_special_tokens=False).strip() if think_ids else ""
+            if think_ids:
+                reasoning_raw = rctx.tokenizer.decode(think_ids, skip_special_tokens=False)
+                if rctx._is_gemma4:
+                    if reasoning_raw.startswith("thought\r\n"):
+                        reasoning_raw = reasoning_raw[9:]
+                    elif reasoning_raw.startswith("thought\n"):
+                        reasoning_raw = reasoning_raw[8:]
+                    elif reasoning_raw == "thought":
+                        reasoning_raw = ""
+                reasoning_text = reasoning_raw.strip()
+            else:
+                reasoning_text = ""
             content_text = rctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else ""
             if reasoning_text or saw_think_end:
                 content_text = content_text.lstrip("\n")
