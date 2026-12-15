@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import json
+import math
 import os
 import re
 import shlex
@@ -1463,6 +1464,42 @@ def build_usage_payload(
     }
 
 
+def build_chat_metrics(
+    stats: Dict[str, Any], prompt_tokens: int, completion_tokens: int,
+    cached_tokens: int, context_window: Optional[int], max_output_tokens: int,
+    ttft_ms: Optional[float], elapsed_ms: float, done_reported: bool,
+    cache_tracker_enabled: bool,
+) -> Dict[str, Any]:
+    """Opt-in SSE telemetry. A prefix match is not proof of an engine cache read."""
+    def reported(key: str) -> Optional[float]:
+        val = stats.get(key)
+        if not done_reported or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return None
+        return val if val >= 0 else None
+
+    source = ("engine" if done_reported and stats.get("cached_tokens") is not None
+              else "estimated" if cache_tracker_enabled and done_reported else "unavailable")
+    cache_read = max(0, min(cached_tokens, prompt_tokens)) if source != "unavailable" else None
+    return {
+        "phase": "complete",
+        "prompt_tokens": prompt_tokens,
+        "output_tokens": completion_tokens,
+        "context_used": prompt_tokens + completion_tokens,
+        "context_window": context_window,
+        "max_output_tokens": max_output_tokens,
+        "prefill_tps": reported("prefill_tps"),
+        "decode_tps": reported("decode_tps"),
+        "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+        "elapsed_ms": round(elapsed_ms, 1),
+        "cache_read_tokens": cache_read,
+        "cache_hit_rate": cache_read / prompt_tokens if cache_read is not None and prompt_tokens else None,
+        "cache_source": source,
+        "spec_avg_accept": reported("avg_accept"),
+        "vram_mib": reported("vram_mib") if reported("vram_mib") is not None else reported("ledger_vram_mib"),
+        "engine_done": done_reported,
+    }
+
+
 class PrefixCacheTracker:
     """Thread-safe multi-session LRU tracker for prompt prefix-cache telemetry.
 
@@ -2857,6 +2894,8 @@ class MultiModelRouter:
                 "idle_timeout_sec": c.idle_timeout_sec,
                 "engine_state": lc["engine_state"],
                 "engine_loaded": lc["engine_loaded"],
+                "context_window": c.max_seq,
+                "max_output_tokens": min(32768, c.default_max_tokens),
             }
             if c.model_aliases:
                 entry["aliases"] = list(c.model_aliases)
@@ -3374,16 +3413,33 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
         def do_GET(self) -> None:
             try:
                 path = self.path.split("?", 1)[0]
-                if path in ("/", "/index.html"):
-                    ui_path = Path(__file__).resolve().parent / "chat_ui.html"
-                    if ui_path.exists():
-                        raw = ui_path.read_bytes()
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/html; charset=utf-8")
-                        self.send_header("Content-Length", str(len(raw)))
-                        self.end_headers()
-                        self.wfile.write(raw)
+                ui_assets = {
+                    "/": ("chat_ui.html", "text/html; charset=utf-8"),
+                    "/index.html": ("chat_ui.html", "text/html; charset=utf-8"),
+                    "/chat": ("chat_ui.html", "text/html; charset=utf-8"),
+                    "/chat.css": ("chat_ui.css", "text/css; charset=utf-8"),
+                    "/chat.js": ("chat_ui.js", "application/javascript; charset=utf-8"),
+                }
+                if path in ui_assets:
+                    name, content_type = ui_assets[path]
+                    ui_path = Path(__file__).resolve().parent / name
+                    if not ui_path.is_file():
+                        self._send_error(404, "Chat asset not installed", code="not_found")
                         return
+                    raw = ui_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Content-Security-Policy",
+                        "default-src 'none'; script-src 'self'; style-src 'self'; "
+                        "connect-src 'self'; img-src 'self' data:; "
+                        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if path in ("/health", "/v1/health"):
                     status_code, snap = ctx.health_snapshot()
                     self._send_json(status_code, snap)
@@ -3401,6 +3457,8 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
                         "object": "model",
                         "created": now,
                         "owned_by": "zako",
+                        "context_window": ctx.max_seq,
+                        "max_output_tokens": min(32768, ctx.default_max_tokens),
                     }
                     if ctx.model_aliases:
                         model_entry["aliases"] = list(ctx.model_aliases)
@@ -3456,8 +3514,9 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
             raise ValueError("`stop` must be a string or list of strings")
 
         def do_POST(self) -> None:
+            request_started = time.monotonic()
             try:
-                self._do_post_inner()
+                self._do_post_inner(request_started)
             except Exception as e:
                 sys.stderr.write(f"[error] POST failed: {e}\n")
                 self._send_error(500, str(e), "server_error", "internal_error")
@@ -3484,7 +3543,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
                     ctrl["force"] = qs["force"][0].strip().lower() in ("1", "true", "yes")
             return ctrl
 
-        def _do_post_inner(self) -> None:
+        def _do_post_inner(self, request_started: Optional[float] = None) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/v1/engine/unload", "/engine/unload"):
                 ctrl = self._read_optional_ctrl_body()
@@ -3594,6 +3653,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
                 self._send_error(400, "`stream_options` must be an object", "invalid_request_error", "invalid_request")
                 return
             include_usage = bool((stream_opts or {}).get("include_usage", False))
+            include_zako_metrics = bool((stream_opts or {}).get("include_zako_metrics", False))
 
             try:
                 max_tokens = self._parse_max_tokens(body, rctx)
@@ -3721,6 +3781,7 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
                         req_id, created, model_name, prompt_ids, prompt_tok_count,
                         eff_max_tokens, starts_in_think, tools, stop_strings, include_usage,
                         req_sampling, rctx,
+                        include_zako_metrics=include_zako_metrics, request_started=request_started,
                     )
                 else:
                     self._handle_non_stream(
@@ -3947,7 +4008,13 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
             include_usage: bool,
             req_sampling: Dict[str, Any],
             rctx: ServerContext,
+            include_zako_metrics: bool = False,
+            request_started: Optional[float] = None,
         ) -> None:
+            started = request_started if request_started is not None else time.monotonic()
+            first_token_ms: Optional[float] = None
+            done_reported = False
+            last_metrics_write = 0.0
             try:
                 self.send_response(200)
                 self._send_cors()
@@ -3967,6 +4034,13 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
                 "created": created,
                 "model": model_name,
                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                **({"zako_metrics": {
+                    "phase": "prefill",
+                    "context_window": rctx.max_seq,
+                    "prompt_tokens": prompt_tok_count,
+                    "context_used": prompt_tok_count,
+                    "max_output_tokens": max_tokens,
+                }} if include_zako_metrics else {}),
             })
 
             in_think = starts_in_think
@@ -4002,8 +4076,28 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
                 for ev_type, payload in rctx.worker.stream_tokens(prompt_ids, max_tokens, rctx.stop_ids, cancel_event=cancel_ev, sampling=req_sampling):
                     if ev_type == "done":
                         stats = payload
+                        done_reported = True
                         break
+                    if payload and first_token_ms is None:
+                        first_token_ms = (time.monotonic() - started) * 1000.0
                     emitted_tok_count += len(payload)
+                    # Token counts are exact worker emissions; engine throughput is
+                    # only available on DONE. Throttle metadata to avoid SSE overhead.
+                    now = time.monotonic()
+                    if include_zako_metrics and client_alive and payload and now - last_metrics_write >= 0.75:
+                        client_alive = self._send_sse({
+                            "id": req_id, "object": "chat.completion.chunk",
+                            "created": created, "model": model_name, "choices": [],
+                            "zako_metrics": {
+                                "phase": "generating",
+                                "context_window": rctx.max_seq,
+                                "prompt_tokens": prompt_tok_count,
+                                "output_tokens": emitted_tok_count,
+                                "context_used": prompt_tok_count + emitted_tok_count,
+                                "ttft_ms": round(first_token_ms, 1) if first_token_ms is not None else None,
+                            },
+                        })
+                        last_metrics_write = now
                     if not client_alive or stop_flt.triggered:
                         cancel_ev.set()
                         break
@@ -4122,14 +4216,23 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter]):
                     }
                     client_alive = self._send_sse(final_chunk)
                 cached_tokens = rctx.record_prefix_cache(prompt_ids, stats) if (client_alive or stats) else 0
-                if client_alive and include_usage:
+                if client_alive and (include_usage or include_zako_metrics):
+                    metrics = {}
+                    if include_zako_metrics:
+                        metrics = {"zako_metrics": build_chat_metrics(
+                            stats, prompt_tok_count, comp_tokens, cached_tokens,
+                            rctx.max_seq, max_tokens, first_token_ms,
+                            (time.monotonic() - started) * 1000.0, done_reported,
+                            rctx.prefix_cache.enabled,
+                        )}
                     client_alive = self._send_sse({
                         "id": req_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_name,
                         "choices": [],
-                        "usage": build_usage_payload(prompt_tok_count, comp_tokens, cached_tokens),
+                        **({"usage": build_usage_payload(prompt_tok_count, comp_tokens, cached_tokens)} if include_usage else {}),
+                        **metrics,
                     })
                 if client_alive:
                     try:
@@ -4300,7 +4403,7 @@ def main() -> None:
     default_models_dir = resolve_default_models_dir(repo_root)
     ap = argparse.ArgumentParser(description="qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    ap.add_argument("--port", type=int, default=8989, help="Bind port (default: 8989)")
     ap.add_argument("--models-dir", default=str(default_models_dir), help="Directory containing downloaded weights & tokenizer-compat (default: <repo_root>/models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
     ap.add_argument("--track", choices=["auto", "core", "lamq14", "gb10", "nvfp4", "iq3_xxs", "gemma4"], default="auto", help="Weight/backend track (default: auto-detects sm_86->core, sm_120a->lamq14, gb10->gb10)")

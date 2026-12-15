@@ -473,7 +473,7 @@ def build_workload_corpus() -> Dict[str, WorkloadSpec]:
             regime="greedy",
             prompt=(
                 "Return the exact Python snippet below verbatim, changing ONLY `timeout_s = 30` to `timeout_s = 60`:\n"
-                "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8080\n"
+                "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8989\n"
                 "    workers: int = 4\n    timeout_s: int = 30\n    enable_metrics: bool = False\n"
                 "    max_conns: int = 1024\n    keepalive_s: int = 15\n```"
             ),
@@ -758,7 +758,7 @@ DRY_RUN_FIXTURE_OUTPUTS: Dict[str, str] = {
         "        if len(self.d) > self.cap:\n            self.d.popitem(last=False)\n```"
     ),
     "synthetic_lookup_ceiling": (
-        "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8080\n"
+        "```python\nclass ServerConfig:\n    host: str = '127.0.0.1'\n    port: int = 8989\n"
         "    workers: int = 4\n    timeout_s: int = 60\n    enable_metrics: bool = False\n"
         "    max_conns: int = 1024\n    keepalive_s: int = 15\n```"
     ),

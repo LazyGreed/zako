@@ -1,0 +1,105 @@
+"""CPU-only integration coverage for the built-in browser client and opt-in metrics."""
+
+import http.client
+import json
+
+from test_serve_zako import _http_json, _start_test_server, _stop_test_server, srv
+
+
+def get(port, path):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        return resp.status, dict(resp.getheaders()), resp.read()
+    finally:
+        conn.close()
+
+
+def chat(port, options):
+    body = {
+        "model": "zako-test-model",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": True,
+        "temperature": 0.0,
+        "stream_options": options,
+    }
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("POST", "/v1/chat/completions", json.dumps(body),
+                     {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        lines = [line[6:] for line in resp.read().decode().splitlines() if line.startswith("data: ")]
+        assert lines[-1] == "[DONE]"
+        return [json.loads(line) for line in lines[:-1]]
+    finally:
+        conn.close()
+
+
+def test_chat_static_routes_and_model_metadata():
+    server, ctx, thread, port = _start_test_server(max_seq=128)
+    try:
+        for path, mime, marker in [
+            ("/", "text/html", b'id="composer"'),
+            ("/chat", "text/html", b'data-theme-choice="system"'),
+            ("/chat.css", "text/css", b"prefers-color-scheme"),
+            ("/chat.js", "application/javascript", b"include_zako_metrics"),
+        ]:
+            code, headers, raw = get(port, path)
+            assert code == 200
+            assert headers["Content-Type"].startswith(mime)
+            assert headers["X-Content-Type-Options"] == "nosniff"
+            assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+            assert marker in raw
+        assert get(port, "/../serve_zako.py")[0] == 404
+        code, _, models = _http_json(port, "GET", "/v1/models")
+        assert code == 200
+        assert models["data"][0]["context_window"] == 128
+        assert models["data"][0]["max_output_tokens"] == 32
+    finally:
+        _stop_test_server(server, ctx, thread)
+
+
+def test_opt_in_stream_metrics_and_legacy_sse():
+    server, ctx, thread, port = _start_test_server(max_seq=128)
+    try:
+        events = chat(port, {"include_usage": True, "include_zako_metrics": True})
+        metrics = [event["zako_metrics"] for event in events if "zako_metrics" in event]
+        assert metrics[0]["phase"] == "prefill"
+        assert metrics[0]["context_window"] == 128
+        assert metrics[0]["context_used"] == metrics[0]["prompt_tokens"]
+        generating = [m for m in metrics if m["phase"] == "generating"]
+        assert generating and generating[0]["output_tokens"] > 0
+        final = metrics[-1]
+        assert final["phase"] == "complete"
+        assert final["engine_done"] is True
+        assert final["prefill_tps"] == 500
+        assert final["decode_tps"] == 100
+        assert final["output_tokens"] == 4
+        assert 0 <= final["ttft_ms"] <= final["elapsed_ms"]
+        assert final["context_used"] == final["prompt_tokens"] + 4
+        assert final["cache_source"] in ("estimated", "unavailable")
+        assert events[-1]["usage"]["total_tokens"] == final["context_used"]
+        legacy = chat(port, {"include_usage": True})
+        assert all("zako_metrics" not in event for event in legacy)
+        assert legacy[-1]["usage"]["completion_tokens"] == 4
+    finally:
+        _stop_test_server(server, ctx, thread)
+
+
+def test_cache_source_and_missing_engine_stats():
+    args = dict(prompt_tokens=100, completion_tokens=5, cached_tokens=20,
+                context_window=128, max_output_tokens=20, ttft_ms=10, elapsed_ms=50,
+                done_reported=True, cache_tracker_enabled=True)
+    actual = srv.build_chat_metrics({"cached_tokens": 20, "prefill_tps": 1000}, **args)
+    assert actual["cache_source"] == "engine"
+    assert actual["cache_read_tokens"] == 20
+    assert actual["cache_hit_rate"] == 0.2
+    assert actual["decode_tps"] is None
+    estimated = srv.build_chat_metrics({}, **args)
+    assert estimated["cache_source"] == "estimated"
+    unavailable = srv.build_chat_metrics({}, **{**args, "done_reported": False})
+    assert unavailable["cache_source"] == "unavailable"
+    assert unavailable["cache_hit_rate"] is None
+    assert unavailable["prefill_tps"] is None

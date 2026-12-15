@@ -482,7 +482,7 @@ def main(argv=None):
         description="Deterministic quality suite (coding, math, tool calling, structured "
                     "output, needle retrieval, perplexity) for an OpenAI-compatible endpoint.",
         epilog=f"Default prompt set: {os.path.relpath(DEFAULT_PROMPTS, ROOT)}")
-    ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--url", default="http://127.0.0.1:8989")
     ap.add_argument("--model", default="qwen4")
     ap.add_argument("--prompts", default=DEFAULT_PROMPTS, help="fixed prompt set JSON")
     ap.add_argument("--only", action="append", default=[],

@@ -52,7 +52,7 @@ grep -q "\[SPEC dflash2+sampled\]" /tmp/t_lamq_s101.err
   --temperature 0.8 --top-p 0.9 --top-k 20 --presence-penalty 0.5 --frequency-penalty 0.2 --seed 202 \
   >/tmp/t_lamq_s202.out 2>/tmp/t_lamq_s202.err
 
-python3 - << 'PYEOF'
+uv run --locked python - << 'PYEOF'
 import json
 t1 = json.loads(open("/tmp/t_lamq_s101.out").read().strip().splitlines()[-1])["tokens"]
 t2 = json.loads(open("/tmp/t_lamq_s202.out").read().strip().splitlines()[-1])["tokens"]
@@ -61,7 +61,7 @@ print(f"  PASS: distribution-preserving sampled dflash2 active & seed-sensitive 
 PYEOF
 
 echo "=== [4/4] Repeated --serve-stdin requests + memory ceiling audit ==="
-python3 - "${BIN}" "${MODEL_DIR}" "${DFLASH}" << 'PYEOF'
+uv run --locked python - "${BIN}" "${MODEL_DIR}" "${DFLASH}" << 'PYEOF'
 import subprocess, sys
 
 bin_p, model_dir, dflash = sys.argv[1:4]

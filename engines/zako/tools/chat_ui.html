@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Zako / Chat</title>
+  <script src="/chat.js"></script>
+  <link rel="stylesheet" href="/chat.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar" aria-label="Conversation history">
+      <div class="brand"><button id="close-sidebar" class="close-sidebar" type="button" aria-label="Close conversations">×</button><span class="wordmark">zako<span>.</span></span><span class="eyebrow">Local inference<br>Chat / 01</span></div>
+      <button class="new-chat" id="new-chat" type="button"><span>New conversation</span><span aria-hidden="true">＋</span></button>
+      <div class="section-label">Conversations</div>
+      <nav id="history" class="history" aria-label="Saved conversations"></nav>
+      <div class="sidebar-bottom">
+        <div class="section-label">Appearance</div>
+        <div class="theme-switch" role="group" aria-label="Color theme">
+          <button data-theme-choice="system" type="button">System</button>
+          <button data-theme-choice="light" type="button">Light</button>
+          <button data-theme-choice="dark" type="button">Dark</button>
+        </div>
+        <p class="note">History stays in this browser tab. Prompts are sent to the connected Zako server.</p>
+        <button class="quiet" id="clear-history" type="button">Clear conversations</button>
+      </div>
+    </aside>
+    <main class="workspace">
+      <header class="topbar">
+        <div class="top-left">
+          <button id="menu" class="menu" type="button" aria-label="Toggle conversations" aria-expanded="false" aria-controls="sidebar">☰</button>
+          <label class="model-field"><span class="eyebrow">Model</span><select id="model" aria-label="Select model" disabled><option>Connecting…</option></select></label>
+        </div>
+        <div class="top-right">
+          <button id="refresh" class="quiet refresh" type="button" title="Refresh available models" aria-label="Refresh available models">↻</button>
+          <span id="connection" class="connection" role="status">Connecting</span>
+          <details class="settings">
+            <summary>Settings</summary>
+            <div class="settings-panel">
+              <label for="max-output">Maximum output tokens</label>
+              <input id="max-output" type="number" min="1" max="32768" step="1" placeholder="Server default">
+              <p class="note">Leave blank to use the model's default. The server limits output to remaining context.</p>
+            </div>
+          </details>
+        </div>
+      </header>
+      <div class="thread" id="thread" tabindex="0" aria-label="Conversation">
+        <div class="reading-column" id="messages">
+          <section class="welcome" id="welcome">
+            <div class="eyebrow"><span class="index-mark">01</span> / A workspace for thinking</div>
+            <h1>Make room<br>for <em>thought</em><span>.</span></h1>
+            <p>Ask a question, work through a problem, or start with a rough idea.</p>
+            <div class="suggestions" aria-label="Example prompts">
+              <button type="button" data-prompt="Explain a complex topic in simple terms.">Explain a concept <span aria-hidden="true">↗</span></button>
+              <button type="button" data-prompt="Help me write a concise, clear draft. Ask me what I want to write first.">Work on a draft <span aria-hidden="true">↗</span></button>
+              <button type="button" data-prompt="Help me reason through a technical problem step by step. Ask me for the details first.">Solve a problem <span aria-hidden="true">↗</span></button>
+            </div>
+          </section>
+        </div>
+      </div>
+      <footer class="composer-area">
+        <div class="reading-column">
+          <div id="context-line" class="context-line" hidden>
+            <span id="context-label"></span><progress id="context-progress" max="1" value="0" aria-label="Context usage"></progress>
+          </div>
+          <form id="composer" class="composer">
+            <label class="sr-only" for="prompt">Message</label>
+            <textarea id="prompt" placeholder="Ask anything…" rows="2" spellcheck="true" required></textarea>
+            <div class="composer-actions"><span class="note desktop-hint">Enter to send · Shift + Enter for a new line</span><button id="stop" class="stop" type="button" hidden>Stop</button><button id="send" class="send" type="submit" disabled>Send <span aria-hidden="true">↑</span></button></div>
+          </form>
+          <div class="footer-note"><span id="activity" role="status" aria-live="polite">Loading models…</span><span>Zako / Local inference</span></div>
+        </div>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

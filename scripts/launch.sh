@@ -9,9 +9,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+command -v uv >/dev/null 2>&1 || { echo "uv is required: https://docs.astral.sh/uv/getting-started/installation/" >&2; exit 1; }
+UV_PY=(uv run --project "$ROOT" --locked --no-dev python)
 TRACK="${TRACK:-lamq13}"
 HOST="${HOST:-127.0.0.1}"
-PORT="${PORT:-8080}"
+PORT="${PORT:-8989}"
 KV_MODE="${KV_MODE:-int8}"
 MAX_SEQ="${MAX_SEQ:-131072}"
 MODE="${MODE:-hybrid}"
@@ -103,7 +105,7 @@ if [[ "$TRACK" == "dgx-dual" ]]; then
     MODE="$MODE" \
     SAMPLING_PRESET="$SAMPLING_PRESET" \
     REASONING_EFFORT_GB10="$REASONING_EFFORT_GB10" \
-    python3 -c '
+    "${UV_PY[@]}" -c '
 import json, os
 def _b(k): return os.environ.get(k, "0").strip().lower() in ("1", "true", "yes", "on")
 gemma_dflash = os.environ["GEMMA4_DFLASH"]
@@ -153,7 +155,7 @@ print(json.dumps(pool))
 '
   )"
 
-  exec python3 "$ROOT/engines/zako/tools/serve_zako.py" \
+  exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_zako.py" \
     --pool-config "$POOL_JSON" \
     --default-model "$DGX_DUAL_DEFAULT_MODEL" \
     --host "$HOST" --port "$PORT" \
@@ -167,7 +169,7 @@ if [[ "$TRACK" == "gb10" ]]; then
   GB10_Q4IQ="${GB10_Q4IQ:-$GB10_MODEL_DIR/swift_q4kxl.q4iq}"
   GB10_PLE="${GB10_PLE:-$GB10_MODEL_DIR/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf}"
   GB10_DFLASH="${GB10_DFLASH:-$ROOT/models/DFlash2/dflash2_q4.q4iq}"
-  exec python3 "$ROOT/engines/zako/tools/serve_zako.py" \
+  exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_zako.py" \
     --engine-bin "$ROOT/engines/zako/zako-core" \
     --model "$GB10_Q4IQ" \
     --ple-gguf "$GB10_PLE" \
@@ -184,7 +186,7 @@ fi
 
 if [[ "$TRACK" == "lamq14" ]]; then
   LAMQ14_DIR="${LAMQ14_DIR:-$MODEL_CACHE/Qwen4-35B-A3B-LookAtMyQuant-14.7GB}"
-  exec python3 "$ROOT/engines/zako/tools/serve_lamq14.py" \
+  exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_lamq14.py" \
     --model "$LAMQ14_DIR" \
     --host "$HOST" --port "$PORT" \
     --max-seq "${MAX_SEQ_LAMQ14:-262144}" \
@@ -224,4 +226,4 @@ else
   ARGS+=(--expert-profile "$ROOT/engines/zako/profiles/cyber_q4km_q4ep.bin")
 fi
 
-exec python3 "$ROOT/engines/zako/tools/serve_zako.py" "${ARGS[@]}" "$@"
+exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_zako.py" "${ARGS[@]}" "$@"

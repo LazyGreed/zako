@@ -2,7 +2,15 @@
 
 > **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#memory) explains memory hierarchy, hardware contracts and adaptive verification. This technical document retains its original measurement scope.
 
-`zako` splits Qwen4-35B-A3B inference into two GPU-tuned native binaries behind one CLI dispatcher (`zako`) and one OpenAI-compatible HTTP/SSE server (`serve_zako.py`). Both tracks share hardware budget contracts, quantization math, exact `T=0`/`T>0` speculative verification, and rollback self-tests.
+Zako has three native inference backends. The HTTP server routes models to persistent native workers and serves the browser chat on the same endpoint (default port 8989).
+
+| Backend | Model family | Hardware |
+| --- | --- | --- |
+| `zako-core` | Qwen4, packed GGUF | sm_86, sm_120a, sm_121a |
+| `zako-lamq14` | Qwen4, native LAMQ14 weights | sm_120a |
+| `zako-gemma4` | Gemma 4 26B-A4B, NVFP4 | GB10 measured; other targets require validation |
+
+The two Qwen tracks share memory contracts and speculative verification machinery. Gemma has its own kernels and assistant MTP path; do not infer identical certification coverage. The diagram below describes the original Qwen dispatcher. See [GB10 research](07-gb10-sm121a-dgx.md) for native Gemma measurements and the dual-model router.
 
 ```text
 +-------------------------------------------------------------------------+

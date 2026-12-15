@@ -175,16 +175,16 @@ Both tracks are tested at `temperature=0.9, top_p=0.95, top_k=40` (`48` independ
 export PATH="/usr/lib/wsl/lib:/usr/local/cuda/bin:$PATH"   # WSL2 only
 make -C engines/zako -j$(nproc)
 make -C engines/zako test
-.venv/bin/python -m pytest -q tests/test_model_registry.py tests/test_serve_zako.py \
+uv run python -m pytest -q tests/test_model_registry.py tests/test_serve_zako.py \
   tests/test_build_manifest.py tests/test_release_gate.py tests/test_spec_distribution.py
 ```
 
-### DGX Spark `sm_121a` (`zako-core` + `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2`)
+### DGX Spark `sm_121a` (`zako-core` + `Swift-Qwen4-35B-A3B-Q4_K_XL` + `DFlash2`)
 
 ```bash
 # Always pass --dflash models/DFlash2/dflash2_q4.q4iq for --mode hybrid or --mode dflash
 ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core \
-  --model models/Swift-Qwen4-35B-A3B-Q5_K_M/swift_q5km.q4iq \
+  --model models/Swift-Qwen4-35B-A3B-Q4_K_XL/swift_q4kxl.q4iq \
   --dflash models/DFlash2/dflash2_q4.q4iq \
   --kv int8 --max-seq 262144 --max-new 128 --mode hybrid --temp 0.0
 ```
@@ -196,14 +196,14 @@ ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 ./engines/zako/zako-core \
 DFLASH=models/DFlash2/dflash2_m4_coding_v4.q4iq make -C engines/zako test-gpu
 
 # 9-workload 256K matrix
-.venv/bin/python -u scripts/bench_p2_matrix.py \
+uv run python -u scripts/bench_p2_matrix.py \
   --track lamq14 --profile 256k --modes nospec,hybrid --regimes greedy \
   --dflash models/DFlash2/dflash2_m4_coding_v4.q4iq --out /tmp/matrix_sm120.json
 
 # Distribution equivalence & 256K coding-harness suite
-.venv/bin/python -u tests/test_spec_distribution.py \
+uv run python -u tests/test_spec_distribution.py \
   --track lamq14 --dflash models/DFlash2/dflash2_m4_coding_v4.q4iq --draws 48
-.venv/bin/python -u tests/test_256k_harness.py \
+uv run python -u tests/test_256k_harness.py \
   --live-gpu --profile rtx5070ti --max-seq 262144 --kv q8_0 --mode hybrid
 ```
 
@@ -218,22 +218,22 @@ DFLASH=models/DFlash2/dflash2_m4_coding_v4.q4iq make -C engines/zako test-gpu
   --kv int8 --max-seq 262144 --max-new 128 --mode hybrid --temp 0.0
 
 # GPU regression (6/6: unsupported HW, overflow, rollback, sampled spec, prefix cache, caps)
-.venv/bin/python -u tests/test_gpu_regression.py
+uv run python -u tests/test_gpu_regression.py
 
 # 9-workload 256K matrix & 256K coding-harness suite
-.venv/bin/python -u scripts/bench_p2_matrix.py \
+uv run python -u scripts/bench_p2_matrix.py \
   --track core --profile 256k --modes nospec,hybrid --regimes greedy \
   --out /tmp/matrix_sm86.json
-.venv/bin/python -u tests/test_spec_distribution.py --track core --draws 48
-.venv/bin/python -u tests/test_256k_harness.py \
+uv run python -u tests/test_spec_distribution.py --track core --draws 48
+uv run python -u tests/test_256k_harness.py \
   --live-gpu --profile rtx3050 --max-seq 262144 --kv int4 --mode hybrid
 ```
 
 ### Code Quality Gates (OpenAI Endpoint)
 
 ```bash
-.venv/bin/python scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8080/v1 --output /tmp/he_zako.jsonl
-.venv/bin/python scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
+uv run --locked --extra eval python scripts/eval_humaneval_plus.py --base-url http://127.0.0.1:8989 --output /tmp/he_zako.jsonl
+uv run --locked --extra eval python scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8989
 ```
 
 ### DGX Spark GB10 `sm_121a` (`zako-gemma4` + `Gemma-4-26B-A4B-IT-NVFP4`)
@@ -248,7 +248,7 @@ DFLASH=models/DFlash2/dflash2_m4_coding_v4.q4iq make -C engines/zako test-gpu
 ```bash
 # Build & regression tests
 make -C engines/zako zako-gemma4 ARCH=sm_121a -j8
-python3 -m pytest -q tests/test_gemma4.py
+uv run --locked pytest -q tests/test_gemma4.py
 
 # Dual-model router (zako-gemma4 pinned + zako-core lazy-loaded)
 HOST=0.0.0.0 PORT=8989 TRACK=dgx-dual ./scripts/launch.sh

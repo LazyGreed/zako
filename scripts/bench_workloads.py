@@ -51,7 +51,7 @@ from dataclasses import dataclass
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"
-    port: int = 8080
+    port: int = 8989
     workers: int = 4
     timeout_s: int = 30
     enable_metrics: bool = False
@@ -63,7 +63,7 @@ def load_config(path: str) -> ServerConfig:
         raw = json.load(f)
     return ServerConfig(
         host=raw.get("host", "127.0.0.1"),
-        port=int(raw.get("port", 8080)),
+        port=int(raw.get("port", 8989)),
         workers=int(raw.get("workers", 4)),
         timeout_s=int(raw.get("timeout_s", 30)),
         enable_metrics=bool(raw.get("enable_metrics", False)),
@@ -462,7 +462,7 @@ ALL_WORKLOADS = [
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--url", default="http://127.0.0.1:8989")
     ap.add_argument("--workloads", nargs="+", default=ALL_WORKLOADS)
     ap.add_argument("--trials", type=int, default=5)
     ap.add_argument("--warmup-trials", type=int, default=1)

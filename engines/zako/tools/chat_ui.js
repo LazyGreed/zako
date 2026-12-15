@@ -1,0 +1,525 @@
+"use strict";
+// Apply explicit preference before CSS/first paint; OS theme is the fallback.
+try {
+  const theme = localStorage.getItem("zako.chat.theme");
+  if (["system", "light", "dark"].includes(theme)) document.documentElement.dataset.theme = theme;
+} catch (_) {}
+document.addEventListener("DOMContentLoaded", () => {
+  const $ = id => document.getElementById(id);
+  const elements = {
+    sidebar: $("sidebar"), history: $("history"), newChat: $("new-chat"),
+    clear: $("clear-history"), menu: $("menu"), model: $("model"), refresh: $("refresh"),
+    connection: $("connection"), maxOutput: $("max-output"), thread: $("thread"),
+    messages: $("messages"), welcome: $("welcome"), contextLine: $("context-line"),
+    contextLabel: $("context-label"), contextProgress: $("context-progress"),
+    form: $("composer"), prompt: $("prompt"), send: $("send"), stop: $("stop"), activity: $("activity"),
+  };
+  const THEME_KEY = "zako.chat.theme";
+  const CHAT_KEY = "zako.chat.sessions.v1";
+  const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
+  const finite = n => typeof n === "number" && Number.isFinite(n);
+  const fmt = n => finite(n) ? number.format(n) : "—";
+  const seconds = n => finite(n) ? (n < 1000 ? fmt(n) + " ms" : fmt(n / 1000) + " s") : "—";
+  const rate = n => finite(n) ? fmt(n) + " tok/s" : "—";
+  const percentage = n => finite(n) ? fmt(n * 100) + "%" : "—";
+  const id = () => globalThis.crypto?.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
+  function readStorage(store, key) { try { return window[store].getItem(key); } catch (_) { return null; } }
+  function writeStorage(store, key, value) { try { window[store].setItem(key, value); return true; } catch (_) { return false; } }
+  function create(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+  function setTheme(theme) {
+    if (!["system", "light", "dark"].includes(theme)) theme = "system";
+    document.documentElement.dataset.theme = theme;
+    document.querySelectorAll("[data-theme-choice]").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
+    });
+    writeStorage("localStorage", THEME_KEY, theme);
+  }
+  setTheme(readStorage("localStorage", THEME_KEY) || "system");
+  document.querySelectorAll("[data-theme-choice]").forEach(btn => {
+    btn.addEventListener("click", () => setTheme(btn.dataset.themeChoice));
+  });
+
+  let chats = [];
+  let selected = null;
+  let models = [];
+  let busy = null;
+  let loadingModels = false;
+  try {
+    const saved = JSON.parse(readStorage("sessionStorage", CHAT_KEY) || "null");
+    if (saved && Array.isArray(saved.chats)) {
+      chats = saved.chats.filter(c => c && typeof c.id === "string" && Array.isArray(c.messages));
+      selected = saved.selected;
+      for (const chat of chats) {
+        for (const message of chat.messages) {
+          if (message.status === "streaming") message.status = "stopped";
+        }
+      }
+    }
+  } catch (_) { /* Session storage is optional. */ }
+  function current() { return chats.find(c => c.id === selected); }
+  function save() { writeStorage("sessionStorage", CHAT_KEY, JSON.stringify({chats, selected})); }
+  function makeChat(model = models[0]?.id || "") {
+    const c = {id: id(), model, title: "New conversation", messages: [], maxOutput: ""};
+    chats.unshift(c);
+    selected = c.id;
+    return c;
+  }
+  if (!current()) makeChat();
+  function setActivity(message) { elements.activity.textContent = message; }
+  function closeSidebar() {
+    elements.sidebar.classList.remove("is-open");
+    elements.menu.setAttribute("aria-expanded", "false");
+  }
+  elements.menu.addEventListener("click", () => {
+    const open = elements.sidebar.classList.toggle("is-open");
+    elements.menu.setAttribute("aria-expanded", String(open));
+    if (open) elements.newChat.focus();
+  });
+  $("close-sidebar")?.addEventListener("click", () => { closeSidebar(); elements.menu.focus(); });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && elements.sidebar.classList.contains("is-open")) {
+      closeSidebar(); elements.menu.focus();
+    }
+  });
+  document.addEventListener("pointerdown", event => {
+    if (elements.sidebar.classList.contains("is-open") &&
+        !elements.sidebar.contains(event.target) && !elements.menu.contains(event.target)) closeSidebar();
+  });
+  function modelInfo(chat = current()) { return models.find(m => m.id === chat?.model); }
+  function updateControls() {
+    const active = !!busy;
+    elements.model.disabled = active || loadingModels || !models.length;
+    elements.refresh.disabled = active || loadingModels;
+    elements.maxOutput.disabled = active;
+    elements.newChat.disabled = active;
+    elements.clear.disabled = active;
+    elements.send.disabled = active || loadingModels || !modelInfo() || !elements.prompt.value.trim();
+    elements.stop.hidden = !active;
+    elements.stop.disabled = !!busy?.controller.signal.aborted;
+    elements.history.querySelectorAll("button").forEach(b => b.disabled = active);
+  }
+  function renderHistory() {
+    elements.history.replaceChildren();
+    for (const chat of chats) {
+      const button = create("button", "", chat.title || "New conversation");
+      button.type = "button";
+      button.title = chat.title || "New conversation";
+      button.setAttribute("aria-current", String(chat.id === selected));
+      button.addEventListener("click", () => {
+        if (busy) return;
+        selected = chat.id;
+        elements.prompt.value = "";
+        save(); render();
+        setActivity("Ready"); closeSidebar();
+      });
+      elements.history.append(button);
+    }
+    updateControls();
+  }
+  function chooseModel() {
+    const chat = current();
+    if (!chat) return;
+    elements.model.replaceChildren();
+    if (!models.length) {
+      elements.model.append(new Option(loadingModels ? "Connecting…" : "No models available", ""));
+      return;
+    }
+    if (!modelInfo(chat)) chat.model = models[0].id;
+    for (const model of models) elements.model.append(new Option(model.id, model.id));
+    elements.model.value = chat.model;
+    elements.maxOutput.value = chat.maxOutput || "";
+    const defaultMax = modelInfo(chat)?.max_output_tokens;
+    elements.maxOutput.placeholder = finite(defaultMax) ? fmt(defaultMax) + " (default)" : "Server default";
+  }
+  async function loadModels() {
+    if (busy || loadingModels) return;
+    loadingModels = true;
+    elements.connection.textContent = "Connecting";
+    elements.connection.dataset.state = "loading";
+    updateControls();
+    try {
+      const response = await fetch("/v1/models", {cache: "no-store"});
+      if (!response.ok) throw new Error("Model list unavailable (HTTP " + response.status + ")");
+      const payload = await response.json();
+      models = Array.isArray(payload.data) ? payload.data.filter(m => m && typeof m.id === "string") : [];
+      elements.connection.textContent = models.length ? "Connected" : "No models";
+      elements.connection.dataset.state = models.length ? "online" : "offline";
+      setActivity(models.length ? "Ready" : "Configure a model on the server.");
+    } catch (err) {
+      models = [];
+      elements.connection.textContent = "Disconnected";
+      elements.connection.dataset.state = "offline";
+      setActivity(err.message + " · Refresh to retry.");
+    } finally {
+      loadingModels = false;
+      chooseModel(); updateContext(); updateControls(); save();
+    }
+  }
+
+  // Deliberately render a small Markdown subset with DOM text nodes, never model-supplied HTML.
+  function inline(parent, value) {
+    const re = /(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+    let cursor = 0;
+    for (const match of value.matchAll(re)) {
+      parent.append(document.createTextNode(value.slice(cursor, match.index)));
+      const part = match[0];
+      if (part.startsWith("\x60")) parent.append(create("code", "", part.slice(1, -1)));
+      else if (part.startsWith("**")) parent.append(create("strong", "", part.slice(2, -2)));
+      else if (part.startsWith("*")) parent.append(create("em", "", part.slice(1, -1)));
+      else {
+        const split = part.lastIndexOf("](");
+        const link = create("a", "", part.slice(1, split));
+        try {
+          const url = new URL(part.slice(split + 2, -1));
+          if (!["https:", "http:"].includes(url.protocol)) throw new Error("Invalid URL");
+          link.href = url.href; link.target = "_blank"; link.rel = "noopener noreferrer";
+          parent.append(link);
+        } catch (_) { parent.append(document.createTextNode(part)); }
+      }
+      cursor = match.index + part.length;
+    }
+    parent.append(document.createTextNode(value.slice(cursor)));
+  }
+  function markdown(target, value) {
+    target.replaceChildren();
+    const lines = String(value || "").replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      if (/^\s*\x60{3}/.test(line)) {
+        const lang = line.replace(/^\s*\x60{3}/, "").trim();
+        const block = [];
+        i++;
+        while (i < lines.length && !/^\s*\x60{3}\s*$/.test(lines[i])) block.push(lines[i++]);
+        if (i < lines.length) i++;
+        const pre = create("pre");
+        const code = create("code", "", block.join("\n"));
+        if (lang) pre.setAttribute("aria-label", lang + " code");
+        pre.append(code); target.append(pre); continue;
+      }
+      const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+      if (heading) {
+        const h = create("h" + Math.min(4, heading[1].length + 1));
+        inline(h, heading[2]); target.append(h); i++; continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
+        const ordered = /^\s*\d+\.\s+/.test(line);
+        const prefix = ordered ? /^\s*\d+\.\s+/ : /^\s*[-*+]\s+/;
+        const list = create(ordered ? "ol" : "ul");
+        while (i < lines.length && prefix.test(lines[i])) {
+          const li = create("li"); inline(li, lines[i++].replace(prefix, "")); list.append(li);
+        }
+        target.append(list); continue;
+      }
+      if (/^>\s?/.test(line)) {
+        const quote = create("blockquote");
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          if (quote.childNodes.length) quote.append(create("br"));
+          inline(quote, lines[i++].replace(/^>\s?/, ""));
+        }
+        target.append(quote); continue;
+      }
+      const p = create("p");
+      inline(p, line); i++;
+      while (i < lines.length && lines[i].trim() &&
+             !/^(?:\s*\x60{3}|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i])) {
+        p.append(create("br")); inline(p, lines[i++]);
+      }
+      target.append(p);
+    }
+  }
+  function responseMetrics(message) {
+    const m = message.metrics;
+    if (!m || (!finite(m.output_tokens) && !finite(m.ttft_ms))) return null;
+    const details = create("details", "metrics");
+    const brief = [];
+    if (finite(m.decode_tps)) brief.push(rate(m.decode_tps));
+    if (finite(m.output_tokens)) brief.push(fmt(m.output_tokens) + " tokens");
+    if (finite(m.ttft_ms)) brief.push(seconds(m.ttft_ms) + " to first token");
+    details.append(create("summary", "", "Response details" + (brief.length ? " · " + brief.join(" · ") : "")));
+    const grid = create("dl", "metrics-grid");
+    const metric = (label, value, title = "") => {
+      const item = create("div", "metric");
+      const dt = create("dt", "", label);
+      if (title) dt.title = title;
+      item.append(dt, create("dd", "", value)); grid.append(item);
+    };
+    metric("Prefill speed", rate(m.prefill_tps), "Engine-reported prompt processing throughput.");
+    metric("Decode speed", rate(m.decode_tps), "Engine-reported generation throughput.");
+    metric("First token (TTFT)", seconds(m.ttft_ms), "Server request to first generated token, including queue and model load.");
+    metric("Context used / window", fmt(m.context_used) + " / " + fmt(m.context_window), "Prompt + generated tokens for this response.");
+    metric("Output tokens", fmt(m.output_tokens));
+    metric("Input tokens", fmt(m.prompt_tokens));
+    const estimated = m.cache_source === "estimated";
+    metric("Cache read" + (estimated ? " (est.)" : ""), fmt(m.cache_read_tokens), "Cached prompt tokens reported by the engine or estimated from prefix matches.");
+    metric("Cache hit rate" + (estimated ? " (est.)" : ""), percentage(m.cache_hit_rate), "Cached prompt tokens divided by input tokens for this request.");
+    metric("Total time", seconds(m.elapsed_ms), "Server-side request duration.");
+    if (finite(m.spec_avg_accept)) metric("Spec. acceptance", fmt(m.spec_avg_accept) + "×", "Engine-reported average accepted tokens.");
+    if (finite(m.vram_mib)) metric("Device memory", fmt(m.vram_mib / 1024) + " GiB", "Engine-reported memory allocation.");
+    if (finite(m.max_output_tokens)) metric("Output limit", fmt(m.max_output_tokens), "Effective generation limit after context validation.");
+    details.append(grid);
+    const source = estimated ? "Cache figures are prefix-match estimates, not measured GPU cache reads."
+      : m.cache_source === "engine" ? "Cache figures are reported by the engine."
+      : "This backend did not report cache reads.";
+    details.append(create("p", "note", source + " A dash means unavailable."));
+    return details;
+  }
+  function updateContext(metrics = null) {
+    const chat = current();
+    const info = modelInfo(chat);
+    const last = metrics || [...(chat?.messages || [])].reverse().find(m => m.model === chat.model && m.metrics)?.metrics;
+    const limit = last?.context_window ?? info?.context_window;
+    const used = last?.context_used;
+    elements.contextLine.hidden = !finite(limit) || limit <= 0;
+    if (elements.contextLine.hidden) return;
+    elements.contextLabel.textContent = finite(used)
+      ? "Context · " + fmt(used) + " / " + fmt(limit) + " tokens"
+      : "Context window · " + fmt(limit) + " tokens";
+    elements.contextProgress.hidden = !finite(used);
+    elements.contextProgress.value = finite(used) ? Math.min(1, Math.max(0, used / limit)) : 0;
+    elements.contextLabel.title = "Last server-counted context; an unsent message is not included.";
+  }
+  function addMessage(message, index) {
+    const article = create("article", "message " + message.role);
+    article.setAttribute("aria-label", message.role === "user" ? "Your message" : "Assistant response");
+    const label = create("div", "message-label");
+    label.append(create("strong", "", message.role === "user" ? "You" : "Zako"));
+    if (message.role === "assistant" && message.model) label.append(create("span", "", message.model));
+    article.append(label);
+    let reasoning = null, reasoningBody = null, reasoningText = null;
+    if (message.role === "assistant") {
+      reasoning = create("details", "reasoning");
+      reasoning.hidden = !message.reasoning;
+      reasoning.append(create("summary", "", "Reasoning"));
+      reasoningBody = create("pre"); reasoningText = document.createTextNode(message.reasoning || "");
+      reasoningBody.append(reasoningText); reasoning.append(reasoningBody); article.append(reasoning);
+    }
+    const body = create("div", "body" + (message.status === "streaming" ? " streaming" : ""));
+    let textNode;
+    if (message.role === "user" || message.status === "streaming") {
+      textNode = document.createTextNode(message.content || ""); body.append(textNode);
+    } else markdown(body, message.content);
+    article.append(body);
+    if (message.role === "assistant") {
+      const actions = create("div", "response-actions");
+      if (message.status === "streaming") actions.append(create("span", "message-state", "Waiting for response…"));
+      else {
+        if (message.content) {
+          const copy = create("button", "quiet", "Copy response"); copy.type = "button";
+          copy.addEventListener("click", async () => {
+            try { await navigator.clipboard.writeText(message.content); copy.textContent = "Copied"; }
+            catch (_) { setActivity("Clipboard unavailable. Select the text to copy."); }
+          });
+          actions.append(copy);
+        }
+        if (message.status === "error" || message.status === "stopped") {
+          actions.append(create("span", "message-state", message.status === "error" ? message.error || "Request failed" : "Stopped"));
+        } else if (message.finishReason === "length") actions.append(create("span", "message-state", "Output limit reached"));
+        if (index === current().messages.length - 1) {
+          const retry = create("button", "quiet", "Retry"); retry.type = "button";
+          retry.disabled = !!busy;
+          retry.addEventListener("click", () => {
+            if (busy) return;
+            const chat = current();
+            if (chat.messages[index] !== message || chat.messages[index - 1]?.role !== "user") return;
+            const original = chat.messages[index - 1].content;
+            chat.messages.splice(index - 1, 2); elements.prompt.value = original;
+            save(); render(); elements.prompt.focus();
+          });
+          actions.append(retry);
+        }
+      }
+      article.append(actions);
+      const metrics = responseMetrics(message);
+      if (metrics && message.status !== "streaming") article.append(metrics);
+    }
+    elements.messages.append(article);
+    return {article, body, textNode, reasoning, reasoningText};
+  }
+  function nearBottom() {
+    return elements.thread.scrollHeight - elements.thread.scrollTop - elements.thread.clientHeight < 100;
+  }
+  function bottom() { elements.thread.scrollTop = elements.thread.scrollHeight; }
+  function renderThread(scroll = true) {
+    elements.messages.replaceChildren();
+    const chat = current();
+    if (!chat?.messages.length) elements.messages.append(elements.welcome);
+    else chat.messages.forEach(addMessage);
+    if (scroll) bottom();
+  }
+  function render() { chooseModel(); renderHistory(); renderThread(); updateContext(); updateControls(); }
+  elements.newChat.addEventListener("click", () => {
+    if (busy) return;
+    const prev = current();
+    if (prev?.messages.length) makeChat(prev.model);
+    elements.prompt.value = ""; save(); render(); closeSidebar(); elements.prompt.focus(); setActivity("Ready");
+  });
+  elements.clear.addEventListener("click", () => {
+    if (busy || !window.confirm("Clear all conversations in this browser tab?")) return;
+    const model = current()?.model;
+    chats = []; makeChat(model); elements.prompt.value = ""; save(); render(); closeSidebar(); setActivity("Conversations cleared");
+  });
+  elements.model.addEventListener("change", () => {
+    current().model = elements.model.value; save(); updateContext(); chooseModel(); updateControls();
+  });
+  elements.maxOutput.addEventListener("input", () => { current().maxOutput = elements.maxOutput.value; save(); });
+  elements.refresh.addEventListener("click", loadModels);
+  elements.prompt.addEventListener("input", updateControls);
+  elements.prompt.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault(); if (!elements.send.disabled) elements.form.requestSubmit();
+    }
+  });
+  elements.welcome.querySelectorAll("[data-prompt]").forEach(button => button.addEventListener("click", () => {
+    elements.prompt.value = button.dataset.prompt; updateControls(); elements.prompt.focus();
+  }));
+  elements.stop.addEventListener("click", () => {
+    if (busy) { busy.controller.abort(); elements.stop.disabled = true; setActivity("Stopping…"); }
+  });
+
+  // SSE framing: handle arbitrary UTF-8 network chunks, CRLF, comments and multiline data.
+  async function consumeSSE(response, onEvent) {
+    if (!response.body) throw new Error("The server did not return a stream.");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "", data = [], finished = false;
+    function line(raw) {
+      if (raw.endsWith("\r")) raw = raw.slice(0, -1);
+      if (raw === "") {
+        if (!data.length) return;
+        const value = data.join("\n"); data = [];
+        if (value === "[DONE]") { finished = true; return; }
+        onEvent(JSON.parse(value));
+      } else if (raw.startsWith("data:")) data.push(raw.slice(5).replace(/^ /, ""));
+    }
+    function drain() {
+      let end;
+      while (!finished && (end = buffer.indexOf("\n")) !== -1) {
+        line(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+      }
+    }
+    try {
+      while (!finished) {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          buffer += decoder.decode(); drain();
+          if (buffer && !finished) line(buffer);
+          if (!finished) line("");
+          break;
+        }
+        buffer += decoder.decode(chunk.value, {stream: true}); drain();
+      }
+      if (!finished) throw new Error("Response stream ended before completion.");
+    } finally { try { await reader.cancel(); } catch (_) {} reader.releaseLock(); }
+  }
+  function requestHistory(chat) {
+    return chat.messages
+      .filter(m => m.role === "user" || (m.role === "assistant" && m.content && m.status !== "error" && m.status !== "streaming"))
+      .map(m => ({role: m.role, content: m.content}));
+  }
+  async function generate(event) {
+    event.preventDefault();
+    const chat = current();
+    const text = elements.prompt.value.trim();
+    if (busy || !text || !modelInfo(chat)) return;
+    if (elements.maxOutput.value && !elements.maxOutput.checkValidity()) {
+      elements.maxOutput.closest("details").open = true; elements.maxOutput.reportValidity(); return;
+    }
+    if (!chat.messages.length) chat.title = text.replace(/\s+/g, " ").slice(0, 72);
+    chat.messages.push({role: "user", content: text});
+    const payload = {model: chat.model, messages: requestHistory(chat), stream: true,
+      stream_options: {include_usage: true, include_zako_metrics: true}};
+    if (elements.maxOutput.value) payload.max_completion_tokens = Number(elements.maxOutput.value);
+    const reply = {role: "assistant", model: chat.model, content: "", reasoning: "", status: "streaming", metrics: null};
+    chat.messages.push(reply);
+    const controller = new AbortController();
+    busy = {controller};
+    elements.prompt.value = "";
+    save(); renderHistory(); renderThread(); updateControls(); setActivity("Preparing response…");
+    const article = elements.messages.lastElementChild;
+    const body = article.querySelector(".body");
+    const reasoning = article.querySelector(".reasoning");
+    const reasonBody = reasoning.querySelector("pre");
+    const messageState = article.querySelector(".message-state");
+    let pendingText = "", pendingReason = "", frame = 0;
+    const started = performance.now();
+    let clientFirst = null, gotFinal = false;
+    function flush() {
+      frame = 0;
+      const follow = nearBottom();
+      if (pendingText) { body.append(document.createTextNode(pendingText)); pendingText = ""; }
+      if (pendingReason) { reasoning.hidden = false; reasonBody.append(document.createTextNode(pendingReason)); pendingReason = ""; }
+      if (follow) bottom();
+    }
+    function schedule() { if (!frame) frame = requestAnimationFrame(flush); }
+    try {
+      const response = await fetch("/v1/chat/completions", {
+        method: "POST", headers: {"Content-Type": "application/json", "Accept": "text/event-stream"},
+        body: JSON.stringify(payload), signal: controller.signal,
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.error?.message || "Request failed (HTTP " + response.status + ")");
+      }
+      await consumeSSE(response, chunk => {
+        if (chunk.error) throw new Error(chunk.error.message || "The engine returned an error.");
+        if (chunk.zako_metrics) {
+          reply.metrics = {...(reply.metrics || {}), ...chunk.zako_metrics};
+          updateContext(reply.metrics);
+          if (chunk.zako_metrics.phase === "complete") gotFinal = true;
+          if (chunk.zako_metrics.phase === "generating") {
+            const count = fmt(reply.metrics.output_tokens);
+            setActivity("Generating · " + count + " tokens · " + seconds(reply.metrics.ttft_ms) + " to first token");
+            messageState.textContent = "Generating…";
+          }
+        }
+        if (chunk.usage) {
+          const u = chunk.usage;
+          // Compatibility with a server that exposes usage but not the Zako extension.
+          reply.metrics = {...(reply.metrics || {}),
+            prompt_tokens: u.prompt_tokens, output_tokens: u.completion_tokens, context_used: u.total_tokens};
+          updateContext(reply.metrics);
+          gotFinal = true;
+        }
+        const choice = chunk.choices?.[0];
+        if (!choice) return;
+        if (choice.finish_reason) reply.finishReason = choice.finish_reason;
+        const delta = choice.delta || {};
+        const content = typeof delta.content === "string" ? delta.content : "";
+        const thought = typeof delta.reasoning_content === "string" ? delta.reasoning_content : "";
+        if ((content || thought) && clientFirst === null) {
+          clientFirst = performance.now() - started;
+          if (!finite(reply.metrics?.ttft_ms)) setActivity("Generating · first streamed text in " + seconds(clientFirst));
+          messageState.textContent = "Generating…";
+        }
+        if (content) { reply.content += content; pendingText += content; }
+        if (thought) { reply.reasoning += thought; pendingReason += thought; }
+        if (content || thought) schedule();
+      });
+      if (!gotFinal && !reply.finishReason) throw new Error("Incomplete response; no final metrics or finish reason.");
+      reply.status = "complete";
+      setActivity(reply.finishReason === "length" ? "Output limit reached" : "Response complete");
+    } catch (err) {
+      reply.status = controller.signal.aborted ? "stopped" : "error";
+      reply.error = controller.signal.aborted ? "" : err.message;
+      setActivity(controller.signal.aborted ? "Response stopped" : "Request failed · " + err.message);
+    } finally {
+      if (frame) cancelAnimationFrame(frame);
+      const follow = nearBottom();
+      flush();
+      busy = null;
+      // Partial stream data must not be presented as a completed engine receipt.
+      if (reply.status !== "complete" && !gotFinal) reply.metrics = null;
+      save(); renderThread(false); if (follow) bottom(); updateContext(); updateControls();
+      elements.prompt.focus({preventScroll: true});
+    }
+  }
+  elements.form.addEventListener("submit", generate);
+  render(); loadModels();
+});

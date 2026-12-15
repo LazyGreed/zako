@@ -14,7 +14,6 @@ __pycache__/
 .venv*/
 .pytest_cache/
 *.egg-info/
-uv.lock
 
 # Local model weights & runtime logs
 *.q4iq

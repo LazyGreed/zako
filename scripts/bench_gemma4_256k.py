@@ -91,7 +91,7 @@ class Gemma4Tokenizer:
             from tokenizers import Tokenizer  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
-                "Python package 'tokenizers' is required. Run with .venv/bin/python3 "
+                "Python package 'tokenizers' is required. Run with uv run --locked python "
                 f"(error: {exc})"
             ) from exc
         if not tok_path.exists():

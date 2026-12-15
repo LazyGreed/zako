@@ -1,18 +1,19 @@
 {
-  "title": "zako v0.1.0",
+  "title": "zako",
   "pages": [
     "index",
-    "research-note",
+    "models-and-formats",
+    "serving-and-clients",
+    "benchmarks",
     "architecture",
     "techniques",
-    "---Hardware Research---",
+    "---Hardware research---",
     "ampere-sm86",
     "blackwell-sm120",
     "gb10-sm121a-dgx",
-    "---Reference & Reports---",
-    "benchmarks",
-    "models-and-formats",
-    "serving-and-clients",
-    "lamq14-report"
+    "---Research & provenance---",
+    "research-note",
+    "lamq14-report",
+    "provenance"
   ]
 }

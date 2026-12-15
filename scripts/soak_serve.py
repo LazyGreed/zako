@@ -1065,7 +1065,7 @@ def _build_soak_disclosure(requested_duration_sec: float, actual_duration_sec: f
 
 def run_soak(
     *,
-    url: str = "http://127.0.0.1:8080",
+    url: str = "http://127.0.0.1:8989",
     spawn_cmd: Optional[str] = None,
     startup_timeout: float = 30.0,
     requests_count: int = 40,
@@ -1841,7 +1841,7 @@ def run_soak(
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Prolonged HTTP serving soak & reliability certification runner for serve_zako.py.")
-    ap.add_argument("--url", default="http://127.0.0.1:8080", help="Target serve_zako.py base URL")
+    ap.add_argument("--url", default="http://127.0.0.1:8989", help="Target serve_zako.py base URL")
     ap.add_argument(
         "--spawn-cmd",
         default=None,

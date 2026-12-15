@@ -485,7 +485,7 @@ def main() -> int:
     ap.add_argument("--llama-model", default=None, help="GGUF model path for llama-cli")
     ap.add_argument("--ik-llama-bin", default=None, help="Path to ik_llama.cpp binary")
     ap.add_argument("--ik-llama-model", default=None, help="GGUF model path for ik_llama.cpp")
-    ap.add_argument("--baseline-url", default=None, help="OpenAI-compatible HTTP endpoint URL (e.g. http://127.0.0.1:8080/v1)")
+    ap.add_argument("--baseline-url", default=None, help="OpenAI-compatible HTTP endpoint URL (e.g. http://127.0.0.1:8989/v1)")
     ap.add_argument("--baseline-name", default="openai-compat-baseline")
     ap.add_argument("--baseline-model", default="default")
     ap.add_argument("--baseline-api-key", default=None)

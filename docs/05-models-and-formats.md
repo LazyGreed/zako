@@ -13,6 +13,18 @@
 - **Strips unused MTP layer:** Drops `blk.40.*` to reduce footprint.
 - **Compact DFlash2 drafters:** Packs 5-layer DFlash2 drafters into `.q4iq` (`dflash2_q4.q4iq`: `402–403 MiB` file; on `sm_86` uses `159 MiB` VRAM + 0-VRAM UVA codebooks to fit inside 6 GB; on `sm_121a` uses `403 MiB` unified within the `30,720 MiB` cap; on `sm_120a` `dflash2_m4_coding_v4.q4iq` uses `172.9 MiB` VRAM).
 
+## Prepare a model
+
+Run `uv sync --locked` from the repository root. Download the checkpoint and its tokenizer files from the upstream publisher, following their model license. The bundled Hugging Face client is available as `uv run hf download --help`; pass the exact repository ID and filenames for your chosen release. Preserve the original GGUF needed for PLE and keep tokenizer metadata beside the weights.
+
+For a Qwen GGUF (use the first shard for split files):
+
+```sh
+uv run --locked python engines/zako/tools/pack_q4km.py --gguf /path/to/model.gguf --out /path/to/model.q4iq
+```
+
+Move the resulting pack and required source files into the matching model directory below, or use explicit server model paths. See the registered models and profile-specific drafter requirements before launching.
+
 ## Weight Conversion Tools
 
 ### 1. GGUF -> `.q4iq` (`pack_q4km.py`)
@@ -20,7 +32,7 @@
 Zero-PyTorch converter in [`engines/zako/tools/pack_q4km.py`](../engines/zako/tools/pack_q4km.py) for Qwen4-35B-A3B GGUFs (`Q5_K_M`, `Q4_K_M`, `GSQ-RCO-IQ3_XXS`, `IQ3_S`, `UD-IQ4_XS`, `UD-Q4_K_XL`) and DFlash2 drafters:
 
 ```bash
-python3 engines/zako/tools/pack_q4km.py --help
+uv run python engines/zako/tools/pack_q4km.py --help
 ```
 
 ### 2. LAMQ-5.3 Hot Experts (`pack_lamq_experts.py`)
@@ -28,7 +40,7 @@ python3 engines/zako/tools/pack_q4km.py --help
 Packs `LookAtMyQuant-5.3-13.5GB` native `rtr3`/`rtr4` experts and switchable routers (`stock`, `balanced`, `sweetspot`, `turbo`) into `lamq_experts.bin` + `lamq_meta.bin` for `zako-core`:
 
 ```bash
-python3 engines/zako/tools/pack_lamq_experts.py --help
+uv run --locked --extra pack python engines/zako/tools/pack_lamq_experts.py --help
 ```
 
 ### 3. `LAMQ-14.7GB` (`zako-lamq14`)
@@ -73,14 +85,17 @@ models/
 ├── Cyber-Q4_K_M/                         # cyber_q4km.q4iq, Qwen4-35B-A3B-Cyber-Q4_K_M.gguf
 ├── LookAtMyQuant-5.3-13.5GB/             # lamq_experts.bin, lamq_meta.bin
 ├── DFlash2/                              # dflash2_q4.q4iq, dflash2_m4_coding_v4.q4iq
-├── Swift-Qwen4-35B-A3B-Q5_K_M/           # swift_q5km.q4iq, Swift-Qwen4-35B-A3B-Q5_K_M-00002-of-00002.gguf (Q5_1 PLE)
+├── Swift-Qwen4-35B-A3B-Q4_K_XL/          # swift_q4kxl.q4iq, matching GGUF PLE, tokenizer (DGX default)
+├── Swift-Qwen4-35B-A3B-Q5_K_M/           # optional historical profile
+├── Gemma-4-26B-A4B-IT-NVFP4/             # gemma4_26b_a4b.g4fp4, tokenizer
+├── Gemma-4-26B-A4B-IT-Assistant/         # gemma4_assistant.g4as
 └── tokenizer-compat/                     # fallback tokenizer.json / tokenizer_config.json
 ```
 
 Inspect what `zako` discovers locally without touching the GPU:
 
 ```bash
-python3 engines/zako/tools/model_registry.py --models-dir models
+uv run python engines/zako/tools/model_registry.py --models-dir models
 ```
 
 ## Model Weight Licenses

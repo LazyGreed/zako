@@ -40,13 +40,13 @@
 
 .dark {
   color-scheme: dark;
-  --paper: #111214;
-  --paper-alt: #181A1D;
-  --ink: #F2F2EC;
-  --cobalt: #7080FF;
-  --cobalt-deep: #93A0FF;
-  --graphite: #9BA09C;
-  --rules: #2A2D31;
+  --paper: #17191B;
+  --paper-alt: #202326;
+  --ink: #F1F1EB;
+  --cobalt: #8896FF;
+  --cobalt-deep: #A6B0FF;
+  --graphite: #A9AEAA;
+  --rules: #373C3B;
 
   /* Fumadocs semantic token overrides (Dark — Living Notebook) */
   --color-fd-background: var(--paper);
@@ -59,7 +59,7 @@
   --color-fd-card-foreground: var(--ink);
   --color-fd-border: var(--rules);
   --color-fd-primary: var(--cobalt);
-  --color-fd-primary-foreground: #111214;
+  --color-fd-primary-foreground: #17191B;
   --color-fd-secondary: var(--paper-alt);
   --color-fd-secondary-foreground: var(--ink);
   --color-fd-accent: var(--paper-alt);

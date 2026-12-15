@@ -65,7 +65,7 @@ def query_model(base_url: str, prompt: str, entry_point: str, max_tokens: int, r
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-url", default="http://127.0.0.1:18080")
+    ap.add_argument("--base-url", default="http://127.0.0.1:8989")
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0, help="0 = all 164 problems")
     ap.add_argument("--max-tokens", type=int, default=1024)
