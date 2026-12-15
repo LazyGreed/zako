@@ -1138,7 +1138,7 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
             gw_port,
             "POST",
             "/auth/login",
-            body={"username": "boss", "password": "boss-password-123", "totp_code": compute_totp_code(secret)},
+            body={"username": "boss", "password": "boss-password-123", "totp_code": compute_totp_code(secret, for_time=time.time()+30)},
         )
         assert st == 200
         boss_cookie = hdrs["set-cookie"].split(";")[0]
@@ -1198,7 +1198,7 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
             "POST",
             "/api/me/2fa/disable",
             headers={"Cookie": boss_cookie},
-            body={"code": compute_totp_code(secret)},
+            body={"password": "boss-password-123"},
         )
         assert st == 200
         assert json.loads(raw)["totp_enabled"] is False

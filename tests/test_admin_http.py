@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import sys
+import time
 import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -567,7 +568,7 @@ def test_admin_http_2fa_lifecycle_and_admin_parity(admin_server):
         body={
             "username": "totp_user",
             "password": "totp-password-123",
-            "totp_code": compute_totp_code(secret),
+            "totp_code": compute_totp_code(secret, for_time=time.time()+30),
         },
     )
     assert st == 200
@@ -578,7 +579,7 @@ def test_admin_http_2fa_lifecycle_and_admin_parity(admin_server):
         "POST",
         "/api/me/2fa/disable",
         headers={"Cookie": cookie},
-        body={"code": compute_totp_code(secret)},
+        body={"password": "totp-password-123"},
     )
     assert st == 200
     assert dis["totp_enabled"] is False

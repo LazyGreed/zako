@@ -847,10 +847,10 @@ def test_super_admin_linking_rbac_password_and_2fa(tmp_path: Path) -> None:
             ctrl.login("alice", "alice-password-123")
         assert exc_info.value.error_code == "totp_required"
 
-        sess2 = ctrl.login("alice", "alice-password-123", totp_code=compute_totp_code(setup["secret"]))
+        sess2 = ctrl.login("alice", "alice-password-123", totp_code=compute_totp_code(setup["secret"], for_time=time.time()+30))
         assert sess2["user"]["id"] == alice["id"]
 
-        disabled = ctrl.disable_totp(alice["id"], code=compute_totp_code(setup["secret"]))
+        disabled = ctrl.disable_totp(alice["id"], password="alice-password-123")
         assert disabled["totp_enabled"] is False
     finally:
         ctrl.close()
@@ -1127,5 +1127,42 @@ def test_session_revocation_and_password_rotation(tmp_path):
         ctrl.revoke_session(token)
         with pytest.raises(UnauthorizedError):
             ctrl.authenticate_session(token)
+    finally:
+        ctrl.close()
+
+def test_totp_replay_persists_and_auth_attempts_are_bounded(tmp_path, monkeypatch):
+    from zako_serving.totp import compute_totp_code
+    import zako_serving.access_control as ac
+    path = tmp_path / "access.db"
+    ctrl = AccessController(path)
+    try:
+        uid = ctrl.login("admin", "admin")["user"]["id"]
+        ctrl.change_password(uid, "admin", "new-strong-admin-pw")
+        setup = ctrl.setup_totp(uid)
+        now = time.time()
+        ctrl.enable_totp(uid, compute_totp_code(setup["secret"], for_time=now))
+        next_code = compute_totp_code(setup["secret"], for_time=now+30)
+        ctrl.login("admin", "new-strong-admin-pw", totp_code=next_code)
+        with pytest.raises(UnauthorizedError):
+            ctrl.login("admin", "new-strong-admin-pw", totp_code=next_code)
+        with pytest.raises(UnauthorizedError):
+            ctrl.disable_totp(uid, code=next_code)
+        clock = FakeClock()
+        ctrl._clock = clock
+        monkeypatch.setattr(ac, "AUTH_ATTEMPT_MAX_KEYS", 4)
+        ctrl._login_attempts.clear()
+        for n in range(4):
+            ctrl._auth_attempt_locked(str(n))
+        with pytest.raises(LimitExceededError):
+            ctrl._auth_attempt_locked("overflow")
+        clock.advance(301)
+        ctrl._auth_attempt_locked("fresh")
+        assert list(ctrl._login_attempts) == ["fresh"]
+    finally:
+        ctrl.close()
+    ctrl = AccessController(path)
+    try:
+        with pytest.raises(UnauthorizedError):
+            ctrl.login("admin", "new-strong-admin-pw", totp_code=next_code)
     finally:
         ctrl.close()

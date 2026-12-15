@@ -24,7 +24,7 @@ from zako_serving.totp import (
     build_otpauth_uri,
     generate_qr_svg_data_uri,
     generate_totp_secret,
-    verify_totp_code,
+    compute_totp_code,
 )
 
 __all__ = [
@@ -56,6 +56,7 @@ DEFAULT_USAGE_FLUSH_INTERVAL_S: float = 10.0
 DEFAULT_MAX_KEYS_PER_USER = 10
 LOGIN_RATE_LIMIT_MAX = 10
 LOGIN_RATE_LIMIT_WINDOW_S = 300.0
+AUTH_ATTEMPT_MAX_KEYS = 4096
 _SESSION_SECRET_KEY = "_session_secret"
 
 _VALID_ROLES = frozenset({"super_admin", "admin", "user"})
@@ -588,6 +589,7 @@ class AccessController:
             ("totp_secret", "TEXT"),
             ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
             ("totp_pending_secret", "TEXT"),
+            ("totp_last_step", "INTEGER NOT NULL DEFAULT -1"),
         ):
             if col_name not in user_cols:
                 self._conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
@@ -1092,6 +1094,48 @@ class AccessController:
                                (payload["sid"], payload.get("uid")))
             self._conn.commit()
 
+    def _auth_attempt_locked(self, key: str, *, limit: int = LOGIN_RATE_LIMIT_MAX) -> None:
+        now = self._clock()
+        cutoff = now - LOGIN_RATE_LIMIT_WINDOW_S
+        # Bound attacker-controlled identifier cardinality and discard expired entries.
+        for stale in [k for k, q in self._login_attempts.items() if not q or q[-1] <= cutoff]:
+            del self._login_attempts[stale]
+        if key not in self._login_attempts and len(self._login_attempts) >= AUTH_ATTEMPT_MAX_KEYS:
+            raise LimitExceededError("Authentication temporarily rate limited",
+                                     error_code="login_rate_limited", retry_after=LOGIN_RATE_LIMIT_WINDOW_S)
+        dq = self._login_attempts.setdefault(key, collections.deque())
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            raise LimitExceededError("Too many authentication attempts; try again later",
+                                     error_code="login_rate_limited",
+                                     retry_after=max(1.0, dq[0] + LOGIN_RATE_LIMIT_WINDOW_S - now))
+        dq.append(now)
+
+    @staticmethod
+    def _matching_totp_step(secret: str, code: str) -> int | None:
+        candidate = str(code).strip()
+        if len(candidate) != 6 or not candidate.isascii() or not candidate.isdigit():
+            return None
+        current = int(time.time()) // 30
+        match = None
+        for step in range(current - 1, current + 2):
+            if hmac.compare_digest(candidate, compute_totp_code(secret, for_time=step * 30)):
+                match = step
+        return match
+
+    def _consume_totp_locked(self, user_id: str, secret: str | None, code: str) -> bool:
+        step = self._matching_totp_step(secret, code) if secret else None
+        if step is None:
+            return False
+        cur = self._conn.execute(
+            "UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?",
+            (step, user_id, step),
+        )
+        if cur.rowcount:
+            return True
+        return False
+
     def login(
         self,
         identifier: str,
@@ -1113,22 +1157,11 @@ class AccessController:
                 error_code="invalid_request",
             )
         clean_id = identifier.strip()
-        rate_key = f"{client_ip or 'local'}:{clean_id.lower()}"
-        now_mono = self._clock()
+        if len(clean_id) > 320:
+            raise UnauthorizedError("Invalid username/email or password")
 
         with self._lock:
-            dq = self._login_attempts.setdefault(rate_key, collections.deque())
-            cutoff = now_mono - LOGIN_RATE_LIMIT_WINDOW_S
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
-            if len(dq) >= LOGIN_RATE_LIMIT_MAX:
-                retry_after = max(1.0, dq[0] + LOGIN_RATE_LIMIT_WINDOW_S - now_mono)
-                raise LimitExceededError(
-                    "Too many failed login attempts; try again later",
-                    error_code="login_rate_limited",
-                    retry_after=retry_after,
-                )
-
+            self._auth_attempt_locked("ip:" + str(client_ip or "local"), limit=60)
             row = self._conn.execute(
                 """
                 SELECT id, username, email, password_hash, must_change_password,
@@ -1140,8 +1173,9 @@ class AccessController:
                 (clean_id, clean_id),
             ).fetchone()
 
+            rate_key = "account:" + (row["id"] if row is not None else clean_id.casefold())
+            self._auth_attempt_locked(rate_key)
             if row is None or not _verify_password(password, row["password_hash"]):
-                dq.append(now_mono)
                 raise UnauthorizedError("Invalid username/email or password")
 
             if not bool(row["enabled"]):
@@ -1153,16 +1187,14 @@ class AccessController:
                         "TOTP 2FA code required",
                         error_code="totp_required",
                     )
-                if not row["totp_secret"] or not verify_totp_code(
-                    row["totp_secret"], str(totp_code).strip()
-                ):
-                    dq.append(now_mono)
+                if not self._consume_totp_locked(row["id"], row["totp_secret"], str(totp_code)):
+                    self._conn.rollback()
                     raise UnauthorizedError(
                         "Invalid TOTP 2FA code",
                         error_code="invalid_totp",
                     )
 
-            dq.clear()
+            self._login_attempts.pop(rate_key, None)
             session_token = self._issue_session_locked(row["id"], row["role"])
             self._conn.commit()
             user_dict = self._fetch_user_dict(row["id"])
@@ -1204,6 +1236,7 @@ class AccessController:
                     http_status=404,
                     error_code="not_found",
                 )
+            self._auth_attempt_locked("password:" + user_id)
             if not _verify_password(current_password, row["password_hash"]):
                 raise UnauthorizedError("Current password is incorrect")
             if new_password == current_password or (
@@ -1299,6 +1332,7 @@ class AccessController:
                     http_status=404,
                     error_code="not_found",
                 )
+            self._auth_attempt_locked("2fa:" + user_id)
             pending = row["totp_pending_secret"]
             if not pending:
                 raise AccessControlError(
@@ -1306,14 +1340,15 @@ class AccessController:
                     http_status=400,
                     error_code="totp_not_setup",
                 )
-            if not verify_totp_code(pending, code.strip()):
+            step = self._matching_totp_step(pending, code)
+            if step is None:
                 raise UnauthorizedError(
                     "Invalid TOTP verification code",
                     error_code="invalid_totp",
                 )
             self._conn.execute(
-                "UPDATE users SET totp_secret = totp_pending_secret, totp_pending_secret = NULL, totp_enabled = 1 WHERE id = ?",
-                (user_id,),
+                "UPDATE users SET totp_secret = totp_pending_secret, totp_pending_secret = NULL, totp_enabled = 1, totp_last_step = ? WHERE id = ?",
+                (step, user_id),
             )
             self._conn.commit()
             user_dict = self._fetch_user_dict(user_id)
@@ -1340,10 +1375,10 @@ class AccessController:
                     error_code="not_found",
                 )
             if not by_admin:
+                self._auth_attempt_locked("2fa:" + user_id)
                 if code is not None:
-                    if not row["totp_secret"] or not verify_totp_code(
-                        row["totp_secret"], str(code).strip()
-                    ):
+                    if not self._consume_totp_locked(user_id, row["totp_secret"], str(code)):
+                        self._conn.rollback()
                         raise UnauthorizedError(
                             "Invalid TOTP verification code",
                             error_code="invalid_totp",
@@ -1358,7 +1393,7 @@ class AccessController:
                         error_code="invalid_request",
                     )
             self._conn.execute(
-                "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0 WHERE id = ?",
+                "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0, totp_last_step = -1 WHERE id = ?",
                 (user_id,),
             )
             self._conn.commit()
