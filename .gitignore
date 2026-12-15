@@ -2,6 +2,7 @@
 engines/zako/zako
 engines/zako/zako-core
 engines/zako/zako-lamq14
+engines/zako/zako-gemma4
 *.o
 *.so
 *.cubin
@@ -13,11 +14,14 @@ __pycache__/
 .venv*/
 .pytest_cache/
 *.egg-info/
+uv.lock
 
 # Local model weights & runtime logs
 *.q4iq
 *.gguf
 *.safetensors
+*.g4fp4
+*.g4as
 models/
 logs/
 *.log
