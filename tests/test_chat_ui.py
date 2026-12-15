@@ -184,3 +184,41 @@ def test_gb10_nvidia_smi_na_and_auto_pool_discovery(tmp_path, monkeypatch):
         args=ns,
     )
     assert [e["model_id"] for e in entries_single] == ["swift-qwen4-35b-a3b-q4iq"]
+
+
+def test_context_inspect_endpoint_and_table_ui_assets():
+    server, ctx, thread, port = _start_test_server(max_seq=256)
+    try:
+        code, _, data = _http_json(
+            port,
+            "POST",
+            "/v1/context/inspect",
+            {
+                "model": "zako-test-model",
+                "messages": [
+                    {"role": "user", "content": "Hello world"},
+                    {"role": "assistant", "content": "Hi there"},
+                ],
+                "draft": "Follow up question",
+            },
+        )
+        assert code == 200
+        assert data["exact"] is True
+        assert data["context_window"] == 256
+        assert data["total_prompt_tokens"] >= data["categories"]["user"] + data["categories"]["assistant"]
+        assert data["categories"]["user"] > 0
+        assert data["categories"]["assistant"] > 0
+        assert data["draft_tokens"] > 0
+        assert len(data["messages"]) == 2
+        assert data["messages"][0]["role"] == "user"
+        assert data["messages"][1]["role"] == "assistant"
+
+        _, _, html = get(port, "/")
+        _, _, css = get(port, "/chat.css")
+        _, _, js = get(port, "/chat.js")
+        assert b'id="context-panel"' in html
+        assert b".table-wrap" in css
+        assert b"splitTableRow" in js
+        assert b"/v1/context/inspect" in js
+    finally:
+        _stop_test_server(server, ctx, thread)

@@ -222,6 +222,90 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
 
         def _do_post_inner(self, request_started: Optional[float] = None) -> None:
             path = self.path.split("?", 1)[0]
+            if path in ("/v1/context/inspect", "/context/inspect"):
+                ctrl = self._read_optional_ctrl_body()
+                if is_pool:
+                    try:
+                        rctx = ctx.resolve(ctrl.get("model"))
+                    except KeyError as e:
+                        self._send_error(404, str(e), "invalid_request_error", "model_not_found")
+                        return
+                else:
+                    rctx = ctx
+                raw_msgs = ctrl.get("messages")
+                messages = [m for m in raw_msgs if isinstance(m, dict)] if isinstance(raw_msgs, list) else []
+                draft = ctrl.get("draft") if isinstance(ctrl.get("draft"), str) else ""
+                try:
+                    eff_max_out = self._parse_max_tokens(ctrl, rctx)
+                except ValueError:
+                    eff_max_out = max(1, min(32768, int(rctx.default_max_tokens)))
+
+                def _count_text(text: str) -> int:
+                    if not text:
+                        return 0
+                    return len(rctx.tokenizer.encode(text, add_special_tokens=False))
+
+                system_toks = 0
+                user_toks = 0
+                assistant_toks = 0
+                per_msg: List[Dict[str, Any]] = []
+                for idx, m in enumerate(messages):
+                    role = str(m.get("role") or "user")
+                    raw_content = m.get("content")
+                    if isinstance(raw_content, str):
+                        text = raw_content
+                    elif isinstance(raw_content, list):
+                        text = "\n".join(
+                            str(part.get("text", ""))
+                            for part in raw_content
+                            if isinstance(part, dict) and part.get("type") == "text"
+                        )
+                    else:
+                        text = ""
+                    toks = _count_text(text)
+                    if role in ("system", "developer"):
+                        system_toks += toks
+                    elif role == "assistant":
+                        assistant_toks += toks
+                    else:
+                        user_toks += toks
+                    preview = " ".join(text.split())
+                    if len(preview) > 72:
+                        preview = preview[:71] + "…"
+                    per_msg.append({
+                        "index": idx,
+                        "role": role,
+                        "tokens": toks,
+                        "chars": len(text),
+                        "preview": preview,
+                    })
+
+                total_prompt_toks = 0
+                if messages:
+                    try:
+                        prompt_ids, _ = rctx.encode_chat(messages, None, ctrl)
+                        total_prompt_toks = len(prompt_ids)
+                    except Exception:
+                        total_prompt_toks = system_toks + user_toks + assistant_toks
+                template_toks = max(0, total_prompt_toks - (system_toks + user_toks + assistant_toks))
+                draft_toks = _count_text(draft)
+                self._send_json(200, {
+                    "model": rctx.model_id,
+                    "exact": True,
+                    "context_window": rctx.max_seq,
+                    "max_output_tokens": eff_max_out,
+                    "total_prompt_tokens": total_prompt_toks,
+                    "draft_tokens": draft_toks,
+                    "categories": {
+                        "system": system_toks,
+                        "template": template_toks,
+                        "user": user_toks,
+                        "assistant": assistant_toks,
+                        "draft": draft_toks,
+                    },
+                    "messages": per_msg,
+                })
+                return
             if path in ("/v1/engine/unload", "/engine/unload"):
                 ctrl = self._read_optional_ctrl_body()
                 if is_pool:

@@ -14,7 +14,7 @@ document.addEventListener("DOMContentLoaded", () => {
     refresh: $("refresh"), connection: $("connection"), settings: $("settings"),
     maxOutput: $("max-output"), thread: $("thread"), messages: $("messages"),
     welcome: $("welcome"), contextLine: $("context-line"), contextLabel: $("context-label"),
-    contextProgress: $("context-progress"), form: $("composer"), prompt: $("prompt"),
+    contextProgress: $("context-progress"), contextPanel: $("context-panel"), form: $("composer"), prompt: $("prompt"),
     send: $("send"), stop: $("stop"), activity: $("activity"),
   };
   const THEME_KEY = "zako.chat.theme";
@@ -96,6 +96,12 @@ document.addEventListener("DOMContentLoaded", () => {
   function closeSettings() {
     if (elements.settings?.open) elements.settings.open = false;
   }
+  function closeContextPanel(restoreFocus = false) {
+    if (!elements.contextPanel || elements.contextPanel.hidden) return;
+    elements.contextPanel.hidden = true;
+    elements.contextLine.setAttribute("aria-expanded", "false");
+    if (restoreFocus) elements.contextLine.focus();
+  }
 
   // Unified themed dropdown controller (ARIA combobox + listbox, keyboard + click-outside)
   const pickers = {};
@@ -121,6 +127,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (trigger.disabled) return;
       if (openPicker && openPicker !== name) closePicker(openPicker);
       closeSettings();
+      closeContextPanel();
       menu.hidden = false;
       trigger.setAttribute("aria-expanded", "true");
       openPicker = name;
@@ -173,6 +180,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       if (openPicker) { closePicker(openPicker, true); return; }
+      if (!elements.contextPanel?.hidden) { closeContextPanel(true); return; }
       if (elements.settings?.open) { closeSettings(); elements.settings.querySelector("summary")?.focus(); return; }
       if (elements.sidebar.classList.contains("is-open")) { closeSidebar(); elements.menu.focus(); }
     }
@@ -181,6 +189,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (openPicker) {
       const p = pickers[openPicker];
       if (p && !p.menu.contains(event.target) && !p.trigger.contains(event.target)) closePicker(openPicker);
+    }
+    if (!elements.contextPanel?.hidden && !elements.contextPanel.contains(event.target) && !elements.contextLine.contains(event.target)) {
+      closeContextPanel();
     }
     if (elements.settings?.open && !elements.settings.contains(event.target)) closeSettings();
     if (elements.sidebar.classList.contains("is-open") &&
@@ -389,6 +400,36 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     parent.append(document.createTextNode(value.slice(cursor)));
   }
+  function splitTableRow(raw) {
+    let s = raw.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    const cells = [];
+    let cur = "";
+    for (let k = 0; k < s.length; k++) {
+      if (s[k] === "\\" && s[k + 1] === "|") { cur += "|"; k++; }
+      else if (s[k] === "|") { cells.push(cur.trim()); cur = ""; }
+      else cur += s[k];
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+  function isTableSeparator(line) {
+    const t = line.trim();
+    if (!t.includes("-") || !t.includes("|")) return false;
+    const cells = splitTableRow(t);
+    return cells.length > 0 && cells.every(c => /^:?-{3,}:?$/.test(c));
+  }
+  function tableAlignments(sepLine) {
+    return splitTableRow(sepLine).map(c => {
+      if (c.startsWith(":") && c.endsWith(":")) return "align-center";
+      if (c.endsWith(":")) return "align-right";
+      return "";
+    });
+  }
+  function isTableStart(lines, idx) {
+    return idx + 1 < lines.length && lines[idx].includes("|") && isTableSeparator(lines[idx + 1]);
+  }
   function markdown(target, value) {
     target.replaceChildren();
     const lines = String(value || "").replace(/\r\n/g, "\n").split("\n");
@@ -423,6 +464,38 @@ document.addEventListener("DOMContentLoaded", () => {
         target.append(wrapper);
         continue;
       }
+      if (isTableStart(lines, i)) {
+        const headers = splitTableRow(lines[i]);
+        const aligns = tableAlignments(lines[i + 1]);
+        i += 2;
+        const wrap = create("div", "table-wrap");
+        const table = create("table");
+        const thead = create("thead");
+        const headRow = create("tr");
+        headers.forEach((cell, colIdx) => {
+          const th = create("th", aligns[colIdx] || "");
+          inline(th, cell);
+          headRow.append(th);
+        });
+        thead.append(headRow);
+        table.append(thead);
+        const tbody = create("tbody");
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|") && !/^\s*\x60{3}/.test(lines[i])) {
+          const rowCells = splitTableRow(lines[i++]);
+          const tr = create("tr");
+          const colCount = Math.max(headers.length, rowCells.length);
+          for (let c = 0; c < colCount; c++) {
+            const td = create("td", aligns[c] || "");
+            inline(td, rowCells[c] || "");
+            tr.append(td);
+          }
+          tbody.append(tr);
+        }
+        table.append(tbody);
+        wrap.append(table);
+        target.append(wrap);
+        continue;
+      }
       const heading = /^(#{1,6})\s+(.+)$/.exec(line);
       if (heading) {
         const h = create("h" + Math.min(4, heading[1].length + 1));
@@ -448,7 +521,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const p = create("p");
       inline(p, line); i++;
       while (i < lines.length && lines[i].trim() &&
-             !/^(?:\s*\x60{3}|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i])) {
+             !/^(?:\s*\x60{3}|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i]) &&
+             !isTableStart(lines, i)) {
         p.append(create("br")); inline(p, lines[i++]);
       }
       target.append(p);
@@ -503,8 +577,175 @@ document.addEventListener("DOMContentLoaded", () => {
       : "Context window · " + fmt(limit) + " tokens";
     elements.contextProgress.hidden = !finite(used);
     elements.contextProgress.value = finite(used) ? Math.min(1, Math.max(0, used / limit)) : 0;
-    elements.contextLabel.title = "Last server-counted context; an unsent message is not included.";
+    elements.contextLabel.title = "Click to inspect context breakdown (/context)";
   }
+
+  function estimateTokens(text) {
+    const s = String(text || "");
+    return s ? Math.max(1, Math.ceil(s.length / 4)) : 0;
+  }
+  function buildFallbackContextReport(chat, info) {
+    const hist = requestHistory(chat);
+    let userToks = 0, asstToks = 0, sysToks = 0;
+    const perMsg = hist.map((m, idx) => {
+      const toks = estimateTokens(m.content);
+      if (m.role === "assistant") asstToks += toks;
+      else if (m.role === "system") sysToks += toks;
+      else userToks += toks;
+      const preview = String(m.content || "").replace(/\s+/g, " ").trim();
+      return {index: idx, role: m.role, tokens: toks, preview: preview.length > 72 ? preview.slice(0, 71) + "…" : preview};
+    });
+    const draftToks = estimateTokens(elements.prompt.value.trim());
+    const templateToks = hist.length ? hist.length * 4 + 3 : 0;
+    const limit = info?.context_window || 0;
+    const maxOut = elements.maxOutput.value ? Number(elements.maxOutput.value) : (info?.max_output_tokens || 32768);
+    return {
+      model: chat.model,
+      exact: false,
+      context_window: limit,
+      max_output_tokens: maxOut,
+      total_prompt_tokens: sysToks + userToks + asstToks + templateToks,
+      draft_tokens: draftToks,
+      categories: {system: sysToks, template: templateToks, user: userToks, assistant: asstToks, draft: draftToks},
+      messages: perMsg,
+    };
+  }
+  function renderContextPanel(report) {
+    const chat = current();
+    const lastMetrics = [...(chat?.messages || [])].reverse().find(m => m.model === chat.model && m.metrics)?.metrics;
+    const limit = report.context_window || 1;
+    const cats = report.categories || {};
+    const sysAndTpl = (cats.system || 0) + (cats.template || 0);
+    const userToks = cats.user || 0;
+    const asstToks = cats.assistant || 0;
+    const draftToks = cats.draft || 0;
+    const totalUsed = (report.total_prompt_tokens || 0) + draftToks;
+    const freeToks = Math.max(0, limit - totalUsed);
+    const pct = n => limit > 0 ? percentage(n / limit) : "—";
+
+    elements.contextPanel.replaceChildren();
+    const head = create("div", "ctx-head");
+    const titleWrap = create("div");
+    titleWrap.append(
+      create("span", "ctx-title", "/context"),
+      create("span", "ctx-badge", report.exact ? "exact tokenizer" : "estimated"),
+    );
+    const closeBtn = create("button", "ctx-close", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close context breakdown");
+    closeBtn.addEventListener("click", () => closeContextPanel(true));
+    head.append(titleWrap, closeBtn);
+    elements.contextPanel.append(head);
+
+    const summary = create("div", "ctx-summary");
+    const leftSum = create("span");
+    leftSum.append(create("strong", "", fmt(totalUsed)), document.createTextNode(" / " + fmt(limit) + " tokens"));
+    summary.append(leftSum, create("span", "", pct(totalUsed) + " used"));
+    elements.contextPanel.append(summary);
+
+    // CSP-safe segmented SVG bar (no inline styles; colors via CSS classes).
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", "ctx-bar-svg");
+    svg.setAttribute("viewBox", "0 0 1000 10");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    let cursor = 0;
+    const addSeg = (tokens, cls) => {
+      if (!tokens || limit <= 0) return;
+      const w = Math.max(4, Math.min(1000 - cursor, (tokens / limit) * 1000));
+      if (w <= 0) return;
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", String(cursor));
+      rect.setAttribute("y", "0");
+      rect.setAttribute("width", String(w));
+      rect.setAttribute("height", "10");
+      rect.setAttribute("class", cls);
+      svg.append(rect);
+      cursor += w;
+    };
+    addSeg(sysAndTpl, "ctx-seg-system");
+    addSeg(userToks, "ctx-seg-user");
+    addSeg(asstToks, "ctx-seg-assistant");
+    addSeg(draftToks, "ctx-seg-draft");
+    elements.contextPanel.append(svg);
+
+    const rows = create("div", "ctx-rows");
+    const userCount = (report.messages || []).filter(m => m.role === "user").length;
+    const asstCount = (report.messages || []).filter(m => m.role === "assistant").length;
+    const addRow = (swatchCls, label, tokens, muted = false, pctOverride = null) => {
+      const cat = create("span", "ctx-cat");
+      cat.append(create("span", "ctx-swatch " + swatchCls), create("span", "", label));
+      const val = create("span", "ctx-val", fmt(tokens));
+      const p = create("span", "ctx-pct", pctOverride !== null ? pctOverride : pct(tokens));
+      if (muted) { cat.classList.add("ctx-row-muted"); val.classList.add("ctx-row-muted"); }
+      rows.append(cat, val, p);
+    };
+    addRow("system", "System & chat template", sysAndTpl);
+    addRow("user", "User messages (" + userCount + ")", userToks);
+    addRow("assistant", "Assistant messages (" + asstCount + ")", asstToks);
+    if (draftToks > 0) addRow("draft", "Unsent draft", draftToks);
+    if (finite(lastMetrics?.cache_read_tokens) && lastMetrics.cache_read_tokens > 0) {
+      const cLabel = lastMetrics.cache_source === "estimated" ? "Cached prefix (est.)" : "Cached prefix";
+      addRow("cache", cLabel, lastMetrics.cache_read_tokens, true, percentage(lastMetrics.cache_hit_rate));
+    }
+    addRow("free", "Free context", freeToks, true);
+    elements.contextPanel.append(rows);
+
+    if (Array.isArray(report.messages) && report.messages.length) {
+      const details = create("details", "ctx-turns");
+      details.open = report.messages.length <= 6;
+      details.append(create("summary", "", "Per-turn breakdown (" + report.messages.length + " messages)"));
+      const list = create("ul", "ctx-turn-list");
+      for (const m of report.messages) {
+        const li = create("li", "ctx-turn-item");
+        li.append(
+          create("span", "ctx-turn-role " + (m.role === "user" ? "user" : ""), "#" + (m.index + 1) + " " + (m.role === "user" ? "You" : m.role === "assistant" ? "Zako" : m.role)),
+          create("span", "ctx-turn-preview", m.preview || "(empty)"),
+          create("span", "ctx-turn-toks", fmt(m.tokens) + " tok"),
+        );
+        list.append(li);
+      }
+      details.append(list);
+      elements.contextPanel.append(details);
+    }
+
+    const footText = "Output cap: " + fmt(report.max_output_tokens) + " tokens · Model: " + (report.model || "—");
+    elements.contextPanel.append(create("p", "ctx-foot", footText));
+  }
+  async function toggleContextPanel() {
+    if (!elements.contextPanel.hidden) { closeContextPanel(true); return; }
+    if (openPicker) closePicker(openPicker);
+    closeSettings();
+    const chat = current();
+    const info = modelInfo(chat);
+    if (!chat || !info) return;
+    elements.contextPanel.hidden = false;
+    elements.contextLine.setAttribute("aria-expanded", "true");
+    // Render immediate estimate, then upgrade to exact server tokenizer counts.
+    renderContextPanel(buildFallbackContextReport(chat, info));
+    try {
+      const payload = {
+        model: chat.model,
+        messages: requestHistory(chat),
+        draft: elements.prompt.value.trim(),
+      };
+      if (elements.maxOutput.value) payload.max_completion_tokens = Number(elements.maxOutput.value);
+      if (chat.thinking && chat.thinking !== "auto") {
+        payload.reasoning_effort = chat.thinking;
+        payload.enable_thinking = chat.thinking !== "off";
+      }
+      const res = await fetch("/v1/context/inspect", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload),
+      });
+      if (res.ok && !elements.contextPanel.hidden) {
+        renderContextPanel(await res.json());
+      }
+    } catch (_) { /* Keep fallback estimate on offline/legacy server. */ }
+  }
+  elements.contextLine.addEventListener("click", toggleContextPanel);
   function addMessage(message, index) {
     const article = create("article", "message " + message.role);
     article.setAttribute("aria-label", message.role === "user" ? "Your message" : "Assistant response");

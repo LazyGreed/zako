@@ -70,8 +70,13 @@
       </div>
       <footer class="composer-area">
         <div class="reading-column">
-          <div id="context-line" class="context-line" hidden>
-            <span id="context-label"></span><progress id="context-progress" max="1" value="0" aria-label="Context usage"></progress>
+          <div class="context-wrap">
+            <button id="context-line" class="context-line context-trigger" type="button" aria-expanded="false" aria-controls="context-panel" hidden>
+              <span id="context-label"></span>
+              <progress id="context-progress" max="1" value="0" aria-label="Context usage"></progress>
+              <span class="context-hint" aria-hidden="true">/context ▴</span>
+            </button>
+            <section id="context-panel" class="context-panel" aria-label="Context usage breakdown" hidden></section>
           </div>
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message</label>
