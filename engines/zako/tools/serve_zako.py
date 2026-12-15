@@ -11,11 +11,16 @@ import json
 import os
 import shlex
 import signal
+import socket
+import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -389,6 +394,237 @@ def _build_access_controller(auth_cfg, *, flush_on_close: bool = True):
         flush_on_close=flush_on_close,
     )
 
+
+class _WorkerClusterClient:
+    """Lightweight stdlib client for worker registration, heartbeat, drain, and deregister."""
+
+    def __init__(
+        self,
+        *,
+        ctx: Union[ServerContext, MultiModelRouter],
+        gateway_url: Optional[str],
+        name: str,
+        url: str,
+        tier: str = "auto",
+        worker_secret: str = "",
+        heartbeat_interval: float = 5.0,
+        vram_cache_ttl_s: float = 5.0,
+    ) -> None:
+        self._ctx = ctx
+        self._is_pool = isinstance(ctx, MultiModelRouter)
+        self.gateway_url = (gateway_url or "").strip().rstrip("/") or None
+        self.name = name
+        self.url = url.rstrip("/")
+        self.tier = tier
+        self.worker_secret = str(worker_secret or "")
+        self.heartbeat_interval = max(0.5, float(heartbeat_interval))
+        self._vram_cache_ttl_s = max(0.5, float(vram_cache_ttl_s))
+        self._vram_lock = threading.Lock()
+        self._vram_cached: Tuple[float, float] = (0.0, 0.0)
+        self._vram_cached_at: float = 0.0
+        self._state_lock = threading.Lock()
+        self._draining = False
+        self._deregistered = False
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def draining(self) -> bool:
+        with self._state_lock:
+            return self._draining
+
+    @staticmethod
+    def _read_ram_available_mib() -> float:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            return round(float(parts[1]) / 1024.0, 1)
+        except (OSError, ValueError):
+            pass
+        return 0.0
+
+    def _read_vram_mib(self) -> Tuple[float, float]:
+        now = time.monotonic()
+        with self._vram_lock:
+            if self._vram_cached_at > 0.0 and (now - self._vram_cached_at) < self._vram_cache_ttl_s:
+                return self._vram_cached
+        total_mib = 0.0
+        free_mib = 0.0
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.strip().splitlines():
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) >= 2:
+                        try:
+                            total_mib += float(parts[0])
+                            free_mib += float(parts[1])
+                        except ValueError:
+                            # Unified-memory GPUs (e.g. GB10) report [N/A]
+                            continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+        result = (round(total_mib, 1), round(free_mib, 1))
+        with self._vram_lock:
+            self._vram_cached = result
+            self._vram_cached_at = now
+        return result
+
+    def _live_load(self) -> Dict[str, Any]:
+        if self._is_pool:
+            ctxs = list(self._ctx.contexts.values())  # type: ignore[union-attr]
+            models = [c.model_id for c in ctxs]
+            max_ctx = max((int(getattr(c, "max_seq", 0) or 0) for c in ctxs), default=0)
+            max_concurrent = sum(int(getattr(c, "max_concurrent", 1) or 1) for c in ctxs)
+            active_requests = 0
+            queue_depth = 0
+            for c in ctxs:
+                qs = c.queue_stats() if hasattr(c, "queue_stats") else {}
+                active_requests += int(qs.get("active_requests", 0) or 0)
+                queue_depth += int(qs.get("queue_depth", 0) or 0)
+            return {
+                "models": models,
+                "max_ctx": max_ctx,
+                "max_concurrent": max_concurrent,
+                "active_requests": active_requests,
+                "queue_depth": queue_depth,
+            }
+        qs = self._ctx.queue_stats() if hasattr(self._ctx, "queue_stats") else {}
+        model_id = getattr(self._ctx, "model_id", None)
+        return {
+            "models": [model_id] if model_id else [],
+            "max_ctx": int(getattr(self._ctx, "max_seq", 0) or 0),
+            "max_concurrent": int(qs.get("max_concurrent", getattr(self._ctx, "max_concurrent", 1)) or 1),
+            "active_requests": int(qs.get("active_requests", 0) or 0),
+            "queue_depth": int(qs.get("queue_depth", 0) or 0),
+        }
+
+    def capabilities(self) -> Dict[str, Any]:
+        load = self._live_load()
+        vram_total, vram_free = self._read_vram_mib()
+        return {
+            "models": load["models"],
+            "max_ctx": load["max_ctx"],
+            "max_concurrent": load["max_concurrent"],
+            "active_requests": load["active_requests"],
+            "queue_depth": load["queue_depth"],
+            "vram_total_mib": vram_total,
+            "vram_free_mib": vram_free,
+            "ram_available_mib": self._read_ram_available_mib(),
+            "draining": self.draining,
+        }
+
+    def _post(self, path: str, payload: Dict[str, Any], *, timeout_s: float = 3.0) -> Tuple[int, str]:
+        if not self.gateway_url:
+            return 0, ""
+        url = f"{self.gateway_url}{path}"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.worker_secret:
+            headers["X-Zako-Worker-Secret"] = self.worker_secret
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
+            return int(exc.code), body
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            return 0, str(exc)
+
+    def register(self) -> bool:
+        if not self.gateway_url:
+            return False
+        caps = self.capabilities()
+        payload = {
+            "name": self.name,
+            "url": self.url,
+            "tier": self.tier,
+            "max_ctx": caps["max_ctx"],
+            "max_concurrent": caps["max_concurrent"],
+            "models": caps["models"],
+            "vram_total_mib": caps["vram_total_mib"],
+            "vram_free_mib": caps["vram_free_mib"],
+            "ram_available_mib": caps["ram_available_mib"],
+        }
+        status, body = self._post("/internal/cluster/register", payload)
+        if 200 <= status < 300:
+            print(f"[cluster] Registered worker '{self.name}' ({self.url}) with {self.gateway_url}", flush=True)
+            return True
+        sys.stderr.write(f"[cluster] Register failed ({status}): {body}\n")
+        return False
+
+    def _heartbeat_once(self) -> bool:
+        if not self.gateway_url:
+            return False
+        caps = self.capabilities()
+        payload = {
+            "name": self.name,
+            "url": self.url,
+            "tier": self.tier,
+            **caps,
+        }
+        status, body = self._post("/internal/cluster/heartbeat", payload)
+        if status == 404:
+            sys.stderr.write(f"[cluster] Heartbeat 404 from {self.gateway_url}; re-registering...\n")
+            return self.register()
+        if 200 <= status < 300:
+            return True
+        sys.stderr.write(f"[cluster] Heartbeat failed ({status}): {body}\n")
+        return False
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.wait(self.heartbeat_interval):
+            if self.draining:
+                break
+            self._heartbeat_once()
+
+    def start(self) -> None:
+        if not self.gateway_url:
+            return
+        self.register()
+        self._thread = threading.Thread(target=self._heartbeat_loop, name="zako-cluster-heartbeat", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+    def drain_and_deregister(self, drain_timeout_s: float = 5.0) -> None:
+        with self._state_lock:
+            self._draining = True
+            if self._deregistered:
+                return
+            self._deregistered = True
+        self._stop_event.set()
+        if not self.gateway_url:
+            return
+        drain_payload = {"name": self.name, "url": self.url}
+        self._post("/internal/cluster/drain", drain_payload, timeout_s=2.0)
+        deadline = time.monotonic() + max(0.0, float(drain_timeout_s))
+        while time.monotonic() < deadline:
+            if self._live_load()["active_requests"] <= 0:
+                break
+            time.sleep(0.1)
+        self._post("/internal/cluster/deregister", drain_payload, timeout_s=2.0)
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     default_models_dir = resolve_default_models_dir(repo_root)
@@ -489,6 +725,49 @@ def main() -> None:
         default=_default_flush_usage,
         help="Flush in-memory usage counters to the auth SQLite DB on graceful shutdown (default: enabled; disable with --no-flush-usage-on-shutdown or ZAKO_FLUSH_USAGE_ON_SHUTDOWN=0)",
     )
+    _env_gateway_url = (os.environ.get("ZAKO_GATEWAY_URL") or "").strip() or None
+    _env_node_name = (os.environ.get("ZAKO_NODE_NAME") or "").strip() or socket.gethostname()
+    _env_node_tier_raw = (os.environ.get("ZAKO_NODE_TIER") or "auto").strip().lower()
+    _env_node_tier = _env_node_tier_raw if _env_node_tier_raw in ("fast", "capacity", "auto") else "auto"
+    _env_advertise_url = (os.environ.get("ZAKO_ADVERTISE_URL") or "").strip() or None
+    _env_worker_secret = os.environ.get("ZAKO_WORKER_SECRET") or ""
+    _env_hb_raw = (os.environ.get("ZAKO_HEARTBEAT_INTERVAL") or "").strip()
+    try:
+        _default_hb_interval = float(_env_hb_raw) if _env_hb_raw else 5.0
+    except ValueError:
+        _default_hb_interval = 5.0
+    ap.add_argument(
+        "--gateway-url",
+        default=_env_gateway_url,
+        help="Optional cluster gateway URL for worker registration/heartbeat (env ZAKO_GATEWAY_URL, default: None)",
+    )
+    ap.add_argument(
+        "--node-name",
+        default=_env_node_name,
+        help="Worker node name advertised to cluster gateway (env ZAKO_NODE_NAME, default: hostname)",
+    )
+    ap.add_argument(
+        "--node-tier",
+        choices=["fast", "capacity", "auto"],
+        default=_env_node_tier,
+        help="Worker cluster tier (env ZAKO_NODE_TIER, default: auto)",
+    )
+    ap.add_argument(
+        "--advertise-url",
+        default=_env_advertise_url,
+        help="URL advertised to gateway for this worker (env ZAKO_ADVERTISE_URL, default: http://{host}:{port})",
+    )
+    ap.add_argument(
+        "--worker-secret",
+        default=_env_worker_secret,
+        help="Shared secret for X-Zako-Worker-Secret header validation & gateway calls (env ZAKO_WORKER_SECRET)",
+    )
+    ap.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=_default_hb_interval,
+        help="Cluster heartbeat interval in seconds (env ZAKO_HEARTBEAT_INTERVAL, default: 5.0)",
+    )
     args = ap.parse_args()
 
     auth_cfg = resolve_auth_config(
@@ -549,18 +828,39 @@ def main() -> None:
             default_max_tokens=args.max_tokens,
             default_gpu_profile=detected_gpu_prof,
         )
+        advertise_url = (args.advertise_url or "").strip() or f"http://{args.host}:{args.port}"
+        cluster_client = _WorkerClusterClient(
+            ctx=router,
+            gateway_url=args.gateway_url,
+            name=args.node_name,
+            url=advertise_url,
+            tier=args.node_tier,
+            worker_secret=args.worker_secret,
+            heartbeat_interval=args.heartbeat_interval,
+        )
         httpd = ZakoHTTPServer(
             (args.host, args.port),
-            make_handler(router, access_controller=access_controller),
+            make_handler(
+                router,
+                access_controller=access_controller,
+                worker_secret=args.worker_secret,
+                node_capabilities_fn=cluster_client.capabilities,
+            ),
         )
 
         def handle_pool_sig(signum: int, _frame: Any) -> None:
             print(f"\n[serve] Shutting down multi-model pool (signal {signum})...", flush=True)
-            router.begin_shutdown()
-            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+            def _graceful_stop() -> None:
+                cluster_client.drain_and_deregister()
+                router.begin_shutdown()
+                httpd.shutdown()
+
+            threading.Thread(target=_graceful_stop, daemon=True).start()
 
         signal.signal(signal.SIGINT, handle_pool_sig)
         signal.signal(signal.SIGTERM, handle_pool_sig)
+        cluster_client.start()
 
         ui_url = f"http://{args.host}:{args.port}"
         admin_url = f"{ui_url}/admin"
@@ -588,6 +888,7 @@ def main() -> None:
         try:
             httpd.serve_forever()
         finally:
+            cluster_client.stop()
             httpd.server_close()
             router.stop_all(evict=True)
             if args.flush_usage_on_shutdown:
@@ -750,18 +1051,39 @@ def main() -> None:
         evict_paths=_extract_weight_paths_from_cmd(cmd),
     )
 
+    advertise_url = (args.advertise_url or "").strip() or f"http://{args.host}:{args.port}"
+    cluster_client = _WorkerClusterClient(
+        ctx=ctx,
+        gateway_url=args.gateway_url,
+        name=args.node_name,
+        url=advertise_url,
+        tier=args.node_tier,
+        worker_secret=args.worker_secret,
+        heartbeat_interval=args.heartbeat_interval,
+    )
     httpd = ZakoHTTPServer(
         (args.host, args.port),
-        make_handler(ctx, access_controller=access_controller),
+        make_handler(
+            ctx,
+            access_controller=access_controller,
+            worker_secret=args.worker_secret,
+            node_capabilities_fn=cluster_client.capabilities,
+        ),
     )
 
     def handle_sig(signum: int, _frame: Any) -> None:
         print(f"\n[serve] Shutting down (signal {signum})...", flush=True)
-        ctx.begin_shutdown()
-        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+        def _graceful_stop() -> None:
+            cluster_client.drain_and_deregister()
+            ctx.begin_shutdown()
+            httpd.shutdown()
+
+        threading.Thread(target=_graceful_stop, daemon=True).start()
 
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
+    cluster_client.start()
 
     ui_url = f"http://{args.host}:{args.port}"
     admin_url = f"{ui_url}/admin"
@@ -787,6 +1109,7 @@ def main() -> None:
     try:
         httpd.serve_forever()
     finally:
+        cluster_client.stop()
         httpd.server_close()
         worker.stop()
         if args.flush_usage_on_shutdown:

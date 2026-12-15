@@ -798,7 +798,7 @@
           "tr",
           null,
           el("td", {
-            colspan: "9",
+            colspan: "15",
             className: "empty-cell",
             textContent: "No cluster nodes configured.",
           })
@@ -854,8 +854,17 @@
         ]
       );
 
+      const draining = node.draining === true;
+      const drainingBadge = draining
+        ? el("span", {
+            className: "badge badge-expired node-draining-badge",
+            title: "Node is draining — no new requests routed",
+            textContent: "Draining",
+          })
+        : null;
+
       const statusCell = el("td", null, [
-        statusPill,
+        el("div", { className: "row-actions" }, [statusPill, drainingBadge]),
         !healthy && lastErr
           ? el("div", { className: "node-error-sub", title: lastErr, textContent: lastErr })
           : null,
@@ -872,6 +881,76 @@
       const concCell = el("td", {
         className: "num",
         textContent: fmtInt(activeReqs) + " / " + fmtInt(maxConc),
+      });
+
+      const hasQueueDepth =
+        node.queue_depth !== undefined &&
+        node.queue_depth !== null &&
+        Number.isFinite(Number(node.queue_depth));
+      const queueCell = el("td", {
+        className: "num",
+        textContent: hasQueueDepth ? fmtInt(node.queue_depth) : "0",
+      });
+
+      const hasTps =
+        node.avg_tps !== undefined &&
+        node.avg_tps !== null &&
+        Number.isFinite(Number(node.avg_tps));
+      const tpsCell = el("td", {
+        className: "num",
+        textContent: hasTps ? Number(node.avg_tps).toFixed(1) : "—",
+      });
+
+      const hasTtft =
+        node.avg_ttft_ms !== undefined &&
+        node.avg_ttft_ms !== null &&
+        Number.isFinite(Number(node.avg_ttft_ms));
+      const ttftCell = el("td", {
+        className: "num",
+        textContent: hasTtft ? fmtInt(node.avg_ttft_ms) : "—",
+      });
+
+      const fmtPct = (raw) => {
+        if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) return "—";
+        const v = Number(raw);
+        const pct = v >= 0 && v <= 1 ? v * 100 : v;
+        return pct.toFixed(1) + "%";
+      };
+
+      const utilCell = el("td", {
+        className: "num",
+        textContent: fmtPct(node.utilization),
+      });
+
+      const cacheHitCell = el("td", {
+        className: "num",
+        textContent: fmtPct(node.cache_hit_rate),
+      });
+
+      const fmtMib = (raw) => {
+        if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) return null;
+        const mib = Number(raw);
+        if (mib >= 1024) return (mib / 1024).toFixed(1) + " GiB";
+        return Math.round(mib) + " MiB";
+      };
+      const vramText = fmtMib(node.vram_free_mib);
+      const ramText = fmtMib(node.ram_available_mib);
+      let memText = "—";
+      let memTitle = "VRAM free / RAM available";
+      if (vramText && ramText) {
+        memText = vramText + " / " + ramText;
+        memTitle = "VRAM free: " + vramText + " · RAM available: " + ramText;
+      } else if (vramText) {
+        memText = "VRAM " + vramText;
+        memTitle = "VRAM free: " + vramText;
+      } else if (ramText) {
+        memText = "RAM " + ramText;
+        memTitle = "RAM available: " + ramText;
+      }
+      const memCell = el("td", {
+        className: "num",
+        title: memTitle,
+        textContent: memText,
       });
 
       const totalReqs = Number(node.total_requests || 0);
@@ -904,6 +983,13 @@
         textContent: modelsText,
       });
 
+      const drainBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-xs",
+        textContent: draining ? "Undrain" : "Drain",
+        onClick: (e) => handleToggleDrainNode(node, e.currentTarget),
+      });
+
       const removeBtn = el("button", {
         type: "button",
         className: "btn-danger-ghost btn-xs",
@@ -918,9 +1004,15 @@
         statusCell,
         maxCtxCell,
         concCell,
+        queueCell,
+        tpsCell,
+        ttftCell,
+        utilCell,
+        cacheHitCell,
+        memCell,
         reqsCell,
         modelsCell,
-        el("td", { className: "actions-col" }, removeBtn),
+        el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [drainBtn, removeBtn])),
       ]);
       tbody.appendChild(tr);
     }
@@ -1367,6 +1459,38 @@
     } finally {
       btn.disabled = false;
       btn.textContent = "+ Add Node";
+    }
+  }
+
+  async function handleToggleDrainNode(node, btn) {
+    const name = node.name || "";
+    if (!name) return;
+    const nextDraining = !Boolean(node.draining);
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = nextDraining ? "Draining…" : "Undraining…";
+    }
+    try {
+      await apiRequest(
+        "POST",
+        "/admin/api/cluster/nodes/" + encodeURIComponent(name) + "/drain",
+        { draining: nextDraining }
+      );
+      showToast(
+        nextDraining ? "Node " + name + " set to draining." : "Node " + name + " undrained.",
+        "ok"
+      );
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+    } catch (err) {
+      showToast(
+        "Failed to " + (nextDraining ? "drain" : "undrain") + " node " + name + ": " + err.message,
+        "error"
+      );
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = node.draining === true ? "Undrain" : "Drain";
+      }
     }
   }
 

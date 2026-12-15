@@ -145,6 +145,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Allow routing requests to a node even when it is at max_concurrent (disables strict_node_concurrency)",
     )
+    p.add_argument(
+        "--worker-secret",
+        default=os.environ.get("ZAKO_WORKER_SECRET", ""),
+        help="Shared secret for gateway<->worker X-Zako-Worker-Secret authentication (env: ZAKO_WORKER_SECRET)",
+    )
     return p
 
 
@@ -155,6 +160,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     nodes: List[BackendNode] = []
     fast_ctx_threshold = args.fast_ctx_threshold
     health_interval = args.health_interval
+    worker_secret = str(args.worker_secret or "")
 
     if args.config:
         cfg = _load_config_file(Path(args.config))
@@ -164,6 +170,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             health_interval = float(cfg["health_interval"])
         elif "health_interval_s" in cfg and "--health-interval" not in (argv or sys.argv[1:]):
             health_interval = float(cfg["health_interval_s"])
+        if "worker_secret" in cfg and "--worker-secret" not in (argv or sys.argv[1:]) and not worker_secret:
+            worker_secret = str(cfg["worker_secret"] or "")
         for entry in cfg.get("nodes", []):
             nodes.append(_build_node_from_entry(entry))
 
@@ -188,12 +196,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fast_ctx_threshold=fast_ctx_threshold,
         health_interval_s=health_interval,
         strict_node_concurrency=not args.allow_node_oversubscribe,
+        worker_secret=worker_secret,
     )
     if nodes:
         router.probe_all()
     router.start_health_loop()
 
-    server = create_gateway_server(args.host, args.port, router, access_controller)
+    server = create_gateway_server(
+        args.host,
+        args.port,
+        router,
+        access_controller,
+        worker_secret=worker_secret,
+    )
 
     def _handle_sig(signum: int, _frame: Any) -> None:
         print(f"\n[gateway] Shutting down (signal {signum})...", flush=True)

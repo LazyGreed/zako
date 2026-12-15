@@ -1,6 +1,7 @@
 """HTTP/SSE transport and OpenAI-compatible request/response mapping."""
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import sys
@@ -10,7 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import parse_qs, unquote
 
 from .access_control import AccessControlError, AccessController, AuthContext, RequestLease
@@ -24,16 +25,84 @@ SSE_TOOL_KEEPALIVE_INTERVAL_S: float = 2.0
 class ZakoHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
+
+def _read_ram_available_mib() -> float:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(float(parts[1]) / 1024.0, 1)
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def _compute_live_load(
+    ctx: Union[ServerContext, MultiModelRouter], is_pool: bool
+) -> Dict[str, Any]:
+    if is_pool:
+        ctxs = list(ctx.contexts.values())
+        models = [c.model_id for c in ctxs]
+        max_ctx = max((int(getattr(c, "max_seq", 0) or 0) for c in ctxs), default=0)
+        max_concurrent = sum(int(getattr(c, "max_concurrent", 1) or 1) for c in ctxs)
+        active_requests = 0
+        queue_depth = 0
+        for c in ctxs:
+            qs = c.queue_stats() if hasattr(c, "queue_stats") else {}
+            active_requests += int(qs.get("active_requests", 0) or 0)
+            queue_depth += int(qs.get("queue_depth", 0) or 0)
+        return {
+            "models": models,
+            "max_ctx": max_ctx,
+            "max_concurrent": max_concurrent,
+            "active_requests": active_requests,
+            "queue_depth": queue_depth,
+        }
+    qs = ctx.queue_stats() if hasattr(ctx, "queue_stats") else {}
+    model_id = getattr(ctx, "model_id", None)
+    return {
+        "models": [model_id] if model_id else [],
+        "max_ctx": int(getattr(ctx, "max_seq", 0) or 0),
+        "max_concurrent": int(qs.get("max_concurrent", getattr(ctx, "max_concurrent", 1)) or 1),
+        "active_requests": int(qs.get("active_requests", 0) or 0),
+        "queue_depth": int(qs.get("queue_depth", 0) or 0),
+    }
+
 
 def make_handler(
     ctx: Union[ServerContext, MultiModelRouter],
     *,
     keepalive_interval_s: Optional[float] = None,
     access_controller: Optional[AccessController] = None,
+    worker_secret: str = "",
+    node_capabilities_fn: Optional[Callable[[], Dict[str, Any]]] = None,
 ):
     if keepalive_interval_s is None:
         keepalive_interval_s = SSE_TOOL_KEEPALIVE_INTERVAL_S
     is_pool = isinstance(ctx, MultiModelRouter)
+    expected_worker_secret = str(worker_secret or "")
+    draining_flag = [False]
+
+    def _get_node_capabilities() -> Dict[str, Any]:
+        if node_capabilities_fn is not None:
+            caps = dict(node_capabilities_fn())
+            caps["draining"] = bool(caps.get("draining", False) or draining_flag[0])
+            return caps
+        load = _compute_live_load(ctx, is_pool)
+        return {
+            "models": load["models"],
+            "max_ctx": load["max_ctx"],
+            "max_concurrent": load["max_concurrent"],
+            "active_requests": load["active_requests"],
+            "queue_depth": load["queue_depth"],
+            "vram_total_mib": 0.0,
+            "vram_free_mib": 0.0,
+            "ram_available_mib": _read_ram_available_mib(),
+            "draining": bool(draining_flag[0]),
+        }
 
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -44,7 +113,24 @@ def make_handler(
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Requested-With")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-API-Key, X-Requested-With, X-Zako-Worker-Secret",
+            )
+
+        def _check_worker_secret(self) -> bool:
+            if not expected_worker_secret:
+                return True
+            provided = self.headers.get("X-Zako-Worker-Secret") or ""
+            if not hmac.compare_digest(provided, expected_worker_secret):
+                self._send_error(
+                    401,
+                    "Invalid or missing X-Zako-Worker-Secret header",
+                    "authentication_error",
+                    "unauthorized",
+                )
+                return False
+            return True
 
         def _send_json(
             self,
@@ -279,7 +365,12 @@ def make_handler(
                     status_code, snap = ctx.health_snapshot()
                     self._send_json(status_code, snap)
                     return
+                if path == "/v1/node/capabilities":
+                    self._send_json(200, _get_node_capabilities())
+                    return
                 if path in ("/v1/models", "/models"):
+                    if not self._check_worker_secret():
+                        return
                     if access_controller is not None and access_controller.is_auth_enabled():
                         if self._authenticate_inference() is None:
                             return
@@ -748,10 +839,21 @@ def make_handler(
                 self._send_json(200, load_payload)
                 return
 
+            if path == "/internal/drain":
+                if not self._check_worker_secret():
+                    return
+                draining_flag[0] = True
+                active = _compute_live_load(ctx, is_pool)["active_requests"]
+                self._send_json(200, {"draining": True, "active_requests": active})
+                return
+
             is_chat = path in ("/v1/chat/completions", "/chat/completions")
             is_text = path in ("/v1/completions", "/completions")
             if not is_chat and not is_text:
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+                return
+
+            if not self._check_worker_secret():
                 return
 
             auth_ctx: Optional[AuthContext] = None

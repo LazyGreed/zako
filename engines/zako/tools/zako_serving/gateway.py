@@ -11,9 +11,11 @@ Zero external dependencies: imports only Python stdlib and `.access_control`.
 """
 from __future__ import annotations
 
+import collections
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -72,6 +74,27 @@ class BackendNode:
     discovered_models: List[str] = field(default_factory=list)
     last_check_ts: float = 0.0
     last_error: Optional[str] = None
+
+    # Live telemetry & dynamic cluster lifecycle
+    vram_total_mib: float = 0.0
+    vram_free_mib: float = 0.0
+    ram_available_mib: float = 0.0
+    queue_depth: int = 0
+    draining: bool = False
+    last_heartbeat_at: Optional[float] = None
+    heartbeat_ttl_s: float = 20.0
+
+    # Per-node performance & prefix-cache metrics
+    total_requests_completed: int = 0
+    total_completion_tokens: int = 0
+    total_decode_s: float = 0.0
+    total_ttft_ms: float = 0.0
+    ttft_samples: int = 0
+    cache_hits: int = 0
+    cache_lookups: int = 0
+    _recent_prefixes: collections.OrderedDict = field(
+        default_factory=collections.OrderedDict, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         self.name = str(self.name).strip()
@@ -147,6 +170,28 @@ class BackendNode:
             "discovered_models": list(self.discovered_models),
             "last_check_ts": self.last_check_ts,
             "last_error": self.last_error,
+            "vram_total_mib": round(float(self.vram_total_mib), 2),
+            "vram_free_mib": round(float(self.vram_free_mib), 2),
+            "ram_available_mib": round(float(self.ram_available_mib), 2),
+            "queue_depth": self.queue_depth,
+            "draining": self.draining,
+            "last_heartbeat_at": self.last_heartbeat_at,
+            "utilization": round(self.active_requests / max(1, self.max_concurrent), 4),
+            "avg_tps": (
+                round(self.total_completion_tokens / self.total_decode_s, 2)
+                if self.total_decode_s > 0
+                else 0.0
+            ),
+            "avg_ttft_ms": (
+                round(self.total_ttft_ms / self.ttft_samples, 2)
+                if self.ttft_samples > 0
+                else 0.0
+            ),
+            "cache_hit_rate": (
+                round(self.cache_hits / self.cache_lookups, 4)
+                if self.cache_lookups > 0
+                else 0.0
+            ),
         }
 
 
@@ -255,6 +300,11 @@ def _node_from_json(payload: Dict[str, Any]) -> BackendNode:
         weight=int(payload.get("weight", 1)),
         api_key=payload.get("api_key"),
         enabled=bool(payload.get("enabled", True)),
+        vram_total_mib=float(payload.get("vram_total_mib", 0.0) or 0.0),
+        vram_free_mib=float(payload.get("vram_free_mib", 0.0) or 0.0),
+        ram_available_mib=float(payload.get("ram_available_mib", 0.0) or 0.0),
+        queue_depth=max(0, int(payload.get("queue_depth", 0) or 0)),
+        heartbeat_ttl_s=float(payload.get("heartbeat_ttl_s", 20.0) or 20.0),
     )
 
 
@@ -434,6 +484,7 @@ class ClusterRouter:
         health_interval_s: float = 10.0,
         probe_timeout_s: float = 3.0,
         strict_node_concurrency: bool = True,
+        worker_secret: str = "",
     ) -> None:
         self._lock = threading.RLock()
         self._nodes: Dict[str, BackendNode] = {}
@@ -441,6 +492,7 @@ class ClusterRouter:
         self.health_interval_s = max(0.5, float(health_interval_s))
         self.probe_timeout_s = max(0.2, float(probe_timeout_s))
         self.strict_node_concurrency = bool(strict_node_concurrency)
+        self.worker_secret = str(worker_secret or "")
 
         self._stop_event = threading.Event()
         self._health_thread: Optional[threading.Thread] = None
@@ -461,6 +513,110 @@ class ClusterRouter:
                 raise ValueError(f"Node '{node.name}' already exists")
             self._nodes[node.name] = node
             return node.to_dict()
+
+    def register_node(self, node: BackendNode) -> Dict[str, Any]:
+        if not isinstance(node, BackendNode):
+            raise TypeError("node must be a BackendNode instance")
+        with self._lock:
+            existing = self._nodes.get(node.name)
+            node.healthy = True
+            node.draining = False
+            node.last_heartbeat_at = time.time()
+            node.last_error = None
+            if existing is not None:
+                node.active_requests = existing.active_requests
+                node.total_requests = existing.total_requests
+                node.total_errors = existing.total_errors
+                node.total_requests_completed = existing.total_requests_completed
+                node.total_completion_tokens = existing.total_completion_tokens
+                node.total_decode_s = existing.total_decode_s
+                node.total_ttft_ms = existing.total_ttft_ms
+                node.ttft_samples = existing.ttft_samples
+                node.cache_hits = existing.cache_hits
+                node.cache_lookups = existing.cache_lookups
+                node._recent_prefixes = existing._recent_prefixes
+                if not node.discovered_models and existing.discovered_models:
+                    node.discovered_models = list(existing.discovered_models)
+            self._nodes[node.name] = node
+            return node.to_dict()
+
+    def heartbeat_node(
+        self,
+        name: str,
+        *,
+        active_requests: Optional[int] = None,
+        queue_depth: Optional[int] = None,
+        vram_total_mib: Optional[float] = None,
+        vram_free_mib: Optional[float] = None,
+        ram_available_mib: Optional[float] = None,
+        models: Optional[List[str]] = None,
+        draining: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            node = self._nodes.get(name)
+            if node is None:
+                return None
+            if active_requests is not None:
+                node.active_requests = max(0, int(active_requests))
+            if queue_depth is not None:
+                node.queue_depth = max(0, int(queue_depth))
+            if vram_total_mib is not None:
+                node.vram_total_mib = max(0.0, float(vram_total_mib))
+            if vram_free_mib is not None:
+                node.vram_free_mib = max(0.0, float(vram_free_mib))
+            if ram_available_mib is not None:
+                node.ram_available_mib = max(0.0, float(ram_available_mib))
+            if models is not None:
+                cleaned = [str(m).strip() for m in models if str(m).strip()]
+                node.discovered_models = cleaned
+                if node.models != ["*"] and cleaned:
+                    node.models = cleaned
+            if draining is not None:
+                node.draining = bool(draining)
+            node.last_heartbeat_at = time.time()
+            if not node.draining:
+                node.healthy = True
+                node.last_error = None
+            return node.to_dict()
+
+    def drain_node(self, name: str, draining: bool = True) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            node = self._nodes.get(name)
+            if node is None:
+                return None
+            node.draining = bool(draining)
+            return node.to_dict()
+
+    def record_node_metrics(
+        self,
+        name: str,
+        *,
+        ttft_ms: float = 0.0,
+        decode_s: float = 0.0,
+        completion_tokens: int = 0,
+        prefix_key: str = "",
+    ) -> None:
+        with self._lock:
+            node = self._nodes.get(name)
+            if node is None:
+                return
+            node.total_requests_completed += 1
+            if completion_tokens > 0:
+                node.total_completion_tokens += int(completion_tokens)
+            if decode_s > 0.0:
+                node.total_decode_s += float(decode_s)
+            if ttft_ms > 0.0:
+                node.total_ttft_ms += float(ttft_ms)
+                node.ttft_samples += 1
+            if prefix_key:
+                node.cache_lookups += 1
+                if prefix_key in node._recent_prefixes:
+                    node.cache_hits += 1
+                    node._recent_prefixes.move_to_end(prefix_key)
+                else:
+                    node._recent_prefixes[prefix_key] = True
+                    while len(node._recent_prefixes) > 256:
+                        node._recent_prefixes.popitem(last=False)
 
     def remove_node(self, name: str) -> bool:
         with self._lock:
@@ -500,9 +656,10 @@ class ClusterRouter:
     @staticmethod
     def _hrw_score(prefix_key: str, node: BackendNode) -> float:
         digest = hashlib.sha256(f"{prefix_key}:{node.name}".encode("utf-8")).digest()
-        # Uniform in (0, 1] scaled by effective weight / (1 + active_requests)
+        # Uniform in (0, 1] scaled by effective weight / (1 + eff_load)
         unit = (int.from_bytes(digest[:8], "big") + 1) / float((1 << 64) + 1)
-        return unit * (float(node.weight) / float(1 + max(0, node.active_requests)))
+        eff_load = max(0, node.active_requests) + max(0, node.queue_depth)
+        return unit * (float(node.weight) / float(1 + eff_load))
 
     def select_node(
         self,
@@ -525,6 +682,7 @@ class ClusterRouter:
                 for n in self._nodes.values()
                 if n.enabled
                 and n.healthy
+                and not n.draining
                 and n.name not in excluded
                 and n.supports_model(model)
             ]
@@ -576,8 +734,8 @@ class ClusterRouter:
                 chosen = min(
                     tier_candidates,
                     key=lambda n: (
-                        float(1 + max(0, n.active_requests)) / float(n.weight),
-                        n.active_requests,
+                        float(1 + max(0, n.active_requests) + max(0, n.queue_depth)) / float(n.weight),
+                        max(0, n.active_requests) + max(0, n.queue_depth),
                         n.last_rtt_ms if n.last_rtt_ms is not None else 0.0,
                         n.name,
                     ),
@@ -651,6 +809,8 @@ class ClusterRouter:
         headers: Dict[str, str] = {"Accept": "application/json"}
         if node.api_key:
             headers["Authorization"] = f"Bearer {node.api_key}"
+        if self.worker_secret:
+            headers["X-Zako-Worker-Secret"] = self.worker_secret
 
         t0 = time.monotonic()
         healthy = False
@@ -719,9 +879,20 @@ class ClusterRouter:
     def probe_all(self) -> List[Dict[str, Any]]:
         with self._lock:
             nodes = list(self._nodes.values())
+        now = time.time()
         for node in nodes:
-            if node.enabled:
-                self.probe_node(node)
+            if not node.enabled:
+                continue
+            with self._lock:
+                hb_at = node.last_heartbeat_at
+                hb_ttl = node.heartbeat_ttl_s
+            if hb_at is not None and (now - hb_at) > hb_ttl:
+                with self._lock:
+                    node.healthy = False
+                    node.last_check_ts = now
+                    node.last_error = "heartbeat expired"
+                continue
+            self.probe_node(node)
         with self._lock:
             return [n.to_dict() for n in self._nodes.values()]
 
@@ -757,6 +928,8 @@ class ClusterRouter:
         headers: Dict[str, str] = {"Accept": "application/json"}
         if node.api_key:
             headers["Authorization"] = f"Bearer {node.api_key}"
+        if self.worker_secret:
+            headers["X-Zako-Worker-Secret"] = self.worker_secret
         conn: Optional[http.client.HTTPConnection] = None
         try:
             conn, base_path = _open_http_connection(node.url, timeout=self.probe_timeout_s)
@@ -792,6 +965,7 @@ class ClusterRouter:
 class ZakoGatewayServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
 
 def _extract_usage_from_obj(obj: Any) -> Tuple[Optional[int], Optional[int]]:
@@ -812,9 +986,11 @@ def make_gateway_handler(
     access_controller: Optional[AccessController] = None,
     *,
     upstream_timeout_s: float = 300.0,
+    worker_secret: str = "",
 ) -> type[BaseHTTPRequestHandler]:
     """Construct a BaseHTTPRequestHandler bound to `router` and `access_controller`."""
 
+    effective_worker_secret = str(worker_secret or router.worker_secret or "")
     web_dir = Path(__file__).resolve().parent / "web"
     ui_assets: Dict[str, Tuple[str, str]] = {
         "/": ("chat_ui.html", "text/html; charset=utf-8"),
@@ -898,6 +1074,20 @@ def make_gateway_handler(
             if exc.retry_after is not None:
                 extra_headers = {"Retry-After": str(max(1, math.ceil(exc.retry_after)))}
             return self._send_json(exc.http_status, exc.to_dict(), extra_headers=extra_headers)
+
+        def _require_worker_secret(self) -> bool:
+            if not effective_worker_secret:
+                return True
+            provided = self.headers.get("X-Zako-Worker-Secret") or ""
+            if not provided or not hmac.compare_digest(provided, effective_worker_secret):
+                self._send_error(
+                    401,
+                    "Invalid or missing X-Zako-Worker-Secret header",
+                    "authentication_error",
+                    "invalid_worker_secret",
+                )
+                return False
+            return True
 
         def _require_admin(self) -> Optional[AuthContext]:
             if access_controller is None:
@@ -1435,10 +1625,171 @@ def make_gateway_handler(
                     self._send_json(201, added)
                     return
 
+                if path.startswith("/admin/api/cluster/nodes/") and path.endswith("/drain"):
+                    raw_name = path[len("/admin/api/cluster/nodes/") : -len("/drain")]
+                    if raw_name and "/" not in raw_name:
+                        if self._require_admin() is None:
+                            return
+                        name = unquote(raw_name)
+                        body = (
+                            self._read_json_object()
+                            if int(self.headers.get("Content-Length") or "0") > 0
+                            else {}
+                        )
+                        if body is None:
+                            return
+                        if "draining" in body:
+                            draining_flag = bool(body["draining"])
+                        else:
+                            existing_node = router.get_node(name)
+                            if existing_node is None:
+                                self._send_error(
+                                    404,
+                                    f"Node '{name}' not found",
+                                    "invalid_request_error",
+                                    "node_not_found",
+                                )
+                                return
+                            draining_flag = not existing_node.draining
+                        updated_node = router.drain_node(name, draining=draining_flag)
+                        if updated_node is None:
+                            self._send_error(
+                                404,
+                                f"Node '{name}' not found",
+                                "invalid_request_error",
+                                "node_not_found",
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {
+                                "draining": updated_node["draining"],
+                                "active_requests": updated_node["active_requests"],
+                                "node": updated_node,
+                            },
+                        )
+                        return
+
                 if path == "/admin/api/cluster/probe":
                     if self._require_admin() is None:
                         return
                     self._send_json(200, {"nodes": router.probe_all()})
+                    return
+
+                if path == "/internal/cluster/register":
+                    if not self._require_worker_secret():
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    try:
+                        node = _node_from_json(body)
+                        registered_node = router.register_node(node)
+                    except ValueError as exc:
+                        self._send_error(
+                            400, str(exc), "invalid_request_error", "invalid_node"
+                        )
+                        return
+                    self._send_json(200, {"registered": True, "node": registered_node})
+                    return
+
+                if path == "/internal/cluster/heartbeat":
+                    if not self._require_worker_secret():
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    name = str(body.get("name") or "").strip()
+                    if not name:
+                        self._send_error(
+                            400,
+                            "Field 'name' is required",
+                            "invalid_request_error",
+                            "invalid_request",
+                        )
+                        return
+                    hb_models = body.get("models")
+                    if hb_models is not None and not isinstance(hb_models, list):
+                        self._send_error(
+                            400,
+                            "Field 'models' must be a list of strings",
+                            "invalid_request_error",
+                            "invalid_request",
+                        )
+                        return
+                    updated_node = router.heartbeat_node(
+                        name,
+                        active_requests=body.get("active_requests"),
+                        queue_depth=body.get("queue_depth"),
+                        vram_total_mib=body.get("vram_total_mib"),
+                        vram_free_mib=body.get("vram_free_mib"),
+                        ram_available_mib=body.get("ram_available_mib"),
+                        models=hb_models,
+                        draining=body.get("draining"),
+                    )
+                    if updated_node is None:
+                        self._send_error(
+                            404,
+                            f"Node '{name}' not found",
+                            "invalid_request_error",
+                            "node_not_found",
+                        )
+                        return
+                    self._send_json(200, {"ok": True, "node": updated_node})
+                    return
+
+                if path == "/internal/cluster/drain":
+                    if not self._require_worker_secret():
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    name = str(body.get("name") or "").strip()
+                    if not name:
+                        self._send_error(
+                            400,
+                            "Field 'name' is required",
+                            "invalid_request_error",
+                            "invalid_request",
+                        )
+                        return
+                    draining_flag = bool(body.get("draining", True))
+                    updated_node = router.drain_node(name, draining=draining_flag)
+                    if updated_node is None:
+                        self._send_error(
+                            404,
+                            f"Node '{name}' not found",
+                            "invalid_request_error",
+                            "node_not_found",
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "draining": updated_node["draining"],
+                            "active_requests": updated_node["active_requests"],
+                            "node": updated_node,
+                        },
+                    )
+                    return
+
+                if path == "/internal/cluster/deregister":
+                    if not self._require_worker_secret():
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    name = str(body.get("name") or "").strip()
+                    if not name:
+                        self._send_error(
+                            400,
+                            "Field 'name' is required",
+                            "invalid_request_error",
+                            "invalid_request",
+                        )
+                        return
+                    removed = router.remove_node(name)
+                    self._send_json(200, {"deregistered": removed, "name": name})
                     return
 
                 if path == "/admin/api/flush":
@@ -1588,9 +1939,13 @@ def make_gateway_handler(
                         }
                         if node.api_key:
                             fwd_headers["Authorization"] = f"Bearer {node.api_key}"
+                        if effective_worker_secret:
+                            fwd_headers["X-Zako-Worker-Secret"] = effective_worker_secret
 
+                        upstream_t0 = time.monotonic()
                         conn.request("POST", f"{base_path}{path}", body=encoded_body, headers=fwd_headers)
                         resp = conn.getresponse()
+                        resp_headers_t = time.monotonic()
 
                         # Response received from backend — no more failover retries.
                         response_started = True
@@ -1617,15 +1972,16 @@ def make_gateway_handler(
                             self.end_headers()
                             self.close_connection = True
 
+                            first_chunk_t: Optional[float] = None
                             while True:
                                 line = resp.readline()
                                 if not line:
                                     break
-                                self.wfile.write(line)
-                                self.wfile.flush()
                                 if line.startswith(b"data:"):
                                     payload_bytes = line[5:].strip()
                                     if payload_bytes and payload_bytes != b"[DONE]":
+                                        if first_chunk_t is None:
+                                            first_chunk_t = time.monotonic()
                                         try:
                                             chunk_obj = json.loads(payload_bytes.decode("utf-8"))
                                             pt, ct = _extract_usage_from_obj(chunk_obj)
@@ -1635,9 +1991,26 @@ def make_gateway_handler(
                                                 recorded_completion_tokens = ct
                                         except Exception:
                                             pass
+                                self.wfile.write(line)
+                                self.wfile.flush()
+                            done_t = time.monotonic()
+                            if 200 <= resp.status < 300:
+                                t_first = first_chunk_t if first_chunk_t is not None else resp_headers_t
+                                ttft_ms = max(0.0, (t_first - upstream_t0) * 1000.0)
+                                decode_s = max(0.0, done_t - t_first)
+                                if decode_s <= 0.0:
+                                    decode_s = max(0.0, done_t - upstream_t0)
+                                router.record_node_metrics(
+                                    node.name,
+                                    ttft_ms=ttft_ms,
+                                    decode_s=decode_s,
+                                    completion_tokens=recorded_completion_tokens,
+                                    prefix_key=prefix_key,
+                                )
                             return
 
                         raw_resp = resp.read()
+                        done_t = time.monotonic()
                         try:
                             resp_obj = json.loads(raw_resp.decode("utf-8"))
                             pt, ct = _extract_usage_from_obj(resp_obj)
@@ -1647,6 +2020,17 @@ def make_gateway_handler(
                                 recorded_completion_tokens = ct
                         except Exception:
                             pass
+
+                        if 200 <= resp.status < 300:
+                            ttft_ms = max(0.0, (resp_headers_t - upstream_t0) * 1000.0)
+                            decode_s = max(0.0, done_t - upstream_t0)
+                            router.record_node_metrics(
+                                node.name,
+                                ttft_ms=ttft_ms,
+                                decode_s=decode_s,
+                                completion_tokens=recorded_completion_tokens,
+                                prefix_key=prefix_key,
+                            )
 
                         self.send_response(resp.status)
                         self._send_cors()
@@ -1701,11 +2085,13 @@ def create_gateway_server(
     access_controller: Optional[AccessController] = None,
     *,
     upstream_timeout_s: float = 300.0,
+    worker_secret: str = "",
 ) -> ZakoGatewayServer:
     """Create a configured ZakoGatewayServer ready to `serve_forever()`."""
     handler_cls = make_gateway_handler(
         router,
         access_controller,
         upstream_timeout_s=upstream_timeout_s,
+        worker_secret=worker_secret,
     )
     return ZakoGatewayServer((host, port), handler_cls)

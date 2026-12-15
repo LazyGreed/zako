@@ -54,3 +54,30 @@
   - **Hard crash / `SIGKILL` / power loss**: Up to **5 seconds** of in-RAM usage counters since the last batched WAL flush may be lost.
   - **Ephemeral Runtime State**: KV/prefix caches (VRAM+RAM), active concurrency slots, 60s RPM sliding windows, and login brute-force windows reset on restart; clients reconstruct conversation context by resending client-side history.
   - **Single-Writer Gateway**: SQLite WAL assumes a single `zako-gateway` writer process per DB file; do not share one SQLite file across multiple concurrent writers over NFS/SMB.
+
+## 6. Distributed Cluster Architecture, Rolling Upgrades & Failover
+
+- **Control Plane vs. Stateless Workers**:
+  - **`zako-gateway`** is the centralized control plane owning RBAC, API key verification, quota/RPM enforcement, and 5-second batched SQLite WAL usage accounting (`AccessController`, single writer).
+  - **Inference workers (`serve_zako.py`, `zako-core`, `zako-gemma4`)** are stateless and independently restartable with zero NVMe writes (`flush_interval_s=0.0`), retaining only ephemeral KV/prefix caches in VRAM + pinned host RAM.
+- **Dynamic Worker Lifecycle & Zero-Downtime Rolling Upgrades**:
+  - **Registration (`POST /internal/cluster/register`)**: Workers self-register their endpoint, tier, `max_ctx`, `max_concurrent`, and served models on startup.
+  - **Periodic Heartbeat (`POST /internal/cluster/heartbeat`)**: Workers emit periodic heartbeats with live telemetry. On a gateway restart returning `HTTP 404` for an unknown node, workers automatically re-register; nodes that stop heartbeating past the heartbeat TTL are expired and removed from active routing.
+  - **Graceful Draining**: Rolling worker upgrades execute `POST /internal/cluster/drain` (sets `draining = true` so no new requests are admitted) -> wait for all in-flight requests/streams to complete -> `POST /internal/cluster/deregister` before shutdown/restart, achieving zero dropped requests.
+- **Gateway-to-Worker Authentication**:
+  - Internal cluster control routes and gateway-to-worker requests require a shared secret in the `X-Zako-Worker-Secret` header, configured identically on gateway and workers via `--worker-secret` or environment variable `ZAKO_WORKER_SECRET`.
+- **Context, Queue-Depth & Prefix-Affinity HRW Routing with Atomic Admission**:
+  - `ClusterRouter.select_and_acquire_node` selects a backend and increments its active slot count atomically under one lock, preventing concurrent oversubscription against `max_concurrent`.
+  - Routing filters enabled, healthy, non-draining, model- and context-capable nodes (`required_ctx <= max_ctx`), applies Tier-A context/saturation placement (`fast` tier within the short-context threshold, spilling to `capacity`/`auto` on context overflow or saturation), and uses Tier-B queue-depth-aware Highest Random Weight (HRW) rendezvous hashing (`prefix_key:node.name`) to maximize CoW prefix KV cache reuse while balancing live queue depth.
+- **Pre-Stream Failover, Single-Lease Accounting & KV Reconstruction**:
+  - `AccessController.check_and_acquire` issues a single `RequestLease` per incoming client request and releases it once on completion (`lease.release`), guaranteeing **zero duplicate token/request accounting** across retries.
+  - If a worker fails or disconnects before response streaming begins, the gateway releases that node slot, excludes the failed node, and automatically retries on the next eligible healthy worker.
+  - Because conversation history is held client-side (`messages[]`), any node failure or restart is followed by transparent KV cache reconstruction on the surviving worker from client-provided history.
+- **Per-Node Observability Metrics**:
+  - Workers report live per-node metrics surfaced in cluster status and admin telemetry: `avg_tps`, `avg_ttft_ms`, `utilization`, `cache_hit_rate`, `queue_depth`, `vram_free_mib`, `ram_available_mib`, and `draining`.
+- **Heterogeneous Production Topology (Tailscale IPv4 Mesh)**:
+
+| Node | Tailscale IPv4 | Role & Tier | Context / Hardware Profile |
+| --- | --- | --- | --- |
+| **DGX** | `100.64.0.1` | Main `zako-gateway` (RBAC + SQLite WAL) + `capacity` worker | `256K` max context (`sm_121a` GB10 unified RAM) |
+| **FTC** | `100.64.0.2` | Extended `fast` worker | `32K` max context (`sm_120a` RTX 5070 Ti) |
