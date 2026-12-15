@@ -385,3 +385,13 @@ To eliminate the duplicate 248K LM-head pass, `8 MB` FP32 D2H transfer, and sing
 - **Speculative Decoding (`--assistant models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as`, `gamma=4`, `17,022 MiB`):**
   - **Bilingual EN+KH (`64` tok, `T=0`):** `0/64 DIFF` (`NOSPEC` `38.32` vs `HYBRID` `37.48 tok/s`, `avg_accept=2.32`).
   - **Coding C++17 (`64` tok, `T=0`):** `0/64 DIFF` (`NOSPEC` `38.24` → `HYBRID` **`45.02 tok/s`**, `avg_accept=3.00`).
+
+#### `zako-gemma4` Phase 4 (`e0eb0d9` → `6079174`: Q4 LM Head, cuBLAS FA2, Parallel Router & Vector Kernels)
+
+- **On-Load Q4_0 Tied LM Head (`--lm-head q4|bf16`, default `q4`):** Quantizes tied `embed_tokens` `[262144, 2816]` on GPU load (`1,476 MB → 415 MB` main; `537 MB → 151 MB` assistant). `lm_head_q4_softcap_kernel` reaches `~245 GB/s` (**90%** of GB10 `273 GB/s` peak, `1.69 ms/tok`), paired with `lm_head_q4_softcap_batch_kernel<8>` for spec verify.
+- **cuBLAS BF16 TensorCore Tiled FlashAttention (`B >= 16`):** `flash_attention_prefill_cublas` (`Q_BLK=256`, `K_BLK=1024`) lifts long-context prefill to **`2,890 tok/s`** (`6.5K`) and **`2,720 tok/s`** (`16K`).
+- **Parallel 2-Stage MoE Router (`3.99 → 0.51 ms/tok`):** Replaces single-block `moe_router_top8_of_128_kernel` (47/48 SMs idle) with `moe_router_logits_parallel_kernel` (`grid=(16, B), block=256`, `s_x` cached) + `moe_router_select_top8_kernel` (CUDA-graph safe).
+- **Vectorized Single-Pass RMSNorm (`7.0 → 2.94 µs/call`):** `float4` loads + `__nv_bfloat162` weights (`2.4×` faster across `241` calls/tok).
+- **Branchless E2M1 + Shared Caching + Batched FP8 Verify:** Bit-twiddled `e2m1_nibble_to_f32` (avoids `s_fp8`/`s_lut2` shared-memory bank conflicts), `__shared__ s_x` / `s_act[8*704]` caching, `uint4` FP8 loads, and `gemm_f8_e4m3_batch_kernel<8>` (reads FP8 attention weights once across `B = 2..8` verify tokens).
+- **Verified GB10 (`sm_121a`, `6079174`):** `nospec` (`T=0`) **`55.4 → 70.4 tok/s`** (`+27%`); `hybrid` EN (`T=0`) **`53.0 → 87.5 tok/s`** (`+65%`, `0/64 DIFF`); `hybrid` bilingual KH/EN (`T=0`) **`52.8 → 101.3 tok/s`** (`+92%`, `0/64 DIFF`); `16K` `nospec` **`2,720 tok/s` pf / `62.5 tok/s` dec**.
+- **Strict CLI & Regression Suite:** Rejects invalid `--kv` or missing `--assistant` paths (fail-fast instead of silent fallback), covered by `tests/test_gemma4.py` (`4/4` pass).

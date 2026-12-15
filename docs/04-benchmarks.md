@@ -236,6 +236,24 @@ DFLASH=models/DFlash2/dflash2_m4_coding_v4.q4iq make -C engines/zako test-gpu
 .venv/bin/python scripts/eval_lcb_v6.py --base-url http://127.0.0.1:8080/v1
 ```
 
+### DGX Spark GB10 `sm_121a` (`zako-gemma4` + `Gemma-4-26B-A4B-IT-NVFP4`)
+
+| Workload | Mode | Prefill | Decode (`T=0`) | Parity |
+| :--- | :--- | ---: | ---: | :--- |
+| English (`64` tok) | `nospec` | `172.3 tok/s` | **`70.4 tok/s`** | baseline |
+| English (`64` tok) | `hybrid` (`gamma=4`) | `166.0 tok/s` | **`87.5 tok/s`** | **`0/64 DIFF`** (`avg_accept=2.87`) |
+| Bilingual KH/EN (`64` tok) | `hybrid` (`gamma=4`) | `98.1 tok/s` | **`101.3 tok/s`** | **`0/64 DIFF`** (`avg_accept=3.57`) |
+| Long Context (`6.5K` / `16K`) | `nospec` | **`2,890 / 2,720 tok/s`** | **`66.7 / 62.5 tok/s`** | `18.8 GiB` @ 256K FP8 KV |
+
+```bash
+# Build & regression tests
+make -C engines/zako zako-gemma4 ARCH=sm_121a -j8
+python3 -m pytest -q tests/test_gemma4.py
+
+# Dual-model router (zako-gemma4 pinned + zako-core lazy-loaded)
+HOST=0.0.0.0 PORT=8989 TRACK=dgx-dual ./scripts/launch.sh
+```
+
 ## 6. Theoretical Ceilings vs. Out-of-Scope for `v0.1.0`
 
 - **Theoretical Ceilings / Aspirational Targets:** `200 tok/s` practical non-repetitive decode target (currently `136–155.9 tok/s` on `sm_120a` held-out/quality and `153.5–337.1 tok/s` Wave 18 `HYBRID` `T=0`; `98.1–160.4 tok/s` on GB10 `sm_121a`; `40.0–57.1 tok/s` on `sm_86`), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
