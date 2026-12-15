@@ -1,7 +1,8 @@
 (() => {
   "use strict";
 
-  const THEME_KEY = "zako.chat.theme";
+  const THEME_KEY = "zako.theme";
+  const VALID_THEMES = ["system", "light", "dark"];
   const SESSION_KEY = "zako.admin.key";
   const AUTO_REFRESH_MS = 5000;
 
@@ -53,36 +54,25 @@
       : "light";
   }
 
-  function applyTheme(theme) {
-    if (theme === "dark" || theme === "light") {
-      document.documentElement.dataset.theme = theme;
-      writeStorage("localStorage", THEME_KEY, theme);
-    } else {
-      delete document.documentElement.dataset.theme;
-      writeStorage("localStorage", THEME_KEY, "system");
+  function applyTheme(theme, persist = true) {
+    const pref = VALID_THEMES.includes(theme) ? theme : "system";
+    document.documentElement.dataset.theme = pref;
+    document.querySelectorAll("[data-theme-group] input[type='radio']").forEach((input) => {
+      input.checked = input.value === pref;
+    });
+    if (persist) {
+      writeStorage("localStorage", THEME_KEY, pref);
     }
-    updateThemeButtons();
   }
 
   function updateThemeButtons() {
-    const eff = getEffectiveTheme();
-    const label = eff === "dark" ? "Light mode" : "Dark mode";
-    const dashBtn = document.getElementById("theme-toggle");
-    const authBtn = document.getElementById("auth-theme-toggle");
-    if (dashBtn) dashBtn.textContent = label;
-    if (authBtn) authBtn.textContent = label;
-  }
-
-  function toggleTheme() {
-    const next = getEffectiveTheme() === "dark" ? "light" : "dark";
-    applyTheme(next);
+    const pref = document.documentElement.dataset.theme || "system";
+    applyTheme(pref, false);
   }
 
   // Apply saved theme immediately
-  const initialTheme = readStorage("localStorage", THEME_KEY);
-  if (initialTheme === "dark" || initialTheme === "light") {
-    document.documentElement.dataset.theme = initialTheme;
-  }
+  const initialTheme = readStorage("localStorage", THEME_KEY) || document.documentElement.dataset.theme || "system";
+  document.documentElement.dataset.theme = VALID_THEMES.includes(initialTheme) ? initialTheme : "system";
 
   // --- DOM helpers (strictly textContent / DOM nodes) ---
   function el(tag, props, children) {
@@ -297,18 +287,20 @@
     stopAutoRefresh();
     const gate = document.getElementById("auth-gate");
     const dash = document.getElementById("dashboard");
-    const errEl = document.getElementById("auth-error");
-    const input = document.getElementById("admin-key-input");
+    const errEl = document.getElementById("admin-login-error");
+    const input = document.getElementById("admin-login-id");
 
     dash.hidden = true;
     gate.hidden = false;
 
-    if (errorMsg) {
-      errEl.textContent = errorMsg;
-      errEl.hidden = false;
-    } else {
-      errEl.textContent = "";
-      errEl.hidden = true;
+    if (errEl) {
+      if (errorMsg) {
+        errEl.textContent = errorMsg;
+        errEl.hidden = false;
+      } else {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
     }
     if (input) input.focus();
   }
@@ -336,11 +328,11 @@
     hideKeyRevealBanner();
     const clusterPanel = document.getElementById("panel-cluster");
     if (clusterPanel) clusterPanel.hidden = true;
-    const input = document.getElementById("admin-key-input");
-    if (input) input.value = "";
+    const pwInput = document.getElementById("admin-login-pw");
+    if (pwInput) pwInput.value = "";
     const totpWrap = document.getElementById("admin-login-totp-wrap");
     const totpInput = document.getElementById("admin-login-totp");
-    if (totpWrap) totpWrap.hidden = true;
+    if (totpWrap) totpWrap.classList.remove("is-required-highlight");
     if (totpInput) totpInput.value = "";
     showAuthGate(reason || "");
   }
@@ -1942,6 +1934,11 @@
 
   // --- Admin Security (Password + 2FA) ---
   function renderAdminSecurityStatus() {
+    const sideUser = document.getElementById("sidebar-admin-user");
+    if (sideUser) {
+      const u = state.currentUser;
+      sideUser.textContent = u ? `${u.username || u.email || "admin"} · ${u.role || "admin"}` : "";
+    }
     const badge = document.getElementById("admin-2fa-status");
     const disabledActions = document.getElementById("admin-2fa-disabled-actions");
     const setupBox = document.getElementById("admin-totp-setup-box");
@@ -1969,44 +1966,33 @@
   function init() {
     updateThemeButtons();
 
-    // Sync theme across tabs
-    window.addEventListener("storage", (e) => {
-      if (e.key === THEME_KEY) {
-        if (e.newValue === "dark" || e.newValue === "light") {
-          document.documentElement.dataset.theme = e.newValue;
-        } else {
-          delete document.documentElement.dataset.theme;
+    // 3-state theme radio group + cross-tab sync
+    document.querySelectorAll("[data-theme-group]").forEach((group) => {
+      group.addEventListener("change", (ev) => {
+        if (ev.target && ev.target.matches("input[type='radio']")) {
+          applyTheme(ev.target.value, true);
         }
-        updateThemeButtons();
+      });
+    });
+    window.addEventListener("storage", (e) => {
+      if (e.key === THEME_KEY || e.key === null) {
+        applyTheme(e.key === null ? "system" : e.newValue, false);
       }
     });
 
-    // Auth form
-    document.getElementById("auth-form").addEventListener("submit", (e) => {
-      e.preventDefault();
-      const key = document.getElementById("admin-key-input").value.trim();
-      if (!key) {
-        const errEl = document.getElementById("auth-error");
-        errEl.textContent = "Please enter an admin API key.";
-        errEl.hidden = false;
-        return;
-      }
-      verifyAndEnter(key);
+    // Sidebar active link highlighting
+    const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link"));
+    sideLinks.forEach((a) => {
+      a.addEventListener("click", () => {
+        const target = a.getAttribute("href");
+        sideLinks.forEach((el) => {
+          const active = el.getAttribute("href") === target;
+          el.classList.toggle("is-active", active);
+          if (active) el.setAttribute("aria-current", "location");
+          else el.removeAttribute("aria-current");
+        });
+      });
     });
-
-    document.getElementById("toggle-key-vis").addEventListener("click", (e) => {
-      const input = document.getElementById("admin-key-input");
-      const btn = e.currentTarget;
-      const showing = input.type === "text";
-      input.type = showing ? "password" : "text";
-      btn.textContent = showing ? "Show" : "Hide";
-      btn.setAttribute("aria-pressed", String(!showing));
-      btn.setAttribute("aria-label", showing ? "Show API key" : "Hide API key");
-    });
-
-    // Header controls
-    document.getElementById("theme-toggle").addEventListener("click", toggleTheme);
-    document.getElementById("auth-theme-toggle").addEventListener("click", toggleTheme);
 
     document.getElementById("auto-refresh-toggle").addEventListener("click", () => {
       state.autoRefresh = !state.autoRefresh;
@@ -2106,11 +2092,11 @@
         try {
           await apiRequest("POST", "/auth/login", payload, "");
           document.getElementById("admin-login-totp").value = "";
-          document.getElementById("admin-login-totp-wrap").hidden = true;
+          document.getElementById("admin-login-totp-wrap").classList.remove("is-required-highlight");
           await verifySessionAndEnter(false);
         } catch (err) {
           if (err.code === "totp_required") {
-            document.getElementById("admin-login-totp-wrap").hidden = false;
+            document.getElementById("admin-login-totp-wrap").classList.add("is-required-highlight");
             errEl.textContent = err.message || "Enter your 6-digit 2FA code.";
             errEl.hidden = false;
             document.getElementById("admin-login-totp").focus();
@@ -2228,15 +2214,11 @@
       });
     }
 
-    // Resume session if key already in sessionStorage, else check session cookie
-    const savedKey = readStorage("sessionStorage", SESSION_KEY);
-    if (savedKey) {
-      verifyAndEnter(savedKey);
-    } else {
-      verifySessionAndEnter(true).then((ok) => {
-        if (!ok) showAuthGate("");
-      });
-    }
+    // Session-only authentication (username/password + TOTP)
+    writeStorage("sessionStorage", SESSION_KEY, null);
+    verifySessionAndEnter(true).then((ok) => {
+      if (!ok) showAuthGate("");
+    });
   }
 
   if (document.readyState === "loading") {

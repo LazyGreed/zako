@@ -3,211 +3,322 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Zako Account Portal</title>
+  <meta name="color-scheme" content="light dark">
+  <title>Zako / Account</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script src="/theme_init.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap">
   <link rel="stylesheet" href="/account/account_ui.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-dot"></span>
-      <span class="brand-name">Zako Account</span>
-      <span id="role-pill" class="pill" hidden>user</span>
-    </div>
-    <nav class="nav-links">
-      <a href="/" class="nav-link">Chat</a>
-      <a id="admin-link" href="/admin" class="nav-link" hidden>Admin</a>
-      <button id="btn-logout" class="btn quiet" type="button" hidden>Sign out</button>
-    </nav>
-  </header>
+  <a class="skip-link" href="#main-content">Skip to content</a>
 
-  <main class="container">
-    <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <!-- Login View -->
-    <section id="view-login" class="card narrow">
-      <h1>Sign in</h1>
-      <p class="muted">Use your username or email and password. New accounts start with default password <code>zako666</code>.</p>
-      <form id="login-form" class="stack">
+  <!-- Login View (Username/Email + Password + TOTP only) -->
+  <section id="view-login" class="auth-gate" aria-labelledby="login-heading">
+    <div class="auth-card">
+      <div class="auth-header">
+        <div class="brand">
+          <span class="wordmark">zako<span>.</span></span>
+          <span class="index-label">Account Portal</span>
+        </div>
+        <fieldset class="theme-group" data-theme-group aria-label="Appearance">
+          <legend class="sr-only">Appearance</legend>
+          <label><input type="radio" name="theme-auth" value="system"><span>System</span></label>
+          <label><input type="radio" name="theme-auth" value="light"><span>Light</span></label>
+          <label><input type="radio" name="theme-auth" value="dark"><span>Dark</span></label>
+        </fieldset>
+      </div>
+
+      <h1 id="login-heading" class="auth-title">Sign in</h1>
+      <p class="muted">Authenticate with your username or email, password, and 2FA code if enabled.</p>
+
+      <form id="login-form" class="v-stack" novalidate>
         <label class="field">
           <span>Username or email</span>
-          <input id="login-id" type="text" autocomplete="username" required placeholder="alice or alice@example.com">
+          <input id="login-id" type="text" autocomplete="username" spellcheck="false" required placeholder="alice or alice@example.com">
         </label>
         <label class="field">
           <span>Password</span>
           <input id="login-pw" type="password" autocomplete="current-password" required placeholder="••••••••">
         </label>
-        <div id="login-totp-wrap" class="totp-wrap" hidden>
-          <label class="field">
-            <span>2FA Authenticator Code</span>
-            <input id="login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code (e.g. 123456)">
-          </label>
+        <label id="login-totp-wrap" class="field">
+          <span>2FA authenticator code <em class="field-opt">(required if 2FA enabled)</em></span>
+          <input id="login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
+        </label>
+        <div id="login-error" class="error-box" role="alert" hidden></div>
+        <div class="auth-actions">
+          <button id="login-submit" class="btn primary" type="submit">Sign in</button>
+          <a href="/" class="text-link">Chat UI ↗</a>
         </div>
-        <div id="login-error" class="err" hidden></div>
-        <button id="login-submit" class="btn primary" type="submit">Sign in</button>
       </form>
-    </section>
+    </div>
+  </section>
 
-    <!-- Forced First-Login Password Change View -->
-    <section id="view-force-pw" class="card narrow" hidden>
-      <h1>Create a new password</h1>
-      <p class="muted">First-login security requirement: you must set a new password (min 6 chars, not <code>zako666</code>) before creating API keys or running inference.</p>
-      <form id="force-pw-form" class="stack">
+  <!-- Forced Password Change View -->
+  <section id="view-force-pw" class="auth-gate" hidden aria-labelledby="fpw-heading">
+    <div class="auth-card">
+      <div class="auth-header">
+        <div class="brand">
+          <span class="wordmark">zako<span>.</span></span>
+          <span class="index-label">Security Action</span>
+        </div>
+      </div>
+      <h1 id="fpw-heading" class="auth-title">Change your password</h1>
+      <p class="muted">Your account uses a temporary or default password. Set a new password (min 6 characters) to continue.</p>
+      <form id="force-pw-form" class="v-stack">
         <label class="field">
           <span>Current password</span>
-          <input id="fpw-current" type="password" autocomplete="current-password" required placeholder="zako666">
+          <input id="fpw-current" type="password" autocomplete="current-password" required>
         </label>
         <label class="field">
           <span>New password</span>
-          <input id="fpw-new" type="password" autocomplete="new-password" minlength="6" required placeholder="At least 6 characters">
+          <input id="fpw-new" type="password" autocomplete="new-password" minlength="6" required>
         </label>
         <label class="field">
           <span>Confirm new password</span>
           <input id="fpw-confirm" type="password" autocomplete="new-password" minlength="6" required>
         </label>
-        <div id="fpw-error" class="err" hidden></div>
-        <button id="fpw-submit" class="btn primary" type="submit">Update password &amp; continue</button>
+        <div id="fpw-error" class="error-box" role="alert" hidden></div>
+        <div class="auth-actions">
+          <button id="fpw-submit" class="btn primary" type="submit">Update password</button>
+        </div>
       </form>
-    </section>
+    </div>
+  </section>
 
-    <!-- Main User Portal -->
-    <section id="view-portal" class="stack-lg" hidden>
-      <div class="head-row">
-        <div>
-          <h1 id="portal-welcome">Account</h1>
-          <p id="portal-sub" class="muted"></p>
+  <!-- Account Dashboard Shell (Sidebar + Vertical Reading Order) -->
+  <div id="view-portal" class="dash-shell" hidden>
+    <aside class="dash-sidebar" aria-label="Account navigation">
+      <div class="sidebar-top">
+        <div class="brand">
+          <span class="wordmark">zako<span>.</span></span>
+          <span id="role-pill" class="role-tag" hidden>user</span>
         </div>
-        <button id="btn-refresh" class="btn quiet" type="button">Refresh</button>
-      </div>
-
-      <!-- Summary KPI Grid -->
-      <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-label">Total Requests</div><div id="kpi-reqs" class="kpi-val">0</div></div>
-        <div class="kpi"><div class="kpi-label">Input Tokens</div><div id="kpi-ptok" class="kpi-val">0</div></div>
-        <div class="kpi"><div class="kpi-label">Output Tokens</div><div id="kpi-ctok" class="kpi-val">0</div></div>
-        <div class="kpi"><div class="kpi-label">Errors</div><div id="kpi-errs" class="kpi-val">0</div></div>
-        <div class="kpi"><div class="kpi-label">Avg Latency</div><div id="kpi-avglat" class="kpi-val">0 ms</div></div>
-        <div class="kpi"><div class="kpi-label">Max Latency</div><div id="kpi-maxlat" class="kpi-val">0 ms</div></div>
-      </div>
-
-      <!-- Effective Quotas -->
-      <div class="card">
-        <h2>Effective Quotas &amp; Live Load</h2>
-        <div id="quotas-row" class="quota-chips"></div>
-      </div>
-
-      <!-- API Keys -->
-      <div class="card">
-        <div class="head-row">
-          <h2>My API Keys</h2>
-          <form id="create-key-form" class="inline-form">
-            <input id="new-key-name" type="text" placeholder="Key name (e.g. laptop)" required>
-            <button class="btn primary" type="submit">Create API key</button>
-          </form>
+        <div class="sidebar-meta">
+          <div id="portal-welcome" class="sidebar-user">Account</div>
+          <div id="portal-sub" class="sidebar-sub"></div>
         </div>
-        <div id="new-key-banner" class="secret-box" hidden>
-          <div><strong>Copy your new API key now</strong> — it will not be shown again:</div>
-          <div class="secret-row">
-            <code id="new-key-secret"></code>
-            <button id="btn-copy-key" class="btn quiet" type="button">Copy</button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Dashboard sections">
+        <a href="#sec-overview" class="side-link is-active" aria-current="location"><span class="idx">00</span> Overview</a>
+        <a href="#sec-quotas" class="side-link"><span class="idx">01</span> Quotas</a>
+        <a href="#sec-keys" class="side-link"><span class="idx">02</span> API Keys</a>
+        <a href="#sec-models" class="side-link"><span class="idx">03</span> Usage by Model</a>
+        <a href="#card-2fa" class="side-link"><span class="idx">04</span> 2FA Security</a>
+        <a href="#card-change-pw" class="side-link"><span class="idx">05</span> Password</a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="/" class="side-util-link">Chat UI ↗</a>
+        <a id="admin-link" href="/admin" class="side-util-link" hidden>Admin Dashboard ↗</a>
+        <button id="btn-logout" class="btn secondary btn-full" type="button" hidden>Sign out</button>
+      </div>
+    </aside>
+
+    <div class="dash-body">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="index-label">Account / Dashboard</span>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-refresh" class="btn secondary btn-sm" type="button">Refresh</button>
+          <fieldset id="theme-preference" class="theme-group" data-theme-group aria-label="Appearance">
+            <legend class="sr-only">Appearance</legend>
+            <label><input type="radio" name="theme-dash" value="system"><span>System</span></label>
+            <label><input type="radio" name="theme-dash" value="light"><span>Light</span></label>
+            <label><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
+          </fieldset>
+        </div>
+      </header>
+
+      <main id="main-content" class="dash-main">
+        <!-- 00 / Overview -->
+        <section id="sec-overview" class="dash-section" aria-labelledby="h-overview">
+          <div class="section-head">
+            <span class="index-label">00 / Overview</span>
+            <h1 id="h-overview" class="section-title">Usage summary</h1>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Prefix</th>
-                <th>Status</th>
-                <th class="num">Requests</th>
-                <th class="num">Prompt / Comp Tokens</th>
-                <th class="num">Errors</th>
-                <th class="num">Avg Latency</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="keys-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Per-Model Usage -->
-      <div class="card">
-        <h2>Usage by Model</h2>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Model</th>
-                <th class="num">Requests</th>
-                <th class="num">Input Tokens</th>
-                <th class="num">Output Tokens</th>
-                <th class="num">Errors</th>
-                <th class="num">Avg / Max Latency</th>
-              </tr>
-            </thead>
-            <tbody id="models-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Security Cards Row: 2FA + Change Password -->
-      <div class="security-grid">
-        <!-- Two-Factor Authentication (TOTP) -->
-        <div id="card-2fa" class="card">
-          <div class="head-row">
-            <h2>Two-Factor Authentication (TOTP)</h2>
-            <span id="totp-status-badge" class="pill pill-muted">Disabled</span>
-          </div>
-          <p class="muted">Protect your account with a 6-digit authenticator app code on sign in.</p>
-          <div id="totp-actions-disabled">
-            <button id="btn-2fa-setup" class="btn primary" type="button">Setup 2FA (QR Code)</button>
-          </div>
-
-          <div id="totp-setup-box" class="totp-setup-box" hidden>
-            <div class="totp-qr-wrap">
-              <img id="totp-qr-img" alt="2FA QR Code">
+          <div class="metrics-strip">
+            <div class="metric metric-emphasis">
+              <div class="metric-label">Total requests</div>
+              <div id="kpi-reqs" class="metric-value tabular-nums">0</div>
             </div>
-            <div class="stack">
-              <div class="muted">Scan the QR code with your authenticator app, or enter this secret key manually:</div>
-              <code id="totp-secret-text" class="secret-inline"></code>
-              <form id="totp-enable-form" class="inline-form">
-                <input id="totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required placeholder="6-digit code">
-                <button id="btn-2fa-enable" class="btn primary" type="submit">Verify &amp; Enable</button>
-              </form>
-              <div id="totp-setup-error" class="err" hidden></div>
+            <div class="metric">
+              <div class="metric-label">Prompt tokens</div>
+              <div id="kpi-ptok" class="metric-value tabular-nums">0</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Completion tokens</div>
+              <div id="kpi-ctok" class="metric-value tabular-nums">0</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Errors</div>
+              <div id="kpi-errs" class="metric-value tabular-nums">0</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Avg latency</div>
+              <div id="kpi-avglat" class="metric-value tabular-nums">0 ms</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Max latency</div>
+              <div id="kpi-maxlat" class="metric-value tabular-nums">0 ms</div>
             </div>
           </div>
+        </section>
 
-          <form id="totp-disable-form" class="stack" hidden>
-            <p class="muted">Two-factor authentication is active on your account.</p>
+        <!-- 01 / Quotas -->
+        <section id="sec-quotas" class="dash-section" aria-labelledby="h-quotas">
+          <div class="section-head">
+            <span class="index-label">01 / Quotas</span>
+            <h2 id="h-quotas" class="section-title">Effective limits</h2>
+          </div>
+          <div id="quotas-row" class="quotas-list"></div>
+        </section>
+
+        <!-- 02 / API Keys -->
+        <section id="sec-keys" class="dash-section" aria-labelledby="h-keys">
+          <div class="section-head">
+            <span class="index-label">02 / API Keys</span>
+            <h2 id="h-keys" class="section-title">Personal API keys</h2>
+          </div>
+
+          <form id="create-key-form" class="v-stack narrow-form">
             <label class="field">
-              <span>Current password or 6-digit code (optional)</span>
-              <input id="totp-disable-code" type="text" autocomplete="off" placeholder="Password or 6-digit code">
+              <span>New key label</span>
+              <input id="new-key-name" type="text" placeholder="e.g. laptop, cli, notebook" required>
             </label>
-            <div id="totp-disable-error" class="err" hidden></div>
+            <div>
+              <button class="btn primary" type="submit">Create API key</button>
+            </div>
+          </form>
+
+          <div id="new-key-banner" class="callout" hidden>
+            <div class="callout-title">API key created — copy it now (shown once)</div>
+            <div class="callout-row">
+              <code id="new-key-secret" class="mono-code"></code>
+              <button id="btn-copy-key" class="btn secondary btn-sm" type="button">Copy</button>
+            </div>
+          </div>
+
+          <div class="scroll-region">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Prefix</th>
+                  <th>Status</th>
+                  <th class="num">Requests</th>
+                  <th class="num">Prompt / Comp</th>
+                  <th class="num">Errors</th>
+                  <th class="num">Avg Latency</th>
+                  <th class="num">Action</th>
+                </tr>
+              </thead>
+              <tbody id="keys-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 03 / Model Usage -->
+        <section id="sec-models" class="dash-section" aria-labelledby="h-models">
+          <div class="section-head">
+            <span class="index-label">03 / Model Usage</span>
+            <h2 id="h-models" class="section-title">Usage by model</h2>
+          </div>
+          <div class="scroll-region">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th class="num">Requests</th>
+                  <th class="num">Prompt</th>
+                  <th class="num">Completion</th>
+                  <th class="num">Errors</th>
+                  <th class="num">Avg Latency</th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 04 / Two-Factor Authentication -->
+        <section id="card-2fa" class="dash-section" aria-labelledby="h-2fa">
+          <div class="section-head section-head-row">
+            <div>
+              <span class="index-label">04 / Security</span>
+              <h2 id="h-2fa" class="section-title">Two-Factor Authentication (TOTP)</h2>
+            </div>
+            <span id="totp-status-badge" class="status-tag">Disabled</span>
+          </div>
+          <p class="muted prose-measure">Protect your account with an authenticator app (Google Authenticator, 1Password, Authy, Bitwarden). Scan the QR code and verify with a 6-digit code.</p>
+
+          <div id="totp-actions-disabled" class="v-stack narrow-form">
+            <div>
+              <button id="btn-2fa-setup" class="btn primary" type="button">Set up 2FA</button>
+            </div>
+          </div>
+
+          <div id="totp-setup-box" class="figure-well" hidden>
+            <div class="figure-head">FIG. 01 / TOTP ENROLLMENT QR</div>
+            <div class="v-stack">
+              <img id="totp-qr-img" class="qr-img" alt="2FA QR Code" width="196" height="196">
+              <div class="muted">Manual secret: <code id="totp-secret-text" class="mono-code"></code></div>
+              <form id="totp-enable-form" class="v-stack narrow-form">
+                <label class="field">
+                  <span>6-digit verification code</span>
+                  <input id="totp-verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="123456" required>
+                </label>
+                <div id="totp-setup-error" class="error-box" role="alert" hidden></div>
+                <div>
+                  <button id="btn-2fa-enable" class="btn primary" type="submit">Verify &amp; enable 2FA</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <form id="totp-disable-form" class="v-stack narrow-form" hidden>
+            <label class="field">
+              <span>Current 6-digit 2FA code or password to disable</span>
+              <input id="totp-disable-code" type="text" autocomplete="one-time-code" placeholder="6-digit code or password" required>
+            </label>
+            <div id="totp-disable-error" class="error-box" role="alert" hidden></div>
             <div>
               <button id="btn-2fa-disable" class="btn danger" type="submit">Disable 2FA</button>
             </div>
           </form>
-        </div>
+        </section>
 
-        <!-- Change Password -->
-        <div id="card-change-pw" class="card">
-          <h2>Change Password</h2>
-          <form id="change-pw-form" class="stack">
-            <label class="field"><span>Current password</span><input id="cpw-current" type="password" autocomplete="current-password" required></label>
-            <label class="field"><span>New password</span><input id="cpw-new" type="password" autocomplete="new-password" minlength="6" required></label>
-            <div id="cpw-error" class="err" hidden></div>
+        <!-- 05 / Change Password -->
+        <section id="card-change-pw" class="dash-section" aria-labelledby="h-pw">
+          <div class="section-head">
+            <span class="index-label">05 / Credentials</span>
+            <h2 id="h-pw" class="section-title">Change password</h2>
+          </div>
+          <form id="change-pw-form" class="v-stack narrow-form">
+            <label class="field">
+              <span>Current password</span>
+              <input id="cpw-current" type="password" autocomplete="current-password" required>
+            </label>
+            <label class="field">
+              <span>New password</span>
+              <input id="cpw-new" type="password" autocomplete="new-password" minlength="6" required>
+            </label>
+            <div id="cpw-error" class="error-box" role="alert" hidden></div>
             <div>
-              <button class="btn quiet" type="submit">Change password</button>
+              <button class="btn primary" type="submit">Update password</button>
             </div>
           </form>
-        </div>
-      </div>
-    </section>
-  </main>
+        </section>
+      </main>
+    </div>
+  </div>
 
-  <script src="/account/account_ui.js" defer></script>
+  <script src="/account/account_ui.js"></script>
 </body>
 </html>

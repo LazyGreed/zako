@@ -6,38 +6,33 @@
   <meta name="color-scheme" content="light dark">
   <title>Zako / Admin</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script src="/theme_init.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap">
   <link rel="stylesheet" href="/admin/admin_ui.css">
   <script defer src="/admin/admin_ui.js"></script>
 </head>
 <body>
-  <!-- Admin Key Authentication Gate -->
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <!-- Admin Authentication Gate (Username/Email + Password + TOTP only) -->
   <div id="auth-gate" class="auth-gate">
     <div class="auth-card" role="region" aria-labelledby="auth-heading">
-      <div class="auth-brand">
-        <span class="wordmark">zako<span>.</span></span>
-        <span class="eyebrow">Admin / Control</span>
+      <div class="auth-header">
+        <div class="auth-brand">
+          <span class="wordmark">zako<span>.</span></span>
+          <span class="eyebrow">Admin / Control</span>
+        </div>
+        <fieldset class="theme-group" data-theme-group aria-label="Appearance">
+          <legend class="sr-only">Appearance</legend>
+          <label><input type="radio" name="theme-auth" value="system"><span>System</span></label>
+          <label><input type="radio" name="theme-auth" value="light"><span>Light</span></label>
+          <label><input type="radio" name="theme-auth" value="dark"><span>Dark</span></label>
+        </fieldset>
       </div>
       <h1 id="auth-heading" class="auth-title">Admin sign in</h1>
-      <p class="auth-desc">Sign in with your Zako admin API key or admin account credentials.</p>
-      <div class="auth-tabs" role="tablist" aria-label="Admin sign in method">
-        <button id="auth-tab-key" class="auth-tab active" type="button" role="tab" aria-selected="true">API Key</button>
-        <button id="auth-tab-login" class="auth-tab" type="button" role="tab" aria-selected="false">Username &amp; Password</button>
-      </div>
-      <form id="auth-form" class="auth-form" novalidate>
-        <div class="field">
-          <label for="admin-key-input">Admin API key</label>
-          <div class="secret-input-wrap">
-            <input id="admin-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="zako_..." required>
-            <button id="toggle-key-vis" class="quiet icon-btn" type="button" aria-label="Show API key" aria-pressed="false">Show</button>
-          </div>
-        </div>
-        <p id="auth-error" class="form-error" role="alert" hidden></p>
-        <div class="auth-actions">
-          <button id="auth-submit" class="btn-primary" type="submit">Verify &amp; enter</button>
-          <a class="quiet-link" href="/">Back to Chat UI ↗</a>
-        </div>
-      </form>
-      <form id="auth-login-form" class="auth-form" novalidate hidden>
+      <p class="auth-desc">Sign in with your admin username or email, password, and 2FA code if enabled.</p>
+      <form id="auth-login-form" class="auth-form" novalidate>
         <div class="field">
           <label for="admin-login-id">Username or email</label>
           <input id="admin-login-id" type="text" autocomplete="username" spellcheck="false" placeholder="admin" required>
@@ -46,26 +41,23 @@
           <label for="admin-login-pw">Password</label>
           <input id="admin-login-pw" type="password" autocomplete="current-password" placeholder="••••••••" required>
         </div>
-        <div id="admin-login-totp-wrap" class="field" hidden>
-          <label for="admin-login-totp">2FA Authenticator Code</label>
+        <div id="admin-login-totp-wrap" class="field">
+          <label for="admin-login-totp">2FA authenticator code <span class="field-opt">(required if 2FA enabled)</span></label>
           <input id="admin-login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code">
         </div>
         <p id="admin-login-error" class="form-error" role="alert" hidden></p>
         <div class="auth-actions">
           <button id="admin-login-submit" class="btn-primary" type="submit">Sign in</button>
-          <a class="quiet-link" href="/">Back to Chat UI ↗</a>
+          <a class="quiet-link" href="/account">Account Portal ↗</a>
         </div>
       </form>
-      <div class="auth-footer">
-        <button id="auth-theme-toggle" class="quiet" type="button" aria-label="Toggle color theme">Theme: Auto</button>
-      </div>
     </div>
   </div>
 
-  <!-- Admin Dashboard Shell -->
-  <div id="dashboard" class="dashboard" hidden>
-    <header class="topbar">
-      <div class="top-left">
+  <!-- Admin Dashboard Shell (Sidebar + Vertical Reading Order) -->
+  <div id="dashboard" class="dashboard dash-shell" hidden>
+    <aside class="dash-sidebar" aria-label="Admin navigation">
+      <div class="sidebar-top">
         <div class="brand-inline">
           <span class="wordmark wordmark-sm">zako<span>.</span></span>
           <span class="eyebrow">Admin</span>
@@ -74,22 +66,49 @@
           <span class="status-dot" aria-hidden="true"></span>
           <span id="auth-status-text">Open</span>
         </span>
+        <div id="sidebar-admin-user" class="sidebar-user"></div>
       </div>
-      <div class="top-right">
-        <button id="auto-refresh-toggle" class="btn-outline btn-sm" type="button" aria-pressed="true" title="Toggle automatic 5-second refresh">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          <span id="auto-refresh-label">Auto 5s</span>
-        </button>
-        <button id="refresh-btn" class="btn-outline btn-sm" type="button" title="Refresh now" aria-label="Refresh now">↻</button>
-        <button id="theme-toggle" class="btn-outline btn-sm" type="button" aria-label="Toggle color theme">Theme</button>
-        <a class="btn-outline btn-sm nav-link" href="/">Chat UI ↗</a>
-        <button id="sign-out-btn" class="btn-quiet btn-sm" type="button">Sign out</button>
-      </div>
-    </header>
 
-    <main class="main-wrap">
+      <nav class="sidebar-nav" aria-label="Admin sections">
+        <a href="#sec-overview" class="side-link is-active" aria-current="location"><span class="idx">00</span> Overview</a>
+        <a href="#panel-settings" class="side-link"><span class="idx">01</span> Policy</a>
+        <a href="#panel-users" class="side-link"><span class="idx">02</span> Users</a>
+        <a href="#panel-keys" class="side-link"><span class="idx">03</span> API Keys</a>
+        <a href="#panel-cluster" class="side-link"><span class="idx">04</span> Cluster</a>
+        <a href="#panel-models" class="side-link"><span class="idx">05</span> Models</a>
+        <a href="#panel-security" class="side-link"><span class="idx">06</span> Security</a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a class="side-util-link" href="/account">Account Portal ↗</a>
+        <a class="side-util-link" href="/">Chat UI ↗</a>
+        <button id="sign-out-btn" class="btn-outline btn-sm btn-full" type="button">Sign out</button>
+      </div>
+    </aside>
+
+    <div class="dash-body">
+      <header class="topbar">
+        <div class="top-left">
+          <span class="eyebrow">Admin / Control Plane</span>
+        </div>
+        <div class="top-right">
+          <button id="auto-refresh-toggle" class="btn-outline btn-sm" type="button" aria-pressed="true" title="Toggle automatic 5-second refresh">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="auto-refresh-label">Auto 5s</span>
+          </button>
+          <button id="refresh-btn" class="btn-outline btn-sm" type="button" title="Refresh now" aria-label="Refresh now">↻</button>
+          <fieldset id="theme-preference" class="theme-group" data-theme-group aria-label="Appearance">
+            <legend class="sr-only">Appearance</legend>
+            <label><input type="radio" name="theme-dash" value="system"><span>System</span></label>
+            <label><input type="radio" name="theme-dash" value="light"><span>Light</span></label>
+            <label><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
+          </fieldset>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-wrap">
       <!-- KPI Summary Cards -->
-      <section class="kpi-grid" aria-label="System summary">
+      <section id="sec-overview" class="kpi-grid" aria-label="System summary">
         <article class="kpi-card">
           <div class="eyebrow">Active requests</div>
           <div id="kpi-active-val" class="kpi-value">0 / 0</div>
@@ -544,7 +563,8 @@
         <span id="last-updated">Not synced yet</span>
         <span>Zako / Admin Control</span>
       </footer>
-    </main>
+      </main>
+    </div>
   </div>
 
   <!-- Create / Edit User Modal -->

@@ -304,6 +304,7 @@ def make_handler(
                     "/account/": ("account_ui.html", "text/html; charset=utf-8"),
                     "/account/account_ui.css": ("account_ui.css", "text/css; charset=utf-8"),
                     "/account/account_ui.js": ("account_ui.js", "application/javascript; charset=utf-8"),
+                    "/theme_init.js": ("theme_init.js", "application/javascript; charset=utf-8"),
                 }
                 if path in ui_assets:
                     name, content_type = ui_assets[path]
@@ -320,7 +321,8 @@ def make_handler(
                     self.send_header("Referrer-Policy", "no-referrer")
                     self.send_header("Content-Security-Policy",
                         "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; "
-                        "style-src 'self' 'unsafe-inline'; "
+                        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                        "font-src 'self' https://fonts.gstatic.com; "
                         "connect-src 'self'; img-src 'self' data:; "
                         "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
                     self.end_headers()

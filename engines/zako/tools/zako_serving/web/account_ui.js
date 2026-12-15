@@ -181,7 +181,7 @@
         body: JSON.stringify(payload),
       });
       $("login-totp").value = "";
-      $("login-totp-wrap").hidden = true;
+      $("login-totp-wrap").classList.remove("is-required-highlight");
       if (res.must_change_password) {
         $("fpw-current").value = $("login-pw").value;
         setView("force-pw");
@@ -190,7 +190,7 @@
       }
     } catch (err) {
       if (err.code === "totp_required") {
-        $("login-totp-wrap").hidden = false;
+        $("login-totp-wrap").classList.add("is-required-highlight");
         $("login-error").textContent = err.message || "Enter your 6-digit 2FA code to continue.";
         $("login-error").hidden = false;
         $("login-totp").focus();
@@ -349,11 +349,62 @@
     $("new-key-banner").hidden = true;
     $("totp-setup-box").hidden = true;
     $("login-totp").value = "";
-    $("login-totp-wrap").hidden = true;
+    $("login-totp-wrap").classList.remove("is-required-highlight");
     setView("login");
   });
 
   $("btn-refresh").addEventListener("click", loadMe);
 
   loadMe();
+
+  // --- Living Notebook Theme Preference (System / Light / Dark) ---
+  const THEME_KEY = "zako.theme";
+  const VALID_THEMES = ["system", "light", "dark"];
+
+  function applyTheme(value, persist) {
+    const pref = VALID_THEMES.includes(value) ? value : "system";
+    document.documentElement.dataset.theme = pref;
+    document.querySelectorAll("[data-theme-group] input[type='radio']").forEach((input) => {
+      input.checked = input.value === pref;
+    });
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_KEY, pref);
+      } catch {
+        // Storage unavailable.
+      }
+    }
+  }
+
+  function initThemeAndSidebar() {
+    applyTheme(document.documentElement.dataset.theme || "system", false);
+    document.querySelectorAll("[data-theme-group]").forEach((group) => {
+      group.addEventListener("change", (ev) => {
+        if (ev.target && ev.target.matches("input[type='radio']")) {
+          applyTheme(ev.target.value, true);
+        }
+      });
+    });
+    window.addEventListener("storage", (ev) => {
+      if (ev.key === THEME_KEY || ev.key === null) {
+        applyTheme(ev.key === null ? "system" : ev.newValue, false);
+      }
+    });
+
+    const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link"));
+    function setActiveLink(hash) {
+      sideLinks.forEach((a) => {
+        const active = a.getAttribute("href") === hash;
+        a.classList.toggle("is-active", active);
+        if (active) a.setAttribute("aria-current", "location");
+        else a.removeAttribute("aria-current");
+      });
+    }
+    sideLinks.forEach((a) => {
+      a.addEventListener("click", () => setActiveLink(a.getAttribute("href")));
+    });
+  }
+
+  initThemeAndSidebar();
+
 })();
