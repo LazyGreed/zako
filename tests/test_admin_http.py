@@ -201,12 +201,11 @@ def test_admin_static_assets_and_public_routes(admin_server):
     assert status == 200
     assert len(raw) > 0
 
-    # CORS preflight advertises PATCH and DELETE
+    # Cross-origin administrative preflights never grant access
     status, headers, _raw = _request(port, "OPTIONS", "/admin/api/settings")
     assert status == 204
-    allow_methods = headers.get("access-control-allow-methods", "")
-    assert "PATCH" in allow_methods
-    assert "DELETE" in allow_methods
+    assert "access-control-allow-origin" not in headers
+    assert "access-control-allow-methods" not in headers
 
 
 def test_admin_api_auth_guards(admin_server):

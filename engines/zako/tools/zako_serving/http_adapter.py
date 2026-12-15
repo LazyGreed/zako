@@ -22,7 +22,7 @@ from .access_control import (
     calculate_model_resources,
 )
 from .conversation import IncrementalDecoder, StreamingToolCallParser, _StopStringFilter, parse_qwen4_tool_call
-from .http_transport import drain_request_body, read_json_body
+from .http_transport import drain_request_body, read_json_body, validate_request_framing, send_inference_cors
 from .operator_api import handle_operator_read, handle_operator_write
 from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
 from .telemetry import build_chat_metrics, build_usage_payload, collect_system_resources
@@ -125,13 +125,11 @@ def make_handler(
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
 
+        def parse_request(self) -> bool:
+            return super().parse_request() and validate_request_framing(self)
+
         def _send_cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-            self.send_header(
-                "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-API-Key, X-Requested-With, X-Zako-Worker-Secret",
-            )
+            send_inference_cors(self)
 
         def _check_worker_secret(self, *, required: bool = False) -> bool:
             if not expected_worker_secret:
@@ -312,6 +310,8 @@ def make_handler(
             )
 
         def do_OPTIONS(self) -> None:
+            self._body_consumed = False
+            drain_request_body(self)
             self.send_response(204)
             self._send_cors()
             self.send_header("Content-Length", "0")

@@ -243,6 +243,8 @@ _GPU_LOCK = threading.Lock()
 _GPU_CACHE_TS: float = 0.0
 _GPU_CACHE: List[Dict[str, Any]] = []
 _GPU_CACHE_TTL_S: float = 2.0
+_GPU_FAILED_AT: float = 0.0
+_GPU_FAILURE_RETRY_S = 0.5
 _GPU_REFRESHING = False
 _GPU_CMD_TIMEOUT_S: float = 1.5
 
@@ -378,17 +380,22 @@ def _parse_smi_int(raw: str, fallback: int) -> int:
 
 
 def _query_nvidia_gpus() -> List[Dict[str, Any]]:
-    global _GPU_CACHE_TS, _GPU_CACHE, _GPU_REFRESHING
+    global _GPU_CACHE_TS, _GPU_CACHE, _GPU_REFRESHING, _GPU_FAILED_AT
+    def cached():
+        age = max(0.0, time.monotonic() - _GPU_CACHE_TS) if _GPU_CACHE_TS else None
+        return [dict(g, sample_age_s=age, sample_stale=bool(_GPU_FAILED_AT) or
+                     (age is not None and age > _GPU_CACHE_TTL_S)) for g in _GPU_CACHE]
     now = time.monotonic()
     with _GPU_LOCK:
         if _GPU_CACHE_TS > 0.0 and (now - _GPU_CACHE_TS) < _GPU_CACHE_TTL_S:
-            return [dict(g) for g in _GPU_CACHE]
+            return cached()
 
-        if _GPU_REFRESHING:
-            return [dict(g) for g in _GPU_CACHE]
+        if _GPU_REFRESHING or (_GPU_FAILED_AT and now - _GPU_FAILED_AT < _GPU_FAILURE_RETRY_S):
+            return cached()
         _GPU_REFRESHING = True
 
     gpus: List[Dict[str, Any]] = []
+    success = False
     try:
         proc = subprocess.run(
             [
@@ -435,15 +442,21 @@ def _query_nvidia_gpus() -> List[Dict[str, Any]]:
                     "power_limit_w": power_limit_w,
                     "unified_memory": unified,
                 })
+        success = proc.returncode == 0 and bool(gpus)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        gpus = []
+        pass
 
     finally:
         with _GPU_LOCK:
-            _GPU_CACHE = gpus
-            _GPU_CACHE_TS = time.monotonic()
+            if success:
+                _GPU_CACHE = gpus
+                _GPU_CACHE_TS = time.monotonic()
+                _GPU_FAILED_AT = 0.0
+            else:
+                _GPU_FAILED_AT = time.monotonic()
             _GPU_REFRESHING = False
-    return [dict(g) for g in gpus]
+            result = cached()
+    return result
 
 
 

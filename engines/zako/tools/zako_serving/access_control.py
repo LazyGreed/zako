@@ -56,7 +56,7 @@ DEFAULT_USAGE_FLUSH_INTERVAL_S: float = 10.0
 DEFAULT_MAX_KEYS_PER_USER = 10
 LOGIN_RATE_LIMIT_MAX = 10
 LOGIN_RATE_LIMIT_WINDOW_S = 300.0
-AUTH_ATTEMPT_MAX_KEYS = 4096
+AUTH_ATTEMPT_MAX_KEYS = 4096  # Maximum tracked source addresses; not a global admission gate.
 _SESSION_SECRET_KEY = "_session_secret"
 
 _VALID_ROLES = frozenset({"super_admin", "admin", "user"})
@@ -378,6 +378,7 @@ class AccessController:
         self._active_global: int = 0
         self._rpm_windows: dict[str, collections.deque[float]] = {}
         self._login_attempts: dict[str, collections.deque[float]] = {}
+        self._login_ip_attempts: collections.OrderedDict[str, collections.deque[float]] = collections.OrderedDict()
         self._user_usage_ram: dict[str, dict[str, Any]] = {}
         self._key_usage_ram: dict[str, dict[str, Any]] = {}
         self._model_usage_ram: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1190,13 +1191,18 @@ class AccessController:
     def _auth_attempt_locked(self, key: str, *, limit: int = LOGIN_RATE_LIMIT_MAX) -> None:
         now = self._clock()
         cutoff = now - LOGIN_RATE_LIMIT_WINDOW_S
-        # Bound attacker-controlled identifier cardinality and discard expired entries.
-        for stale in [k for k, q in self._login_attempts.items() if not q or q[-1] <= cutoff]:
-            del self._login_attempts[stale]
-        if key not in self._login_attempts and len(self._login_attempts) >= AUTH_ATTEMPT_MAX_KEYS:
-            raise LimitExceededError("Authentication temporarily rate limited",
-                                     error_code="login_rate_limited", retry_after=LOGIN_RATE_LIMIT_WINDOW_S)
-        dq = self._login_attempts.setdefault(key, collections.deque())
+        # Only IP addresses have untrusted cardinality. Evict least-recently-used
+        # sources rather than denying every new source or existing account.
+        is_ip = key.startswith("ip:")
+        windows = self._login_ip_attempts if is_ip else self._login_attempts
+        for stale in [k for k, q in windows.items() if not q or q[-1] <= cutoff]:
+            del windows[stale]
+        if is_ip and key not in windows:
+            while len(windows) >= AUTH_ATTEMPT_MAX_KEYS:
+                self._login_ip_attempts.popitem(last=False)
+        dq = windows.setdefault(key, collections.deque())
+        if is_ip:
+            self._login_ip_attempts.move_to_end(key)
         while dq and dq[0] <= cutoff:
             dq.popleft()
         if len(dq) >= limit:
@@ -1266,9 +1272,12 @@ class AccessController:
                 (clean_id, clean_id),
             ).fetchone()
 
-            rate_key = "account:" + (row["id"] if row is not None else clean_id.casefold())
+            # Unknown usernames cannot allocate account limiter state.
+            if row is None:
+                raise UnauthorizedError("Invalid username/email or password")
+            rate_key = "account:" + row["id"]
             self._auth_attempt_locked(rate_key)
-            if row is None or not _verify_password(password, row["password_hash"]):
+            if not _verify_password(password, row["password_hash"]):
                 raise UnauthorizedError("Invalid username/email or password")
 
             if not bool(row["enabled"]):

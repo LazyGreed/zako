@@ -1151,13 +1151,23 @@ def test_totp_replay_persists_and_auth_attempts_are_bounded(tmp_path, monkeypatc
         ctrl._clock = clock
         monkeypatch.setattr(ac, "AUTH_ATTEMPT_MAX_KEYS", 4)
         ctrl._login_attempts.clear()
+        ctrl._login_ip_attempts.clear()
         for n in range(4):
-            ctrl._auth_attempt_locked(str(n))
+            ctrl._auth_attempt_locked("ip:" + str(n))
+        ctrl._auth_attempt_locked("ip:overflow")
+        assert len(ctrl._login_ip_attempts) == 4
+        assert "ip:0" not in ctrl._login_ip_attempts
+        # A saturated IP cache never blocks known accounts or allocates fake users.
+        for n in range(6):
+            with pytest.raises(UnauthorizedError):
+                ctrl.login("missing-" + str(n), "bad", client_ip="other")
+        assert not ctrl._login_attempts
+        ctrl._auth_attempt_locked("account:" + uid, limit=1)
         with pytest.raises(LimitExceededError):
-            ctrl._auth_attempt_locked("overflow")
+            ctrl._auth_attempt_locked("account:" + uid, limit=1)
         clock.advance(301)
-        ctrl._auth_attempt_locked("fresh")
-        assert list(ctrl._login_attempts) == ["fresh"]
+        ctrl._auth_attempt_locked("ip:fresh")
+        assert list(ctrl._login_ip_attempts) == ["ip:fresh"]
     finally:
         ctrl.close()
     ctrl = AccessController(path)

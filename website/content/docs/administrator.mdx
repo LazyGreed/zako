@@ -40,7 +40,7 @@ Sessions use signed HttpOnly cookies backed by a persistent registry. Logout rev
 
 Initial navigation shows a session-check state, not login, until the account lookup resolves. A 401 means sign in again. A 403 can mean wrong role or forced password change. On errors check cookie origin, expiration, browser console and running service version.
 
-To enable TOTP, generate the secret, scan its QR code and submit the current six-digit code. The accepted time step is consumed; wait for a new code before login or disable. One 30-second step on either side is accepted if not consumed. Replay protection persists across restarts. Synchronize server/authenticator clocks. Login, password and TOTP verification are rate-limited; respect Retry-After. Limits are process-local and socket-peer IP may represent multiple clients behind a proxy. No recovery-code generator is implemented; follow authorized account recovery procedures.
+To enable TOTP, generate the secret, scan its QR code and submit the current six-digit code. The accepted time step is consumed; wait for a new code before login or disable. One 30-second step on either side is accepted if not consumed. Replay protection persists across restarts. Synchronize server/authenticator clocks. Login, password and TOTP verification are rate-limited; respect Retry-After. Limits are process-local. Source-IP tracking uses a bounded LRU; unknown usernames do not allocate account buckets. Existing accounts have separate rate windows. High source churn can evict IP history, so use a trusted perimeter limiter for internet exposure. Socket-peer IP may represent multiple clients behind a proxy. No recovery-code generator is implemented; follow authorized account recovery procedures.
 
 ### API keys and client setup
 
@@ -166,3 +166,8 @@ Do not mirror gateway identity state by blindly copying worker databases. Single
 ## Explicit boundaries
 
 The console does not provide arbitrary host shell execution, remote filesystem browsing, package deployment, a secret manager, OIDC/SSO, billing, durable time-series monitoring, automated provisioning or multi-gateway HA. Use approved host tooling for these. No general claim of exhaustive security, reliability or hardware certification is implied.
+
+
+## HTTP origin policy
+
+Browser administration and sessions are same-origin. Cross-origin inference with bearer keys is opt-in: set ZAKO_CORS_ORIGINS to comma-separated exact HTTP(S) origins, then restart. No wildcard or credentialed cross-origin access is granted. Native SDK and Pi clients are not affected by browser CORS. Duplicate Content-Length and any Transfer-Encoding request framing are rejected before dispatch.

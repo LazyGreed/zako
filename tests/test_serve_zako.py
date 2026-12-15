@@ -2146,7 +2146,9 @@ class TestPrefixCacheAndService(unittest.TestCase):
         self.assertIn("[Install]", txt)
         self.assertIn("ZAKO_PROFILE", txt)
         self.assertIn("OMP_NUM_THREADS", txt)
-        self.assertIn("uv run", txt)
+        self.assertIn("ZAKO_UV_BIN=/usr/bin/uv", txt)
+        self.assertIn('"${ZAKO_UV_BIN:-/usr/bin/uv}" run', txt)
+        self.assertIn("UMask=0077", txt)
         self.assertIn("Restart=on-failure", txt)
 
     def test_systemd_cluster_unit_templates_present(self) -> None:

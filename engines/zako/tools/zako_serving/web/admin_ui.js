@@ -1940,30 +1940,7 @@
     const copyBtn = document.getElementById("key-reveal-copy");
     if (!rawKey) return;
 
-    let copied = false;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      try {
-        await navigator.clipboard.writeText(rawKey);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-    }
-    if (!copied) {
-      const ta = el("textarea", {
-        className: "sr-only",
-        value: rawKey,
-      });
-      ta.value = rawKey;
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        copied = document.execCommand("copy");
-      } catch {
-        copied = false;
-      }
-      document.body.removeChild(ta);
-    }
+    const copied = await copyText(rawKey);
 
     if (copied) {
       copyBtn.textContent = "Copied";
