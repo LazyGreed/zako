@@ -79,10 +79,10 @@ def read_json_body(
 
     transfer_encoding = (headers.get("Transfer-Encoding") or "").strip()
     raw_clen = headers.get("Content-Length")
-    if transfer_encoding and raw_clen is None:
+    if transfer_encoding:
         handler._body_consumed = True
         handler.close_connection = True
-        raise ValueError("Chunked Transfer-Encoding is not supported")
+        raise ValueError("Transfer-Encoding is not supported")
 
     if raw_clen is None:
         if allow_empty:
@@ -114,6 +114,7 @@ def read_json_body(
     handler._body_consumed = True
     if len(raw_body) < clen:
         handler.close_connection = True
+        raise ValueError("Incomplete request body")
 
     if not raw_body.strip():
         if allow_empty:

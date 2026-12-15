@@ -56,6 +56,9 @@ def test_bootstrap_admin_and_reopen_persistence(tmp_path: Path) -> None:
         # Parent directory permissions 0o700
         mode = stat.S_IMODE(os.stat(db_path.parent).st_mode)
         assert mode == 0o700
+        for path in (db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
+            if path.exists():
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
         # WAL mode enabled for file-backed SQLite
         journal = ctrl._conn.execute("PRAGMA journal_mode").fetchone()[0]

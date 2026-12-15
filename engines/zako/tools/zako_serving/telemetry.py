@@ -243,6 +243,7 @@ _GPU_LOCK = threading.Lock()
 _GPU_CACHE_TS: float = 0.0
 _GPU_CACHE: List[Dict[str, Any]] = []
 _GPU_CACHE_TTL_S: float = 2.0
+_GPU_REFRESHING = False
 _GPU_CMD_TIMEOUT_S: float = 1.5
 
 
@@ -377,65 +378,73 @@ def _parse_smi_int(raw: str, fallback: int) -> int:
 
 
 def _query_nvidia_gpus() -> List[Dict[str, Any]]:
-    global _GPU_CACHE_TS, _GPU_CACHE
+    global _GPU_CACHE_TS, _GPU_CACHE, _GPU_REFRESHING
     now = time.monotonic()
     with _GPU_LOCK:
         if _GPU_CACHE_TS > 0.0 and (now - _GPU_CACHE_TS) < _GPU_CACHE_TTL_S:
             return [dict(g) for g in _GPU_CACHE]
 
-        gpus: List[Dict[str, Any]] = []
-        try:
-            proc = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=_GPU_CMD_TIMEOUT_S,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                for row_idx, line in enumerate(proc.stdout.splitlines()):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    fields = [f.strip() for f in line.split(",")]
-                    if len(fields) < 8:
-                        continue
-                    idx = _parse_smi_int(fields[0], row_idx)
-                    name = fields[1]
-                    util = _parse_smi_float(fields[2])
-                    mem_used = _parse_smi_float(fields[3])
-                    mem_total = _parse_smi_float(fields[4])
-                    temp_c = _parse_smi_float(fields[5])
-                    power_w = _parse_smi_float(fields[6])
-                    power_limit_w = _parse_smi_float(fields[7])
-                    unified = mem_total is None
-                    mem_pct = (
-                        round(100.0 * mem_used / mem_total, 1)
-                        if (mem_used is not None and mem_total is not None and mem_total > 0)
-                        else None
-                    )
-                    gpus.append({
-                        "index": idx,
-                        "name": name,
-                        "utilization_pct": util,
-                        "memory_used_mib": mem_used,
-                        "memory_total_mib": mem_total,
-                        "memory_pct": mem_pct,
-                        "temperature_c": temp_c,
-                        "power_w": power_w,
-                        "power_limit_w": power_limit_w,
-                        "unified_memory": unified,
-                    })
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            gpus = []
+        if _GPU_REFRESHING:
+            return [dict(g) for g in _GPU_CACHE]
+        _GPU_REFRESHING = True
 
-        _GPU_CACHE = gpus
-        _GPU_CACHE_TS = time.monotonic()
-        return [dict(g) for g in gpus]
+    gpus: List[Dict[str, Any]] = []
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_GPU_CMD_TIMEOUT_S,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for row_idx, line in enumerate(proc.stdout.splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                fields = [f.strip() for f in line.split(",")]
+                if len(fields) < 8:
+                    continue
+                idx = _parse_smi_int(fields[0], row_idx)
+                name = fields[1]
+                util = _parse_smi_float(fields[2])
+                mem_used = _parse_smi_float(fields[3])
+                mem_total = _parse_smi_float(fields[4])
+                temp_c = _parse_smi_float(fields[5])
+                power_w = _parse_smi_float(fields[6])
+                power_limit_w = _parse_smi_float(fields[7])
+                unified = mem_total is None
+                mem_pct = (
+                    round(100.0 * mem_used / mem_total, 1)
+                    if (mem_used is not None and mem_total is not None and mem_total > 0)
+                    else None
+                )
+                gpus.append({
+                    "index": idx,
+                    "name": name,
+                    "utilization_pct": util,
+                    "memory_used_mib": mem_used,
+                    "memory_total_mib": mem_total,
+                    "memory_pct": mem_pct,
+                    "temperature_c": temp_c,
+                    "power_w": power_w,
+                    "power_limit_w": power_limit_w,
+                    "unified_memory": unified,
+                })
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        gpus = []
+
+    finally:
+        with _GPU_LOCK:
+            _GPU_CACHE = gpus
+            _GPU_CACHE_TS = time.monotonic()
+            _GPU_REFRESHING = False
+    return [dict(g) for g in gpus]
+
 
 
 def collect_system_resources() -> Dict[str, Any]:

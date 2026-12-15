@@ -789,6 +789,8 @@ def main() -> None:
         help="Cluster heartbeat interval in seconds (env ZAKO_HEARTBEAT_INTERVAL, default: 5.0)",
     )
     args = ap.parse_args()
+    if args.gateway_url and not args.worker_secret:
+        ap.error("Cluster workers require ZAKO_WORKER_SECRET or --worker-secret")
 
     auth_cfg = resolve_auth_config(
         auth_db=args.auth_db,
@@ -868,6 +870,7 @@ def main() -> None:
                 router,
                 access_controller=access_controller,
                 worker_secret=args.worker_secret,
+                cluster_worker=bool(args.gateway_url),
                 node_capabilities_fn=cluster_client.capabilities,
             ),
         )
@@ -1091,6 +1094,7 @@ def main() -> None:
             ctx,
             access_controller=access_controller,
             worker_secret=args.worker_secret,
+            cluster_worker=bool(args.gateway_url),
             node_capabilities_fn=cluster_client.capabilities,
         ),
     )

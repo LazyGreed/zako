@@ -1914,6 +1914,22 @@
     if (banner) banner.hidden = true;
   }
 
+  async function copyText(value) {
+    if (navigator.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(value); return true; } catch { /* HTTP fallback */ }
+    }
+    const prev = document.activeElement;
+    const field = document.createElement("textarea");
+    field.className = "sr-only";
+    field.value = value;
+    field.readOnly = true;
+    document.body.appendChild(field);
+    field.select();
+    try { return document.execCommand("copy"); }
+    catch { return false; }
+    finally { field.remove(); prev?.focus(); }
+  }
+
   async function copyRevealedKey() {
     const rawKey = document.getElementById("key-reveal-value").textContent;
     const copyBtn = document.getElementById("key-reveal-copy");
@@ -2692,7 +2708,7 @@
         const val = secretEl ? secretEl.textContent.trim() : "";
         if (!val) return;
         try {
-          await navigator.clipboard.writeText(val);
+          if (!await copyText(val)) throw new Error("Clipboard unavailable");
           showToast("2FA secret copied to clipboard.", "ok");
         } catch {
           showToast("Copy failed — select secret manually.", "error");

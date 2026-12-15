@@ -40,7 +40,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function writeStorage(store, key, value) { try { window[store].setItem(key, value); return true; } catch (_) { return false; } }
   function removeStorage(store, key) { try { window[store].removeItem(key); return true; } catch (_) { return false; } }
   function getApiKey() {
-    const raw = elements.apiKey ? elements.apiKey.value : readStorage("localStorage", API_KEY_STORAGE);
+    const raw = elements.apiKey ? elements.apiKey.value : readStorage("sessionStorage", API_KEY_STORAGE);
     return typeof raw === "string" ? raw.trim() : "";
   }
   function authHeaders(extra = {}) {
@@ -1043,11 +1043,12 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   elements.maxOutput.addEventListener("input", () => { current().maxOutput = elements.maxOutput.value; save(); });
   if (elements.apiKey) {
-    elements.apiKey.value = readStorage("localStorage", API_KEY_STORAGE) || "";
+    removeStorage("localStorage", API_KEY_STORAGE);
+    elements.apiKey.value = readStorage("sessionStorage", API_KEY_STORAGE) || "";
     elements.apiKey.addEventListener("input", () => {
       const val = elements.apiKey.value.trim();
-      if (val) writeStorage("localStorage", API_KEY_STORAGE, val);
-      else removeStorage("localStorage", API_KEY_STORAGE);
+      if (val) writeStorage("sessionStorage", API_KEY_STORAGE, val);
+      else removeStorage("sessionStorage", API_KEY_STORAGE);
     });
     elements.apiKey.addEventListener("change", () => {
       if (!busy && !models.length) loadModels();

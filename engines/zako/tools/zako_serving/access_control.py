@@ -420,6 +420,18 @@ class AccessController:
                 except OSError:
                     pass
 
+        if not self._is_memory:
+            # SQLite derives WAL/SHM mode from the database; create it privately before opening.
+            fd = os.open(self._db_target, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            for suffix in ("-wal", "-shm"):
+                sidecar = pathlib.Path(self._db_target + suffix)
+                if sidecar.exists():
+                    os.chmod(sidecar, 0o600)
+
         self._conn = sqlite3.connect(self._db_target, check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA temp_store = MEMORY")

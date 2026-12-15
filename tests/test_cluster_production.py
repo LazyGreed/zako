@@ -519,6 +519,8 @@ def test_worker_secret_auth_and_dynamic_registration_heartbeat_ttl() -> None:
         assert st_m_ok == 200
         assert any(item["id"] == "zako-test-model" for item in m_body["data"])
 
+        for path in ("/admin/api/summary", "/admin/api/models", "/admin/api/system-resources", "/account"):
+            assert _http_json(adapter_port, "GET", path)[0] == 404
         # /internal/drain auth check
         st_d_no, _, _ = _http_json(adapter_port, "POST", "/internal/drain", body={})
         assert st_d_no == 401

@@ -85,12 +85,14 @@ def make_handler(
     keepalive_interval_s: Optional[float] = None,
     access_controller: Optional[AccessController] = None,
     worker_secret: str = "",
+    cluster_worker: bool = False,
     node_capabilities_fn: Optional[Callable[[], Dict[str, Any]]] = None,
 ):
     if keepalive_interval_s is None:
         keepalive_interval_s = SSE_TOOL_KEEPALIVE_INTERVAL_S
     is_pool = isinstance(ctx, MultiModelRouter)
     expected_worker_secret = str(worker_secret or "")
+    is_cluster_worker = cluster_worker or bool(expected_worker_secret)
     draining_flag = [False]
 
     def _get_node_capabilities() -> Dict[str, Any]:
@@ -130,8 +132,11 @@ def make_handler(
                 "Authorization, Content-Type, X-API-Key, X-Requested-With, X-Zako-Worker-Secret",
             )
 
-        def _check_worker_secret(self) -> bool:
+        def _check_worker_secret(self, *, required: bool = False) -> bool:
             if not expected_worker_secret:
+                if required or is_cluster_worker:
+                    self._send_error(503, "Worker secret is not configured", "server_error", "worker_secret_not_configured")
+                    return False
                 return True
             provided = self.headers.get("X-Zako-Worker-Secret") or ""
             if not hmac.compare_digest(provided, expected_worker_secret):
@@ -143,6 +148,14 @@ def make_handler(
                 )
                 return False
             return True
+
+        def _allow_worker_route(self, path: str) -> bool:
+            if not is_cluster_worker:
+                return True
+            if path in ("/health", "/v1/health", "/v1/node/capabilities", "/v1/models", "/models", "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/internal/drain"):
+                return True
+            self._send_error(404, "Use the cluster gateway for accounts and administration", "invalid_request_error", "not_found")
+            return False
 
         def _send_json(
             self,
@@ -295,6 +308,8 @@ def make_handler(
         def do_GET(self) -> None:
             try:
                 path, _, query_str = self.path.partition("?")
+                if not self._allow_worker_route(path):
+                    return
                 ui_assets = {
                     "/": ("chat_ui.html", "text/html; charset=utf-8"),
                     "/index.html": ("chat_ui.html", "text/html; charset=utf-8"),
@@ -428,7 +443,7 @@ def make_handler(
                 if path in ("/v1/models", "/models"):
                     if not self._check_worker_secret():
                         return
-                    if access_controller is not None and access_controller.is_auth_enabled():
+                    if not is_cluster_worker and access_controller is not None and access_controller.is_auth_enabled():
                         if self._authenticate_inference() is None:
                             return
                     if is_pool:
@@ -471,6 +486,8 @@ def make_handler(
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
+                if not self._allow_worker_route(path):
+                    return
                 if path == "/admin/api/settings":
                     if self._require_admin() is None:
                         return
@@ -522,6 +539,8 @@ def make_handler(
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
+                if not self._allow_worker_route(path):
+                    return
                 if path.startswith("/admin/api/users/"):
                     raw_uid = path[len("/admin/api/users/"):]
                     if raw_uid and "/" not in raw_uid:
@@ -666,6 +685,8 @@ def make_handler(
 
         def _do_post_inner(self, request_started: Optional[float] = None) -> None:
             path = self.path.split("?", 1)[0]
+            if not self._allow_worker_route(path):
+                return
             if path == "/auth/login":
                 if access_controller is None:
                     self._send_error(503, "Access control is not configured on this server", "server_error", "service_unavailable")
@@ -1098,7 +1119,7 @@ def make_handler(
                 return
 
             if path == "/internal/drain":
-                if not self._check_worker_secret():
+                if not self._check_worker_secret(required=True):
                     return
                 draining_flag[0] = True
                 active = _compute_live_load(ctx, is_pool)["active_requests"]
@@ -1115,7 +1136,7 @@ def make_handler(
                 return
 
             auth_ctx: Optional[AuthContext] = None
-            if access_controller is not None and access_controller.is_auth_enabled():
+            if not is_cluster_worker and access_controller is not None and access_controller.is_auth_enabled():
                 auth_ctx = self._authenticate_inference()
                 if auth_ctx is None:
                     return

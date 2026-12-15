@@ -22,12 +22,14 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+UMask=0077
 Type=simple
 WorkingDirectory=%h/gemini-workspace/zako
 
 # Default hardware & runtime parameters (override in ~/.config/zako/serve.env)
 Environment=ZAKO_PROFILE=auto
 Environment=OMP_NUM_THREADS=8
+Environment=ZAKO_UV_BIN=/usr/bin/uv
 Environment=ZAKO_HOST=127.0.0.1
 Environment=ZAKO_PORT=8989
 Environment=ZAKO_PREFIX_CACHE=1
@@ -42,7 +44,7 @@ Environment=ZAKO_USAGE_FLUSH_INTERVAL=10.0
 Environment=ZAKO_FLUSH_USAGE_ON_SHUTDOWN=1
 EnvironmentFile=-%h/.config/zako/serve.env
 
-ExecStart=/usr/bin/uv run --project %h/gemini-workspace/zako --locked --no-dev python engines/zako/tools/serve_zako.py --host ${ZAKO_HOST} --port ${ZAKO_PORT} ${ZAKO_EXTRA_ARGS}
+ExecStart=/bin/sh -c 'exec "${ZAKO_UV_BIN:-/usr/bin/uv}" run --project "$PWD" --locked --no-dev python engines/zako/tools/serve_zako.py --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" ${ZAKO_EXTRA_ARGS}'
 
 Restart=on-failure
 RestartSec=5
