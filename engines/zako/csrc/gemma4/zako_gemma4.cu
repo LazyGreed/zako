@@ -1,6 +1,7 @@
 #include "gemma4_format.hpp"
 #include "gemma4_kernels.cuh"
 #include "gemma4_assistant.cuh"
+#include "gemma4_prefix_cache.hpp"
 #include "../core/engine_contracts.hpp"
 
 #include <cublas_v2.h>
@@ -187,6 +188,7 @@ public:
     __nv_bfloat16* d_final_norm   = nullptr;
     std::vector<DeviceLayer>  layers;
     std::vector<LayerKVCache> kv_caches;
+    Gemma4PrefixCache         prefix_cache;
 
     // Scratch buffers
     int32_t*       d_token_ids    = nullptr; // [chunk_cap]
@@ -590,6 +592,11 @@ public:
             gpu_allocs.push_back(kv.k_cache);
             gpu_allocs.push_back(kv.v_cache);
         }
+
+        // Configure in-place prefix KV cache (tracks sliding ring-buffer capacity)
+        int sliding_cache_cap = std::min(max_seq, cfg.sliding_window + chunk_cap);
+        prefix_cache.configure(cfg.sliding_window, sliding_cache_cap);
+        prefix_cache.load_env_override();
 
         // Scratch allocations
         d_token_ids    = alloc_gpu<int32_t>(chunk_cap);
@@ -1711,12 +1718,13 @@ public:
     }
 
     struct GenStats {
-        int    generated  = 0;
-        double pf_tps     = 0.0;
-        double dec_tps    = 0.0;
-        double acc        = 1.0;
-        double avg_accept = 0.0;
-        bool   cancelled  = false;
+        int    generated     = 0;
+        int    cached_tokens = 0;
+        double pf_tps        = 0.0;
+        double dec_tps       = 0.0;
+        double acc           = 1.0;
+        double avg_accept    = 0.0;
+        bool   cancelled     = false;
     };
 
     static double next_rand01(uint64_t& rng_state) {
@@ -1738,14 +1746,19 @@ public:
         GenStats st{};
         if (prompt_ids.empty() || max_new <= 0) return st;
 
-        int pos = 0;
-        auto t_pf0 = std::chrono::steady_clock::now();
+        prefix_cache.load_env_override();
         int n_prompt = static_cast<int>(prompt_ids.size());
         if (n_prompt >= max_seq) n_prompt = max_seq - 1;
+
+        int reuse_len = prefix_cache.compute_reuse_len(prompt_ids, n_prompt);
+        st.cached_tokens = reuse_len;
+        int pos = reuse_len;
+        auto t_pf0 = std::chrono::steady_clock::now();
 
         while (pos < n_prompt) {
             if (check_stdin_cancel(stream_protocol)) {
                 st.cancelled = true;
+                prefix_cache.reset();
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 return st;
             }
@@ -1755,6 +1768,7 @@ public:
             pos += step;
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        prefix_cache.commit_prefill(prompt_ids.data(), reuse_len, n_prompt);
         auto t_pf1 = std::chrono::steady_clock::now();
         double pf_sec = std::chrono::duration<double>(t_pf1 - t_pf0).count();
         st.pf_tps = (pf_sec > 1e-9) ? (static_cast<double>(n_prompt) / pf_sec) : 0.0;
@@ -1790,6 +1804,7 @@ public:
                 }
 
                 forward_decode_b1(next_tok, pos);
+                prefix_cache.append_token(next_tok);
                 pos += 1;
                 next_tok = sample_token(sp, rng, token_counts, scratch_dist);
             }
@@ -1826,6 +1841,7 @@ public:
                 if (skip_rounds > 0 || cur_gamma <= 0) {
                     if (skip_rounds > 0) skip_rounds--;
                     forward_decode_b1(next_tok, pos);
+                    prefix_cache.append_token(next_tok);
                     pos += 1;
                     next_tok = sample_token(sp, rng, token_counts, scratch_dist);
                     h_backbone_ptr = d_h_norm;
@@ -1944,6 +1960,7 @@ public:
                         skip_rounds = 6;
                     }
                 }
+                prefix_cache.append_verified(verify_ids.data(), 1 + n_acc, B);
                 pos += 1 + n_acc;
 
                 if (hit_stop || pos >= max_seq) break;
@@ -2149,9 +2166,11 @@ int main(int argc, char** argv) {
                 ? default_mode
                 : req_mode;
             auto st = engine.generate(pids, req_max_new, stops, req_sp, true, active_mode, gamma);
-            std::fprintf(stderr, "[zako-gemma4] GEN mode=%s n=%d pf=%.2f dec=%.2f acc=%.3f avg_accept=%.2f\n",
-                         active_mode.c_str(), st.generated, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
-            std::printf("DONE %d %.2f %.2f %.3f%s\n", st.generated, st.pf_tps, st.dec_tps, st.acc, st.cancelled ? " cancelled=1" : "");
+            std::fprintf(stderr, "[zako-gemma4] GEN mode=%s n=%d cached=%d pf=%.2f dec=%.2f acc=%.3f avg_accept=%.2f\n",
+                         active_mode.c_str(), st.generated, st.cached_tokens, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
+            std::printf("DONE %d %.2f %.2f %.3f cached_tokens=%d%s\n",
+                        st.generated, st.pf_tps, st.dec_tps, st.acc,
+                        st.cached_tokens, st.cancelled ? " cancelled=1" : "");
             std::fflush(stdout);
         }
         return 0;
