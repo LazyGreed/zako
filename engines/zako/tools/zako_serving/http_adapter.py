@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from .conversation import IncrementalDecoder, StreamingToolCallParser, _StopStringFilter, parse_qwen4_tool_call
-from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError
+from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
 from .telemetry import build_chat_metrics, build_usage_payload
 
 
@@ -428,6 +428,12 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                 stop_strings = self._parse_stop_strings(body)
             except ValueError as e:
                 self._send_error(400, str(e), "invalid_request_error", "invalid_stop")
+                return
+
+            try:
+                parse_response_format(body)
+            except ValueError as e:
+                self._send_error(400, str(e), "invalid_request_error", "invalid_response_format")
                 return
 
             created = int(time.time())

@@ -113,8 +113,13 @@ def build_pool_from_config(
                     cmd += ["--assistant", gemma_assistant]
                 if max_seq:
                     cmd += ["--max-seq", str(max_seq)]
-                cmd += ["--kv", gemma_kv, "--serve-stdin"]
-                backend_desc = f"{Path(str(engine_arg)).name} (kv={gemma_kv})"
+                if max_slots > 1:
+                    gemma_slots = max(2, min(4, int(max_slots)))
+                    cmd += ["--kv", gemma_kv, "--serve-batch", "--max-slots", str(gemma_slots)]
+                    backend_desc = f"{Path(str(engine_arg)).name} (batch x{gemma_slots}, kv={gemma_kv})"
+                else:
+                    cmd += ["--kv", gemma_kv, "--serve-stdin"]
+                    backend_desc = f"{Path(str(engine_arg)).name} (kv={gemma_kv})"
             else:
                 if cfg.get("ple_gguf"):
                     cmd += ["--ple-gguf", str(cfg["ple_gguf"])]

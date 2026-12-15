@@ -631,9 +631,16 @@ def build_default_engine_cmd(
         cmd = [str(binary), "--model", model_target]
         if df:
             cmd.extend(["--assistant", df])
-        cmd.extend(["--max-seq", str(seq), "--kv", kv, "--serve-stdin"])
+        cmd.extend(["--max-seq", str(seq), "--kv", kv])
+        if max_slots and max_slots > 1:
+            gemma_slots = max(2, min(4, int(max_slots)))
+            cmd.extend(["--serve-batch", "--max-slots", str(gemma_slots)])
+            batch_label = f"batch x{gemma_slots}, "
+        else:
+            cmd.append("--serve-stdin")
+            batch_label = ""
         model_label = f"{resolved_spec.model_id}, " if resolved_spec else ""
-        desc = f"gemma4 ({model_label}kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+        desc = f"gemma4 ({model_label}{batch_label}kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
         return cmd, desc
 
     if effective_track in ("lamq14", "gb10"):

@@ -33,3 +33,4 @@ website/.source/
 website/.vercel/
 website/out/
 website/*.tsbuildinfo
+engines/zako/zako-apx-bench

@@ -230,7 +230,7 @@ class EngineWorker:
                     "completion_tokens": int(parts[2]) if len(parts) > 2 and "=" not in parts[2] else 0,
                     "prefill_tps": float(parts[3]) if len(parts) > 3 and "=" not in parts[3] else 0.0,
                     "decode_tps": float(parts[4]) if len(parts) > 4 and "=" not in parts[4] else 0.0,
-                    "avg_accept": 1.0,
+                    "avg_accept": float(parts[5]) if len(parts) > 5 and "=" not in parts[5] else 1.0,
                 }
                 stats.update(_parse_done_kv_extras(parts, 2))
                 with self._q_lock:
@@ -371,6 +371,21 @@ class EngineWorker:
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         prompt_csv = ",".join(str(x) for x in prompt_ids)
         deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.request_timeout_s)
+        grammar_kv: List[str] = []
+        if sampling:
+            gmode = str(sampling.get("grammar_mode") or "none").strip().lower()
+            if gmode in ("json_object", "json_value"):
+                grammar_kv.append(f"grammar={gmode}")
+            raw_skeys = sampling.get("schema_keys")
+            if isinstance(raw_skeys, (list, tuple)) and raw_skeys:
+                clean_keys = [
+                    str(k).strip()
+                    for k in raw_skeys
+                    if isinstance(k, str) and k.strip() and not any(ch in k for ch in (",", "=", " ", "\t", "\n", "\r"))
+                ]
+                if clean_keys:
+                    grammar_kv.append(f"schema_keys={','.join(clean_keys)}")
+
         if self.batch_mode:
             rid = uuid.uuid4().hex[:12]
             q: "queue.Queue[Tuple[str, Any]]" = queue.Queue(maxsize=self.max_queue_size)
@@ -378,7 +393,8 @@ class EngineWorker:
                 if len(self._queues) >= self.max_inflight:
                     raise RuntimeError(f"Server overloaded: {self.max_inflight} inflight requests")
                 self._queues[rid] = q
-            req_line = f"ADD {rid} {max_new} {stops_csv} {prompt_csv}\n"
+            batch_suffix = (" " + " ".join(grammar_kv)) if grammar_kv else ""
+            req_line = f"ADD {rid} {max_new} {stops_csv} {prompt_csv}{batch_suffix}\n"
             try:
                 with self.lock:
                     if self.proc is None or self.proc.poll() is not None:
@@ -448,6 +464,8 @@ class EngineWorker:
                     kv_parts.append(f"seed={int(seed) & 0xFFFFFFFFFFFFFFFF}")
                 except Exception:
                     pass
+            if grammar_kv:
+                kv_parts.extend(grammar_kv)
             if kv_parts:
                 sp_suffix = " " + " ".join(kv_parts)
         req_line = f"GEN {use_mode} {max_new} {stops_csv} {prompt_csv}{sp_suffix}\n"

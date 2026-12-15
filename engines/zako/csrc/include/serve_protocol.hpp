@@ -58,6 +58,8 @@ struct ServeSamplingParams {
     float    repetition_penalty = 1.0f;
     uint64_t seed               = 42ULL;
     bool     structured         = false;
+    std::string grammar_mode    = "none";  // none | json_object | json_value
+    std::vector<std::string> schema_keys;  // optional top-level JSON schema keys
     int      start_in_think     = -1;      // -1 auto-detect from prompt, 0 false, 1 true
     int64_t  think_start_id     = 248068;  // Qwen4 <think>
     int64_t  think_end_id       = 248069;  // Qwen4 </think>
@@ -195,7 +197,7 @@ inline bool normalize_spec_mode(
 //   QUIT
 //   PING [payload]
 //   FREEZE_RESIDENCY <0|1>
-//   GEN <mode> <max_new> <stops_csv|-> <prompt_csv> [temp=.. top_p=.. top_k=.. min_p=.. pres=.. freq=.. rep=.. seed=.. structured=0|1]
+//   GEN <mode> <max_new> <stops_csv|-> <prompt_csv> [temp=.. top_p=.. top_k=.. min_p=.. pres=.. freq=.. rep=.. seed=.. structured=0|1 grammar=none|json_object|json_value schema_keys=k1,k2]
 inline ServeParseError parse_serve_stdin_line(
     const std::string& raw_line,
     ServeRequest& out,
@@ -374,6 +376,31 @@ inline ServeParseError parse_serve_stdin_line(
                 out.sampling.structured = false;
             } else if (strict_kv) {
                 return ServeParseError::INVALID_KV_PARAM;
+            }
+        } else if (k == "grammar" || k == "grammar_mode") {
+            if (v == "none" || v == "json_object" || v == "json_value") {
+                out.sampling.grammar_mode = v;
+            } else if (strict_kv) {
+                return ServeParseError::INVALID_KV_PARAM;
+            }
+        } else if (k == "schema_keys") {
+            out.sampling.schema_keys.clear();
+            size_t pos = 0;
+            bool ok = true;
+            while (pos <= v.size()) {
+                size_t comma = v.find(',', pos);
+                std::string key = (comma == std::string::npos) ? v.substr(pos) : v.substr(pos, comma - pos);
+                if (key.empty()) {
+                    ok = false;
+                    break;
+                }
+                out.sampling.schema_keys.push_back(key);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (!ok) {
+                out.sampling.schema_keys.clear();
+                if (strict_kv) return ServeParseError::INVALID_KV_PARAM;
             }
         } else {
             if (strict_kv) return ServeParseError::INVALID_KV_PARAM;

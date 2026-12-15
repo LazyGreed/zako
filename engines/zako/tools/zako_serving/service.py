@@ -1,6 +1,7 @@
 """Model runtime lifecycle, admission control, sampling and model pool routing."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -43,6 +44,81 @@ class ServerOverloadedError(RuntimeError):
 
 class ServiceUnavailableError(RuntimeError):
     """Raised when the server or engine is shutting down or unavailable (HTTP 503)."""
+
+
+def parse_response_format(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse OpenAI `response_format` (`text`, `json_object`, `json_schema`).
+
+    Returns a normalized dict:
+      {
+        "grammar_mode": "none" | "json_object" | "json_value",
+        "schema_keys": List[str],
+        "schema_prompt": Optional[str],
+        "schema_name": Optional[str],
+      }
+    """
+    rf = body.get("response_format")
+    if rf is None:
+        return {
+            "grammar_mode": "none",
+            "schema_keys": [],
+            "schema_prompt": None,
+            "schema_name": None,
+        }
+    if not isinstance(rf, dict):
+        raise ValueError("`response_format` must be a JSON object")
+
+    rf_type = str(rf.get("type") or "").strip().lower()
+    if rf_type in ("", "text"):
+        return {
+            "grammar_mode": "none",
+            "schema_keys": [],
+            "schema_prompt": None,
+            "schema_name": None,
+        }
+    if rf_type == "json_object":
+        return {
+            "grammar_mode": "json_object",
+            "schema_keys": [],
+            "schema_prompt": None,
+            "schema_name": None,
+        }
+    if rf_type == "json_schema":
+        js = rf.get("json_schema")
+        if not isinstance(js, dict):
+            raise ValueError("`response_format.json_schema` must be a JSON object")
+        schema = js.get("schema") if isinstance(js.get("schema"), dict) else js
+        if not isinstance(schema, dict) or not schema:
+            raise ValueError("`response_format.json_schema.schema` must be a non-empty JSON object")
+        schema_name = str(js.get("name") or "").strip() or None
+        schema_type = str(schema.get("type") or "").strip().lower()
+        grammar_mode = (
+            "json_object"
+            if (schema_type in ("", "object") or isinstance(schema.get("properties"), dict))
+            else "json_value"
+        )
+        schema_keys: List[str] = []
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for k in props.keys():
+                if isinstance(k, str):
+                    ks = k.strip()
+                    if ks and not any(ch in ks for ch in (",", "=", " ", "\t", "\n", "\r")):
+                        schema_keys.append(ks)
+        compact_schema = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+        name_prefix = f" ({schema_name})" if schema_name else ""
+        schema_prompt = (
+            f"Respond strictly with valid JSON matching this schema{name_prefix}: {compact_schema}"
+        )
+        return {
+            "grammar_mode": grammar_mode,
+            "schema_keys": schema_keys,
+            "schema_prompt": schema_prompt,
+            "schema_name": schema_name,
+        }
+    raise ValueError(
+        f"Unsupported `response_format.type`: {rf_type!r} (expected 'text', 'json_object', or 'json_schema')"
+    )
 
 class ServerContext:
     def __init__(
@@ -501,12 +577,27 @@ class ServerContext:
                 think_temp = None
         raw_seed = body.get("seed")
         seed = self._parse_int(raw_seed, "seed") if raw_seed is not None else None
+        rf_cfg = parse_response_format(body)
+        grammar_mode = rf_cfg["grammar_mode"]
+        schema_keys = rf_cfg["schema_keys"]
+        grammar_extra: Dict[str, Any] = {}
+        if grammar_mode != "none":
+            grammar_extra["grammar_mode"] = grammar_mode
+        if schema_keys:
+            grammar_extra["schema_keys"] = schema_keys
+
         # Explicit temperature=0 with no explicit penalties and no think_temperature preserves exact 0-DIFF greedy contract
         explicit_penalties = any(
             body.get(k) is not None for k in ("presence_penalty", "frequency_penalty", "repetition_penalty")
         )
         if has_temp and temp == 0.0 and not explicit_penalties and think_temp is None:
-            return dict(GREEDY_SAMPLING, seed=seed, think_temperature=None, starts_in_think=bool(is_thinking))
+            return dict(
+                GREEDY_SAMPLING,
+                seed=seed,
+                think_temperature=None,
+                starts_in_think=bool(is_thinking),
+                **grammar_extra,
+            )
         top_p = self._parse_float(body["top_p"], "top_p") if body.get("top_p") is not None else float(base["top_p"])
         if not (0.0 < top_p <= 1.0):
             raise ValueError("`top_p` must be in (0, 1]")
@@ -521,7 +612,7 @@ class ServerContext:
         rep = self._parse_float(body["repetition_penalty"], "repetition_penalty") if body.get("repetition_penalty") is not None else float(base["repetition_penalty"])
         if rep <= 0.0:
             raise ValueError("`repetition_penalty` must be > 0")
-        return {
+        out: Dict[str, Any] = {
             "temperature": temp,
             "top_p": top_p,
             "top_k": top_k,
@@ -533,6 +624,8 @@ class ServerContext:
             "repetition_penalty": rep,
             "seed": seed,
         }
+        out.update(grammar_extra)
+        return out
 
     def resolve_thinking_config(self, body: Dict[str, Any]) -> Tuple[Optional[str], Optional[bool], Optional[bool]]:
         ctk = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
@@ -570,7 +663,24 @@ class ServerContext:
         body: Dict[str, Any],
     ) -> Tuple[List[int], bool]:
         """Encode OpenAI chat messages using Qwen4's exact Jinja template. Returns (ids, starts_in_think)."""
-        norm_msgs = normalize_messages_for_qwen4(messages)
+        rf_cfg = parse_response_format(body) if isinstance(body, dict) and body.get("response_format") is not None else None
+        eff_messages = list(messages)
+        if rf_cfg and rf_cfg.get("schema_prompt"):
+            schema_instr = str(rf_cfg["schema_prompt"])
+            if eff_messages and eff_messages[0].get("role") in ("system", "developer"):
+                first = dict(eff_messages[0])
+                existing_content = first.get("content")
+                if isinstance(existing_content, str):
+                    first["content"] = f"{existing_content}\n\n{schema_instr}" if existing_content else schema_instr
+                else:
+                    eff_messages.insert(0, {"role": "system", "content": schema_instr})
+                    first = None
+                if first is not None:
+                    eff_messages[0] = first
+            else:
+                eff_messages.insert(0, {"role": "system", "content": schema_instr})
+
+        norm_msgs = normalize_messages_for_qwen4(eff_messages)
         effort, enable_thinking, preserve_thinking = self.resolve_thinking_config(body)
 
         kwargs: Dict[str, Any] = {

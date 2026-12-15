@@ -26,7 +26,17 @@ def _parse_done_kv_extras(parts: List[str], start_idx: int) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {}
     cached_val: Optional[int] = None
-    for key in ("cached_tokens", "cached", "prefix_cached", "prefix_hit_tokens", "start", "start_p"):
+    for key in (
+        "cached_tokens",
+        "cached",
+        "prefix_cached",
+        "prefix_hit_tokens",
+        "kv_cached",
+        "prompt_cached",
+        "cached_prefix",
+        "start",
+        "start_p",
+    ):
         if key in extras:
             try:
                 cached_val = max(0, int(extras[key]))
