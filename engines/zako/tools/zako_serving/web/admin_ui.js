@@ -266,7 +266,10 @@
     } else {
       try {
         const txt = await resp.text();
-        if (txt) payload = { detail: txt };
+        if (txt) {
+          const isHtml = /<!doctype\b|<html\b/i.test(txt);
+          payload = { detail: !resp.ok && isHtml ? `Server error (${resp.status}). Please retry.` : txt };
+        }
       } catch {
         payload = null;
       }
@@ -325,7 +328,7 @@
     state.settingsDirty = false;
     writeStorage("sessionStorage", SESSION_KEY, null);
     if (wasSession) {
-      apiRequest("POST", "/auth/logout", {}).catch(() => {});
+      apiRequest("POST", "/auth/logout", undefined).catch(() => {});
     }
     hideKeyRevealBanner();
     const clusterPanel = document.getElementById("panel-cluster");

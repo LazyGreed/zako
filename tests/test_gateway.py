@@ -1185,3 +1185,68 @@ def test_gateway_admin_password_super_admin_2fa_and_model_configs(tmp_path: Path
         gateway.shutdown()
         gateway.server_close()
         ctrl.close()
+
+
+def test_gateway_keepalive_logout_body_does_not_corrupt_next_login(tmp_path: Path) -> None:
+    ctrl = AccessController(tmp_path / "gw_keepalive.db", bootstrap_admin_key="gw_adm_key")
+    router = ClusterRouter([])
+    gateway = create_gateway_server(
+        host="127.0.0.1",
+        port=0,
+        router=router,
+        access_controller=ctrl,
+    )
+    gw_port = gateway.server_address[1]
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+    conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=10)
+    try:
+        # 1. POST /auth/logout with JSON body "{}" on keep-alive connection
+        conn.request(
+            "POST",
+            "/auth/logout",
+            body="{}",
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+        )
+        resp1 = conn.getresponse()
+        raw1 = resp1.read()
+        assert resp1.status == 200
+        assert json.loads(raw1)["logged_out"] is True
+
+        # 2. Immediately send POST /auth/login on the SAME keep-alive socket
+        conn.request(
+            "POST",
+            "/auth/login",
+            body=json.dumps({"identifier": "admin", "password": "admin"}),
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+        )
+        resp2 = conn.getresponse()
+        raw2 = resp2.read()
+        assert resp2.status == 200, f"Expected 200, got {resp2.status}: {raw2!r}"
+        data2 = json.loads(raw2)
+        assert data2["user"]["username"] == "admin"
+
+        # 3. Early-return 401/403 with unread body must also keep socket clean
+        conn.request(
+            "POST",
+            "/admin/api/flush",
+            body='{"unused": true}',
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+        )
+        resp3 = conn.getresponse()
+        resp3.read()
+        assert resp3.status in (401, 403)
+
+        conn.request(
+            "POST",
+            "/auth/login",
+            body=json.dumps({"identifier": "admin", "password": "admin"}),
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+        )
+        resp4 = conn.getresponse()
+        raw4 = resp4.read()
+        assert resp4.status == 200, f"Expected 200 after early-return error, got {resp4.status}: {raw4!r}"
+    finally:
+        conn.close()
+        gateway.shutdown()
+        gateway.server_close()
+        ctrl.close()

@@ -106,6 +106,42 @@ def make_handler(
 
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        _body_consumed: bool = False
+        _MAX_DRAIN_BYTES: int = 1024 * 1024
+
+        def _drain_request_body(self) -> None:
+            if getattr(self, "_body_consumed", False):
+                return
+            self._body_consumed = True
+            transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip()
+            if transfer_encoding:
+                self.close_connection = True
+                return
+            raw_clen = self.headers.get("Content-Length")
+            if raw_clen is None:
+                return
+            try:
+                clen = int(raw_clen)
+            except (TypeError, ValueError):
+                self.close_connection = True
+                return
+            if clen <= 0:
+                if clen < 0:
+                    self.close_connection = True
+                return
+            if clen > self._MAX_DRAIN_BYTES:
+                self.close_connection = True
+                return
+            try:
+                remaining = clen
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        self.close_connection = True
+                        break
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
@@ -138,12 +174,17 @@ def make_handler(
             payload: Dict[str, Any],
             extra_headers: Optional[Dict[str, str]] = None,
         ) -> bool:
+            self._drain_request_body()
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(code)
                 self._send_cors()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                if self.close_connection and not any(
+                    hk.lower() == "connection" for hk in (extra_headers or {})
+                ):
+                    self.send_header("Connection", "close")
                 if extra_headers:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
@@ -238,6 +279,9 @@ def make_handler(
                 if clen < 0:
                     raise ValueError("Negative Content-Length")
                 raw_body = self.rfile.read(clen)
+                self._body_consumed = True
+                if len(raw_body) < clen:
+                    self.close_connection = True
                 body = json.loads(raw_body.decode("utf-8"))
                 if not isinstance(body, dict):
                     raise ValueError("Request body must be a JSON object")
@@ -413,6 +457,7 @@ def make_handler(
                 self._send_error(500, str(e), "server_error", "internal_error")
 
         def do_PATCH(self) -> None:
+            self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
                 if path == "/admin/api/settings":
@@ -444,8 +489,11 @@ def make_handler(
             except Exception as e:
                 sys.stderr.write(f"[error] PATCH failed: {e}\n")
                 self._send_error(500, str(e), "server_error", "internal_error")
+            finally:
+                self._drain_request_body()
 
         def do_DELETE(self) -> None:
+            self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
                 if path.startswith("/admin/api/users/"):
@@ -493,6 +541,8 @@ def make_handler(
             except Exception as e:
                 sys.stderr.write(f"[error] DELETE failed: {e}\n")
                 self._send_error(500, str(e), "server_error", "internal_error")
+            finally:
+                self._drain_request_body()
 
         @staticmethod
         def _parse_max_tokens(body: Dict[str, Any], target_ctx: ServerContext) -> int:
@@ -530,6 +580,7 @@ def make_handler(
             raise ValueError("`stop` must be a string or list of strings")
 
         def do_POST(self) -> None:
+            self._body_consumed = False
             request_started = time.monotonic()
             try:
                 self._do_post_inner(request_started)
@@ -538,6 +589,8 @@ def make_handler(
             except Exception as e:
                 sys.stderr.write(f"[error] POST failed: {e}\n")
                 self._send_error(500, str(e), "server_error", "internal_error")
+            finally:
+                self._drain_request_body()
 
         def _read_optional_ctrl_body(self) -> Dict[str, Any]:
             ctrl: Dict[str, Any] = {}
@@ -547,6 +600,9 @@ def make_handler(
                     clen = int(raw_clen)
                     if clen > 0:
                         raw = self.rfile.read(clen)
+                        self._body_consumed = True
+                        if len(raw) < clen:
+                            self.close_connection = True
                         parsed = json.loads(raw.decode("utf-8"))
                         if isinstance(parsed, dict):
                             ctrl.update(parsed)
@@ -588,6 +644,7 @@ def make_handler(
                 )
                 return
             if path == "/auth/logout":
+                self._drain_request_body()
                 is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
                 clear_hdr = AccessController.build_clear_session_cookie_header(secure=is_https)
                 self._send_json(200, {"logged_out": True}, extra_headers={"Set-Cookie": clear_hdr})
