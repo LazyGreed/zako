@@ -43,6 +43,87 @@ document.addEventListener("DOMContentLoaded", () => {
     if (text !== undefined) el.textContent = text;
     return el;
   }
+  const MERMAID_CDN = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+  let mermaidLoader = null;
+  let mermaidRenderSeq = 0;
+
+  function resolvedMermaidTheme() {
+    const t = document.documentElement.dataset.theme;
+    if (t === "dark") return "dark";
+    if (t === "light") return "default";
+    return (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "default";
+  }
+
+  function loadMermaid() {
+    if (window.mermaid && typeof window.mermaid.render === "function") {
+      return Promise.resolve(window.mermaid);
+    }
+    if (mermaidLoader) return mermaidLoader;
+    mermaidLoader = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = MERMAID_CDN;
+      script.async = true;
+      script.crossOrigin = "anonymous";
+      script.onload = () => {
+        if (window.mermaid && typeof window.mermaid.render === "function") resolve(window.mermaid);
+        else { mermaidLoader = null; reject(new Error("Mermaid unavailable")); }
+      };
+      script.onerror = () => { mermaidLoader = null; reject(new Error("Offline or CDN blocked")); };
+      document.head.appendChild(script);
+    });
+    return mermaidLoader;
+  }
+
+  async function renderMermaidBlock(wrapper, source) {
+    const stage = wrapper.querySelector(".mermaid-stage");
+    const status = wrapper.querySelector(".mermaid-status");
+    const toggleBtn = wrapper.querySelector(".mermaid-toggle");
+    if (!stage || !status) return;
+    if (!source || !source.trim()) {
+      wrapper.dataset.view = "source";
+      status.textContent = "Empty Mermaid diagram.";
+      status.hidden = false;
+      return;
+    }
+    try {
+      const m = await loadMermaid();
+      m.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: resolvedMermaidTheme(),
+      });
+      const renderId = "zako-mermaid-" + (++mermaidRenderSeq);
+      const result = await m.render(renderId, source);
+      const parsed = new DOMParser().parseFromString(result.svg, "image/svg+xml");
+      const svgEl = parsed.documentElement;
+      if (!svgEl || svgEl.nodeName.toLowerCase() !== "svg" || parsed.querySelector("parsererror")) {
+        throw new Error("Invalid SVG output");
+      }
+      svgEl.querySelectorAll("script").forEach(n => n.remove());
+      stage.replaceChildren(document.importNode(svgEl, true));
+      status.hidden = true;
+      status.classList.remove("is-error");
+      if (wrapper.dataset.userView !== "source") {
+        wrapper.dataset.view = "diagram";
+        if (toggleBtn) toggleBtn.textContent = "Source";
+      }
+    } catch (err) {
+      wrapper.dataset.view = "source";
+      if (toggleBtn) toggleBtn.textContent = "Diagram";
+      status.textContent = "Mermaid preview unavailable (" + (err && err.message ? err.message : "syntax error") + ") — showing source.";
+      status.classList.add("is-error");
+      status.hidden = false;
+    }
+  }
+
+  function rerenderMermaidBlocks() {
+    document.querySelectorAll(".mermaid-block").forEach(block => {
+      if (block.dataset.mermaidSource) {
+        renderMermaidBlock(block, block.dataset.mermaidSource);
+      }
+    });
+  }
+
   function setTheme(theme) {
     if (!["system", "light", "dark"].includes(theme)) theme = "system";
     document.documentElement.dataset.theme = theme;
@@ -50,6 +131,7 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
     });
     writeStorage("localStorage", THEME_KEY, theme);
+    rerenderMermaidBlocks();
   }
   setTheme(readStorage("localStorage", THEME_KEY) || "system");
   document.querySelectorAll("[data-theme-choice]").forEach(btn => {
@@ -462,8 +544,48 @@ document.addEventListener("DOMContentLoaded", () => {
         const block = [];
         i++;
         while (i < lines.length && !/^\s*\x60{3}\s*$/.test(lines[i])) block.push(lines[i++]);
-        if (i < lines.length) i++;
+        const isClosed = i < lines.length;
+        if (isClosed) i++;
         const source = block.join("\n");
+        if (lang.toLowerCase() === "mermaid") {
+          const wrapper = create("div", "code-block mermaid-block");
+          wrapper.dataset.view = "source";
+          wrapper.dataset.mermaidSource = source;
+          const header = create("div", "code-header");
+          header.append(create("span", "", "mermaid"));
+          const actions = create("div", "mermaid-actions");
+          const toggleBtn = create("button", "code-copy mermaid-toggle", "Source");
+          toggleBtn.type = "button";
+          toggleBtn.addEventListener("click", () => {
+            const next = wrapper.dataset.view === "diagram" ? "source" : "diagram";
+            wrapper.dataset.view = next;
+            wrapper.dataset.userView = next;
+            toggleBtn.textContent = next === "diagram" ? "Source" : "Diagram";
+          });
+          const copyBtn = create("button", "code-copy", "Copy");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", async () => {
+            if (await copyText(source)) flashButtonLabel(copyBtn, "Copied", "Copy");
+            else setActivity("Clipboard unavailable. Select the code to copy.");
+          });
+          actions.append(toggleBtn, copyBtn);
+          header.append(actions);
+          const stage = create("div", "mermaid-stage");
+          stage.setAttribute("role", "img");
+          stage.setAttribute("aria-label", "Mermaid diagram");
+          const status = create("div", "mermaid-status", "Rendering diagram…");
+          status.hidden = true;
+          const pre = create("pre");
+          const code = create("code", "", source);
+          pre.setAttribute("aria-label", "mermaid code");
+          pre.append(code);
+          wrapper.append(header, status, stage, pre);
+          target.append(wrapper);
+          if (isClosed) {
+            renderMermaidBlock(wrapper, source);
+          }
+          continue;
+        }
         const wrapper = create("div", "code-block");
         const header = create("div", "code-header");
         header.append(create("span", "", lang || "code"));

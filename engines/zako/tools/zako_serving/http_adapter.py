@@ -112,7 +112,8 @@ def make_handler(ctx: Union[ServerContext, MultiModelRouter], *, keepalive_inter
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Referrer-Policy", "no-referrer")
                     self.send_header("Content-Security-Policy",
-                        "default-src 'none'; script-src 'self'; style-src 'self'; "
+                        "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; "
+                        "style-src 'self' 'unsafe-inline'; "
                         "connect-src 'self'; img-src 'self' data:; "
                         "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
                     self.end_headers()

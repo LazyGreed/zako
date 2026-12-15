@@ -244,3 +244,31 @@ def test_chat_ui_loose_ordered_list_numbering():
     js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
     assert "list.start = startNum" in js
     assert "while (next < lines.length && !lines[next].trim()) next++;" in js
+
+
+def test_chat_ui_mermaid_rendering_and_csp():
+    server, ctx, thread, port = _start_test_server(max_seq=128)
+    try:
+        status, headers, html = get(port, "/")
+        assert status == 200
+        csp = headers["Content-Security-Policy"]
+        assert "https://cdn.jsdelivr.net" in csp
+        assert "'unsafe-inline'" in csp
+        assert "frame-ancestors 'none'" in csp
+
+        js_status, _, js_bytes = get(port, "/chat.js")
+        assert js_status == 200
+        js = js_bytes.decode("utf-8")
+        assert "mermaid-block" in js
+        assert 'securityLevel: "strict"' in js
+        assert "renderMermaidBlock" in js
+        assert "rerenderMermaidBlocks" in js
+        assert "mermaid-toggle" in js
+
+        css_status, _, css_bytes = get(port, "/chat.css")
+        assert css_status == 200
+        css = css_bytes.decode("utf-8")
+        assert ".mermaid-block" in css
+        assert ".mermaid-stage" in css
+    finally:
+        _stop_test_server(server, ctx, thread)

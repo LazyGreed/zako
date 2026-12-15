@@ -322,3 +322,16 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
   opacity: 0;
   pointer-events: none;
 }
+
+.mermaid-block {margin:1em 0;border:1px solid var(--rules);border-radius:2px;background:var(--paper-alt);overflow:hidden;}
+.mermaid-actions {display:flex;align-items:center;gap:6px;}
+.mermaid-stage {padding:16px;overflow:auto;display:flex;justify-content:center;align-items:center;min-height:48px;background:var(--paper);}
+.mermaid-stage svg {max-width:100%;height:auto;display:block;}
+.mermaid-status {padding:10px 14px;font:400 12px/1.5 var(--mono);color:var(--graphite);}
+.mermaid-status.is-error {color:#b91c1c;}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .mermaid-status.is-error {color:#f87171;}
+}
+:root[data-theme="dark"] .mermaid-status.is-error {color:#f87171;}
+.mermaid-block[data-view="source"] .mermaid-stage {display:none;}
+.mermaid-block[data-view="diagram"] pre {display:none;}
