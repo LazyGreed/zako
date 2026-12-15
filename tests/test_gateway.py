@@ -755,3 +755,120 @@ def test_select_and_acquire_node_atomic_under_concurrency() -> None:
     for name in acquired:
         router.release_node(name, ok=True)
     assert router.get_cluster_status()["active_requests"] == 0
+
+
+def test_routing_evaluates_prompt_plus_effective_max_tokens() -> None:
+    """24K prompt + 16K output (40K total) must skip a 32K backend and route to 256K."""
+    ftc = BackendNode(
+        name="ftc",
+        url="http://127.0.0.1:18301",
+        tier="fast",
+        max_ctx=32768,
+        max_concurrent=4,
+    )
+    dgx = BackendNode(
+        name="dgx",
+        url="http://127.0.0.1:18302",
+        tier="capacity",
+        max_ctx=262144,
+        max_concurrent=8,
+    )
+    router = ClusterRouter([ftc, dgx], fast_ctx_threshold=32768)
+
+    # 24K input + 16K output = 40K > 32K -> must route to capacity (dgx), never 32K ftc
+    chosen, reason = router.select_node(
+        model="qwen4",
+        prompt_tokens_est=24576,
+        max_tokens=16384,
+        prefix_key="ctx-sum",
+    )
+    assert chosen.name == "dgx"
+    assert "ctx_overflow" in reason
+
+    # Same via atomic select_and_acquire_node
+    acquired, acq_reason = router.select_and_acquire_node(
+        model="qwen4",
+        prompt_tokens_est=24576,
+        max_tokens=16384,
+        prefix_key="ctx-sum",
+    )
+    assert acquired.name == "dgx"
+    assert "ctx_overflow" in acq_reason
+    router.release_node(acquired.name, ok=True)
+
+    # 24K input + 4K output = 28K <= 32K -> still fits on 32K fast tier
+    fast_chosen, _ = router.select_node(
+        model="qwen4",
+        prompt_tokens_est=24576,
+        max_tokens=4096,
+        prefix_key="ctx-sum",
+    )
+    assert fast_chosen.name == "ftc"
+
+    # If only a 32K backend exists, 24K + 16K must fail context check
+    ftc_only = ClusterRouter([ftc], fast_ctx_threshold=32768)
+    with pytest.raises(LookupError, match="context length"):
+        ftc_only.select_node(model="qwen4", prompt_tokens_est=24576, max_tokens=16384)
+
+    # Live HTTP proxy test: ~24K prompt + 16K max_tokens routes to dgx; RBAC clamp to 256 routes to ftc
+    ftc_backend = _StubBackend("ftc", ["shared-model"])
+    dgx_backend = _StubBackend("dgx", ["shared-model"])
+    try:
+        ac = AccessController(
+            ":memory:",
+            require_auth=True,
+            bootstrap_admin_key="zako_adm_ctxsum",
+        )
+        user_high = ac.create_user(username="high_out", role="user", max_tokens=32768, max_ctx=262144)
+        key_high = ac.create_key(user_high["id"], name="high-key")["raw_key"]
+        user_low = ac.create_user(username="low_out", role="user", max_tokens=256, max_ctx=262144)
+        key_low = ac.create_key(user_low["id"], name="low-key")["raw_key"]
+
+        live_router = ClusterRouter(
+            [
+                BackendNode(name="ftc", url=ftc_backend.url, tier="fast", max_ctx=32768),
+                BackendNode(name="dgx", url=dgx_backend.url, tier="capacity", max_ctx=262144),
+            ],
+            fast_ctx_threshold=32768,
+        )
+        gateway = create_gateway_server("127.0.0.1", 0, live_router, ac)
+        gw_port = gateway.server_address[1]
+        gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        gw_thread.start()
+        try:
+            # ~24K tokens (96,000 ASCII chars -> ~24,000 tokens)
+            prompt_24k = "a" * 96000
+            status, headers, _ = _http_req(
+                gw_port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key_high}"},
+                body={
+                    "model": "shared-model",
+                    "messages": [{"role": "user", "content": prompt_24k}],
+                    "max_tokens": 16384,
+                },
+            )
+            assert status == 200
+            assert headers.get("x-zako-node") == "dgx"
+
+            # Same 24K prompt & 16K requested, but RBAC clamps effective_max_tokens to 256 -> ~24.3K <= 32K -> ftc
+            status2, headers2, _ = _http_req(
+                gw_port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key_low}"},
+                body={
+                    "model": "shared-model",
+                    "messages": [{"role": "user", "content": prompt_24k}],
+                    "max_tokens": 16384,
+                },
+            )
+            assert status2 == 200
+            assert headers2.get("x-zako-node") == "ftc"
+        finally:
+            gateway.shutdown()
+            gateway.server_close()
+    finally:
+        ftc_backend.stop()
+        dgx_backend.stop()

@@ -509,12 +509,15 @@ class ClusterRouter:
         *,
         model: str = "",
         prompt_tokens_est: int = 0,
+        max_tokens: int = 0,
         prefix_key: str = "",
         exclude: Optional[Set[str]] = None,
     ) -> Tuple[BackendNode, str]:
         """Select the best backend node using Tier-A context/saturation + Tier-B HRW."""
         excluded = exclude or set()
         prompt_est = max(0, int(prompt_tokens_est))
+        output_est = max(0, int(max_tokens))
+        required_ctx = prompt_est + output_est
 
         with self._lock:
             eligible = [
@@ -528,7 +531,7 @@ class ClusterRouter:
             if not eligible:
                 raise LookupError("No healthy backend nodes available")
 
-            ctx_capable = [n for n in eligible if prompt_est <= n.max_ctx]
+            ctx_capable = [n for n in eligible if required_ctx <= n.max_ctx]
             if not ctx_capable:
                 raise LookupError("No healthy backend supports requested context length")
 
@@ -546,7 +549,7 @@ class ClusterRouter:
                 pool = non_saturated
                 saturated_fallback = False
 
-            ctx_overflow = prompt_est > self.fast_ctx_threshold
+            ctx_overflow = required_ctx > self.fast_ctx_threshold
             if ctx_overflow:
                 tier_order = ("capacity", "auto", "fast")
             else:
@@ -599,6 +602,7 @@ class ClusterRouter:
         *,
         model: str = "",
         prompt_tokens_est: int = 0,
+        max_tokens: int = 0,
         prefix_key: str = "",
         exclude: Optional[Set[str]] = None,
     ) -> Tuple[BackendNode, str]:
@@ -607,6 +611,7 @@ class ClusterRouter:
             chosen, reason = self.select_node(
                 model=model,
                 prompt_tokens_est=prompt_tokens_est,
+                max_tokens=max_tokens,
                 prefix_key=prefix_key,
                 exclude=exclude,
             )
@@ -1338,6 +1343,15 @@ def make_gateway_handler(
                 if "max_completion_tokens" in forwarded_body and forwarded_body["max_completion_tokens"] is not None:
                     forwarded_body["max_completion_tokens"] = lease.clamped_max_tokens
 
+            if lease is not None:
+                effective_max_tokens = lease.clamped_max_tokens
+            elif requested_max_tokens is not None:
+                effective_max_tokens = requested_max_tokens
+            elif access_controller is not None:
+                effective_max_tokens = access_controller.get_settings().default_max_tokens
+            else:
+                effective_max_tokens = 0
+
             recorded_prompt_tokens = prompt_tokens_est
             recorded_completion_tokens = 0
             try:
@@ -1351,6 +1365,7 @@ def make_gateway_handler(
                         node, reason = router.select_and_acquire_node(
                             model=model,
                             prompt_tokens_est=prompt_tokens_est,
+                            max_tokens=effective_max_tokens,
                             prefix_key=prefix_key,
                             exclude=tried,
                         )
