@@ -236,3 +236,11 @@ def test_chat_ui_favicon_served():
     assert "execCommand(\"copy\")" in js and "window.confirm" not in js
     assert "<svg" in fav and "<style" not in fav
     assert '"/favicon.svg"' in http_py and '"/favicon.ico"' in http_py
+
+
+def test_chat_ui_loose_ordered_list_numbering():
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[1]
+    js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
+    assert "list.start = startNum" in js
+    assert "while (next < lines.length && !lines[next].trim()) next++;" in js

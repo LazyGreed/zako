@@ -523,8 +523,38 @@ document.addEventListener("DOMContentLoaded", () => {
         const ordered = /^\s*\d+\.\s+/.test(line);
         const prefix = ordered ? /^\s*\d+\.\s+/ : /^\s*[-*+]\s+/;
         const list = create(ordered ? "ol" : "ul");
-        while (i < lines.length && prefix.test(lines[i])) {
-          const li = create("li"); inline(li, lines[i++].replace(prefix, "")); list.append(li);
+        if (ordered) {
+          const startMatch = /^\s*(\d+)\.\s+/.exec(line);
+          if (startMatch) {
+            const startNum = parseInt(startMatch[1], 10);
+            if (startNum > 1) list.start = startNum;
+          }
+        }
+        while (i < lines.length) {
+          if (prefix.test(lines[i])) {
+            const li = create("li");
+            inline(li, lines[i++].replace(prefix, ""));
+            while (
+              i < lines.length &&
+              lines[i].trim() &&
+              !/^(?:\s*`{3}|#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|>)/.test(lines[i]) &&
+              !isTableStart(lines, i)
+            ) {
+              li.append(create("br"));
+              inline(li, lines[i++].trim());
+            }
+            list.append(li);
+          } else if (!lines[i].trim()) {
+            let next = i;
+            while (next < lines.length && !lines[next].trim()) next++;
+            if (next < lines.length && prefix.test(lines[next])) {
+              i = next;
+            } else {
+              break;
+            }
+          } else {
+            break;
+          }
         }
         target.append(list); continue;
       }
