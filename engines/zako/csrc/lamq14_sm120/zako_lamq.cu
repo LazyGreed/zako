@@ -36,6 +36,7 @@
 #include "lamq_dflash2_sm120.cuh"
 #include "../core/engine_contracts.hpp"
 #include "../include/expert_residency.hpp"
+#include "../include/gpu_grammar_mask.cuh"
 
 #define CUDA_CHECK(call) do { \
     cudaError_t err = (call); \
@@ -642,6 +643,12 @@ public:
     int*   h_scand_i_pin = nullptr;
     int*   h_scand_cnt_pin = nullptr;
 
+    // Lazy GPU-side JSON/grammar constrained Top-64 state (+0 B VRAM/RAM on normal requests)
+    std::string loaded_model_dir;
+    zako_grammar::GpuGrammarMaskBuffer grammar_mask_buf;
+    zako_grammar::JsonGrammarMask grammar_mask;
+    bool grammar_vocab_loaded = false;
+
     // APX Phase 1/3/4: Static precision dispatch plan + GPU Top-64 toggle
     bw_contract::HardwareProfile hw_profile;
     bw_contract::ApxPrecision apx_dense_prefill = bw_contract::ApxPrecision::NVFP4_E2M1;
@@ -991,6 +998,7 @@ public:
 
     void load(const std::string& model_dir, int max_seq, double vram_target_mib, double gu_ratio = 0.65,
               const std::string& dflash_path = "", bool enable_spec = false) {
+        loaded_model_dir = model_dir;
         auto t0 = std::chrono::steady_clock::now();
         int dev_cnt = 0;
         if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
@@ -3643,8 +3651,278 @@ public:
         return 0.0;
     }
 
-    int sample_next_token(const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool in_think = false) {
+    static bool load_qwen_bytelevel_vocab(
+        const std::string& vocab_path,
+        int vocab_size,
+        std::vector<std::string>& out_pieces
+    ) {
+        std::ifstream f(vocab_path, std::ios::binary);
+        if (!f) return false;
+        std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (buf.empty()) return false;
+
+        // Build inverse GPT-2/Qwen ByteLevel BPE unicode -> raw byte lookup table
+        int16_t cp_to_byte[512];
+        for (int i = 0; i < 512; ++i) cp_to_byte[i] = -1;
+        bool direct[256] = {};
+        for (int b = 33; b <= 126; ++b) direct[b] = true;
+        for (int b = 161; b <= 172; ++b) direct[b] = true;
+        for (int b = 174; b <= 255; ++b) direct[b] = true;
+        int next_cp = 256;
+        for (int b = 0; b < 256; ++b) {
+            if (direct[b]) cp_to_byte[b] = (int16_t)b;
+            else cp_to_byte[next_cp++] = (int16_t)b;
+        }
+
+        auto append_utf8 = [](std::string& dst, uint32_t cp) {
+            if (cp < 0x80u) {
+                dst.push_back((char)cp);
+            } else if (cp < 0x800u) {
+                dst.push_back((char)(0xC0u | (cp >> 6)));
+                dst.push_back((char)(0x80u | (cp & 0x3Fu)));
+            } else if (cp < 0x10000u) {
+                dst.push_back((char)(0xE0u | (cp >> 12)));
+                dst.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                dst.push_back((char)(0x80u | (cp & 0x3Fu)));
+            } else {
+                dst.push_back((char)(0xF0u | (cp >> 18)));
+                dst.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+                dst.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                dst.push_back((char)(0x80u | (cp & 0x3Fu)));
+            }
+        };
+
+        auto parse_hex4 = [](const char* p, uint32_t& out) -> bool {
+            uint32_t v = 0;
+            for (int i = 0; i < 4; ++i) {
+                unsigned char c = (unsigned char)p[i];
+                uint32_t d = 0;
+                if (c >= '0' && c <= '9') d = c - '0';
+                else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+                else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+                else return false;
+                v = (v << 4) | d;
+            }
+            out = v;
+            return true;
+        };
+
+        auto decode_bytelevel = [&](const std::string& utf8_tok) -> std::string {
+            std::string raw;
+            raw.reserve(utf8_tok.size());
+            size_t i = 0, n = utf8_tok.size();
+            while (i < n) {
+                unsigned char c0 = (unsigned char)utf8_tok[i];
+                uint32_t cp = 0;
+                size_t adv = 1;
+                if (c0 < 0x80u) {
+                    cp = c0;
+                    adv = 1;
+                } else if ((c0 & 0xE0u) == 0xC0u && i + 1 < n) {
+                    cp = ((uint32_t)(c0 & 0x1Fu) << 6) | ((uint32_t)((unsigned char)utf8_tok[i + 1] & 0x3Fu));
+                    adv = 2;
+                } else if ((c0 & 0xF0u) == 0xE0u && i + 2 < n) {
+                    cp = ((uint32_t)(c0 & 0x0Fu) << 12) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 1] & 0x3Fu) << 6) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 2] & 0x3Fu));
+                    adv = 3;
+                } else if ((c0 & 0xF8u) == 0xF0u && i + 3 < n) {
+                    cp = ((uint32_t)(c0 & 0x07u) << 18) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 1] & 0x3Fu) << 12) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 2] & 0x3Fu) << 6) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 3] & 0x3Fu));
+                    adv = 4;
+                } else {
+                    raw.push_back((char)c0);
+                    ++i;
+                    continue;
+                }
+                if (cp < 512u && cp_to_byte[cp] >= 0) {
+                    raw.push_back((char)cp_to_byte[cp]);
+                } else {
+                    raw.append(utf8_tok, i, adv);
+                }
+                i += adv;
+            }
+            return raw;
+        };
+
+        out_pieces.assign((size_t)vocab_size, std::string());
+        const char* s = buf.data();
+        const size_t n = buf.size();
+        size_t p = 0;
+        auto skip_ws = [&]() {
+            while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
+        };
+        skip_ws();
+        if (p >= n || s[p] != '{') return false;
+        ++p;
+
+        int loaded = 0;
+        while (p < n) {
+            skip_ws();
+            if (p >= n || s[p] == '}') break;
+            if (s[p] == ',') { ++p; continue; }
+            if (s[p] != '"') return false;
+            ++p;
+            std::string key_utf8;
+            while (p < n && s[p] != '"') {
+                if (s[p] == '\\') {
+                    ++p;
+                    if (p >= n) return false;
+                    char esc = s[p++];
+                    switch (esc) {
+                        case '"':  key_utf8.push_back('"'); break;
+                        case '\\': key_utf8.push_back('\\'); break;
+                        case '/':  key_utf8.push_back('/'); break;
+                        case 'b':  key_utf8.push_back('\b'); break;
+                        case 'f':  key_utf8.push_back('\f'); break;
+                        case 'n':  key_utf8.push_back('\n'); break;
+                        case 'r':  key_utf8.push_back('\r'); break;
+                        case 't':  key_utf8.push_back('\t'); break;
+                        case 'u': {
+                            if (p + 4 > n) return false;
+                            uint32_t u1 = 0;
+                            if (!parse_hex4(s + p, u1)) return false;
+                            p += 4;
+                            if (u1 >= 0xD800u && u1 <= 0xDBFFu && p + 6 <= n && s[p] == '\\' && s[p + 1] == 'u') {
+                                uint32_t u2 = 0;
+                                if (parse_hex4(s + p + 2, u2) && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                                    p += 6;
+                                    uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                                    append_utf8(key_utf8, cp);
+                                    break;
+                                }
+                            }
+                            append_utf8(key_utf8, u1);
+                            break;
+                        }
+                        default:
+                            key_utf8.push_back(esc);
+                            break;
+                    }
+                } else {
+                    key_utf8.push_back(s[p++]);
+                }
+            }
+            if (p >= n || s[p] != '"') return false;
+            ++p;
+            skip_ws();
+            if (p >= n || s[p] != ':') return false;
+            ++p;
+            skip_ws();
+            if (p >= n) return false;
+            char* endp = nullptr;
+            long long id = std::strtoll(s + p, &endp, 10);
+            if (endp == s + p) return false;
+            p = (size_t)(endp - s);
+            if (id >= 0 && id < vocab_size) {
+                out_pieces[(size_t)id] = decode_bytelevel(key_utf8);
+                ++loaded;
+            }
+        }
+        return loaded > 0;
+    }
+
+    bool ensure_grammar_ready() {
+        if (!grammar_vocab_loaded) {
+            std::vector<std::string> pieces;
+            const std::string vocab_path = loaded_model_dir + "/vocab.json";
+            if (!load_qwen_bytelevel_vocab(vocab_path, VOCAB, pieces)) {
+                fprintf(stderr, "[GRAMMAR] Failed to load tokenizer vocab from %s\n", vocab_path.c_str());
+                return false;
+            }
+            grammar_mask.init(pieces, {248046, 248044, 151645, 151643});
+            grammar_vocab_loaded = true;
+        }
+        if (grammar_mask_buf.vocab_size() != VOCAB) {
+            CUDA_CHECK(grammar_mask_buf.allocate(VOCAB, 1));
+        }
+        return true;
+    }
+
+    int sample_next_token(const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool in_think = false, zako_grammar::JsonGrammarMask* grammar = nullptr) {
         const float eff_temp = sp.effective_temperature(in_think);
+        const bool use_grammar = (grammar != nullptr && grammar->mode() != zako_grammar::GrammarMode::NONE);
+        if (use_grammar) {
+            if (grammar_mask_buf.vocab_size() != VOCAB) {
+                CUDA_CHECK(grammar_mask_buf.allocate(VOCAB, 1));
+            }
+            const int n_allowed = grammar->build_bitmask(grammar_mask_buf.host_ptr(0));
+            if (n_allowed <= 0) {
+                CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return *h_out_tok_pin;
+            }
+            CUDA_CHECK(grammar_mask_buf.upload_async(0, stream));
+            int K = zako_grammar::kConstrainedTopKMax;
+            if (eff_temp <= 1e-6f && !sp.has_penalties()) {
+                K = 1;
+            } else if (!sp.has_penalties() && sp.top_k > 0 && sp.top_k <= zako_grammar::kConstrainedTopKMax) {
+                K = sp.top_k;
+            }
+            CUDA_CHECK(zako_grammar::launch_topk64_constrained(
+                d_logits,
+                grammar_mask_buf.device_ptr(0),
+                d_topk64_stage1_v,
+                d_topk64_stage1_i,
+                d_scand_v,
+                d_scand_i,
+                VOCAB,
+                K,
+                1,
+                stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, (size_t)K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            float vals[zako_grammar::kConstrainedTopKMax];
+            int32_t ids[zako_grammar::kConstrainedTopKMax];
+            int valid_k = 0;
+            for (int i = 0; i < K; ++i) {
+                int32_t tid = h_scand_i_pin[i];
+                float v = h_scand_v_pin[i];
+                if (tid < 0 || tid >= VOCAB || !std::isfinite(v)) continue;
+                vals[valid_k] = v;
+                ids[valid_k] = tid;
+                ++valid_k;
+            }
+            if (valid_k == 0) {
+                CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return *h_out_tok_pin;
+            }
+            if (sp.has_penalties()) {
+                struct Cand { float v; int32_t id; };
+                Cand cands[zako_grammar::kConstrainedTopKMax];
+                for (int i = 0; i < valid_k; ++i) {
+                    float v = vals[i];
+                    auto it = token_counts.find((int)ids[i]);
+                    if (it != token_counts.end() && it->second > 0) {
+                        if (std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
+                            v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                        }
+                        v -= sp.presence_penalty;
+                        v -= sp.frequency_penalty * (float)it->second;
+                    }
+                    cands[i] = {v, ids[i]};
+                }
+                std::sort(cands, cands + valid_k, [](const Cand& a, const Cand& b) {
+                    return (a.v > b.v) || (a.v == b.v && a.id < b.id);
+                });
+                if (sp.top_k > 0 && sp.top_k < valid_k) valid_k = sp.top_k;
+                for (int i = 0; i < valid_k; ++i) {
+                    vals[i] = cands[i].v;
+                    ids[i] = cands[i].id;
+                }
+            }
+            if (eff_temp <= 1e-6f) {
+                return ids[0];
+            }
+            std::vector<CandProb> dist;
+            build_dist_from_sorted_topk(vals, ids, valid_k, sp, dist, in_think);
+            return sample_from_dist(dist, rng);
+        }
         if (eff_temp <= 1e-6f && !sp.has_penalties()) {
             CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -3804,7 +4082,7 @@ public:
         prefix_cache_hits++;
     }
 
-    int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng) {
+    int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, zako_grammar::JsonGrammarMask* grammar = nullptr) {
         static constexpr int CONTEXT_SAFETY_MARGIN = 16;
         int max_prompt_len = std::max(1, cache.max_seq - CONTEXT_SAFETY_MARGIN);
         if (prompt_ids.empty() || (int)prompt_ids.size() >= max_prompt_len) {
@@ -3933,7 +4211,7 @@ public:
         if (h2d_ev[0]) { cudaEventDestroy(h2d_ev[0]); cudaEventDestroy(h2d_ev[1]); }
         if (total >= 256) fprintf(stderr, "[PREFILL %d] cache_hit=%d start=%d cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n", total, (int)cache_hit, start_off, pf_cpu_s, pf_wall_s, (double)total / std::max(1e-6, pf_wall_s));
         bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
-        return sample_next_token(sp, token_counts, rng, in_think);
+        return sample_next_token(sp, token_counts, rng, in_think, grammar);
     }
 
     void capture_decode_graph() {
@@ -3954,7 +4232,7 @@ public:
     double acc_emb_s = 0.0, acc_ple_s = 0.0, acc_gpu_s = 0.0;
     int acc_steps = 0;
 
-    int decode_step(int64_t tok_id, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool use_graph = true, bool in_think = false) {
+    int decode_step(int64_t tok_id, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool use_graph = true, bool in_think = false, zako_grammar::JsonGrammarMask* grammar = nullptr) {
         if (cache.seen_tokens >= cache.max_seq) return -1;
         auto t0 = std::chrono::steady_clock::now();
         ple_cpu.lookup_bf16_overlapped(&tok_id, 1, h_ple_emb_pin, [&]() {
@@ -3965,8 +4243,10 @@ public:
         *h_pos_pin = cache.seen_tokens;
 
         int out_tok;
-        bool need_sample = !(sp.effective_temperature(in_think) <= 1e-6f && !sp.has_penalties());
-        if (need_sample && !spec_sample_graphs_ready) capture_spec_sample_graphs();
+        const bool use_grammar = (grammar != nullptr && grammar->mode() != zako_grammar::GrammarMode::NONE);
+        const bool raw_need_sample = !(sp.effective_temperature(in_think) <= 1e-6f && !sp.has_penalties());
+        const bool need_sample = raw_need_sample || use_grammar;
+        if (raw_need_sample && !spec_sample_graphs_ready) capture_spec_sample_graphs();
         if (use_graph) {
             if (!graph_ready) capture_decode_graph();
             CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
@@ -3974,14 +4254,14 @@ public:
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 out_tok = *h_out_tok_pin;
             } else {
-                out_tok = sample_next_token(sp, token_counts, rng, in_think);
+                out_tok = sample_next_token(sp, token_counts, rng, in_think, grammar);
             }
         } else {
             CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, 4, cudaMemcpyHostToDevice, stream));
             run_body(1, 0, d_pos_t1, true);
-            out_tok = sample_next_token(sp, token_counts, rng, in_think);
+            out_tok = sample_next_token(sp, token_counts, rng, in_think, grammar);
         }
         auto t3 = std::chrono::steady_clock::now();
         acc_emb_s += std::chrono::duration<double>(t1 - t0).count();
@@ -5369,25 +5649,50 @@ int main(int argc, char** argv) {
         printf("READY\n");
         fflush(stdout);
 
+        bw_contract::ServeSamplingParams serve_defaults{};
+        serve_defaults.temperature        = default_sp.temperature;
+        serve_defaults.think_temperature  = default_sp.think_temperature;
+        serve_defaults.top_p              = default_sp.top_p;
+        serve_defaults.top_k              = default_sp.top_k;
+        serve_defaults.min_p              = default_sp.min_p;
+        serve_defaults.presence_penalty   = default_sp.presence_penalty;
+        serve_defaults.frequency_penalty  = default_sp.frequency_penalty;
+        serve_defaults.repetition_penalty = default_sp.repetition_penalty;
+        serve_defaults.seed               = default_sp.seed;
+        serve_defaults.structured         = structured_flag;
+        serve_defaults.start_in_think     = default_sp.start_in_think;
+        serve_defaults.think_start_id     = default_sp.think_start_id;
+        serve_defaults.think_end_id       = default_sp.think_end_id;
+
         std::string line;
         while (std::getline(std::cin, line)) {
             if (line.empty()) continue;
-            if (line == "QUIT") break;
             if (line == "CANCEL" || line == "CANCEL\r") continue;
-            std::istringstream iss(line);
-            std::string cmd, req_mode, stops_csv, prompt_csv;
-            int req_max_new = max_tokens;
-            if (!(iss >> cmd >> req_mode >> req_max_new >> stops_csv >> prompt_csv) || cmd != "GEN") {
-                printf("ERR bad_request\n");
+
+            bw_contract::ServeRequest sreq;
+            bw_contract::ServeParseError perr = bw_contract::parse_serve_stdin_line(line, sreq, serve_defaults);
+            if (perr != bw_contract::ServeParseError::OK) {
+                printf("ERR %s\n", bw_contract::serve_parse_error_name(perr));
                 fflush(stdout);
                 continue;
             }
-            std::vector<int64_t> pids;
-            try { pids = parse_i64_csv(prompt_csv); } catch (...) {
-                printf("ERR invalid_prompt_ids\n");
+            if (sreq.kind == bw_contract::ServeCommandKind::EMPTY) continue;
+            if (sreq.kind == bw_contract::ServeCommandKind::QUIT) break;
+            if (sreq.kind == bw_contract::ServeCommandKind::PING) {
+                if (sreq.ping_payload.empty()) printf("PONG\n");
+                else printf("PONG %s\n", sreq.ping_payload.c_str());
                 fflush(stdout);
                 continue;
             }
+            if (sreq.kind == bw_contract::ServeCommandKind::FREEZE_RESIDENCY) {
+                eng.disable_adapt = sreq.freeze_residency;
+                printf("OK\n");
+                fflush(stdout);
+                continue;
+            }
+
+            const std::vector<int64_t>& pids = sreq.prompt_ids;
+            const int req_max_new = sreq.max_new;
             static constexpr int CONTEXT_SAFETY_MARGIN = 16;
             int max_prompt_len = std::max(1, eng.cache.max_seq - CONTEXT_SAFETY_MARGIN);
             if (pids.empty() || (int)pids.size() >= max_prompt_len) {
@@ -5397,32 +5702,25 @@ int main(int argc, char** argv) {
                 continue;
             }
             std::vector<int> stop_ids;
-            if (stops_csv != "-") {
-                for (int64_t v : parse_i64_csv(stops_csv)) stop_ids.push_back((int)v);
+            if (!sreq.use_default_stops) {
+                stop_ids.reserve(sreq.stop_ids.size());
+                for (int64_t v : sreq.stop_ids) stop_ids.push_back((int)v);
             }
             auto sp = default_sp;
-            sp.stop_on_eos = !stop_ids.empty();
-            bool req_structured = structured_flag;
-            std::string kv;
-            while (iss >> kv) {
-                auto eq = kv.find('=');
-                if (eq == std::string::npos) continue;
-                std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-                try {
-                    if (k == "temp") sp.temperature = std::stof(v);
-                    else if (k == "think_temp") sp.think_temperature = std::stof(v);
-                    else if (k == "in_think") sp.start_in_think = (v == "1" || v == "true") ? 1 : ((v == "0" || v == "false") ? 0 : std::stoi(v));
-                    else if (k == "top_p") sp.top_p = std::stof(v);
-                    else if (k == "top_k") sp.top_k = std::stoi(v);
-                    else if (k == "min_p") sp.min_p = std::stof(v);
-                    else if (k == "pres") sp.presence_penalty = std::stof(v);
-                    else if (k == "freq") sp.frequency_penalty = std::stof(v);
-                    else if (k == "rep") sp.repetition_penalty = std::stof(v);
-                    else if (k == "seed") sp.seed = std::stoull(v);
-                    else if (k == "structured") req_structured = (std::stoi(v) != 0);
-                } catch (...) {}
-            }
-            std::string eff_mode = (req_mode == "auto" || req_mode == "default") ? spec_mode : req_mode;
+            sp.temperature        = sreq.sampling.temperature;
+            sp.think_temperature  = sreq.sampling.think_temperature;
+            sp.top_p              = sreq.sampling.top_p;
+            sp.top_k              = sreq.sampling.top_k;
+            sp.min_p              = sreq.sampling.min_p;
+            sp.presence_penalty   = sreq.sampling.presence_penalty;
+            sp.frequency_penalty  = sreq.sampling.frequency_penalty;
+            sp.repetition_penalty = sreq.sampling.repetition_penalty;
+            sp.seed               = sreq.sampling.seed;
+            sp.start_in_think     = sreq.sampling.start_in_think;
+            sp.stop_on_eos        = !stop_ids.empty();
+            const bool req_structured = sreq.sampling.structured;
+
+            std::string eff_mode = (sreq.mode == "auto" || sreq.mode == "default") ? spec_mode : sreq.mode;
             if (eff_mode == "dflash") eff_mode = "dflash2";
             if (eff_mode != "nospec" && eff_mode != "dflash2" && eff_mode != "lookup" && eff_mode != "hybrid") {
                 printf("ERR unsupported_spec_mode %s\n", eff_mode.c_str());
@@ -5435,11 +5733,26 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            const zako_grammar::GrammarMode gmode =
+                zako_grammar::parse_grammar_mode_str(sreq.sampling.grammar_mode);
+            zako_grammar::JsonGrammarMask* active_grammar = nullptr;
+            if (gmode != zako_grammar::GrammarMode::NONE) {
+                if (!eng.ensure_grammar_ready()) {
+                    printf("ERR grammar_vocab_load_failed\n");
+                    fflush(stdout);
+                    continue;
+                }
+                eng.grammar_mask.reset(gmode, sreq.sampling.schema_keys);
+                active_grammar = &eng.grammar_mask;
+                // Constrained decoding runs token-by-token through GPU-side Top-64 masking
+                eff_mode = "nospec";
+            }
+
             std::unordered_map<int, int> token_counts;
             std::mt19937_64 rng(sp.seed);
             int n_gen = std::max(1, std::min(req_max_new, eng.cache.max_seq - (int)pids.size()));
             auto tp0 = std::chrono::steady_clock::now();
-            int tok = eng.prefill(pids, sp, token_counts, rng);
+            int tok = eng.prefill(pids, sp, token_counts, rng, active_grammar);
             eng.adapt_hot_experts(20, 1, 0.20f, 1.05f);
             auto tp1 = std::chrono::steady_clock::now();
             if (tok < 0) {
@@ -5447,6 +5760,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
+            if (active_grammar) active_grammar->advance(tok);
             double pf_s = std::chrono::duration<double>(tp1 - tp0).count();
             double pf_tps = (double)pids.size() / std::max(1e-6, pf_s);
             std::vector<int> out;
@@ -5478,7 +5792,7 @@ int main(int argc, char** argv) {
             };
             auto td0 = std::chrono::steady_clock::now();
             double avg_acc = 1.0;
-            if (!is_stop_id(tok) && n_gen > 1) {
+            if (!is_stop_id(tok) && !(active_grammar && active_grammar->is_done()) && n_gen > 1) {
                 if (eff_mode != "nospec") {
                     BlackwellLAMQEngine::SpecStats sst;
                     auto on_toks = [&](const int* toks, int cnt) {
@@ -5494,14 +5808,15 @@ int main(int argc, char** argv) {
                     sp.update_think_state(in_think, tok);
                     for (int s = 1; s < n_gen; ++s) {
                         if (check_stdin_cancel()) break;
-                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph, in_think);
+                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph, in_think, active_grammar);
                         if (tok < 0) break;
+                        if (active_grammar) active_grammar->advance(tok);
                         sp.update_think_state(in_think, tok);
                         out.push_back(tok);
                         token_counts[tok]++;
                         printf("T %d\n", tok);
                         fflush(stdout);
-                        if (is_stop_id(tok)) break;
+                        if (is_stop_id(tok) || (active_grammar && active_grammar->is_done())) break;
                     }
                 }
             }
