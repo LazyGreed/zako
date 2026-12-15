@@ -1,6 +1,23 @@
-# Benchmarks & Reproduction (`v0.1.0` · `8864719`)
+# Benchmarks & Reproduction (`v0.1.1`)
 
 > **Research companion:** [Inference Under Constraint](https://zako.kosal.dev/research/inference-under-constraint#benchmarks) explains practical workload measurements, benchmark interpretation and evidence limits. The historical certification and newer live receipts are reported separately.
+
+## v0.1.1 Pinned Matrix — 256K Context (`262,144`) / 32K Max Tokens (`32,768`)
+
+All four hardware profiles were re-benchmarked at `--max-seq 262144` (256K context window) with `max_tokens=32768` (32K output budget) on the identical architecture+coding prompt (`docs/01-architecture.md` slice, 1,588 Qwen tokens / 1,649 Gemma tokens) terminating naturally at EOS.
+
+| Hardware / Arch | Backend / Model | Context / Max Tokens | KV Cache | Prefill (tok/s) | Decode (tok/s) | TTFT | Memory Ledger |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| **RTX 3050 6 GB** (`sm_86`) | `zako-core` · Cyber Q4_K_M + DFlash2 | `262,144` / `32,768` | `int4` (UVA) | **229.5** | **43.2** hybrid (`acc=4.31`, 664 tok) · 24.6 nospec | 6.92s | 4,743 / 5,050 MiB VRAM · 8,417 MiB pinned (8.93 GiB RSS) |
+| **RTX 5070 Ti 16 GB** (`sm_120a`) | `zako-lamq14` · LAMQ 14.7 GB + DFlash2 | `262,144` / `32,768` | `fp8` | **695.9** (`732.7` wall) | **112.7** hybrid (`acc=4.38`, 483 tok) · 79.2 nospec | 2.28s | 9,597 MiB tracked / 11,064 MiB CUDA VRAM · 9,068 MiB RSS |
+| **DGX Spark GB10** (`sm_121a`) | `zako-core` · Swift Q4_K_XL + DFlash2 | `262,144` / `32,768` | `int8` | **3,495.5** (`3,754.9` @ 2K) | **96.1** hybrid (`acc=3.05`, 572 tok) · 54.8 nospec | 0.46s | 26,591 MiB VRAM · 1,246 MiB pinned (27,837 MiB combined) |
+| **DGX Spark GB10** (`sm_121a`) | `zako-gemma4` · Gemma 4 26B-A4B NVFP4 + APX | `262,144` / `32,768` | `fp8` | **1,990.0** cold · **2,526.0** warm · **2,626.3** APX 2K | **83.3** auto MTP (`acc=2.99`, 373 tok) · 65.8 nospec · 69.3 sampled | 0.83s | 14.68 GiB weights + 802 MiB assistant + 2.09 GiB FP8 KV/arena |
+
+### APX v0.1.1 Highlights (DGX Spark GB10 · `sm_121a`)
+
+- **Phase 1 (GPU Top-64 Sampling):** `189/189` `0-DIFF` in `auto` mode (`69.99 tok/s`, `acc=0.579`) and `240/240` `0-DIFF` in `nospec`, cutting decode energy by **-22.6%** (`0.3906 → 0.3022 J/tok`).
+- **Phase 2C (Blackwell FP8-E4M3 QKV/O + Padded NVFP4 MoE Prefill):** **+10.2%** 2K prefill speedup (`2,382.55 → 2,626.28 tok/s`).
+- **Phase 3 (Sliding-Window KV Fix + Static APX Dispatch):** 16K Khmer+English RAG NIAH **`PASS=True | exact_match=True`** (`2,319.64 tok/s`, TTFT `7.07s`); FP8 KV gives **+11.9%** decode over BF16 KV (`63.70` vs `56.91 tok/s`). Full details in [APX v0.1.1 Spec](08-apx-v011-spec.md).
 
 ## Live receipts — 2026-12-14 (post-release)
 

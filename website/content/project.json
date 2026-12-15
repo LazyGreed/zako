@@ -1,6 +1,6 @@
 {
   "name": "zako",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Native C++17/CUDA inference for Qwen4 and Gemma 4 under explicit hardware and memory budgets.",
   "tagline": "Local inference, within your hardware budget.",
   "port": 8989,
@@ -16,64 +16,130 @@
       "hardware": "RTX 3050 6 GB",
       "arch": "sm_86",
       "backend": "zako-core",
-      "model": "Qwen4-35B-A3B · Cyber Q4_K_M",
+      "model": "Qwen4-35B-A3B · Cyber Q4_K_M + DFlash2",
       "build": "make -C engines/zako core ARCH=sm_86 -j$(nproc)",
-      "prefill": "228 (24K)",
-      "decode": "40.0 (hybrid)",
-      "memory": "4.60 GiB VRAM ledger"
+      "prefill": "229.5 (256K ctx, INT4 KV)",
+      "decode": "43.2 (hybrid, acc 4.31) · 24.6 (nospec)",
+      "memory": "4,743 MiB VRAM · 8,417 MiB pinned RAM (8.93 GiB RSS)"
     },
     {
       "hardware": "RTX 5070 Ti 16 GB",
       "arch": "sm_120a",
       "backend": "zako-lamq14",
-      "model": "Qwen4-35B-A3B · LAMQ 14.7 GB",
+      "model": "Qwen4-35B-A3B · LAMQ 14.7 GB + DFlash2",
       "build": "make -C engines/zako lamq14 ARCH=sm_120a -j$(nproc)",
-      "prefill": "3,085 (16K)",
-      "decode": "136.4 (held-out coding)",
-      "memory": "11,322 MiB VRAM (held-out)"
+      "prefill": "695.9 (256K ctx, FP8 KV)",
+      "decode": "112.7 (hybrid, acc 4.38) · 79.2 (nospec)",
+      "memory": "9,597 MiB tracked / 11,064 MiB CUDA VRAM · 9,068 MiB RSS"
     },
     {
       "hardware": "DGX Spark GB10",
       "arch": "sm_121a",
       "backend": "zako-core",
-      "model": "Qwen4-35B-A3B · Swift Q4_K_XL",
+      "model": "Qwen4-35B-A3B · Swift Q4_K_XL + DFlash2",
       "build": "make -C engines/zako core ARCH=sm_121a -j8",
-      "prefill": "3,597.3 (256K cold)",
-      "decode": "129.4 (32K generation)",
-      "memory": "27,837 MiB combined ledger"
+      "prefill": "3,495.5 (256K ctx, INT8 KV)",
+      "decode": "96.1 (hybrid, acc 3.05) · 54.8 (nospec)",
+      "memory": "26,591 MiB VRAM · 1,246 MiB pinned RAM (27,837 MiB ledger)"
     },
     {
       "hardware": "DGX Spark GB10",
       "arch": "sm_121a",
       "backend": "zako-gemma4",
-      "model": "Gemma 4 26B-A4B IT · NVFP4",
+      "model": "Gemma 4 26B-A4B IT · NVFP4 + APX",
       "build": "make -C engines/zako zako-gemma4 ARCH=sm_121a -j8",
-      "prefill": "2,720 (16K NOSPEC)",
-      "decode": "62.5 (16K NOSPEC); 87.5–101.3 (selected hybrid)",
-      "memory": "See Gemma phase receipts"
+      "prefill": "1,990.0 (cold) · 2,526.0 (warm) · 2,626.3 (APX 2K)",
+      "decode": "83.3 (auto MTP, acc 2.99) · 65.8 (nospec)",
+      "memory": "14.68 GiB weights + 802 MiB assistant + 2.09 GiB FP8 KV"
     }
   ],
-  "measurement_note": "Recorded results from different workloads, quantizations and commits; not a controlled cross-hardware comparison. Throughput in tokens/s. Memory fields report different ledger scopes as labeled. Qwen 256K/32K certification and Gemma validation have distinct scopes.",
+  "measurement_note": "Pinned v0.1.1 cross-host matrix measured with --max-seq 262144 (256K context) and max_tokens=32768 (32K output budget) on the same real architecture+coding prompt (1,588 Qwen / 1,649 Gemma tokens) terminating naturally at EOS. APX v0.1.1 (2-stage GPU Top-64 sampling + Blackwell native FP8/NVFP4 cublasLt kernels + static precision dispatch) is active on Gemma 4. Throughput in tokens/s; memory reports each backend's allocation ledger.",
   "features": [
-    "Hardware-specific CUDA kernels, expert placement, allocation limits and architecture-aware routing.",
-    "Qwen speculative decoding and prefix caching; native Gemma assistant MTP on GB10.",
-    "OpenAI-compatible streaming API, local browser chat, model pools and idle unload.",
-    "Server-measured token throughput, TTFT, context usage and cache telemetry with estimates labeled."
+    "Hardware-specific CUDA kernels, APX v0.1.1 Blackwell FP8/NVFP4 dispatch, GPU Top-64 sampling, and strict VRAM/RAM budgets.",
+    "Full 256K (262,144) context and 32K (32,768) max-token serving across RTX 3050 6 GB, RTX 5070 Ti 16 GB, and DGX Spark GB10.",
+    "Qwen DFlash2 speculative decoding and prefix caching; native Gemma 4 assistant MTP with FP8 KV cache on GB10.",
+    "OpenAI-compatible streaming API, local browser chat, model pools, idle unload, and live server-measured telemetry."
   ],
   "setup": "git clone https://github.com/LazyGreed/zako.git\ncd zako\nuv sync --locked --no-dev",
   "serve": "uv run --locked --no-dev python engines/zako/tools/serve_zako.py --track auto --lazy-load --idle-timeout 300",
   "dual": "TRACK=dgx-dual ./scripts/launch.sh",
   "docs": [
-    {"slug":"models-and-formats","path":"docs/05-models-and-formats.md","title":"Models & weights","description":"Supported checkpoints, packing and directory layout."},
-    {"slug":"serving-and-clients","path":"docs/06-serving-and-clients.md","title":"Serving & chat","description":"Server options, browser UI, telemetry, lifecycle and clients."},
-    {"slug":"benchmarks","path":"docs/04-benchmarks.md","title":"Benchmarks","description":"Recorded measurements, reproduction commands and release gates."},
-    {"slug":"architecture","path":"docs/01-architecture.md","title":"Architecture","description":"Native engines, routing and memory contracts."},
-    {"slug":"techniques","path":"docs/08-techniques.md","title":"Techniques","description":"Kernels, cache, speculation and execution strategies."},
-    {"slug":"ampere-sm86","path":"docs/02-ampere-sm86-research.md","title":"Ampere / sm_86","description":"RTX 3050 research and receipts."},
-    {"slug":"blackwell-sm120","path":"docs/03-blackwell-sm120-research.md","title":"Blackwell / sm_120a","description":"RTX 5070 Ti research and receipts."},
-    {"slug":"gb10-sm121a-dgx","path":"docs/07-gb10-sm121a-dgx.md","title":"GB10 / sm_121a","description":"DGX Spark, Swift and Gemma research."},
-    {"slug":"research-note","path":"docs/09-inference-under-constraint.md","title":"Inference under constraint","description":"Research notebook and methodological context."},
-    {"slug":"lamq14-report","path":"docs/LAMQ14_P0_P1_P2_REPORT.md","title":"LAMQ14 report","description":"Historical P0/P1/P2 results."},
-    {"slug":"provenance","path":"docs/provenance_audit.md","title":"Source provenance","description":"Third-party code audit and source attribution."}
-  ]
+    {
+      "slug": "models-and-formats",
+      "path": "docs/05-models-and-formats.md",
+      "title": "Models & weights",
+      "description": "Supported checkpoints, packing and directory layout."
+    },
+    {
+      "slug": "serving-and-clients",
+      "path": "docs/06-serving-and-clients.md",
+      "title": "Serving & chat",
+      "description": "Server options, browser UI, telemetry, lifecycle and clients."
+    },
+    {
+      "slug": "benchmarks",
+      "path": "docs/04-benchmarks.md",
+      "title": "Benchmarks",
+      "description": "Recorded measurements, reproduction commands and release gates."
+    },
+    {
+      "slug": "architecture",
+      "path": "docs/01-architecture.md",
+      "title": "Architecture",
+      "description": "Native engines, routing and memory contracts."
+    },
+    {
+      "slug": "techniques",
+      "path": "docs/08-techniques.md",
+      "title": "Techniques",
+      "description": "Kernels, cache, speculation and execution strategies."
+    },
+    {
+      "slug": "apx-v011",
+      "path": "docs/08-apx-v011-spec.md",
+      "title": "APX v0.1.1",
+      "description": "GPU Top-64 sampling, Blackwell FP8/NVFP4 cublasLt kernels and static dispatch."
+    },
+    {
+      "slug": "ampere-sm86",
+      "path": "docs/02-ampere-sm86-research.md",
+      "title": "Ampere / sm_86",
+      "description": "RTX 3050 research and receipts."
+    },
+    {
+      "slug": "blackwell-sm120",
+      "path": "docs/03-blackwell-sm120-research.md",
+      "title": "Blackwell / sm_120a",
+      "description": "RTX 5070 Ti research and receipts."
+    },
+    {
+      "slug": "gb10-sm121a-dgx",
+      "path": "docs/07-gb10-sm121a-dgx.md",
+      "title": "GB10 / sm_121a",
+      "description": "DGX Spark, Swift and Gemma research."
+    },
+    {
+      "slug": "research-note",
+      "path": "docs/09-inference-under-constraint.md",
+      "title": "Inference under constraint",
+      "description": "Research notebook and methodological context."
+    },
+    {
+      "slug": "lamq14-report",
+      "path": "docs/LAMQ14_P0_P1_P2_REPORT.md",
+      "title": "LAMQ14 report",
+      "description": "Historical P0/P1/P2 results."
+    },
+    {
+      "slug": "provenance",
+      "path": "docs/provenance_audit.md",
+      "title": "Source provenance",
+      "description": "Third-party code audit and source attribution."
+    }
+  ],
+  "benchmark_config": {
+    "release": "v0.1.1",
+    "context": "256K (262,144)",
+    "max_tokens": "32K (32,768)"
+  }
 }

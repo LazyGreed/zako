@@ -6,7 +6,7 @@
 
 [Website](https://zako.kosal.dev) · [Documentation](https://zako.kosal.dev/docs) · [Benchmarks](docs/04-benchmarks.md) · [Research](https://zako.kosal.dev/research/inference-under-constraint)
 
-Native inference · NVIDIA CUDA · OpenAI-compatible API · v0.1.0
+Native inference · NVIDIA CUDA · OpenAI-compatible API · v0.1.1
 
 ## Quickstart
 
@@ -58,25 +58,27 @@ curl -N http://127.0.0.1:8989/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-## Recorded performance
+## Recorded performance (v0.1.1 · 256K ctx / 32K max tokens)
+
+**Pinned benchmark budget:** `256K (262,144)` context · `32K (32,768)` max tokens · `v0.1.1`
 
 | Hardware / model | Prefill | Decode | Memory |
 | --- | ---: | ---: | --- |
-| RTX 3050 6 GB / Qwen4-35B-A3B · Cyber Q4_K_M | 228 (24K) | 40.0 (hybrid) | 4.60 GiB VRAM ledger |
-| RTX 5070 Ti 16 GB / Qwen4-35B-A3B · LAMQ 14.7 GB | 3,085 (16K) | 136.4 (held-out coding) | 11,322 MiB VRAM (held-out) |
-| DGX Spark GB10 / Qwen4-35B-A3B · Swift Q4_K_XL | 3,597.3 (256K cold) | 129.4 (32K generation) | 27,837 MiB combined ledger |
-| DGX Spark GB10 / Gemma 4 26B-A4B IT · NVFP4 | 2,720 (16K NOSPEC) | 62.5 (16K NOSPEC); 87.5–101.3 (selected hybrid) | See Gemma phase receipts |
+| RTX 3050 6 GB / Qwen4-35B-A3B · Cyber Q4_K_M + DFlash2 | 229.5 (256K ctx, INT4 KV) | 43.2 (hybrid, acc 4.31) · 24.6 (nospec) | 4,743 MiB VRAM · 8,417 MiB pinned RAM (8.93 GiB RSS) |
+| RTX 5070 Ti 16 GB / Qwen4-35B-A3B · LAMQ 14.7 GB + DFlash2 | 695.9 (256K ctx, FP8 KV) | 112.7 (hybrid, acc 4.38) · 79.2 (nospec) | 9,597 MiB tracked / 11,064 MiB CUDA VRAM · 9,068 MiB RSS |
+| DGX Spark GB10 / Qwen4-35B-A3B · Swift Q4_K_XL + DFlash2 | 3,495.5 (256K ctx, INT8 KV) | 96.1 (hybrid, acc 3.05) · 54.8 (nospec) | 26,591 MiB VRAM · 1,246 MiB pinned RAM (27,837 MiB ledger) |
+| DGX Spark GB10 / Gemma 4 26B-A4B IT · NVFP4 + APX | 1,990.0 (cold) · 2,526.0 (warm) · 2,626.3 (APX 2K) | 83.3 (auto MTP, acc 2.99) · 65.8 (nospec) | 14.68 GiB weights + 802 MiB assistant + 2.09 GiB FP8 KV |
 
-Recorded results from different workloads, quantizations and commits; not a controlled cross-hardware comparison. Throughput in tokens/s. Memory fields report different ledger scopes as labeled. Qwen 256K/32K certification and Gemma validation have distinct scopes.
+Pinned v0.1.1 cross-host matrix measured with --max-seq 262144 (256K context) and max_tokens=32768 (32K output budget) on the same real architecture+coding prompt (1,588 Qwen / 1,649 Gemma tokens) terminating naturally at EOS. APX v0.1.1 (2-stage GPU Top-64 sampling + Blackwell native FP8/NVFP4 cublasLt kernels + static precision dispatch) is active on Gemma 4. Throughput in tokens/s; memory reports each backend's allocation ledger.
 
 [Reproduce the measurements →](docs/04-benchmarks.md) · [GB10 / Gemma receipts →](docs/07-gb10-sm121a-dgx.md)
 
 ## What is included
 
-- Hardware-specific CUDA kernels, expert placement, allocation limits and architecture-aware routing.
-- Qwen speculative decoding and prefix caching; native Gemma assistant MTP on GB10.
-- OpenAI-compatible streaming API, local browser chat, model pools and idle unload.
-- Server-measured token throughput, TTFT, context usage and cache telemetry with estimates labeled.
+- Hardware-specific CUDA kernels, APX v0.1.1 Blackwell FP8/NVFP4 dispatch, GPU Top-64 sampling, and strict VRAM/RAM budgets.
+- Full 256K (262,144) context and 32K (32,768) max-token serving across RTX 3050 6 GB, RTX 5070 Ti 16 GB, and DGX Spark GB10.
+- Qwen DFlash2 speculative decoding and prefix caching; native Gemma 4 assistant MTP with FP8 KV cache on GB10.
+- OpenAI-compatible streaming API, local browser chat, model pools, idle unload, and live server-measured telemetry.
 
 Chat is served at the root URL and needs no separate frontend. System, Light and Dark themes; model selection, streaming, browser-tab history and expandable performance details.
 
@@ -101,6 +103,7 @@ The documentation site uses npm for its JavaScript dependencies; uv is required 
 | [Benchmarks](docs/04-benchmarks.md) | Recorded measurements, reproduction commands and release gates. |
 | [Architecture](docs/01-architecture.md) | Native engines, routing and memory contracts. |
 | [Techniques](docs/08-techniques.md) | Kernels, cache, speculation and execution strategies. |
+| [APX v0.1.1](docs/08-apx-v011-spec.md) | GPU Top-64 sampling, Blackwell FP8/NVFP4 cublasLt kernels and static dispatch. |
 | [Ampere / sm_86](docs/02-ampere-sm86-research.md) | RTX 3050 research and receipts. |
 | [Blackwell / sm_120a](docs/03-blackwell-sm120-research.md) | RTX 5070 Ti research and receipts. |
 | [GB10 / sm_121a](docs/07-gb10-sm121a-dgx.md) | DGX Spark, Swift and Gemma research. |

@@ -78,7 +78,9 @@ def readme() -> str:
         "  -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"stream\":true}'",
         "~~~",
         "",
-        "## Recorded performance",
+        "## Recorded performance (v0.1.1 · 256K ctx / 32K max tokens)",
+        "",
+        f"**Pinned benchmark budget:** `{m['benchmark_config']['context']}` context · `{m['benchmark_config']['max_tokens']}` max tokens · `{m['benchmark_config']['release']}`",
         "",
         "| Hardware / model | Prefill | Decode | Memory |",
         "| --- | ---: | ---: | --- |",
@@ -198,7 +200,7 @@ def outputs() -> dict[Path, str]:
         out[SITE / (d["slug"] + ".mdx")] = page(d["title"], d["description"], (ROOT / d["path"]).read_text(encoding="utf-8"), d["path"])
     meta = {
         "title": "zako",
-        "pages": ["index", "models-and-formats", "serving-and-clients", "benchmarks", "architecture", "techniques",
+        "pages": ["index", "models-and-formats", "serving-and-clients", "benchmarks", "architecture", "techniques", "apx-v011",
                   "---Hardware research---", "ampere-sm86", "blackwell-sm120", "gb10-sm121a-dgx",
                   "---Research & provenance---", "research-note", "lamq14-report", "provenance"],
     }

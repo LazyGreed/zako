@@ -26,7 +26,7 @@ export default function HomePage() {
           <div className="editorial-container">
             <div className="flex items-center justify-between border-b border-rules pb-4">
               <span className="index-label">01 / Native CUDA inference</span>
-              <span className="font-mono text-xs text-graphite">v{project.version}</span>
+              <span className="font-mono text-xs text-graphite">v{project.version} · {project.benchmark_config.context} ctx · {project.benchmark_config.max_tokens} max tokens</span>
             </div>
             <div className="grid gap-10 pt-10 md:grid-cols-12 md:items-end">
               <div className="md:col-span-8">
@@ -89,6 +89,10 @@ export default function HomePage() {
         <section id="performance" className="border-b border-rules py-12 md:py-16">
           <div className="editorial-container">
             <SectionTitle index="03 / Evidence" title="Recorded performance" />
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border border-ink bg-paper-alt px-4 py-3 font-mono text-xs">
+              <span className="font-semibold text-ink">PINNED · {project.benchmark_config.release}</span>
+              <span className="text-graphite">Context: <strong className="text-ink">{project.benchmark_config.context}</strong> · Max output: <strong className="text-ink">{project.benchmark_config.max_tokens}</strong></span>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full min-w-[680px] border-collapse text-left text-sm">
                 <thead className="border-y border-rules bg-paper-alt text-graphite">
