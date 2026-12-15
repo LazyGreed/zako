@@ -423,7 +423,7 @@
           <div class="panel-head">
             <div>
               <span class="index-label">02 / MANAGEMENT</span>
-              <h2 id="models-heading" class="panel-title">Models &amp; VRAM Planner</h2>
+              <h2 id="models-heading" class="panel-title">Model catalog &amp; VRAM planner</h2>
             </div>
             <div class="panel-actions">
               <span id="models-count-badge" class="count-pill">0 models</span>
@@ -431,21 +431,24 @@
             </div>
           </div>
 
+          <p class="muted">Catalog entries describe planned capacity, not live worker settings. Check Infrastructure for deployed capacity.</p>
           <div class="table-wrap">
             <table id="models-table" class="data-table">
               <thead>
                 <tr>
                   <th>Model</th>
                   <th>Track / Quant</th>
-                  <th>KV &amp; Limits</th>
+                  <th>KV mode</th>
+                  <th>Context × slots</th>
+                  <th>Weights</th>
+                  <th>Est. KV</th>
                   <th>Est. VRAM</th>
-                  <th>Residency</th>
-                  <th>Status</th>
+                  <th>RPM / TPM</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="models-tbody">
-                <tr><td colspan="7" class="empty-cell">No models configured yet.</td></tr>
+                <tr><td colspan="9" class="empty-cell">No models configured yet.</td></tr>
               </tbody>
             </table>
           </div>

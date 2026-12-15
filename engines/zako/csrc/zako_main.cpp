@@ -21,9 +21,10 @@ static void print_usage() {
         "zako — Unified Native C++/CUDA Engine for Qwen4-35B-A3B (sm_86 + sm_120a)\n"
         "Usage:\n"
         "  zako --model <model.q4iq | lamq14_dir_with_manifest.json> [options...]\n"
-        "  zako --backend <core|cyber|lamq13|lamq14> [options...]\n"
+        "  zako --backend <core|cyber|lamq13|lamq14|gemma4> [options...]\n"
         "\nBackends:\n"
         "  core / cyber / lamq13  -> zako-core   (Cyber Q4_K_M + LAMQ 5.3-13.5GB rtr3/rtr4, sm_86 & sm_120a)\n"
+        "  gemma4 / gemma         -> zako-gemma4 (Gemma 4 NVFP4)\n"
         "  lamq14 / lamq          -> zako-lamq14 (LAMQ 14.7GB 262K safetensors mmap, sm_120a Blackwell)\n"
     );
 }
@@ -67,7 +68,9 @@ int main(int argc, char** argv) {
         if (has_lamq_experts) {
             backend = "core";
         } else if (!model_path.empty()) {
-            if (ends_with(model_path, ".q4iq") || ends_with(model_path, ".gguf") ||
+            if (ends_with(model_path, ".g4fp4")) {
+                backend = "gemma4";
+            } else if (ends_with(model_path, ".q4iq") || ends_with(model_path, ".gguf") ||
                 fs::is_regular_file(model_path)) {
                 backend = "core";
             } else if (fs::is_directory(model_path) && fs::exists(fs::path(model_path) / "manifest.json")) {
@@ -81,8 +84,14 @@ int main(int argc, char** argv) {
     }
 
     const bool use_lamq14 = (backend == "lamq14" || backend == "lamq");
+    const bool use_gemma4 = (backend == "gemma4" || backend == "gemma");
+    const bool use_core = (backend == "core" || backend == "cyber" || backend == "lamq13");
+    if (!use_lamq14 && !use_gemma4 && !use_core) {
+        fprintf(stderr, "[zako] Unknown backend: %s\n", backend.c_str());
+        return 2;
+    }
     fs::path self_dir = fs::canonical("/proc/self/exe").parent_path();
-    fs::path bin_path = self_dir / (use_lamq14 ? "zako-lamq14" : "zako-core");
+    fs::path bin_path = self_dir / (use_lamq14 ? "zako-lamq14" : use_gemma4 ? "zako-gemma4" : "zako-core");
 
     if (!fs::exists(bin_path)) {
         fprintf(stderr,
@@ -99,7 +108,12 @@ int main(int argc, char** argv) {
 
     for (size_t i = 0; i < raw_args.size(); ++i) {
         const std::string& a = raw_args[i];
-        if (!use_lamq14) {
+        if (use_gemma4) {
+            if (a == "--model-dir") { exec_args.push_back("--model"); continue; }
+            if (a == "--ids") { exec_args.push_back("--prompt-ids"); continue; }
+            if (a == "--max-tokens") { exec_args.push_back("--max-new"); continue; }
+        }
+        if (use_core) {
             // Map unified flags to zako-core conventions
             if (a == "--model-dir") { exec_args.push_back("--model"); continue; }
             if (a == "--prompt-ids") { exec_args.push_back("--ids"); continue; }
@@ -109,7 +123,7 @@ int main(int argc, char** argv) {
     }
 
     // Auto-discover sibling PLE .gguf for Cyber Q4_K_M when omitted
-    if (!use_lamq14 && !has_ple_gguf && !model_path.empty() && ends_with(model_path, ".q4iq")) {
+    if (use_core && !has_ple_gguf && !model_path.empty() && ends_with(model_path, ".q4iq")) {
         fs::path mp(model_path);
         fs::path dir = mp.parent_path();
         if (fs::exists(dir)) {
