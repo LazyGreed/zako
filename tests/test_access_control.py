@@ -660,3 +660,69 @@ def test_accounts_forced_first_login_password_and_batched_wal_flush(tmp_path: Pa
         assert by_key["laptop"]["total_prompt_tokens"] == 200
         assert by_key["laptop"]["total_completion_tokens"] == 100
         assert by_key["laptop"]["total_errors"] == 1
+
+
+# ----------------------------------------------------------------------
+# Usage Flush Interval & CUDA JIT Cache Defaults
+# ----------------------------------------------------------------------
+
+
+def test_default_usage_flush_interval_is_60s_across_cli_and_controller(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import serve_gateway
+    import serve_zako
+
+    monkeypatch.delenv("ZAKO_USAGE_FLUSH_INTERVAL", raising=False)
+    monkeypatch.delenv("ZAKO_FLUSH_USAGE_ON_SHUTDOWN", raising=False)
+
+    ctrl = AccessController(tmp_path / "default_flush.db")
+    try:
+        assert ctrl._flush_interval_s == 60.0
+        assert ctrl._flush_on_close is True
+    finally:
+        ctrl.close()
+
+    gw_args = serve_gateway.build_arg_parser().parse_args([])
+    assert gw_args.usage_flush_interval == 60.0
+    assert gw_args.flush_usage_on_shutdown is True
+
+    monkeypatch.setenv("ZAKO_USAGE_FLUSH_INTERVAL", "120")
+    gw_args_override = serve_gateway.build_arg_parser().parse_args([])
+    assert gw_args_override.usage_flush_interval == 120.0
+
+    monkeypatch.delenv("ZAKO_USAGE_FLUSH_INTERVAL", raising=False)
+    auth_cfg = serve_zako.resolve_auth_config(
+        auth_db=str(tmp_path / "zako_default.db"),
+        require_auth=False,
+        admin_key=None,
+    )
+    zako_ctrl = serve_zako._build_access_controller(auth_cfg)
+    try:
+        assert zako_ctrl._flush_interval_s == 60.0
+        assert zako_ctrl._flush_on_close is True
+    finally:
+        zako_ctrl.close()
+
+
+def test_engine_subprocess_env_cuda_jit_disabled_or_tmpfs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zako_serving.native import _engine_subprocess_env
+
+    monkeypatch.delenv("CUDA_CACHE_DISABLE", raising=False)
+    monkeypatch.delenv("CUDA_CACHE_PATH", raising=False)
+
+    shm_writable = os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
+
+    env = _engine_subprocess_env(base_env={})
+    assert env["CUDA_CACHE_DISABLE"] == "1"
+    if shm_writable:
+        assert env["CUDA_CACHE_PATH"] == "/dev/shm/zako-cuda-cache"
+
+    env_override = _engine_subprocess_env(base_env={"CUDA_CACHE_DISABLE": "0"})
+    assert env_override["CUDA_CACHE_DISABLE"] == "0"
+    if shm_writable:
+        assert env_override["CUDA_CACHE_PATH"] == "/dev/shm/zako-cuda-cache"
+

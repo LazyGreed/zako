@@ -632,7 +632,12 @@ def test_queue_depth_routing_and_prestream_failover_no_duplicate_usage() -> None
         assert body1["choices"][0]["message"]["content"] == "reply from node-2"
 
         # Verify AccessController recorded exactly 1 request (zero duplicate usage across retry)
+        # Allow a brief moment for the gateway handler thread's finally: lease.release() to run.
+        deadline = time.monotonic() + 1.0
         summary = ac.get_dashboard_summary()
+        while summary["stats"]["total_requests"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            summary = ac.get_dashboard_summary()
         assert summary["stats"]["total_requests"] == 1
         assert summary["stats"]["total_errors"] == 0
         user_usage = ac.get_user_usage(user["id"])["user"]

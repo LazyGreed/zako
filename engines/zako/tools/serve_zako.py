@@ -28,6 +28,7 @@ os.environ.setdefault("CUDA_CACHE_DISABLE", "1")
 os.environ.setdefault("ZAKO_NO_NVME_WRITES", "1")
 if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
     os.environ.setdefault("TMPDIR", "/dev/shm")
+    os.environ.setdefault("CUDA_CACHE_PATH", "/dev/shm/zako-cuda-cache")
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 
@@ -58,9 +59,8 @@ from zako_serving.service import (
     GREEDY_SAMPLING, EFFORT_ALIASES, CONTEXT_SAFETY_MARGIN, ServerOverloadedError,
     ServiceUnavailableError, ServerContext, MultiModelRouter, _normalize_model_key,
 )
-from zako_serving.access_control import AccessController
+from zako_serving.access_control import AccessController, DEFAULT_USAGE_FLUSH_INTERVAL_S
 from zako_serving.http_adapter import SSE_TOOL_KEEPALIVE_INTERVAL_S, ZakoHTTPServer, make_handler
-from zako_serving.access_control import AccessController
 from zako_serving.configuration import (
     DEFAULT_MAX_TOKENS, AuthConfig, resolve_auth_config, 
     detect_nvidia_gpu, detect_nvidia_compute_cap, detect_gpu_profile,
@@ -384,13 +384,17 @@ def resolve_default_models_dir(engine_dir: Optional[Path] = None) -> Path:
 
 
 
-def _build_access_controller(auth_cfg, *, flush_on_close: bool = True):
-    # Inference workers keep flush_interval_s=0.0 (0 B NVMe writes during inference).
+def _build_access_controller(
+    auth_cfg,
+    *,
+    flush_interval_s: float = DEFAULT_USAGE_FLUSH_INTERVAL_S,
+    flush_on_close: bool = True,
+):
     return AccessController(
         db_path=auth_cfg.db_path,
         require_auth=auth_cfg.require_auth,
         bootstrap_admin_key=auth_cfg.bootstrap_admin_key,
-        flush_interval_s=0.0,
+        flush_interval_s=flush_interval_s,
         flush_on_close=flush_on_close,
     )
 
@@ -725,6 +729,19 @@ def main() -> None:
         default=_default_flush_usage,
         help="Flush in-memory usage counters to the auth SQLite DB on graceful shutdown (default: enabled; disable with --no-flush-usage-on-shutdown or ZAKO_FLUSH_USAGE_ON_SHUTDOWN=0)",
     )
+    _env_flush_interval = (os.environ.get("ZAKO_USAGE_FLUSH_INTERVAL") or "").strip()
+    try:
+        _default_flush_interval = (
+            float(_env_flush_interval) if _env_flush_interval else DEFAULT_USAGE_FLUSH_INTERVAL_S
+        )
+    except ValueError:
+        _default_flush_interval = DEFAULT_USAGE_FLUSH_INTERVAL_S
+    ap.add_argument(
+        "--usage-flush-interval",
+        type=float,
+        default=_default_flush_interval,
+        help="Periodic batched SQLite WAL usage flush interval in seconds (default: 60.0; 0 disables periodic flushing)",
+    )
     _env_gateway_url = (os.environ.get("ZAKO_GATEWAY_URL") or "").strip() or None
     _env_node_name = (os.environ.get("ZAKO_NODE_NAME") or "").strip() or socket.gethostname()
     _env_node_tier_raw = (os.environ.get("ZAKO_NODE_TIER") or "auto").strip().lower()
@@ -775,7 +792,11 @@ def main() -> None:
         require_auth=args.require_auth,
         admin_key=args.admin_key,
     )
-    access_controller = _build_access_controller(auth_cfg, flush_on_close=args.flush_usage_on_shutdown)
+    access_controller = _build_access_controller(
+        auth_cfg,
+        flush_interval_s=args.usage_flush_interval,
+        flush_on_close=args.flush_usage_on_shutdown,
+    )
 
     models_dir = Path(args.models_dir)
     pool_entries: Optional[List[Dict[str, Any]]] = None

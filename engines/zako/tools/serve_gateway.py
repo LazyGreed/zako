@@ -17,12 +17,13 @@ os.environ.setdefault("CUDA_CACHE_DISABLE", "1")
 os.environ.setdefault("ZAKO_NO_NVME_WRITES", "1")
 if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
     os.environ.setdefault("TMPDIR", "/dev/shm")
+    os.environ.setdefault("CUDA_CACHE_PATH", "/dev/shm/zako-cuda-cache")
 
 _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from zako_serving.access_control import AccessController
+from zako_serving.access_control import AccessController, DEFAULT_USAGE_FLUSH_INTERVAL_S
 from zako_serving.configuration import resolve_auth_config
 from zako_serving.gateway import (
     BackendNode,
@@ -130,14 +131,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     _env_flush_interval = (os.environ.get("ZAKO_USAGE_FLUSH_INTERVAL") or "").strip()
     try:
-        _default_flush_interval = float(_env_flush_interval) if _env_flush_interval else 5.0
+        _default_flush_interval = (
+            float(_env_flush_interval) if _env_flush_interval else DEFAULT_USAGE_FLUSH_INTERVAL_S
+        )
     except ValueError:
-        _default_flush_interval = 5.0
+        _default_flush_interval = DEFAULT_USAGE_FLUSH_INTERVAL_S
     p.add_argument(
         "--usage-flush-interval",
         type=float,
         default=_default_flush_interval,
-        help="Periodic batched SQLite WAL usage flush interval in seconds (default: 5.0; 0 disables periodic flushing)",
+        help="Periodic batched SQLite WAL usage flush interval in seconds (default: 60.0; 0 disables periodic flushing)",
     )
     p.add_argument(
         "--allow-node-oversubscribe",

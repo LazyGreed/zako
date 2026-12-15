@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping
 __all__ = [
     "DEFAULT_USER_PASSWORD",
     "SESSION_COOKIE_NAME",
+    "DEFAULT_USAGE_FLUSH_INTERVAL_S",
     "AccessControlError",
     "UnauthorizedError",
     "ForbiddenError",
@@ -32,6 +33,7 @@ __all__ = [
 DEFAULT_USER_PASSWORD = "zako666"
 SESSION_COOKIE_NAME = "zako_session"
 DEFAULT_SESSION_TTL_S = 86400 * 7
+DEFAULT_USAGE_FLUSH_INTERVAL_S: float = 60.0
 DEFAULT_MAX_KEYS_PER_USER = 10
 LOGIN_RATE_LIMIT_MAX = 10
 LOGIN_RATE_LIMIT_WINDOW_S = 300.0
@@ -335,7 +337,7 @@ class AccessController:
         require_auth: bool | None = None,
         bootstrap_admin_key: str | None = None,
         no_nvme_writes: bool | None = None,
-        flush_interval_s: float = 0.0,
+        flush_interval_s: float = DEFAULT_USAGE_FLUSH_INTERVAL_S,
         flush_on_close: bool = True,
         session_ttl_s: int = DEFAULT_SESSION_TTL_S,
         max_keys_per_user: int = DEFAULT_MAX_KEYS_PER_USER,
