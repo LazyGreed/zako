@@ -96,3 +96,12 @@ Subject to four hard constraints:
 | **DGX** (`sm_121a`, GB10) | `gemma4_lmhead` (`262144×3840`) | `8` | `8735.34` | `9376.71` | `4534.15` | **`2470.82`** | **`nvfp4`** | **`3.54×`** | `6.52` |
 
 **Key Phase 2 Takeaway:** Every GPU has a distinct optimal precision frontier — `INT8-TC` (`2.5–2.9×`) on Ampere `sm_86` prefill, `INT8-TC` (`B<=64` Qwen4) + **`NVFP4-TC` (`680 TFLOPS`, `7.1–9.3×` vs BF16)** on GeForce Blackwell `sm_120a` (where `INT8` beats `FP8`), and **`NVFP4-TC` (`304 TFLOPS`, `2.8–4.6×` vs BF16)** on DGX GB10 `sm_121a` (where `FP8` beats `INT8`). Replacing `zako-gemma4`'s `dequant_nvfp4_to_bf16 + BF16 cublasGemmEx` prefill path with native `NVFP4` `cublasLt` on Blackwell is the single highest-ROI kernel upgrade for Phase 2B.
+
+### Phase 2C — End-to-End Blackwell Native FP8 QKV/O + Padded MoE NVFP4 Prefill (`zako-gemma4`, DGX GB10 `sm_121a`, `1ce70b4`)
+
+`ZAKO_GEMMA4_APX_NVFP4=1` + `ZAKO_GEMMA4_APX_FP8=1` vs BF16 dequant baseline (`nospec`, `T=0`):
+
+| Prompt Length | BF16 Dequant Prefill | APX Phase 2C (`FP8` + `NVFP4`) | Prefill Gain | Decode TPS |
+| ---: | ---: | ---: | ---: | ---: |
+| `2,042` tok | `2,382.55 tok/s` | **`2,626.28 tok/s`** | **`+10.2%`** (PASS `>= 5%` gate) | `65.90 tok/s` |
+| `8,192` tok | `2,905.84 tok/s` | **`2,972.33 tok/s`** | **`+2.3%`** (FlashAttention-bound) | `65.58 tok/s` |
