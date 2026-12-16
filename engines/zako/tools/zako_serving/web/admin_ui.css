@@ -2704,6 +2704,41 @@ body .switch input:focus-visible + .switch-track {
   align-items: center;
   justify-content: flex-end;
 }
+.lb-podium-model {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--rules);
+  font-size: 11.5px;
+}
+.lb-podium-model-name {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.lb-podium-model-meta {
+  white-space: nowrap;
+  font-size: 11px;
+}
+.lb-model-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.25;
+}
+.lb-model-name {
+  font-weight: 500;
+  color: var(--ink);
+}
+.lb-model-meta {
+  font-size: 11px;
+}
 .worker-model-btn {
   padding: 2px 7px;
   font-size: 11px;

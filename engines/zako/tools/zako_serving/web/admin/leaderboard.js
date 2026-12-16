@@ -43,17 +43,26 @@
   function buildUserRows() {
     const users = (state.summary && Array.isArray(state.summary.users)) ? state.summary.users : [];
     const byModel = (state.summary && Array.isArray(state.summary.usage_by_model)) ? state.summary.usage_by_model : [];
-    const topModelByUser = {};
+    const modelsByUser = new Map();
     byModel.forEach((m) => {
       const uid = String(m.user_id || "");
-      const toks = num(m.total_prompt_tokens) + num(m.total_completion_tokens);
       if (!uid) return;
-      if (!topModelByUser[uid] || toks > topModelByUser[uid].tokens) {
-        topModelByUser[uid] = { model: String(m.model || "—"), tokens: toks };
+      const modelName = String(m.model || "unknown");
+      const pt = num(m.total_prompt_tokens);
+      const ct = num(m.total_completion_tokens);
+      const toks = pt + ct;
+      const reqs = num(m.total_requests);
+      if (toks <= 0 && reqs <= 0) return;
+      let list = modelsByUser.get(uid);
+      if (!list) {
+        list = [];
+        modelsByUser.set(uid, list);
       }
+      list.push({ model: modelName, tokens: toks, prompt_tokens: pt, completion_tokens: ct, requests: reqs });
     });
 
     return users.map((u) => {
+      const uid = String(u.id || "");
       const prompt = num(u.total_prompt_tokens);
       const comp = num(u.total_completion_tokens);
       const total = prompt + comp;
@@ -62,9 +71,25 @@
       const totLat = num(u.total_latency_ms);
       const avgLat = reqs > 0 ? (num(u.avg_latency_ms) || totLat / reqs) : 0;
       const maxLat = num(u.max_latency_ms);
-      const fav = topModelByUser[String(u.id || "")] ? topModelByUser[String(u.id || "")].model : "—";
+
+      const userModels = (modelsByUser.get(uid) || []).slice().sort((a, b) => {
+        if (activeMetric === "requests") {
+          return b.requests - a.requests || b.tokens - a.tokens || a.model.localeCompare(b.model);
+        }
+        return b.tokens - a.tokens || b.requests - a.requests || a.model.localeCompare(b.model);
+      });
+      const fav = userModels.length > 0 ? userModels[0] : null;
+      const favShare = fav
+        ? (activeMetric === "requests"
+            ? (reqs > 0 ? (fav.requests / reqs) * 100 : 0)
+            : (total > 0 ? (fav.tokens / total) * 100 : (reqs > 0 ? (fav.requests / reqs) * 100 : 0)))
+        : 0;
+      const breakdown = userModels
+        .map((m) => m.model + ": " + fmtCompact(m.tokens) + " tok (" + fmtCompact(m.requests) + " reqs)")
+        .join("\n");
+
       return {
-        id: String(u.id || ""),
+        id: uid,
         username: String(u.username || u.email || u.id || "unknown"),
         role: String(u.role || "user"),
         enabled: u.enabled !== false,
@@ -76,7 +101,12 @@
         avg_latency_ms: avgLat,
         max_latency_ms: maxLat,
         last_seen_at: u.last_seen_at || null,
-        top_model: fav,
+        top_model: fav ? fav.model : "—",
+        top_model_requests: fav ? fav.requests : 0,
+        top_model_tokens: fav ? fav.tokens : 0,
+        top_model_share_pct: favShare,
+        other_model_count: Math.max(0, userModels.length - 1),
+        model_breakdown: breakdown,
       };
     });
   }
@@ -139,6 +169,13 @@
     });
   }
 
+  function formatTopModelMeta(r) {
+    if (!r.top_model || r.top_model === "—") return "";
+    const parts = [fmtCompact(r.top_model_requests) + " reqs", r.top_model_share_pct.toFixed(0) + "%"];
+    if (r.other_model_count > 0) parts.push("+" + r.other_model_count + " more");
+    return parts.join(" · ");
+  }
+
   function renderPodium(rows, totalSum) {
     const host = document.getElementById("leaderboard-podium");
     if (!host) return;
@@ -155,6 +192,7 @@
         ? (val / maxVal) * 100
         : (totalSum > 0 ? (val / totalSum) * 100 : 0);
       const rankNum = idx + 1;
+      const hasTopModel = r.top_model && r.top_model !== "—";
       host.appendChild(
         el("div", { className: "lb-podium-card lb-rank-" + rankNum }, [
           el("div", { className: "lb-podium-top" }, [
@@ -166,6 +204,10 @@
           el("div", { className: "lb-podium-sub" }, [
             el("span", { className: "mono-cell", textContent: fmtCompact(r.prompt_tokens) + " in / " + fmtCompact(r.completion_tokens) + " out" }),
             el("span", { className: "muted", textContent: fmtCompact(r.requests) + " reqs" }),
+          ]),
+          el("div", { className: "lb-podium-model", title: r.model_breakdown || "No model usage yet" }, [
+            el("span", { className: "lb-podium-model-name", textContent: hasTopModel ? r.top_model : "No model usage" }),
+            hasTopModel ? el("span", { className: "lb-podium-model-meta muted", textContent: formatTopModelMeta(r) }) : null,
           ]),
           el("div", { className: "lb-bar-track" }, [
             el("div", { className: "lb-bar-fill", style: "width:" + Math.max(2, Math.min(100, share)).toFixed(1) + "%" }),
@@ -203,6 +245,7 @@
           ? (val / maxVal) * 100
           : (totalSum > 0 ? (val / totalSum) * 100 : 0);
         const rankBadgeClass = idx < 3 ? "lb-rank-badge lb-rank-top" : "lb-rank-badge";
+        const hasTopModel = r.top_model && r.top_model !== "—";
         tbody.appendChild(
           el("tr", null, [
             el("td", { className: "num" }, [el("span", { className: rankBadgeClass, textContent: "#" + (idx + 1) })]),
@@ -230,7 +273,14 @@
             el("td", { className: "num" }, [
               el("span", { textContent: r.avg_latency_ms > 0 ? fmtInt(Math.round(r.avg_latency_ms)) + " / " + fmtInt(Math.round(r.max_latency_ms)) + " ms" : "—" }),
             ]),
-            el("td", { className: "mono-cell", textContent: r.top_model }),
+            el("td", { title: r.model_breakdown || "" }, [
+              hasTopModel
+                ? el("div", { className: "lb-model-cell" }, [
+                    el("span", { className: "lb-model-name mono-cell", textContent: r.top_model }),
+                    el("span", { className: "lb-model-meta muted", textContent: formatTopModelMeta(r) }),
+                  ])
+                : el("span", { className: "muted", textContent: "—" }),
+            ]),
           ])
         );
       });
