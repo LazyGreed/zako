@@ -634,6 +634,109 @@ __global__ void __launch_bounds__(128, 4) k_moe_down_grouped_mr(
     }
 }
 
+// SM121 / SM120 / SM86 101 KB SMEM-Safe Expert-Grouped Batched MoE Down (Chunk-16 Single-Pass + SMEM x)
+// Static SMEM = s_x[16][16] (9,216 B) + s_tok/s_slot/s_w[16] (192 B) = 9,408 B (9.19 KB <= 48 KB static cap).
+// 4 concurrent blocks/SM = 37,632 B <= 101,376 B max SMEM/SM on GB10 (sm_121a) and RTX 5070 Ti (sm_120a).
+// Eliminates 16x redundant global inter_q8 reads per block, OOB tail reads, and 2x weight re-reads at cnt=9..16.
+// Grid: (min(256, B * 8), HIDDEN_SIZE / (8 * RPHW)), Block: (128 -> 8 half-warps, 16 lanes/row)
+template<int DN_TYPE, int RPHW, int M_N>
+__device__ __forceinline__ void moe_down_sm121_run_m(
+    const uint8_t* __restrict__ dp0, size_t dn_row_bytes,
+    int kbx, int sub8, int lane, int row0, int m,
+    const block_q8_1* __restrict__ s_x,
+    const int* __restrict__ s_tok,
+    const int* __restrict__ s_slot,
+    const float* __restrict__ s_w,
+    float* __restrict__ moe_part8
+) {
+    #pragma unroll
+    for (int rr = 0; rr < RPHW; ++rr) {
+        float acc[M_N];
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) acc[t] = 0.0f;
+        dot256_sub8_typed<DN_TYPE, M_N>(dp0 + (size_t)rr * dn_row_bytes, kbx, sub8, s_x, 16, acc);
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) {
+            float s = acc[t];
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+            if (lane == 0 && t < m) {
+                moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row0 + rr] = s * s_w[t];
+            }
+        }
+    }
+}
+
+template<int DN_TYPE, int RPHW>
+__global__ void __launch_bounds__(128, 4) k_moe_down_grouped_sm121(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ active_exps,
+    const int* __restrict__ n_active_ptr,
+    const int* __restrict__ exp_offsets,
+    const int* __restrict__ sorted_tok,
+    const int* __restrict__ sorted_slot,
+    const float* __restrict__ topk_w,
+    const block_q8_1* __restrict__ inter_q8,
+    float* __restrict__ moe_part8,
+    size_t dn_row_bytes, size_t dn_off
+) {
+    int act_idx = blockIdx.x;
+    if (act_idx >= n_active_ptr[0]) return;
+    int exp_id = active_exps[act_idx];
+    int start  = exp_offsets[exp_id];
+    int end    = exp_offsets[exp_id + 1];
+    int cnt    = end - start;
+    if (cnt <= 0) return;
+
+    const uint8_t* base = exp_ptrs[exp_id];
+    if (!base) return;
+
+    int hw   = threadIdx.x >> 4; // 0..7
+    int lane = threadIdx.x & 15; // 0..15
+    int row0 = (blockIdx.y * 8 + hw) * RPHW;
+    const uint8_t* dp0 = base + dn_off + (size_t)row0 * dn_row_bytes;
+    int sub8 = lane & 7;
+    int kbx  = lane >> 3;
+
+    __shared__ block_q8_1 s_x[16][16]; // 9,216 B (9.0 KB)
+    __shared__ int        s_tok[16];   //    64 B
+    __shared__ int        s_slot[16];  //    64 B
+    __shared__ float      s_w[16];     //    64 B -> Total 9,408 B (9.19 KB)
+    static_assert(sizeof(s_x) + sizeof(s_tok) + sizeof(s_slot) + sizeof(s_w) == 9408, "DN SM121 SMEM footprint check");
+    static_assert((sizeof(s_x) + sizeof(s_tok) + sizeof(s_slot) + sizeof(s_w)) * 4 <= 98304, "4 blocks/SM must stay <= 96 KB");
+
+    for (int chunk = 0; chunk < cnt; chunk += 16) {
+        int m = min(16, cnt - chunk);
+        int pad_m = (m <= 1) ? 1 : (m <= 2) ? 2 : (m <= 4) ? 4 : (m <= 8) ? 8 : (m <= 10) ? 10 : 16;
+        for (int idx = threadIdx.x; idx < pad_m * 16; idx += 128) {
+            int t = idx >> 4, b = idx & 15;
+            int src_t = (t < m) ? t : 0;
+            s_x[t][b] = inter_q8[(size_t)(start + chunk + src_t) * 16 + b];
+        }
+        if (threadIdx.x < m) {
+            int pos  = start + chunk + threadIdx.x;
+            int tok  = sorted_tok[pos];
+            int slot = sorted_slot[pos];
+            s_tok[threadIdx.x]  = tok;
+            s_slot[threadIdx.x] = slot;
+            s_w[threadIdx.x]    = topk_w[(size_t)tok * TOP_K + slot];
+        }
+        __syncthreads();
+
+        if (row0 < HIDDEN_SIZE) {
+            if      (m == 1)  moe_down_sm121_run_m<DN_TYPE, RPHW, 1> (dp0, dn_row_bytes, kbx, sub8, lane, row0, m, &s_x[0][0], s_tok, s_slot, s_w, moe_part8);
+            else if (m == 2)  moe_down_sm121_run_m<DN_TYPE, RPHW, 2> (dp0, dn_row_bytes, kbx, sub8, lane, row0, m, &s_x[0][0], s_tok, s_slot, s_w, moe_part8);
+            else if (m <= 4)  moe_down_sm121_run_m<DN_TYPE, RPHW, 4> (dp0, dn_row_bytes, kbx, sub8, lane, row0, m, &s_x[0][0], s_tok, s_slot, s_w, moe_part8);
+            else if (m <= 8)  moe_down_sm121_run_m<DN_TYPE, RPHW, 8> (dp0, dn_row_bytes, kbx, sub8, lane, row0, m, &s_x[0][0], s_tok, s_slot, s_w, moe_part8);
+            else if (m <= 10) moe_down_sm121_run_m<DN_TYPE, RPHW, 10>(dp0, dn_row_bytes, kbx, sub8, lane, row0, m, &s_x[0][0], s_tok, s_slot, s_w, moe_part8);
+            else              moe_down_sm121_run_m<DN_TYPE, RPHW, 16>(dp0, dn_row_bytes, kbx, sub8, lane, row0, m, &s_x[0][0], s_tok, s_slot, s_w, moe_part8);
+        }
+        if (chunk + 16 < cnt) __syncthreads();
+    }
+}
+
 // ============================================================================
 // 5. Core Qwen4 Ops (Direct GGUF RMSNorm weights — NO 1.0f+w! + Fused --cvec!)
 // ============================================================================
