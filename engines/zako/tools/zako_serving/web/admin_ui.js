@@ -269,7 +269,7 @@
     });
 
     document.getElementById("sign-out-btn").addEventListener("click", () => {
-      closeUserMenu(false);
+      if (typeof Z.closeUserMenu === "function") Z.closeUserMenu(false);
       signOut("");
     });
 

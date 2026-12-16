@@ -693,6 +693,7 @@
       userMenuTrigger.setAttribute("aria-expanded", "false");
       if (restoreFocus) userMenuTrigger.focus();
     };
+    Z.closeUserMenu = closeUserMenu;
     const openUserMenu = () => {
       if (!userMenu || !userMenuTrigger || !userMenuDropdown) return;
       userMenuDropdown.hidden = false;
