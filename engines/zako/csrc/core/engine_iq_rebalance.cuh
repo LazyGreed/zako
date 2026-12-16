@@ -214,6 +214,13 @@ inline int Qwen4IQEngine::adapt_hot_experts_ewma(int max_swaps_per_layer, float 
         auto& lw = layers[l];
         CUDA_CHECK(cudaMemcpyAsync(lw.d_exp_ptrs, lw.h_ptrs.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, exp_copy_stream));
         CUDA_CHECK(cudaMemcpyAsync(lw.d_exp_ptrs_staged, lw.h_ptrs_staged.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, exp_copy_stream));
+        if (lw.d_uva_mask) {
+            lw.h_uva_mask.fill(0u);
+            for (int e = 0; e < NUM_EXPERTS; ++e) {
+                if (!lw.in_vram[e] && !lw.is_nvme[e]) lw.h_uva_mask[e >> 5] |= (1u << (e & 31));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(lw.d_uva_mask, lw.h_uva_mask.data(), 8 * sizeof(uint32_t), cudaMemcpyHostToDevice, exp_copy_stream));
+        }
         if (lw.d_exp_ptrs_gpu_only) {
             auto& gpu_only = lw.h_ptrs_gpu_only;
             for (int e = 0; e < NUM_EXPERTS; ++e) {
@@ -302,6 +309,13 @@ inline int Qwen4IQEngine::rebalance_experts(int max_swaps_per_layer) {
         if (layer_dirty) {
             CUDA_CHECK(cudaMemcpy(lw.d_exp_ptrs, lw.h_ptrs.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(lw.d_exp_ptrs_staged, lw.h_ptrs_staged.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+            if (lw.d_uva_mask) {
+                lw.h_uva_mask.fill(0u);
+                for (int e = 0; e < NUM_EXPERTS; ++e) {
+                    if (!lw.in_vram[e] && !lw.is_nvme[e]) lw.h_uva_mask[e >> 5] |= (1u << (e & 31));
+                }
+                CUDA_CHECK(cudaMemcpy(lw.d_uva_mask, lw.h_uva_mask.data(), 8 * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            }
             if (lw.d_exp_ptrs_gpu_only) {
                 std::array<const uint8_t*, NUM_EXPERTS> gpu_only{};
                 for (int e = 0; e < NUM_EXPERTS; ++e) {

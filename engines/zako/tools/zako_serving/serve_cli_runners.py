@@ -210,6 +210,13 @@ def run_standalone_server(
         cmd += ["--max-seq", str(eff_direct_seq)]
         if args.kv:
             cmd += ["--kv", args.kv]
+        if (
+            not _is_g4_direct
+            and Path(str(args.engine)).name in ("zako-core", "zako-core.exe")
+            and getattr(args, "vram_target_mib", None)
+            and abs(float(args.vram_target_mib) - 12350.0) > 1e-6
+        ):
+            cmd += ["--vram-budget", str(int(round(float(args.vram_target_mib))))]
         if effective_max_slots > 1:
             cmd += ["--serve-batch", "--max-slots", str(effective_max_slots)]
             backend_desc = f"zako (batch x{effective_max_slots}, kv={args.kv})"

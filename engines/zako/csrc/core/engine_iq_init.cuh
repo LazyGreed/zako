@@ -18,9 +18,12 @@ inline void Qwen4IQEngine::init(
 ) {
     CUDA_CHECK(cudaStreamCreate(&stream));
     CUDA_CHECK(cudaStreamCreateWithFlags(&exp_copy_stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&uva_pf_stream, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_done, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_done, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_sh_done, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_uva_pf, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_uva_pf_done, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_h2d_done[0], cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_h2d_done[1], cudaEventDisableTiming));
     // Wave 117: keep use_async_pf_stage enabled for max_slots > 1 (+2.19x multi-slot prefill + idle-slab decode cache!)
@@ -28,6 +31,7 @@ inline void Qwen4IQEngine::init(
     if (const char* e = std::getenv("BW_DYNAMIC_RESIDENCY")) use_dynamic_residency = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_VERIFY_T")) { int v = atoi(e); if (v >= 2 && v <= 8) df_verify_T = v; }
     if (const char* e = std::getenv("BW_CPU_COLD_MOE")) use_cpu_cold_moe = (atoi(e) != 0);
+    if (const char* e = std::getenv("ZAKO_UVA_PREFETCH")) use_uva_prefetch = (atoi(e) != 0);
     {
         size_t _fb = 0, _tb = 0;
         CUDA_CHECK(cudaMemGetInfo(&_fb, &_tb));
@@ -623,9 +627,25 @@ inline void Qwen4IQEngine::init(
         int hard_vcap_mb = hw_profile.unified_memory
             ? std::max(hw_profile.default_vram_mb, hw_profile.max_vram_cap_mb - 1024)
             : hw_profile.default_vram_mb;
+        const bool allow_overcap = (std::getenv("ZAKO_ALLOW_OVERCAP_VRAM") && atoi(std::getenv("ZAKO_ALLOW_OVERCAP_VRAM")) != 0);
+        const int phys_max_mb = (int)(total_b >> 20) - std::max(256, vram_reserve_mb);
+        const int upper_cap_mb = allow_overcap ? std::max(hw_profile.max_vram_cap_mb, phys_max_mb) : hw_profile.max_vram_cap_mb;
+        if (vram_budget_mb >= 1024) {
+            int clamped = std::min(vram_budget_mb, upper_cap_mb);
+            if (clamped != vram_budget_mb) {
+                printf("[zako] Clamping --vram-budget %d -> %d MiB (profile=%s cap; set ZAKO_ALLOW_OVERCAP_VRAM=1 to exceed)\n",
+                       vram_budget_mb, clamped, hw_profile.name);
+            } else {
+                printf("[zako] Using --vram-budget=%d MiB (profile=%s)\n", clamped, hw_profile.name);
+            }
+            hard_vcap_mb = clamped;
+            if (allow_overcap && clamped > hw_profile.max_vram_cap_mb) {
+                alloc_ledger.configure_caps(clamped, ram_cap_mb, hw_profile.unified_memory);
+            }
+        }
         if (const char* e = std::getenv("BW_VRAM_CAP_MB")) {
             int req_v = atoi(e);
-            if (req_v >= 1024) hard_vcap_mb = std::min(req_v, hw_profile.max_vram_cap_mb);
+            if (req_v >= 1024) hard_vcap_mb = std::min(req_v, upper_cap_mb);
         }
         size_t cap_b = (size_t)hard_vcap_mb << 20;
         // On unified memory (GB10), measure our own combined allocations rather than system-wide used RAM.
@@ -996,7 +1016,16 @@ inline void Qwen4IQEngine::init(
         }
         vram_alloc(&layers[l].d_exp_ptrs_gpu_only, NUM_EXPERTS * sizeof(uint8_t*), "layers[l].d_exp_ptrs_gpu_only");
         CUDA_CHECK(cudaMemcpy(layers[l].d_exp_ptrs_gpu_only, gpu_only.data(), NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        layers[l].h_uva_mask.fill(0u);
+        for (int e = 0; e < NUM_EXPERTS; ++e) {
+            if (!layers[l].in_vram[e] && !layers[l].is_nvme[e]) {
+                layers[l].h_uva_mask[e >> 5] |= (1u << (e & 31));
+            }
+        }
+        vram_alloc(&layers[l].d_uva_mask, 8 * sizeof(uint32_t), "layers[l].d_uva_mask");
+        CUDA_CHECK(cudaMemcpy(layers[l].d_uva_mask, layers[l].h_uva_mask.data(), 8 * sizeof(uint32_t), cudaMemcpyHostToDevice));
     }
+    if (vram_experts >= total_experts || h_exp_uva == nullptr) use_uva_prefetch = false;
     expert_init_order = order;
     layer_buf.clear();
     layer_buf.shrink_to_fit();

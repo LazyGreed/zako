@@ -1131,3 +1131,48 @@ __global__ void k_moe_lamq_tf32_coal_sm86(
     }
 }
 
+// Zero-VRAM, CUDA-Graph-safe L2 cache prefetch for UVA-resident LAMQ experts (overlapped on uva_pf_stream while GU runs).
+// Ported from lamq14_sm120 (lamq_moe_prefetch_uva_l2_sm120_kernel) and adapted to unified LamqBlobHeader layout.
+__global__ void k_moe_lamq_prefetch_uva_l2(
+    const int* __restrict__ exp_ids,
+    const int* __restrict__ d_num_tasks,         // nullptr for B==1 (fixed K=8), else [1] group count
+    const uint8_t* const* __restrict__ exp_ptrs, // [256]
+    const uint32_t* __restrict__ uva_mask        // [8] 256-bit mask of UVA-resident experts
+) {
+    const int task = blockIdx.x;
+    if (d_num_tasks && task >= *d_num_tasks) return;
+    const int e = exp_ids[task];
+    if ((unsigned)e >= 256u) return;
+    if (!((uva_mask[e >> 5] >> (e & 31)) & 1u)) return;
+    const uint8_t* blob = exp_ptrs[e];
+    if (!blob) return;
+    const auto* hdr = reinterpret_cast<const lamq::LamqBlobHeader*>(blob);
+    const char* base = reinterpret_cast<const char*>(blob + hdr->dn_codes_off);
+    const size_t wpr = (hdr->dn_k == 3u) ? 48u : 64u;
+    const size_t n_bytes = (size_t)2048u * wpr * 4u;
+    for (size_t off = (size_t)threadIdx.x * 128u; off < n_bytes; off += (size_t)blockDim.x * 128u) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(base + off));
+    }
+}
+
+// Zero-VRAM, CUDA-Graph-safe L2 cache prefetch for UVA-resident Q4/IQ experts (down-projection slab).
+__global__ void k_moe_iq_prefetch_uva_l2(
+    const int* __restrict__ exp_ids,
+    const int* __restrict__ d_num_tasks,
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const uint32_t* __restrict__ uva_mask,
+    size_t dn_off,
+    size_t dn_bytes
+) {
+    const int task = blockIdx.x;
+    if (d_num_tasks && task >= *d_num_tasks) return;
+    const int e = exp_ids[task];
+    if ((unsigned)e >= 256u) return;
+    if (!((uva_mask[e >> 5] >> (e & 31)) & 1u)) return;
+    const uint8_t* blob = exp_ptrs[e];
+    if (!blob) return;
+    const char* base = reinterpret_cast<const char*>(blob + dn_off);
+    for (size_t off = (size_t)threadIdx.x * 128u; off < dn_bytes; off += (size_t)blockDim.x * 128u) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(base + off));
+    }
+}

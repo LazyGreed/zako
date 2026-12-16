@@ -95,13 +95,20 @@ def detect_gpu_profile(
     return "auto"
 
 
-def track_for_gpu_profile(gpu_profile: str) -> str:
-    """Map canonical GPU profile to default backend track (sm_86->core, sm_120a->lamq14, gb10->gb10)."""
+def unify_sm120_core_enabled(env: Optional[Dict[str, str]] = None) -> bool:
+    """Return True when sm_120a (RTX 5070 Ti 16 GB) should route to unified zako-core."""
+    src = env if env is not None else os.environ
+    raw = str(src.get("ZAKO_UNIFY_SM120_CORE", "")).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def track_for_gpu_profile(gpu_profile: str, env: Optional[Dict[str, str]] = None) -> str:
+    """Map canonical GPU profile to default backend track (sm_86->core, sm_120a->lamq14|core, gb10->gb10)."""
     prof = _model_registry.normalize_gpu_profile(gpu_profile)
     if prof == "gb10":
         return "gb10"
     if prof == "sm_120a":
-        return "lamq14"
+        return "core" if unify_sm120_core_enabled(env) else "lamq14"
     return "core"
 
 
@@ -492,7 +499,11 @@ def resolve_model_selection(
             )
     else:
         if track == "auto":
-            spec = _model_registry.select_default_model(discovered, prof)
+            if prof == "sm_120a" and unify_sm120_core_enabled(env):
+                core_cands = [s for s in discovered if s.weight_format in ("q4iq_core", "gguf")]
+                spec = _model_registry.select_default_model(core_cands, prof) if core_cands else _model_registry.select_default_model(discovered, prof)
+            else:
+                spec = _model_registry.select_default_model(discovered, prof)
         elif track == "lamq14":
             cands = [s for s in discovered if s.weight_format == "lamq14"]
             spec = _model_registry.select_default_model(cands, prof) if cands else None
@@ -535,7 +546,9 @@ def resolve_model_selection(
         else:
             resolved_track = "gb10"
     elif prof in ("sm_86", "sm_120a"):
-        resolved_track = track_for_gpu_profile(prof)
+        resolved_track = track_for_gpu_profile(prof, env=env)
+        if prof == "sm_120a" and resolved_track == "core" and spec is not None and spec.weight_format == "lamq14":
+            resolved_track = "lamq14"
     elif spec is not None:
         resolved_track = spec.recommended_track
     else:
@@ -778,11 +791,13 @@ def build_default_engine_cmd(
         if eff_lamq_experts and router_mode:
             cmd.extend(["--router-mode", router_mode])
         cmd.extend(["--max-seq", str(seq), "--kv", kv])
+        if not is_gb10_profile and vram_target_mib and vram_target_mib > 0 and (gpu_profile == "sm_120a" or abs(float(vram_target_mib) - 12350.0) > 1e-6):
+            cmd.extend(["--vram-budget", str(int(round(float(vram_target_mib))))])
         if is_gb10_profile:
             eff_max_new = max_tokens or DEFAULT_MAX_TOKENS
             cmd.extend(["--max-new", str(eff_max_new)])
         prof = expert_profile
-        if not prof and 0 < vram_mb < 15000:
+        if not prof and 0 < vram_mb < 20000:
             cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
             cand_b = Path(resolved_spec.model_dir) / "expert_profile_q4ep.bin" if resolved_spec.model_dir else None
             if cand_a.exists():
