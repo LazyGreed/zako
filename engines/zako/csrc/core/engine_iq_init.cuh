@@ -30,6 +30,8 @@ inline void Qwen4IQEngine::init(
     if (const char* e = std::getenv("BW_ASYNC_PF_STAGE")) use_async_pf_stage = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_DYNAMIC_RESIDENCY")) use_dynamic_residency = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_VERIFY_T")) { int v = atoi(e); if (v >= 2 && v <= 8) df_verify_T = v; }
+    if (const char* e = std::getenv("ZAKO_ADAPTIVE_SPEC")) use_hybridspec_adaptive = (atoi(e) != 0);
+    if (const char* e = std::getenv("ZAKO_FUSED_GDN_COMMIT")) use_fused_gdn_commit = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_CPU_COLD_MOE")) use_cpu_cold_moe = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_UVA_PREFETCH")) use_uva_prefetch = (atoi(e) != 0);
     {
@@ -1255,6 +1257,25 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
     vram_alloc(&d_gdn_preconv_ptrs, 30 * sizeof(__nv_bfloat16*), "d_gdn_preconv_ptrs");
     CUDA_CHECK(cudaMemcpy(d_gdn_conv_ptrs, d_gdn_conv_state, 30 * sizeof(float*), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_gdn_preconv_ptrs, d_gdn_preconv, 30 * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    {
+        GdnCommitLayerDesc h_gdn_desc[30];
+        for (int gi = 0; gi < 30; ++gi) {
+            int l = gi + gi / 3;
+            h_gdn_desc[gi].state_all      = d_gdn_state_all[gi];
+            h_gdn_desc[gi].conv_state_all = d_gdn_conv_state_all[gi];
+            h_gdn_desc[gi].preconv_save   = d_gdn_preconv[gi];
+            h_gdn_desc[gi].ba_save        = d_gdn_ba_save[gi];
+            h_gdn_desc[gi].conv_w         = layers[l].gdn_conv;
+            h_gdn_desc[gi].ssm_a          = layers[l].gdn_neg_A;
+            h_gdn_desc[gi].dt_bias        = layers[l].gdn_dt_bias;
+        }
+        vram_alloc(&d_gdn_commit_desc, 30 * sizeof(GdnCommitLayerDesc), "d_gdn_commit_desc");
+        CUDA_CHECK(cudaMemcpy(d_gdn_commit_desc, h_gdn_desc, 30 * sizeof(GdnCommitLayerDesc), cudaMemcpyHostToDevice));
+    }
+    adaptive_spec_ctrl.set_max_verify_T(std::min(8, max_verify_T));
+    if (use_hybridspec_adaptive && !std::getenv("BW_VERIFY_T")) {
+        df_verify_T = std::clamp(adaptive_spec_ctrl.recommended_verify_T(1), 2, std::min(8, max_verify_T));
+    }
 
     // KV Cache (10 QSA layers; optionally zero-copy pinned UVA RAM on <=8 GiB GPUs for 256K context!)
     auto alloc_kv_buf = [&](void** d_ptr, size_t bytes) {

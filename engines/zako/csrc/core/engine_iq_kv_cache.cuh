@@ -35,6 +35,7 @@ inline void Qwen4IQEngine::bind_slot(int slot) {
         d_gdn_conv_state[i] = d_gdn_conv_state_all[i] + (size_t)lane * (3ULL * GDN_QKV_DIM);
     }
     cur_kv_base = lane * slot_max_seq;
+    cur_bound_lane = lane;
 }
 
 inline size_t Qwen4IQEngine::kv_data_bytes_per_page() const {

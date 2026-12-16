@@ -65,6 +65,7 @@ static inline int zako_io_uring_enter(int fd, unsigned to_submit, unsigned min_c
 #include "cpu_cold_moe.hpp"
 #include "../include/kv_page_pool.hpp"
 #include "../include/radix_kv_tree.hpp"
+#include "../include/adaptive_spec_controller.hpp"
 #include "lamq_rtr_common.hpp"
 #include "cpu_cold_lamq.hpp"
 #include "kernels_lamq_sm86.cuh"
@@ -768,16 +769,27 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(q_mtx);
                 pending_empty = pending.empty();
             }
+            bool hs_allow_df = true;
+            if (eng.use_hybridspec_adaptive && active.size() == 1) {
+                int ak = eng.adaptive_spec_ctrl.recommended_draft_k(1);
+                if (ak <= 0) {
+                    hs_allow_df = false;
+                } else {
+                    eng.df_verify_T = std::clamp(ak + 1, 2, std::min(8, eng.max_verify_T));
+                }
+            }
             const bool df_use_sample = (active.size() == 1) && active[0].sp.needs_sampling(active[0].in_think);
             const bool df_budget_safe = (active.size() == 1) && (df_use_sample || !(active[0].think_budget > 0 &&
                 (active[0].in_think
                     ? (active[0].think_tokens_generated + eng.df_verify_T > active[0].think_budget)
                     : (active[0].think_budget < eng.df_verify_T))));
-            if (active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
+            if (hs_allow_df && active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
                 df_budget_safe && active[0].pos + eng.df_verify_T < max_ctx_limit - 2 && active[0].gen_cnt < active[0].max_new) {
                 auto& r = active[0];
                 int64_t df_toks[16];
                 int max_acc = std::min(r.max_new - r.gen_cnt, max_ctx_limit - 2 - r.pos);
+                const int used_vt_sb = eng.df_verify_T;
+                auto t_df0 = std::chrono::high_resolution_clock::now();
                 int n_acc = df_use_sample
                     ? eng.forward_slot_dflash_step_sampled(
                         r.slot, r.pos, r.cur_tok, max_acc, r.stops,
@@ -786,6 +798,10 @@ int main(int argc, char** argv) {
                     : eng.forward_slot_dflash_step(r.slot, r.pos, r.cur_tok, max_acc, r.stops, df_toks);
                 if (n_acc > 0) {
                     auto t_now = std::chrono::high_resolution_clock::now();
+                    if (eng.use_hybridspec_adaptive) {
+                        double df_ms = std::chrono::duration<double, std::milli>(t_now - t_df0).count();
+                        eng.adaptive_spec_ctrl.observe(1, used_vt_sb - 1, n_acc, df_ms);
+                    }
                     bool hit_stop = false;
                     Qwen4IQEngine::SamplingParams sp_tb;
                     sp_tb.thinking_token_budget = r.think_budget;
@@ -823,6 +839,7 @@ int main(int argc, char** argv) {
             df_owner_slot = -1;
 
             // 2b. Step all active concurrent users in ONE batched forward pass!
+            auto t_ar0 = std::chrono::high_resolution_clock::now();
             int B = (int)active.size();
             int slots[16], pos[16];
             int64_t toks[16], out_toks[16];
@@ -890,6 +907,10 @@ int main(int argc, char** argv) {
             std::vector<Req> still_active;
             still_active.reserve(B);
             auto t_now = std::chrono::high_resolution_clock::now();
+            if (eng.use_hybridspec_adaptive) {
+                double ar_ms = std::chrono::duration<double, std::milli>(t_now - t_ar0).count();
+                eng.adaptive_spec_ctrl.observe_ar(B, ar_ms);
+            }
             for (int b = 0; b < B; ++b) {
                 auto& r = active[b];
                 r.pos++;
