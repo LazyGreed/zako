@@ -333,6 +333,7 @@ public:
         page_has_prefix_hash_.assign(static_cast<size_t>(vram_pages_), 0U);
 
         vram_free_pages_.clear();
+        vram_evict_exhausted_ = false;
         vram_free_pages_.reserve(static_cast<size_t>(vram_pages_));
         for (int32_t p = vram_pages_ - 1; p >= 0; --p) {
             vram_free_pages_.push_back(p);
@@ -358,8 +359,14 @@ public:
 
     int32_t allocate_page() {
         // Tier-0 VRAM first.
-        if (vram_free_pages_.empty() && on_evict_pages_) {
+        if (vram_free_pages_.empty() && on_evict_pages_ && !vram_evict_exhausted_) {
+            const size_t vram_before = vram_free_pages_.size();
             on_evict_pages_(1);
+            if (vram_free_pages_.size() == vram_before) {
+                // Eviction did not free a VRAM page (e.g. LRU leaves are host-backed or pinned);
+                // stop cascading host-leaf evictions and spill cleanly to Tier-1 host pool.
+                vram_evict_exhausted_ = true;
+            }
         }
         if (!vram_free_pages_.empty()) {
             const int32_t p = vram_free_pages_.back();
@@ -560,7 +567,7 @@ public:
     }
 
     // Radix-tree / external cache integration hooks (zero-copy physical page pinning & attachment).
-    void set_evict_callback(EvictCallback cb) { on_evict_pages_ = std::move(cb); }
+    void set_evict_callback(EvictCallback cb) { on_evict_pages_ = std::move(cb); vram_evict_exhausted_ = false; }
 
     const std::vector<int32_t>& slot_pages(int slot) const {
         static const std::vector<int32_t> empty;
@@ -706,6 +713,9 @@ private:
             return;
         }
         --refcount_[idx];
+        if (phys_page < vram_pages_) {
+            vram_evict_exhausted_ = false;
+        }
         if (refcount_[idx] == 0U) {
             evict_prefix_entry(phys_page);
             if (phys_page < vram_pages_) {
@@ -736,6 +746,7 @@ private:
 
     HostSlabAllocCallback on_alloc_host_slab_;
     EvictCallback on_evict_pages_;
+    bool vram_evict_exhausted_ = false;
     MemAvailableReader mem_available_reader_;
     MemAvailableGuard mem_guard_;
 };
@@ -744,7 +755,7 @@ private:
 class ParkedSlotScheduler {
 public:
     static constexpr int kMaxTotalSlots = 64;
-    static constexpr int kMaxActiveSlots = 16;
+    static constexpr int kMaxActiveSlots = 32;
     static constexpr int kMaxParkedSlots = 48;
 
     enum class SlotState : uint8_t {

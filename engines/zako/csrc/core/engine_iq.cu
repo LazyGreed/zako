@@ -896,7 +896,14 @@ int main(int argc, char** argv) {
                 }
                 if (kv_wait) break;
                 int free_sl = eng.slot_scheduler.acquire_active();
-                if (free_sl < 0) break;
+                if (free_sl < 0) {
+                    {
+                        std::lock_guard<std::mutex> lk(q_mtx);
+                        pending.push_front(std::move(next_r));
+                        pending_count.fetch_add(1, std::memory_order_release);
+                    }
+                    break;
+                }
                 next_r.slot = free_sl;
                 next_r.pop_df = allow_batch_dflash;
 
