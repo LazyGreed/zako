@@ -534,6 +534,12 @@ struct Qwen4IQEngine {
         float effective_temperature(bool in_think) const {
             return (in_think && think_temperature >= 0.0f) ? think_temperature : temperature;
         }
+        bool needs_sampling(bool in_think) const {
+            return effective_temperature(in_think) > 0.0f
+                || presence_penalty != 0.0f
+                || frequency_penalty != 0.0f
+                || (repetition_penalty != 1.0f && repetition_penalty > 0.0f);
+        }
         bool detect_in_think_from_prompt(const std::vector<int64_t>& prompt_ids) const {
             if (start_in_think >= 0) return start_in_think != 0;
             bool in_think = false;
@@ -613,6 +619,7 @@ struct Qwen4IQEngine {
     bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1);
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     void forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks);
+    void forward_batch_decode_logits(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, float* h_logits_out);
     int forward_slot_dflash_step(int slot, int pos, int64_t anchor, int max_acc, const std::vector<int64_t>& stops, int64_t* h_out_toks);
     size_t kv_token_bytes_per_layer() const;
     size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx = true) const;

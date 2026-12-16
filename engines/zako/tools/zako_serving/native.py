@@ -450,6 +450,38 @@ class EngineWorker:
                 self._queues[rid] = q
             batch_kv: List[str] = list(grammar_kv)
             if sampling:
+                temp = float(sampling.get("temperature", 0.0) or 0.0)
+                top_p = float(sampling.get("top_p", 1.0) if sampling.get("top_p") is not None else 1.0)
+                top_k = int(sampling.get("top_k", 0) or 0)
+                min_p = float(sampling.get("min_p", 0.0) or 0.0)
+                raw_think_temp = sampling.get("think_temperature")
+                think_temp = float(raw_think_temp) if raw_think_temp is not None else None
+                pres = float(sampling.get("presence_penalty", 0.0) or 0.0)
+                freq = float(sampling.get("frequency_penalty", 0.0) or 0.0)
+                rep = float(sampling.get("repetition_penalty", 1.0) if sampling.get("repetition_penalty") is not None else 1.0)
+                seed = sampling.get("seed")
+                has_nonzero_temp = temp > 0.0 or (think_temp is not None and think_temp > 0.0)
+                if has_nonzero_temp:
+                    batch_kv.append(f"temp={temp:g}")
+                    if 0.0 < top_p < 1.0:
+                        batch_kv.append(f"top_p={top_p:g}")
+                    if top_k > 0:
+                        batch_kv.append(f"top_k={top_k}")
+                    if min_p > 0.0:
+                        batch_kv.append(f"min_p={min_p:g}")
+                if think_temp is not None:
+                    batch_kv.append(f"think_temp={think_temp:g}")
+                if pres != 0.0:
+                    batch_kv.append(f"pres={pres:g}")
+                if freq != 0.0:
+                    batch_kv.append(f"freq={freq:g}")
+                if rep != 1.0 and rep > 0.0:
+                    batch_kv.append(f"rep={rep:g}")
+                if seed is not None:
+                    try:
+                        batch_kv.append(f"seed={int(seed) & 0xFFFFFFFFFFFFFFFF}")
+                    except Exception:
+                        pass
                 raw_tb = sampling.get("thinking_token_budget")
                 if raw_tb is not None:
                     tb_val = int(raw_tb)

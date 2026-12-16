@@ -373,6 +373,10 @@ int main(int argc, char** argv) {
             bool in_think = false;
             int think_tokens_generated = 0;
             int think_budget = Qwen4IQEngine::SamplingParams::default_thinking_token_budget();
+            Qwen4IQEngine::SamplingParams sp;
+            std::mt19937_64 rng;
+            std::unordered_map<int64_t, int> gen_counts;
+            std::unordered_set<int64_t> recent_set;
             double pf_s = 0.0;
             std::chrono::high_resolution_clock::time_point t_dec0;
             std::vector<int64_t> prompt;
@@ -407,15 +411,42 @@ int main(int argc, char** argv) {
                     std::string k = kv_tok.substr(0, eq);
                     std::string v = kv_tok.substr(eq + 1);
                     try {
-                        if      (k == "think_budget") r.think_budget   = std::max(0, std::stoi(v));
-                        else if (k == "in_think")     r.start_in_think = (v == "1" || v == "true") ? 1 : 0;
+                        if      (k == "temp" || k == "temperature") r.sp.temperature        = std::stof(v);
+                        else if (k == "think_temp")                 r.sp.think_temperature  = std::stof(v);
+                        else if (k == "top_p")                      r.sp.top_p              = std::stof(v);
+                        else if (k == "top_k")                      r.sp.top_k              = std::stoi(v);
+                        else if (k == "min_p")                      r.sp.min_p              = std::stof(v);
+                        else if (k == "pres")                       r.sp.presence_penalty   = std::stof(v);
+                        else if (k == "freq")                       r.sp.frequency_penalty  = std::stof(v);
+                        else if (k == "rep")                        r.sp.repetition_penalty = std::stof(v);
+                        else if (k == "seed")                       r.sp.seed               = std::stoull(v);
+                        else if (k == "think_budget") {
+                            r.think_budget = std::max(0, std::stoi(v));
+                            r.sp.thinking_token_budget = r.think_budget;
+                        }
+                        else if (k == "in_think") {
+                            r.start_in_think = (v == "1" || v == "true") ? 1 : 0;
+                            r.sp.start_in_think = r.start_in_think;
+                        }
                     } catch (...) {}
                 }
+                r.sp.thinking_token_budget = r.think_budget;
+                r.sp.start_in_think = r.start_in_think;
+                r.in_think = r.sp.detect_in_think_from_prompt(r.prompt);
+                r.think_tokens_generated = 0;
                 {
-                    Qwen4IQEngine::SamplingParams sp_det;
-                    sp_det.start_in_think = r.start_in_think;
-                    r.in_think = sp_det.detect_in_think_from_prompt(r.prompt);
-                    r.think_tokens_generated = 0;
+                    uint64_t seed_val = r.sp.seed;
+                    if (seed_val == 0) {
+                        uint64_t ts = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+                        uint64_t h  = (uint64_t)std::hash<std::string>{}(r.id);
+                        seed_val = ts ^ (h * 0x9e3779b97f4a7c15ULL);
+                        if (seed_val == 0) seed_val = 0x5a6b7c8d9e0f1234ULL;
+                    }
+                    r.rng.seed(seed_val);
+                    if (r.sp.repetition_penalty != 1.0f && r.sp.repetition_penalty > 0.0f) {
+                        size_t start_i = (r.prompt.size() > 64) ? (r.prompt.size() - 64) : 0;
+                        for (size_t i = start_i; i < r.prompt.size(); ++i) r.recent_set.insert(r.prompt[i]);
+                    }
                 }
                 int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
                 char ctx_err[256] = {};
@@ -467,6 +498,7 @@ int main(int argc, char** argv) {
         int df_owner_slot = -1;
         std::vector<Req> active;
         std::deque<Req> prefilling;
+        std::vector<float> h_batch_logits;
         while (true) {
             // 1. Admit pending requests into free slots (headroom-bounded KV admission + prefix cache restore!)
             while ((int)(active.size() + prefilling.size()) < eng.max_slots) {
@@ -553,6 +585,9 @@ int main(int argc, char** argv) {
                 }
 
                 if (exact_hit_done) {
+                    next_r.sp.apply_think_budget(next_r.in_think, next_r.think_tokens_generated, next_r.cur_tok);
+                    next_r.gen_counts[next_r.cur_tok]++;
+                    next_r.recent_set.insert(next_r.cur_tok);
                     next_r.gen_cnt = 1;
                     next_r.t_dec0 = std::chrono::high_resolution_clock::now();
                     printf("TOK %s %lld\n", next_r.id.c_str(), (long long)next_r.cur_tok);
@@ -613,12 +648,19 @@ int main(int argc, char** argv) {
                         Req done_pf = std::move(pr);
                         prefilling.pop_front();
                         done_pf.pos = n;
-                        done_pf.cur_tok = first_tok;
-                        {
-                            Qwen4IQEngine::SamplingParams sp_tb;
-                            sp_tb.thinking_token_budget = done_pf.think_budget;
-                            sp_tb.apply_think_budget(done_pf.in_think, done_pf.think_tokens_generated, done_pf.cur_tok);
+                        if (done_pf.sp.needs_sampling(done_pf.in_think)) {
+                            if (h_batch_logits.size() < (size_t)VOCAB_SIZE) h_batch_logits.resize((size_t)VOCAB_SIZE);
+                            eng.compute_full_lm_logits(1, h_batch_logits.data());
+                            first_tok = eng.sample_from_full_logits(
+                                h_batch_logits.data(), VOCAB_SIZE,
+                                done_pf.gen_counts, done_pf.recent_set,
+                                done_pf.sp, done_pf.rng, -1, done_pf.in_think
+                            ).first;
                         }
+                        done_pf.cur_tok = first_tok;
+                        done_pf.sp.apply_think_budget(done_pf.in_think, done_pf.think_tokens_generated, done_pf.cur_tok);
+                        done_pf.gen_counts[done_pf.cur_tok]++;
+                        done_pf.recent_set.insert(done_pf.cur_tok);
                         done_pf.gen_cnt = 1;
                         done_pf.t_dec0 = std::chrono::high_resolution_clock::now();
                         printf("TOK %s %lld\n", done_pf.id.c_str(), (long long)done_pf.cur_tok);
@@ -676,7 +718,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(q_mtx);
                 pending_empty = pending.empty();
             }
-            const bool df_budget_safe = (active.size() == 1) && !(active[0].think_budget > 0 &&
+            const bool df_budget_safe = (active.size() == 1) && !active[0].sp.needs_sampling(active[0].in_think) && !(active[0].think_budget > 0 &&
                 (active[0].in_think
                     ? (active[0].think_tokens_generated + eng.df_verify_T > active[0].think_budget)
                     : (active[0].think_budget < eng.df_verify_T)));
@@ -729,7 +771,31 @@ int main(int argc, char** argv) {
                 pos[b]   = active[b].pos;
                 toks[b]  = active[b].cur_tok;
             }
-            eng.forward_batch_decode(B, slots, toks, pos, out_toks);
+            bool any_sample = false;
+            for (int b = 0; b < B; ++b) {
+                if (active[b].sp.needs_sampling(active[b].in_think)) { any_sample = true; break; }
+            }
+            if (any_sample) {
+                if (h_batch_logits.size() < (size_t)B * (size_t)VOCAB_SIZE) {
+                    h_batch_logits.resize((size_t)B * (size_t)VOCAB_SIZE);
+                }
+                eng.forward_batch_decode_logits(B, slots, toks, pos, h_batch_logits.data());
+                for (int b = 0; b < B; ++b) {
+                    auto& r = active[b];
+                    out_toks[b] = eng.sample_from_full_logits(
+                        h_batch_logits.data() + (size_t)b * (size_t)VOCAB_SIZE,
+                        VOCAB_SIZE,
+                        r.gen_counts,
+                        r.recent_set,
+                        r.sp,
+                        r.rng,
+                        -1,
+                        r.in_think
+                    ).first;
+                }
+            } else {
+                eng.forward_batch_decode(B, slots, toks, pos, out_toks);
+            }
 
             std::vector<Req> still_active;
             still_active.reserve(B);
@@ -738,11 +804,9 @@ int main(int argc, char** argv) {
                 auto& r = active[b];
                 r.pos++;
                 r.cur_tok = out_toks[b];
-                {
-                    Qwen4IQEngine::SamplingParams sp_tb;
-                    sp_tb.thinking_token_budget = r.think_budget;
-                    sp_tb.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
-                }
+                r.sp.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
+                r.gen_counts[r.cur_tok]++;
+                r.recent_set.insert(r.cur_tok);
                 r.gen_cnt++;
                 printf("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
                 bool hit_stop = false;

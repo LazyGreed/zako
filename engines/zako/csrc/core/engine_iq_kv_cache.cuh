@@ -478,6 +478,29 @@ inline void Qwen4IQEngine::forward_batch_decode(int B, const int* h_slots, const
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+// Lockstep Continuous Batched Decode returning full-vocab FP32 logits [B, VOCAB_SIZE] for per-slot T>0 / penalty sampling.
+inline void Qwen4IQEngine::forward_batch_decode_logits(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, float* h_logits_out) {
+    int h_kv_base[16];
+    for (int b = 0; b < B; ++b) {
+        h_kv_base[b] = h_slots[b] * slot_max_seq;
+        if (d_kv_page_table != nullptr) {
+            if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1) ||
+                !prepare_slot_kv_write_page(h_slots[b], h_pos[b] / KV_PAGE_TOKENS)) {
+                fprintf(stderr, "[FATAL] Paged KV pool exhausted in forward_batch_decode_logits(slot=%d, pos=%d)\n",
+                        h_slots[b], h_pos[b]);
+                exit(1);
+            }
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/false, /*is_multi_slot=*/true);
+    compute_output_hc_hidden(d_normed, B, d_q8_2048);
+    compute_full_lm_logits(B, h_logits_out);
+}
+
 // Single-active-slot DFlash2 speculative decode step inside --serve-batch (paged-KV safe!)
 inline int Qwen4IQEngine::forward_slot_dflash_step(
     int slot, int pos, int64_t anchor, int max_acc,

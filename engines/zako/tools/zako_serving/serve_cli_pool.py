@@ -81,14 +81,16 @@ def build_pool_from_config(
                 or resolved_track == "gemma4"
                 or str(_fam_for_budget or "").startswith("gemma4")
             )
-            max_slots = compute_budget_max_slots(
+            _explicit_slots = int(cfg["max_slots"]) if cfg.get("max_slots") is not None else 0
+            _budget_slots = compute_budget_max_slots(
                 max_memory_gib,
                 model_id=_mid_for_budget,
                 family=_fam_for_budget,
                 max_ctx=max_seq or (DEFAULT_GEMMA4_MAX_CTX if _is_g4_budget else DEFAULT_QWEN4_MAX_CTX),
                 kv_mode=_normalize_gemma4_kv(kv) if _is_g4_budget else kv,
-                max_slots_cap=4 if _is_g4_budget else 8,
+                max_slots_cap=4 if _is_g4_budget else 16,
             )
+            max_slots = min(_explicit_slots, _budget_slots) if _explicit_slots > 0 else _budget_slots
 
         if engine_cmd_arg:
             cmd = shlex.split(engine_cmd_arg) if isinstance(engine_cmd_arg, str) else list(engine_cmd_arg)
