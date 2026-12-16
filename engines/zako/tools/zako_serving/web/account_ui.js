@@ -281,8 +281,10 @@
     const q = data.quotas || {};
     const live = data.live || {};
     const role = String(u.role || "user").toLowerCase();
+    const isAdmin = role === "admin" || role === "super_admin";
     $("role-pill").textContent = u.role || "user";
-    $("admin-link").hidden = role !== "admin" && role !== "super_admin";
+    if ($("admin-link")) $("admin-link").hidden = !isAdmin;
+    if ($("user-menu-admin")) $("user-menu-admin").hidden = !isAdmin;
     const welcomeEl = $("portal-welcome");
     welcomeEl.textContent = u.username || "Account";
     welcomeEl.title = u.username || "Account";

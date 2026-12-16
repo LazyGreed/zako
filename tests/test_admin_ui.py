@@ -12,7 +12,7 @@ def test_host_telemetry_groups_only_matching_reports():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js required for browser JavaScript regression")
-    source = (WEB / "admin_ui.js").read_text()
+    source = (WEB / "admin" / "workers.js").read_text()
     helpers = source[source.index("  function hostReportsMatch("):
                      source.index("  function renderSystemResources(")]
     checks = """

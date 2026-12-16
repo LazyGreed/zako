@@ -22,7 +22,7 @@ def test_serving_dependency_direction():
         "service": {"conversation", "native", "telemetry"},
         "operator_api": {"access_control", "model_configs", "model_discovery", "web_access"},
         "http_adapter": {"web_access", "model_discovery", "operator_api", "access_control", "conversation", "http_transport", "service", "telemetry"},
-        "gateway": {"web_access", "model_discovery", "operator_api", "access_control", "configuration", "http_transport", "telemetry"},
+        "gateway": {"web_access", "model_discovery", "operator_api", "access_control", "configuration", "http_transport", "telemetry", "gateway_cluster", "gateway_proxy", "gateway_routes", "routing_policy", "protocol_translation", "key_policies"},
     }
     for name, dependencies in allowed.items():
         tree = ast.parse((package / f"{name}.py").read_text())

@@ -1,0 +1,935 @@
+#pragma once
+// BlackwellLAMQEngine member module: GPU/CPU sampling, grammar/vocab, prefix cache snapshot/restore, prefill, and decode_step.
+
+    struct SamplingParams {
+        float temperature = 0.0f;
+        float think_temperature = -1.0f; // < 0 disables phase-split
+        float top_p = 0.95f;
+        int top_k = 20;
+        float min_p = 0.0f;
+        float presence_penalty = 0.0f;
+        float frequency_penalty = 0.0f;
+        float repetition_penalty = 1.0f;
+        uint64_t seed = 42;
+        bool stop_on_eos = false;
+        int start_in_think = -1;         // -1 auto-detect from prompt, 0 false, 1 true
+        int64_t think_start_id = 248068; // Qwen4 <think>
+        int64_t think_end_id = 248069;   // Qwen4 </think>
+
+        float effective_temperature(bool in_think) const {
+            return (in_think && think_temperature >= 0.0f) ? think_temperature : temperature;
+        }
+        bool detect_in_think_from_prompt(const std::vector<int64_t>& prompt_ids) const {
+            if (start_in_think >= 0) return start_in_think != 0;
+            bool in_think = false;
+            for (int64_t id : prompt_ids) {
+                if (id == think_start_id) in_think = true;
+                else if (id == think_end_id) in_think = false;
+            }
+            return in_think;
+        }
+        void update_think_state(bool& in_think, int64_t tok) const {
+            if (tok == think_start_id) in_think = true;
+            else if (tok == think_end_id) in_think = false;
+        }
+        bool has_penalties() const {
+            return (presence_penalty != 0.0f) || (frequency_penalty != 0.0f) ||
+                   (std::fabs(repetition_penalty - 1.0f) > 1e-6f);
+        }
+        bool is_greedy_unpenalized() const {
+            const float max_t = (think_temperature >= 0.0f)
+                ? std::max(temperature, think_temperature)
+                : temperature;
+            return (max_t <= 1e-6f) && !has_penalties();
+        }
+    };
+
+    struct CandProb { int id; double p; };
+
+    static void build_target_dist(
+        float* logits,
+        const SamplingParams& sp,
+        const std::unordered_map<int, int>& token_counts,
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
+    ) {
+        out_dist.clear();
+        if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
+            for (const auto& kv : token_counts) {
+                int tid = kv.first;
+                int cnt = kv.second;
+                if (cnt <= 0 || tid < 0 || tid >= VOCAB) continue;
+                float v = logits[tid];
+                if (std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
+                    v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                }
+                v -= sp.presence_penalty;
+                v -= sp.frequency_penalty * (float)cnt;
+                logits[tid] = v;
+            }
+        }
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 1e-6f) {
+            int best_i = 0;
+            float best_v = logits[0];
+            for (int i = 1; i < VOCAB; ++i) {
+                if (logits[i] > best_v) { best_v = logits[i]; best_i = i; }
+            }
+            out_dist.push_back({best_i, 1.0});
+            return;
+        }
+        int k = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : 256;
+        struct Cand { float v; int id; };
+        float max_logit = -1e30f;
+        for (int i = 0; i < VOCAB; ++i) {
+            if (logits[i] > max_logit) max_logit = logits[i];
+        }
+        float cut = max_logit - 20.0f * eff_temp;
+        std::vector<Cand> cands;
+        cands.reserve(512);
+        for (int i = 0; i < VOCAB; ++i) {
+            float v = logits[i];
+            if (v >= cut) cands.push_back({v, i});
+        }
+        auto cand_better = [](const Cand& a, const Cand& b) {
+            return (a.v > b.v) || (a.v == b.v && a.id < b.id);
+        };
+        if ((int)cands.size() > k) {
+            std::nth_element(cands.begin(), cands.begin() + k, cands.end(), cand_better);
+            cands.resize(k);
+        } else if (cands.empty()) {
+            cands.push_back({max_logit, 0});
+        }
+        std::sort(cands.begin(), cands.end(), cand_better);
+
+        float inv_t = 1.0f / eff_temp;
+        float max_v = cands[0].v;
+        std::vector<double> probs(cands.size());
+        double sum_p = 0.0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            probs[i] = std::exp((double)(cands[i].v - max_v) * inv_t);
+            sum_p += probs[i];
+        }
+        for (double& x : probs) x /= sum_p;
+
+        size_t keep = cands.size();
+        if (sp.min_p > 0.0f) {
+            double thresh = (double)sp.min_p * probs[0];
+            keep = 1;
+            while (keep < cands.size() && probs[keep] >= thresh) ++keep;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            size_t np = 0;
+            for (; np < keep; ++np) {
+                cum += probs[np];
+                if (cum >= (double)sp.top_p) { ++np; break; }
+            }
+            keep = std::max<size_t>(1, np);
+        }
+        double total = 0.0;
+        for (size_t i = 0; i < keep; ++i) total += probs[i];
+        out_dist.reserve(keep);
+        for (size_t i = 0; i < keep; ++i) {
+            out_dist.push_back({cands[i].id, probs[i] / total});
+        }
+    }
+
+
+    static void build_target_dist_from_cands(
+        const float* vals,
+        const int* ids,
+        int cnt,
+        const SamplingParams& sp,
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
+    ) {
+        out_dist.clear();
+        struct Cand { float v; int id; };
+        std::vector<Cand> cands;
+        cands.reserve((size_t)std::max(1, cnt));
+        for (int i = 0; i < cnt; ++i) cands.push_back({vals[i], ids[i]});
+        int k = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : 256;
+        if ((int)cands.size() > k) {
+            std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
+                             [](const Cand& a, const Cand& b){ return a.v > b.v; });
+            cands.resize(k);
+        } else if (cands.empty()) {
+            cands.push_back({0.0f, 0});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b){ return a.v > b.v; });
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 1e-6f) {
+            out_dist.push_back({cands[0].id, 1.0});
+            return;
+        }
+        float inv_t = 1.0f / eff_temp;
+        float max_v = cands[0].v;
+        std::vector<double> probs(cands.size());
+        double sum_p = 0.0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            probs[i] = std::exp((double)(cands[i].v - max_v) * inv_t);
+            sum_p += probs[i];
+        }
+        for (double& x : probs) x /= sum_p;
+        size_t keep = cands.size();
+        if (sp.min_p > 0.0f) {
+            double thresh = (double)sp.min_p * probs[0];
+            keep = 1;
+            while (keep < cands.size() && probs[keep] >= thresh) ++keep;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            size_t np = 0;
+            for (; np < keep; ++np) {
+                cum += probs[np];
+                if (cum >= (double)sp.top_p) { ++np; break; }
+            }
+            keep = std::max<size_t>(1, np);
+        }
+        double total = 0.0;
+        for (size_t i = 0; i < keep; ++i) total += probs[i];
+        out_dist.reserve(keep);
+        for (size_t i = 0; i < keep; ++i) {
+            out_dist.push_back({cands[i].id, probs[i] / total});
+        }
+    }
+
+    bool can_use_gpu_topk64(const SamplingParams& sp, float eff_temp) const {
+        return apx_gpu_topk
+            && eff_temp > 1e-6f
+            && sp.top_k > 0
+            && sp.top_k <= lamq::kLamqTopKMax
+            && sp.top_k < VOCAB
+            && !sp.has_penalties();
+    }
+
+    static void build_dist_from_sorted_topk(
+        const float* vals,
+        const int32_t* ids,
+        int K,
+        const SamplingParams& sp,
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
+    ) {
+        out_dist.clear();
+        if (K <= 0) return;
+        const float eff_temp = sp.effective_temperature(in_think);
+        if (eff_temp <= 1e-6f) {
+            out_dist.push_back({ids[0], 1.0});
+            return;
+        }
+        const float max_v = vals[0];
+        const float cut = max_v - 20.0f * eff_temp;
+        int n_keep = 0;
+        while (n_keep < K && vals[n_keep] >= cut) ++n_keep;
+        if (n_keep == 0) n_keep = 1;
+
+        const float inv_t = 1.0f / eff_temp;
+        std::vector<double> probs((size_t)n_keep);
+        double sum_p = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            probs[i] = std::exp((double)(vals[i] - max_v) * inv_t);
+            sum_p += probs[i];
+        }
+        for (double& x : probs) x /= sum_p;
+
+        size_t keep = (size_t)n_keep;
+        if (sp.min_p > 0.0f) {
+            double thresh = (double)sp.min_p * probs[0];
+            keep = 1;
+            while (keep < (size_t)n_keep && probs[keep] >= thresh) ++keep;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            size_t np = 0;
+            for (; np < keep; ++np) {
+                cum += probs[np];
+                if (cum >= (double)sp.top_p) { ++np; break; }
+            }
+            keep = std::max<size_t>(1, np);
+        }
+        double total = 0.0;
+        for (size_t i = 0; i < keep; ++i) total += probs[i];
+        out_dist.reserve(keep);
+        for (size_t i = 0; i < keep; ++i) {
+            out_dist.push_back({ids[i], probs[i] / total});
+        }
+    }
+
+    void run_gpu_topk64_batch(int B, int K) {
+        dim3 g1(lamq::kLamqTopKBlocks, B);
+        lamq::lamq_topk64_stage1_kernel<<<g1, 256, 0, stream>>>(
+            d_logits, d_topk64_stage1_v, d_topk64_stage1_i, VOCAB, K);
+        lamq::lamq_topk64_stage2_kernel<<<B, 256, 0, stream>>>(
+            d_topk64_stage1_v, d_topk64_stage1_i, d_scand_v, d_scand_i, K);
+        const size_t total = (size_t)B * K;
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, total * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, total * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    }
+
+    void launch_filter_logits_gpu(int n_rows, float temperature) {
+        qwen4_filter_logits_kernel<<<n_rows, 256, 0, stream>>>(
+            d_logits, VOCAB, 20.0f * temperature, d_scand_v, d_scand_i, d_scand_cnt);
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_cnt_pin, d_scand_cnt, (size_t)n_rows * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, (size_t)n_rows * SAMPLE_CAND_CAP * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, (size_t)n_rows * SAMPLE_CAND_CAP * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    }
+
+    void build_dist_from_gpu_row(
+        int row,
+        const SamplingParams& sp,
+        const std::unordered_map<int, int>& token_counts,
+        std::vector<CandProb>& out_dist,
+        bool in_think = false
+    ) {
+        int cnt = h_scand_cnt_pin[row];
+        if (cnt > 0 && cnt <= SAMPLE_CAND_CAP) {
+            build_target_dist_from_cands(
+                h_scand_v_pin + (size_t)row * SAMPLE_CAND_CAP,
+                h_scand_i_pin + (size_t)row * SAMPLE_CAND_CAP,
+                cnt, sp, out_dist, in_think);
+            return;
+        }
+        // Exact overflow fallback: copy only this single row D2H
+        CUDA_CHECK(cudaMemcpy(h_logits_pin, d_logits + (size_t)row * VOCAB, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
+        build_target_dist(h_logits_pin, sp, token_counts, out_dist, in_think);
+    }
+
+    static int sample_from_dist(const std::vector<CandProb>& dist, std::mt19937_64& rng) {
+        double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+        double acc = 0.0;
+        for (const auto& c : dist) {
+            acc += c.p;
+            if (r <= acc) return c.id;
+        }
+        return dist.back().id;
+    }
+
+    static double lookup_prob(const std::vector<CandProb>& dist, int tok_id) {
+        for (const auto& c : dist) {
+            if (c.id == tok_id) return c.p;
+        }
+        return 0.0;
+    }
+
+    static bool load_qwen_bytelevel_vocab(
+        const std::string& vocab_path,
+        int vocab_size,
+        std::vector<std::string>& out_pieces
+    ) {
+        std::ifstream f(vocab_path, std::ios::binary);
+        if (!f) return false;
+        std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (buf.empty()) return false;
+
+        // Build inverse GPT-2/Qwen ByteLevel BPE unicode -> raw byte lookup table
+        int16_t cp_to_byte[512];
+        for (int i = 0; i < 512; ++i) cp_to_byte[i] = -1;
+        bool direct[256] = {};
+        for (int b = 33; b <= 126; ++b) direct[b] = true;
+        for (int b = 161; b <= 172; ++b) direct[b] = true;
+        for (int b = 174; b <= 255; ++b) direct[b] = true;
+        int next_cp = 256;
+        for (int b = 0; b < 256; ++b) {
+            if (direct[b]) cp_to_byte[b] = (int16_t)b;
+            else cp_to_byte[next_cp++] = (int16_t)b;
+        }
+
+        auto append_utf8 = [](std::string& dst, uint32_t cp) {
+            if (cp < 0x80u) {
+                dst.push_back((char)cp);
+            } else if (cp < 0x800u) {
+                dst.push_back((char)(0xC0u | (cp >> 6)));
+                dst.push_back((char)(0x80u | (cp & 0x3Fu)));
+            } else if (cp < 0x10000u) {
+                dst.push_back((char)(0xE0u | (cp >> 12)));
+                dst.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                dst.push_back((char)(0x80u | (cp & 0x3Fu)));
+            } else {
+                dst.push_back((char)(0xF0u | (cp >> 18)));
+                dst.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+                dst.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                dst.push_back((char)(0x80u | (cp & 0x3Fu)));
+            }
+        };
+
+        auto parse_hex4 = [](const char* p, uint32_t& out) -> bool {
+            uint32_t v = 0;
+            for (int i = 0; i < 4; ++i) {
+                unsigned char c = (unsigned char)p[i];
+                uint32_t d = 0;
+                if (c >= '0' && c <= '9') d = c - '0';
+                else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+                else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+                else return false;
+                v = (v << 4) | d;
+            }
+            out = v;
+            return true;
+        };
+
+        auto decode_bytelevel = [&](const std::string& utf8_tok) -> std::string {
+            std::string raw;
+            raw.reserve(utf8_tok.size());
+            size_t i = 0, n = utf8_tok.size();
+            while (i < n) {
+                unsigned char c0 = (unsigned char)utf8_tok[i];
+                uint32_t cp = 0;
+                size_t adv = 1;
+                if (c0 < 0x80u) {
+                    cp = c0;
+                    adv = 1;
+                } else if ((c0 & 0xE0u) == 0xC0u && i + 1 < n) {
+                    cp = ((uint32_t)(c0 & 0x1Fu) << 6) | ((uint32_t)((unsigned char)utf8_tok[i + 1] & 0x3Fu));
+                    adv = 2;
+                } else if ((c0 & 0xF0u) == 0xE0u && i + 2 < n) {
+                    cp = ((uint32_t)(c0 & 0x0Fu) << 12) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 1] & 0x3Fu) << 6) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 2] & 0x3Fu));
+                    adv = 3;
+                } else if ((c0 & 0xF8u) == 0xF0u && i + 3 < n) {
+                    cp = ((uint32_t)(c0 & 0x07u) << 18) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 1] & 0x3Fu) << 12) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 2] & 0x3Fu) << 6) |
+                         ((uint32_t)((unsigned char)utf8_tok[i + 3] & 0x3Fu));
+                    adv = 4;
+                } else {
+                    raw.push_back((char)c0);
+                    ++i;
+                    continue;
+                }
+                if (cp < 512u && cp_to_byte[cp] >= 0) {
+                    raw.push_back((char)cp_to_byte[cp]);
+                } else {
+                    raw.append(utf8_tok, i, adv);
+                }
+                i += adv;
+            }
+            return raw;
+        };
+
+        out_pieces.assign((size_t)vocab_size, std::string());
+        const char* s = buf.data();
+        const size_t n = buf.size();
+        size_t p = 0;
+        auto skip_ws = [&]() {
+            while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
+        };
+        skip_ws();
+        if (p >= n || s[p] != '{') return false;
+        ++p;
+
+        int loaded = 0;
+        while (p < n) {
+            skip_ws();
+            if (p >= n || s[p] == '}') break;
+            if (s[p] == ',') { ++p; continue; }
+            if (s[p] != '"') return false;
+            ++p;
+            std::string key_utf8;
+            while (p < n && s[p] != '"') {
+                if (s[p] == '\\') {
+                    ++p;
+                    if (p >= n) return false;
+                    char esc = s[p++];
+                    switch (esc) {
+                        case '"':  key_utf8.push_back('"'); break;
+                        case '\\': key_utf8.push_back('\\'); break;
+                        case '/':  key_utf8.push_back('/'); break;
+                        case 'b':  key_utf8.push_back('\b'); break;
+                        case 'f':  key_utf8.push_back('\f'); break;
+                        case 'n':  key_utf8.push_back('\n'); break;
+                        case 'r':  key_utf8.push_back('\r'); break;
+                        case 't':  key_utf8.push_back('\t'); break;
+                        case 'u': {
+                            if (p + 4 > n) return false;
+                            uint32_t u1 = 0;
+                            if (!parse_hex4(s + p, u1)) return false;
+                            p += 4;
+                            if (u1 >= 0xD800u && u1 <= 0xDBFFu && p + 6 <= n && s[p] == '\\' && s[p + 1] == 'u') {
+                                uint32_t u2 = 0;
+                                if (parse_hex4(s + p + 2, u2) && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                                    p += 6;
+                                    uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                                    append_utf8(key_utf8, cp);
+                                    break;
+                                }
+                            }
+                            append_utf8(key_utf8, u1);
+                            break;
+                        }
+                        default:
+                            key_utf8.push_back(esc);
+                            break;
+                    }
+                } else {
+                    key_utf8.push_back(s[p++]);
+                }
+            }
+            if (p >= n || s[p] != '"') return false;
+            ++p;
+            skip_ws();
+            if (p >= n || s[p] != ':') return false;
+            ++p;
+            skip_ws();
+            if (p >= n) return false;
+            char* endp = nullptr;
+            long long id = std::strtoll(s + p, &endp, 10);
+            if (endp == s + p) return false;
+            p = (size_t)(endp - s);
+            if (id >= 0 && id < vocab_size) {
+                out_pieces[(size_t)id] = decode_bytelevel(key_utf8);
+                ++loaded;
+            }
+        }
+        return loaded > 0;
+    }
+
+    bool ensure_grammar_ready() {
+        if (!grammar_vocab_loaded) {
+            std::vector<std::string> pieces;
+            const std::string vocab_path = loaded_model_dir + "/vocab.json";
+            if (!load_qwen_bytelevel_vocab(vocab_path, VOCAB, pieces)) {
+                fprintf(stderr, "[GRAMMAR] Failed to load tokenizer vocab from %s\n", vocab_path.c_str());
+                return false;
+            }
+            grammar_mask.init(pieces, {248046, 248044, 151645, 151643});
+            grammar_vocab_loaded = true;
+        }
+        if (grammar_mask_buf.vocab_size() != VOCAB) {
+            CUDA_CHECK(grammar_mask_buf.allocate(VOCAB, 1));
+        }
+        return true;
+    }
+
+    int sample_next_token(const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool in_think = false, zako_grammar::JsonGrammarMask* grammar = nullptr) {
+        const float eff_temp = sp.effective_temperature(in_think);
+        const bool use_grammar = (grammar != nullptr && grammar->mode() != zako_grammar::GrammarMode::NONE);
+        if (use_grammar) {
+            if (grammar_mask_buf.vocab_size() != VOCAB) {
+                CUDA_CHECK(grammar_mask_buf.allocate(VOCAB, 1));
+            }
+            const int n_allowed = grammar->build_bitmask(grammar_mask_buf.host_ptr(0));
+            if (n_allowed <= 0) {
+                CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return *h_out_tok_pin;
+            }
+            CUDA_CHECK(grammar_mask_buf.upload_async(0, stream));
+            int K = zako_grammar::kConstrainedTopKMax;
+            if (eff_temp <= 1e-6f && !sp.has_penalties()) {
+                K = 1;
+            } else if (!sp.has_penalties() && sp.top_k > 0 && sp.top_k <= zako_grammar::kConstrainedTopKMax) {
+                K = sp.top_k;
+            }
+            CUDA_CHECK(zako_grammar::launch_topk64_constrained(
+                d_logits,
+                grammar_mask_buf.device_ptr(0),
+                d_topk64_stage1_v,
+                d_topk64_stage1_i,
+                d_scand_v,
+                d_scand_i,
+                VOCAB,
+                K,
+                1,
+                stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_v_pin, d_scand_v, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_scand_i_pin, d_scand_i, (size_t)K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            float vals[zako_grammar::kConstrainedTopKMax];
+            int32_t ids[zako_grammar::kConstrainedTopKMax];
+            int valid_k = 0;
+            for (int i = 0; i < K; ++i) {
+                int32_t tid = h_scand_i_pin[i];
+                float v = h_scand_v_pin[i];
+                if (tid < 0 || tid >= VOCAB || !std::isfinite(v)) continue;
+                vals[valid_k] = v;
+                ids[valid_k] = tid;
+                ++valid_k;
+            }
+            if (valid_k == 0) {
+                CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return *h_out_tok_pin;
+            }
+            if (sp.has_penalties()) {
+                struct Cand { float v; int32_t id; };
+                Cand cands[zako_grammar::kConstrainedTopKMax];
+                for (int i = 0; i < valid_k; ++i) {
+                    float v = vals[i];
+                    auto it = token_counts.find((int)ids[i]);
+                    if (it != token_counts.end() && it->second > 0) {
+                        if (std::fabs(sp.repetition_penalty - 1.0f) > 1e-6f) {
+                            v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                        }
+                        v -= sp.presence_penalty;
+                        v -= sp.frequency_penalty * (float)it->second;
+                    }
+                    cands[i] = {v, ids[i]};
+                }
+                std::sort(cands, cands + valid_k, [](const Cand& a, const Cand& b) {
+                    return (a.v > b.v) || (a.v == b.v && a.id < b.id);
+                });
+                if (sp.top_k > 0 && sp.top_k < valid_k) valid_k = sp.top_k;
+                for (int i = 0; i < valid_k; ++i) {
+                    vals[i] = cands[i].v;
+                    ids[i] = cands[i].id;
+                }
+            }
+            if (eff_temp <= 1e-6f) {
+                return ids[0];
+            }
+            std::vector<CandProb> dist;
+            build_dist_from_sorted_topk(vals, ids, valid_k, sp, dist, in_think);
+            return sample_from_dist(dist, rng);
+        }
+        if (eff_temp <= 1e-6f && !sp.has_penalties()) {
+            CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            return *h_out_tok_pin;
+        }
+        std::vector<CandProb> dist;
+        if (can_use_gpu_topk64(sp, eff_temp)) {
+            run_gpu_topk64_batch(1, sp.top_k);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            build_dist_from_sorted_topk(h_scand_v_pin, h_scand_i_pin, sp.top_k, sp, dist, in_think);
+        } else if (apx_gpu_topk && !sp.has_penalties() && eff_temp > 1e-6f) {
+            launch_filter_logits_gpu(1, eff_temp);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            build_dist_from_gpu_row(0, sp, token_counts, dist, in_think);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(h_logits_pin, d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            build_target_dist(h_logits_pin, sp, token_counts, dist, in_think);
+        }
+        return sample_from_dist(dist, rng);
+    }
+
+    bool prefix_cache_fits(int plen) const {
+        if (plen < 64 || plen > cache.max_seq) return false;
+        // Strict <= 1024 MiB host RAM budget (GDN ~62 MiB + DFlash ~10 MiB + KV/QSA ~11.5 KiB/tok -> up to ~86K tokens)
+        size_t est_bytes = (size_t)72 * 1024 * 1024 + (size_t)plen * 11520;
+        return est_bytes <= (size_t)1024 * 1024 * 1024;
+    }
+
+    void save_prefix_snapshot(const int64_t* toks, int plen) {
+        if (!prefix_cache_enabled || !prefix_cache_fits(plen)) return;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        prefix_cache.valid = false;
+        prefix_cache.prefix_len = plen;
+        prefix_cache.tokens.assign(toks, toks + plen);
+        // Compute PLE n-gram context deterministically at snap_boundary (plen >= 64)
+        // to avoid racing with prefetch_thr which already advanced ple_cpu for the next chunk.
+        prefix_cache.ple_p1 = toks[plen - 2];
+        prefix_cache.ple_p2 = toks[plen - 1];
+
+        prefix_cache.ple_conv.resize(9 * CH);
+        CUDA_CHECK(cudaMemcpy(prefix_cache.ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
+        for (int g = 0; g < 40; ++g) {
+            if (!cache.gdn_conv[g]) continue;
+            prefix_cache.gdn_conv[g].resize(3 * CH);
+            prefix_cache.gdn_rec[g].resize((size_t)32 * 128 * 128);
+            CUDA_CHECK(cudaMemcpy(prefix_cache.gdn_conv[g].data(), cache.gdn_conv[g], 3 * CH * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(prefix_cache.gdn_rec[g].data(), cache.gdn_rec[g], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
+        }
+        int n_grp = (plen + 3) / 4;
+        int vram_len = std::min(plen, cache.kv_vram_cap);
+        int uva_len  = std::max(0, plen - cache.kv_vram_cap);
+        for (int f = 0; f < 10; ++f) {
+            prefix_cache.k_q8[f].resize((size_t)2 * plen * 256);
+            prefix_cache.v_q8[f].resize((size_t)2 * plen * 256);
+            prefix_cache.k_sc[f].resize((size_t)2 * plen * 8);
+            prefix_cache.v_sc[f].resize((size_t)2 * plen * 8);
+            prefix_cache.qsa_k_raw[f].resize(128 * 128);
+            prefix_cache.qsa_k_cmp[f].resize((size_t)n_grp * 128);
+            for (int h = 0; h < 2; ++h) {
+                if (vram_len > 0) {
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.k_q8[f].data() + (size_t)h * plen * 256,
+                        cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)vram_len * 256, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.v_q8[f].data() + (size_t)h * plen * 256,
+                        cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)vram_len * 256, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.k_sc[f].data() + (size_t)h * plen * 8,
+                        cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(prefix_cache.v_sc[f].data() + (size_t)h * plen * 8,
+                        cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                }
+                if (uva_len > 0) {
+                    std::memcpy(prefix_cache.k_q8[f].data() + ((size_t)h * plen + vram_len) * 256,
+                        cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256, (size_t)uva_len * 256);
+                    std::memcpy(prefix_cache.v_q8[f].data() + ((size_t)h * plen + vram_len) * 256,
+                        cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256, (size_t)uva_len * 256);
+                    std::memcpy(prefix_cache.k_sc[f].data() + ((size_t)h * plen + vram_len) * 8,
+                        cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8, (size_t)uva_len * 8 * sizeof(__half));
+                    std::memcpy(prefix_cache.v_sc[f].data() + ((size_t)h * plen + vram_len) * 8,
+                        cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8, (size_t)uva_len * 8 * sizeof(__half));
+                }
+            }
+            CUDA_CHECK(cudaMemcpy(prefix_cache.qsa_k_raw[f].data(), cache.qsa_k_raw[f], 128 * 128 * 2, cudaMemcpyDeviceToHost));
+            if (n_grp > 0) {
+                CUDA_CHECK(cudaMemcpy(prefix_cache.qsa_k_cmp[f].data(), cache.qsa_k_cmp[f], (size_t)n_grp * 128 * 2, cudaMemcpyDeviceToHost));
+            }
+        }
+        prefix_cache.has_df = dflash.enabled;
+        prefix_cache.df_ctx_len = dflash.enabled ? dflash.ctx_len : 0;
+        if (dflash.enabled) {
+            size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+                prefix_cache.df_k[l].resize(df_n);
+                prefix_cache.df_v[l].resize(df_n);
+                CUDA_CHECK(cudaMemcpy(prefix_cache.df_k[l].data(), dflash.d_k_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(prefix_cache.df_v[l].data(), dflash.d_v_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
+            }
+        }
+        prefix_cache.valid = true;
+    }
+
+    void restore_prefix_snapshot() {
+        int plen = prefix_cache.prefix_len;
+        int vram_len = std::min(plen, cache.kv_vram_cap);
+        int uva_len  = std::max(0, plen - cache.kv_vram_cap);
+        if (uva_len > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
+        ple_cpu.set_ctx(prefix_cache.ple_p1, prefix_cache.ple_p2);
+        CUDA_CHECK(cudaMemcpyAsync(cache.ple_conv, prefix_cache.ple_conv.data(), 9 * CH * 2, cudaMemcpyHostToDevice, stream));
+        for (int g = 0; g < 40; ++g) {
+            if (!cache.gdn_conv[g]) continue;
+            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_conv[g], prefix_cache.gdn_conv[g].data(), 3 * CH * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_rec[g], prefix_cache.gdn_rec[g].data(), (size_t)32 * 128 * 128 * 4, cudaMemcpyHostToDevice, stream));
+        }
+        int n_grp = (plen + 3) / 4;
+        for (int f = 0; f < 10; ++f) {
+            for (int h = 0; h < 2; ++h) {
+                if (vram_len > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
+                        prefix_cache.k_q8[f].data() + (size_t)h * plen * 256, (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
+                        prefix_cache.v_q8[f].data() + (size_t)h * plen * 256, (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                        prefix_cache.k_sc[f].data() + (size_t)h * plen * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
+                        prefix_cache.v_sc[f].data() + (size_t)h * plen * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                }
+                if (uva_len > 0) {
+                    std::memcpy(cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256,
+                        prefix_cache.k_q8[f].data() + ((size_t)h * plen + vram_len) * 256, (size_t)uva_len * 256);
+                    std::memcpy(cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256,
+                        prefix_cache.v_q8[f].data() + ((size_t)h * plen + vram_len) * 256, (size_t)uva_len * 256);
+                    std::memcpy(cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
+                        prefix_cache.k_sc[f].data() + ((size_t)h * plen + vram_len) * 8, (size_t)uva_len * 8 * sizeof(__half));
+                    std::memcpy(cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
+                        prefix_cache.v_sc[f].data() + ((size_t)h * plen + vram_len) * 8, (size_t)uva_len * 8 * sizeof(__half));
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_raw[f], prefix_cache.qsa_k_raw[f].data(), 128 * 128 * 2, cudaMemcpyHostToDevice, stream));
+            if (n_grp > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_cmp[f], prefix_cache.qsa_k_cmp[f].data(), (size_t)n_grp * 128 * 2, cudaMemcpyHostToDevice, stream));
+            }
+            if (n_grp < cache.max_groups) {
+                CUDA_CHECK(cudaMemsetAsync(cache.qsa_k_cmp[f] + (size_t)n_grp * 128, 0,
+                    (size_t)(cache.max_groups - n_grp) * 128 * 2, stream));
+            }
+        }
+        if (dflash.enabled && prefix_cache.has_df) {
+            size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_k_cache[l], prefix_cache.df_k[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_v_cache[l], prefix_cache.df_v[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
+            }
+            dflash.ctx_len = prefix_cache.df_ctx_len;
+        } else if (dflash.enabled) {
+            dflash.reset(stream);
+        }
+        cache.seen_tokens = plen;
+        prefix_cache_hits++;
+    }
+
+    int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, zako_grammar::JsonGrammarMask* grammar = nullptr) {
+        static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+        int max_prompt_len = std::max(1, cache.max_seq - CONTEXT_SAFETY_MARGIN);
+        if (prompt_ids.empty() || (int)prompt_ids.size() >= max_prompt_len) {
+            fprintf(stderr, "[ERROR] Context overflow: prompt_len=%zu >= max_seq-%d (%d)\n",
+                    prompt_ids.size(), CONTEXT_SAFETY_MARGIN, max_prompt_len);
+            return -1;
+        }
+        int total = (int)prompt_ids.size();
+        int start_off = 0;
+        bool cache_hit = false;
+        if (prefix_cache_enabled && prefix_cache.valid && total > prefix_cache.prefix_len &&
+            std::equal(prefix_cache.tokens.begin(), prefix_cache.tokens.end(), prompt_ids.begin())) {
+            restore_prefix_snapshot();
+            start_off = prefix_cache.prefix_len;
+            cache_hit = true;
+        } else {
+            cache.reset();
+            ple_cpu.reset_ctx();
+            dflash.reset(stream);
+        }
+        CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
+        exp_counts_pin_primed = false;
+
+        bool want_snapshot = prefix_cache_enabled && prefix_cache_fits(total - 1) && (!cache_hit || (total - 1 - prefix_cache.prefix_len) >= 2048);
+        int snap_boundary = want_snapshot
+            ? ((total - 1 >= MAX_CHUNK) ? (((total - 1) / MAX_CHUNK) * MAX_CHUNK) : (total - 1))
+            : total;
+        if (dump_dflash_fp) dump_dflash_seq_start();
+        int df_win_start = dump_dflash_fp ? 0 : std::max(0, total - DF_SLIDING_WIN);
+
+        // Wave 10: Double-buffered async CPU embed/PLE thread overlapping 100% with GPU run_body
+        // Wave 18: Streaming TC DFlash2 tap accumulation removes MAX_CHUNK=128 clamp for non-dump prefill!
+        std::vector<std::pair<int,int>> chunks;
+        for (int off = start_off; off < total; ) {
+            int step_cap = pf_chunk;
+            if (dflash.enabled && dump_dflash_fp) {
+                if (off >= df_win_start) step_cap = MAX_CHUNK;
+                else if (off + step_cap > df_win_start) step_cap = df_win_start - off;
+            }
+            if (want_snapshot && off < snap_boundary && off + step_cap > snap_boundary) {
+                step_cap = snap_boundary - off;
+            }
+            int chunk = std::min(step_cap, total - off);
+            chunks.push_back({off, chunk});
+            off += chunk;
+        }
+        cudaEvent_t h2d_ev[2] = {nullptr, nullptr};
+        if (chunks.size() > 1) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&h2d_ev[0], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&h2d_ev[1], cudaEventDisableTiming));
+        }
+        uint16_t* x_buf[2] = {h_x_emb_pin, h_x_emb_alt};
+        uint16_t* p_buf[2] = {h_ple_emb_pin, h_ple_emb_alt};
+
+        auto t_pf_all0 = std::chrono::steady_clock::now();
+        double pf_cpu_s = 0.0;
+        bool slot_in_use[2] = {false, false};
+        std::thread prefetch_thr;
+
+        if (!chunks.empty()) {
+            auto tc0 = std::chrono::steady_clock::now();
+            ple_cpu.lookup_bf16_overlapped(prompt_ids.data() + chunks[0].first, chunks[0].second, p_buf[0], [&]() {
+                embed_cpu.lookup_bf16(prompt_ids.data() + chunks[0].first, chunks[0].second, x_buf[0]);
+            });
+            pf_cpu_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        }
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            int off = chunks[ci].first;
+            int chunk = chunks[ci].second;
+            int slot = (int)(ci & 1);
+            bool is_last = (ci + 1 == chunks.size());
+            if (prefetch_thr.joinable()) {
+                auto tw0 = std::chrono::steady_clock::now();
+                prefetch_thr.join();
+                pf_cpu_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, x_buf[slot], (size_t)chunk * H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, p_buf[slot], (size_t)chunk * H * 2, cudaMemcpyHostToDevice, stream));
+            if (h2d_ev[slot]) {
+                CUDA_CHECK(cudaEventRecord(h2d_ev[slot], stream));
+                slot_in_use[slot] = true;
+            }
+            if (debug_norms && off == 0) {
+                double xn = 0, pn = 0;
+                for (int i = 0; i < H; ++i) {
+                    double xv = bf16_to_f32_cpu(x_buf[slot][i]); xn += xv * xv;
+                    double pv = bf16_to_f32_cpu(p_buf[slot][i]); pn += pv * pv;
+                }
+                fprintf(stderr, "DBG x_emb[0,:4]: [%.5f, %.5f, %.5f, %.5f] norm=%.5f\n",
+                        bf16_to_f32_cpu(x_buf[slot][0]), bf16_to_f32_cpu(x_buf[slot][1]), bf16_to_f32_cpu(x_buf[slot][2]), bf16_to_f32_cpu(x_buf[slot][3]), std::sqrt(xn));
+                fprintf(stderr, "DBG ple_emb[0,:4]: [%.5f, %.5f, %.5f, %.5f] norm=%.5f\n",
+                        bf16_to_f32_cpu(p_buf[slot][0]), bf16_to_f32_cpu(p_buf[slot][1]), bf16_to_f32_cpu(p_buf[slot][2]), bf16_to_f32_cpu(p_buf[slot][3]), std::sqrt(pn));
+            }
+            if (ci + 1 < chunks.size()) {
+                int next_off = chunks[ci + 1].first;
+                int next_len = chunks[ci + 1].second;
+                int next_slot = (int)((ci + 1) & 1);
+                if (slot_in_use[next_slot]) {
+                    CUDA_CHECK(cudaEventSynchronize(h2d_ev[next_slot]));
+                }
+                prefetch_thr = std::thread([this, &prompt_ids, next_off, next_len, xb = x_buf[next_slot], pb = p_buf[next_slot]]() {
+                    ple_cpu.lookup_bf16_overlapped(prompt_ids.data() + next_off, next_len, pb, [&]() {
+                        embed_cpu.lookup_bf16(prompt_ids.data() + next_off, next_len, xb);
+                    });
+                });
+            }
+            static bool prof_pf = (std::getenv("ZAKO_PROF_PF") != nullptr);
+            bool use_df_tc = (dflash.enabled && !dump_dflash_fp && (off + chunk > df_win_start));
+            int df_tap_skip = use_df_tc ? std::max(0, df_win_start - off) : -1;
+            int df_tap_n    = use_df_tc ? (chunk - df_tap_skip) : 0;
+            run_body(chunk, cache.seen_tokens, nullptr, is_last, false, prof_pf && ci == 0, 0, df_tap_skip, df_tap_n);
+            if (use_df_tc) {
+                // Committed inside run_body() before lm_head (d_df_ctx_f32 aliases d_logits with 0 extra VRAM)
+            } else if (dflash.enabled && (off + chunk > df_win_start)) {
+                dflash.commit_ctx(chunk, nullptr, cache.seen_tokens, stream, 0);
+                if (dump_dflash_fp) dump_dflash_tokens(prompt_ids.data() + off, chunk, 1);
+            }
+            cache.seen_tokens += chunk;
+            if (want_snapshot && cache.seen_tokens == snap_boundary) {
+                save_prefix_snapshot(prompt_ids.data(), snap_boundary);
+            }
+        }
+        if (prefetch_thr.joinable()) prefetch_thr.join();
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf_all0).count();
+        if (h2d_ev[0]) { cudaEventDestroy(h2d_ev[0]); cudaEventDestroy(h2d_ev[1]); }
+        if (total >= 256) fprintf(stderr, "[PREFILL %d] cache_hit=%d start=%d cpu_emb_ple=%.3fs wall=%.3fs (wall_tps=%.1f)\n", total, (int)cache_hit, start_off, pf_cpu_s, pf_wall_s, (double)total / std::max(1e-6, pf_wall_s));
+        bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
+        return sample_next_token(sp, token_counts, rng, in_think, grammar);
+    }
+
+    void capture_decode_graph() {
+        if (graph_ready) return;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, 4, cudaMemcpyHostToDevice, stream));
+        run_body(1, 0, d_pos_t1, true);
+        CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamEndCapture(stream, &decode_graph));
+        CUDA_CHECK(cudaGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0));
+        graph_ready = true;
+    }
+
+    // Single-token decode step (100% CUDA-Graph accelerated — 1 single graph launch/tok!)
+    double acc_emb_s = 0.0, acc_ple_s = 0.0, acc_gpu_s = 0.0;
+    int acc_steps = 0;
+
+    int decode_step(int64_t tok_id, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, bool use_graph = true, bool in_think = false, zako_grammar::JsonGrammarMask* grammar = nullptr) {
+        if (cache.seen_tokens >= cache.max_seq) return -1;
+        auto t0 = std::chrono::steady_clock::now();
+        ple_cpu.lookup_bf16_overlapped(&tok_id, 1, h_ple_emb_pin, [&]() {
+            embed_cpu.lookup_bf16(&tok_id, 1, h_x_emb_pin);
+        });
+        auto t1 = std::chrono::steady_clock::now();
+        auto t2 = std::chrono::steady_clock::now();
+        *h_pos_pin = cache.seen_tokens;
+
+        int out_tok;
+        const bool use_grammar = (grammar != nullptr && grammar->mode() != zako_grammar::GrammarMode::NONE);
+        const bool raw_need_sample = !(sp.effective_temperature(in_think) <= 1e-6f && !sp.has_penalties());
+        const bool need_sample = raw_need_sample || use_grammar;
+        if (raw_need_sample && !spec_sample_graphs_ready) capture_spec_sample_graphs();
+        if (use_graph) {
+            if (!graph_ready) capture_decode_graph();
+            CUDA_CHECK(cudaGraphLaunch(decode_graph_exec, stream));
+            if (!need_sample) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                out_tok = *h_out_tok_pin;
+            } else {
+                out_tok = sample_next_token(sp, token_counts, rng, in_think, grammar);
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, H * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_t1, h_pos_pin, 4, cudaMemcpyHostToDevice, stream));
+            run_body(1, 0, d_pos_t1, true);
+            out_tok = sample_next_token(sp, token_counts, rng, in_think, grammar);
+        }
+        auto t3 = std::chrono::steady_clock::now();
+        acc_emb_s += std::chrono::duration<double>(t1 - t0).count();
+        acc_ple_s += std::chrono::duration<double>(t2 - t1).count();
+        acc_gpu_s += std::chrono::duration<double>(t3 - t2).count();
+        acc_steps++;
+        cache.seen_tokens += 1;
+        return out_tok;
+    }

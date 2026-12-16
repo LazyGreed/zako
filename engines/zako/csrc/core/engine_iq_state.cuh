@@ -1,0 +1,699 @@
+#pragma once
+// Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
+
+struct Qwen4IQEngine {
+    cudaStream_t stream = nullptr;
+    cublasHandle_t cublas_h = nullptr;
+    void* d_cublas_ws = nullptr;
+    int max_seq = 262144;
+    int max_groups = 65536;
+    bool kv_in_uva = false;
+    int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
+    int pf_chunk = 256;
+    int max_verify_T = 8;
+    int df_verify_T = 4;
+    int idx_batch = 64;
+    bool use_s8tc_packed = false;
+    bool disable_wy = false;
+    bool has_dflash = false;
+    bool has_cvec   = false;
+    float cvec_scale_mult = 1.0f;
+    int df_vocab_limit = VOCAB_SIZE;
+    int gpu_sm_count = 0;
+    int gpu_sm_major = 0;
+
+    // Weight storage slabs
+    uint8_t* d_dense_slab   = nullptr;
+    uint8_t* d_dense_s8tc   = nullptr; // Wave 4: 16x32 coalesced INT8-TC packed dense weights!
+    uint8_t* d_df_lm_q4     = nullptr; // Wave 4: on-GPU Q4_0 s8tc_packed DFlash2 LM-head (272.8 MiB)
+    uint8_t* d_exp_vram     = nullptr;
+    uint8_t* h_exp_uva      = nullptr; // zero-copy UVA pinned RAM (cold experts on 12GB 4070)
+    uint8_t* d_exp_uva_dev  = nullptr;
+    uint8_t* d_exp_stage    = nullptr; // VRAM staging slab (prefill H2D stage + Wave 65 idle-slab decode hot-expert cache!)
+    size_t   exp_stage_cap  = 0;
+    struct StageCacheSlot { int layer; int exp; size_t off; };
+    std::vector<StageCacheSlot> stage_cache_slots;
+    std::vector<int> stage_slot_of = std::vector<int>(NUM_LAYERS * NUM_EXPERTS, -1);
+    std::vector<std::pair<int, int>> stage_promo_q;
+    size_t   stage_rr = 0;
+    uint8_t* h_swap_bounce = nullptr;
+    size_t   swap_bounce_cap = 0;
+    std::vector<uint32_t> h_exp_short = std::vector<uint32_t>(NUM_LAYERS * NUM_EXPERTS, 0);
+    uint64_t rebalance_epoch = 0;
+    std::vector<std::pair<int, int>> expert_init_order;
+    bool     stage_cache_active = false;
+    bool     use_stage_decode_cache = true;
+    cudaStream_t exp_copy_stream = nullptr;
+    cudaEvent_t  ev_stage_done   = nullptr;
+    cudaEvent_t  ev_moe_done     = nullptr;
+    cudaEvent_t  ev_sh_done      = nullptr;
+    cudaEvent_t  ev_pf_h2d_done[2]{};
+    bool use_async_pf_stage      = true;
+    bool use_dynamic_residency   = true;
+    bool use_cpu_cold_moe        = true;
+    bool use_adaptive_spec       = true;
+    bool use_conf_spec           = true;
+    std::vector<uint32_t> h_exp_hist = std::vector<uint32_t>(NUM_LAYERS * NUM_EXPERTS, 0);
+    std::vector<float>    h_exp_ewma = std::vector<float>(NUM_LAYERS * NUM_EXPERTS, 0.0f);
+    bw_contract::AllocationLedger alloc_ledger;
+
+    template <typename T>
+    void vram_alloc(T** ptr, size_t bytes, const char* tag) {
+        char err[256] = {};
+        if (!alloc_ledger.check_before_alloc(bytes, true, tag, err, sizeof(err))) {
+            fprintf(stderr, "%s\n", err);
+            alloc_ledger.print_summary(stderr);
+            std::exit(1);
+        }
+        CUDA_CHECK(cudaMalloc(ptr, bytes));
+        alloc_ledger.record_alloc((void*)(*ptr), bytes, true, tag);
+    }
+
+    void vram_free(void* ptr) {
+        if (!ptr) return;
+        alloc_ledger.record_free(ptr, true);
+        CUDA_CHECK(cudaFree(ptr));
+    }
+
+    template <typename T>
+    void pinned_alloc(T** ptr, size_t bytes, unsigned int flags, const char* tag) {
+        char err[256] = {};
+        if (!alloc_ledger.check_before_alloc(bytes, false, tag, err, sizeof(err))) {
+            fprintf(stderr, "%s\n", err);
+            alloc_ledger.print_summary(stderr);
+            std::exit(1);
+        }
+        CUDA_CHECK(cudaHostAlloc(ptr, bytes, flags));
+        alloc_ledger.record_alloc((void*)(*ptr), bytes, false, tag);
+    }
+
+    void pinned_free(void* ptr) {
+        if (!ptr) return;
+        alloc_ledger.record_free(ptr, false);
+        CUDA_CHECK(cudaFreeHost(ptr));
+    }
+    bw_contract::HardwareProfile hw_profile = bw_contract::HardwareProfile::rtx3050_6gb();
+    int  cpu_cold_threads        = bw_contract::MemoryBudgetContract::MAX_CPU_THREADS_HARD;
+    int  gpu_cold_pct            = -1; // -1 = auto (35% when max_slots > 1, else 0%)
+    int*         h_cold_topk_ids = nullptr; // [16 * 8]
+    int*         d_cold_topk_ids = nullptr; // mapped device ptr
+    float*       h_cold_topk_w   = nullptr; // [16 * 8]
+    float*       d_cold_topk_w   = nullptr; // mapped device ptr
+    block_q8_1*  h_cold_x_q8     = nullptr; // [16 * 64]
+    block_q8_1*  d_cold_x_q8     = nullptr; // mapped device ptr
+    float*       h_cold_part8    = nullptr; // [16 * 8 * 2048]
+    float*       h_cold_packed   = nullptr; // [16 * 8 * 2048]
+    float*       d_cold_packed   = nullptr; // [16 * 8 * 2048]
+    int*         h_cold_dst_idx  = nullptr; // [16 * 8]
+    int*         d_cold_dst_idx  = nullptr; // [16 * 8]
+    float*       h_cold_x_f32    = nullptr; // [16 * 2048] for native LAMQ CPU cold
+    float*       d_cold_x_f32    = nullptr; // mapped device ptr
+
+    // Native LookAtMyQuant (LAMQ) rtr3/rtr4 + switchable router mode
+    static constexpr int LAMQ_CHUNK_B = 2048;
+    uint8_t* d_phase_arena = nullptr;
+    size_t   phase_arena_bytes = 0;
+    bool use_lamq = false;
+    std::string lamq_experts_path;
+    std::string lamq_meta_path;
+    std::string lamq_router_mode = "sweetspot";
+    std::vector<float> h_lamq_lut3, h_lamq_lut4, h_lamq_gu_s_in;
+    std::vector<uint8_t> h_lamq_ram_mask;
+    std::vector<lamq::LamqExpEntry> h_lamq_entries;
+    size_t lamq_max_blob_bytes = 0;
+    uint8_t* d_nvme_exp_data_dev = nullptr;
+    const uint8_t** h_lamq_ptrs_pinned = nullptr;
+    const uint8_t** d_lamq_miss_ptrs = nullptr;
+    const uint8_t** h_lamq_miss_ptrs_pinned = nullptr;
+    int h_lamq_miss_prev_eids[NUM_LAYERS][NUM_EXPERTS]{};
+    int h_lamq_miss_prev_cnt[NUM_LAYERS]{};
+    bool use_nvme_overlap = true;
+    float *d_lamq_lut3 = nullptr, *d_lamq_lut4 = nullptr, *d_lamq_gu_s_in = nullptr;
+    float *d_lamq_xr_gu = nullptr, *d_lamq_gu_y = nullptr, *d_lamq_xr_dn = nullptr, *d_lamq_dn_y = nullptr;
+    int   *d_lamq_grp_eids = nullptr, *d_lamq_grp_counts = nullptr, *d_lamq_grp_slots = nullptr, *d_lamq_num_groups = nullptr;
+    inline size_t exp_blob_bytes(int l, int e) const {
+        return use_lamq ? (size_t)h_lamq_entries[(size_t)l * NUM_EXPERTS + e].nbytes : layers[l].blob_bytes;
+    }
+
+    // Wave 62 + Wave 115 + Wave 118: Multi-user continuous batching slots + Shared Two-Tier Paged KV Pool
+    static constexpr int KV_PAGE_TOKENS = 256;
+    static constexpr int kMaxPhysPages = 32768;
+    int max_slots = 1;
+    int max_parked_slots = 0;
+    int total_slots = 1;
+    int slot_max_seq = 262144;
+    int cur_kv_base = 0;
+    bool use_paged_kv = true;
+    int kv_num_pages = 0;
+    int cur_paged_slot = -1;
+    int* h_kv_page_table_mapped = nullptr; // [total_slots * kv_num_pages] mapped pinned host ptr
+    int* d_kv_page_table = nullptr;        // device alias of h_kv_page_table_mapped
+    zako_kv::PagedKvPool kv_pool;
+    zako_kv::ParkedSlotScheduler slot_scheduler;
+    void**  h_k_page_ptrs[NUM_QSA_LAYERS]{};
+    void**  h_v_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  h_ks_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  h_vs_page_ptrs[NUM_QSA_LAYERS]{};
+    void**  d_k_page_ptrs[NUM_QSA_LAYERS]{};
+    void**  d_v_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  d_ks_page_ptrs[NUM_QSA_LAYERS]{};
+    half**  d_vs_page_ptrs[NUM_QSA_LAYERS]{};
+    std::vector<void*> kv_host_slabs_owned;
+    std::vector<int> slot_kv_reserved_pages;
+
+    ~Qwen4IQEngine() {
+        for (void* p : kv_host_slabs_owned) {
+            if (p) cudaFreeHost(p);
+        }
+        kv_host_slabs_owned.clear();
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            if (h_k_page_ptrs[q])  { cudaFreeHost(h_k_page_ptrs[q]);  h_k_page_ptrs[q] = nullptr; }
+            if (h_v_page_ptrs[q])  { cudaFreeHost(h_v_page_ptrs[q]);  h_v_page_ptrs[q] = nullptr; }
+            if (h_ks_page_ptrs[q]) { cudaFreeHost(h_ks_page_ptrs[q]); h_ks_page_ptrs[q] = nullptr; }
+            if (h_vs_page_ptrs[q]) { cudaFreeHost(h_vs_page_ptrs[q]); h_vs_page_ptrs[q] = nullptr; }
+        }
+        if (h_kv_page_table_mapped) {
+            cudaFreeHost(h_kv_page_table_mapped);
+            h_kv_page_table_mapped = nullptr;
+            d_kv_page_table = nullptr;
+        }
+    }
+    int64_t*       d_ple_prev_all = nullptr;
+    __nv_bfloat16* d_ple_conv_state_all = nullptr;
+    float*         d_gdn_state_all[30]{};
+    float*         d_gdn_conv_state_all[30]{};
+    int*           d_batch_slots   = nullptr; // [16]
+    int*           d_batch_pos     = nullptr; // [16]
+    int*           d_batch_kv_base = nullptr; // [16]
+    size_t dyn_residency_steps   = 0;
+    uint8_t* h_embed_uva    = nullptr; // zero-copy UVA pinned RAM for token_embd on <=16GB GPUs
+    const __nv_bfloat16* d_embed = nullptr;
+    // Wave 65B: On-demand embed_tokens (16 MiB hot-token cache, saves 0.95 GiB pinned RAM!)
+    bool     embed_on_demand = true;
+    int      embed_fd        = -1;
+    uint64_t embed_file_off  = 0;
+    size_t   embed_row_bytes = 0;
+    uint32_t embed_gtype     = 0;
+    static constexpr size_t EMB_CACHE_BITS  = 15; // Wave 85: 32,768 slots * 4,104 B = 128.0 MiB
+    static constexpr size_t EMB_CACHE_SLOTS = (1ULL << EMB_CACHE_BITS);
+    struct EmbCacheEntry { int64_t tok; __nv_bfloat16 vals[HIDDEN_SIZE]; };
+    std::vector<EmbCacheEntry> emb_cache;
+    __nv_bfloat16* h_embed_hyper_tmp = nullptr; // [512, 8192] pinned (8 MiB)
+    __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
+    __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
+    __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
+    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[128 * 32]; int32_t lm_top32_i[128 * 32]; };
+    float*   d_lm_top32_v = nullptr;
+    int*     d_lm_top32_i = nullptr;
+    PinnedStepIO* h_io = nullptr;
+    StepIn*  d_step_in  = nullptr;
+    StepOut* d_step_out = nullptr;
+    uint8_t* d_df_slab      = nullptr;
+    uint8_t* h_df_cb_uva    = nullptr; // zero-copy UVA for pred_cb + succ_cb (0 MiB VRAM!)
+    const __nv_bfloat16 *d_df_pred_cb = nullptr, *d_df_succ_cb = nullptr;
+
+    // Zero-copy UVA PLE IQ4_NL table (11.52 GB host pinned RAM)
+    uint8_t* h_ple_uva      = nullptr;
+    const block_iq4_nl* d_ple_tbl = nullptr;
+    // Wave 65: Hard <= 15 GiB Host RAM cap via on-demand pread() PLE + hot-row cache (IQ4_NL & Q5_1)
+    int      ram_cap_mb     = bw_contract::MemoryBudgetContract::MAX_RAM_CAP_MB_HARD;
+    bool     ple_on_demand  = true;
+    int      ple_fd         = -1;
+    bool     ple_direct_io  = false;
+    bool     embed_direct_io = false;
+    uint64_t ple_file_off   = 0;
+    uint64_t ple_file_bytes = 0;
+    bw_contract::PleCodec ple_codec = bw_contract::PleCodec::iq4_nl();
+    // Wave 66: Built-in per-layer critical-path profiler (BW_PROFILE_LAYERS=1)
+    int      profile_layers = 0;
+    FILE*    route_trace_fp = nullptr;
+    FILE*    df_trace_fp    = nullptr;
+    uint32_t route_trace_step = 0;
+    bool     profile_roofline = false;
+    uint64_t prof_steps = 0;
+    double prof_embed_ms = 0, prof_ple_ms = 0, prof_attn_ms = 0, prof_router_ms = 0;
+    double prof_gdn_ms = 0, prof_qsa_idx_ms = 0, prof_qsa_attn_ms = 0, prof_nvme_ms = 0;
+    uint64_t prof_nvme_misses = 0;
+    double prof_gpu_moe_ms = 0, prof_cold_d2h_ms = 0, prof_cold_avx_ms = 0, prof_cold_h2d_ms = 0;
+    double prof_combine_ms = 0, prof_lm_ms = 0, prof_total_ms = 0;
+    uint64_t prof_cold_exps_total = 0, prof_hot_exps_total = 0;
+    uint64_t prof_uniq_cold_total = 0, prof_cold_bytes_total = 0;
+    uint64_t step_uniq_cold = 0, step_cold_bytes = 0, step_cold_assign = 0, step_tot_assign = 0;
+
+    static ssize_t pread_exact(int fd, void* dst, size_t len, uint64_t foff, bool use_dio) {
+        if (!use_dio) return pread(fd, dst, len, (off_t)foff);
+        constexpr uint64_t ALIGN = 4096;
+        uint64_t a_off = foff & ~(ALIGN - 1);
+        size_t head = (size_t)(foff - a_off);
+        size_t a_len = (head + len + ALIGN - 1) & ~(ALIGN - 1);
+        struct alignas(4096) DioBuf { uint8_t b[16384]; };
+        static thread_local DioBuf dio_buf_s;
+        uint8_t* dio_buf = dio_buf_s.b;
+        if (a_len <= sizeof(dio_buf_s.b)) {
+            ssize_t got = pread(fd, dio_buf, a_len, (off_t)a_off);
+            if (got >= (ssize_t)(head + len)) {
+                memcpy(dst, dio_buf + head, len);
+                return (ssize_t)len;
+            }
+            return -1;
+        }
+        return pread(fd, dst, len, (off_t)foff);
+    }
+    int64_t  h_ple_mult[3]  = {};
+    int64_t  h_ple_offs[16] = {};
+    int64_t  h_ple_vsz[16]  = {};
+    // Wave 73: Tier-4 NVMe O_DIRECT cold-expert offloading + 256-slot (432 MiB) aligned cache
+    int      nvme_cold_pct  = -1; // -1 = dynamic RAM-budget auto-partitioning for <10 GiB host RAM
+    int      exp_direct_fd  = -1;
+    bool     exp_direct_io  = false;
+    static constexpr size_t NVME_EXP_SETS  = 64;
+    static constexpr size_t NVME_EXP_WAYS  = 8;
+    static constexpr size_t NVME_EXP_SLOTS = NVME_EXP_SETS * NVME_EXP_WAYS; // 512 slots (~864 MiB), 8-way Clock
+    std::array<uint8_t, NVME_EXP_SETS> nvme_set_rr{};
+    struct NvmeExpSlot { int32_t layer = -1; int32_t exp = -1; uint8_t ref = 0; };
+    std::vector<NvmeExpSlot> nvme_exp_slots;
+    uint8_t* nvme_exp_data  = nullptr;
+    size_t   nvme_slot_bytes = 0;
+    uint8_t* nvme_dio_tmp   = nullptr;
+    size_t   nvme_dio_cap   = 0;
+    uint64_t nvme_exp_misses = 0;
+    static constexpr size_t PLE_CACHE_BITS  = 21; // Wave 85: 2,097,152 slots * 104 B = 208.0 MiB (fits IQ4_NL & Q5_1)
+    static constexpr size_t PLE_CACHE_SLOTS = (1ULL << PLE_CACHE_BITS);
+    struct PleCacheEntry { int64_t row; uint8_t raw[bw_contract::PleCodec::MAX_ROW_BYTES]; };
+    std::vector<PleCacheEntry> ple_cache;
+    uint64_t ple_cache_misses = 0;
+    int64_t*       h_ple_tok_tmp   = nullptr;
+    int*           h_ple_slots_tmp = nullptr;
+    int64_t*       h_ple_prev_tmp  = nullptr;
+    __nv_bfloat16* h_ple_emb_tmp   = nullptr;
+    __nv_bfloat16* h_ple_emb_pf_alt = nullptr; // Wave 113: double-buffered prefill PLE (2 MiB)
+
+    // Global tensors
+    GMat w_lm_head, w_out_hc_down, w_out_hc_up;
+    const float* w_out_hc_norm = nullptr;
+    const int64_t *d_ple_mult = nullptr, *d_ple_offs = nullptr, *d_ple_vsz = nullptr;
+    GMat w_ple_key, w_ple_val;
+    const float *w_ple_nk = nullptr, *w_ple_nq = nullptr, *w_ple_nc = nullptr;
+    const __nv_bfloat16* w_ple_conv = nullptr;
+    LayerWeightsIQ layers[NUM_LAYERS];
+
+    // Control vector
+    float* d_cvec_dirs   = nullptr; // [40, 2048]
+    float  h_cvec_scales[NUM_LAYERS]{};
+
+    // DFlash2 weights
+    GMat df_fc;
+    const __nv_bfloat16 *df_hnorm = nullptr, *df_norm = nullptr, *df_sel_hproj = nullptr;
+    DFlashLayerIQ df_layers[DF_NUM_LAYERS];
+
+    // Persistent States
+    int64_t* d_ple_prev = nullptr;        // [2]
+    __nv_bfloat16* d_ple_conv_state = nullptr; // [9, 8192]
+    float* d_gdn_state[30]{};             // [32, 128, 128]
+    float* d_gdn_conv_state[30]{};        // [3, 8192]
+    __nv_bfloat16* d_gdn_preconv[30]{};   // [max_verify_T, 8192] BF16 (bit-exact!)
+    float** d_gdn_conv_ptrs = nullptr;
+    __nv_bfloat16** d_gdn_preconv_ptrs = nullptr;
+    float* d_gdn_ba_save[30]{};           // [8, 64]
+    __nv_bfloat16* d_gdn_qkvz_save[30]{}; // [8, 12288] post-conv for exact rollback replay
+
+    // KV Cache (10 QSA layers)
+    void* d_k_cache[NUM_QSA_LAYERS]{};
+    void* d_v_cache[NUM_QSA_LAYERS]{};
+    half* d_k_scales[NUM_QSA_LAYERS]{};
+    half* d_v_scales[NUM_QSA_LAYERS]{};
+    int8_t* d_idx_k_grp[NUM_QSA_LAYERS]{};
+    float*  d_idx_k_sc[NUM_QSA_LAYERS]{};
+    __nv_bfloat16* d_idx_tail[NUM_QSA_LAYERS]{};      // [3, 128]
+    __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // [8, 128]
+
+    // DFlash2 KV Cache (circular window 2048)
+    __nv_bfloat16* d_df_k_cache[DF_NUM_LAYERS]{};
+    __nv_bfloat16* d_df_v_cache[DF_NUM_LAYERS]{};
+
+    // Scratch / Activations (sized for pf_chunk = 256!)
+    int64_t* d_tok_ids    = nullptr; // [pf_chunk]
+    int64_t* d_out_ids    = nullptr; // [8]
+    int*     d_pos        = nullptr; // [1]
+    int*     d_df_ctx_len = nullptr; // [1]
+    __nv_bfloat16 *d_hyper = nullptr, *d_normed = nullptr, *d_hc_down = nullptr, *d_hc_up = nullptr, *d_mixed = nullptr;
+    float *d_hc_down_inj_f32 = nullptr, *d_inj_w = nullptr;
+    block_q8_1 *d_q8_8192 = nullptr, *d_q8_256 = nullptr, *d_q8_2048 = nullptr, *d_q8_4096 = nullptr, *d_q8_512 = nullptr;
+
+    __nv_bfloat16 *d_ple_emb = nullptr, *d_ple_k = nullptr, *d_ple_kn = nullptr, *d_ple_qn = nullptr, *d_ple_v = nullptr;
+    __nv_bfloat16 *d_ple_gv = nullptr, *d_ple_gvn = nullptr;
+
+    __nv_bfloat16 *d_gdn_qkvz = nullptr, *d_gdn_core = nullptr, *d_block_out = nullptr;
+    float* d_gdn_ba_f32 = nullptr;
+
+    __nv_bfloat16 *d_q_raw = nullptr, *d_k_raw = nullptr, *d_v_raw = nullptr, *d_idx_qk = nullptr;
+    __nv_bfloat16 *d_q_rot = nullptr, *d_q_gate = nullptr, *d_attn_out = nullptr;
+    int8_t* d_idx_q_s8 = nullptr;
+    float*  d_idx_q_sc = nullptr;
+    float*  d_qsa_scores = nullptr; // [max_b_scores, max_groups]
+    int*    d_qsa_topk   = nullptr; // [pf_chunk, 512]
+    // Wave 5: Zero-Extra-VRAM Union-KV Staging for UVA INT4 KV (carved from Phase 2b arena tail)
+    bool     use_kv_stage      = true;
+    int      kv_stage_max_groups = 0;
+    int      kv_stage_max_qt   = 0;
+    uint8_t* d_kv_stage_k      = nullptr;
+    uint8_t* d_kv_stage_v      = nullptr;
+    half*    d_kv_stage_ks     = nullptr;
+    half*    d_kv_stage_vs     = nullptr;
+    int*     d_kv_stage_glist  = nullptr;
+    int*     d_kv_stage_topk   = nullptr;
+    int*     d_kv_stage_gmap   = nullptr; // 256 KiB persistent map (-1 initialized)
+    int*     d_kv_stage_num_u  = nullptr; // 4B persistent counter
+    float *d_part_O = nullptr, *d_part_m = nullptr, *d_part_l = nullptr;
+
+    float *d_router_logits = nullptr, *d_topk_w = nullptr, *d_moe_part8 = nullptr;
+    int   *d_topk_ids = nullptr, *d_exp_cnt = nullptr, *d_exp_off = nullptr, *d_act_exp = nullptr, *d_n_act = nullptr;
+    int   *d_sorted_tok = nullptr, *d_sorted_slot = nullptr;
+    int   *d_tile_exp = nullptr, *d_tile_start = nullptr, *d_tile_cnt = nullptr, *d_n_tiles = nullptr;
+    float *d_hc_part4 = nullptr;
+    uint32_t* d_exp_hist = nullptr; // optional [40, 256] frequency profile recorder
+    block_q8_1* d_moe_inter_q8 = nullptr;
+    __nv_bfloat16 *d_sh_g = nullptr, *d_sh_u = nullptr, *d_sh_act = nullptr, *d_sh_out = nullptr;
+    float* d_sh_gate_f32 = nullptr;
+
+    float* d_lm_part_v = nullptr;
+    int*   d_lm_part_i = nullptr;
+
+    // Prefill cuBLAS workspace: W [12288, 2048] (48 MiB) + A_f16 [C, 4096] (8 MiB for 114-TFLOPS FP16-TC prefill!)
+    __nv_bfloat16* d_pf_W_bf16 = nullptr;
+    half* d_pf_A_f16 = nullptr;
+
+    // Wave 4.5 Chunk-64 Schur-Complement WY Gated DeltaNet prefill workspace (~37.6 MiB at C=1024, 0 MiB on 12GB!)
+    __nv_bfloat16 *d_wy_W = nullptr, *d_wy_U = nullptr, *d_wy_Q = nullptr, *d_wy_K = nullptr, *d_wy_Mqk = nullptr;
+    float *d_wy_Glast = nullptr, *d_wy_halo = nullptr;
+
+    // DFlash2 scratch
+    __nv_bfloat16 *d_df_taps = nullptr, *d_df_ctx_h = nullptr, *d_df_ctx_kv = nullptr;
+    __nv_bfloat16 *d_df_x = nullptr, *d_df_xn = nullptr, *d_df_c1 = nullptr, *d_df_coeffs = nullptr;
+    __nv_bfloat16 *d_df_qkv = nullptr, *d_df_attn = nullptr, *d_df_o = nullptr, *d_df_gu = nullptr, *d_df_dn = nullptr;
+    __nv_bfloat16 *d_df_hproj = nullptr;
+    block_q8_1 *d_df_q8_10240 = nullptr, *d_df_q8_2048 = nullptr, *d_df_q8_6144 = nullptr;
+    float *d_df_part_v = nullptr, *d_df_top16_v = nullptr;
+    int   *d_df_part_i = nullptr;
+    int64_t *d_df_top16_i = nullptr, *d_df_anchor = nullptr, *d_df_block = nullptr;
+    float* d_df_probs = nullptr;
+    int64_t* d_df_q_ids = nullptr;
+    float* d_df_q_probs = nullptr;
+
+    // CUDA Graphs (0 CPU launch overhead for T=1/8/16/32/64, DFlash2+Verify mega-graph, and commit[1..8]!)
+    cudaGraphExec_t graph_t1_dense         = nullptr;
+    cudaGraphExec_t graph_t1_sparse        = nullptr;
+    cudaGraphExec_t graph_t1_ple_l0        = nullptr;
+    cudaGraphExec_t graph_t1_ple_tail_dense  = nullptr;
+    cudaGraphExec_t graph_t1_ple_tail_sparse = nullptr;
+    cudaGraphExec_t graph_t1_ple_tail_topk32_dense  = nullptr;
+    cudaGraphExec_t graph_t1_ple_tail_topk32_sparse = nullptr;
+    static constexpr int TV_PLE_N = 5;
+    static constexpr int TV_PLE_B[TV_PLE_N] = {4, 6, 8, 16, 32};
+    cudaGraphExec_t graph_tv_ple_l0[TV_PLE_N]{};
+    cudaGraphExec_t graph_tv_ple_tail_dense[TV_PLE_N]{};
+    cudaGraphExec_t graph_tv_ple_tail_sparse[TV_PLE_N]{};
+    cudaGraphExec_t graph_tv_ple_tail_topk32_dense[TV_PLE_N]{};
+    cudaGraphExec_t graph_tv_ple_tail_topk32_sparse[TV_PLE_N]{};
+    cudaGraphExec_t graph_t8_dense         = nullptr;
+    cudaGraphExec_t graph_t8_sparse        = nullptr;
+    cudaGraphExec_t graph_t16_dense        = nullptr;
+    cudaGraphExec_t graph_t16_sparse       = nullptr;
+    cudaGraphExec_t graph_t32_dense        = nullptr;
+    cudaGraphExec_t graph_t32_sparse       = nullptr;
+    cudaGraphExec_t graph_t64_dense        = nullptr;
+    cudaGraphExec_t graph_t64_sparse       = nullptr;
+    cudaGraphExec_t graph_t128_dense       = nullptr;
+    cudaGraphExec_t graph_t128_sparse      = nullptr;
+    cudaGraphExec_t graph_df_draft         = nullptr;
+    cudaGraphExec_t graph_df_verify_dense  = nullptr;
+    cudaGraphExec_t graph_df_verify_sparse = nullptr;
+    cudaGraphExec_t graph_commit[8]{};
+    // Wave 99/101: Per-layer CUDA Graphs for ALL hybrid decode/adaptive-verify batch sizes B in {1, 4, 6, 8}!
+    // mb: 0=B1, 1=B4, 2=B6, 3=B8; gm = mb*2 + sparse (0..7); GDN layers share dense/sparse.
+    cudaGraphExec_t g_l_pre[18][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_lamq_sh[9][NUM_LAYERS]{};
+    cudaGraphExec_t g_l_moe[9][NUM_LAYERS]{};
+    cudaGraphExec_t g_lamq_moe_miss[9]{};
+    bool layer_graphs_captured = false;
+    bool lamq_layer_graphs_captured = false;
+    // Wave 114: Lazy-cached per-layer CUDA graphs for multi-slot continuous batching!
+    static constexpr int MAX_MB_B = 16;
+    cudaGraphExec_t g_mb_pre_cache[MAX_MB_B + 1][NUM_LAYERS]{};
+    cudaGraphExec_t g_mb_moe_cache[MAX_MB_B + 1][NUM_LAYERS]{};
+    bool g_mb_cached[MAX_MB_B + 1]{};
+    std::vector<int> g_mb_lru;
+    int  mb_graph_cache_max = 8;
+    bool use_batch_graphs = true;
+    bw_contract::MemoryBudgetContract budget_contract;
+    bw_contract::SpeculativeStateGuard spec_guard;
+    bw_contract::ColdSchedulePolicy cold_sched_policy;
+    bool use_decode_ple_overlap = true;
+    bool use_prefill_ple_pipe = true;
+    bool graphs_captured = false;
+    bool in_graph_capture = false;
+
+    int cur_pos = 0;
+    int df_ctx_len = 0;
+    int vram_experts = 0;
+    int total_experts = NUM_LAYERS * NUM_EXPERTS;
+
+
+    // --- Nested descriptors & prefix cache state ---
+    struct NvmeMissJob { int e; uint8_t* dst; };
+
+    // ========================================================================
+    // P1: Bounded Cross-Request Prefix Cache (<= 128 MiB host RAM, 0 extra VRAM)
+    // ========================================================================
+    static constexpr size_t PREFIX_CACHE_MAX_BYTES = 128ULL << 20;
+    struct PrefixCacheEntry {
+        bool valid = false;
+        std::vector<int64_t> tokens;
+        int64_t next_tok = 0;
+        int pos = 0;
+        int df_ctx_len_saved = 0;
+        size_t bytes = 0;
+        int64_t ple_prev[2] = {PLE_EOS_ID, PLE_EOS_ID};
+        std::vector<uint16_t> ple_conv;
+        std::vector<float> gdn_state;
+        std::vector<float> gdn_conv;
+        std::vector<uint16_t> idx_tail;
+        std::vector<uint8_t> k_cache, v_cache;
+        std::vector<uint16_t> k_scales, v_scales;
+        std::vector<int8_t> idx_k_grp;
+        std::vector<float> idx_k_sc;
+        std::vector<uint16_t> df_k, df_v;
+        std::vector<uint16_t> last_mixed;
+        std::vector<block_q8_1> last_q8_2048;
+    };
+    PrefixCacheEntry prefix_cache;
+    bool use_prefix_cache = true;
+    uint64_t prefix_cache_hits = 0;
+    uint64_t prefix_cache_misses = 0;
+
+
+    struct SamplingParams {
+        float temperature;
+        float think_temperature; // < 0 disables phase-split
+        float top_p;
+        int   top_k;
+        float min_p;
+        float presence_penalty;
+        float frequency_penalty;
+        float repetition_penalty;
+        uint64_t seed;
+        int   start_in_think;    // -1 auto-detect from prompt, 0 false, 1 true
+        int64_t think_start_id;  // Qwen4 <think>
+        int64_t think_end_id;    // Qwen4 </think>
+        SamplingParams()
+            : temperature(0.0f), think_temperature(-1.0f), top_p(1.0f), top_k(0),
+              min_p(0.0f), presence_penalty(0.0f), frequency_penalty(0.0f),
+              repetition_penalty(1.0f), seed(0), start_in_think(-1),
+              think_start_id(248068), think_end_id(248069) {}
+        float effective_temperature(bool in_think) const {
+            return (in_think && think_temperature >= 0.0f) ? think_temperature : temperature;
+        }
+        bool detect_in_think_from_prompt(const std::vector<int64_t>& prompt_ids) const {
+            if (start_in_think >= 0) return start_in_think != 0;
+            bool in_think = false;
+            for (int64_t id : prompt_ids) {
+                if (id == think_start_id)    in_think = true;
+                else if (id == think_end_id) in_think = false;
+            }
+            return in_think;
+        }
+        void update_think_state(bool& in_think, int64_t tok) const {
+            if (tok == think_start_id)    in_think = true;
+            else if (tok == think_end_id) in_think = false;
+        }
+        bool is_greedy() const {
+            const float max_t = (think_temperature >= 0.0f)
+                ? std::max(temperature, think_temperature)
+                : temperature;
+            return max_t <= 0.0f &&
+                   presence_penalty == 0.0f &&
+                   frequency_penalty == 0.0f &&
+                   repetition_penalty == 1.0f;
+        }
+    };
+
+
+    // --- engine_iq_init.cuh: Model/GGUF initialization, hot/cold expert placement, and state/scratch allocation ---
+    void init(
+        const std::string& model_path,
+        const std::string& ple_gguf_path,
+        const std::string& dflash_path,
+        const std::string& cvec_path,
+        const std::string& exp_prof_path,
+        int req_max_seq,
+        int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4
+        int vram_reserve_mb,
+        int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
+        float cvec_scale
+    );
+    void allocate_states_and_scratch(bool enable_wy);
+
+    // --- engine_iq_kv_cache.cuh: State reset, slot binding, KV page pool, batched slot prefill/decode, and bounded prefix cache ---
+    void reset_state();
+    void bind_slot(int slot);
+    size_t kv_data_bytes_per_page() const;
+    size_t kv_scale_bytes_per_page() const;
+    size_t kv_bytes_per_page_all_layers() const;
+    void sync_slot_kv_page_table(int slot);
+    void copy_kv_phys_page(int32_t dst_phys, int32_t src_phys);
+    bool prepare_slot_kv_write_page(int slot, int logical_pg);
+    void init_kv_page_pool();
+    int kv_expandable_pages() const;
+    int kv_total_capacity_pages() const;
+    int kv_total_free_and_expandable_pages() const;
+    int kv_free_tokens() const;
+    int kv_pages_needed_for(int tokens) const;
+    int kv_total_reserved_pages() const;
+    int kv_unreserved_pages() const;
+    bool ensure_slot_kv_pages(int slot, int needed_tokens);
+    void release_slot_kv_pages(int slot);
+    void reset_slot(int slot);
+    int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec);
+    void forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks);
+    size_t kv_token_bytes_per_layer() const;
+    size_t prefix_snapshot_bytes(int pos, int df_len) const;
+    void save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok);
+    void restore_prefix_cache();
+
+    // --- engine_iq_cpu_nvme.cuh: CPU embedding/PLE staging & prefetch, NVMe cold expert cache, and VRAM stage decode cache ---
+    static void dequant_embed_row_to_bf16(const uint8_t* raw, uint32_t gtype, int n_elems, __nv_bfloat16* dst);
+    const __nv_bfloat16* cpu_get_embed_row(int64_t tok);
+    void cpu_embed_widen_to_device(int B);
+    void cpu_df_embed_anchor_to_device(int64_t anchor);
+    void cpu_ple_stage_inputs(int B, bool is_multi_slot, bool tok_already_staged);
+    void cpu_ple_compute_host(int B, bool is_multi_slot);
+    void cpu_ple_commit_h2d(int B);
+    void cpu_embed_prefetch_range(const int64_t* toks, int B, __nv_bfloat16* out_hyper);
+    void cpu_ple_compute_range(const int64_t* toks, int B, int64_t prev0, int64_t prev1, __nv_bfloat16* out_ple);
+    uint8_t* alloc_nvme_slot(int l, int e, bool& hit, uint8_t* pin_mask = nullptr);
+    void read_nvme_blob(int l, int e, uint8_t* dst, uint8_t* dio_scratch) const;
+    const uint8_t* get_nvme_cold_expert(int l, int e);
+    bool plan_nvme_experts(int l, const int* eids, int n_eids, const uint8_t** hit_ptrs, uint8_t* is_hit, NvmeMissJob* jobs, int& n_jobs);
+    void exec_nvme_miss_jobs(int l, const NvmeMissJob* jobs, int n_jobs);
+    void fetch_nvme_experts_parallel(int l, const int* eids, int n_eids, const uint8_t** out_ptrs);
+    void evict_stage_decode_cache();
+    void populate_stage_decode_cache();
+    void update_stage_decode_cache_incremental();
+
+    // --- engine_iq_matmul_graphs.cuh: Universal IQ/s8tc/BF16-TC matmul dispatcher, DFlash2 draft/commit, and CUDA graph capture ---
+    void matmul_iq(
+        const GMat& W,
+        const __nv_bfloat16* X_bf16,
+        const block_q8_1* X_q8,
+        void* Y,
+        int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false
+    );
+    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off = 0);
+    void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm);
+    void capture_graphs();
+
+    // --- engine_iq_forward.cuh: Canonical GDN/attention/MoE layer forward pass, target body, and output HC/LM-head launchers ---
+    void run_layer_hc_down_inj(const GMat& W, int B, bool exact_path, bool need_dense_q8);
+    void run_layer_pre_canonical(
+        int l, int B, bool is_verify, bool use_sparse,
+        bool exact_path, bool need_dense_q8,
+        const int* pos_ptr, int pos_imm, bool is_multi_slot,
+        bool do_cpu_cold, bool mirror_on_main_stream,
+        bool do_prof, double& pt0);
+    void run_layer_shared_expert_canonical(
+        int l, int B, bool exact_path, bool need_dense_q8, bool include_lamq_pre = true);
+    void run_layer_routed_moe_canonical(
+        int l, int B, bool exact_path, bool need_dense_q8,
+        bool do_cpu_cold, bool stage_this_layer, bool& stage_busy, bool lamq_pre_done = false,
+        const uint8_t** override_ptrs = nullptr);
+    void run_layer_moe_canonical(
+        int l, int B, bool exact_path, bool need_dense_q8,
+        bool do_cpu_cold, bool stage_this_layer, bool& stage_busy);
+    void ensure_batch_layer_graphs(int B);
+    void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool is_multi_slot = false, const __nv_bfloat16* precomp_embed = nullptr, const __nv_bfloat16* precomp_ple = nullptr, cudaEvent_t ev_h2d_done = nullptr, int layer_begin = 0, int layer_end = NUM_LAYERS, bool lm_topk32 = false);
+    void compute_output_hc_hidden(const __nv_bfloat16* norm_src, int lm_B, block_q8_1* out_q8);
+    void launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, int lm_B);
+    void run_lmhead_topk32_from_q8(int lm_B);
+    void launch_output_hc_and_lmhead_topk32(const __nv_bfloat16* norm_src, int lm_B);
+    void launch_acc_exp_hist(int layer, int B);
+
+    // --- engine_iq_rebalance.cuh: Expert profiler, EWMA/offline hot-cold expert rebalancing, and step latency profiler ---
+    void enable_expert_profiler();
+    int adapt_hot_experts_ewma(int max_swaps_per_layer = 12, float ewma_decay = 0.25f,
+                               float swap_margin = 1.10f, uint32_t min_cold_count = 1);
+    int rebalance_experts(int max_swaps_per_layer = 6);
+    void dump_expert_profile(const std::string& path);
+    void profile_step_latency();
+
+    // --- engine_iq_sampling.cuh: Prompt prefill, full-vocab logits, and top-k/full-vocab sampling ---
+    int64_t prefill(const std::vector<int64_t>& ids);
+    void compute_full_lm_logits(int lm_B, float* h_logits_out);
+    static std::pair<int64_t, bool> sample_from_full_logits(
+        float* logits,
+        int vocab_size,
+        const std::unordered_map<int64_t, int>& gen_counts,
+        const std::unordered_set<int64_t>& recent_set,
+        const SamplingParams& sp,
+        std::mt19937_64& rng,
+        int64_t draft_tok = -1,
+        bool in_think = false,
+        const int64_t* draft_q_ids = nullptr,
+        const float* draft_q_probs = nullptr,
+        int draft_q_n = 0
+    );
+    static std::pair<int64_t, bool> sample_from_topk(
+        const float* top_vals,
+        const int32_t* top_ids,
+        int k_in,
+        const std::unordered_map<int64_t, int>& gen_counts,
+        const std::unordered_set<int64_t>& recent_set,
+        const SamplingParams& sp,
+        std::mt19937_64& rng,
+        int64_t draft_tok = -1,
+        bool in_think = false,
+        const int64_t* draft_q_ids = nullptr,
+        const float* draft_q_probs = nullptr,
+        int draft_q_n = 0
+    );
+    static bool can_use_gpu_top32(bool use_sample, bool lm_is_s8tc, const SamplingParams& sp);
+
+    // --- engine_iq_decode.cuh: No-spec and speculative (DFlash2/hybrid) generation loops and rollback verification ---
+    std::vector<int64_t> generate_nospec(
+        const std::vector<int64_t>& prompt_ids, int max_new,
+        const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
+        bool stream_tokens = false,
+        const SamplingParams& sp = SamplingParams{},
+        const std::function<bool()>& check_cancel = nullptr
+    );
+    void commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm);
+    std::vector<int64_t> generate_spec(
+        const std::vector<int64_t>& prompt_ids, int max_new,
+        const std::vector<int64_t>& stop_ids, bool use_prompt_lookup,
+        double& pf_sec, double& dec_sec, double& avg_accept,
+        bool stream_tokens = false, bool strict_hybrid_copy = false,
+        const SamplingParams& sp = SamplingParams{},
+        bool allow_dflash = true,
+        const std::function<bool()>& check_cancel = nullptr
+    );
+    bool verify_state_rollback_integrity(const std::vector<int64_t>& prompt_ids, int gen_tokens);
+};

@@ -42,6 +42,8 @@
           </div>
         </div>
         <div class="top-right">
+          <button id="refresh" class="quiet refresh" type="button" title="Refresh available models" aria-label="Refresh available models">↻</button>
+          <span id="connection" class="connection" role="status">Connecting</span>
           <div class="user-menu" id="user-menu">
             <button id="user-menu-trigger" class="user-menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu-panel">
               <span id="user-menu-label" class="user-menu-label">Account</span>
@@ -51,6 +53,14 @@
               <a class="user-menu-item" href="/account" role="menuitem">
                 <svg class="user-menu-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="5.25" r="2.75"/><path d="M3 13.5c.8-2.4 2.7-3.5 5-3.5s4.2 1.1 5 3.5"/></svg>
                 <span>My Account</span>
+              </a>
+              <a id="user-menu-admin" class="user-menu-item" href="/admin" role="menuitem" hidden>
+                <svg class="user-menu-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 1.8l5 2v4c0 3.1-2.1 5.3-5 6.2-2.9-.9-5-3.1-5-6.2v-4l5-2z"/><path d="M5.75 8l1.5 1.5L10.5 6.25"/></svg>
+                <span>Admin</span>
+              </a>
+              <a id="user-menu-docs" class="user-menu-item" href="/docs" role="menuitem">
+                <svg class="user-menu-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 2.5h6.5L13 6v7.5H3V2.5z"/><path d="M9.5 2.5V6H13M5.5 8.5h5M5.5 11h3.5"/></svg>
+                <span>Docs</span>
               </a>
               <div class="user-menu-theme" role="group" aria-label="Appearance">
                 <span class="user-menu-theme-label">Appearance</span>
@@ -71,18 +81,6 @@
               </a>
             </div>
           </div>
-          <a class="quiet account-link" href="/docs">Docs</a>
-          <button id="refresh" class="quiet refresh" type="button" title="Refresh available models" aria-label="Refresh available models">↻</button>
-          <span id="connection" class="connection" role="status">Connecting</span>
-          <details id="settings" class="settings">
-            <summary>Settings</summary>
-            <div class="settings-panel">
-              <label for="max-output">Maximum output tokens</label>
-              <input id="max-output" type="number" min="1" max="32768" step="1" placeholder="Server default">
-              <p class="note">Leave blank to use the model's default. The server limits output to remaining context.</p>
-              <p class="note">Inference uses your signed-in account and its assigned limits. <a href="/account#keys">Manage API keys</a> for external clients.</p>
-            </div>
-          </details>
         </div>
       </header>
       <div class="thread" id="thread" tabindex="0" aria-label="Conversation">

@@ -29,6 +29,13 @@ UI_ASSETS: Dict[str, Tuple[str, str]] = {
     "/admin/": ("admin_ui.html", "text/html; charset=utf-8"),
     "/admin/admin_ui.css": ("admin_ui.css", "text/css; charset=utf-8"),
     "/admin/admin_ui.js": ("admin_ui.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/core.js": ("admin/core.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/workers.js": ("admin/workers.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/models.js": ("admin/models.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/keys.js": ("admin/keys.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/users.js": ("admin/users.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/operations.js": ("admin/operations.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/overview.js": ("admin/overview.js", "application/javascript; charset=utf-8"),
     "/account": ("account_ui.html", "text/html; charset=utf-8"),
     "/account/": ("account_ui.html", "text/html; charset=utf-8"),
     "/account/account_ui.css": ("account_ui.css", "text/css; charset=utf-8"),
@@ -203,6 +210,15 @@ def serve_ui_asset(
         handler._send_error(404, "UI asset not installed", code="not_found")
         return True
     raw = ui_path.read_bytes()
+    if path == "/admin/admin_ui.js" and "bootstrap=1" not in str(getattr(handler, "path", "")):
+        base_dir = web_dir or WEB_DIR
+        parts = []
+        for mod in ("core.js", "workers.js", "models.js", "keys.js", "users.js", "operations.js", "overview.js"):
+            mod_path = base_dir / "admin" / mod
+            if mod_path.is_file():
+                parts.append(mod_path.read_bytes())
+        parts.append(raw)
+        raw = b"\n".join(parts)
     if name.startswith("docs/") and name.endswith(".html"):
         raw = filter_documentation(raw, role)
     handler.send_response(200)

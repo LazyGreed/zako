@@ -27,7 +27,7 @@ else
 endif
 CXXFLAGS_LAMQ14 ?= -O3 -std=c++17 -march=native -pthread
 
-CORE_DEPS := csrc/core/engine_iq.cu \
+CORE_DEPS := csrc/core/engine_iq.cu $(wildcard csrc/core/engine_iq_*.cuh) $(wildcard csrc/core/kernels_iq_*.cuh) \
              csrc/core/engine_contracts.hpp \
              csrc/core/cpu_cold_moe.hpp \
              csrc/core/cpu_cold_lamq.hpp \
@@ -40,7 +40,7 @@ CORE_DEPS := csrc/core/engine_iq.cu \
              csrc/core/model_format_iq.hpp \
              csrc/include/kv_page_pool.hpp
 
-LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
+LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu $(wildcard csrc/lamq14_sm120/zako_lamq_*.cuh) \
                csrc/core/engine_contracts.hpp \
                csrc/lamq14_sm120/lamq_kernels_sm120.cuh \
                csrc/lamq14_sm120/lamq_extra_kernels_sm120.cuh \
@@ -51,7 +51,7 @@ LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu \
                csrc/lamq14_sm120/safetensors_mmap.hpp \
                csrc/lamq14_sm120/json_lite.hpp
 
-GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu \
+GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu $(wildcard csrc/gemma4/zako_gemma4_*.cuh) \
                csrc/gemma4/gemma4_format.hpp \
                csrc/gemma4/gemma4_kernels.cuh \
                csrc/gemma4/gemma4_assistant.cuh \

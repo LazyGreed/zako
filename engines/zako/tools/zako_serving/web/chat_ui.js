@@ -11,11 +11,12 @@ document.addEventListener("DOMContentLoaded", () => {
     clear: $("clear-history"), menu: $("menu"), sidebarToggle: $("desktop-sidebar-toggle"),
     model: $("model"), modelValue: $("model-value"), modelMenu: $("model-menu"),
     thinking: $("thinking"), thinkingValue: $("thinking-value"), thinkingMenu: $("thinking-menu"),
-    refresh: $("refresh"), connection: $("connection"), settings: $("settings"),
+    refresh: $("refresh"), connection: $("connection"),
     userMenu: $("user-menu"), userMenuTrigger: $("user-menu-trigger"),
     userMenuLabel: $("user-menu-label"), userMenuPanel: $("user-menu-panel"),
+    userMenuAdmin: $("user-menu-admin"),
     userMenuLogout: $("user-menu-logout"), userMenuSignin: $("user-menu-signin"),
-    maxOutput: $("max-output"), apiKey: $("api-key"), thread: $("thread"), messages: $("messages"),
+    apiKey: $("api-key"), thread: $("thread"), messages: $("messages"),
     welcome: $("welcome"), contextLine: $("context-line"), contextLabel: $("context-label"),
     contextProgress: $("context-progress"), contextPanel: $("context-panel"), form: $("composer"), prompt: $("prompt"),
     send: $("send"), stop: $("stop"), activity: $("activity"),
@@ -194,9 +195,6 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.sidebar.classList.remove("is-open");
     elements.menu.setAttribute("aria-expanded", "false");
   }
-  function closeSettings() {
-    if (elements.settings?.open) elements.settings.open = false;
-  }
   function closeUserMenu(restoreFocus = false) {
     if (!elements.userMenuPanel || elements.userMenuPanel.hidden) return;
     elements.userMenuPanel.hidden = true;
@@ -210,6 +208,9 @@ document.addEventListener("DOMContentLoaded", () => {
       elements.userMenuLabel.title = label;
     }
     const signedIn = Boolean(user?.id);
+    const role = String(user?.role || "").toLowerCase();
+    const isAdmin = signedIn && (role === "admin" || role === "super_admin");
+    if (elements.userMenuAdmin) elements.userMenuAdmin.hidden = !isAdmin;
     if (elements.userMenuLogout) elements.userMenuLogout.hidden = !signedIn;
     if (elements.userMenuSignin) elements.userMenuSignin.hidden = signedIn;
   }
@@ -243,7 +244,6 @@ document.addEventListener("DOMContentLoaded", () => {
     function open() {
       if (trigger.disabled) return;
       if (openPicker && openPicker !== name) closePicker(openPicker);
-      closeSettings();
       closeUserMenu();
       closeContextPanel();
       menu.hidden = false;
@@ -314,7 +314,6 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!elements.userMenuPanel) return;
     if (elements.userMenuPanel.hidden) {
       closePicker();
-      closeSettings();
       closeContextPanel();
       elements.userMenuPanel.hidden = false;
       elements.userMenuTrigger.setAttribute("aria-expanded", "true");
@@ -329,15 +328,11 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (_) {}
     location.replace("/account");
   });
-  elements.settings?.addEventListener("toggle", () => {
-    if (elements.settings.open) { closePicker(); closeUserMenu(); closeContextPanel(); }
-  });
   document.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       if (openPicker) { closePicker(openPicker, true); return; }
       if (!elements.userMenuPanel?.hidden) { closeUserMenu(true); return; }
       if (!elements.contextPanel?.hidden) { closeContextPanel(true); return; }
-      if (elements.settings?.open) { closeSettings(); elements.settings.querySelector("summary")?.focus(); return; }
       if (elements.sidebar.classList.contains("is-open")) { closeSidebar(); elements.menu.focus(); }
     }
   });
@@ -352,7 +347,6 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!elements.contextPanel?.hidden && !elements.contextPanel.contains(event.target) && !elements.contextLine.contains(event.target)) {
       closeContextPanel();
     }
-    if (elements.settings?.open && !elements.settings.contains(event.target)) closeSettings();
     if (elements.sidebar.classList.contains("is-open") &&
         !elements.sidebar.contains(event.target) && !elements.menu.contains(event.target)) closeSidebar();
   });
@@ -416,7 +410,6 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.model.disabled = active || loadingModels || !models.length;
     elements.thinking.disabled = active;
     elements.refresh.disabled = active || loadingModels;
-    elements.maxOutput.disabled = active;
     if (elements.apiKey) elements.apiKey.disabled = active;
     elements.newChat.disabled = active;
     elements.clear.disabled = active;
@@ -500,10 +493,6 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       elements.modelMenu.append(btn);
     }
-    elements.maxOutput.value = chat.maxOutput || "";
-    const defaultMax = modelInfo(chat)?.max_output_tokens;
-    elements.maxOutput.max = finite(defaultMax) ? String(defaultMax) : "32768";
-    elements.maxOutput.placeholder = finite(defaultMax) ? fmt(defaultMax) + " max" : "Server default";
     renderThinking();
   }
   async function loadModels() {
@@ -852,7 +841,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const draftToks = estimateTokens(elements.prompt.value.trim());
     const templateToks = hist.length ? hist.length * 4 + 3 : 0;
     const limit = info?.context_window || 0;
-    const maxOut = elements.maxOutput.value ? Number(elements.maxOutput.value) : (info?.max_output_tokens || 32768);
+    const maxOut = info?.max_output_tokens || 32768;
     return {
       model: chat.model,
       exact: false,
@@ -970,7 +959,6 @@ document.addEventListener("DOMContentLoaded", () => {
   async function toggleContextPanel() {
     if (!elements.contextPanel.hidden) { closeContextPanel(true); return; }
     if (openPicker) closePicker(openPicker);
-    closeSettings();
     const chat = current();
     const info = modelInfo(chat);
     if (!chat || !info) return;
@@ -984,7 +972,6 @@ document.addEventListener("DOMContentLoaded", () => {
         messages: requestHistory(chat),
         draft: elements.prompt.value.trim(),
       };
-      if (elements.maxOutput.value) payload.max_completion_tokens = Number(elements.maxOutput.value);
       if (chat.thinking && chat.thinking !== "auto") {
         payload.reasoning_effort = chat.thinking;
         payload.enable_thinking = chat.thinking !== "off";
@@ -995,7 +982,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify(payload),
       });
       if (res.status === 401 || res.status === 403) {
-        setActivity("Unauthorized (HTTP " + res.status + ") — set your API key in Settings.", true);
+        setActivity("Unauthorized (HTTP " + res.status + ") — sign in via My Account.", true);
       } else if (res.ok && !elements.contextPanel.hidden) {
         renderContextPanel(await res.json());
       }
@@ -1109,7 +1096,6 @@ document.addEventListener("DOMContentLoaded", () => {
       closeClearConfirm();
     }
   });
-  elements.maxOutput.addEventListener("input", () => { current().maxOutput = elements.maxOutput.value; save(); });
   if (elements.apiKey) {
     removeStorage("localStorage", API_KEY_STORAGE);
     elements.apiKey.value = readStorage("sessionStorage", API_KEY_STORAGE) || "";
@@ -1181,14 +1167,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const chat = current();
     const text = elements.prompt.value.trim();
     if (busy || !text || !modelInfo(chat)) return;
-    if (elements.maxOutput.value && !elements.maxOutput.checkValidity()) {
-      elements.maxOutput.closest("details").open = true; elements.maxOutput.reportValidity(); return;
-    }
     if (!chat.messages.length) chat.title = text.replace(/\s+/g, " ").slice(0, 72);
     chat.messages.push({role: "user", content: text});
     const payload = {model: chat.model, messages: requestHistory(chat), stream: true,
       stream_options: {include_usage: true, include_zako_metrics: true}};
-    if (elements.maxOutput.value) payload.max_completion_tokens = Number(elements.maxOutput.value);
     if (chat.thinking && chat.thinking !== "auto") {
       payload.reasoning_effort = chat.thinking;
       payload.enable_thinking = chat.thinking !== "off";
@@ -1238,7 +1220,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const error = await response.json().catch(() => ({}));
         const baseMsg = error.error?.message || "Request failed (HTTP " + response.status + ")";
         if (response.status === 401 || response.status === 403) {
-          throw new Error(baseMsg + " — set your API key in Settings.");
+          throw new Error(baseMsg + " — sign in via My Account.");
         }
         throw new Error(baseMsg);
       }

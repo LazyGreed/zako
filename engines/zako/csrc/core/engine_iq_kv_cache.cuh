@@ -1,0 +1,533 @@
+#pragma once
+// State reset, slot binding, KV page pool, batched slot prefill/decode, and bounded prefix cache.
+
+inline void Qwen4IQEngine::reset_state() {
+    cur_pos = 0;
+    df_ctx_len = 0;
+    spec_guard.reset(0);
+    int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
+    CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
+    for (int i = 0; i < 30; ++i) {
+        CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state[i], 0, 3 * GDN_QKV_DIM * sizeof(float), stream));
+    }
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        CUDA_CHECK(cudaMemsetAsync(d_idx_tail[q], 0, 3 * 128 * sizeof(__nv_bfloat16), stream));
+    }
+    int z = 0;
+    int64_t one = 1;
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
+    if (has_dflash) {
+        CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &one, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+inline void Qwen4IQEngine::bind_slot(int slot) {
+    int lane = (slot >= 0 && slot < max_slots) ? slot : slot_scheduler.compute_lane(slot);
+    if (lane < 0 || lane >= max_slots) lane = (slot >= 0) ? (slot % max_slots) : 0;
+    d_ple_prev       = d_ple_prev_all + (size_t)lane * 2;
+    d_ple_conv_state = d_ple_conv_state_all + (size_t)lane * 9 * HC_DIM;
+    for (int i = 0; i < 30; ++i) {
+        d_gdn_state[i]      = d_gdn_state_all[i] + (size_t)lane * (32ULL * 128ULL * 128ULL);
+        d_gdn_conv_state[i] = d_gdn_conv_state_all[i] + (size_t)lane * (3ULL * GDN_QKV_DIM);
+    }
+    cur_kv_base = lane * slot_max_seq;
+}
+
+inline size_t Qwen4IQEngine::kv_data_bytes_per_page() const {
+    if (kv_mode == 0) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(__nv_bfloat16);
+    if (kv_mode == 1) return (size_t)KV_PAGE_TOKENS * 2 * 256 * sizeof(int8_t);
+    return (size_t)KV_PAGE_TOKENS * 2 * 128 * sizeof(uint8_t);
+}
+
+inline size_t Qwen4IQEngine::kv_scale_bytes_per_page() const {
+    return (kv_mode == 0) ? 0ULL : ((size_t)KV_PAGE_TOKENS * 2 * 8 * sizeof(half));
+}
+
+inline size_t Qwen4IQEngine::kv_bytes_per_page_all_layers() const {
+    return (size_t)NUM_QSA_LAYERS * 2ULL * (kv_data_bytes_per_page() + kv_scale_bytes_per_page());
+}
+
+inline void Qwen4IQEngine::sync_slot_kv_page_table(int slot) {
+    if (!h_kv_page_table_mapped || slot < 0 || slot >= total_slots) return;
+    const int32_t* row = kv_pool.slot_page_table_row(slot);
+    if (!row) return;
+    std::memcpy(h_kv_page_table_mapped + (size_t)slot * kv_num_pages,
+                row, (size_t)kv_num_pages * sizeof(int32_t));
+}
+
+inline void Qwen4IQEngine::copy_kv_phys_page(int32_t dst_phys, int32_t src_phys) {
+    if (dst_phys < 0 || src_phys < 0 || dst_phys >= kMaxPhysPages || src_phys >= kMaxPhysPages) return;
+    const size_t data_b = kv_data_bytes_per_page();
+    const size_t scale_b = kv_scale_bytes_per_page();
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        CUDA_CHECK(cudaMemcpyAsync(h_k_page_ptrs[q][dst_phys], h_k_page_ptrs[q][src_phys], data_b, cudaMemcpyDefault, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_v_page_ptrs[q][dst_phys], h_v_page_ptrs[q][src_phys], data_b, cudaMemcpyDefault, stream));
+        if (scale_b > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(h_ks_page_ptrs[q][dst_phys], h_ks_page_ptrs[q][src_phys], scale_b, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_vs_page_ptrs[q][dst_phys], h_vs_page_ptrs[q][src_phys], scale_b, cudaMemcpyDefault, stream));
+        }
+    }
+}
+
+inline bool Qwen4IQEngine::prepare_slot_kv_write_page(int slot, int logical_pg) {
+    if (!d_kv_page_table || slot < 0 || slot >= total_slots || logical_pg < 0 || logical_pg >= kv_num_pages) return true;
+    const int32_t* row = kv_pool.slot_page_table_row(slot);
+    if (!row) return false;
+    const int32_t phys = row[logical_pg];
+    if (phys < 0) return false;
+    if (kv_pool.page_refcount(phys) <= 1U) return true;
+    const int32_t writable = kv_pool.prepare_write_page(
+        slot, logical_pg,
+        [this](int32_t dst_phys, int32_t src_phys) { copy_kv_phys_page(dst_phys, src_phys); });
+    if (writable < 0) return false;
+    sync_slot_kv_page_table(slot);
+    return true;
+}
+
+inline void Qwen4IQEngine::init_kv_page_pool() {
+    const size_t pt_bytes = (size_t)total_slots * kv_num_pages * sizeof(int);
+    if (!h_kv_page_table_mapped) {
+        CUDA_CHECK(cudaHostAlloc(&h_kv_page_table_mapped, pt_bytes, cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_kv_page_table, h_kv_page_table_mapped, 0));
+    }
+    const size_t data_b = kv_data_bytes_per_page();
+    const size_t scale_b = kv_scale_bytes_per_page();
+    const int vram_pages = std::min(kv_num_pages, kMaxPhysPages);
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        if (!h_k_page_ptrs[q]) {
+            CUDA_CHECK(cudaHostAlloc(&h_k_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(void*), cudaHostAllocMapped));
+            CUDA_CHECK(cudaHostGetDevicePointer(&d_k_page_ptrs[q], h_k_page_ptrs[q], 0));
+            std::memset(h_k_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(void*));
+        }
+        if (!h_v_page_ptrs[q]) {
+            CUDA_CHECK(cudaHostAlloc(&h_v_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(void*), cudaHostAllocMapped));
+            CUDA_CHECK(cudaHostGetDevicePointer(&d_v_page_ptrs[q], h_v_page_ptrs[q], 0));
+            std::memset(h_v_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(void*));
+        }
+        if (scale_b > 0) {
+            if (!h_ks_page_ptrs[q]) {
+                CUDA_CHECK(cudaHostAlloc(&h_ks_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(&d_ks_page_ptrs[q], h_ks_page_ptrs[q], 0));
+                std::memset(h_ks_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
+            }
+            if (!h_vs_page_ptrs[q]) {
+                CUDA_CHECK(cudaHostAlloc(&h_vs_page_ptrs[q], (size_t)kMaxPhysPages * sizeof(half*), cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(&d_vs_page_ptrs[q], h_vs_page_ptrs[q], 0));
+                std::memset(h_vs_page_ptrs[q], 0, (size_t)kMaxPhysPages * sizeof(half*));
+            }
+        }
+        uint8_t* k_base = static_cast<uint8_t*>(d_k_cache[q]);
+        uint8_t* v_base = static_cast<uint8_t*>(d_v_cache[q]);
+        uint8_t* ks_base = (scale_b > 0) ? reinterpret_cast<uint8_t*>(d_k_scales[q]) : nullptr;
+        uint8_t* vs_base = (scale_b > 0) ? reinterpret_cast<uint8_t*>(d_v_scales[q]) : nullptr;
+        for (int p = 0; p < vram_pages; ++p) {
+            h_k_page_ptrs[q][p] = k_base + (size_t)p * data_b;
+            h_v_page_ptrs[q][p] = v_base + (size_t)p * data_b;
+            if (scale_b > 0) {
+                h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(ks_base + (size_t)p * scale_b);
+                h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(vs_base + (size_t)p * scale_b);
+            }
+        }
+    }
+
+    auto on_alloc_host_slab = [this](int32_t first_phys, int32_t num_pages) -> bool {
+        if (first_phys < 0 || num_pages <= 0 || first_phys + num_pages > kMaxPhysPages) {
+            return false;
+        }
+        const size_t db = kv_data_bytes_per_page();
+        const size_t sb = kv_scale_bytes_per_page();
+        const size_t slab_data_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * db;
+        const size_t slab_scale_bytes = (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)num_pages * sb;
+
+        void* h_data = nullptr;
+        void* d_data = nullptr;
+        if (cudaHostAlloc(&h_data, slab_data_bytes, cudaHostAllocMapped) != cudaSuccess) {
+            return false;
+        }
+        if (cudaHostGetDevicePointer(&d_data, h_data, 0) != cudaSuccess) {
+            cudaFreeHost(h_data);
+            return false;
+        }
+
+        void* h_scales = nullptr;
+        void* d_scales = nullptr;
+        if (slab_scale_bytes > 0) {
+            if (cudaHostAlloc(&h_scales, slab_scale_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                cudaFreeHost(h_data);
+                return false;
+            }
+            if (cudaHostGetDevicePointer(&d_scales, h_scales, 0) != cudaSuccess) {
+                cudaFreeHost(h_scales);
+                cudaFreeHost(h_data);
+                return false;
+            }
+        }
+
+        kv_host_slabs_owned.push_back(h_data);
+        if (h_scales) kv_host_slabs_owned.push_back(h_scales);
+
+        uint8_t* d_data_u8 = static_cast<uint8_t*>(d_data);
+        uint8_t* d_scales_u8 = static_cast<uint8_t*>(d_scales);
+        const size_t layer_data_stride = (size_t)num_pages * db;
+        const size_t layer_scale_stride = (size_t)num_pages * sb;
+
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            uint8_t* dk_base = d_data_u8 + (size_t)(2 * q) * layer_data_stride;
+            uint8_t* dv_base = d_data_u8 + (size_t)(2 * q + 1) * layer_data_stride;
+            uint8_t* dks_base = d_scales_u8 ? (d_scales_u8 + (size_t)(2 * q) * layer_scale_stride) : nullptr;
+            uint8_t* dvs_base = d_scales_u8 ? (d_scales_u8 + (size_t)(2 * q + 1) * layer_scale_stride) : nullptr;
+            for (int32_t i = 0; i < num_pages; ++i) {
+                const int32_t p = first_phys + i;
+                h_k_page_ptrs[q][p] = dk_base + (size_t)i * db;
+                h_v_page_ptrs[q][p] = dv_base + (size_t)i * db;
+                if (sb > 0) {
+                    h_ks_page_ptrs[q][p] = reinterpret_cast<half*>(dks_base + (size_t)i * sb);
+                    h_vs_page_ptrs[q][p] = reinterpret_cast<half*>(dvs_base + (size_t)i * sb);
+                }
+            }
+        }
+        return true;
+    };
+
+    kv_pool.mem_guard().refresh_from_env();
+    kv_pool.init(
+        KV_PAGE_TOKENS,
+        total_slots,
+        kv_num_pages,
+        vram_pages,
+        16,
+        kv_bytes_per_page_all_layers(),
+        std::move(on_alloc_host_slab));
+    slot_kv_reserved_pages.assign((size_t)total_slots, 0);
+    std::memcpy(h_kv_page_table_mapped, kv_pool.page_table_data(), pt_bytes);
+
+    const size_t host_cap_mib = kv_pool.mem_guard().cap_bytes() / zako_kv::MemAvailableGuard::kMiB;
+    printf("[zako-kv] paged_kv=1 slot_max_seq=%d vram_pages=%d host_kv_cap_mib=%zu parked_slots=%d\n",
+           slot_max_seq, kv_pool.vram_pages(), host_cap_mib, max_parked_slots);
+}
+
+inline int Qwen4IQEngine::kv_expandable_pages() const {
+    if (!d_kv_page_table) return 0;
+    const int avail_cap = std::max(0, kMaxPhysPages - (int)kv_pool.total_pages());
+    return std::min(avail_cap, (int)kv_pool.max_expandable_pages());
+}
+
+inline int Qwen4IQEngine::kv_total_capacity_pages() const {
+    if (!d_kv_page_table) return kv_num_pages;
+    return (int)kv_pool.total_pages() + kv_expandable_pages();
+}
+
+inline int Qwen4IQEngine::kv_total_free_and_expandable_pages() const {
+    if (!d_kv_page_table) return 0;
+    return (int)kv_pool.total_free_count() + kv_expandable_pages();
+}
+
+inline int Qwen4IQEngine::kv_free_tokens() const {
+    return kv_total_free_and_expandable_pages() * KV_PAGE_TOKENS;
+}
+
+inline int Qwen4IQEngine::kv_pages_needed_for(int tokens) const {
+    return (tokens <= 0) ? 0 : ((tokens + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS);
+}
+
+inline int Qwen4IQEngine::kv_total_reserved_pages() const {
+    int tot = 0;
+    for (int s = 0; s < (int)slot_kv_reserved_pages.size(); ++s) tot += slot_kv_reserved_pages[s];
+    return tot;
+}
+
+inline int Qwen4IQEngine::kv_unreserved_pages() const {
+    return std::max(0, kv_total_capacity_pages() - kv_total_reserved_pages());
+}
+
+inline bool Qwen4IQEngine::ensure_slot_kv_pages(int slot, int needed_tokens) {
+    if (!d_kv_page_table || slot < 0 || slot >= total_slots) return true;
+    if (!kv_pool.ensure_slot_pages(slot, needed_tokens)) return false;
+    sync_slot_kv_page_table(slot);
+    return true;
+}
+
+inline void Qwen4IQEngine::release_slot_kv_pages(int slot) {
+    if (!d_kv_page_table || slot < 0 || slot >= total_slots) return;
+    if (slot < (int)slot_kv_reserved_pages.size()) slot_kv_reserved_pages[slot] = 0;
+    kv_pool.release_slot(slot);
+    sync_slot_kv_page_table(slot);
+}
+
+inline void Qwen4IQEngine::reset_slot(int slot) {
+    release_slot_kv_pages(slot);
+    bind_slot(slot);
+    int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
+    CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
+    for (int i = 0; i < 30; ++i) {
+        CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32ULL * 128ULL * 128ULL * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state[i], 0, 3ULL * GDN_QKV_DIM * sizeof(float), stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+// Prefill a prompt into a specific slot (0..max_slots-1) and return its first generated token!
+inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec) {
+    reset_slot(slot);
+    auto t0 = std::chrono::high_resolution_clock::now();
+    int n = (int)prompt_ids.size();
+    if (d_kv_page_table != nullptr) {
+        if (!ensure_slot_kv_pages(slot, n + 1)) {
+            fprintf(stderr, "[FATAL] Paged KV pool exhausted during prefill_slot(slot=%d, n=%d, free=%d)\n",
+                    slot, n, kv_free_tokens());
+            exit(1);
+        }
+        cur_paged_slot = slot;
+    }
+    int pos = 0;
+    bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 2048 && n > 0);
+    __nv_bfloat16* emb_bufs[2] = {h_embed_hyper_tmp, h_embed_hyper_pf_alt};
+    __nv_bfloat16* ple_bufs[2] = {h_ple_emb_tmp, h_ple_emb_pf_alt};
+    bool ev_recorded[2] = {false, false};
+    std::future<void> next_pf_fut;
+    auto compute_chunk_host = [&](int p_off, int B_len, int buf_slot) {
+        if (ev_recorded[buf_slot]) {
+            CUDA_CHECK(cudaEventSynchronize(ev_pf_h2d_done[buf_slot]));
+        }
+        if (embed_on_demand) {
+            cpu_embed_prefetch_range(prompt_ids.data() + p_off, B_len, emb_bufs[buf_slot]);
+        }
+        if (ple_on_demand) {
+            int64_t prev0 = (p_off >= 2) ? prompt_ids[p_off - 2] : PLE_EOS_ID;
+            int64_t prev1 = (p_off >= 1) ? prompt_ids[p_off - 1] : PLE_EOS_ID;
+            cpu_ple_compute_range(prompt_ids.data() + p_off, B_len, prev0, prev1, ple_bufs[buf_slot]);
+        }
+    };
+    if (do_pf_pipe) {
+        compute_chunk_host(0, std::min(pf_chunk, n), 0);
+    }
+    int chunk_idx = 0;
+    for (int off = 0; off < n; off += pf_chunk, ++chunk_idx) {
+        int B = std::min(pf_chunk, n - off);
+        bool is_last = (off + B == n);
+        int cur_slot = chunk_idx & 1;
+        if (do_pf_pipe && chunk_idx > 0 && next_pf_fut.valid()) {
+            next_pf_fut.get();
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, prompt_ids.data() + off, (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+        if (do_pf_pipe && !is_last && B > 64) {
+            int next_p = off + B;
+            int next_B = std::min(pf_chunk, n - next_p);
+            int next_slot = cur_slot ^ 1;
+            next_pf_fut = std::async(std::launch::async, [&, next_p, next_B, next_slot]() {
+                compute_chunk_host(next_p, next_B, next_slot);
+            });
+        }
+        forward_target_body(
+            B, false, false, nullptr, pos, is_last, false,
+            (do_pf_pipe && embed_on_demand) ? emb_bufs[cur_slot] : nullptr,
+            (do_pf_pipe && ple_on_demand)   ? ple_bufs[cur_slot] : nullptr,
+            do_pf_pipe ? ev_pf_h2d_done[cur_slot] : nullptr
+        );
+        if (do_pf_pipe) ev_recorded[cur_slot] = true;
+        pos += B;
+    }
+    int64_t first_tok = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&first_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (d_kv_page_table != nullptr && n >= KV_PAGE_TOKENS) {
+        const int full_pages = n / KV_PAGE_TOKENS;
+        uint64_t prev_hash = 0ULL;
+        int32_t page_toks[KV_PAGE_TOKENS];
+        bool pt_dirty = false;
+        for (int pg = 0; pg < full_pages; ++pg) {
+            const int base = pg * KV_PAGE_TOKENS;
+            for (int j = 0; j < KV_PAGE_TOKENS; ++j) {
+                page_toks[j] = static_cast<int32_t>(prompt_ids[base + j]);
+            }
+            const uint64_t h = zako_kv::hash_prefix_page(prev_hash, page_toks, KV_PAGE_TOKENS);
+            if (kv_pool.attach_prefix_page(slot, pg, h)) {
+                pt_dirty = true;
+            } else {
+                kv_pool.register_prefix_page(slot, pg, h);
+            }
+            prev_hash = h;
+        }
+        if (pt_dirty) sync_slot_kv_page_table(slot);
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    pf_sec = std::chrono::duration<double>(t1 - t0).count();
+    out_pos = pos;
+    cur_kv_base = 0;
+    cur_paged_slot = -1;
+    return first_tok;
+}
+
+// Lockstep Continuous Batched Decode for B (1..max_slots) concurrent users!
+inline void Qwen4IQEngine::forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks) {
+    int h_kv_base[16];
+    for (int b = 0; b < B; ++b) {
+        h_kv_base[b] = h_slots[b] * slot_max_seq;
+        if (d_kv_page_table != nullptr) {
+            if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1) ||
+                !prepare_slot_kv_write_page(h_slots[b], h_pos[b] / KV_PAGE_TOKENS)) {
+                fprintf(stderr, "[FATAL] Paged KV pool exhausted in forward_batch_decode(slot=%d, pos=%d)\n",
+                        h_slots[b], h_pos[b]);
+                exit(1);
+            }
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    forward_target_body(B, false, false, nullptr, 0, true, true);
+    CUDA_CHECK(cudaMemcpyAsync(h_out_toks, d_out_ids, (size_t)B * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+inline size_t Qwen4IQEngine::kv_token_bytes_per_layer() const {
+    if (kv_mode == 0) return 2ULL * 256ULL * sizeof(__nv_bfloat16);
+    if (kv_mode == 1) return 2ULL * 256ULL * sizeof(int8_t);
+    return 2ULL * 128ULL * sizeof(uint8_t);
+}
+
+inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len) const {
+    size_t b = 0;
+    b += 9ULL * HC_DIM * sizeof(uint16_t);
+    b += 30ULL * 32ULL * 128ULL * 128ULL * sizeof(float);
+    b += 30ULL * 3ULL * GDN_QKV_DIM * sizeof(float);
+    b += (size_t)NUM_QSA_LAYERS * 3ULL * 128ULL * sizeof(uint16_t);
+    size_t kv_b = (size_t)pos * kv_token_bytes_per_layer();
+    b += (size_t)NUM_QSA_LAYERS * 2ULL * kv_b;
+    if (kv_mode != 0) {
+        b += (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)pos * 2ULL * 8ULL * sizeof(uint16_t);
+    }
+    size_t n_grp = (size_t)((pos + 3) / 4);
+    b += (size_t)NUM_QSA_LAYERS * n_grp * (128ULL + sizeof(float));
+    if (has_dflash) {
+        size_t df_s = (size_t)std::min(df_len, DF_SLIDING_WIN);
+        b += (size_t)DF_NUM_LAYERS * 2ULL * df_s * 2ULL * 128ULL * sizeof(uint16_t);
+    }
+    b += (size_t)HIDDEN_SIZE * sizeof(uint16_t);
+    b += (size_t)(HIDDEN_SIZE / 32) * sizeof(block_q8_1);
+    return b;
+}
+
+inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok) {
+    int P = (int)ids.size();
+    size_t need = prefix_snapshot_bytes(P, df_ctx_len);
+    if (P < 64 || need > PREFIX_CACHE_MAX_BYTES) return;
+    PrefixCacheEntry& c = prefix_cache;
+    c.valid = false;
+    c.tokens = ids;
+    c.next_tok = next_tok;
+    c.pos = cur_pos;
+    c.df_ctx_len_saved = df_ctx_len;
+    c.bytes = need;
+    CUDA_CHECK(cudaMemcpyAsync(c.ple_prev, d_ple_prev, 2 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    c.ple_conv.resize(9ULL * HC_DIM);
+    CUDA_CHECK(cudaMemcpyAsync(c.ple_conv.data(), d_ple_conv_state, c.ple_conv.size() * 2, cudaMemcpyDeviceToHost, stream));
+    constexpr size_t gdn_l = 32ULL * 128ULL * 128ULL;
+    constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
+    c.gdn_state.resize(30ULL * gdn_l);
+    c.gdn_conv.resize(30ULL * conv_l);
+    for (int i = 0; i < 30; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(c.gdn_state.data() + i * gdn_l, d_gdn_state[i], gdn_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(c.gdn_conv.data() + i * conv_l, d_gdn_conv_state[i], conv_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    c.idx_tail.resize((size_t)NUM_QSA_LAYERS * 3ULL * 128ULL);
+    size_t kv_b = (size_t)P * kv_token_bytes_per_layer();
+    c.k_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
+    c.v_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
+    size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+    c.k_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
+    c.v_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
+    size_t n_grp = (size_t)((P + 3) / 4);
+    c.idx_k_grp.resize((size_t)NUM_QSA_LAYERS * n_grp * 128ULL);
+    c.idx_k_sc.resize((size_t)NUM_QSA_LAYERS * n_grp);
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        CUDA_CHECK(cudaMemcpyAsync(c.idx_tail.data() + q * 3ULL * 128ULL, d_idx_tail[q], 3ULL * 128ULL * 2, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b, d_k_cache[q], kv_b, cudaMemcpyDefault, stream));
+        CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b, d_v_cache[q], kv_b, cudaMemcpyDefault, stream));
+        if (sc_elems > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems, d_k_scales[q], sc_elems * 2, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems, d_v_scales[q], sc_elems * 2, cudaMemcpyDefault, stream));
+        }
+        if (n_grp > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(c.idx_k_grp.data() + q * n_grp * 128ULL, d_idx_k_grp[q], n_grp * 128ULL, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c.idx_k_sc.data() + q * n_grp, d_idx_k_sc[q], n_grp * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+    }
+    if (has_dflash) {
+        size_t df_s = (size_t)std::min(df_ctx_len, DF_SLIDING_WIN);
+        size_t df_e = df_s * 2ULL * 128ULL;
+        c.df_k.resize((size_t)DF_NUM_LAYERS * df_e);
+        c.df_v.resize((size_t)DF_NUM_LAYERS * df_e);
+        if (df_e > 0) {
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+                CUDA_CHECK(cudaMemcpyAsync(c.df_k.data() + l * df_e, d_df_k_cache[l], df_e * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c.df_v.data() + l * df_e, d_df_v_cache[l], df_e * 2, cudaMemcpyDeviceToHost, stream));
+            }
+        }
+    }
+    c.last_mixed.resize(HIDDEN_SIZE);
+    c.last_q8_2048.resize(HIDDEN_SIZE / 32);
+    CUDA_CHECK(cudaMemcpyAsync(c.last_mixed.data(), d_mixed, HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(c.last_q8_2048.data(), d_q8_2048, (HIDDEN_SIZE / 32) * sizeof(block_q8_1), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    c.valid = true;
+}
+
+inline void Qwen4IQEngine::restore_prefix_cache() {
+    const PrefixCacheEntry& c = prefix_cache;
+    int P = c.pos;
+    cur_pos = P;
+    df_ctx_len = c.df_ctx_len_saved;
+    spec_guard.reset(P);
+    CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, c.ple_prev, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, c.ple_conv.data(), c.ple_conv.size() * 2, cudaMemcpyHostToDevice, stream));
+    constexpr size_t gdn_l = 32ULL * 128ULL * 128ULL;
+    constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
+    for (int i = 0; i < 30; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], c.gdn_state.data() + i * gdn_l, gdn_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], c.gdn_conv.data() + i * conv_l, conv_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+    }
+    size_t kv_b = (size_t)P * kv_token_bytes_per_layer();
+    size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+    size_t n_grp = (size_t)((P + 3) / 4);
+    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], c.idx_tail.data() + q * 3ULL * 128ULL, 3ULL * 128ULL * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_k_cache[q], c.k_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_v_cache[q], c.v_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
+        if (sc_elems > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q], c.k_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q], c.v_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+        }
+        if (n_grp > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(d_idx_k_grp[q], c.idx_k_grp.data() + q * n_grp * 128ULL, n_grp * 128ULL, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_idx_k_sc[q], c.idx_k_sc.data() + q * n_grp, n_grp * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+    }
+    if (has_dflash) {
+        size_t df_s = (size_t)std::min(df_ctx_len, DF_SLIDING_WIN);
+        size_t df_e = df_s * 2ULL * 128ULL;
+        if (df_e > 0) {
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+                CUDA_CHECK(cudaMemcpyAsync(d_df_k_cache[l], c.df_k.data() + l * df_e, df_e * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_df_v_cache[l], c.df_v.data() + l * df_e, df_e * 2, cudaMemcpyHostToDevice, stream));
+            }
+        }
+    }
+    if (c.last_mixed.size() == HIDDEN_SIZE) {
+        CUDA_CHECK(cudaMemcpyAsync(d_mixed, c.last_mixed.data(), HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    }
+    if (c.last_q8_2048.size() == (HIDDEN_SIZE / 32)) {
+        CUDA_CHECK(cudaMemcpyAsync(d_q8_2048, c.last_q8_2048.data(), (HIDDEN_SIZE / 32) * sizeof(block_q8_1), cudaMemcpyHostToDevice, stream));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_out_ids, &c.next_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+

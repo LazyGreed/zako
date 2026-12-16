@@ -343,19 +343,39 @@ def test_chat_ui_user_menu_and_native_control_scrub():
     topbar_end = html.index("</header>", topbar_start)
     topbar_html = html[topbar_start:topbar_end]
 
-    # Sidebar theme switch removed; no standalone Account link in topbar
+    # Sidebar theme switch removed; no standalone Account/Docs links or Settings in topbar
     assert "theme-switch" not in sidebar_html
     assert 'data-theme-choice=' not in sidebar_html
     assert '<a class="quiet account-link" href="/account">Account</a>' not in topbar_html
+    assert '<a class="quiet account-link" href="/docs">Docs</a>' not in topbar_html
+    assert 'id="settings"' not in topbar_html
+    assert 'id="max-output"' not in html
 
-    # User Menu Dropdown present in topbar
+    # User Menu Dropdown present in topbar and positioned rightmost (after refresh & connection)
     assert 'id="user-menu"' in topbar_html
     assert 'id="user-menu-trigger"' in topbar_html
     assert 'id="user-menu-label"' in topbar_html
     assert 'id="user-menu-panel"' in topbar_html
-    assert 'href="/account"' in topbar_html and "My Account" in topbar_html
-    assert 'id="user-menu-logout"' in topbar_html
-    assert 'id="user-menu-signin"' in topbar_html
+    assert topbar_html.index('id="refresh"') < topbar_html.index('id="connection"') < topbar_html.index('id="user-menu"')
+
+    # User Menu panel items: My Account, Admin (role-gated, hidden by default), Docs, Appearance, Sign Out
+    panel_start = topbar_html.index('id="user-menu-panel"')
+    panel_html = topbar_html[panel_start:]
+    assert 'href="/account"' in panel_html and "My Account" in panel_html
+    assert 'id="user-menu-admin"' in panel_html and 'href="/admin"' in panel_html
+    admin_tag = re.search(r'<a[^>]*id="user-menu-admin"[^>]*>', panel_html)
+    assert admin_tag is not None and "hidden" in admin_tag.group(0)
+    assert 'href="/docs"' in panel_html and "Docs" in panel_html
+    assert "Appearance" in panel_html
+    assert 'id="user-menu-logout"' in panel_html and "Sign Out" in panel_html
+    assert 'id="user-menu-signin"' in panel_html
+    assert (
+        panel_html.index("My Account")
+        < panel_html.index('id="user-menu-admin"')
+        < panel_html.index('href="/docs"')
+        < panel_html.index("Appearance")
+        < panel_html.index('id="user-menu-logout"')
+    )
 
     # 3 icon-only theme buttons (no visible text inside buttons)
     for choice in ("system", "light", "dark"):
@@ -385,7 +405,9 @@ def test_chat_ui_user_menu_and_native_control_scrub():
     assert ".user-menu-panel" in css
     assert '.user-menu-theme-btn[aria-pressed="true"]' in css
 
-    # JS wires user menu state, dismissal, and logout
+    # JS wires user menu state (including role-gated Admin), dismissal, and logout
     assert "setUserMenuState" in js
+    assert "userMenuAdmin" in js
+    assert '"super_admin"' in js
     assert "closeUserMenu" in js
     assert '"/auth/logout"' in js

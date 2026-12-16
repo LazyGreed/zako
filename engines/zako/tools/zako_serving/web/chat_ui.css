@@ -85,14 +85,6 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
 .connection::before {content:"";display:inline-block;width:7px;height:7px;margin-right:7px;border-radius:50%;border:1px solid var(--graphite);}
 .connection[data-state="online"]::before {background:var(--cobalt);border-color:var(--cobalt);}
 .refresh {font-size:15px;padding:6px 9px;}
-.settings {position:relative;font-size:14px;}
-.settings summary {list-style:none;padding:7px 11px;border:1px solid var(--rules);border-radius:2px;}
-.settings summary::-webkit-details-marker {display:none;}
-.settings[open] summary {border-color:var(--graphite);background:var(--paper-alt);}
-.settings-panel {position:absolute;right:0;top:calc(100% + 6px);width:264px;padding:16px;background:var(--paper);border:1px solid var(--graphite);border-radius:2px;z-index:30;}
-.settings-panel label {display:block;font-size:13px;font-weight:600;margin-bottom:8px;}
-.settings-panel input {width:100%;background:var(--paper);color:var(--ink);border:1px solid var(--graphite);border-radius:0;padding:8px 10px;font:14px var(--mono);}
-.settings-panel input:focus-visible {border-color:var(--cobalt);outline:none;}
 .menu {display:none;}
 
 .thread {min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;}
@@ -347,9 +339,6 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
 @media (pointer: coarse) { .history-item .history-delete { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }
 
-.account-link { text-decoration: none; white-space: nowrap; }
-.account-link:hover { color: var(--cobalt-deep); }
-@media (max-width: 600px) { .account-link { padding-inline: 4px; } }
 
 /* Chat workspace: familiar interaction geometry, original Living Notebook tokens. */
 .app { grid-template-columns:240px minmax(0,1fr); }

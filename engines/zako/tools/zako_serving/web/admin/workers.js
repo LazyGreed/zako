@@ -1,0 +1,1334 @@
+(() => {
+  "use strict";
+  const Z = window.ZakoAdmin;
+  if (!Z || Z._loaded.workers) return;
+  Z._loaded.workers = true;
+  const { SYSRES_REFRESH_MS, state, el, clearNode, fmtInt, fmtCompact, showToast, apiRequest, openConfirmModal } = Z;
+
+  async function fetchCluster(keyOverride, silent) {
+    try {
+      const data = await apiRequest("GET", "/admin/api/cluster", undefined, keyOverride);
+      state.cluster = data;
+      return true;
+    } catch (err) {
+      if (err.status === 404) {
+        state.cluster = null;
+        return false;
+      }
+      if (!silent && err.status !== 401 && err.status !== 403) {
+        showToast("Cluster refresh failed: " + err.message, "error");
+      }
+      return false;
+    }
+  }
+
+  function stopSysResPolling() {
+    if (state.sysResTimer !== null) {
+      window.clearInterval(state.sysResTimer);
+      state.sysResTimer = null;
+    }
+  }
+
+  function syncSysResPolling() {
+    stopSysResPolling();
+    document.querySelectorAll("[data-sysres-toggle]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(state.sysResLive));
+      btn.textContent = state.sysResLive ? "Live 3s" : "Paused";
+    });
+    if (state.sysResLive && state.authenticated) {
+      state.sysResTimer = window.setInterval(() => {
+        if (document.visibilityState === "visible") {
+          fetchSystemResources(true);
+        }
+      }, SYSRES_REFRESH_MS);
+    }
+  }
+
+  async function fetchSystemResources(silent) {
+    if (!state.authenticated || state.sysResInFlight) return;
+    state.sysResInFlight = true;
+    try {
+      const data = await apiRequest("GET", "/admin/api/system-resources");
+      state.sysRes = data;
+      state.sysResError = null;
+      state.sysResUpdatedAt = new Date();
+      renderSystemResources();
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        return;
+      }
+      state.sysResError = err.message || "Telemetry unavailable";
+      renderSystemResources();
+      if (!silent) {
+        showToast("Telemetry failed: " + state.sysResError, "error");
+      }
+    } finally {
+      state.sysResInFlight = false;
+    }
+  }
+
+  function fmtUptime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m ${s % 60}s`;
+  }
+
+  function fmtNum1(n) {
+    const v = Number(n);
+    return Number.isFinite(v) ? v.toFixed(1) : "0.0";
+  }
+
+  function barClassForPct(pct) {
+    const v = Number(pct) || 0;
+    if (v >= 90) return "sysres-bar-fill is-high";
+    if (v >= 75) return "sysres-bar-fill is-warn";
+    return "sysres-bar-fill";
+  }
+
+  function buildMetricRow(label, rightText, pct) {
+    const reported = pct !== null && pct !== undefined && Number.isFinite(Number(pct));
+    const clamped = reported ? Math.max(0, Math.min(100, Number(pct))) : 0;
+    return el("div", { className: "sysres-row" }, [
+      el("div", { className: "sysres-row-top" }, [
+        el("span", { className: "sysres-metric-label", textContent: label }),
+        el("span", { className: "sysres-val", textContent: rightText }),
+      ]),
+      el("div", { className: "sysres-bar", dataset: { reported: String(reported) },
+        ...(reported ? {role: "meter", "aria-label": label, "aria-valuemin": "0",
+          "aria-valuemax": "100", "aria-valuenow": String(clamped)} : {"aria-hidden": "true"}) }, [
+        el("div", { className: barClassForPct(clamped), style: { width: clamped.toFixed(1) + "%" } }),
+      ]),
+    ]);
+  }
+
+  function buildTelemetryCard(title, subtitle, badges, sr, statusClass) {
+    const card = el("article", { className: "sysres-card" + (statusClass ? " " + statusClass : "") });
+    const badgeNodes = badges.map((b) =>
+      el("span", { className: "badge" + (b.cls ? " " + b.cls : ""), textContent: b.text })
+    );
+    card.appendChild(
+      el("div", { className: "sysres-card-head" }, [
+        el("div", {}, [
+          el("div", { className: "sysres-machine-name", textContent: title }),
+          el("div", { className: "sysres-machine-meta", textContent: subtitle }),
+        ]),
+        el("div", { className: "sysres-head-badges" }, badgeNodes),
+      ])
+    );
+
+    if (!sr) {
+      card.appendChild(
+        el("div", { className: "muted-text", textContent: "Telemetry not reported by this node." })
+      );
+      return card;
+    }
+
+    const metrics = el("div", { className: "sysres-metrics" });
+    if (sr.cpu) {
+      const cpuPct = Number(sr.cpu.percent) || 0;
+      const cores = sr.cpu.cores ? `${sr.cpu.cores}c` : "";
+      const loads =
+        sr.cpu.load_1m !== undefined
+          ? `load ${fmtNum1(sr.cpu.load_1m)} / ${fmtNum1(sr.cpu.load_5m)} / ${fmtNum1(sr.cpu.load_15m)}`
+          : "";
+      const meta = [cores, loads].filter(Boolean).join(" · ");
+      metrics.appendChild(
+        buildMetricRow("CPU", `${fmtNum1(cpuPct)}%${meta ? "  (" + meta + ")" : ""}`, cpuPct)
+      );
+    }
+
+    if (sr.memory) {
+      const memPct = Number(sr.memory.percent) || 0;
+      metrics.appendChild(
+        buildMetricRow(
+          "RAM",
+          `${fmtNum1(sr.memory.used_gib)} / ${fmtNum1(sr.memory.total_gib)} GiB (${fmtNum1(memPct)}%)`,
+          memPct
+        )
+      );
+    }
+
+    if (sr.disk) {
+      const diskPct = Number(sr.disk.percent) || 0;
+      const mount = sr.disk.path ? ` [${sr.disk.path}]` : "";
+      metrics.appendChild(
+        buildMetricRow(
+          "Disk" + mount,
+          `${fmtNum1(sr.disk.used_gib)} / ${fmtNum1(sr.disk.total_gib)} GiB (${fmtNum1(diskPct)}%)`,
+          diskPct
+        )
+      );
+    }
+    card.appendChild(metrics);
+
+    const gpus = Array.isArray(sr.gpus) ? sr.gpus : [];
+    if (gpus.length > 0) {
+      const gpuWrap = el("div", { className: "sysres-gpus" });
+      gpus.forEach((g, idx) => {
+        const gIndex = g.index !== undefined ? g.index : idx;
+        const gName = g.name || `GPU ${gIndex}`;
+        const utilPct = g.utilization_pct == null ? null : Number(g.utilization_pct);
+        const statsParts = [];
+        if (g.temperature_c !== undefined && g.temperature_c !== null) {
+          statsParts.push(`${Math.round(Number(g.temperature_c))}°C`);
+        }
+        if (g.power_w !== undefined && g.power_w !== null) {
+          const pl = g.power_limit_w ? ` / ${Math.round(Number(g.power_limit_w))}W` : "W";
+          statsParts.push(`${Math.round(Number(g.power_w))}${g.power_limit_w ? "" : ""}${pl}`);
+        }
+        const gpuBox = el("div", { className: "sysres-gpu-item" }, [
+          el("div", { className: "sysres-gpu-head" }, [
+            el("span", { className: "sysres-gpu-name", textContent: `GPU ${gIndex} · ${gName}` }),
+            el("span", { className: "sysres-gpu-stats", textContent: (g.sample_stale ? "Stale · " : "") + (statsParts.join(" · ") || "Not reported") }),
+          ]),
+        ]);
+
+        const bars = el("div", { className: "sysres-gpu-bars" });
+        bars.appendChild(buildMetricRow("Utilization", utilPct == null ? "Not reported" : fmtNum1(utilPct)+"%", utilPct));
+
+        if (g.unified_memory) {
+          const usedGiB = g.memory_used_mib != null ? (Number(g.memory_used_mib) / 1024).toFixed(1) : null;
+          const vramTxt = usedGiB !== null ? `${usedGiB} GiB · Unified Memory` : "Unified Memory (shared RAM)";
+          // Shared system RAM is not dedicated VRAM utilization.
+          bars.appendChild(buildMetricRow("VRAM", vramTxt, null));
+        } else {
+          const usedGiB = (Number(g.memory_used_mib) || 0) / 1024;
+          const totalGiB = (Number(g.memory_total_mib) || 0) / 1024;
+          const memPct = g.memory_pct != null ? Number(g.memory_pct) : null;
+          bars.appendChild(
+            buildMetricRow("VRAM", `${usedGiB.toFixed(1)} / ${totalGiB.toFixed(1)} GiB (${fmtNum1(memPct)}%)`, memPct)
+          );
+        }
+        gpuBox.appendChild(bars);
+        gpuWrap.appendChild(gpuBox);
+      });
+      card.appendChild(gpuWrap);
+    }
+
+    return card;
+  }
+
+  function hostReportsMatch(a, b) {
+    if (!a || !b || !a.hostname || a.hostname !== b.hostname) return false;
+    if (a.host_instance_id && b.host_instance_id) return a.host_instance_id === b.host_instance_id;
+    const fields = [a.timestamp, a.uptime_s, b.timestamp, b.uptime_s,
+      a.cpu?.cores, b.cpu?.cores, a.memory?.total_gib, b.memory?.total_gib];
+    if (!fields.every(v => typeof v === "number" && Number.isFinite(v))) return false;
+    if (Math.abs((a.timestamp - a.uptime_s) - (b.timestamp - b.uptime_s)) > 2) return false;
+    if (a.cpu.cores !== b.cpu.cores || a.memory.total_gib !== b.memory.total_gib) return false;
+    if (!Array.isArray(a.gpus) || !Array.isArray(b.gpus)) return false;
+    const fingerprint = sr => JSON.stringify(sr.gpus.map(g =>
+      [g.index, g.name, Boolean(g.unified_memory), g.memory_total_mib ?? null]));
+    return fingerprint(a) === fingerprint(b);
+  }
+
+  function groupTelemetryHosts(data) {
+    const groups = [];
+    const add = (service, report) => {
+      const group = report ? groups.find(g => g.reports.length &&
+        g.reports.every(r => hostReportsMatch(r, report))) : null;
+      if (group) {
+        group.services.push(service);
+        group.reports.push(report);
+        if ((report.timestamp ?? 0) > (group.sample.timestamp ?? 0)) group.sample = report;
+      } else {
+        groups.push({services: [service], reports: report ? [report] : [], sample: report || null});
+      }
+    };
+    if (data.host) add({name: "Gateway", status: "online", gateway: true}, data.host);
+    for (const n of (Array.isArray(data.nodes) ? data.nodes : [])) {
+      add({name: n.name || "Worker", status: String(n.status || "unknown").toLowerCase(),
+        tier: n.tier, gateway: false}, n.system_resources);
+    }
+    return groups;
+  }
+
+  function renderSystemResources() {
+    const grids = [
+      document.getElementById("overview-sysres-grid"),
+      document.getElementById("cluster-sysres-grid"),
+    ].filter(Boolean);
+
+    const clockText = state.sysResUpdatedAt
+      ? "Updated " + state.sysResUpdatedAt.toLocaleTimeString([], { hour12: false })
+      : state.sysResError ? "Telemetry offline" : "Telemetry —";
+    ["overview-sysres-clock", "cluster-sysres-clock"].forEach((id) => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = clockText;
+    });
+
+    const groups = state.sysRes ? groupTelemetryHosts(state.sysRes) : [];
+    const countText = state.sysRes ? groups.filter(g => g.sample).length +
+      " reported hosts" + (groups.some(g => !g.sample) ?
+        " · " + groups.filter(g => !g.sample).length + " worker reports missing" : "") : "Awaiting telemetry";
+    ["overview-host-count", "cluster-host-count"].forEach(id => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = countText;
+    });
+    grids.forEach(grid => {
+      clearNode(grid);
+      if (!groups.length) {
+        grid.appendChild(el("div", {className: "sysres-empty", textContent: state.sysResError
+          ? "System resources endpoint unavailable: " + state.sysResError
+          : state.sysRes ? "No host or worker telemetry reported." : "Waiting for live system telemetry…"}));
+        return;
+      }
+      for (const group of groups) {
+        const sr = group.sample;
+        const services = group.services;
+        const badges = services.map(service => ({
+          text: service.name + " · " + service.status,
+          cls: ["healthy", "online"].includes(service.status) ? "badge-online" :
+            ["draining", "degraded"].includes(service.status) ? "badge-degraded" : "badge-offline",
+        }));
+        const healthy = services.some(service => ["healthy", "online"].includes(service.status));
+        const sampleAge = sr && Number.isFinite(sr.timestamp) ?
+          Math.max(0, Math.floor((Date.now() / 1000) - sr.timestamp)) : null;
+        const sub = [
+          sr && sr.uptime_s !== undefined ? "Up " + fmtUptime(sr.uptime_s) : "",
+          sampleAge !== null ? (sampleAge > 30 ? "Last reported " + fmtUptime(sampleAge) + " ago" : "Sample " + sampleAge + "s ago") : "",
+        ].filter(Boolean).join(" · ");
+        const card = buildTelemetryCard(sr?.hostname || services[0].name,
+          sub || "No confirmed host telemetry", badges, sr, healthy ? "" : "is-offline");
+        card.dataset.hostReport = sr ? "present" : "missing";
+        card.dataset.services = services.map(service => service.name).join(",");
+        grid.appendChild(card);
+      }
+    });
+  }
+
+  function renderClusterPanel() {
+    const panel = document.getElementById("panel-cluster");
+    if (!panel) return;
+    if (!state.cluster) {
+      const countBadge = document.getElementById("cluster-count-badge");
+      if (countBadge) countBadge.textContent = "0 / 0";
+      const thresholdBadge = document.getElementById("cluster-threshold-badge");
+      if (thresholdBadge) thresholdBadge.textContent = "Fast ctx ≤ —";
+      const tbody = document.getElementById("cluster-tbody");
+      if (tbody) {
+        clearNode(tbody);
+        tbody.appendChild(
+          el("tr", null, el("td", {
+            colspan: "11",
+            className: "empty-cell",
+            textContent: "Cluster routing not configured on this server.",
+          }))
+        );
+      }
+      return;
+    }
+    const nodes = Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
+    const healthyCount =
+      state.cluster.healthy_nodes !== undefined
+        ? Number(state.cluster.healthy_nodes)
+        : nodes.filter((n) => Boolean(n.healthy)).length;
+    const totalCount =
+      state.cluster.total_nodes !== undefined
+        ? Number(state.cluster.total_nodes)
+        : nodes.length;
+
+    const countBadge = document.getElementById("cluster-count-badge");
+    if (countBadge) {
+      countBadge.textContent = fmtInt(healthyCount) + " / " + fmtInt(totalCount) + " healthy";
+    }
+
+    const thresholdBadge = document.getElementById("cluster-threshold-badge");
+    if (thresholdBadge) {
+      const threshold = state.cluster.fast_ctx_threshold;
+      thresholdBadge.textContent =
+        "Fast ctx ≤ " +
+        (threshold !== undefined && threshold !== null ? fmtInt(threshold) : "—");
+    }
+
+    const tbody = document.getElementById("cluster-tbody");
+    if (!tbody) return;
+    clearNode(tbody);
+
+    if (nodes.length === 0) {
+      tbody.appendChild(
+        el(
+          "tr",
+          null,
+          el("td", {
+            colspan: "11",
+            className: "empty-cell",
+            textContent: "No cluster nodes configured.",
+          })
+        )
+      );
+      return;
+    }
+
+    for (const node of nodes) {
+      const name = node.name || "—";
+      const url = node.url || "—";
+      const tier = String(node.tier || "auto").toLowerCase();
+      const tierClass =
+        tier === "fast"
+          ? "badge-tier-fast"
+          : tier === "capacity"
+            ? "badge-tier-capacity"
+            : "badge-tier-auto";
+      const healthy = Boolean(node.healthy);
+      const hasRtt =
+        node.last_rtt_ms !== null &&
+        node.last_rtt_ms !== undefined &&
+        Number.isFinite(Number(node.last_rtt_ms));
+      const rttText = hasRtt ? Math.round(Number(node.last_rtt_ms)) + " ms" : "";
+      const lastErr = node.last_error ? String(node.last_error) : "";
+
+      const nameCell = el("td", null, [
+        el("div", { className: "user-cell-name", textContent: name }),
+        node.enabled === false
+          ? el("div", { className: "user-cell-sub", textContent: "disabled" })
+          : null,
+      ]);
+
+      const urlCell = el("td", { className: "mono-cell", textContent: url });
+
+      const tierCell = el(
+        "td",
+        null,
+        el("span", { className: "badge " + tierClass, textContent: tier })
+      );
+
+      const statusPill = el(
+        "span",
+        {
+          className: "node-status-pill",
+          dataset: { healthy: String(healthy) },
+          title: lastErr || (healthy ? "Healthy" : "Unhealthy"),
+        },
+        [
+          el("span", { className: "status-dot", "aria-hidden": "true" }),
+          el("span", { textContent: healthy ? "Healthy" : "Unhealthy" }),
+          rttText ? el("span", { className: "node-rtt", textContent: rttText }) : null,
+        ]
+      );
+
+      const draining = node.draining === true;
+      const drainingBadge = draining
+        ? el("span", {
+            className: "badge badge-expired node-draining-badge",
+            title: "Node is draining — no new requests routed",
+            textContent: "Draining",
+          })
+        : null;
+
+      const cooldown = node.cooldown && node.cooldown.cooling_down ? node.cooldown : null;
+      const cooldownSec = cooldown ? Math.max(0, Math.ceil(Number(cooldown.cooldown_remaining_s || 0))) : 0;
+      const cooldownBadge = cooldown
+        ? el("span", {
+            className: "badge badge-warn node-cooldown-pill",
+            title: [
+              cooldown.consecutive_failures ? `${cooldown.consecutive_failures} consecutive failures` : "",
+              cooldown.last_error ? String(cooldown.last_error) : "",
+            ].filter(Boolean).join(" · ") || "Worker in cooldown",
+            textContent: `Cooldown ${cooldownSec}s`,
+          })
+        : null;
+
+      const statusCell = el("td", null, [
+        el("div", { className: "row-actions" }, [statusPill, drainingBadge, cooldownBadge, node.operator_hold ? el("span",{className:"badge badge-expired",textContent:"Operator hold"}) : null]),
+        !healthy && lastErr
+          ? el("div", { className: "node-error-sub", title: lastErr, textContent: lastErr })
+          : null,
+      ]);
+
+      const maxCtxCell = el("td", {
+        className: "num",
+        textContent:
+          node.max_ctx !== undefined && node.max_ctx !== null ? fmtInt(node.max_ctx) : "—",
+      });
+
+      const activeReqs = Number(node.active_requests || 0);
+      const maxConc = Number(node.effective_concurrency ?? node.max_concurrent ?? 0);
+      const hasExecSlots =
+        node.execution_slots !== undefined &&
+        node.execution_slots !== null &&
+        Number.isFinite(Number(node.execution_slots));
+      const execSlots = hasExecSlots ? Number(node.execution_slots) : null;
+      const concCell = el("td", {
+        className: "num",
+        textContent:
+          execSlots !== null
+            ? fmtInt(activeReqs) + " / " + fmtInt(execSlots) + (maxConc > 0 && maxConc !== execSlots ? " (cap " + fmtInt(maxConc) + ")" : "")
+            : fmtInt(activeReqs) + " / " + fmtInt(maxConc),
+      });
+
+      const hasQueueDepth =
+        node.queue_depth !== undefined &&
+        node.queue_depth !== null &&
+        Number.isFinite(Number(node.queue_depth));
+      const hasMaxQueue =
+        node.max_queue !== undefined &&
+        node.max_queue !== null &&
+        Number.isFinite(Number(node.max_queue));
+      const queueDepthVal = hasQueueDepth ? fmtInt(node.queue_depth) : "0";
+      const queueCell = el("td", {
+        className: "num",
+        textContent: hasMaxQueue ? queueDepthVal + " / " + fmtInt(node.max_queue) : queueDepthVal,
+      });
+
+      const hasTps =
+        node.avg_tps !== undefined &&
+        node.avg_tps !== null &&
+        Number.isFinite(Number(node.avg_tps));
+      const tpsCell = el("td", {
+        className: "num",
+        textContent: hasTps ? Number(node.avg_tps).toFixed(1) : "—",
+      });
+
+      const hasTtft =
+        node.avg_ttft_ms !== undefined &&
+        node.avg_ttft_ms !== null &&
+        Number.isFinite(Number(node.avg_ttft_ms));
+      const ttftCell = el("td", {
+        className: "num",
+        textContent: hasTtft ? fmtInt(node.avg_ttft_ms) : "—",
+      });
+
+      const fmtPct = (raw) => {
+        if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) return "—";
+        const v = Number(raw);
+        const pct = v >= 0 && v <= 1 ? v * 100 : v;
+        return pct.toFixed(1) + "%";
+      };
+
+      const utilCell = el("td", {
+        className: "num",
+        textContent: fmtPct(node.utilization),
+      });
+
+      const cacheHitCell = el("td", {
+        className: "num",
+        textContent: fmtPct(node.cache_hit_rate),
+      });
+
+      const fmtMib = (raw) => {
+        if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) return null;
+        const mib = Number(raw);
+        if (mib >= 1024) return (mib / 1024).toFixed(1) + " GiB";
+        return Math.round(mib) + " MiB";
+      };
+      const vramText = fmtMib(node.vram_free_mib);
+      const ramText = fmtMib(node.ram_available_mib);
+      let memText = "—";
+      let memTitle = "VRAM free / RAM available";
+      if (vramText && ramText) {
+        memText = vramText + " / " + ramText;
+        memTitle = "VRAM free: " + vramText + " · RAM available: " + ramText;
+      } else if (vramText) {
+        memText = "VRAM " + vramText;
+        memTitle = "VRAM free: " + vramText;
+      } else if (ramText) {
+        memText = "RAM " + ramText;
+        memTitle = "RAM available: " + ramText;
+      }
+      const budgetRaw = node.max_memory_gib ?? node.policy?.max_memory_gib;
+      const hasBudget =
+        budgetRaw !== undefined &&
+        budgetRaw !== null &&
+        Number.isFinite(Number(budgetRaw)) &&
+        Number(budgetRaw) > 0;
+      const budgetText = hasBudget ? Number(budgetRaw).toFixed(1) + " GiB" : null;
+      const memCell = hasBudget
+        ? el(
+            "td",
+            { title: memTitle + " · Max memory budget: " + budgetText },
+            el("div", { className: "cell-stack" }, [
+              el("div", null, [el("span", { className: "num", textContent: memText })]),
+              el("div", null, [
+                el("span", { className: "muted", textContent: "Budget " }),
+                el("span", { className: "num", textContent: budgetText }),
+              ]),
+            ])
+          )
+        : el("td", {
+            className: "num",
+            title: memTitle,
+            textContent: memText,
+          });
+
+      const totalReqs = Number(node.total_requests || 0);
+      const totalErrs = Number(node.total_errors || 0);
+      const reqsCell = el(
+        "td",
+        {
+          className: "num",
+          title: fmtInt(totalReqs) + " requests · " + fmtInt(totalErrs) + " errors",
+        },
+        [
+          fmtCompact(totalReqs) + " / ",
+          el("span", {
+            className: totalErrs > 0 ? "err-count" : "",
+            textContent: fmtInt(totalErrs),
+          }),
+        ]
+      );
+
+      const rawModels =
+        Array.isArray(node.discovered_models) && node.discovered_models.length > 0
+          ? node.discovered_models
+          : Array.isArray(node.models)
+            ? node.models
+            : [];
+      const modelSlotsMap =
+        node.model_slots && typeof node.model_slots === "object" && !Array.isArray(node.model_slots)
+          ? node.model_slots
+          : null;
+      const modelSlotEntries = modelSlotsMap ? Object.entries(modelSlotsMap) : [];
+      const formattedModels =
+        rawModels.length > 0
+          ? rawModels.map((mid) => {
+              if (modelSlotsMap && Object.prototype.hasOwnProperty.call(modelSlotsMap, mid)) {
+                const s = modelSlotsMap[mid];
+                const slotVal = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
+                if (slotVal !== undefined && slotVal !== null) return `${mid} (${fmtInt(slotVal)}s)`;
+              }
+              return mid;
+            })
+          : modelSlotEntries.map(([mid, s]) => {
+              const slotVal = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
+              return slotVal !== undefined && slotVal !== null ? `${mid} (${fmtInt(slotVal)}s)` : mid;
+            });
+      const modelsText = formattedModels.length > 0 ? formattedModels.join(", ") : "—";
+      const modelsCell = el("td", {
+        className: "models-cell num",
+        title: modelsText,
+        textContent: modelsText,
+      });
+
+      const editBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-xs",
+        textContent: "Edit",
+        onClick: () => openNodeModal(node),
+      });
+
+      const drainBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-xs",
+        textContent: draining ? "Undrain" : "Drain",
+        onClick: (e) => handleToggleDrainNode(node, e.currentTarget),
+      });
+
+      const resetCooldownBtn = cooldown
+        ? el("button", {
+            type: "button",
+            className: "btn-outline btn-xs ops-cooldown-btn",
+            textContent: "Reset Cooldown",
+            onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
+          })
+        : null;
+
+      const removeBtn = el("button", {
+        type: "button",
+        className: "btn-danger-ghost btn-xs",
+        textContent: "Remove",
+        onClick: () => confirmRemoveNode(node),
+      });
+
+      nameCell.appendChild(el("div", { className: "user-cell-sub cluster-endpoint", textContent: url, title: url }));
+      const stackCell = (...pairs) =>
+        el(
+          "td",
+          { className: "cluster-metric-cell" },
+          el(
+            "div",
+            { className: "cell-stack" },
+            pairs.map(([label, cell]) =>
+              el("div", { className: "cell-stack-row" }, [
+                el("span", { className: "cell-stack-label muted", textContent: label }),
+                el("span", { className: "cell-stack-val num", textContent: cell.textContent }),
+              ])
+            )
+          )
+        );
+      const tr = el("tr", null, [
+        nameCell, tierCell, statusCell, maxCtxCell,
+        stackCell([execSlots !== null ? "Exec" : "Active", concCell], [hasMaxQueue ? "Queue" : "Queued", queueCell]),
+        stackCell(["tok/s",tpsCell],["TTFT ms",ttftCell]),
+        stackCell(["Cache",cacheHitCell],["Slots",utilCell]),
+        memCell, reqsCell, modelsCell,
+        el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [editBtn, drainBtn, resetCooldownBtn, removeBtn])),
+      ]);
+      tbody.appendChild(tr);
+    }
+    Z.renderKeyPolicyModelsPicker();
+  }
+
+  async function handleClearNodeCooldown(name, button) {
+    if (!name) return;
+    if (button) button.disabled = true;
+    try {
+      await apiRequest("POST", "/admin/api/cluster/nodes/" + encodeURIComponent(name) + "/cooldown/clear");
+      showToast("Cooldown cleared for " + name + ".", "ok");
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+      await refreshWorkerPolicies(true);
+      if (state.activeView === "operations") {
+        await Z.refreshOperations();
+      }
+    } catch (err) {
+      showToast("Failed to clear cooldown: " + err.message, "error");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function handleProbeCluster() {
+    const btn = document.getElementById("probe-cluster-btn");
+    if (!btn) return;
+    btn.disabled = true;
+    btn.textContent = "Probing…";
+    try {
+      const res = await apiRequest("POST", "/admin/api/cluster/probe");
+      if (state.cluster && res && Array.isArray(res.nodes)) {
+        state.cluster.nodes = res.nodes;
+        state.cluster.total_nodes = res.nodes.length;
+        state.cluster.healthy_nodes = res.nodes.filter((n) => Boolean(n.healthy)).length;
+      }
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+      await refreshWorkerPolicies(true);
+      showToast("Cluster probe complete.", "ok");
+    } catch (err) {
+      showToast("Cluster probe failed: " + err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Probe All";
+    }
+  }
+
+  async function handleAddNode(e) {
+    e.preventDefault();
+    const nameInput = document.getElementById("node-name-input");
+    const urlInput = document.getElementById("node-url-input");
+    const tierSelect = document.getElementById("node-tier-select");
+    const maxCtxInput = document.getElementById("node-max-ctx-input");
+    const maxConcInput = document.getElementById("node-max-concurrent-input");
+    const maxMemGibInput = document.getElementById("node-max-memory-gib-input");
+    const btn = document.getElementById("add-node-btn");
+
+    const name = nameInput.value.trim();
+    const url = urlInput.value.trim();
+    const tier = tierSelect.value;
+    const maxCtx = Number(maxCtxInput.value);
+    const maxConcurrent = Number(maxConcInput.value);
+    const maxMemRaw = maxMemGibInput ? maxMemGibInput.value.trim() : "";
+    const maxMemoryGib = maxMemRaw === "" ? null : Number(maxMemRaw);
+
+    if (!name) {
+      showToast("Enter a node name.", "error");
+      nameInput.focus();
+      return;
+    }
+    if (!url) {
+      showToast("Enter a node URL.", "error");
+      urlInput.focus();
+      return;
+    }
+    if (!Number.isInteger(maxCtx) || maxCtx < 1) {
+      showToast("Max ctx must be a positive integer.", "error");
+      maxCtxInput.focus();
+      return;
+    }
+    if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
+      showToast("Max concurrent must be a positive integer.", "error");
+      maxConcInput.focus();
+      return;
+    }
+    if (maxMemoryGib !== null && (!Number.isFinite(maxMemoryGib) || maxMemoryGib <= 0 || maxMemoryGib > 4096)) {
+      showToast("Max memory budget must be between 0 and 4096 GiB.", "error");
+      maxMemGibInput.focus();
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "Adding…";
+    try {
+      const nodePayload = {
+        name,
+        url,
+        tier,
+        max_ctx: maxCtx,
+        max_concurrent: maxConcurrent,
+      };
+      if (maxMemoryGib !== null) {
+        nodePayload.max_memory_gib = maxMemoryGib;
+      }
+      await apiRequest("POST", "/admin/api/cluster/nodes", nodePayload);
+      nameInput.value = "";
+      urlInput.value = "";
+      if (maxMemGibInput) maxMemGibInput.value = "";
+      showToast("Node " + name + " added.", "ok");
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+    } catch (err) {
+      showToast("Failed to add node: " + err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "+ Add Node";
+    }
+  }
+
+  async function handleToggleDrainNode(node, btn) {
+    const name = node.name || "";
+    if (!name) return;
+    const nextDraining = !Boolean(node.draining);
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = nextDraining ? "Draining…" : "Undraining…";
+    }
+    try {
+      await apiRequest(
+        "POST",
+        "/admin/api/cluster/nodes/" + encodeURIComponent(name) + "/drain",
+        { draining: nextDraining }
+      );
+      showToast(
+        nextDraining ? "Node " + name + " set to draining." : "Node " + name + " undrained.",
+        "ok"
+      );
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+    } catch (err) {
+      showToast(
+        "Failed to " + (nextDraining ? "drain" : "undrain") + " node " + name + ": " + err.message,
+        "error"
+      );
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = node.draining === true ? "Undrain" : "Drain";
+      }
+    }
+  }
+
+  function openNodeModal(node) {
+    if (!node || !node.name) return;
+    const overlay = document.getElementById("node-modal-overlay");
+    const title = document.getElementById("node-modal-title");
+    const errEl = document.getElementById("node-modal-error");
+    const nameInput = document.getElementById("n-name");
+    const urlInput = document.getElementById("n-url");
+    const tierSelect = document.getElementById("n-tier");
+    const maxCtxInput = document.getElementById("n-max-ctx");
+    const maxConcInput = document.getElementById("n-max-concurrent");
+    const maxMemInput = document.getElementById("n-max-memory-gib");
+    const weightInput = document.getElementById("n-weight");
+    const drainingInput = document.getElementById("n-draining");
+    if (!overlay || !nameInput || !urlInput) return;
+
+    state.editingNodeName = String(node.name);
+    if (errEl) {
+      errEl.hidden = true;
+      errEl.textContent = "";
+    }
+    if (title) title.textContent = state.editingNodeName;
+
+    nameInput.value = state.editingNodeName;
+    urlInput.value = node.url || "";
+    const tier = String(node.tier || "auto").toLowerCase();
+    tierSelect.value = ["fast", "capacity", "auto"].includes(tier) ? tier : "auto";
+    maxCtxInput.value = node.max_ctx !== undefined && node.max_ctx !== null ? String(node.max_ctx) : "131072";
+    const concVal = node.max_concurrent ?? node.effective_concurrency ?? 16;
+    maxConcInput.value = concVal !== undefined && concVal !== null ? String(concVal) : "16";
+    const memVal = node.max_memory_gib ?? node.policy?.max_memory_gib;
+    maxMemInput.value = memVal !== undefined && memVal !== null && Number.isFinite(Number(memVal)) ? String(memVal) : "0";
+    const weightVal = node.weight ?? node.effective_weight ?? 1;
+    weightInput.value = weightVal !== undefined && weightVal !== null && Number.isFinite(Number(weightVal)) ? String(weightVal) : "1";
+    drainingInput.checked = Boolean(node.draining);
+
+    overlay.hidden = false;
+    urlInput.focus();
+  }
+
+  function closeNodeModal() {
+    const overlay = document.getElementById("node-modal-overlay");
+    if (overlay) overlay.hidden = true;
+    state.editingNodeName = null;
+  }
+
+  async function handleNodeModalSubmit(e) {
+    e.preventDefault();
+    const name = state.editingNodeName;
+    if (!name) return;
+
+    const errEl = document.getElementById("node-modal-error");
+    const submitBtn = document.getElementById("node-modal-submit");
+    if (errEl) {
+      errEl.hidden = true;
+      errEl.textContent = "";
+    }
+
+    const url = document.getElementById("n-url").value.trim();
+    const tier = document.getElementById("n-tier").value;
+    const maxCtx = Number(document.getElementById("n-max-ctx").value);
+    const maxConcurrent = Number(document.getElementById("n-max-concurrent").value);
+    const maxMemRaw = document.getElementById("n-max-memory-gib").value.trim();
+    const maxMemoryGib = maxMemRaw === "" ? 0 : Number(maxMemRaw);
+    const weight = Number(document.getElementById("n-weight").value);
+    const draining = Boolean(document.getElementById("n-draining").checked);
+
+    const fail = (msg) => {
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.hidden = false;
+      }
+    };
+
+    if (!url) return fail("Worker URL is required.");
+    if (!["fast", "capacity", "auto"].includes(tier)) return fail("Tier must be fast, capacity, or auto.");
+    if (!Number.isInteger(maxCtx) || maxCtx < 1) return fail("Max context must be an integer greater than 0.");
+    if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) return fail("Max concurrent must be an integer greater than 0.");
+    if (!Number.isFinite(maxMemoryGib) || maxMemoryGib < 0) return fail("Max memory budget must be 0 or greater.");
+    if (!Number.isFinite(weight) || weight <= 0) return fail("Weight must be greater than 0.");
+
+    const body = {
+      url,
+      tier,
+      max_ctx: maxCtx,
+      max_concurrent: maxConcurrent,
+      max_memory_gib: maxMemoryGib,
+      weight,
+      draining,
+    };
+
+    submitBtn.disabled = true;
+    const prevLabel = submitBtn.textContent;
+    submitBtn.textContent = "Saving…";
+
+    try {
+      const res = await apiRequest(
+        "PATCH",
+        "/admin/api/cluster/nodes/" + encodeURIComponent(name),
+        body
+      );
+      const updated = (res && res.node) || res;
+      const updatedName = (updated && updated.name) || name;
+      showToast("Worker " + updatedName + " updated.", "ok");
+      closeNodeModal();
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+      Z.renderKpis();
+      Z.renderSidebarCounts();
+      Z.renderOverviewQuickTables();
+      await refreshWorkerPolicies(true);
+      if (state.activeView === "operations") await Z.refreshOperations();
+    } catch (err) {
+      fail(err.message || "Failed to update worker.");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevLabel;
+    }
+  }
+
+  function confirmRemoveNode(node) {
+    const name = node.name || "";
+    if (!name) return;
+    openConfirmModal({
+      title: "Remove node " + name + "?",
+      body: "Traffic will no longer be routed to " + (node.url || name) + ".",
+      confirmLabel: "Remove node",
+      onConfirm: async () => {
+        await apiRequest("DELETE", "/admin/api/cluster/nodes/" + encodeURIComponent(name));
+        showToast("Removed node " + name + ".", "ok");
+        await fetchCluster(undefined, true);
+        renderClusterPanel();
+        await refreshWorkerPolicies(true);
+      },
+    });
+  }
+
+  function opsMessage(msg) {
+    const opsEl = document.getElementById("ops-status");
+    if (opsEl) opsEl.textContent = msg;
+    const clusterOpsEl = document.getElementById("cluster-ops-status");
+    if (clusterOpsEl) clusterOpsEl.textContent = msg;
+  }
+
+  async function refreshWorkerPolicies(silent) {
+    const root = document.getElementById("ops-nodes");
+    if (!root || !state.authenticated) return;
+    try {
+      const data = await apiRequest("GET", "/admin/api/operations/overview");
+      renderOperationNodes(data);
+    } catch (err) {
+      if (!silent) opsMessage(err.message || "Failed to load worker policies.");
+    }
+  }
+
+  function opsEmpty(target, cols, text) {
+    target.replaceChildren(el("tr", null, el("td", {colspan: String(cols), className:"empty-cell", textContent:text})));
+  }
+
+  async function opsMutation(path, body, button, message) {
+    button.disabled = true;
+    opsMessage(message);
+    try {
+      await apiRequest("POST", "/admin/api/operations/" + path, body);
+      showToast("Operation completed.", "ok");
+      await Z.refreshOperations();
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+    } catch (err) {
+      opsMessage(err.message);
+      showToast(err.message, "error");
+    } finally { button.disabled = false; }
+  }
+
+  function renderOperationNodes(data) {
+    const root = document.getElementById("ops-nodes");
+    if (!root) return;
+    root.replaceChildren();
+    if (!data.cluster_supported) {
+      root.append(el("p", { className: "muted", textContent: "Standalone server: cluster routing controls are not available." }));
+      return;
+    }
+    const clusterNodes = state.cluster && Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
+    const clusterMap = new Map(clusterNodes.map((node) => [node.name, node]));
+    const live = new Map((data.nodes || []).map((node) => [node.name, node]));
+    const names = [...new Set([...live.keys(), ...clusterMap.keys(), ...Object.keys(data.node_policies || {})])].sort();
+    if (!names.length) {
+      root.append(el("p", { className: "muted", textContent: "No workers registered." }));
+      return;
+    }
+    const privileged = data.role === "super_admin";
+    const fmtMib = (raw) => {
+      if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) return null;
+      const mib = Number(raw);
+      return mib >= 1024 ? (mib / 1024).toFixed(1) + " GiB" : Math.round(mib) + " MiB";
+    };
+
+    for (const name of names) {
+      const liveNode = live.get(name) || null;
+      const clusterNode = clusterMap.get(name) || null;
+      const n = liveNode && clusterNode ? { ...clusterNode, ...liveNode } : (liveNode || clusterNode);
+      const policy = data.node_policies?.[name] || {};
+      const hold = Boolean(n?.operator_hold || policy.hold);
+      const draining = Boolean(n?.draining);
+
+      const weight = el("input", {
+        type: "number",
+        min: "1",
+        max: "100",
+        placeholder: "Worker default",
+        value: policy.weight ?? "",
+        style: { fontVariantNumeric: "tabular-nums" },
+        "aria-label": "Routing weight for " + name,
+      });
+      const cap = el("input", {
+        type: "number",
+        min: "1",
+        max: "4096",
+        placeholder: "Worker default",
+        value: policy.concurrency_cap ?? "",
+        style: { fontVariantNumeric: "tabular-nums" },
+        "aria-label": "Concurrency cap for " + name,
+      });
+      const memBudget = el("input", {
+        type: "number",
+        min: "1",
+        max: "4096",
+        step: "0.5",
+        placeholder: "Auto (VRAM+RAM)",
+        value: policy.max_memory_gib ?? n?.max_memory_gib ?? "",
+        style: { fontVariantNumeric: "tabular-nums" },
+        "aria-label": "Max memory budget (GiB) for " + name,
+      });
+      weight.disabled = cap.disabled = memBudget.disabled = !privileged;
+
+      const save = el("button", { type: "button", className: "btn-primary btn-sm", textContent: "Apply routing policy" });
+      const toggle = el("button", { type: "button", className: "btn-outline btn-sm", textContent: hold ? "Resume routing" : "Hold routing" });
+      const editBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-sm ops-edit-btn",
+        textContent: "Edit",
+        title: n ? "Edit worker configuration for " + name : "Worker must be registered to edit",
+      });
+      editBtn.disabled = !n;
+      editBtn.addEventListener("click", () => {
+        if (n) openNodeModal(n);
+      });
+      const drainBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-sm ops-drain-btn",
+        textContent: draining ? "Undrain" : "Drain",
+        title: n
+          ? (draining ? "Resume accepting new traffic on " + name : "Gracefully drain active requests on " + name)
+          : "Worker must be registered to drain",
+        dataset: { draining: String(draining) },
+      });
+      save.disabled = toggle.disabled = !privileged;
+      drainBtn.disabled = !n;
+      toggle.addEventListener("click", () => opsMutation("node-policy", { node: name, hold: !hold }, toggle, "Updating routing hold…"));
+      drainBtn.addEventListener("click", () => {
+        const nextDraining = !draining;
+        openConfirmModal({
+          title: (nextDraining ? "Drain worker " : "Undrain worker ") + name + "?",
+          body: nextDraining
+            ? "New requests will stop routing to " + name + " while in-flight requests finish gracefully."
+            : "Allow new requests to route to " + name + " again.",
+          confirmLabel: nextDraining ? "Drain" : "Undrain",
+          onConfirm: async () => {
+            drainBtn.disabled = true;
+            drainBtn.textContent = nextDraining ? "Draining…" : "Undraining…";
+            opsMessage((nextDraining ? "Draining worker " : "Undraining worker ") + name + "…");
+            try {
+              const res = await apiRequest(
+                "POST",
+                `/admin/api/cluster/nodes/${encodeURIComponent(name)}/drain`,
+                { draining: nextDraining }
+              );
+              const activeReq = res && typeof res.active_requests === "number" ? res.active_requests : null;
+              const suffix = nextDraining && activeReq !== null ? ` (${activeReq} active)` : "";
+              const doneMsg = nextDraining
+                ? `Worker ${name} set to draining${suffix}.`
+                : `Worker ${name} undrained.`;
+              showToast(doneMsg, "ok");
+              opsMessage(doneMsg);
+              await fetchCluster(undefined, true);
+              renderClusterPanel();
+              await refreshWorkerPolicies(true);
+            } catch (err) {
+              opsMessage(err.message);
+              drainBtn.disabled = !n;
+              drainBtn.textContent = draining ? "Undrain" : "Drain";
+              throw err;
+            }
+          },
+        });
+      });
+      save.addEventListener("click", () => {
+        const w = weight.value === "" ? null : Number(weight.value);
+        const c = cap.value === "" ? null : Number(cap.value);
+        const m = memBudget.value === "" ? null : Number(memBudget.value);
+        if (
+          (w !== null && (!Number.isInteger(w) || w < 1 || w > 100)) ||
+          (c !== null && (!Number.isInteger(c) || c < 1 || c > 4096)) ||
+          (m !== null && (!Number.isFinite(m) || m <= 0 || m > 4096))
+        ) {
+          return opsMessage("Weight must be 1–100; cap 1–4096; max memory budget > 0–4096 GiB.");
+        }
+        const patch = { node: name, weight: w, concurrency_cap: c };
+        if (m !== null || policy.max_memory_gib !== undefined) patch.max_memory_gib = m;
+        opsMutation("node-policy", patch, save, "Saving policy…");
+      });
+
+      // Header status & tier & latency
+      const tier = n?.tier ? String(n.tier).toLowerCase() : null;
+      const tierClass =
+        tier === "fast"
+          ? "badge-tier-fast"
+          : tier === "capacity"
+            ? "badge-tier-capacity"
+            : "badge-tier-auto";
+      const hasRtt =
+        n?.last_rtt_ms !== null &&
+        n?.last_rtt_ms !== undefined &&
+        Number.isFinite(Number(n.last_rtt_ms));
+      const rttText = hasRtt ? Math.round(Number(n.last_rtt_ms)) + " ms" : "";
+
+      let statusText = "Offline";
+      let statusCls = "badge-offline";
+      if (!n) {
+        statusText = "Offline";
+        statusCls = "badge-offline";
+      } else if (hold) {
+        statusText = "Held";
+        statusCls = "badge-warn";
+      } else if (draining) {
+        statusText = "Draining";
+        statusCls = "badge-warn";
+      } else if (n.healthy) {
+        statusText = "Ready";
+        statusCls = "badge-ok";
+      } else {
+        statusText = "Offline";
+        statusCls = "badge-offline";
+      }
+
+      const cooldown = n && n.cooldown && n.cooldown.cooling_down ? n.cooldown : null;
+      const cooldownSec = cooldown ? Math.max(0, Math.ceil(Number(cooldown.cooldown_remaining_s || 0))) : 0;
+      const cooldownPill = cooldown
+        ? el("span", {
+            className: "badge badge-warn node-cooldown-pill",
+            title:
+              [
+                cooldown.consecutive_failures ? `${cooldown.consecutive_failures} consecutive failures` : "",
+                cooldown.last_error ? String(cooldown.last_error) : "",
+              ]
+                .filter(Boolean)
+                .join(" · ") || "Worker in cooldown",
+            textContent: `Cooldown ${cooldownSec}s`,
+          })
+        : null;
+      const resetCooldownBtn = cooldown
+        ? el("button", {
+            type: "button",
+            className: "btn-outline btn-sm ops-cooldown-btn",
+            textContent: "Reset Cooldown",
+            onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
+          })
+        : null;
+
+      // Metric stat strip (5 mini-tiles)
+      const activeReqVal = n?.active_requests ?? 0;
+      const execSlotsVal = n?.execution_slots ?? n?.effective_concurrency ?? n?.max_concurrent;
+      const effSlotsVal = n?.effective_concurrency ?? n?.max_concurrent;
+      const slotsMain = execSlotsVal !== undefined && execSlotsVal !== null ? `${activeReqVal} / ${execSlotsVal}` : `${activeReqVal} / —`;
+      const slotsSub = effSlotsVal !== undefined && effSlotsVal !== null ? `${effSlotsVal} eff` : "—";
+
+      const qDepth = n?.queue_depth ?? 0;
+      const qMax = n?.max_queue;
+      const queueMain = qMax !== undefined && qMax !== null ? `${qDepth} / ${qMax}` : `${qDepth}`;
+      const queueSub = qMax !== undefined && qMax !== null ? "depth / cap" : "queued";
+
+      const vramFree = fmtMib(n?.vram_free_mib);
+      const ramAvail = fmtMib(n?.ram_available_mib);
+      const memMain = vramFree && ramAvail ? `${vramFree} / ${ramAvail}` : (vramFree || ramAvail || "—");
+      const effMemBudget = policy.max_memory_gib ?? n?.max_memory_gib;
+      const hasBudget = effMemBudget !== undefined && effMemBudget !== null && Number.isFinite(Number(effMemBudget)) && Number(effMemBudget) > 0;
+      const memSub = hasBudget ? `budget ${Number(effMemBudget).toFixed(1)} GiB` : "Auto budget";
+
+      const tpsVal = n?.avg_tps !== undefined && n?.avg_tps !== null && Number.isFinite(Number(n.avg_tps))
+        ? `${Number(n.avg_tps).toFixed(1)} tok/s`
+        : "0.0 tok/s";
+      const cacheRaw = n?.cache_hit_rate;
+      const cachePct = cacheRaw !== undefined && cacheRaw !== null && Number.isFinite(Number(cacheRaw))
+        ? Math.round(Number(cacheRaw) <= 1 ? Number(cacheRaw) * 100 : Number(cacheRaw))
+        : 0;
+      const perfSub = `${cachePct}% cache`;
+
+      const effWeight = n?.effective_weight ?? policy.weight ?? n?.weight ?? 1;
+      const weightSub = policy.weight !== undefined && policy.weight !== null ? "override" : "default";
+
+      const makeTile = (label, val, sub) =>
+        el("div", { className: "ops-metric-tile" }, [
+          el("span", { className: "ops-metric-label", textContent: label }),
+          el("strong", { className: "ops-metric-val", textContent: val }),
+          el("span", { className: "ops-metric-sub", textContent: sub }),
+        ]);
+
+      const metricsStrip = el("div", { className: "ops-node-metrics" }, [
+        makeTile("Active / Slots", slotsMain, slotsSub),
+        makeTile("Queue", queueMain, queueSub),
+        makeTile("Memory / Budget", memMain, memSub),
+        makeTile("Perf / Cache", tpsVal, perfSub),
+        makeTile("Weight", String(effWeight), weightSub),
+      ]);
+
+      // Loaded Models row
+      const modelChips = [];
+      if (n?.model_slots && typeof n.model_slots === "object" && !Array.isArray(n.model_slots)) {
+        for (const [mid, s] of Object.entries(n.model_slots)) {
+          const val = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
+          const slotLabel =
+            val !== undefined && val !== null && Number.isFinite(Number(val))
+              ? `${Number(val)} ${Number(val) === 1 ? "slot" : "slots"}`
+              : null;
+          modelChips.push(
+            el("span", { className: "ops-model-chip" }, [
+              el("span", { className: "ops-model-chip-id", textContent: mid }),
+              slotLabel ? el("span", { className: "ops-model-chip-slots", textContent: slotLabel }) : null,
+            ])
+          );
+        }
+      } else if (Array.isArray(n?.models) && n.models.length > 0) {
+        for (const mEntry of n.models) {
+          const mid = typeof mEntry === "string" ? mEntry : (mEntry && (mEntry.id || mEntry.model_id));
+          if (!mid) continue;
+          modelChips.push(
+            el("span", { className: "ops-model-chip" }, [
+              el("span", { className: "ops-model-chip-id", textContent: mid }),
+            ])
+          );
+        }
+      }
+
+      const modelsRow = el("div", { className: "ops-node-models" }, [
+        el("span", { className: "ops-models-label", textContent: "Loaded models" }),
+        el(
+          "div",
+          { className: "ops-model-chips" },
+          modelChips.length > 0
+            ? modelChips
+            : [el("span", { className: "ops-models-empty", textContent: "No loaded models reported" })]
+        ),
+      ]);
+
+      root.append(
+        el("article", { className: "ops-node" }, [
+          el("div", { className: "ops-node-head" }, [
+            el("div", { className: "ops-node-ident" }, [
+              el("div", { className: "ops-node-title-row" }, [
+                el("h4", { textContent: name }),
+                tier ? el("span", { className: "badge " + tierClass, textContent: tier }) : null,
+              ]),
+              el("p", {
+                className: "muted ops-node-endpoint",
+                textContent: n?.url || "Waiting for worker registration",
+                title: n?.url || "",
+              }),
+            ]),
+            el("div", { className: "ops-node-status-wrap" }, [
+              cooldownPill,
+              rttText ? el("span", { className: "ops-node-rtt mono-meta", textContent: rttText }) : null,
+              el("span", { className: "badge " + statusCls, textContent: statusText }),
+            ]),
+          ]),
+          metricsStrip,
+          modelsRow,
+          el("div", { className: "ops-node-inputs" }, [
+            el("label", { className: "ops-node-field" }, [el("span", { textContent: "Weight" }), weight]),
+            el("label", { className: "ops-node-field" }, [el("span", { textContent: "Gateway slot cap" }), cap]),
+            el("label", { className: "ops-node-field" }, [el("span", { textContent: "Max memory budget (GiB)" }), memBudget]),
+          ]),
+          el("div", { className: "ops-node-actions" }, [save, editBtn, toggle, drainBtn, resetCooldownBtn]),
+        ])
+      );
+    }
+  }
+
+  function initWorkers() {
+    // Cluster panel & worker edit modal
+    document.getElementById("probe-cluster-btn").addEventListener("click", handleProbeCluster);
+    document.getElementById("add-node-form").addEventListener("submit", handleAddNode);
+    const nodeModalClose = document.getElementById("node-modal-close");
+    const nodeModalCancel = document.getElementById("node-modal-cancel");
+    const nodeModalForm = document.getElementById("node-modal-form");
+    const nodeModalOverlay = document.getElementById("node-modal-overlay");
+    if (nodeModalClose) nodeModalClose.addEventListener("click", closeNodeModal);
+    if (nodeModalCancel) nodeModalCancel.addEventListener("click", closeNodeModal);
+    if (nodeModalForm) nodeModalForm.addEventListener("submit", handleNodeModalSubmit);
+    if (nodeModalOverlay) {
+      nodeModalOverlay.addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) closeNodeModal();
+      });
+    }
+
+
+    // Realtime system resources Live/Pause toggles + tab visibility resume
+    document.querySelectorAll("[data-sysres-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.sysResLive = !state.sysResLive;
+        syncSysResPolling();
+        if (state.sysResLive) fetchSystemResources(true);
+      });
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && state.authenticated && state.sysResLive) {
+        fetchSystemResources(true);
+      }
+    });
+
+  }
+
+  Object.assign(Z, { fetchCluster, stopSysResPolling, syncSysResPolling, fetchSystemResources, fmtUptime, fmtNum1, barClassForPct, buildMetricRow, buildTelemetryCard, hostReportsMatch, groupTelemetryHosts, renderSystemResources, renderClusterPanel, handleClearNodeCooldown, handleProbeCluster, handleAddNode, handleToggleDrainNode, openNodeModal, closeNodeModal, handleNodeModalSubmit, confirmRemoveNode, opsMessage, refreshWorkerPolicies, opsEmpty, opsMutation, renderOperationNodes, initWorkers });
+})();

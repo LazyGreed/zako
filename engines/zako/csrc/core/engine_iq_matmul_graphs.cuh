@@ -1,0 +1,517 @@
+#pragma once
+// Universal IQ/s8tc/BF16-TC matmul dispatcher, DFlash2 draft/commit, and CUDA graph capture.
+
+// ========================================================================
+// Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
+// ========================================================================
+inline void Qwen4IQEngine::matmul_iq(
+    const GMat& W,
+    const __nv_bfloat16* X_bf16,
+    const block_q8_1* X_q8,
+    void* Y,
+    int B, bool out_f32, bool allow_s8tc_drafter, bool exact_verify
+) {
+    bool use_exact = exact_verify || (B <= 64);
+    if (W.gtype == GGML_TYPE_BF16 && use_exact) {
+        if (W.N <= 128 && (W.K & 7) == 0) {
+            // High-occupancy 1-row/block BF16 MMV for small-N (gdn.ba [64, 2048] -> 64 blocks = 78% SM!)
+            if (B == 1) {
+                if (out_f32) k_bf16_mmv_1row_256<1, true> <<<dim3(W.N, 1), 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                else         k_bf16_mmv_1row_256<1, false><<<dim3(W.N, 1), 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            } else {
+                dim3 g(W.N, (B + 7) / 8);
+                if (out_f32) k_bf16_mmv_1row_256<8, true> <<<g, 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                else         k_bf16_mmv_1row_256<8, false><<<g, 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            }
+            return;
+        } else if (W.N <= 1024 && (W.K & 7) == 0) {
+            // Small-N BF16 (e.g. mhc.down_inj 260x8192, attn.idx_qk 640x2048): use identical
+            // 4-row uint4 MMV for both B=1 and B>1 so exact_path is 0-DIFF across B=1..128!
+            if (B == 1) {
+                dim3 g((W.N + 3) / 4, 1);
+                if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                else         k_bf16_mmv_batched<1, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            } else {
+                dim3 g((W.N + 3) / 4, (B + 7) / 8);
+                if (out_f32) k_bf16_mmv_batched<8, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                else         k_bf16_mmv_batched<8, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            }
+            return;
+        } else if ((W.K & 15) == 0) {
+            // Native BF16 Tensor Core GEMV (100% 0-diff across B=1..128!)
+            dim3 g((W.N + 15) / 16, (B + 7) / 8);
+            if (out_f32) k_bf16_tc_16r_sk4<true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            else         k_bf16_tc_16r_sk4<false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            return;
+        } else if (B == 1) {
+            dim3 g((W.N + 3) / 4, 1);
+            if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            else         k_bf16_mmv_batched<1, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            return;
+        } else {
+            dim3 g((W.N + 3) / 4, (B + 7) / 8);
+            if (out_f32) k_bf16_mmv_batched<8, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            else         k_bf16_mmv_batched<8, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            return;
+        }
+    } else if (W.gtype == GGML_TYPE_F32 && use_exact) {
+        if (B == 1) {
+            dim3 g(W.N, 1);
+            if (out_f32) k_f32_mmv_1row_256<1, true> <<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            else         k_f32_mmv_1row_256<1, false><<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            return;
+        } else {
+            dim3 g(W.N, (B + 7) / 8);
+            if (out_f32) k_f32_mmv_1row_256<8, true> <<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            else         k_f32_mmv_1row_256<8, false><<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            return;
+        }
+    }
+
+    // Wave 4.7: Coalesced 16x32 Tile-Major INT8-TC (guaranteed 0-diff across B=1, 8, 16, 32, 64, 128!)
+    if (W.is_s8tc && X_q8 != nullptr && use_exact) {
+        int n_tiles = (W.N + 15) >> 4;
+        if (B == 1) {
+            #define CALL_S8P_B1(GT) do { \
+                if (W.K == 256) { \
+                    if (gpu_sm_major >= 12) { \
+                        int g = (n_tiles + 1) / 2; \
+                        if (out_f32) k_s8tc_packed_32r_b1<GT, true> <<<g, 64, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        else         k_s8tc_packed_32r_b1<GT, false><<<g, 64, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    } else { \
+                        int g = (n_tiles + 3) / 4; \
+                        if (out_f32) k_s8tc_packed_64r_b1<GT, true> <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        else         k_s8tc_packed_64r_b1<GT, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    } \
+                } else if ((W.N <= 512 && W.K >= 4096) || (W.N <= 128 && W.K >= 1024)) { \
+                    if (out_f32) k_s8tc_packed_16r_sk8_b1<GT, true> <<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    else         k_s8tc_packed_16r_sk8_b1<GT, false><<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                } else { \
+                    if (out_f32) k_s8tc_packed_16r_sk4_b1<GT, true> <<<n_tiles, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    else         k_s8tc_packed_16r_sk4_b1<GT, false><<<n_tiles, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                } \
+            } while (0)
+            DISPATCH_S8TC_TYPE(W.gtype, CALL_S8P_B1);
+            #undef CALL_S8P_B1
+            return;
+        }
+        auto launch_packed = [&](auto bt_tag) {
+            constexpr int BT = decltype(bt_tag)::value;
+            int gy = (B + BT * 8 - 1) / (BT * 8);
+            #define CALL_S8P(GT) do { \
+                if (W.K == 256) { \
+                    int g = (n_tiles + 3) / 4; \
+                    if (out_f32) k_s8tc_packed_64r<GT, BT, true>     <<<dim3(g, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    else         k_s8tc_packed_64r<GT, BT, false>    <<<dim3(g, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                } else if ((W.N <= 512 && W.K >= 4096) || (W.N <= 128 && W.K >= 1024)) { \
+                    if (out_f32) k_s8tc_packed_16r_sk8<GT, BT, true> <<<dim3(n_tiles, gy), 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    else         k_s8tc_packed_16r_sk8<GT, BT, false><<<dim3(n_tiles, gy), 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                } else { \
+                    if (out_f32) k_s8tc_packed_16r_sk4<GT, BT, true> <<<dim3(n_tiles, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    else         k_s8tc_packed_16r_sk4<GT, BT, false><<<dim3(n_tiles, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                } \
+            } while (0)
+            DISPATCH_S8TC_TYPE(W.gtype, CALL_S8P);
+            #undef CALL_S8P
+        };
+        if      (B <= 8)  launch_packed(std::integral_constant<int, 1>{});
+        else if (B <= 16) launch_packed(std::integral_constant<int, 2>{});
+        else              launch_packed(std::integral_constant<int, 4>{});
+        return;
+    }
+
+    if (!W.is_s8tc && X_q8 != nullptr && B <= 8 && W.gtype != GGML_TYPE_BF16 && W.gtype != GGML_TYPE_F32) {
+        if (allow_s8tc_drafter && B >= 2 && W.gtype == GGML_TYPE_Q4_0 && W.N >= 512 && W.K >= 512) {
+            int g = (W.N + 15) / 16;
+            if (out_f32) k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, true> <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
+            else         k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
+            return;
+        }
+        if (B >= 2 && W.K == 2048 && W.N >= 512) {
+            #define CALL_MMVQ_SX(GT) do { \
+                int g = (W.N + 15) / 16; \
+                if (out_f32) k_ggml_mmvq_32_k2048_sx<GT, 8, 4, true> <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
+                else         k_ggml_mmvq_32_k2048_sx<GT, 8, 4, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
+            } while (0)
+            DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ_SX);
+            #undef CALL_MMVQ_SX
+            return;
+        }
+        auto launch_mmvq = [&](auto b_tag) {
+            constexpr int BT = decltype(b_tag)::value;
+            #define CALL_MMVQ(GT) do { \
+                if (W.K == 256) { \
+                    int g = (W.N + 15) / 16; \
+                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 8, true><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_subwarp<GT, BT, 8, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } else if (W.K == 512) { \
+                    int g = (W.N + 7) / 8; \
+                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 16, true><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_subwarp<GT, BT, 16, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } else if (W.N <= 512 && W.K >= 4096) { \
+                    if (out_f32) k_ggml_mmvq_1row_256<GT, BT, true><<<W.N, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_1row_256<GT, BT, false><<<W.N, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } else { \
+                    int g = (W.N + 3) / 4; \
+                    if (out_f32) k_ggml_mmvq_32<GT, BT, true><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_32<GT, BT, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } \
+            } while (0)
+            DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ);
+            #undef CALL_MMVQ
+        };
+        if (B == 1) launch_mmvq(std::integral_constant<int, 1>{});
+        else        launch_mmvq(std::integral_constant<int, 8>{});
+        return;
+    }
+
+    // Wave 4.6 Prefill (B > 64, or unpacked > 8):
+    //   - out_f32==false & s8tc & K<=4096 -> 114-TFLOPS FP16-TC (CUBLAS_COMPUTE_16F, 1.8x faster on RTX 3090!)
+    //   - out_f32==true (hc_down_inj, router, gdn.ba) or K>4096 -> exact FP32-accum BF16-TC (CUBLAS_COMPUTE_32F)!
+    if ((gpu_sm_major < 12 || B < 512) && !out_f32 && W.is_s8tc && W.K <= 4096 && d_pf_A_f16 != nullptr) {
+        size_t n_a = (size_t)B * W.K;
+        k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(X_bf16, d_pf_A_f16, n_a);
+        int n_tiles = (W.N + 15) >> 4;
+        int total_w = n_tiles * (W.K >> 5);
+        half* W_h = reinterpret_cast<half*>(d_pf_W_bf16);
+        #define CALL_DQ_S8H(GT) k_dequant_s8tc_to_half<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(W.ptr, W_h, W.N, W.K)
+        DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
+        #undef CALL_DQ_S8H
+        half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
+        CUBLAS_CHECK(cublasGemmEx(
+            cublas_h,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            W.N, B, W.K,
+            &al16,
+            W_h,        CUDA_R_16F, W.K,
+            d_pf_A_f16, CUDA_R_16F, W.K,
+            &be16,
+            Y,          CUDA_R_16F, W.N,
+            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        ));
+        size_t n_y = (size_t)B * W.N;
+        k_half_to_bf16_inplace<<<(n_y + 1023) / 1024, 256, 0, stream>>>(Y, n_y);
+        return;
+    }
+
+    const __nv_bfloat16* W_bf = nullptr;
+    int N_eff = W.N;
+    if (W.gtype == GGML_TYPE_BF16) {
+        W_bf = reinterpret_cast<const __nv_bfloat16*>(W.ptr);
+    } else if (W.gtype == GGML_TYPE_F32) {
+        size_t nw = (size_t)W.N * W.K;
+        k_f32_to_bf16<<<(nw + 1023) / 1024, 256, 0, stream>>>(reinterpret_cast<const float*>(W.ptr), d_pf_W_bf16, nw);
+        W_bf = d_pf_W_bf16;
+    } else if (W.is_s8tc) {
+        // Pad hc_down_inj N=260 -> 264 (multiple of 8) so cuBLAS hits BF16 Tensor Cores (3x faster!)
+        if (W.N == 260 && out_f32) N_eff = 264;
+        int n_tiles = (W.N + 15) >> 4;
+        int total_w = n_tiles * (W.K >> 5);
+        #define CALL_DQ_S8BF(GT) k_dequant_s8tc_to_bf16<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(W.ptr, d_pf_W_bf16, W.N, W.K, N_eff)
+        DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8BF);
+        #undef CALL_DQ_S8BF
+        W_bf = d_pf_W_bf16;
+    } else {
+        int total_sb = W.N * (W.K >> 8);
+        int dq_g = (total_sb + 3) / 4;
+        half* W_h = reinterpret_cast<half*>(d_pf_W_bf16);
+        #define CALL_DQ(GT) k_dequant_mat_to_half<GT><<<dq_g, 128, 0, stream>>>(W.ptr, W_h, W.N, W.K, W.row_bytes)
+        DISPATCH_GGML_TYPE(W.gtype, CALL_DQ);
+        #undef CALL_DQ
+        size_t nw = (size_t)W.N * W.K;
+        k_half_to_bf16_inplace<<<(nw + 1023) / 1024, 256, 0, stream>>>(d_pf_W_bf16, nw);
+        W_bf = d_pf_W_bf16;
+    }
+
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasGemmEx(
+        cublas_h,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N_eff, B, W.K,
+        &alpha,
+        W_bf,   CUDA_R_16BF, W.K,
+        X_bf16, CUDA_R_16BF, W.K,
+        &beta,
+        Y, out_f32 ? CUDA_R_32F : CUDA_R_16BF, N_eff,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    ));
+}
+
+// ========================================================================
+// DFlash2 Context Commit + Draft Block (165 MiB VRAM + 0-VRAM UVA codebooks!)
+// ========================================================================
+inline void Qwen4IQEngine::dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off) {
+    if (!has_dflash || n_tok <= 0) return;
+    const __nv_bfloat16* taps_ptr = d_df_taps + (size_t)taps_off * 10240;
+    bool need_q8 = (n_tok <= 64);
+    if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, stream>>>(taps_ptr, d_df_q8_10240, 10240);
+    matmul_iq(df_fc, taps_ptr, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false);
+    k_df_plain_rmsnorm_q8<<<n_tok, 256, 0, stream>>>(d_df_ctx_h, df_hnorm, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr);
+    for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+        // Rows 2048..2560 of df_layers[l].qkv are K[256] + V[256] = 512 rows!
+        GMat kv_m = df_layers[l].qkv.slice_rows(2048, 512);
+        matmul_iq(kv_m, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr, d_df_ctx_kv, n_tok, false);
+        k_df_store_ctx_kv<<<dim3(n_tok, 2), 128, 0, stream>>>(
+            d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
+    }
+    if (pos_ptr == nullptr) df_ctx_len = base_pos_imm + n_tok;
+}
+
+inline void Qwen4IQEngine::dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
+    if (!embed_on_demand) {
+        k_df_embed_block_iq<<<8, 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
+    }
+    k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+
+    for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+        const auto& dl = df_layers[l];
+        GMat ac_m{reinterpret_cast<const uint8_t*>(dl.aconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+        matmul_iq(ac_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+        k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.aconv_base, d_df_c1, d_df_q8_2048, 0);
+
+        matmul_iq(dl.qkv, d_df_c1, d_df_q8_2048, d_df_qkv, 8, false, true);
+        k_df_attn_q8<<<dim3(8, 16), 128, 0, stream>>>(
+            d_df_qkv, dl.q_norm, dl.k_norm, d_df_k_cache[l], d_df_v_cache[l], d_df_attn, ctx_len_ptr, ctx_len_imm);
+        k_quantize_bf16_to_q8_1<<<dim3(8, 2048 / 128), 128, 0, stream>>>(d_df_attn, d_df_q8_2048, 2048);
+        matmul_iq(dl.o, d_df_attn, d_df_q8_2048, d_df_o, 8, false, true);
+
+        k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
+        k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
+
+        GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+        matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+        k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.mconv_base, d_df_c1, d_df_q8_2048, 0);
+        matmul_iq(dl.gu, d_df_c1, d_df_q8_2048, d_df_gu, 8, false, true);
+        k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
+        matmul_iq(dl.dn, nullptr, d_df_q8_6144, d_df_dn, 8, false, true);
+
+        k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
+        const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
+        k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
+    }
+
+    // Wave 4: Coalesced INT8-TC DFlash2 Top-16 LM-Head (0.38 ms on Q4_0 copy, 0.58 ms on packed Q6_K!)
+    if (d_df_lm_q4 != nullptr) {
+        k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(
+            d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit);
+    } else if (w_lm_head.is_s8tc) {
+        #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit)
+        DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_P);
+        #undef CALL_DFLM_P
+    } else {
+        switch (w_lm_head.gtype) {
+            case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+            case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+            case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+            case GGML_TYPE_Q5_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q5_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+            case GGML_TYPE_IQ4_XS: k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_IQ4_XS><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+            default: fprintf(stderr, "Unsupported lm_head gtype %u\n", w_lm_head.gtype); std::exit(1);
+        }
+    }
+    k_df_lmhead_topk16_stage2_iq<<<7, 128, 0, stream>>>(d_df_part_v, d_df_part_i, d_df_top16_v, d_df_top16_i);
+
+    GMat hp_m{reinterpret_cast<const uint8_t*>(df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
+    matmul_iq(hp_m, d_df_xn + HIDDEN_SIZE, nullptr, d_df_hproj, 7, false);
+    k_df_selector_greedy_iq<<<1, 512, 0, stream>>>(
+        d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb, d_df_block, d_df_probs);
+}
+
+// ========================================================================
+// Capture CUDA Graphs for Zero-Overhead T=1/8/16/32/64 and DFlash2!
+// ========================================================================
+inline void Qwen4IQEngine::capture_graphs() {
+    auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
+    clr(graph_t1_dense);         clr(graph_t1_sparse);
+    clr(graph_t1_ple_l0);        clr(graph_t1_ple_tail_dense); clr(graph_t1_ple_tail_sparse);
+    clr(graph_t1_ple_tail_topk32_dense); clr(graph_t1_ple_tail_topk32_sparse);
+    for (int k = 0; k < TV_PLE_N; ++k) {
+        clr(graph_tv_ple_l0[k]); clr(graph_tv_ple_tail_dense[k]); clr(graph_tv_ple_tail_sparse[k]);
+        clr(graph_tv_ple_tail_topk32_dense[k]); clr(graph_tv_ple_tail_topk32_sparse[k]);
+    }
+    clr(graph_t8_dense);         clr(graph_t8_sparse);
+    clr(graph_t16_dense);        clr(graph_t16_sparse);
+    clr(graph_t32_dense);        clr(graph_t32_sparse);
+    clr(graph_t64_dense);        clr(graph_t64_sparse);
+    clr(graph_t128_dense);       clr(graph_t128_sparse);
+    clr(graph_df_draft);
+    clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
+    for (int i = 0; i < 8; ++i) clr(graph_commit[i]);
+    for (int l = 0; l < NUM_LAYERS; ++l) {
+        if (l % 4 != 3) {
+            for (int mb = 0; mb < 9; ++mb) g_l_pre[mb * 2 + 1][l] = nullptr;
+        }
+        for (int m = 0; m < 18; ++m) clr(g_l_pre[m][l]);
+        for (int m = 0; m < 9; ++m) clr(g_l_lamq_sh[m][l]);
+        for (int m = 0; m < 9; ++m) clr(g_l_moe[m][l]);
+    }
+    layer_graphs_captured = false;
+    lamq_layer_graphs_captured = false;
+
+    auto cap = [&](auto fn) -> cudaGraphExec_t {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        in_graph_capture = true;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        fn();
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+        in_graph_capture = false;
+        CUDA_CHECK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(g));
+        return ex;
+    };
+    reset_state();
+    int64_t dummy[256];
+    for (int i = 0; i < 256; ++i) dummy[i] = 1;
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    forward_target_body(1, false, false, d_pos, 0, true);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    reset_state();
+
+    bool any_cpu_cold_layer = false;
+    if (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts) {
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            if (layers[l].gu_type == GGML_TYPE_Q4_K && layers[l].dn_type == GGML_TYPE_Q4_K) {
+                any_cpu_cold_layer = true;
+                break;
+            }
+        }
+    }
+    if (ple_on_demand && !embed_on_demand && !use_lamq && !any_cpu_cold_layer) {
+        // GB10 / sm_121a split-graph decode & verify: L0 graph overlaps host PLE Q5_1 lookup,
+        // then L1..39 + LM-Head run in a single zero-launch-overhead CUDA Graph!
+        graph_t1_ple_l0          = cap([&]() { forward_target_body(1, false, false, d_pos, 0, false, false, nullptr, nullptr, nullptr, 0, 1); });
+        graph_t1_ple_tail_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
+        graph_t1_ple_tail_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
+        if (w_lm_head.is_s8tc) {
+            graph_t1_ple_tail_topk32_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+            graph_t1_ple_tail_topk32_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+        }
+        for (int k = 0; k < TV_PLE_N; ++k) {
+            int tb = TV_PLE_B[k];
+            if (tb <= max_verify_T) {
+                graph_tv_ple_l0[k]          = cap([&, tb]() { forward_target_body(tb, true, false, d_pos, 0, false, false, nullptr, nullptr, nullptr, 0, 1); });
+                graph_tv_ple_tail_dense[k]  = cap([&, tb]() { forward_target_body(tb, true, false, d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
+                graph_tv_ple_tail_sparse[k] = cap([&, tb]() { forward_target_body(tb, true, true,  d_pos, 0, true,  false, nullptr, nullptr, nullptr, 1, NUM_LAYERS); });
+                if (w_lm_head.is_s8tc) {
+                    graph_tv_ple_tail_topk32_dense[k]  = cap([&, tb]() { forward_target_body(tb, true, false, d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+                    graph_tv_ple_tail_topk32_sparse[k] = cap([&, tb]() { forward_target_body(tb, true, true,  d_pos, 0, true, false, nullptr, nullptr, nullptr, 1, NUM_LAYERS, true); });
+                }
+            }
+        }
+    }
+    if (!ple_on_demand) {
+        graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
+        graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
+        graph_t8_dense  = cap([&]() { forward_target_body(8, true,  false, d_pos, 0, true); });
+        graph_t8_sparse = cap([&]() { forward_target_body(8, true,  true,  d_pos, 0, true); });
+        if (max_verify_T >= 16) {
+            graph_t16_dense  = cap([&]() { forward_target_body(16, true, false, d_pos, 0, true); });
+            graph_t16_sparse = cap([&]() { forward_target_body(16, true, true,  d_pos, 0, true); });
+        }
+        if (max_verify_T >= 32) {
+            graph_t32_dense  = cap([&]() { forward_target_body(32, true, false, d_pos, 0, true); });
+            graph_t32_sparse = cap([&]() { forward_target_body(32, true, true,  d_pos, 0, true); });
+        }
+        if (max_verify_T >= 64) {
+            graph_t64_dense  = cap([&]() { forward_target_body(64, true, false, d_pos, 0, true); });
+            graph_t64_sparse = cap([&]() { forward_target_body(64, true, true,  d_pos, 0, true); });
+        }
+        if (max_verify_T >= 128) {
+            graph_t128_dense  = cap([&]() { forward_target_body(128, true, false, d_pos, 0, true); });
+            graph_t128_sparse = cap([&]() { forward_target_body(128, true, true,  d_pos, 0, true); });
+        }
+    }
+    if (has_dflash) {
+        graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
+        int vt = df_verify_T;
+        if (!ple_on_demand) {
+        graph_df_verify_dense = cap([&, vt]() {
+            dflash2_draft_body(d_df_ctx_len, 0);
+            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, vt * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+            forward_target_body(vt, true, false, d_pos, 0, true);
+            k_df_pack_step_res<<<1, 32, 0, stream>>>(d_out_ids, d_df_block, d_step_out, vt);
+        });
+        graph_df_verify_sparse = cap([&, vt]() {
+            dflash2_draft_body(d_df_ctx_len, 0);
+            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, vt * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+            forward_target_body(vt, true, true, d_pos, 0, true);
+            k_df_pack_step_res<<<1, 32, 0, stream>>>(d_out_ids, d_df_block, d_step_out, vt);
+        });
+        }
+    }
+    for (int n_acc = 1; n_acc <= 8; ++n_acc) {
+        graph_commit[n_acc - 1] = cap([&, n_acc]() { commit_verify_state_body(n_acc, d_pos, 0); });
+    }
+    if (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts) {
+        static constexpr int LG_B[5] = {1, 2, 4, 6, 8};
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            if (layers[l].gu_type != GGML_TYPE_Q4_K || layers[l].dn_type != GGML_TYPE_Q4_K) continue;
+            for (int mb = 0; mb < 5; ++mb) {
+                int bsz = LG_B[mb];
+                bool isv = (bsz > 1);
+                g_l_pre[mb * 2 + 0][l] = cap([&, l, bsz, isv]() {
+                    double dummy_pt0 = 0.0;
+                    run_layer_pre_canonical(l, bsz, isv, false, true, true, d_pos, 0, false, true, true, false, dummy_pt0);
+                });
+                if (l % 4 == 3) {
+                    g_l_pre[mb * 2 + 1][l] = cap([&, l, bsz, isv]() {
+                        double dummy_pt0 = 0.0;
+                        run_layer_pre_canonical(l, bsz, isv, true, true, true, d_pos, 0, false, true, true, false, dummy_pt0);
+                    });
+                } else {
+                    g_l_pre[mb * 2 + 1][l] = g_l_pre[mb * 2 + 0][l];
+                }
+                g_l_moe[mb][l] = cap([&, l, bsz]() {
+                    bool dummy_busy = false;
+                    run_layer_moe_canonical(l, bsz, true, true, true, false, dummy_busy);
+                });
+            }
+        }
+        layer_graphs_captured = true;
+    } else if (use_lamq && vram_experts < total_experts) {
+        static constexpr int LG_B[9] = {1, 2, 4, 6, 8, 16, 32, 64, 128};
+        const bool need_mirror = (exp_direct_fd >= 0);
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            for (int mb = 0; mb < 9; ++mb) {
+                int bsz = LG_B[mb];
+                if (bsz > max_verify_T) continue;
+                bool isv = (bsz > 1);
+                g_l_pre[mb * 2 + 0][l] = cap([&, l, bsz, isv, need_mirror]() {
+                    double dummy_pt0 = 0.0;
+                    run_layer_pre_canonical(l, bsz, isv, false, true, true, d_pos, 0, false, need_mirror, true, false, dummy_pt0);
+                });
+                if (l % 4 == 3) {
+                    g_l_pre[mb * 2 + 1][l] = cap([&, l, bsz, isv, need_mirror]() {
+                        double dummy_pt0 = 0.0;
+                        run_layer_pre_canonical(l, bsz, isv, true, true, true, d_pos, 0, false, need_mirror, true, false, dummy_pt0);
+                    });
+                } else {
+                    g_l_pre[mb * 2 + 1][l] = g_l_pre[mb * 2 + 0][l];
+                }
+                g_l_lamq_sh[mb][l] = cap([&, l, bsz]() {
+                    run_layer_shared_expert_canonical(l, bsz, true, true, false);
+                });
+                g_l_moe[mb][l] = cap([&, l, bsz]() {
+                    bool dummy_busy = false;
+                    run_layer_routed_moe_canonical(l, bsz, true, true, true, false, dummy_busy, false);
+                });
+            }
+        }
+        if (d_lamq_miss_ptrs != nullptr) {
+            for (int mb = 0; mb < 9; ++mb) {
+                int bsz = LG_B[mb];
+                if (bsz > max_verify_T) continue;
+                if (g_lamq_moe_miss[mb]) { cudaGraphExecDestroy(g_lamq_moe_miss[mb]); g_lamq_moe_miss[mb] = nullptr; }
+                g_lamq_moe_miss[mb] = cap([&, bsz]() {
+                    bool dummy_busy = false;
+                    run_layer_routed_moe_canonical(0, bsz, true, true, true, false, dummy_busy, true, d_lamq_miss_ptrs);
+                });
+            }
+        }
+        lamq_layer_graphs_captured = true;
+    }
+    graphs_captured = true;
+    printf("CUDA Graphs captured (T=1..%d dense+sparse, pf_chunk=%d, commit[1..8]%s, df_vocab=%d)!\n",
+           max_verify_T, pf_chunk, has_dflash ? ", DFlash2+Verify mega" : "", df_vocab_limit);
+}
+
