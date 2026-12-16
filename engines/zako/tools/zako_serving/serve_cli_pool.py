@@ -88,7 +88,7 @@ def build_pool_from_config(
                 family=_fam_for_budget,
                 max_ctx=max_seq or (DEFAULT_GEMMA4_MAX_CTX if _is_g4_budget else DEFAULT_QWEN4_MAX_CTX),
                 kv_mode=_normalize_gemma4_kv(kv) if _is_g4_budget else kv,
-                max_slots_cap=4 if _is_g4_budget else 16,
+                max_slots_cap=4 if _is_g4_budget else 32,
             )
             max_slots = min(_explicit_slots, _budget_slots) if _explicit_slots > 0 else _budget_slots
 

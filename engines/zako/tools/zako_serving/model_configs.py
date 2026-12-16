@@ -11,6 +11,9 @@ KV_BYTES_PER_ELEM: dict[str, float] = {
     "fp8": 1.0,
     "int8": 1.0,
     "int4": 0.5,
+    "fp4": 0.5,
+    "nvfp4": 0.5,
+    "e2m1": 0.5,
 }
 
 DEFAULT_MODEL_PRESETS: list[dict[str, Any]] = [

@@ -916,7 +916,7 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
     if (do_stage_prefill && stage_cache_active) {
         evict_stage_decode_cache();
     }
-    bool batch_lg_ready = (use_batch_graphs && is_multi_slot && !is_verify && max_slots > 1 && B >= 1 && B <= 16
+    bool batch_lg_ready = (use_batch_graphs && is_multi_slot && !is_verify && max_slots > 1 && B >= 1 && B <= MAX_BATCH_SLOTS
                            && use_cpu_cold_moe && !in_graph_capture && !do_prof
                            && vram_experts < total_experts);
     if (batch_lg_ready) {

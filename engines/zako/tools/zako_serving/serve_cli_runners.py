@@ -179,7 +179,7 @@ def run_standalone_server(
             family=resolved_spec.family if resolved_spec else None,
             max_ctx=args.max_seq or (DEFAULT_GEMMA4_MAX_CTX if _is_g4_single else DEFAULT_QWEN4_MAX_CTX),
             kv_mode=_normalize_gemma4_kv(args.kv) if _is_g4_single else args.kv,
-            max_slots_cap=4 if _is_g4_single else 16,
+            max_slots_cap=4 if _is_g4_single else 32,
         )
 
     if args.engine_cmd:
