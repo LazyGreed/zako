@@ -60,6 +60,7 @@ static inline int zako_io_uring_enter(int fd, unsigned to_submit, unsigned min_c
 #include "kernels_iq_sm86.cuh"
 #include "cpu_cold_moe.hpp"
 #include "../include/kv_page_pool.hpp"
+#include "../include/radix_kv_tree.hpp"
 #include "lamq_rtr_common.hpp"
 #include "cpu_cold_lamq.hpp"
 #include "kernels_lamq_sm86.cuh"
@@ -548,9 +549,32 @@ int main(int argc, char** argv) {
                 }
 
                 auto t_admit0 = std::chrono::high_resolution_clock::now();
-                int matched_idx = eng.use_prefix_cache ? eng.find_best_prefix_cache(next_r.prompt) : -1;
                 bool exact_hit_done = false;
-                if (matched_idx >= 0) {
+                bool radix_restored = false;
+                if (eng.use_prefix_cache && eng.d_kv_page_table != nullptr) {
+                    int radix_toks = 0;
+                    bool radix_has_next = false;
+                    int64_t radix_next = 0;
+                    if (eng.restore_slot_radix_prefix(free_sl, next_r.prompt, radix_toks, &radix_has_next, &radix_next) && radix_toks > 0) {
+                        eng.prefix_cache_hits++;
+                        next_r.pf_off = radix_toks;
+                        next_r.matched_prefix_idx = -1;
+                        next_r.pop_df = false;
+                        next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
+                        if (radix_toks == (int)next_r.prompt.size() && radix_has_next) {
+                            next_r.pos = radix_toks;
+                            next_r.cur_tok = radix_next;
+                            df_owner_slot = -1;
+                            exact_hit_done = true;
+                        }
+                        radix_restored = true;
+                    }
+                }
+                int matched_idx = (!radix_restored && eng.use_prefix_cache && eng.d_kv_page_table == nullptr)
+                    ? eng.find_best_prefix_cache(next_r.prompt) : -1;
+                if (radix_restored) {
+                    // Zero-copy Radix KV pages + boundary GDN checkpoint already attached!
+                } else if (matched_idx >= 0) {
                     const auto& pe = eng.prefix_cache_pool[matched_idx];
                     const int P = (int)pe.tokens.size();
                     const int N = (int)next_r.prompt.size();

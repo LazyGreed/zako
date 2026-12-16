@@ -1,0 +1,369 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "kv_page_pool.hpp"
+
+namespace zako_kv {
+
+// Compact boundary checkpoint for hybrid linear-attention (GDN + PLE + QSA tail) models.
+struct RadixGdnCheckpoint {
+    int pos = 0;                 // Exact token count covered (multiple of page_tokens)
+    bool has_next_tok = false;
+    int64_t next_tok = 0;
+    size_t bytes = 0;            // Approximate host RAM footprint
+    int64_t ple_prev[2] = {0, 0};
+    std::vector<uint16_t> ple_conv;
+    std::vector<int8_t> gdn_state_q8;  // Per-row INT8 quantized GDN recurrent state
+    std::vector<float> gdn_state_sc;   // Per-row FP32 absmax scales
+    std::vector<float> gdn_conv;
+    std::vector<uint16_t> idx_tail;
+};
+
+// Page-aligned Radix Tree over PagedKvPool physical pages.
+// - Each node edge owns k >= 1 full pages (k * page_tokens tokens) and holds +1 pin on each
+//   physical page in PagedKvPool so completed KV pages survive slot release in GPU VRAM.
+// - Children are keyed by the first page's standalone token-block hash for O(1) branching.
+// - Leaf-first LRU eviction unpins unreferenced leaf pages (refcount == 1) back to PagedKvPool
+//   whenever VRAM free pages run low.
+class RadixKvTree {
+public:
+    struct Node {
+        Node* parent = nullptr;
+        uint64_t edge_key = 0ULL;
+        std::vector<int64_t> tokens;
+        std::vector<int32_t> phys_pages;
+        std::unordered_map<uint64_t, std::unique_ptr<Node>> children;
+        uint64_t last_used = 0ULL;
+        std::shared_ptr<RadixGdnCheckpoint> gdn_ckpt;
+    };
+
+    struct MatchResult {
+        int matched_pages = 0;
+        int matched_tokens = 0;
+        std::vector<int32_t> phys_pages;
+        int ckpt_pages = 0;
+        int ckpt_tokens = 0;
+        std::shared_ptr<RadixGdnCheckpoint> gdn_ckpt;
+    };
+
+    explicit RadixKvTree(int32_t page_tokens = 256)
+        : page_tokens_(std::max<int32_t>(1, page_tokens)),
+          root_(std::make_unique<Node>()) {}
+
+    void reset(PagedKvPool* pool = nullptr) {
+        if (pool) unpin_subtree(root_.get(), *pool);
+        root_ = std::make_unique<Node>();
+        cached_pages_ = 0;
+        gdn_ckpt_bytes_ = 0;
+        gdn_ckpt_count_ = 0;
+        clock_ = 0;
+        hits_ = 0;
+        misses_ = 0;
+        evictions_ = 0;
+    }
+
+    static uint64_t hash_single_page(const int64_t* toks, int32_t page_tokens) noexcept {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (int32_t i = 0; i < page_tokens; ++i) {
+            h ^= static_cast<uint64_t>(toks[i]);
+            h *= 0x100000001b3ULL;
+        }
+        return h;
+    }
+
+    MatchResult match_prefix(const std::vector<int64_t>& prompt_ids) {
+        MatchResult res;
+        const int total_pages = static_cast<int>(prompt_ids.size()) / page_tokens_;
+        if (total_pages <= 0) {
+            ++misses_;
+            return res;
+        }
+        const uint64_t now = ++clock_;
+        Node* cur = root_.get();
+        cur->last_used = now;
+        int pg_off = 0;
+
+        while (pg_off < total_pages) {
+            const uint64_t key = hash_single_page(prompt_ids.data() + static_cast<size_t>(pg_off) * page_tokens_, page_tokens_);
+            auto it = cur->children.find(key);
+            if (it == cur->children.end()) break;
+            Node* child = it->second.get();
+            const int edge_pages = static_cast<int>(child->phys_pages.size());
+            const int common = common_prefix_pages(
+                child->tokens.data(), edge_pages,
+                prompt_ids.data() + static_cast<size_t>(pg_off) * page_tokens_, total_pages - pg_off
+            );
+            if (common == 0) break;
+
+            child->last_used = now;
+            for (int i = 0; i < common; ++i) {
+                res.phys_pages.push_back(child->phys_pages[static_cast<size_t>(i)]);
+            }
+            pg_off += common;
+            res.matched_pages = pg_off;
+            res.matched_tokens = pg_off * page_tokens_;
+
+            if (common == edge_pages && child->gdn_ckpt && child->gdn_ckpt->pos == res.matched_tokens) {
+                res.ckpt_pages = res.matched_pages;
+                res.ckpt_tokens = res.matched_tokens;
+                res.gdn_ckpt = child->gdn_ckpt;
+            }
+            if (common < edge_pages) break;
+            cur = child;
+        }
+
+        if (res.matched_pages > 0) ++hits_;
+        else ++misses_;
+        return res;
+    }
+
+    int insert_prefix(
+        PagedKvPool& pool,
+        const std::vector<int64_t>& prompt_ids,
+        const std::vector<int32_t>& phys_pages,
+        std::shared_ptr<RadixGdnCheckpoint> gdn_ckpt = nullptr
+    ) {
+        const int total_pages = std::min<int>(
+            static_cast<int>(prompt_ids.size()) / page_tokens_,
+            static_cast<int>(phys_pages.size())
+        );
+        if (total_pages <= 0) return 0;
+
+        const uint64_t now = ++clock_;
+        Node* cur = root_.get();
+        cur->last_used = now;
+        int pg_off = 0;
+        int newly_pinned = 0;
+
+        while (pg_off < total_pages) {
+            const uint64_t key = hash_single_page(prompt_ids.data() + static_cast<size_t>(pg_off) * page_tokens_, page_tokens_);
+            auto it = cur->children.find(key);
+            if (it == cur->children.end()) {
+                auto leaf = std::make_unique<Node>();
+                leaf->parent = cur;
+                leaf->edge_key = key;
+                leaf->last_used = now;
+                const int rem = total_pages - pg_off;
+                leaf->tokens.assign(
+                    prompt_ids.begin() + static_cast<ptrdiff_t>(pg_off) * page_tokens_,
+                    prompt_ids.begin() + static_cast<ptrdiff_t>(total_pages) * page_tokens_
+                );
+                leaf->phys_pages.reserve(static_cast<size_t>(rem));
+                bool pin_ok = true;
+                for (int i = 0; i < rem; ++i) {
+                    const int32_t p = phys_pages[static_cast<size_t>(pg_off + i)];
+                    if (!pool.pin_page(p)) {
+                        pin_ok = false;
+                        break;
+                    }
+                    leaf->phys_pages.push_back(p);
+                }
+                if (!pin_ok) {
+                    for (int32_t p : leaf->phys_pages) pool.unpin_page(p);
+                    return newly_pinned;
+                }
+                newly_pinned += rem;
+                cached_pages_ += rem;
+                Node* leaf_ptr = leaf.get();
+                cur->children.emplace(key, std::move(leaf));
+                cur = leaf_ptr;
+                pg_off = total_pages;
+                break;
+            }
+
+            Node* child = it->second.get();
+            const int edge_pages = static_cast<int>(child->phys_pages.size());
+            const int common = common_prefix_pages(
+                child->tokens.data(), edge_pages,
+                prompt_ids.data() + static_cast<size_t>(pg_off) * page_tokens_, total_pages - pg_off
+            );
+            if (common == 0) return newly_pinned;
+
+            if (common < edge_pages) {
+                auto split_parent = std::make_unique<Node>();
+                split_parent->parent = cur;
+                split_parent->edge_key = child->edge_key;
+                split_parent->last_used = now;
+                split_parent->tokens.assign(
+                    child->tokens.begin(),
+                    child->tokens.begin() + static_cast<ptrdiff_t>(common) * page_tokens_
+                );
+                split_parent->phys_pages.assign(
+                    child->phys_pages.begin(),
+                    child->phys_pages.begin() + common
+                );
+
+                std::unique_ptr<Node> moved_child = std::move(it->second);
+                cur->children.erase(it);
+
+                moved_child->tokens.erase(
+                    moved_child->tokens.begin(),
+                    moved_child->tokens.begin() + static_cast<ptrdiff_t>(common) * page_tokens_
+                );
+                moved_child->phys_pages.erase(
+                    moved_child->phys_pages.begin(),
+                    moved_child->phys_pages.begin() + common
+                );
+                moved_child->parent = split_parent.get();
+                moved_child->edge_key = hash_single_page(moved_child->tokens.data(), page_tokens_);
+                const uint64_t tail_key = moved_child->edge_key;
+                split_parent->children.emplace(tail_key, std::move(moved_child));
+
+                Node* sp_ptr = split_parent.get();
+                cur->children.emplace(sp_ptr->edge_key, std::move(split_parent));
+                cur = sp_ptr;
+                pg_off += common;
+                continue;
+            }
+
+            child->last_used = now;
+            cur = child;
+            pg_off += edge_pages;
+        }
+
+        if (pg_off == total_pages && gdn_ckpt && gdn_ckpt->pos == total_pages * page_tokens_) {
+            attach_gdn_checkpoint(cur, std::move(gdn_ckpt));
+        }
+        return newly_pinned;
+    }
+
+    int32_t evict_lru_leaves(PagedKvPool& pool, int32_t min_pages) {
+        int32_t freed = 0;
+        while (freed < min_pages) {
+            Node* victim = find_oldest_evictable_leaf(root_.get(), pool);
+            if (!victim) break;
+            for (int32_t p : victim->phys_pages) {
+                pool.unpin_page(p);
+                ++freed;
+                --cached_pages_;
+            }
+            detach_gdn_checkpoint(victim);
+            ++evictions_;
+            Node* parent = victim->parent;
+            if (parent) {
+                parent->children.erase(victim->edge_key);
+            } else {
+                break;
+            }
+        }
+        return freed;
+    }
+
+    size_t trim_gdn_checkpoints(size_t max_bytes) {
+        size_t freed_bytes = 0;
+        while (gdn_ckpt_bytes_ > max_bytes) {
+            Node* victim = find_oldest_gdn_node(root_.get());
+            if (!victim) break;
+            freed_bytes += victim->gdn_ckpt->bytes;
+            detach_gdn_checkpoint(victim);
+        }
+        return freed_bytes;
+    }
+
+    int32_t page_tokens() const noexcept { return page_tokens_; }
+    int32_t cached_pages() const noexcept { return cached_pages_; }
+    size_t gdn_ckpt_bytes() const noexcept { return gdn_ckpt_bytes_; }
+    size_t gdn_ckpt_count() const noexcept { return gdn_ckpt_count_; }
+    uint64_t hits() const noexcept { return hits_; }
+    uint64_t misses() const noexcept { return misses_; }
+    uint64_t evictions() const noexcept { return evictions_; }
+
+private:
+    int common_prefix_pages(const int64_t* a, int a_pages, const int64_t* b, int b_pages) const noexcept {
+        const int lim = std::min(a_pages, b_pages);
+        int matched = 0;
+        for (int p = 0; p < lim; ++p) {
+            const int64_t* ap = a + static_cast<size_t>(p) * page_tokens_;
+            const int64_t* bp = b + static_cast<size_t>(p) * page_tokens_;
+            bool eq = true;
+            for (int j = 0; j < page_tokens_; ++j) {
+                if (ap[j] != bp[j]) { eq = false; break; }
+            }
+            if (!eq) break;
+            ++matched;
+        }
+        return matched;
+    }
+
+    void attach_gdn_checkpoint(Node* node, std::shared_ptr<RadixGdnCheckpoint> ckpt) {
+        detach_gdn_checkpoint(node);
+        if (ckpt) {
+            gdn_ckpt_bytes_ += ckpt->bytes;
+            ++gdn_ckpt_count_;
+            node->gdn_ckpt = std::move(ckpt);
+        }
+    }
+
+    void detach_gdn_checkpoint(Node* node) {
+        if (node && node->gdn_ckpt) {
+            if (gdn_ckpt_bytes_ >= node->gdn_ckpt->bytes) gdn_ckpt_bytes_ -= node->gdn_ckpt->bytes;
+            else gdn_ckpt_bytes_ = 0;
+            if (gdn_ckpt_count_ > 0) --gdn_ckpt_count_;
+            node->gdn_ckpt.reset();
+        }
+    }
+
+    static bool is_leaf_evictable(const Node* node, const PagedKvPool& pool) noexcept {
+        if (!node || !node->parent || !node->children.empty()) return false;
+        for (int32_t p : node->phys_pages) {
+            if (pool.page_refcount(p) > 1U) return false;
+        }
+        return true;
+    }
+
+    Node* find_oldest_evictable_leaf(Node* cur, const PagedKvPool& pool) const noexcept {
+        if (!cur) return nullptr;
+        if (cur->children.empty()) {
+            return is_leaf_evictable(cur, pool) ? cur : nullptr;
+        }
+        Node* best = nullptr;
+        for (const auto& kv : cur->children) {
+            Node* cand = find_oldest_evictable_leaf(kv.second.get(), pool);
+            if (cand && (!best || cand->last_used < best->last_used)) {
+                best = cand;
+            }
+        }
+        return best;
+    }
+
+    Node* find_oldest_gdn_node(Node* cur) const noexcept {
+        if (!cur) return nullptr;
+        Node* best = (cur->gdn_ckpt != nullptr) ? cur : nullptr;
+        for (const auto& kv : cur->children) {
+            Node* cand = find_oldest_gdn_node(kv.second.get());
+            if (cand && (!best || cand->last_used < best->last_used)) {
+                best = cand;
+            }
+        }
+        return best;
+    }
+
+    void unpin_subtree(Node* cur, PagedKvPool& pool) {
+        if (!cur) return;
+        for (auto& kv : cur->children) unpin_subtree(kv.second.get(), pool);
+        for (int32_t p : cur->phys_pages) pool.unpin_page(p);
+        cur->phys_pages.clear();
+        cur->gdn_ckpt.reset();
+        cur->children.clear();
+    }
+
+    int32_t page_tokens_ = 256;
+    std::unique_ptr<Node> root_;
+    int32_t cached_pages_ = 0;
+    size_t gdn_ckpt_bytes_ = 0;
+    size_t gdn_ckpt_count_ = 0;
+    uint64_t clock_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t evictions_ = 0;
+};
+
+}  // namespace zako_kv

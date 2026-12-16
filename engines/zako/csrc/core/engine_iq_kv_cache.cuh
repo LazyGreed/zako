@@ -202,6 +202,10 @@ inline void Qwen4IQEngine::init_kv_page_pool() {
         16,
         kv_bytes_per_page_all_layers(),
         std::move(on_alloc_host_slab));
+    radix_kv.reset(&kv_pool);
+    kv_pool.set_evict_callback([this](int32_t min_pages) {
+        return radix_kv.evict_lru_leaves(kv_pool, min_pages);
+    });
     slot_kv_reserved_pages.assign((size_t)total_slots, 0);
     std::memcpy(h_kv_page_table_mapped, kv_pool.page_table_data(), pt_bytes);
 
@@ -294,6 +298,128 @@ inline void Qwen4IQEngine::register_slot_prefix_pages(int slot, const std::vecto
     if (pt_dirty) sync_slot_kv_page_table(slot);
 }
 
+inline std::shared_ptr<zako_kv::RadixGdnCheckpoint> Qwen4IQEngine::capture_slot_gdn_checkpoint(
+    int slot, int pos, bool has_next_tok, int64_t next_tok
+) {
+    const int saved_kv_base = cur_kv_base;
+    const int saved_paged_slot = cur_paged_slot;
+    bind_slot(slot);
+
+    auto ckpt = std::make_shared<zako_kv::RadixGdnCheckpoint>();
+    ckpt->pos = pos;
+    ckpt->has_next_tok = has_next_tok;
+    ckpt->next_tok = next_tok;
+
+    CUDA_CHECK(cudaMemcpyAsync(ckpt->ple_prev, d_ple_prev, 2 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    ckpt->ple_conv.resize(9ULL * HC_DIM);
+    CUDA_CHECK(cudaMemcpyAsync(ckpt->ple_conv.data(), d_ple_conv_state, ckpt->ple_conv.size() * 2, cudaMemcpyDeviceToHost, stream));
+
+    constexpr size_t gdn_rows_l = 32ULL * 128ULL;
+    constexpr size_t gdn_l = gdn_rows_l * 128ULL;
+    constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
+    ckpt->gdn_state_q8.resize(30ULL * gdn_l);
+    ckpt->gdn_state_sc.resize(30ULL * gdn_rows_l);
+    ckpt->gdn_conv.resize(30ULL * conv_l);
+    std::vector<float> gdn_layer_tmp(gdn_l);
+    for (int i = 0; i < 30; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(ckpt->gdn_conv.data() + i * conv_l, d_gdn_conv_state[i], conv_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(gdn_layer_tmp.data(), d_gdn_state[i], gdn_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        quantize_gdn_f32_to_q8(
+            gdn_layer_tmp.data(),
+            ckpt->gdn_state_q8.data() + i * gdn_l,
+            ckpt->gdn_state_sc.data() + i * gdn_rows_l,
+            gdn_rows_l
+        );
+    }
+    ckpt->bytes = ckpt->ple_conv.size() * 2
+                + ckpt->gdn_state_q8.size()
+                + ckpt->gdn_state_sc.size() * sizeof(float)
+                + ckpt->gdn_conv.size() * sizeof(float);
+
+    cur_kv_base = saved_kv_base;
+    cur_paged_slot = saved_paged_slot;
+    return ckpt;
+}
+
+inline void Qwen4IQEngine::insert_slot_radix_prefix(
+    int slot, const std::vector<int64_t>& prompt_ids, int pos_aligned,
+    bool save_gdn_ckpt, bool has_next_tok, int64_t next_tok
+) {
+    if (d_kv_page_table == nullptr || pos_aligned < KV_PAGE_TOKENS) return;
+    const int full_pages = pos_aligned / KV_PAGE_TOKENS;
+    const int aligned_toks = full_pages * KV_PAGE_TOKENS;
+    if (aligned_toks > (int)prompt_ids.size()) return;
+    const auto& spages = kv_pool.slot_pages(slot);
+    if ((int)spages.size() < full_pages) return;
+
+    std::vector<int64_t> prefix_ids(prompt_ids.begin(), prompt_ids.begin() + aligned_toks);
+    std::vector<int32_t> pages(spages.begin(), spages.begin() + full_pages);
+    std::shared_ptr<zako_kv::RadixGdnCheckpoint> ckpt;
+    if (save_gdn_ckpt) {
+        ckpt = capture_slot_gdn_checkpoint(slot, aligned_toks, has_next_tok, next_tok);
+    }
+    radix_kv.insert_prefix(kv_pool, prefix_ids, pages, std::move(ckpt));
+    size_t max_gdn_bytes = 4096ULL * 1024ULL * 1024ULL;
+    if (const char* env = std::getenv("ZAKO_RADIX_GDN_MB")) {
+        long mb = std::atol(env);
+        if (mb > 0) max_gdn_bytes = (size_t)mb * 1024ULL * 1024ULL;
+    }
+    radix_kv.trim_gdn_checkpoints(max_gdn_bytes);
+}
+
+inline bool Qwen4IQEngine::restore_slot_radix_prefix(
+    int slot, const std::vector<int64_t>& prompt_ids,
+    int& out_matched_tokens, bool* out_has_next, int64_t* out_next_tok
+) {
+    out_matched_tokens = 0;
+    if (out_has_next) *out_has_next = false;
+    if (out_next_tok) *out_next_tok = 0;
+    if (d_kv_page_table == nullptr || (int)prompt_ids.size() < KV_PAGE_TOKENS) return false;
+
+    auto m = radix_kv.match_prefix(prompt_ids);
+    if (m.ckpt_pages <= 0 || !m.gdn_ckpt) return false;
+
+    reset_slot(slot);
+    for (int pg = 0; pg < m.ckpt_pages; ++pg) {
+        if (!kv_pool.attach_phys_page(slot, pg, m.phys_pages[(size_t)pg])) {
+            reset_slot(slot);
+            return false;
+        }
+    }
+    sync_slot_kv_page_table(slot);
+
+    const int saved_kv_base = cur_kv_base;
+    const int saved_paged_slot = cur_paged_slot;
+    bind_slot(slot);
+    const auto& ckpt = *m.gdn_ckpt;
+    CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, ckpt.ple_prev, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, ckpt.ple_conv.data(), ckpt.ple_conv.size() * 2, cudaMemcpyHostToDevice, stream));
+
+    constexpr size_t gdn_rows_l = 32ULL * 128ULL;
+    constexpr size_t gdn_l = gdn_rows_l * 128ULL;
+    constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
+    std::vector<float> gdn_layer_tmp(gdn_l);
+    for (int i = 0; i < 30; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], ckpt.gdn_conv.data() + i * conv_l, conv_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+        dequantize_gdn_q8_to_f32(
+            ckpt.gdn_state_q8.data() + i * gdn_l,
+            ckpt.gdn_state_sc.data() + i * gdn_rows_l,
+            gdn_layer_tmp.data(),
+            gdn_rows_l
+        );
+        CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], gdn_layer_tmp.data(), gdn_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    cur_kv_base = saved_kv_base;
+    cur_paged_slot = saved_paged_slot;
+
+    out_matched_tokens = m.ckpt_tokens;
+    if (out_has_next) *out_has_next = ckpt.has_next_tok;
+    if (out_next_tok) *out_next_tok = ckpt.next_tok;
+    return true;
+}
+
 // Run ONE prefill chunk [off, off + B) for a specific slot, saving interval/end checkpoints when enabled.
 inline bool Qwen4IQEngine::prefill_slot_chunk(
     int slot,
@@ -333,6 +459,11 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
                 sub_B = next_ckpt - sub_off;
             }
         }
+        const int last_pg_pos = (n / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+        if (d_kv_page_table != nullptr && use_prefix_cache && last_pg_pos >= KV_PAGE_TOKENS &&
+            last_pg_pos < n && sub_off < last_pg_pos && sub_off + sub_B > last_pg_pos) {
+            sub_B = last_pg_pos - sub_off;
+        }
         bool sub_last = is_last && (done + sub_B == B);
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, prompt_ids.data() + sub_off, (size_t)sub_B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
         forward_target_body(sub_B, false, false, nullptr, sub_off, sub_last, false);
@@ -347,9 +478,16 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
         }
         done += sub_B;
         const int new_pos = off + done;
-        if (use_prefix_cache && ckpt_iv > 0 && !sub_last && new_pos < n && (new_pos % ckpt_iv) == 0) {
-            std::vector<int64_t> prefix_slice(prompt_ids.begin(), prompt_ids.begin() + new_pos);
-            save_prefix_cache_slot(slot, prefix_slice, 0, false, populate_dflash && has_dflash && df_win_start == 0, -1);
+        const bool hit_iv_ckpt = (ckpt_iv > 0 && (new_pos % ckpt_iv) == 0);
+        const bool hit_tail_pg_ckpt = (d_kv_page_table != nullptr && last_pg_pos >= KV_PAGE_TOKENS && new_pos == last_pg_pos);
+        if (use_prefix_cache && !sub_last && new_pos < n && (hit_iv_ckpt || hit_tail_pg_ckpt)) {
+            if (d_kv_page_table != nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                insert_slot_radix_prefix(slot, prompt_ids, new_pos, /*save_gdn_ckpt=*/true);
+            } else if (hit_iv_ckpt) {
+                std::vector<int64_t> prefix_slice(prompt_ids.begin(), prompt_ids.begin() + new_pos);
+                save_prefix_cache_slot(slot, prefix_slice, 0, false, populate_dflash && has_dflash && df_win_start == 0, -1);
+            }
             bind_slot(slot);
             if (d_kv_page_table != nullptr) cur_paged_slot = slot;
         }
@@ -361,7 +499,13 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (out_first_tok) *out_first_tok = first_tok;
         if (use_prefix_cache && n >= 64) {
-            save_prefix_cache_slot(slot, prompt_ids, first_tok, true, populate_dflash && has_dflash, matched_idx);
+            if (d_kv_page_table != nullptr) {
+                if (n >= KV_PAGE_TOKENS && (n % KV_PAGE_TOKENS) == 0) {
+                    insert_slot_radix_prefix(slot, prompt_ids, n, /*save_gdn_ckpt=*/true, /*has_next_tok=*/true, first_tok);
+                }
+            } else {
+                save_prefix_cache_slot(slot, prompt_ids, first_tok, true, populate_dflash && has_dflash, matched_idx);
+            }
         }
         register_slot_prefix_pages(slot, prompt_ids);
     } else {

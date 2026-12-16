@@ -305,6 +305,7 @@ class PagedKvPool {
 public:
     using HostSlabAllocCallback = std::function<bool(int32_t first_phys_page, int32_t num_pages)>;
     using PageCopyCallback = std::function<void(int32_t dst_phys, int32_t src_phys)>;
+    using EvictCallback = std::function<int32_t(int32_t min_pages)>;
     using MemAvailableReader = std::function<size_t()>;
 
     PagedKvPool() = default;
@@ -357,6 +358,9 @@ public:
 
     int32_t allocate_page() {
         // Tier-0 VRAM first.
+        if (vram_free_pages_.empty() && on_evict_pages_) {
+            on_evict_pages_(1);
+        }
         if (!vram_free_pages_.empty()) {
             const int32_t p = vram_free_pages_.back();
             vram_free_pages_.pop_back();
@@ -555,6 +559,51 @@ public:
         slot_reserved_pages_[static_cast<size_t>(slot)] = 0;
     }
 
+    // Radix-tree / external cache integration hooks (zero-copy physical page pinning & attachment).
+    void set_evict_callback(EvictCallback cb) { on_evict_pages_ = std::move(cb); }
+
+    const std::vector<int32_t>& slot_pages(int slot) const {
+        static const std::vector<int32_t> empty;
+        return valid_slot(slot) ? slot_pages_[static_cast<size_t>(slot)] : empty;
+    }
+
+    bool pin_page(int32_t phys_page) noexcept {
+        if (!valid_phys_page(phys_page) || refcount_[static_cast<size_t>(phys_page)] == 0U) {
+            return false;
+        }
+        ++refcount_[static_cast<size_t>(phys_page)];
+        return true;
+    }
+
+    void unpin_page(int32_t phys_page) {
+        decrement_ref_and_recycle(phys_page);
+    }
+
+    bool attach_phys_page(int slot, int logical_pg, int32_t phys) {
+        if (!valid_slot(slot) || !valid_logical_page(logical_pg) ||
+            !valid_phys_page(phys) || refcount_[static_cast<size_t>(phys)] == 0U) {
+            return false;
+        }
+        auto& pages = slot_pages_[static_cast<size_t>(slot)];
+        if (logical_pg < static_cast<int>(pages.size())) {
+            const int32_t old_phys = pages[static_cast<size_t>(logical_pg)];
+            if (old_phys == phys) return true;
+            if (old_phys >= 0) decrement_ref_and_recycle(old_phys);
+            ++refcount_[static_cast<size_t>(phys)];
+            pages[static_cast<size_t>(logical_pg)] = phys;
+            page_table_at(slot, logical_pg) = phys;
+            return true;
+        }
+        if (logical_pg > static_cast<int>(pages.size())) {
+            pages.resize(static_cast<size_t>(logical_pg), -1);
+        }
+        ++refcount_[static_cast<size_t>(phys)];
+        pages.push_back(phys);
+        page_table_at(slot, logical_pg) = phys;
+        slot_reserved_pages_[static_cast<size_t>(slot)] = static_cast<int32_t>(pages.size());
+        return true;
+    }
+
     // Stats & inspection getters.
     int32_t page_tokens() const noexcept { return page_tokens_; }
     int32_t max_slots() const noexcept { return max_slots_; }
@@ -686,6 +735,7 @@ private:
     std::vector<uint8_t> page_has_prefix_hash_;
 
     HostSlabAllocCallback on_alloc_host_slab_;
+    EvictCallback on_evict_pages_;
     MemAvailableReader mem_available_reader_;
     MemAvailableGuard mem_guard_;
 };
