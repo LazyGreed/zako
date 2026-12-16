@@ -166,24 +166,32 @@
     detailEl.textContent = details.join(" ");
   }
 
+  const IGNORED_WORKER_DRIFT_FIELDS = new Set(["kv", "max_concurrent"]);
+
+  function filterPolicyDiffs(drift) {
+    const raw = Array.isArray(drift && drift.diffs)
+      ? drift.diffs
+      : (Array.isArray(drift && drift.mismatches) ? drift.mismatches : []);
+    return raw.filter((d) => d && !IGNORED_WORKER_DRIFT_FIELDS.has(String(d.field || "")));
+  }
+
   function buildObservedDriftCell(obs, drift) {
-    const hasDrift = Boolean(drift && drift.has_drift);
+    const mismatches = filterPolicyDiffs(drift);
     const status = (drift && drift.status) || (obs && Number(obs.worker_count || 0) > 0 ? "matched" : "unserved");
+    const hasWorkers = Boolean(obs && Number(obs.worker_count || 0) > 0);
+    const hasPolicyDrift = mismatches.length > 0;
     let badgeClass = "badge badge-ok";
     let badgeText = "Synced";
     if (status === "unplanned") {
       badgeClass = "badge badge-cobalt";
       badgeText = "Unconfigured";
-    } else if (status === "unserved") {
+    } else if (status === "unserved" || (!hasWorkers && status !== "unplanned")) {
       badgeClass = "badge badge-warn";
       badgeText = "No worker";
-    } else if (hasDrift) {
-      const n = Number(drift.count || (Array.isArray(drift.mismatches) ? drift.mismatches.length : 1));
+    } else if (hasPolicyDrift) {
       badgeClass = "badge badge-warn";
-      badgeText = "Drift (" + fmtInt(n) + ")";
+      badgeText = "Drift (" + fmtInt(mismatches.length) + ")";
     }
-
-    const mismatches = Array.isArray(drift && drift.mismatches) ? drift.mismatches : [];
     const mismatchText = mismatches
       .slice(0, 2)
       .map((mm) => (mm.field || "field") + ": " + formatDriftValue(mm.planned) + " → " + formatDriftValue(mm.observed))
@@ -245,7 +253,11 @@
       unplannedRows.push({ model_id: mid, observed: obs });
     }
 
-    renderModelsDriftCallout(configDrift, unplannedRows);
+    const policyDriftedCount = models.filter((m) => filterPolicyDiffs(m.drift || m.config_drift).length > 0).length;
+    renderModelsDriftCallout(
+      configDrift ? Object.assign({}, configDrift, { drifted_models: policyDriftedCount }) : null,
+      unplannedRows
+    );
 
     badge.textContent =
       unplannedRows.length > 0
