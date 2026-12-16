@@ -592,14 +592,32 @@ inline void Qwen4IQEngine::init(
 
     // 6. Auto-Resident Expert Placement (100% VRAM on 3090/4090/16GB/5090; Hot-VRAM + UVA RAM on 12GB 4070!)
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    // On unified-memory GPUs (GB10), cudaMemGetInfo free_b excludes reclaimable Linux page cache,
+    // artificially starving expert placement right after reading model weights from disk.
+    // Use MemAvailable from /proc/meminfo when larger so cap_avail (30 GiB contract) governs placement.
+    size_t eff_free_b = free_b;
+    if (hw_profile.unified_memory) {
+        if (FILE* mf = fopen("/proc/meminfo", "r")) {
+            char mline[256];
+            while (fgets(mline, sizeof(mline), mf)) {
+                unsigned long long kb = 0;
+                if (sscanf(mline, "MemAvailable: %llu kB", &kb) == 1) {
+                    size_t avail_b = (size_t)kb * 1024ULL;
+                    if (avail_b > eff_free_b) eff_free_b = avail_b;
+                    break;
+                }
+            }
+            fclose(mf);
+        }
+    }
     size_t avail_for_exp = 0;
     size_t res_b = (size_t)vram_reserve_mb << 20;
     if (force_vram_mb > 0) {
-        size_t used_now = total_b - free_b;
+        size_t used_now = hw_profile.unified_memory ? alloc_ledger.combined_bytes() : (total_b - eff_free_b);
         size_t cap_b = (size_t)force_vram_mb << 20;
         avail_for_exp = (cap_b > used_now + res_b) ? (cap_b - used_now - res_b) : 0;
     } else {
-        avail_for_exp = (free_b > res_b) ? (free_b - res_b) : 0;
+        avail_for_exp = (eff_free_b > res_b) ? (eff_free_b - res_b) : 0;
     }
     {
         int hard_vcap_mb = hw_profile.unified_memory
