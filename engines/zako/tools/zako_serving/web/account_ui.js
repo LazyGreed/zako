@@ -286,8 +286,10 @@
     if ($("admin-link")) $("admin-link").hidden = !isAdmin;
     if ($("user-menu-admin")) $("user-menu-admin").hidden = !isAdmin;
     const welcomeEl = $("portal-welcome");
-    welcomeEl.textContent = u.username || "Account";
-    welcomeEl.title = u.username || "Account";
+    if (welcomeEl) {
+      welcomeEl.textContent = u.username || "Account";
+      welcomeEl.title = u.username || "Account";
+    }
     const topbarUserEl = $("topbar-user-name");
     if (topbarUserEl) {
       topbarUserEl.textContent = u.username || "Account";
@@ -300,8 +302,10 @@
       emailEl.hidden = !u.email;
     }
     const roleEl = $("portal-sub");
-    roleEl.textContent = u.role || "user";
-    roleEl.title = u.role || "user";
+    if (roleEl) {
+      roleEl.textContent = u.role || "user";
+      roleEl.title = u.role || "user";
+    }
 
     $("kpi-reqs").textContent = fmt(u.total_requests);
     $("kpi-ptok").textContent = fmt(u.total_prompt_tokens);
