@@ -290,6 +290,7 @@ def run_standalone_server(
         model_id=effective_model_id,
         default_reasoning_effort=effective_reasoning,
         default_max_tokens=args.max_tokens,
+        default_thinking_token_budget=getattr(args, "thinking_token_budget", None),
         backend_desc=backend_desc,
         sampling_preset=args.sampling_preset,
         default_sampling={

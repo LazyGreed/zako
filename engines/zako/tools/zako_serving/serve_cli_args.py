@@ -42,6 +42,7 @@ def build_arg_parser(default_models_dir: Path) -> argparse.ArgumentParser:
     ap.add_argument("--sampling-preset", choices=["qwen4", "gemma4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/min_p=0.0, non-thinking 0.0 greedy; gemma4: 1.0/0.95/64; greedy: 0-DIFF)")
     ap.add_argument("--default-temperature", type=float, default=None, help="Optional static override for default sampling temperature")
     ap.add_argument("--think-temp", "--default-think-temperature", dest="think_temp", type=float, default=None, help="Optional phase-split temperature while inside <think>...</think> (switches to temperature after </think>)")
+    ap.add_argument("--thinking-token-budget", dest="thinking_token_budget", type=int, default=None, help="Max thinking tokens before forcing </think> (default: env ZAKO_THINKING_TOKEN_BUDGET or 65536; 0=disabled)")
     ap.add_argument("--default-top-p", type=float, default=None, help="Optional static override for default nucleus top_p")
     ap.add_argument("--default-top-k", type=int, default=None, help="Optional static override for default top_k (0=disabled)")
     ap.add_argument("--default-min-p", type=float, default=None, help="Optional static override for default min_p (0.0=disabled)")

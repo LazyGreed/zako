@@ -1786,12 +1786,14 @@ class TestQwen4SamplingDefaultsAndThinkTemp(unittest.TestCase):
 
     def test_thinking_on_and_off_defaults(self) -> None:
         ctx = self._make_ctx()
-        # Thinking ON default: 1.0 / 0.95 / 20 / min_p=0.0
+        # Thinking ON default: 1.0 / 0.95 / 20 / min_p=0.05 / presence_penalty=1.5
         on = ctx.resolve_sampling({}, is_thinking=True)
         self.assertEqual(on["temperature"], 1.0)
         self.assertEqual(on["top_p"], 0.95)
         self.assertEqual(on["top_k"], 20)
-        self.assertEqual(on["min_p"], 0.0)
+        self.assertEqual(on["min_p"], 0.05)
+        self.assertEqual(on["presence_penalty"], 1.5)
+        self.assertEqual(on["thinking_token_budget"], 65536)
         self.assertIsNone(on["think_temperature"])
         self.assertTrue(on["starts_in_think"])
 
@@ -1845,7 +1847,8 @@ class TestQwen4SamplingDefaultsAndThinkTemp(unittest.TestCase):
         self.assertEqual(ps["temperature"], 0.7)
         self.assertEqual(ps["top_p"], 0.95)
         self.assertEqual(ps["top_k"], 20)
-        self.assertEqual(ps["min_p"], 0.0)
+        self.assertEqual(ps["min_p"], 0.05)
+        self.assertEqual(ps["presence_penalty"], 1.5)
         self.assertTrue(ps["starts_in_think"])
 
         # Phase-split with greedy answer (temperature=0.0, think_temperature=1.0)
@@ -1956,6 +1959,81 @@ class TestQwen4SamplingDefaultsAndThinkTemp(unittest.TestCase):
         self.assertIn("temp=0", sent_lines[-1])
         self.assertIn("think_temp=1", sent_lines[-1])
         self.assertIn("in_think=1", sent_lines[-1])
+
+        # 5) thinking_token_budget forwards as think_budget=<N>; 0 omits it
+        list(worker.stream_tokens([1, 2], 8, [], sampling={
+            "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05,
+            "presence_penalty": 1.5, "thinking_token_budget": 65536, "starts_in_think": True,
+        }))
+        self.assertIn("think_budget=65536", sent_lines[-1])
+        self.assertIn("min_p=0.05", sent_lines[-1])
+        self.assertIn("pres=1.5", sent_lines[-1])
+
+        list(worker.stream_tokens([1, 2], 8, [], sampling={
+            "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05,
+            "presence_penalty": 1.5, "thinking_token_budget": 0, "starts_in_think": True,
+        }))
+        self.assertNotIn("think_budget=", sent_lines[-1])
+
+    def test_stop_ids_qwen4_excludes_eos_gemma4_keeps_both(self) -> None:
+        # Qwen4 drops STOP_TOKEN_EOS (248044) and keeps only STOP_TOKEN_IM_END (248046).
+        qwen_ctx = self._make_ctx()
+        self.assertFalse(qwen_ctx._is_gemma4)
+        self.assertEqual(qwen_ctx.stop_ids, [srv.STOP_TOKEN_IM_END])
+        self.assertNotIn(srv.STOP_TOKEN_EOS, qwen_ctx.stop_ids)
+
+        # Gemma 4 keeps both <eos> (1) and <turn|> (106).
+        class _FakeGemmaTok:
+            def convert_tokens_to_ids(self, tok: str) -> int:
+                return {"<turn|>": 106, "<eos>": 1, "<|channel>": 100, "<channel|>": 101}.get(tok, -1)
+
+        gemma_ctx = srv.ServerContext(
+            worker=unittest.mock.MagicMock(),
+            tokenizer=_FakeGemmaTok(),
+            model_id="gemma-4-26b-a4b-it",
+            default_max_tokens=64,
+            default_reasoning_effort="off",
+            backend_desc="zako-core",
+            max_seq=4096,
+            resolved_family="gemma4",
+        )
+        self.assertTrue(gemma_ctx._is_gemma4)
+        self.assertEqual(gemma_ctx.stop_ids, [1, 106])
+
+    def test_thinking_token_budget_default_env_and_override(self) -> None:
+        import os
+        # Default is 65536 when env unset
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZAKO_THINKING_TOKEN_BUDGET", None)
+            ctx = self._make_ctx()
+            self.assertEqual(ctx.default_thinking_token_budget, 65536)
+            self.assertEqual(ctx.resolve_sampling({}, is_thinking=True)["thinking_token_budget"], 65536)
+            # Disabled when thinking is off
+            self.assertEqual(ctx.resolve_sampling({}, is_thinking=False)["thinking_token_budget"], 0)
+            # Per-request override and 0=disabled
+            self.assertEqual(
+                ctx.resolve_sampling({"thinking_token_budget": 4096}, is_thinking=True)["thinking_token_budget"],
+                4096,
+            )
+            self.assertEqual(
+                ctx.resolve_sampling({"thinking_token_budget": 0}, is_thinking=True)["thinking_token_budget"],
+                0,
+            )
+            with self.assertRaises(ValueError):
+                ctx.resolve_sampling({"thinking_token_budget": -1}, is_thinking=True)
+            with self.assertRaises(ValueError):
+                ctx.resolve_sampling({"thinking_token_budget": "bad"}, is_thinking=True)
+
+        # Env override ZAKO_THINKING_TOKEN_BUDGET
+        with unittest.mock.patch.dict(os.environ, {"ZAKO_THINKING_TOKEN_BUDGET": "16384"}):
+            ctx_env = self._make_ctx()
+            self.assertEqual(ctx_env.default_thinking_token_budget, 16384)
+            self.assertEqual(ctx_env.resolve_sampling({}, is_thinking=True)["thinking_token_budget"], 16384)
+            # Per-request still overrides env
+            self.assertEqual(
+                ctx_env.resolve_sampling({"thinking_token_budget": 2048}, is_thinking=True)["thinking_token_budget"],
+                2048,
+            )
 
 
 

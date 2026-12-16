@@ -16,6 +16,20 @@ DEFAULT_QWEN4_MAX_TOKENS = 32768
 DEFAULT_GEMMA4_MAX_CTX = 65536
 DEFAULT_GEMMA4_MAX_TOKENS = 8192
 DEFAULT_MAX_SLOTS = 1
+DEFAULT_THINKING_TOKEN_BUDGET = 65536
+
+
+def resolve_default_thinking_token_budget(env: Optional[Mapping[str, str]] = None) -> int:
+    """Resolve default thinking token budget from ZAKO_THINKING_TOKEN_BUDGET (0 = disabled)."""
+    source = os.environ if env is None else env
+    raw = source.get("ZAKO_THINKING_TOKEN_BUDGET")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_THINKING_TOKEN_BUDGET
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return DEFAULT_THINKING_TOKEN_BUDGET
+    return max(0, val)
 
 def detect_nvidia_gpu() -> Tuple[str, int, int]:
     """Return (gpu_name, vram_mb, sm_major) via nvidia-smi, or ('', 0, 0) if unavailable."""

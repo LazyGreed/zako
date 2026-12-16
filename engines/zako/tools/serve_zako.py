@@ -66,6 +66,7 @@ from zako_serving.model_configs import compute_budget_max_slots
 from zako_serving.http_adapter import SSE_TOOL_KEEPALIVE_INTERVAL_S, ZakoHTTPServer, make_handler
 from zako_serving.configuration import (
     DEFAULT_GEMMA4_MAX_CTX, DEFAULT_MAX_TOKENS, DEFAULT_QWEN4_MAX_CTX,
+    DEFAULT_THINKING_TOKEN_BUDGET, resolve_default_thinking_token_budget,
     AuthConfig, resolve_auth_config, 
     detect_nvidia_gpu, detect_nvidia_compute_cap, detect_gpu_profile,
     track_for_gpu_profile, _exe, _resolve_env_dflash, _synthesize_spec_from_path,

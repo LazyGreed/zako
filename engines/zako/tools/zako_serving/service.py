@@ -10,6 +10,10 @@ from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 import model_registry as _model_registry
+from .configuration import (
+    DEFAULT_THINKING_TOKEN_BUDGET,
+    resolve_default_thinking_token_budget,
+)
 from .conversation import (
     STOP_TOKEN_EOS, STOP_TOKEN_IM_END, TOK_THINK_END, TOK_THINK_START,
     TOK_TOOL_CALL_END, TOK_TOOL_CALL_START, normalize_messages_for_qwen4,
@@ -169,6 +173,7 @@ class ServerContext:
         pin: bool = False,
         evict_paths: Optional[List[str]] = None,
         max_memory_gib: float = 0.0,
+        default_thinking_token_budget: Optional[int] = None,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -179,6 +184,10 @@ class ServerContext:
         self.resolved_weight_format = resolved_weight_format
         self.default_reasoning_effort = default_reasoning_effort
         self.default_max_tokens = default_max_tokens
+        if default_thinking_token_budget is None:
+            self.default_thinking_token_budget = resolve_default_thinking_token_budget()
+        else:
+            self.default_thinking_token_budget = max(0, int(default_thinking_token_budget))
         self.backend_desc = backend_desc
         self.sampling_preset = sampling_preset
         self.default_sampling: Dict[str, Any] = {
@@ -291,7 +300,11 @@ class ServerContext:
             self.id_think_end = tok_id("</think>", TOK_THINK_END)
             self.id_tc_start = tok_id("<tool_call>", TOK_TOOL_CALL_START)
             self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
-        self.stop_ids = sorted({self.id_im_end, self.id_eos})
+        if self._is_gemma4:
+            self.stop_ids = sorted({self.id_im_end, self.id_eos})
+        else:
+            # Drop STOP_TOKEN_EOS (<|endoftext|>) for Qwen4 so premature EOS does not truncate responses.
+            self.stop_ids = [self.id_im_end]
 
         if self.idle_timeout_sec > 0.0 and not self.pin:
             self._ensure_watchdog_started_locked()
@@ -680,6 +693,16 @@ class ServerContext:
                 raise ValueError("`think_temperature` must be >= 0")
             if not is_thinking:
                 think_temp = None
+        raw_think_budget = body.get("thinking_token_budget")
+        if raw_think_budget is None and "think_budget" in body:
+            raw_think_budget = body.get("think_budget")
+        if raw_think_budget is None:
+            raw_think_budget = base.get("thinking_token_budget", self.default_thinking_token_budget)
+        thinking_token_budget = self._parse_int(raw_think_budget, "thinking_token_budget")
+        if thinking_token_budget < 0:
+            raise ValueError("`thinking_token_budget` must be >= 0")
+        if not is_thinking:
+            thinking_token_budget = 0
         raw_seed = body.get("seed")
         seed = self._parse_int(raw_seed, "seed") if raw_seed is not None else None
         rf_cfg = parse_response_format(body)
@@ -701,6 +724,7 @@ class ServerContext:
                 seed=seed,
                 think_temperature=None,
                 starts_in_think=bool(is_thinking),
+                thinking_token_budget=thinking_token_budget,
                 **grammar_extra,
             )
         top_p = self._parse_float(body["top_p"], "top_p") if body.get("top_p") is not None else float(base["top_p"])
@@ -724,6 +748,7 @@ class ServerContext:
             "min_p": min_p,
             "think_temperature": think_temp,
             "starts_in_think": bool(is_thinking),
+            "thinking_token_budget": thinking_token_budget,
             "presence_penalty": pres,
             "frequency_penalty": freq,
             "repetition_penalty": rep,

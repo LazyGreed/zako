@@ -403,7 +403,8 @@ class TestHardwareSelectionAndCLI(unittest.TestCase):
         self.assertEqual(on["temperature"], 1.0)
         self.assertEqual(on["top_p"], 0.95)
         self.assertEqual(on["top_k"], 20)
-        self.assertEqual(on["min_p"], 0.0)
+        self.assertEqual(on["min_p"], 0.05)
+        self.assertEqual(on["presence_penalty"], 1.5)
         self.assertEqual(on, mr.QWEN4_THINKING_SAMPLING)
 
         off = mr.default_sampling_for_mode(False)

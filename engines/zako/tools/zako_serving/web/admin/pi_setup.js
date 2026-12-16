@@ -218,10 +218,15 @@
       return;
     }
     users.forEach((u) => {
-      const uid = normalizeUserId(u);
+      const uid = String(normalizeUserId(u));
+      const baseName = String(u.username || u.display_name || u.name || u.email || uid).trim();
+      const role = String(u.role || "").trim();
+      const label = role && role.toLowerCase() !== "user" && role.toLowerCase() !== baseName.toLowerCase()
+        ? `${baseName} (${role})`
+        : baseName;
       sel.appendChild(el("option", {
-        value: String(uid),
-        textContent: `${u.username} (${u.role || "user"})`,
+        value: uid,
+        textContent: label,
       }));
     });
     if (prev && users.some((u) => String(normalizeUserId(u)) === prev)) {

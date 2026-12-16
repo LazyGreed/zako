@@ -11,6 +11,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
     const bool use_sample = !sp.is_greedy();
     const bool use_gpu_top32 = can_use_gpu_top32(use_sample, w_lm_head.is_s8tc, sp);
     bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
+    int think_tokens_generated = 0;
     std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
     std::unordered_map<int64_t, int> gen_counts;
     std::unordered_set<int64_t> recent_set;
@@ -32,7 +33,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
         compute_full_lm_logits(1, h_full_logits.data());
         tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
     }
-    sp.update_think_state(in_think, tok);
+    sp.apply_think_budget(in_think, think_tokens_generated, tok);
     if (use_dynamic_residency && vram_experts < total_experts) {
         adapt_hot_experts_ewma(12, 0.25f, 1.10f, 1);
     }
@@ -76,20 +77,20 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
         if (use_gpu_top32) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             tok = sample_from_topk(h_io->lm_top32_v, h_io->lm_top32_i, 32, gen_counts, recent_set, sp, rng, -1, in_think).first;
-            gen_counts[tok]++;
-            recent_set.insert(tok);
         } else if (use_sample) {
             compute_full_lm_logits(1, h_full_logits.data());
             tok = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
-            gen_counts[tok]++;
-            recent_set.insert(tok);
         } else {
             CUDA_CHECK(cudaMemcpyAsync(&tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
+        sp.apply_think_budget(in_think, think_tokens_generated, tok);
+        if (use_sample) {
+            gen_counts[tok]++;
+            recent_set.insert(tok);
+        }
         host_ple_prev[0] = host_ple_prev[1];
         host_ple_prev[1] = cur_tok;
-        sp.update_think_state(in_think, tok);
         cur_pos += 1;
         out.push_back(tok);
         if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
@@ -145,6 +146,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
     const bool use_sample = !sp.is_greedy();
     const bool use_gpu_top32 = can_use_gpu_top32(use_sample, w_lm_head.is_s8tc, sp);
     bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
+    int think_tokens_generated = 0;
     std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
     std::unordered_map<int64_t, int> gen_counts;
     std::unordered_set<int64_t> recent_set;
@@ -168,7 +170,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
         compute_full_lm_logits(1, h_full_logits.data());
         anchor = sample_from_full_logits(h_full_logits.data(), VOCAB_SIZE, gen_counts, recent_set, sp, rng, -1, in_think).first;
     }
-    sp.update_think_state(in_think, anchor);
+    sp.apply_think_budget(in_think, think_tokens_generated, anchor);
     if (use_dynamic_residency && vram_experts < total_experts) {
         adapt_hot_experts_ewma(12, 0.25f, 1.10f, 1);
     }
@@ -628,14 +630,17 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
             pl_full_streak = 0;
             if (ngram_cooldown > 0) ngram_cooldown--;
         }
-        // P0: Never over-commit GPU state (GDN/PLE/KV/cur_pos) past max_new or stop_ids
+        // P0: Never over-commit GPU state (GDN/PLE/KV/cur_pos) past max_new, stop_ids, or thinking_token_budget
         int rem_after = max_new - (int)out.size();
         int eff_acc = std::min(n_acc, std::max(1, rem_after));
         for (int k = 0; k < eff_acc; ++k) {
+            if (sp.apply_think_budget(in_think, think_tokens_generated, verify_ids[k])) {
+                eff_acc = k + 1;
+                break;
+            }
             if (is_stop(verify_ids[k])) { eff_acc = k + 1; break; }
         }
         n_acc = eff_acc;
-        for (int k = 0; k < n_acc; ++k) sp.update_think_state(in_think, verify_ids[k]);
         spec_guard.reset(cur_pos);
         spec_guard.begin_verify(cur_pos, used_B);
         if (!already_committed) {

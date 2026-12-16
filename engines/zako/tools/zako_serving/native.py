@@ -496,12 +496,15 @@ class EngineWorker:
             raw_think_temp = sampling.get("think_temperature")
             think_temp = float(raw_think_temp) if raw_think_temp is not None else None
             starts_in_think = bool(sampling.get("starts_in_think", False))
+            raw_think_budget = sampling.get("thinking_token_budget")
+            think_budget = int(raw_think_budget) if raw_think_budget is not None else 0
             pres = float(sampling.get("presence_penalty", 0.0) or 0.0)
             freq = float(sampling.get("frequency_penalty", 0.0) or 0.0)
             rep = float(sampling.get("repetition_penalty", 1.0) if sampling.get("repetition_penalty") is not None else 1.0)
             seed = sampling.get("seed")
             cmd0 = Path(self.cmd[0]).name.lower() if self.cmd else ""
             supports_think_temp = ("qwen4_fast" not in cmd0 or "qwen4_fast_iq" in cmd0)
+            supports_think_budget = ("lamq" not in cmd0) and ("qwen4_fast" not in cmd0 or "qwen4_fast_iq" in cmd0)
             has_nonzero_temp = temp > 0.0 or (
                 supports_think_temp and think_temp is not None and think_temp > 0.0
             )
@@ -517,6 +520,8 @@ class EngineWorker:
                 kv_parts.append(f"think_temp={think_temp:g}")
                 if starts_in_think:
                     kv_parts.append("in_think=1")
+            if supports_think_budget and think_budget > 0:
+                kv_parts.append(f"think_budget={think_budget}")
             if pres != 0.0:
                 kv_parts.append(f"pres={pres:g}")
             if freq != 0.0:

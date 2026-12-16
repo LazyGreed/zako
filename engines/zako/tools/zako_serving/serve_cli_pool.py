@@ -205,6 +205,7 @@ def build_pool_from_config(
                 model_id=eff_model_id,
                 default_reasoning_effort=eff_reasoning,
                 default_max_tokens=max_tokens,
+                default_thinking_token_budget=cfg.get("default_thinking_token_budget"),
                 backend_desc=backend_desc,
                 sampling_preset=eff_sampling_preset,
                 default_sampling=cfg.get("default_sampling"),
@@ -351,6 +352,8 @@ def discover_auto_pool_entries(
             entry["lamq_meta"] = args.lamq_meta
         if has_static_sampling:
             entry["default_sampling"] = default_sampling
+        if getattr(args, "thinking_token_budget", None) is not None:
+            entry["default_thinking_token_budget"] = args.thinking_token_budget
         entries.append(entry)
     return entries
 

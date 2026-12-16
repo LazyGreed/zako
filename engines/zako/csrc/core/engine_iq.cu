@@ -179,6 +179,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-new")         max_new      = std::stoi(next());
         else if (a == "--temp" || a == "--temperature") cli_sp.temperature = std::max(0.0f, std::stof(next()));
         else if (a == "--think-temp" || a == "--think-temperature") cli_sp.think_temperature = std::max(0.0f, std::stof(next()));
+        else if (a == "--think-budget" || a == "--thinking-token-budget") cli_sp.thinking_token_budget = std::max(0, std::stoi(next()));
         else if (a == "--top-p")           cli_sp.top_p              = std::stof(next());
         else if (a == "--top-k")           cli_sp.top_k              = std::max(0, std::stoi(next()));
         else if (a == "--min-p")           cli_sp.min_p              = std::max(0.0f, std::min(1.0f, std::stof(next())));
@@ -368,6 +369,10 @@ int main(int argc, char** argv) {
             int df_steps = 0;
             int df_acc_sum = 0;
             int64_t cur_tok = 0;
+            int start_in_think = -1;
+            bool in_think = false;
+            int think_tokens_generated = 0;
+            int think_budget = Qwen4IQEngine::SamplingParams::default_thinking_token_budget();
             double pf_s = 0.0;
             std::chrono::high_resolution_clock::time_point t_dec0;
             std::vector<int64_t> prompt;
@@ -395,6 +400,23 @@ int main(int argc, char** argv) {
                 r.id = req_id;
                 r.stops = (req_stops_str == "-" || req_stops_str == "none") ? std::vector<int64_t>{} : parse_i64_csv(req_stops_str);
                 r.prompt = parse_i64_csv(req_ids_str);
+                std::string kv_tok;
+                while (iss >> kv_tok) {
+                    auto eq = kv_tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string k = kv_tok.substr(0, eq);
+                    std::string v = kv_tok.substr(eq + 1);
+                    try {
+                        if      (k == "think_budget") r.think_budget   = std::max(0, std::stoi(v));
+                        else if (k == "in_think")     r.start_in_think = (v == "1" || v == "true") ? 1 : 0;
+                    } catch (...) {}
+                }
+                {
+                    Qwen4IQEngine::SamplingParams sp_det;
+                    sp_det.start_in_think = r.start_in_think;
+                    r.in_think = sp_det.detect_in_think_from_prompt(r.prompt);
+                    r.think_tokens_generated = 0;
+                }
                 int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
                 char ctx_err[256] = {};
                 if (!bw_contract::HardwareProfile::validate_context_bounds((int)r.prompt.size(), req_max_new, max_ctx_limit, false, ctx_err, sizeof(ctx_err))) {
@@ -592,6 +614,11 @@ int main(int argc, char** argv) {
                         prefilling.pop_front();
                         done_pf.pos = n;
                         done_pf.cur_tok = first_tok;
+                        {
+                            Qwen4IQEngine::SamplingParams sp_tb;
+                            sp_tb.thinking_token_budget = done_pf.think_budget;
+                            sp_tb.apply_think_budget(done_pf.in_think, done_pf.think_tokens_generated, done_pf.cur_tok);
+                        }
                         done_pf.gen_cnt = 1;
                         done_pf.t_dec0 = std::chrono::high_resolution_clock::now();
                         printf("TOK %s %lld\n", done_pf.id.c_str(), (long long)done_pf.cur_tok);
@@ -649,8 +676,12 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(q_mtx);
                 pending_empty = pending.empty();
             }
+            const bool df_budget_safe = (active.size() == 1) && !(active[0].think_budget > 0 &&
+                (active[0].in_think
+                    ? (active[0].think_tokens_generated + eng.df_verify_T > active[0].think_budget)
+                    : (active[0].think_budget < eng.df_verify_T)));
             if (active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
-                active[0].pos + eng.df_verify_T < max_ctx_limit - 2 && active[0].gen_cnt < active[0].max_new) {
+                df_budget_safe && active[0].pos + eng.df_verify_T < max_ctx_limit - 2 && active[0].gen_cnt < active[0].max_new) {
                 auto& r = active[0];
                 int64_t df_toks[16];
                 int max_acc = std::min(r.max_new - r.gen_cnt, max_ctx_limit - 2 - r.pos);
@@ -658,9 +689,12 @@ int main(int argc, char** argv) {
                 if (n_acc > 0) {
                     auto t_now = std::chrono::high_resolution_clock::now();
                     bool hit_stop = false;
+                    Qwen4IQEngine::SamplingParams sp_tb;
+                    sp_tb.thinking_token_budget = r.think_budget;
                     for (int k = 0; k < n_acc; ++k) {
                         r.pos++;
                         r.cur_tok = df_toks[k];
+                        sp_tb.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
                         r.gen_cnt++;
                         printf("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
                         for (auto st : r.stops) if (r.cur_tok == st) hit_stop = true;
@@ -704,6 +738,11 @@ int main(int argc, char** argv) {
                 auto& r = active[b];
                 r.pos++;
                 r.cur_tok = out_toks[b];
+                {
+                    Qwen4IQEngine::SamplingParams sp_tb;
+                    sp_tb.thinking_token_budget = r.think_budget;
+                    sp_tb.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
+                }
                 r.gen_cnt++;
                 printf("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
                 bool hit_stop = false;
@@ -789,8 +828,9 @@ int main(int argc, char** argv) {
                 std::string v = kv_tok.substr(eq + 1);
                 try {
                     if      (k == "temp")       sp.temperature        = std::max(0.0f, std::stof(v));
-                    else if (k == "think_temp") sp.think_temperature  = std::max(0.0f, std::stof(v));
-                    else if (k == "in_think")   sp.start_in_think     = (v == "1" || v == "true") ? 1 : 0;
+                    else if (k == "think_temp")   sp.think_temperature     = std::max(0.0f, std::stof(v));
+                    else if (k == "in_think")     sp.start_in_think        = (v == "1" || v == "true") ? 1 : 0;
+                    else if (k == "think_budget") sp.thinking_token_budget = std::max(0, std::stoi(v));
                     else if (k == "top_p")      sp.top_p              = std::stof(v);
                     else if (k == "top_k")      sp.top_k              = std::max(0, std::stoi(v));
                     else if (k == "min_p")      sp.min_p              = std::max(0.0f, std::min(1.0f, std::stof(v)));
