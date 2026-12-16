@@ -224,6 +224,20 @@ struct Qwen4IQEngine {
                 d_gdn_state_bf16_all[i] = nullptr;
             }
         }
+        auto clr_g = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
+        for (int i = 0; i < BATCH_CG_N; ++i) {
+            clr_g(graph_batch_decode[i]);
+            clr_g(graph_batch_decode_topk32[i]);
+            clr_g(graph_batch_ple_l0[i]);
+            clr_g(graph_batch_ple_tail[i]);
+            clr_g(graph_batch_ple_tail_topk32[i]);
+        }
+        for (auto& kv : graph_batch_verify_fwd)    if (kv.second) cudaGraphExecDestroy(kv.second);
+        graph_batch_verify_fwd.clear();
+        for (auto& kv : graph_batch_verify_commit) if (kv.second) cudaGraphExecDestroy(kv.second);
+        graph_batch_verify_commit.clear();
+        for (auto& kv : graph_batch_df_commit)     if (kv.second) cudaGraphExecDestroy(kv.second);
+        graph_batch_df_commit.clear();
     }
     int64_t*       d_ple_prev_all = nullptr;
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
@@ -254,7 +268,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
     __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
     __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
-    struct PinnedStepIO { StepIn in; StepIn batch_in[MAX_BATCH_SLOTS]; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[256 * 32]; int32_t lm_top32_i[256 * 32]; int64_t batch_toks[MAX_BATCH_SLOTS]; int batch_slots[MAX_BATCH_SLOTS]; int batch_pos[MAX_BATCH_SLOTS]; int batch_kv_base[MAX_BATCH_SLOTS]; int64_t batch_out_ids[MAX_BATCH_SLOTS]; };
+    struct PinnedStepIO { StepIn in; StepIn batch_in[MAX_BATCH_SLOTS]; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[256 * 32]; int32_t lm_top32_i[256 * 32]; int64_t batch_toks[MAX_BATCH_SLOTS]; int batch_slots[MAX_BATCH_SLOTS]; int batch_pos[MAX_BATCH_SLOTS]; int batch_kv_base[MAX_BATCH_SLOTS]; int64_t batch_out_ids[MAX_BATCH_SLOTS]; int batch_flat_slots[256]; int batch_flat_pos[256]; int batch_flat_kv_base[256]; int batch_slot_ids[MAX_BATCH_SLOTS]; int batch_n_acc[MAX_BATCH_SLOTS]; int df_commit_src_rows[256]; int df_commit_lanes[256]; int df_commit_pos[256]; };
     float*   d_lm_top32_v = nullptr;
     int*     d_lm_top32_i = nullptr;
     PinnedStepIO* h_io = nullptr;
@@ -520,6 +534,26 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_batch_ple_tail[BATCH_CG_N]{};
     cudaGraphExec_t graph_batch_ple_tail_topk32[BATCH_CG_N]{};
     bool use_batch_cudagraph = false;
+    // Batched DFlash2 verify + commit CUDA Graphs (ZAKO_VERIFY_CUDAGRAPH; default ON when use_batch_cudagraph=true)
+    static inline uint32_t batch_verify_cg_key(int B_slots, int vt, bool lm_topk32) {
+        return ((uint32_t)B_slots << 8) | ((uint32_t)vt << 1) | (lm_topk32 ? 1u : 0u);
+    }
+    static inline uint32_t batch_commit_cg_key(int B_slots, int vt) {
+        return ((uint32_t)B_slots << 8) | (uint32_t)vt;
+    }
+    static inline bool verify_cudagraph_enabled(bool batch_cg_enabled) {
+        static const int env_val = []() {
+            const char* e = std::getenv("ZAKO_VERIFY_CUDAGRAPH");
+            if (!e || !*e) return -1;
+            return (std::atoi(e) != 0) ? 1 : 0;
+        }();
+        if (env_val == 0) return false;
+        if (env_val > 0) return true;
+        return batch_cg_enabled;
+    }
+    std::unordered_map<uint32_t, cudaGraphExec_t> graph_batch_verify_fwd;
+    std::unordered_map<uint32_t, cudaGraphExec_t> graph_batch_verify_commit;
+    std::unordered_map<int, cudaGraphExec_t>      graph_batch_df_commit;
     bw_contract::MemoryBudgetContract budget_contract;
     bw_contract::SpeculativeStateGuard spec_guard;
     bw_contract::ColdSchedulePolicy cold_sched_policy;
@@ -702,6 +736,12 @@ struct Qwen4IQEngine {
     bool can_use_batch_cudagraph(int B, bool topk32) const;
     void clear_batch_decode_graphs();
     void ensure_batch_decode_graph(int B, bool topk32);
+    bool can_use_batch_verify_cudagraph(int B_slots, int vt, bool any_sample, bool all_gpu_top32) const;
+    bool can_use_batch_verify_commit_cudagraph(int B_slots, int vt) const;
+    void clear_batch_verify_graphs();
+    cudaGraphExec_t ensure_batch_verify_fwd_graph(int B_slots, int vt, bool lm_topk32);
+    cudaGraphExec_t ensure_batch_verify_commit_graph(int B_slots, int vt);
+    cudaGraphExec_t ensure_batch_df_commit_graph(int total_acc);
     void forward_batch_decode_launch(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, bool topk32);
     void forward_batch_decode_sync();
     void forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks);

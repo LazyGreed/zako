@@ -710,6 +710,15 @@ inline bool Qwen4IQEngine::can_use_batch_cudagraph(int B, bool topk32) const {
     return true;
 }
 
+inline void Qwen4IQEngine::clear_batch_verify_graphs() {
+    for (auto& kv : graph_batch_verify_fwd)    if (kv.second) cudaGraphExecDestroy(kv.second);
+    graph_batch_verify_fwd.clear();
+    for (auto& kv : graph_batch_verify_commit) if (kv.second) cudaGraphExecDestroy(kv.second);
+    graph_batch_verify_commit.clear();
+    for (auto& kv : graph_batch_df_commit)     if (kv.second) cudaGraphExecDestroy(kv.second);
+    graph_batch_df_commit.clear();
+}
+
 inline void Qwen4IQEngine::clear_batch_decode_graphs() {
     auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
     for (int i = 0; i < BATCH_CG_N; ++i) {
@@ -719,6 +728,146 @@ inline void Qwen4IQEngine::clear_batch_decode_graphs() {
         clr(graph_batch_ple_tail[i]);
         clr(graph_batch_ple_tail_topk32[i]);
     }
+    clear_batch_verify_graphs();
+}
+
+// Batched DFlash2 verify forward CUDA Graph safety guard (ZAKO_VERIFY_CUDAGRAPH; default ON with use_batch_cudagraph).
+// Paged-KV safe: d_kv_page_table / d_k_page_ptrs / d_v_page_ptrs / d_batch_slots / d_batch_pos / d_batch_slot_ids
+// are fixed device pointers updated via mapped page table + async H2D before graph replay.
+inline bool Qwen4IQEngine::can_use_batch_verify_cudagraph(
+    int B_slots, int vt, bool any_sample, bool all_gpu_top32
+) const {
+    if (!verify_cudagraph_enabled(use_batch_cudagraph)) return false;
+    if (B_slots < 2 || B_slots > MAX_BATCH_SLOTS || B_slots > max_slots) return false;
+    if (vt < 2 || vt > 16) return false;
+    const int T_tot = B_slots * vt;
+    if (T_tot <= 0 || T_tot > max_verify_T || T_tot > 256) return false;
+    if (in_graph_capture || profile_layers != 0 || route_trace_fp != nullptr) return false;
+    if (embed_on_demand || ple_on_demand || use_lamq || exp_direct_fd >= 0) return false;
+    if (vram_experts < total_experts) return false;
+    if (!all_gpu_top32) return false;
+    if (any_sample && (!w_lm_head.is_s8tc || !d_lm_top32_v || !d_lm_top32_i)) return false;
+    return true;
+}
+
+inline bool Qwen4IQEngine::can_use_batch_verify_commit_cudagraph(int B_slots, int vt) const {
+    if (!verify_cudagraph_enabled(use_batch_cudagraph)) return false;
+    if (B_slots < 2 || B_slots > MAX_BATCH_SLOTS || B_slots > max_slots) return false;
+    if (vt < 2 || vt > 16) return false;
+    const int T_tot = B_slots * vt;
+    if (T_tot <= 0 || T_tot > max_verify_T || T_tot > 256) return false;
+    if (in_graph_capture || profile_layers != 0) return false;
+    if (embed_on_demand || ple_on_demand || use_lamq || exp_direct_fd >= 0) return false;
+    if (vram_experts < total_experts) return false;
+    if (!d_batch_slot_ids || !d_batch_n_acc || !d_gdn_commit_desc) return false;
+    return true;
+}
+
+inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_fwd_graph(int B_slots, int vt, bool lm_topk32) {
+    const uint32_t key = batch_verify_cg_key(B_slots, vt, lm_topk32);
+    auto it = graph_batch_verify_fwd.find(key);
+    if (it != graph_batch_verify_fwd.end() && it->second != nullptr) {
+        return it->second;
+    }
+    const int T_tot = B_slots * vt;
+    const int prev_vt = batch_verify_vt;
+    batch_verify_vt = vt;
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaGraph_t gr = nullptr;
+    cudaGraphExec_t ex = nullptr;
+    in_graph_capture = true;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
+                        /*run_lm_head=*/true, /*is_multi_slot=*/true,
+                        nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/lm_topk32);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
+    in_graph_capture = false;
+    batch_verify_vt = prev_vt;
+    CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphDestroy(gr));
+    graph_batch_verify_fwd[key] = ex;
+    fprintf(stderr, "[CUDAGRAPH] Captured batch verify fwd graph B_slots=%d vt=%d T=%d topk32=%d paged_kv=%d\n",
+            B_slots, vt, T_tot, lm_topk32 ? 1 : 0, d_kv_page_table != nullptr ? 1 : 0);
+    return ex;
+}
+
+inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_commit_graph(int B_slots, int vt) {
+    const uint32_t key = batch_commit_cg_key(B_slots, vt);
+    auto it = graph_batch_verify_commit.find(key);
+    if (it != graph_batch_verify_commit.end() && it->second != nullptr) {
+        return it->second;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaGraph_t gr = nullptr;
+    cudaGraphExec_t ex = nullptr;
+    in_graph_capture = true;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    q4iq::GdnBatchCommitDesc gdn_desc{
+        d_gdn_commit_desc, d_gdn_conv_ptrs, d_gdn_preconv_ptrs,
+        d_batch_slot_ids, d_batch_n_acc, B_slots, vt, 30,
+        use_gdn_state_bf16 ? d_gdn_state_bf16_ptrs : nullptr
+    };
+    q4iq::launch_gdn_batch_commit_fused(gdn_desc, stream);
+    k_ple_dilated_conv_add_batch_commit<<<dim3(32, B_slots), 256, 0, stream>>>(
+        d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt);
+    k_ple_prev_commit_batch_verify<<<1, 32, 0, stream>>>(
+        d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
+    in_graph_capture = false;
+    CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphDestroy(gr));
+    graph_batch_verify_commit[key] = ex;
+    fprintf(stderr, "[CUDAGRAPH] Captured batch verify commit graph B_slots=%d vt=%d gdn_bf16=%d\n",
+            B_slots, vt, (use_gdn_state_bf16 && d_gdn_state_bf16_ptrs) ? 1 : 0);
+    return ex;
+}
+
+inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_df_commit_graph(int total_acc) {
+    if (!has_dflash || total_acc <= 0 || total_acc > 256 || total_acc > pf_chunk) return nullptr;
+    auto al256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+    size_t off = 0;
+    const size_t off_src_rows = off; off += al256((size_t)total_acc * sizeof(int));
+    const size_t off_lanes    = off; off += al256((size_t)total_acc * sizeof(int));
+    const size_t off_pos      = off; off += al256((size_t)total_acc * sizeof(int));
+    const size_t off_taps     = off; off += al256((size_t)total_acc * 10240 * sizeof(__nv_bfloat16));
+    const size_t off_q8_10240 = off; off += al256((size_t)total_acc * 320 * sizeof(block_q8_1));
+    const size_t off_q8_2048  = off; off += al256((size_t)total_acc * 64 * sizeof(block_q8_1));
+    if (d_phase_arena == nullptr || phase_arena_bytes < off) return nullptr;
+
+    auto it = graph_batch_df_commit.find(total_acc);
+    if (it != graph_batch_df_commit.end() && it->second != nullptr) {
+        return it->second;
+    }
+
+    uint8_t* arena = d_phase_arena;
+    int*           d_src_rows = reinterpret_cast<int*>(arena + off_src_rows);
+    int*           d_lanes    = reinterpret_cast<int*>(arena + off_lanes);
+    int*           d_pos      = reinterpret_cast<int*>(arena + off_pos);
+    __nv_bfloat16* d_taps     = reinterpret_cast<__nv_bfloat16*>(arena + off_taps);
+    block_q8_1*    d_q8_10240 = reinterpret_cast<block_q8_1*>(arena + off_q8_10240);
+    block_q8_1*    d_q8_2048  = reinterpret_cast<block_q8_1*>(arena + off_q8_2048);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaGraph_t gr = nullptr;
+    cudaGraphExec_t ex = nullptr;
+    in_graph_capture = true;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    k_df_gather_taps_batch_q8<<<dim3(total_acc, 10240 / 128), 128, 0, stream>>>(
+        d_df_taps, d_src_rows, d_taps, d_q8_10240);
+    matmul_iq(df_fc, d_taps, d_q8_10240, d_df_ctx_h, total_acc, false, false, /*exact_verify=*/true);
+    k_df_plain_rmsnorm_q8<<<total_acc, 256, 0, stream>>>(d_df_ctx_h, df_hnorm, d_df_ctx_h, d_q8_2048);
+    for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+        GMat kv_m = df_layers[l].qkv.slice_rows(2048, 512);
+        matmul_iq(kv_m, d_df_ctx_h, d_q8_2048, d_df_ctx_kv, total_acc, false, false, /*exact_verify=*/true);
+        k_df_store_ctx_kv_batch<<<dim3(total_acc, 2), 128, 0, stream>>>(
+            d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache_all[l], d_df_v_cache_all[l], d_lanes, d_pos);
+    }
+    CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
+    in_graph_capture = false;
+    CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphDestroy(gr));
+    graph_batch_df_commit[total_acc] = ex;
+    return ex;
 }
 
 inline void Qwen4IQEngine::ensure_batch_decode_graph(int B, bool topk32) {
@@ -1054,13 +1203,32 @@ inline void Qwen4IQEngine::commit_batch_decode_dflash_taps(int B, const int* h_s
 inline void Qwen4IQEngine::commit_verify_state_batch(
     int B_slots, int vt, const int* h_slots, const int* h_pos, const int* h_n_acc
 ) {
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_n_acc, h_n_acc, (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
-    q4iq::GdnBatchCommitDesc gdn_desc{
-        d_gdn_commit_desc, d_gdn_conv_ptrs, d_gdn_preconv_ptrs,
-        d_batch_slot_ids, d_batch_n_acc, B_slots, vt, 30,
-        use_gdn_state_bf16 ? d_gdn_state_bf16_ptrs : nullptr
-    };
-    q4iq::launch_gdn_batch_commit_fused(gdn_desc, stream);
+    const bool use_commit_cg = can_use_batch_verify_commit_cudagraph(B_slots, vt);
+    const int* h_slots_src = h_slots;
+    const int* h_n_acc_src = h_n_acc;
+    if (h_io != nullptr && B_slots <= MAX_BATCH_SLOTS) {
+        std::memcpy(h_io->batch_slot_ids, h_slots, (size_t)B_slots * sizeof(int));
+        std::memcpy(h_io->batch_n_acc,    h_n_acc, (size_t)B_slots * sizeof(int));
+        h_slots_src = h_io->batch_slot_ids;
+        h_n_acc_src = h_io->batch_n_acc;
+    }
+    cudaGraphExec_t g_commit = use_commit_cg ? ensure_batch_verify_commit_graph(B_slots, vt) : nullptr;
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids, h_slots_src, (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_n_acc,    h_n_acc_src, (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
+    if (g_commit != nullptr) {
+        CUDA_CHECK(cudaGraphLaunch(g_commit, stream));
+    } else {
+        q4iq::GdnBatchCommitDesc gdn_desc{
+            d_gdn_commit_desc, d_gdn_conv_ptrs, d_gdn_preconv_ptrs,
+            d_batch_slot_ids, d_batch_n_acc, B_slots, vt, 30,
+            use_gdn_state_bf16 ? d_gdn_state_bf16_ptrs : nullptr
+        };
+        q4iq::launch_gdn_batch_commit_fused(gdn_desc, stream);
+        k_ple_dilated_conv_add_batch_commit<<<dim3(32, B_slots), 256, 0, stream>>>(
+            d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt);
+        k_ple_prev_commit_batch_verify<<<1, 32, 0, stream>>>(
+            d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt);
+    }
     if (use_gdn_state_bf16 && d_gdn_state_bf16_ptrs) {
         for (int b = 0; b < B_slots; ++b) {
             int sl = h_slots[b];
@@ -1071,12 +1239,11 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
             }
         }
     }
-    k_ple_dilated_conv_add_batch_commit<<<dim3(32, B_slots), 256, 0, stream>>>(
-        d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt);
-    k_ple_prev_commit_batch_verify<<<1, 32, 0, stream>>>(
-        d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt);
     if (has_dflash) {
-        int h_src_rows[256], h_lanes[256], h_dst_pos[256];
+        int h_src_rows_stk[256], h_lanes_stk[256], h_dst_pos_stk[256];
+        int* h_src_rows = (h_io != nullptr) ? h_io->df_commit_src_rows : h_src_rows_stk;
+        int* h_lanes    = (h_io != nullptr) ? h_io->df_commit_lanes    : h_lanes_stk;
+        int* h_dst_pos  = (h_io != nullptr) ? h_io->df_commit_pos      : h_dst_pos_stk;
         int total_acc = 0;
         for (int b = 0; b < B_slots; ++b) {
             int sl = h_slots[b];
@@ -1093,7 +1260,24 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
         }
         bool batched_ok = false;
         if (B_slots > 1 && total_acc > 0) {
-            batched_ok = dflash2_commit_ctx_batch(*this, total_acc, h_src_rows, h_lanes, h_dst_pos);
+            cudaGraphExec_t g_df_commit = use_commit_cg ? ensure_batch_df_commit_graph(total_acc) : nullptr;
+            if (g_df_commit != nullptr) {
+                auto al256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+                size_t off = 0;
+                const size_t off_src_rows = off; off += al256((size_t)total_acc * sizeof(int));
+                const size_t off_lanes    = off; off += al256((size_t)total_acc * sizeof(int));
+                const size_t off_pos      = off; off += al256((size_t)total_acc * sizeof(int));
+                int* d_src_rows = reinterpret_cast<int*>(d_phase_arena + off_src_rows);
+                int* d_lanes    = reinterpret_cast<int*>(d_phase_arena + off_lanes);
+                int* d_pos      = reinterpret_cast<int*>(d_phase_arena + off_pos);
+                CUDA_CHECK(cudaMemcpyAsync(d_src_rows, h_src_rows, (size_t)total_acc * sizeof(int), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_lanes,    h_lanes,    (size_t)total_acc * sizeof(int), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_pos,      h_dst_pos,  (size_t)total_acc * sizeof(int), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaGraphLaunch(g_df_commit, stream));
+                batched_ok = true;
+            } else {
+                batched_ok = dflash2_commit_ctx_batch(*this, total_acc, h_src_rows, h_lanes, h_dst_pos);
+            }
         }
         if (!batched_ok) {
             for (int b = 0; b < B_slots; ++b) {
@@ -1173,8 +1357,16 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
         }
     }
 
-    // 3. Build flat [T_tot] per-token slot/pos/kv_base arrays + [B_slots] unique slot IDs
-    int h_flat_slots[256], h_flat_pos[256], h_flat_kv_base[256];
+    // 3. Build flat [T_tot] per-token slot/pos/kv_base arrays + [B_slots] unique slot IDs (pinned for async H2D)
+    int h_flat_slots_stk[256], h_flat_pos_stk[256], h_flat_kv_base_stk[256];
+    int* h_flat_slots   = (h_io != nullptr) ? h_io->batch_flat_slots   : h_flat_slots_stk;
+    int* h_flat_pos     = (h_io != nullptr) ? h_io->batch_flat_pos     : h_flat_pos_stk;
+    int* h_flat_kv_base = (h_io != nullptr) ? h_io->batch_flat_kv_base : h_flat_kv_base_stk;
+    const int* h_slots_src = h_slots;
+    if (h_io != nullptr && B_slots <= MAX_BATCH_SLOTS) {
+        std::memcpy(h_io->batch_slot_ids, h_slots, (size_t)B_slots * sizeof(int));
+        h_slots_src = h_io->batch_slot_ids;
+    }
     for (int b = 0; b < B_slots; ++b) {
         int kvb = h_slots[b] * slot_max_seq;
         for (int k = 0; k < vt; ++k) {
@@ -1184,10 +1376,6 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
             h_flat_kv_base[idx] = kvb;
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,    h_flat_slots,   (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,      h_flat_pos,     (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base,  h_flat_kv_base, (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids, h_slots,        (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
 
     // 4. Determine sampling mode across the batch (greedy vs GPU top-32 fast-path vs full-vocab fallback)
     bool any_sample = false;
@@ -1202,16 +1390,35 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
     }
 
     // 5. ONE Batched Target Verify Forward Pass over all T_tot = B_slots * vt tokens!
+    //    Capture/replay via per-(B_slots, vt, lm_topk32) CUDA Graph when safe (ZAKO_VERIFY_CUDAGRAPH).
+    const bool use_verify_cg = can_use_batch_verify_cudagraph(B_slots, vt, any_sample, all_gpu_top32);
+    cudaGraphExec_t g_verify_fwd = nullptr;
+    if (use_verify_cg) {
+        g_verify_fwd = ensure_batch_verify_fwd_graph(B_slots, vt, /*lm_topk32=*/any_sample);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,    h_flat_slots,   (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,      h_flat_pos,     (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base,  h_flat_kv_base, (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids, h_slots_src,    (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
+
     batch_verify_vt = vt;
     if (!any_sample) {
-        forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
-                            /*run_lm_head=*/true, /*is_multi_slot=*/true);
+        if (g_verify_fwd != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(g_verify_fwd, stream));
+        } else {
+            forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
+                                /*run_lm_head=*/true, /*is_multi_slot=*/true);
+        }
         CUDA_CHECK(cudaMemcpyAsync(h_io->verify_ids, d_out_ids, (size_t)T_tot * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     } else if (all_gpu_top32) {
-        forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
-                            /*run_lm_head=*/true, /*is_multi_slot=*/true,
-                            nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/true);
+        if (g_verify_fwd != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(g_verify_fwd, stream));
+        } else {
+            forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
+                                /*run_lm_head=*/true, /*is_multi_slot=*/true,
+                                nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/true);
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     } else {
         forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
