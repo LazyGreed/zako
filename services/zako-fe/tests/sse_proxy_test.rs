@@ -274,8 +274,18 @@ async fn spawn_mock_echo_worker() -> SocketAddr {
                 let svc = service_fn(move |req: Request<Incoming>| async move {
                     let method = req.method().clone();
                     let path = req.uri().path().to_string();
+                    let path_and_query = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str().to_string())
+                        .unwrap_or_else(|| "/".to_string());
                     let headers = req.headers().clone();
-                    let _ = req.into_body().collect().await;
+                    let req_body = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|c| String::from_utf8_lossy(&c.to_bytes()).to_string())
+                        .unwrap_or_default();
 
                     if method == Method::OPTIONS {
                         let origin = headers
@@ -312,6 +322,8 @@ async fn spawn_mock_echo_worker() -> SocketAddr {
                     let body = serde_json::json!({
                         "method": method.as_str(),
                         "path": path,
+                        "path_and_query": path_and_query,
+                        "body": req_body,
                         "x_api_key": get_hdr("x-api-key"),
                         "x_goog_api_key": get_hdr("x-goog-api-key"),
                         "anthropic_version": get_hdr("anthropic-version"),
@@ -320,6 +332,8 @@ async fn spawn_mock_echo_worker() -> SocketAddr {
                         "accept": get_hdr("accept"),
                         "x_forwarded_for": get_hdr("x-forwarded-for"),
                         "content_type": get_hdr("content-type"),
+                        "x_zako_worker_secret": get_hdr("x-zako-worker-secret"),
+                        "x_admin_key": get_hdr("x-admin-key"),
                     })
                     .to_string();
 
@@ -466,6 +480,71 @@ async fn test_messages_responses_health_cors_and_header_forwarding() {
     let pi_val: serde_json::Value =
         serde_json::from_slice(&pi_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(pi_val["path"], "/v1/pi-setup/config");
+
+    fe_handle.abort();
+}
+
+#[tokio::test]
+async fn test_transparent_passthrough_health_and_internal_cluster() {
+    let upstream_addr = spawn_mock_echo_worker().await;
+    let cfg = FeConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        workers: vec![format!("http://{upstream_addr}")],
+        ..FeConfig::default()
+    };
+    let state = Arc::new(FeState::new(cfg));
+    let (fe_addr, fe_handle) = spawn_server(Arc::clone(&state)).await.unwrap();
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+
+    // 1. GET /health transparent pass-through
+    let health_resp = client
+        .get(format!("http://{fe_addr}/health").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_val: serde_json::Value = serde_json::from_slice(
+        &health_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(health_val["method"], "GET");
+    assert_eq!(health_val["path"], "/health");
+
+    // 2. POST /internal/cluster/heartbeat with query + X-Zako-Worker-Secret + JSON body
+    let hb_body = r#"{"node":"dgx","ready":true,"free_slots":24}"#;
+    let hb_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{fe_addr}/internal/cluster/heartbeat?node=dgx"))
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-zako-worker-secret", "zako_wk_test_secret")
+        .body(Full::new(Bytes::from(hb_body)))
+        .unwrap();
+    let hb_resp = client.request(hb_req).await.unwrap();
+    assert_eq!(hb_resp.status(), StatusCode::OK);
+    let hb_val: serde_json::Value =
+        serde_json::from_slice(&hb_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(hb_val["method"], "POST");
+    assert_eq!(hb_val["path"], "/internal/cluster/heartbeat");
+    assert_eq!(hb_val["path_and_query"], "/internal/cluster/heartbeat?node=dgx");
+    assert_eq!(hb_val["x_zako_worker_secret"], "zako_wk_test_secret");
+    assert_eq!(hb_val["body"], hb_body);
+
+    // 3. GET /admin/nodes with X-Admin-Key
+    let admin_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{fe_addr}/admin/nodes"))
+        .header("x-admin-key", "admin_test_key")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let admin_resp = client.request(admin_req).await.unwrap();
+    assert_eq!(admin_resp.status(), StatusCode::OK);
+    let admin_val: serde_json::Value =
+        serde_json::from_slice(&admin_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(admin_val["method"], "GET");
+    assert_eq!(admin_val["path"], "/admin/nodes");
+    assert_eq!(admin_val["x_admin_key"], "admin_test_key");
 
     fe_handle.abort();
 }
