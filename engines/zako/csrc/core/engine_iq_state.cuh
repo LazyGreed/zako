@@ -694,7 +694,9 @@ struct Qwen4IQEngine {
     std::shared_ptr<zako_kv::RadixGdnCheckpoint> capture_slot_gdn_checkpoint(int slot, int pos, bool has_next_tok = false, int64_t next_tok = 0);
     void insert_slot_radix_prefix(int slot, const std::vector<int64_t>& prompt_ids, int pos_aligned, bool save_gdn_ckpt, bool has_next_tok = false, int64_t next_tok = 0);
     bool restore_slot_radix_prefix(int slot, const std::vector<int64_t>& prompt_ids, int& out_matched_tokens, bool* out_has_next = nullptr, int64_t* out_next_tok = nullptr);
-    void flush_radix_telemetry_stdout();
+    std::string drain_radix_telemetry_line();
+    template <typename EmitFn>
+    void flush_radix_telemetry_stdout(EmitFn&& emit);
     bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1);
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     bool can_use_batch_cudagraph(int B, bool topk32) const;

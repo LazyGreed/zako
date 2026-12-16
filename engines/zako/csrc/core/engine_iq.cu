@@ -800,7 +800,7 @@ int main(int argc, char** argv) {
                     prefilling.push_back(std::move(next_r));
                 }
             }
-            eng.flush_radix_telemetry_stdout();
+            eng.flush_radix_telemetry_stdout([&](std::string line) { proto_writer.push(std::move(line)); });
 
             if (active.empty() && prefilling.empty()) {
                 std::unique_lock<std::mutex> lk(q_mtx);
@@ -883,7 +883,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                eng.flush_radix_telemetry_stdout();
+                eng.flush_radix_telemetry_stdout([&](std::string line) { proto_writer.push(std::move(line)); });
                 if (active.empty()) continue;
             }
 
@@ -913,7 +913,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!freed_msg.empty()) proto_writer.push(std::move(freed_msg));
-                eng.flush_radix_telemetry_stdout();
+                eng.flush_radix_telemetry_stdout([&](std::string line) { proto_writer.push(std::move(line)); });
                 active.swap(runnable);
                 if (active.empty()) continue;
             }

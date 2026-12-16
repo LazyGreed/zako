@@ -386,12 +386,12 @@ inline std::shared_ptr<zako_kv::RadixGdnCheckpoint> Qwen4IQEngine::capture_slot_
     return ckpt;
 }
 
-inline void Qwen4IQEngine::flush_radix_telemetry_stdout() {
-    if (!radix_telemetry_enabled || !radix_kv.has_pending_deltas()) return;
+inline std::string Qwen4IQEngine::drain_radix_telemetry_line() {
+    if (!radix_telemetry_enabled || !radix_kv.has_pending_deltas()) return {};
     bool cleared = false;
     std::vector<std::pair<bool, uint64_t>> events;
-    if (!radix_kv.drain_deltas(events, cleared)) return;
-    if (!cleared && events.empty()) return;
+    if (!radix_kv.drain_deltas(events, cleared)) return {};
+    if (!cleared && events.empty()) return {};
     std::string line;
     line.reserve(16 + (cleared ? 6 : 0) + events.size() * 19);
     line += "KV_DELTA";
@@ -402,8 +402,13 @@ inline void Qwen4IQEngine::flush_radix_telemetry_stdout() {
         if (n > 0) line.append(buf, static_cast<size_t>(n));
     }
     line.push_back('\n');
-    std::fwrite(line.data(), 1, line.size(), stdout);
-    std::fflush(stdout);
+    return line;
+}
+
+template <typename EmitFn>
+inline void Qwen4IQEngine::flush_radix_telemetry_stdout(EmitFn&& emit) {
+    std::string line = drain_radix_telemetry_line();
+    if (!line.empty()) emit(std::move(line));
 }
 
 inline void Qwen4IQEngine::insert_slot_radix_prefix(
