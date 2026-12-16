@@ -104,6 +104,184 @@ using namespace q4iq;
 #include "engine_iq_rebalance.cuh"
 #include "engine_iq_sampling.cuh"
 #include "engine_iq_decode.cuh"
+#include "kernels_iq_dflash_tree.cuh"
+
+// Local RAII scratch + single-slot iso-budget skinny-tree DFlash2 step (opt-in via ZAKO_DFLASH_TREE=1).
+// Kept local to engine_iq.cu so engine_iq_state.cuh / engine_iq_forward.cuh remain untouched.
+struct DFlashTreeScratch {
+    q4iq::DFlashTreePlan* d_plans      = nullptr;
+    uint64_t*             h_rng_states = nullptr;
+    uint64_t*             d_rng_states = nullptr;
+    int32_t*              h_acc_nodes  = nullptr;
+    int32_t*              d_acc_nodes  = nullptr;
+    int64_t*              h_acc_toks   = nullptr;
+    int64_t*              d_acc_toks   = nullptr;
+    int32_t*              h_n_acc      = nullptr;
+    int32_t*              d_n_acc      = nullptr;
+    bool                  initialized  = false;
+
+    void ensure_init() {
+        if (initialized) return;
+        CUDA_CHECK(cudaMalloc(&d_plans, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * sizeof(q4iq::DFlashTreePlan)));
+        CUDA_CHECK(cudaHostAlloc(&h_rng_states, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * sizeof(uint64_t), cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_rng_states, h_rng_states, 0));
+        CUDA_CHECK(cudaHostAlloc(&h_acc_nodes, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * q4iq::DF_TREE_MAX_N * sizeof(int32_t), cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_acc_nodes, h_acc_nodes, 0));
+        CUDA_CHECK(cudaHostAlloc(&h_acc_toks, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * q4iq::DF_TREE_MAX_N * sizeof(int64_t), cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_acc_toks, h_acc_toks, 0));
+        CUDA_CHECK(cudaHostAlloc(&h_n_acc, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * sizeof(int32_t), cudaHostAllocMapped));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_n_acc, h_n_acc, 0));
+        initialized = true;
+    }
+
+    ~DFlashTreeScratch() {
+        if (!initialized) return;
+        if (d_plans)      cudaFree(d_plans);
+        if (h_rng_states) cudaFreeHost(h_rng_states);
+        if (h_acc_nodes)  cudaFreeHost(h_acc_nodes);
+        if (h_acc_toks)   cudaFreeHost(h_acc_toks);
+        if (h_n_acc)      cudaFreeHost(h_n_acc);
+    }
+};
+
+static bool can_use_dflash_tree_slot(
+    const Qwen4IQEngine& eng,
+    const Qwen4IQEngine::SamplingParams& sp,
+    bool in_think,
+    int vt
+) {
+    if (!eng.has_dflash || !eng.w_lm_head.is_s8tc) return false;
+    if (vt < 2 || vt > q4iq::DF_TREE_MAX_N) return false;
+    // GPU tree verifier applies exact (temp, top_k, top_p, min_p); fall back to linear path if penalties are active.
+    if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) return false;
+    if (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) return false;
+    const float eff_temp = sp.effective_temperature(in_think);
+    if (eff_temp > 0.0f && !Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, sp)) {
+        return false;
+    }
+    return true;
+}
+
+static int forward_slot_dflash_tree_step(
+    Qwen4IQEngine& eng,
+    DFlashTreeScratch& scratch,
+    int slot, int pos, int64_t anchor, int max_acc,
+    const std::vector<int64_t>& stops,
+    const Qwen4IQEngine::SamplingParams& sp,
+    uint64_t& tree_rng_state,
+    std::unordered_map<int64_t, int>& gen_counts,
+    std::unordered_set<int64_t>& recent_set,
+    bool& in_think, int& think_tokens_generated,
+    int64_t* h_out_toks
+) {
+    if (!eng.has_dflash || max_acc <= 0) return 0;
+    const int vt = eng.df_verify_T;
+    if (vt < 2 || vt > q4iq::DF_TREE_MAX_N) return 0;
+    if (eng.d_kv_page_table != nullptr) {
+        if (!eng.ensure_slot_kv_pages(slot, pos + vt)) return 0;
+        const int pg0 = pos / Qwen4IQEngine::KV_PAGE_TOKENS;
+        const int pg1 = (pos + vt - 1) / Qwen4IQEngine::KV_PAGE_TOKENS;
+        for (int pg = pg0; pg <= pg1; ++pg) {
+            if (!eng.prepare_slot_kv_write_page(slot, pg)) return 0;
+        }
+        eng.cur_paged_slot = slot;
+    }
+    scratch.ensure_init();
+
+    int lane = (slot >= 0 && slot < eng.max_slots) ? slot : eng.slot_scheduler.compute_lane(slot);
+    if (lane < 0 || lane >= eng.max_slots) lane = 0;
+    eng.bind_slot(slot);
+    eng.ensure_slot_gdn_fp32(lane);
+    eng.h_io->in.pos = pos;
+    eng.h_io->in.df_ctx_len = eng.slot_df_ctx_len[lane];
+    eng.h_io->in.anchor = anchor;
+    CUDA_CHECK(cudaMemcpyAsync(eng.d_step_in, &eng.h_io->in, sizeof(eng.h_io->in), cudaMemcpyHostToDevice, eng.stream));
+    if (eng.embed_on_demand) eng.cpu_df_embed_anchor_to_device(anchor);
+    cudaGraphExec_t g_df = eng.ensure_df_draft_graph(lane);
+    if (g_df) CUDA_CHECK(cudaGraphLaunch(g_df, eng.stream));
+    else      eng.dflash2_draft_body(eng.d_df_ctx_len, 0);
+
+    const float eff_temp = sp.effective_temperature(in_think);
+    const float tree_temp = (eff_temp > 1e-4f) ? eff_temp : 1.0f;
+    // Build iso-budget tree plan directly on GPU from DFlash2 top-16 candidates + pair codebooks.
+    // max_branch_root=1, max_branch_inner=1 guarantees exact causal ancestry under linear forward_target_body
+    // and linear commit_verify_state_body (zero sibling leakage or state corruption).
+    q4iq::k_df_build_skinny_tree_batch_iq<<<1, 32, 0, eng.stream>>>(
+        eng.d_df_anchor,
+        eng.d_df_top16_i,
+        eng.d_df_top16_v,
+        eng.d_df_hproj,
+        eng.d_df_pred_cb,
+        eng.d_df_succ_cb,
+        scratch.d_plans,
+        eng.d_tok_ids,
+        /*B_slots=*/1,
+        /*target_n=*/vt,
+        /*tree_temp=*/tree_temp,
+        /*max_branch_root=*/1,
+        /*max_branch_inner=*/1,
+        /*out_stride=*/vt
+    );
+
+    eng.forward_target_body(
+        vt, /*is_verify=*/true, /*use_sparse=*/false, eng.d_pos, 0,
+        /*run_lm_head=*/true, /*is_multi_slot=*/false,
+        nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/true
+    );
+
+    q4iq::DFlashTreeVerifyParams vp{};
+    vp.temp  = eff_temp;
+    vp.top_k = sp.top_k;
+    vp.top_p = sp.top_p;
+    vp.min_p = sp.min_p;
+    scratch.h_rng_states[0] = tree_rng_state;
+
+    q4iq::k_df_tree_verify_lossless_batch_iq<<<1, 32, 0, eng.stream>>>(
+        scratch.d_plans,
+        eng.d_lm_top32_v,
+        eng.d_lm_top32_i,
+        /*slot_params=*/nullptr,
+        vp,
+        scratch.d_rng_states,
+        scratch.d_acc_nodes,
+        scratch.d_acc_toks,
+        scratch.d_n_acc,
+        /*B_slots=*/1,
+        /*tree_stride=*/vt,
+        /*topk_k=*/32,
+        /*out_stride=*/q4iq::DF_TREE_MAX_N
+    );
+    CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+    tree_rng_state = scratch.h_rng_states[0];
+
+    const int raw_n_acc = std::clamp((int)scratch.h_n_acc[0], 1, std::min(vt, max_acc));
+    int n_acc = 0;
+    for (int k = 0; k < raw_n_acc; ++k) {
+        int64_t tok = scratch.h_acc_toks[k];
+        const bool forced_end = sp.apply_think_budget(in_think, think_tokens_generated, tok);
+        h_out_toks[k] = tok;
+        gen_counts[tok]++;
+        recent_set.insert(tok);
+        n_acc = k + 1;
+        bool hit_stop = false;
+        for (auto st : stops) {
+            if (tok == st) { hit_stop = true; break; }
+        }
+        if (hit_stop || forced_end) break;
+    }
+    if (n_acc < 1) n_acc = 1;
+
+    eng.commit_verify_state_body(n_acc, eng.d_pos, 0);
+    eng.slot_gdn_fp32_dirty[lane] = true;
+    eng.slot_gdn_bf16_dirty[lane] = false;
+    CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+    eng.df_ctx_len = pos + n_acc;
+    eng.slot_df_ctx_len[lane] = pos + n_acc;
+    eng.slot_df_valid[lane] = true;
+    eng.cur_kv_base = 0;
+    eng.cur_paged_slot = -1;
+    return n_acc;
+}
 
 // ============================================================================
 // CLI Driver
@@ -379,6 +557,7 @@ int main(int argc, char** argv) {
             int gen_cnt = 0;
             int pos = 0;
             int pf_off = 0;
+            int cached_tokens = 0;
             int matched_prefix_idx = -1;
             bool pop_df = false;
             int df_steps = 0;
@@ -390,6 +569,7 @@ int main(int argc, char** argv) {
             int think_budget = Qwen4IQEngine::SamplingParams::default_thinking_token_budget();
             Qwen4IQEngine::SamplingParams sp;
             std::mt19937_64 rng;
+            uint64_t tree_rng_state = 0;
             std::unordered_map<int64_t, int> gen_counts;
             std::unordered_set<int64_t> recent_set;
             double pf_s = 0.0;
@@ -531,6 +711,7 @@ int main(int argc, char** argv) {
                         if (seed_val == 0) seed_val = 0x5a6b7c8d9e0f1234ULL;
                     }
                     r.rng.seed(seed_val);
+                    r.tree_rng_state = r.rng();
                     if (r.sp.repetition_penalty != 1.0f && r.sp.repetition_penalty > 0.0f) {
                         size_t start_i = (r.prompt.size() > 64) ? (r.prompt.size() - 64) : 0;
                         for (size_t i = start_i; i < r.prompt.size(); ++i) r.recent_set.insert(r.prompt[i]);
@@ -579,6 +760,14 @@ int main(int argc, char** argv) {
         }
 
         const bool allow_batch_dflash = eng.has_dflash && (mode != "nospec" && mode != "lookup");
+        bool use_dflash_tree = false;
+        if (const char* env_dft = std::getenv("ZAKO_DFLASH_TREE"); env_dft && env_dft[0] != '\0') {
+            use_dflash_tree = (std::atoi(env_dft) != 0);
+        }
+        if (use_dflash_tree) {
+            fprintf(stderr, "[zako-core] ZAKO_DFLASH_TREE=1 enabled (iso-budget skinny tree builder + lossless GPU verifier)\n");
+        }
+        DFlashTreeScratch dflash_tree_scratch;
         int kv_admit_headroom = 2048;
         if (const char* env_hr = std::getenv("ZAKO_KV_ADMIT_HEADROOM")) {
             int v = std::atoi(env_hr);
@@ -728,6 +917,7 @@ int main(int argc, char** argv) {
                     if (eng.restore_slot_radix_prefix(free_sl, next_r.prompt, radix_toks, &radix_has_next, &radix_next) && radix_toks > 0) {
                         eng.prefix_cache_hits++;
                         next_r.pf_off = radix_toks;
+                        next_r.cached_tokens = radix_toks;
                         next_r.matched_prefix_idx = -1;
                         next_r.pop_df = allow_batch_dflash && ((int)next_r.prompt.size() > radix_toks);
                         if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[free_sl] = false;
@@ -756,6 +946,7 @@ int main(int argc, char** argv) {
                     if (eng.restore_prefix_cache_slot(free_sl, matched_idx, next_r.pop_df)) {
                         eng.prefix_cache_hits++;
                         next_r.pf_off = P;
+                        next_r.cached_tokens = P;
                         next_r.matched_prefix_idx = matched_idx;
                         next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
                         if (P == N && cached_has_next) {
@@ -788,7 +979,7 @@ int main(int argc, char** argv) {
                     for (auto st : next_r.stops) if (next_r.cur_tok == st) hit_stop = true;
                     if (hit_stop || next_r.gen_cnt >= next_r.max_new || next_r.pos >= max_ctx_limit - 2) {
                         double pf_tps = (double)next_r.prompt.size() / std::max(1e-9, next_r.pf_s);
-                        out_msg += fmt_proto("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
+                        out_msg += fmt_proto("DONE %s %d %.1f 0.0 cached_tokens=%d\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps, next_r.cached_tokens);
                         eng.release_slot_kv_pages(free_sl);
                         eng.slot_scheduler.release_slot(free_sl);
                         if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[free_sl] = false;
@@ -870,7 +1061,7 @@ int main(int argc, char** argv) {
                         for (auto st : done_pf.stops) if (done_pf.cur_tok == st) hit_stop = true;
                         if (hit_stop || done_pf.gen_cnt >= done_pf.max_new || done_pf.pos >= max_ctx_limit - 2) {
                             double pf_tps = (double)done_pf.prompt.size() / std::max(1e-9, done_pf.pf_s);
-                            out_msg += fmt_proto("DONE %s %d %.1f 0.0\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps);
+                            out_msg += fmt_proto("DONE %s %d %.1f 0.0 cached_tokens=%d\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps, done_pf.cached_tokens);
                             eng.release_slot_kv_pages(done_pf.slot);
                             eng.slot_scheduler.release_slot(done_pf.slot);
                             if (done_pf.slot >= 0 && done_pf.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[done_pf.slot] = false;
@@ -898,7 +1089,7 @@ int main(int argc, char** argv) {
                         double dec_s = std::chrono::duration<double>(t_chk - r.t_dec0).count();
                         double pf_tps = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
                         double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
-                        freed_msg += fmt_proto("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
+                        freed_msg += fmt_proto("DONE %s %d %.1f %.1f cached_tokens=%d\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, r.cached_tokens);
                         eng.release_slot_kv_pages(r.slot);
                         eng.slot_scheduler.release_slot(r.slot);
                         if (r.slot >= 0 && r.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[r.slot] = false;
@@ -945,13 +1136,20 @@ int main(int argc, char** argv) {
                     int64_t df_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     int max_acc = std::min(r0.max_new - r0.gen_cnt, max_ctx_limit - 2 - r0.pos);
                     const int used_vt_sb = eng.df_verify_T;
+                    const bool run_df_tree = use_dflash_tree && can_use_dflash_tree_slot(eng, r0.sp, r0.in_think, used_vt_sb);
                     auto t_df0 = std::chrono::high_resolution_clock::now();
-                    int n_acc = df_use_sample
-                        ? eng.forward_slot_dflash_step_sampled(
+                    int n_acc = run_df_tree
+                        ? forward_slot_dflash_tree_step(
+                            eng, dflash_tree_scratch,
                             r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops,
-                            r0.sp, r0.rng, r0.gen_counts, r0.recent_set,
-                            r0.in_think, r0.think_tokens_generated, h_batch_logits, df_toks)
-                        : eng.forward_slot_dflash_step(r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops, df_toks);
+                            r0.sp, r0.tree_rng_state, r0.gen_counts, r0.recent_set,
+                            r0.in_think, r0.think_tokens_generated, df_toks)
+                        : (df_use_sample
+                            ? eng.forward_slot_dflash_step_sampled(
+                                r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops,
+                                r0.sp, r0.rng, r0.gen_counts, r0.recent_set,
+                                r0.in_think, r0.think_tokens_generated, h_batch_logits, df_toks)
+                            : eng.forward_slot_dflash_step(r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops, df_toks));
                     if (n_acc > 0) {
                         auto t_now = std::chrono::high_resolution_clock::now();
                         if (eng.use_hybridspec_adaptive) {
@@ -961,10 +1159,11 @@ int main(int argc, char** argv) {
                         bool hit_stop = false;
                         Qwen4IQEngine::SamplingParams sp_tb;
                         sp_tb.thinking_token_budget = r0.think_budget;
+                        const bool df_state_updated = run_df_tree || df_use_sample;
                         for (int k = 0; k < n_acc; ++k) {
                             r0.pos++;
                             r0.cur_tok = df_toks[k];
-                            if (!df_use_sample) {
+                            if (!df_state_updated) {
                                 sp_tb.apply_think_budget(r0.in_think, r0.think_tokens_generated, r0.cur_tok);
                                 r0.gen_counts[r0.cur_tok]++;
                                 r0.recent_set.insert(r0.cur_tok);
@@ -980,7 +1179,7 @@ int main(int argc, char** argv) {
                             double pf_tps = (double)r0.prompt.size() / std::max(1e-9, r0.pf_s);
                             double dec_tps = (r0.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r0.gen_cnt - 1) / dec_s) : 0.0;
                             double avg_acc = (r0.df_steps > 0) ? ((double)r0.df_acc_sum / (double)r0.df_steps) : 1.0;
-                            proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f\n", r0.id.c_str(), r0.gen_cnt, pf_tps, dec_tps, avg_acc));
+                            proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n", r0.id.c_str(), r0.gen_cnt, pf_tps, dec_tps, avg_acc, r0.cached_tokens));
                             eng.release_slot_kv_pages(r0.slot);
                             eng.slot_scheduler.release_slot(r0.slot);
                             eng.slot_df_valid[r0.slot] = false;
@@ -1050,7 +1249,7 @@ int main(int argc, char** argv) {
                                 double pf_tps = (double)rb.prompt.size() / std::max(1e-9, rb.pf_s);
                                 double dec_tps = (rb.gen_cnt > 1 && dec_s > 0.0) ? ((double)(rb.gen_cnt - 1) / dec_s) : 0.0;
                                 double avg_acc = (rb.df_steps > 0) ? ((double)rb.df_acc_sum / (double)rb.df_steps) : 1.0;
-                                proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc));
+                                proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc, rb.cached_tokens));
                                 eng.release_slot_kv_pages(rb.slot);
                                 eng.slot_scheduler.release_slot(rb.slot);
                                 if (rb.slot >= 0 && rb.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[rb.slot] = false;
@@ -1167,6 +1366,7 @@ int main(int argc, char** argv) {
                 int64_t tok = 0;
                 bool is_done = false;
                 int gen_cnt = 0;
+                int cached_tokens = 0;
                 double pf_tps = 0.0;
                 double dec_tps = 0.0;
                 double avg_acc = 1.0;
@@ -1195,6 +1395,7 @@ int main(int argc, char** argv) {
                     double dec_s = std::chrono::duration<double>(t_now - r.t_dec0).count();
                     er.is_done = true;
                     er.gen_cnt = r.gen_cnt;
+                    er.cached_tokens = r.cached_tokens;
                     er.pf_tps  = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
                     er.dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
                     er.avg_acc = (r.df_steps > 0) ? ((double)r.df_acc_sum / (double)r.df_steps) : 1.0;
@@ -1255,8 +1456,8 @@ int main(int argc, char** argv) {
             for (const auto& er : emit_recs) {
                 proto_batch += fmt_proto("TOK %s %lld\n", er.id.c_str(), (long long)er.tok);
                 if (er.is_done) {
-                    proto_batch += fmt_proto("DONE %s %d %.1f %.1f %.3f\n",
-                                             er.id.c_str(), er.gen_cnt, er.pf_tps, er.dec_tps, er.avg_acc);
+                    proto_batch += fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n",
+                                             er.id.c_str(), er.gen_cnt, er.pf_tps, er.dec_tps, er.avg_acc, er.cached_tokens);
                 }
             }
             proto_writer.push(std::move(proto_batch));
@@ -1373,7 +1574,7 @@ int main(int argc, char** argv) {
             }
             double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
-            printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
+            printf("DONE %zu %.1f %.1f %.3f cached_tokens=0\n", out.size(), pf_tps, dec_tps, avg_acc);
             fflush(stdout);
             eng.rebalance_experts(6);
         }
