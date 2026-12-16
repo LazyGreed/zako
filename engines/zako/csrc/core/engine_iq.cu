@@ -1040,7 +1040,7 @@ int main(int argc, char** argv) {
                                 rb.pos++;
                                 rb.cur_tok = b_out_toks[(size_t)b * 8 + k];
                                 rb.gen_cnt++;
-                                proto_writer.push(fmt_proto("TOK %s %lld\n", rb.id.c_str(), (long long)rb.cur_tok);
+                                proto_writer.push(fmt_proto("TOK %s %lld\n", rb.id.c_str(), (long long)rb.cur_tok));
                                 for (auto st : rb.stops) if (rb.cur_tok == st) hit_stop = true;
                             }
                             rb.df_steps++;
@@ -1071,7 +1071,13 @@ int main(int argc, char** argv) {
             // pre-launch next GPU step BEFORE updating gen_counts/recent_set and pushing async stdout!
             auto t_ar0 = std::chrono::high_resolution_clock::now();
             int B = (int)active.size();
-            int64_t out_toks[16];
+            int slots[16], pos[16];
+            int64_t toks[16], out_toks[16];
+            for (int b = 0; b < B; ++b) {
+                slots[b] = active[b].slot;
+                pos[b]   = active[b].pos;
+                toks[b]  = active[b].cur_tok;
+            }
             if (inflight_batch) {
                 eng.forward_batch_decode_sync();
                 if (inflight_topk32) {
@@ -1095,13 +1101,6 @@ int main(int argc, char** argv) {
                 inflight_batch = false;
                 inflight_topk32 = false;
             } else {
-                int slots[16], pos[16];
-                int64_t toks[16];
-                for (int b = 0; b < B; ++b) {
-                    slots[b] = active[b].slot;
-                    pos[b]   = active[b].pos;
-                    toks[b]  = active[b].cur_tok;
-                }
                 bool any_sample = false;
                 bool all_gpu_top32 = eng.w_lm_head.is_s8tc;
                 for (int b = 0; b < B; ++b) {
