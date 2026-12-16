@@ -317,6 +317,10 @@
       usernameInput.disabled = true;
       const emailInput = document.getElementById("u-email");
       if (emailInput) emailInput.value = user.email || "";
+      const pwField = document.getElementById("u-password-field");
+      const pwInput = document.getElementById("u-password");
+      if (pwField) pwField.hidden = true;
+      if (pwInput) pwInput.value = "";
       document.getElementById("u-role").value = (user.role || "user").toLowerCase();
       document.getElementById("u-enabled").checked = user.enabled !== undefined ? Boolean(user.enabled) : true;
       document.getElementById("u-max-ctx").value = user.max_ctx ?? "";
@@ -333,6 +337,10 @@
       usernameInput.disabled = false;
       const emailInput = document.getElementById("u-email");
       if (emailInput) emailInput.value = "";
+      const pwField = document.getElementById("u-password-field");
+      const pwInput = document.getElementById("u-password");
+      if (pwField) pwField.hidden = false;
+      if (pwInput) pwInput.value = "";
       document.getElementById("u-role").value = "user";
       document.getElementById("u-enabled").checked = true;
       document.getElementById("u-max-ctx").value = "";
@@ -407,9 +415,19 @@
         );
         showToast("User updated.", "ok");
       } else {
+        const rawPw = ((document.getElementById("u-password") || {}).value || "");
+        if (rawPw && rawPw.length < 6) {
+          errEl.textContent = "Initial password must be at least 6 characters (or leave blank for default).";
+          errEl.hidden = false;
+          return;
+        }
         body.username = username;
+        if (rawPw) body.password = rawPw;
         await apiRequest("POST", "/admin/api/users", body);
-        showToast("User " + username + " created.", "ok");
+        showToast(
+          rawPw ? "User " + username + " created." : "User " + username + " created (default password: zako666).",
+          "ok"
+        );
       }
       closeUserModal();
       await Z.refreshSummary(true);
