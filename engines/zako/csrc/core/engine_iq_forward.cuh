@@ -65,6 +65,11 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         matmul_iq(lw.gdn_qkvz, d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, qkvz_buf, B, false, false, exact_path);
         matmul_iq(lw.gdn_ba,   d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, ba_buf,   B, true,  false, exact_path);
         if (!is_verify && B >= 64 && d_wy_W != nullptr) {
+            if (gi == 0 && replayssm_ready()) {
+                q4iq::launch_replayssm_flush_single_slot_fp32(
+                    d_gdn_commit_desc, d_gdn_conv_state_all[0],
+                    replayssm_ring.view(), cur_bound_lane, 30, stream);
+            }
             int n_ch  = (B + 63) / 64;
             int C_pad = n_ch * 64;
             k_pf_gdn_conv1d_save_halo_iq<<<dim3(64, n_ch + 1), 128, 0, stream>>>(
@@ -84,9 +89,31 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
         } else if (is_multi_slot && is_verify && batch_verify_vt > 1) {
             int B_slots = B / batch_verify_vt;
+            if (gi == 0 && replayssm_ready()) {
+                q4iq::launch_replayssm_validate_slots(
+                    d_gdn_conv_state_all[0], replayssm_ring.view(),
+                    d_batch_slot_ids, B_slots, 0, stream);
+            }
             k_gdn_conv1d_silu_batch_verify_iq<<<dim3(64, B_slots), 128, 0, stream>>>(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_gdn_preconv[gi], d_batch_slot_ids, batch_verify_vt);
-            if (use_gdn_state_bf16 && d_gdn_state_bf16_all[gi]) {
+            if (replayssm_ready()) {
+                const bool r_bf16 = (use_gdn_state_bf16 && d_gdn_state_bf16_all[gi] != nullptr);
+                q4iq::ReplaySsmVerifyDesc<q4iq::REPLAYSSM_DEFAULT_L> vdesc{};
+                vdesc.qkvz          = qkvz_buf;
+                vdesc.ba_raw        = ba_buf;
+                vdesc.ssm_a         = lw.gdn_neg_A;
+                vdesc.dt_bias       = lw.gdn_dt_bias;
+                vdesc.state_ckpt    = r_bf16 ? static_cast<const void*>(d_gdn_state_bf16_all[gi])
+                                             : static_cast<const void*>(d_gdn_state_all[gi]);
+                vdesc.ring          = replayssm_ring.view();
+                vdesc.layer_idx     = gi;
+                vdesc.slot_ids      = d_batch_slot_ids;
+                vdesc.out_bf16      = d_gdn_core;
+                vdesc.B_slots       = B_slots;
+                vdesc.vt            = batch_verify_vt;
+                vdesc.use_bf16_ckpt = r_bf16;
+                q4iq::launch_replayssm_verify<q4iq::REPLAYSSM_DEFAULT_L>(vdesc, stream);
+            } else if (use_gdn_state_bf16 && d_gdn_state_bf16_all[gi]) {
                 k_gdn_recurrence_batch_verify_bf16_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
                     qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
                     d_gdn_state_bf16_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr);
@@ -96,12 +123,36 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     d_gdn_state_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, false);
             }
         } else if (is_multi_slot) {
+            if (gi == 0 && replayssm_ready()) {
+                q4iq::launch_replayssm_validate_slots(
+                    d_gdn_conv_state_all[0], replayssm_ring.view(),
+                    d_batch_slots, B, 0, stream);
+                q4iq::ReplaySsmCommitDesc<q4iq::REPLAYSSM_DEFAULT_L> fdesc{};
+                fdesc.layer_descs     = d_gdn_commit_desc;
+                fdesc.state_bf16_ptrs = nullptr;
+                fdesc.conv_ptrs       = nullptr;
+                fdesc.preconv_ptrs    = nullptr;
+                fdesc.ring            = replayssm_ring.view();
+                fdesc.slot_ids        = d_batch_slots;
+                fdesc.n_acc_arr       = nullptr;
+                fdesc.B_slots         = B;
+                fdesc.vt              = 1;
+                fdesc.num_layers      = 30;
+                fdesc.use_bf16_ckpt   = false;
+                fdesc.commit_conv     = false;
+                q4iq::launch_replayssm_force_flush<q4iq::REPLAYSSM_DEFAULT_L>(fdesc, stream);
+            }
             k_gdn_conv1d_silu_batch_iq<<<dim3(64, B), 128, 0, stream>>>(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_batch_slots);
             k_gdn_recurrence_batch_iq<<<dim3(32, 16, B), 128, 0, stream>>>(
                 qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
                 d_gdn_state_all[gi], d_batch_slots, d_gdn_core);
         } else {
+            if (gi == 0 && replayssm_ready()) {
+                q4iq::launch_replayssm_flush_single_slot_fp32(
+                    d_gdn_commit_desc, d_gdn_conv_state_all[0],
+                    replayssm_ring.view(), cur_bound_lane, 30, stream);
+            }
             k_gdn_conv1d_silu_fast_iq<<<64, 128, 0, stream>>>(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gi],
                 is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B);
@@ -879,6 +930,10 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
     step_uniq_cold = 0; step_cold_bytes = 0; step_cold_assign = 0; step_tot_assign = 0;
     double pt_step0 = do_prof ? now_sec() : 0.0;
     double pt0 = pt_step0;
+
+    if (!in_graph_capture && use_replayssm_gdn && max_slots > 1) {
+        ensure_replayssm_ring();
+    }
 
     // 1. Embed + widen to 4 streams [B, 8192]
     bool ple_staged_pre_l0 = false;
