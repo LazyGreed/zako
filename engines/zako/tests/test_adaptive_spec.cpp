@@ -167,6 +167,60 @@ static void test_batch_size_jump_clamps_immediately() {
     std::printf("[PASS] test_batch_size_jump_clamps_immediately\n");
 }
 
+static void test_batch_to_single_slot_restores_full_spec() {
+    AdaptiveSpecConfig cfg;
+    cfg.warmup_steps = 4;
+    cfg.bypass_ema_threshold = 0.28f;
+    cfg.ema_alpha = 0.30f;
+    AdaptiveSpecController ctrl(cfg);
+
+    // Run a B=8 batch that drives bucket B=5..10 into low-EMA bypass (k=0) and AR steps.
+    for (int i = 0; i < 12; ++i) {
+        int k = ctrl.recommended_draft_k(8);
+        if (k > 0) ctrl.observe(8, k, 1, 35.0);
+        else ctrl.observe_ar(8, 30.0);
+    }
+    assert(ctrl.recommended_draft_k(8) == 0);
+    assert(ctrl.stats().p_ema < cfg.bypass_ema_threshold);
+
+    // Transition B=8 -> B=1 MUST immediately restore full B=1 speculation (k = max_k = 7, verify_T = 8).
+    assert(ctrl.recommended_draft_k(1) == ctrl.max_k_for_batch(1));
+    assert(ctrl.recommended_verify_T(1) == cfg.max_verify_T);
+
+    // Observing a B=1 spec step keeps full B=1 speculation and is not poisoned by stale B=8 EMA.
+    int k_after = ctrl.observe(1, ctrl.recommended_draft_k(1), 5, 55.0);
+    assert(k_after >= ctrl.initial_k_for_batch(1));
+    assert(ctrl.stats().p_ema >= 0.50f);
+
+    // Also verify B=12 compute-bound bypass -> B=1 (even via observe_ar(1)) restores full B=1 speculation.
+    for (int i = 0; i < 6; ++i) {
+        assert(ctrl.recommended_draft_k(12) == 0);
+        ctrl.observe_ar(12, 42.0);
+    }
+    assert(ctrl.recommended_draft_k(1) == ctrl.max_k_for_batch(1));
+    assert(ctrl.recommended_verify_T(1) == cfg.max_verify_T);
+    int k_after_ar = ctrl.observe_ar(1, 20.0);
+    assert(k_after_ar == ctrl.max_k_for_batch(1));
+    assert(ctrl.recommended_draft_k(1) == ctrl.max_k_for_batch(1));
+
+    // Verify B=12 -> B=4 drop upshifts immediately to initial_k_for_batch(4) == 4.
+    ctrl.observe_ar(12, 42.0);
+    assert(ctrl.recommended_draft_k(4) == ctrl.initial_k_for_batch(4));
+    std::printf("[PASS] test_batch_to_single_slot_restores_full_spec\n");
+}
+
+static void test_b1_uncalibrated_latency_does_not_throttle() {
+    AdaptiveSpecController ctrl;
+    // Simulate DGX B=1 greedy decode with 65 ms wall-clock spec steps and no prior AR calibration.
+    for (int i = 0; i < 20; ++i) {
+        int k = ctrl.recommended_draft_k(1);
+        assert(k >= ctrl.initial_k_for_batch(1));
+        ctrl.observe(1, k, 5, 65.0);
+    }
+    assert(ctrl.recommended_draft_k(1) >= ctrl.initial_k_for_batch(1));
+    std::printf("[PASS] test_b1_uncalibrated_latency_does_not_throttle\n");
+}
+
 int main() {
     test_batch_ladder();
     test_dinkelbach_math();
@@ -174,6 +228,8 @@ int main() {
     test_low_ema_bypass_and_probe_recovery();
     test_hysteresis_blocks_single_step_thrash();
     test_batch_size_jump_clamps_immediately();
+    test_batch_to_single_slot_restores_full_spec();
+    test_b1_uncalibrated_latency_does_not_throttle();
     std::printf("ALL ADAPTIVE SPEC TESTS PASSED!\n");
     return 0;
 }

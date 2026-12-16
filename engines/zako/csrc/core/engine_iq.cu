@@ -174,9 +174,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--serve-batch")     serve_batch  = true;
-        else if (a == "--max-slots")       max_slots    = std::max(1, std::min(16, std::stoi(next())));
+        else if (a == "--max-slots")       max_slots    = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
         else if (a == "--max-parked-slots") max_parked_slots = std::max(0, std::min(48, std::stoi(next())));
-        else if (a == "--bench-batch")     bench_batch  = std::max(1, std::min(16, std::stoi(next())));
+        else if (a == "--bench-batch")     bench_batch  = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
         else if (a == "--ids-list")        ids_list_str = next();
@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
     Qwen4IQEngine eng;
     if (bench_batch > max_slots) max_slots = bench_batch;
     if (serve_batch && max_slots < 2) max_slots = 10;
-    eng.max_slots = std::max(1, std::min(16, max_slots));
+    eng.max_slots = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, max_slots));
     eng.max_parked_slots = std::max(0, std::min(48, max_parked_slots));
     eng.total_slots = std::min(64, eng.max_slots + eng.max_parked_slots);
     eng.df_vocab_limit = df_vocab;
@@ -730,7 +730,7 @@ int main(int argc, char** argv) {
                         next_r.pf_off = radix_toks;
                         next_r.matched_prefix_idx = -1;
                         next_r.pop_df = allow_batch_dflash && (((int)next_r.prompt.size() - radix_toks) >= DF_SLIDING_WIN);
-                        if (free_sl >= 0 && free_sl < 16) eng.slot_df_valid[free_sl] = false;
+                        if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[free_sl] = false;
                         next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
                         if (radix_toks == (int)next_r.prompt.size() && radix_has_next) {
                             next_r.pos = radix_toks;
@@ -791,7 +791,7 @@ int main(int argc, char** argv) {
                         out_msg += fmt_proto("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
                         eng.release_slot_kv_pages(free_sl);
                         eng.slot_scheduler.release_slot(free_sl);
-                        if (free_sl >= 0 && free_sl < 16) eng.slot_df_valid[free_sl] = false;
+                        if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[free_sl] = false;
                     } else {
                         active.push_back(std::move(next_r));
                     }
@@ -841,7 +841,7 @@ int main(int argc, char** argv) {
                         proto_writer.push(fmt_proto("ERR %s oom_kv\n", pr.id.c_str()));
                         eng.release_slot_kv_pages(pr.slot);
                         eng.slot_scheduler.release_slot(pr.slot);
-                        if (pr.slot >= 0 && pr.slot < 16) eng.slot_df_valid[pr.slot] = false;
+                        if (pr.slot >= 0 && pr.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[pr.slot] = false;
                         prefilling.pop_front();
                         continue;
                     }
@@ -873,7 +873,7 @@ int main(int argc, char** argv) {
                             out_msg += fmt_proto("DONE %s %d %.1f 0.0\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps);
                             eng.release_slot_kv_pages(done_pf.slot);
                             eng.slot_scheduler.release_slot(done_pf.slot);
-                            if (done_pf.slot >= 0 && done_pf.slot < 16) eng.slot_df_valid[done_pf.slot] = false;
+                            if (done_pf.slot >= 0 && done_pf.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[done_pf.slot] = false;
                         } else {
                             active.push_back(std::move(done_pf));
                         }
@@ -901,7 +901,7 @@ int main(int argc, char** argv) {
                         freed_msg += fmt_proto("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
                         eng.release_slot_kv_pages(r.slot);
                         eng.slot_scheduler.release_slot(r.slot);
-                        if (r.slot >= 0 && r.slot < 16) eng.slot_df_valid[r.slot] = false;
+                        if (r.slot >= 0 && r.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[r.slot] = false;
                     } else {
                         if (r.slot >= 0 && r.slot < (int)eng.slot_kv_reserved_pages.size()) {
                             int cur_pg = eng.kv_pages_needed_for(r.pos + 1);
@@ -918,11 +918,11 @@ int main(int argc, char** argv) {
                 if (active.empty()) continue;
             }
 
-            // 2a. DFlash2 Speculative Decode fast path: Single-slot (B=1) AND Batched Multi-Slot (B=2..10)!
+            // 2a. DFlash2 Speculative Decode fast path: Single-slot (B=1) AND Batched Multi-Slot (B=2..max_slots)!
             if (allow_batch_dflash && active.size() == 1 && prefilling.empty()) {
                 auto& r0 = active[0];
                 bool pending_empty = true;
-                if (r0.slot >= 0 && r0.slot < 16 && eng.slot_df_valid[r0.slot]) {
+                if (r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot]) {
                     std::lock_guard<std::mutex> lk(q_mtx);
                     pending_empty = pending.empty();
                 }
@@ -940,9 +940,9 @@ int main(int argc, char** argv) {
                     (r0.in_think
                         ? (r0.think_tokens_generated + eng.df_verify_T > r0.think_budget)
                         : (r0.think_budget < eng.df_verify_T)));
-                if (hs_allow_df && r0.slot >= 0 && r0.slot < 16 && eng.slot_df_valid[r0.slot] && pending_empty &&
+                if (hs_allow_df && r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot] && pending_empty &&
                     df_budget_safe && r0.pos + eng.df_verify_T < max_ctx_limit - 2 && r0.gen_cnt < r0.max_new) {
-                    int64_t df_toks[16];
+                    int64_t df_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     int max_acc = std::min(r0.max_new - r0.gen_cnt, max_ctx_limit - 2 - r0.pos);
                     const int used_vt_sb = eng.df_verify_T;
                     auto t_df0 = std::chrono::high_resolution_clock::now();
@@ -990,27 +990,27 @@ int main(int argc, char** argv) {
                             continue;
                     }
                 }
-            } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= 10) {
+            } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= (size_t)eng.max_slots) {
                 const int B_df = (int)active.size();
                 const int vt = eng.df_verify_T;
                 bool all_df_ready = (B_df * vt <= eng.max_verify_T) && (B_df * vt <= 256);
                 for (int b = 0; b < B_df && all_df_ready; ++b) {
                     const auto& rb = active[b];
-                    if (rb.slot < 0 || rb.slot >= 16 || !eng.slot_df_valid[rb.slot] ||
+                    if (rb.slot < 0 || rb.slot >= Qwen4IQEngine::MAX_BATCH_SLOTS || !eng.slot_df_valid[rb.slot] ||
                         rb.pos + vt >= max_ctx_limit - 2 || rb.gen_cnt >= rb.max_new) {
                         all_df_ready = false;
                     }
                 }
                 if (all_df_ready) {
-                    int b_slots[16], b_pos[16], b_max_acc[16], b_n_acc[16];
-                    int64_t b_anchors[16], b_out_toks[16 * 8];
-                    const std::vector<int64_t>* b_stops[16];
-                    const Qwen4IQEngine::SamplingParams* b_sps[16];
-                    std::mt19937_64* b_rngs[16];
-                    std::unordered_map<int64_t, int>* b_gc[16];
-                    std::unordered_set<int64_t>* b_rs[16];
-                    bool* b_in_th[16];
-                    int* b_th_gen[16];
+                    int b_slots[Qwen4IQEngine::MAX_BATCH_SLOTS], b_pos[Qwen4IQEngine::MAX_BATCH_SLOTS], b_max_acc[Qwen4IQEngine::MAX_BATCH_SLOTS], b_n_acc[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    int64_t b_anchors[Qwen4IQEngine::MAX_BATCH_SLOTS], b_out_toks[Qwen4IQEngine::MAX_BATCH_SLOTS * 8];
+                    const std::vector<int64_t>* b_stops[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    const Qwen4IQEngine::SamplingParams* b_sps[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    std::mt19937_64* b_rngs[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    std::unordered_map<int64_t, int>* b_gc[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    std::unordered_set<int64_t>* b_rs[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    bool* b_in_th[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    int* b_th_gen[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     for (int b = 0; b < B_df; ++b) {
                         auto& rb = active[b];
                         b_slots[b]   = rb.slot;
@@ -1053,7 +1053,7 @@ int main(int argc, char** argv) {
                                 proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc));
                                 eng.release_slot_kv_pages(rb.slot);
                                 eng.slot_scheduler.release_slot(rb.slot);
-                                if (rb.slot >= 0 && rb.slot < 16) eng.slot_df_valid[rb.slot] = false;
+                                if (rb.slot >= 0 && rb.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[rb.slot] = false;
                             } else {
                                 still_active.push_back(std::move(rb));
                             }
@@ -1071,8 +1071,8 @@ int main(int argc, char** argv) {
             // pre-launch next GPU step BEFORE updating gen_counts/recent_set and pushing async stdout!
             auto t_ar0 = std::chrono::high_resolution_clock::now();
             int B = (int)active.size();
-            int slots[16], pos[16];
-            int64_t toks[16], out_toks[16];
+            int slots[Qwen4IQEngine::MAX_BATCH_SLOTS], pos[Qwen4IQEngine::MAX_BATCH_SLOTS];
+            int64_t toks[Qwen4IQEngine::MAX_BATCH_SLOTS], out_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
             for (int b = 0; b < B; ++b) {
                 slots[b] = active[b].slot;
                 pos[b]   = active[b].pos;
@@ -1200,7 +1200,7 @@ int main(int argc, char** argv) {
                     er.avg_acc = (r.df_steps > 0) ? ((double)r.df_acc_sum / (double)r.df_steps) : 1.0;
                     eng.release_slot_kv_pages(r.slot);
                     eng.slot_scheduler.release_slot(r.slot);
-                    if (r.slot >= 0 && r.slot < 16) eng.slot_df_valid[r.slot] = false;
+                    if (r.slot >= 0 && r.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[r.slot] = false;
                 } else {
                     still_active.push_back(std::move(r));
                 }
@@ -1224,8 +1224,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (kv_safe && (!next_any_sample || next_all_gpu_top32)) {
-                    int next_slots[16], next_pos[16];
-                    int64_t next_toks[16];
+                    int next_slots[Qwen4IQEngine::MAX_BATCH_SLOTS], next_pos[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    int64_t next_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     for (int b = 0; b < next_B; ++b) {
                         next_slots[b] = active[b].slot;
                         next_pos[b]   = active[b].pos;

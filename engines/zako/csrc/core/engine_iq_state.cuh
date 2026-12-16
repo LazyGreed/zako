@@ -163,6 +163,7 @@ struct Qwen4IQEngine {
     }
 
     // Wave 62 + Wave 115 + Wave 118: Multi-user continuous batching slots + Shared Two-Tier Paged KV Pool
+    static constexpr int MAX_BATCH_SLOTS = 32;
     static constexpr int KV_PAGE_TOKENS = 256;
     static constexpr int kMaxPhysPages = 32768;
     int max_slots = 1;
@@ -216,8 +217,8 @@ struct Qwen4IQEngine {
     int*           d_batch_slots    = nullptr; // [256] per-token slot id
     int*           d_batch_pos      = nullptr; // [256] per-token pos
     int*           d_batch_kv_base  = nullptr; // [256] per-token kv_base
-    int*           d_batch_slot_ids = nullptr; // [16] unique slot ids for B_slots
-    int*           d_batch_n_acc    = nullptr; // [16] accepted counts per slot for batched verify commit
+    int*           d_batch_slot_ids = nullptr; // [MAX_BATCH_SLOTS] unique slot ids for B_slots
+    int*           d_batch_n_acc    = nullptr; // [MAX_BATCH_SLOTS] accepted counts per slot for batched verify commit
     int            batch_verify_vt  = 1;       // >1 during batched multi-slot DFlash2 verify
     size_t dyn_residency_steps   = 0;
     uint8_t* h_embed_uva    = nullptr; // zero-copy UVA pinned RAM for token_embd on <=16GB GPUs
@@ -236,7 +237,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
     __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
     __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
-    struct PinnedStepIO { StepIn in; StepIn batch_in[16]; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[128 * 32]; int32_t lm_top32_i[128 * 32]; int64_t batch_toks[16]; int batch_slots[16]; int batch_pos[16]; int batch_kv_base[16]; int64_t batch_out_ids[16]; };
+    struct PinnedStepIO { StepIn in; StepIn batch_in[MAX_BATCH_SLOTS]; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[256 * 32]; int32_t lm_top32_i[256 * 32]; int64_t batch_toks[MAX_BATCH_SLOTS]; int batch_slots[MAX_BATCH_SLOTS]; int batch_pos[MAX_BATCH_SLOTS]; int batch_kv_base[MAX_BATCH_SLOTS]; int64_t batch_out_ids[MAX_BATCH_SLOTS]; };
     float*   d_lm_top32_v = nullptr;
     int*     d_lm_top32_i = nullptr;
     PinnedStepIO* h_io = nullptr;
@@ -366,9 +367,9 @@ struct Qwen4IQEngine {
     __nv_bfloat16* d_df_v_cache_all[DF_NUM_LAYERS]{};
     __nv_bfloat16* d_df_k_cache[DF_NUM_LAYERS]{};
     __nv_bfloat16* d_df_v_cache[DF_NUM_LAYERS]{};
-    int            slot_df_ctx_len[16]{};
-    bool           slot_df_valid[16]{};
-    cudaGraphExec_t graph_df_draft_slot[16]{};
+    int            slot_df_ctx_len[MAX_BATCH_SLOTS]{};
+    bool           slot_df_valid[MAX_BATCH_SLOTS]{};
+    cudaGraphExec_t graph_df_draft_slot[MAX_BATCH_SLOTS]{};
 
     // Scratch / Activations (sized for pf_chunk = 256!)
     int64_t* d_tok_ids    = nullptr; // [pf_chunk]
@@ -477,7 +478,7 @@ struct Qwen4IQEngine {
     bool layer_graphs_captured = false;
     bool lamq_layer_graphs_captured = false;
     // Wave 114: Lazy-cached per-layer CUDA graphs for multi-slot continuous batching!
-    static constexpr int MAX_MB_B = 16;
+    static constexpr int MAX_MB_B = MAX_BATCH_SLOTS;
     cudaGraphExec_t g_mb_pre_cache[MAX_MB_B + 1][NUM_LAYERS]{};
     cudaGraphExec_t g_mb_moe_cache[MAX_MB_B + 1][NUM_LAYERS]{};
     bool g_mb_cached[MAX_MB_B + 1]{};
@@ -485,8 +486,8 @@ struct Qwen4IQEngine {
     int  mb_graph_cache_max = 8;
     bool use_batch_graphs = true;
     // Multi-slot full-step (and split-PLE) batched decode CUDA Graphs (gated by ZAKO_BATCH_CUDAGRAPH=1)
-    static constexpr int BATCH_CG_N = 6;
-    static constexpr int BATCH_CG_B[BATCH_CG_N] = {1, 2, 4, 6, 8, 10};
+    static constexpr int BATCH_CG_N = 9;
+    static constexpr int BATCH_CG_B[BATCH_CG_N] = {1, 2, 4, 6, 8, 10, 12, 16, 24};
     static inline int batch_cg_index(int B) {
         for (int i = 0; i < BATCH_CG_N; ++i) if (BATCH_CG_B[i] == B) return i;
         return -1;
