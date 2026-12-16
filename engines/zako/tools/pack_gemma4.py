@@ -500,7 +500,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Pack Gemma-4 NVFP4 + Assistant safetensors into 64B-aligned binaries.")
     ap.add_argument(
         "--base-dir",
-        default="/home/user/gemini-workspace/zako",
+        default=str(Path.home() / "gemini-workspace/zako"),
         help="Repository root containing models/",
     )
     ap.add_argument("--only", choices=("all", "nvfp4", "assistant"), default="all")

@@ -14,7 +14,14 @@ from .conversation import (
     STOP_TOKEN_EOS, STOP_TOKEN_IM_END, TOK_THINK_END, TOK_THINK_START,
     TOK_TOOL_CALL_END, TOK_TOOL_CALL_START, normalize_messages_for_qwen4,
 )
-from .native import EngineWorker, _current_rss_mib, _extract_weight_paths_from_cmd, evict_page_cache
+from .native import (
+    EngineWorker,
+    _current_rss_mib,
+    _extract_kv_mode_from_cmd,
+    _extract_max_slots_from_cmd,
+    _extract_weight_paths_from_cmd,
+    evict_page_cache,
+)
 from .telemetry import PrefixCacheTracker
 
 
@@ -36,6 +43,23 @@ EFFORT_ALIASES: Dict[str, str] = {
 
 
 CONTEXT_SAFETY_MARGIN = 16
+
+
+def parse_bool_flag(value: Any, default: bool = False) -> bool:
+    """Strictly parse boolean flags so string 'false'/'0'/'no'/'off' never become True."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+        if norm in ("1", "true", "yes", "on"):
+            return True
+    return bool(value)
 
 
 class ServerOverloadedError(RuntimeError):
@@ -133,6 +157,8 @@ class ServerContext:
         sampling_preset: str = "qwen4",
         max_queue: int = 16,
         max_seq: Optional[int] = None,
+        max_slots: Optional[int] = None,
+        kv_mode: Optional[str] = None,
         context_safety_margin: int = CONTEXT_SAFETY_MARGIN,
         model_aliases: Optional[List[str]] = None,
         resolved_track: Optional[str] = None,
@@ -142,6 +168,7 @@ class ServerContext:
         lazy_load: bool = False,
         pin: bool = False,
         evict_paths: Optional[List[str]] = None,
+        max_memory_gib: float = 0.0,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -158,16 +185,45 @@ class ServerContext:
             k: v for k, v in (default_sampling or {}).items() if v is not None
         }
         self.max_queue = max(0, int(max_queue))
-        self.max_concurrent = (
-            max(1, int(getattr(worker, "max_inflight", 1)))
-            if getattr(worker, "batch_mode", False)
-            else 1
-        )
+        cmd_slots = _extract_max_slots_from_cmd(getattr(worker, "cmd", ()))
+        if getattr(worker, "batch_mode", False):
+            worker_slots = getattr(worker, "execution_slots", None)
+            if isinstance(worker_slots, int) and not isinstance(worker_slots, bool) and worker_slots > 0:
+                resolved_slots = worker_slots
+            elif cmd_slots is not None:
+                resolved_slots = cmd_slots
+            elif max_slots is not None and not isinstance(max_slots, bool) and int(max_slots) > 0:
+                resolved_slots = int(max_slots)
+            else:
+                worker_inflight = getattr(worker, "max_inflight", None)
+                if (
+                    isinstance(worker_inflight, int)
+                    and not isinstance(worker_inflight, bool)
+                    and worker_inflight > 0
+                ):
+                    resolved_slots = worker_inflight
+                else:
+                    resolved_slots = 1
+        else:
+            resolved_slots = 1
+        self.execution_slots = resolved_slots
+        self.max_concurrent = resolved_slots
+        cmd_kv = _extract_kv_mode_from_cmd(getattr(worker, "cmd", ()))
+        raw_kv = kv_mode or getattr(worker, "kv_mode", None) or cmd_kv
+        self.kv_mode: Optional[str] = str(raw_kv).strip().lower() if raw_kv else None
         self.max_seq = int(max_seq) if max_seq is not None and int(max_seq) > 0 else None
+        self.max_memory_gib: float = max(
+            0.0,
+            float(
+                max_memory_gib
+                if max_memory_gib is not None and float(max_memory_gib) > 0.0
+                else getattr(worker, "max_memory_gib", 0.0) or 0.0
+            ),
+        )
         self.context_safety_margin = max(0, int(context_safety_margin))
-        self.pin = bool(pin)
+        self.pin = parse_bool_flag(pin, False)
         self.idle_timeout_sec = max(0.0, float(idle_timeout_sec or 0.0))
-        self.lazy_load = False if self.pin else bool(lazy_load)
+        self.lazy_load = False if self.pin else parse_bool_flag(lazy_load, False)
         self.evict_paths: List[str] = (
             list(evict_paths)
             if evict_paths is not None
@@ -196,6 +252,7 @@ class ServerContext:
         self.load_count: int = 1 if initially_ready else 0
         self.unload_count: int = 0
         self._watchdog_stop_ev = threading.Event()
+        self._watchdog_wake_ev = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
 
         # Multi-session prompt prefix-cache telemetry & LRU tracker
@@ -237,12 +294,7 @@ class ServerContext:
         self.stop_ids = sorted({self.id_im_end, self.id_eos})
 
         if self.idle_timeout_sec > 0.0 and not self.pin:
-            self._watchdog_thread = threading.Thread(
-                target=self._idle_watchdog_loop,
-                name=f"zako-idle-watchdog-{self.model_id}",
-                daemon=True,
-            )
-            self._watchdog_thread.start()
+            self._ensure_watchdog_started_locked()
 
     @property
     def active_requests(self) -> int:
@@ -315,14 +367,60 @@ class ServerContext:
                 self._lifecycle_cond.notify_all()
         return True, "unloaded"
 
+    def _ensure_watchdog_started_locked(self) -> None:
+        """Start or wake the background idle-reaper thread (caller holds _lifecycle_lock or __init__)."""
+        if self._shutting_down:
+            return
+        if self.idle_timeout_sec <= 0.0 or self.pin:
+            self._watchdog_wake_ev.set()
+            return
+        if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+            self._watchdog_stop_ev.clear()
+            self._watchdog_wake_ev.clear()
+            self._watchdog_thread = threading.Thread(
+                target=self._idle_watchdog_loop,
+                name=f"zako-idle-watchdog-{self.model_id}",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+        else:
+            self._watchdog_wake_ev.set()
+
+    def update_lifecycle_policy(
+        self,
+        *,
+        pin: Optional[bool] = None,
+        idle_timeout_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Dynamically update residency policy (pin / keep_hot and idle_timeout_sec) at runtime."""
+        with self._lifecycle_cond:
+            if pin is not None:
+                self.pin = parse_bool_flag(pin, self.pin)
+                if self.pin:
+                    self.lazy_load = False
+            if idle_timeout_sec is not None:
+                self.idle_timeout_sec = max(0.0, float(idle_timeout_sec or 0.0))
+            self._ensure_watchdog_started_locked()
+        return self.lifecycle_snapshot()
+
     def _idle_watchdog_loop(self) -> None:
-        poll_interval = min(1.0, max(0.05, self.idle_timeout_sec / 4.0))
-        while not self._watchdog_stop_ev.wait(timeout=poll_interval):
-            should_unload = False
+        while not self._watchdog_stop_ev.is_set():
             with self._lifecycle_cond:
-                if self._shutting_down or self.pin:
+                if self._shutting_down:
                     return
-                if self.engine_state == "loaded" and not self._unloading:
+                timeout_s = self.idle_timeout_sec
+                pinned = self.pin
+            poll_interval = 0.5 if (pinned or timeout_s <= 0.0) else min(1.0, max(0.02, timeout_s / 4.0))
+            self._watchdog_wake_ev.wait(timeout=poll_interval)
+            self._watchdog_wake_ev.clear()
+            if self._watchdog_stop_ev.is_set():
+                return
+            should_unload = False
+            unload_timeout_s = 0.0
+            with self._lifecycle_cond:
+                if self._shutting_down:
+                    return
+                if not self.pin and self.idle_timeout_sec > 0.0 and self.engine_state == "loaded" and not self._unloading:
                     with self._req_lock:
                         busy = (self._active_requests > 0 or self._queued_requests > 0)
                     if not busy:
@@ -330,11 +428,12 @@ class ServerContext:
                         if idle_for >= self.idle_timeout_sec:
                             self._unloading = True
                             should_unload = True
+                            unload_timeout_s = self.idle_timeout_sec
             if should_unload:
                 evicted = 0
                 try:
                     print(
-                        f"[serve] Idle timeout ({self.idle_timeout_sec:.2f}s) reached for '{self.model_id}'; unloading engine...",
+                        f"[serve] Idle timeout ({unload_timeout_s:.2f}s) reached for '{self.model_id}'; unloading engine...",
                         flush=True,
                     )
                     self.worker.stop()
@@ -400,6 +499,7 @@ class ServerContext:
 
     def begin_shutdown(self) -> None:
         self._watchdog_stop_ev.set()
+        self._watchdog_wake_ev.set()
         with self._lifecycle_cond:
             self._shutting_down = True
             self._lifecycle_cond.notify_all()
@@ -423,6 +523,7 @@ class ServerContext:
                 "queue_depth": self._queued_requests,
                 "requests_total": self._requests_total,
                 "requests_cancelled": self._requests_cancelled,
+                "execution_slots": self.execution_slots,
                 "max_concurrent": self.max_concurrent,
                 "max_queue": self.max_queue,
             }
@@ -509,6 +610,10 @@ class ServerContext:
             "prefix_cache": self.prefix_cache.snapshot(),
             **qstats,
             "max_seq": self.max_seq,
+            "max_memory_gib": self.max_memory_gib,
+            "max_output_tokens": min(32768, self.default_max_tokens),
+            "default_max_tokens": self.default_max_tokens,
+            **({"kv_mode": self.kv_mode} if self.kv_mode else {}),
         }
         return (200 if ready else 503), payload
 
@@ -812,11 +917,17 @@ class MultiModelRouter:
                 "context_window": c.max_seq,
                 "max_output_tokens": min(32768, c.default_max_tokens),
                 "default_max_tokens": c.default_max_tokens,
+                "execution_slots": c.execution_slots,
                 "max_concurrent": c.max_concurrent,
+                "max_memory_gib": c.max_memory_gib,
+                "available_slots": max(0, c.max_concurrent - c.active_requests),
+                "max_queue": c.max_queue,
                 "context_safety_margin": c.context_safety_margin,
                 "metadata_source": "worker",
                 "default_reasoning_effort": c.default_reasoning_effort,
             }
+            if c.kv_mode:
+                entry["kv_mode"] = c.kv_mode
             if c.model_aliases:
                 entry["aliases"] = list(c.model_aliases)
             if c.resolved_track:
@@ -830,16 +941,24 @@ class MultiModelRouter:
 
     def health_snapshot(self) -> Tuple[int, Dict[str, Any]]:
         per_model: Dict[str, Dict[str, Any]] = {}
+        model_slots: Dict[str, int] = {}
         all_ready = not self._shutting_down
         total_active = 0
         total_queued = 0
         total_requests = 0
         total_cancelled = 0
+        total_max_queue = 0
+        peak_slots = 0
         for mid, c in self.contexts.items():
             code, snap = c.health_snapshot()
             per_model[mid] = snap
             if code != 200:
                 all_ready = False
+            slots = int(snap.get("execution_slots", snap.get("max_concurrent", 1)) or 1)
+            model_slots[mid] = slots
+            if slots > peak_slots:
+                peak_slots = slots
+            total_max_queue += int(snap.get("max_queue", 0) or 0)
             total_active += int(snap.get("active_requests", 0))
             total_queued += int(snap.get("queued_requests", 0))
             total_requests += int(snap.get("requests_total", 0))
@@ -852,6 +971,14 @@ class MultiModelRouter:
             "model": self.default_model_id,
             "default_model": self.default_model_id,
             "models": per_model,
+            "model_slots": model_slots,
+            "execution_slots": peak_slots or 1,
+            "max_concurrent": peak_slots or 1,
+            "max_memory_gib": max(
+                (float(snap.get("max_memory_gib", 0.0) or 0.0) for snap in per_model.values()),
+                default=0.0,
+            ),
+            "max_queue": total_max_queue,
             "active_requests": total_active,
             "queued_requests": total_queued,
             "requests_active": total_active,
@@ -861,6 +988,20 @@ class MultiModelRouter:
             "rss_mib": _current_rss_mib(),
         }
         return (200 if all_ready else 503), payload
+
+    def apply_model_policy(
+        self,
+        model_id: str,
+        *,
+        pin: Optional[bool] = None,
+        idle_timeout_sec: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Apply a lifecycle residency policy to a matching pooled model context."""
+        try:
+            ctx = self.resolve(model_id)
+        except KeyError:
+            return None
+        return ctx.update_lifecycle_policy(pin=pin, idle_timeout_sec=idle_timeout_sec)
 
     def begin_shutdown(self) -> None:
         self._shutting_down = True

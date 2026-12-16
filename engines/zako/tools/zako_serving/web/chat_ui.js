@@ -177,7 +177,16 @@ document.addEventListener("DOMContentLoaded", () => {
     return c;
   }
   if (!current()) makeChat();
-  function setActivity(message) { elements.activity.textContent = message; }
+  function setActivity(message, isError = false) {
+    if (!elements.activity) return;
+    if (isError && message) {
+      elements.activity.textContent = message;
+      elements.activity.hidden = false;
+    } else {
+      elements.activity.textContent = "";
+      elements.activity.hidden = true;
+    }
+  }
   function closeSidebar() {
     elements.sidebar.classList.remove("is-open");
     elements.menu.setAttribute("aria-expanded", "false");
@@ -297,7 +306,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function modelInfo(chat = current()) { return models.find(m => m.id === chat?.model); }
   function isGemma4(info) {
-    return info?.family === "gemma4" || (typeof info?.id === "string" && info.id.toLowerCase().includes("gemma4"));
+    return info?.family === "gemma4" || (typeof info?.id === "string" && /gemma[-_]?4/i.test(info.id));
   }
   function thinkingOptionsFor(info) {
     const srvDefault = info?.default_reasoning_effort;
@@ -463,12 +472,12 @@ document.addEventListener("DOMContentLoaded", () => {
       models = Array.isArray(payload.data) ? payload.data.filter(m => m && typeof m.id === "string") : [];
       elements.connection.textContent = models.length ? "Connected" : "No models";
       elements.connection.dataset.state = models.length ? "online" : "offline";
-      setActivity(models.length ? "Ready" : "Configure a model on the server.");
+      setActivity(models.length ? "" : "Configure a model on the server.", !models.length);
     } catch (err) {
       models = [];
       elements.connection.textContent = "Disconnected";
       elements.connection.dataset.state = "offline";
-      setActivity(err.message + " · Refresh to retry.");
+      setActivity(err.message + " · Refresh to retry.", true);
     } finally {
       loadingModels = false;
       chooseModel(); updateContext(); updateControls(); save();
@@ -588,7 +597,7 @@ document.addEventListener("DOMContentLoaded", () => {
           copyBtn.type = "button";
           copyBtn.addEventListener("click", async () => {
             if (await copyText(source)) flashButtonLabel(copyBtn, "Copied", "Copy");
-            else setActivity("Clipboard unavailable. Select the code to copy.");
+            else setActivity("Clipboard unavailable. Select the code to copy.", true);
           });
           actions.append(toggleBtn, copyBtn);
           header.append(actions);
@@ -615,7 +624,7 @@ document.addEventListener("DOMContentLoaded", () => {
         copyBtn.type = "button";
         copyBtn.addEventListener("click", async () => {
           if (await copyText(source)) flashButtonLabel(copyBtn, "Copied", "Copy");
-          else setActivity("Clipboard unavailable. Select the code to copy.");
+          else setActivity("Clipboard unavailable. Select the code to copy.", true);
         });
         header.append(copyBtn);
         const pre = create("pre");
@@ -933,7 +942,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify(payload),
       });
       if (res.status === 401 || res.status === 403) {
-        setActivity("Unauthorized (HTTP " + res.status + ") — set your API key in Settings.");
+        setActivity("Unauthorized (HTTP " + res.status + ") — set your API key in Settings.", true);
       } else if (res.ok && !elements.contextPanel.hidden) {
         renderContextPanel(await res.json());
       }
@@ -969,7 +978,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const copy = create("button", "quiet", "Copy response"); copy.type = "button";
           copy.addEventListener("click", async () => {
             if (await copyText(message.content)) flashButtonLabel(copy, "Copied", "Copy response");
-            else setActivity("Clipboard unavailable. Select the text to copy.");
+            else setActivity("Clipboard unavailable. Select the text to copy.", true);
           });
           actions.append(copy);
         }
@@ -1221,7 +1230,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (err) {
       reply.status = controller.signal.aborted ? "stopped" : "error";
       reply.error = controller.signal.aborted ? "" : err.message;
-      setActivity(controller.signal.aborted ? "Response stopped" : "Request failed · " + err.message);
+      setActivity(controller.signal.aborted ? "" : "Request failed · " + err.message, !controller.signal.aborted);
     } finally {
       if (frame) cancelAnimationFrame(frame);
       const follow = nearBottom();

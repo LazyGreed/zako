@@ -20,7 +20,7 @@ def test_serving_dependency_direction():
         "telemetry": set(),
         "native": {"telemetry"},
         "service": {"conversation", "native", "telemetry"},
-        "operator_api": {"access_control"},
+        "operator_api": {"access_control", "model_configs", "model_discovery", "web_access"},
         "http_adapter": {"web_access", "model_discovery", "operator_api", "access_control", "conversation", "http_transport", "service", "telemetry"},
         "gateway": {"web_access", "model_discovery", "operator_api", "access_control", "configuration", "http_transport", "telemetry"},
     }

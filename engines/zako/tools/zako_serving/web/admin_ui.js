@@ -15,6 +15,10 @@
     summary: null,
     cluster: null,
     models: [],
+    plannedModels: [],
+    observedModels: [],
+    unplannedModels: [],
+    configDrift: null,
     sysRes: null,
     sysResLive: true,
     sysResTimer: null,
@@ -483,15 +487,31 @@
       const data = await apiRequest("GET", "/admin/api/models", undefined, keyOverride);
       if (Array.isArray(data)) {
         state.models = data;
-      } else if (data && Array.isArray(data.models)) {
-        state.models = data.models;
+        state.plannedModels = [];
+        state.observedModels = [];
+        state.unplannedModels = [];
+        state.configDrift = null;
+      } else if (data && typeof data === "object") {
+        state.models = Array.isArray(data.models) ? data.models : [];
+        state.plannedModels = Array.isArray(data.planned_models) ? data.planned_models : [];
+        state.observedModels = Array.isArray(data.observed_models) ? data.observed_models : [];
+        state.unplannedModels = Array.isArray(data.unplanned_models) ? data.unplanned_models : [];
+        state.configDrift = data.config_drift || null;
       } else {
         state.models = [];
+        state.plannedModels = [];
+        state.observedModels = [];
+        state.unplannedModels = [];
+        state.configDrift = null;
       }
       return true;
     } catch (err) {
       if (err.status === 404) {
         state.models = [];
+        state.plannedModels = [];
+        state.observedModels = [];
+        state.unplannedModels = [];
+        state.configDrift = null;
         return false;
       }
       if (!silent && err.status !== 401 && err.status !== 403) {
@@ -1527,18 +1547,31 @@
 
       const activeReqs = Number(node.active_requests || 0);
       const maxConc = Number(node.effective_concurrency ?? node.max_concurrent ?? 0);
+      const hasExecSlots =
+        node.execution_slots !== undefined &&
+        node.execution_slots !== null &&
+        Number.isFinite(Number(node.execution_slots));
+      const execSlots = hasExecSlots ? Number(node.execution_slots) : null;
       const concCell = el("td", {
         className: "num",
-        textContent: fmtInt(activeReqs) + " / " + fmtInt(maxConc),
+        textContent:
+          execSlots !== null
+            ? fmtInt(activeReqs) + " / " + fmtInt(execSlots) + (maxConc > 0 && maxConc !== execSlots ? " (cap " + fmtInt(maxConc) + ")" : "")
+            : fmtInt(activeReqs) + " / " + fmtInt(maxConc),
       });
 
       const hasQueueDepth =
         node.queue_depth !== undefined &&
         node.queue_depth !== null &&
         Number.isFinite(Number(node.queue_depth));
+      const hasMaxQueue =
+        node.max_queue !== undefined &&
+        node.max_queue !== null &&
+        Number.isFinite(Number(node.max_queue));
+      const queueDepthVal = hasQueueDepth ? fmtInt(node.queue_depth) : "0";
       const queueCell = el("td", {
         className: "num",
-        textContent: hasQueueDepth ? fmtInt(node.queue_depth) : "0",
+        textContent: hasMaxQueue ? queueDepthVal + " / " + fmtInt(node.max_queue) : queueDepthVal,
       });
 
       const hasTps =
@@ -1596,11 +1629,30 @@
         memText = "RAM " + ramText;
         memTitle = "RAM available: " + ramText;
       }
-      const memCell = el("td", {
-        className: "num",
-        title: memTitle,
-        textContent: memText,
-      });
+      const budgetRaw = node.max_memory_gib ?? node.policy?.max_memory_gib;
+      const hasBudget =
+        budgetRaw !== undefined &&
+        budgetRaw !== null &&
+        Number.isFinite(Number(budgetRaw)) &&
+        Number(budgetRaw) > 0;
+      const budgetText = hasBudget ? Number(budgetRaw).toFixed(1) + " GiB" : null;
+      const memCell = hasBudget
+        ? el(
+            "td",
+            { title: memTitle + " · Max memory budget: " + budgetText },
+            el("div", { className: "cell-stack" }, [
+              el("div", null, [el("span", { className: "num", textContent: memText })]),
+              el("div", null, [
+                el("span", { className: "muted", textContent: "Budget " }),
+                el("span", { className: "num", textContent: budgetText }),
+              ]),
+            ])
+          )
+        : el("td", {
+            className: "num",
+            title: memTitle,
+            textContent: memText,
+          });
 
       const totalReqs = Number(node.total_requests || 0);
       const totalErrs = Number(node.total_errors || 0);
@@ -1625,9 +1677,28 @@
           : Array.isArray(node.models)
             ? node.models
             : [];
-      const modelsText = rawModels.length > 0 ? rawModels.join(", ") : "—";
+      const modelSlotsMap =
+        node.model_slots && typeof node.model_slots === "object" && !Array.isArray(node.model_slots)
+          ? node.model_slots
+          : null;
+      const modelSlotEntries = modelSlotsMap ? Object.entries(modelSlotsMap) : [];
+      const formattedModels =
+        rawModels.length > 0
+          ? rawModels.map((mid) => {
+              if (modelSlotsMap && Object.prototype.hasOwnProperty.call(modelSlotsMap, mid)) {
+                const s = modelSlotsMap[mid];
+                const slotVal = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
+                if (slotVal !== undefined && slotVal !== null) return `${mid} (${fmtInt(slotVal)}s)`;
+              }
+              return mid;
+            })
+          : modelSlotEntries.map(([mid, s]) => {
+              const slotVal = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
+              return slotVal !== undefined && slotVal !== null ? `${mid} (${fmtInt(slotVal)}s)` : mid;
+            });
+      const modelsText = formattedModels.length > 0 ? formattedModels.join(", ") : "—";
       const modelsCell = el("td", {
-        className: "models-cell",
+        className: "models-cell num",
         title: modelsText,
         textContent: modelsText,
       });
@@ -1648,10 +1719,10 @@
 
       nameCell.appendChild(el("div", {className:"user-cell-sub",textContent:url,title:url}));
       const stackCell = (...pairs) => el("td",null,el("div",{className:"cell-stack"},pairs.map(([label,cell]) =>
-        el("div",null,[el("span",{className:"muted",textContent:label+" "}),el("span",{textContent:cell.textContent})]))));
+        el("div",null,[el("span",{className:"muted",textContent:label+" "}),el("span",{className:"num",textContent:cell.textContent})]))));
       const tr = el("tr", null, [
         nameCell, tierCell, statusCell, maxCtxCell,
-        stackCell(["Active",concCell],["Queued",queueCell]),
+        stackCell([execSlots !== null ? "Exec" : "Active", concCell], [hasMaxQueue ? "Queue" : "Queued", queueCell]),
         stackCell(["tok/s",tpsCell],["TTFT ms",ttftCell]),
         stackCell(["Cache",cacheHitCell],["Slots",utilCell]),
         memCell, reqsCell, modelsCell,
@@ -2043,6 +2114,7 @@
     const tierSelect = document.getElementById("node-tier-select");
     const maxCtxInput = document.getElementById("node-max-ctx-input");
     const maxConcInput = document.getElementById("node-max-concurrent-input");
+    const maxMemGibInput = document.getElementById("node-max-memory-gib-input");
     const btn = document.getElementById("add-node-btn");
 
     const name = nameInput.value.trim();
@@ -2050,6 +2122,8 @@
     const tier = tierSelect.value;
     const maxCtx = Number(maxCtxInput.value);
     const maxConcurrent = Number(maxConcInput.value);
+    const maxMemRaw = maxMemGibInput ? maxMemGibInput.value.trim() : "";
+    const maxMemoryGib = maxMemRaw === "" ? null : Number(maxMemRaw);
 
     if (!name) {
       showToast("Enter a node name.", "error");
@@ -2071,19 +2145,29 @@
       maxConcInput.focus();
       return;
     }
+    if (maxMemoryGib !== null && (!Number.isFinite(maxMemoryGib) || maxMemoryGib <= 0 || maxMemoryGib > 4096)) {
+      showToast("Max memory budget must be between 0 and 4096 GiB.", "error");
+      maxMemGibInput.focus();
+      return;
+    }
 
     btn.disabled = true;
     btn.textContent = "Adding…";
     try {
-      await apiRequest("POST", "/admin/api/cluster/nodes", {
+      const nodePayload = {
         name,
         url,
         tier,
         max_ctx: maxCtx,
         max_concurrent: maxConcurrent,
-      });
+      };
+      if (maxMemoryGib !== null) {
+        nodePayload.max_memory_gib = maxMemoryGib;
+      }
+      await apiRequest("POST", "/admin/api/cluster/nodes", nodePayload);
       nameInput.value = "";
       urlInput.value = "";
+      if (maxMemGibInput) maxMemGibInput.value = "";
       showToast("Node " + name + " added.", "ok");
       await fetchCluster(undefined, true);
       renderClusterPanel();
@@ -2347,16 +2431,32 @@
     }
   }
 
+  function defaultModelLimits(modelId) {
+    if (typeof modelId === "string" && /gemma[-_]?4/i.test(modelId)) {
+      return { max_ctx: 65536, max_tokens: 8192, max_slots: 1 };
+    }
+    return { max_ctx: 131072, max_tokens: 32768, max_slots: 1 };
+  }
+
+  function applyModelPreset(presetKey) {
+    const defaults = defaultModelLimits(presetKey === "gemma4" ? "gemma-4" : "qwen4");
+    document.getElementById("mc-max-ctx").value = defaults.max_ctx;
+    document.getElementById("mc-max-tokens").value = defaults.max_tokens;
+    document.getElementById("mc-max-slots").value = defaults.max_slots;
+    recalculateModelResources();
+  }
+
   function populateModelForm(m) {
+    const defaults = defaultModelLimits(m.model_id);
     document.getElementById("model-editor").open = true;
     document.getElementById("mc-model-id").value = m.model_id || "";
     document.getElementById("mc-display-name").value = m.display_name || "";
     document.getElementById("mc-track").value = m.track || "text";
     document.getElementById("mc-quant").value = m.quant || "Q4_K_M";
     document.getElementById("mc-kv-mode").value = m.kv_mode || "fp8";
-    document.getElementById("mc-max-ctx").value = m.max_ctx ?? 65536;
-    document.getElementById("mc-max-tokens").value = m.max_tokens ?? 8192;
-    document.getElementById("mc-max-slots").value = m.max_slots ?? 4;
+    document.getElementById("mc-max-ctx").value = m.max_ctx ?? defaults.max_ctx;
+    document.getElementById("mc-max-tokens").value = m.max_tokens ?? defaults.max_tokens;
+    document.getElementById("mc-max-slots").value = m.max_slots ?? defaults.max_slots;
     document.getElementById("mc-weights-gib").value = m.weights_gib ?? 20;
     document.getElementById("mc-num-layers").value = m.num_layers ?? 32;
     document.getElementById("mc-num-kv-heads").value = m.num_kv_heads ?? 8;
@@ -2377,9 +2477,9 @@
   function resetModelForm() {
     document.getElementById("model-config-form").reset();
     document.getElementById("mc-kv-mode").value = "fp8";
-    document.getElementById("mc-max-ctx").value = 65536;
-    document.getElementById("mc-max-tokens").value = 8192;
-    document.getElementById("mc-max-slots").value = 4;
+    document.getElementById("mc-max-ctx").value = 131072;
+    document.getElementById("mc-max-tokens").value = 32768;
+    document.getElementById("mc-max-slots").value = 1;
     document.getElementById("mc-weights-gib").value = 20;
     document.getElementById("mc-num-layers").value = 32;
     document.getElementById("mc-num-kv-heads").value = 8;
@@ -2394,17 +2494,183 @@
     recalculateModelResources();
   }
 
+  function formatDriftValue(val) {
+    if (val === null || val === undefined || val === "") return "—";
+    if (typeof val === "boolean") return val ? "true" : "false";
+    if (typeof val === "number") return Number.isInteger(val) ? fmtInt(val) : String(val);
+    return String(val);
+  }
+
+  function formatObservedMeta(obs) {
+    if (!obs || typeof obs !== "object") return "0 workers";
+    const workers = Number(obs.worker_count || 0);
+    const parts = [fmtInt(workers) + (workers === 1 ? " worker" : " workers")];
+    const execSlots = obs.execution_slots ?? obs.total_slots ?? obs.max_concurrent;
+    if (execSlots !== undefined && execSlots !== null && Number.isFinite(Number(execSlots))) {
+      const qPart =
+        obs.max_queue !== undefined && obs.max_queue !== null && Number.isFinite(Number(obs.max_queue))
+          ? " / q " + fmtInt(obs.max_queue)
+          : "";
+      parts.push(fmtInt(execSlots) + " slots" + qPart);
+    }
+    if (obs.max_seq !== undefined && obs.max_seq !== null && Number.isFinite(Number(obs.max_seq)) && Number(obs.max_seq) > 0) {
+      parts.push(fmtInt(obs.max_seq) + " ctx");
+    }
+    if (obs.kv) {
+      parts.push("kv " + String(obs.kv));
+    }
+    return parts.join(" · ");
+  }
+
+  function renderModelsDriftCallout(configDrift, unplannedRows) {
+    const callout = document.getElementById("models-drift-callout");
+    const titleEl = document.getElementById("models-drift-title");
+    const detailEl = document.getElementById("models-drift-detail");
+    if (!callout || !titleEl || !detailEl) return;
+
+    const hasDrift = Boolean(configDrift && configDrift.has_drift);
+    if (!hasDrift) {
+      callout.hidden = true;
+      titleEl.textContent = "";
+      detailEl.textContent = "";
+      return;
+    }
+
+    const driftedList = Array.isArray(configDrift.drifted_models) ? configDrift.drifted_models : [];
+    const driftedCount = Number.isFinite(Number(configDrift.drifted_count))
+      ? Number(configDrift.drifted_count)
+      : driftedList.length;
+    const unplannedIds = Array.isArray(configDrift.unplanned_models)
+      ? configDrift.unplanned_models.map((u) => (typeof u === "string" ? u : u && u.model_id ? u.model_id : "")).filter(Boolean)
+      : unplannedRows.map((u) => u.model_id).filter(Boolean);
+
+    const summaryParts = [];
+    if (driftedCount > 0) summaryParts.push(fmtInt(driftedCount) + (driftedCount === 1 ? " drifted model" : " drifted models"));
+    if (unplannedIds.length > 0) summaryParts.push(fmtInt(unplannedIds.length) + (unplannedIds.length === 1 ? " unplanned model" : " unplanned models"));
+    titleEl.textContent = summaryParts.length ? summaryParts.join(" · ") : "Live worker configuration differs from catalog";
+
+    const detailParts = [];
+    if (driftedList.length > 0) detailParts.push("Drifted: " + driftedList.join(", "));
+    if (unplannedIds.length > 0) detailParts.push("Unplanned: " + unplannedIds.join(", "));
+    if (detailParts.length === 0 && Array.isArray(configDrift.items) && configDrift.items.length > 0) {
+      detailParts.push(
+        configDrift.items
+          .map((item) => item.model_id || item.id || "")
+          .filter(Boolean)
+          .join(", ")
+      );
+    }
+    detailEl.textContent = detailParts.join(" · ");
+    callout.hidden = false;
+  }
+
+  function buildObservedDriftCell(obs, drift) {
+    const hasWorkers = Boolean(obs && (obs.available || Number(obs.worker_count || 0) > 0));
+    const driftStatus = drift && drift.status ? String(drift.status).toLowerCase() : "";
+    const isUnplanned = driftStatus === "unplanned";
+    const isDrifted = !isUnplanned && Boolean(drift && (drift.has_drift || driftStatus === "drifted"));
+    const diffs = drift && Array.isArray(drift.diffs) ? drift.diffs : [];
+    const fields = drift && Array.isArray(drift.fields) ? drift.fields : [];
+    const driftCount = Number.isFinite(Number(drift?.count))
+      ? Number(drift.count)
+      : diffs.length || fields.length || (isDrifted ? 1 : 0);
+
+    let badgeClass = "badge";
+    let statusText = "Not deployed";
+    if (isUnplanned) {
+      badgeClass = "badge badge-cobalt";
+      statusText = "Unplanned";
+    } else if (isDrifted) {
+      badgeClass = "badge badge-warn";
+      statusText = "Drift (" + fmtInt(driftCount) + ")";
+    } else if (hasWorkers) {
+      badgeClass = "badge badge-ok";
+      statusText = "In sync";
+    }
+
+    const diffStrings = diffs.map((d) => {
+      const f = d.field || "field";
+      return `${f}: ${formatDriftValue(d.planned)} → ${formatDriftValue(d.observed)}`;
+    });
+    let diffSummary = "";
+    let diffTitle = "";
+    if (isUnplanned) {
+      diffSummary = "Observed on workers, missing from catalog";
+      diffTitle = diffSummary;
+    } else if (isDrifted) {
+      if (diffStrings.length > 0) {
+        diffTitle = diffStrings.join("; ");
+        diffSummary =
+          diffStrings.length > 3
+            ? diffStrings.slice(0, 3).join("; ") + ` (+${diffStrings.length - 3} more)`
+            : diffTitle;
+      } else if (fields.length > 0) {
+        diffTitle = fields.join(", ");
+        diffSummary = diffTitle;
+      }
+    }
+
+    const obsMetaText = formatObservedMeta(obs);
+    return el("td", null, [
+      el("div", { className: "model-obs-cell" }, [
+        el("div", { className: "model-obs-status" }, [
+          el("span", { className: badgeClass, textContent: statusText }),
+        ]),
+        el("div", { className: "model-obs-meta", textContent: obsMetaText, title: obsMetaText }),
+        diffSummary
+          ? el("div", { className: "model-drift-diffs", textContent: diffSummary, title: diffTitle })
+          : null,
+      ]),
+    ]);
+  }
+
   function renderModelsTable() {
     const tbody = document.getElementById("models-tbody");
     const badge = document.getElementById("models-count-badge");
     if (!tbody || !badge) return;
     const models = Array.isArray(state.models) ? state.models : [];
-    badge.textContent = String(models.length);
+    const configDrift = state.configDrift || (state.summary && state.summary.config_drift) || null;
+    const observedMap = new Map();
+    const observedList = Array.isArray(state.observedModels) && state.observedModels.length
+      ? state.observedModels
+      : (state.summary && Array.isArray(state.summary.observed_models) ? state.summary.observed_models : []);
+    for (const o of observedList) {
+      if (o && o.model_id) observedMap.set(o.model_id, o);
+    }
+
+    const plannedIds = new Set(models.map((m) => m && m.model_id).filter(Boolean));
+    const rawUnplanned =
+      Array.isArray(state.unplannedModels) && state.unplannedModels.length
+        ? state.unplannedModels
+        : state.summary && Array.isArray(state.summary.unplanned_models) && state.summary.unplanned_models.length
+          ? state.summary.unplanned_models
+          : configDrift && Array.isArray(configDrift.unplanned_models)
+            ? configDrift.unplanned_models
+            : [];
+    const unplannedRows = [];
+    const seenUnplanned = new Set();
+    for (const entry of rawUnplanned) {
+      const mid = typeof entry === "string" ? entry : entry && entry.model_id ? entry.model_id : "";
+      if (!mid || plannedIds.has(mid) || seenUnplanned.has(mid)) continue;
+      seenUnplanned.add(mid);
+      const obs =
+        typeof entry === "object" && entry !== null
+          ? (entry.observed || entry)
+          : (observedMap.get(mid) || { model_id: mid });
+      unplannedRows.push({ model_id: mid, observed: obs });
+    }
+
+    renderModelsDriftCallout(configDrift, unplannedRows);
+
+    badge.textContent =
+      unplannedRows.length > 0
+        ? fmtInt(models.length) + " + " + fmtInt(unplannedRows.length) + " unplanned"
+        : String(models.length);
     clearNode(tbody);
 
-    if (models.length === 0) {
+    if (models.length === 0 && unplannedRows.length === 0) {
       tbody.appendChild(
-        el("tr", null, el("td", { colspan: "9", className: "empty-cell", textContent: "No models configured." }))
+        el("tr", null, el("td", { colspan: "10", className: "empty-cell", textContent: "No models configured." }))
       );
       return;
     }
@@ -2438,6 +2704,9 @@
           ? Number(m.est_total_vram_gib)
           : weights + estKv + Number(m.dflash_gib || 0) + Math.max(0.5, 0.05 * (weights + estKv));
 
+      const obs = m.observed || observedMap.get(m.model_id) || null;
+      const drift = m.drift || m.config_drift || null;
+
       const tr = el("tr", null, [
         modelCell,
         el("td", null, (m.track || "text") + " / " + (m.quant || "—")),
@@ -2447,6 +2716,7 @@
         el("td", { className: "num", textContent: estKv.toFixed(2) + " GiB" }),
         el("td", { className: "num", textContent: estTotal.toFixed(2) + " GiB" }),
         el("td", { className: "num", textContent: fmtInt(m.rpm_limit || 0) + " / " + fmtCompact(m.tpm_limit || 0) }),
+        buildObservedDriftCell(obs, drift),
         el(
           "td",
           { className: "actions-col" },
@@ -2462,6 +2732,59 @@
               className: "btn-danger-ghost btn-xs",
               textContent: "Delete",
               onClick: () => confirmDeleteModel(m),
+            }),
+          ])
+        ),
+      ]);
+      tbody.appendChild(tr);
+    }
+
+    for (const u of unplannedRows) {
+      const obs = u.observed || {};
+      const obsSlots = obs.execution_slots ?? obs.total_slots ?? obs.max_concurrent;
+      const obsCtxText =
+        obs.max_seq !== undefined && obs.max_seq !== null && Number(obs.max_seq) > 0
+          ? fmtInt(obs.max_seq) + " × " + fmtInt(obsSlots || 1)
+          : "—";
+      const modelCell = el("td", null, [
+        el("div", { className: "user-cell-name" }, [
+          u.model_id,
+          " ",
+          el("span", { className: "badge badge-cobalt", textContent: "Unplanned" }),
+        ]),
+        Array.isArray(obs.nodes) && obs.nodes.length > 0
+          ? el("div", { className: "user-cell-sub", textContent: "Workers: " + obs.nodes.join(", ") })
+          : null,
+      ]);
+
+      const tr = el("tr", { className: "is-unplanned-row" }, [
+        modelCell,
+        el("td", { className: "muted-cell", textContent: "—" }),
+        el("td", null, obs.kv ? el("code", { textContent: String(obs.kv) }) : "—"),
+        el("td", { className: "num", textContent: obsCtxText }),
+        el("td", { className: "num muted-cell", textContent: "—" }),
+        el("td", { className: "num muted-cell", textContent: "—" }),
+        el("td", { className: "num muted-cell", textContent: "—" }),
+        el("td", { className: "num muted-cell", textContent: "—" }),
+        buildObservedDriftCell(obs, { has_drift: true, status: "unplanned", count: 1 }),
+        el(
+          "td",
+          { className: "actions-col" },
+          el("div", { className: "row-actions" }, [
+            el("button", {
+              type: "button",
+              className: "btn-outline btn-xs",
+              textContent: "Plan",
+              onClick: () => {
+                const defaults = defaultModelLimits(u.model_id);
+                populateModelForm({
+                  model_id: u.model_id,
+                  kv_mode: obs.kv || "fp8",
+                  max_ctx: obs.max_seq || defaults.max_ctx,
+                  max_tokens: obs.max_output || defaults.max_tokens,
+                  max_slots: obsSlots || defaults.max_slots,
+                });
+              },
             }),
           ])
         ),
@@ -2511,9 +2834,25 @@
   // --- Admin Security (Password + 2FA) ---
   function renderAdminSecurityStatus() {
     const sideUser = document.getElementById("sidebar-admin-user");
+    const sideEmail = document.getElementById("sidebar-admin-email");
+    const sideRole = document.getElementById("sidebar-admin-role");
+    const u = state.currentUser;
     if (sideUser) {
-      const u = state.currentUser;
-      sideUser.textContent = u ? `${u.username || u.email || "admin"} · ${u.role || "admin"}` : "";
+      const name = u ? (u.username || u.email || "admin") : "—";
+      sideUser.textContent = name;
+      sideUser.title = name;
+    }
+    if (sideEmail) {
+      const showEmail = Boolean(u && u.email && u.email !== u.username);
+      sideEmail.textContent = showEmail ? u.email : "";
+      sideEmail.title = showEmail ? u.email : "";
+      sideEmail.hidden = !showEmail;
+    }
+    if (sideRole) {
+      const roleText = u ? (u.role || "admin") : "";
+      sideRole.textContent = roleText;
+      sideRole.title = roleText;
+      sideRole.hidden = !roleText;
     }
     const headerUser = document.getElementById("topbar-admin-badge");
     if (headerUser) {
@@ -2559,24 +2898,103 @@
     for (const name of names) {
       const n = live.get(name), policy = data.node_policies?.[name] || {};
       const hold = Boolean(n?.operator_hold || policy.hold);
-      const weight = el("input", {type:"number",min:"1",max:"100",placeholder:"Worker default",value:policy.weight ?? "", "aria-label":"Routing weight for " + name});
-      const cap = el("input", {type:"number",min:"1",max:"4096",placeholder:"Worker default",value:policy.concurrency_cap ?? "", "aria-label":"Concurrency cap for " + name});
-      weight.disabled = cap.disabled = !privileged;
+      const weight = el("input", {type:"number",min:"1",max:"100",placeholder:"Worker default",value:policy.weight ?? "", style:{fontVariantNumeric:"tabular-nums"}, "aria-label":"Routing weight for " + name});
+      const cap = el("input", {type:"number",min:"1",max:"4096",placeholder:"Worker default",value:policy.concurrency_cap ?? "", style:{fontVariantNumeric:"tabular-nums"}, "aria-label":"Concurrency cap for " + name});
+      const memBudget = el("input", {type:"number",min:"1",max:"4096",step:"0.5",placeholder:"Auto (VRAM+RAM)",value:policy.max_memory_gib ?? n?.max_memory_gib ?? "", style:{fontVariantNumeric:"tabular-nums"}, "aria-label":"Max memory budget (GiB) for " + name});
+      weight.disabled = cap.disabled = memBudget.disabled = !privileged;
       const save = el("button",{type:"button",className:"btn-primary btn-sm",textContent:"Apply routing policy"});
       const toggle = el("button",{type:"button",className:"btn-outline btn-sm",textContent:hold?"Resume routing":"Hold routing"});
+      const draining = Boolean(n?.draining);
+      const drainBtn = el("button",{
+        type:"button",
+        className:"btn-outline btn-sm ops-drain-btn",
+        textContent:draining?"Undrain":"Drain",
+        title:n ? (draining ? "Resume accepting new traffic on " + name : "Gracefully drain active requests on " + name) : "Worker must be registered to drain",
+        dataset:{draining:String(draining)},
+      });
       save.disabled=toggle.disabled=!privileged;
+      drainBtn.disabled=!n;
       toggle.addEventListener("click",()=>opsMutation("node-policy",{node:name,hold:!hold},toggle,"Updating routing hold…"));
+      drainBtn.addEventListener("click",()=>{
+        const nextDraining = !draining;
+        openConfirmModal({
+          title: (nextDraining ? "Drain worker " : "Undrain worker ") + name + "?",
+          body: nextDraining
+            ? "New requests will stop routing to " + name + " while in-flight requests finish gracefully."
+            : "Allow new requests to route to " + name + " again.",
+          confirmLabel: nextDraining ? "Drain" : "Undrain",
+          onConfirm: async () => {
+            drainBtn.disabled = true;
+            drainBtn.textContent = nextDraining ? "Draining…" : "Undraining…";
+            opsMessage((nextDraining ? "Draining worker " : "Undraining worker ") + name + "…");
+            try {
+              const res = await apiRequest(
+                "POST",
+                `/admin/api/cluster/nodes/${encodeURIComponent(name)}/drain`,
+                { draining: nextDraining }
+              );
+              const activeReq = res && typeof res.active_requests === "number" ? res.active_requests : null;
+              const suffix = nextDraining && activeReq !== null ? ` (${activeReq} active)` : "";
+              const doneMsg = nextDraining
+                ? `Worker ${name} set to draining${suffix}.`
+                : `Worker ${name} undrained.`;
+              showToast(doneMsg, "ok");
+              opsMessage(doneMsg);
+              await refreshOperations();
+              await fetchCluster(undefined, true);
+              renderClusterPanel();
+            } catch (err) {
+              opsMessage(err.message);
+              drainBtn.disabled = !n;
+              drainBtn.textContent = draining ? "Undrain" : "Drain";
+              throw err;
+            }
+          },
+        });
+      });
       save.addEventListener("click",()=>{
         const w = weight.value === "" ? null : Number(weight.value);
         const c = cap.value === "" ? null : Number(cap.value);
-        if ((w!==null && (!Number.isInteger(w)||w<1||w>100)) || (c!==null && (!Number.isInteger(c)||c<1||c>4096))) return opsMessage("Weight must be 1–100; cap must be 1–4096.");
-        opsMutation("node-policy",{node:name,weight:w,concurrency_cap:c},save,"Saving policy…");
+        const m = memBudget.value === "" ? null : Number(memBudget.value);
+        if ((w!==null && (!Number.isInteger(w)||w<1||w>100)) || (c!==null && (!Number.isInteger(c)||c<1||c>4096)) || (m!==null && (!Number.isFinite(m)||m<=0||m>4096))) return opsMessage("Weight must be 1–100; cap 1–4096; max memory budget > 0–4096 GiB.");
+        const patch = {node:name,weight:w,concurrency_cap:c};
+        if (m !== null || policy.max_memory_gib !== undefined) patch.max_memory_gib = m;
+        opsMutation("node-policy",patch,save,"Saving policy…");
       });
       const status = !n ? "Offline / saved policy" : hold ? "Held" : n.draining ? "Worker draining" : n.healthy ? "Ready" : "Unhealthy";
+      const opStats = [
+        el("span", { textContent: (n?.active_requests ?? "—") + " active" }),
+        el("span", {
+          textContent:
+            n?.max_queue !== undefined && n?.max_queue !== null
+              ? `${n?.queue_depth ?? 0}/${n.max_queue} queue`
+              : (n?.queue_depth ?? "—") + " queued",
+        }),
+      ];
+      if (n?.execution_slots !== undefined && n?.execution_slots !== null) {
+        opStats.push(el("span", { textContent: `${n.execution_slots} exec slots` }));
+      }
+      opStats.push(el("span", { textContent: (n?.effective_concurrency ?? "—") + " effective slots" }));
+      opStats.push(el("span", { textContent: "weight " + (n?.effective_weight ?? policy.weight ?? "—") }));
+      const effMemBudget = policy.max_memory_gib ?? n?.max_memory_gib;
+      if (effMemBudget !== undefined && effMemBudget !== null && Number.isFinite(Number(effMemBudget))) {
+        opStats.push(el("span", { textContent: `budget ${Number(effMemBudget).toFixed(1)} GiB` }));
+      }
+      if (n?.model_slots && typeof n.model_slots === "object" && !Array.isArray(n.model_slots)) {
+        const ms = Object.entries(n.model_slots)
+          .map(([mid, s]) => {
+            const val = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
+            return val !== undefined && val !== null ? `${mid}=${val}` : mid;
+          })
+          .filter(Boolean);
+        if (ms.length > 0) {
+          opStats.push(el("span", { textContent: "model slots: " + ms.join(", ") }));
+        }
+      }
       root.append(el("article",{className:"ops-node"},[
         el("div",{className:"ops-node-head"},[el("div",null,[el("h4",{textContent:name}),el("p",{className:"muted",textContent:n?.url||"Waiting for worker registration"})]),el("span",{className:"badge",textContent:status})]),
-        el("div",{className:"ops-node-stats"},[el("span",{textContent:(n?.active_requests??"—")+" active"}),el("span",{textContent:(n?.queue_depth??"—")+" queued"}),el("span",{textContent:(n?.effective_concurrency??"—")+" effective slots"}),el("span",{textContent:"weight "+(n?.effective_weight??policy.weight??"—")})]),
-        el("div",{className:"ops-controls"},[el("label",null,["Weight",weight]),el("label",null,["Gateway slot cap",cap]),save,toggle])
+        el("div",{className:"ops-node-stats"},opStats),
+        el("div",{className:"ops-controls"},[el("label",null,["Weight",weight]),el("label",null,["Gateway slot cap",cap]),el("label",null,["Max memory budget (GiB)",memBudget]),el("div",{className:"row-actions"},[save,toggle,drainBtn])])
       ]));
     }
   }
@@ -2601,6 +3019,78 @@
     for (const event of rows) root.append(el("tr",null,[el("td",{textContent:new Date(event.timestamp*1000).toLocaleString()}),el("td",{textContent:event.actor_name}),el("td",{className:"mono",textContent:event.method+" "+event.route}),el("td",{textContent:String(event.status)})]));
     opsCursor=data.next_before; next.disabled=!opsCursor||rows.length<100;
   }
+  function formatAuditTimestamp(raw) {
+    const d = parseTimestamp(raw);
+    if (!d) return raw ? String(raw) : "—";
+    const pad = (v) => String(v).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+  function formatAuditDetail(val) {
+    if (val === null || val === undefined || val === "") return "—";
+    if (typeof val === "object") {
+      try {
+        return JSON.stringify(val);
+      } catch {
+        return String(val);
+      }
+    }
+    return String(val);
+  }
+  async function loadRecentAuditEvents() {
+    const section = document.getElementById("recent-audit-section");
+    const tbody = document.getElementById("recent-audit-tbody");
+    const refreshBtn = document.getElementById("recent-audit-refresh");
+    if (!section || !tbody) return;
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const data = await apiRequest("GET", "/admin/api/audit?limit=25");
+      section.hidden = false;
+      const rows = Array.isArray(data)
+        ? data
+        : (data && (data.events || data.items || data.audit || [])) || [];
+      if (!rows.length) {
+        opsEmpty(tbody, 5, "No recent audit events.");
+        return;
+      }
+      tbody.replaceChildren();
+      for (const ev of rows) {
+        const tsRaw = ev.timestamp ?? ev.ts ?? ev.created_at ?? ev.time;
+        const tsText = formatAuditTimestamp(tsRaw);
+        const tsDate = parseTimestamp(tsRaw);
+        const actor = ev.actor ?? ev.actor_name ?? ev.user ?? ev.username ?? "—";
+        const action = ev.action ?? (ev.method && ev.route ? `${ev.method} ${ev.route}` : ev.event ?? "—");
+        const target = ev.target ?? ev.resource ?? ev.node ?? ev.route ?? "—";
+        const detail = ev.detail !== undefined
+          ? formatAuditDetail(ev.detail)
+          : ev.message !== undefined
+            ? formatAuditDetail(ev.message)
+            : ev.summary !== undefined
+              ? formatAuditDetail(ev.summary)
+              : ev.status !== undefined
+                ? `HTTP ${ev.status}`
+                : "—";
+        tbody.append(el("tr", null, [
+          el("td", { className: "audit-ts", textContent: tsText, title: tsDate ? tsDate.toLocaleString() : "" }),
+          el("td", { textContent: String(actor) }),
+          el("td", { className: "audit-action", textContent: String(action) }),
+          el("td", { className: "mono-cell", textContent: String(target) }),
+          el("td", { className: "audit-detail", textContent: detail }),
+        ]));
+      }
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 405 || err.status === 501)) {
+        section.hidden = true;
+      } else if (err && (err.status === 401 || err.status === 403)) {
+        section.hidden = false;
+        opsEmpty(tbody, 5, "Administrator access required.");
+      } else {
+        section.hidden = false;
+        opsEmpty(tbody, 5, "Audit feed unavailable.");
+      }
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
   async function refreshOperations() {
     if (opsLoading) return;
     opsLoading=true;
@@ -2619,12 +3109,15 @@
         opsEmpty(document.getElementById("ops-sessions"),4,"Super-admin access required.");
         opsEmpty(document.getElementById("ops-audit"),4,"Super-admin access required.");
       }
+      await loadRecentAuditEvents();
       opsMessage("Last refreshed "+new Date().toLocaleTimeString()+".");
     } catch(err) { opsMessage(err.message); }
     finally {opsLoading=false;}
   }
   function initOperations() {
     document.getElementById("ops-refresh").addEventListener("click",refreshOperations);
+    const recentAuditRefresh = document.getElementById("recent-audit-refresh");
+    if (recentAuditRefresh) recentAuditRefresh.addEventListener("click", () => loadRecentAuditEvents());
     document.getElementById("ops-older").addEventListener("click",()=>loadOpsAudit(true).catch(e=>opsMessage(e.message)));
     document.getElementById("ops-export").addEventListener("click",async()=>{
       try {
@@ -2886,6 +3379,10 @@
     const mcResetBtn = document.getElementById("mc-reset-btn");
     if (mcResetBtn) mcResetBtn.addEventListener("click", () => { document.getElementById("model-editor").open = true; });
     if (mcResetBtn) mcResetBtn.addEventListener("click", resetModelForm);
+    const mcPresetQwen4 = document.getElementById("mc-preset-qwen4");
+    if (mcPresetQwen4) mcPresetQwen4.addEventListener("click", () => applyModelPreset("qwen4"));
+    const mcPresetGemma4 = document.getElementById("mc-preset-gemma4");
+    if (mcPresetGemma4) mcPresetGemma4.addEventListener("click", () => applyModelPreset("gemma4"));
 
     // Admin security: password & 2FA
     const adminPwForm = document.getElementById("admin-pw-form");

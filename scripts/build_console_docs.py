@@ -198,7 +198,15 @@ def cli_reference():
 
 
 def page_html(slug,title,body,toc):
-    nav='<a data-doc-role="user" href="/docs/user">User guide</a><a data-doc-role="admin" href="/docs/admin">Administrator guide</a><a data-doc-role="super_admin" href="/docs/super-admin">Super-admin guide</a>'
+    role_nav = [
+        ("user", "user", "User guide"),
+        ("admin", "admin", "Administrator guide"),
+        ("super-admin", "super_admin", "Super-admin guide"),
+    ]
+    nav="".join(
+        f'<a data-doc-role="{role}" href="/docs/{s}"{" aria-current=\"page\"" if s==slug else ""}>{label}</a>'
+        for s,role,label in role_nav
+    )
     for group in ("Operate","Reference","Evidence"):
         nav+=f'<h3>{group}</h3>'
         for s,t,_,g in PAGES:
@@ -215,6 +223,172 @@ def page_html(slug,title,body,toc):
 '''
 
 
+ROLE_GUIDES = {
+    "user": (
+        "User guide",
+        """# User guide
+
+## Quickstart and API keys
+
+Sign in to [Account](/account) to change your initial password (required on first login before API keys or inference work), enable TOTP two-factor authentication, and create one API key per tool or harness. Raw API keys are shown once on creation; store them in a secret manager or local env file rather than source control. [Playground](/chat) authenticates with your browser session rather than an API key.
+
+## Connecting the OpenAI SDK and Pi
+
+Point OpenAI-compatible clients at your gateway's `/v1` base URL using your personal bearer key and an exact model ID returned by `/v1/models`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://GATEWAY:8990/v1", api_key="zako-...")
+resp = client.chat.completions.create(
+    model="swift-qwen4-35b-a3b-q4_k_xl",
+    messages=[{"role": "user", "content": "Summarize this diff."}],
+    max_tokens=1024,
+    stream=True,
+    stream_options={"include_usage": True},
+)
+```
+
+For `pi` (`~/.pi/agent/models.json`), set `thinkingLevelMap` explicitly so `xhigh` is not clamped down to `high`:
+
+```json
+{
+  "providers": {
+    "zako": {
+      "baseUrl": "http://GATEWAY:8990/v1",
+      "apiKey": "zako-...",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "swift-qwen4-35b-a3b-q4_k_xl",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "thinkingLevelMap": {"off": "off", "low": "low", "high": "high", "xhigh": "xhigh"}
+        }
+      ]
+    }
+  }
+}
+```
+
+## Effective quotas and context-aware routing
+
+Query `GET /v1/models` with your bearer key before hardcoding limits. The call is non-waking (it does not load idle models) and returns only models allowed for your account, along with effective `context_window`, `max_output_tokens`, `max_concurrent`, `available_slots`, `engine_state`, and your account's `limits` object.
+
+- **Context-aware routing:** Short-context requests (`prompt_tokens + max_tokens` within the gateway's fast threshold, `32768` by default) route to fast-tier workers (FTC default `1` slot) when available and automatically spill to high-capacity DGX workers (Qwen 4 default `131072` ctx / `32768` `max_tokens`, Gemma 4 default `65536` ctx / `8192` `max_tokens`) on larger prompts or fast-tier saturation.
+- **Avoid unnecessary 503s:** Because `required_ctx` includes `max_tokens`, passing an oversized `max_tokens` can push a short prompt past a worker's `context_window`. Set `max_tokens` to what the turn actually needs.
+
+## Stateless inference and lazy cold starts
+
+- **Stateless serving:** Zako does not store conversation transcripts server-side. SDKs and agent harnesses must send the full `messages[]` array and preserve `tool_call_id` plus `tool` role messages across turns. After a worker restart or failover, KV state is reconstructed transparently from `messages[]`.
+- **Cold-start latency:** On-demand models (for example Gemma 4 configured with `lazy_load: true` and `idle_timeout_sec: 300`) unload after 5 idle minutes. The first request after idle unload incurs a single-flight cold start (typically tens of seconds) before the first token streams; do not cancel and retry immediately during cold start, and never blindly retry a partially delivered SSE stream.
+
+## Self-service security and key rotation
+
+- **TOTP 2FA:** In [Account](/account), click Setup 2FA, scan the QR code, and confirm with the current 6-digit code. Wait for the next 30-second code before logging in or disabling 2FA because each accepted step is single-use.
+- **Zero-downtime key rotation:** Create a replacement key in [Account](/account), update your SDK or `pi` config, verify `GET /v1/models` and a test request, then revoke the old key. Revoking an API key does not sign out your browser session.
+
+## Client troubleshooting
+
+| HTTP status | Likely cause | What to do |
+| --- | --- | --- |
+| `401` | Missing/invalid API key, expired session, or `totp_required` / `invalid_totp` | Refresh your key or sign in again; wait for the next 30s TOTP step if just used |
+| `403` | `password_change_required`, disabled account, or model not in your allowlist | Complete first-login password change in [Account](/account) or check `/v1/models` |
+| `404` | Unknown model ID or wrong base URL | Confirm the exact model `id` in `GET /v1/models` and include `/v1` in `base_url` |
+| `429` | Account RPM/concurrency limit, login rate window, or worker queue full | Honor `Retry-After`, reduce parallel agent calls, and back off |
+| `502` / `503` | Worker cold-start failure, maintenance hold, or context exceeds worker capacity | Lower `max_tokens`, retry once if no tokens streamed, or contact an administrator |
+""",
+    ),
+    "admin": (
+        "Administrator guide",
+        """# Administrator guide
+
+## Accounts, TOTP and API key lifecycle
+
+Manage users, allowed models, quotas, keys, and live worker health in [Admin](/admin). Public self-registration is disabled; provisioned accounts start with `must_change_password = 1` and cannot mint keys or call `/v1/*` until onboarding completes.
+
+- **TOTP enrollment and auth troubleshooting:** Users enroll via `/account` (`POST /api/me/2fa/setup` then `enable`). Each accepted 30-second step is stored in SQLite (`totp_last_step`), so repeated use of the same code returns `401 invalid_totp`. Auth brute-force limits are process-local (source-IP LRU plus existing user buckets); honor `Retry-After` rather than restarting the gateway. If a user loses their authenticator, coordinate password reset (`POST /admin/api/users/{id}/reset-password`, which revokes prior sessions) and authorized 2FA recovery.
+- **Zero-downtime API key rotation:** Create a replacement key (`POST /admin/api/keys`), confirm the client succeeds against `GET /v1/models`, then revoke the superseded key (`DELETE /admin/api/keys/{id}`). API keys and browser sessions are revoked independently.
+
+## Worker pool configuration and lazy loading
+
+Multi-model workers load `~/.config/zako/worker-pool.json` via `--pool-config` in `~/.config/zako/worker.env` (`ZAKO_WORKER_EXTRA_ARGS`). Always snapshot `worker.env` before switching to a pool (`cp -p ~/.config/zako/worker.env ~/.config/zako/worker.env.pre-pool-$(date +%Y%m%d-%H%M%S)`).
+
+- **Lazy load and idle unload:** A pool entry with `pin: false`, `lazy_load: true`, and `idle_timeout_sec: 300` (e.g., Gemma 4 alongside a pinned Qwen4 primary) starts with `0 MiB` allocated, loads single-flight on first request (expect tens of seconds of cold-start TTFT), and auto-unloads after 300 idle seconds with OS page-cache eviction.
+- **Verify `engine_state` without waking:** Poll worker `GET /health` to inspect `models[id].engine_state` (`"unloaded"`, `"loading"`, `"loaded"`), `idle_seconds`, `load_count`, `unload_count`, and `page_cache_evictions`. HTTP `200` with `engine_state: "unloaded"` is healthy in dynamic mode.
+
+## Concurrency slots, queue capacity and drift
+
+| Layer | Where configured | Live check | Overload behavior |
+| --- | --- | --- | --- |
+| Physical slots | `--max-slots` / `worker-pool.json` `max_slots` (FTC default `1` slot; DGX scales within `max_memory_gib`) | Worker `/health` (`active_requests` / `max_concurrent`) | Extra requests queue on worker |
+| Worker queue | `--max-queue` / `worker-pool.json` `max_queue` (default `16`) | Worker `/health` (`queued_requests` / `max_queue`) | Worker returns `429` (`Server overloaded`) |
+| Gateway ceilings | Global `global_max_concurrent`, user `max_concurrent`, node `concurrency_cap` | `/admin` Overview, `GET /v1/models` (`available_slots`) | Spills to another node or returns `429` / `503` |
+
+Default model budgets are `131072` ctx / `32768` `max_tokens` for Qwen 4 and `65536` ctx / `8192` `max_tokens` for Gemma 4, with DGX concurrency scaled to `max_memory_gib` and FTC defaulting to `1` slot. Model catalog entries (`/admin/api/models`) are planning estimates, not deployment controllers. If live worker `GET /health` or gateway `GET /v1/models` disagrees with the catalog or `worker-pool.json`, check whether `zako-worker.service` was restarted after editing `worker.env` or whether a saved node policy cap is active.
+
+## Systemd checks and client integration triage
+
+- **Systemd logs and standalone conflict:** Inspect failures with `journalctl --user -u zako-gateway.service -n 100 --no-pager` and `journalctl --user -u zako-worker.service -n 100 --no-pager`. On any cluster worker or gateway host, ensure standalone `zako-serve.service` is disabled (`systemctl --user disable --now zako-serve.service`) so it does not collide with `zako-worker.service` on port `8989`.
+- **SDK and Pi triage:** Verify the user's bearer key returns the expected model ID and `context_window` on `GET /v1/models`, confirm `allowed_models` includes the exact served ID, and check whether `prompt_tokens + max_tokens` exceeds `--fast-ctx-threshold` (`32768`) or every healthy worker's `max_ctx`. See [Serving and deployment](/docs/serving), [HTTP API reference](/docs/api), and [CLI and environment](/docs/cli) for full details.
+""",
+    ),
+    "super-admin": (
+        "Super-admin guide",
+        """# Super-admin guide
+
+## Persistent routing holds and node caps
+
+Use Operations in [Admin](/admin) or `POST /admin/api/operations/node-policy` to control durable routing state per node name. Policies persist in SQLite across gateway restarts and worker re-registrations.
+
+```bash
+# Hold a node before maintenance or rollback
+curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"node":"dgx-worker","hold":true}'
+
+# Set explicit weight/slot cap, or pass null to inherit worker values
+curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"node":"dgx-worker","weight":2,"concurrency_cap":2}'
+```
+
+Remember `effective_concurrency = min(concurrency_cap, physical max_concurrent)` — raising `concurrency_cap` cannot allocate additional GPU slots. Reusing an old node name inherits its saved policy.
+
+## Worker pool rollback (`worker.env.pre-pool-*`)
+
+If a `worker-pool.json` rollout fails cold start, triggers OOM, or shows config drift:
+
+1. Hold the node (`{"node":"<worker>","hold":true}`) and wait for `active_requests == 0` and `queued_requests == 0` on worker `GET /health`.
+2. Restore the timestamped pre-pool backup while keeping `0600` permissions and restart:
+
+```bash
+cp -p ~/.config/zako/worker.env.pre-pool-<timestamp> ~/.config/zako/worker.env
+systemctl --user restart zako-worker.service
+journalctl --user -u zako-worker.service -n 80 --no-pager
+```
+
+3. Verify `GET /health` (`ready: true`, expected `engine_state`, `max_concurrent`, `max_queue`) and cluster registration before releasing the hold (`hold: false`).
+
+## Systemd recovery, `UMask=0077` and host isolation
+
+- **Disable standalone on gateway hosts:** Run `systemctl --user disable --now zako-serve.service` on every gateway/worker host so port `8989` belongs exclusively to `zako-worker.service`.
+- **Permissions and `UMask=0077`:** All `deploy/zako-*.service` units run with `UMask=0077`. Keep `~/.config/zako` at `0700` and `gateway.env`, `worker.env`, `worker-pool.json`, and `access.db*` at `0600`.
+- **Crash-loop recovery:** After `StartLimitBurst=5` in `120s`, inspect `journalctl --user -u zako-gateway.service -n 100 --no-pager` (or `zako-worker.service`), fix the root cause, then run `systemctl --user reset-failed <unit>` and `systemctl --user restart <unit>`.
+- **SQLite WAL backups:** Back up `access.db` using SQLite's online backup API or a clean gateway stop so committed WAL pages are included. Never copy only the main DB file while active, and never confuse `/admin/api/operations/export` (sanitized JSON metadata) with a restorable backup.
+
+## Sessions, audit and lifecycle boundaries
+
+- **Session revocation:** Revoke individual sessions (`POST /admin/api/operations/sessions/revoke`) or all sessions for a compromised user (`sessions/revoke-user`) independently from API keys.
+- **Audit trail:** Page `/admin/api/operations/audit?limit=100` backward with `before=<id>` (bounded to the latest 10,000 events; excludes secrets and request bodies).
+- **Multi-model lifecycle:** Native load/unload (`/v1/engine/load`, `/v1/engine/unload`) are local worker/standalone operations, not proxied by the gateway. Busy or pinned engines return `409`; cold-start failures return `503`. Read the full [Administrator handbook](/docs/operations) before maintenance.
+""",
+    ),
+}
+
+
 def build():
     docs={}
     for slug,title,source,group in PAGES:
@@ -224,13 +398,11 @@ def build():
     cards="".join(f'<a data-doc-role="{DOC_ROLES.get(slug,"user")}" class="doc-card" href="/docs/{slug}"><small>{group}</small><strong>{html.escape(title)}</strong><span>Read reference</span></a>' for slug,title,_,group in PAGES)
     home='<p class="lead">Operate, troubleshoot and understand Zako from the running gateway. Choose the guide for your role; reference pages describe the implementation.</p><label class="doc-search">Find a page<input id="doc-search" type="search" placeholder="Search topics"></label><div class="doc-cards">'+cards+'</div><p>For sensitive operations, sign in to the gateway. Documentation contains no host credentials or live user data.</p>'
     docs["index.html"]=page_html("index","Infrastructure documentation",home,[])
-    guides = {
-        "user": ("User guide", "<p>Connect Pi or the OpenAI Python package to your gateway's /v1 endpoint. Sign in to Account, create an API key, and select a model permitted by your account. Playground uses your browser session. Inspect /v1/models for your actual context, output and request limits. Keep API keys private; revoke and rotate them from Account. HTTP 401 means authenticate, 403 means check onboarding or policy, 429 means wait or reduce concurrency. Contact an administrator for unavailable models or larger quotas.</p>"),
-        "admin": ("Administrator guide", "<p>Manage accounts, keys, allowed models, quotas, usage and worker health in Admin. Use the serving, CLI and API references for deployment and integration. Model catalog values are estimates; worker runtime metadata is authoritative. Super-admin controls are intentionally separate.</p>"),
-        "super-admin": ("Super-admin guide", "<p>Manage privileged routing holds, node limits, sessions, operator audit, backups and recovery. Read the administrator handbook before maintenance. Use the account security page for your own password and TOTP; revoke account sessions separately from API keys.</p>"),
-    }
-    for slug,(title,intro) in guides.items():
-        docs[slug+".html"] = page_html(slug,title,intro+home,[])
+    for slug,(title,markdown) in ROLE_GUIDES.items():
+        body,toc=render_markdown(markdown)
+        toc.append(("reference-directory","Reference directory",2))
+        directory='<h2 id="reference-directory">Reference directory <a class="heading-link" href="#reference-directory" aria-label="Link to section">#</a></h2>'+home
+        docs[slug+".html"] = page_html(slug,title,body+directory,toc)
 
     return docs
 

@@ -3,8 +3,8 @@
 # Usage:
 #   TRACK=lamq13 ./scripts/launch.sh          # LookAtMyQuant-5.3-13.5GB (rtr3/rtr4, sm_86 & sm_120a)
 #   TRACK=cyber  ./scripts/launch.sh          # Cyber Q4_K_M + DFlash2 (sm_86 & sm_120a)
-#   TRACK=lamq14 ./scripts/launch.sh          # LookAtMyQuant-14.7GB 262K (sm_120a Blackwell)
-#   TRACK=gb10     ./scripts/launch.sh        # DGX Spark GB10 Swift-Qwen4-35B-A3B Q4_K_XL 262K (sm_121a)
+#   TRACK=lamq14 ./scripts/launch.sh          # LookAtMyQuant-14.7GB 32K default (sm_120a Blackwell)
+#   TRACK=gb10     ./scripts/launch.sh        # DGX Spark GB10 Swift-Qwen4-35B-A3B Q4_K_XL 128K default (sm_121a)
 #   TRACK=dgx-dual ./scripts/launch.sh        # DGX Spark GB10 dual-model router (Gemma 4 pinned + Qwen4 lazy)
 set -euo pipefail
 
@@ -60,7 +60,8 @@ if [[ "$TRACK" == "dgx-dual" ]]; then
   GEMMA4_PIN="${GEMMA4_PIN:-1}"
   GEMMA4_LAZY_LOAD="${GEMMA4_LAZY_LOAD:-0}"
   GEMMA4_IDLE_TIMEOUT="${GEMMA4_IDLE_TIMEOUT:-0}"
-  GEMMA4_MAX_SEQ="${GEMMA4_MAX_SEQ:-262144}"
+  GEMMA4_MAX_SEQ="${GEMMA4_MAX_SEQ:-65536}"
+  GEMMA4_MAX_TOKENS="${GEMMA4_MAX_TOKENS:-8192}"
   GEMMA4_KV="${GEMMA4_KV:-fp8}"
   GEMMA4_REASONING_EFFORT="${GEMMA4_REASONING_EFFORT:-off}"
 
@@ -74,7 +75,8 @@ if [[ "$TRACK" == "dgx-dual" ]]; then
   QWEN4_PIN="${QWEN4_PIN:-0}"
   QWEN4_LAZY_LOAD="${QWEN4_LAZY_LOAD:-1}"
   QWEN4_IDLE_TIMEOUT="${QWEN4_IDLE_TIMEOUT:-300}"
-  MAX_SEQ_GB10="${MAX_SEQ_GB10:-262144}"
+  MAX_SEQ_GB10="${MAX_SEQ_GB10:-131072}"
+  MAX_TOKENS_GB10="${MAX_TOKENS_GB10:-32768}"
   REASONING_EFFORT_GB10="${REASONING_EFFORT_GB10:-xhigh}"
 
   DGX_DUAL_DEFAULT_MODEL="${DGX_DUAL_DEFAULT_MODEL:-$GEMMA4_MODEL_ID}"
@@ -89,6 +91,7 @@ if [[ "$TRACK" == "dgx-dual" ]]; then
     GEMMA4_LAZY_LOAD="$GEMMA4_LAZY_LOAD" \
     GEMMA4_IDLE_TIMEOUT="$GEMMA4_IDLE_TIMEOUT" \
     GEMMA4_MAX_SEQ="$GEMMA4_MAX_SEQ" \
+    GEMMA4_MAX_TOKENS="$GEMMA4_MAX_TOKENS" \
     GEMMA4_KV="$GEMMA4_KV" \
     GEMMA4_REASONING_EFFORT="$GEMMA4_REASONING_EFFORT" \
     GB10_MODEL_DIR="$GB10_MODEL_DIR" \
@@ -101,6 +104,7 @@ if [[ "$TRACK" == "dgx-dual" ]]; then
     QWEN4_LAZY_LOAD="$QWEN4_LAZY_LOAD" \
     QWEN4_IDLE_TIMEOUT="$QWEN4_IDLE_TIMEOUT" \
     MAX_SEQ_GB10="$MAX_SEQ_GB10" \
+    MAX_TOKENS_GB10="$MAX_TOKENS_GB10" \
     KV_MODE="$KV_MODE" \
     MODE="$MODE" \
     SAMPLING_PRESET="$SAMPLING_PRESET" \
@@ -123,6 +127,7 @@ pool = [
         "weight_format": "g4fp4" if os.environ["GEMMA4_MODEL"].endswith(".g4fp4") else "gemma4_nvfp4",
         "kv": os.environ["GEMMA4_KV"],
         "max_seq": int(os.environ["GEMMA4_MAX_SEQ"]),
+        "max_tokens": int(os.environ["GEMMA4_MAX_TOKENS"]),
         "mode": os.environ["MODE"],
         "sampling_preset": "gemma4",
         "reasoning_effort": os.environ["GEMMA4_REASONING_EFFORT"],
@@ -143,6 +148,7 @@ pool = [
         "weight_format": "q4iq_core",
         "kv": os.environ["KV_MODE"],
         "max_seq": int(os.environ["MAX_SEQ_GB10"]),
+        "max_tokens": int(os.environ["MAX_TOKENS_GB10"]),
         "mode": os.environ["MODE"],
         "sampling_preset": os.environ["SAMPLING_PRESET"],
         "reasoning_effort": os.environ["REASONING_EFFORT_GB10"],
@@ -177,7 +183,8 @@ if [[ "$TRACK" == "gb10" ]]; then
     --dflash "$GB10_DFLASH" \
     --host "$HOST" --port "$PORT" \
     --kv "$KV_MODE" \
-    --max-seq "${MAX_SEQ_GB10:-262144}" \
+    --max-seq "${MAX_SEQ_GB10:-131072}" \
+    --max-tokens "${MAX_TOKENS_GB10:-32768}" \
     --mode "$MODE" \
     --sampling-preset "$SAMPLING_PRESET" \
     --reasoning-effort "${REASONING_EFFORT_GB10:-xhigh}" \
@@ -189,7 +196,7 @@ if [[ "$TRACK" == "lamq14" ]]; then
   exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_lamq14.py" \
     --model "$LAMQ14_DIR" \
     --host "$HOST" --port "$PORT" \
-    --max-seq "${MAX_SEQ_LAMQ14:-262144}" \
+    --max-seq "${MAX_SEQ_LAMQ14:-32768}" \
     --sampling-preset "$SAMPLING_PRESET" \
     --reasoning-effort "$REASONING_EFFORT" \
     "$@"

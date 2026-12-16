@@ -717,3 +717,83 @@ def test_admin_http_keepalive_drain_regression(admin_server):
         assert json.loads(raw4)["status"] == "ok"
     finally:
         conn.close()
+
+
+def test_standalone_rbac_parity_with_gateway(admin_server):
+    """Standalone http_adapter enforces identical RBAC to gateway via operator_api."""
+    port, _ctx, ac = admin_server
+
+    # Bootstrap ADMIN_KEY is super_admin; create a regular admin and another admin
+    reg_admin = ac.create_user("ops-admin", role="admin")
+    reg_admin_key = ac.create_key(reg_admin["id"], name="ops-admin-key")["raw_key"]
+    peer_admin = ac.create_user("peer-admin", role="admin")
+    normal_user = ac.create_user("plain-user", role="user")
+
+    # Regular admin CANNOT create admin or super_admin users
+    for forbidden_role in ("admin", "super_admin"):
+        st, _h, err = _request_json(
+            port,
+            "POST",
+            "/admin/api/users",
+            body={"username": f"escalate-{forbidden_role}", "role": forbidden_role},
+            token=reg_admin_key,
+        )
+        assert st == 403, f"Expected 403 for creating {forbidden_role}, got {st}: {err}"
+
+    # Regular admin CAN create a normal user
+    st, _h, created = _request_json(
+        port,
+        "POST",
+        "/admin/api/users",
+        body={"username": "regular-newbie", "role": "user"},
+        token=reg_admin_key,
+    )
+    assert st == 201
+    assert created["role"] == "user"
+
+    # Regular admin CANNOT promote a user to admin or modify another admin
+    st, _h, _err = _request_json(
+        port,
+        "PATCH",
+        f"/admin/api/users/{normal_user['id']}",
+        body={"role": "admin"},
+        token=reg_admin_key,
+    )
+    assert st == 403
+
+    st, _h, _err = _request_json(
+        port,
+        "PATCH",
+        f"/admin/api/users/{peer_admin['id']}",
+        body={"enabled": False},
+        token=reg_admin_key,
+    )
+    assert st == 403
+
+    # Regular admin CANNOT delete another admin
+    st, _h, _err = _request_json(
+        port,
+        "DELETE",
+        f"/admin/api/users/{peer_admin['id']}",
+        token=reg_admin_key,
+    )
+    assert st == 403
+
+    # Regular admin CANNOT access super-admin operator endpoints
+    st, _h, _err = _request_json(
+        port,
+        "GET",
+        "/admin/api/operations/sessions",
+        token=reg_admin_key,
+    )
+    assert st == 403
+
+    # Super-admin CAN access super-admin operator endpoints
+    st, _h, sessions_payload = _request_json(
+        port,
+        "GET",
+        "/admin/api/operations/sessions",
+        token=ADMIN_KEY,
+    )
+    assert st == 200
+    assert "sessions" in sessions_payload

@@ -35,14 +35,14 @@ from zako_serving.gateway import (
 
 def test_parse_node_spec_and_serialization() -> None:
     node = parse_node_spec(
-        "name=ftc,url=http://100.64.0.2:8989/,tier=fast,"
-        "max_ctx=32768,max_concurrent=4,weight=2,models=qwen4|gemma4,api_key=secret_123"
+        "name=ftc,url=http://100.64.0.11:8989/,tier=fast,"
+        "max_ctx=131072,max_concurrent=1,weight=2,models=qwen4|gemma4,api_key=secret_123"
     )
     assert node.name == "ftc"
-    assert node.url == "http://100.64.0.2:8989"
+    assert node.url == "http://100.64.0.11:8989"
     assert node.tier == "fast"
-    assert node.max_ctx == 32768
-    assert node.max_concurrent == 4
+    assert node.max_ctx == 131072
+    assert node.max_concurrent == 1
     assert node.weight == 2
     assert node.models == ["qwen4", "gemma4"]
     assert node.api_key == "secret_123"
@@ -1518,3 +1518,213 @@ def test_model_specific_context_limit_in_mixed_pool():
     assert router.select_node(model="long",prompt_tokens_est=100000,max_tokens=100)[0] is node
     with pytest.raises(LookupError):
         router.select_node(model="short",prompt_tokens_est=100000,max_tokens=100)
+
+
+def test_gateway_model_alias_resolution_and_canonical_forwarding() -> None:
+    backend = _StubBackend("dgx", ["gemma-4-26b-a4b-it"])
+    ac = AccessController(
+        ":memory:",
+        require_auth=True,
+        bootstrap_admin_key="zako_adm_alias",
+    )
+    ac.upsert_model_config(
+        {
+            "model_id": "gemma-4-26b-a4b-it",
+            "aliases": ["gemma4", "Gemma-4-26B-A4B-IT"],
+            "max_ctx": 65536,
+            "max_slots": 1,
+            "enabled": True,
+        }
+    )
+    user = ac.create_user(username="alias-user", role="user", max_ctx=131072, max_concurrent=60)
+    user_key = ac.create_key(user["id"], name="alias-key")["raw_key"]
+    user_hdrs = {"Authorization": f"Bearer {user_key}"}
+
+    node = BackendNode(
+        name="dgx",
+        url=backend.url,
+        tier="capacity",
+        max_ctx=65536,
+        max_concurrent=1,
+        models=["gemma-4-26b-a4b-it"],
+    )
+    node.discovered_metadata = {
+        "gemma-4-26b-a4b-it": {
+            "id": "gemma-4-26b-a4b-it",
+            "aliases": ["gemma4", "Gemma-4-26B-A4B-IT"],
+            "context_window": 65536,
+            "max_concurrent": 1,
+        }
+    }
+    router = ClusterRouter([node])
+    gw = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gw.server_address[1]
+    t = threading.Thread(target=gw.serve_forever, daemon=True)
+    t.start()
+    try:
+        for alias in ("gemma4", "GEMMA4", "Gemma-4-26B-A4B-IT"):
+            st, hdrs, raw = _http_req(
+                gw_port,
+                "POST",
+                "/v1/chat/completions",
+                body={
+                    "model": alias,
+                    "messages": [{"role": "user", "content": "ping"}],
+                },
+                headers=user_hdrs,
+            )
+            assert st == 200, f"Alias {alias!r} failed with {st}: {raw!r}"
+            assert hdrs["x-zako-node"] == "dgx"
+            assert backend.received_bodies[-1]["model"] == "gemma-4-26b-a4b-it"
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        backend.stop()
+        ac.close()
+
+
+def test_mid_stream_client_disconnect_propagates_cancellation_standalone_and_gateway() -> None:
+    from zako_serving.http_adapter import ZakoHTTPServer, make_handler
+    from zako_serving.service import ServerContext
+
+    class _SlowTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            if tokenize:
+                return [1, 2, 3]
+            return "user: stream forever\nassistant:"
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return [1, 2, 3]
+
+        def decode(self, ids, skip_special_tokens: bool = False):
+            return "".join(f"tok{i} " for i in ids)
+
+        def convert_tokens_to_ids(self, tok: str):
+            return -1
+
+    class _SlowCancelWorker:
+        def __init__(self) -> None:
+            self.max_concurrent = 1
+            self.kv_mode = "fp16"
+            self.cancelled_ev = threading.Event()
+            self.started_ev = threading.Event()
+            self.tokens_emitted = 0
+
+        def is_alive(self) -> bool:
+            return True
+
+        def stream_tokens(self, prompt_ids, max_tokens, stop_ids, cancel_event=None, sampling=None):
+            self.started_ev.set()
+            self.tokens_emitted = 0
+            try:
+                # Yield one token immediately so SSE headers + first chunk reach the client
+                self.tokens_emitted += 1
+                yield ("tokens", [10])
+                for idx in range(200):
+                    if cancel_event is not None and cancel_event.is_set():
+                        self.cancelled_ev.set()
+                        return
+                    time.sleep(0.025)
+                    if cancel_event is not None and cancel_event.is_set():
+                        self.cancelled_ev.set()
+                        return
+                    self.tokens_emitted += 1
+                    yield ("tokens", [11 + (idx % 5)])
+                yield ("done", {"completion_tokens": self.tokens_emitted, "prefill_tps": 100.0, "decode_tps": 40.0})
+            finally:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.cancelled_ev.set()
+
+    worker = _SlowCancelWorker()
+    ctx = ServerContext(
+        worker=worker,
+        tokenizer=_SlowTokenizer(),
+        model_id="gemma-4-26b-a4b-it",
+        default_max_tokens=256,
+        default_reasoning_effort="none",
+        backend_desc="stub",
+        max_seq=65536,
+        max_queue=4,
+    )
+    standalone = ZakoHTTPServer(("127.0.0.1", 0), make_handler(ctx))
+    standalone_port = standalone.server_address[1]
+    st_thread = threading.Thread(target=standalone.serve_forever, daemon=True)
+    st_thread.start()
+
+    node = BackendNode(
+        name="worker-1",
+        url=f"http://127.0.0.1:{standalone_port}",
+        tier="capacity",
+        max_ctx=65536,
+        max_concurrent=1,
+        models=["gemma-4-26b-a4b-it"],
+    )
+    router = ClusterRouter([node])
+    gw = create_gateway_server("127.0.0.1", 0, router, None)
+    gw_port = gw.server_address[1]
+    gw_thread = threading.Thread(target=gw.serve_forever, daemon=True)
+    gw_thread.start()
+
+    def _connect_read_one_chunk_and_abort(target_port: int) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", target_port, timeout=5.0)
+        payload = json.dumps(
+            {
+                "model": "gemma-4-26b-a4b-it",
+                "messages": [{"role": "user", "content": "stream forever"}],
+                "stream": True,
+                "max_tokens": 200,
+            }
+        ).encode("utf-8")
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=payload,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200
+        # Read at least the first SSE line, then disconnect abruptly
+        line = resp.readline()
+        assert line.startswith(b"data:")
+        resp.close()
+        conn.close()
+
+    try:
+        # 1. Standalone direct SSE disconnect
+        worker.cancelled_ev.clear()
+        worker.started_ev.clear()
+        _connect_read_one_chunk_and_abort(standalone_port)
+        assert worker.cancelled_ev.wait(timeout=2.0), "Standalone worker did not observe cancel_event on disconnect"
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            _, snap = ctx.health_snapshot()
+            if snap["active_requests"] == 0 and snap["requests_cancelled"] >= 1:
+                break
+            time.sleep(0.02)
+        _, snap = ctx.health_snapshot()
+        assert snap["active_requests"] == 0
+        assert snap["requests_cancelled"] >= 1
+        assert worker.tokens_emitted < 50
+
+        # 2. Gateway -> Worker SSE disconnect propagation
+        prev_cancelled = snap["requests_cancelled"]
+        worker.cancelled_ev.clear()
+        worker.started_ev.clear()
+        _connect_read_one_chunk_and_abort(gw_port)
+        assert worker.cancelled_ev.wait(timeout=2.0), "Gateway did not propagate disconnect cancellation to worker"
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            _, snap2 = ctx.health_snapshot()
+            if snap2["active_requests"] == 0 and snap2["requests_cancelled"] > prev_cancelled and node.active_requests == 0:
+                break
+            time.sleep(0.02)
+        _, snap2 = ctx.health_snapshot()
+        assert snap2["active_requests"] == 0
+        assert node.active_requests == 0
+        assert snap2["requests_cancelled"] > prev_cancelled
+        assert worker.tokens_emitted < 50
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        standalone.shutdown()
+        standalone.server_close()

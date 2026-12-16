@@ -51,7 +51,7 @@
   },
   "prior_release_baseline": {
     "found": true,
-    "path": "/home/user/gemini-workspace/zako/docs/release_cert_256k_sm120.json",
+    "path": "<workspace>/docs/release_cert_256k_sm120.json",
     "profile": "rtx5070ti",
     "passed": true,
     "git_sha": "e48e95ef388dd4a7a825ebc5a5db402009d9244a",

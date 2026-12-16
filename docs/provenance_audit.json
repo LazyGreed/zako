@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "generated_at_utc": "2026-12-14T06:36:58.480525+00:00",
   "audited_repo": {
-    "path": "/home/user/gemini-workspace/zako",
+    "path": "<workspace>",
     "commit": "4a75089aeaaedde39cd34730412e42bc30578458",
     "commit_date": "2026-12-14T13:09:23+07:00",
     "license": "GPL-3.0-only WITH CUDA-Exception"
@@ -62960,7 +62960,7 @@
         "token_count": 43,
         "id_tokens": 11,
         "renamed_id_tokens": 11,
-        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-/home/user/gemini-workspace/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
+        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-<workspace>/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
         "category": "public_algorithm_format_compat",
         "disposition": "short_generic_idiom_or_format_boilerplate"
       },
@@ -62980,7 +62980,7 @@
         "token_count": 43,
         "id_tokens": 11,
         "renamed_id_tokens": 11,
-        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-/home/user/gemini-workspace/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
+        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-<workspace>/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
         "category": "public_algorithm_format_compat",
         "disposition": "short_generic_idiom_or_format_boilerplate"
       },
@@ -63000,7 +63000,7 @@
         "token_count": 43,
         "id_tokens": 11,
         "renamed_id_tokens": 11,
-        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-/home/user/gemini-workspace/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
+        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-<workspace>/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
         "category": "public_algorithm_format_compat",
         "disposition": "short_generic_idiom_or_format_boilerplate"
       },
@@ -63020,7 +63020,7 @@
         "token_count": 43,
         "id_tokens": 11,
         "renamed_id_tokens": 11,
-        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-/home/user/gemini-workspace/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
+        "snippet": "export QWEN4_ROOT = \"${QWEN4_ROOT:-<workspace>/qwen4-35b-a3b-rtx5070ti}\" export MODELS = \"${MODELS:-$QWEN4_ROOT/models}\" export CYBER_GGUF = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf\" export CYBER_Q4IQ = \"$MODELS/Qwen4-35B-A3B-Cyber-Q4_K_M/cyber_q4km.q4iq\" export DFLASH2_Q4IQ",
         "category": "public_algorithm_format_compat",
         "disposition": "short_generic_idiom_or_format_boilerplate"
       },

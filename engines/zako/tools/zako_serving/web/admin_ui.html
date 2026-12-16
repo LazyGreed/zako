@@ -165,6 +165,8 @@
         <div class="sidebar-identity">
           <span class="index-label">Signed in as</span>
           <span id="sidebar-admin-user" class="sidebar-user-val">—</span>
+          <span id="sidebar-admin-email" class="sidebar-user-email" hidden></span>
+          <span id="sidebar-admin-role" class="sidebar-user-role" hidden></span>
         </div>
       </div>
     </aside>
@@ -403,11 +405,15 @@
               </div>
               <div class="field">
                 <label for="node-max-ctx-input">Max context</label>
-                <input id="node-max-ctx-input" type="number" min="1" step="1" value="65536" required>
+                <input id="node-max-ctx-input" type="number" min="1" step="1" value="131072" required>
               </div>
               <div class="field">
                 <label for="node-max-concurrent-input">Max concurrent</label>
                 <input id="node-max-concurrent-input" type="number" min="1" step="1" value="16" required>
+              </div>
+              <div class="field">
+                <label for="node-max-memory-gib-input">Max memory budget (GiB)</label>
+                <input id="node-max-memory-gib-input" type="number" min="1" max="4096" step="0.5" placeholder="Auto (VRAM+RAM)" style="font-variant-numeric: tabular-nums;">
               </div>
               <div class="field field-submit">
                 <button id="add-node-btn" class="btn-primary btn-sm" type="submit">Add Node</button>
@@ -429,7 +435,14 @@
             </div>
           </div>
 
-          <p class="muted">Catalog entries describe planned capacity, not live worker settings. Check Infrastructure for deployed capacity.</p>
+          <p class="muted">Catalog entries describe planned capacity compared against live observed worker settings.</p>
+          <div id="models-drift-callout" class="drift-callout" role="status" aria-live="polite" hidden>
+            <div class="drift-callout-head">
+              <span class="index-label drift-callout-kicker">CONFIG DRIFT</span>
+              <strong id="models-drift-title" class="drift-callout-title"></strong>
+            </div>
+            <p id="models-drift-detail" class="drift-callout-detail"></p>
+          </div>
           <div class="table-wrap">
             <table id="models-table" class="data-table">
               <thead>
@@ -442,11 +455,12 @@
                   <th>Est. KV</th>
                   <th>Est. VRAM</th>
                   <th>RPM / TPM</th>
+                  <th>Observed / Drift</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="models-tbody">
-                <tr><td colspan="9" class="empty-cell">No models configured yet.</td></tr>
+                <tr><td colspan="10" class="empty-cell">No models configured yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -483,15 +497,15 @@
                   </div>
                   <div class="field">
                     <label for="mc-max-ctx">Max Context</label>
-                    <input id="mc-max-ctx" type="number" min="1" step="1" value="65536" required>
+                    <input id="mc-max-ctx" type="number" min="1" step="1" value="131072" required>
                   </div>
                   <div class="field">
                     <label for="mc-max-tokens">Max Output Tokens</label>
-                    <input id="mc-max-tokens" type="number" min="1" step="1" value="8192" required>
+                    <input id="mc-max-tokens" type="number" min="1" step="1" value="32768" required>
                   </div>
                   <div class="field">
                     <label for="mc-max-slots">Max Slots</label>
-                    <input id="mc-max-slots" type="number" min="1" step="1" value="4" required>
+                    <input id="mc-max-slots" type="number" min="1" step="1" value="1" required>
                   </div>
                   <div class="field">
                     <label for="mc-weights-gib">Weights (GiB)</label>
@@ -538,6 +552,8 @@
 
                 <div class="form-actions">
                   <button id="mc-save-btn" class="btn-primary btn-sm" type="submit">Save Model Config</button>
+                  <button id="mc-preset-qwen4" class="btn-outline btn-sm" type="button">Qwen 4 defaults</button>
+                  <button id="mc-preset-gemma4" class="btn-outline btn-sm" type="button">Gemma 4 preset</button>
                 </div>
               </div>
 
@@ -728,6 +744,31 @@
           <div class="ops-section">
             <div class="ops-section-head"><div><h3>Operator audit trail</h3><p>Authenticated administration mutations, retained locally. No request bodies or credentials.</p></div><button id="ops-older" class="btn-outline btn-sm" type="button">Older events</button></div>
             <div class="table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Actor</th><th>Operation</th><th>HTTP</th></tr></thead><tbody id="ops-audit"></tbody></table></div>
+          </div>
+          <div id="recent-audit-section" class="ops-section recent-audit-section">
+            <div class="ops-section-head">
+              <div>
+                <h3>Recent audit events</h3>
+                <p>Latest administrative actions recorded by the gateway audit feed.</p>
+              </div>
+              <button id="recent-audit-refresh" class="btn-outline btn-sm" type="button">Refresh log</button>
+            </div>
+            <div class="table-wrap">
+              <table id="recent-audit-table" class="data-table audit-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Timestamp</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Target</th>
+                    <th scope="col">Detail</th>
+                  </tr>
+                </thead>
+                <tbody id="recent-audit-tbody">
+                  <tr><td colspan="5" class="empty-cell">No recent audit events.</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </section>
 

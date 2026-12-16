@@ -127,7 +127,7 @@
     ].join("\n");
     $("pi-quickstart").textContent = JSON.stringify({ providers: { zako: {
       baseUrl: url, apiKey: "OPENAI_API_KEY", api: "openai-completions",
-      models: [{ id: "REPLACE_WITH_MODEL_ID", input: ["text"], contextWindow: 32768, maxTokens: 4096 }],
+      models: [{ id: "REPLACE_WITH_MODEL_ID", input: ["text"], contextWindow: 131072, maxTokens: 32768 }],
     } } }, null, 2);
     for (const [button, source] of [["copy-base-url", "client-base-url"], ["copy-python-quickstart", "python-quickstart"], ["copy-pi-quickstart", "pi-quickstart"]]) {
       $(button).addEventListener("click", async () => {
@@ -275,8 +275,18 @@
     const role = String(u.role || "user").toLowerCase();
     $("role-pill").textContent = u.role || "user";
     $("admin-link").hidden = role !== "admin" && role !== "super_admin";
-    $("portal-welcome").textContent = u.username || "Account";
-    $("portal-sub").textContent = u.email ? `${u.email} · ${u.role}` : `${u.role}`;
+    const welcomeEl = $("portal-welcome");
+    welcomeEl.textContent = u.username || "Account";
+    welcomeEl.title = u.username || "Account";
+    const emailEl = $("portal-email");
+    if (emailEl) {
+      emailEl.textContent = u.email || "";
+      emailEl.title = u.email || "";
+      emailEl.hidden = !u.email;
+    }
+    const roleEl = $("portal-sub");
+    roleEl.textContent = u.role || "user";
+    roleEl.title = u.role || "user";
 
     $("kpi-reqs").textContent = fmt(u.total_requests);
     $("kpi-ptok").textContent = fmt(u.total_prompt_tokens);
@@ -290,8 +300,8 @@
     const qRow = $("quotas-row");
     qRow.innerHTML = "";
     const chips = [
-      ["Max ctx", fmt(q.max_ctx)],
-      ["Max tokens", fmt(q.max_tokens)],
+      ["Max ctx", q.max_ctx ? fmt(q.max_ctx) : "—"],
+      ["Max tokens", q.max_tokens ? fmt(q.max_tokens) : "—"],
       ["RPM", `${fmt(live.rpm_used)} / ${fmt(q.max_rpm)}`],
       ["Concurrency", `${fmt(live.active_requests)} / ${fmt(q.max_concurrent)}`],
       ["Models", Array.isArray(q.allowed_models) ? q.allowed_models.join(", ") : "*"],

@@ -371,7 +371,7 @@ def build_longctx_supp_prompts() -> List[Tuple[str, bool, str]]:
 
     # A. 16 Long-context needle / config / incident-log extraction prompts (1.8K-4.5K tokens)
     needle_specs = [
-        ("vault_audit", "VAULT-K92-PHNOM-4418", "payment-ledger", 26),
+        ("vault_audit", "VAULT-K92-TOKYO-4418", "payment-ledger", 26),
         ("k8s_deploy", "ROLLOUT-7731-BGP-WEST", "ingress-ctrl", 30),
         ("tls_rotate", "CERT-FP-9A4C-E102-88F1", "edge-proxy", 36),
         ("db_failover", "PRIMARY-REPLICA-LSN-884920", "pg-shard-04", 28),

@@ -108,11 +108,12 @@ class EngineWorker:
         startup_timeout_s: float = 180.0,
         request_timeout_s: float = 600.0,
         max_queue_size: int = 4096,
-        max_inflight: int = 64,
+        max_inflight: Optional[int] = None,
         auto_start: bool = True,
         extra_env: Optional[Dict[str, str]] = None,
         gpu_profile: Optional[str] = None,
         max_cpu_threads: Optional[int] = None,
+        max_memory_gib: float = 0.0,
     ):
         self.cmd = cmd
         self.default_mode = default_mode
@@ -120,10 +121,30 @@ class EngineWorker:
         self.startup_timeout_s = startup_timeout_s
         self.request_timeout_s = request_timeout_s
         self.max_queue_size = max_queue_size
-        self.max_inflight = max_inflight
+        cmd_slots = _extract_max_slots_from_cmd(cmd)
+        if self.batch_mode:
+            if max_inflight is not None:
+                resolved_inflight = max(1, int(max_inflight))
+                self.execution_slots = (
+                    min(cmd_slots, resolved_inflight)
+                    if cmd_slots is not None
+                    else resolved_inflight
+                )
+                self.max_inflight = resolved_inflight
+            elif cmd_slots is not None:
+                self.execution_slots = cmd_slots
+                self.max_inflight = cmd_slots
+            else:
+                self.execution_slots = 1
+                self.max_inflight = 1
+        else:
+            self.execution_slots = 1
+            self.max_inflight = 1 if max_inflight is None else max(1, int(max_inflight))
+        self.kv_mode: Optional[str] = _extract_kv_mode_from_cmd(cmd)
         self.extra_env = dict(extra_env) if extra_env else None
         self.gpu_profile = gpu_profile
         self.max_cpu_threads = max_cpu_threads
+        self.max_memory_gib: float = max(0.0, float(max_memory_gib or 0.0))
         self.proc: Optional[subprocess.Popen[str]] = None
         self.lock = threading.Lock()
         self._q_lock = threading.Lock()
@@ -571,15 +592,57 @@ class EngineWorker:
                         except Exception:
                             self.stop()
 
-def _extract_max_seq_from_cmd(cmd: List[str]) -> Optional[int]:
-    for i, tok in enumerate(cmd):
-        if tok == "--max-seq" and i + 1 < len(cmd):
+def _extract_max_seq_from_cmd(cmd: Sequence[str]) -> Optional[int]:
+    items = list(cmd or ())
+    for i, tok in enumerate(items):
+        if tok == "--max-seq" and i + 1 < len(items):
             try:
-                val = int(cmd[i + 1])
+                val = int(items[i + 1])
                 if val > 0:
                     return val
             except ValueError:
                 pass
+        elif isinstance(tok, str) and tok.startswith("--max-seq="):
+            try:
+                val = int(tok.split("=", 1)[1])
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return None
+
+
+def _extract_max_slots_from_cmd(cmd: Sequence[str]) -> Optional[int]:
+    items = list(cmd or ())
+    for i, tok in enumerate(items):
+        if tok == "--max-slots" and i + 1 < len(items):
+            try:
+                val = int(items[i + 1])
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        elif isinstance(tok, str) and tok.startswith("--max-slots="):
+            try:
+                val = int(tok.split("=", 1)[1])
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return None
+
+
+def _extract_kv_mode_from_cmd(cmd: Sequence[str]) -> Optional[str]:
+    items = list(cmd or ())
+    for i, tok in enumerate(items):
+        if tok in ("--kv", "--kv-mode") and i + 1 < len(items):
+            val = str(items[i + 1]).strip().lower()
+            if val:
+                return val
+        elif isinstance(tok, str) and (tok.startswith("--kv=") or tok.startswith("--kv-mode=")):
+            val = tok.split("=", 1)[1].strip().lower()
+            if val:
+                return val
     return None
 
 

@@ -24,6 +24,18 @@ FAMILY_QWEN4 = "qwen4-35b-a3b"
 FAMILY_SWIFT = "swift-qwen4-35b-a3b"
 FAMILY_GEMMA4 = "gemma4-26b-a4b"
 
+QWEN4_CANONICAL_ID = "qwen4-35b-a3b"
+QWEN4_DEFAULT_MAX_CTX = 131072
+QWEN4_DEFAULT_MAX_TOKENS = 32768
+QWEN4_DEFAULT_MAX_SLOTS = 1
+
+GEMMA4_CANONICAL_ID = "gemma-4-26b-a4b-it"
+GEMMA4_DEFAULT_MAX_CTX = 65536
+GEMMA4_DEFAULT_MAX_TOKENS = 8192
+GEMMA4_DEFAULT_MAX_SLOTS = 1
+GEMMA4_DEFAULT_KV_MODE = "fp8"
+GEMMA4_DEFAULT_QUANT = "G4FP4"
+
 REASONING_EFFORT_STOCK = "high"
 REASONING_EFFORT_SWIFT = "xhigh"
 REASONING_EFFORT_GEMMA4 = "off"
@@ -677,7 +689,7 @@ def discover_models(
         if entry.is_file():
             ext = entry.suffix.lower()
             if ext == ".g4fp4" and "assistant" not in low:
-                base_id = "gemma4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma4-26b-a4b-it"
+                base_id = "gemma-4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma-4-26b-a4b-it"
                 mid = _make_unique_model_id(base_id, used_ids, entry.stem)
                 specs.append(
                     ModelSpec(
@@ -737,7 +749,7 @@ def discover_models(
         if _is_gemma4_name(name):
             g4fp4_files = _find_non_dflash_files(entry, ".g4fp4")
             st_files = _find_non_dflash_files(entry, ".safetensors")
-            base_id = "gemma4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma4-26b-a4b-it"
+            base_id = "gemma-4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma-4-26b-a4b-it"
             if g4fp4_files:
                 mid = _make_unique_model_id(base_id, used_ids, name)
                 specs.append(

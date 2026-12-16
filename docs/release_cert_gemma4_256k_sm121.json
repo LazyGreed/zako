@@ -1,6 +1,6 @@
 {
-  "engine": "/home/user/gemini-workspace/zako/engines/zako/zako-gemma4",
-  "model": "/home/user/gemini-workspace/zako/models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b.g4fp4",
+  "engine": "<workspace>/engines/zako/zako-gemma4",
+  "model": "<workspace>/models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b.g4fp4",
   "kv": "fp8",
   "mode": "auto",
   "max_seq": 262144,

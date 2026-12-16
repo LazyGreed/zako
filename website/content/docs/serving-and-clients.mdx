@@ -111,7 +111,7 @@ journalctl --user -u zako-serve.service -f
 
 ## DGX Spark (`gb10-30gb` / `sm_121a`) Quickstart
 
-On DGX Spark (`gpu-node-1`, NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `--track auto` or `--track gb10` launches `zako-core` with `ZAKO_PROFILE=gb10` (`<= 30 GiB` / `30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `256K` context `262,144`, `32K` max output `32,768`, `int8` KV `2.66 GiB`, `10,240/10,240` 100% VRAM experts, zero discrete PCIe staging). Serving `Swift-Qwen4-35B-A3B-Q5_K_M` (`swift_q5km.q4iq` + `io_uring` `O_DIRECT` `Q5_1` PLE + `dflash2_q4.q4iq` `403 MiB`) auto-defaults to `reasoning_effort=xhigh` with full `off`/`low`/`high`/`xhigh` per-request override support:
+On a GB10 host (NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `--track auto` or `--track gb10` launches `zako-core` with `ZAKO_PROFILE=gb10` (`<= 30 GiB` / `30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `128K` default / `256K` max context, `32K` max output `32,768`, `int8` KV `2.66 GiB`, `10,240/10,240` 100% VRAM experts, zero discrete PCIe staging). Serving `Swift-Qwen4-35B-A3B-Q5_K_M` (`swift_q5km.q4iq` + `io_uring` `O_DIRECT` `Q5_1` PLE + `dflash2_q4.q4iq` `403 MiB`) auto-defaults to `reasoning_effort=xhigh` with full `off`/`low`/`high`/`xhigh` per-request override support:
 
 ```bash
 ZAKO_PROFILE=gb10 OMP_NUM_THREADS=8 uv run python engines/zako/tools/serve_zako.py \
@@ -166,8 +166,8 @@ uv run python engines/zako/tools/serve_zako.py \
 | `--track` | `auto` | `auto`, `core`, `lamq14`, `gb10` (`zako-core` + `ZAKO_PROFILE=gb10`), `nvfp4`, `iq3_xxs` |
 | `--model` | `None` | Registered model ID/alias or direct weight path |
 | `--models-dir` | `<repo_root>/models` | Root directory for weights and tokenizer |
-| `--max-seq` | Track default (`262144`) | Context window limit |
-| `--max-tokens` | `32768` | Default `max_tokens` when omitted (auto-clamped with 16-tok safety margin) |
+| `--max-seq` | Track default (`131072` Qwen 4, `65536` Gemma 4, `32768` 16 GB `lamq14`) | Context window limit |
+| `--max-tokens` | `32768` (`8192` Gemma 4 default) | Default `max_tokens` when omitted (auto-clamped with 16-tok safety margin) |
 | `--kv` | `int8` | KV cache precision (`bf16`, `fp8`, `int8` [`2.66 GiB` at `256K` on `gb10-30gb`], `int4`) |
 | `--mode` | `hybrid` | Speculative mode (`hybrid`, `hybrid-copy`, `dflash2`, `lookup`, `nospec`) |
 | `--dflash` | Auto-matched | Path to packed DFlash2 `.q4iq` drafter (pass explicitly for CLI `--mode hybrid` / `--mode dflash`) |
@@ -180,7 +180,7 @@ uv run python engines/zako/tools/serve_zako.py \
 
 ## Client Setup: `pi` (`~/.pi/agent/models.json`)
 
-By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. Use `contextWindow: 262144`, `maxTokens: 32768`, and `thinkingLevelMap` to unlock `low`/`high`/`xhigh` (alongside built-in `off`) per request on both `sm_120a` (`lamq14`) and DGX Spark (`Swift-Qwen4-35B-A3B-Q5_K_M`):
+By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. Use `contextWindow: 131072` / `maxTokens: 32768` for Qwen 4 (`32768` ctx on 16 GB `lamq14`, `65536` ctx / `8192` maxTokens for Gemma 4) and `thinkingLevelMap` to unlock `low`/`high`/`xhigh` (alongside built-in `off`) per request on both `sm_120a` (`lamq14`) and GB10 (`Swift-Qwen4-35B-A3B`):
 
 ```json
 {
@@ -194,7 +194,7 @@ By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLeve
           "id": "swift-qwen4-35b-a3b-q4kxl",
           "reasoning": true,
           "input": ["text"],
-          "contextWindow": 262144,
+          "contextWindow": 131072,
           "maxTokens": 32768,
           "thinkingLevelMap": {
             "off": "off",
@@ -207,7 +207,7 @@ By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLeve
           "id": "qwen4-35b-a3b-lamq-14",
           "reasoning": true,
           "input": ["text"],
-          "contextWindow": 262144,
+          "contextWindow": 32768,
           "maxTokens": 32768,
           "thinkingLevelMap": {
             "off": "off",
@@ -245,6 +245,101 @@ A single `serve_zako.py` instance routes `/v1/chat/completions` and `/v1/models`
 # Pin Gemma-4-26B-A4B-IT-NVFP4 warm for Khmer/English RAG + lazy-load Swift-Q4_K_XL (300s idle unload)
 TRACK=dgx-dual ./scripts/launch.sh
 ```
+
+### Worker Pool Configuration (`worker-pool.json` & `worker.env`)
+
+For managed `systemd --user` workers serving multiple models on one host, define the pool in `~/.config/zako/worker-pool.json` and pass `--pool-config` in `~/.config/zako/worker.env` via `ZAKO_WORKER_EXTRA_ARGS`:
+
+```json
+[
+  {
+    "model_id": "swift-qwen4-35b-a3b-q4_k_xl",
+    "aliases": ["Swift-Qwen4-35B-A3B-Q4_K_XL", "qwen4"],
+    "engine": "/path/to/zako/engines/zako/zako-core",
+    "model": "/path/to/zako/models/Swift-Qwen4-35B-A3B-Q4_K_XL/swift_q4kxl.q4iq",
+    "ple_gguf": "/path/to/zako/models/Swift-Qwen4-35B-A3B-Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf",
+    "dflash": "/path/to/zako/models/DFlash2/dflash2_q4.q4iq",
+    "tokenizer": "/path/to/zako/models/Swift-Qwen4-35B-A3B-Q4_K_XL",
+    "track": "core",
+    "kv": "int8",
+    "max_seq": 131072,
+    "max_tokens": 32768,
+    "max_slots": 2,
+    "max_queue": 16,
+    "mode": "hybrid",
+    "sampling_preset": "qwen4",
+    "reasoning_effort": "xhigh",
+    "pin": true,
+    "lazy_load": false,
+    "idle_timeout_sec": 0
+  },
+  {
+    "model_id": "gemma-4-26b-a4b-it",
+    "aliases": ["Gemma-4-26B-A4B-IT", "gemma4"],
+    "engine": "/path/to/zako/engines/zako/zako-gemma4",
+    "model": "/path/to/zako/models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_nvfp4.g4fp4",
+    "assistant": "/path/to/zako/models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as",
+    "tokenizer": "/path/to/zako/models/Gemma-4-26B-A4B-IT-NVFP4",
+    "track": "gemma4",
+    "kv": "fp8",
+    "max_seq": 65536,
+    "max_tokens": 8192,
+    "max_slots": 1,
+    "max_queue": 16,
+    "mode": "hybrid",
+    "sampling_preset": "gemma4",
+    "reasoning_effort": "off",
+    "pin": false,
+    "lazy_load": true,
+    "idle_timeout_sec": 300
+  }
+]
+```
+
+- **Default budgets & concurrency scaling:** Qwen 4 defaults to `131072` context / `32768` `max_tokens` (`32768` context on 16 GB `lamq14`), while Gemma 4 defaults to `65536` context / `8192` `max_tokens`. On DGX unified-memory hosts, concurrency scales against the configured memory budget (`max_memory_gib`); on 16 GB FTC (`RTX 5070 Ti`) workers, concurrency defaults to **`1` slot** (`max_slots: 1`).
+
+Point `~/.config/zako/worker.env` at the pool file (always snapshot the previous `worker.env` first so rollback is one command):
+
+```bash
+cp -p ~/.config/zako/worker.env ~/.config/zako/worker.env.pre-pool-$(date +%Y%m%d-%H%M%S)
+chmod 0600 ~/.config/zako/worker-pool.json ~/.config/zako/worker.env
+# Inside ~/.config/zako/worker.env:
+# ZAKO_WORKER_EXTRA_ARGS=--pool-config $HOME/.config/zako/worker-pool.json --default-model swift-qwen4-35b-a3b-q4_k_xl
+```
+
+### Multi-Model Lazy Loading, Cold Starts & `/health` Verification
+
+When a pool entry sets `pin: false`, `lazy_load: true`, and `idle_timeout_sec: 300` (for example Gemma 4 on a shared host), the worker starts without spawning that engine subprocess (`0 MiB` allocated). The first inference request acquires a single-flight lock and spawns the engine; concurrent requests wait on the same load instead of spawning duplicate processes. After 300 idle seconds with `active_requests == 0`, the watchdog unloads the engine and calls `posix_fadvise(POSIX_FADV_DONTNEED)` to evict weight pages from OS cache.
+
+- **Cold-start latency:** First-request TTFT includes engine spawn, weight mapping, and KV allocation (typically tens of seconds depending on model size and storage bandwidth). Subsequent warm requests run at normal prefill/decode speeds.
+- **Non-waking verification:** `GET /health` and `GET /v1/models` never wake an unloaded model or reset `idle_seconds`. In multi-model mode, `GET /health` returns `"mode": "multi-model"` and a per-model `models` map:
+
+```bash
+curl -s http://127.0.0.1:8989/health | python3 -m json.tool
+# Inspect per-model fields:
+#   models["gemma-4-26b-a4b-it"].engine_state       -> "unloaded" | "loading" | "loaded"
+#   models["gemma-4-26b-a4b-it"].idle_timeout_sec   -> 300.0
+#   models["gemma-4-26b-a4b-it"].idle_seconds       -> elapsed idle time
+#   models["gemma-4-26b-a4b-it"].load_count / unload_count / page_cache_evictions
+```
+
+HTTP `200` with `engine_state: "unloaded"` is normal and healthy whenever `lazy_load` is enabled or `idle_timeout_sec > 0`.
+
+### OpenAI SDK & Agent Harness Troubleshooting
+
+Clients using the OpenAI Python SDK, `pi`, or other agent harnesses should connect to the gateway's `/v1` base URL using a personal bearer API key created in `/account`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://GATEWAY:8990/v1", api_key="zako-...")
+models = client.models.list()  # non-waking; returns account-filtered models + effective limits
+```
+
+- **Stateless inference:** Neither the gateway nor workers persist chat transcripts. Always send the complete `messages[]` history and preserve `tool_call_id` plus `tool` role outputs across turns. After a worker restart or pre-stream failover, the surviving worker reconstructs KV state from `messages[]` transparently. Never blindly retry a partially delivered SSE stream.
+- **Effective quotas via `/v1/models`:** Inspect `GET /v1/models` with your bearer key to see exact served model IDs, `context_window`, `max_output_tokens`, `max_concurrent`, `available_slots`, and your account's effective `limits` object. Do not rely on static catalog estimates.
+- **Context-aware routing:** The gateway routes requests whose estimated `required_ctx` (prompt tokens + `max_tokens`) fits within `--fast-ctx-threshold` (default `32768`) to `fast`-tier workers (e.g. FTC RTX 5070 Ti, `1` slot default), spilling automatically to `capacity`/`auto`-tier workers (e.g. DGX GB10 `128K` Qwen 4 / `64K` Gemma 4 default, `max_memory_gib`-scaled concurrency) on context overflow or fast-tier saturation. If a request fails with `503` even though workers are healthy, lower `max_tokens` so `prompt_tokens + max_tokens` fits within the model's `context_window`.
+- **Common client errors:** `401` means missing/invalid API key; `403` means account disabled, `password_change_required`, or model excluded from `allowed_models`; `429` means RPM, account concurrency, or worker queue saturation (honor `Retry-After` and reduce parallel agent calls); `503` means no eligible un-held worker satisfies the model and context window.
 
 ## Cluster operations and storage
 
@@ -342,8 +437,8 @@ TRACK=dgx-dual ./scripts/launch.sh
 
 | Node | Tailscale IPv4 | Role & Tier | Context / Hardware Profile |
 | --- | --- | --- | --- |
-| **DGX** | `100.64.0.1` | Main `zako-gateway` (RBAC + SQLite WAL) + `capacity` worker | `256K` max context (`sm_121a` GB10 unified RAM) |
-| **FTC** | `100.64.0.2` | Extended `fast` worker | `32K` max context (`sm_120a` RTX 5070 Ti) |
+| **DGX** | `100.64.0.10` | Main `zako-gateway` (RBAC + SQLite WAL) + `capacity` worker | `131072` Qwen 4 / `65536` Gemma 4 default ctx, `max_memory_gib`-scaled concurrency (`sm_121a` GB10 unified RAM) |
+| **FTC** | `100.64.0.11` | Extended `fast` worker | `32768` max context, `1` slot default (`sm_120a` RTX 5070 Ti) |
 
 ## 7. Production `systemd` User Unit Templates
 
@@ -359,9 +454,30 @@ Install and activate a unit on a target host:
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.config/zako
+chmod 0700 ~/.config/zako
 cp deploy/zako-gateway.service ~/.config/systemd/user/   # or zako-worker.service / zako-serve.service
 systemctl --user daemon-reload
 systemctl --user enable --now zako-gateway.service
+```
+
+### Systemd Service Recovery, `UMask=0077` & Disabling Standalone on Gateway Hosts
+
+- **Disable standalone on gateway/worker hosts:** `zako-serve.service` and `zako-worker.service` both bind port `8989` by default. On any host running `zako-worker.service` (including a combined gateway + worker host like DGX), explicitly stop and disable `zako-serve.service` first to prevent port `8989` conflicts or unmanaged standalone traffic:
+
+```bash
+systemctl --user disable --now zako-serve.service
+systemctl --user enable --now zako-gateway.service zako-worker.service
+```
+
+- **Permissions & `UMask=0077`:** All three unit templates set `UMask=0077` so newly created SQLite files (`access.db`, `-wal`, `-shm`) and runtime state stay `0600` owner-only. Keep `~/.config/zako` at `0700` and all `*.env` / `worker-pool.json` / `access.db*` files at `0600`.
+- **Inspecting failures & crash-loop recovery:** All units enforce `StartLimitIntervalSec=120` and `StartLimitBurst=5`. If a bad env var or missing weight path trips the start limit, inspect logs, fix the config, reset the failure counter, and restart:
+
+```bash
+systemctl --user status zako-gateway.service zako-worker.service
+journalctl --user -u zako-gateway.service -n 100 --no-pager
+journalctl --user -u zako-worker.service -n 100 --no-pager
+systemctl --user reset-failed zako-worker.service
+systemctl --user restart zako-worker.service
 ```
 
 The write figures above are recorded workload observations, not a guarantee of physical NAND writes. System logs, filesystem metadata, swap and other services can still write. A sudden crash can lose unflushed usage; graceful shutdown is distinct from power loss. The gateway database is a single persistence dependency, not replicated consensus storage.

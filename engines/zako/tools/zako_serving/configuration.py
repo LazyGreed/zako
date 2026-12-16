@@ -11,6 +11,11 @@ from typing import Mapping, Any, Dict, List, Optional, Tuple
 import model_registry as _model_registry
 
 DEFAULT_MAX_TOKENS = 32768
+DEFAULT_QWEN4_MAX_CTX = 131072
+DEFAULT_QWEN4_MAX_TOKENS = 32768
+DEFAULT_GEMMA4_MAX_CTX = 65536
+DEFAULT_GEMMA4_MAX_TOKENS = 8192
+DEFAULT_MAX_SLOTS = 1
 
 def detect_nvidia_gpu() -> Tuple[str, int, int]:
     """Return (gpu_name, vram_mb, sm_major) via nvidia-smi, or ('', 0, 0) if unavailable."""
@@ -114,7 +119,7 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
         if path.is_dir():
             g4fp4_files = _model_registry._find_non_dflash_files(path, ".g4fp4")
             st_files = _model_registry._find_non_dflash_files(path, ".safetensors")
-            base_id = "gemma4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma4-26b-a4b-it"
+            base_id = "gemma-4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma-4-26b-a4b-it"
             if g4fp4_files:
                 return _model_registry.ModelSpec(
                     model_id=base_id,
@@ -143,7 +148,7 @@ def _synthesize_spec_from_path(path: Path, models_dir: Path) -> Optional[_model_
         ext = path.suffix.lower()
         if ext in {".g4fp4", ".safetensors"}:
             parent_low = path.parent.name.lower()
-            base_id = "gemma4-26b-a4b-it-nvfp4" if ("nvfp4" in low or "nvfp4" in parent_low) else "gemma4-26b-a4b-it"
+            base_id = "gemma-4-26b-a4b-it-nvfp4" if ("nvfp4" in low or "nvfp4" in parent_low) else "gemma-4-26b-a4b-it"
             fmt = "g4fp4" if ext == ".g4fp4" else ("gemma4_nvfp4" if ("nvfp4" in low or "nvfp4" in parent_low) else "gemma4_safetensors")
             return _model_registry.ModelSpec(
                 model_id=base_id,
@@ -617,7 +622,7 @@ def build_default_engine_cmd(
             raise FileNotFoundError(
                 f"Gemma 4 engine binary not found: {binary}. Build `zako-gemma4` first."
             )
-        seq = max_seq or 262144
+        seq = max_seq or DEFAULT_GEMMA4_MAX_CTX
         kv = _normalize_gemma4_kv(kv_mode)
         model_target = (
             resolved_spec.model_file
@@ -653,7 +658,7 @@ def build_default_engine_cmd(
             )
         if lamq_dir is None:
             raise FileNotFoundError("LAMQ14 model directory not found (pass --model or --model-dir).")
-        seq = max_seq or 262144
+        seq = max_seq or DEFAULT_QWEN4_MAX_CTX
         eff_spec = "dflash2" if spec_mode == "dflash" else spec_mode
         if eff_spec == "hybrid-copy":
             eff_spec = "hybrid"
@@ -694,7 +699,7 @@ def build_default_engine_cmd(
         binary = nvfp4_bin
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
-        seq = max_seq or 262144
+        seq = max_seq or DEFAULT_QWEN4_MAX_CTX
         kv = kv_mode if (kv_mode and kv_mode != "auto") else "fp8"
         model_file = (
             resolved_spec.model_file
@@ -725,7 +730,7 @@ def build_default_engine_cmd(
         binary = iq_bin
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run `make -C engines/zako core`.")
-        seq = max_seq or 262144
+        seq = max_seq or DEFAULT_QWEN4_MAX_CTX
         if kv_mode and kv_mode != "auto":
             kv = kv_mode
         elif is_gb10_profile:
@@ -790,7 +795,7 @@ def build_default_engine_cmd(
     binary = iq_bin
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
-    seq = max_seq or 262144
+    seq = max_seq or DEFAULT_QWEN4_MAX_CTX
     if kv_mode:
         kv = kv_mode
     elif vram_mb >= 22000:

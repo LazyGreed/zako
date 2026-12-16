@@ -132,7 +132,7 @@ def test_gemma4_default_context_256k_and_max_tokens_32k(tmp_path: Path, monkeypa
         expert_profile=None,
     )
     assert "--max-seq" in cmd
-    assert cmd[cmd.index("--max-seq") + 1] == "262144"
+    assert cmd[cmd.index("--max-seq") + 1] == "65536"
     assert scfg.DEFAULT_MAX_TOKENS == 32768
 
 

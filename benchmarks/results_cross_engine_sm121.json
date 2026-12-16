@@ -4,7 +4,7 @@
   "trials": 2,
   "provenance": {
     "timestamp_utc": "2026-12-14T06:46:25Z",
-    "hostname": "gpu-node-1",
+    "hostname": "gb10-host",
     "python_version": "3.14.6",
     "git": {
       "commit": "1904e28b72ce99269b624843b837c0435c4e08d8",

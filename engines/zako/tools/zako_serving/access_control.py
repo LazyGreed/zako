@@ -148,8 +148,8 @@ class GlobalSettings:
 
     auth_enabled: bool = False
     max_users: int = 64
-    default_max_ctx: int = 262144
-    default_max_tokens: int = 8192
+    default_max_ctx: int = 131072
+    default_max_tokens: int = 32768
     default_max_rpm: int = 60
     default_max_concurrent: int = 4
     global_max_concurrent: int = 16
@@ -593,9 +593,25 @@ class AccessController:
                 hold INTEGER NOT NULL DEFAULT 0,
                 weight INTEGER,
                 concurrency_cap INTEGER,
+                max_memory_gib REAL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                event_type TEXT NOT NULL,
+                actor_id TEXT NOT NULL DEFAULT '',
+                actor_name TEXT NOT NULL DEFAULT '',
+                target_type TEXT NOT NULL DEFAULT '',
+                target_id TEXT NOT NULL DEFAULT '',
+                details TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS audit_events_type_idx ON audit_events(event_type);
         """)
+
+        np_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(node_policies)").fetchall()}
+        if "max_memory_gib" not in np_cols:
+            self._conn.execute("ALTER TABLE node_policies ADD COLUMN max_memory_gib REAL")
 
         # Safe additive schema migrations for existing SQLite WAL databases.
         user_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
@@ -1112,6 +1128,12 @@ class AccessController:
         with self._lock:
             self._conn.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?",
                                (payload["sid"], payload.get("uid")))
+            self._record_audit_locked(
+                "auth.logout",
+                actor_id=str(payload.get("uid") or ""),
+                target_type="session",
+                target_id=str(payload["sid"]),
+            )
             self._conn.commit()
 
     def list_sessions(self, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -1162,29 +1184,146 @@ class AccessController:
                 rows = self._conn.execute(sql + " WHERE id < ? ORDER BY id DESC LIMIT ?", (before, limit))
             return [dict(r) for r in rows]
 
+    def _record_audit_locked(
+        self,
+        event_type: str,
+        *,
+        actor_id: str = "",
+        actor_name: str = "",
+        target_type: str = "",
+        target_id: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self._conn.execute(
+            """INSERT INTO audit_events(timestamp, event_type, actor_id, actor_name, target_type, target_id, details)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                time.time(),
+                str(event_type),
+                str(actor_id or ""),
+                str(actor_name or ""),
+                str(target_type or ""),
+                str(target_id or ""),
+                json.dumps(details or {}, ensure_ascii=False),
+            ),
+        )
+
+    def record_audit_event(
+        self,
+        event_type: str,
+        *,
+        actor_id: str = "",
+        actor_name: str = "",
+        target_type: str = "",
+        target_id: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            self._record_audit_locked(
+                event_type,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                target_type=target_type,
+                target_id=target_id,
+                details=details,
+            )
+            self._conn.commit()
+
+    def list_audit_events(
+        self,
+        limit: int = 100,
+        before: int | None = None,
+        event_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(500, int(limit)))
+        with self._lock:
+            clauses: list[str] = []
+            args: list[Any] = []
+            if before is not None:
+                clauses.append("id < ?")
+                args.append(int(before))
+            if event_type:
+                clauses.append("event_type = ?")
+                args.append(str(event_type).strip())
+            sql = (
+                "SELECT id, timestamp, event_type, actor_id, actor_name, target_type, target_id, details "
+                "FROM audit_events"
+            )
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY id DESC LIMIT ?"
+            args.append(limit)
+            out: list[dict[str, Any]] = []
+            for row in self._conn.execute(sql, args):
+                item = dict(row)
+                try:
+                    item["details"] = json.loads(item["details"]) if item["details"] else {}
+                except (TypeError, json.JSONDecodeError):
+                    item["details"] = {}
+                out.append(item)
+            return out
+
     def list_node_policies(self) -> dict[str, dict[str, Any]]:
         with self._lock:
-            return {r["node_name"]: {"hold": bool(r["hold"]), "weight": r["weight"],
-                                     "concurrency_cap": r["concurrency_cap"], "updated_at": r["updated_at"]}
-                    for r in self._conn.execute("SELECT * FROM node_policies")}
+            return {
+                r["node_name"]: {
+                    "hold": bool(r["hold"]),
+                    "weight": r["weight"],
+                    "concurrency_cap": r["concurrency_cap"],
+                    "max_memory_gib": r["max_memory_gib"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in self._conn.execute("SELECT * FROM node_policies")
+            }
 
     def set_node_policy(self, name: str, patch: dict[str, Any]) -> dict[str, Any]:
-        if not patch or set(patch) - {"hold", "weight", "concurrency_cap"}:
-            raise AccessControlError("Expected hold, weight or concurrency_cap", http_status=400,
-                                     error_code="invalid_node_policy")
+        if not patch or set(patch) - {"hold", "weight", "concurrency_cap", "max_memory_gib"}:
+            raise AccessControlError(
+                "Expected hold, weight, concurrency_cap or max_memory_gib",
+                http_status=400,
+                error_code="invalid_node_policy",
+            )
         if "hold" in patch and not isinstance(patch["hold"], bool):
             raise AccessControlError("hold must be boolean", http_status=400, error_code="invalid_node_policy")
         for key, maximum in (("weight", 100), ("concurrency_cap", 4096)):
             if key in patch and patch[key] is not None and (type(patch[key]) is not int or not 1 <= patch[key] <= maximum):
                 raise AccessControlError(f"{key} must be null or an integer 1..{maximum}",
                                          http_status=400, error_code="invalid_node_policy")
+        if "max_memory_gib" in patch and patch["max_memory_gib"] is not None:
+            raw_mem = patch["max_memory_gib"]
+            if isinstance(raw_mem, bool) or not isinstance(raw_mem, (int, float)) or float(raw_mem) < 0.0 or float(raw_mem) > 65536.0:
+                raise AccessControlError(
+                    "max_memory_gib must be null or a number 0..65536",
+                    http_status=400,
+                    error_code="invalid_node_policy",
+                )
+            patch = {**patch, "max_memory_gib": float(raw_mem)}
         with self._lock:
-            old = self.list_node_policies().get(name, {"hold": False, "weight": None, "concurrency_cap": None})
+            old = self.list_node_policies().get(
+                name,
+                {"hold": False, "weight": None, "concurrency_cap": None, "max_memory_gib": None},
+            )
             result = {**old, **patch, "updated_at": time.time()}
-            self._conn.execute("""INSERT INTO node_policies(node_name,hold,weight,concurrency_cap,updated_at)
-                VALUES (?,?,?,?,?) ON CONFLICT(node_name) DO UPDATE SET hold=excluded.hold,
-                weight=excluded.weight, concurrency_cap=excluded.concurrency_cap, updated_at=excluded.updated_at""",
-                (name, int(result["hold"]), result["weight"], result["concurrency_cap"], result["updated_at"]))
+            self._conn.execute(
+                """INSERT INTO node_policies(node_name,hold,weight,concurrency_cap,max_memory_gib,updated_at)
+                VALUES (?,?,?,?,?,?) ON CONFLICT(node_name) DO UPDATE SET hold=excluded.hold,
+                weight=excluded.weight, concurrency_cap=excluded.concurrency_cap,
+                max_memory_gib=excluded.max_memory_gib, updated_at=excluded.updated_at""",
+                (
+                    name,
+                    int(result["hold"]),
+                    result["weight"],
+                    result["concurrency_cap"],
+                    result["max_memory_gib"],
+                    result["updated_at"],
+                ),
+            )
+            self._record_audit_locked(
+                "policy.updated",
+                target_type="node",
+                target_id=name,
+                details=patch,
+            )
             self._conn.commit()
             return result
 
@@ -1298,6 +1437,14 @@ class AccessController:
 
             self._login_attempts.pop(rate_key, None)
             session_token = self._issue_session_locked(row["id"], row["role"])
+            self._record_audit_locked(
+                "auth.login",
+                actor_id=row["id"],
+                actor_name=row["username"],
+                target_type="user",
+                target_id=row["id"],
+                details={"client_ip": str(client_ip or "")},
+            )
             self._conn.commit()
             user_dict = self._fetch_user_dict(row["id"])
             assert user_dict is not None
@@ -1533,6 +1680,25 @@ class AccessController:
             assert user_dict is not None
             return user_dict
 
+    def _lookup_model_limits_locked(self, model: str) -> tuple[int | None, int | None]:
+        raw = str(model or "").strip()
+        if not raw:
+            return None, None
+        candidates = [raw]
+        low = raw.lower()
+        if "gemma" in low and "26b" in low:
+            candidates.append("gemma-4-26b-a4b-it")
+        elif "qwen4" in low and "35b" in low:
+            candidates.append("qwen4-35b-a3b")
+        for cand in candidates:
+            row = self._conn.execute(
+                "SELECT max_ctx, max_tokens FROM model_configs WHERE LOWER(model_id) = LOWER(?) LIMIT 1",
+                (cand,),
+            ).fetchone()
+            if row is not None:
+                return int(row["max_ctx"]), int(row["max_tokens"])
+        return None, None
+
     def check_and_acquire(
         self,
         ctx: AuthContext,
@@ -1551,10 +1717,14 @@ class AccessController:
                         f"Model '{model}' is not permitted for user '{ctx.username}'"
                     )
 
+            model_max_ctx, model_max_tokens = self._lookup_model_limits_locked(model)
+            eff_max_ctx = min(ctx.eff_max_ctx, model_max_ctx) if model_max_ctx else ctx.eff_max_ctx
+            eff_max_tokens = min(ctx.eff_max_tokens, model_max_tokens) if model_max_tokens else ctx.eff_max_tokens
+
             # 2. Context length check
-            if prompt_est > ctx.eff_max_ctx:
+            if prompt_est > eff_max_ctx:
                 raise LimitExceededError(
-                    f"Prompt tokens ({prompt_est}) exceed maximum context ({ctx.eff_max_ctx})",
+                    f"Prompt tokens ({prompt_est}) exceed maximum context ({eff_max_ctx})",
                     error_code="context_length_exceeded",
                 )
 
@@ -1592,12 +1762,12 @@ class AccessController:
 
             # 5. Clamp max_tokens
             base_tokens = (
-                ctx.eff_max_tokens
+                eff_max_tokens
                 if requested_max_tokens is None
                 else max(1, int(requested_max_tokens))
             )
-            remaining_ctx = max(1, ctx.eff_max_ctx - prompt_est)
-            clamped_max_tokens = min(base_tokens, ctx.eff_max_tokens, remaining_ctx)
+            remaining_ctx = max(1, eff_max_ctx - prompt_est)
+            clamped_max_tokens = min(base_tokens, eff_max_tokens, remaining_ctx)
 
             # 6. Acquire counters
             window.append(now)
@@ -1626,7 +1796,7 @@ class AccessController:
         return RequestLease(
             ctx=ctx,
             clamped_max_tokens=clamped_max_tokens,
-            eff_max_ctx=ctx.eff_max_ctx,
+            eff_max_ctx=eff_max_ctx,
             model=lease_model,
             _on_release=_release_callback,
         )
@@ -1924,6 +2094,11 @@ class AccessController:
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (key, json.dumps(value)),
                 )
+            self._record_audit_locked(
+                "settings.updated",
+                target_type="settings",
+                details=validated,
+            )
             self._conn.commit()
             return self._load_settings().to_dict()
 
@@ -2117,6 +2292,12 @@ class AccessController:
                         now,
                     ),
                 )
+                self._record_audit_locked(
+                    "user.created",
+                    target_type="user",
+                    target_id=user_id,
+                    details={"username": clean_username, "role": role},
+                )
                 self._conn.commit()
             except sqlite3.IntegrityError as exc:
                 msg = str(exc).lower()
@@ -2245,6 +2426,12 @@ class AccessController:
                 params = list(updates.values()) + [user_id]
                 try:
                     self._conn.execute(f"UPDATE users SET {assignments} WHERE id = ?", params)
+                    self._record_audit_locked(
+                        "user.updated",
+                        target_type="user",
+                        target_id=user_id,
+                        details={"fields": sorted(updates.keys())},
+                    )
                     self._conn.commit()
                 except sqlite3.IntegrityError as exc:
                     msg = str(exc).lower()
@@ -2293,6 +2480,11 @@ class AccessController:
                 "SELECT id FROM api_keys WHERE user_id = ?", (user_id,)
             ).fetchall()
             self._conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self._record_audit_locked(
+                "user.deleted",
+                target_type="user",
+                target_id=user_id,
+            )
             self._conn.commit()
             self._rpm_windows.pop(user_id, None)
             self._user_usage_ram.pop(user_id, None)
@@ -2494,6 +2686,13 @@ class AccessController:
                 (key_id,),
             ).fetchone()
             assert row is not None
+            self._record_audit_locked(
+                "key.created",
+                target_type="api_key",
+                target_id=str(row["id"]),
+                details={"user_id": str(row["user_id"]), "name": str(row["name"])},
+            )
+            self._conn.commit()
             return {
                 "key": self._serialize_key_row(row),
                 "raw_key": raw_key,
@@ -2570,6 +2769,12 @@ class AccessController:
                 "UPDATE api_keys SET enabled = 0 WHERE id = ?",
                 (key_id,),
             )
+            if cur.rowcount > 0:
+                self._record_audit_locked(
+                    "key.revoked",
+                    target_type="api_key",
+                    target_id=key_id,
+                )
             self._conn.commit()
             self._key_usage_ram.pop(key_id, None)
             return cur.rowcount > 0
@@ -2920,12 +3125,22 @@ class AccessController:
                     float(merged["runtime_overhead_gib"]),
                     None if merged["rpm_limit"] is None else _validate_positive_int("rpm_limit", int(merged["rpm_limit"])),
                     None if merged["tpm_limit"] is None else _validate_positive_int("tpm_limit", int(merged["tpm_limit"])),
-                    1 if bool(merged["enabled"]) else 0,
-                    1 if bool(merged["keep_hot"]) else 0,
+                    1 if (merged["enabled"].strip().lower() not in ("0", "false", "no", "off", "") if isinstance(merged["enabled"], str) else bool(merged["enabled"])) else 0,
+                    1 if (merged["keep_hot"].strip().lower() not in ("0", "false", "no", "off", "") if isinstance(merged["keep_hot"], str) else bool(merged["keep_hot"])) else 0,
                     max(0, int(merged["idle_timeout_sec"])),
                     str(merged["notes"] or ""),
                     now,
                 ),
+            )
+            self._record_audit_locked(
+                "model.upserted",
+                target_type="model",
+                target_id=model_id,
+                details={
+                    "max_ctx": int(merged["max_ctx"]),
+                    "max_tokens": int(merged["max_tokens"]),
+                    "max_slots": int(merged["max_slots"]),
+                },
             )
             self._conn.commit()
             result = self.get_model_config(model_id)
@@ -2940,5 +3155,11 @@ class AccessController:
                 "DELETE FROM model_configs WHERE model_id = ?",
                 (model_id.strip(),),
             )
+            if cur.rowcount > 0:
+                self._record_audit_locked(
+                    "model.deleted",
+                    target_type="model",
+                    target_id=model_id.strip(),
+                )
             self._conn.commit()
             return cur.rowcount > 0

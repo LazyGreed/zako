@@ -54,7 +54,7 @@
     "found": false,
     "path": null,
     "profile": "sm121",
-    "note": "No prior release baseline JSON matching release_cert_256k_sm121*.json found in /home/user/gemini-workspace/zako/docs."
+    "note": "No prior release baseline JSON matching release_cert_256k_sm121*.json found in <workspace>/docs."
   },
   "results": [
     {
@@ -1098,7 +1098,7 @@
     "failure_modes": [],
     "notes": [
       "Skipped tiers by CLI filter: 250k, gen32k.",
-      "No prior release baseline JSON matching release_cert_256k_sm121*.json found in /home/user/gemini-workspace/zako/docs."
+      "No prior release baseline JSON matching release_cert_256k_sm121*.json found in <workspace>/docs."
     ]
   },
   "skipped_tiers_disclosure": {

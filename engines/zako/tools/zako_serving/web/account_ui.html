@@ -146,7 +146,8 @@
         </div>
         <div class="sidebar-identity">
           <span id="portal-welcome" class="sidebar-user-val">Account</span>
-          <span id="portal-sub" class="sidebar-user-sub"></span>
+          <span id="portal-email" class="sidebar-user-email" hidden></span>
+          <span id="portal-sub" class="sidebar-user-role"></span>
         </div>
       </div>
     </aside>
@@ -238,16 +239,17 @@
             </div>
 
             <div class="connection-guide">
-              <div>
+              <div class="connection-guide-head">
+                <span class="index-label">Client configuration</span>
                 <h3>Connect your client</h3>
                 <p>Use this endpoint with Pi, the OpenAI Python SDK, or any compatible harness. Create a key below, then set it as <code>OPENAI_API_KEY</code> in your client environment.</p>
               </div>
               <div class="connection-endpoint">
-                <label for="client-base-url">OpenAI-compatible base URL</label>
+                <label class="index-label" for="client-base-url">OpenAI-compatible base URL</label>
                 <div class="copy-row"><input id="client-base-url" readonly spellcheck="false"><button id="copy-base-url" class="btn btn-sm" type="button">Copy URL</button></div>
               </div>
-              <details><summary>OpenAI Python quickstart</summary><pre id="python-quickstart"></pre><button id="copy-python-quickstart" class="btn btn-xs" type="button">Copy Python</button></details>
-              <details><summary>Pi setup</summary><p>Merge this provider into <code>~/.pi/agent/models.json</code>. Set the model ID and token limits to the deployment's advertised values; the example discovers IDs using the SDK above.</p><pre id="pi-quickstart"></pre><button id="copy-pi-quickstart" class="btn btn-xs" type="button">Copy JSON</button></details>
+              <details class="connection-disclosure"><summary><span>OpenAI Python quickstart</span><span class="disclosure-indicator" aria-hidden="true"></span></summary><div class="connection-disclosure-body"><pre id="python-quickstart"></pre><button id="copy-python-quickstart" class="btn btn-xs" type="button">Copy Python</button></div></details>
+              <details class="connection-disclosure"><summary><span>Pi setup</span><span class="disclosure-indicator" aria-hidden="true"></span></summary><div class="connection-disclosure-body"><p>Merge this provider into <code>~/.pi/agent/models.json</code>. Set the model ID and token limits to the deployment's advertised values; the example discovers IDs using the SDK above.</p><pre id="pi-quickstart"></pre><button id="copy-pi-quickstart" class="btn btn-xs" type="button">Copy JSON</button></div></details>
             </div>
 
             <div id="new-key-banner" class="reveal-banner" role="status" hidden>

@@ -2347,7 +2347,7 @@ class TestStreamingToolCallParser(unittest.TestCase):
         self.assertEqual(parsed["function"]["arguments"], "{}")
 
     def test_raw_json_fallback_parser(self) -> None:
-        body = '{"name":"get_weather","arguments":{"city":"Phnom Penh"}}'
+        body = '{"name":"get_weather","arguments":{"city":"Tokyo"}}'
         parser = srv.StreamingToolCallParser(index=0, tools=None)
         deltas: List[Dict[str, Any]] = []
         for i in range(0, len(body), 6):
@@ -2358,7 +2358,7 @@ class TestStreamingToolCallParser(unittest.TestCase):
         assert parsed is not None
         acc = self._collect_args(deltas)
         self.assertEqual(acc[0]["name"], "get_weather")
-        self.assertEqual(json.loads(acc[0]["arguments"]), {"city": "Phnom Penh"})
+        self.assertEqual(json.loads(acc[0]["arguments"]), {"city": "Tokyo"})
 
     def test_sse_streaming_multiple_tool_calls_raw_json_and_keepalive(self) -> None:
         class PieceTokenizer:
@@ -2419,7 +2419,7 @@ class TestStreamingToolCallParser(unittest.TestCase):
             # Raw JSON fallback tokens (slow to trigger SSE keepalive)
             200: '{"name":"get_weather",',
             201: '"arguments":',
-            202: '{"city":"Phnom Penh"}}',
+            202: '{"city":"Tokyo"}}',
         }
         seq: List[Tuple[int, float]] = [
             (srv.TOK_TOOL_CALL_START, 0.0),
@@ -2488,7 +2488,7 @@ class TestStreamingToolCallParser(unittest.TestCase):
             },
         )
         self.assertEqual(acc[1]["name"], "get_weather")
-        self.assertEqual(json.loads(acc[1]["arguments"]), {"city": "Phnom Penh"})
+        self.assertEqual(json.loads(acc[1]["arguments"]), {"city": "Tokyo"})
         self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
 
 

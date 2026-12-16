@@ -59,8 +59,9 @@ def _build_node_from_entry(entry: Any) -> BackendNode:
             name=str(entry["name"]),
             url=str(entry["url"]),
             tier=str(entry.get("tier", "auto")),
-            max_ctx=int(entry.get("max_ctx", 262144)),
-            max_concurrent=int(entry.get("max_concurrent", 8)),
+            max_ctx=int(entry.get("max_ctx", 131072)),
+            max_concurrent=int(entry.get("max_concurrent", 1)),
+            max_memory_gib=float(entry.get("max_memory_gib", 0.0) or 0.0),
             models=models,
             weight=int(entry.get("weight", 1)),
             api_key=entry.get("api_key"),
@@ -82,7 +83,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help=(
             "Backend node spec (repeatable), e.g. "
-            "name=ftc,url=http://<worker-host>:8989,tier=fast,max_ctx=32768,max_concurrent=4"
+            "name=ftc,url=http://100.64.0.11:8989,tier=fast,max_ctx=131072,max_concurrent=1"
         ),
     )
     p.add_argument(

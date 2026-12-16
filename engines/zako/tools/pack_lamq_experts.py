@@ -67,7 +67,7 @@ def pack_one_blob(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lamq-dir", default="/home/user/.cache/qwen4/models/LookAtMyQuant-5.3-13.5GB")
+    ap.add_argument("--lamq-dir", default=str(Path.home() / ".cache/qwen4/models/LookAtMyQuant-5.3-13.5GB"))
     ap.add_argument("--out-dir", default=None)
     args = ap.parse_args()
 

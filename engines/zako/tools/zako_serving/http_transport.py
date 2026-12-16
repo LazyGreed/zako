@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict
+import select
+import socket
+import threading
+from typing import Any, Callable, Dict, Optional
 
 
 def request_content_length(headers: Any) -> int | None:
@@ -152,3 +155,138 @@ def read_json_body(
     if not isinstance(body, dict):
         raise ValueError("Request body must be a JSON object")
     return body
+
+
+def is_socket_disconnected(sock: Any) -> bool:
+    """Non-blocking check whether a peer has closed or reset a TCP socket."""
+    if not isinstance(sock, socket.socket):
+        return False
+    try:
+        fd = sock.fileno()
+    except (OSError, ValueError):
+        return True
+    if fd < 0:
+        return True
+    try:
+        readable, _, exceptional = select.select([sock], [], [sock], 0.0)
+    except (OSError, ValueError):
+        return True
+    if exceptional:
+        return True
+    if readable:
+        try:
+            peek = sock.recv(1, socket.MSG_PEEK)
+            if peek == b"":
+                return True
+        except BlockingIOError:
+            return False
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def close_http_connection_immediately(conn: Any, resp: Any = None) -> None:
+    """Force-close an upstream http.client connection + response so peer sees EOF/RST immediately."""
+    sock = getattr(conn, "sock", None) if conn is not None else None
+    if sock is None and resp is not None:
+        fp = getattr(resp, "fp", None)
+        sock = getattr(fp, "raw", None)
+        if sock is not None:
+            sock = getattr(sock, "_sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+    if resp is not None:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class ClientDisconnectMonitor:
+    """Background watcher that signals ``cancel_event`` (and optional callback) on client disconnect."""
+
+    def __init__(
+        self,
+        sock: Any,
+        cancel_event: Optional[threading.Event] = None,
+        *,
+        on_disconnect: Optional[Callable[[], None]] = None,
+        poll_s: float = 0.05,
+    ) -> None:
+        self._sock = sock if isinstance(sock, socket.socket) else None
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self._on_disconnect = on_disconnect
+        self._poll_s = max(0.01, float(poll_s))
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def _run(self) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        while not self._stop_event.is_set() and not self.cancel_event.is_set():
+            try:
+                if sock.fileno() < 0:
+                    break
+                readable, _, exceptional = select.select([sock], [], [sock], self._poll_s)
+            except (OSError, ValueError):
+                if not self._stop_event.is_set():
+                    self._trigger()
+                return
+            if self._stop_event.is_set():
+                return
+            if exceptional:
+                self._trigger()
+                return
+            if readable:
+                try:
+                    peek = sock.recv(1, socket.MSG_PEEK)
+                except BlockingIOError:
+                    continue
+                except (OSError, ValueError):
+                    if not self._stop_event.is_set():
+                        self._trigger()
+                    return
+                if peek == b"":
+                    self._trigger()
+                    return
+                # Unexpected unread client bytes (e.g. pipelined request); avoid busy-spinning.
+                self._stop_event.wait(self._poll_s)
+
+    def _trigger(self) -> None:
+        self.cancel_event.set()
+        cb = self._on_disconnect
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "ClientDisconnectMonitor":
+        if self._sock is not None:
+            try:
+                if self._sock.fileno() >= 0:
+                    self._thread = threading.Thread(
+                        target=self._run,
+                        name="zako-disconnect-watch",
+                        daemon=True,
+                    )
+                    self._thread.start()
+            except (OSError, ValueError):
+                pass
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.25)
+        self._thread = None

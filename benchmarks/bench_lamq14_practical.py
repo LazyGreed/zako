@@ -10,7 +10,7 @@ Measures TTFT, decode TPS, E2E TPS, step p50/p95 latency, avg_accept, peak RSS &
 import json, os, statistics, subprocess, sys, time
 from pathlib import Path
 
-ROOT = Path("/home/user/gemini-workspace/zako")
+ROOT = Path.home() / "gemini-workspace/zako"
 BIN = ROOT / "engines/zako/zako-lamq14"
 MODEL_DIR = ROOT / "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB"
 DFLASH = ROOT / "models/DFlash2/dflash2_q4.q4iq"

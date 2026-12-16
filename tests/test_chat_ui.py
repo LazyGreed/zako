@@ -177,11 +177,11 @@ def test_gb10_nvidia_smi_na_and_auto_pool_discovery(tmp_path, monkeypatch):
     )
     ids = [e["model_id"] for e in entries]
     assert "swift-qwen4-35b-a3b-q4iq" in ids
-    assert "gemma4-26b-a4b-it-nvfp4" in ids
+    assert "gemma-4-26b-a4b-it-nvfp4" in ids
     by_id = {e["model_id"]: e for e in entries}
-    assert by_id["gemma4-26b-a4b-it-nvfp4"]["sampling_preset"] == "gemma4"
-    assert by_id["gemma4-26b-a4b-it-nvfp4"]["lazy_load"] is True
-    assert by_id["gemma4-26b-a4b-it-nvfp4"]["idle_timeout_sec"] == 300.0
+    assert by_id["gemma-4-26b-a4b-it-nvfp4"]["sampling_preset"] == "gemma4"
+    assert by_id["gemma-4-26b-a4b-it-nvfp4"]["lazy_load"] is True
+    assert by_id["gemma-4-26b-a4b-it-nvfp4"]["idle_timeout_sec"] == 300.0
     assert by_id["swift-qwen4-35b-a3b-q4iq"]["sampling_preset"] == "qwen4"
 
     # If zako-gemma4 binary is absent, it is cleanly skipped rather than crashing.
@@ -244,7 +244,7 @@ def test_chat_ui_favicon_served():
     repo_root = Path(__file__).resolve().parents[1]
     html = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.html").read_text(encoding="utf-8")
     fav = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "favicon.svg").read_text(encoding="utf-8")
-    http_py = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "http_adapter.py").read_text(encoding="utf-8")
+    http_py = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "http_adapter.py").read_text(encoding="utf-8") + "\n" + (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "operator_api.py").read_text(encoding="utf-8")
     assert 'href="/favicon.svg"' in html
     assert 'id="confirm-overlay"' in html
     js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")

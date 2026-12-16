@@ -56,7 +56,7 @@ uv run --locked --extra pack python engines/zako/tools/pack_lamq_experts.py --he
 
 ## `Swift-Qwen4-35B-A3B` `Q5_K_M` & `Q5_1` PLE (DGX Spark `gb10-30gb`)
 
-For DGX Spark (`gpu-node-1`, NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `zako-core` runs `Swift-Qwen4-35B-A3B-Q5_K_M` (`ukisai/Swift-Qwen4-35B-A3B-GGUF`) + `DFlash2` (`dflash2_q4.q4iq`, `403 MiB`) under the `gb10-30gb` hardware profile (`<= 30 GiB` / `30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `256K` context `262,144`, `32K` max output `32,768`, zero discrete PCIe staging):
+For the GB10 host (NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `zako-core` runs `Swift-Qwen4-35B-A3B-Q5_K_M` (`ukisai/Swift-Qwen4-35B-A3B-GGUF`) + `DFlash2` (`dflash2_q4.q4iq`, `403 MiB`) under the `gb10-30gb` hardware profile (`<= 30 GiB` / `30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `256K` context `262,144`, `32K` max output `32,768`, zero discrete PCIe staging):
 
 - **Pareto-optimal 5-bit quality:** `0.0347` KLD vs BF16, `92.31%` same top-p.
 - **100% GPU-resident main weights:** `swift_q5km.q4iq` (`10,240/10,240` = 100% VRAM experts in `nospec`/`lookup`) alongside `256K` `int8` KV (`2.66 GiB`) peaks at **`29,137.0 MiB`** (`nospec`/`lookup`) or **`29,873.1 MiB`** (`hybrid` + `dflash2_q4.q4iq` `403 MiB`), strictly `<= 30,720 MiB`.

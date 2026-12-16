@@ -48,6 +48,15 @@ Create one key per client/service; choose descriptive names and appropriate expi
 
 Use your reachable gateway origin plus /v1 as the OpenAI SDK base URL, the key as an Authorization bearer header and an exact model ID from the authorized model list. Never share machine secrets with user clients. API key metadata does not expose the raw key.
 
+### Admin-controlled TOTP, key rotation and auth recovery
+
+- **TOTP enrollment and lost-device recovery:** Users enroll TOTP in `/account` (`POST /api/me/2fa/setup` -> scan QR SVG -> `POST /api/me/2fa/enable` with a live 6-digit code). Because the consumed 30-second step is recorded in SQLite (`totp_last_step`), wait for the next 30-second code before testing login or disabling 2FA. No self-service recovery codes are implemented: if a user loses their authenticator, verify identity out-of-band, revoke active sessions (`POST /admin/api/operations/sessions/revoke-user`), reset the password with `must_change_password: true` (`POST /admin/api/users/{id}/reset-password`), and clear TOTP via authorized host recovery before having the user re-enroll.
+- **Zero-downtime API key rotation:** Issue a replacement key (`POST /admin/api/keys` or user self-service `POST /api/me/keys`), deploy it to the client secret store, confirm `GET /v1/models` and a test completion succeed, then revoke the superseded key (`DELETE /admin/api/keys/{id}`). Revoking a key does not log out browser sessions; revoke browser sessions separately in Operations.
+- **Rate-limit and auth diagnostics:**
+  - `401 totp_required` / `401 invalid_totp`: password succeeded, but TOTP is missing, already consumed in the current 30s window, or skewed beyond `±1` step (check NTP clock sync).
+  - `403 password_change_required`: account is still in forced first-login onboarding; complete `POST /auth/password` and use the rotated session cookie.
+  - `429` on `/auth/login`, `/auth/password`, or `/api/me/2fa/*`: process-local brute-force window triggered for source IP or existing user bucket. Wait for `Retry-After` rather than restarting the gateway to clear limits.
+
 ## Limits and usage
 
 Global defaults plus user-specific overrides determine effective context, generated-token, request-rate and concurrency limits. Allowed models restrict access. Global concurrency, selected worker capacity and physical hardware further constrain requests. The gateway estimates input tokens for routing; actual native tokenization is authoritative. Context includes input plus generated tokens. Catalog RPM/TPM, residency and resource fields are planning metadata unless independently enforced by runtime configuration.
@@ -95,11 +104,44 @@ Manual node registration is runtime state unless defined in durable gateway conf
 6. Resume routing only after validation. Compare latency, throughput, memory and error rate to baseline.
 7. On failure keep hold, roll back host config/binaries, retest. Holding the last eligible node intentionally stops new inference.
 
+### Worker pool rollback (`worker.env.pre-pool-*`)
+
+Before migrating a worker from single-model flags to `--pool-config ~/.config/zako/worker-pool.json`, snapshot `~/.config/zako/worker.env` with `cp -p ~/.config/zako/worker.env ~/.config/zako/worker.env.pre-pool-$(date +%Y%m%d-%H%M%S)`. If a multi-model pool fails cold start, OOMs, or misroutes:
+
+1. Place a persistent routing hold on the worker: `POST /admin/api/operations/node-policy` with `{"node":"<worker-name>","hold":true}`.
+2. Wait until `active_requests == 0` and `queued_requests == 0` on the worker's `GET /health`.
+3. On the worker host, restore the pre-pool environment file while preserving `0600` permissions and restart:
+
+```bash
+cp -p ~/.config/zako/worker.env.pre-pool-<timestamp> ~/.config/zako/worker.env
+systemctl --user restart zako-worker.service
+journalctl --user -u zako-worker.service -n 80 --no-pager
+```
+
+4. Confirm `GET /health` reports `ready: true`, the expected `model`, `max_concurrent`, and `max_queue`, and that the worker re-registered in `GET /admin/api/cluster`.
+5. Release the hold (`{"node":"<worker-name>","hold":false}`) only after a representative authorized inference check passes.
+
+### Concurrency slots, queue capacity and configuration drift
+
+Zako enforces capacity across three distinct layers; diagnose `429` and `503` errors by inspecting all three:
+
+| Layer | Config source | Live telemetry field | Behavior when exceeded |
+| --- | --- | --- | --- |
+| Physical worker slots | `--max-slots` or `max_slots` in `worker-pool.json` (FTC default `1` slot; DGX scales concurrency within its `max_memory_gib` budget via `--serve-batch`) | Worker `GET /health` -> `active_requests` / `max_concurrent` | Additional arrivals wait in the worker queue |
+| Worker pending queue | `--max-queue` or `max_queue` in `worker-pool.json` (default `16`) | Worker `GET /health` -> `queued_requests` / `max_queue` | Worker returns `429` (`Server overloaded: X active, Y/Z queued requests`) |
+| Gateway policy ceilings | `global_max_concurrent`, per-user `max_concurrent`, per-node `concurrency_cap` | `/admin/api/operations/overview`, `GET /v1/models` (`available_slots`) | Gateway spills to another eligible node or returns `429` / `503` |
+
+Standard model defaults are `131072` context / `32768` `max_tokens` for Qwen 4 (`32768` context on 16 GB FTC `lamq14` with `1` slot default) and `65536` context / `8192` `max_tokens` for Gemma 4. On DGX unified-memory hosts, size concurrent slots against `max_memory_gib` so active KV allocations stay inside the host memory budget.
+
+Configuration drift occurs when `/admin/api/models` (planner estimates) diverges from live worker runtime flags, when `worker.env` / `worker-pool.json` is edited without restarting `zako-worker.service`, or when a reused node name inherits an old persistent `concurrency_cap` or `hold` from SQLite. Always compare live worker `GET /health` and gateway `GET /v1/models` against `/admin/api/operations/overview` and `worker-pool.json` to locate the mismatch.
+
 ### Model catalog and lifecycle
 
 Record model identity, quantization, tier, maximum context/output, slots, KV mode, weights size, layers, KV heads, head dimension, drafter allocation, overhead, host capacity, residency assumptions and idle timeout. The planner estimates memory; it does not measure live CUDA allocations. GGUF file size alone is not peak memory. Compare plan with live worker fields. GPU and RAM limits, packing, draft models and allocator behavior matter.
 
 Native load/unload are worker/standalone lifecycle operations; the cluster gateway does not currently proxy remote model lifecycle administration. Hold a node and use its approved host service or standalone procedure. Do not weaken worker isolation. Busy or pinned engines may reject unload with 409. Cold-start failure can return 503. Pin/lazy/idle behavior is actual worker configuration, not the catalog. Inspect mapped weights, page cache and process state separately if memory stays resident.
+
+For lazy-loaded pool models (such as Gemma 4 configured with `pin: false`, `lazy_load: true`, `idle_timeout_sec: 300`), verify transitions with non-waking `GET /health`: expect `engine_state: "unloaded"` at idle (still HTTP `200`), `"loading"` during single-flight cold start, `"loaded"` while serving, and automatic return to `"unloaded"` with incremented `unload_count` and `page_cache_evictions` once `idle_seconds >= idle_timeout_sec`.
 
 ## Operations audit, sessions and export
 
@@ -136,6 +178,12 @@ Keep the config directory private (0700), database, WAL/SHM and environment file
 Before upgrading, record source commit and binary versions, take a consistent backup and preserve per-host deployment config. Test additive schema migrations in staging. Pulling a repo does not restart Python. Restart compatible services and validate asset routes, model discovery, routing and inference. A source rollback alone may not reverse schema changes; restore a compatible backup if required. Never overwrite an active gateway DB. Rotating signing material invalidates browser sessions. Rotate worker secrets across gateway and workers together.
 
 Do not mirror gateway identity state by blindly copying worker databases. Single-gateway SQLite is not a multi-gateway HA architecture. Cross-gateway quotas and sessions need explicit shared authority.
+
+### Systemd service recovery and host isolation
+
+- **Disable standalone on gateway/worker hosts:** Never run `zako-serve.service` alongside `zako-worker.service` on the same host; both default to port `8989`. Run `systemctl --user disable --now zako-serve.service` before enabling `zako-worker.service` (and `zako-gateway.service` on the gateway host).
+- **Enforce `UMask=0077` and file modes:** All `deploy/zako-*.service` units run with `UMask=0077` so new SQLite WAL/SHM files stay `0600`. If a service fails with permission errors after a manual copy or restore, verify `~/.config/zako` is `0700` and `gateway.env`, `worker.env`, `worker-pool.json`, and `access.db*` are `0600` owned by the service user.
+- **Crash-loop and journal recovery:** Units set `StartLimitIntervalSec=120` and `StartLimitBurst=5`. Inspect logs with `journalctl --user -u zako-gateway.service -n 100 --no-pager` or `journalctl --user -u zako-worker.service -n 100 --no-pager`, resolve the underlying error (missing weight path, mismatched `ZAKO_WORKER_SECRET`, port conflict, or malformed `worker-pool.json`), then run `systemctl --user reset-failed <unit>` and `systemctl --user restart <unit>`.
 
 ## Troubleshooting matrix
 

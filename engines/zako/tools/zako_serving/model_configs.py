@@ -20,9 +20,9 @@ DEFAULT_MODEL_PRESETS: list[dict[str, Any]] = [
         "track": "production",
         "quant": "Q4_K_M",
         "tier": "capacity",
-        "max_ctx": 262144,
+        "max_ctx": 131072,
         "max_tokens": 32768,
-        "max_slots": 4,
+        "max_slots": 1,
         "kv_mode": "fp8",
         "weights_gib": 20.4,
         "num_layers": 40,
@@ -35,18 +35,18 @@ DEFAULT_MODEL_PRESETS: list[dict[str, Any]] = [
         "enabled": True,
         "keep_hot": False,
         "idle_timeout_sec": 300,
-        "notes": "256K dynamic paged KV MoE flagship (35B total / 3B active).",
+        "notes": "128K dynamic paged KV MoE flagship (35B total / 3B active).",
     },
     {
-        "model_id": "gemma4-26b-a4b",
-        "display_name": "Gemma4-26B-A4B",
+        "model_id": "gemma-4-26b-a4b-it",
+        "display_name": "Gemma-4-26B-A4B-IT",
         "track": "fast",
-        "quant": "Q4_K_M",
+        "quant": "G4FP4",
         "tier": "fast",
-        "max_ctx": 32768,
-        "max_tokens": 16384,
-        "max_slots": 8,
-        "kv_mode": "bf16",
+        "max_ctx": 65536,
+        "max_tokens": 8192,
+        "max_slots": 1,
+        "kv_mode": "fp8",
         "weights_gib": 15.2,
         "num_layers": 32,
         "num_kv_heads": 4,
@@ -95,7 +95,11 @@ def calculate_model_resources(cfg: Mapping[str, Any]) -> dict[str, Any]:
 
     total_memory_gib = weights_gib + kv_total_gib + dflash_gib + runtime_overhead_gib
     recommended_tier = "fast" if max_ctx <= 32768 else "capacity"
-    keep_hot = bool(cfg.get("keep_hot", False))
+    raw_keep_hot = cfg.get("keep_hot", False)
+    if isinstance(raw_keep_hot, str):
+        keep_hot = raw_keep_hot.strip().lower() not in ("0", "false", "no", "off", "")
+    else:
+        keep_hot = bool(raw_keep_hot)
 
     result: dict[str, Any] = {
         "weights_gib": round(weights_gib, 4),
@@ -122,3 +126,50 @@ def calculate_model_resources(cfg: Mapping[str, Any]) -> dict[str, Any]:
             result["fits_host"] = total_memory_gib <= host_vram_gib
 
     return result
+
+
+def _preset_for_model(model_id: str = "", family: str | None = None) -> dict[str, Any]:
+    """Return best matching DEFAULT_MODEL_PRESETS entry for a model_id/family."""
+    low_id = (model_id or "").strip().lower()
+    low_fam = (family or "").strip().lower()
+    is_gemma = "gemma" in low_id or "gemma" in low_fam
+    target_id = "gemma-4-26b-a4b-it" if is_gemma else "qwen4-35b-a3b"
+    for preset in DEFAULT_MODEL_PRESETS:
+        if preset["model_id"] == target_id:
+            return dict(preset)
+    return dict(DEFAULT_MODEL_PRESETS[0])
+
+
+def compute_budget_max_slots(
+    max_memory_gib: float,
+    *,
+    model_id: str = "",
+    family: str | None = None,
+    max_ctx: int | None = None,
+    kv_mode: str | None = None,
+    max_slots_cap: int = 8,
+    model_cfg: Mapping[str, Any] | None = None,
+) -> int:
+    """Compute maximum safe concurrent slots fitting within max_memory_gib (min 1)."""
+    budget = float(max_memory_gib or 0.0)
+    if budget <= 0.0:
+        return 1
+    cap = max(1, int(max_slots_cap))
+    base = dict(model_cfg) if model_cfg is not None else _preset_for_model(model_id, family)
+    if max_ctx is not None and int(max_ctx) > 0:
+        base["max_ctx"] = int(max_ctx)
+    if kv_mode:
+        norm_kv = str(kv_mode).strip().lower()
+        if norm_kv in KV_BYTES_PER_ELEM:
+            base["kv_mode"] = norm_kv
+    best = 1
+    for slots in range(1, cap + 1):
+        probe = dict(base)
+        probe["max_slots"] = slots
+        probe["host_vram_gib"] = budget
+        res = calculate_model_resources(probe)
+        if res["total_memory_gib"] <= budget:
+            best = slots
+        else:
+            break
+    return max(1, best)

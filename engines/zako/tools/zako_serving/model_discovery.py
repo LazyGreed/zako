@@ -2,18 +2,51 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from typing import Any
 
 FIELDS = frozenset({"id", "object", "created", "owned_by", "aliases",
     "context_window", "max_output_tokens", "default_max_tokens",
     "default_reasoning_effort", "track", "family", "weight_format",
     "pin", "lazy_load", "idle_timeout_sec", "engine_state", "engine_loaded",
-    "max_concurrent", "context_safety_margin", "kv_mode", "routing_eligible",
-    "worker_count", "available_slots", "metadata_source"})
+    "execution_slots", "max_concurrent", "max_queue", "context_safety_margin",
+    "kv_mode", "routing_eligible", "worker_count", "available_slots",
+    "max_memory_gib", "metadata_source"})
 
 
 def positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
+
+
+def normalize_model_key(name: str) -> str:
+    return str(name or "").strip().lower()
+
+
+def resolve_model_alias(
+    requested_model: str,
+    catalog_entries: Iterable[dict[str, Any]],
+) -> str:
+    """Resolve a requested model ID or alias (case-insensitively) to its canonical model ID."""
+    raw = str(requested_model or "").strip()
+    if not raw:
+        return ""
+    norm = normalize_model_key(raw)
+    alias_map: dict[str, str] = {}
+    for entry in catalog_entries:
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id") or entry.get("model_id") or "").strip()
+        if not cid or cid == "*":
+            continue
+        if cid == raw:
+            return cid
+        alias_map.setdefault(normalize_model_key(cid), cid)
+        raw_aliases = entry.get("aliases")
+        if isinstance(raw_aliases, (list, tuple, set)):
+            for alias in raw_aliases:
+                if isinstance(alias, str) and alias.strip():
+                    alias_map.setdefault(normalize_model_key(alias), cid)
+    return alias_map.get(norm, raw)
 
 
 def public_model(entry: dict, auth=None) -> dict | None:
@@ -34,30 +67,250 @@ def public_model(entry: dict, auth=None) -> dict | None:
             value = positive_int(result.get(field))
             if value is not None:
                 result[field] = min(value, limit)
-        result["limits"] = {"max_context_tokens": auth.eff_max_ctx,
-                            "max_output_tokens": auth.eff_max_tokens,
-                            "max_requests_per_minute": auth.eff_max_rpm,
-                            "max_concurrent_requests": auth.eff_max_concurrent}
     context = positive_int(result.get("context_window"))
     output = positive_int(result.get("max_output_tokens"))
     if context and output:
         result["max_output_tokens"] = min(context, output)
+        output = result["max_output_tokens"]
+    conc_cap = positive_int(result.get("max_concurrent")) or positive_int(result.get("execution_slots"))
+    avail = result.get("available_slots")
+    if type(avail) is int:
+        avail = max(0, avail)
+        if conc_cap is not None:
+            avail = min(avail, conc_cap)
+        result["available_slots"] = avail
+    if auth is not None:
+        eff_limit_ctx = min(auth.eff_max_ctx, context) if context is not None else auth.eff_max_ctx
+        eff_limit_out = min(auth.eff_max_tokens, output) if output is not None else auth.eff_max_tokens
+        if eff_limit_ctx and eff_limit_out:
+            eff_limit_out = min(eff_limit_ctx, eff_limit_out)
+        eff_limit_conc = (
+            min(auth.eff_max_concurrent, conc_cap)
+            if conc_cap is not None
+            else auth.eff_max_concurrent
+        )
+        result["limits"] = {
+            "max_context_tokens": eff_limit_ctx,
+            "max_output_tokens": eff_limit_out,
+            "max_requests_per_minute": auth.eff_max_rpm,
+            "max_concurrent_requests": eff_limit_conc,
+        }
     return result
 
 
 def context_model(ctx) -> dict:
-    entry = {"id":ctx.model_id, "object":"model", "owned_by":"zako",
-             "created":int(time.time()), "context_window":ctx.max_seq,
-             "max_output_tokens":min(32768, ctx.default_max_tokens),
-             "default_max_tokens":ctx.default_max_tokens,
-             "default_reasoning_effort":ctx.default_reasoning_effort,
-             "max_concurrent":getattr(ctx,"max_concurrent",1),
-             "context_safety_margin":getattr(ctx,"context_safety_margin",0),
-             "metadata_source":"worker"}
-    for attr,key in (("model_aliases","aliases"),("resolved_track","track"),
-                     ("resolved_family","family"),("resolved_weight_format","weight_format"),
-                     ("pin","pin"),("lazy_load","lazy_load"),("idle_timeout_sec","idle_timeout_sec")):
-        value = getattr(ctx,attr,None)
+    slots = getattr(ctx, "execution_slots", getattr(ctx, "max_concurrent", 1))
+    max_conc = getattr(ctx, "max_concurrent", slots)
+    raw_active = getattr(ctx, "active_requests", 0)
+    active = raw_active if type(raw_active) is int and raw_active >= 0 else 0
+    entry = {"id": ctx.model_id, "object": "model", "owned_by": "zako",
+             "created": int(time.time()), "context_window": ctx.max_seq,
+             "max_output_tokens": min(32768, ctx.default_max_tokens),
+             "default_max_tokens": ctx.default_max_tokens,
+             "default_reasoning_effort": ctx.default_reasoning_effort,
+             "execution_slots": slots,
+             "max_concurrent": max_conc,
+             "available_slots": max(0, int(max_conc) - active),
+             "max_queue": getattr(ctx, "max_queue", 0),
+             "context_safety_margin": getattr(ctx, "context_safety_margin", 0),
+             "metadata_source": "worker"}
+    for attr, key in (("model_aliases", "aliases"), ("resolved_track", "track"),
+                      ("resolved_family", "family"), ("resolved_weight_format", "weight_format"),
+                      ("kv_mode", "kv_mode"), ("pin", "pin"), ("lazy_load", "lazy_load"),
+                      ("idle_timeout_sec", "idle_timeout_sec"), ("max_memory_gib", "max_memory_gib")):
+        value = getattr(ctx, attr, None)
         if value is not None:
             entry[key] = value
+    if hasattr(ctx, "lifecycle_snapshot"):
+        lc = ctx.lifecycle_snapshot()
+        entry["engine_state"] = lc.get("engine_state")
+        entry["engine_loaded"] = bool(lc.get("engine_loaded", False))
     return entry
+
+
+def _norm_kv(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    return cleaned or None
+
+
+def _empty_observed(model_id: str) -> dict[str, Any]:
+    return {
+        "model_id": model_id,
+        "available": False,
+        "worker_count": 0,
+        "max_seq": None,
+        "max_output": None,
+        "max_concurrent": None,
+        "execution_slots": None,
+        "total_slots": 0,
+        "max_queue": None,
+        "kv": None,
+        "engine_state": None,
+        "nodes": [],
+    }
+
+
+def _extract_planned_view(cfg: dict[str, Any]) -> dict[str, Any]:
+    max_slots = positive_int(cfg.get("max_slots")) or 1
+    return {
+        "max_seq": positive_int(cfg.get("max_ctx")),
+        "max_output": positive_int(cfg.get("max_tokens")),
+        "max_concurrent": max_slots,
+        "execution_slots": max_slots,
+        "kv": _norm_kv(cfg.get("kv_mode")),
+        "enabled": bool(cfg.get("enabled", True)),
+        "keep_hot": bool(cfg.get("keep_hot", False)),
+        "idle_timeout_sec": int(cfg.get("idle_timeout_sec", 0) or 0),
+        "tier": cfg.get("tier"),
+        "track": cfg.get("track"),
+    }
+
+
+def compute_model_drift(
+    planned: dict[str, Any] | None,
+    observed: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare planned catalog config against observed live worker runtime config."""
+    diffs: list[dict[str, Any]] = []
+    obs_available = bool(observed.get("available", False))
+
+    if planned is None:
+        diffs.append({
+            "field": "catalog",
+            "planned": None,
+            "observed": "running" if obs_available else "observed",
+            "severity": "warning",
+            "reason": "Model is observed on live workers but missing from planned catalog",
+        })
+        return {
+            "has_drift": True,
+            "status": "unplanned",
+            "count": len(diffs),
+            "fields": [d["field"] for d in diffs],
+            "diffs": diffs,
+        }
+
+    planned_enabled = bool(planned.get("enabled", True))
+    if planned_enabled and not obs_available:
+        diffs.append({
+            "field": "availability",
+            "planned": True,
+            "observed": False,
+            "severity": "error",
+            "reason": "Planned enabled model has no healthy eligible worker",
+        })
+    elif not planned_enabled and obs_available:
+        diffs.append({
+            "field": "availability",
+            "planned": False,
+            "observed": True,
+            "severity": "warning",
+            "reason": "Planned disabled model is currently served by a live worker",
+        })
+
+    if obs_available:
+        for field_name, label in (
+            ("max_seq", "Context window (max_seq)"),
+            ("max_output", "Max output tokens (max_output)"),
+            ("max_concurrent", "Execution slots (max_concurrent)"),
+        ):
+            p_val = planned.get(field_name)
+            o_val = observed.get(field_name)
+            if p_val is not None and o_val is not None and p_val != o_val:
+                diffs.append({
+                    "field": field_name,
+                    "planned": p_val,
+                    "observed": o_val,
+                    "severity": "warning",
+                    "reason": f"{label} drifted: planned {p_val}, observed {o_val}",
+                })
+
+        p_kv = _norm_kv(planned.get("kv"))
+        o_kv = _norm_kv(observed.get("kv"))
+        if p_kv is not None and o_kv is not None and p_kv != o_kv:
+            diffs.append({
+                "field": "kv",
+                "planned": p_kv,
+                "observed": o_kv,
+                "severity": "warning",
+                "reason": f"KV cache mode drifted: planned {p_kv}, observed {o_kv}",
+            })
+
+    return {
+        "has_drift": bool(diffs),
+        "status": "drifted" if diffs else "in_sync",
+        "count": len(diffs),
+        "fields": [d["field"] for d in diffs],
+        "diffs": diffs,
+    }
+
+
+def reconcile_model_catalog(
+    planned_configs: list[dict[str, Any]],
+    observed_by_model: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Separate planned catalog config from observed runtime config and compute drift."""
+    planned_ids: set[str] = set()
+    reconciled: list[dict[str, Any]] = []
+    drifted_items: list[dict[str, Any]] = []
+
+    for cfg in planned_configs:
+        mid = str(cfg.get("model_id") or "").strip()
+        if not mid:
+            continue
+        planned_ids.add(mid)
+        planned = _extract_planned_view(cfg)
+        observed = dict(observed_by_model.get(mid) or _empty_observed(mid))
+        observed.setdefault("model_id", mid)
+        drift = compute_model_drift(planned, observed)
+        entry = dict(cfg)
+        entry["planned"] = planned
+        entry["observed"] = observed
+        entry["drift"] = drift
+        entry["config_drift"] = drift
+        reconciled.append(entry)
+        if drift["has_drift"]:
+            drifted_items.append({
+                "model_id": mid,
+                "status": drift["status"],
+                "fields": list(drift["fields"]),
+                "diffs": list(drift["diffs"]),
+            })
+
+    unplanned_models: list[dict[str, Any]] = []
+    for mid, raw_obs in sorted(observed_by_model.items()):
+        if mid in planned_ids:
+            continue
+        observed = dict(raw_obs)
+        observed.setdefault("model_id", mid)
+        drift = compute_model_drift(None, observed)
+        unplanned_entry = {
+            "model_id": mid,
+            "planned": None,
+            "observed": observed,
+            "drift": drift,
+            "config_drift": drift,
+        }
+        unplanned_models.append(unplanned_entry)
+        drifted_items.append({
+            "model_id": mid,
+            "status": drift["status"],
+            "fields": list(drift["fields"]),
+            "diffs": list(drift["diffs"]),
+        })
+
+    return {
+        "models": reconciled,
+        "planned_models": [dict(c) for c in planned_configs],
+        "observed_models": [dict(v) for _, v in sorted(observed_by_model.items())],
+        "unplanned_models": unplanned_models,
+        "config_drift": {
+            "has_drift": bool(drifted_items),
+            "drifted_count": len(drifted_items),
+            "drifted_models": [item["model_id"] for item in drifted_items],
+            "unplanned_models": [u["model_id"] for u in unplanned_models],
+            "items": drifted_items,
+        },
+    }

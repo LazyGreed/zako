@@ -49,7 +49,8 @@ from zako_serving.conversation import (
 )
 from zako_serving.native import (
     GB10_MAX_CPU_THREADS, EngineWorker, _current_rss_mib, _engine_subprocess_env,
-    _extract_max_seq_from_cmd, _extract_weight_paths_from_cmd, evict_page_cache,
+    _extract_kv_mode_from_cmd, _extract_max_seq_from_cmd, _extract_max_slots_from_cmd,
+    _extract_weight_paths_from_cmd, evict_page_cache,
 )
 from zako_serving.telemetry import (
     collect_system_resources,
@@ -61,6 +62,7 @@ from zako_serving.service import (
     ServiceUnavailableError, ServerContext, MultiModelRouter, _normalize_model_key,
 )
 from zako_serving.access_control import AccessController, DEFAULT_USAGE_FLUSH_INTERVAL_S
+from zako_serving.model_configs import compute_budget_max_slots
 from zako_serving.http_adapter import SSE_TOOL_KEEPALIVE_INTERVAL_S, ZakoHTTPServer, make_handler
 from zako_serving.configuration import (
     DEFAULT_MAX_TOKENS, AuthConfig, resolve_auth_config, 
@@ -80,19 +82,22 @@ def build_pool_from_config(
     default_max_queue: int = 16,
     default_max_tokens: int = DEFAULT_MAX_TOKENS,
     default_gpu_profile: Optional[str] = None,
+    default_max_memory_gib: float = 0.0,
 ) -> MultiModelRouter:
     """Build a MultiModelRouter from a list of per-model configuration dicts."""
     contexts: List[ServerContext] = []
     for idx, cfg in enumerate(pool_entries):
         if not isinstance(cfg, dict):
             raise ValueError(f"Pool entry #{idx} must be a JSON object")
-        pin = bool(cfg.get("pin", False))
-        lazy_load = False if pin else bool(cfg.get("lazy_load", False))
+        from zako_serving.service import parse_bool_flag
+        pin = parse_bool_flag(cfg.get("pin", False), False)
+        lazy_load = False if pin else parse_bool_flag(cfg.get("lazy_load", False), False)
         idle_timeout_sec = max(0.0, float(cfg.get("idle_timeout_sec", 0.0) or 0.0))
         track = str(cfg.get("track") or "auto")
         mode = str(cfg.get("mode") or "hybrid")
         kv = str(cfg.get("kv") or "int8")
         max_slots = int(cfg.get("max_slots") or 1)
+        max_memory_gib = max(0.0, float(cfg.get("max_memory_gib", default_max_memory_gib) or 0.0))
         max_queue = int(cfg.get("max_queue", default_max_queue))
         max_tokens = int(cfg.get("max_tokens", default_max_tokens))
         max_seq = int(cfg["max_seq"]) if cfg.get("max_seq") is not None else None
@@ -110,6 +115,23 @@ def build_pool_from_config(
                 track=track,
                 gpu_profile=default_gpu_profile,
                 explicit_dflash=dflash_arg,
+            )
+
+        if max_memory_gib > 0.0:
+            _fam_for_budget = cfg.get("family") or (resolved_spec.family if resolved_spec else None)
+            _mid_for_budget = str(cfg.get("model_id") or (resolved_spec.model_id if resolved_spec else ""))
+            _is_g4_budget = (
+                track == "gemma4"
+                or resolved_track == "gemma4"
+                or str(_fam_for_budget or "").startswith("gemma4")
+            )
+            max_slots = compute_budget_max_slots(
+                max_memory_gib,
+                model_id=_mid_for_budget,
+                family=_fam_for_budget,
+                max_ctx=max_seq or (65536 if _is_g4_budget else 131072),
+                kv_mode=_normalize_gemma4_kv(kv) if _is_g4_budget else kv,
+                max_slots_cap=4 if _is_g4_budget else 8,
             )
 
         if engine_cmd_arg:
@@ -218,6 +240,7 @@ def build_pool_from_config(
             default_mode=mode,
             auto_start=not lazy_load,
             gpu_profile=default_gpu_profile,
+            max_memory_gib=max_memory_gib,
         )
         contexts.append(
             ServerContext(
@@ -231,6 +254,8 @@ def build_pool_from_config(
                 default_sampling=cfg.get("default_sampling"),
                 max_queue=max_queue,
                 max_seq=eff_max_seq,
+                max_slots=max_slots,
+                kv_mode=kv,
                 model_aliases=aliases,
                 resolved_track=resolved_track,
                 resolved_family=resolved_family,
@@ -239,6 +264,7 @@ def build_pool_from_config(
                 lazy_load=lazy_load,
                 pin=pin,
                 evict_paths=evict_paths,
+                max_memory_gib=max_memory_gib,
             )
         )
     return MultiModelRouter(contexts, default_model_id=default_model_id)
@@ -335,6 +361,7 @@ def discover_auto_pool_entries(
             "kv": eff_kv,
             "mode": getattr(args, "mode", "hybrid"),
             "max_slots": int(getattr(args, "max_slots", 1) or 1),
+            "max_memory_gib": max(0.0, float(getattr(args, "max_memory_gib", 0.0) or 0.0)),
             "max_queue": int(getattr(args, "max_queue", 16) or 16),
             "max_tokens": int(getattr(args, "max_tokens", DEFAULT_MAX_TOKENS) or DEFAULT_MAX_TOKENS),
             "fp4": bool(getattr(args, "fp4", False)),
@@ -451,6 +478,27 @@ class _WorkerClusterClient:
             pass
         return 0.0
 
+    @staticmethod
+    def _read_proc_meminfo_mib(path: str = "/proc/meminfo") -> Tuple[float, float]:
+        total_mib = 0.0
+        avail_mib = 0.0
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            total_mib = float(parts[1]) / 1024.0
+                    elif line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            avail_mib = float(parts[1]) / 1024.0
+                    if total_mib > 0.0 and avail_mib > 0.0:
+                        break
+        except (OSError, ValueError):
+            pass
+        return round(total_mib, 1), round(avail_mib, 1)
+
     def _read_vram_mib(self) -> Tuple[float, float]:
         now = time.monotonic()
         with self._vram_lock:
@@ -458,6 +506,7 @@ class _WorkerClusterClient:
                 return self._vram_cached
         total_mib = 0.0
         free_mib = 0.0
+        saw_na = False
         try:
             proc = subprocess.run(
                 [
@@ -479,9 +528,12 @@ class _WorkerClusterClient:
                             free_mib += float(parts[1])
                         except ValueError:
                             # Unified-memory GPUs (e.g. GB10) report [N/A]
+                            saw_na = True
                             continue
         except (OSError, subprocess.SubprocessError):
             pass
+        if total_mib <= 0.0 and saw_na:
+            total_mib, free_mib = self._read_proc_meminfo_mib()
         result = (round(total_mib, 1), round(free_mib, 1))
         with self._vram_lock:
             self._vram_cached = result
@@ -493,26 +545,56 @@ class _WorkerClusterClient:
             ctxs = list(self._ctx.contexts.values())  # type: ignore[union-attr]
             models = [c.model_id for c in ctxs]
             max_ctx = max((int(getattr(c, "max_seq", 0) or 0) for c in ctxs), default=0)
-            max_concurrent = sum(int(getattr(c, "max_concurrent", 1) or 1) for c in ctxs)
+            model_slots: Dict[str, int] = {}
+            max_queue = 0
             active_requests = 0
             queue_depth = 0
             for c in ctxs:
                 qs = c.queue_stats() if hasattr(c, "queue_stats") else {}
+                slots = int(
+                    qs.get(
+                        "execution_slots",
+                        qs.get("max_concurrent", getattr(c, "execution_slots", getattr(c, "max_concurrent", 1))),
+                    )
+                    or 1
+                )
+                model_slots[c.model_id] = slots
+                max_queue += int(qs.get("max_queue", getattr(c, "max_queue", 0)) or 0)
                 active_requests += int(qs.get("active_requests", 0) or 0)
                 queue_depth += int(qs.get("queue_depth", 0) or 0)
+            max_concurrent = max(model_slots.values(), default=1)
+            max_memory_gib = max(
+                (float(getattr(c, "max_memory_gib", 0.0) or 0.0) for c in ctxs),
+                default=0.0,
+            )
             return {
                 "models": models,
                 "max_ctx": max_ctx,
+                "execution_slots": max_concurrent,
                 "max_concurrent": max_concurrent,
+                "max_memory_gib": max_memory_gib,
+                "max_queue": max_queue,
+                "model_slots": model_slots,
                 "active_requests": active_requests,
                 "queue_depth": queue_depth,
             }
         qs = self._ctx.queue_stats() if hasattr(self._ctx, "queue_stats") else {}
         model_id = getattr(self._ctx, "model_id", None)
+        slots = int(
+            qs.get(
+                "execution_slots",
+                qs.get("max_concurrent", getattr(self._ctx, "execution_slots", getattr(self._ctx, "max_concurrent", 1))),
+            )
+            or 1
+        )
         return {
             "models": [model_id] if model_id else [],
             "max_ctx": int(getattr(self._ctx, "max_seq", 0) or 0),
-            "max_concurrent": int(qs.get("max_concurrent", getattr(self._ctx, "max_concurrent", 1)) or 1),
+            "execution_slots": slots,
+            "max_concurrent": slots,
+            "max_memory_gib": float(getattr(self._ctx, "max_memory_gib", 0.0) or 0.0),
+            "max_queue": int(qs.get("max_queue", getattr(self._ctx, "max_queue", 0)) or 0),
+            "model_slots": {model_id: slots} if model_id else {},
             "active_requests": int(qs.get("active_requests", 0) or 0),
             "queue_depth": int(qs.get("queue_depth", 0) or 0),
         }
@@ -523,7 +605,11 @@ class _WorkerClusterClient:
         return {
             "models": load["models"],
             "max_ctx": load["max_ctx"],
+            "execution_slots": load["execution_slots"],
             "max_concurrent": load["max_concurrent"],
+            "max_memory_gib": load["max_memory_gib"],
+            "max_queue": load["max_queue"],
+            "model_slots": load["model_slots"],
             "active_requests": load["active_requests"],
             "queue_depth": load["queue_depth"],
             "vram_total_mib": vram_total,
@@ -562,7 +648,11 @@ class _WorkerClusterClient:
             "url": self.url,
             "tier": self.tier,
             "max_ctx": caps["max_ctx"],
+            "execution_slots": caps["execution_slots"],
             "max_concurrent": caps["max_concurrent"],
+            "max_memory_gib": caps["max_memory_gib"],
+            "max_queue": caps["max_queue"],
+            "model_slots": caps["model_slots"],
             "models": caps["models"],
             "vram_total_mib": caps["vram_total_mib"],
             "vram_free_mib": caps["vram_free_mib"],
@@ -694,6 +784,17 @@ def main() -> None:
         action="store_true",
         default=False,
         help="Pin engine subprocess warm (disables lazy_load and blocks idle/manual unload unless forced)",
+    )
+    _env_max_mem_raw = (os.environ.get("ZAKO_MAX_MEMORY_GIB") or "").strip()
+    try:
+        _default_max_memory_gib = max(0.0, float(_env_max_mem_raw)) if _env_max_mem_raw else 0.0
+    except ValueError:
+        _default_max_memory_gib = 0.0
+    ap.add_argument(
+        "--max-memory-gib",
+        type=float,
+        default=_default_max_memory_gib,
+        help="Optional VRAM+RAM memory budget in GiB for dynamic concurrency slot scaling (0 = disabled, env ZAKO_MAX_MEMORY_GIB)",
     )
     ap.add_argument(
         "--pool-config",
@@ -853,6 +954,7 @@ def main() -> None:
             default_max_queue=args.max_queue,
             default_max_tokens=args.max_tokens,
             default_gpu_profile=detected_gpu_prof,
+            default_max_memory_gib=max(0.0, float(args.max_memory_gib or 0.0)),
         )
         advertise_url = (args.advertise_url or "").strip() or f"http://{args.host}:{args.port}"
         cluster_client = _WorkerClusterClient(
@@ -954,6 +1056,23 @@ def main() -> None:
     print(f"[serve] Loading tokenizer from {tok_dir}...", flush=True)
     tokenizer = load_qwen4_tokenizer(tok_dir)
 
+    effective_max_memory_gib = max(0.0, float(args.max_memory_gib or 0.0))
+    effective_max_slots = int(args.max_slots or 1)
+    if effective_max_memory_gib > 0.0:
+        _is_g4_single = (
+            args.track == "gemma4"
+            or resolved_track == "gemma4"
+            or (resolved_spec is not None and resolved_spec.family == _model_registry.FAMILY_GEMMA4)
+        )
+        effective_max_slots = compute_budget_max_slots(
+            effective_max_memory_gib,
+            model_id=args.model_id or (resolved_spec.model_id if resolved_spec else ""),
+            family=resolved_spec.family if resolved_spec else None,
+            max_ctx=args.max_seq or (65536 if _is_g4_single else 131072),
+            kv_mode=_normalize_gemma4_kv(args.kv) if _is_g4_single else args.kv,
+            max_slots_cap=4 if _is_g4_single else 8,
+        )
+
     if args.engine_cmd:
         cmd = shlex.split(args.engine_cmd)
         backend_desc = f"custom ({cmd[0]})"
@@ -976,9 +1095,9 @@ def main() -> None:
             cmd += ["--max-seq", str(args.max_seq)]
         if args.kv:
             cmd += ["--kv", args.kv]
-        if args.max_slots and args.max_slots > 1:
-            cmd += ["--serve-batch", "--max-slots", str(args.max_slots)]
-            backend_desc = f"zako (batch x{args.max_slots}, kv={args.kv})"
+        if effective_max_slots > 1:
+            cmd += ["--serve-batch", "--max-slots", str(effective_max_slots)]
+            backend_desc = f"zako (batch x{effective_max_slots}, kv={args.kv})"
         else:
             cmd += ["--serve-stdin"]
             backend_desc = f"zako (kv={args.kv})"
@@ -1001,7 +1120,7 @@ def main() -> None:
             lamq_experts=args.lamq_experts,
             lamq_meta=args.lamq_meta,
             router_mode=args.router_mode,
-            max_slots=args.max_slots,
+            max_slots=effective_max_slots,
             max_tokens=args.max_tokens,
         )
 
@@ -1048,6 +1167,7 @@ def main() -> None:
         default_mode=args.mode,
         auto_start=not effective_lazy_load,
         gpu_profile=effective_gpu_profile,
+        max_memory_gib=effective_max_memory_gib,
     )
     ctx = ServerContext(
         worker=worker,
@@ -1068,6 +1188,8 @@ def main() -> None:
         },
         max_queue=args.max_queue,
         max_seq=effective_max_seq,
+        max_slots=effective_max_slots,
+        kv_mode=args.kv,
         model_aliases=model_aliases,
         resolved_track=resolved_track,
         resolved_family=resolved_spec.family if resolved_spec else None,
@@ -1076,6 +1198,7 @@ def main() -> None:
         lazy_load=effective_lazy_load,
         pin=effective_pin,
         evict_paths=_extract_weight_paths_from_cmd(cmd),
+        max_memory_gib=effective_max_memory_gib,
     )
 
     advertise_url = (args.advertise_url or "").strip() or f"http://{args.host}:{args.port}"
