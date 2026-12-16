@@ -48,6 +48,10 @@ struct Qwen4IQEngine {
     cudaEvent_t  ev_moe_done     = nullptr;
     cudaEvent_t  ev_sh_done      = nullptr;
     cudaEvent_t  ev_pf_h2d_done[2]{};
+    cudaStream_t indexer_stream  = nullptr;
+    cudaEvent_t  ev_idx_start    = nullptr;
+    cudaEvent_t  ev_idx_done     = nullptr;
+    bool use_indexer_stream      = true;
     bool use_async_pf_stage      = true;
     bool use_dynamic_residency   = true;
     bool use_cpu_cold_moe        = true;
@@ -675,7 +679,8 @@ struct Qwen4IQEngine {
         const __nv_bfloat16* X_bf16,
         const block_q8_1* X_q8,
         void* Y,
-        int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false
+        int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false,
+        cudaStream_t exec_stream = nullptr
     );
     void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off = 0);
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm);

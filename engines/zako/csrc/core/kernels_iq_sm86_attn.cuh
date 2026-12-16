@@ -324,10 +324,16 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     if (tid == 0) {
         float gm = 0.0f;
         for (int i = 0; i < 16; ++i) gm = fmaxf(gm, s_max[i]);
+        s_max[0] = gm;
         s_scale = (gm > 1e-12f) ? (255.0f / gm) : 0.0f;
         s_cnt = 0;
     }
     __syncthreads();
+    if (s_max[0] <= 0.0f) {
+        // Exact fast-path: all scores <= 0 -> every group falls in bin 0 -> deterministic ascending [0..511].
+        dst[tid] = tid;
+        return;
+    }
 
     float scale = s_scale;
     for (int i = tid; i < valid_g4; i += 512) {
@@ -355,27 +361,29 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __syncthreads();
 
     int tb = s_thresh_bin;
-    for (int i = tid; i < valid_g4; i += 512) {
-        float4 v4 = sc4[i];
-        int b0 = (v4.x > 0.0f) ? min(255, max(1, (int)(v4.x * scale))) : 0;
-        int b1 = (v4.y > 0.0f) ? min(255, max(1, (int)(v4.y * scale))) : 0;
-        int b2 = (v4.z > 0.0f) ? min(255, max(1, (int)(v4.z * scale))) : 0;
-        int b3 = (v4.w > 0.0f) ? min(255, max(1, (int)(v4.w * scale))) : 0;
-        int base_i = i << 2;
-        if (b0 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 0; }
-        if (b1 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 1; }
-        if (b2 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 2; }
-        if (b3 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 3; }
-    }
-    for (int i = (valid_g4 << 2) + tid; i < valid_g; i += 512) {
-        float v = sc[i];
-        int bin = (v > 0.0f) ? min(255, max(1, (int)(v * scale))) : 0;
-        if (bin > tb) {
-            unsigned int pos = atomicAdd(&s_cnt, 1u);
-            if (pos < (unsigned int)GRP_BUDGET) s_topk[pos] = i;
+    if (tb < 255) {
+        for (int i = tid; i < valid_g4; i += 512) {
+            float4 v4 = sc4[i];
+            int b0 = (v4.x > 0.0f) ? min(255, max(1, (int)(v4.x * scale))) : 0;
+            int b1 = (v4.y > 0.0f) ? min(255, max(1, (int)(v4.y * scale))) : 0;
+            int b2 = (v4.z > 0.0f) ? min(255, max(1, (int)(v4.z * scale))) : 0;
+            int b3 = (v4.w > 0.0f) ? min(255, max(1, (int)(v4.w * scale))) : 0;
+            int base_i = i << 2;
+            if (b0 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 0; }
+            if (b1 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 1; }
+            if (b2 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 2; }
+            if (b3 > tb) { unsigned int p = atomicAdd(&s_cnt, 1u); if (p < (unsigned int)GRP_BUDGET) s_topk[p] = base_i + 3; }
         }
+        for (int i = (valid_g4 << 2) + tid; i < valid_g; i += 512) {
+            float v = sc[i];
+            int bin = (v > 0.0f) ? min(255, max(1, (int)(v * scale))) : 0;
+            if (bin > tb) {
+                unsigned int pos = atomicAdd(&s_cnt, 1u);
+                if (pos < (unsigned int)GRP_BUDGET) s_topk[pos] = i;
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
     // Wave 3: 512-thread parallel deterministic fill for bin == tb (5 us even at 1M tokens!)
     __shared__ unsigned int s_wcnt[16];
     __shared__ unsigned int s_woff[16];
@@ -724,6 +732,103 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
             if (d == 0) idx_k_grp_sc_cache[g] = sc;
         }
+    }
+}
+
+// Dedicated 128-thread QSA Indexer Q-RoPE + Group-4 K-Compress kernel for indexer_stream overlap!
+// Bit-identical to y=20..24 of k_qsa_qkv_rope_store_kv_iq, with 0 idle warps (128 threads vs 256).
+// Grid: (B, 5), Block: (128)  [y=0..3: idx_q heads, y=4: idx_k_grp4]
+__global__ void __launch_bounds__(128) k_qsa_idx_rope_store_iq(
+    const __nv_bfloat16* __restrict__ idx_qk,        // [B, 640] (0..511 Q, 512..639 K_raw)
+    const float* __restrict__ idx_qn_w,              // [128] F32 direct
+    const float* __restrict__ idx_kn_w,              // [128] F32 direct
+    const __nv_bfloat16* __restrict__ idx_tail,      // [3, 128] READ-ONLY tail of incomplete group
+    int8_t* __restrict__ idx_q_s8_out,               // [B, 4, 128]
+    float* __restrict__ idx_q_sc_out,                // [B, 4]
+    int8_t* __restrict__ idx_k_grp_cache,            // [max_groups, 128] INT8
+    float* __restrict__ idx_k_grp_sc_cache,          // [max_groups] FP32
+    __nv_bfloat16* __restrict__ idx_k_raw_saved,     // [B, 128] (nullable)
+    const int* __restrict__ d_base_pos, int base_pos_imm
+) {
+    int b = blockIdx.x;
+    int y = blockIdx.y; // 0..3 = idx_q, 4 = idx_k_grp4
+    int d = threadIdx.x;
+    int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    int pos = base_pos + b;
+
+    if (y < 4) {
+        __shared__ float sm[4];
+        __shared__ float s_buf[128];
+        float v = __bfloat162float(idx_qk[(size_t)b * 640 + y * 128 + d]);
+        float sq = warp_reduce_sum(v * v);
+        if ((d & 31) == 0) sm[d >> 5] = sq;
+        __syncthreads();
+        if (d < 4) {
+            float s = sm[d];
+            s += __shfl_xor_sync(0xFu, s, 2); s += __shfl_xor_sync(0xFu, s, 1);
+            if (d == 0) sm[0] = rsqrtf(s * (1.0f / 128.0f) + RMS_NORM_EPS);
+        }
+        __syncthreads();
+        float x = __bfloat162float(__float2bfloat16(v * sm[0] * idx_qn_w[d]));
+        s_buf[d] = x;
+        __syncthreads();
+        if (d < ATTN_ROPE_DIM) {
+            int pair = d & 31;
+            float cs, sn;
+            rope_cos_sin_64(pos, pair, cs, sn);
+            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
+        }
+        float wm = warp_reduce_max(fabsf(x));
+        if ((d & 31) == 0) sm[d >> 5] = wm;
+        __syncthreads();
+        float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        float sc = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
+        int q = max(-127, min(127, __float2int_rn(x / sc)));
+        idx_q_s8_out[((size_t)b * 4 + y) * 128 + d] = (int8_t)q;
+        if (d == 0) idx_q_sc_out[(size_t)b * 4 + y] = sc;
+    } else {
+        __nv_bfloat16 k_cur = idx_qk[(size_t)b * 640 + 512 + d];
+        if (idx_k_raw_saved != nullptr) idx_k_raw_saved[(size_t)b * 128 + d] = k_cur;
+        if ((pos & 3) != 3) return;
+        int g    = pos >> 2;
+        int pos0 = g << 2;
+        __shared__ float sm[4];
+        __shared__ float s_buf[128];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int p = pos0 + j;
+            __nv_bfloat16 kv = (p < base_pos) ? idx_tail[(size_t)j * 128 + d]
+                                              : idx_qk[(size_t)(p - base_pos) * 640 + 512 + d];
+            sum += __bfloat162float(kv);
+        }
+        float km = __bfloat162float(__float2bfloat16(sum * 0.25f));
+        float sq = warp_reduce_sum(km * km);
+        if ((d & 31) == 0) sm[d >> 5] = sq;
+        __syncthreads();
+        if (d < 4) {
+            float s = sm[d];
+            s += __shfl_xor_sync(0xFu, s, 2); s += __shfl_xor_sync(0xFu, s, 1);
+            if (d == 0) sm[0] = rsqrtf(s * (1.0f / 128.0f) + RMS_NORM_EPS);
+        }
+        __syncthreads();
+        float x = __bfloat162float(__float2bfloat16(km * sm[0] * idx_kn_w[d]));
+        s_buf[d] = x;
+        __syncthreads();
+        if (d < ATTN_ROPE_DIM) {
+            int pair = d & 31;
+            float cs, sn;
+            rope_cos_sin_64(pos0, pair, cs, sn);
+            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
+        }
+        float wm = warp_reduce_max(fabsf(x));
+        if ((d & 31) == 0) sm[d >> 5] = wm;
+        __syncthreads();
+        float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        float sc = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
+        int q = max(-127, min(127, __float2int_rn(x / sc)));
+        idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
+        if (d == 0) idx_k_grp_sc_cache[g] = sc;
     }
 }
 

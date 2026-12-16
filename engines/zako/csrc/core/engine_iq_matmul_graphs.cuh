@@ -9,19 +9,21 @@ inline void Qwen4IQEngine::matmul_iq(
     const __nv_bfloat16* X_bf16,
     const block_q8_1* X_q8,
     void* Y,
-    int B, bool out_f32, bool allow_s8tc_drafter, bool exact_verify
+    int B, bool out_f32, bool allow_s8tc_drafter, bool exact_verify,
+    cudaStream_t exec_stream
 ) {
+    cudaStream_t s = (exec_stream != nullptr) ? exec_stream : stream;
     bool use_exact = exact_verify || (B <= 64);
     if (W.gtype == GGML_TYPE_BF16 && use_exact) {
         if (W.N <= 128 && (W.K & 7) == 0) {
             // High-occupancy 1-row/block BF16 MMV for small-N (gdn.ba [64, 2048] -> 64 blocks = 78% SM!)
             if (B == 1) {
-                if (out_f32) k_bf16_mmv_1row_256<1, true> <<<dim3(W.N, 1), 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
-                else         k_bf16_mmv_1row_256<1, false><<<dim3(W.N, 1), 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                if (out_f32) k_bf16_mmv_1row_256<1, true> <<<dim3(W.N, 1), 256, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                else         k_bf16_mmv_1row_256<1, false><<<dim3(W.N, 1), 256, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
             } else {
                 dim3 g(W.N, (B + 7) / 8);
-                if (out_f32) k_bf16_mmv_1row_256<8, true> <<<g, 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
-                else         k_bf16_mmv_1row_256<8, false><<<g, 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                if (out_f32) k_bf16_mmv_1row_256<8, true> <<<g, 256, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                else         k_bf16_mmv_1row_256<8, false><<<g, 256, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
             }
             return;
         } else if (W.N <= 1024 && (W.K & 7) == 0) {
@@ -29,41 +31,41 @@ inline void Qwen4IQEngine::matmul_iq(
             // 4-row uint4 MMV for both B=1 and B>1 so exact_path is 0-DIFF across B=1..128!
             if (B == 1) {
                 dim3 g((W.N + 3) / 4, 1);
-                if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
-                else         k_bf16_mmv_batched<1, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+                else         k_bf16_mmv_batched<1, false><<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
             } else {
                 dim3 g((W.N + 3) / 4, (B + 7) / 8);
-                if (out_f32) k_bf16_mmv_batched<8, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
-                else         k_bf16_mmv_batched<8, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                if (out_f32) k_bf16_mmv_batched<8, true> <<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                else         k_bf16_mmv_batched<8, false><<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
             }
             return;
         } else if ((W.K & 15) == 0) {
             // Native BF16 Tensor Core GEMV (100% 0-diff across B=1..128!)
             dim3 g((W.N + 15) / 16, (B + 7) / 8);
-            if (out_f32) k_bf16_tc_16r_sk4<true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
-            else         k_bf16_tc_16r_sk4<false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            if (out_f32) k_bf16_tc_16r_sk4<true> <<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            else         k_bf16_tc_16r_sk4<false><<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
             return;
         } else if (B == 1) {
             dim3 g((W.N + 3) / 4, 1);
-            if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
-            else         k_bf16_mmv_batched<1, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            if (out_f32) k_bf16_mmv_batched<1, true> <<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            else         k_bf16_mmv_batched<1, false><<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
             return;
         } else {
             dim3 g((W.N + 3) / 4, (B + 7) / 8);
-            if (out_f32) k_bf16_mmv_batched<8, true> <<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
-            else         k_bf16_mmv_batched<8, false><<<g, 128, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            if (out_f32) k_bf16_mmv_batched<8, true> <<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            else         k_bf16_mmv_batched<8, false><<<g, 128, 0, s>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
             return;
         }
     } else if (W.gtype == GGML_TYPE_F32 && use_exact) {
         if (B == 1) {
             dim3 g(W.N, 1);
-            if (out_f32) k_f32_mmv_1row_256<1, true> <<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, 1);
-            else         k_f32_mmv_1row_256<1, false><<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            if (out_f32) k_f32_mmv_1row_256<1, true> <<<g, 256, 0, s>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, 1);
+            else         k_f32_mmv_1row_256<1, false><<<g, 256, 0, s>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, 1);
             return;
         } else {
             dim3 g(W.N, (B + 7) / 8);
-            if (out_f32) k_f32_mmv_1row_256<8, true> <<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, B);
-            else         k_f32_mmv_1row_256<8, false><<<g, 256, 0, stream>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            if (out_f32) k_f32_mmv_1row_256<8, true> <<<g, 256, 0, s>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, B);
+            else         k_f32_mmv_1row_256<8, false><<<g, 256, 0, s>>>((const float*)W.ptr, X_bf16, Y, W.N, W.K, B);
             return;
         }
     }
@@ -76,19 +78,19 @@ inline void Qwen4IQEngine::matmul_iq(
                 if (W.K == 256) { \
                     if (gpu_sm_major >= 12) { \
                         int g = (n_tiles + 1) / 2; \
-                        if (out_f32) k_s8tc_packed_32r_b1<GT, true> <<<g, 64, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
-                        else         k_s8tc_packed_32r_b1<GT, false><<<g, 64, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        if (out_f32) k_s8tc_packed_32r_b1<GT, true> <<<g, 64, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        else         k_s8tc_packed_32r_b1<GT, false><<<g, 64, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
                     } else { \
                         int g = (n_tiles + 3) / 4; \
-                        if (out_f32) k_s8tc_packed_64r_b1<GT, true> <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
-                        else         k_s8tc_packed_64r_b1<GT, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        if (out_f32) k_s8tc_packed_64r_b1<GT, true> <<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                        else         k_s8tc_packed_64r_b1<GT, false><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
                     } \
                 } else if ((W.N <= 512 && W.K >= 4096) || (W.N <= 128 && W.K >= 1024)) { \
-                    if (out_f32) k_s8tc_packed_16r_sk8_b1<GT, true> <<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
-                    else         k_s8tc_packed_16r_sk8_b1<GT, false><<<n_tiles, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    if (out_f32) k_s8tc_packed_16r_sk8_b1<GT, true> <<<n_tiles, 256, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    else         k_s8tc_packed_16r_sk8_b1<GT, false><<<n_tiles, 256, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
                 } else { \
-                    if (out_f32) k_s8tc_packed_16r_sk4_b1<GT, true> <<<n_tiles, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
-                    else         k_s8tc_packed_16r_sk4_b1<GT, false><<<n_tiles, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    if (out_f32) k_s8tc_packed_16r_sk4_b1<GT, true> <<<n_tiles, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
+                    else         k_s8tc_packed_16r_sk4_b1<GT, false><<<n_tiles, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K); \
                 } \
             } while (0)
             DISPATCH_S8TC_TYPE(W.gtype, CALL_S8P_B1);
@@ -101,14 +103,14 @@ inline void Qwen4IQEngine::matmul_iq(
             #define CALL_S8P(GT) do { \
                 if (W.K == 256) { \
                     int g = (n_tiles + 3) / 4; \
-                    if (out_f32) k_s8tc_packed_64r<GT, BT, true>     <<<dim3(g, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
-                    else         k_s8tc_packed_64r<GT, BT, false>    <<<dim3(g, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    if (out_f32) k_s8tc_packed_64r<GT, BT, true>     <<<dim3(g, gy), 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    else         k_s8tc_packed_64r<GT, BT, false>    <<<dim3(g, gy), 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
                 } else if ((W.N <= 512 && W.K >= 4096) || (W.N <= 128 && W.K >= 1024)) { \
-                    if (out_f32) k_s8tc_packed_16r_sk8<GT, BT, true> <<<dim3(n_tiles, gy), 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
-                    else         k_s8tc_packed_16r_sk8<GT, BT, false><<<dim3(n_tiles, gy), 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    if (out_f32) k_s8tc_packed_16r_sk8<GT, BT, true> <<<dim3(n_tiles, gy), 256, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    else         k_s8tc_packed_16r_sk8<GT, BT, false><<<dim3(n_tiles, gy), 256, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
                 } else { \
-                    if (out_f32) k_s8tc_packed_16r_sk4<GT, BT, true> <<<dim3(n_tiles, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
-                    else         k_s8tc_packed_16r_sk4<GT, BT, false><<<dim3(n_tiles, gy), 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    if (out_f32) k_s8tc_packed_16r_sk4<GT, BT, true> <<<dim3(n_tiles, gy), 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                    else         k_s8tc_packed_16r_sk4<GT, BT, false><<<dim3(n_tiles, gy), 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
                 } \
             } while (0)
             DISPATCH_S8TC_TYPE(W.gtype, CALL_S8P);
@@ -123,15 +125,15 @@ inline void Qwen4IQEngine::matmul_iq(
     if (!W.is_s8tc && X_q8 != nullptr && B <= 8 && W.gtype != GGML_TYPE_BF16 && W.gtype != GGML_TYPE_F32) {
         if (allow_s8tc_drafter && B >= 2 && W.gtype == GGML_TYPE_Q4_0 && W.N >= 512 && W.K >= 512) {
             int g = (W.N + 15) / 16;
-            if (out_f32) k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, true> <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
-            else         k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
+            if (out_f32) k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, true> <<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
+            else         k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, false><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
             return;
         }
         if (B >= 2 && W.K == 2048 && W.N >= 512) {
             #define CALL_MMVQ_SX(GT) do { \
                 int g = (W.N + 15) / 16; \
-                if (out_f32) k_ggml_mmvq_32_k2048_sx<GT, 8, 4, true> <<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
-                else         k_ggml_mmvq_32_k2048_sx<GT, 8, 4, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
+                if (out_f32) k_ggml_mmvq_32_k2048_sx<GT, 8, 4, true> <<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
+                else         k_ggml_mmvq_32_k2048_sx<GT, 8, 4, false><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
             } while (0)
             DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ_SX);
             #undef CALL_MMVQ_SX
@@ -142,19 +144,19 @@ inline void Qwen4IQEngine::matmul_iq(
             #define CALL_MMVQ(GT) do { \
                 if (W.K == 256) { \
                     int g = (W.N + 15) / 16; \
-                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 8, true><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    else         k_ggml_mmvq_subwarp<GT, BT, 8, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 8, true><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_subwarp<GT, BT, 8, false><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
                 } else if (W.K == 512) { \
                     int g = (W.N + 7) / 8; \
-                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 16, true><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    else         k_ggml_mmvq_subwarp<GT, BT, 16, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 16, true><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_subwarp<GT, BT, 16, false><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
                 } else if (W.N <= 512 && W.K >= 4096) { \
-                    if (out_f32) k_ggml_mmvq_1row_256<GT, BT, true><<<W.N, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    else         k_ggml_mmvq_1row_256<GT, BT, false><<<W.N, 256, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    if (out_f32) k_ggml_mmvq_1row_256<GT, BT, true><<<W.N, 256, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_1row_256<GT, BT, false><<<W.N, 256, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
                 } else { \
                     int g = (W.N + 3) / 4; \
-                    if (out_f32) k_ggml_mmvq_32<GT, BT, true><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    else         k_ggml_mmvq_32<GT, BT, false><<<g, 128, 0, stream>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    if (out_f32) k_ggml_mmvq_32<GT, BT, true><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_32<GT, BT, false><<<g, 128, 0, s>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
                 } \
             } while (0)
             DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ);

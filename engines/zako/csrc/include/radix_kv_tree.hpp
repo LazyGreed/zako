@@ -54,6 +54,44 @@ public:
         std::shared_ptr<RadixGdnCheckpoint> gdn_ckpt;
     };
 
+    struct PrefixPeek {
+        int matched_pages = 0;
+        int matched_tokens = 0;
+        int ckpt_pages = 0;
+        int ckpt_tokens = 0;
+    };
+
+    // Read-only prefix probe for scheduler admission scoring (does NOT mutate LRU timestamps or stats).
+    PrefixPeek peek_prefix(const std::vector<int64_t>& prompt_ids) const noexcept {
+        PrefixPeek res;
+        const int total_pages = static_cast<int>(prompt_ids.size()) / page_tokens_;
+        if (total_pages <= 0) return res;
+        const Node* cur = root_.get();
+        int pg_off = 0;
+        while (pg_off < total_pages) {
+            const uint64_t key = hash_single_page(prompt_ids.data() + static_cast<size_t>(pg_off) * page_tokens_, page_tokens_);
+            auto it = cur->children.find(key);
+            if (it == cur->children.end()) break;
+            const Node* child = it->second.get();
+            const int edge_pages = static_cast<int>(child->phys_pages.size());
+            const int common = common_prefix_pages(
+                child->tokens.data(), edge_pages,
+                prompt_ids.data() + static_cast<size_t>(pg_off) * page_tokens_, total_pages - pg_off
+            );
+            if (common == 0) break;
+            pg_off += common;
+            res.matched_pages = pg_off;
+            res.matched_tokens = pg_off * page_tokens_;
+            if (common == edge_pages && child->gdn_ckpt && child->gdn_ckpt->pos == res.matched_tokens) {
+                res.ckpt_pages = res.matched_pages;
+                res.ckpt_tokens = res.matched_tokens;
+            }
+            if (common < edge_pages) break;
+            cur = child;
+        }
+        return res;
+    }
+
     explicit RadixKvTree(int32_t page_tokens = 256)
         : page_tokens_(std::max<int32_t>(1, page_tokens)),
           root_(std::make_unique<Node>()) {}
