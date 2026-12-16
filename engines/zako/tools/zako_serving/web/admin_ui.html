@@ -453,7 +453,7 @@
             </div>
           </div>
 
-          <p class="muted">Catalog entries describe planned capacity compared against live observed worker settings.</p>
+          <p class="muted">Gateway-enforced model limits and worker residency policies. Per-worker quantization, KV cache, and slot counts are configured on each worker.</p>
           <div id="models-drift-callout" class="drift-callout" role="status" aria-live="polite" hidden>
             <div class="drift-callout-head">
               <span class="index-label drift-callout-kicker">CONFIG DRIFT</span>
@@ -466,151 +466,61 @@
               <thead>
                 <tr>
                   <th>Model</th>
-                  <th>Track / Quant</th>
-                  <th>KV mode</th>
-                  <th>Context × slots</th>
-                  <th>Weights</th>
-                  <th>Est. KV</th>
-                  <th>Est. VRAM</th>
+                  <th>Max Context / Output</th>
                   <th>RPM / TPM</th>
-                  <th>Observed / Drift</th>
+                  <th>Idle Timeout</th>
+                  <th>Observed Workers</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="models-tbody">
-                <tr><td colspan="10" class="empty-cell">No models configured yet.</td></tr>
+                <tr><td colspan="6" class="empty-cell">No models configured yet.</td></tr>
               </tbody>
             </table>
           </div>
 
           <details id="model-editor" class="editor-disclosure">
-            <summary><span><strong>Model configuration</strong><small>Plan capacity and inspect estimated memory before saving.</small></span><span class="disclosure-indicator" aria-hidden="true"></span></summary>
-            <form id="model-config-form" class="model-calc-layout">
-              <div class="model-fields-col">
-                <div class="form-grid-3">
-                  <div class="field">
-                    <label for="mc-model-id">Model ID</label>
-                    <input id="mc-model-id" type="text" spellcheck="false" placeholder="qwen4-35b-a3b" required>
-                  </div>
-                  <div class="field">
-                    <label for="mc-display-name">Display name</label>
-                    <input id="mc-display-name" type="text" placeholder="Qwen4 35B A3B">
-                  </div>
-                  <div class="field">
-                    <label for="mc-track">Track</label>
-                    <input id="mc-track" type="text" value="text" placeholder="text / multimodal">
-                  </div>
-                  <div class="field">
-                    <label for="mc-quant">Quantization</label>
-                    <input id="mc-quant" type="text" value="Q4_K_M" placeholder="Q4_K_M / FP8 / BF16">
-                  </div>
-                  <div class="field">
-                    <label for="mc-kv-mode">KV Cache Mode</label>
-                    <select id="mc-kv-mode">
-                      <option value="bf16">bf16</option>
-                      <option value="fp8" selected>fp8</option>
-                      <option value="int8">int8</option>
-                      <option value="int4">int4</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="mc-max-ctx">Max Context</label>
-                    <input id="mc-max-ctx" type="number" min="1" step="1" value="131072" required>
-                  </div>
-                  <div class="field">
-                    <label for="mc-max-tokens">Max Output Tokens</label>
-                    <input id="mc-max-tokens" type="number" min="1" step="1" value="32768" required>
-                  </div>
-                  <div class="field">
-                    <label for="mc-max-slots">Max Slots</label>
-                    <input id="mc-max-slots" type="number" min="1" step="1" value="1" required>
-                  </div>
-                  <div class="field">
-                    <label for="mc-weights-gib">Weights (GiB)</label>
-                    <input id="mc-weights-gib" type="number" min="0" step="0.01" value="18.5">
-                  </div>
-                  <div class="field">
-                    <label for="mc-num-layers">Num Layers</label>
-                    <input id="mc-num-layers" type="number" min="1" step="1" value="40">
-                  </div>
-                  <div class="field">
-                    <label for="mc-num-kv-heads">KV Heads</label>
-                    <input id="mc-num-kv-heads" type="number" min="1" step="1" value="4">
-                  </div>
-                  <div class="field">
-                    <label for="mc-head-dim">Head Dim</label>
-                    <input id="mc-head-dim" type="number" min="1" step="1" value="128">
-                  </div>
-                  <div class="field">
-                    <label for="mc-dflash-gib">DFlash Draft (GiB)</label>
-                    <input id="mc-dflash-gib" type="number" min="0" step="0.01" value="0">
-                  </div>
-                  <div class="field">
-                    <label for="mc-host-vram-gib">Host VRAM (GiB)</label>
-                    <input id="mc-host-vram-gib" type="number" min="0" step="0.5" value="24">
-                  </div>
-                  <div class="field">
-                    <label for="mc-rpm-limit">RPM Limit</label>
-                    <input id="mc-rpm-limit" type="number" min="0" step="1" value="0" placeholder="0 = unlimited">
-                  </div>
-                  <div class="field">
-                    <label for="mc-tpm-limit">TPM Limit</label>
-                    <input id="mc-tpm-limit" type="number" min="0" step="1" value="0" placeholder="0 = unlimited">
-                  </div>
-                  <div class="field">
-                    <label for="m-idle-timeout">Idle Timeout (s)</label>
-                    <input id="m-idle-timeout" type="number" min="0" step="1" value="300">
-                  </div>
+            <summary><span class="editor-summary-title">Configure model policy</span><span class="editor-summary-hint">Context, output, rate limits, and VRAM residency</span></summary>
+            <form id="model-config-form" class="model-fields-col">
+              <div class="form-grid form-grid-3">
+                <div class="field">
+                  <label for="mc-model-id">Model ID</label>
+                  <input id="mc-model-id" type="text" required placeholder="qwen4-35b-a3b" autocomplete="off" spellcheck="false">
                 </div>
-
-                <div class="checkbox-row">
-                  <label class="check-field"><input id="m-keep-hot" type="checkbox"><span>Keep hot (pin in VRAM)</span></label>
-                  <label class="check-field"><input id="mc-enabled" type="checkbox" checked><span>Enabled</span></label>
+                <div class="field">
+                  <label for="mc-display-name">Display name</label>
+                  <input id="mc-display-name" type="text" placeholder="Qwen4 35B A3B" autocomplete="off">
                 </div>
-
-                <div class="form-actions">
-                  <button id="mc-save-btn" class="btn-primary btn-sm" type="submit">Save Model Config</button>
-                  <button id="mc-preset-qwen4" class="btn-outline btn-sm" type="button">Qwen 4 defaults</button>
-                  <button id="mc-preset-gemma4" class="btn-outline btn-sm" type="button">Gemma 4 preset</button>
+                <div class="field">
+                  <label for="mc-max-ctx">Max Context</label>
+                  <input id="mc-max-ctx" type="number" min="512" step="512" value="131072">
+                </div>
+                <div class="field">
+                  <label for="mc-max-tokens">Max Output Tokens</label>
+                  <input id="mc-max-tokens" type="number" min="256" step="256" value="32768">
+                </div>
+                <div class="field">
+                  <label for="mc-rpm-limit">RPM Limit</label>
+                  <input id="mc-rpm-limit" type="number" min="0" step="1" placeholder="Unlimited">
+                </div>
+                <div class="field">
+                  <label for="mc-tpm-limit">TPM Limit</label>
+                  <input id="mc-tpm-limit" type="number" min="0" step="1000" placeholder="Unlimited">
+                </div>
+                <div class="field">
+                  <label for="m-idle-timeout">Idle Timeout (s)</label>
+                  <input id="m-idle-timeout" type="number" min="30" max="86400" step="30" value="300">
                 </div>
               </div>
 
-              <aside id="mc-calc-preview" class="mc-calc-preview" aria-live="polite">
-                <div class="calc-head">
-                  <span class="index-label">VRAM / FIT BREAKDOWN</span>
-                  <span id="calc-residency-badge" class="badge">Balanced</span>
-                </div>
+              <div class="form-checks">
+                <label class="check-label"><input id="m-keep-hot" type="checkbox"><span>Keep hot (pin in VRAM)</span></label>
+                <label class="check-label"><input id="mc-enabled" type="checkbox" checked><span>Enabled</span></label>
+              </div>
 
-                <div class="vram-breakdown" aria-label="VRAM breakdown">
-                  <div class="vram-breakdown-head">
-                    <span class="vram-breakdown-label">Estimated Allocation</span>
-                    <span id="vram-breakdown-summary" class="vram-breakdown-summary">0.00 / 24.00 GiB (0.0%)</span>
-                  </div>
-                  <div id="vram-breakdown-bar" class="vram-stack-bar" role="img" aria-label="Stacked VRAM allocation">
-                    <div id="vram-seg-weights" class="vram-seg vram-seg-weights" title="Weights"></div>
-                    <div id="vram-seg-kv" class="vram-seg vram-seg-kv" title="KV Cache"></div>
-                    <div id="vram-seg-dflash" class="vram-seg vram-seg-dflash" title="DFlash"></div>
-                    <div id="vram-seg-overhead" class="vram-seg vram-seg-overhead" title="Overhead"></div>
-                  </div>
-                  <div id="vram-breakdown-legend" class="vram-legend">
-                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-weights" aria-hidden="true"></i>Weights <strong id="vram-leg-weights">0.00 GiB</strong></span>
-                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-kv" aria-hidden="true"></i>KV Cache <strong id="vram-leg-kv">0.00 GiB</strong></span>
-                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-dflash" aria-hidden="true"></i>DFlash <strong id="vram-leg-dflash">0.00 GiB</strong></span>
-                    <span class="vram-legend-item"><i class="vram-swatch vram-seg-overhead" aria-hidden="true"></i>Overhead <strong id="vram-leg-overhead">0.00 GiB</strong></span>
-                  </div>
-                </div>
-
-                <dl class="calc-dl">
-                  <div class="calc-row"><dt>Weights</dt><dd id="calc-weights-gib">0.00 GiB</dd></div>
-                  <div class="calc-row"><dt>KV / Slot</dt><dd id="calc-kv-slot-gib">0.00 GiB</dd></div>
-                  <div class="calc-row"><dt>Total KV Cache</dt><dd id="calc-total-kv-gib">0.00 GiB</dd></div>
-                  <div class="calc-row"><dt>Runtime Overhead</dt><dd id="calc-overhead-gib">0.00 GiB</dd></div>
-                  <div class="calc-row calc-row-total"><dt>Total Estimated</dt><dd id="calc-total-est-gib">0.00 GiB</dd></div>
-                  <div class="calc-row"><dt>Host Fit / Headroom</dt><dd id="calc-host-fit">—</dd></div>
-                </dl>
-
-                <div class="kpi-bar" aria-hidden="true"><div id="calc-fit-bar" class="kpi-bar-fill"></div></div>
-              </aside>
+              <div class="form-actions">
+                <button id="mc-save-btn" class="btn-primary btn-sm" type="submit">Save Model Config</button>
+              </div>
             </form>
           </details>
         </section>

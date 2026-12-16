@@ -66,3 +66,38 @@ def test_operator_table_header_counts():
     assert 'data-view="password"' not in account
     assert 'id="admin-totp-enable-form"' not in text
     assert 'id="desktop-sidebar-toggle"' in text and 'id="desktop-sidebar-toggle"' in account
+
+
+def test_models_panel_hides_non_enforced_worker_fields():
+    import re
+    html = (WEB / "admin_ui.html").read_text()
+    header = html.split('id="models-table"', 1)[1].split("</thead>", 1)[0]
+    assert len(re.findall(r"<th(?:\s|>)", header)) == 6
+    for removed_id in (
+        "mc-track",
+        "mc-quant",
+        "mc-kv-mode",
+        "mc-max-slots",
+        "mc-weights-gib",
+        "mc-num-layers",
+        "mc-num-kv-heads",
+        "mc-head-dim",
+        "mc-dflash-gib",
+        "mc-host-vram-gib",
+        "mc-calc-preview",
+        "mc-preset-qwen4",
+        "mc-preset-gemma4",
+    ):
+        assert f'id="{removed_id}"' not in html
+    for kept_id in (
+        "mc-model-id",
+        "mc-display-name",
+        "mc-max-ctx",
+        "mc-max-tokens",
+        "mc-rpm-limit",
+        "mc-tpm-limit",
+        "m-idle-timeout",
+        "m-keep-hot",
+        "mc-enabled",
+    ):
+        assert f'id="{kept_id}"' in html
