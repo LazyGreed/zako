@@ -295,10 +295,12 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         const bool use_ms_verify_qt = (is_multi_slot && is_verify && batch_verify_vt > 1 && (B % batch_verify_vt) == 0 && topk_arg == nullptr);
         const int ms_qt_tiles_per_slot = use_ms_verify_qt ? ((batch_verify_vt + 3) / 4) : 1;
         const int ms_qt_grid_x = use_ms_verify_qt ? ((B / batch_verify_vt) * ms_qt_tiles_per_slot) : B;
+        const int est_ctx = is_multi_slot ? slot_max_seq : ((pos_ptr == nullptr) ? (pos_imm + B) : max_seq);
+        const int ar_splits = (est_ctx >= 1024) ? std::max(1, std::min(16, 40 / (B * 2))) : 1;
         int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4))
                      : (use_ms_verify_qt ? ((ms_qt_grid_x <= 4) ? 16 : ((ms_qt_grid_x <= 8) ? 8 : ((ms_qt_grid_x <= 16) ? 4 : ((ms_qt_grid_x <= 32) ? 2 : 1))))
                      : ((is_multi_slot && is_verify) ? ((B <= 16) ? 8 : ((B <= 32) ? 4 : ((B <= 64) ? 2 : 1)))
-                     : ((is_verify || B == 1) ? 16 : 1)));
+                     : ((is_verify || B == 1) ? 16 : ar_splits)));
         bool can_stage_kv = (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && d_kv_stage_k != nullptr &&
                              !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
         if (can_stage_kv) {

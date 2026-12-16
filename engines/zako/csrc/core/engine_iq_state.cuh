@@ -522,8 +522,8 @@ struct Qwen4IQEngine {
     int  mb_graph_cache_max = 8;
     bool use_batch_graphs = true;
     // Multi-slot full-step (and split-PLE) batched decode CUDA Graphs (gated by ZAKO_BATCH_CUDAGRAPH=1)
-    static constexpr int BATCH_CG_N = 9;
-    static constexpr int BATCH_CG_B[BATCH_CG_N] = {1, 2, 4, 6, 8, 10, 12, 16, 24};
+    static constexpr int BATCH_CG_N = 12;
+    static constexpr int BATCH_CG_B[BATCH_CG_N] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24};
     static inline int batch_cg_index(int B) {
         for (int i = 0; i < BATCH_CG_N; ++i) if (BATCH_CG_B[i] == B) return i;
         return -1;
