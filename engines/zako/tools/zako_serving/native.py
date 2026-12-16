@@ -108,7 +108,8 @@ class EngineWorker:
         cmd: List[str],
         default_mode: str = "hybrid",
         startup_timeout_s: float = 180.0,
-        request_timeout_s: float = 600.0,
+        request_timeout_s: Optional[float] = None,
+        token_stall_timeout_s: Optional[float] = None,
         max_queue_size: int = 4096,
         max_inflight: Optional[int] = None,
         auto_start: bool = True,
@@ -121,7 +122,20 @@ class EngineWorker:
         self.default_mode = default_mode
         self.batch_mode = "--serve-batch" in cmd
         self.startup_timeout_s = startup_timeout_s
-        self.request_timeout_s = request_timeout_s
+        env_req = os.environ.get("ZAKO_REQUEST_TIMEOUT_S", "").strip()
+        env_stall = os.environ.get("ZAKO_TOKEN_STALL_TIMEOUT_S", "").strip()
+        if request_timeout_s is not None:
+            self.request_timeout_s = float(request_timeout_s)
+        elif env_req:
+            self.request_timeout_s = float(env_req)
+        else:
+            self.request_timeout_s = 0.0  # 0 = no hard total cap while tokens are streaming
+        if token_stall_timeout_s is not None:
+            self.token_stall_timeout_s = float(token_stall_timeout_s)
+        elif env_stall:
+            self.token_stall_timeout_s = float(env_stall)
+        else:
+            self.token_stall_timeout_s = 300.0
         self.max_queue_size = max_queue_size
         cmd_slots = _extract_max_slots_from_cmd(cmd)
         if self.batch_mode:
@@ -400,7 +414,18 @@ class EngineWorker:
     ) -> Iterable[Tuple[str, Any]]:
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         prompt_csv = ",".join(str(x) for x in prompt_ids)
-        deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.request_timeout_s)
+        now = time.monotonic()
+        req_timeout = getattr(self, "request_timeout_s", 0.0) or 0.0
+        stall_cfg = getattr(self, "token_stall_timeout_s", 300.0) or 0.0
+        hard_timeout = timeout_s if timeout_s is not None else (req_timeout if req_timeout > 0 else None)
+        hard_deadline = (now + hard_timeout) if hard_timeout is not None else None
+        stall_window = stall_cfg if stall_cfg > 0 else None
+        stall_deadline = (now + stall_window) if (timeout_s is None and stall_window is not None) else None
+
+        def _next_deadline() -> Optional[float]:
+            if hard_deadline is not None and stall_deadline is not None:
+                return min(hard_deadline, stall_deadline)
+            return hard_deadline if hard_deadline is not None else stall_deadline
         grammar_kv: List[str] = []
         if sampling:
             gmode = str(sampling.get("grammar_mode") or "none").strip().lower()
@@ -435,13 +460,22 @@ class EngineWorker:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         return
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        raise TimeoutError(f"Request {rid} exceeded deadline")
+                    active_deadline = _next_deadline()
+                    if active_deadline is not None:
+                        rem = active_deadline - time.monotonic()
+                        if rem <= 0:
+                            if stall_deadline is not None and (hard_deadline is None or stall_deadline <= hard_deadline):
+                                raise TimeoutError(f"Request {rid} stalled without tokens for {stall_window:.0f}s")
+                            raise TimeoutError(f"Request {rid} exceeded deadline")
+                        wait_s = min(0.25, rem)
+                    else:
+                        wait_s = 0.25
                     try:
-                        ev, payload = q.get(timeout=min(0.25, rem))
+                        ev, payload = q.get(timeout=wait_s)
                     except queue.Empty:
                         continue
+                    if ev in ("tokens", "tok") and stall_window is not None and timeout_s is None:
+                        stall_deadline = time.monotonic() + stall_window
                     if ev == "err":
                         raise ValueError(str(payload))
                     yield (ev, payload)
@@ -516,12 +550,15 @@ class EngineWorker:
             turn_finished = False
             try:
                 while True:
+                    active_deadline = _next_deadline()
+                    if active_deadline is None:
+                        active_deadline = time.monotonic() + 86400.0
                     try:
-                        line = self._read_line_fd(stdout_fd, deadline, cancel_event)
+                        line = self._read_line_fd(stdout_fd, active_deadline, cancel_event)
                     except TimeoutError:
                         turn_finished = True
                         self.stop()
-                        raise TimeoutError("Single-user generation exceeded deadline; worker restarted")
+                        raise TimeoutError("Single-user generation stalled or exceeded deadline; worker restarted")
                     if line is None:
                         # Cooperative CANCEL keeps warm engine + prefix KV cache intact!
                         cancelled_clean = False
@@ -553,6 +590,8 @@ class EngineWorker:
                     if not s:
                         continue
                     if s.startswith("T "):
+                        if stall_window is not None and timeout_s is None:
+                            stall_deadline = time.monotonic() + stall_window
                         ids = [int(x) for x in s[2:].split(",") if x]
                         yield ("tokens", ids)
                     elif s.startswith("DONE "):
@@ -580,7 +619,8 @@ class EngineWorker:
                             self.proc.stdin.flush()
                         except Exception:
                             pass
-                    drain_deadline = min(deadline, time.monotonic() + 2.0)
+                    drain_cap = _next_deadline()
+                    drain_deadline = min(drain_cap, time.monotonic() + 2.0) if drain_cap is not None else (time.monotonic() + 2.0)
                     if True:
                         try:
                             while True:
