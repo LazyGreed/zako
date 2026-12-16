@@ -497,7 +497,11 @@ inline void Qwen4IQEngine::read_nvme_blob(int l, int e, uint8_t* dst, uint8_t* d
         uint64_t a_off = foff & ~(ALIGN - 1);
         size_t head = (size_t)(foff - a_off);
         size_t a_len = (head + bsz + ALIGN - 1) & ~(ALIGN - 1);
-        if (head == 0 && a_len <= nvme_slot_bytes) {
+        const bool dst_aligned = (((uintptr_t)dst & (ALIGN - 1)) == 0);
+        const bool dst_in_nvme_pool = (nvme_exp_data != nullptr &&
+                                       dst >= nvme_exp_data &&
+                                       dst < nvme_exp_data + NVME_EXP_SLOTS * nvme_slot_bytes);
+        if (head == 0 && a_len <= nvme_slot_bytes && dst_aligned && (a_len == bsz || dst_in_nvme_pool)) {
             if (!pread_exact(dst, a_len, (off_t)a_off, bsz)) {
                 fprintf(stderr, "[FATAL] O_DIRECT pread_exact(direct) failed (l=%d e=%d a_len=%zu a_off=%llu errno=%d)\n",
                         l, e, a_len, (unsigned long long)a_off, errno);
@@ -662,10 +666,30 @@ inline void Qwen4IQEngine::fetch_nvme_experts_parallel(int l, const int* eids, i
             cpu_parallel_for(n_jobs, std::min(cpu_cold_threads, n_jobs), nwork, &nctx);
         }
     }
-    // Rare >4-way same-set overflow fallback (serial, safe)
-    for (int k = 0; k < n_ov; ++k) {
-        int i = overflow[k];
-        out_ptrs[i] = get_nvme_cold_expert(l, eids[i]);
+    // Rare >8-way same-set overflow fallback: avoid evicting pinned out_ptrs[] in the same batch!
+    if (n_ov > 0) {
+        if (!use_lamq) {
+            static thread_local uint8_t* tls_ov_buf = nullptr;
+            static thread_local size_t   tls_ov_cap = 0;
+            size_t need_ov = (size_t)n_ov * nvme_slot_bytes;
+            if (tls_ov_cap < need_ov) {
+                if (tls_ov_buf) free(tls_ov_buf);
+                tls_ov_buf = reinterpret_cast<uint8_t*>(aligned_alloc(4096, need_ov));
+                tls_ov_cap = tls_ov_buf ? need_ov : 0;
+            }
+            for (int k = 0; k < n_ov; ++k) {
+                int i = overflow[k];
+                uint8_t* ov_dst = tls_ov_buf + (size_t)k * nvme_slot_bytes;
+                read_nvme_blob(l, eids[i], ov_dst, nvme_dio_tmp);
+                nvme_exp_misses++;
+                out_ptrs[i] = ov_dst;
+            }
+        } else {
+            for (int k = 0; k < n_ov; ++k) {
+                int i = overflow[k];
+                out_ptrs[i] = get_nvme_cold_expert(l, eids[i]);
+            }
+        }
     }
 }
 

@@ -52,12 +52,21 @@ struct HardwareProfile {
         return HardwareProfile{};
     }
 
-    static HardwareProfile rtx5070ti_16gb() {
+    static constexpr int HOST_RAM_OS_HEADROOM_MB = 4096; // reserve 4 GiB for OS/CUDA/page-cache
+
+    static HardwareProfile rtx5070ti_16gb(size_t host_avail_ram_mb = 0) {
         HardwareProfile p;
         p.tier            = HardwareTier::RTX5070TI_16GB;
         p.name            = "rtx5070ti-16gb";
         p.max_cpu_threads = 12;
-        p.max_ram_cap_mb  = 10000; // < 10 GiB (10240 MiB)
+        if (host_avail_ram_mb > 0) {
+            const int dyn_mb = (host_avail_ram_mb > (size_t)HOST_RAM_OS_HEADROOM_MB)
+                ? static_cast<int>(std::min<size_t>(host_avail_ram_mb - HOST_RAM_OS_HEADROOM_MB, 262144ULL))
+                : 2048;
+            p.max_ram_cap_mb = std::max(2048, dyn_mb);
+        } else {
+            p.max_ram_cap_mb = 10000; // fallback when host RAM is unspecified
+        }
         p.max_vram_cap_mb = 11412; // <= 70% of 16,303 MiB
         p.default_vram_mb = 10850;
         p.unified_memory  = false;
@@ -98,7 +107,8 @@ struct HardwareProfile {
         const char* env_override = nullptr,
         int sm_major = 0,
         int sm_minor = 0,
-        bool integrated = false
+        bool integrated = false,
+        size_t host_avail_ram_mb = 0
     ) {
         if (env_override && env_override[0] != '\0') {
             if (is_gb10_override(env_override)) {
@@ -106,7 +116,7 @@ struct HardwareProfile {
             }
             if (contains_ci(env_override, "5070") || contains_ci(env_override, "blackwell") ||
                 contains_ci(env_override, "16gb")) {
-                return rtx5070ti_16gb();
+                return rtx5070ti_16gb(host_avail_ram_mb);
             }
             if (contains_ci(env_override, "3050") || contains_ci(env_override, "ampere") ||
                 contains_ci(env_override, "6gb")) {
@@ -117,7 +127,7 @@ struct HardwareProfile {
         if (sm >= 121 || integrated) {
             return gb10_30gb();
         }
-        return (gpu_total_vram_mb >= 12288) ? rtx5070ti_16gb() : rtx3050_6gb();
+        return (gpu_total_vram_mb >= 12288) ? rtx5070ti_16gb(host_avail_ram_mb) : rtx3050_6gb();
     }
 
     // Explicit hardware validation: reject unsupported compute capability, VRAM, or unknown ZAKO_PROFILE.

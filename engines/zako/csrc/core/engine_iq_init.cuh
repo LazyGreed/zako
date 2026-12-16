@@ -44,6 +44,7 @@ inline void Qwen4IQEngine::init(
     if (const char* e = std::getenv("ZAKO_GDN_STATE_BF16")) use_gdn_state_bf16 = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_CPU_COLD_MOE")) use_cpu_cold_moe = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_UVA_PREFETCH")) use_uva_prefetch = (atoi(e) != 0);
+    size_t host_avail_ram_mb = 0;
     {
         size_t _fb = 0, _tb = 0;
         CUDA_CHECK(cudaMemGetInfo(&_fb, &_tb));
@@ -60,6 +61,18 @@ inline void Qwen4IQEngine::init(
             }
         }
 #endif
+        if (FILE* _mi = fopen("/proc/meminfo", "r")) {
+            char _mline[256];
+            while (fgets(_mline, sizeof(_mline), _mi)) {
+                unsigned long long _kb = 0;
+                if (sscanf(_mline, "MemAvailable: %llu kB", &_kb) == 1) {
+                    host_avail_ram_mb = static_cast<size_t>(_kb >> 10);
+                    break;
+                }
+            }
+            fclose(_mi);
+        }
+        if (host_avail_ram_mb == 0) host_avail_ram_mb = _host_ram_mb;
         char _hw_err[256] = {};
         const char* _zprof = std::getenv("ZAKO_PROFILE");
         if (!bw_contract::HardwareProfile::validate_hardware(
@@ -69,7 +82,7 @@ inline void Qwen4IQEngine::init(
             std::exit(2);
         }
         hw_profile = bw_contract::HardwareProfile::detect(
-            _tb >> 20, _zprof, _prop.major, _prop.minor, _is_integrated);
+            _tb >> 20, _zprof, _prop.major, _prop.minor, _is_integrated, host_avail_ram_mb);
         cpu_cold_threads = hw_profile.max_cpu_threads;
         alloc_ledger.configure_caps(hw_profile.max_vram_cap_mb, hw_profile.max_ram_cap_mb, hw_profile.unified_memory);
         ram_cap_mb = hw_profile.max_ram_cap_mb;
@@ -77,16 +90,23 @@ inline void Qwen4IQEngine::init(
             use_async_pf_stage = false;
             kv_in_uva = false;
         }
-        printf("[zako] HardwareProfile=%s (sm_%d%d, integrated=%d, VRAM=%zu MiB, unified=%d, caps: <=%d threads, <=%d MiB RAM, <=%d MiB VRAM)\n",
-               hw_profile.name, _prop.major, _prop.minor, _is_integrated ? 1 : 0, _tb >> 20,
+        printf("[zako] HardwareProfile=%s (sm_%d%d, integrated=%d, VRAM=%zu MiB, host_avail=%zu MiB, unified=%d, caps: <=%d threads, <=%d MiB RAM, <=%d MiB VRAM)\n",
+               hw_profile.name, _prop.major, _prop.minor, _is_integrated ? 1 : 0, _tb >> 20, host_avail_ram_mb,
                hw_profile.unified_memory ? 1 : 0, hw_profile.max_cpu_threads,
                hw_profile.max_ram_cap_mb, hw_profile.max_vram_cap_mb);
     }
-    if (const char* e = std::getenv("BW_RAM_CAP_MB")) {
-        int req_ram = atoi(e);
-        if (req_ram >= 2048) ram_cap_mb = std::min(req_ram, hw_profile.max_ram_cap_mb);
+    {
+        const char* _ram_env = std::getenv("ZAKO_RAM_CAP_MB");
+        if (!_ram_env || !_ram_env[0]) _ram_env = std::getenv("BW_RAM_CAP_MB");
+        if (_ram_env && _ram_env[0]) {
+            int req_ram = atoi(_ram_env);
+            if (req_ram >= 2048) {
+                ram_cap_mb = std::min(req_ram, hw_profile.max_ram_cap_mb);
+                alloc_ledger.configure_caps(hw_profile.max_vram_cap_mb, ram_cap_mb, hw_profile.unified_memory);
+            }
+        }
     }
-    ple_on_demand = (ram_cap_mb <= 22000) || hw_profile.unified_memory;
+    ple_on_demand = (ram_cap_mb <= 30000) || hw_profile.unified_memory;
     embed_on_demand = (ram_cap_mb <= 22000) && !hw_profile.unified_memory;
     if (const char* e = std::getenv("BW_EMBED_ON_DEMAND")) embed_on_demand = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_PLE_ON_DEMAND")) {
@@ -888,25 +908,57 @@ inline void Qwen4IQEngine::init(
                      (base_host_bytes + ram_pad + fit_without_nvme_need > ram_cap_bytes);
     size_t host_reserve_bytes = base_host_bytes + (need_nvme ? nvme_cache_est : 0ULL) + ram_pad;
     size_t uva_budget_bytes = (ram_cap_bytes > host_reserve_bytes) ? (ram_cap_bytes - host_reserve_bytes) : 0;
+    // Only layers with an active decode-time NVMe fetch path (LAMQ GPU NVMe or pure Q4_K CPU cold-MoE)
+    // may spill to Tier-4 NVMe; placing non-Q4_K experts on Tier-4 leaves d_exp_ptrs[e]=nullptr during
+    // GPU decode, causing silent expert dropout and corrupted token output.
+    auto layer_supports_nvme_decode = [&](int l) -> bool {
+        if (use_lamq) return true;
+        return use_cpu_cold_moe &&
+               layers[l].gu_type == GGML_TYPE_Q4_K &&
+               layers[l].dn_type == GGML_TYPE_Q4_K;
+    };
     int nvme_quota = 0;
+    int nvme_blocked_non_q4k = 0;
     int forced_nvme_start = (nvme_cold_pct >= 0) ? (total_exp_all - (total_exp_all * nvme_cold_pct) / 100) : total_exp_all;
     int ord_idx = 0;
     for (const auto& le : order) {
         size_t bsz = align256(exp_blob_bytes(le.first, le.second));
+        const bool want_nvme = (nvme_cold_pct >= 0 && ord_idx >= forced_nvme_start) ||
+                               (hw_profile.unified_memory
+                                    ? (vram_exp_bytes + uva_exp_bytes + bsz > uva_budget_bytes)
+                                    : (uva_exp_bytes + bsz > uva_budget_bytes));
         if (vram_exp_bytes + bsz <= eff_avail_exp) {
             in_vram[le.first * 256 + le.second] = true;
             vram_exp_bytes += bsz;
             vram_experts++;
-        } else if ((nvme_cold_pct >= 0 && ord_idx >= forced_nvme_start) ||
-                   (hw_profile.unified_memory
-                        ? (vram_exp_bytes + uva_exp_bytes + bsz > uva_budget_bytes)
-                        : (uva_exp_bytes + bsz > uva_budget_bytes))) {
+        } else if (want_nvme && layer_supports_nvme_decode(le.first)) {
             is_nvme_all[le.first * 256 + le.second] = true;
             nvme_quota++;
         } else {
+            if (want_nvme && !layer_supports_nvme_decode(le.first)) nvme_blocked_non_q4k++;
             uva_exp_bytes += bsz;
         }
         ord_idx++;
+    }
+    if (nvme_blocked_non_q4k > 0) {
+        const size_t need_pinned_mb = ((alloc_ledger.pinned_bytes + uva_exp_bytes) >> 20) + 128ULL;
+        const size_t safe_host_mb = (host_avail_ram_mb > 2048ULL) ? (host_avail_ram_mb - 2048ULL) : host_avail_ram_mb;
+        if (!hw_profile.unified_memory && need_pinned_mb > (size_t)ram_cap_mb) {
+            if (need_pinned_mb <= safe_host_mb) {
+                fprintf(stderr,
+                        "[zako] WARN: %d non-Q4_K experts cannot spill to Tier-4 NVMe (no decode-time NVMe path for non-Q4_K); "
+                        "raising pinned RAM cap %d -> %zu MiB (host_avail=%zu MiB) to keep them in UVA RAM and avoid NULL-pointer corruption.\n",
+                        nvme_blocked_non_q4k, ram_cap_mb, need_pinned_mb, host_avail_ram_mb);
+                ram_cap_mb = static_cast<int>(need_pinned_mb);
+                alloc_ledger.configure_caps(hw_profile.max_vram_cap_mb, ram_cap_mb, hw_profile.unified_memory);
+            } else {
+                fprintf(stderr,
+                        "[FATAL] %d non-Q4_K experts require %zu MiB pinned UVA RAM (exceeds safe host RAM %zu MiB) "
+                        "and cannot spill to Tier-4 NVMe without silent NULL-pointer corruption.\n",
+                        nvme_blocked_non_q4k, need_pinned_mb, safe_host_mb);
+                std::exit(2);
+            }
+        }
     }
     printf("Dynamic RAM budget: cap=%d MiB | cur_rss=%.1f MiB | nvme_cache=%.1f MiB | uva_exp=%.1f MiB | vram_exp=%.1f MiB (%d) | nvme_exp=%d/%d\n",
            ram_cap_mb, cur_rss_bytes / 1048576.0, nvme_cache_est / 1048576.0,
