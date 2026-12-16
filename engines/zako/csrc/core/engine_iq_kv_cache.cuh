@@ -1,6 +1,15 @@
 #pragma once
 // State reset, slot binding, KV page pool, batched slot prefill/decode, and bounded prefix cache.
 
+// Defined in engine_iq_matmul_graphs.cuh (included later in engine_iq.cu)
+inline bool dflash2_draft_body_batch(
+    Qwen4IQEngine& eng, int B_slots, int vt,
+    const int* h_lanes, const int* h_ctx_lens, const int64_t* h_anchors,
+    int64_t* d_out_blocks);
+inline bool dflash2_commit_ctx_batch(
+    Qwen4IQEngine& eng, int total_acc,
+    const int* h_src_rows, const int* h_lanes, const int* h_pos);
+
 inline void Qwen4IQEngine::reset_state() {
     cur_pos = 0;
     df_ctx_len = 0;
@@ -732,14 +741,6 @@ inline void Qwen4IQEngine::forward_batch_decode_launch(int B, const int* h_slots
     if (use_cg) {
         ensure_batch_decode_graph(B, topk32);
     }
-    if (use_cg && ple_on_demand) {
-        for (int b = 0; b < B; ++b) {
-            h_ple_tok_tmp[b]   = h_toks[b];
-            h_ple_slots_tmp[b] = h_slots[b];
-        }
-        CUDA_CHECK(cudaMemcpyAsync(h_ple_prev_tmp, d_ple_prev_all, (size_t)max_slots * 2 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-    }
     CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_io->batch_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_io->batch_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_io->batch_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
@@ -747,7 +748,20 @@ inline void Qwen4IQEngine::forward_batch_decode_launch(int B, const int* h_slots
     if (use_cg) {
         int idx = batch_cg_index(B);
         if (ple_on_demand) {
+            // Overlap Layer 0 CUDA Graph with host PLE lookup: queue 256B D2H + event BEFORE L0,
+            // launch L0 immediately (zero GPU bubble!), then sync only on the D2H event while L0 runs.
+            for (int b = 0; b < B; ++b) {
+                h_ple_tok_tmp[b]   = h_toks[b];
+                h_ple_slots_tmp[b] = h_slots[b];
+            }
+            static cudaEvent_t ev_ple_prev_d2h = nullptr;
+            if (!ev_ple_prev_d2h) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&ev_ple_prev_d2h, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(h_ple_prev_tmp, d_ple_prev_all, (size_t)max_slots * 2 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaEventRecord(ev_ple_prev_d2h, stream));
             CUDA_CHECK(cudaGraphLaunch(graph_batch_ple_l0[idx], stream));
+            CUDA_CHECK(cudaEventSynchronize(ev_ple_prev_d2h));
             cpu_ple_compute_host(B, /*is_multi_slot=*/true);
             cpu_ple_commit_h2d(B);
             CUDA_CHECK(cudaGraphLaunch(topk32 ? graph_batch_ple_tail_topk32[idx] : graph_batch_ple_tail[idx], stream));
@@ -939,18 +953,32 @@ inline int Qwen4IQEngine::forward_slot_dflash_step_sampled(
 // so slots never lose DFlash2 eligibility when temporarily falling back to 2b!
 inline void Qwen4IQEngine::commit_batch_decode_dflash_taps(int B, const int* h_slots, const int* h_pos) {
     if (!has_dflash || B <= 0) return;
-    bool any = false;
-    for (int b = 0; b < B; ++b) {
+    int h_src_rows[16], h_lanes[16], h_dst_pos[16];
+    int n_valid = 0;
+    for (int b = 0; b < B && n_valid < 16; ++b) {
         int sl = h_slots[b];
         int lane = (sl >= 0 && sl < max_slots) ? sl : slot_scheduler.compute_lane(sl);
         if (lane >= 0 && lane < 16 && slot_df_valid[lane]) {
-            bind_slot(sl);
-            dflash2_commit_ctx(1, nullptr, h_pos[b], b);
+            h_src_rows[n_valid] = b;
+            h_lanes[n_valid]    = lane;
+            h_dst_pos[n_valid]  = h_pos[b];
             slot_df_ctx_len[lane] = h_pos[b] + 1;
-            any = true;
+            n_valid++;
         }
     }
-    if (any) CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (n_valid == 1) {
+        bind_slot(h_slots[h_src_rows[0]]);
+        dflash2_commit_ctx(1, nullptr, h_dst_pos[0], h_src_rows[0]);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else if (n_valid > 1) {
+        if (!dflash2_commit_ctx_batch(*this, n_valid, h_src_rows, h_lanes, h_dst_pos)) {
+            for (int i = 0; i < n_valid; ++i) {
+                bind_slot(h_slots[h_src_rows[i]]);
+                dflash2_commit_ctx(1, nullptr, h_dst_pos[i], h_src_rows[i]);
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
     cur_kv_base = 0;
     cur_paged_slot = -1;
 }
@@ -974,14 +1002,30 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
     k_ple_prev_commit_batch_verify<<<1, 32, 0, stream>>>(
         d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt);
     if (has_dflash) {
+        int h_src_rows[256], h_lanes[256], h_dst_pos[256];
+        int total_acc = 0;
         for (int b = 0; b < B_slots; ++b) {
             int sl = h_slots[b];
             int lane = (sl >= 0 && sl < max_slots) ? sl : slot_scheduler.compute_lane(sl);
             if (lane < 0 || lane >= max_slots) lane = 0;
-            bind_slot(sl);
-            dflash2_commit_ctx(h_n_acc[b], nullptr, h_pos[b], b * vt);
+            for (int k = 0; k < h_n_acc[b] && total_acc < 256; ++k) {
+                h_src_rows[total_acc] = b * vt + k;
+                h_lanes[total_acc]    = lane;
+                h_dst_pos[total_acc]  = h_pos[b] + k;
+                total_acc++;
+            }
             slot_df_ctx_len[lane] = h_pos[b] + h_n_acc[b];
             slot_df_valid[lane] = true;
+        }
+        bool batched_ok = false;
+        if (B_slots > 1 && total_acc > 0) {
+            batched_ok = dflash2_commit_ctx_batch(*this, total_acc, h_src_rows, h_lanes, h_dst_pos);
+        }
+        if (!batched_ok) {
+            for (int b = 0; b < B_slots; ++b) {
+                bind_slot(h_slots[b]);
+                dflash2_commit_ctx(h_n_acc[b], nullptr, h_pos[b], b * vt);
+            }
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1024,24 +1068,34 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
         }
     }
 
-    // 2. Draft vt tokens per slot via per-slot DFlash2 KV cache + CUDA Graph (zero host sync when !embed_on_demand)
-    int64_t h_df_blocks[256];
+    // 2. True batched [B_slots, 8] DFlash2 drafting (1 shared read of DFlash2 layers + d_df_lm_q4,
+    //    deterministic greedy argmax tokens even for T > 0, zero sync between draft and verify!)
+    int h_lanes[16], h_ctx_lens[16];
     for (int b = 0; b < B_slots; ++b) {
         int sl = h_slots[b];
         int lane = (sl >= 0 && sl < max_slots) ? sl : slot_scheduler.compute_lane(sl);
         if (lane < 0 || lane >= max_slots) lane = 0;
-        bind_slot(sl);
-        h_io->batch_in[b].pos        = h_pos[b];
-        h_io->batch_in[b].df_ctx_len = slot_df_ctx_len[lane];
-        h_io->batch_in[b].anchor     = h_anchors[b];
-        CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->batch_in[b], sizeof(StepIn), cudaMemcpyHostToDevice, stream));
-        if (embed_on_demand) cpu_df_embed_anchor_to_device(h_anchors[b]);
-        cudaGraphExec_t g_df = ensure_df_draft_graph(lane);
-        if (g_df) CUDA_CHECK(cudaGraphLaunch(g_df, stream));
-        else      dflash2_draft_body(d_df_ctx_len, 0);
-        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids + (size_t)b * vt, d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(h_df_blocks + (size_t)b * vt, d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-        if (embed_on_demand) CUDA_CHECK(cudaStreamSynchronize(stream));
+        h_lanes[b]    = lane;
+        h_ctx_lens[b] = slot_df_ctx_len[lane];
+    }
+    if (dflash2_draft_body_batch(*this, B_slots, vt, h_lanes, h_ctx_lens, h_anchors, d_tok_ids)) {
+        CUDA_CHECK(cudaMemcpyAsync(h_io->draft_blk, d_tok_ids, (size_t)T_tot * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    } else {
+        for (int b = 0; b < B_slots; ++b) {
+            int lane = h_lanes[b];
+            bind_slot(h_slots[b]);
+            h_io->batch_in[b].pos        = h_pos[b];
+            h_io->batch_in[b].df_ctx_len = h_ctx_lens[b];
+            h_io->batch_in[b].anchor     = h_anchors[b];
+            CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->batch_in[b], sizeof(StepIn), cudaMemcpyHostToDevice, stream));
+            if (embed_on_demand) cpu_df_embed_anchor_to_device(h_anchors[b]);
+            cudaGraphExec_t g_df = ensure_df_draft_graph(lane);
+            if (g_df) CUDA_CHECK(cudaGraphLaunch(g_df, stream));
+            else      dflash2_draft_body(d_df_ctx_len, 0);
+            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids + (size_t)b * vt, d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_io->draft_blk + (size_t)b * vt, d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+            if (embed_on_demand) CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
 
     // 3. Build flat [T_tot] per-token slot/pos/kv_base arrays + [B_slots] unique slot IDs
@@ -1074,11 +1128,10 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
 
     // 5. ONE Batched Target Verify Forward Pass over all T_tot = B_slots * vt tokens!
     batch_verify_vt = vt;
-    int64_t h_verify_ids[256];
     if (!any_sample) {
         forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
                             /*run_lm_head=*/true, /*is_multi_slot=*/true);
-        CUDA_CHECK(cudaMemcpyAsync(h_verify_ids, d_out_ids, (size_t)T_tot * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_io->verify_ids, d_out_ids, (size_t)T_tot * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     } else if (all_gpu_top32) {
         forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
@@ -1096,7 +1149,8 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
     }
     batch_verify_vt = 1;
 
-    // 6. Per-slot greedy / Leviathan rejection + apply_think_budget
+    // 6. Per-slot greedy / lossless Dirac-delta Leviathan rejection + apply_think_budget
+    //    (draft tokens are always deterministic argmax; T > 0 target verification performs lossless rejection sampling!)
     auto verify_slot_cpu = [&](int b) {
         const int lim = std::min(vt, h_max_acc[b]);
         const SamplingParams& sp = *h_sps[b];
@@ -1111,12 +1165,12 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
 
         for (int k = 0; k < lim; ++k) {
             const int idx = b * vt + k;
-            const int64_t next_draft = (k + 1 < lim) ? h_df_blocks[idx + 1] : -1;
+            const int64_t next_draft = (k + 1 < lim) ? h_io->draft_blk[idx + 1] : -1;
             int64_t tok = 0;
             bool accepted = false;
             const bool need_s = sp.needs_sampling(in_th);
             if (!any_sample) {
-                tok = h_verify_ids[idx];
+                tok = h_io->verify_ids[idx];
                 accepted = (next_draft >= 0 && tok == next_draft);
             } else if (all_gpu_top32) {
                 const float* tv = h_io->lm_top32_v + (size_t)idx * 32;

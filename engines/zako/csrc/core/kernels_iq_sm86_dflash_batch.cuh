@@ -895,6 +895,429 @@ __global__ void __launch_bounds__(256) k_df_embed_block_iq(
         reinterpret_cast<const uint4*>(embed_w + (size_t)tok * HIDDEN_SIZE)[tid];
 }
 
+// ============================================================================
+// Batched Multi-Slot DFlash2 Drafting & Context Commit Kernels ([B_slots, 8])
+// Exact 1-slot bit-parity when B_slots == 1, single shared weight pass for B_slots > 1.
+// ============================================================================
+
+// Batched embed DFlash2 draft blocks [B_slots, 8] -> BF16 [B_slots * 8, 2048]
+// Grid: (8, B_slots), Block: (256)
+__global__ void __launch_bounds__(256) k_df_embed_block_batch_iq(
+    const int64_t* __restrict__ anchor_toks,   // [B_slots]
+    const __nv_bfloat16* __restrict__ embed_w, // [248320, 2048]
+    __nv_bfloat16* __restrict__ out_bf16       // [B_slots * 8, 2048]
+) {
+    int k = blockIdx.x;   // 0..7
+    int s = blockIdx.y;   // 0..B_slots-1
+    int tid = threadIdx.x;
+    int64_t tok = (k == 0) ? anchor_toks[s] : DF_MASK_TOKEN_ID;
+    size_t dst_row = (size_t)s * 8 + k;
+    reinterpret_cast<uint4*>(out_bf16 + dst_row * HIDDEN_SIZE)[tid] =
+        reinterpret_cast<const uint4*>(embed_w + (size_t)tok * HIDDEN_SIZE)[tid];
+}
+
+// Batched scatter for embed_on_demand: copy pre-fetched anchor embeddings + d_df_mask7 -> [B_slots * 8, 2048]
+// Grid: (8, B_slots), Block: (256)
+__global__ void __launch_bounds__(256) k_df_scatter_anchor_mask_batch_iq(
+    const __nv_bfloat16* __restrict__ anchors_emb, // [B_slots, 2048]
+    const __nv_bfloat16* __restrict__ mask7_emb,   // [7, 2048]
+    __nv_bfloat16* __restrict__ out_bf16           // [B_slots * 8, 2048]
+) {
+    int k = blockIdx.x;   // 0..7
+    int s = blockIdx.y;   // 0..B_slots-1
+    int tid = threadIdx.x;
+    const __nv_bfloat16* src = (k == 0)
+        ? (anchors_emb + (size_t)s * HIDDEN_SIZE)
+        : (mask7_emb + (size_t)(k - 1) * HIDDEN_SIZE);
+    size_t dst_row = (size_t)s * 8 + k;
+    reinterpret_cast<uint4*>(out_bf16 + dst_row * HIDDEN_SIZE)[tid] =
+        reinterpret_cast<const uint4*>(src)[tid];
+}
+
+// Batched DFlash2 grouped causal conv1d (width=2) within each slot's 8-token block (never crosses slot boundary!)
+// Grid: (8, B_slots), Block: (256)
+__global__ void __launch_bounds__(256) k_df_grouped_conv_batch_q8(
+    const __nv_bfloat16* __restrict__ x,      // [B_slots * 8, 2048]
+    const __nv_bfloat16* __restrict__ coeffs, // [B_slots * 8, 512]
+    const __nv_bfloat16* __restrict__ base,   // [2, 2, 2048]
+    __nv_bfloat16* __restrict__ out,          // [B_slots * 8, 2048]
+    block_q8_1* __restrict__ out_q8,          // [B_slots * 8, 64] (nullable)
+    int side
+) {
+    int k = blockIdx.x;   // 0..7 within slot
+    int s = blockIdx.y;   // 0..B_slots-1
+    int row = s * 8 + k;
+    int tid = threadIdx.x;
+    int d0 = tid * 8;
+    int g = d0 >> 4; // group_size = 16
+    float c0_off = __bfloat162float(coeffs[(size_t)row * 512 + (side * 2 + 0) * 128 + g]);
+    float c1_off = __bfloat162float(coeffs[(size_t)row * 512 + (side * 2 + 1) * 128 + g]);
+
+    uint4 xv0 = reinterpret_cast<const uint4*>(x + (size_t)row * HIDDEN_SIZE)[tid];
+    uint4 bv0 = reinterpret_cast<const uint4*>(base + (side * 2 + 0) * HIDDEN_SIZE)[tid];
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv0);
+
+    float yf[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 fx = __bfloat1622float2(x2[j]), fb = __bfloat1622float2(b2[j]);
+        yf[2*j+0] = (fb.x + c0_off) * fx.x;
+        yf[2*j+1] = (fb.y + c0_off) * fx.y;
+    }
+    if (k >= 1) {
+        uint4 xv1 = reinterpret_cast<const uint4*>(x + (size_t)(row - 1) * HIDDEN_SIZE)[tid];
+        uint4 bv1 = reinterpret_cast<const uint4*>(base + (side * 2 + 1) * HIDDEN_SIZE)[tid];
+        const __nv_bfloat162* x12 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+        const __nv_bfloat162* b12 = reinterpret_cast<const __nv_bfloat162*>(&bv1);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __bfloat1622float2(x12[j]), fb = __bfloat1622float2(b12[j]);
+            yf[2*j+0] = fmaf(fb.x + c1_off, fx.x, yf[2*j+0]);
+            yf[2*j+1] = fmaf(fb.y + c1_off, fx.y, yf[2*j+1]);
+        }
+    }
+    uint4 ov; __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        o2[j] = __floats2bfloat162_rn(yf[2*j], yf[2*j+1]);
+        float2 qr = __bfloat1622float2(o2[j]);
+        yf[2*j] = qr.x; yf[2*j+1] = qr.y;
+    }
+    reinterpret_cast<uint4*>(out + (size_t)row * HIDDEN_SIZE)[tid] = ov;
+    if (out_q8 != nullptr) {
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(yf[j]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        float d = amax * (1.0f / 127.0f);
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int sum_q = 0, sub = tid & 3, blk = tid >> 2;
+        block_q8_1* dst = out_q8 + (size_t)row * 64 + blk;
+        alignas(4) int8_t q8[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int q = max(-127, min(127, __float2int_rn(yf[j] * inv_d)));
+            q8[j] = (int8_t)q; sum_q += q;
+        }
+        int* dq = reinterpret_cast<int*>(dst->qs + sub * 8);
+        const int* sq8 = reinterpret_cast<const int*>(q8);
+        dq[0] = sq8[0]; dq[1] = sq8[1];
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
+        if (sub == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
+}
+
+// Batched DFlash2 Self-Attention across B_slots with per-slot circular KV cache offsets & ctx_len
+// Grid: (8, 16, B_slots), Block: (128 = 4 warps)
+__global__ void __launch_bounds__(128) k_df_attn_batch_q8(
+    const __nv_bfloat16* __restrict__ qkv_all,   // [B_slots * 8, 2560]
+    const __nv_bfloat16* __restrict__ qn_w,      // [128]
+    const __nv_bfloat16* __restrict__ kn_w,      // [128]
+    const __nv_bfloat16* __restrict__ ctx_k_all, // [max_slots, DF_SLIDING_WIN, 2, 128]
+    const __nv_bfloat16* __restrict__ ctx_v_all, // [max_slots, DF_SLIDING_WIN, 2, 128]
+    __nv_bfloat16* __restrict__ out_bf16_all,    // [B_slots * 8, 2048]
+    const int* __restrict__ d_lanes,             // [B_slots]
+    const int* __restrict__ d_ctx_lens           // [B_slots]
+) {
+    int b    = blockIdx.x; // 0..7
+    int qh   = blockIdx.y; // 0..15
+    int s    = blockIdx.z; // 0..B_slots-1
+    int d    = threadIdx.x;
+    int wid  = d >> 5;
+    int lane = d & 31;
+    int kh   = qh >> 3;
+    int lane_id = d_lanes[s];
+    int ctx_len = d_ctx_lens[s];
+    int pos = ctx_len + b;
+    constexpr float SCALE = 0.08838834764831845f;
+
+    const __nv_bfloat16* qkv = qkv_all + (size_t)s * 8 * 2560;
+    __nv_bfloat16* out_bf16  = out_bf16_all + (size_t)s * 8 * 2048;
+    const size_t slot_kv_stride = (size_t)DF_SLIDING_WIN * 2 * 128;
+    const __nv_bfloat16* ctx_k = ctx_k_all + (size_t)lane_id * slot_kv_stride;
+    const __nv_bfloat16* ctx_v = ctx_v_all + (size_t)lane_id * slot_kv_stride;
+
+    __shared__ float sm[4];
+    __shared__ float s_q[128];
+    __shared__ float s_kblk[8][128];
+
+    // 1. Norm + double-precision RoPE for Q[b, qh, d] -> s_q[128]
+    float qv = __bfloat162float(qkv[(size_t)b * 2560 + qh * 128 + d]);
+    float sq = warp_reduce_sum(qv * qv);
+    if (lane == 0) sm[wid] = sq;
+    __syncthreads();
+    if (d == 0) sm[0] = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + RMS_NORM_EPS);
+    __syncthreads();
+    float qx = __bfloat162float(__float2bfloat16(qv * sm[0] * __bfloat162float(qn_w[d])));
+    s_q[d] = qx;
+    __syncthreads();
+    int pair = d & 63;
+    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
+    double ang_q = (double)pos * inv_freq;
+    float cq = (float)cos(ang_q), sqn = (float)sin(ang_q);
+    float q_rot_d = ((d < 64) ? (s_q[d] * cq - s_q[d + 64] * sqn)
+                              : (s_q[d] * cq + s_q[d - 64] * sqn));
+    __syncthreads();
+    s_q[d] = __bfloat162float(__float2bfloat16(q_rot_d)) * SCALE;
+
+    // 2. Norm + double-precision RoPE for causal draft K[0..b, kh, d] -> s_kblk[0..b][128]
+    for (int tb = 0; tb <= b; ++tb) {
+        float kv_raw = __bfloat162float(qkv[(size_t)tb * 2560 + 2048 + kh * 128 + d]);
+        float sqk = warp_reduce_sum(kv_raw * kv_raw);
+        if (lane == 0) sm[wid] = sqk;
+        __syncthreads();
+        if (d == 0) sm[0] = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + RMS_NORM_EPS);
+        __syncthreads();
+        float kn = __bfloat162float(__float2bfloat16(kv_raw * sm[0] * __bfloat162float(kn_w[d])));
+        s_kblk[tb][d] = kn;
+        __syncthreads();
+        double ang_k = (double)(ctx_len + tb) * inv_freq;
+        float ck = (float)cos(ang_k), snk = (float)sin(ang_k);
+        float kr = (d < 64) ? (s_kblk[tb][d] * ck - s_kblk[tb][d + 64] * snk)
+                            : (s_kblk[tb][d] * ck + s_kblk[tb][d - 64] * snk);
+        __syncthreads();
+        s_kblk[tb][d] = __bfloat162float(__float2bfloat16(kr));
+    }
+    __syncthreads();
+
+    // 3. 4-Warp Vectorized Causal Sliding-Window Attention
+    float q0 = s_q[lane * 4 + 0], q1 = s_q[lane * 4 + 1];
+    float q2 = s_q[lane * 4 + 2], q3 = s_q[lane * 4 + 3];
+
+    int win_start = max(0, (ctx_len + b) - DF_SLIDING_WIN + 1);
+    int ctx_cnt   = max(0, ctx_len - win_start);
+    int total_kv  = ctx_cnt + (b + 1);
+
+    float m_max = -1e30f, l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int idx = wid; idx < total_kv; idx += 4) {
+        float k0, k1, k2, k3;
+        const __nv_bfloat16* v_ptr;
+        if (idx < ctx_cnt) {
+            int slot = (win_start + idx) & (DF_SLIDING_WIN - 1);
+            size_t off = ((size_t)slot * 2 + kh) * 128;
+            uint2 ku = reinterpret_cast<const uint2*>(ctx_k + off)[lane];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
+            float2 kf0 = __bfloat1622float2(kp[0]), kf1 = __bfloat1622float2(kp[1]);
+            k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+            v_ptr = ctx_v + off;
+        } else {
+            int tb = idx - ctx_cnt;
+            k0 = s_kblk[tb][lane * 4 + 0]; k1 = s_kblk[tb][lane * 4 + 1];
+            k2 = s_kblk[tb][lane * 4 + 2]; k3 = s_kblk[tb][lane * 4 + 3];
+            v_ptr = qkv + (size_t)tb * 2560 + 2304 + kh * 128;
+        }
+        float dot = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        dot = warp_reduce_sum(dot);
+
+        float nm = fmaxf(m_max, dot);
+        float al = (l_sum > 0.0f) ? __expf(m_max - nm) : 0.0f;
+        float p  = __expf(dot - nm);
+
+        uint2 vu = reinterpret_cast<const uint2*>(v_ptr)[lane];
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
+        float2 vf0 = __bfloat1622float2(vp[0]), vf1 = __bfloat1622float2(vp[1]);
+        a0 = fmaf(a0, al, p * vf0.x);
+        a1 = fmaf(a1, al, p * vf0.y);
+        a2 = fmaf(a2, al, p * vf1.x);
+        a3 = fmaf(a3, al, p * vf1.y);
+        l_sum = fmaf(l_sum, al, p);
+        m_max = nm;
+    }
+
+    __shared__ float s_m[4], s_l[4];
+    __shared__ float s_o[4][128];
+    if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+    s_o[wid][lane * 4 + 0] = a0; s_o[wid][lane * 4 + 1] = a1;
+    s_o[wid][lane * 4 + 2] = a2; s_o[wid][lane * 4 + 3] = a3;
+    __syncthreads();
+
+    float gm = -1e30f;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) if (s_l[w] > 0.0f) gm = fmaxf(gm, s_m[w]);
+    float gl = 0.0f, go = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (s_l[w] > 0.0f) {
+            float fac = __expf(s_m[w] - gm);
+            gl += s_l[w] * fac;
+            go += s_o[w][d] * fac;
+        }
+    }
+    out_bf16[((size_t)b * 16 + qh) * 128 + d] = __float2bfloat16((gl > 0.0f) ? (go / gl) : 0.0f);
+}
+
+// Pack draft positions k=1..7 of each slot into contiguous [B_slots * 7] BF16 & Q8_1 arrays
+// Grid: (7, B_slots), Block: (256)
+__global__ void __launch_bounds__(256) k_df_gather_draft7_q8_bf16(
+    const __nv_bfloat16* __restrict__ xn_all, // [B_slots * 8, 2048]
+    const block_q8_1* __restrict__ q8_all,    // [B_slots * 8, 64]
+    __nv_bfloat16* __restrict__ xn_lm,        // [B_slots * 7, 2048]
+    block_q8_1* __restrict__ q8_lm            // [B_slots * 7, 64]
+) {
+    int k = blockIdx.x;   // 0..6 (corresponds to row k+1 inside slot)
+    int s = blockIdx.y;   // 0..B_slots-1
+    int tid = threadIdx.x;
+    size_t src_row = (size_t)s * 8 + (k + 1);
+    size_t dst_row = (size_t)s * 7 + k;
+    reinterpret_cast<uint4*>(xn_lm + dst_row * HIDDEN_SIZE)[tid] =
+        reinterpret_cast<const uint4*>(xn_all + src_row * HIDDEN_SIZE)[tid];
+    if (tid < 64) {
+        q8_lm[dst_row * 64 + tid] = q8_all[src_row * 64 + tid];
+    }
+}
+
+// Batched 16-Warp Parallel DFlash2 Deterministic Greedy CandidateSelector
+// Grid: (B_slots), Block: (512)
+// Writes out_blocks[s * out_stride + 0..min(8, out_stride)-1] directly (can target d_tok_ids!).
+__global__ void __launch_bounds__(512) k_df_selector_greedy_batch_iq(
+    const int64_t* __restrict__ anchor_toks,    // [B_slots]
+    const int64_t* __restrict__ cand_ids_all,   // [B_slots * 7, 16]
+    const float* __restrict__ unary_logits_all, // [B_slots * 7, 16]
+    const __nv_bfloat16* __restrict__ h_proj_all, // [B_slots * 7, 256]
+    const __nv_bfloat16* __restrict__ pred_cb,  // [248320, 256] (UVA)
+    const __nv_bfloat16* __restrict__ succ_cb,  // [248320, 256] (UVA)
+    int64_t* __restrict__ out_blocks,           // [B_slots, out_stride]
+    float* __restrict__ out_probs_all,          // optional [B_slots, 7]
+    int out_stride                              // vt (2..8)
+) {
+    int slot_idx = blockIdx.x;
+    int tid = threadIdx.x, c = tid >> 5, lane = tid & 31;
+    const int64_t* cand_ids    = cand_ids_all + (size_t)slot_idx * 7 * 16;
+    const float* unary_logits  = unary_logits_all + (size_t)slot_idx * 7 * 16;
+    const __nv_bfloat16* h_proj = h_proj_all + (size_t)slot_idx * 7 * 256;
+    int64_t* out_block         = out_blocks + (size_t)slot_idx * out_stride;
+    float* out_probs           = out_probs_all ? (out_probs_all + (size_t)slot_idx * 7) : nullptr;
+
+    __shared__ int64_t s_cur;
+    __shared__ float s_sc[16];
+    alignas(16) __shared__ float s_ph[256];
+
+    if (tid == 0) { s_cur = anchor_toks[slot_idx]; out_block[0] = s_cur; }
+    __syncthreads();
+
+    int n_steps = min(7, out_stride - 1);
+    for (int s = 0; s < n_steps; ++s) {
+        int64_t pid = s_cur;
+        if (tid < 256) {
+            s_ph[tid] = __bfloat162float(pred_cb[(size_t)pid * 256 + tid])
+                      * __bfloat162float(h_proj[(size_t)s * 256 + tid]);
+        }
+        __syncthreads();
+
+        int64_t cid = cand_ids[s * 16 + c];
+        uint4 kv = reinterpret_cast<const uint4*>(succ_cb + (size_t)cid * 256)[lane];
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+        float4 ph0 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 0];
+        float4 ph1 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 1];
+        float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
+        float2 k2 = __bfloat1622float2(kp[2]), k3 = __bfloat1622float2(kp[3]);
+        float dot = fmaf(ph0.x, k0.x, fmaf(ph0.y, k0.y, fmaf(ph0.z, k1.x, fmaf(ph0.w, k1.y,
+                    fmaf(ph1.x, k2.x, fmaf(ph1.y, k2.y, fmaf(ph1.z, k3.x, ph1.w * k3.y)))))));
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) s_sc[c] = unary_logits[s * 16 + c] + dot;
+        __syncthreads();
+
+        if (tid == 0) {
+            int best_c = 0; float best_sc = s_sc[0];
+            #pragma unroll
+            for (int k = 1; k < 16; ++k) if (s_sc[k] > best_sc) { best_sc = s_sc[k]; best_c = k; }
+            s_cur = cand_ids[s * 16 + best_c];
+            out_block[1 + s] = s_cur;
+            if (out_probs) {
+                float sum_exp = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) sum_exp += __expf(s_sc[k] - best_sc);
+                out_probs[s] = 1.0f / sum_exp;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Fused gather + Q8_1 quantize of accepted DFlash2 context taps across B_slots
+// Grid: (total_acc, 10240 / 128), Block: (128 = 4 warps)
+__global__ void __launch_bounds__(128) k_df_gather_taps_batch_q8(
+    const __nv_bfloat16* __restrict__ src_taps, // [B_slots * vt, 10240]
+    const int* __restrict__ src_rows,           // [total_acc]
+    __nv_bfloat16* __restrict__ dst_bf16,       // [total_acc, 10240] (nullable)
+    block_q8_1* __restrict__ dst_q8             // [total_acc, 320] (nullable)
+) {
+    int t = blockIdx.x;
+    int blk = blockIdx.y * 4 + (threadIdx.x >> 5); // 0..319
+    int lane = threadIdx.x & 31;
+    if (blk >= 320) return;
+    int srow = src_rows[t];
+    __nv_bfloat16 xv = src_taps[(size_t)srow * 10240 + blk * 32 + lane];
+    if (dst_bf16 != nullptr) {
+        dst_bf16[(size_t)t * 10240 + blk * 32 + lane] = xv;
+    }
+    if (dst_q8 != nullptr) {
+        float v = __bfloat162float(xv);
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        float d = amax * (1.0f / 127.0f);
+        int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
+        q = max(-127, min(127, q));
+        int sum_q = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        }
+        block_q8_1* dst = dst_q8 + (size_t)t * 320 + blk;
+        dst->qs[lane] = (int8_t)q;
+        if (lane == 0) {
+            dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+        }
+    }
+}
+
+// Batched store of DFlash2 context K (normed+RoPEd) and V into per-slot circular KV cache
+// Grid: (total_acc, 2), Block: (128)
+__global__ void __launch_bounds__(128) k_df_store_ctx_kv_batch(
+    const __nv_bfloat16* __restrict__ kv_raw, // [total_acc, 512]
+    const __nv_bfloat16* __restrict__ kn_w,   // [128]
+    __nv_bfloat16* __restrict__ ctx_k_all,    // [max_slots, DF_SLIDING_WIN, 2, 128]
+    __nv_bfloat16* __restrict__ ctx_v_all,    // [max_slots, DF_SLIDING_WIN, 2, 128]
+    const int* __restrict__ d_lanes,          // [total_acc]
+    const int* __restrict__ d_pos             // [total_acc]
+) {
+    int t = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
+    int lane_id = d_lanes[t];
+    int pos     = d_pos[t];
+    float kv = __bfloat162float(kv_raw[(size_t)t * 512 + kh * 128 + d]);
+    float sq = warp_reduce_sum(kv * kv);
+    __shared__ float sm[4];
+    if ((d & 31) == 0) sm[d >> 5] = sq;
+    __syncthreads();
+    if (d == 0) sm[0] = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + RMS_NORM_EPS);
+    __syncthreads();
+    float kn = __bfloat162float(__float2bfloat16(kv * sm[0] * __bfloat162float(kn_w[d])));
+    __shared__ float s_buf[128];
+    s_buf[d] = kn;
+    __syncthreads();
+    int pair = d & 63;
+    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
+    double ang = (double)pos * inv_freq;
+    float c = (float)cos(ang), sn = (float)sin(ang);
+    float k_rot = (d < 64) ? (s_buf[d] * c - s_buf[d + 64] * sn)
+                           : (s_buf[d] * c + s_buf[d - 64] * sn);
+
+    const size_t slot_kv_stride = (size_t)DF_SLIDING_WIN * 2 * 128;
+    __nv_bfloat16* ctx_k = ctx_k_all + (size_t)lane_id * slot_kv_stride;
+    __nv_bfloat16* ctx_v = ctx_v_all + (size_t)lane_id * slot_kv_stride;
+    int ring = pos & (DF_SLIDING_WIN - 1);
+    ctx_k[((size_t)ring * 2 + kh) * 128 + d] = __float2bfloat16(k_rot);
+    ctx_v[((size_t)ring * 2 + kh) * 128 + d] = kv_raw[(size_t)t * 512 + 256 + kh * 128 + d];
+}
+
 
 // ============================================================================
 // Wave 62: Multi-User Continuous Batching Kernels (B = 1..16 concurrent slots)
