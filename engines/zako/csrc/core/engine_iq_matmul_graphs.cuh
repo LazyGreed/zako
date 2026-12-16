@@ -448,7 +448,11 @@ inline void Qwen4IQEngine::dflash2_draft_body(const int* ctx_len_ptr, int ctx_le
 // Batched Multi-Slot DFlash2 Top-16 LM-Head, Draft Body, & Context Commit
 // Shares ONE weight read of DFlash2 layers + d_df_lm_q4 (272.8 MiB) across B_slots!
 // ========================================================================
-template<int GTYPE, int BT>
+// Single-pass (gy=1) Batched Multi-Slot DFlash2 Top-16 LM-Head:
+// Each block processes tile_idx = blockIdx.x, blockIdx.x + gridDim.x, ... ONCE from HBM
+// while partitioning M = B_slots * 7 tokens evenly across its 4 warps (disjoint SMEM, 0 cross-warp merge).
+// Keeps SMEM <= 36 KB (even at B_slots=32, M=224) and 0 B local spill on sm_121a.
+template<int GTYPE, int BT, int W_CHUNKS = 1>
 __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed_batch(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,  // [M, 64] where M = B_slots * 7
@@ -457,22 +461,25 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed_batch(
     int M,
     int vocab_limit = VOCAB_SIZE
 ) {
-    int m_off = blockIdx.y * (BT * 8);
-    if (m_off >= M) return;
-    int loc_M = min(BT * 8, M - m_off);
+    constexpr int W_TILE_M = BT * 8;
+    constexpr int W_MAX_M  = W_TILE_M * W_CHUNKS;
 
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int gid = lane >> 2, gth = lane & 3;
-    int gw = blockIdx.x * 4 + wid, tw = gridDim.x * 4;
+    int base_per_w = M >> 2;
+    int rem_w      = M & 3;
+    int m_off      = wid * base_per_w + (wid < rem_w ? wid : rem_w);
+    int loc_M      = base_per_w + (wid < rem_w ? 1 : 0);
+    if (loc_M <= 0) return;
+
     constexpr int n_blks = 64;
     constexpr size_t TB  = s8tc_tile_bytes<GTYPE>();
     int n_tiles = (vocab_limit + 15) >> 4;
-    const block_q8_1* X_sub = X_q8 + (size_t)m_off * n_blks;
 
-    __shared__ float s_v[4][BT * 8][16];
-    __shared__ int   s_i[4][BT * 8][16];
-    __shared__ float s_min[4][BT * 8];
-    __shared__ int   s_min_pos[4][BT * 8];
+    __shared__ float s_v[4][W_MAX_M][16];
+    __shared__ int   s_i[4][W_MAX_M][16];
+    __shared__ float s_min[4][W_MAX_M];
+    __shared__ int   s_min_pos[4][W_MAX_M];
     __shared__ float s_tile[4][8][16];
 
     if (lane < 16) {
@@ -484,81 +491,108 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed_batch(
     auto process_tile = [&](int tile_idx) {
         int row0 = tile_idx * 16;
         const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
-        float acc[BT][4];
         #pragma unroll
-        for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
-        for (int blk = 0; blk < n_blks; ++blk) {
-            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_M, lane, gid, gth, acc);
-        }
-        #pragma unroll
-        for (int bt = 0; bt < BT; ++bt) {
-            int b_base = bt * 8;
-            if (b_base >= loc_M) break;
-            int sub_B = min(8, loc_M - b_base);
-            int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
-            bool beat = false;
-            if (t0 < sub_B) {
-                float mn = s_min[wid][b_base + t0];
-                if (acc[bt][0] > mn || acc[bt][2] > mn) beat = true;
+        for (int ch = 0; ch < W_CHUNKS; ++ch) {
+            int ch_off = ch * W_TILE_M;
+            if (ch_off >= loc_M) break;
+            int ch_M = min(W_TILE_M, loc_M - ch_off);
+            const block_q8_1* X_ch = X_q8 + (size_t)(m_off + ch_off) * n_blks;
+
+            float acc[BT][4];
+            #pragma unroll
+            for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
+            for (int blk = 0; blk < n_blks; ++blk) {
+                mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_ch, n_blks, blk, ch_M, lane, gid, gth, acc);
             }
-            if (t1 < sub_B) {
-                float mn = s_min[wid][b_base + t1];
-                if (acc[bt][1] > mn || acc[bt][3] > mn) beat = true;
-            }
-            if (__any_sync(0xFFFFFFFFu, beat)) {
-                if (t0 < sub_B) { s_tile[wid][t0][gid] = acc[bt][0]; s_tile[wid][t0][gid + 8] = acc[bt][2]; }
-                if (t1 < sub_B) { s_tile[wid][t1][gid] = acc[bt][1]; s_tile[wid][t1][gid + 8] = acc[bt][3]; }
-                __syncwarp();
-                if (lane < sub_B) {
-                    int s = b_base + lane;
-                    float mn = s_min[wid][s];
-                    int mp = s_min_pos[wid][s];
-                    for (int r = 0; r < 16; ++r) {
-                        int gr = row0 + r;
-                        if (gr >= VOCAB_SIZE) break;
-                        float val = s_tile[wid][lane][r];
-                        if (val > mn) {
-                            s_v[wid][s][mp] = val;
-                            s_i[wid][s][mp] = gr;
-                            float nm = s_v[wid][s][0]; int nmi = 0;
-                            #pragma unroll
-                            for (int k = 1; k < 16; ++k) if (s_v[wid][s][k] < nm) { nm = s_v[wid][s][k]; nmi = k; }
-                            mn = nm; mp = nmi;
-                        }
-                    }
-                    s_min[wid][s] = mn;
-                    s_min_pos[wid][s] = mp;
+            #pragma unroll
+            for (int bt = 0; bt < BT; ++bt) {
+                int b_base = bt * 8;
+                if (b_base >= ch_M) break;
+                int sub_B = min(8, ch_M - b_base);
+                int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
+                bool beat = false;
+                if (t0 < sub_B) {
+                    float mn = s_min[wid][ch_off + b_base + t0];
+                    if (acc[bt][0] > mn || acc[bt][2] > mn) beat = true;
                 }
-                __syncwarp();
+                if (t1 < sub_B) {
+                    float mn = s_min[wid][ch_off + b_base + t1];
+                    if (acc[bt][1] > mn || acc[bt][3] > mn) beat = true;
+                }
+                if (__any_sync(0xFFFFFFFFu, beat)) {
+                    if (t0 < sub_B) { s_tile[wid][t0][gid] = acc[bt][0]; s_tile[wid][t0][gid + 8] = acc[bt][2]; }
+                    if (t1 < sub_B) { s_tile[wid][t1][gid] = acc[bt][1]; s_tile[wid][t1][gid + 8] = acc[bt][3]; }
+                    __syncwarp();
+                    if (lane < sub_B) {
+                        int s = ch_off + b_base + lane;
+                        float mn = s_min[wid][s];
+                        int mp = s_min_pos[wid][s];
+                        for (int r = 0; r < 16; ++r) {
+                            int gr = row0 + r;
+                            if (gr >= VOCAB_SIZE) break;
+                            float val = s_tile[wid][lane][r];
+                            if (val > mn) {
+                                s_v[wid][s][mp] = val;
+                                s_i[wid][s][mp] = gr;
+                                float nm = s_v[wid][s][0]; int nmi = 0;
+                                #pragma unroll
+                                for (int k = 1; k < 16; ++k) if (s_v[wid][s][k] < nm) { nm = s_v[wid][s][k]; nmi = k; }
+                                mn = nm; mp = nmi;
+                            }
+                        }
+                        s_min[wid][s] = mn;
+                        s_min_pos[wid][s] = mp;
+                    }
+                    __syncwarp();
+                }
             }
         }
     };
 
-    for (int tile_idx = gw; tile_idx < n_tiles; tile_idx += tw) {
+    for (int tile_idx = blockIdx.x; tile_idx < n_tiles; tile_idx += gridDim.x) {
         process_tile(tile_idx);
     }
-    if (vocab_limit < 248096 && gw < 4) {
-        process_tile((248032 / 16) + gw);
+    if (vocab_limit < 248096 && blockIdx.x < 4) {
+        int sp_tile = (248032 / 16) + blockIdx.x;
+        if (sp_tile >= n_tiles) process_tile(sp_tile);
     }
 
-    __syncthreads();
-    if (threadIdx.x < loc_M) {
-        int s = threadIdx.x;
-        for (int ok = 0; ok < 16; ++ok) {
-            int bw = 0, bk = 0; float bv = -1e30f;
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                for (int k = 0; k < 16; ++k) {
-                    float v = s_v[w][s][k];
-                    if (v > bv) { bv = v; bw = w; bk = k; }
-                }
-            }
-            size_t dst = ((size_t)(m_off + s) * DF_TOPK_BLOCKS_IQ + blockIdx.x) * 16 + ok;
-            part_vals[dst] = bv;
-            part_ids[dst]  = s_i[bw][s][bk];
-            s_v[bw][s][bk] = -1e30f;
+    if (lane < 16) {
+        for (int s = 0; s < loc_M; ++s) {
+            size_t dst = ((size_t)(m_off + s) * DF_TOPK_BLOCKS_IQ + blockIdx.x) * 16 + lane;
+            part_vals[dst] = s_v[wid][s][lane];
+            part_ids[dst]  = s_i[wid][s][lane];
         }
     }
+}
+
+struct DfBatchDraftGraphEntry {
+    const Qwen4IQEngine* eng = nullptr;
+    const uint8_t*       arena = nullptr;
+    const int64_t*       out_blocks = nullptr;
+    const uint8_t*       lm_ptr = nullptr;
+    int                  B_slots = 0;
+    int                  vt = 0;
+    int                  vocab_limit = 0;
+    cudaGraphExec_t      exec = nullptr;
+};
+
+inline std::vector<DfBatchDraftGraphEntry>& df_batch_draft_graph_cache() {
+    static std::vector<DfBatchDraftGraphEntry> cache;
+    return cache;
+}
+
+inline void clear_df_batch_draft_graphs(const Qwen4IQEngine* eng = nullptr) {
+    auto& cache = df_batch_draft_graph_cache();
+    size_t w = 0;
+    for (size_t i = 0; i < cache.size(); ++i) {
+        if (eng == nullptr || cache[i].eng == eng) {
+            if (cache[i].exec) cudaGraphExecDestroy(cache[i].exec);
+        } else {
+            cache[w++] = cache[i];
+        }
+    }
+    cache.resize(w);
 }
 
 inline bool dflash2_draft_body_batch(
@@ -570,7 +604,7 @@ inline bool dflash2_draft_body_batch(
     const int64_t* h_anchors,
     int64_t* d_out_blocks
 ) {
-    if (!eng.has_dflash || B_slots <= 0 || B_slots > 16 || vt < 2 || vt > 8) return false;
+    if (!eng.has_dflash || B_slots <= 0 || B_slots > Qwen4IQEngine::MAX_BATCH_SLOTS || vt < 2 || vt > 8) return false;
     const int T = B_slots * 8;
     const int M = B_slots * 7;
     auto al256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
@@ -646,10 +680,92 @@ inline bool dflash2_draft_body_batch(
     CUDA_CHECK(cudaMemcpyAsync(d_lanes,   eng.h_io->batch_slots, (size_t)B_slots * sizeof(int),     cudaMemcpyHostToDevice, eng.stream));
     CUDA_CHECK(cudaMemcpyAsync(d_ctxlens, eng.h_io->batch_pos,   (size_t)B_slots * sizeof(int),     cudaMemcpyHostToDevice, eng.stream));
 
-    // 1. Embed [B_slots, 8] blocks (anchor + 7x MASK)
-    if (!eng.embed_on_demand) {
-        k_df_embed_block_batch_iq<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_anc, eng.d_embed, d_x);
-    } else {
+    auto emit_gpu_body = [&]() {
+        // 1. Embed [B_slots, 8] blocks (anchor + 7x MASK)
+        if (!eng.embed_on_demand) {
+            k_df_embed_block_batch_iq<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_anc, eng.d_embed, d_x);
+        } else {
+            k_df_scatter_anchor_mask_batch_iq<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_anc_emb, eng.d_df_mask7, d_x);
+        }
+
+        k_df_plain_rmsnorm_q8<<<T, 256, 0, eng.stream>>>(d_x, eng.df_layers[0].in_norm, d_xn, nullptr);
+
+        // 2. Run all 5 DFlash2 layers ONCE across T = B_slots * 8 tokens (1 shared weight read!)
+        for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+            const auto& dl = eng.df_layers[l];
+            GMat ac_m{reinterpret_cast<const uint8_t*>(dl.aconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+            eng.matmul_iq(ac_m, d_xn, nullptr, d_coeffs, T, false, false, /*exact_verify=*/true);
+            k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_xn, d_coeffs, dl.aconv_base, d_c1, d_q8_2048, 0);
+
+            eng.matmul_iq(dl.qkv, d_c1, d_q8_2048, d_qkv, T, false, true, /*exact_verify=*/true);
+            k_df_attn_batch_q8<<<dim3(8, 16, B_slots), 128, 0, eng.stream>>>(
+                d_qkv, dl.q_norm, dl.k_norm, eng.d_df_k_cache_all[l], eng.d_df_v_cache_all[l], d_attn, d_lanes, d_ctxlens);
+            k_quantize_bf16_to_q8_1<<<dim3(T, 2048 / 128), 128, 0, eng.stream>>>(d_attn, d_q8_2048, 2048);
+            eng.matmul_iq(dl.o, d_attn, d_q8_2048, d_o, T, false, true, /*exact_verify=*/true);
+
+            k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_o, d_coeffs, dl.aconv_base, d_c1, nullptr, 1);
+            k_df_add_rmsnorm_q8<<<T, 256, 0, eng.stream>>>(d_c1, d_x, dl.post_norm, d_xn, nullptr);
+
+            GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+            eng.matmul_iq(mc_m, d_xn, nullptr, d_coeffs, T, false, false, /*exact_verify=*/true);
+            k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_xn, d_coeffs, dl.mconv_base, d_c1, d_q8_2048, 0);
+            eng.matmul_iq(dl.gu, d_c1, d_q8_2048, d_gu, T, false, true, /*exact_verify=*/true);
+            k_df_swiglu_6144_q8<<<dim3(T, 192), 32, 0, eng.stream>>>(d_gu, d_q8_6144);
+            eng.matmul_iq(dl.dn, nullptr, d_q8_6144, d_dn, T, false, true, /*exact_verify=*/true);
+
+            k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_dn, d_coeffs, dl.mconv_base, d_c1, nullptr, 1);
+            const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? eng.df_layers[l + 1].in_norm : eng.df_norm;
+            k_df_add_rmsnorm_q8<<<T, 256, 0, eng.stream>>>(d_c1, d_x, next_n, d_xn, (l + 1 == DF_NUM_LAYERS) ? d_q8_2048 : nullptr);
+        }
+
+        // 3. Gather draft positions k=1..7 of all B_slots into contiguous [M = B_slots * 7] arrays
+        k_df_gather_draft7_q8_bf16<<<dim3(7, B_slots), 256, 0, eng.stream>>>(d_xn, d_q8_2048, d_xn_lm, d_q8_lm);
+
+        // 4. Single-pass (gy=1) Batched Top-16 LM-Head: reads d_df_lm_q4 (272.8 MiB) EXACTLY ONCE for all M tokens!
+        auto launch_packed_lm = [&](auto bt_tag, auto ch_tag, const uint8_t* w_ptr, uint32_t gtype) {
+            constexpr int BT       = decltype(bt_tag)::value;
+            constexpr int W_CHUNKS = decltype(ch_tag)::value;
+            #define CALL_DFLM_PB(GT) k_df_lmhead_topk16_stage1_packed_batch<GT, BT, W_CHUNKS><<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(w_ptr, d_q8_lm, d_part_v, d_part_i, M, eng.df_vocab_limit)
+            DISPATCH_S8TC_TYPE(gtype, CALL_DFLM_PB);
+            #undef CALL_DFLM_PB
+        };
+        if (eng.d_df_lm_q4 != nullptr) {
+            if      (M <= 32)  launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
+            else if (M <= 64)  launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
+            else if (M <= 96)  launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
+            else if (M <= 128) launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
+            else               launch_packed_lm(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
+        } else if (eng.w_lm_head.is_s8tc) {
+            if      (M <= 32)  launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
+            else if (M <= 64)  launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
+            else if (M <= 96)  launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
+            else if (M <= 128) launch_packed_lm(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
+            else               launch_packed_lm(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
+        } else {
+            for (int b = 0; b < B_slots; ++b) {
+                const block_q8_1* xb = d_q8_lm + (size_t)b * 7 * 64;
+                float* pv = d_part_v + (size_t)b * 7 * DF_TOPK_BLOCKS_IQ * 16;
+                int*   pi = d_part_i + (size_t)b * 7 * DF_TOPK_BLOCKS_IQ * 16;
+                switch (eng.w_lm_head.gtype) {
+                    case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
+                    case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
+                    case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
+                    case GGML_TYPE_Q5_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q5_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
+                    case GGML_TYPE_IQ4_XS: k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_IQ4_XS><<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
+                    default: fprintf(stderr, "Unsupported lm_head gtype %u\n", eng.w_lm_head.gtype); std::exit(1);
+                }
+            }
+        }
+        k_df_lmhead_topk16_stage2_iq<<<M, 128, 0, eng.stream>>>(d_part_v, d_part_i, d_top16_v, d_top16_i);
+
+        // 5. Batched CandidateSelector projection + deterministic greedy argmax walk (even when T > 0!)
+        GMat hp_m{reinterpret_cast<const uint8_t*>(eng.df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
+        eng.matmul_iq(hp_m, d_xn_lm, nullptr, d_hproj, M, false, false, /*exact_verify=*/true);
+        k_df_selector_greedy_batch_iq<<<B_slots, 512, 0, eng.stream>>>(
+            d_anc, d_top16_i, d_top16_v, d_hproj, eng.d_df_pred_cb, eng.d_df_succ_cb, d_out_blocks, nullptr, vt);
+    };
+
+    if (eng.embed_on_demand) {
         for (int b = 0; b < B_slots; ++b) {
             const __nv_bfloat16* row = eng.cpu_get_embed_row(h_anchors[b]);
             std::memcpy(eng.h_embed_hyper_tmp + (size_t)b * HIDDEN_SIZE, row, HIDDEN_SIZE * sizeof(__nv_bfloat16));
@@ -657,81 +773,58 @@ inline bool dflash2_draft_body_batch(
         CUDA_CHECK(cudaMemcpyAsync(d_anc_emb, eng.h_embed_hyper_tmp,
                                    (size_t)B_slots * HIDDEN_SIZE * sizeof(__nv_bfloat16),
                                    cudaMemcpyHostToDevice, eng.stream));
-        k_df_scatter_anchor_mask_batch_iq<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_anc_emb, eng.d_df_mask7, d_x);
     }
 
-    k_df_plain_rmsnorm_q8<<<T, 256, 0, eng.stream>>>(d_x, eng.df_layers[0].in_norm, d_xn, nullptr);
-
-    // 2. Run all 5 DFlash2 layers ONCE across T = B_slots * 8 tokens (1 shared weight read!)
-    for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-        const auto& dl = eng.df_layers[l];
-        GMat ac_m{reinterpret_cast<const uint8_t*>(dl.aconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
-        eng.matmul_iq(ac_m, d_xn, nullptr, d_coeffs, T, false, false, /*exact_verify=*/true);
-        k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_xn, d_coeffs, dl.aconv_base, d_c1, d_q8_2048, 0);
-
-        eng.matmul_iq(dl.qkv, d_c1, d_q8_2048, d_qkv, T, false, true, /*exact_verify=*/true);
-        k_df_attn_batch_q8<<<dim3(8, 16, B_slots), 128, 0, eng.stream>>>(
-            d_qkv, dl.q_norm, dl.k_norm, eng.d_df_k_cache_all[l], eng.d_df_v_cache_all[l], d_attn, d_lanes, d_ctxlens);
-        k_quantize_bf16_to_q8_1<<<dim3(T, 2048 / 128), 128, 0, eng.stream>>>(d_attn, d_q8_2048, 2048);
-        eng.matmul_iq(dl.o, d_attn, d_q8_2048, d_o, T, false, true, /*exact_verify=*/true);
-
-        k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_o, d_coeffs, dl.aconv_base, d_c1, nullptr, 1);
-        k_df_add_rmsnorm_q8<<<T, 256, 0, eng.stream>>>(d_c1, d_x, dl.post_norm, d_xn, nullptr);
-
-        GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
-        eng.matmul_iq(mc_m, d_xn, nullptr, d_coeffs, T, false, false, /*exact_verify=*/true);
-        k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_xn, d_coeffs, dl.mconv_base, d_c1, d_q8_2048, 0);
-        eng.matmul_iq(dl.gu, d_c1, d_q8_2048, d_gu, T, false, true, /*exact_verify=*/true);
-        k_df_swiglu_6144_q8<<<dim3(T, 192), 32, 0, eng.stream>>>(d_gu, d_q8_6144);
-        eng.matmul_iq(dl.dn, nullptr, d_q8_6144, d_dn, T, false, true, /*exact_verify=*/true);
-
-        k_df_grouped_conv_batch_q8<<<dim3(8, B_slots), 256, 0, eng.stream>>>(d_dn, d_coeffs, dl.mconv_base, d_c1, nullptr, 1);
-        const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? eng.df_layers[l + 1].in_norm : eng.df_norm;
-        k_df_add_rmsnorm_q8<<<T, 256, 0, eng.stream>>>(d_c1, d_x, next_n, d_xn, (l + 1 == DF_NUM_LAYERS) ? d_q8_2048 : nullptr);
-    }
-
-    // 3. Gather draft positions k=1..7 of all B_slots into contiguous [M = B_slots * 7] arrays
-    k_df_gather_draft7_q8_bf16<<<dim3(7, B_slots), 256, 0, eng.stream>>>(d_xn, d_q8_2048, d_xn_lm, d_q8_lm);
-
-    // 4. Batched Top-16 LM-Head sharing ONE pass over d_df_lm_q4 (272.8 MiB) or packed w_lm_head!
-    auto launch_packed_lm = [&](auto bt_tag, const uint8_t* w_ptr, uint32_t gtype) {
-        constexpr int BT = decltype(bt_tag)::value;
-        int gy = (M + BT * 8 - 1) / (BT * 8);
-        dim3 g(DF_TOPK_BLOCKS_IQ, gy);
-        #define CALL_DFLM_PB(GT) k_df_lmhead_topk16_stage1_packed_batch<GT, BT><<<g, 128, 0, eng.stream>>>(w_ptr, d_q8_lm, d_part_v, d_part_i, M, eng.df_vocab_limit)
-        DISPATCH_S8TC_TYPE(gtype, CALL_DFLM_PB);
-        #undef CALL_DFLM_PB
-    };
-    if (eng.d_df_lm_q4 != nullptr) {
-        if      (M <= 8)  launch_packed_lm(std::integral_constant<int, 1>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
-        else if (M <= 16) launch_packed_lm(std::integral_constant<int, 2>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
-        else              launch_packed_lm(std::integral_constant<int, 4>{}, eng.d_df_lm_q4, GGML_TYPE_Q4_0);
-    } else if (eng.w_lm_head.is_s8tc) {
-        if      (M <= 8)  launch_packed_lm(std::integral_constant<int, 1>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
-        else if (M <= 16) launch_packed_lm(std::integral_constant<int, 2>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
-        else              launch_packed_lm(std::integral_constant<int, 4>{}, eng.w_lm_head.ptr, eng.w_lm_head.gtype);
-    } else {
-        for (int b = 0; b < B_slots; ++b) {
-            const block_q8_1* xb = d_q8_lm + (size_t)b * 7 * 64;
-            float* pv = d_part_v + (size_t)b * 7 * DF_TOPK_BLOCKS_IQ * 16;
-            int*   pi = d_part_i + (size_t)b * 7 * DF_TOPK_BLOCKS_IQ * 16;
-            switch (eng.w_lm_head.gtype) {
-                case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
-                case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
-                case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
-                case GGML_TYPE_Q5_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q5_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
-                case GGML_TYPE_IQ4_XS: k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_IQ4_XS><<<DF_TOPK_BLOCKS_IQ, 128, 0, eng.stream>>>(eng.w_lm_head.ptr, xb, pv, pi, eng.w_lm_head.row_bytes, eng.df_vocab_limit); break;
-                default: fprintf(stderr, "Unsupported lm_head gtype %u\n", eng.w_lm_head.gtype); std::exit(1);
+    // Per-(B_slots, vt) CUDA graph replay for the GPU body: d_anc, d_lanes, d_ctxlens are updated
+    // via async H2D DMA above on every step so variable ctx_len / lanes / anchors remain 100% dynamic.
+    static const bool allow_df_batch_cg = []() {
+        const char* v = std::getenv("ZAKO_DF_BATCH_CUDAGRAPH");
+        return !(v && v[0] == '0');
+    }();
+    const uint8_t* lm_key_ptr = (eng.d_df_lm_q4 != nullptr) ? eng.d_df_lm_q4 : eng.w_lm_head.ptr;
+    const bool can_use_df_batch_cg = allow_df_batch_cg && !eng.embed_on_demand && !eng.in_graph_capture &&
+                                     eng.profile_layers == 0 && eng.graph_df_draft != nullptr &&
+                                     (eng.d_df_lm_q4 != nullptr || eng.w_lm_head.is_s8tc);
+    if (can_use_df_batch_cg) {
+        auto& cache = df_batch_draft_graph_cache();
+        cudaGraphExec_t ge = nullptr;
+        for (const auto& e : cache) {
+            if (e.eng == &eng && e.arena == arena && e.out_blocks == d_out_blocks &&
+                e.lm_ptr == lm_key_ptr && e.B_slots == B_slots && e.vt == vt &&
+                e.vocab_limit == eng.df_vocab_limit) {
+                ge = e.exec;
+                break;
             }
         }
+        if (ge == nullptr) {
+            cudaGraph_t g = nullptr;
+            eng.in_graph_capture = true;
+            cudaError_t ce = cudaStreamBeginCapture(eng.stream, cudaStreamCaptureModeThreadLocal);
+            if (ce == cudaSuccess) {
+                emit_gpu_body();
+                ce = cudaStreamEndCapture(eng.stream, &g);
+            }
+            eng.in_graph_capture = false;
+            if (ce == cudaSuccess && g != nullptr) {
+                ce = cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+            }
+            if (ce == cudaSuccess && ge != nullptr) {
+                cache.push_back(DfBatchDraftGraphEntry{
+                    &eng, arena, d_out_blocks, lm_key_ptr, B_slots, vt, eng.df_vocab_limit, ge
+                });
+            } else {
+                cudaGetLastError();
+                ge = nullptr;
+            }
+        }
+        if (ge != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(ge, eng.stream));
+            return true;
+        }
     }
-    k_df_lmhead_topk16_stage2_iq<<<M, 128, 0, eng.stream>>>(d_part_v, d_part_i, d_top16_v, d_top16_i);
 
-    // 5. Batched CandidateSelector projection + deterministic greedy argmax walk (even when T > 0!)
-    GMat hp_m{reinterpret_cast<const uint8_t*>(eng.df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
-    eng.matmul_iq(hp_m, d_xn_lm, nullptr, d_hproj, M, false, false, /*exact_verify=*/true);
-    k_df_selector_greedy_batch_iq<<<B_slots, 512, 0, eng.stream>>>(
-        d_anc, d_top16_i, d_top16_v, d_hproj, eng.d_df_pred_cb, eng.d_df_succ_cb, d_out_blocks, nullptr, vt);
+    emit_gpu_body();
     return true;
 }
 
@@ -817,7 +910,8 @@ inline void Qwen4IQEngine::capture_graphs() {
     clr(graph_t64_dense);        clr(graph_t64_sparse);
     clr(graph_t128_dense);       clr(graph_t128_sparse);
     clr(graph_df_draft);
-    for (int s = 0; s < 16; ++s) clr(graph_df_draft_slot[s]);
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) clr(graph_df_draft_slot[s]);
+    clear_df_batch_draft_graphs(this);
     clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
     for (int i = 0; i < 8; ++i) clr(graph_commit[i]);
     for (int l = 0; l < NUM_LAYERS; ++l) {
