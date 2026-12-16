@@ -12,6 +12,8 @@
 #include <cstring>
 #include <algorithm>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <vector>
 #include <fstream>
 #include <sstream>
@@ -982,6 +984,9 @@ public:
     alignas(64) std::atomic<int> dn_ready_groups[128];
     alignas(64) std::atomic<int> gu_rem[128];
     alignas(64) std::atomic<bool> shutdown_flag{false};
+    alignas(64) std::atomic<int> sleepers{0};
+    std::mutex wake_mtx;
+    std::condition_variable wake_cv;
 
     int n_threads = 0;
     std::vector<std::thread> workers;
@@ -1136,7 +1141,13 @@ public:
                             cpu_pause();
                             ++spins;
                         } else {
-                            std::this_thread::yield();
+                            std::unique_lock<std::mutex> lk(wake_mtx);
+                            sleepers.fetch_add(1, std::memory_order_seq_cst);
+                            wake_cv.wait(lk, [&]() {
+                                return job_gen.load(std::memory_order_acquire) != seen_gen ||
+                                       shutdown_flag.load(std::memory_order_acquire);
+                            });
+                            sleepers.fetch_sub(1, std::memory_order_relaxed);
                         }
                     }
                     if (shutdown_flag.load(std::memory_order_relaxed)) return;
@@ -1159,8 +1170,12 @@ public:
 
     void stop() {
         if (!workers.empty()) {
-            shutdown_flag.store(true, std::memory_order_release);
-            job_gen.fetch_add(1, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(wake_mtx);
+                shutdown_flag.store(true, std::memory_order_seq_cst);
+                job_gen.fetch_add(1, std::memory_order_seq_cst);
+            }
+            wake_cv.notify_all();
             for (auto& w : workers) {
                 if (w.joinable()) w.join();
             }
@@ -1387,7 +1402,11 @@ public:
         mode = m;
         next_item.store(0, std::memory_order_relaxed);
         done_cnt.store(0, std::memory_order_relaxed);
-        job_gen.fetch_add(1, std::memory_order_release);
+        job_gen.fetch_add(1, std::memory_order_seq_cst);
+        if (sleepers.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(wake_mtx);
+            wake_cv.notify_all();
+        }
         run_worker(0);
         const int target = n_threads - 1;
         while (done_cnt.load(std::memory_order_acquire) < target) {

@@ -37,6 +37,7 @@
 #include <thread>
 #include <future>
 #include <mutex>
+#include <condition_variable>
 #include <deque>
 #include <atomic>
 #ifdef _WIN32
@@ -367,6 +368,7 @@ int main(int argc, char** argv) {
             std::vector<int64_t> stops;
         };
         std::mutex q_mtx;
+        std::condition_variable q_cv;
         std::deque<Req> pending;
         std::atomic<bool> quit_flag{false};
         std::thread reader([&]() {
@@ -374,7 +376,7 @@ int main(int argc, char** argv) {
             while (std::getline(std::cin, line)) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty()) continue;
-                if (line == "QUIT") { quit_flag.store(true); break; }
+                if (line == "QUIT") { { std::lock_guard<std::mutex> lk(q_mtx); quit_flag.store(true); } q_cv.notify_all(); break; }
                 std::istringstream iss(line);
                 std::string cmd, req_id, req_stops_str, req_ids_str;
                 int req_max_new = 512;
@@ -396,10 +398,17 @@ int main(int argc, char** argv) {
                 }
                 int batch_avail = max_ctx_limit - (int)r.prompt.size() - 16;
                 r.max_new = std::max(1, std::min(batch_avail, req_max_new));
-                std::lock_guard<std::mutex> lk(q_mtx);
-                pending.push_back(std::move(r));
+                {
+                    std::lock_guard<std::mutex> lk(q_mtx);
+                    pending.push_back(std::move(r));
+                }
+                q_cv.notify_one();
             }
-            quit_flag.store(true);
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                quit_flag.store(true);
+            }
+            q_cv.notify_all();
         });
 
         int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
@@ -474,8 +483,9 @@ int main(int argc, char** argv) {
             }
 
             if (active.empty()) {
-                if (quit_flag.load()) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::unique_lock<std::mutex> lk(q_mtx);
+                q_cv.wait(lk, [&]() { return !pending.empty() || quit_flag.load(); });
+                if (pending.empty() && quit_flag.load()) break;
                 continue;
             }
 
