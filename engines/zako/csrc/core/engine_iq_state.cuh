@@ -12,6 +12,11 @@ struct Qwen4IQEngine {
     int pf_chunk = 256;
     int max_verify_T = 8;
     int df_verify_T = 4;
+    int df_verify_graph_T = 4;
+    bool use_hybridspec_adaptive = false;
+    bool use_fused_gdn_commit = true;
+    int cur_bound_lane = 0;
+    zako::AdaptiveSpecController adaptive_spec_ctrl;
     int idx_batch = 64;
     bool use_s8tc_packed = false;
     bool disable_wy = false;
@@ -316,7 +321,7 @@ struct Qwen4IQEngine {
     float** d_gdn_conv_ptrs = nullptr;
     __nv_bfloat16** d_gdn_preconv_ptrs = nullptr;
     float* d_gdn_ba_save[30]{};           // [8, 64]
-    __nv_bfloat16* d_gdn_qkvz_save[30]{}; // [8, 12288] post-conv for exact rollback replay
+    GdnCommitLayerDesc* d_gdn_commit_desc = nullptr; // [30] fused single-launch GDN commit descriptors
 
     // KV Cache (10 QSA layers)
     void* d_k_cache[NUM_QSA_LAYERS]{};

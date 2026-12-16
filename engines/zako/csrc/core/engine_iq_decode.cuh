@@ -116,6 +116,12 @@ inline void Qwen4IQEngine::commit_verify_state_body(int n_acc, const int* pos_pt
                 d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
                 d_gdn_state[gi], d_gdn_state[gi], nullptr, n_acc, C_pad, n_ch);
         }
+    } else if (use_fused_gdn_commit && d_gdn_commit_desc != nullptr) {
+        // HybridSpec factor-only 2-launch GDN commit (60 -> 2 launches, 0 scratch roundtrip, bit-exact!)
+        k_gdn_commit_all30_fused_iq<<<dim3(32, 16, 30), 128, 0, stream>>>(
+            d_gdn_commit_desc, n_acc, cur_bound_lane);
+        k_gdn_conv_commit_all30_any_iq<<<dim3(GDN_QKV_DIM / 256, 30), 256, 0, stream>>>(
+            d_gdn_conv_ptrs, d_gdn_preconv_ptrs, n_acc, cur_bound_lane);
     } else {
         for (int gi = 0; gi < 30; ++gi) {
             int l = gi + gi / 3; // map 0..29 -> non-QSA layer index!
@@ -238,7 +244,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
 
     while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
         if (check_cancel && check_cancel()) break;
-        double step_t0 = (cold_adaptive || profile_roofline) ? now_sec() : 0.0;
+        double step_t0 = (cold_adaptive || profile_roofline || use_hybridspec_adaptive) ? now_sec() : 0.0;
         int used_B = 0;
         int T = 8;
         bool got_lookup = false;
@@ -461,16 +467,21 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
                     else break;
                 }
             }
-        } else if (has_dflash && allow_dflash && !force_ar_step) {
+        } else if (has_dflash && allow_dflash && !force_ar_step &&
+                   !(use_hybridspec_adaptive && !cold_adaptive && adaptive_spec_ctrl.recommended_draft_k(1) == 0)) {
             T = 8;
             h_io->in.pos = cur_pos;
             h_io->in.df_ctx_len = df_ctx_len;
             h_io->in.anchor = anchor;
             CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->in, sizeof(StepIn), cudaMemcpyHostToDevice, stream));
-            int vt = cold_adaptive ? cur_df_T : (use_lamq && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T);
+            int vt = cold_adaptive
+                ? cur_df_T
+                : (use_hybridspec_adaptive
+                    ? std::clamp(adaptive_spec_ctrl.recommended_verify_T(1), 2, std::min(8, max_verify_T))
+                    : (use_lamq && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T));
             const float draft_temp = sp.effective_temperature(in_think);
             const bool df_stochastic = use_sample && (draft_temp > 0.0f);
-            if (use_sample || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {
+            if (use_sample || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts) || (vt != df_verify_graph_T)) {
                 if (embed_on_demand) cpu_df_embed_anchor_to_device(anchor);
                 CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
                 if (df_stochastic) {
@@ -673,6 +684,18 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
             rf_tassign[used_B] += step_tot_assign;
         }
         // Wave 12: Zero mid-decode residency stalls (EWMA swaps run post-prefill & between turns only)
+        if (use_hybridspec_adaptive && !cold_adaptive && !got_lookup) {
+            double obs_ms = (step_t0 > 0.0) ? ((now_sec() - step_t0) * 1e3) : 0.0;
+            if (used_vt > 1) {
+                adaptive_spec_ctrl.observe(1, used_vt - 1, n_acc, obs_ms);
+            } else {
+                adaptive_spec_ctrl.observe_ar(1, obs_ms);
+            }
+            int next_k = adaptive_spec_ctrl.recommended_draft_k(1);
+            if (next_k > 0) {
+                df_verify_T = std::clamp(next_k + 1, 2, std::min(8, max_verify_T));
+            }
+        }
         if (cold_adaptive && step_t0 > 0.0) {
             float obs_ms = (float)((now_sec() - step_t0) * 1e3);
             if (got_lookup) {

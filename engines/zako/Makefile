@@ -38,7 +38,8 @@ CORE_DEPS := csrc/core/engine_iq.cu $(wildcard csrc/core/engine_iq_*.cuh) $(wild
              csrc/core/ggml_iq_common.cuh \
              csrc/core/ggml_iq_tables.cuh \
              csrc/core/model_format_iq.hpp \
-             csrc/include/kv_page_pool.hpp
+             csrc/include/kv_page_pool.hpp \
+             csrc/include/adaptive_spec_controller.hpp
 
 LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu $(wildcard csrc/lamq14_sm120/zako_lamq_*.cuh) \
                csrc/core/engine_contracts.hpp \

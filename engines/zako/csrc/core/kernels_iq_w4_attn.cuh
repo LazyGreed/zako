@@ -654,14 +654,15 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_replay_iq(
 // 6. Zero-Stack Arbitrary-Length GDN Conv1D Commit (acc_len = 1..64!)
 // ============================================================================
 __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
-    float* const* __restrict__ conv_states,           // [30] -> [3, 8192]
+    float* const* __restrict__ conv_states,           // [30] -> [max_slots, 3, 8192]
     __nv_bfloat16* const* __restrict__ preconv_saves, // [30] -> [max_T, 8192] BF16 (bit-exact!)
-    int acc_len
+    int acc_len,
+    int slot_lane = 0
 ) {
     int c  = blockIdx.x * 256 + threadIdx.x;
     int gi = blockIdx.y;
     if (c >= GDN_QKV_DIM) return;
-    float* cs = conv_states[gi];
+    float* cs = conv_states[gi] + (size_t)slot_lane * (3ULL * GDN_QKV_DIM);
     const __nv_bfloat16* ps = preconv_saves[gi];
     float o0 = cs[0 * GDN_QKV_DIM + c];
     float o1 = cs[1 * GDN_QKV_DIM + c];

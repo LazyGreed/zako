@@ -424,6 +424,7 @@ inline void Qwen4IQEngine::capture_graphs() {
     if (has_dflash) {
         graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
         int vt = df_verify_T;
+        df_verify_graph_T = vt;
         if (!ple_on_demand) {
         graph_df_verify_dense = cap([&, vt]() {
             dflash2_draft_body(d_df_ctx_len, 0);

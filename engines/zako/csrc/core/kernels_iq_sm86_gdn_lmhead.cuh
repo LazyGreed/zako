@@ -175,6 +175,133 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     }
 }
 
+// HybridSpec Factor-Only Single-Launch 30-Layer Fused GDN Verify State Commit!
+// Eliminates 60 -> 2 kernel launches, eliminates d_gdn_qkvz scratch roundtrip,
+// and skips dead Q conv1d/L2-norm/output dot-product while remaining 100% bit-exact.
+struct GdnCommitLayerDesc {
+    float*               state_all;      // [max_slots, 32, 128, 128] F32
+    const float*         conv_state_all; // [max_slots, 3, 8192] F32 (read-only during recurrence)
+    const __nv_bfloat16* preconv_save;   // [max_verify_T, 8192] BF16
+    const float*         ba_save;        // [max_verify_T, 64] F32
+    const float*         conv_w;         // [8192, 4] F32
+    const float*         ssm_a;          // [32] F32
+    const float*         dt_bias;        // [32] F32
+};
+
+// Grid: (32, 16, 30), Block: (128)
+__global__ void __launch_bounds__(128) k_gdn_commit_all30_fused_iq(
+    const GdnCommitLayerDesc* __restrict__ descs,
+    int B,
+    int slot_lane
+) {
+    const int vh      = blockIdx.x;
+    const int vtile   = blockIdx.y;
+    const int gi      = blockIdx.z;
+    const int kh      = vh & 15;
+    const int tid     = threadIdx.x;
+    const int v_local = tid >> 4;   // 0..7
+    const int k_lane  = tid & 15;   // 0..15 -> 8 k-elems each
+    const int v_idx   = vtile * 8 + v_local;
+    const int k0      = k_lane * 8;
+
+    const GdnCommitLayerDesc d = descs[gi];
+    float* state = d.state_all + (size_t)slot_lane * (32ULL * 128ULL * 128ULL);
+    const float* cs = d.conv_state_all + (size_t)slot_lane * (3ULL * GDN_QKV_DIM);
+
+    const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
+    float4* s_ptr = reinterpret_cast<float4*>(state + s_off);
+    float S[8];
+    {
+        float4 f0 = s_ptr[0], f1 = s_ptr[1];
+        S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
+        S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
+    }
+
+    const float nA  = d.ssm_a[vh];
+    const float dtb = d.dt_bias[vh];
+
+    // Preload K conv1d weights & rolling history (1 channel per thread)
+    const int c_k = 2048 + kh * 128 + tid;
+    const float wk0 = d.conv_w[c_k * 4 + 0];
+    const float wk1 = d.conv_w[c_k * 4 + 1];
+    const float wk2 = d.conv_w[c_k * 4 + 2];
+    const float wk3 = d.conv_w[c_k * 4 + 3];
+    float hk0 = cs[0 * GDN_QKV_DIM + c_k];
+    float hk1 = cs[1 * GDN_QKV_DIM + c_k];
+    float hk2 = cs[2 * GDN_QKV_DIM + c_k];
+
+    // Preload V conv1d weights & rolling history (8 channels per block)
+    const int c_v = 4096 + vh * 128 + vtile * 8 + tid;
+    float wv0 = 0.0f, wv1 = 0.0f, wv2 = 0.0f, wv3 = 0.0f;
+    float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
+    if (tid < 8) {
+        wv0 = d.conv_w[c_v * 4 + 0];
+        wv1 = d.conv_w[c_v * 4 + 1];
+        wv2 = d.conv_w[c_v * 4 + 2];
+        wv3 = d.conv_w[c_v * 4 + 3];
+        hv0 = cs[0 * GDN_QKV_DIM + c_v];
+        hv1 = cs[1 * GDN_QKV_DIM + c_v];
+        hv2 = cs[2 * GDN_QKV_DIM + c_v];
+    }
+
+    __shared__ float s_k[128], s_v[8], smem_k[4];
+
+    for (int b = 0; b < B; ++b) {
+        if (b > 0) __syncthreads();
+        const __nv_bfloat16* pre_row = d.preconv_save + (size_t)b * GDN_QKV_DIM;
+
+        float xk = __bfloat162float(pre_row[c_k]);
+        float yk = fmaf(hk0, wk0, fmaf(hk1, wk1, fmaf(hk2, wk2, xk * wk3)));
+        float kv = __bfloat162float(__float2bfloat16(silu_f32(yk)));
+        hk0 = hk1; hk1 = hk2; hk2 = xk;
+        s_k[tid] = kv;
+
+        if (tid < 8) {
+            float xv = __bfloat162float(pre_row[c_v]);
+            float yv = fmaf(hv0, wv0, fmaf(hv1, wv1, fmaf(hv2, wv2, xv * wv3)));
+            s_v[tid] = __bfloat162float(__float2bfloat16(silu_f32(yv)));
+            hv0 = hv1; hv1 = hv2; hv2 = xv;
+        }
+
+        float ksq = warp_reduce_sum(kv * kv);
+        if ((tid & 31) == 0) smem_k[tid >> 5] = ksq;
+        __syncthreads();
+
+        float k_inv = rsqrtf((smem_k[0] + smem_k[1]) + (smem_k[2] + smem_k[3]) + 1e-6f);
+        float4 kf0 = reinterpret_cast<const float4*>(s_k + k0)[0];
+        float4 kf1 = reinterpret_cast<const float4*>(s_k + k0)[1];
+        float kt[8] = {
+            kf0.x * k_inv, kf0.y * k_inv, kf0.z * k_inv, kf0.w * k_inv,
+            kf1.x * k_inv, kf1.y * k_inv, kf1.z * k_inv, kf1.w * k_inv
+        };
+
+        float beta_t  = sigmoid_f32(d.ba_save[(size_t)b * 64 + vh]);
+        float a_in    = d.ba_save[(size_t)b * 64 + 32 + vh] + dtb;
+        float sp      = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
+        float decay_t = __expf(nA * sp);
+
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] *= decay_t;
+            kv_mem = fmaf(S[j], kt[j], kv_mem);
+        }
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+
+        float delta_v = (s_v[v_local] - kv_mem) * beta_t;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] = fmaf(kt[j], delta_v, S[j]);
+        }
+    }
+
+    s_ptr[0] = make_float4(S[0], S[1], S[2], S[3]);
+    s_ptr[1] = make_float4(S[4], S[5], S[6], S[7]);
+}
+
 // GDN Per-Head RMSNorm(direct) * SIGMOID(z) -> BF16 + inline Q8_1 [B, 128]!
 // Grid: (B, 32), Block: (128)
 __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
