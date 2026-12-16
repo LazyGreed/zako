@@ -19,6 +19,10 @@ from zako_serving import http_transport as transport, telemetry
     [("Content-Length","+2")],
     [("Transfer-Encoding","chunked"),("Content-Length","2")],
     [("Transfer-Encoding","")],
+    [("Transfer-Encoding","chunked, chunked")],
+    [("Transfer-Encoding","chunked"),("Transfer-Encoding","chunked")],
+    [("Transfer-Encoding","gzip")],
+    [("Transfer-Encoding","gzip, chunked")],
 ])
 def test_ambiguous_framing_closes_without_consuming(headers):
     h = Message()
@@ -32,6 +36,117 @@ def test_ambiguous_framing_closes_without_consuming(headers):
     handler.close_connection = False
     transport.drain_request_body(handler)
     assert handler.close_connection and handler.rfile.tell() == 0
+
+
+def test_validate_request_framing_status_codes():
+    def _check(hdrs):
+        h = Message()
+        for k, v in hdrs:
+            h[k] = v
+        errors = []
+        handler = SimpleNamespace(
+            headers=h,
+            close_connection=False,
+            send_error=lambda code, msg="": errors.append((code, msg)),
+        )
+        ok = transport.validate_request_framing(handler)
+        return ok, handler.close_connection, errors
+
+    assert _check([("Transfer-Encoding", "chunked")]) == (True, False, [])
+    assert _check([("Transfer-Encoding", "Chunked")]) == (True, False, [])
+    assert _check([("Content-Length", "12")]) == (True, False, [])
+
+    ok, closed, errs = _check([("Transfer-Encoding", "chunked"), ("Content-Length", "2")])
+    assert not ok and closed and errs[0][0] == 400
+
+    ok, closed, errs = _check([("Transfer-Encoding", "chunked, chunked")])
+    assert not ok and closed and errs[0][0] == 400
+
+    ok, closed, errs = _check([("Transfer-Encoding", "gzip")])
+    assert not ok and closed and errs[0][0] == 501
+
+    ok, closed, errs = _check([("Transfer-Encoding", "gzip, chunked")])
+    assert not ok and closed and errs[0][0] == 501
+
+
+def test_chunked_json_body_with_extensions_trailers_and_keepalive():
+    h = Message()
+    h["Transfer-Encoding"] = "Chunked"
+    wire = (
+        b'7;ext=1;foo="bar"\r\n'
+        b'{"hello'
+        b"\r\n"
+        b"B ; another=val\r\n"
+        b'": "world"}'
+        b"\r\n"
+        b"0;final=yes\r\n"
+        b"X-Checksum: deadbeef\r\n"
+        b"X-Trace-Id: 42\r\n"
+        b"\r\n"
+        b"NEXT_REQUEST"
+    )
+    handler = SimpleNamespace(headers=h, rfile=io.BytesIO(wire), close_connection=False)
+    parsed = transport.read_json_body(handler)
+    assert parsed == {"hello": "world"}
+    assert handler._body_consumed is True
+    assert handler.close_connection is False
+    # Next pipelined/keep-alive request bytes remain untouched
+    assert handler.rfile.read() == b"NEXT_REQUEST"
+
+
+def test_chunked_empty_body_respects_allow_empty():
+    h = Message()
+    h["Transfer-Encoding"] = "chunked"
+    handler = SimpleNamespace(headers=h, rfile=io.BytesIO(b"0\r\n\r\n"), close_connection=False)
+    assert transport.read_json_body(handler, allow_empty=True) == {}
+    assert handler.close_connection is False
+
+    handler2 = SimpleNamespace(headers=h, rfile=io.BytesIO(b"0\r\n\r\n"), close_connection=False)
+    with pytest.raises(ValueError, match="Empty request body"):
+        transport.read_json_body(handler2, allow_empty=False)
+
+
+def test_chunked_enforces_max_bytes_limit():
+    h = Message()
+    h["Transfer-Encoding"] = "chunked"
+    # First chunk 6 bytes, second chunk 6 bytes -> exceeds max_bytes=10
+    wire = b"6\r\n123456\r\n6\r\n789012\r\n0\r\n\r\n"
+    handler = SimpleNamespace(headers=h, rfile=io.BytesIO(wire), close_connection=False)
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        transport.read_request_body(handler, max_bytes=10)
+    assert handler.close_connection is True
+
+
+def test_chunked_drain_respects_limit_and_alignment():
+    h = Message()
+    h["Transfer-Encoding"] = "chunked"
+    wire = b"4\r\nbody\r\n0\r\n\r\nTAIL"
+    handler = SimpleNamespace(headers=h, rfile=io.BytesIO(wire), close_connection=False)
+    transport.drain_request_body(handler, max_drain_bytes=16)
+    assert handler.close_connection is False
+    assert handler.rfile.read() == b"TAIL"
+
+    handler_big = SimpleNamespace(headers=h, rfile=io.BytesIO(wire), close_connection=False)
+    transport.drain_request_body(handler_big, max_drain_bytes=2)
+    assert handler_big.close_connection is True
+
+
+@pytest.mark.parametrize("bad_wire", [
+    b"5\nhello\r\n0\r\n\r\n",           # bare LF on size line
+    b"5\r\nhello\n0\r\n\r\n",           # bare LF on data terminator
+    b"5\r\nhell",                       # truncated chunk data
+    b"+5\r\nhello\r\n0\r\n\r\n",        # signed chunk size
+    b"0x5\r\nhello\r\n0\r\n\r\n",       # 0x prefix
+    b"5\r\nhello\r\n0\r\n",             # missing terminating CRLF
+    b"5\r\nhello\r\n0\r\nBadTrailer\r\n\r\n",  # malformed trailer without colon
+])
+def test_chunked_rejects_malformed_wire_framing(bad_wire):
+    h = Message()
+    h["Transfer-Encoding"] = "chunked"
+    handler = SimpleNamespace(headers=h, rfile=io.BytesIO(bad_wire), close_connection=False)
+    with pytest.raises(ValueError):
+        transport.read_request_body(handler)
+    assert handler.close_connection is True
 
 
 def test_inference_cors_is_explicit_and_not_for_admin(monkeypatch):

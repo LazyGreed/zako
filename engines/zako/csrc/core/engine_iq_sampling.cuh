@@ -48,12 +48,21 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
             cpu_ple_compute_range(ids.data() + p_off, B_len, prev0, prev1, ple_bufs[slot]);
         }
     };
+    const int ckpt_iv = gdn_checkpoint_interval();
+    auto chunk_len_at = [&](int pos) {
+        int b = std::min(pf_chunk, N - pos);
+        if (use_prefix_cache && !df_trace_fp && ckpt_iv > 0) {
+            int next_ckpt = ((pos / ckpt_iv) + 1) * ckpt_iv;
+            if (pos + b > next_ckpt && next_ckpt < N) b = next_ckpt - pos;
+        }
+        return b;
+    };
     if (do_pf_pipe && start_p < N) {
-        compute_chunk_host(start_p, std::min(pf_chunk, N - start_p), 0);
+        compute_chunk_host(start_p, chunk_len_at(start_p), 0);
     }
     int chunk_idx = 0;
-    for (int p = start_p; p < N; p += pf_chunk, ++chunk_idx) {
-        int B = std::min(pf_chunk, N - p);
+    for (int p = start_p; p < N; ++chunk_idx) {
+        int B = chunk_len_at(p);
         bool is_last = (p + B == N);
         bool sparse  = (p + B > 2051);
         int cur_slot = chunk_idx & 1;
@@ -64,7 +73,7 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         if (do_pf_pipe && !is_last && B > 64) {
             // Launch chunk c+1 embed+PLE on CPU while GPU executes chunk c!
             int next_p = p + B;
-            int next_B = std::min(pf_chunk, N - next_p);
+            int next_B = chunk_len_at(next_p);
             int next_slot = cur_slot ^ 1;
             next_pf_fut = std::async(std::launch::async, [&, next_p, next_B, next_slot]() {
                 compute_chunk_host(next_p, next_B, next_slot);
@@ -93,8 +102,14 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
                 int rem = B - skip;
                 dflash2_commit_ctx(rem, nullptr, p + skip, skip);
             }
+            df_ctx_len = p + B;
         }
         cur_pos = p + B;
+        if (use_prefix_cache && !df_trace_fp && ckpt_iv > 0 && !is_last && cur_pos < N && (cur_pos % ckpt_iv) == 0) {
+            std::vector<int64_t> prefix_slice(ids.begin(), ids.begin() + cur_pos);
+            save_prefix_cache_slot(0, prefix_slice, 0, false, has_dflash && df_win_start == 0, -1);
+        }
+        p += B;
     }
     int64_t next_tok = 0;
     CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));

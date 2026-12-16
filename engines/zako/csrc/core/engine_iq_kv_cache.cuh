@@ -271,6 +271,107 @@ inline void Qwen4IQEngine::reset_slot(int slot) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+inline void Qwen4IQEngine::register_slot_prefix_pages(int slot, const std::vector<int64_t>& prompt_ids) {
+    const int n = (int)prompt_ids.size();
+    if (d_kv_page_table == nullptr || n < KV_PAGE_TOKENS) return;
+    const int full_pages = n / KV_PAGE_TOKENS;
+    uint64_t prev_hash = 0ULL;
+    int32_t page_toks[KV_PAGE_TOKENS];
+    bool pt_dirty = false;
+    for (int pg = 0; pg < full_pages; ++pg) {
+        const int base = pg * KV_PAGE_TOKENS;
+        for (int j = 0; j < KV_PAGE_TOKENS; ++j) {
+            page_toks[j] = static_cast<int32_t>(prompt_ids[base + j]);
+        }
+        const uint64_t h = zako_kv::hash_prefix_page(prev_hash, page_toks, KV_PAGE_TOKENS);
+        if (kv_pool.attach_prefix_page(slot, pg, h)) {
+            pt_dirty = true;
+        } else {
+            kv_pool.register_prefix_page(slot, pg, h);
+        }
+        prev_hash = h;
+    }
+    if (pt_dirty) sync_slot_kv_page_table(slot);
+}
+
+// Run ONE prefill chunk [off, off + B) for a specific slot, saving interval/end checkpoints when enabled.
+inline bool Qwen4IQEngine::prefill_slot_chunk(
+    int slot,
+    const std::vector<int64_t>& prompt_ids,
+    int off,
+    int B,
+    bool is_last,
+    bool populate_dflash,
+    int64_t* out_first_tok,
+    int matched_idx
+) {
+    const int n = (int)prompt_ids.size();
+    if (B <= 0 || off < 0 || off + B > n) return false;
+    if (d_kv_page_table != nullptr) {
+        if (!ensure_slot_kv_pages(slot, off + B + (is_last ? 1 : 0))) {
+            return false;
+        }
+        int pg0 = off / KV_PAGE_TOKENS;
+        int pg1 = (off + B - 1) / KV_PAGE_TOKENS;
+        for (int pg = pg0; pg <= pg1; ++pg) {
+            if (!prepare_slot_kv_write_page(slot, pg)) {
+                return false;
+            }
+        }
+        cur_paged_slot = slot;
+    }
+    bind_slot(slot);
+    const int df_win_start = std::max(0, n - DF_SLIDING_WIN);
+    const int ckpt_iv = gdn_checkpoint_interval();
+    int done = 0;
+    while (done < B) {
+        int sub_off = off + done;
+        int sub_B = std::min(pf_chunk, B - done);
+        if (ckpt_iv > 0) {
+            int next_ckpt = ((sub_off / ckpt_iv) + 1) * ckpt_iv;
+            if (sub_off + sub_B > next_ckpt && next_ckpt < n) {
+                sub_B = next_ckpt - sub_off;
+            }
+        }
+        bool sub_last = is_last && (done + sub_B == B);
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, prompt_ids.data() + sub_off, (size_t)sub_B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+        forward_target_body(sub_B, false, false, nullptr, sub_off, sub_last, false);
+        if (populate_dflash && has_dflash && sub_off + sub_B > df_win_start) {
+            int skip = std::max(0, df_win_start - sub_off);
+            if (skip == 0) {
+                dflash2_commit_ctx(sub_B, nullptr, sub_off);
+            } else {
+                dflash2_commit_ctx(sub_B - skip, nullptr, sub_off + skip, skip);
+            }
+            df_ctx_len = sub_off + sub_B;
+        }
+        done += sub_B;
+        const int new_pos = off + done;
+        if (use_prefix_cache && ckpt_iv > 0 && !sub_last && new_pos < n && (new_pos % ckpt_iv) == 0) {
+            std::vector<int64_t> prefix_slice(prompt_ids.begin(), prompt_ids.begin() + new_pos);
+            save_prefix_cache_slot(slot, prefix_slice, 0, false, populate_dflash && has_dflash && df_win_start == 0, -1);
+            bind_slot(slot);
+            if (d_kv_page_table != nullptr) cur_paged_slot = slot;
+        }
+    }
+    if (is_last) {
+        if (populate_dflash && has_dflash) df_ctx_len = n;
+        int64_t first_tok = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&first_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (out_first_tok) *out_first_tok = first_tok;
+        if (use_prefix_cache && n >= 64) {
+            save_prefix_cache_slot(slot, prompt_ids, first_tok, true, populate_dflash && has_dflash, matched_idx);
+        }
+        register_slot_prefix_pages(slot, prompt_ids);
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    cur_kv_base = 0;
+    cur_paged_slot = -1;
+    return true;
+}
+
 // Prefill a prompt into a specific slot (0..max_slots-1) and return its first generated token!
 inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash) {
     reset_slot(slot);
@@ -345,26 +446,7 @@ inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>&
     int64_t first_tok = 0;
     CUDA_CHECK(cudaMemcpyAsync(&first_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (d_kv_page_table != nullptr && n >= KV_PAGE_TOKENS) {
-        const int full_pages = n / KV_PAGE_TOKENS;
-        uint64_t prev_hash = 0ULL;
-        int32_t page_toks[KV_PAGE_TOKENS];
-        bool pt_dirty = false;
-        for (int pg = 0; pg < full_pages; ++pg) {
-            const int base = pg * KV_PAGE_TOKENS;
-            for (int j = 0; j < KV_PAGE_TOKENS; ++j) {
-                page_toks[j] = static_cast<int32_t>(prompt_ids[base + j]);
-            }
-            const uint64_t h = zako_kv::hash_prefix_page(prev_hash, page_toks, KV_PAGE_TOKENS);
-            if (kv_pool.attach_prefix_page(slot, pg, h)) {
-                pt_dirty = true;
-            } else {
-                kv_pool.register_prefix_page(slot, pg, h);
-            }
-            prev_hash = h;
-        }
-        if (pt_dirty) sync_slot_kv_page_table(slot);
-    }
+    register_slot_prefix_pages(slot, prompt_ids);
     auto t1 = std::chrono::high_resolution_clock::now();
     pf_sec = std::chrono::duration<double>(t1 - t0).count();
     out_pos = pos;
@@ -446,20 +528,24 @@ inline size_t Qwen4IQEngine::kv_token_bytes_per_layer() const {
     return 2ULL * 128ULL * sizeof(uint8_t);
 }
 
-inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len) const {
+inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len, bool include_idx) const {
     size_t b = 0;
     b += 9ULL * HC_DIM * sizeof(uint16_t);
-    b += 30ULL * 32ULL * 128ULL * 128ULL * sizeof(float);
+    // Quantized idle GDN checkpoint: INT8 [30 * 32 * 128 * 128] + FP32 per-row absmax scale [30 * 32 * 128] (~15.47 MiB vs 60 MiB FP32)
+    b += 30ULL * 32ULL * 128ULL * 128ULL * sizeof(int8_t);
+    b += 30ULL * 32ULL * 128ULL * sizeof(float);
     b += 30ULL * 3ULL * GDN_QKV_DIM * sizeof(float);
-    b += (size_t)NUM_QSA_LAYERS * 3ULL * 128ULL * sizeof(uint16_t);
     size_t kv_b = (size_t)pos * kv_token_bytes_per_layer();
     b += (size_t)NUM_QSA_LAYERS * 2ULL * kv_b;
     if (kv_mode != 0) {
         b += (size_t)NUM_QSA_LAYERS * 2ULL * (size_t)pos * 2ULL * 8ULL * sizeof(uint16_t);
     }
-    size_t n_grp = (size_t)((pos + 3) / 4);
-    b += (size_t)NUM_QSA_LAYERS * n_grp * (128ULL + sizeof(float));
-    if (has_dflash) {
+    if (include_idx) {
+        b += (size_t)NUM_QSA_LAYERS * 3ULL * 128ULL * sizeof(uint16_t);
+        size_t n_grp = (size_t)((pos + 3) / 4);
+        b += (size_t)NUM_QSA_LAYERS * n_grp * (128ULL + sizeof(float));
+    }
+    if (has_dflash && df_len > 0) {
         size_t df_s = (size_t)std::min(df_len, DF_SLIDING_WIN);
         b += (size_t)DF_NUM_LAYERS * 2ULL * df_s * 2ULL * 128ULL * sizeof(uint16_t);
     }
@@ -469,21 +555,69 @@ inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len) const {
 }
 
 inline size_t Qwen4IQEngine::prefix_cache_max_bytes() {
-    size_t mb = PREFIX_CACHE_MAX_BYTES >> 20;
+    size_t mb = PREFIX_CACHE_MAX_BYTES >> 20; // Default 4096 MiB
     if (const char* env = std::getenv("ZAKO_PREFIX_CACHE_MB")) {
         long v = std::atol(env);
-        if (v >= 128 && v <= 16384) mb = (size_t)v;
+        if (v >= 128 && v <= 32768) mb = (size_t)v;
     }
     return mb << 20;
 }
 
 inline size_t Qwen4IQEngine::prefix_cache_max_slots() {
-    size_t slots = 8;
+    size_t slots = 32;
     if (const char* env = std::getenv("ZAKO_PREFIX_CACHE_SESSIONS")) {
         long v = std::atol(env);
-        if (v >= 1 && v <= 16) slots = (size_t)v;
+        if (v >= 1 && v <= 256) slots = (size_t)v;
     }
     return slots;
+}
+
+inline int Qwen4IQEngine::gdn_checkpoint_interval() {
+    int iv = 4096;
+    if (const char* env = std::getenv("ZAKO_GDN_CHECKPOINT_INTERVAL")) {
+        int v = std::atoi(env);
+        if (v <= 0) return 0;
+        if (v >= KV_PAGE_TOKENS && v <= 65536) {
+            iv = (v / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+        }
+    }
+    return iv;
+}
+
+inline void Qwen4IQEngine::quantize_gdn_f32_to_q8(const float* src, int8_t* dst_q8, float* dst_sc, size_t n_rows) {
+    for (size_t r = 0; r < n_rows; ++r) {
+        const float* row = src + r * 128ULL;
+        int8_t* qrow = dst_q8 + r * 128ULL;
+        float amax = 0.0f;
+        for (int k = 0; k < 128; ++k) {
+            float a = std::fabs(row[k]);
+            if (a > amax) amax = a;
+        }
+        float sc = amax / 127.0f;
+        dst_sc[r] = sc;
+        if (sc > 0.0f) {
+            float inv = 127.0f / amax;
+            for (int k = 0; k < 128; ++k) {
+                int v = (int)std::lrintf(row[k] * inv);
+                if (v > 127) v = 127;
+                else if (v < -127) v = -127;
+                qrow[k] = static_cast<int8_t>(v);
+            }
+        } else {
+            std::memset(qrow, 0, 128);
+        }
+    }
+}
+
+inline void Qwen4IQEngine::dequantize_gdn_q8_to_f32(const int8_t* src_q8, const float* src_sc, float* dst, size_t n_rows) {
+    for (size_t r = 0; r < n_rows; ++r) {
+        const int8_t* qrow = src_q8 + r * 128ULL;
+        float* row = dst + r * 128ULL;
+        const float sc = src_sc[r];
+        for (int k = 0; k < 128; ++k) {
+            row[k] = static_cast<float>(qrow[k]) * sc;
+        }
+    }
 }
 
 inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids) const {
@@ -494,6 +628,8 @@ inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids
         const auto& e = prefix_cache_pool[i];
         int P = (int)e.tokens.size();
         if (!e.valid || P == 0 || P > N || P <= best_len) continue;
+        // Mid-prefill interval checkpoints lack next_tok, so only use them for strict prefixes (P < N)
+        if (P == N && !e.has_next_tok) continue;
         bool match = true;
         for (int j = 0; j < P; ++j) {
             if (e.tokens[j] != ids[j]) { match = false; break; }
@@ -506,12 +642,40 @@ inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids
     return best_idx;
 }
 
-inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok, int matched_idx) {
-    int P = (int)ids.size();
-    size_t need = prefix_snapshot_bytes(P, df_ctx_len);
+inline void Qwen4IQEngine::save_prefix_cache_slot(
+    int slot,
+    const std::vector<int64_t>& ids,
+    int64_t next_tok,
+    bool has_next_tok,
+    bool save_dflash,
+    int matched_idx
+) {
+    const int P = (int)ids.size();
+    const bool use_paged = (d_kv_page_table != nullptr);
+    const bool include_idx = (!use_paged && slot == 0);
+    const bool do_df = (save_dflash && has_dflash);
+    const int saved_df_len = do_df ? df_ctx_len : 0;
+    const size_t need = prefix_snapshot_bytes(P, saved_df_len, include_idx);
     const size_t budget = prefix_cache_max_bytes();
-    const size_t max_slots = prefix_cache_max_slots();
+    const size_t max_entries = prefix_cache_max_slots();
     if (P < 64 || need > budget) return;
+
+    // Deduplicate exact token-prefix matches (upgrade in-place if new entry adds next_tok/dflash)
+    int exact_idx = -1;
+    for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+        const auto& e = prefix_cache_pool[i];
+        if (e.valid && (int)e.tokens.size() == P && e.tokens == ids) {
+            exact_idx = i;
+            break;
+        }
+    }
+    if (exact_idx >= 0) {
+        auto& e = prefix_cache_pool[exact_idx];
+        if ((!has_next_tok || e.has_next_tok) && (!do_df || e.has_dflash_saved)) {
+            e.last_used = ++prefix_cache_lru_clock;
+            return;
+        }
+    }
 
     auto total_bytes = [&]() {
         size_t s = 0;
@@ -536,68 +700,141 @@ inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, in
         }
     };
 
-    bool in_place = (matched_idx >= 0 && matched_idx < (int)prefix_cache_pool.size() &&
-                     prefix_cache_pool[matched_idx].valid && !prefix_cache_pool[matched_idx].is_base);
     int target_idx = -1;
-    if (in_place) {
-        size_t delta = need > prefix_cache_pool[matched_idx].bytes ? (need - prefix_cache_pool[matched_idx].bytes) : 0;
-        uint64_t stamp = prefix_cache_pool[matched_idx].last_used;
-        evict_for(delta, matched_idx, max_slots);
+    if (exact_idx >= 0) {
+        size_t delta = need > prefix_cache_pool[exact_idx].bytes ? (need - prefix_cache_pool[exact_idx].bytes) : 0;
+        uint64_t stamp = prefix_cache_pool[exact_idx].last_used;
+        evict_for(delta, exact_idx, max_entries);
         for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
             if (prefix_cache_pool[i].last_used == stamp) { target_idx = i; break; }
         }
+    } else {
+        bool in_place = (has_next_tok && matched_idx >= 0 && matched_idx < (int)prefix_cache_pool.size() &&
+                         prefix_cache_pool[matched_idx].valid && !prefix_cache_pool[matched_idx].is_base);
+        if (in_place) {
+            size_t delta = need > prefix_cache_pool[matched_idx].bytes ? (need - prefix_cache_pool[matched_idx].bytes) : 0;
+            uint64_t stamp = prefix_cache_pool[matched_idx].last_used;
+            evict_for(delta, matched_idx, max_entries);
+            for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+                if (prefix_cache_pool[i].last_used == stamp) { target_idx = i; break; }
+            }
+        }
+        if (target_idx < 0) {
+            evict_for(need, matched_idx, max_entries > 0 ? max_entries - 1 : 0);
+            prefix_cache_pool.emplace_back();
+            target_idx = (int)prefix_cache_pool.size() - 1;
+            // Interval checkpoints (!has_next_tok) and fresh bases stay base so branches don't clobber them
+            prefix_cache_pool[target_idx].is_base = (!has_next_tok || matched_idx < 0);
+        }
     }
-    if (target_idx < 0) {
-        evict_for(need, matched_idx, max_slots > 0 ? max_slots - 1 : 0);
-        prefix_cache_pool.emplace_back();
-        target_idx = (int)prefix_cache_pool.size() - 1;
-        prefix_cache_pool[target_idx].is_base = (matched_idx < 0);
-    }
+
+    const int saved_kv_base = cur_kv_base;
+    const int saved_paged_slot = cur_paged_slot;
+    bind_slot(slot);
 
     PrefixCacheEntry& c = prefix_cache_pool[target_idx];
     c.last_used = ++prefix_cache_lru_clock;
     c.valid = false;
+    c.has_next_tok = has_next_tok;
+    c.has_dflash_saved = do_df;
     c.tokens = ids;
     c.next_tok = next_tok;
-    c.pos = cur_pos;
-    c.df_ctx_len_saved = df_ctx_len;
+    c.pos = P;
+    c.df_ctx_len_saved = saved_df_len;
     c.bytes = need;
+
     CUDA_CHECK(cudaMemcpyAsync(c.ple_prev, d_ple_prev, 2 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
     c.ple_conv.resize(9ULL * HC_DIM);
     CUDA_CHECK(cudaMemcpyAsync(c.ple_conv.data(), d_ple_conv_state, c.ple_conv.size() * 2, cudaMemcpyDeviceToHost, stream));
-    constexpr size_t gdn_l = 32ULL * 128ULL * 128ULL;
+
+    constexpr size_t gdn_rows_l = 32ULL * 128ULL;
+    constexpr size_t gdn_l = gdn_rows_l * 128ULL;
     constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
-    c.gdn_state.resize(30ULL * gdn_l);
+    c.gdn_state_q8.resize(30ULL * gdn_l);
+    c.gdn_state_sc.resize(30ULL * gdn_rows_l);
     c.gdn_conv.resize(30ULL * conv_l);
+    std::vector<float> gdn_layer_tmp(gdn_l);
     for (int i = 0; i < 30; ++i) {
-        CUDA_CHECK(cudaMemcpyAsync(c.gdn_state.data() + i * gdn_l, d_gdn_state[i], gdn_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(c.gdn_conv.data() + i * conv_l, d_gdn_conv_state[i], conv_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(gdn_layer_tmp.data(), d_gdn_state[i], gdn_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        quantize_gdn_f32_to_q8(
+            gdn_layer_tmp.data(),
+            c.gdn_state_q8.data() + i * gdn_l,
+            c.gdn_state_sc.data() + i * gdn_rows_l,
+            gdn_rows_l
+        );
     }
-    c.idx_tail.resize((size_t)NUM_QSA_LAYERS * 3ULL * 128ULL);
-    size_t kv_b = (size_t)P * kv_token_bytes_per_layer();
+
+    const size_t tok_bytes = kv_token_bytes_per_layer();
+    const size_t kv_b = (size_t)P * tok_bytes;
     c.k_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
     c.v_cache.resize((size_t)NUM_QSA_LAYERS * kv_b);
-    size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+    const size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
     c.k_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
     c.v_scales.resize((size_t)NUM_QSA_LAYERS * sc_elems);
-    size_t n_grp = (size_t)((P + 3) / 4);
-    c.idx_k_grp.resize((size_t)NUM_QSA_LAYERS * n_grp * 128ULL);
-    c.idx_k_sc.resize((size_t)NUM_QSA_LAYERS * n_grp);
-    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-        CUDA_CHECK(cudaMemcpyAsync(c.idx_tail.data() + q * 3ULL * 128ULL, d_idx_tail[q], 3ULL * 128ULL * 2, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b, d_k_cache[q], kv_b, cudaMemcpyDefault, stream));
-        CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b, d_v_cache[q], kv_b, cudaMemcpyDefault, stream));
-        if (sc_elems > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems, d_k_scales[q], sc_elems * 2, cudaMemcpyDefault, stream));
-            CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems, d_v_scales[q], sc_elems * 2, cudaMemcpyDefault, stream));
+
+    if (use_paged) {
+        const int32_t* pt_row = kv_pool.slot_page_table_row(slot);
+        const int n_pages = kv_pages_needed_for(P);
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            for (int pg = 0; pg < n_pages; ++pg) {
+                const int32_t phys = pt_row ? pt_row[pg] : -1;
+                if (phys < 0 || phys >= kMaxPhysPages) {
+                    cur_kv_base = saved_kv_base;
+                    cur_paged_slot = saved_paged_slot;
+                    return;
+                }
+                const int tok_in_pg = std::min(KV_PAGE_TOKENS, P - pg * KV_PAGE_TOKENS);
+                const size_t byte_off = (size_t)pg * KV_PAGE_TOKENS * tok_bytes;
+                const size_t copy_bytes = (size_t)tok_in_pg * tok_bytes;
+                CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b + byte_off, h_k_page_ptrs[q][phys], copy_bytes, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b + byte_off, h_v_page_ptrs[q][phys], copy_bytes, cudaMemcpyDefault, stream));
+                if (sc_elems > 0) {
+                    const size_t sc_off = (size_t)pg * KV_PAGE_TOKENS * 16ULL;
+                    const size_t sc_cnt = (size_t)tok_in_pg * 16ULL;
+                    CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems + sc_off, h_ks_page_ptrs[q][phys], sc_cnt * 2, cudaMemcpyDefault, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems + sc_off, h_vs_page_ptrs[q][phys], sc_cnt * 2, cudaMemcpyDefault, stream));
+                }
+            }
         }
-        if (n_grp > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(c.idx_k_grp.data() + q * n_grp * 128ULL, d_idx_k_grp[q], n_grp * 128ULL, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(c.idx_k_sc.data() + q * n_grp, d_idx_k_sc[q], n_grp * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        c.idx_tail.clear();
+        c.idx_k_grp.clear();
+        c.idx_k_sc.clear();
+    } else {
+        const size_t kv_base_bytes = (size_t)cur_kv_base * tok_bytes;
+        const size_t sc_base_elems = (size_t)cur_kv_base * 16ULL;
+        const size_t n_grp = include_idx ? (size_t)((P + 3) / 4) : 0ULL;
+        if (include_idx) {
+            c.idx_tail.resize((size_t)NUM_QSA_LAYERS * 3ULL * 128ULL);
+            c.idx_k_grp.resize((size_t)NUM_QSA_LAYERS * n_grp * 128ULL);
+            c.idx_k_sc.resize((size_t)NUM_QSA_LAYERS * n_grp);
+        } else {
+            c.idx_tail.clear();
+            c.idx_k_grp.clear();
+            c.idx_k_sc.clear();
+        }
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            const uint8_t* k_src = static_cast<const uint8_t*>(d_k_cache[q]) + kv_base_bytes;
+            const uint8_t* v_src = static_cast<const uint8_t*>(d_v_cache[q]) + kv_base_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(c.k_cache.data() + q * kv_b, k_src, kv_b, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c.v_cache.data() + q * kv_b, v_src, kv_b, cudaMemcpyDefault, stream));
+            if (sc_elems > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(c.k_scales.data() + q * sc_elems, d_k_scales[q] + sc_base_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c.v_scales.data() + q * sc_elems, d_v_scales[q] + sc_base_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+            }
+            if (include_idx) {
+                CUDA_CHECK(cudaMemcpyAsync(c.idx_tail.data() + q * 3ULL * 128ULL, d_idx_tail[q], 3ULL * 128ULL * 2, cudaMemcpyDeviceToHost, stream));
+                if (n_grp > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(c.idx_k_grp.data() + q * n_grp * 128ULL, d_idx_k_grp[q], n_grp * 128ULL, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(c.idx_k_sc.data() + q * n_grp, d_idx_k_sc[q], n_grp * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                }
+            }
         }
     }
-    if (has_dflash) {
-        size_t df_s = (size_t)std::min(df_ctx_len, DF_SLIDING_WIN);
+
+    if (do_df) {
+        size_t df_s = (size_t)std::min(saved_df_len, DF_SLIDING_WIN);
         size_t df_e = df_s * 2ULL * 128ULL;
         c.df_k.resize((size_t)DF_NUM_LAYERS * df_e);
         c.df_v.resize((size_t)DF_NUM_LAYERS * df_e);
@@ -607,65 +844,154 @@ inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, in
                 CUDA_CHECK(cudaMemcpyAsync(c.df_v.data() + l * df_e, d_df_v_cache[l], df_e * 2, cudaMemcpyDeviceToHost, stream));
             }
         }
+    } else {
+        c.df_k.clear();
+        c.df_v.clear();
     }
-    c.last_mixed.resize(HIDDEN_SIZE);
-    c.last_q8_2048.resize(HIDDEN_SIZE / 32);
-    CUDA_CHECK(cudaMemcpyAsync(c.last_mixed.data(), d_mixed, HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(c.last_q8_2048.data(), d_q8_2048, (HIDDEN_SIZE / 32) * sizeof(block_q8_1), cudaMemcpyDeviceToHost, stream));
+
+    if (has_next_tok) {
+        c.last_mixed.resize(HIDDEN_SIZE);
+        c.last_q8_2048.resize(HIDDEN_SIZE / 32);
+        CUDA_CHECK(cudaMemcpyAsync(c.last_mixed.data(), d_mixed, HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(c.last_q8_2048.data(), d_q8_2048, (HIDDEN_SIZE / 32) * sizeof(block_q8_1), cudaMemcpyDeviceToHost, stream));
+    } else {
+        c.last_mixed.clear();
+        c.last_q8_2048.clear();
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     c.valid = true;
+
+    cur_kv_base = saved_kv_base;
+    cur_paged_slot = saved_paged_slot;
 }
 
-inline void Qwen4IQEngine::restore_prefix_cache(int idx) {
+inline bool Qwen4IQEngine::restore_prefix_cache_slot(int slot, int idx, bool restore_dflash) {
+    if (idx < 0 || idx >= (int)prefix_cache_pool.size() || !prefix_cache_pool[idx].valid) return false;
     PrefixCacheEntry& c = prefix_cache_pool[idx];
     c.last_used = ++prefix_cache_lru_clock;
-    int P = c.pos;
-    cur_pos = P;
-    df_ctx_len = c.df_ctx_len_saved;
-    spec_guard.reset(P);
+    const int P = c.pos;
+    const bool use_paged = (d_kv_page_table != nullptr);
+
+    if (use_paged) {
+        release_slot_kv_pages(slot);
+        if (!ensure_slot_kv_pages(slot, P + 1)) {
+            return false;
+        }
+    }
+
+    const int saved_kv_base = cur_kv_base;
+    const int saved_paged_slot = cur_paged_slot;
+    bind_slot(slot);
+    if (!use_paged && slot == 0) {
+        cur_pos = P;
+        spec_guard.reset(P);
+    }
+
     CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, c.ple_prev, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, c.ple_conv.data(), c.ple_conv.size() * 2, cudaMemcpyHostToDevice, stream));
-    constexpr size_t gdn_l = 32ULL * 128ULL * 128ULL;
+
+    constexpr size_t gdn_rows_l = 32ULL * 128ULL;
+    constexpr size_t gdn_l = gdn_rows_l * 128ULL;
     constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
+    std::vector<float> gdn_layer_tmp(gdn_l);
     for (int i = 0; i < 30; ++i) {
-        CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], c.gdn_state.data() + i * gdn_l, gdn_l * sizeof(float), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], c.gdn_conv.data() + i * conv_l, conv_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+        dequantize_gdn_q8_to_f32(
+            c.gdn_state_q8.data() + i * gdn_l,
+            c.gdn_state_sc.data() + i * gdn_rows_l,
+            gdn_layer_tmp.data(),
+            gdn_rows_l
+        );
+        CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], gdn_layer_tmp.data(), gdn_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
     }
-    size_t kv_b = (size_t)P * kv_token_bytes_per_layer();
-    size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
-    size_t n_grp = (size_t)((P + 3) / 4);
-    for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-        CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], c.idx_tail.data() + q * 3ULL * 128ULL, 3ULL * 128ULL * 2, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_k_cache[q], c.k_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_v_cache[q], c.v_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
-        if (sc_elems > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q], c.k_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q], c.v_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+
+    const size_t tok_bytes = kv_token_bytes_per_layer();
+    const size_t kv_b = (size_t)P * tok_bytes;
+    const size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+
+    if (use_paged) {
+        const int32_t* pt_row = kv_pool.slot_page_table_row(slot);
+        const int n_pages = kv_pages_needed_for(P);
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            for (int pg = 0; pg < n_pages; ++pg) {
+                const int32_t phys = pt_row ? pt_row[pg] : -1;
+                if (phys < 0 || phys >= kMaxPhysPages) {
+                    cur_kv_base = saved_kv_base;
+                    cur_paged_slot = saved_paged_slot;
+                    return false;
+                }
+                const int tok_in_pg = std::min(KV_PAGE_TOKENS, P - pg * KV_PAGE_TOKENS);
+                const size_t byte_off = (size_t)pg * KV_PAGE_TOKENS * tok_bytes;
+                const size_t copy_bytes = (size_t)tok_in_pg * tok_bytes;
+                CUDA_CHECK(cudaMemcpyAsync(h_k_page_ptrs[q][phys], c.k_cache.data() + q * kv_b + byte_off, copy_bytes, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_v_page_ptrs[q][phys], c.v_cache.data() + q * kv_b + byte_off, copy_bytes, cudaMemcpyDefault, stream));
+                if (sc_elems > 0) {
+                    const size_t sc_off = (size_t)pg * KV_PAGE_TOKENS * 16ULL;
+                    const size_t sc_cnt = (size_t)tok_in_pg * 16ULL;
+                    CUDA_CHECK(cudaMemcpyAsync(h_ks_page_ptrs[q][phys], c.k_scales.data() + q * sc_elems + sc_off, sc_cnt * 2, cudaMemcpyDefault, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(h_vs_page_ptrs[q][phys], c.v_scales.data() + q * sc_elems + sc_off, sc_cnt * 2, cudaMemcpyDefault, stream));
+                }
+            }
         }
-        if (n_grp > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(d_idx_k_grp[q], c.idx_k_grp.data() + q * n_grp * 128ULL, n_grp * 128ULL, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_idx_k_sc[q], c.idx_k_sc.data() + q * n_grp, n_grp * sizeof(float), cudaMemcpyHostToDevice, stream));
+    } else {
+        const size_t kv_base_bytes = (size_t)cur_kv_base * tok_bytes;
+        const size_t sc_base_elems = (size_t)cur_kv_base * 16ULL;
+        const size_t n_grp = (size_t)((P + 3) / 4);
+        const bool restore_idx = (slot == 0 && !c.idx_tail.empty());
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            uint8_t* k_dst = static_cast<uint8_t*>(d_k_cache[q]) + kv_base_bytes;
+            uint8_t* v_dst = static_cast<uint8_t*>(d_v_cache[q]) + kv_base_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(k_dst, c.k_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
+            CUDA_CHECK(cudaMemcpyAsync(v_dst, c.v_cache.data() + q * kv_b, kv_b, cudaMemcpyDefault, stream));
+            if (sc_elems > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q] + sc_base_elems, c.k_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q] + sc_base_elems, c.v_scales.data() + q * sc_elems, sc_elems * 2, cudaMemcpyDefault, stream));
+            }
+            if (restore_idx) {
+                CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], c.idx_tail.data() + q * 3ULL * 128ULL, 3ULL * 128ULL * 2, cudaMemcpyHostToDevice, stream));
+                if (n_grp > 0 && c.idx_k_grp.size() >= (size_t)NUM_QSA_LAYERS * n_grp * 128ULL) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_idx_k_grp[q], c.idx_k_grp.data() + q * n_grp * 128ULL, n_grp * 128ULL, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_idx_k_sc[q], c.idx_k_sc.data() + q * n_grp, n_grp * sizeof(float), cudaMemcpyHostToDevice, stream));
+                }
+            }
         }
     }
-    if (has_dflash) {
+
+    if (restore_dflash && has_dflash && c.has_dflash_saved) {
+        df_ctx_len = c.df_ctx_len_saved;
         size_t df_s = (size_t)std::min(df_ctx_len, DF_SLIDING_WIN);
         size_t df_e = df_s * 2ULL * 128ULL;
-        if (df_e > 0) {
+        if (df_e > 0 && c.df_k.size() >= (size_t)DF_NUM_LAYERS * df_e) {
             for (int l = 0; l < DF_NUM_LAYERS; ++l) {
                 CUDA_CHECK(cudaMemcpyAsync(d_df_k_cache[l], c.df_k.data() + l * df_e, df_e * 2, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_df_v_cache[l], c.df_v.data() + l * df_e, df_e * 2, cudaMemcpyHostToDevice, stream));
             }
         }
+        CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
     }
+
     if (c.last_mixed.size() == HIDDEN_SIZE) {
         CUDA_CHECK(cudaMemcpyAsync(d_mixed, c.last_mixed.data(), HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
     }
     if (c.last_q8_2048.size() == (HIDDEN_SIZE / 32)) {
         CUDA_CHECK(cudaMemcpyAsync(d_q8_2048, c.last_q8_2048.data(), (HIDDEN_SIZE / 32) * sizeof(block_q8_1), cudaMemcpyHostToDevice, stream));
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_out_ids, &c.next_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+    if (!use_paged && slot == 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_out_ids, &c.next_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    cur_kv_base = saved_kv_base;
+    cur_paged_slot = saved_paged_slot;
+    return true;
 }
 
+inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok, int matched_idx) {
+    save_prefix_cache_slot(0, ids, next_tok, true, has_dflash, matched_idx);
+}
+
+inline void Qwen4IQEngine::restore_prefix_cache(int idx) {
+    (void)restore_prefix_cache_slot(0, idx, has_dflash);
+}

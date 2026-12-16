@@ -465,10 +465,12 @@ struct Qwen4IQEngine {
     // ========================================================================
     // P1: Bounded Cross-Request Prefix Cache (<= 128 MiB host RAM, 0 extra VRAM)
     // ========================================================================
-    static constexpr size_t PREFIX_CACHE_MAX_BYTES = 2048ULL << 20;
+    static constexpr size_t PREFIX_CACHE_MAX_BYTES = 4096ULL << 20;
     struct PrefixCacheEntry {
         bool valid = false;
         bool is_base = false;
+        bool has_dflash_saved = false;
+        bool has_next_tok = false;
         uint64_t last_used = 0;
         std::vector<int64_t> tokens;
         int64_t next_tok = 0;
@@ -477,7 +479,8 @@ struct Qwen4IQEngine {
         size_t bytes = 0;
         int64_t ple_prev[2] = {PLE_EOS_ID, PLE_EOS_ID};
         std::vector<uint16_t> ple_conv;
-        std::vector<float> gdn_state;
+        std::vector<int8_t> gdn_state_q8;  // Quantized idle GDN state [30 * 32 * 128 * 128] (~15 MiB)
+        std::vector<float> gdn_state_sc;   // Per-row FP32 absmax scale [30 * 32 * 128] (~0.47 MiB)
         std::vector<float> gdn_conv;
         std::vector<uint16_t> idx_tail;
         std::vector<uint8_t> k_cache, v_cache;
@@ -576,14 +579,21 @@ struct Qwen4IQEngine {
     bool ensure_slot_kv_pages(int slot, int needed_tokens);
     void release_slot_kv_pages(int slot);
     void reset_slot(int slot);
+    void register_slot_prefix_pages(int slot, const std::vector<int64_t>& prompt_ids);
+    bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1);
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     void forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks);
     int forward_slot_dflash_step(int slot, int pos, int64_t anchor, int max_acc, const std::vector<int64_t>& stops, int64_t* h_out_toks);
     size_t kv_token_bytes_per_layer() const;
-    size_t prefix_snapshot_bytes(int pos, int df_len) const;
+    size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx = true) const;
     static size_t prefix_cache_max_bytes();
     static size_t prefix_cache_max_slots();
+    static int gdn_checkpoint_interval();
+    static void quantize_gdn_f32_to_q8(const float* src, int8_t* dst_q8, float* dst_sc, size_t n_rows);
+    static void dequantize_gdn_q8_to_f32(const int8_t* src_q8, const float* src_sc, float* dst, size_t n_rows);
     int find_best_prefix_cache(const std::vector<int64_t>& ids) const;
+    void save_prefix_cache_slot(int slot, const std::vector<int64_t>& ids, int64_t next_tok, bool has_next_tok, bool save_dflash, int matched_idx = -1);
+    bool restore_prefix_cache_slot(int slot, int idx, bool restore_dflash);
     void save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok, int matched_idx = -1);
     void restore_prefix_cache(int idx);
 

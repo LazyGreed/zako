@@ -362,6 +362,9 @@ int main(int argc, char** argv) {
             int max_new = 512;
             int gen_cnt = 0;
             int pos = 0;
+            int pf_off = 0;
+            int matched_prefix_idx = -1;
+            bool pop_df = false;
             int df_steps = 0;
             int df_acc_sum = 0;
             int64_t cur_tok = 0;
@@ -425,11 +428,26 @@ int main(int argc, char** argv) {
         fflush(stdout);
 
         const bool allow_batch_dflash = eng.has_dflash && (mode != "nospec" && mode != "lookup");
+        int kv_admit_headroom = 2048;
+        if (const char* env_hr = std::getenv("ZAKO_KV_ADMIT_HEADROOM")) {
+            int v = std::atoi(env_hr);
+            if (v >= 64 && v <= max_ctx_limit) kv_admit_headroom = v;
+        }
+        int pf_interleave_chunk = 1024;
+        if (const char* env_pfc = std::getenv("ZAKO_CHUNKED_PREFILL_TOKENS")) {
+            int v = std::atoi(env_pfc);
+            if (v >= 64 && v <= 2048) pf_interleave_chunk = v;
+        }
+        if (const char* epc = std::getenv("ZAKO_PREFIX_CACHE")) {
+            eng.use_prefix_cache = (std::atoi(epc) != 0);
+        }
+        const int ckpt_iv = Qwen4IQEngine::gdn_checkpoint_interval();
         int df_owner_slot = -1;
         std::vector<Req> active;
+        std::deque<Req> prefilling;
         while (true) {
-            // 1. Admit pending requests into free slots (KV-page-aware dynamic admission with host overflow & MemAvailable backpressure!)
-            while ((int)active.size() < eng.max_slots) {
+            // 1. Admit pending requests into free slots (headroom-bounded KV admission + prefix cache restore!)
+            while ((int)(active.size() + prefilling.size()) < eng.max_slots) {
                 Req next_r;
                 bool kv_wait = false;
                 bool kv_impossible = false;
@@ -438,11 +456,11 @@ int main(int argc, char** argv) {
                     if (pending.empty()) break;
                     if (eng.d_kv_page_table != nullptr) {
                         const auto& cand = pending.front();
-                        int peak_toks = std::min(max_ctx_limit, (int)cand.prompt.size() + cand.max_new + 1);
+                        int peak_toks = std::min(max_ctx_limit, (int)cand.prompt.size() + std::min(cand.max_new, kv_admit_headroom) + 1);
                         int res_pg = eng.kv_pages_needed_for(peak_toks);
                         int prompt_pg = eng.kv_pages_needed_for((int)cand.prompt.size() + 2);
                         int total_cap_pg = eng.kv_total_capacity_pages();
-                        if (res_pg > eng.kv_num_pages || (active.empty() && res_pg > total_cap_pg)) {
+                        if (res_pg > eng.kv_num_pages || (active.empty() && prefilling.empty() && res_pg > total_cap_pg)) {
                             next_r = std::move(pending.front());
                             pending.pop_front();
                             kv_impossible = true;
@@ -464,36 +482,134 @@ int main(int argc, char** argv) {
                 int free_sl = eng.slot_scheduler.acquire_active();
                 if (free_sl < 0) break;
                 next_r.slot = free_sl;
-                bool pop_df = allow_batch_dflash && active.empty();
-                next_r.cur_tok = eng.prefill_slot(free_sl, next_r.prompt, next_r.pos, next_r.pf_s, pop_df);
-                df_owner_slot = pop_df ? free_sl : -1;
+                const bool solo_admit = active.empty() && prefilling.empty();
+                next_r.pop_df = allow_batch_dflash && solo_admit;
+                if (!solo_admit) df_owner_slot = -1;
+
                 if (eng.d_kv_page_table != nullptr) {
-                    int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + next_r.max_new + 1);
+                    int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + std::min(next_r.max_new, kv_admit_headroom) + 1);
                     if (free_sl < (int)eng.slot_kv_reserved_pages.size()) {
                         eng.slot_kv_reserved_pages[free_sl] = eng.kv_pages_needed_for(peak_toks);
                     }
                 }
-                next_r.gen_cnt = 1;
-                next_r.t_dec0 = std::chrono::high_resolution_clock::now();
-                printf("TOK %s %lld\n", next_r.id.c_str(), (long long)next_r.cur_tok);
-                bool hit_stop = false;
-                for (auto st : next_r.stops) if (next_r.cur_tok == st) hit_stop = true;
-                if (hit_stop || next_r.gen_cnt >= next_r.max_new || next_r.pos >= max_ctx_limit - 2) {
-                    double pf_tps = (double)next_r.prompt.size() / std::max(1e-9, next_r.pf_s);
-                    printf("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
-                    eng.release_slot_kv_pages(free_sl);
-                    eng.slot_scheduler.release_slot(free_sl);
+
+                auto t_admit0 = std::chrono::high_resolution_clock::now();
+                int matched_idx = eng.use_prefix_cache ? eng.find_best_prefix_cache(next_r.prompt) : -1;
+                bool exact_hit_done = false;
+                if (matched_idx >= 0) {
+                    const auto& pe = eng.prefix_cache_pool[matched_idx];
+                    const int P = (int)pe.tokens.size();
+                    const int N = (int)next_r.prompt.size();
+                    const int64_t cached_next = pe.next_tok;
+                    const bool cached_has_next = pe.has_next_tok;
+                    if (next_r.pop_df && !pe.has_dflash_saved && (N - P) < DF_SLIDING_WIN) {
+                        next_r.pop_df = false;
+                    }
+                    if (eng.restore_prefix_cache_slot(free_sl, matched_idx, next_r.pop_df)) {
+                        eng.prefix_cache_hits++;
+                        next_r.pf_off = P;
+                        next_r.matched_prefix_idx = matched_idx;
+                        next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
+                        if (P == N && cached_has_next) {
+                            eng.register_slot_prefix_pages(free_sl, next_r.prompt);
+                            next_r.pos = N;
+                            next_r.cur_tok = cached_next;
+                            df_owner_slot = next_r.pop_df ? free_sl : -1;
+                            exact_hit_done = true;
+                        }
+                    } else {
+                        eng.reset_slot(free_sl);
+                        eng.prefix_cache_misses++;
+                        next_r.pf_off = 0;
+                        next_r.matched_prefix_idx = -1;
+                    }
                 } else {
-                    active.push_back(std::move(next_r));
+                    eng.reset_slot(free_sl);
+                    eng.prefix_cache_misses++;
+                    next_r.pf_off = 0;
+                    next_r.matched_prefix_idx = -1;
                 }
-                fflush(stdout);
+
+                if (exact_hit_done) {
+                    next_r.gen_cnt = 1;
+                    next_r.t_dec0 = std::chrono::high_resolution_clock::now();
+                    printf("TOK %s %lld\n", next_r.id.c_str(), (long long)next_r.cur_tok);
+                    bool hit_stop = false;
+                    for (auto st : next_r.stops) if (next_r.cur_tok == st) hit_stop = true;
+                    if (hit_stop || next_r.gen_cnt >= next_r.max_new || next_r.pos >= max_ctx_limit - 2) {
+                        double pf_tps = (double)next_r.prompt.size() / std::max(1e-9, next_r.pf_s);
+                        printf("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
+                        eng.release_slot_kv_pages(free_sl);
+                        eng.slot_scheduler.release_slot(free_sl);
+                        if (df_owner_slot == free_sl) df_owner_slot = -1;
+                    } else {
+                        active.push_back(std::move(next_r));
+                    }
+                    fflush(stdout);
+                } else {
+                    if (next_r.pop_df) df_owner_slot = free_sl;
+                    prefilling.push_back(std::move(next_r));
+                }
             }
 
-            if (active.empty()) {
+            if (active.empty() && prefilling.empty()) {
                 std::unique_lock<std::mutex> lk(q_mtx);
                 q_cv.wait(lk, [&]() { return !pending.empty() || quit_flag.load(); });
                 if (pending.empty() && quit_flag.load()) break;
                 continue;
+            }
+
+            // 1a. Non-blocking chunked prefill: advance ONE chunk of the front prefilling slot, then interleave decode!
+            if (!prefilling.empty()) {
+                auto& pr = prefilling.front();
+                const int n = (int)pr.prompt.size();
+                const int chunk_cap = active.empty() ? eng.pf_chunk : std::min(eng.pf_chunk, pf_interleave_chunk);
+                int B = std::min(chunk_cap, n - pr.pf_off);
+                if (ckpt_iv > 0) {
+                    int next_ckpt = ((pr.pf_off / ckpt_iv) + 1) * ckpt_iv;
+                    if (pr.pf_off + B > next_ckpt && next_ckpt < n) {
+                        B = next_ckpt - pr.pf_off;
+                    }
+                }
+                const bool is_last = (pr.pf_off + B == n);
+                const bool do_df = pr.pop_df && (df_owner_slot == pr.slot);
+                int64_t first_tok = 0;
+                auto t_pf0 = std::chrono::high_resolution_clock::now();
+                bool pf_ok = eng.prefill_slot_chunk(
+                    pr.slot, pr.prompt, pr.pf_off, B, is_last, do_df, &first_tok, pr.matched_prefix_idx);
+                pr.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_pf0).count();
+                if (!pf_ok) {
+                    printf("ERR %s oom_kv\n", pr.id.c_str());
+                    fflush(stdout);
+                    eng.release_slot_kv_pages(pr.slot);
+                    eng.slot_scheduler.release_slot(pr.slot);
+                    if (df_owner_slot == pr.slot) df_owner_slot = -1;
+                    prefilling.pop_front();
+                } else {
+                    pr.pf_off += B;
+                    if (is_last) {
+                        Req done_pf = std::move(pr);
+                        prefilling.pop_front();
+                        done_pf.pos = n;
+                        done_pf.cur_tok = first_tok;
+                        done_pf.gen_cnt = 1;
+                        done_pf.t_dec0 = std::chrono::high_resolution_clock::now();
+                        printf("TOK %s %lld\n", done_pf.id.c_str(), (long long)done_pf.cur_tok);
+                        bool hit_stop = false;
+                        for (auto st : done_pf.stops) if (done_pf.cur_tok == st) hit_stop = true;
+                        if (hit_stop || done_pf.gen_cnt >= done_pf.max_new || done_pf.pos >= max_ctx_limit - 2) {
+                            double pf_tps = (double)done_pf.prompt.size() / std::max(1e-9, done_pf.pf_s);
+                            printf("DONE %s %d %.1f 0.0\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps);
+                            eng.release_slot_kv_pages(done_pf.slot);
+                            eng.slot_scheduler.release_slot(done_pf.slot);
+                            if (df_owner_slot == done_pf.slot) df_owner_slot = -1;
+                        } else {
+                            active.push_back(std::move(done_pf));
+                        }
+                        fflush(stdout);
+                    }
+                }
+                if (active.empty()) continue;
             }
 
             // 1b. Pre-step dynamic KV page growth check (gracefully finish if shared pool is 100% full)
@@ -510,8 +626,15 @@ int main(int argc, char** argv) {
                         printf("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
                         eng.release_slot_kv_pages(r.slot);
                         eng.slot_scheduler.release_slot(r.slot);
+                        if (df_owner_slot == r.slot) df_owner_slot = -1;
                         freed_any = true;
                     } else {
+                        if (r.slot >= 0 && r.slot < (int)eng.slot_kv_reserved_pages.size()) {
+                            int cur_pg = eng.kv_pages_needed_for(r.pos + 1);
+                            if (cur_pg > eng.slot_kv_reserved_pages[r.slot]) {
+                                eng.slot_kv_reserved_pages[r.slot] = cur_pg;
+                            }
+                        }
                         runnable.push_back(std::move(r));
                     }
                 }
@@ -522,11 +645,11 @@ int main(int argc, char** argv) {
 
             // 2a. Single-active-user DFlash2 fast path (2x+ decode speedup when solo; yields immediately on new arrival!)
             bool pending_empty = true;
-            if (active.size() == 1 && allow_batch_dflash && df_owner_slot == active[0].slot) {
+            if (active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot) {
                 std::lock_guard<std::mutex> lk(q_mtx);
                 pending_empty = pending.empty();
             }
-            if (active.size() == 1 && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
+            if (active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
                 active[0].pos + eng.df_verify_T < max_ctx_limit - 2 && active[0].gen_cnt < active[0].max_new) {
                 auto& r = active[0];
                 int64_t df_toks[16];
@@ -599,7 +722,7 @@ int main(int argc, char** argv) {
             }
             fflush(stdout);
             active.swap(still_active);
-            if (active.empty()) eng.rebalance_experts(6);
+            if (active.empty() && prefilling.empty()) eng.rebalance_experts(6);
         }
         if (reader.joinable()) reader.join();
         return 0;

@@ -3,7 +3,7 @@
   const Z = window.ZakoAdmin;
   if (!Z || Z._loaded.piSetup) return;
   Z._loaded.piSetup = true;
-  const { state, el, clearNode, fmtInt, api, setStatus } = Z;
+  const { state, el, clearNode, fmtInt, normalizeUserId, copyText: copyToClipboard, showToast, apiRequest } = Z;
 
   const DEFAULT_BASE_URL = "https://dgx.tail00ea52.ts.net/v1";
   const QUINTET_INSTALL_SH = "https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh";
@@ -218,15 +218,16 @@
       return;
     }
     users.forEach((u) => {
+      const uid = normalizeUserId(u);
       sel.appendChild(el("option", {
-        value: String(u.id),
+        value: String(uid),
         textContent: `${u.username} (${u.role || "user"})`,
       }));
     });
-    if (prev && users.some((u) => String(u.id) === prev)) {
+    if (prev && users.some((u) => String(normalizeUserId(u)) === prev)) {
       sel.value = prev;
     } else {
-      sel.value = String(users[0].id);
+      sel.value = String(normalizeUserId(users[0]));
     }
     draft.mintUserId = sel.value;
   }
@@ -376,11 +377,11 @@
 
   async function copyText(text, label) {
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setStatus(`${label} copied`, "ok");
-    } catch (_) {
-      setStatus(`Copy failed — select and copy ${label} manually`, "err");
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      showToast(`${label} copied.`, "ok");
+    } else {
+      showToast(`Copy failed — select and copy ${label} manually.`, "error");
     }
   }
 
@@ -442,29 +443,29 @@
       mintBtn.addEventListener("click", async () => {
         const userId = draft.mintUserId || (userSel && userSel.value);
         if (!userId) {
-          setStatus("Select a user first", "err");
+          showToast("Select a user first.", "error");
           return;
         }
         mintBtn.disabled = true;
         try {
-          const res = await api("/admin/api/keys", {
-            method: "POST",
-            body: {
-              user_id: userId,
-              label: (draft.mintLabel || "pi-setup").trim() || "pi-setup",
-            },
+          const res = await apiRequest("POST", "/admin/api/keys", {
+            user_id: userId,
+            name: (draft.mintLabel || "pi-setup").trim() || "pi-setup",
           });
-          if (res && res.api_key) {
-            draft.apiKey = res.api_key;
-            if (keyIn) keyIn.value = res.api_key;
+          const mintedKey = res && (res.raw_key || res.api_key);
+          if (mintedKey) {
+            draft.apiKey = mintedKey;
+            if (keyIn) keyIn.value = mintedKey;
             updatePreview();
-            setStatus("Minted new API key for Pi Setup", "ok");
-            if (typeof Z.refreshAll === "function") {
-              Z.refreshAll().catch(() => {});
+            showToast("Minted new API key for Pi Setup.", "ok");
+            if (typeof Z.refreshSummary === "function") {
+              Z.refreshSummary(true).catch(() => {});
             }
+          } else {
+            showToast("Mint succeeded but server did not return a key.", "error");
           }
         } catch (err) {
-          setStatus("Mint failed: " + (err && err.message ? err.message : String(err)), "err");
+          showToast("Mint failed: " + (err && err.message ? err.message : String(err)), "error");
         } finally {
           mintBtn.disabled = false;
         }
@@ -477,24 +478,21 @@
         const provName = Object.keys(payload.providers)[0];
         const prov = payload.providers[provName];
         if (!draft.apiKey.trim()) {
-          setStatus("Mint or paste an API key first", "err");
+          showToast("Mint or paste an API key first.", "error");
           return;
         }
         if (!prov.models || prov.models.length === 0) {
-          setStatus("Select at least one model", "err");
+          showToast("Select at least one model.", "error");
           return;
         }
         genBtn.disabled = true;
         try {
-          const res = await api("/admin/api/pi-setup/bundle", {
-            method: "POST",
-            body: {
-              provider: provName,
-              baseUrl: prov.baseUrl,
-              apiKey: prov.apiKey,
-              api: prov.api,
-              models: prov.models,
-            },
+          const res = await apiRequest("POST", "/admin/api/pi-setup/bundle", {
+            provider: provName,
+            baseUrl: prov.baseUrl,
+            apiKey: prov.apiKey,
+            api: prov.api,
+            models: prov.models,
           });
           let origin = DEFAULT_BASE_URL.replace(/\/v1\/?$/, "");
           try {
@@ -514,9 +512,9 @@
           if (bundleState.timerId) clearInterval(bundleState.timerId);
           updateCountdown();
           bundleState.timerId = setInterval(updateCountdown, 1000);
-          setStatus("Generated 15-min one-time Pi install command", "ok");
+          showToast("Generated 15-min one-time Pi install command.", "ok");
         } catch (err) {
-          setStatus("Bundle failed: " + (err && err.message ? err.message : String(err)), "err");
+          showToast("Bundle failed: " + (err && err.message ? err.message : String(err)), "error");
         } finally {
           genBtn.disabled = false;
         }
