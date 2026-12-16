@@ -110,6 +110,76 @@
     return copied;
   }
 
+  function updatePiQuickstart(modelList) {
+    const piEl = $("pi-quickstart");
+    if (!piEl) return;
+    const url = window.location.origin + "/v1";
+    const items = Array.isArray(modelList) && modelList.length > 0
+      ? modelList.map((m) => ({
+          id: m.id,
+          input: ["text"],
+          contextWindow: Number(m.context_window) || 131072,
+          maxTokens: Number(m.max_output_tokens || m.default_max_tokens) || 32768,
+        }))
+      : [{ id: "REPLACE_WITH_MODEL_ID", input: ["text"], contextWindow: 131072, maxTokens: 32768 }];
+    piEl.textContent = JSON.stringify({ providers: { zako: {
+      baseUrl: url, apiKey: "OPENAI_API_KEY", api: "openai-completions",
+      models: items,
+    } } }, null, 2);
+  }
+
+  function renderAvailableModels(modelList) {
+    const list = Array.isArray(modelList) ? modelList : [];
+    const countEl = $("available-models-count");
+    if (countEl) countEl.textContent = `${list.length} ${list.length === 1 ? "model" : "models"}`;
+    updatePiQuickstart(list);
+    const tbody = $("available-models-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">No models currently available for your account.</td></tr>';
+      return;
+    }
+    for (const m of list) {
+      const tr = document.createElement("tr");
+      const cId = document.createElement("td");
+      const code = document.createElement("code");
+      code.className = "mono-code";
+      code.textContent = m.id || "Unknown";
+      cId.appendChild(code);
+
+      const cCtx = document.createElement("td");
+      cCtx.className = "num";
+      cCtx.textContent = m.context_window ? fmt(m.context_window) : "—";
+
+      const cOut = document.createElement("td");
+      cOut.className = "num";
+      const outVal = m.max_output_tokens || m.default_max_tokens;
+      cOut.textContent = outVal ? fmt(outVal) : "—";
+
+      const cRes = document.createElement("td");
+      const badge = document.createElement("span");
+      const isHot = Boolean(m.pin);
+      badge.className = "badge " + (isHot ? "badge-ok" : "badge-muted");
+      badge.textContent = isHot ? "Hot" : "On-demand";
+      cRes.appendChild(badge);
+
+      const cAct = document.createElement("td");
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-xs";
+      copyBtn.textContent = "Copy ID";
+      copyBtn.addEventListener("click", async () => {
+        const ok = await copyText(m.id || "");
+        showToast(ok ? `Copied ${m.id}` : "Clipboard unavailable; copy manually.");
+      });
+      cAct.appendChild(copyBtn);
+
+      tr.append(cId, cCtx, cOut, cRes, cAct);
+      tbody.appendChild(tr);
+    }
+  }
+
   function initClientGuide() {
     const url = window.location.origin + "/v1";
     $("client-base-url").value = url;
@@ -125,10 +195,7 @@
       ")",
       "print(reply.choices[0].message.content)",
     ].join("\n");
-    $("pi-quickstart").textContent = JSON.stringify({ providers: { zako: {
-      baseUrl: url, apiKey: "OPENAI_API_KEY", api: "openai-completions",
-      models: [{ id: "REPLACE_WITH_MODEL_ID", input: ["text"], contextWindow: 131072, maxTokens: 32768 }],
-    } } }, null, 2);
+    updatePiQuickstart([]);
     for (const [button, source] of [["copy-base-url", "client-base-url"], ["copy-python-quickstart", "python-quickstart"], ["copy-pi-quickstart", "pi-quickstart"]]) {
       $(button).addEventListener("click", async () => {
         const node = $(source);
@@ -385,6 +452,11 @@
       }
       renderPortal(data);
       setView("portal");
+      api("/v1/models").then((mRes) => {
+        renderAvailableModels(Array.isArray(mRes?.data) ? mRes.data : []);
+      }).catch(() => {
+        renderAvailableModels([]);
+      });
     } catch (err) {
       setView("login");
       $("login-error").textContent = "Account data could not be displayed. Refresh or contact your administrator.";
