@@ -54,6 +54,7 @@
     policy: "Policy",
     operations: "Operations",
     leaderboard: "Leaderboard",
+    "pi-setup": "Pi Setup",
   };
 
   const VIEW_ALIASES = {
@@ -70,6 +71,8 @@
     leaderboard: "leaderboard",
     ranks: "leaderboard",
     top: "leaderboard",
+    "pi-setup": "pi-setup",
+    pi: "pi-setup",
     "panel-cluster": "cluster",
     resources: "cluster",
     nodes: "cluster",

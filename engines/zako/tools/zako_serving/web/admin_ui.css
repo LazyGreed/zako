@@ -2748,3 +2748,139 @@ body .switch input:focus-visible + .switch-track {
   border-color: var(--rules);
   color: var(--ink-muted, var(--graphite));
 }
+
+/* Pi Setup view */
+.pi-setup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.pi-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pi-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.pi-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 140px;
+}
+.pi-field-wide {
+  flex: 1 1 240px;
+}
+.pi-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.pi-key-input-wrap {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.pi-key-input-wrap .input {
+  flex: 1;
+}
+.pi-mint-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+  padding: 10px 12px;
+  border: 1px dashed var(--rules);
+  background: var(--paper-alt);
+}
+.pi-mint-action {
+  display: flex;
+  align-items: flex-end;
+}
+.pi-models-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pi-model-card {
+  border: 1px solid var(--rules);
+  background: var(--paper);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pi-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pi-model-title-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.pi-model-id {
+  font-weight: 600;
+  color: var(--ink);
+}
+.pi-model-limits {
+  font-size: 11.5px;
+}
+.pi-model-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+.pi-num-input {
+  width: 130px;
+}
+.pi-checks-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 32px;
+}
+.pi-inline-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.pi-code-box {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--rules);
+  background: var(--paper-alt);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.pi-json-preview {
+  max-height: 260px;
+  overflow: auto;
+  margin-top: 10px;
+  word-break: normal;
+  white-space: pre;
+}
+.pi-cmd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.input.is-invalid {
+  border-color: var(--err, #c43);
+}

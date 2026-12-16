@@ -123,6 +123,7 @@
     Z.renderClusterPanel();
     Z.renderModelsTable();
     if (typeof Z.renderLeaderboard === "function") Z.renderLeaderboard();
+    if (typeof Z.renderPiSetup === "function") Z.renderPiSetup();
     renderSidebarCounts();
     renderOverviewQuickTables();
     renderAdminSecurityStatus();

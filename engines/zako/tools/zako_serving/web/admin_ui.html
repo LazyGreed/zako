@@ -144,6 +144,10 @@
             <span class="nav-text">Users</span>
             <span id="nav-count-users" class="nav-pill">0</span>
           </a>
+          <a href="#pi-setup" class="side-link" data-view="pi-setup">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M5 6.5l2 1.8-2 1.8M8.5 10.1h2.5"/></svg>
+            <span class="nav-text">Pi Setup</span>
+          </a>
         </div>
 
         <div class="nav-group">
@@ -805,6 +809,87 @@
 
 
         <!-- 07 / LEADERBOARD -->
+        <section id="sec-pi-setup" class="panel view-panel" data-view="pi-setup" aria-labelledby="pi-setup-heading" hidden>
+          <div class="workspace-heading">
+            <div>
+              <p class="workspace-kicker">Management / Pi Setup</p>
+              <h2 id="pi-setup-heading" class="workspace-title">Pi Setup (Linux &amp; macOS)</h2>
+            </div>
+            <div class="workspace-actions">
+              <button type="button" id="pi-generate-cmd-btn" class="btn-primary">Generate 15-min install command</button>
+            </div>
+          </div>
+
+          <div class="pi-setup-grid">
+            <div class="sub-card">
+              <div class="sub-card-head">
+                <div><h3 class="sub-title">1. Provider &amp; API Key</h3></div>
+              </div>
+              <div class="pi-form-stack">
+                <div class="pi-form-row">
+                  <label class="pi-field">
+                    <span class="pi-field-label">Provider name</span>
+                    <input id="pi-provider-name" type="text" class="input mono-cell" value="zako" placeholder="zako">
+                  </label>
+                  <label class="pi-field pi-field-wide">
+                    <span class="pi-field-label">Base URL</span>
+                    <input id="pi-base-url" type="text" class="input mono-cell" value="https://dgx.tail00ea52.ts.net/v1">
+                  </label>
+                </div>
+
+                <div class="pi-form-row">
+                  <label class="pi-field pi-field-wide">
+                    <span class="pi-field-label">API key (raw secret for models.json)</span>
+                    <div class="pi-key-input-wrap">
+                      <input id="pi-api-key" type="password" class="input mono-cell" placeholder="Paste raw zako_... key or mint one below">
+                      <button type="button" id="pi-toggle-key-btn" class="btn-outline btn-xs">Show</button>
+                    </div>
+                  </label>
+                </div>
+
+                <div class="pi-mint-box">
+                  <label class="pi-field">
+                    <span class="pi-field-label">Mint new key for user</span>
+                    <select id="pi-mint-user" class="input"></select>
+                  </label>
+                  <label class="pi-field">
+                    <span class="pi-field-label">Key label</span>
+                    <input id="pi-mint-label" type="text" class="input" value="pi-setup" placeholder="pi-setup">
+                  </label>
+                  <div class="pi-mint-action">
+                    <button type="button" id="pi-mint-key-btn" class="btn-outline">Mint key</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="sub-card">
+              <div class="sub-card-head">
+                <div><h3 class="sub-title">3. Install Command &amp; models.json</h3></div>
+                <div class="workspace-actions">
+                  <span id="pi-cmd-ttl" class="badge badge-muted">Not generated yet</span>
+                </div>
+              </div>
+              <div class="pi-cmd-wrap">
+                <pre id="pi-install-cmd" class="pi-code-box mono-cell">Click "Generate 15-min install command" to mint a single-use setup URL.</pre>
+                <div class="pi-cmd-actions">
+                  <button type="button" id="pi-copy-cmd-btn" class="btn-outline btn-xs" disabled>Copy command</button>
+                  <button type="button" id="pi-copy-json-btn" class="btn-outline btn-xs">Copy models.json</button>
+                  <button type="button" id="pi-download-json-btn" class="btn-outline btn-xs">Download models.json</button>
+                </div>
+              </div>
+              <pre id="pi-models-preview" class="pi-code-box pi-json-preview mono-cell"></pre>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="sub-card-head">
+              <div><h3 class="sub-title">2. Models &amp; Inference Limits</h3></div>
+            </div>
+            <div id="pi-models-list" class="pi-models-list"></div>
+          </div>
+        </section>
+
         <section id="sec-leaderboard" class="panel view-panel" data-view="leaderboard" aria-labelledby="leaderboard-heading" hidden>
           <div class="workspace-heading">
             <div>
@@ -1030,6 +1115,7 @@
   <script src="/admin/admin/users.js"></script>
   <script src="/admin/admin/operations.js"></script>
   <script src="/admin/admin/leaderboard.js"></script>
+  <script src="/admin/admin/pi_setup.js"></script>
   <script src="/admin/admin/overview.js"></script>
   <script src="/admin/admin_ui.js?bootstrap=1"></script>
 </body>

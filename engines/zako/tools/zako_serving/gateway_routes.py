@@ -11,6 +11,12 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, unquote
 
 from .access_control import AccessControlError, AccessController
+from .pi_setup import (
+    PI_SETUP_TTL_SEC,
+    build_pi_models_payload,
+    consume_pi_setup_bundle,
+    create_pi_setup_bundle,
+)
 from .gateway_cluster import (
     ClusterRouter,
     _node_from_json,
@@ -319,6 +325,21 @@ def dispatch_get(
             },
         )
         return
+
+    if path.startswith("/v1/pi-setup/"):
+        token = path[len("/v1/pi-setup/"):]
+        if token and "/" not in token:
+            bundle = consume_pi_setup_bundle(unquote(token))
+            if bundle is None:
+                handler._send_error(
+                    404,
+                    "Pi setup bundle not found, expired, or already used",
+                    "invalid_request_error",
+                    "not_found",
+                )
+                return
+            handler._send_json(200, bundle)
+            return
 
     if path in ("/v1/models", "/models"):
         auth = None
@@ -915,6 +936,29 @@ def dispatch_post(
     proxy_fn: Callable[..., None],
 ) -> None:
     """Route all gateway `POST` endpoints."""
+    if path == "/admin/api/pi-setup/bundle":
+        if handler._require_admin() is None:
+            return
+        body = handler._read_json_object()
+        if body is None:
+            return
+        try:
+            payload = build_pi_models_payload(body)
+        except ValueError as exc:
+            handler._send_error(400, str(exc), "invalid_request_error", "bad_request")
+            return
+        token, expires_at = create_pi_setup_bundle(payload)
+        handler._send_json(
+            200,
+            {
+                "token": token,
+                "path": f"/v1/pi-setup/{token}",
+                "expires_in_sec": int(PI_SETUP_TTL_SEC),
+                "expires_at": expires_at,
+            },
+        )
+        return
+
     if path == "/admin/api/keys":
         _handle_post_admin_key(handler, access_controller)
         return
