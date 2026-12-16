@@ -44,11 +44,16 @@ struct Qwen4IQEngine {
     bool     stage_cache_active = false;
     bool     use_stage_decode_cache = true;
     cudaStream_t exp_copy_stream = nullptr;
+    cudaStream_t uva_pf_stream   = nullptr; // Dedicated non-blocking stream for CUDA-Graph-safe UVA->L2 prefetch
     cudaEvent_t  ev_stage_done   = nullptr;
     cudaEvent_t  ev_moe_done     = nullptr;
     cudaEvent_t  ev_sh_done      = nullptr;
+    cudaEvent_t  ev_uva_pf       = nullptr;
+    cudaEvent_t  ev_uva_pf_done  = nullptr;
     cudaEvent_t  ev_pf_h2d_done[2]{};
     bool use_async_pf_stage      = true;
+    bool use_uva_prefetch        = true;
+    int  vram_budget_mb          = 0;       // Optional --vram-budget / --vram-target-mib override (MiB)
     bool use_dynamic_residency   = true;
     bool use_cpu_cold_moe        = true;
     bool use_adaptive_spec       = true;

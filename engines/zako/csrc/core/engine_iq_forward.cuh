@@ -530,22 +530,40 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                     d_lamq_gu_s_in + (size_t)l * HIDDEN_SIZE,
                     d_lamq_xr_gu, cb);
             }
+            const bool do_uva_pf = use_uva_prefetch && lw.d_uva_mask != nullptr && !stage_this_layer && override_ptrs == nullptr;
+            // On Blackwell (sm_120a/sm_121a), 64 rows/block (8 rows/warp) halves shared-LUT/x reloads like lamq14_sm120
+            const int dn_grid_x = (gpu_sm_major >= 12) ? (2048 / 64) : (2048 / 32);
             if (cb == 1) {
+                if (do_uva_pf) {
+                    CUDA_CHECK(cudaEventRecord(ev_uva_pf, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(uva_pf_stream, ev_uva_pf, 0));
+                    k_moe_lamq_prefetch_uva_l2<<<8, 256, 0, uva_pf_stream>>>(
+                        d_topk_ids + t0 * 8, nullptr, active_ptrs, lw.d_uva_mask);
+                    CUDA_CHECK(cudaEventRecord(ev_uva_pf_done, uva_pf_stream));
+                }
                 k_moe_gu_lamq_sm86<<<dim3(1024 / 32, 8), 256, 0, stream>>>(
                     d_lamq_xr_gu, d_topk_ids + t0 * 8, active_ptrs,
                     d_lamq_lut3, d_lamq_lut4, gu_y_buf, 1);
                 k_moe_lamq_mid_rht<<<8, 256, 0, stream>>>(
                     gu_y_buf, d_topk_ids + t0 * 8, active_ptrs,
                     d_lamq_xr_dn, 1);
-                k_moe_dn_lamq_sm86<<<dim3(2048 / 32, 8), 256, 0, stream>>>(
+                k_moe_dn_lamq_sm86<<<dim3(dn_grid_x, 8), 256, 0, stream>>>(
                     d_lamq_xr_dn, d_topk_ids + t0 * 8, active_ptrs,
                     d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y, 1);
+                if (do_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_uva_pf_done, 0));
             } else {
                 const int max_g = (cb <= 128) ? std::min(256, cb * 8) : std::min(512, 256 + (cb * 8) / 128);
                 if (!(lamq_pre_done && t0 == 0 && B <= LAMQ_CHUNK_B)) {
                     k_lamq_group_slots<<<1, 256, 0, stream>>>(
                         d_topk_ids + t0 * 8, cb * 8,
                         d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups);
+                }
+                if (do_uva_pf) {
+                    CUDA_CHECK(cudaEventRecord(ev_uva_pf, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(uva_pf_stream, ev_uva_pf, 0));
+                    k_moe_lamq_prefetch_uva_l2<<<max_g, 256, 0, uva_pf_stream>>>(
+                        d_lamq_grp_eids, d_lamq_num_groups, active_ptrs, lw.d_uva_mask);
+                    CUDA_CHECK(cudaEventRecord(ev_uva_pf_done, uva_pf_stream));
                 }
                 if (cb > 64) {
                     k_moe_lamq_tf32_coal_sm86<1024, 2048, true, 16><<<dim3(1024 / 64, max_g), 128, 0, stream>>>(
@@ -574,10 +592,11 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                     k_moe_lamq_mid_rht<<<cb * 8, 256, 0, stream>>>(
                         gu_y_buf, d_topk_ids + t0 * 8, active_ptrs,
                         d_lamq_xr_dn, cb);
-                    k_moe_dn_lamq_grouped_sm86<<<dim3(2048 / 32, max_g), 256, 0, stream>>>(
+                    k_moe_dn_lamq_grouped_sm86<<<dim3(dn_grid_x, max_g), 256, 0, stream>>>(
                         d_lamq_xr_dn, d_lamq_grp_eids, d_lamq_grp_counts, d_lamq_grp_slots, d_lamq_num_groups,
                         active_ptrs, d_lamq_lut3, d_lamq_lut4, d_lamq_dn_y);
                 }
+                if (do_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_uva_pf_done, 0));
             }
             k_moe_lamq_dn_out_rht<<<cb * 8, 256, 0, stream>>>(
                 d_lamq_dn_y, d_topk_ids + t0 * 8, d_topk_w + t0 * 8, active_ptrs,
@@ -588,12 +607,21 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
             stage_busy = true;
         }
     } else if (B == 1) {
+        const bool do_iq_uva_pf = use_uva_prefetch && lw.d_uva_mask != nullptr && (!do_cpu_cold || gpu_cold_pct > 0);
+        if (do_iq_uva_pf) {
+            CUDA_CHECK(cudaEventRecord(ev_uva_pf, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(uva_pf_stream, ev_uva_pf, 0));
+            k_moe_iq_prefetch_uva_l2<<<8, 256, 0, uva_pf_stream>>>(
+                d_topk_ids, nullptr, dec_ptrs, lw.d_uva_mask, lw.dn_off, (size_t)HIDDEN_SIZE * lw.dn_row_bytes);
+            CUDA_CHECK(cudaEventRecord(ev_uva_pf_done, uva_pf_stream));
+        }
         #define CALL_MOE_GU_T1(GT) k_moe_gu_silu_q8_t1<GT><<<dim3(8, 16), 256, 0, stream>>>(dec_ptrs, d_topk_ids, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
         DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_T1);
         #undef CALL_MOE_GU_T1
         #define CALL_MOE_DN_T1(GT) k_moe_down_t1<GT><<<dim3(8, 256), 128, 0, stream>>>(dec_ptrs, d_topk_ids, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
         DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_T1);
         #undef CALL_MOE_DN_T1
+        if (do_iq_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_uva_pf_done, 0));
     } else {
         bool use_wl = (!exact_path);
         k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(

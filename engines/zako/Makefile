@@ -68,7 +68,7 @@ ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
   TARGETS += zako-lamq14 zako-gemma4
 endif
 
-.PHONY: all core lamq14 test test_expert_residency test-gpu clean info
+.PHONY: all core core-sm120a lamq14 test test_expert_residency test-gpu clean info
 
 all: $(TARGETS)
 
@@ -91,6 +91,8 @@ zako-apx-bench: csrc/apx/bench_apx_gemm.cu
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/apx/bench_apx_gemm.cu -lcublas -lcublasLt
 
 core: zako zako-core
+core-sm120a:
+	$(MAKE) ARCH=sm_120a zako zako-core
 lamq14: zako zako-lamq14
 
 test:

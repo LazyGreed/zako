@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
-    int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 256, force_vram = 0, df_vocab = VOCAB_SIZE;
+    int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 256, force_vram = 0, vram_budget = 0, df_vocab = VOCAB_SIZE;
     Qwen4IQEngine::SamplingParams cli_sp;
     float cvec_scale = 1.0f;
     bool profile_step = false;
@@ -190,6 +190,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed")            cli_sp.seed               = std::stoull(next());
         else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
         else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
+        else if (a == "--vram-budget" || a == "--vram-target-mib") vram_budget = (int)std::lround(std::stod(next()));
         else if (a == "--residency-policy") { residency_policy_arg = next(); residency_policy_explicit = true; }
         else if (a == "--kv") {
             std::string km = next();
@@ -235,6 +236,7 @@ int main(int argc, char** argv) {
     eng.lamq_experts_path = lamq_experts;
     eng.lamq_meta_path    = lamq_meta;
     eng.lamq_router_mode  = router_mode;
+    eng.vram_budget_mb    = vram_budget;
     // Auto-discover sibling PLE GGUF next to --model when default --ple-gguf path is absent:
     // scan .gguf headers in the model directory and pick the shard containing per_layer_token_embd.weight.
     if (access(ple_path.c_str(), R_OK) != 0) {

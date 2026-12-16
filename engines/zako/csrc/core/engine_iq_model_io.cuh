@@ -123,6 +123,8 @@ struct LayerWeightsIQ {
     uint64_t exp_file_off = 0;
     const uint8_t** d_exp_ptrs_gpu_only = nullptr;
     std::array<const uint8_t*, NUM_EXPERTS> h_cold_host_ptrs{};
+    uint32_t* d_uva_mask = nullptr;        // [8] 256-bit bitmask: 1 iff expert resides in pinned host UVA
+    std::array<uint32_t, 8> h_uva_mask{};
 };
 
 struct DFlashLayerIQ {

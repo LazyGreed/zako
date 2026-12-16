@@ -2652,3 +2652,46 @@ class TestDefaultContextAndMaxTokens(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_sm120_unify_core_env_toggle_and_vram_budget(tmp_path: Path, monkeypatch) -> None:
+    """ZAKO_UNIFY_SM120_CORE=1 switches sm_120a from lamq14 to unified zako-core with --vram-budget."""
+    from zako_serving.configuration import build_default_engine_cmd, track_for_gpu_profile
+
+    assert track_for_gpu_profile("sm_120a", env={}) == "lamq14"
+    assert track_for_gpu_profile("sm_120a", env={"ZAKO_UNIFY_SM120_CORE": "1"}) == "core"
+
+    repo = tmp_path / "repo"
+    models = tmp_path / "models"
+    (repo / "profiles").mkdir(parents=True)
+    models.mkdir(parents=True)
+    (repo / "zako-core").write_text("#!/bin/sh\n")
+    (repo / "zako-core").chmod(0o755)
+    (repo / "zako-lamq14").write_text("#!/bin/sh\n")
+    (repo / "zako-lamq14").chmod(0o755)
+    (repo / "profiles" / "expert_profile_q4ep.bin").write_bytes(b"Q4EP")
+    (models / "Cyber-Q4_K_M").mkdir()
+    (models / "Cyber-Q4_K_M" / "qwen4_q4km.q4iq").write_bytes(b"Q4IQ")
+
+    monkeypatch.setattr(
+        "zako_serving.configuration.detect_nvidia_gpu",
+        lambda: ("NVIDIA GeForce RTX 5070 Ti", 16303, 12),
+    )
+    monkeypatch.setenv("ZAKO_UNIFY_SM120_CORE", "1")
+    cmd, desc = build_default_engine_cmd(
+        repo_root=repo,
+        models_dir=models,
+        track="auto",
+        prec_flag="--fp6",
+        max_seq=131072,
+        kv_mode="int8",
+        expert_profile=None,
+        vram_target_mib=14336.0,
+        max_slots=2,
+        env={"ZAKO_UNIFY_SM120_CORE": "1"},
+    )
+    assert Path(cmd[0]).name == "zako-core"
+    assert "--vram-budget" in cmd and cmd[cmd.index("--vram-budget") + 1] == "14336"
+    assert "--serve-batch" in cmd and "--max-slots" in cmd and cmd[cmd.index("--max-slots") + 1] == "2"
+    assert "--expert-profile" in cmd
+    assert "core" in desc
