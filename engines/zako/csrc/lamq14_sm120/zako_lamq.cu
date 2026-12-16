@@ -238,22 +238,27 @@ public:
         }
     }
 
-    // P1: Bounded cross-request two-tier prefix cache (0 VRAM, <= 1024 MiB Host RAM)
+    // Multi-slot LRU cross-request two-tier prefix cache (0 VRAM, host RAM bounded by ZAKO_PREFIX_CACHE_MB)
     struct PrefixCache {
         bool valid = false;
+        bool is_base = false;
         int prefix_len = 0;
+        uint64_t last_used = 0;
+        size_t est_bytes = 0;
         std::vector<int64_t> tokens;
         int64_t ple_p1 = 0, ple_p2 = 0;
         std::vector<uint16_t> ple_conv;
         std::vector<uint16_t> gdn_conv[40];
         std::vector<float> gdn_rec[40];
-        std::vector<int8_t> k_q8[10], v_q8[10];
-        std::vector<__half> k_sc[10], v_sc[10];
+        std::vector<int8_t> k_q8[10][2], v_q8[10][2];
+        std::vector<__half> k_sc[10][2], v_sc[10][2];
         std::vector<__nv_bfloat16> qsa_k_raw[10], qsa_k_cmp[10];
         bool has_df = false;
         int df_ctx_len = 0;
         std::vector<uint16_t> df_k[DF_NUM_LAYERS], df_v[DF_NUM_LAYERS];
-    } prefix_cache;
+    };
+    std::vector<PrefixCache> prefix_cache_pool;
+    uint64_t prefix_cache_lru_clock = 0;
     bool prefix_cache_enabled = true;
     int prefix_cache_hits = 0;
 

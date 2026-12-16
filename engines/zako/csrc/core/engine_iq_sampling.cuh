@@ -8,22 +8,17 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
     if (const char* epc = std::getenv("ZAKO_PREFIX_CACHE")) use_prefix_cache = (atoi(epc) != 0);
     int N = (int)ids.size();
     int start_p = 0;
-    if (use_prefix_cache && !df_trace_fp && prefix_cache.valid &&
-        (int)prefix_cache.tokens.size() <= N && !prefix_cache.tokens.empty()) {
-        int P = (int)prefix_cache.tokens.size();
-        bool match = true;
-        for (int i = 0; i < P; ++i) {
-            if (prefix_cache.tokens[i] != ids[i]) { match = false; break; }
+    int matched_idx = (use_prefix_cache && !df_trace_fp) ? find_best_prefix_cache(ids) : -1;
+    if (matched_idx >= 0) {
+        int P = (int)prefix_cache_pool[matched_idx].tokens.size();
+        int64_t cached_next = prefix_cache_pool[matched_idx].next_tok;
+        restore_prefix_cache(matched_idx);
+        prefix_cache_hits++;
+        if (P == N) {
+            populate_stage_decode_cache();
+            return cached_next;
         }
-        if (match) {
-            restore_prefix_cache();
-            prefix_cache_hits++;
-            if (P == N) {
-                populate_stage_decode_cache();
-                return prefix_cache.next_tok;
-            }
-            start_p = P;
-        }
+        start_p = P;
     }
     if (start_p == 0) {
         reset_state();
@@ -115,7 +110,7 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         fflush(df_trace_fp);
     }
     if (use_prefix_cache && !df_trace_fp && N >= 64) {
-        save_prefix_cache(ids, next_tok);
+        save_prefix_cache(ids, next_tok, matched_idx);
     }
     populate_stage_decode_cache();
     return next_tok;

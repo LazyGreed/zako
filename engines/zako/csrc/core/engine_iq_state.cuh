@@ -465,9 +465,11 @@ struct Qwen4IQEngine {
     // ========================================================================
     // P1: Bounded Cross-Request Prefix Cache (<= 128 MiB host RAM, 0 extra VRAM)
     // ========================================================================
-    static constexpr size_t PREFIX_CACHE_MAX_BYTES = 128ULL << 20;
+    static constexpr size_t PREFIX_CACHE_MAX_BYTES = 2048ULL << 20;
     struct PrefixCacheEntry {
         bool valid = false;
+        bool is_base = false;
+        uint64_t last_used = 0;
         std::vector<int64_t> tokens;
         int64_t next_tok = 0;
         int pos = 0;
@@ -486,7 +488,8 @@ struct Qwen4IQEngine {
         std::vector<uint16_t> last_mixed;
         std::vector<block_q8_1> last_q8_2048;
     };
-    PrefixCacheEntry prefix_cache;
+    std::vector<PrefixCacheEntry> prefix_cache_pool;
+    uint64_t prefix_cache_lru_clock = 0;
     bool use_prefix_cache = true;
     uint64_t prefix_cache_hits = 0;
     uint64_t prefix_cache_misses = 0;
@@ -578,8 +581,11 @@ struct Qwen4IQEngine {
     int forward_slot_dflash_step(int slot, int pos, int64_t anchor, int max_acc, const std::vector<int64_t>& stops, int64_t* h_out_toks);
     size_t kv_token_bytes_per_layer() const;
     size_t prefix_snapshot_bytes(int pos, int df_len) const;
-    void save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok);
-    void restore_prefix_cache();
+    static size_t prefix_cache_max_bytes();
+    static size_t prefix_cache_max_slots();
+    int find_best_prefix_cache(const std::vector<int64_t>& ids) const;
+    void save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok, int matched_idx = -1);
+    void restore_prefix_cache(int idx);
 
     // --- engine_iq_cpu_nvme.cuh: CPU embedding/PLE staging & prefetch, NVMe cold expert cache, and VRAM stage decode cache ---
     static void dequant_embed_row_to_bf16(const uint8_t* raw, uint32_t gtype, int n_elems, __nv_bfloat16* dst);

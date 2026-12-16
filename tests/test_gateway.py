@@ -2681,3 +2681,67 @@ def test_unified_memory_gpu_excludes_page_cache_from_budget():
     )
     assert abs(discrete.memory_used_gib() - 15.0) < 1e-6
     assert discrete.is_memory_over_budget() is True
+
+
+def test_sticky_session_preserved_across_tier_after_fast_spillover() -> None:
+    """Session spilled to capacity while fast is busy stays pinned on capacity when fast frees up."""
+    ftc = BackendNode(
+        name="ftc",
+        url="http://127.0.0.1:18989",
+        tier="fast",
+        max_ctx=131072,
+        max_concurrent=1,
+        models=["qwen4-35b-a3b"],
+    )
+    dgx = BackendNode(
+        name="dgx",
+        url="http://127.0.0.1:18990",
+        tier="capacity",
+        max_ctx=131072,
+        max_concurrent=8,
+        models=["qwen4-35b-a3b"],
+    )
+    router = ClusterRouter([ftc, dgx], fast_ctx_threshold=131072)
+
+    # Occupy ftc's single slot with Session A
+    node_a, _ = router.select_node(
+        model="qwen4-35b-a3b",
+        prompt_tokens_est=4000,
+        max_tokens=1024,
+        prefix_key="qwen4-35b-a3b|sys|u0:session-a",
+    )
+    assert node_a.name == "ftc"
+    router.sticky_sessions.pin("qwen4-35b-a3b|sys|u0:session-a", node_a.name, "qwen4-35b-a3b")
+    ftc.active_requests = 1
+
+    # Session B arrives while ftc is saturated -> spills to dgx and pins there
+    node_b1, reason_b1 = router.select_node(
+        model="qwen4-35b-a3b",
+        prompt_tokens_est=4000,
+        max_tokens=1024,
+        prefix_key="qwen4-35b-a3b|sys|u0:session-b",
+    )
+    assert node_b1.name == "dgx"
+    assert "capacity" in reason_b1
+    router.sticky_sessions.pin("qwen4-35b-a3b|sys|u0:session-b", node_b1.name, "qwen4-35b-a3b")
+
+    # ftc frees up; Session B's next turn must stay pinned on dgx (no cache bounce!)
+    ftc.active_requests = 0
+    node_b2, reason_b2 = router.select_node(
+        model="qwen4-35b-a3b",
+        prompt_tokens_est=4500,
+        max_tokens=1024,
+        prefix_key="qwen4-35b-a3b|sys|u0:session-b",
+    )
+    assert node_b2.name == "dgx"
+    assert "sticky" in reason_b2
+
+    # Session A still stays pinned on ftc
+    node_a2, reason_a2 = router.select_node(
+        model="qwen4-35b-a3b",
+        prompt_tokens_est=4500,
+        max_tokens=1024,
+        prefix_key="qwen4-35b-a3b|sys|u0:session-a",
+    )
+    assert node_a2.name == "ftc"
+    assert "sticky" in reason_a2

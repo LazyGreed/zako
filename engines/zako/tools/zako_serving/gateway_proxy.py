@@ -237,6 +237,8 @@ def parse_and_translate_request(
     if model and model != raw_model:
         forwarded_body["model"] = model
     prefix_key = extract_prefix_key(forwarded_body)
+    if prefix_key and auth_ctx is not None and getattr(auth_ctx, "user_id", "") and not str(body.get("user") or "").strip():
+        prefix_key = f"{prefix_key}|auth:{auth_ctx.user_id}"
     is_stream = bool(body.get("stream", False))
 
     ok_mt, requested_max_tokens = _validate_requested_max_tokens(handler, body)

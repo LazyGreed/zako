@@ -607,136 +607,239 @@
         return sample_from_dist(dist, rng);
     }
 
-    bool prefix_cache_fits(int plen) const {
-        if (plen < 64 || plen > cache.max_seq) return false;
-        // Strict <= 1024 MiB host RAM budget (GDN ~62 MiB + DFlash ~10 MiB + KV/QSA ~11.5 KiB/tok -> up to ~86K tokens)
-        size_t est_bytes = (size_t)72 * 1024 * 1024 + (size_t)plen * 11520;
-        return est_bytes <= (size_t)1024 * 1024 * 1024;
+    static size_t prefix_cache_max_bytes() {
+        size_t mb = 2048; // Default 2 GiB host RAM pool: fits full 128K session (~1.54 GiB) or ~8x 10K sessions
+        if (const char* env = std::getenv("ZAKO_PREFIX_CACHE_MB")) {
+            long v = std::atol(env);
+            if (v >= 128 && v <= 16384) mb = (size_t)v;
+        }
+        return mb * 1024ULL * 1024ULL;
     }
 
-    void save_prefix_snapshot(const int64_t* toks, int plen) {
+    static size_t prefix_cache_max_slots() {
+        size_t slots = 8;
+        if (const char* env = std::getenv("ZAKO_PREFIX_CACHE_SESSIONS")) {
+            long v = std::atol(env);
+            if (v >= 1 && v <= 16) slots = (size_t)v;
+        }
+        return slots;
+    }
+
+    static size_t prefix_cache_entry_bytes(int plen) {
+        return (size_t)72 * 1024 * 1024 + (size_t)plen * 11520;
+    }
+
+    bool prefix_cache_fits(int plen) const {
+        if (plen < 64 || plen > cache.max_seq) return false;
+        return prefix_cache_entry_bytes(plen) <= prefix_cache_max_bytes();
+    }
+
+    int find_best_prefix_slot(const std::vector<int64_t>& prompt_ids) const {
+        int total = (int)prompt_ids.size();
+        int best_idx = -1;
+        int best_len = 0;
+        for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+            const auto& e = prefix_cache_pool[i];
+            if (!e.valid || e.prefix_len <= best_len || e.prefix_len >= total) continue;
+            if (std::equal(e.tokens.begin(), e.tokens.end(), prompt_ids.begin())) {
+                best_len = e.prefix_len;
+                best_idx = i;
+            }
+        }
+        return best_idx;
+    }
+
+    void evict_prefix_cache_for(size_t need_bytes, int keep_idx, size_t max_slots_after) {
+        const size_t budget = prefix_cache_max_bytes();
+        auto total_bytes = [&]() {
+            size_t s = 0;
+            for (const auto& e : prefix_cache_pool) if (e.valid) s += e.est_bytes;
+            return s;
+        };
+        while ((total_bytes() + need_bytes > budget || prefix_cache_pool.size() > max_slots_after) &&
+               !prefix_cache_pool.empty()) {
+            int victim = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+                if (i == keep_idx) continue;
+                if (prefix_cache_pool[i].last_used < oldest) {
+                    oldest = prefix_cache_pool[i].last_used;
+                    victim = i;
+                }
+            }
+            if (victim < 0) break;
+            prefix_cache_pool.erase(prefix_cache_pool.begin() + victim);
+            if (keep_idx > victim) keep_idx--;
+        }
+    }
+
+    void save_prefix_snapshot(const int64_t* toks, int plen, int matched_idx = -1) {
         if (!prefix_cache_enabled || !prefix_cache_fits(plen)) return;
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        prefix_cache.valid = false;
-        prefix_cache.prefix_len = plen;
-        prefix_cache.tokens.assign(toks, toks + plen);
+        const size_t need = prefix_cache_entry_bytes(plen);
+        const size_t max_slots = prefix_cache_max_slots();
+
+        // Update existing non-base tip in-place (incremental KV delta copy); keep base checkpoint intact as fallback
+        bool in_place = (matched_idx >= 0 && matched_idx < (int)prefix_cache_pool.size() &&
+                         prefix_cache_pool[matched_idx].valid && !prefix_cache_pool[matched_idx].is_base &&
+                         plen > prefix_cache_pool[matched_idx].prefix_len);
+        int target_idx = -1;
+        int copy_start = 0;
+        int old_ngrp = 0;
+        if (in_place) {
+            size_t delta_bytes = need > prefix_cache_pool[matched_idx].est_bytes
+                                     ? (need - prefix_cache_pool[matched_idx].est_bytes)
+                                     : 0;
+            // Re-verify matched_idx after any eviction
+            uint64_t target_stamp = prefix_cache_pool[matched_idx].last_used;
+            evict_prefix_cache_for(delta_bytes, matched_idx, max_slots);
+            for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+                if (prefix_cache_pool[i].last_used == target_stamp) { target_idx = i; break; }
+            }
+            if (target_idx < 0) in_place = false;
+        }
+        if (in_place) {
+            copy_start = prefix_cache_pool[target_idx].prefix_len;
+            old_ngrp = (copy_start + 3) / 4;
+        } else {
+            evict_prefix_cache_for(need, matched_idx, max_slots > 0 ? max_slots - 1 : 0);
+            prefix_cache_pool.emplace_back();
+            target_idx = (int)prefix_cache_pool.size() - 1;
+            prefix_cache_pool[target_idx].is_base = (matched_idx < 0);
+        }
+
+        PrefixCache& dst = prefix_cache_pool[target_idx];
+        dst.valid = false;
+        dst.prefix_len = plen;
+        dst.est_bytes = need;
+        dst.tokens.assign(toks, toks + plen);
         // Compute PLE n-gram context deterministically at snap_boundary (plen >= 64)
         // to avoid racing with prefetch_thr which already advanced ple_cpu for the next chunk.
-        prefix_cache.ple_p1 = toks[plen - 2];
-        prefix_cache.ple_p2 = toks[plen - 1];
+        dst.ple_p1 = toks[plen - 2];
+        dst.ple_p2 = toks[plen - 1];
 
-        prefix_cache.ple_conv.resize(9 * CH);
-        CUDA_CHECK(cudaMemcpy(prefix_cache.ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
+        dst.ple_conv.resize(9 * CH);
+        CUDA_CHECK(cudaMemcpy(dst.ple_conv.data(), cache.ple_conv, 9 * CH * 2, cudaMemcpyDeviceToHost));
         for (int g = 0; g < 40; ++g) {
             if (!cache.gdn_conv[g]) continue;
-            prefix_cache.gdn_conv[g].resize(3 * CH);
-            prefix_cache.gdn_rec[g].resize((size_t)32 * 128 * 128);
-            CUDA_CHECK(cudaMemcpy(prefix_cache.gdn_conv[g].data(), cache.gdn_conv[g], 3 * CH * 2, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(prefix_cache.gdn_rec[g].data(), cache.gdn_rec[g], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
+            dst.gdn_conv[g].resize(3 * CH);
+            dst.gdn_rec[g].resize((size_t)32 * 128 * 128);
+            CUDA_CHECK(cudaMemcpy(dst.gdn_conv[g].data(), cache.gdn_conv[g], 3 * CH * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(dst.gdn_rec[g].data(), cache.gdn_rec[g], (size_t)32 * 128 * 128 * 4, cudaMemcpyDeviceToHost));
         }
         int n_grp = (plen + 3) / 4;
-        int vram_len = std::min(plen, cache.kv_vram_cap);
-        int uva_len  = std::max(0, plen - cache.kv_vram_cap);
+        int vram_start = std::min(copy_start, cache.kv_vram_cap);
+        int vram_end   = std::min(plen, cache.kv_vram_cap);
+        int vram_cnt   = std::max(0, vram_end - vram_start);
+        int uva_start  = std::max(copy_start, cache.kv_vram_cap);
+        int uva_end    = std::max(plen, cache.kv_vram_cap);
+        int uva_cnt    = std::max(0, uva_end - uva_start);
         for (int f = 0; f < 10; ++f) {
-            prefix_cache.k_q8[f].resize((size_t)2 * plen * 256);
-            prefix_cache.v_q8[f].resize((size_t)2 * plen * 256);
-            prefix_cache.k_sc[f].resize((size_t)2 * plen * 8);
-            prefix_cache.v_sc[f].resize((size_t)2 * plen * 8);
-            prefix_cache.qsa_k_raw[f].resize(128 * 128);
-            prefix_cache.qsa_k_cmp[f].resize((size_t)n_grp * 128);
+            dst.qsa_k_raw[f].resize(128 * 128);
+            dst.qsa_k_cmp[f].resize((size_t)n_grp * 128);
             for (int h = 0; h < 2; ++h) {
-                if (vram_len > 0) {
-                    CUDA_CHECK(cudaMemcpy(prefix_cache.k_q8[f].data() + (size_t)h * plen * 256,
-                        cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)vram_len * 256, cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(prefix_cache.v_q8[f].data() + (size_t)h * plen * 256,
-                        cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256, (size_t)vram_len * 256, cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(prefix_cache.k_sc[f].data() + (size_t)h * plen * 8,
-                        cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(prefix_cache.v_sc[f].data() + (size_t)h * plen * 8,
-                        cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                dst.k_q8[f][h].resize((size_t)plen * 256);
+                dst.v_q8[f][h].resize((size_t)plen * 256);
+                dst.k_sc[f][h].resize((size_t)plen * 8);
+                dst.v_sc[f][h].resize((size_t)plen * 8);
+                if (vram_cnt > 0) {
+                    CUDA_CHECK(cudaMemcpy(dst.k_q8[f][h].data() + (size_t)vram_start * 256,
+                        cache.k_q8[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 256, (size_t)vram_cnt * 256, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(dst.v_q8[f][h].data() + (size_t)vram_start * 256,
+                        cache.v_q8[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 256, (size_t)vram_cnt * 256, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(dst.k_sc[f][h].data() + (size_t)vram_start * 8,
+                        cache.k_sc[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 8, (size_t)vram_cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(dst.v_sc[f][h].data() + (size_t)vram_start * 8,
+                        cache.v_sc[f] + ((size_t)h * cache.kv_vram_cap + vram_start) * 8, (size_t)vram_cnt * 8 * sizeof(__half), cudaMemcpyDeviceToHost));
                 }
-                if (uva_len > 0) {
-                    std::memcpy(prefix_cache.k_q8[f].data() + ((size_t)h * plen + vram_len) * 256,
-                        cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256, (size_t)uva_len * 256);
-                    std::memcpy(prefix_cache.v_q8[f].data() + ((size_t)h * plen + vram_len) * 256,
-                        cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256, (size_t)uva_len * 256);
-                    std::memcpy(prefix_cache.k_sc[f].data() + ((size_t)h * plen + vram_len) * 8,
-                        cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8, (size_t)uva_len * 8 * sizeof(__half));
-                    std::memcpy(prefix_cache.v_sc[f].data() + ((size_t)h * plen + vram_len) * 8,
-                        cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8, (size_t)uva_len * 8 * sizeof(__half));
+                if (uva_cnt > 0) {
+                    int uva_src_off = uva_start - cache.kv_vram_cap;
+                    std::memcpy(dst.k_q8[f][h].data() + (size_t)uva_start * 256,
+                        cache.k_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 256, (size_t)uva_cnt * 256);
+                    std::memcpy(dst.v_q8[f][h].data() + (size_t)uva_start * 256,
+                        cache.v_q8_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 256, (size_t)uva_cnt * 256);
+                    std::memcpy(dst.k_sc[f][h].data() + (size_t)uva_start * 8,
+                        cache.k_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 8, (size_t)uva_cnt * 8 * sizeof(__half));
+                    std::memcpy(dst.v_sc[f][h].data() + (size_t)uva_start * 8,
+                        cache.v_sc_uva[f] + ((size_t)h * cache.kv_uva_cap + uva_src_off) * 8, (size_t)uva_cnt * 8 * sizeof(__half));
                 }
             }
-            CUDA_CHECK(cudaMemcpy(prefix_cache.qsa_k_raw[f].data(), cache.qsa_k_raw[f], 128 * 128 * 2, cudaMemcpyDeviceToHost));
-            if (n_grp > 0) {
-                CUDA_CHECK(cudaMemcpy(prefix_cache.qsa_k_cmp[f].data(), cache.qsa_k_cmp[f], (size_t)n_grp * 128 * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(dst.qsa_k_raw[f].data(), cache.qsa_k_raw[f], 128 * 128 * 2, cudaMemcpyDeviceToHost));
+            int grp_start = in_place ? old_ngrp : 0;
+            if (n_grp > grp_start) {
+                CUDA_CHECK(cudaMemcpy(dst.qsa_k_cmp[f].data() + (size_t)grp_start * 128,
+                    cache.qsa_k_cmp[f] + (size_t)grp_start * 128, (size_t)(n_grp - grp_start) * 128 * 2, cudaMemcpyDeviceToHost));
             }
         }
-        prefix_cache.has_df = dflash.enabled;
-        prefix_cache.df_ctx_len = dflash.enabled ? dflash.ctx_len : 0;
+        dst.has_df = dflash.enabled;
+        dst.df_ctx_len = dflash.enabled ? dflash.ctx_len : 0;
         if (dflash.enabled) {
             size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
             for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-                prefix_cache.df_k[l].resize(df_n);
-                prefix_cache.df_v[l].resize(df_n);
-                CUDA_CHECK(cudaMemcpy(prefix_cache.df_k[l].data(), dflash.d_k_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(prefix_cache.df_v[l].data(), dflash.d_v_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
+                dst.df_k[l].resize(df_n);
+                dst.df_v[l].resize(df_n);
+                CUDA_CHECK(cudaMemcpy(dst.df_k[l].data(), dflash.d_k_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(dst.df_v[l].data(), dflash.d_v_cache[l], df_n * 2, cudaMemcpyDeviceToHost));
             }
         }
-        prefix_cache.valid = true;
+        dst.last_used = ++prefix_cache_lru_clock;
+        dst.valid = true;
     }
 
-    void restore_prefix_snapshot() {
-        int plen = prefix_cache.prefix_len;
+    void restore_prefix_snapshot(int idx) {
+        PrefixCache& pc = prefix_cache_pool[idx];
+        pc.last_used = ++prefix_cache_lru_clock;
+        int plen = pc.prefix_len;
         int vram_len = std::min(plen, cache.kv_vram_cap);
         int uva_len  = std::max(0, plen - cache.kv_vram_cap);
         if (uva_len > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
-        ple_cpu.set_ctx(prefix_cache.ple_p1, prefix_cache.ple_p2);
-        CUDA_CHECK(cudaMemcpyAsync(cache.ple_conv, prefix_cache.ple_conv.data(), 9 * CH * 2, cudaMemcpyHostToDevice, stream));
+        ple_cpu.set_ctx(pc.ple_p1, pc.ple_p2);
+        CUDA_CHECK(cudaMemcpyAsync(cache.ple_conv, pc.ple_conv.data(), 9 * CH * 2, cudaMemcpyHostToDevice, stream));
         for (int g = 0; g < 40; ++g) {
             if (!cache.gdn_conv[g]) continue;
-            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_conv[g], prefix_cache.gdn_conv[g].data(), 3 * CH * 2, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_rec[g], prefix_cache.gdn_rec[g].data(), (size_t)32 * 128 * 128 * 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_conv[g], pc.gdn_conv[g].data(), 3 * CH * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(cache.gdn_rec[g], pc.gdn_rec[g].data(), (size_t)32 * 128 * 128 * 4, cudaMemcpyHostToDevice, stream));
         }
         int n_grp = (plen + 3) / 4;
         for (int f = 0; f < 10; ++f) {
             for (int h = 0; h < 2; ++h) {
                 if (vram_len > 0) {
                     CUDA_CHECK(cudaMemcpyAsync(cache.k_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
-                        prefix_cache.k_q8[f].data() + (size_t)h * plen * 256, (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
+                        pc.k_q8[f][h].data(), (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
                     CUDA_CHECK(cudaMemcpyAsync(cache.v_q8[f] + (size_t)h * cache.kv_vram_cap * 256,
-                        prefix_cache.v_q8[f].data() + (size_t)h * plen * 256, (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
+                        pc.v_q8[f][h].data(), (size_t)vram_len * 256, cudaMemcpyHostToDevice, stream));
                     CUDA_CHECK(cudaMemcpyAsync(cache.k_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
-                        prefix_cache.k_sc[f].data() + (size_t)h * plen * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                        pc.k_sc[f][h].data(), (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
                     CUDA_CHECK(cudaMemcpyAsync(cache.v_sc[f] + (size_t)h * cache.kv_vram_cap * 8,
-                        prefix_cache.v_sc[f].data() + (size_t)h * plen * 8, (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
+                        pc.v_sc[f][h].data(), (size_t)vram_len * 8 * sizeof(__half), cudaMemcpyHostToDevice, stream));
                 }
                 if (uva_len > 0) {
                     std::memcpy(cache.k_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256,
-                        prefix_cache.k_q8[f].data() + ((size_t)h * plen + vram_len) * 256, (size_t)uva_len * 256);
+                        pc.k_q8[f][h].data() + (size_t)vram_len * 256, (size_t)uva_len * 256);
                     std::memcpy(cache.v_q8_uva[f] + (size_t)h * cache.kv_uva_cap * 256,
-                        prefix_cache.v_q8[f].data() + ((size_t)h * plen + vram_len) * 256, (size_t)uva_len * 256);
+                        pc.v_q8[f][h].data() + (size_t)vram_len * 256, (size_t)uva_len * 256);
                     std::memcpy(cache.k_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
-                        prefix_cache.k_sc[f].data() + ((size_t)h * plen + vram_len) * 8, (size_t)uva_len * 8 * sizeof(__half));
+                        pc.k_sc[f][h].data() + (size_t)vram_len * 8, (size_t)uva_len * 8 * sizeof(__half));
                     std::memcpy(cache.v_sc_uva[f] + (size_t)h * cache.kv_uva_cap * 8,
-                        prefix_cache.v_sc[f].data() + ((size_t)h * plen + vram_len) * 8, (size_t)uva_len * 8 * sizeof(__half));
+                        pc.v_sc[f][h].data() + (size_t)vram_len * 8, (size_t)uva_len * 8 * sizeof(__half));
                 }
             }
-            CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_raw[f], prefix_cache.qsa_k_raw[f].data(), 128 * 128 * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_raw[f], pc.qsa_k_raw[f].data(), 128 * 128 * 2, cudaMemcpyHostToDevice, stream));
             if (n_grp > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_cmp[f], prefix_cache.qsa_k_cmp[f].data(), (size_t)n_grp * 128 * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(cache.qsa_k_cmp[f], pc.qsa_k_cmp[f].data(), (size_t)n_grp * 128 * 2, cudaMemcpyHostToDevice, stream));
             }
             if (n_grp < cache.max_groups) {
                 CUDA_CHECK(cudaMemsetAsync(cache.qsa_k_cmp[f] + (size_t)n_grp * 128, 0,
                     (size_t)(cache.max_groups - n_grp) * 128 * 2, stream));
             }
         }
-        if (dflash.enabled && prefix_cache.has_df) {
+        if (dflash.enabled && pc.has_df) {
             size_t df_n = (size_t)DF_SLIDING_WIN * DF_KV_HEADS * DF_HEAD_DIM;
             for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_k_cache[l], prefix_cache.df_k[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(dflash.d_v_cache[l], prefix_cache.df_v[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_k_cache[l], pc.df_k[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(dflash.d_v_cache[l], pc.df_v[l].data(), df_n * 2, cudaMemcpyHostToDevice, stream));
             }
-            dflash.ctx_len = prefix_cache.df_ctx_len;
+            dflash.ctx_len = pc.df_ctx_len;
         } else if (dflash.enabled) {
             dflash.reset(stream);
         }
@@ -755,10 +858,10 @@
         int total = (int)prompt_ids.size();
         int start_off = 0;
         bool cache_hit = false;
-        if (prefix_cache_enabled && prefix_cache.valid && total > prefix_cache.prefix_len &&
-            std::equal(prefix_cache.tokens.begin(), prefix_cache.tokens.end(), prompt_ids.begin())) {
-            restore_prefix_snapshot();
-            start_off = prefix_cache.prefix_len;
+        int matched_idx = prefix_cache_enabled ? find_best_prefix_slot(prompt_ids) : -1;
+        if (matched_idx >= 0) {
+            restore_prefix_snapshot(matched_idx);
+            start_off = prefix_cache_pool[matched_idx].prefix_len;
             cache_hit = true;
         } else {
             cache.reset();
@@ -768,7 +871,7 @@
         CUDA_CHECK(cudaMemsetAsync(d_exp_counts, 0, 40 * 256 * 4, stream));
         exp_counts_pin_primed = false;
 
-        bool want_snapshot = prefix_cache_enabled && prefix_cache_fits(total - 1) && (!cache_hit || (total - 1 - prefix_cache.prefix_len) >= 2048);
+        bool want_snapshot = prefix_cache_enabled && prefix_cache_fits(total - 1) && (!cache_hit || (total - 1 - start_off) >= 256);
         int snap_boundary = want_snapshot
             ? ((total - 1 >= MAX_CHUNK) ? (((total - 1) / MAX_CHUNK) * MAX_CHUNK) : (total - 1))
             : total;
@@ -864,7 +967,7 @@
             }
             cache.seen_tokens += chunk;
             if (want_snapshot && cache.seen_tokens == snap_boundary) {
-                save_prefix_snapshot(prompt_ids.data(), snap_boundary);
+                save_prefix_snapshot(prompt_ids.data(), snap_boundary, matched_idx);
             }
         }
         if (prefetch_thr.joinable()) prefetch_thr.join();

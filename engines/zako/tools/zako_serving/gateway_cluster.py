@@ -1516,25 +1516,41 @@ class ClusterRouter:
 
             chosen_tier = ""
             tier_candidates: List[BackendNode] = []
-            for tier_name in tier_order:
-                cands = [n for n in active_pool if n.tier == tier_name]
-                if cands:
-                    chosen_tier = tier_name
-                    tier_candidates = cands
-                    break
-
-            assert tier_candidates, "pool was non-empty so at least one tier must match"
-
             sticky_hit = False
             chosen: Optional[BackendNode] = None
-            if prefix_key:
+
+            # Preserve warm prefix-cache affinity across tiers when not in ctx_overflow:
+            # if a session spilled to a capacity node while fast was busy, keep it pinned
+            # to that healthy, non-saturated node instead of bouncing it back to fast and
+            # thrashing both nodes' prefix caches.
+            if prefix_key and not ctx_overflow:
                 pinned_name = self.sticky_sessions.get(prefix_key, canonical_model or model)
                 if pinned_name:
-                    for cand_node in tier_candidates:
+                    for cand_node in active_pool:
                         if cand_node.name == pinned_name:
                             chosen = cand_node
+                            chosen_tier = cand_node.tier
                             sticky_hit = True
                             break
+
+            if chosen is None:
+                for tier_name in tier_order:
+                    cands = [n for n in active_pool if n.tier == tier_name]
+                    if cands:
+                        chosen_tier = tier_name
+                        tier_candidates = cands
+                        break
+
+                assert tier_candidates, "pool was non-empty so at least one tier must match"
+
+                if prefix_key:
+                    pinned_name = self.sticky_sessions.get(prefix_key, canonical_model or model)
+                    if pinned_name:
+                        for cand_node in tier_candidates:
+                            if cand_node.name == pinned_name:
+                                chosen = cand_node
+                                sticky_hit = True
+                                break
 
             if chosen is not None:
                 strategy_tag = "sticky"

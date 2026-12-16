@@ -468,11 +468,94 @@ inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len) const {
     return b;
 }
 
-inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok) {
+inline size_t Qwen4IQEngine::prefix_cache_max_bytes() {
+    size_t mb = PREFIX_CACHE_MAX_BYTES >> 20;
+    if (const char* env = std::getenv("ZAKO_PREFIX_CACHE_MB")) {
+        long v = std::atol(env);
+        if (v >= 128 && v <= 16384) mb = (size_t)v;
+    }
+    return mb << 20;
+}
+
+inline size_t Qwen4IQEngine::prefix_cache_max_slots() {
+    size_t slots = 8;
+    if (const char* env = std::getenv("ZAKO_PREFIX_CACHE_SESSIONS")) {
+        long v = std::atol(env);
+        if (v >= 1 && v <= 16) slots = (size_t)v;
+    }
+    return slots;
+}
+
+inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids) const {
+    int N = (int)ids.size();
+    int best_idx = -1;
+    int best_len = 0;
+    for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+        const auto& e = prefix_cache_pool[i];
+        int P = (int)e.tokens.size();
+        if (!e.valid || P == 0 || P > N || P <= best_len) continue;
+        bool match = true;
+        for (int j = 0; j < P; ++j) {
+            if (e.tokens[j] != ids[j]) { match = false; break; }
+        }
+        if (match) {
+            best_len = P;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok, int matched_idx) {
     int P = (int)ids.size();
     size_t need = prefix_snapshot_bytes(P, df_ctx_len);
-    if (P < 64 || need > PREFIX_CACHE_MAX_BYTES) return;
-    PrefixCacheEntry& c = prefix_cache;
+    const size_t budget = prefix_cache_max_bytes();
+    const size_t max_slots = prefix_cache_max_slots();
+    if (P < 64 || need > budget) return;
+
+    auto total_bytes = [&]() {
+        size_t s = 0;
+        for (const auto& e : prefix_cache_pool) if (e.valid) s += e.bytes;
+        return s;
+    };
+    auto evict_for = [&](size_t add_bytes, int keep_i, size_t max_after) {
+        while ((total_bytes() + add_bytes > budget || prefix_cache_pool.size() > max_after) &&
+               !prefix_cache_pool.empty()) {
+            int victim = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+                if (i == keep_i) continue;
+                if (prefix_cache_pool[i].last_used < oldest) {
+                    oldest = prefix_cache_pool[i].last_used;
+                    victim = i;
+                }
+            }
+            if (victim < 0) break;
+            prefix_cache_pool.erase(prefix_cache_pool.begin() + victim);
+            if (keep_i > victim) keep_i--;
+        }
+    };
+
+    bool in_place = (matched_idx >= 0 && matched_idx < (int)prefix_cache_pool.size() &&
+                     prefix_cache_pool[matched_idx].valid && !prefix_cache_pool[matched_idx].is_base);
+    int target_idx = -1;
+    if (in_place) {
+        size_t delta = need > prefix_cache_pool[matched_idx].bytes ? (need - prefix_cache_pool[matched_idx].bytes) : 0;
+        uint64_t stamp = prefix_cache_pool[matched_idx].last_used;
+        evict_for(delta, matched_idx, max_slots);
+        for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
+            if (prefix_cache_pool[i].last_used == stamp) { target_idx = i; break; }
+        }
+    }
+    if (target_idx < 0) {
+        evict_for(need, matched_idx, max_slots > 0 ? max_slots - 1 : 0);
+        prefix_cache_pool.emplace_back();
+        target_idx = (int)prefix_cache_pool.size() - 1;
+        prefix_cache_pool[target_idx].is_base = (matched_idx < 0);
+    }
+
+    PrefixCacheEntry& c = prefix_cache_pool[target_idx];
+    c.last_used = ++prefix_cache_lru_clock;
     c.valid = false;
     c.tokens = ids;
     c.next_tok = next_tok;
@@ -533,8 +616,9 @@ inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, in
     c.valid = true;
 }
 
-inline void Qwen4IQEngine::restore_prefix_cache() {
-    const PrefixCacheEntry& c = prefix_cache;
+inline void Qwen4IQEngine::restore_prefix_cache(int idx) {
+    PrefixCacheEntry& c = prefix_cache_pool[idx];
+    c.last_used = ++prefix_cache_lru_clock;
     int P = c.pos;
     cur_pos = P;
     df_ctx_len = c.df_ctx_len_saved;
