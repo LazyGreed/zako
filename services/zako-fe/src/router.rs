@@ -1,0 +1,195 @@
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub struct WorkerState {
+    pub id: usize,
+    pub base_url: String,
+    pub in_flight: AtomicUsize,
+    pub healthy: AtomicBool,
+    pub consecutive_failures: AtomicUsize,
+    pub total_requests: AtomicU64,
+    pub total_sse_chunks: AtomicU64,
+    pub total_bytes_streamed: AtomicU64,
+}
+
+impl WorkerState {
+    pub fn new(id: usize, base_url: String) -> Self {
+        Self {
+            id,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            in_flight: AtomicUsize::new(0),
+            healthy: AtomicBool::new(true),
+            consecutive_failures: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            total_sse_chunks: AtomicU64::new(0),
+            total_bytes_streamed: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.healthy.store(true, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(&self) {
+        let fails = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if fails >= 2 {
+            self.healthy.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> WorkerSnapshot {
+        WorkerSnapshot {
+            id: self.id,
+            base_url: self.base_url.clone(),
+            in_flight: self.in_flight.load(Ordering::Relaxed),
+            healthy: self.healthy.load(Ordering::Relaxed),
+            total_requests: self.total_requests.load(Ordering::Relaxed),
+            total_sse_chunks: self.total_sse_chunks.load(Ordering::Relaxed),
+            total_bytes_streamed: self.total_bytes_streamed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerSnapshot {
+    pub id: usize,
+    pub base_url: String,
+    pub in_flight: usize,
+    pub healthy: bool,
+    pub total_requests: u64,
+    pub total_sse_chunks: u64,
+    pub total_bytes_streamed: u64,
+}
+
+/// RAII lease keeping `in_flight` accurate for the entire lifetime of an SSE stream.
+#[derive(Debug)]
+pub struct WorkerLease {
+    worker: Arc<WorkerState>,
+}
+
+impl WorkerLease {
+    pub fn new(worker: Arc<WorkerState>) -> Self {
+        worker.in_flight.fetch_add(1, Ordering::AcqRel);
+        worker.total_requests.fetch_add(1, Ordering::Relaxed);
+        Self { worker }
+    }
+
+    pub fn worker(&self) -> &Arc<WorkerState> {
+        &self.worker
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.worker.base_url
+    }
+
+    pub fn record_chunk(&self, bytes: usize) {
+        self.worker.total_sse_chunks.fetch_add(1, Ordering::Relaxed);
+        self.worker
+            .total_bytes_streamed
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.worker.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkerPool {
+    workers: Vec<Arc<WorkerState>>,
+    rr_cursor: AtomicUsize,
+}
+
+impl WorkerPool {
+    pub fn new(urls: &[String]) -> Self {
+        let workers = urls
+            .iter()
+            .enumerate()
+            .map(|(i, u)| Arc::new(WorkerState::new(i, u.clone())))
+            .collect();
+        Self {
+            workers,
+            rr_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
+    /// Select least-in-flight healthy worker (excluding `skip_ids`), breaking ties via round-robin.
+    /// Falls back to unhealthy workers if all non-skipped workers are currently marked unhealthy.
+    pub fn acquire(&self, skip_ids: &[usize]) -> Option<WorkerLease> {
+        let n = self.workers.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+
+        let pick = |require_healthy: bool| -> Option<Arc<WorkerState>> {
+            let mut best: Option<(usize, Arc<WorkerState>)> = None;
+            for offset in 0..n {
+                let w = &self.workers[(start + offset) % n];
+                if skip_ids.contains(&w.id) {
+                    continue;
+                }
+                if require_healthy && !w.healthy.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let load = w.in_flight.load(Ordering::Acquire);
+                match &best {
+                    None => best = Some((load, Arc::clone(w))),
+                    Some((best_load, _)) if load < *best_load => {
+                        best = Some((load, Arc::clone(w)));
+                    }
+                    _ => {}
+                }
+            }
+            best.map(|(_, w)| w)
+        };
+
+        let chosen = pick(true).or_else(|| pick(false))?;
+        Some(WorkerLease::new(chosen))
+    }
+
+    pub fn snapshots(&self) -> Vec<WorkerSnapshot> {
+        self.workers.iter().map(|w| w.snapshot()).collect()
+    }
+}
+
+/// Fast, zero-tokenizer heuristic to estimate prompt token count for P/D routing (>= 8K-16K).
+pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.len() / 4;
+    };
+    let mut chars = 0usize;
+    if let Some(messages) = val.get("messages").and_then(|m| m.as_array()) {
+        for msg in messages {
+            if let Some(content) = msg.get("content") {
+                if let Some(s) = content.as_str() {
+                    chars += s.len();
+                } else if let Some(parts) = content.as_array() {
+                    for p in parts {
+                        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                            chars += t.len();
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(prompt) = val.get("prompt").and_then(|p| p.as_str()) {
+        chars += prompt.len();
+    } else {
+        chars = body.len();
+    }
+    chars / 4
+}

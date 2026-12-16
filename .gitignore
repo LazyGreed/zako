@@ -34,3 +34,7 @@ website/.vercel/
 website/out/
 website/*.tsbuildinfo
 engines/zako/zako-apx-bench
+
+# Rust build artifacts
+target/
+services/zako-fe/target/
