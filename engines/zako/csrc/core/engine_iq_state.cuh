@@ -2,6 +2,17 @@
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
 #include "kernels_iq_replayssm.cuh"
+#include "kernels_iq_dflash_tree.cuh"
+
+// Tiny i64->i32 argmax narrowing helper for T=0 tree verify fast-path (100% CUDA-Graph-safe)
+__global__ void __launch_bounds__(256) k_i64_to_i32_iq(
+    const int64_t* __restrict__ src,
+    int32_t* __restrict__ dst,
+    int n
+) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) dst[i] = static_cast<int32_t>(src[i]);
+}
 
 struct Qwen4IQEngine {
     cudaStream_t stream = nullptr;
@@ -247,6 +258,36 @@ struct Qwen4IQEngine {
         graph_batch_verify_commit.clear();
         for (auto& kv : graph_batch_df_commit)     if (kv.second) cudaGraphExecDestroy(kv.second);
         graph_batch_df_commit.clear();
+        clr_g(graph_df_draft_tree);
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) clr_g(graph_df_draft_tree_slot[s]);
+        if (d_tree_plans)           { cudaFree(d_tree_plans);           d_tree_plans = nullptr; }
+        if (d_tree_parent)          { cudaFree(d_tree_parent);          d_tree_parent = nullptr; }
+        if (d_tree_depth)           { cudaFree(d_tree_depth);           d_tree_depth = nullptr; }
+        if (d_tree_anc_mask)        { cudaFree(d_tree_anc_mask);        d_tree_anc_mask = nullptr; }
+        if (d_tree_rope_pos)        { cudaFree(d_tree_rope_pos);        d_tree_rope_pos = nullptr; }
+        if (d_tree_argmax_i32)      { cudaFree(d_tree_argmax_i32);      d_tree_argmax_i32 = nullptr; }
+        if (d_tree_acc_nodes)       { cudaFree(d_tree_acc_nodes);       d_tree_acc_nodes = nullptr; }
+        if (d_tree_acc_toks)        { cudaFree(d_tree_acc_toks);        d_tree_acc_toks = nullptr; }
+        if (d_tree_n_acc)           { cudaFree(d_tree_n_acc);           d_tree_n_acc = nullptr; }
+        if (d_tree_vparams)         { cudaFree(d_tree_vparams);         d_tree_vparams = nullptr; }
+        if (d_tree_rng)             { cudaFree(d_tree_rng);             d_tree_rng = nullptr; }
+        if (d_tree_slot_base_pos)   { cudaFree(d_tree_slot_base_pos);   d_tree_slot_base_pos = nullptr; }
+        if (d_tree_slot_kv_base)    { cudaFree(d_tree_slot_kv_base);    d_tree_slot_kv_base = nullptr; }
+        if (h_tree_acc_nodes)       { cudaFreeHost(h_tree_acc_nodes);   h_tree_acc_nodes = nullptr; }
+        if (h_tree_acc_toks)        { cudaFreeHost(h_tree_acc_toks);    h_tree_acc_toks = nullptr; }
+        if (h_tree_n_acc)           { cudaFreeHost(h_tree_n_acc);       h_tree_n_acc = nullptr; }
+        if (h_tree_vparams)         { cudaFreeHost(h_tree_vparams);     h_tree_vparams = nullptr; }
+        if (h_tree_rng)             { cudaFreeHost(h_tree_rng);         h_tree_rng = nullptr; }
+        if (h_tree_slot_base_pos)   { cudaFreeHost(h_tree_slot_base_pos); h_tree_slot_base_pos = nullptr; }
+        if (h_tree_slot_kv_base)    { cudaFreeHost(h_tree_slot_kv_base);  h_tree_slot_kv_base = nullptr; }
+        if (d_qsa_k_caches)         { cudaFree(d_qsa_k_caches);         d_qsa_k_caches = nullptr; }
+        if (d_qsa_v_caches)         { cudaFree(d_qsa_v_caches);         d_qsa_v_caches = nullptr; }
+        if (d_qsa_k_scales)         { cudaFree(d_qsa_k_scales);         d_qsa_k_scales = nullptr; }
+        if (d_qsa_v_scales)         { cudaFree(d_qsa_v_scales);         d_qsa_v_scales = nullptr; }
+        if (d_qsa_k_page_ptrs_all)  { cudaFree(d_qsa_k_page_ptrs_all);  d_qsa_k_page_ptrs_all = nullptr; }
+        if (d_qsa_v_page_ptrs_all)  { cudaFree(d_qsa_v_page_ptrs_all);  d_qsa_v_page_ptrs_all = nullptr; }
+        if (d_qsa_ks_page_ptrs_all) { cudaFree(d_qsa_ks_page_ptrs_all); d_qsa_ks_page_ptrs_all = nullptr; }
+        if (d_qsa_vs_page_ptrs_all) { cudaFree(d_qsa_vs_page_ptrs_all); d_qsa_vs_page_ptrs_all = nullptr; }
     }
     int64_t*       d_ple_prev_all = nullptr;
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
@@ -512,6 +553,96 @@ struct Qwen4IQEngine {
     int64_t* d_df_q_ids = nullptr;
     float* d_df_q_probs = nullptr;
 
+    // Unified fixed-address DFlash2 True-Branching Tree Verification buffers (lazy init, 0 overhead when OFF)
+    bool  use_dflash_tree        = false;
+    int   df_tree_branch_root    = 3;
+    int   df_tree_branch_inner   = 2;
+    float df_tree_temp           = 0.6f;
+    bool  tree_verify_active     = false;
+    bool  dflash_tree_bufs_ready = false;
+    bool  dflash_tree_qsa_paged_synced = false;
+    q4iq::DFlashTreePlan*         d_tree_plans           = nullptr; // [MAX_BATCH_SLOTS]
+    int8_t*                       d_tree_parent          = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    uint8_t*                      d_tree_depth           = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    uint8_t*                      d_tree_anc_mask        = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int32_t*                      d_tree_rope_pos        = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int32_t*                      d_tree_argmax_i32      = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int32_t*                      d_tree_acc_nodes       = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int64_t*                      d_tree_acc_toks        = nullptr; // [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int32_t*                      d_tree_n_acc           = nullptr; // [MAX_BATCH_SLOTS]
+    q4iq::DFlashTreeVerifyParams* d_tree_vparams         = nullptr; // [MAX_BATCH_SLOTS]
+    uint64_t*                     d_tree_rng             = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t*                      d_tree_slot_base_pos   = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t*                      d_tree_slot_kv_base    = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t*                      h_tree_acc_nodes       = nullptr; // pinned [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int64_t*                      h_tree_acc_toks        = nullptr; // pinned [MAX_BATCH_SLOTS * DF_TREE_MAX_N]
+    int32_t*                      h_tree_n_acc           = nullptr; // pinned [MAX_BATCH_SLOTS]
+    q4iq::DFlashTreeVerifyParams* h_tree_vparams         = nullptr; // pinned [MAX_BATCH_SLOTS]
+    uint64_t*                     h_tree_rng             = nullptr; // pinned [MAX_BATCH_SLOTS]
+    int32_t*                      h_tree_slot_base_pos   = nullptr; // pinned [MAX_BATCH_SLOTS]
+    int32_t*                      h_tree_slot_kv_base    = nullptr; // pinned [MAX_BATCH_SLOTS]
+    void**                        d_qsa_k_caches         = nullptr; // [NUM_QSA_LAYERS]
+    void**                        d_qsa_v_caches         = nullptr; // [NUM_QSA_LAYERS]
+    half**                        d_qsa_k_scales         = nullptr; // [NUM_QSA_LAYERS]
+    half**                        d_qsa_v_scales         = nullptr; // [NUM_QSA_LAYERS]
+    void***                       d_qsa_k_page_ptrs_all  = nullptr; // [NUM_QSA_LAYERS]
+    void***                       d_qsa_v_page_ptrs_all  = nullptr; // [NUM_QSA_LAYERS]
+    half***                       d_qsa_ks_page_ptrs_all = nullptr; // [NUM_QSA_LAYERS]
+    half***                       d_qsa_vs_page_ptrs_all = nullptr; // [NUM_QSA_LAYERS]
+    cudaGraphExec_t               graph_df_draft_tree    = nullptr;
+    cudaGraphExec_t               graph_df_draft_tree_slot[MAX_BATCH_SLOTS]{};
+    int                           graph_df_draft_tree_vt[MAX_BATCH_SLOTS]{};
+
+    inline void ensure_dflash_tree_buffers() {
+        if (!dflash_tree_bufs_ready) {
+            constexpr size_t S = (size_t)MAX_BATCH_SLOTS;
+            constexpr size_t N = (size_t)MAX_BATCH_SLOTS * (size_t)q4iq::DF_TREE_MAX_N;
+            CUDA_CHECK(cudaMalloc(&d_tree_plans,         S * sizeof(q4iq::DFlashTreePlan)));
+            CUDA_CHECK(cudaMalloc(&d_tree_parent,        N * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_depth,         N * sizeof(uint8_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_anc_mask,      N * sizeof(uint8_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_rope_pos,      N * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_argmax_i32,    N * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_acc_nodes,     N * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_acc_toks,      N * sizeof(int64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_n_acc,         S * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_vparams,       S * sizeof(q4iq::DFlashTreeVerifyParams)));
+            CUDA_CHECK(cudaMalloc(&d_tree_rng,           S * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_slot_base_pos, S * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_tree_slot_kv_base,  S * sizeof(int32_t)));
+
+            CUDA_CHECK(cudaHostAlloc(&h_tree_acc_nodes,     N * sizeof(int32_t), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_tree_acc_toks,      N * sizeof(int64_t), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_tree_n_acc,         S * sizeof(int32_t), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_tree_vparams,       S * sizeof(q4iq::DFlashTreeVerifyParams), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_tree_rng,           S * sizeof(uint64_t), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_tree_slot_base_pos, S * sizeof(int32_t), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_tree_slot_kv_base,  S * sizeof(int32_t), cudaHostAllocDefault));
+
+            CUDA_CHECK(cudaMalloc(&d_qsa_k_caches,         NUM_QSA_LAYERS * sizeof(void*)));
+            CUDA_CHECK(cudaMalloc(&d_qsa_v_caches,         NUM_QSA_LAYERS * sizeof(void*)));
+            CUDA_CHECK(cudaMalloc(&d_qsa_k_scales,         NUM_QSA_LAYERS * sizeof(half*)));
+            CUDA_CHECK(cudaMalloc(&d_qsa_v_scales,         NUM_QSA_LAYERS * sizeof(half*)));
+            CUDA_CHECK(cudaMalloc(&d_qsa_k_page_ptrs_all,  NUM_QSA_LAYERS * sizeof(void**)));
+            CUDA_CHECK(cudaMalloc(&d_qsa_v_page_ptrs_all,  NUM_QSA_LAYERS * sizeof(void**)));
+            CUDA_CHECK(cudaMalloc(&d_qsa_ks_page_ptrs_all, NUM_QSA_LAYERS * sizeof(half**)));
+            CUDA_CHECK(cudaMalloc(&d_qsa_vs_page_ptrs_all, NUM_QSA_LAYERS * sizeof(half**)));
+
+            CUDA_CHECK(cudaMemcpy(d_qsa_k_caches, d_k_cache,  NUM_QSA_LAYERS * sizeof(void*), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qsa_v_caches, d_v_cache,  NUM_QSA_LAYERS * sizeof(void*), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qsa_k_scales, d_k_scales, NUM_QSA_LAYERS * sizeof(half*), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qsa_v_scales, d_v_scales, NUM_QSA_LAYERS * sizeof(half*), cudaMemcpyHostToDevice));
+            dflash_tree_bufs_ready = true;
+        }
+        if (d_kv_page_table != nullptr && !dflash_tree_qsa_paged_synced) {
+            CUDA_CHECK(cudaMemcpy(d_qsa_k_page_ptrs_all,  d_k_page_ptrs,  NUM_QSA_LAYERS * sizeof(void**), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qsa_v_page_ptrs_all,  d_v_page_ptrs,  NUM_QSA_LAYERS * sizeof(void**), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qsa_ks_page_ptrs_all, d_ks_page_ptrs, NUM_QSA_LAYERS * sizeof(half**), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qsa_vs_page_ptrs_all, d_vs_page_ptrs, NUM_QSA_LAYERS * sizeof(half**), cudaMemcpyHostToDevice));
+            dflash_tree_qsa_paged_synced = true;
+        }
+    }
+
     // CUDA Graphs (0 CPU launch overhead for T=1/8/16/32/64, DFlash2+Verify mega-graph, and commit[1..8]!)
     cudaGraphExec_t graph_t1_dense         = nullptr;
     cudaGraphExec_t graph_t1_sparse        = nullptr;
@@ -571,11 +702,11 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_batch_ple_tail_topk32[BATCH_CG_N]{};
     bool use_batch_cudagraph = false;
     // Batched DFlash2 verify + commit CUDA Graphs (ZAKO_VERIFY_CUDAGRAPH; default ON when use_batch_cudagraph=true)
-    static inline uint32_t batch_verify_cg_key(int B_slots, int vt, bool lm_topk32) {
-        return ((uint32_t)B_slots << 8) | ((uint32_t)vt << 1) | (lm_topk32 ? 1u : 0u);
+    static inline uint32_t batch_verify_cg_key(int B_slots, int vt, bool lm_topk32, bool tree_mode = false) {
+        return ((uint32_t)B_slots << 10) | ((uint32_t)vt << 2) | (tree_mode ? 2u : 0u) | (lm_topk32 ? 1u : 0u);
     }
-    static inline uint32_t batch_commit_cg_key(int B_slots, int vt) {
-        return ((uint32_t)B_slots << 8) | (uint32_t)vt;
+    static inline uint32_t batch_commit_cg_key(int B_slots, int vt, bool tree_mode = false) {
+        return ((uint32_t)B_slots << 10) | ((uint32_t)vt << 1) | (tree_mode ? 1u : 0u);
     }
     static inline bool verify_cudagraph_enabled(bool batch_cg_enabled) {
         static const int env_val = []() {
@@ -775,8 +906,8 @@ struct Qwen4IQEngine {
     bool can_use_batch_verify_cudagraph(int B_slots, int vt, bool any_sample, bool all_gpu_top32) const;
     bool can_use_batch_verify_commit_cudagraph(int B_slots, int vt) const;
     void clear_batch_verify_graphs();
-    cudaGraphExec_t ensure_batch_verify_fwd_graph(int B_slots, int vt, bool lm_topk32);
-    cudaGraphExec_t ensure_batch_verify_commit_graph(int B_slots, int vt);
+    cudaGraphExec_t ensure_batch_verify_fwd_graph(int B_slots, int vt, bool lm_topk32, bool tree_mode = false);
+    cudaGraphExec_t ensure_batch_verify_commit_graph(int B_slots, int vt, bool tree_mode = false);
     cudaGraphExec_t ensure_batch_df_commit_graph(int total_acc);
     void forward_batch_decode_launch(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, bool topk32);
     void forward_batch_decode_sync();
@@ -795,7 +926,7 @@ struct Qwen4IQEngine {
         int64_t* h_out_toks
     );
     void commit_batch_decode_dflash_taps(int B, const int* h_slots, const int* h_pos);
-    void commit_verify_state_batch(int B_slots, int vt, const int* h_slots, const int* h_pos, const int* h_n_acc);
+    void commit_verify_state_batch(int B_slots, int vt, const int* h_slots, const int* h_pos, const int* h_n_acc, bool tree_mode = false, const int32_t* h_acc_nodes = nullptr);
     bool forward_batch_dflash_step(
         int B_slots,
         const int* h_slots,
@@ -811,7 +942,8 @@ struct Qwen4IQEngine {
         int* const* h_think_gen,
         std::vector<float>& h_logits_scratch,
         int* h_out_n_acc,
-        int64_t* h_out_toks
+        int64_t* h_out_toks,
+        uint64_t* const* h_tree_rngs = nullptr
     );
     size_t kv_token_bytes_per_layer() const;
     size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx = true) const;
@@ -862,9 +994,9 @@ struct Qwen4IQEngine {
         bool reuse_x_fp8 = false,
         cudaStream_t exec_stream = nullptr
     );
-    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off = 0);
-    void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm);
-    cudaGraphExec_t ensure_df_draft_graph(int lane);
+    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off = 0, const int32_t* d_acc_nodes = nullptr);
+    void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm, bool tree_mode = false, int tree_vt = 0);
+    cudaGraphExec_t ensure_df_draft_graph(int lane, bool tree_mode = false, int tree_vt = 0);
     void capture_graphs();
 
     // --- engine_iq_forward.cuh: Canonical GDN/attention/MoE layer forward pass, target body, and output HC/LM-head launchers ---
@@ -940,7 +1072,7 @@ struct Qwen4IQEngine {
         const SamplingParams& sp = SamplingParams{},
         const std::function<bool()>& check_cancel = nullptr
     );
-    void commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm);
+    void commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm, const int32_t* d_acc_nodes = nullptr, int tree_vt = 0);
     std::vector<int64_t> generate_spec(
         const std::vector<int64_t>& prompt_ids, int max_new,
         const std::vector<int64_t>& stop_ids, bool use_prompt_lookup,

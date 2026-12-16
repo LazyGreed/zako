@@ -279,7 +279,32 @@ __device__ __forceinline__ void replayssm_replay_ring_in_regs(
 //    registers, then evaluates `vt` draft tokens from `qkvz` + `ba_raw`.
 //    ZERO writes to S_ckpt or ring!
 // ============================================================================
-template <int L = REPLAYSSM_DEFAULT_L, bool USE_BF16_CKPT = false>
+#ifndef ZAKO_GDN_TREE_FORK_SMEM_DEFINED
+#define ZAKO_GDN_TREE_FORK_SMEM_DEFINED
+template <bool ENABLE>
+struct GdnTreeForkSmem {
+    __device__ __forceinline__ void save(int /*slot*/, int /*tid*/, const float /*S*/[8]) {}
+    __device__ __forceinline__ void load(int /*slot*/, int /*tid*/, float /*S*/[8]) const {}
+};
+template <>
+struct GdnTreeForkSmem<true> {
+    alignas(16) float buf[7][1024]; // 28 KiB exact FP32 per-thread fork checkpoints (nodes 0..6)
+    __device__ __forceinline__ void save(int slot, int tid, const float S[8]) {
+        float4* dst = reinterpret_cast<float4*>(&buf[slot][tid * 8]);
+        dst[0] = make_float4(S[0], S[1], S[2], S[3]);
+        dst[1] = make_float4(S[4], S[5], S[6], S[7]);
+    }
+    __device__ __forceinline__ void load(int slot, int tid, float S[8]) const {
+        const float4* src = reinterpret_cast<const float4*>(&buf[slot][tid * 8]);
+        const float4 f0 = src[0];
+        const float4 f1 = src[1];
+        S[0] = f0.x; S[1] = f0.y; S[2] = f0.z; S[3] = f0.w;
+        S[4] = f1.x; S[5] = f1.y; S[6] = f1.z; S[7] = f1.w;
+    }
+};
+#endif
+
+template <int L = REPLAYSSM_DEFAULT_L, bool USE_BF16_CKPT = false, bool TREE_MODE = false>
 __global__ void __launch_bounds__(128) k_gdn_replayssm_verify_iq(
     const __nv_bfloat16* __restrict__ qkvz,       // [B_slots * vt, 12288]
     const float* __restrict__ ba_raw,             // [B_slots * vt, 64]
@@ -290,7 +315,8 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_verify_iq(
     int layer_idx,
     const int* __restrict__ slot_ids,             // [B_slots]
     __nv_bfloat16* __restrict__ out_bf16,         // [B_slots * vt, 4096]
-    int vt
+    int vt,
+    const int8_t* __restrict__ d_tree_parent = nullptr
 ) {
     if (vt <= 0) return;
 
@@ -322,9 +348,32 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_verify_iq(
     const float dtb = __ldg(dt_bias + vh);
     constexpr float Q_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
     __shared__ float s_q[128], s_k[128], s_v[8], smem_q[4], smem_k[4];
+    __shared__ GdnTreeForkSmem<TREE_MODE> s_S_fork;
+
+    uint8_t save_mask = 0;
+    const int8_t* par_row = nullptr;
+    if constexpr (TREE_MODE) {
+        if (d_tree_parent != nullptr && vt <= 8) {
+            par_row = d_tree_parent + (size_t)b * (size_t)vt;
+            for (int j = 2; j < vt; ++j) {
+                const int p = (int)par_row[j];
+                if (p >= 0 && p < 7 && p != j - 1) {
+                    save_mask |= (uint8_t)(1u << p);
+                }
+            }
+        }
+    }
 
     for (int k = 0; k < vt; ++k) {
         if (k > 0) __syncthreads();
+        if constexpr (TREE_MODE) {
+            if (par_row != nullptr && k > 0) {
+                const int p = (int)par_row[k];
+                if (p >= 0 && p != k - 1) {
+                    s_S_fork.load(p, tid, S);
+                }
+            }
+        }
         const size_t idx = (size_t)(b * vt + k);
         const __nv_bfloat16* row = qkvz + idx * 12288;
         float qv = __bfloat162float(__ldg(row + kh * 128 + tid));
@@ -387,6 +436,11 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_verify_iq(
         if (k_lane == 0 && out_bf16 != nullptr) {
             out_bf16[idx * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
         }
+        if constexpr (TREE_MODE) {
+            if (par_row != nullptr && k < 7 && ((save_mask >> k) & 1u)) {
+                s_S_fork.save(k, tid, S);
+            }
+        }
     }
     // ZERO state writeback!
 }
@@ -408,7 +462,8 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_append_ring_iq(
     ReplaySsmRingView<L> ring,
     const int* __restrict__ slot_ids,
     const int* __restrict__ n_acc_arr,
-    int vt
+    int vt,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     const int b     = blockIdx.z;
     const int steps = n_acc_arr[b];
@@ -440,7 +495,8 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_append_ring_iq(
 
         for (int k = 0; k < steps; ++k) {
             if (k > 0) __syncthreads();
-            const size_t idx = base_idx + (size_t)k;
+            const int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)k] : k;
+            const size_t idx = base_idx + (size_t)node_k;
             const __nv_bfloat16* pre_row = d.preconv_save + idx * GDN_QKV_DIM;
 
             float xk = __bfloat162float(__ldg(pre_row + c_k));
@@ -474,7 +530,8 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_append_ring_iq(
         const float dtb = (tid == 0) ? __ldg(d.dt_bias + vh) : 0.0f;
 
         for (int k = 0; k < steps; ++k) {
-            const size_t idx = base_idx + (size_t)k;
+            const int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)k] : k;
+            const size_t idx = base_idx + (size_t)node_k;
             const __nv_bfloat16* pre_row = d.preconv_save + idx * GDN_QKV_DIM;
 
             float xv = __bfloat162float(__ldg(pre_row + c_v));
@@ -514,7 +571,8 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_commit_or_flush_iq(
     const int* __restrict__ slot_ids,
     const int* __restrict__ n_acc_arr,                  // may be nullptr iff force_flush
     int vt,
-    bool force_flush
+    bool force_flush,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     const int b     = blockIdx.z;
     const int sl    = slot_ids[b];
@@ -581,7 +639,8 @@ __global__ void __launch_bounds__(128) k_gdn_replayssm_commit_or_flush_iq(
         const size_t base_idx = (size_t)b * (size_t)vt;
         for (int k = 0; k < steps; ++k) {
             if (k > 0) __syncthreads();
-            const size_t idx = base_idx + (size_t)k;
+            const int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)k] : k;
+            const size_t idx = base_idx + (size_t)node_k;
             const __nv_bfloat16* pre_row = d.preconv_save + idx * GDN_QKV_DIM;
 
             float xk = __bfloat162float(__ldg(pre_row + c_k));
@@ -692,25 +751,41 @@ struct ReplaySsmVerifyDesc {
     int                  B_slots;
     int                  vt;
     bool                 use_bf16_ckpt;
+    const int8_t*        d_tree_parent = nullptr; // optional [B_slots * vt] tree parent indices
 };
 
 template <int L = REPLAYSSM_DEFAULT_L>
 inline void launch_replayssm_verify(
     const ReplaySsmVerifyDesc<L>& desc,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int8_t* d_tree_parent = nullptr
 ) {
     if (desc.B_slots <= 0 || desc.vt <= 0) return;
+    const int8_t* tp = (d_tree_parent != nullptr) ? d_tree_parent : desc.d_tree_parent;
+    const bool tree_mode = (tp != nullptr && desc.vt <= 8);
     const dim3 grid(32, 16, desc.B_slots);
-    if (desc.use_bf16_ckpt) {
-        k_gdn_replayssm_verify_iq<L, true><<<grid, 128, 0, stream>>>(
+    if (tree_mode) {
+        if (desc.use_bf16_ckpt) {
+            k_gdn_replayssm_verify_iq<L, true, true><<<grid, 128, 0, stream>>>(
+                desc.qkvz, desc.ba_raw, desc.ssm_a, desc.dt_bias,
+                desc.state_ckpt, desc.ring, desc.layer_idx,
+                desc.slot_ids, desc.out_bf16, desc.vt, tp);
+        } else {
+            k_gdn_replayssm_verify_iq<L, false, true><<<grid, 128, 0, stream>>>(
+                desc.qkvz, desc.ba_raw, desc.ssm_a, desc.dt_bias,
+                desc.state_ckpt, desc.ring, desc.layer_idx,
+                desc.slot_ids, desc.out_bf16, desc.vt, tp);
+        }
+    } else if (desc.use_bf16_ckpt) {
+        k_gdn_replayssm_verify_iq<L, true, false><<<grid, 128, 0, stream>>>(
             desc.qkvz, desc.ba_raw, desc.ssm_a, desc.dt_bias,
             desc.state_ckpt, desc.ring, desc.layer_idx,
-            desc.slot_ids, desc.out_bf16, desc.vt);
+            desc.slot_ids, desc.out_bf16, desc.vt, nullptr);
     } else {
-        k_gdn_replayssm_verify_iq<L, false><<<grid, 128, 0, stream>>>(
+        k_gdn_replayssm_verify_iq<L, false, false><<<grid, 128, 0, stream>>>(
             desc.qkvz, desc.ba_raw, desc.ssm_a, desc.dt_bias,
             desc.state_ckpt, desc.ring, desc.layer_idx,
-            desc.slot_ids, desc.out_bf16, desc.vt);
+            desc.slot_ids, desc.out_bf16, desc.vt, nullptr);
     }
 }
 
@@ -736,14 +811,17 @@ struct ReplaySsmCommitDesc {
     const int*                h_slot_ids  = nullptr;
     const int*                h_n_acc     = nullptr;
     int*                      h_ring_len  = nullptr; // [max_slots] host shadow
+    const int32_t*            d_acc_nodes = nullptr; // optional [B_slots * vt] accepted tree node indices
 };
 
 template <int L = REPLAYSSM_DEFAULT_L>
 inline void launch_replayssm_commit(
     const ReplaySsmCommitDesc<L>& desc,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_acc_nodes = nullptr
 ) {
     if (desc.B_slots <= 0 || desc.num_layers <= 0) return;
+    const int32_t* acc_nodes = (d_acc_nodes != nullptr) ? d_acc_nodes : desc.d_acc_nodes;
 
     bool need_append = true;
     bool need_flush  = true;
@@ -769,7 +847,7 @@ inline void launch_replayssm_commit(
     if (need_append) {
         const dim3 app_grid(REPLAYSSM_NUM_KH + REPLAYSSM_NUM_VH, desc.num_layers, desc.B_slots); // (48, 30, B)
         k_gdn_replayssm_append_ring_iq<L><<<app_grid, 128, 0, stream>>>(
-            desc.layer_descs, desc.ring, desc.slot_ids, desc.n_acc_arr, desc.vt);
+            desc.layer_descs, desc.ring, desc.slot_ids, desc.n_acc_arr, desc.vt, acc_nodes);
     }
 
     if (need_flush) {
@@ -777,11 +855,11 @@ inline void launch_replayssm_commit(
         if (desc.use_bf16_ckpt && desc.state_bf16_ptrs != nullptr) {
             k_gdn_replayssm_commit_or_flush_iq<L, true><<<fl_grid, 128, 0, stream>>>(
                 desc.layer_descs, desc.state_bf16_ptrs, desc.ring,
-                desc.slot_ids, desc.n_acc_arr, desc.vt, false);
+                desc.slot_ids, desc.n_acc_arr, desc.vt, false, acc_nodes);
         } else {
             k_gdn_replayssm_commit_or_flush_iq<L, false><<<fl_grid, 128, 0, stream>>>(
                 desc.layer_descs, nullptr, desc.ring,
-                desc.slot_ids, desc.n_acc_arr, desc.vt, false);
+                desc.slot_ids, desc.n_acc_arr, desc.vt, false, acc_nodes);
         }
     }
 
@@ -794,7 +872,7 @@ inline void launch_replayssm_commit(
     if (desc.commit_conv && desc.conv_ptrs != nullptr && desc.preconv_ptrs != nullptr) {
         const dim3 conv_grid(GDN_QKV_DIM / 1024, desc.num_layers, desc.B_slots);
         k_gdn_conv_commit_all_layers_batch_iq<<<conv_grid, 256, 0, stream>>>(
-            desc.conv_ptrs, desc.preconv_ptrs, desc.slot_ids, desc.n_acc_arr, desc.vt);
+            desc.conv_ptrs, desc.preconv_ptrs, desc.slot_ids, desc.n_acc_arr, desc.vt, acc_nodes);
     }
 }
 
@@ -1030,8 +1108,10 @@ struct ReplaySsmRegistry {
 // Qwen4IQEngine::ensure_batch_verify_commit_graph (100% CUDA-Graph-capturable).
 inline void launch_gdn_batch_commit_or_replayssm(
     const GdnBatchCommitDesc& desc,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_acc_nodes = nullptr
 ) {
+    const int32_t* acc_nodes = (d_acc_nodes != nullptr) ? d_acc_nodes : desc.d_acc_nodes;
     ReplaySsmEngineBinding binding;
     if (ReplaySsmRegistry::instance().lookup(desc.layer_descs, binding)) {
         ReplaySsmCommitDesc<REPLAYSSM_DEFAULT_L> rdesc{};
@@ -1047,7 +1127,8 @@ inline void launch_gdn_batch_commit_or_replayssm(
         rdesc.num_layers      = desc.num_layers;
         rdesc.use_bf16_ckpt   = (desc.state_bf16_ptrs != nullptr);
         rdesc.commit_conv     = true;
-        launch_replayssm_commit<REPLAYSSM_DEFAULT_L>(rdesc, stream);
+        rdesc.d_acc_nodes     = acc_nodes;
+        launch_replayssm_commit<REPLAYSSM_DEFAULT_L>(rdesc, stream, acc_nodes);
         if (binding.conv0_all != nullptr && binding.ring.d_ring_conv_hash != nullptr && desc.B_slots > 0) {
             k_gdn_replayssm_stamp_conv_hash_iq<<<desc.B_slots, 32, 0, stream>>>(
                 binding.conv0_all, binding.ring.d_ring_len, binding.ring.d_ring_conv_hash,
@@ -1055,7 +1136,7 @@ inline void launch_gdn_batch_commit_or_replayssm(
         }
         return;
     }
-    launch_gdn_batch_commit_fused(desc, stream);
+    launch_gdn_batch_commit_fused(desc, stream, acc_nodes);
 }
 
 } // namespace q4iq

@@ -161,7 +161,10 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     const void* __restrict__ K_tail = nullptr,
     const void* __restrict__ V_tail = nullptr,
     const half* __restrict__ Ks_tail = nullptr,
-    const half* __restrict__ Vs_tail = nullptr
+    const half* __restrict__ Vs_tail = nullptr,
+    const uint8_t* __restrict__ d_tree_anc_mask = nullptr,
+    int tree_base_pos = 0,
+    int tree_vt = 0
 ) {
     int b  = blockIdx.x;
     int kh = blockIdx.y;
@@ -172,8 +175,12 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     int gid = lane >> 2;
     int gth = lane & 3;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    int t_base   = (tree_base_pos >= 0) ? tree_base_pos : base_pos;
 
     int valid_len   = base_pos + b + 1;
+    if (d_tree_anc_mask != nullptr && tree_vt > 0 && valid_len < t_base + tree_vt) {
+        valid_len = t_base + tree_vt;
+    }
     int tail_start  = valid_len & ~3;
     int tail_len    = valid_len - tail_start;
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
@@ -222,6 +229,11 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                 } else pos = idx;
             }
             bool ok_p = (K_tail != nullptr && !is_tl) ? (pos >= 0) : (pos >= 0 && pos < valid_len);
+            if (ok_p && d_tree_anc_mask != nullptr) {
+                uint8_t mask = d_tree_anc_mask[b];
+                ok_p = (pos < t_base) ||
+                       (pos < t_base + tree_vt && (((mask >> (pos - t_base)) & 1u) != 0u));
+            }
             int phys_pos = ok_p
                 ? ((slot_page_table != nullptr) ? ((slot_page_table[pos >> 8] << 8) | (pos & 255)) : pos)
                 : -1;
@@ -657,7 +669,8 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
     float* const* __restrict__ conv_states,           // [30] -> [max_slots, 3, 8192]
     __nv_bfloat16* const* __restrict__ preconv_saves, // [30] -> [max_T, 8192] BF16 (bit-exact!)
     int acc_len,
-    int slot_lane = 0
+    int slot_lane = 0,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     int c  = blockIdx.x * 256 + threadIdx.x;
     int gi = blockIdx.y;
@@ -671,7 +684,9 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
         if (idx == 0) return o0;
         if (idx == 1) return o1;
         if (idx == 2) return o2;
-        return __bfloat162float(ps[(size_t)(idx - 3) * GDN_QKV_DIM + c]);
+        int step = idx - 3;
+        int node = (d_acc_nodes != nullptr) ? d_acc_nodes[step] : step;
+        return __bfloat162float(ps[(size_t)node * GDN_QKV_DIM + c]);
     };
     cs[0 * GDN_QKV_DIM + c] = get_val(acc_len + 0);
     cs[1 * GDN_QKV_DIM + c] = get_val(acc_len + 1);
@@ -684,7 +699,9 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     const float* __restrict__ conv_w,       // [8192, 4] F32
     float* __restrict__ conv_state,         // [3, 8192] F32
     __nv_bfloat16* __restrict__ preconv_save, // optional [B, 8192] BF16 (bit-exact!)
-    int B, int commit_n
+    int B, int commit_n,
+    const int8_t* __restrict__ d_tree_parent = nullptr,
+    const uint8_t* __restrict__ d_tree_depth = nullptr
 ) {
     int c = blockIdx.x * 128 + threadIdx.x;
     if (c >= GDN_QKV_DIM) return;
@@ -694,14 +711,38 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     float h2 = conv_state[2 * GDN_QKV_DIM + c];
     float s0 = h0, s1 = h1, s2 = h2;
 
-    for (int b = 0; b < B; ++b) {
-        __nv_bfloat16 xb = qkvz[(size_t)b * 12288 + c];
-        float x = __bfloat162float(xb);
-        if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = xb;
-        float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
-        qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
-        h0 = h1; h1 = h2; h2 = x;
-        if (b + 1 == commit_n) { s0 = h0; s1 = h1; s2 = h2; }
+    if (d_tree_parent != nullptr && B <= 8) {
+        float cs[3] = {h0, h1, h2};
+        float x_hist[8];
+        for (int b = 0; b < B; ++b) {
+            __nv_bfloat16 xb = qkvz[(size_t)b * 12288 + c];
+            float x = __bfloat162float(xb);
+            x_hist[b] = x;
+            if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = xb;
+
+            int p1 = (int)d_tree_parent[b];
+            int p2 = (p1 >= 0) ? (int)d_tree_parent[p1] : -1;
+            int p3 = (p2 >= 0) ? (int)d_tree_parent[p2] : -1;
+            int dep = (d_tree_depth != nullptr) ? (int)d_tree_depth[b]
+                                                : ((p1 < 0) ? 0 : ((p2 < 0) ? 1 : ((p3 < 0) ? 2 : 3)));
+            float t_m1 = (p1 >= 0) ? x_hist[p1] : cs[2];
+            float t_m2 = (p2 >= 0) ? x_hist[p2] : cs[min(2, 1 + dep)];
+            float t_m3 = (p3 >= 0) ? x_hist[p3] : cs[min(2, dep)];
+
+            float y = fmaf(t_m3, w0, fmaf(t_m2, w1, fmaf(t_m1, w2, x * w3)));
+            qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+            if (b + 1 == commit_n) { s0 = t_m2; s1 = t_m1; s2 = x; }
+        }
+    } else {
+        for (int b = 0; b < B; ++b) {
+            __nv_bfloat16 xb = qkvz[(size_t)b * 12288 + c];
+            float x = __bfloat162float(xb);
+            if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = xb;
+            float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
+            qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+            h0 = h1; h1 = h2; h2 = x;
+            if (b + 1 == commit_n) { s0 = h0; s1 = h1; s2 = h2; }
+        }
     }
     if (commit_n > 0) {
         conv_state[0 * GDN_QKV_DIM + c] = s0;

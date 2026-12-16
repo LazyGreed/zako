@@ -79,7 +79,7 @@ __device__ __forceinline__ void df_tree_score_step_warp(
     int lane,
     float raw_sc[DF_TREE_CAND_K]
 ) {
-    const bool use_pair = (h_proj != nullptr && pred_cb != nullptr && succ_cb != nullptr);
+    const bool use_pair = (h_proj != nullptr && pred_cb != nullptr && succ_cb != nullptr && pid >= 0);
     if (!use_pair) {
         if (lane == 0) {
             #pragma unroll
@@ -218,7 +218,14 @@ __global__ void k_df_build_skinny_tree_batch_iq(
     float tree_temp = 0.6f,                       // temperature for log-prob frontier scoring (<=0 -> 1.0f)
     int max_branch_root = 3,                      // max depth-1 branches considered from anchor (clamped 1..4)
     int max_branch_inner = 2,                     // max branches considered from depth >= 1 (clamped 1..3)
-    int out_stride = DF_TREE_MAX_N                // stride for out_flat_tokens when non-null
+    int out_stride = DF_TREE_MAX_N,               // stride for out_flat_* when non-null
+    int32_t* __restrict__ out_flat_toks = nullptr,     // optional [B_slots, out_stride] int32 token IDs
+    int8_t* __restrict__ out_flat_parent = nullptr,    // optional [B_slots, out_stride] parent indices
+    uint8_t* __restrict__ out_flat_depth = nullptr,    // optional [B_slots, out_stride] depths
+    uint8_t* __restrict__ out_flat_anc_mask = nullptr, // optional [B_slots, out_stride] 8-bit ancestor masks
+    int32_t* __restrict__ out_flat_rope_pos = nullptr, // optional [B_slots, out_stride] d_slot_base_pos[b] + depth[k]
+    int32_t* __restrict__ out_flat_kv_pos = nullptr,   // optional [B_slots, out_stride] d_slot_base_pos[b] + k
+    const int32_t* __restrict__ d_slot_base_pos = nullptr // optional [B_slots] base sequence position per slot
 ) {
     const int warps_per_block = blockDim.x >> 5;
     const int slot = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
@@ -334,12 +341,60 @@ __global__ void k_df_build_skinny_tree_batch_iq(
     }
 
     if (lane == 0) {
-        out_plans[slot] = plan;
+        // Guarantee plan.n_nodes == N even if frontier exhausted early (e.g., degenerate/NaN logits):
+        // pad unused nodes safely as valid depth-1 children of root using in-vocab candidate tokens.
+        while (plan.n_nodes < N) {
+            const int u = plan.n_nodes++;
+            int64_t pad_tok = root_tok;
+            for (int c = 0; c < DF_TREE_CAND_K; ++c) {
+                int64_t cand = cand_ids[c];
+                bool used = false;
+                for (int v = 1; v < u; ++v) {
+                    if (plan.parent_idx[v] == 0 && plan.token_id[v] == cand) { used = true; break; }
+                }
+                if (!used) { pad_tok = cand; break; }
+            }
+            plan.token_id[u]      = pad_tok;
+            plan.parent_idx[u]    = 0;
+            plan.depth[u]         = 1u;
+            plan.ancestor_mask[u] = static_cast<uint8_t>(plan.ancestor_mask[0] | (1u << u));
+            plan.node_score[u]    = -1e30f;
+        }
+
+        if (out_plans != nullptr) {
+            out_plans[slot] = plan;
+        }
+        const int lim = (plan.n_nodes < out_stride) ? plan.n_nodes : out_stride;
+        const size_t flat_off = (size_t)slot * out_stride;
         if (out_flat_tokens != nullptr) {
-            int64_t* dst = out_flat_tokens + (size_t)slot * out_stride;
-            const int lim = (plan.n_nodes < out_stride) ? plan.n_nodes : out_stride;
-            for (int i = 0; i < lim; ++i) {
-                dst[i] = plan.token_id[i];
+            int64_t* dst = out_flat_tokens + flat_off;
+            for (int i = 0; i < lim; ++i) dst[i] = plan.token_id[i];
+        }
+        if (out_flat_toks != nullptr) {
+            int32_t* dst = out_flat_toks + flat_off;
+            for (int i = 0; i < lim; ++i) dst[i] = static_cast<int32_t>(plan.token_id[i]);
+        }
+        if (out_flat_parent != nullptr) {
+            int8_t* dst = out_flat_parent + flat_off;
+            for (int i = 0; i < lim; ++i) dst[i] = plan.parent_idx[i];
+        }
+        if (out_flat_depth != nullptr) {
+            uint8_t* dst = out_flat_depth + flat_off;
+            for (int i = 0; i < lim; ++i) dst[i] = plan.depth[i];
+        }
+        if (out_flat_anc_mask != nullptr) {
+            uint8_t* dst = out_flat_anc_mask + flat_off;
+            for (int i = 0; i < lim; ++i) dst[i] = plan.ancestor_mask[i];
+        }
+        if (d_slot_base_pos != nullptr) {
+            const int32_t base_pos = d_slot_base_pos[slot];
+            if (out_flat_rope_pos != nullptr) {
+                int32_t* dst = out_flat_rope_pos + flat_off;
+                for (int i = 0; i < lim; ++i) dst[i] = base_pos + static_cast<int32_t>(plan.depth[i]);
+            }
+            if (out_flat_kv_pos != nullptr) {
+                int32_t* dst = out_flat_kv_pos + flat_off;
+                for (int i = 0; i < lim; ++i) dst[i] = base_pos + i;
             }
         }
     }
@@ -373,9 +428,11 @@ __global__ void k_df_tree_verify_lossless_batch_iq(
     int64_t* __restrict__ out_accepted_tokens,        // [B_slots, out_stride]
     int32_t* __restrict__ out_n_acc,                  // [B_slots]
     int B_slots,
-    int tree_stride = DF_TREE_MAX_N,                  // node stride in target_topk_* (e.g. vt = 6..8)
+    int tree_stride = DF_TREE_MAX_N,                  // node stride in target_topk_* / d_target_argmax (e.g. vt = 6..8)
     int topk_k = 32,                                  // candidate count per node (1..64, e.g. 32)
-    int out_stride = DF_TREE_MAX_N                    // stride in out_accepted_* (>= DF_TREE_MAX_N)
+    int out_stride = DF_TREE_MAX_N,                   // stride in out_accepted_* (>= DF_TREE_MAX_N)
+    const int32_t* __restrict__ d_target_argmax = nullptr, // optional [B_slots, tree_stride] T=0 argmax fast-path
+    int32_t* __restrict__ out_next_anchor = nullptr        // optional [B_slots] final bonus/correction token
 ) {
     const int warps_per_block = blockDim.x >> 5;
     const int slot = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
@@ -397,6 +454,29 @@ __global__ void k_df_tree_verify_lossless_batch_iq(
     int cur = 0;
     int n_acc = 0;
 
+    // Fast-path: T <= 0 with direct target argmax buffer (zero top-K LM-head required)
+    if (sp.temp <= 0.0f && d_target_argmax != nullptr) {
+        const int32_t* slot_argmax = d_target_argmax + (size_t)slot * tree_stride;
+        for (int step = 0; step < n_nodes; ++step) {
+            dst_nodes[step] = cur;
+            const int64_t tok = static_cast<int64_t>(slot_argmax[cur]);
+            dst_toks[step] = tok;
+            n_acc = step + 1;
+
+            int matched_child = -1;
+            for (int j = cur + 1; j < n_nodes; ++j) {
+                if (plan.parent_idx[j] == cur && plan.token_id[j] == tok) {
+                    matched_child = j;
+                    break;
+                }
+            }
+            if (matched_child >= 0) {
+                cur = matched_child;
+                continue;
+            }
+            break;
+        }
+    } else {
     for (int step = 0; step < n_nodes; ++step) {
         dst_nodes[step] = cur;
 
@@ -589,8 +669,12 @@ __global__ void k_df_tree_verify_lossless_batch_iq(
         n_acc = step + 1;
         break;
     }
+    } // end else (top-K path)
 
     out_n_acc[slot] = n_acc;
+    if (out_next_anchor != nullptr) {
+        out_next_anchor[slot] = static_cast<int32_t>(dst_toks[n_acc - 1]);
+    }
     if (rng_states != nullptr) {
         rng_states[slot] = rng;
     }

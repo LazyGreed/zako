@@ -615,11 +615,210 @@ static void test_iso_budget_tree_vs_chain_t06() {
     cudaFree(d_acc_nodes); cudaFree(d_acc_toks); cudaFree(d_n_acc);
 }
 
+// ============================================================================
+// Test 5: Flat Graph-Captured Outputs + Base Pos + Early-Exhaustion Padding
+// ============================================================================
+static void test_flat_outputs_and_padding() {
+    const int B = 4;
+    const int N = 6;
+
+    std::vector<int64_t> h_anc = {10, 20, 30, 40};
+    std::vector<int32_t> h_base_pos = {100, 250, 0, 1024};
+    std::vector<int64_t> h_cids(B * 7 * 16);
+    std::vector<float>   h_ulog(B * 7 * 16);
+
+    for (int b = 0; b < B; ++b) {
+        for (int s = 0; s < 7; ++s) {
+            for (int c = 0; c < 16; ++c) {
+                h_cids[(b * 7 + s) * 16 + c] = 50 + s * 16 + c;
+                if (b == 3) {
+                    // Degenerate NaN logits -> forces frontier exhaustion & safe padding to N
+                    h_ulog[(b * 7 + s) * 16 + c] = NAN;
+                } else {
+                    // Moderate entropy -> true branching under max_branch_root=3, max_branch_inner=2
+                    h_ulog[(b * 7 + s) * 16 + c] = (c == 0) ? 2.0f : (c == 1) ? 1.8f : (c == 2) ? 1.4f : -3.0f;
+                }
+            }
+        }
+    }
+
+    int64_t *d_anc = nullptr, *d_cids = nullptr;
+    float *d_ulog = nullptr;
+    DFlashTreePlan *d_plans = nullptr;
+    int32_t *d_flat_toks = nullptr, *d_flat_rope = nullptr, *d_flat_kv = nullptr, *d_base_pos = nullptr;
+    int8_t  *d_flat_par = nullptr;
+    uint8_t *d_flat_dep = nullptr, *d_flat_anc = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_anc,       B * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&d_cids,      B * 7 * 16 * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&d_ulog,      B * 7 * 16 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_plans,     B * sizeof(DFlashTreePlan)));
+    CUDA_CHECK(cudaMalloc(&d_flat_toks, B * N * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_flat_par,  B * N * sizeof(int8_t)));
+    CUDA_CHECK(cudaMalloc(&d_flat_dep,  B * N * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&d_flat_anc,  B * N * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&d_flat_rope, B * N * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_flat_kv,   B * N * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_base_pos,  B * sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_anc,      h_anc.data(),      B * sizeof(int64_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cids,     h_cids.data(),     B * 7 * 16 * sizeof(int64_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ulog,     h_ulog.data(),     B * 7 * 16 * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_base_pos, h_base_pos.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    k_df_build_skinny_tree_batch_iq<<<B, 32>>>(
+        d_anc, d_cids, d_ulog, nullptr, nullptr, nullptr,
+        d_plans, nullptr, B, N, 0.6f, 3, 2, N,
+        d_flat_toks, d_flat_par, d_flat_dep, d_flat_anc,
+        d_flat_rope, d_flat_kv, d_base_pos);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<DFlashTreePlan> h_plans(B);
+    std::vector<int32_t> h_ftoks(B * N), h_frope(B * N), h_fkv(B * N);
+    std::vector<int8_t>  h_fpar(B * N);
+    std::vector<uint8_t> h_fdep(B * N), h_fanc(B * N);
+
+    CUDA_CHECK(cudaMemcpy(h_plans.data(), d_plans,     B * sizeof(DFlashTreePlan), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_ftoks.data(), d_flat_toks, B * N * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_fpar.data(),  d_flat_par,  B * N * sizeof(int8_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_fdep.data(),  d_flat_dep,  B * N * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_fanc.data(),  d_flat_anc,  B * N * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_frope.data(), d_flat_rope, B * N * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_fkv.data(),   d_flat_kv,   B * N * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    for (int b = 0; b < B; ++b) {
+        check_tree_invariants(h_plans[b], h_anc[b], N);
+        for (int k = 0; k < N; ++k) {
+            int idx = b * N + k;
+            assert(h_ftoks[idx] == (int32_t)h_plans[b].token_id[k]);
+            assert(h_fpar[idx]  == h_plans[b].parent_idx[k]);
+            assert(h_fdep[idx]  == h_plans[b].depth[k]);
+            assert(h_fanc[idx]  == h_plans[b].ancestor_mask[k]);
+            assert(h_frope[idx] == h_base_pos[b] + (int32_t)h_plans[b].depth[k]);
+            assert(h_fkv[idx]   == h_base_pos[b] + k);
+        }
+    }
+    // Verify slot 3 padded cleanly as depth-1 children of root
+    for (int k = 1; k < N; ++k) {
+        assert(h_plans[3].parent_idx[k] == 0 && h_plans[3].depth[k] == 1);
+    }
+
+    printf("[PASS] Test 5: Flat graph-captured outputs (toks/parent/depth/anc_mask/rope_pos/kv_pos) & padding\n");
+
+    cudaFree(d_anc); cudaFree(d_cids); cudaFree(d_ulog); cudaFree(d_plans);
+    cudaFree(d_flat_toks); cudaFree(d_flat_par); cudaFree(d_flat_dep); cudaFree(d_flat_anc);
+    cudaFree(d_flat_rope); cudaFree(d_flat_kv); cudaFree(d_base_pos);
+}
+
+// ============================================================================
+// Test 6: T=0 Direct Argmax Fast-Path (Null Top-K Buffers + out_next_anchor)
+// ============================================================================
+static void test_greedy_argmax_fast_path() {
+    DFlashTreePlan plan{};
+    plan.n_nodes = 8;
+    const int64_t toks[8]    = {100, 10, 20, 30, 40, 50, 60, 70};
+    const int8_t  parents[8] = {-1,   0,  0,  1,  2,  3,  4,  5};
+    const uint8_t depths[8]  = {0,    1,  1,  2,  2,  3,  3,  4};
+    for (int i = 0; i < 8; ++i) {
+        plan.token_id[i] = toks[i];
+        plan.parent_idx[i] = parents[i];
+        plan.depth[i] = depths[i];
+        plan.ancestor_mask[i] = (i == 0) ? 1u : (uint8_t)(plan.ancestor_mask[parents[i]] | (1u << i));
+    }
+
+    const int B = 4;
+    const int max_n = 8;
+    std::vector<DFlashTreePlan> h_plans(B, plan);
+    std::vector<int32_t> h_argmax(B * max_n, 999);
+
+    // Slot 0: 0->1->3->5->7, bonus=777 (n_acc=5)
+    h_argmax[0 * max_n + 0] = 10;
+    h_argmax[0 * max_n + 1] = 30;
+    h_argmax[0 * max_n + 3] = 50;
+    h_argmax[0 * max_n + 5] = 70;
+    h_argmax[0 * max_n + 7] = 777;
+
+    // Slot 1: 0->2->4->6, bonus=666 (n_acc=4)
+    h_argmax[1 * max_n + 0] = 20;
+    h_argmax[1 * max_n + 2] = 40;
+    h_argmax[1 * max_n + 4] = 60;
+    h_argmax[1 * max_n + 6] = 666;
+
+    // Slot 2: immediate divergence at root -> bonus=888 (n_acc=1)
+    h_argmax[2 * max_n + 0] = 888;
+
+    // Slot 3: 0->2, diverge at 2 -> bonus=222 (n_acc=2)
+    h_argmax[3 * max_n + 0] = 20;
+    h_argmax[3 * max_n + 2] = 222;
+
+    DFlashTreePlan *d_plans = nullptr;
+    int32_t *d_argmax = nullptr, *d_acc_nodes = nullptr, *d_n_acc = nullptr, *d_next_anchor = nullptr;
+    int64_t *d_acc_toks = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_plans,       B * sizeof(DFlashTreePlan)));
+    CUDA_CHECK(cudaMalloc(&d_argmax,      B * max_n * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_acc_nodes,   B * max_n * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_acc_toks,    B * max_n * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&d_n_acc,       B * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_next_anchor, B * sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_plans,  h_plans.data(),  B * sizeof(DFlashTreePlan), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_argmax, h_argmax.data(), B * max_n * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    DFlashTreeVerifyParams sp_greedy{};
+    sp_greedy.temp = 0.0f;
+
+    // Pass nullptr for target_topk_v and target_topk_i to prove zero top-32 LM-head dependency at T=0!
+    k_df_tree_verify_lossless_batch_iq<<<B, 32>>>(
+        d_plans, nullptr, nullptr, nullptr, sp_greedy, nullptr,
+        d_acc_nodes, d_acc_toks, d_n_acc, B, max_n, 32, max_n,
+        d_argmax, d_next_anchor);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<int32_t> h_nodes(B * max_n), h_nacc(B), h_next_anc(B);
+    std::vector<int64_t> h_toks(B * max_n);
+    CUDA_CHECK(cudaMemcpy(h_nodes.data(),    d_acc_nodes,   B * max_n * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_toks.data(),     d_acc_toks,    B * max_n * sizeof(int64_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_nacc.data(),     d_n_acc,       B * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_next_anc.data(), d_next_anchor, B * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    const int exp_nacc[4] = {5, 4, 1, 2};
+    const int32_t exp_next[4] = {777, 666, 888, 222};
+    const int exp_n0[5] = {0, 1, 3, 5, 7};
+    const int64_t exp_t0[5] = {10, 30, 50, 70, 777};
+    const int exp_n1[4] = {0, 2, 4, 6};
+    const int64_t exp_t1[4] = {20, 40, 60, 666};
+
+    for (int b = 0; b < B; ++b) {
+        assert(h_nacc[b] == exp_nacc[b]);
+        assert(h_next_anc[b] == exp_next[b]);
+        assert(h_next_anc[b] == (int32_t)h_toks[b * max_n + h_nacc[b] - 1]);
+        assert(h_nodes[b * max_n + 0] == 0);
+        for (int k = 1; k < h_nacc[b]; ++k) {
+            assert(h_nodes[b * max_n + k] > h_nodes[b * max_n + k - 1]);
+            assert(h_nodes[b * max_n + k] < max_n);
+        }
+    }
+    for (int i = 0; i < 5; ++i) { assert(h_nodes[i] == exp_n0[i] && h_toks[i] == exp_t0[i]); }
+    for (int i = 0; i < 4; ++i) { assert(h_nodes[8 + i] == exp_n1[i] && h_toks[8 + i] == exp_t1[i]); }
+    assert(h_nodes[16] == 0 && h_toks[16] == 888);
+    assert(h_nodes[24] == 0 && h_nodes[25] == 2 && h_toks[24] == 20 && h_toks[25] == 222);
+
+    printf("[PASS] Test 6: T=0 argmax fast-path (nullptr top-K) & out_next_anchor\n");
+
+    cudaFree(d_plans); cudaFree(d_argmax); cudaFree(d_acc_nodes);
+    cudaFree(d_acc_toks); cudaFree(d_n_acc); cudaFree(d_next_anchor);
+}
+
 int main() {
     test_tree_builder_invariants();
     test_greedy_tree_verify();
     test_lossless_distribution_t06();
     test_iso_budget_tree_vs_chain_t06();
+    test_flat_outputs_and_padding();
+    test_greedy_argmax_fast_path();
     printf("ALL DFLASH2 SKINNY TREE TESTS PASSED!\n");
     return 0;
 }

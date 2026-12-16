@@ -104,45 +104,6 @@ using namespace q4iq;
 #include "engine_iq_rebalance.cuh"
 #include "engine_iq_sampling.cuh"
 #include "engine_iq_decode.cuh"
-#include "kernels_iq_dflash_tree.cuh"
-
-// Local RAII scratch + single-slot iso-budget skinny-tree DFlash2 step (opt-in via ZAKO_DFLASH_TREE=1).
-// Kept local to engine_iq.cu so engine_iq_state.cuh / engine_iq_forward.cuh remain untouched.
-struct DFlashTreeScratch {
-    q4iq::DFlashTreePlan* d_plans      = nullptr;
-    uint64_t*             h_rng_states = nullptr;
-    uint64_t*             d_rng_states = nullptr;
-    int32_t*              h_acc_nodes  = nullptr;
-    int32_t*              d_acc_nodes  = nullptr;
-    int64_t*              h_acc_toks   = nullptr;
-    int64_t*              d_acc_toks   = nullptr;
-    int32_t*              h_n_acc      = nullptr;
-    int32_t*              d_n_acc      = nullptr;
-    bool                  initialized  = false;
-
-    void ensure_init() {
-        if (initialized) return;
-        CUDA_CHECK(cudaMalloc(&d_plans, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * sizeof(q4iq::DFlashTreePlan)));
-        CUDA_CHECK(cudaHostAlloc(&h_rng_states, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * sizeof(uint64_t), cudaHostAllocMapped));
-        CUDA_CHECK(cudaHostGetDevicePointer(&d_rng_states, h_rng_states, 0));
-        CUDA_CHECK(cudaHostAlloc(&h_acc_nodes, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * q4iq::DF_TREE_MAX_N * sizeof(int32_t), cudaHostAllocMapped));
-        CUDA_CHECK(cudaHostGetDevicePointer(&d_acc_nodes, h_acc_nodes, 0));
-        CUDA_CHECK(cudaHostAlloc(&h_acc_toks, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * q4iq::DF_TREE_MAX_N * sizeof(int64_t), cudaHostAllocMapped));
-        CUDA_CHECK(cudaHostGetDevicePointer(&d_acc_toks, h_acc_toks, 0));
-        CUDA_CHECK(cudaHostAlloc(&h_n_acc, (size_t)Qwen4IQEngine::MAX_BATCH_SLOTS * sizeof(int32_t), cudaHostAllocMapped));
-        CUDA_CHECK(cudaHostGetDevicePointer(&d_n_acc, h_n_acc, 0));
-        initialized = true;
-    }
-
-    ~DFlashTreeScratch() {
-        if (!initialized) return;
-        if (d_plans)      cudaFree(d_plans);
-        if (h_rng_states) cudaFreeHost(h_rng_states);
-        if (h_acc_nodes)  cudaFreeHost(h_acc_nodes);
-        if (h_acc_toks)   cudaFreeHost(h_acc_toks);
-        if (h_n_acc)      cudaFreeHost(h_n_acc);
-    }
-};
 
 static bool can_use_dflash_tree_slot(
     const Qwen4IQEngine& eng,
@@ -164,7 +125,6 @@ static bool can_use_dflash_tree_slot(
 
 static int forward_slot_dflash_tree_step(
     Qwen4IQEngine& eng,
-    DFlashTreeScratch& scratch,
     int slot, int pos, int64_t anchor, int max_acc,
     const std::vector<int64_t>& stops,
     const Qwen4IQEngine::SamplingParams& sp,
@@ -186,7 +146,7 @@ static int forward_slot_dflash_tree_step(
         }
         eng.cur_paged_slot = slot;
     }
-    scratch.ensure_init();
+    eng.ensure_dflash_tree_buffers();
 
     int lane = (slot >= 0 && slot < eng.max_slots) ? slot : eng.slot_scheduler.compute_lane(slot);
     if (lane < 0 || lane >= eng.max_slots) lane = 0;
@@ -195,69 +155,69 @@ static int forward_slot_dflash_tree_step(
     eng.h_io->in.pos = pos;
     eng.h_io->in.df_ctx_len = eng.slot_df_ctx_len[lane];
     eng.h_io->in.anchor = anchor;
+    eng.h_tree_slot_base_pos[0] = pos;
+    eng.h_tree_slot_kv_base[0]  = eng.cur_kv_base;
+    eng.h_tree_rng[0]           = tree_rng_state;
     CUDA_CHECK(cudaMemcpyAsync(eng.d_step_in, &eng.h_io->in, sizeof(eng.h_io->in), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng.d_tree_slot_base_pos, eng.h_tree_slot_base_pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng.d_tree_slot_kv_base,  eng.h_tree_slot_kv_base,  sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng.d_tree_rng,           eng.h_tree_rng,           sizeof(uint64_t), cudaMemcpyHostToDevice, eng.stream));
     if (eng.embed_on_demand) eng.cpu_df_embed_anchor_to_device(anchor);
-    cudaGraphExec_t g_df = eng.ensure_df_draft_graph(lane);
+
+    // 1. Draft + build iso-budget branching tree directly on GPU (no redundant greedy selector!)
+    cudaGraphExec_t g_df = eng.ensure_df_draft_graph(lane, /*tree_mode=*/true, vt);
     if (g_df) CUDA_CHECK(cudaGraphLaunch(g_df, eng.stream));
-    else      eng.dflash2_draft_body(eng.d_df_ctx_len, 0);
+    else      eng.dflash2_draft_body(eng.d_df_ctx_len, 0, /*tree_mode=*/true, vt);
 
+    // 2. Target verify pass under tree attention mask / ancestry (T=0 skips top-32 sort!)
     const float eff_temp = sp.effective_temperature(in_think);
-    const float tree_temp = (eff_temp > 1e-4f) ? eff_temp : 1.0f;
-    // Build iso-budget tree plan directly on GPU from DFlash2 top-16 candidates + pair codebooks.
-    // max_branch_root=1, max_branch_inner=1 guarantees exact causal ancestry under linear forward_target_body
-    // and linear commit_verify_state_body (zero sibling leakage or state corruption).
-    q4iq::k_df_build_skinny_tree_batch_iq<<<1, 32, 0, eng.stream>>>(
-        eng.d_df_anchor,
-        eng.d_df_top16_i,
-        eng.d_df_top16_v,
-        eng.d_df_hproj,
-        eng.d_df_pred_cb,
-        eng.d_df_succ_cb,
-        scratch.d_plans,
-        eng.d_tok_ids,
-        /*B_slots=*/1,
-        /*target_n=*/vt,
-        /*tree_temp=*/tree_temp,
-        /*max_branch_root=*/1,
-        /*max_branch_inner=*/1,
-        /*out_stride=*/vt
-    );
-
+    const bool use_topk32 = (eff_temp > 0.0f);
+    const bool prev_tree = eng.tree_verify_active;
+    eng.tree_verify_active = true;
     eng.forward_target_body(
         vt, /*is_verify=*/true, /*use_sparse=*/false, eng.d_pos, 0,
         /*run_lm_head=*/true, /*is_multi_slot=*/false,
-        nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/true
+        nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/use_topk32
     );
+    eng.tree_verify_active = prev_tree;
+
+    if (!use_topk32) {
+        k_i64_to_i32_iq<<<1, 32, 0, eng.stream>>>(eng.d_out_ids, eng.d_tree_argmax_i32, vt);
+    }
 
     q4iq::DFlashTreeVerifyParams vp{};
     vp.temp  = eff_temp;
     vp.top_k = sp.top_k;
     vp.top_p = sp.top_p;
     vp.min_p = sp.min_p;
-    scratch.h_rng_states[0] = tree_rng_state;
 
     q4iq::k_df_tree_verify_lossless_batch_iq<<<1, 32, 0, eng.stream>>>(
-        scratch.d_plans,
-        eng.d_lm_top32_v,
-        eng.d_lm_top32_i,
+        eng.d_tree_plans,
+        use_topk32 ? eng.d_lm_top32_v : nullptr,
+        use_topk32 ? eng.d_lm_top32_i : nullptr,
         /*slot_params=*/nullptr,
         vp,
-        scratch.d_rng_states,
-        scratch.d_acc_nodes,
-        scratch.d_acc_toks,
-        scratch.d_n_acc,
+        eng.d_tree_rng,
+        eng.d_tree_acc_nodes,
+        eng.d_tree_acc_toks,
+        eng.d_tree_n_acc,
         /*B_slots=*/1,
         /*tree_stride=*/vt,
         /*topk_k=*/32,
-        /*out_stride=*/q4iq::DF_TREE_MAX_N
+        /*out_stride=*/vt,
+        !use_topk32 ? eng.d_tree_argmax_i32 : nullptr,
+        nullptr
     );
+    CUDA_CHECK(cudaMemcpyAsync(eng.h_tree_n_acc,    eng.d_tree_n_acc,    sizeof(int32_t), cudaMemcpyDeviceToHost, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng.h_tree_acc_toks, eng.d_tree_acc_toks, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToHost, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng.h_tree_rng,      eng.d_tree_rng,      sizeof(uint64_t), cudaMemcpyDeviceToHost, eng.stream));
     CUDA_CHECK(cudaStreamSynchronize(eng.stream));
-    tree_rng_state = scratch.h_rng_states[0];
+    tree_rng_state = eng.h_tree_rng[0];
 
-    const int raw_n_acc = std::clamp((int)scratch.h_n_acc[0], 1, std::min(vt, max_acc));
+    const int raw_n_acc = std::clamp((int)eng.h_tree_n_acc[0], 1, std::min(vt, max_acc));
     int n_acc = 0;
     for (int k = 0; k < raw_n_acc; ++k) {
-        int64_t tok = scratch.h_acc_toks[k];
+        int64_t tok = eng.h_tree_acc_toks[k];
         const bool forced_end = sp.apply_think_budget(in_think, think_tokens_generated, tok);
         h_out_toks[k] = tok;
         gen_counts[tok]++;
@@ -270,11 +230,14 @@ static int forward_slot_dflash_tree_step(
         if (hit_stop || forced_end) break;
     }
     if (n_acc < 1) n_acc = 1;
+    if (n_acc != (int)eng.h_tree_n_acc[0]) {
+        eng.h_tree_n_acc[0] = n_acc;
+        CUDA_CHECK(cudaMemcpyAsync(eng.d_tree_n_acc, eng.h_tree_n_acc, sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+    }
 
-    eng.commit_verify_state_body(n_acc, eng.d_pos, 0);
+    eng.commit_verify_state_body(n_acc, eng.d_pos, 0, eng.d_tree_acc_nodes, vt);
     eng.slot_gdn_fp32_dirty[lane] = true;
     eng.slot_gdn_bf16_dirty[lane] = false;
-    CUDA_CHECK(cudaStreamSynchronize(eng.stream));
     eng.df_ctx_len = pos + n_acc;
     eng.slot_df_ctx_len[lane] = pos + n_acc;
     eng.slot_df_valid[lane] = true;
@@ -760,14 +723,26 @@ int main(int argc, char** argv) {
         }
 
         const bool allow_batch_dflash = eng.has_dflash && (mode != "nospec" && mode != "lookup");
-        bool use_dflash_tree = false;
         if (const char* env_dft = std::getenv("ZAKO_DFLASH_TREE"); env_dft && env_dft[0] != '\0') {
-            use_dflash_tree = (std::atoi(env_dft) != 0);
+            eng.use_dflash_tree = (std::atoi(env_dft) != 0);
         }
-        if (use_dflash_tree) {
-            fprintf(stderr, "[zako-core] ZAKO_DFLASH_TREE=1 enabled (iso-budget skinny tree builder + lossless GPU verifier)\n");
+        if (const char* env_br = std::getenv("ZAKO_DFLASH_TREE_BRANCH_ROOT"); env_br && env_br[0] != '\0') {
+            int v = std::atoi(env_br);
+            if (v >= 1 && v <= 8) eng.df_tree_branch_root = v;
         }
-        DFlashTreeScratch dflash_tree_scratch;
+        if (const char* env_bi = std::getenv("ZAKO_DFLASH_TREE_BRANCH_INNER"); env_bi && env_bi[0] != '\0') {
+            int v = std::atoi(env_bi);
+            if (v >= 1 && v <= 8) eng.df_tree_branch_inner = v;
+        }
+        if (const char* env_tt = std::getenv("ZAKO_DFLASH_TREE_TEMP"); env_tt && env_tt[0] != '\0') {
+            float v = (float)std::atof(env_tt);
+            if (v > 0.0f && v <= 10.0f) eng.df_tree_temp = v;
+        }
+        if (eng.use_dflash_tree) {
+            eng.ensure_dflash_tree_buffers();
+            fprintf(stderr, "[zako-core] ZAKO_DFLASH_TREE=1 enabled (branch_root=%d branch_inner=%d tree_temp=%.2f B=1+batched)\n",
+                    eng.df_tree_branch_root, eng.df_tree_branch_inner, eng.df_tree_temp);
+        }
         int kv_admit_headroom = 2048;
         if (const char* env_hr = std::getenv("ZAKO_KV_ADMIT_HEADROOM")) {
             int v = std::atoi(env_hr);
@@ -1143,11 +1118,11 @@ int main(int argc, char** argv) {
                     int64_t df_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     int max_acc = std::min(r0.max_new - r0.gen_cnt, max_ctx_limit - 2 - r0.pos);
                     const int used_vt_sb = eng.df_verify_T;
-                    const bool run_df_tree = use_dflash_tree && can_use_dflash_tree_slot(eng, r0.sp, r0.in_think, used_vt_sb);
+                    const bool run_df_tree = eng.use_dflash_tree && can_use_dflash_tree_slot(eng, r0.sp, r0.in_think, used_vt_sb);
                     auto t_df0 = std::chrono::high_resolution_clock::now();
                     int n_acc = run_df_tree
                         ? forward_slot_dflash_tree_step(
-                            eng, dflash_tree_scratch,
+                            eng,
                             r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops,
                             r0.sp, r0.tree_rng_state, r0.gen_counts, r0.recent_set,
                             r0.in_think, r0.think_tokens_generated, df_toks)
@@ -1217,24 +1192,26 @@ int main(int argc, char** argv) {
                     std::unordered_set<int64_t>* b_rs[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     bool* b_in_th[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     int* b_th_gen[Qwen4IQEngine::MAX_BATCH_SLOTS];
+                    uint64_t* b_tree_rngs[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     for (int b = 0; b < B_df; ++b) {
                         auto& rb = active[b];
-                        b_slots[b]   = rb.slot;
-                        b_pos[b]     = rb.pos;
-                        b_anchors[b] = rb.cur_tok;
-                        b_max_acc[b] = std::min(rb.max_new - rb.gen_cnt, max_ctx_limit - 2 - rb.pos);
-                        b_stops[b]   = &rb.stops;
-                        b_sps[b]     = &rb.sp;
-                        b_rngs[b]    = &rb.rng;
-                        b_gc[b]      = &rb.gen_counts;
-                        b_rs[b]      = &rb.recent_set;
-                        b_in_th[b]   = &rb.in_think;
-                        b_th_gen[b]  = &rb.think_tokens_generated;
+                        b_slots[b]     = rb.slot;
+                        b_pos[b]       = rb.pos;
+                        b_anchors[b]   = rb.cur_tok;
+                        b_max_acc[b]   = std::min(rb.max_new - rb.gen_cnt, max_ctx_limit - 2 - rb.pos);
+                        b_stops[b]     = &rb.stops;
+                        b_sps[b]       = &rb.sp;
+                        b_rngs[b]      = &rb.rng;
+                        b_gc[b]        = &rb.gen_counts;
+                        b_rs[b]        = &rb.recent_set;
+                        b_in_th[b]     = &rb.in_think;
+                        b_th_gen[b]    = &rb.think_tokens_generated;
+                        b_tree_rngs[b] = &rb.tree_rng_state;
                     }
                     if (eng.forward_batch_dflash_step(
                             B_df, b_slots, b_pos, b_anchors, b_max_acc,
                             b_stops, b_sps, b_rngs, b_gc, b_rs, b_in_th, b_th_gen,
-                            h_batch_logits, b_n_acc, b_out_toks)) {
+                            h_batch_logits, b_n_acc, b_out_toks, b_tree_rngs)) {
                         std::vector<Req> still_active;
                         still_active.reserve(B_df);
                         auto t_now = std::chrono::high_resolution_clock::now();

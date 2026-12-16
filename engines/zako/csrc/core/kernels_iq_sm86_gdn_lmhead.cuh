@@ -12,8 +12,12 @@ __global__ void __launch_bounds__(256) k_gdn_conv1d_silu_iq(
     const float* __restrict__ conv_w,       // [8192, 4] F32
     float* __restrict__ conv_state,         // [3, 8192] F32
     float* __restrict__ preconv_save,       // optional [B, 8192] F32 for exact rollback
-    int B, int commit_n
+    int B, int commit_n,
+    const int8_t* __restrict__ d_tree_parent = nullptr,
+    const uint8_t* __restrict__ d_tree_depth = nullptr,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
+    (void)d_tree_depth;
     int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= GDN_QKV_DIM) return;
     float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
@@ -21,16 +25,53 @@ __global__ void __launch_bounds__(256) k_gdn_conv1d_silu_iq(
     float h1 = conv_state[1 * GDN_QKV_DIM + c];
     float h2 = conv_state[2 * GDN_QKV_DIM + c];
 
+    if (d_tree_parent != nullptr && B <= 8) {
+        int8_t par[8];
+        float x_hist[8];
+        for (int b = 0; b < B; ++b) par[b] = d_tree_parent[b];
+        for (int b = 0; b < B; ++b) {
+            float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
+            if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
+            x_hist[b] = x;
+            int p1 = (int)par[b];
+            int p2 = (p1 >= 0) ? (int)par[p1] : -1;
+            int p3 = (p2 >= 0) ? (int)par[p2] : -1;
+            float t1, t2, t3;
+            if (p1 < 0) {
+                t1 = h2; t2 = h1; t3 = h0;
+            } else if (p2 < 0) {
+                t1 = x_hist[p1]; t2 = h2; t3 = h1;
+            } else if (p3 < 0) {
+                t1 = x_hist[p1]; t2 = x_hist[p2]; t3 = h2;
+            } else {
+                t1 = x_hist[p1]; t2 = x_hist[p2]; t3 = x_hist[p3];
+            }
+            float y = fmaf(t3, w0, fmaf(t2, w1, fmaf(t1, w2, x * w3)));
+            qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+        }
+        if (commit_n > 0) {
+            for (int m = 0; m < commit_n; ++m) {
+                int node = (d_acc_nodes != nullptr) ? d_acc_nodes[m] : m;
+                h0 = h1; h1 = h2; h2 = x_hist[node];
+            }
+            conv_state[0 * GDN_QKV_DIM + c] = h0;
+            conv_state[1 * GDN_QKV_DIM + c] = h1;
+            conv_state[2 * GDN_QKV_DIM + c] = h2;
+        }
+        return;
+    }
+
     float hist_buf[3 + 16];
     bool use_buf = (B <= 16);
     if (use_buf) { hist_buf[0] = h0; hist_buf[1] = h1; hist_buf[2] = h2; }
 
     for (int b = 0; b < B; ++b) {
-        float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
-        if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
+        int node = (d_acc_nodes != nullptr) ? d_acc_nodes[b] : b;
+        float x = __bfloat162float(qkvz[(size_t)node * 12288 + c]);
+        if (preconv_save != nullptr) preconv_save[(size_t)node * GDN_QKV_DIM + c] = x;
         if (use_buf) hist_buf[3 + b] = x;
         float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
-        qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+        qkvz[(size_t)node * 12288 + c] = __float2bfloat16(silu_f32(y));
         h0 = h1; h1 = h2; h2 = x;
     }
     if (commit_n > 0) {
@@ -49,7 +90,8 @@ __global__ void __launch_bounds__(256) k_gdn_conv1d_silu_iq(
 __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_iq(
     float* const* __restrict__ conv_states,   // [30] -> [3, 8192]
     float* const* __restrict__ preconv_saves, // [30] -> [8, 8192]
-    int acc_len
+    int acc_len,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     int c  = blockIdx.x * 256 + threadIdx.x;
     int gi = blockIdx.y;
@@ -60,14 +102,43 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_iq(
     h[0] = cs[0 * GDN_QKV_DIM + c];
     h[1] = cs[1 * GDN_QKV_DIM + c];
     h[2] = cs[2 * GDN_QKV_DIM + c];
-    for (int b = 0; b < acc_len; ++b) h[3 + b] = ps[(size_t)b * GDN_QKV_DIM + c];
+    for (int b = 0; b < acc_len; ++b) {
+        int node_b = (d_acc_nodes != nullptr) ? d_acc_nodes[b] : b;
+        h[3 + b] = ps[(size_t)node_b * GDN_QKV_DIM + c];
+    }
     cs[0 * GDN_QKV_DIM + c] = h[acc_len + 0];
     cs[1 * GDN_QKV_DIM + c] = h[acc_len + 1];
     cs[2 * GDN_QKV_DIM + c] = h[acc_len + 2];
 }
 
+#ifndef ZAKO_GDN_TREE_FORK_SMEM_DEFINED
+#define ZAKO_GDN_TREE_FORK_SMEM_DEFINED
+template <bool ENABLE>
+struct GdnTreeForkSmem {
+    __device__ __forceinline__ void save(int /*slot*/, int /*tid*/, const float /*S*/[8]) {}
+    __device__ __forceinline__ void load(int /*slot*/, int /*tid*/, float /*S*/[8]) const {}
+};
+template <>
+struct GdnTreeForkSmem<true> {
+    alignas(16) float buf[7][1024]; // 28 KiB exact FP32 per-thread fork checkpoints (nodes 0..6)
+    __device__ __forceinline__ void save(int slot, int tid, const float S[8]) {
+        float4* dst = reinterpret_cast<float4*>(&buf[slot][tid * 8]);
+        dst[0] = make_float4(S[0], S[1], S[2], S[3]);
+        dst[1] = make_float4(S[4], S[5], S[6], S[7]);
+    }
+    __device__ __forceinline__ void load(int slot, int tid, float S[8]) const {
+        const float4* src = reinterpret_cast<const float4*>(&buf[slot][tid * 8]);
+        const float4 f0 = src[0];
+        const float4 f1 = src[1];
+        S[0] = f0.x; S[1] = f0.y; S[2] = f0.z; S[3] = f0.w;
+        S[4] = f1.x; S[5] = f1.y; S[6] = f1.z; S[7] = f1.w;
+    }
+};
+#endif
+
 // High-Occupancy Transposed GDN Recurrent v2 (Grid (32, 16), Block (128), S[8] regs/thread, 0 spills!)
 // Supports exact state_backup + commit_n for 0-diff DFlash2 rollback!
+template <bool TREE_MODE = false>
 __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     const __nv_bfloat16* __restrict__ qkvz,  // [B, 12288] (0..8191 post-conv QKV)
     const float* __restrict__ ba_raw,        // [B, 64] F32 (0..31=beta, 32..63=alpha)
@@ -77,7 +148,9 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     float* __restrict__ state_out,           // [32, V=128, K=128] F32 (may alias state_in)
     float* __restrict__ state_backup,        // optional snapshot of state_in (nullable)
     __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] (nullable during rollback replay!)
-    int B
+    int B,
+    const int8_t* __restrict__ d_tree_parent = nullptr,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     const int vh      = blockIdx.x;
     const int vtile   = blockIdx.y;
@@ -107,10 +180,33 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     constexpr float Q_SCALE = 0.08838834764831845f;
 
     __shared__ float s_q[128], s_k[128], s_v[8], smem_q[4], smem_k[4];
+    __shared__ GdnTreeForkSmem<TREE_MODE> s_S_fork;
+
+    uint8_t save_mask = 0;
+    const bool use_tree = TREE_MODE && (d_tree_parent != nullptr) && (B <= 8);
+    if constexpr (TREE_MODE) {
+        if (use_tree) {
+            for (int j = 2; j < B; ++j) {
+                const int p = (int)d_tree_parent[j];
+                if (p >= 0 && p < 7 && p != j - 1) {
+                    save_mask |= (uint8_t)(1u << p);
+                }
+            }
+        }
+    }
 
     for (int b = 0; b < B; ++b) {
         if (b > 0) __syncthreads();
-        const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
+        if constexpr (TREE_MODE) {
+            if (use_tree && b > 0) {
+                const int p = (int)d_tree_parent[b];
+                if (p >= 0 && p != b - 1) {
+                    s_S_fork.load(p, tid, S);
+                }
+            }
+        }
+        const int node = (d_acc_nodes != nullptr) ? d_acc_nodes[b] : b;
+        const __nv_bfloat16* row = qkvz + (size_t)node * 12288;
         float qv = __bfloat162float(row[kh * 128 + tid]);
         float kv = __bfloat162float(row[2048 + kh * 128 + tid]);
         s_q[tid] = qv;
@@ -135,8 +231,8 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
         qt[0]=qf0.x*q_inv; qt[1]=qf0.y*q_inv; qt[2]=qf0.z*q_inv; qt[3]=qf0.w*q_inv;
         qt[4]=qf1.x*q_inv; qt[5]=qf1.y*q_inv; qt[6]=qf1.z*q_inv; qt[7]=qf1.w*q_inv;
 
-        float beta_t = sigmoid_f32(ba_raw[(size_t)b * 64 + vh]);
-        float a_in   = ba_raw[(size_t)b * 64 + 32 + vh] + dtb;
+        float beta_t = sigmoid_f32(ba_raw[(size_t)node * 64 + vh]);
+        float a_in   = ba_raw[(size_t)node * 64 + 32 + vh] + dtb;
         float sp     = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
         float decay_t = __expf(nA * sp);
 
@@ -164,7 +260,12 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
         out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
 
         if (k_lane == 0 && out_bf16 != nullptr) {
-            out_bf16[(size_t)b * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+            out_bf16[(size_t)node * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+        }
+        if constexpr (TREE_MODE) {
+            if (use_tree && b < 7 && ((save_mask >> b) & 1u)) {
+                s_S_fork.save(b, tid, S);
+            }
         }
     }
 
@@ -192,7 +293,8 @@ struct GdnCommitLayerDesc {
 __global__ void __launch_bounds__(128) k_gdn_commit_all30_fused_iq(
     const GdnCommitLayerDesc* __restrict__ descs,
     int B,
-    int slot_lane
+    int slot_lane,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     const int vh      = blockIdx.x;
     const int vtile   = blockIdx.y;
@@ -248,7 +350,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all30_fused_iq(
 
     for (int b = 0; b < B; ++b) {
         if (b > 0) __syncthreads();
-        const __nv_bfloat16* pre_row = d.preconv_save + (size_t)b * GDN_QKV_DIM;
+        const int node_b = (d_acc_nodes != nullptr) ? d_acc_nodes[b] : b;
+        const __nv_bfloat16* pre_row = d.preconv_save + (size_t)node_b * GDN_QKV_DIM;
 
         float xk = __bfloat162float(pre_row[c_k]);
         float yk = fmaf(hk0, wk0, fmaf(hk1, wk1, fmaf(hk2, wk2, xk * wk3)));
@@ -275,8 +378,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all30_fused_iq(
             kf1.x * k_inv, kf1.y * k_inv, kf1.z * k_inv, kf1.w * k_inv
         };
 
-        float beta_t  = sigmoid_f32(d.ba_save[(size_t)b * 64 + vh]);
-        float a_in    = d.ba_save[(size_t)b * 64 + 32 + vh] + dtb;
+        float beta_t  = sigmoid_f32(d.ba_save[(size_t)node_b * 64 + vh]);
+        float a_in    = d.ba_save[(size_t)node_b * 64 + 32 + vh] + dtb;
         float sp      = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
         float decay_t = __expf(nA * sp);
 
@@ -465,7 +568,10 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     const __nv_bfloat16* __restrict__ gv_normed,    // [B, 8192]
     const __nv_bfloat16* __restrict__ conv_w,       // [8192, 4] BF16
     __nv_bfloat16* __restrict__ conv_state,         // [9, 8192] BF16
-    int B, int commit_n
+    int B, int commit_n,
+    const int8_t* __restrict__ d_tree_parent = nullptr,
+    const uint8_t* __restrict__ d_tree_depth = nullptr,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= HC_DIM) return;
@@ -479,6 +585,55 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     #pragma unroll
     for (int i = 0; i < 9; ++i) ring[i] = __bfloat162float(conv_state[(size_t)i * HC_DIM + c]);
 
+    if (d_tree_parent != nullptr && B <= 8) {
+        int8_t par[8];
+        float x_hist[8];
+        for (int b = 0; b < B; ++b) par[b] = d_tree_parent[b];
+        for (int b = 0; b < B; ++b) {
+            float x = __bfloat162float(gv_normed[(size_t)b * HC_DIM + c]);
+            x_hist[b] = x;
+            if (hyper_io != nullptr) {
+                int a3 = b;
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) a3 = (a3 >= 0) ? (int)par[a3] : -1;
+                int a6 = a3;
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) a6 = (a6 >= 0) ? (int)par[a6] : -1;
+                int a9 = a6;
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) a9 = (a9 >= 0) ? (int)par[a9] : -1;
+                int d;
+                if (d_tree_depth != nullptr) {
+                    d = (int)d_tree_depth[b];
+                } else {
+                    d = 0;
+                    int q = (int)par[b];
+                    while (q >= 0 && d < 8) { ++d; q = (int)par[q]; }
+                }
+                float t9 = (a9 >= 0) ? x_hist[a9] : ring[d];
+                float t6 = (a6 >= 0) ? x_hist[a6] : ring[3 + d];
+                float t3 = (a3 >= 0) ? x_hist[a3] : ring[6 + d];
+                float acc = fmaf(w0, t9, fmaf(w1, t6, fmaf(w2, t3, w3 * x)));
+                float gv = __bfloat162float(gated_val[(size_t)b * HC_DIM + c]);
+                float h  = __bfloat162float(hyper_io[(size_t)b * HC_DIM + c]);
+                hyper_io[(size_t)b * HC_DIM + c] = __float2bfloat16(h + gv + silu_f32(acc));
+            }
+        }
+        if (commit_n > 0) {
+            int head = 0;
+            for (int m = 0; m < commit_n; ++m) {
+                int node = (d_acc_nodes != nullptr) ? d_acc_nodes[m] : m;
+                ring[head] = x_hist[node];
+                head = (head + 1 == 9) ? 0 : (head + 1);
+            }
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                conv_state[(size_t)i * HC_DIM + c] = __float2bfloat16(ring[(head + i) % 9]);
+            }
+        }
+        return;
+    }
+
     // Save state at commit_n if commit_n > 0 && commit_n < B
     float saved[9];
     if (commit_n == 0) {
@@ -488,15 +643,16 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
 
     int head = 0; // ring[head] = oldest (t-9)
     for (int b = 0; b < B; ++b) {
-        float x = __bfloat162float(gv_normed[(size_t)b * HC_DIM + c]);
+        int node = (d_acc_nodes != nullptr) ? d_acc_nodes[b] : b;
+        float x = __bfloat162float(gv_normed[(size_t)node * HC_DIM + c]);
         if (hyper_io != nullptr) {
             float t9 = ring[head];
             float t6 = ring[(head + 3) % 9];
             float t3 = ring[(head + 6) % 9];
             float acc = fmaf(w0, t9, fmaf(w1, t6, fmaf(w2, t3, w3 * x)));
-            float gv = __bfloat162float(gated_val[(size_t)b * HC_DIM + c]);
-            float h  = __bfloat162float(hyper_io[(size_t)b * HC_DIM + c]);
-            hyper_io[(size_t)b * HC_DIM + c] = __float2bfloat16(h + gv + silu_f32(acc));
+            float gv = __bfloat162float(gated_val[(size_t)node * HC_DIM + c]);
+            float h  = __bfloat162float(hyper_io[(size_t)node * HC_DIM + c]);
+            hyper_io[(size_t)node * HC_DIM + c] = __float2bfloat16(h + gv + silu_f32(acc));
         }
         ring[head] = x;
         head = (head + 1 == 9) ? 0 : (head + 1);

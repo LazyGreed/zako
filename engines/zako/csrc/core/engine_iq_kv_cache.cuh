@@ -5,7 +5,7 @@
 inline bool dflash2_draft_body_batch(
     Qwen4IQEngine& eng, int B_slots, int vt,
     const int* h_lanes, const int* h_ctx_lens, const int64_t* h_anchors,
-    int64_t* d_out_blocks);
+    int64_t* d_out_blocks, bool tree_mode = false);
 inline bool dflash2_commit_ctx_batch(
     Qwen4IQEngine& eng, int total_acc,
     const int* h_src_rows, const int* h_lanes, const int* h_pos);
@@ -778,15 +778,17 @@ inline bool Qwen4IQEngine::can_use_batch_verify_commit_cudagraph(int B_slots, in
     return true;
 }
 
-inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_fwd_graph(int B_slots, int vt, bool lm_topk32) {
-    const uint32_t key = batch_verify_cg_key(B_slots, vt, lm_topk32);
+inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_fwd_graph(int B_slots, int vt, bool lm_topk32, bool tree_mode) {
+    const uint32_t key = batch_verify_cg_key(B_slots, vt, lm_topk32, tree_mode);
     auto it = graph_batch_verify_fwd.find(key);
     if (it != graph_batch_verify_fwd.end() && it->second != nullptr) {
         return it->second;
     }
     const int T_tot = B_slots * vt;
     const int prev_vt = batch_verify_vt;
+    const bool prev_tree = tree_verify_active;
     batch_verify_vt = vt;
+    tree_verify_active = tree_mode;
     CUDA_CHECK(cudaStreamSynchronize(stream));
     cudaGraph_t gr = nullptr;
     cudaGraphExec_t ex = nullptr;
@@ -798,20 +800,22 @@ inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_fwd_graph(int B_slots,
     CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
     in_graph_capture = false;
     batch_verify_vt = prev_vt;
+    tree_verify_active = prev_tree;
     CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
     CUDA_CHECK(cudaGraphDestroy(gr));
     graph_batch_verify_fwd[key] = ex;
-    fprintf(stderr, "[CUDAGRAPH] Captured batch verify fwd graph B_slots=%d vt=%d T=%d topk32=%d paged_kv=%d\n",
-            B_slots, vt, T_tot, lm_topk32 ? 1 : 0, d_kv_page_table != nullptr ? 1 : 0);
+    fprintf(stderr, "[CUDAGRAPH] Captured batch verify fwd graph B_slots=%d vt=%d T=%d topk32=%d tree=%d paged_kv=%d\n",
+            B_slots, vt, T_tot, lm_topk32 ? 1 : 0, tree_mode ? 1 : 0, d_kv_page_table != nullptr ? 1 : 0);
     return ex;
 }
 
-inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_commit_graph(int B_slots, int vt) {
-    const uint32_t key = batch_commit_cg_key(B_slots, vt);
+inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_commit_graph(int B_slots, int vt, bool tree_mode) {
+    const uint32_t key = batch_commit_cg_key(B_slots, vt, tree_mode);
     auto it = graph_batch_verify_commit.find(key);
     if (it != graph_batch_verify_commit.end() && it->second != nullptr) {
         return it->second;
     }
+    const int32_t* acc_nodes_arg = tree_mode ? d_tree_acc_nodes : nullptr;
     CUDA_CHECK(cudaStreamSynchronize(stream));
     cudaGraph_t gr = nullptr;
     cudaGraphExec_t ex = nullptr;
@@ -820,20 +824,33 @@ inline cudaGraphExec_t Qwen4IQEngine::ensure_batch_verify_commit_graph(int B_slo
     q4iq::GdnBatchCommitDesc gdn_desc{
         d_gdn_commit_desc, d_gdn_conv_ptrs, d_gdn_preconv_ptrs,
         d_batch_slot_ids, d_batch_n_acc, B_slots, vt, 30,
-        use_gdn_state_bf16 ? d_gdn_state_bf16_ptrs : nullptr
+        use_gdn_state_bf16 ? d_gdn_state_bf16_ptrs : nullptr,
+        acc_nodes_arg
     };
     q4iq::launch_gdn_batch_commit_fused(gdn_desc, stream);
     k_ple_dilated_conv_add_batch_commit<<<dim3(32, B_slots), 256, 0, stream>>>(
-        d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt);
+        d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt, acc_nodes_arg);
     k_ple_prev_commit_batch_verify<<<1, 32, 0, stream>>>(
-        d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt);
+        d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt, acc_nodes_arg);
+    if (tree_mode && dflash_tree_bufs_ready) {
+        const bool paged_on = (d_kv_page_table != nullptr);
+        k_qsa_kv_tree_compact_batch_iq<<<dim3(B_slots, NUM_QSA_LAYERS), 128, 0, stream>>>(
+            d_qsa_k_caches, d_qsa_v_caches, d_qsa_k_scales, d_qsa_v_scales,
+            d_tree_slot_base_pos, d_tree_acc_nodes, d_batch_n_acc, vt, kv_mode,
+            paged_on ? d_kv_page_table : nullptr, paged_on ? kv_num_pages : 0, d_batch_slot_ids,
+            paged_on ? nullptr : d_tree_slot_kv_base,
+            paged_on ? d_qsa_k_page_ptrs_all : nullptr,
+            paged_on ? d_qsa_v_page_ptrs_all : nullptr,
+            paged_on ? d_qsa_ks_page_ptrs_all : nullptr,
+            paged_on ? d_qsa_vs_page_ptrs_all : nullptr);
+    }
     CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
     in_graph_capture = false;
     CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
     CUDA_CHECK(cudaGraphDestroy(gr));
     graph_batch_verify_commit[key] = ex;
-    fprintf(stderr, "[CUDAGRAPH] Captured batch verify commit graph B_slots=%d vt=%d gdn_bf16=%d\n",
-            B_slots, vt, (use_gdn_state_bf16 && d_gdn_state_bf16_ptrs) ? 1 : 0);
+    fprintf(stderr, "[CUDAGRAPH] Captured batch verify commit graph B_slots=%d vt=%d tree=%d gdn_bf16=%d\n",
+            B_slots, vt, tree_mode ? 1 : 0, (use_gdn_state_bf16 && d_gdn_state_bf16_ptrs) ? 1 : 0);
     return ex;
 }
 
@@ -1216,7 +1233,8 @@ inline void Qwen4IQEngine::commit_batch_decode_dflash_taps(int B, const int* h_s
 
 // Batched commit for B_slots concurrent DFlash2 verify slots (exact GDN/PLE/DFlash2 state commit, zero rollback!)
 inline void Qwen4IQEngine::commit_verify_state_batch(
-    int B_slots, int vt, const int* h_slots, const int* h_pos, const int* h_n_acc
+    int B_slots, int vt, const int* h_slots, const int* h_pos, const int* h_n_acc,
+    bool tree_mode, const int32_t* h_acc_nodes
 ) {
     const bool use_commit_cg = can_use_batch_verify_commit_cudagraph(B_slots, vt);
     const int* h_slots_src = h_slots;
@@ -1227,22 +1245,36 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
         h_slots_src = h_io->batch_slot_ids;
         h_n_acc_src = h_io->batch_n_acc;
     }
-    cudaGraphExec_t g_commit = use_commit_cg ? ensure_batch_verify_commit_graph(B_slots, vt) : nullptr;
+    cudaGraphExec_t g_commit = use_commit_cg ? ensure_batch_verify_commit_graph(B_slots, vt, tree_mode) : nullptr;
     CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids, h_slots_src, (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_batch_n_acc,    h_n_acc_src, (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
     if (g_commit != nullptr) {
         CUDA_CHECK(cudaGraphLaunch(g_commit, stream));
     } else {
+        const int32_t* acc_nodes_arg = tree_mode ? d_tree_acc_nodes : nullptr;
         q4iq::GdnBatchCommitDesc gdn_desc{
             d_gdn_commit_desc, d_gdn_conv_ptrs, d_gdn_preconv_ptrs,
             d_batch_slot_ids, d_batch_n_acc, B_slots, vt, 30,
-            use_gdn_state_bf16 ? d_gdn_state_bf16_ptrs : nullptr
+            use_gdn_state_bf16 ? d_gdn_state_bf16_ptrs : nullptr,
+            acc_nodes_arg
         };
         q4iq::launch_gdn_batch_commit_fused(gdn_desc, stream);
         k_ple_dilated_conv_add_batch_commit<<<dim3(32, B_slots), 256, 0, stream>>>(
-            d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt);
+            d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt, acc_nodes_arg);
         k_ple_prev_commit_batch_verify<<<1, 32, 0, stream>>>(
-            d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt);
+            d_ple_prev_all, d_batch_slot_ids, d_tok_ids, d_batch_n_acc, B_slots, vt, acc_nodes_arg);
+        if (tree_mode && dflash_tree_bufs_ready) {
+            const bool paged_on = (d_kv_page_table != nullptr);
+            k_qsa_kv_tree_compact_batch_iq<<<dim3(B_slots, NUM_QSA_LAYERS), 128, 0, stream>>>(
+                d_qsa_k_caches, d_qsa_v_caches, d_qsa_k_scales, d_qsa_v_scales,
+                d_tree_slot_base_pos, d_tree_acc_nodes, d_batch_n_acc, vt, kv_mode,
+                paged_on ? d_kv_page_table : nullptr, paged_on ? kv_num_pages : 0, d_batch_slot_ids,
+                paged_on ? nullptr : d_tree_slot_kv_base,
+                paged_on ? d_qsa_k_page_ptrs_all : nullptr,
+                paged_on ? d_qsa_v_page_ptrs_all : nullptr,
+                paged_on ? d_qsa_ks_page_ptrs_all : nullptr,
+                paged_on ? d_qsa_vs_page_ptrs_all : nullptr);
+        }
     }
     if (use_gdn_state_bf16 && d_gdn_state_bf16_ptrs) {
         for (int b = 0; b < B_slots; ++b) {
@@ -1265,7 +1297,8 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
             int lane = (sl >= 0 && sl < max_slots) ? sl : slot_scheduler.compute_lane(sl);
             if (lane < 0 || lane >= max_slots) lane = 0;
             for (int k = 0; k < h_n_acc[b] && total_acc < 256; ++k) {
-                h_src_rows[total_acc] = b * vt + k;
+                const int node_k = (tree_mode && h_acc_nodes != nullptr) ? h_acc_nodes[(size_t)b * vt + k] : k;
+                h_src_rows[total_acc] = b * vt + node_k;
                 h_lanes[total_acc]    = lane;
                 h_dst_pos[total_acc]  = h_pos[b] + k;
                 total_acc++;
@@ -1297,7 +1330,8 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
         if (!batched_ok) {
             for (int b = 0; b < B_slots; ++b) {
                 bind_slot(h_slots[b]);
-                dflash2_commit_ctx(h_n_acc[b], nullptr, h_pos[b], b * vt);
+                dflash2_commit_ctx(h_n_acc[b], nullptr, h_pos[b], b * vt,
+                                   tree_mode ? (d_tree_acc_nodes + (size_t)b * vt) : nullptr);
             }
         }
     }
@@ -1322,7 +1356,8 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
     int* const* h_think_gen,
     std::vector<float>& h_logits_scratch,
     int* h_out_n_acc,
-    int64_t* h_out_toks
+    int64_t* h_out_toks,
+    uint64_t* const* h_tree_rngs
 ) {
     if (!has_dflash || B_slots < 2 || B_slots > MAX_BATCH_SLOTS) return false;
     const int vt = df_verify_T;
@@ -1341,8 +1376,6 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
         }
     }
 
-    // 2. True batched [B_slots, 8] DFlash2 drafting (1 shared read of DFlash2 layers + d_df_lm_q4,
-    //    deterministic greedy argmax tokens even for T > 0, zero sync between draft and verify!)
     int h_lanes[MAX_BATCH_SLOTS], h_ctx_lens[MAX_BATCH_SLOTS];
     for (int b = 0; b < B_slots; ++b) {
         int sl = h_slots[b];
@@ -1352,6 +1385,146 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
         h_ctx_lens[b] = slot_df_ctx_len[lane];
         ensure_slot_gdn_bf16(lane);
     }
+
+    // Check sampling / penalty eligibility upfront so tree path can run with zero redundant drafting
+    bool any_sample = false;
+    bool all_gpu_top32 = w_lm_head.is_s8tc && (T_tot <= 256);
+    bool any_penalty = false;
+    for (int b = 0; b < B_slots; ++b) {
+        const SamplingParams& sp = *h_sps[b];
+        if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f ||
+            (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f)) {
+            any_penalty = true;
+        }
+        if (sp.needs_sampling(*h_in_think[b])) {
+            any_sample = true;
+            if (!can_use_gpu_top32(true, w_lm_head.is_s8tc, sp)) {
+                all_gpu_top32 = false;
+            }
+        }
+    }
+
+    // Opt-in true branching iso-budget skinny-tree multi-slot path (ZAKO_DFLASH_TREE=1)
+    if (use_dflash_tree && vt >= 2 && vt <= q4iq::DF_TREE_MAX_N &&
+        w_lm_head.is_s8tc && h_tree_rngs != nullptr && !any_penalty &&
+        (!any_sample || all_gpu_top32)) {
+        ensure_dflash_tree_buffers();
+        for (int b = 0; b < B_slots; ++b) {
+            h_tree_slot_base_pos[b] = h_pos[b];
+            h_tree_slot_kv_base[b]  = h_slots[b] * slot_max_seq;
+            h_tree_rng[b]           = *h_tree_rngs[b];
+            const SamplingParams& sp = *h_sps[b];
+            h_tree_vparams[b].temp  = sp.effective_temperature(*h_in_think[b]);
+            h_tree_vparams[b].top_k = sp.top_k;
+            h_tree_vparams[b].top_p = sp.top_p;
+            h_tree_vparams[b].min_p = sp.min_p;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_slot_base_pos, h_tree_slot_base_pos, (size_t)B_slots * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_slot_kv_base,  h_tree_slot_kv_base,  (size_t)B_slots * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_rng,           h_tree_rng,           (size_t)B_slots * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_vparams,       h_tree_vparams,       (size_t)B_slots * sizeof(q4iq::DFlashTreeVerifyParams), cudaMemcpyHostToDevice, stream));
+
+        if (dflash2_draft_body_batch(*this, B_slots, vt, h_lanes, h_ctx_lens, h_anchors, d_tok_ids, /*tree_mode=*/true)) {
+            int h_flat_slots_stk[256], h_flat_pos_stk[256], h_flat_kv_base_stk[256];
+            int* h_flat_slots   = (h_io != nullptr) ? h_io->batch_flat_slots   : h_flat_slots_stk;
+            int* h_flat_pos     = (h_io != nullptr) ? h_io->batch_flat_pos     : h_flat_pos_stk;
+            int* h_flat_kv_base = (h_io != nullptr) ? h_io->batch_flat_kv_base : h_flat_kv_base_stk;
+            const int* h_slots_src = h_slots;
+            if (h_io != nullptr && B_slots <= MAX_BATCH_SLOTS) {
+                std::memcpy(h_io->batch_slot_ids, h_slots, (size_t)B_slots * sizeof(int));
+                h_slots_src = h_io->batch_slot_ids;
+            }
+            for (int b = 0; b < B_slots; ++b) {
+                int kvb = h_slots[b] * slot_max_seq;
+                for (int k = 0; k < vt; ++k) {
+                    int idx = b * vt + k;
+                    h_flat_slots[idx]   = h_slots[b];
+                    h_flat_pos[idx]     = h_pos[b] + k;
+                    h_flat_kv_base[idx] = kvb;
+                }
+            }
+
+            const bool use_verify_cg = can_use_batch_verify_cudagraph(B_slots, vt, any_sample, all_gpu_top32);
+            cudaGraphExec_t g_verify_fwd = use_verify_cg
+                ? ensure_batch_verify_fwd_graph(B_slots, vt, /*lm_topk32=*/any_sample, /*tree_mode=*/true)
+                : nullptr;
+            CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,    h_flat_slots,   (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,      h_flat_pos,     (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base,  h_flat_kv_base, (size_t)T_tot * sizeof(int),   cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids, h_slots_src,    (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
+
+            batch_verify_vt = vt;
+            if (g_verify_fwd != nullptr) {
+                CUDA_CHECK(cudaGraphLaunch(g_verify_fwd, stream));
+            } else {
+                const bool prev_tree = tree_verify_active;
+                tree_verify_active = true;
+                forward_target_body(T_tot, /*is_verify=*/true, /*use_sparse=*/false, nullptr, 0,
+                                    /*run_lm_head=*/true, /*is_multi_slot=*/true,
+                                    nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/any_sample);
+                tree_verify_active = prev_tree;
+            }
+            batch_verify_vt = 1;
+
+            if (!any_sample) {
+                k_i64_to_i32_iq<<<(T_tot + 255) / 256, 256, 0, stream>>>(d_out_ids, d_tree_argmax_i32, T_tot);
+            }
+            q4iq::DFlashTreeVerifyParams default_vp{};
+            q4iq::k_df_tree_verify_lossless_batch_iq<<<B_slots, 32, 0, stream>>>(
+                d_tree_plans,
+                any_sample ? d_lm_top32_v : nullptr,
+                any_sample ? d_lm_top32_i : nullptr,
+                d_tree_vparams,
+                default_vp,
+                d_tree_rng,
+                d_tree_acc_nodes,
+                d_tree_acc_toks,
+                d_tree_n_acc,
+                B_slots,
+                /*tree_stride=*/vt,
+                /*topk_k=*/32,
+                /*out_stride=*/vt,
+                !any_sample ? d_tree_argmax_i32 : nullptr,
+                nullptr
+            );
+            CUDA_CHECK(cudaMemcpyAsync(h_tree_n_acc,     d_tree_n_acc,     (size_t)B_slots * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_tree_acc_toks,  d_tree_acc_toks,  (size_t)T_tot * sizeof(int64_t),   cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_tree_acc_nodes, d_tree_acc_nodes, (size_t)T_tot * sizeof(int32_t),   cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_tree_rng,       d_tree_rng,       (size_t)B_slots * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            for (int b = 0; b < B_slots; ++b) {
+                *h_tree_rngs[b] = h_tree_rng[b];
+                const int raw_n_acc = std::clamp((int)h_tree_n_acc[b], 1, std::min(vt, h_max_acc[b]));
+                const SamplingParams& sp = *h_sps[b];
+                auto& gc = *h_gen_counts[b];
+                auto& rs = *h_recent_sets[b];
+                bool& in_th = *h_in_think[b];
+                int& th_gen = *h_think_gen[b];
+                const auto& stops = *h_stops[b];
+                int64_t* out_b = h_out_toks + (size_t)b * 8;
+                int n_acc = 0;
+                for (int k = 0; k < raw_n_acc; ++k) {
+                    int64_t tok = h_tree_acc_toks[(size_t)b * vt + k];
+                    const bool forced_end = sp.apply_think_budget(in_th, th_gen, tok);
+                    out_b[k] = tok;
+                    gc[tok]++;
+                    rs.insert(tok);
+                    n_acc = k + 1;
+                    bool hit_stop = false;
+                    for (auto st : stops) if (tok == st) { hit_stop = true; break; }
+                    if (hit_stop || forced_end) break;
+                }
+                if (n_acc < 1) n_acc = 1;
+                h_out_n_acc[b] = n_acc;
+            }
+            commit_verify_state_batch(B_slots, vt, h_slots, h_pos, h_out_n_acc, /*tree_mode=*/true, h_tree_acc_nodes);
+            return true;
+        }
+    }
+
+    // 2. True batched [B_slots, 8] DFlash2 drafting (1 shared read of DFlash2 layers + d_df_lm_q4,
+    //    deterministic greedy argmax tokens even for T > 0, zero sync between draft and verify!)
     if (dflash2_draft_body_batch(*this, B_slots, vt, h_lanes, h_ctx_lens, h_anchors, d_tok_ids)) {
         CUDA_CHECK(cudaMemcpyAsync(h_io->draft_blk, d_tok_ids, (size_t)T_tot * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
     } else {
@@ -1392,17 +1565,7 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
         }
     }
 
-    // 4. Determine sampling mode across the batch (greedy vs GPU top-32 fast-path vs full-vocab fallback)
-    bool any_sample = false;
-    bool all_gpu_top32 = w_lm_head.is_s8tc && (T_tot <= 256);
-    for (int b = 0; b < B_slots; ++b) {
-        if (h_sps[b]->needs_sampling(*h_in_think[b])) {
-            any_sample = true;
-            if (!can_use_gpu_top32(true, w_lm_head.is_s8tc, *h_sps[b])) {
-                all_gpu_top32 = false;
-            }
-        }
-    }
+    // 4. Sampling mode already computed above (any_sample, all_gpu_top32)
 
     // 5. ONE Batched Target Verify Forward Pass over all T_tot = B_slots * vt tokens!
     //    Capture/replay via per-(B_slots, vt, lm_topk32) CUDA Graph when safe (ZAKO_VERIFY_CUDAGRAPH).

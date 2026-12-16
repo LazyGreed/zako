@@ -57,6 +57,7 @@ struct GdnBatchCommitDesc {
     int                       vt;              // verify stride per slot (df_verify_T)
     int                       num_layers;      // 30
     __nv_bfloat16* const*     state_bf16_ptrs; // optional [num_layers] -> [max_slots, 32, 128, 128] BF16 (ZAKO_GDN_STATE_BF16)
+    const int32_t*            d_acc_nodes = nullptr; // optional [B_slots * vt] accepted tree node indices
 };
 
 // Cached runtime check for opt-in ZAKO_GDN_STATE_BF16 dual-precision state storage.
@@ -85,7 +86,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all_layers_batch_iq(
     const GdnCommitLayerDesc* __restrict__ descs,
     const int* __restrict__ slot_ids,
     const int* __restrict__ n_acc_arr,
-    int vt
+    int vt,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     const int b     = blockIdx.z;
     const int steps = n_acc_arr[b];
@@ -142,7 +144,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all_layers_batch_iq(
     const size_t base_idx = (size_t)b * (size_t)vt;
     for (int k = 0; k < steps; ++k) {
         if (k > 0) __syncthreads();
-        const size_t idx = base_idx + (size_t)k;
+        const int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)k] : k;
+        const size_t idx = base_idx + (size_t)node_k;
         const __nv_bfloat16* pre_row = d.preconv_save + idx * GDN_QKV_DIM;
 
         float xk = __bfloat162float(__ldg(pre_row + c_k));
@@ -211,7 +214,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all_layers_batch_bf16_iq(
     __nv_bfloat16* const* __restrict__ state_bf16_ptrs,
     const int* __restrict__ slot_ids,
     const int* __restrict__ n_acc_arr,
-    int vt
+    int vt,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     const int b     = blockIdx.z;
     const int steps = n_acc_arr[b];
@@ -270,7 +274,8 @@ __global__ void __launch_bounds__(128) k_gdn_commit_all_layers_batch_bf16_iq(
     const size_t base_idx = (size_t)b * (size_t)vt;
     for (int k = 0; k < steps; ++k) {
         if (k > 0) __syncthreads();
-        const size_t idx = base_idx + (size_t)k;
+        const int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)k] : k;
+        const size_t idx = base_idx + (size_t)node_k;
         const __nv_bfloat16* pre_row = d.preconv_save + idx * GDN_QKV_DIM;
 
         float xk = __bfloat162float(__ldg(pre_row + c_k));
@@ -351,7 +356,8 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all_layers_batch_iq(
     __nv_bfloat16* const* __restrict__ preconv_saves, // [num_layers] -> [max_verify_T, 8192] BF16
     const int* __restrict__ slot_ids,                 // [B_slots]
     const int* __restrict__ n_acc_arr,                // [B_slots]
-    int vt
+    int vt,
+    const int32_t* __restrict__ d_acc_nodes = nullptr // optional [B_slots * vt]
 ) {
     const int b  = blockIdx.z;
     const int na = n_acc_arr[b];
@@ -363,30 +369,37 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all_layers_batch_iq(
 
     const int sl = slot_ids[b];
     float* cs = conv_states[gi] + (size_t)sl * GDN_BATCH_CONV_SLOT_STRIDE;
-    const __nv_bfloat16* ps = preconv_saves[gi] + (size_t)(b * vt) * GDN_QKV_DIM;
+    const size_t base_idx = (size_t)b * (size_t)vt;
+    const __nv_bfloat16* ps = preconv_saves[gi] + base_idx * GDN_QKV_DIM;
 
     float4* cs0 = reinterpret_cast<float4*>(cs + 0 * GDN_QKV_DIM + c4);
     float4* cs1 = reinterpret_cast<float4*>(cs + 1 * GDN_QKV_DIM + c4);
     float4* cs2 = reinterpret_cast<float4*>(cs + 2 * GDN_QKV_DIM + c4);
 
     if (na >= 3) {
-        const float4 n0 = load_bf16x4_as_float4(ps + (size_t)(na - 3) * GDN_QKV_DIM + c4);
-        const float4 n1 = load_bf16x4_as_float4(ps + (size_t)(na - 2) * GDN_QKV_DIM + c4);
-        const float4 n2 = load_bf16x4_as_float4(ps + (size_t)(na - 1) * GDN_QKV_DIM + c4);
+        const int i0 = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)(na - 3)] : (na - 3);
+        const int i1 = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)(na - 2)] : (na - 2);
+        const int i2 = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)(na - 1)] : (na - 1);
+        const float4 n0 = load_bf16x4_as_float4(ps + (size_t)i0 * GDN_QKV_DIM + c4);
+        const float4 n1 = load_bf16x4_as_float4(ps + (size_t)i1 * GDN_QKV_DIM + c4);
+        const float4 n2 = load_bf16x4_as_float4(ps + (size_t)i2 * GDN_QKV_DIM + c4);
         *cs0 = n0;
         *cs1 = n1;
         *cs2 = n2;
     } else if (na == 2) {
+        const int i0 = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + 0] : 0;
+        const int i1 = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + 1] : 1;
         const float4 o2 = *cs2;
-        const float4 x0 = load_bf16x4_as_float4(ps + 0 * GDN_QKV_DIM + c4);
-        const float4 x1 = load_bf16x4_as_float4(ps + 1 * GDN_QKV_DIM + c4);
+        const float4 x0 = load_bf16x4_as_float4(ps + (size_t)i0 * GDN_QKV_DIM + c4);
+        const float4 x1 = load_bf16x4_as_float4(ps + (size_t)i1 * GDN_QKV_DIM + c4);
         *cs0 = o2;
         *cs1 = x0;
         *cs2 = x1;
     } else { // na == 1
+        const int i0 = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + 0] : 0;
         const float4 o1 = *cs1;
         const float4 o2 = *cs2;
-        const float4 x0 = load_bf16x4_as_float4(ps + 0 * GDN_QKV_DIM + c4);
+        const float4 x0 = load_bf16x4_as_float4(ps + (size_t)i0 * GDN_QKV_DIM + c4);
         *cs0 = o1;
         *cs1 = o2;
         *cs2 = x0;
@@ -428,23 +441,25 @@ __global__ void __launch_bounds__(256) k_gdn_state_f32_to_bf16_all_layers_iq(
 // ============================================================================
 inline void launch_gdn_batch_commit_fused(
     const GdnBatchCommitDesc& desc,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_acc_nodes = nullptr
 ) {
     if (desc.B_slots <= 0 || desc.num_layers <= 0) return;
+    const int32_t* acc_nodes = (d_acc_nodes != nullptr) ? d_acc_nodes : desc.d_acc_nodes;
     const dim3 rec_grid(512, desc.num_layers, desc.B_slots);
     const dim3 conv_grid(GDN_QKV_DIM / 1024, desc.num_layers, desc.B_slots);
 
     if (desc.state_bf16_ptrs != nullptr && zako_gdn_state_bf16_enabled()) {
         k_gdn_commit_all_layers_batch_bf16_iq<<<rec_grid, 128, 0, stream>>>(
             desc.layer_descs, desc.state_bf16_ptrs,
-            desc.slot_ids, desc.n_acc_arr, desc.vt);
+            desc.slot_ids, desc.n_acc_arr, desc.vt, acc_nodes);
     } else {
         k_gdn_commit_all_layers_batch_iq<<<rec_grid, 128, 0, stream>>>(
-            desc.layer_descs, desc.slot_ids, desc.n_acc_arr, desc.vt);
+            desc.layer_descs, desc.slot_ids, desc.n_acc_arr, desc.vt, acc_nodes);
     }
     k_gdn_conv_commit_all_layers_batch_iq<<<conv_grid, 256, 0, stream>>>(
         desc.conv_ptrs, desc.preconv_ptrs,
-        desc.slot_ids, desc.n_acc_arr, desc.vt);
+        desc.slot_ids, desc.n_acc_arr, desc.vt, acc_nodes);
 }
 
 } // namespace q4iq

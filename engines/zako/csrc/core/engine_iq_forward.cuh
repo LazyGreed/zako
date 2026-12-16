@@ -37,6 +37,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
     bool do_cpu_cold, bool mirror_on_main_stream,
     bool do_prof, double& pt0) {
     const auto& lw = layers[l];
+    const bool tree_on = (tree_verify_active && is_verify);
     // Attention Hyper-Connection Input Mix
     run_layer_hc_down_inj(lw.ahc_down_inj, B, exact_path, need_dense_q8);
     if (gpu_sm_major >= 12 && B >= 512 && !need_dense_q8 && lw.ahc_up.is_s8tc && lw.ahc_up.N == HC_DIM && lw.ahc_up.K == 256) {
@@ -95,7 +96,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     d_batch_slot_ids, B_slots, 0, stream);
             }
             k_gdn_conv1d_silu_batch_verify_iq<<<dim3(64, B_slots), 128, 0, stream>>>(
-                qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_gdn_preconv[gi], d_batch_slot_ids, batch_verify_vt);
+                qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_gdn_preconv[gi], d_batch_slot_ids, batch_verify_vt,
+                tree_on ? d_tree_parent : nullptr, tree_on ? d_tree_depth : nullptr);
             if (replayssm_ready()) {
                 const bool r_bf16 = (use_gdn_state_bf16 && d_gdn_state_bf16_all[gi] != nullptr);
                 q4iq::ReplaySsmVerifyDesc<q4iq::REPLAYSSM_DEFAULT_L> vdesc{};
@@ -112,15 +114,27 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 vdesc.B_slots       = B_slots;
                 vdesc.vt            = batch_verify_vt;
                 vdesc.use_bf16_ckpt = r_bf16;
-                q4iq::launch_replayssm_verify<q4iq::REPLAYSSM_DEFAULT_L>(vdesc, stream);
+                q4iq::launch_replayssm_verify<q4iq::REPLAYSSM_DEFAULT_L>(vdesc, stream, tree_on ? d_tree_parent : nullptr);
             } else if (use_gdn_state_bf16 && d_gdn_state_bf16_all[gi]) {
-                k_gdn_recurrence_batch_verify_bf16_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
-                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                    d_gdn_state_bf16_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr);
+                if (tree_on) {
+                    k_gdn_recurrence_batch_verify_bf16_iq<true><<<dim3(32, 16, B_slots), 128, 0, stream>>>(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_gdn_state_bf16_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, d_tree_parent);
+                } else {
+                    k_gdn_recurrence_batch_verify_bf16_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_gdn_state_bf16_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr);
+                }
             } else {
-                k_gdn_recurrence_batch_verify_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
-                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                    d_gdn_state_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, false);
+                if (tree_on) {
+                    k_gdn_recurrence_batch_verify_iq<true><<<dim3(32, 16, B_slots), 128, 0, stream>>>(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_gdn_state_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, false, d_tree_parent, nullptr);
+                } else {
+                    k_gdn_recurrence_batch_verify_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_gdn_state_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, false);
+                }
             }
         } else if (is_multi_slot) {
             if (gi == 0 && replayssm_ready()) {
@@ -155,8 +169,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             }
             k_gdn_conv1d_silu_fast_iq<<<64, 128, 0, stream>>>(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gi],
-                is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B);
-            if (is_verify && B >= 64 && d_wy_W != nullptr) {
+                is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B,
+                tree_on ? d_tree_parent : nullptr, tree_on ? d_tree_depth : nullptr);
+            if (is_verify && B >= 64 && d_wy_W != nullptr && !tree_on) {
                 int n_ch  = (B + 63) / 64;
                 int C_pad = n_ch * 64;
                 k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
@@ -165,6 +180,11 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
                     d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
                     d_gdn_state[gi], nullptr, d_gdn_core, B, C_pad, n_ch);
+            } else if (tree_on) {
+                k_gdn_recurrence_iq<true><<<dim3(32, 16), 128, 0, stream>>>(
+                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                    d_gdn_state[gi], nullptr, nullptr,
+                    d_gdn_core, B, d_tree_parent, nullptr);
             } else {
                 k_gdn_recurrence_iq<<<dim3(32, 16), 128, 0, stream>>>(
                     qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
@@ -212,7 +232,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 d_idx_qk, lw.attn_idx_qn, lw.attn_idx_kn, d_idx_tail[qi],
                 d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
                 is_verify ? d_idx_raw_save[qi] : nullptr,
-                pos_ptr, pos_imm);
+                pos_ptr, pos_imm, tree_on ? d_tree_rope_pos : nullptr);
             if (!is_verify) {
                 k_qsa_idx_tail_commit<<<1, 128, 0, idx_s>>>(
                     d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
@@ -330,7 +350,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             is_multi_slot ? d_batch_kv_base : nullptr,
             is_multi_slot ? 0 : cur_kv_base,
             kv_pt_arg, kv_pt_stride, kv_pt_slots,
-            k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+            k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
+            tree_on ? d_tree_rope_pos : nullptr);
 
         if (overlap_idx_full || overlap_idx_post) {
             CUDA_CHECK(cudaStreamWaitEvent(stream, ev_idx_done, 0));
@@ -366,11 +387,15 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     if (kv_mode == 3) {
                         k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                             d_q_rot, d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, nullptr,
-                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, nullptr);
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, nullptr,
+                            nullptr, nullptr, nullptr, nullptr,
+                            tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                     } else {
                         k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                             d_q_rot, d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, nullptr,
-                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, nullptr);
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, nullptr,
+                            nullptr, nullptr, nullptr, nullptr,
+                            tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                     }
                 } else {
                     if (kv_mode == 3) {
@@ -379,14 +404,16 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                             d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits,
                             nullptr, nullptr, 0, nullptr, 0, nullptr,
                             nullptr, nullptr, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr);
+                            nullptr, nullptr, nullptr, nullptr,
+                            tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                     } else {
                         k_qsa_splitkv_gqa8_iq<2><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
                             d_q_rot, d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs, nullptr,
                             d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits,
                             nullptr, nullptr, 0, nullptr, 0, nullptr,
                             nullptr, nullptr, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr);
+                            nullptr, nullptr, nullptr, nullptr,
+                            tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                     }
                 }
             } else {
@@ -467,7 +494,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 } else {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg,
+                        nullptr, nullptr, nullptr, nullptr,
+                        tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                 }
             } else if (kv_mode == 1) {
                 if (use_qt4_pf) {
@@ -477,7 +506,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 } else {
                     k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg,
+                        nullptr, nullptr, nullptr, nullptr,
+                        tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                 }
             } else if (kv_mode == 2) {
                 if (use_qt4_pf) {
@@ -487,7 +518,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 } else {
                     k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg,
+                        nullptr, nullptr, nullptr, nullptr,
+                        tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                 }
             } else {
                 if (use_qt4_pf) {
@@ -497,7 +530,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 } else {
                     k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg,
+                        nullptr, nullptr, nullptr, nullptr,
+                        tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                 }
             }
         } else if (use_ms_verify_qt) {
@@ -506,25 +541,29 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr,
                     d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
                     d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
-                    k_ptrs_arg, v_ptrs_arg, nullptr, nullptr);
+                    k_ptrs_arg, v_ptrs_arg, nullptr, nullptr,
+                    tree_on ? d_tree_anc_mask : nullptr, tree_on ? d_tree_slot_base_pos : nullptr, tree_on ? batch_verify_vt : 0);
             } else if (kv_mode == 1) {
                 k_qsa_splitkv_gqa8_qt_iq<1, 4><<<dim3(ms_qt_grid_x, 2, n_splits), 256, 0, stream>>>(
                     d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
                     d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
                     d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
-                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
+                    tree_on ? d_tree_anc_mask : nullptr, tree_on ? d_tree_slot_base_pos : nullptr, tree_on ? batch_verify_vt : 0);
             } else if (kv_mode == 2) {
                 k_qsa_splitkv_gqa8_qt_iq<2, 4><<<dim3(ms_qt_grid_x, 2, n_splits), 256, 0, stream>>>(
                     d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
                     d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
                     d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
-                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
+                    tree_on ? d_tree_anc_mask : nullptr, tree_on ? d_tree_slot_base_pos : nullptr, tree_on ? batch_verify_vt : 0);
             } else {
                 k_qsa_splitkv_gqa8_qt_iq<3, 4><<<dim3(ms_qt_grid_x, 2, n_splits), 256, 0, stream>>>(
                     d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
                     d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
                     d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
-                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
+                    tree_on ? d_tree_anc_mask : nullptr, tree_on ? d_tree_slot_base_pos : nullptr, tree_on ? batch_verify_vt : 0);
             }
         } else {
             if (kv_mode == 0) {
@@ -536,7 +575,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     is_multi_slot ? 0 : cur_kv_base,
                     kv_pt_arg, kv_pt_stride, kv_pt_slots,
                     nullptr, nullptr, nullptr, nullptr,
-                    k_ptrs_arg, v_ptrs_arg, nullptr, nullptr);
+                    k_ptrs_arg, v_ptrs_arg, nullptr, nullptr,
+                    tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
             } else if (kv_mode == 1) {
                 k_qsa_splitkv_gqa8_iq<1><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
                     d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -546,7 +586,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     is_multi_slot ? 0 : cur_kv_base,
                     kv_pt_arg, kv_pt_stride, kv_pt_slots,
                     nullptr, nullptr, nullptr, nullptr,
-                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
+                    tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
             } else if (kv_mode == 2) {
                 k_qsa_splitkv_gqa8_iq<2><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
                     d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -556,7 +597,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     is_multi_slot ? 0 : cur_kv_base,
                     kv_pt_arg, kv_pt_stride, kv_pt_slots,
                     nullptr, nullptr, nullptr, nullptr,
-                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
+                    tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
             } else {
                 k_qsa_splitkv_gqa8_iq<3><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
                     d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -566,7 +608,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     is_multi_slot ? 0 : cur_kv_base,
                     kv_pt_arg, kv_pt_stride, kv_pt_slots,
                     nullptr, nullptr, nullptr, nullptr,
-                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg,
+                    tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
             }
         }
         k_qsa_splitkv_stage2_gate_q8<<<dim3(B, 16), 256, 0, stream>>>(
@@ -926,6 +969,7 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
     // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
     bool exact_path    = (is_verify || B <= 64);
     bool need_dense_q8 = exact_path;
+    const bool tree_on = (tree_verify_active && is_verify);
     bool do_prof = ((profile_layers == 1 && !in_graph_capture && B <= 128) || (profile_layers >= 2 && !in_graph_capture));
     step_uniq_cold = 0; step_cold_bytes = 0; step_cold_assign = 0; step_tot_assign = 0;
     double pt_step0 = do_prof ? now_sec() : 0.0;
@@ -1014,13 +1058,15 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
                 }
             } else if (is_multi_slot && is_verify && batch_verify_vt > 1) {
                 k_ple_iq4_nl_lookup_batch_verify<<<dim3(B, 16), 128, 0, stream>>>(
-                    d_tok_ids, d_batch_slot_ids, d_ple_prev_all, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb, batch_verify_vt);
+                    d_tok_ids, d_batch_slot_ids, d_ple_prev_all, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb, batch_verify_vt,
+                    tree_on ? d_tree_parent : nullptr);
             } else if (is_multi_slot) {
                 k_ple_iq4_nl_lookup_batch<<<dim3(B, 16), 128, 0, stream>>>(
                     d_tok_ids, d_batch_slots, d_ple_prev_all, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb);
             } else {
                 k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
-                    d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb);
+                    d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb,
+                    tree_on ? d_tree_parent : nullptr);
             }
             const block_q8_1* ple_q8_arg = nullptr;
             if (need_dense_q8 && d_q8_2048 != nullptr && (w_ple_key.is_s8tc || w_ple_val.is_s8tc)) {
@@ -1034,14 +1080,16 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
             k_ple_gate_streams_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_kn, d_ple_qn, d_ple_v, w_ple_nc, d_ple_gv, d_ple_gvn);
             if (is_multi_slot && is_verify && batch_verify_vt > 1) {
                 k_ple_dilated_conv_add_batch_verify<<<dim3(32, B / batch_verify_vt), 256, 0, stream>>>(
-                    d_hyper, d_ple_gv, d_ple_gvn, w_ple_conv, d_ple_conv_state_all, d_batch_slot_ids, batch_verify_vt);
+                    d_hyper, d_ple_gv, d_ple_gvn, w_ple_conv, d_ple_conv_state_all, d_batch_slot_ids, batch_verify_vt,
+                    tree_on ? d_tree_parent : nullptr, tree_on ? d_tree_depth : nullptr);
             } else if (is_multi_slot) {
                 k_ple_dilated_conv_add_batch<<<dim3(32, B), 256, 0, stream>>>(
                     d_hyper, d_ple_gv, d_ple_gvn, w_ple_conv, d_ple_conv_state_all, d_batch_slots);
                 k_ple_prev_commit_batch<<<1, 32, 0, stream>>>(d_ple_prev_all, d_batch_slots, d_tok_ids, B);
             } else {
                 k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(
-                    d_hyper, d_ple_gv, d_ple_gvn, w_ple_conv, d_ple_conv_state, B, is_verify ? 0 : B);
+                    d_hyper, d_ple_gv, d_ple_gvn, w_ple_conv, d_ple_conv_state, B, is_verify ? 0 : B,
+                    tree_on ? d_tree_parent : nullptr, tree_on ? d_tree_depth : nullptr, nullptr);
                 if (!is_verify) {
                     k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, B);
                 }
@@ -1061,13 +1109,13 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
         else if (B == 32 && is_verify && use_lamq && max_verify_T >= 32) lg_mb = 6;
         else if (B == 64 && is_verify && use_lamq && max_verify_T >= 64) lg_mb = 7;
         else if (B == 128 && is_verify && use_lamq && max_verify_T >= 128) lg_mb = 8;
-        bool do_lamq_lg = (lamq_layer_graphs_captured && use_lamq && lg_mb >= 0 && !in_graph_capture && !do_prof
+        bool do_lamq_lg = (lamq_layer_graphs_captured && use_lamq && lg_mb >= 0 && !in_graph_capture && !do_prof && !tree_on
                            && !is_multi_slot && cur_kv_base == 0 && pos_ptr == d_pos
                            && vram_experts < total_experts);
-        bool do_cpu_cold_lg = (layer_graphs_captured && !use_lamq && lg_mb >= 0 && use_cpu_cold_moe && !in_graph_capture && !do_prof
+        bool do_cpu_cold_lg = (layer_graphs_captured && !use_lamq && lg_mb >= 0 && use_cpu_cold_moe && !in_graph_capture && !do_prof && !tree_on
                                && !is_multi_slot && cur_kv_base == 0 && pos_ptr == d_pos
                                && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
-        bool do_batch_lg = (batch_lg_ready && g_mb_pre_cache[B][l] != nullptr && g_mb_moe_cache[B][l] != nullptr);
+        bool do_batch_lg = (batch_lg_ready && !tree_on && g_mb_pre_cache[B][l] != nullptr && g_mb_moe_cache[B][l] != nullptr);
         bool do_cpu_cold = false;
         if (do_lamq_lg) {
             int mb = lg_mb;

@@ -368,11 +368,19 @@ inline void Qwen4IQEngine::matmul_iq(
 // ========================================================================
 // DFlash2 Context Commit + Draft Block (165 MiB VRAM + 0-VRAM UVA codebooks!)
 // ========================================================================
-inline void Qwen4IQEngine::dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off) {
+inline void Qwen4IQEngine::dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off, const int32_t* d_acc_nodes) {
     if (!has_dflash || n_tok <= 0) return;
     const __nv_bfloat16* taps_ptr = d_df_taps + (size_t)taps_off * 10240;
     bool need_q8 = (n_tok <= 64);
-    if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, stream>>>(taps_ptr, d_df_q8_10240, 10240);
+    if (d_acc_nodes != nullptr && need_q8 && d_phase_arena != nullptr &&
+        phase_arena_bytes >= (size_t)n_tok * 10240 * sizeof(__nv_bfloat16)) {
+        __nv_bfloat16* gathered = reinterpret_cast<__nv_bfloat16*>(d_phase_arena);
+        k_df_gather_taps_batch_q8<<<dim3(n_tok, 10240 / 128), 128, 0, stream>>>(
+            taps_ptr, d_acc_nodes, gathered, d_df_q8_10240);
+        taps_ptr = gathered;
+    } else if (need_q8) {
+        k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, stream>>>(taps_ptr, d_df_q8_10240, 10240);
+    }
     matmul_iq(df_fc, taps_ptr, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false);
     k_df_plain_rmsnorm_q8<<<n_tok, 256, 0, stream>>>(d_df_ctx_h, df_hnorm, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr);
     for (int l = 0; l < DF_NUM_LAYERS; ++l) {
@@ -385,7 +393,7 @@ inline void Qwen4IQEngine::dflash2_commit_ctx(int n_tok, const int* pos_ptr, int
     if (pos_ptr == nullptr) df_ctx_len = base_pos_imm + n_tok;
 }
 
-inline void Qwen4IQEngine::dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
+inline void Qwen4IQEngine::dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm, bool tree_mode, int tree_vt) {
     if (!embed_on_demand) {
         k_df_embed_block_iq<<<8, 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
     }
@@ -440,8 +448,25 @@ inline void Qwen4IQEngine::dflash2_draft_body(const int* ctx_len_ptr, int ctx_le
 
     GMat hp_m{reinterpret_cast<const uint8_t*>(df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
     matmul_iq(hp_m, d_df_xn + HIDDEN_SIZE, nullptr, d_df_hproj, 7, false);
-    k_df_selector_greedy_iq<<<1, 512, 0, stream>>>(
-        d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb, d_df_block, d_df_probs);
+    if (tree_mode) {
+        const int tvt = (tree_vt > 0) ? tree_vt : df_verify_T;
+        q4iq::k_df_build_skinny_tree_batch_iq<<<1, 32, 0, stream>>>(
+            d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj,
+            d_df_pred_cb, d_df_succ_cb, d_tree_plans, d_tok_ids,
+            /*B_slots=*/1, /*target_n=*/tvt, /*tree_temp=*/df_tree_temp,
+            /*max_branch_root=*/df_tree_branch_root, /*max_branch_inner=*/df_tree_branch_inner,
+            /*out_stride=*/tvt,
+            /*out_flat_toks=*/nullptr,
+            /*out_flat_parent=*/d_tree_parent,
+            /*out_flat_depth=*/d_tree_depth,
+            /*out_flat_anc_mask=*/d_tree_anc_mask,
+            /*out_flat_rope_pos=*/d_tree_rope_pos,
+            /*out_flat_kv_pos=*/nullptr,
+            /*d_slot_base_pos=*/d_pos);
+    } else {
+        k_df_selector_greedy_iq<<<1, 512, 0, stream>>>(
+            d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb, d_df_block, d_df_probs);
+    }
 }
 
 // ========================================================================
@@ -574,6 +599,7 @@ struct DfBatchDraftGraphEntry {
     int                  B_slots = 0;
     int                  vt = 0;
     int                  vocab_limit = 0;
+    bool                 tree_mode = false;
     cudaGraphExec_t      exec = nullptr;
 };
 
@@ -602,7 +628,8 @@ inline bool dflash2_draft_body_batch(
     const int* h_lanes,
     const int* h_ctx_lens,
     const int64_t* h_anchors,
-    int64_t* d_out_blocks
+    int64_t* d_out_blocks,
+    bool tree_mode
 ) {
     if (!eng.has_dflash || B_slots <= 0 || B_slots > Qwen4IQEngine::MAX_BATCH_SLOTS || vt < 2 || vt > 8) return false;
     const int T = B_slots * 8;
@@ -758,11 +785,27 @@ inline bool dflash2_draft_body_batch(
         }
         k_df_lmhead_topk16_stage2_iq<<<M, 128, 0, eng.stream>>>(d_part_v, d_part_i, d_top16_v, d_top16_i);
 
-        // 5. Batched CandidateSelector projection + deterministic greedy argmax walk (even when T > 0!)
+        // 5. Batched CandidateSelector projection + deterministic greedy argmax walk (or skinny tree builder!)
         GMat hp_m{reinterpret_cast<const uint8_t*>(eng.df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
         eng.matmul_iq(hp_m, d_xn_lm, nullptr, d_hproj, M, false, false, /*exact_verify=*/true);
-        k_df_selector_greedy_batch_iq<<<B_slots, 512, 0, eng.stream>>>(
-            d_anc, d_top16_i, d_top16_v, d_hproj, eng.d_df_pred_cb, eng.d_df_succ_cb, d_out_blocks, nullptr, vt);
+        if (tree_mode) {
+            q4iq::k_df_build_skinny_tree_batch_iq<<<B_slots, 32, 0, eng.stream>>>(
+                d_anc, d_top16_i, d_top16_v, d_hproj,
+                eng.d_df_pred_cb, eng.d_df_succ_cb, eng.d_tree_plans, d_out_blocks,
+                /*B_slots=*/B_slots, /*target_n=*/vt, /*tree_temp=*/eng.df_tree_temp,
+                /*max_branch_root=*/eng.df_tree_branch_root, /*max_branch_inner=*/eng.df_tree_branch_inner,
+                /*out_stride=*/vt,
+                /*out_flat_toks=*/nullptr,
+                /*out_flat_parent=*/eng.d_tree_parent,
+                /*out_flat_depth=*/eng.d_tree_depth,
+                /*out_flat_anc_mask=*/eng.d_tree_anc_mask,
+                /*out_flat_rope_pos=*/eng.d_tree_rope_pos,
+                /*out_flat_kv_pos=*/eng.d_batch_pos,
+                /*d_slot_base_pos=*/eng.d_tree_slot_base_pos);
+        } else {
+            k_df_selector_greedy_batch_iq<<<B_slots, 512, 0, eng.stream>>>(
+                d_anc, d_top16_i, d_top16_v, d_hproj, eng.d_df_pred_cb, eng.d_df_succ_cb, d_out_blocks, nullptr, vt);
+        }
     };
 
     if (eng.embed_on_demand) {
@@ -791,7 +834,7 @@ inline bool dflash2_draft_body_batch(
         for (const auto& e : cache) {
             if (e.eng == &eng && e.arena == arena && e.out_blocks == d_out_blocks &&
                 e.lm_ptr == lm_key_ptr && e.B_slots == B_slots && e.vt == vt &&
-                e.vocab_limit == eng.df_vocab_limit) {
+                e.vocab_limit == eng.df_vocab_limit && e.tree_mode == tree_mode) {
                 ge = e.exec;
                 break;
             }
@@ -811,7 +854,7 @@ inline bool dflash2_draft_body_batch(
             }
             if (ce == cudaSuccess && ge != nullptr) {
                 cache.push_back(DfBatchDraftGraphEntry{
-                    &eng, arena, d_out_blocks, lm_key_ptr, B_slots, vt, eng.df_vocab_limit, ge
+                    &eng, arena, d_out_blocks, lm_key_ptr, B_slots, vt, eng.df_vocab_limit, tree_mode, ge
                 });
             } else {
                 cudaGetLastError();
@@ -877,8 +920,32 @@ inline bool dflash2_commit_ctx_batch(
 // ========================================================================
 // Capture CUDA Graphs for Zero-Overhead T=1/8/16/32/64 and DFlash2!
 // ========================================================================
-inline cudaGraphExec_t Qwen4IQEngine::ensure_df_draft_graph(int lane) {
+inline cudaGraphExec_t Qwen4IQEngine::ensure_df_draft_graph(int lane, bool tree_mode, int tree_vt) {
     if (!has_dflash || lane < 0 || lane >= max_slots) return nullptr;
+    if (tree_mode) {
+        const int tvt = (tree_vt > 0) ? tree_vt : df_verify_T;
+        if (graph_df_draft_tree_slot[lane] != nullptr && graph_df_draft_tree_vt[lane] == tvt) {
+            return graph_df_draft_tree_slot[lane];
+        }
+        if (graph_df_draft_tree_slot[lane] != nullptr) {
+            cudaGraphExecDestroy(graph_df_draft_tree_slot[lane]);
+            graph_df_draft_tree_slot[lane] = nullptr;
+        }
+        ensure_dflash_tree_buffers();
+        bind_slot(lane);
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        in_graph_capture = true;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        dflash2_draft_body(d_df_ctx_len, 0, /*tree_mode=*/true, tvt);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+        in_graph_capture = false;
+        CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(g));
+        graph_df_draft_tree_slot[lane] = ge;
+        graph_df_draft_tree_vt[lane] = tvt;
+        return ge;
+    }
     if (lane == 0 && graph_df_draft != nullptr) return graph_df_draft;
     if (graph_df_draft_slot[lane] != nullptr) return graph_df_draft_slot[lane];
     bind_slot(lane);
@@ -910,7 +977,12 @@ inline void Qwen4IQEngine::capture_graphs() {
     clr(graph_t64_dense);        clr(graph_t64_sparse);
     clr(graph_t128_dense);       clr(graph_t128_sparse);
     clr(graph_df_draft);
-    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) clr(graph_df_draft_slot[s]);
+    clr(graph_df_draft_tree);
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+        clr(graph_df_draft_slot[s]);
+        clr(graph_df_draft_tree_slot[s]);
+        graph_df_draft_tree_vt[s] = 0;
+    }
     clear_df_batch_draft_graphs(this);
     clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
     for (int i = 0; i < 8; ++i) clr(graph_commit[i]);

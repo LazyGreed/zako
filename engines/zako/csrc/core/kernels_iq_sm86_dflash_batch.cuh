@@ -1529,7 +1529,8 @@ __global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup_batch_verify(
     const int64_t* __restrict__ vocab_sizes,   // [16]
     const block_iq4_nl* __restrict__ ple_tbl,
     __nv_bfloat16* __restrict__ ple_emb_out,   // [B_slots * vt, 2048]
-    int vt
+    int vt,
+    const int8_t* __restrict__ d_tree_parent = nullptr
 ) {
     int idx = blockIdx.x;
     int h   = blockIdx.y;
@@ -1539,8 +1540,22 @@ __global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup_batch_verify(
     int sl  = slot_ids[b];
     const int64_t* pt = prev_toks_all + (size_t)sl * 2;
     int64_t t0 = token_ids[idx];
-    int64_t t1 = (k >= 1) ? token_ids[idx - 1] : pt[1];
-    int64_t t2 = (k >= 2) ? token_ids[idx - 2] : ((k == 1) ? pt[1] : pt[0]);
+    int64_t t1, t2;
+    if (d_tree_parent != nullptr) {
+        int base = b * vt;
+        int p1 = (int)d_tree_parent[base + k];
+        if (p1 >= 0) {
+            t1 = token_ids[base + p1];
+            int p2 = (int)d_tree_parent[base + p1];
+            t2 = (p2 >= 0) ? token_ids[base + p2] : pt[1];
+        } else {
+            t1 = pt[1];
+            t2 = pt[0];
+        }
+    } else {
+        t1 = (k >= 1) ? token_ids[idx - 1] : pt[1];
+        t2 = (k >= 2) ? token_ids[idx - 2] : ((k == 1) ? pt[1] : pt[0]);
+    }
     if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
     int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
     if (h >= 8) mixed ^= (t2 * multipliers[2]);
@@ -1565,7 +1580,9 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_batch_verify(
     const __nv_bfloat16* __restrict__ conv_w,       // [8192, 4]
     const __nv_bfloat16* __restrict__ conv_state_all, // [max_slots, 9, 8192] (read-only!)
     const int* __restrict__ slot_ids,               // [B_slots]
-    int vt
+    int vt,
+    const int8_t* __restrict__ d_tree_parent = nullptr,
+    const uint8_t* __restrict__ d_tree_depth = nullptr
 ) {
     int c = blockIdx.x * 256 + threadIdx.x;
     int b = blockIdx.y;
@@ -1579,6 +1596,42 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_batch_verify(
     float ring[9];
     #pragma unroll
     for (int i = 0; i < 9; ++i) ring[i] = __bfloat162float(cs[(size_t)i * HC_DIM + c]);
+    if (d_tree_parent != nullptr && vt <= 8) {
+        const int base = b * vt;
+        int8_t par[8];
+        float x_hist[8];
+        for (int k = 0; k < vt; ++k) par[k] = d_tree_parent[base + k];
+        for (int k = 0; k < vt; ++k) {
+            size_t idx = (size_t)(base + k);
+            float x = __bfloat162float(gv_normed[idx * HC_DIM + c]);
+            x_hist[k] = x;
+            int a3 = k;
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) a3 = (a3 >= 0) ? (int)par[a3] : -1;
+            int a6 = a3;
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) a6 = (a6 >= 0) ? (int)par[a6] : -1;
+            int a9 = a6;
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) a9 = (a9 >= 0) ? (int)par[a9] : -1;
+            int d;
+            if (d_tree_depth != nullptr) {
+                d = (int)d_tree_depth[base + k];
+            } else {
+                d = 0;
+                int q = (int)par[k];
+                while (q >= 0 && d < 8) { ++d; q = (int)par[q]; }
+            }
+            float t9 = (a9 >= 0) ? x_hist[a9] : ring[d];
+            float t6 = (a6 >= 0) ? x_hist[a6] : ring[3 + d];
+            float t3 = (a3 >= 0) ? x_hist[a3] : ring[6 + d];
+            float acc = fmaf(w0, t9, fmaf(w1, t6, fmaf(w2, t3, w3 * x)));
+            float gv = __bfloat162float(gated_val[idx * HC_DIM + c]);
+            float h  = __bfloat162float(hyper_io[idx * HC_DIM + c]);
+            hyper_io[idx * HC_DIM + c] = __float2bfloat16(h + gv + silu_f32(acc));
+        }
+        return;
+    }
     int head = 0;
     for (int k = 0; k < vt; ++k) {
         size_t idx = (size_t)(b * vt + k);
@@ -1600,7 +1653,8 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_batch_commit(
     __nv_bfloat16* __restrict__ conv_state_all,     // [max_slots, 9, 8192]
     const int* __restrict__ slot_ids,               // [B_slots]
     const int* __restrict__ n_acc_arr,              // [B_slots]
-    int vt
+    int vt,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     int c = blockIdx.x * 256 + threadIdx.x;
     int b = blockIdx.y;
@@ -1613,8 +1667,10 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_batch_commit(
     #pragma unroll
     for (int i = 0; i < 9; ++i) ring[i] = __bfloat162float(cs[(size_t)i * HC_DIM + c]);
     int head = 0;
+    const size_t base = (size_t)b * (size_t)vt;
     for (int k = 0; k < na; ++k) {
-        size_t idx = (size_t)(b * vt + k);
+        int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base + (size_t)k] : k;
+        size_t idx = base + (size_t)node_k;
         ring[head] = __bfloat162float(gv_normed[idx * HC_DIM + c]);
         head = (head + 1 == 9) ? 0 : (head + 1);
     }
@@ -1629,7 +1685,8 @@ __global__ void __launch_bounds__(32) k_ple_prev_commit_batch_verify(
     const int* __restrict__ slot_ids,          // [B_slots]
     const int64_t* __restrict__ token_ids,     // [B_slots * vt]
     const int* __restrict__ n_acc_arr,         // [B_slots]
-    int B_slots, int vt
+    int B_slots, int vt,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     int b = threadIdx.x;
     if (b >= B_slots) return;
@@ -1639,11 +1696,14 @@ __global__ void __launch_bounds__(32) k_ple_prev_commit_batch_verify(
     int64_t* pt = prev_toks_all + (size_t)sl * 2;
     int base = b * vt;
     if (na >= 2) {
-        pt[0] = token_ids[base + na - 2];
-        pt[1] = token_ids[base + na - 1];
+        int n0 = (d_acc_nodes != nullptr) ? d_acc_nodes[base + na - 2] : (na - 2);
+        int n1 = (d_acc_nodes != nullptr) ? d_acc_nodes[base + na - 1] : (na - 1);
+        pt[0] = token_ids[base + n0];
+        pt[1] = token_ids[base + n1];
     } else {
+        int n0 = (d_acc_nodes != nullptr) ? d_acc_nodes[base + 0] : 0;
         pt[0] = pt[1];
-        pt[1] = token_ids[base];
+        pt[1] = token_ids[base + n0];
     }
 }
 
@@ -1653,8 +1713,11 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_batch_verify_iq(
     const float* __restrict__ conv_state_all,  // [max_slots, 3, 8192] (read-only!)
     __nv_bfloat16* __restrict__ preconv_save,  // [B_slots * vt, 8192]
     const int* __restrict__ slot_ids,          // [B_slots]
-    int vt
+    int vt,
+    const int8_t* __restrict__ d_tree_parent = nullptr,
+    const uint8_t* __restrict__ d_tree_depth = nullptr
 ) {
+    (void)d_tree_depth;
     int c = blockIdx.x * 128 + threadIdx.x;
     int b = blockIdx.y;
     if (c >= GDN_QKV_DIM) return;
@@ -1664,6 +1727,35 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_batch_verify_iq(
     float h0 = cs[0 * GDN_QKV_DIM + c];
     float h1 = cs[1 * GDN_QKV_DIM + c];
     float h2 = cs[2 * GDN_QKV_DIM + c];
+    if (d_tree_parent != nullptr && vt <= 8) {
+        const int base = b * vt;
+        int8_t par[8];
+        float x_hist[8];
+        for (int k = 0; k < vt; ++k) par[k] = d_tree_parent[base + k];
+        for (int k = 0; k < vt; ++k) {
+            size_t idx = (size_t)(base + k);
+            __nv_bfloat16 x_bf = qkvz[idx * 12288 + c];
+            preconv_save[idx * GDN_QKV_DIM + c] = x_bf;
+            float x = __bfloat162float(x_bf);
+            x_hist[k] = x;
+            int p1 = (int)par[k];
+            int p2 = (p1 >= 0) ? (int)par[p1] : -1;
+            int p3 = (p2 >= 0) ? (int)par[p2] : -1;
+            float t1, t2, t3;
+            if (p1 < 0) {
+                t1 = h2; t2 = h1; t3 = h0;
+            } else if (p2 < 0) {
+                t1 = x_hist[p1]; t2 = h2; t3 = h1;
+            } else if (p3 < 0) {
+                t1 = x_hist[p1]; t2 = x_hist[p2]; t3 = h2;
+            } else {
+                t1 = x_hist[p1]; t2 = x_hist[p2]; t3 = x_hist[p3];
+            }
+            float y = fmaf(t3, w0, fmaf(t2, w1, fmaf(t1, w2, x * w3)));
+            qkvz[idx * 12288 + c] = __float2bfloat16(silu_f32(y));
+        }
+        return;
+    }
     for (int k = 0; k < vt; ++k) {
         size_t idx = (size_t)(b * vt + k);
         __nv_bfloat16 x_bf = qkvz[idx * 12288 + c];
@@ -1682,7 +1774,8 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_batch_commit_iq(
     float* __restrict__ conv_state_all,             // [max_slots, 3, 8192]
     const int* __restrict__ slot_ids,               // [B_slots]
     const int* __restrict__ n_acc_arr,              // [B_slots]
-    int vt
+    int vt,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     int c = blockIdx.x * 128 + threadIdx.x;
     int b = blockIdx.y;
@@ -1695,8 +1788,10 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_batch_commit_iq(
     float h0 = cs[0 * GDN_QKV_DIM + c];
     float h1 = cs[1 * GDN_QKV_DIM + c];
     float h2 = cs[2 * GDN_QKV_DIM + c];
+    const size_t base = (size_t)b * (size_t)vt;
     for (int k = 0; k < na; ++k) {
-        size_t idx = (size_t)(b * vt + k);
+        int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base + (size_t)k] : k;
+        size_t idx = base + (size_t)node_k;
         float x = __bfloat162float(preconv_save[idx * GDN_QKV_DIM + c]);
         float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
         qkvz[idx * 12288 + c] = __float2bfloat16(silu_f32(y));
@@ -1707,6 +1802,32 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_batch_commit_iq(
     cs[2 * GDN_QKV_DIM + c] = h2;
 }
 
+#ifndef ZAKO_GDN_TREE_FORK_SMEM_DEFINED
+#define ZAKO_GDN_TREE_FORK_SMEM_DEFINED
+template <bool ENABLE>
+struct GdnTreeForkSmem {
+    __device__ __forceinline__ void save(int /*slot*/, int /*tid*/, const float /*S*/[8]) {}
+    __device__ __forceinline__ void load(int /*slot*/, int /*tid*/, float /*S*/[8]) const {}
+};
+template <>
+struct GdnTreeForkSmem<true> {
+    alignas(16) float buf[7][1024]; // 28 KiB exact FP32 per-thread fork checkpoints (nodes 0..6)
+    __device__ __forceinline__ void save(int slot, int tid, const float S[8]) {
+        float4* dst = reinterpret_cast<float4*>(&buf[slot][tid * 8]);
+        dst[0] = make_float4(S[0], S[1], S[2], S[3]);
+        dst[1] = make_float4(S[4], S[5], S[6], S[7]);
+    }
+    __device__ __forceinline__ void load(int slot, int tid, float S[8]) const {
+        const float4* src = reinterpret_cast<const float4*>(&buf[slot][tid * 8]);
+        const float4 f0 = src[0];
+        const float4 f1 = src[1];
+        S[0] = f0.x; S[1] = f0.y; S[2] = f0.z; S[3] = f0.w;
+        S[4] = f1.x; S[5] = f1.y; S[6] = f1.z; S[7] = f1.w;
+    }
+};
+#endif
+
+template <bool TREE_MODE = false>
 __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_iq(
     const __nv_bfloat16* __restrict__ qkvz,  // [B_slots * vt, 12288]
     const float* __restrict__ ba_raw,        // [B_slots * vt, 64]
@@ -1717,7 +1838,9 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_iq(
     __nv_bfloat16* __restrict__ out_bf16,    // [B_slots * vt, 4096] (nullptr on commit)
     int vt,
     const int* __restrict__ n_acc_arr,       // [B_slots] (nullptr on verify -> run all vt)
-    bool write_state
+    bool write_state,
+    const int8_t* __restrict__ d_tree_parent = nullptr,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     const int vh      = blockIdx.x;
     const int vtile   = blockIdx.y;
@@ -1745,10 +1868,35 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_iq(
     const float dtb = dt_bias[vh];
     constexpr float Q_SCALE = 0.08838834764831845f;
     __shared__ float s_q[128], s_k[128], s_v[8], smem_q[4], smem_k[4];
+    __shared__ GdnTreeForkSmem<TREE_MODE> s_S_fork;
 
+    uint8_t save_mask = 0;
+    const int8_t* par_row = nullptr;
+    if constexpr (TREE_MODE) {
+        if (d_tree_parent != nullptr && steps <= 8) {
+            par_row = d_tree_parent + (size_t)b * (size_t)vt;
+            for (int j = 2; j < steps; ++j) {
+                const int p = (int)par_row[j];
+                if (p >= 0 && p < 7 && p != j - 1) {
+                    save_mask |= (uint8_t)(1u << p);
+                }
+            }
+        }
+    }
+
+    const size_t base_idx = (size_t)b * (size_t)vt;
     for (int k = 0; k < steps; ++k) {
         if (k > 0) __syncthreads();
-        const size_t idx = (size_t)(b * vt + k);
+        if constexpr (TREE_MODE) {
+            if (par_row != nullptr && k > 0) {
+                const int p = (int)par_row[k];
+                if (p >= 0 && p != k - 1) {
+                    s_S_fork.load(p, tid, S);
+                }
+            }
+        }
+        const int node_k = (d_acc_nodes != nullptr) ? d_acc_nodes[base_idx + (size_t)k] : k;
+        const size_t idx = base_idx + (size_t)node_k;
         const __nv_bfloat16* row = qkvz + idx * 12288;
         float qv = __bfloat162float(row[kh * 128 + tid]);
         float kv = __bfloat162float(row[2048 + kh * 128 + tid]);
@@ -1805,6 +1953,11 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_iq(
         if (k_lane == 0 && out_bf16 != nullptr) {
             out_bf16[idx * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
         }
+        if constexpr (TREE_MODE) {
+            if (par_row != nullptr && k < 7 && ((save_mask >> k) & 1u)) {
+                s_S_fork.save(k, tid, S);
+            }
+        }
     }
     if (write_state) {
         sp_ptr[0] = make_float4(S[0], S[1], S[2], S[3]);
@@ -1816,6 +1969,7 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_iq(
 // Identical FP32 recurrence & register accumulators to k_gdn_recurrence_batch_verify_iq,
 // but loads initial state from BF16 via 128-bit uint4 streaming loads (halving DRAM read
 // traffic from 60 -> 30 MiB/slot across 30 GDN layers).
+template <bool TREE_MODE = false>
 __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_bf16_iq(
     const __nv_bfloat16* __restrict__ qkvz,       // [B_slots * vt, 12288]
     const float* __restrict__ ba_raw,             // [B_slots * vt, 64]
@@ -1825,7 +1979,8 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_bf16_iq(
     const int* __restrict__ slot_ids,             // [B_slots]
     __nv_bfloat16* __restrict__ out_bf16,         // [B_slots * vt, 4096]
     int vt,
-    const int* __restrict__ n_acc_arr             // [B_slots] (nullptr on verify -> run all vt)
+    const int* __restrict__ n_acc_arr,            // [B_slots] (nullptr on verify -> run all vt)
+    const int8_t* __restrict__ d_tree_parent = nullptr
 ) {
     const int vh      = blockIdx.x;
     const int vtile   = blockIdx.y;
@@ -1858,9 +2013,32 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_bf16_iq(
     const float dtb = dt_bias[vh];
     constexpr float Q_SCALE = 0.08838834764831845f;
     __shared__ float s_q[128], s_k[128], s_v[8], smem_q[4], smem_k[4];
+    __shared__ GdnTreeForkSmem<TREE_MODE> s_S_fork;
+
+    uint8_t save_mask = 0;
+    const int8_t* par_row = nullptr;
+    if constexpr (TREE_MODE) {
+        if (d_tree_parent != nullptr && steps <= 8) {
+            par_row = d_tree_parent + (size_t)b * (size_t)vt;
+            for (int j = 2; j < steps; ++j) {
+                const int p = (int)par_row[j];
+                if (p >= 0 && p < 7 && p != j - 1) {
+                    save_mask |= (uint8_t)(1u << p);
+                }
+            }
+        }
+    }
 
     for (int k = 0; k < steps; ++k) {
         if (k > 0) __syncthreads();
+        if constexpr (TREE_MODE) {
+            if (par_row != nullptr && k > 0) {
+                const int p = (int)par_row[k];
+                if (p >= 0 && p != k - 1) {
+                    s_S_fork.load(p, tid, S);
+                }
+            }
+        }
         const size_t idx = (size_t)(b * vt + k);
         const __nv_bfloat16* row = qkvz + idx * 12288;
         float qv = __bfloat162float(row[kh * 128 + tid]);
@@ -1917,6 +2095,11 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_bf16_iq(
 
         if (k_lane == 0 && out_bf16 != nullptr) {
             out_bf16[idx * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+        }
+        if constexpr (TREE_MODE) {
+            if (par_row != nullptr && k < 7 && ((save_mask >> k) & 1u)) {
+                s_S_fork.save(k, tid, S);
+            }
         }
     }
 }

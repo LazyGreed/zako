@@ -102,8 +102,8 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
 }
 
 // Commit exactly n_acc (1..128) verified tokens (read-only verify -> exact in-place GDN/PLE/QSA/DFlash2 commit!)
-inline void Qwen4IQEngine::commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm) {
-    if (n_acc >= 32 && d_wy_W != nullptr) {
+inline void Qwen4IQEngine::commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm, const int32_t* d_acc_nodes, int tree_vt) {
+    if (n_acc >= 32 && d_wy_W != nullptr && d_acc_nodes == nullptr) {
         int n_ch = (n_acc + 63) / 64, C_pad = n_ch * 64;
         for (int gi = 0; gi < 30; ++gi) {
             int l = gi + gi / 3;
@@ -119,9 +119,9 @@ inline void Qwen4IQEngine::commit_verify_state_body(int n_acc, const int* pos_pt
     } else if (use_fused_gdn_commit && d_gdn_commit_desc != nullptr) {
         // HybridSpec factor-only 2-launch GDN commit (60 -> 2 launches, 0 scratch roundtrip, bit-exact!)
         k_gdn_commit_all30_fused_iq<<<dim3(32, 16, 30), 128, 0, stream>>>(
-            d_gdn_commit_desc, n_acc, cur_bound_lane);
+            d_gdn_commit_desc, n_acc, cur_bound_lane, d_acc_nodes);
         k_gdn_conv_commit_all30_any_iq<<<dim3(GDN_QKV_DIM / 256, 30), 256, 0, stream>>>(
-            d_gdn_conv_ptrs, d_gdn_preconv_ptrs, n_acc, cur_bound_lane);
+            d_gdn_conv_ptrs, d_gdn_preconv_ptrs, n_acc, cur_bound_lane, d_acc_nodes);
     } else {
         for (int gi = 0; gi < 30; ++gi) {
             int l = gi + gi / 3; // map 0..29 -> non-QSA layer index!
@@ -129,15 +129,29 @@ inline void Qwen4IQEngine::commit_verify_state_body(int n_acc, const int* pos_pt
                 d_gdn_preconv[gi], d_gdn_qkvz, layers[l].gdn_conv, d_gdn_conv_state[gi], n_acc);
             k_gdn_recurrence_iq<<<dim3(32, 16), 128, 0, stream>>>(
                 d_gdn_qkvz, d_gdn_ba_save[gi], layers[l].gdn_neg_A, layers[l].gdn_dt_bias,
-                d_gdn_state[gi], d_gdn_state[gi], nullptr, nullptr, n_acc);
+                d_gdn_state[gi], d_gdn_state[gi], nullptr, nullptr, n_acc, nullptr, d_acc_nodes);
         }
     }
-    k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(nullptr, nullptr, d_ple_gvn, w_ple_conv, d_ple_conv_state, n_acc, n_acc);
-    k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, n_acc);
+    k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(nullptr, nullptr, d_ple_gvn, w_ple_conv, d_ple_conv_state, n_acc, n_acc, nullptr, nullptr, d_acc_nodes);
+    k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, n_acc, d_acc_nodes);
     for (int qi = 0; qi < NUM_QSA_LAYERS; ++qi) {
-        k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(d_idx_tail[qi], d_idx_raw_save[qi], 128, 0, pos_ptr, base_pos_imm, n_acc);
+        k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(d_idx_tail[qi], d_idx_raw_save[qi], 128, 0, pos_ptr, base_pos_imm, n_acc, d_acc_nodes);
     }
-    if (has_dflash) dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm);
+    if (d_acc_nodes != nullptr && tree_vt > 0 && n_acc > 1 && dflash_tree_bufs_ready) {
+        const int* base_p_ptr = (pos_ptr != nullptr) ? pos_ptr : d_tree_slot_base_pos;
+        const bool paged_on = (d_kv_page_table != nullptr && cur_paged_slot >= 0);
+        const int* kv_pt_arg = paged_on ? (d_kv_page_table + (size_t)cur_paged_slot * kv_num_pages) : nullptr;
+        k_qsa_kv_tree_compact_batch_iq<<<dim3(1, NUM_QSA_LAYERS), 128, 0, stream>>>(
+            d_qsa_k_caches, d_qsa_v_caches, d_qsa_k_scales, d_qsa_v_scales,
+            base_p_ptr, d_acc_nodes, d_tree_n_acc, tree_vt, kv_mode,
+            kv_pt_arg, paged_on ? kv_num_pages : 0, /*d_batch_slots=*/nullptr,
+            paged_on ? nullptr : d_tree_slot_kv_base,
+            paged_on ? d_qsa_k_page_ptrs_all : nullptr,
+            paged_on ? d_qsa_v_page_ptrs_all : nullptr,
+            paged_on ? d_qsa_ks_page_ptrs_all : nullptr,
+            paged_on ? d_qsa_vs_page_ptrs_all : nullptr);
+    }
+    if (has_dflash) dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm, 0, d_acc_nodes);
 }
 
 inline std::vector<int64_t> Qwen4IQEngine::generate_spec(

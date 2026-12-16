@@ -15,15 +15,24 @@ __global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup(
     const int64_t* __restrict__ offsets,       // [16]
     const int64_t* __restrict__ vocab_sizes,   // [16]
     const block_iq4_nl* __restrict__ ple_tbl,  // [160003584, 4] in zero-copy UVA pinned RAM!
-    __nv_bfloat16* __restrict__ ple_emb_out    // [B, 2048]
+    __nv_bfloat16* __restrict__ ple_emb_out,   // [B, 2048]
+    const int8_t* __restrict__ d_tree_parent = nullptr
 ) {
     int b = blockIdx.x;
     int h = blockIdx.y; // 0..15 (0..7 = 2-gram, 8..15 = 3-gram)
     int d = threadIdx.x; // 0..127
 
     int64_t t0 = token_ids[b];
-    int64_t t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
-    int64_t t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+    int64_t t1, t2;
+    if (d_tree_parent != nullptr) {
+        int p1 = (int)d_tree_parent[b];
+        t1 = (p1 >= 0) ? token_ids[p1] : prev_toks[1];
+        int p2 = (p1 >= 0) ? (int)d_tree_parent[p1] : -1;
+        t2 = (p2 >= 0) ? token_ids[p2] : ((p1 == 0) ? prev_toks[1] : prev_toks[0]);
+    } else {
+        t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
+        t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+    }
     if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
 
     int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
@@ -509,13 +518,15 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     void* const* __restrict__ d_k_page_ptrs = nullptr,
     void* const* __restrict__ d_v_page_ptrs = nullptr,
     half* const* __restrict__ d_ks_page_ptrs = nullptr,
-    half* const* __restrict__ d_vs_page_ptrs = nullptr
+    half* const* __restrict__ d_vs_page_ptrs = nullptr,
+    const int* __restrict__ d_batch_rope_pos = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     int pos = (d_batch_pos != nullptr) ? d_batch_pos[b] : (base_pos + b);
+    int rope_pos = (d_batch_rope_pos != nullptr) ? d_batch_rope_pos[b] : pos;
     int kv_pos;
     int phys_pg = -1;
     const bool use_page_ptrs = (d_kv_page_table != nullptr && d_k_page_ptrs != nullptr);
@@ -553,7 +564,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float cs, sn;
-            rope_cos_sin_64(pos, pair, cs, sn);
+            rope_cos_sin_64(rope_pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
@@ -577,7 +588,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float cs, sn;
-            rope_cos_sin_64(pos, pair, cs, sn);
+            rope_cos_sin_64(rope_pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         void* k_dst = use_page_ptrs ? d_k_page_ptrs[phys_pg] : k_cache;
@@ -668,7 +679,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float cs, sn;
-            rope_cos_sin_64(pos, pair, cs, sn);
+            rope_cos_sin_64(rope_pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         float wm = warp_reduce_max(fabsf(x));
@@ -748,13 +759,15 @@ __global__ void __launch_bounds__(128) k_qsa_idx_rope_store_iq(
     int8_t* __restrict__ idx_k_grp_cache,            // [max_groups, 128] INT8
     float* __restrict__ idx_k_grp_sc_cache,          // [max_groups] FP32
     __nv_bfloat16* __restrict__ idx_k_raw_saved,     // [B, 128] (nullable)
-    const int* __restrict__ d_base_pos, int base_pos_imm
+    const int* __restrict__ d_base_pos, int base_pos_imm,
+    const int* __restrict__ d_batch_rope_pos = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..3 = idx_q, 4 = idx_k_grp4
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     int pos = base_pos + b;
+    int rope_pos = (d_batch_rope_pos != nullptr) ? d_batch_rope_pos[b] : pos;
 
     if (y < 4) {
         __shared__ float sm[4];
@@ -775,7 +788,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_rope_store_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float cs, sn;
-            rope_cos_sin_64(pos, pair, cs, sn);
+            rope_cos_sin_64(rope_pos, pair, cs, sn);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         float wm = warp_reduce_max(fabsf(x));
@@ -838,7 +851,8 @@ __global__ void __launch_bounds__(128) k_qsa_idx_tail_commit(
     __nv_bfloat16* __restrict__ idx_tail,       // [3, 128]
     const __nv_bfloat16* __restrict__ idx_raw,  // [B, 128] (or idx_qk with stride 640!)
     int raw_stride, int raw_off,
-    const int* __restrict__ d_base_pos, int base_pos_imm, int commit_n
+    const int* __restrict__ d_base_pos, int base_pos_imm, int commit_n,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
@@ -851,7 +865,11 @@ __global__ void __launch_bounds__(128) k_qsa_idx_tail_commit(
         int p = tail_start + j;
         if (j < tail_len) {
             if (p < base_pos) tmp[j] = idx_tail[(size_t)j * 128 + d];
-            else tmp[j] = idx_raw[(size_t)(p - base_pos) * raw_stride + raw_off + d];
+            else {
+                int m = p - base_pos;
+                int src_idx = (d_acc_nodes != nullptr) ? d_acc_nodes[m] : m;
+                tmp[j] = idx_raw[(size_t)src_idx * raw_stride + raw_off + d];
+            }
         } else {
             tmp[j] = __float2bfloat16(0.0f);
         }
@@ -864,15 +882,19 @@ __global__ void __launch_bounds__(128) k_qsa_idx_tail_commit(
 __global__ void __launch_bounds__(32) k_ple_prev_commit_iq(
     int64_t* __restrict__ prev_toks,       // [2]
     const int64_t* __restrict__ token_ids, // [B]
-    int commit_n
+    int commit_n,
+    const int32_t* __restrict__ d_acc_nodes = nullptr
 ) {
     if (threadIdx.x == 0 && commit_n > 0) {
         if (commit_n >= 2) {
-            prev_toks[0] = token_ids[commit_n - 2];
-            prev_toks[1] = token_ids[commit_n - 1];
+            int i0 = (d_acc_nodes != nullptr) ? d_acc_nodes[commit_n - 2] : (commit_n - 2);
+            int i1 = (d_acc_nodes != nullptr) ? d_acc_nodes[commit_n - 1] : (commit_n - 1);
+            prev_toks[0] = token_ids[i0];
+            prev_toks[1] = token_ids[i1];
         } else {
+            int i0 = (d_acc_nodes != nullptr) ? d_acc_nodes[0] : 0;
             prev_toks[0] = prev_toks[1];
-            prev_toks[1] = token_ids[0];
+            prev_toks[1] = token_ids[i0];
         }
     }
 }
@@ -900,7 +922,10 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     void* const* __restrict__ d_k_page_ptrs = nullptr,
     void* const* __restrict__ d_v_page_ptrs = nullptr,
     half* const* __restrict__ d_ks_page_ptrs = nullptr,
-    half* const* __restrict__ d_vs_page_ptrs = nullptr
+    half* const* __restrict__ d_vs_page_ptrs = nullptr,
+    const uint8_t* __restrict__ d_tree_anc_mask = nullptr,
+    int tree_base_pos = 0,
+    int tree_vt = 0
 ) {
     int b    = blockIdx.x;
     int kh   = blockIdx.y; // 0 or 1
@@ -909,8 +934,12 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     int lane = threadIdx.x & 31; // 0..31 -> 8 dims: lane*8 .. lane*8+7
     int qh   = kh * 8 + wid;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    int t_base   = (tree_base_pos >= 0) ? tree_base_pos : base_pos;
 
     int valid_len   = (d_batch_pos != nullptr) ? (d_batch_pos[b] + 1) : (base_pos + b + 1);
+    if (d_tree_anc_mask != nullptr && tree_vt > 0 && valid_len < t_base + tree_vt) {
+        valid_len = t_base + tree_vt;
+    }
     int slot_kv_off = (d_batch_kv_base != nullptr) ? d_batch_kv_base[b] : kv_base_imm;
     const int* slot_pt = nullptr;
     if (d_kv_page_table != nullptr) {
@@ -967,6 +996,11 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
             }
         }
         bool ok = (K_tail != nullptr && !is_tl) ? (pos >= 0) : (pos >= 0 && pos < valid_len);
+        if (ok && d_tree_anc_mask != nullptr) {
+            uint8_t mask = d_tree_anc_mask[b];
+            ok = (pos < t_base) ||
+                 (pos < t_base + tree_vt && (((mask >> (pos - t_base)) & 1u) != 0u));
+        }
         if (lane == 0) s_ok[wid] = ok ? 1 : 0;
 
         if (ok) {
@@ -1111,7 +1145,10 @@ __global__ void __launch_bounds__(256, 2) k_qsa_splitkv_gqa8_qt_iq(
     void* const* __restrict__ d_k_page_ptrs = nullptr,
     void* const* __restrict__ d_v_page_ptrs = nullptr,
     half* const* __restrict__ d_ks_page_ptrs = nullptr,
-    half* const* __restrict__ d_vs_page_ptrs = nullptr
+    half* const* __restrict__ d_vs_page_ptrs = nullptr,
+    const uint8_t* __restrict__ d_tree_anc_mask = nullptr,
+    const int* __restrict__ d_slot_base_pos = nullptr,
+    int tree_vt = 0
 ) {
     int slot_idx     = blockIdx.x / tiles_per_slot;
     int tile_in_slot = blockIdx.x - slot_idx * tiles_per_slot;
@@ -1126,16 +1163,35 @@ __global__ void __launch_bounds__(256, 2) k_qsa_splitkv_gqa8_qt_iq(
     int qh   = kh * 8 + wid;
 
     int q_pos[QT];
+    uint8_t q_mask[QT];
+    int tvt = (tree_vt > 0) ? tree_vt : vt;
+    int tree_base_p = 0;
+    if (d_tree_anc_mask != nullptr) {
+        tree_base_p = (d_slot_base_pos != nullptr) ? d_slot_base_pos[slot_idx] : d_batch_pos[slot_idx * vt];
+    }
     int max_valid_len = 0;
     #pragma unroll
     for (int q = 0; q < QT; ++q) {
         if (q < q_cnt) {
-            int qp = d_batch_pos[b0 + q];
+            int q_idx = b0 + q;
+            int qp = d_batch_pos[q_idx];
             q_pos[q] = qp;
             if (qp + 1 > max_valid_len) max_valid_len = qp + 1;
+            if (d_tree_anc_mask != nullptr) {
+                int s_id = q_idx / tvt;
+                int u    = q_idx - s_id * tvt;
+                q_mask[q] = d_tree_anc_mask[s_id * tvt + u];
+            } else {
+                q_mask[q] = 0;
+            }
         } else {
             q_pos[q] = -1;
+            q_mask[q] = 0;
         }
+    }
+    if (d_tree_anc_mask != nullptr) {
+        int tree_end = tree_base_p + tvt;
+        if (tree_end > max_valid_len) max_valid_len = tree_end;
     }
 
     int slot_kv_off = (d_batch_kv_base != nullptr) ? d_batch_kv_base[b0] : 0;
@@ -1279,7 +1335,14 @@ __global__ void __launch_bounds__(256, 2) k_qsa_splitkv_gqa8_qt_iq(
             float4 v1 = reinterpret_cast<const float4*>(sV[j] + lane * 8)[1];
             #pragma unroll
             for (int q = 0; q < QT; ++q) {
-                if (q >= q_cnt || k_pos > q_pos[q]) continue;
+                if (q >= q_cnt) continue;
+                if (d_tree_anc_mask != nullptr) {
+                    bool vis = (k_pos < tree_base_p) ||
+                               (k_pos < tree_base_p + tvt && (((q_mask[q] >> (k_pos - tree_base_p)) & 1u) != 0u));
+                    if (!vis) continue;
+                } else {
+                    if (k_pos > q_pos[q]) continue;
+                }
                 float dp = fmaf(qf[q][0], k0.x, fmaf(qf[q][1], k0.y, fmaf(qf[q][2], k0.z, fmaf(qf[q][3], k0.w,
                            fmaf(qf[q][4], k1.x, fmaf(qf[q][5], k1.y, fmaf(qf[q][6], k1.z, qf[q][7] * k1.w)))))));
                 float score = warp_reduce_sum(dp);
@@ -1468,5 +1531,132 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
     }
 }
 
+
+// Compact accepted branching-tree KV cache entries across all NUM_QSA_LAYERS (10) layers and B_slots slots.
+// Supports kv_mode 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32), 3=FP4 E2M1 (block-32);
+// paged (contiguous pool or tiered page ptrs) and unpaged single/multi-slot (d_kv_page_table == nullptr).
+// Topological order guarantees d_acc_nodes[b * vt + m] >= m, so sequential m = 1..n_acc[b]-1 with
+// __syncthreads() between steps never clobbers unread accepted nodes.
+// Grid: (B_slots, NUM_QSA_LAYERS), Block: (128)
+__global__ void __launch_bounds__(128) k_qsa_kv_tree_compact_batch_iq(
+    void* const* __restrict__ k_caches,                   // [NUM_QSA_LAYERS]
+    void* const* __restrict__ v_caches,                   // [NUM_QSA_LAYERS]
+    half* const* __restrict__ k_scales,                   // [NUM_QSA_LAYERS] (nullable if kv_mode == 0)
+    half* const* __restrict__ v_scales,                   // [NUM_QSA_LAYERS] (nullable if kv_mode == 0)
+    const int* __restrict__ d_slot_base_pos,              // [B_slots] logical base pos before verify
+    const int32_t* __restrict__ d_acc_nodes,              // [B_slots * vt] accepted tree node indices
+    const int32_t* __restrict__ d_n_acc,                  // [B_slots] accepted count per slot
+    int vt,
+    int kv_mode,
+    const int* __restrict__ d_kv_page_table = nullptr,    // [max_slots, kv_page_stride] (nullable -> unpaged)
+    int kv_page_stride = 0,
+    const int* __restrict__ d_batch_slots = nullptr,      // [B_slots] slot index into d_kv_page_table (nullable)
+    const int* __restrict__ d_slot_kv_base = nullptr,     // [B_slots] unpaged base token offset (nullable -> 0)
+    void* const* const* __restrict__ d_k_page_ptrs_all = nullptr,  // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
+    void* const* const* __restrict__ d_v_page_ptrs_all = nullptr,  // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
+    half* const* const* __restrict__ d_ks_page_ptrs_all = nullptr, // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
+    half* const* const* __restrict__ d_vs_page_ptrs_all = nullptr  // [NUM_QSA_LAYERS] -> [max_pages] (nullable)
+) {
+    int b   = blockIdx.x;
+    int q   = blockIdx.y; // 0..NUM_QSA_LAYERS-1
+    int tid = threadIdx.x; // 0..127
+
+    int na = d_n_acc[b];
+    if (na <= 1) return;
+
+    int base_p = d_slot_base_pos[b];
+    const int32_t* acc_ptr = d_acc_nodes + (size_t)b * vt;
+
+    void* const* k_pg_ptrs  = (d_k_page_ptrs_all  != nullptr) ? d_k_page_ptrs_all[q]  : nullptr;
+    void* const* v_pg_ptrs  = (d_v_page_ptrs_all  != nullptr) ? d_v_page_ptrs_all[q]  : nullptr;
+    half* const* ks_pg_ptrs = (d_ks_page_ptrs_all != nullptr) ? d_ks_page_ptrs_all[q] : nullptr;
+    half* const* vs_pg_ptrs = (d_vs_page_ptrs_all != nullptr) ? d_vs_page_ptrs_all[q] : nullptr;
+
+    const bool use_page_ptrs = (d_kv_page_table != nullptr && k_pg_ptrs != nullptr && v_pg_ptrs != nullptr);
+    void* k_cache = (k_caches != nullptr) ? k_caches[q] : nullptr;
+    void* v_cache = (v_caches != nullptr) ? v_caches[q] : nullptr;
+    half* k_sc    = (k_scales != nullptr) ? k_scales[q] : nullptr;
+    half* v_sc    = (v_scales != nullptr) ? v_scales[q] : nullptr;
+    if (!use_page_ptrs && (k_cache == nullptr || v_cache == nullptr)) return;
+
+    const int* pt = nullptr;
+    if (d_kv_page_table != nullptr) {
+        pt = (d_batch_slots != nullptr)
+            ? (d_kv_page_table + (size_t)d_batch_slots[b] * kv_page_stride)
+            : (d_kv_page_table + (size_t)b * kv_page_stride);
+    }
+    int slot_kv_off = (d_slot_kv_base != nullptr) ? d_slot_kv_base[b] : 0;
+
+    // Bytes per token (both KV heads = 2):
+    //   kv_mode == 0 (BF16):      2 * 256 * 2B = 1024B = 64 uint4
+    //   kv_mode == 1 (INT8):      2 * 256 * 1B =  512B = 32 uint4 (+ 2*8 half = 32B = 2 uint4 scales)
+    //   kv_mode == 2/3 (INT4/FP4):2 * 128 * 1B =  256B = 16 uint4 (+ 2*8 half = 32B = 2 uint4 scales)
+    int n_u4 = (kv_mode == 0) ? 64 : ((kv_mode == 1) ? 32 : 16);
+
+    for (int m = 1; m < na; ++m) {
+        int src = acc_ptr[m];
+        if (src <= m) continue;
+
+        int src_log = base_p + src;
+        int dst_log = base_p + m;
+
+        const void* src_k = k_cache;
+        const void* src_v = v_cache;
+        const half* src_ks = k_sc;
+        const half* src_vs = v_sc;
+        void* dst_k = k_cache;
+        void* dst_v = v_cache;
+        half* dst_ks = k_sc;
+        half* dst_vs = v_sc;
+        int src_phys, dst_phys;
+
+        if (pt != nullptr) {
+            int spg = pt[src_log >> 8];
+            int sin = src_log & 255;
+            int dpg = pt[dst_log >> 8];
+            int din = dst_log & 255;
+            if (use_page_ptrs) {
+                src_k = k_pg_ptrs[spg];
+                src_v = v_pg_ptrs[spg];
+                dst_k = k_pg_ptrs[dpg];
+                dst_v = v_pg_ptrs[dpg];
+                if (kv_mode != 0 && ks_pg_ptrs != nullptr && vs_pg_ptrs != nullptr) {
+                    src_ks = ks_pg_ptrs[spg];
+                    src_vs = vs_pg_ptrs[spg];
+                    dst_ks = ks_pg_ptrs[dpg];
+                    dst_vs = vs_pg_ptrs[dpg];
+                }
+                src_phys = sin;
+                dst_phys = din;
+            } else {
+                src_phys = (spg << 8) | sin;
+                dst_phys = (dpg << 8) | din;
+            }
+        } else {
+            src_phys = slot_kv_off + src_log;
+            dst_phys = slot_kv_off + dst_log;
+        }
+
+        if (tid < n_u4) {
+            reinterpret_cast<uint4*>(dst_k)[(size_t)dst_phys * n_u4 + tid] =
+                reinterpret_cast<const uint4*>(src_k)[(size_t)src_phys * n_u4 + tid];
+        } else if (tid >= 64 && tid < 64 + n_u4) {
+            int j = tid - 64;
+            reinterpret_cast<uint4*>(dst_v)[(size_t)dst_phys * n_u4 + j] =
+                reinterpret_cast<const uint4*>(src_v)[(size_t)src_phys * n_u4 + j];
+        }
+        if (kv_mode != 0 && src_ks != nullptr && dst_ks != nullptr && src_vs != nullptr && dst_vs != nullptr) {
+            if (tid < 2) {
+                reinterpret_cast<uint4*>(dst_ks)[(size_t)dst_phys * 2 + tid] =
+                    reinterpret_cast<const uint4*>(src_ks)[(size_t)src_phys * 2 + tid];
+            } else if (tid < 4) {
+                int j = tid - 2;
+                reinterpret_cast<uint4*>(dst_vs)[(size_t)dst_phys * 2 + j] =
+                    reinterpret_cast<const uint4*>(src_vs)[(size_t)src_phys * 2 + j];
+            }
+        }
+        __syncthreads();
+    }
+}
 
 } // namespace q4iq
