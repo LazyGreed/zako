@@ -607,18 +607,18 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                 CUDA_CHECK(cudaStreamWaitEvent(stream, ev_stage_done, 0));
                 exact_ptrs = lw.d_exp_ptrs_staged;
             }
-            if (B <= 16) {
+            if (B <= 4) {
                 #define CALL_MOE_GU_GRP(GT) k_moe_gu_silu_q8_grouped_v2<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
                 DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_GRP);
                 #undef CALL_MOE_GU_GRP
             } else {
-                #define CALL_MOE_GU_PF8(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF8);
-                #undef CALL_MOE_GU_PF8
+                #define CALL_MOE_GU_SM121(GT) k_moe_gu_silu_q8_grouped_sm121<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_SM121);
+                #undef CALL_MOE_GU_SM121
             }
             #define CALL_MOE_DN_GRP(GT) do { \
                 constexpr int RPHW = 2; \
-                k_moe_down_grouped_mr<GT, RPHW><<<dim3(max_exp_grid, HIDDEN_SIZE / (8 * RPHW)), 128, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off); \
+                k_moe_down_grouped_sm121<GT, RPHW><<<dim3(max_exp_grid, HIDDEN_SIZE / (8 * RPHW)), 128, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off); \
             } while (0)
             DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
             #undef CALL_MOE_DN_GRP

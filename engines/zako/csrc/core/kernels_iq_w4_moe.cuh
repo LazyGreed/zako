@@ -222,9 +222,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
 
     for (int chunk = 0; chunk < cnt; chunk += 4) {
         int m = min(4, cnt - chunk);
-        for (int idx = threadIdx.x; idx < m * 64; idx += 256) {
+        int pad_m = (m <= 1) ? 1 : (m <= 2) ? 2 : 4;
+        for (int idx = threadIdx.x; idx < pad_m * 64; idx += 256) {
             int t = idx >> 6, b = idx & 63;
-            int tok = sorted_tok[start + chunk + t];
+            int tok = sorted_tok[start + chunk + ((t < m) ? t : 0)];
             s_x[t][b] = x_q8[(size_t)tok * 64 + b];
         }
         __syncthreads();
@@ -284,6 +285,174 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
             if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
         }
         if (chunk + 4 < cnt) __syncthreads();
+    }
+}
+
+// SM121 / SM120 / SM86 101 KB SMEM-Safe Expert-Grouped Batched MoE Gate+Up (Chunk-16 Single-Pass)
+// Static SMEM = s_x[16][64] (36,864 B) + s_act[16][32] (2,048 B) = 38,912 B (38.0 KB <= 48 KB static cap).
+// 2 concurrent blocks/SM = 77,824 B <= 101,376 B max SMEM/SM on GB10 (sm_121a) and RTX 5070 Ti (sm_120a).
+// Reads each unique active expert's Gate+Up weights ONCE for up to 16 routed tokens (0 re-reads at B=2..16).
+// For m=9..16, splits Gate-then-Up via s_act[16][32] to keep peak register accumulators <= 16 floats.
+// Grid: (min(256, B * 8), 16), Block: (256)
+template<int GU_TYPE>
+__global__ void __launch_bounds__(256, 2) k_moe_gu_silu_q8_grouped_sm121(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ active_exps,
+    const int* __restrict__ n_active_ptr,
+    const int* __restrict__ exp_offsets,
+    const int* __restrict__ sorted_tok,
+    const block_q8_1* __restrict__ x_q8,
+    block_q8_1* __restrict__ inter_q8,
+    size_t gu_row_bytes, size_t up_off
+) {
+    int act_idx = blockIdx.x;
+    if (act_idx >= n_active_ptr[0]) return;
+    int exp_id = active_exps[act_idx];
+    int start  = exp_offsets[exp_id];
+    int end    = exp_offsets[exp_id + 1];
+    int cnt    = end - start;
+    if (cnt <= 0) return;
+
+    int blk  = blockIdx.y;
+    int wid  = threadIdx.x >> 5; // 0..7 (8 warps = 4 rows/warp)
+    int lane = threadIdx.x & 31;
+    int sub8 = lane & 7;
+    int sb0  = lane >> 3;
+    const uint8_t* base = exp_ptrs[exp_id];
+    if (!base) return;
+
+    __shared__ block_q8_1 s_x[16][64]; // 36,864 B (36.0 KB)
+    __shared__ float s_act[16][32];    //  2,048 B ( 2.0 KB) -> Total 38,912 B (38.0 KB)
+    static_assert(sizeof(s_x) + sizeof(s_act) == 38912, "GU SM121 SMEM footprint check");
+    static_assert((sizeof(s_x) + sizeof(s_act)) * 2 <= 98304, "2 blocks/SM must stay <= 96 KB");
+
+    for (int chunk = 0; chunk < cnt; chunk += 16) {
+        int m = min(16, cnt - chunk);
+        int pad_m = (m <= 1) ? 1 : (m <= 2) ? 2 : (m <= 4) ? 4 : (m <= 8) ? 8 : (m <= 10) ? 10 : 16;
+        for (int idx = threadIdx.x; idx < pad_m * 64; idx += 256) {
+            int t = idx >> 6, b = idx & 63;
+            int tok = sorted_tok[start + chunk + ((t < m) ? t : 0)];
+            s_x[t][b] = x_q8[(size_t)tok * 64 + b];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int r = wid; r < 32; r += 8) {
+            int row = blk * 32 + r;
+            const uint8_t* gp = base + (size_t)row * gu_row_bytes;
+            const uint8_t* up = base + up_off + (size_t)row * gu_row_bytes;
+            if (m == 1) {
+                float ag[1] = {0.0f}, au[1] = {0.0f};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 1>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<GU_TYPE, 1>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                float g = warp_reduce_sum(ag[0]), u = warp_reduce_sum(au[0]);
+                if (lane == 0) s_act[0][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+            } else if (m == 2) {
+                float ag[2] = {0,0}, au[2] = {0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 2>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<GU_TYPE, 2>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+                    if (lane == 0) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                }
+            } else if (m <= 4) {
+                float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 4>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<GU_TYPE, 4>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                }
+            } else if (m <= 8) {
+                float ag[8] = {0,0,0,0,0,0,0,0}, au[8] = {0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 8>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<GU_TYPE, 8>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                }
+            } else if (m <= 10) {
+                // Split Gate then Up to cap live accumulators at 10 floats while reading each weight row ONCE
+                float ag[10] = {0,0,0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 10>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                }
+                #pragma unroll
+                for (int t = 0; t < 10; ++t) {
+                    float g = warp_reduce_sum(ag[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = g;
+                }
+                float au[10] = {0,0,0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 10>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 10; ++t) {
+                    float u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) {
+                        float g = s_act[t][r];
+                        s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                    }
+                }
+            } else {
+                // Split Gate then Up to cap live accumulators at 16 floats while reading each weight row ONCE
+                float ag[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 16>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                }
+                #pragma unroll
+                for (int t = 0; t < 16; ++t) {
+                    float g = warp_reduce_sum(ag[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = g;
+                }
+                float au[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<GU_TYPE, 16>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 16; ++t) {
+                    float u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) {
+                        float g = s_act[t][r];
+                        s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int t = wid; t < m; t += 8) {
+            float v = s_act[t][lane];
+            float amax = warp_reduce_max(fabsf(v));
+            float d = amax * (1.0f / 127.0f);
+            int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
+            int sum_q = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            block_q8_1* dst = inter_q8 + (size_t)(start + chunk + t) * 16 + blk;
+            dst->qs[lane] = (int8_t)q;
+            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+        }
+        if (chunk + 16 < cnt) __syncthreads();
     }
 }
 
