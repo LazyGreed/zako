@@ -467,7 +467,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
             h_io->in.df_ctx_len = df_ctx_len;
             h_io->in.anchor = anchor;
             CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->in, sizeof(StepIn), cudaMemcpyHostToDevice, stream));
-            int vt = cold_adaptive ? cur_df_T : (use_lamq && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T);
+            int vt = cold_adaptive ? cur_df_T : (use_lamq && !df_verify_T_explicit && !std::getenv("ZAKO_DF_VERIFY_T") && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T);
             const float draft_temp = sp.effective_temperature(in_think);
             const bool df_stochastic = use_sample && (draft_temp > 0.0f);
             if (use_sample || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts)) {

@@ -82,6 +82,13 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
                 d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
                 d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
+        } else if (is_multi_slot && is_verify && batch_verify_vt > 1) {
+            int B_slots = B / batch_verify_vt;
+            k_gdn_conv1d_silu_batch_verify_iq<<<dim3(64, B_slots), 128, 0, stream>>>(
+                qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_gdn_preconv[gi], d_batch_slot_ids, batch_verify_vt);
+            k_gdn_recurrence_batch_verify_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
+                qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                d_gdn_state_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, false);
         } else if (is_multi_slot) {
             k_gdn_conv1d_silu_batch_iq<<<dim3(64, B), 128, 0, stream>>>(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_batch_slots);
@@ -236,7 +243,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
 
         static const bool qsa_verify_f16tc = (std::getenv("QWEN4_QSA_VERIFY_F16TC") && atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
         bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot && (kv_pt_arg != nullptr ? (kv_pool.host_pages() == 0) : (cur_kv_base == 0)));
-        int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4)) : ((is_verify || B == 1) ? 16 : 1);
+        int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4)) : ((is_multi_slot && is_verify) ? ((B <= 16) ? 8 : ((B <= 32) ? 4 : ((B <= 64) ? 2 : 1))) : ((is_verify || B == 1) ? 16 : 1));
         bool can_stage_kv = (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && d_kv_stage_k != nullptr &&
                              !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
         if (can_stage_kv) {
@@ -761,7 +768,7 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
     if (do_stage_prefill && stage_cache_active) {
         evict_stage_decode_cache();
     }
-    bool batch_lg_ready = (use_batch_graphs && is_multi_slot && max_slots > 1 && B >= 1 && B <= 16
+    bool batch_lg_ready = (use_batch_graphs && is_multi_slot && !is_verify && max_slots > 1 && B >= 1 && B <= 16
                            && use_cpu_cold_moe && !in_graph_capture && !do_prof
                            && vram_experts < total_experts);
     if (batch_lg_ready) {
@@ -800,6 +807,9 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
                         cpu_ple_commit_h2d(B);
                     }
                 }
+            } else if (is_multi_slot && is_verify && batch_verify_vt > 1) {
+                k_ple_iq4_nl_lookup_batch_verify<<<dim3(B, 16), 128, 0, stream>>>(
+                    d_tok_ids, d_batch_slot_ids, d_ple_prev_all, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb, batch_verify_vt);
             } else if (is_multi_slot) {
                 k_ple_iq4_nl_lookup_batch<<<dim3(B, 16), 128, 0, stream>>>(
                     d_tok_ids, d_batch_slots, d_ple_prev_all, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb);
@@ -817,7 +827,10 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
             k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
             k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, w_ple_nq, d_ple_qn, nullptr);
             k_ple_gate_streams_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_kn, d_ple_qn, d_ple_v, w_ple_nc, d_ple_gv, d_ple_gvn);
-            if (is_multi_slot) {
+            if (is_multi_slot && is_verify && batch_verify_vt > 1) {
+                k_ple_dilated_conv_add_batch_verify<<<dim3(32, B / batch_verify_vt), 256, 0, stream>>>(
+                    d_hyper, d_ple_gv, d_ple_gvn, w_ple_conv, d_ple_conv_state_all, d_batch_slot_ids, batch_verify_vt);
+            } else if (is_multi_slot) {
                 k_ple_dilated_conv_add_batch<<<dim3(32, B), 256, 0, stream>>>(
                     d_hyper, d_ple_gv, d_ple_gvn, w_ple_conv, d_ple_conv_state_all, d_batch_slots);
                 k_ple_prev_commit_batch<<<1, 32, 0, stream>>>(d_ple_prev_all, d_batch_slots, d_tok_ids, B);

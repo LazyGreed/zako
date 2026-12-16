@@ -319,6 +319,24 @@ inline void Qwen4IQEngine::dflash2_draft_body(const int* ctx_len_ptr, int ctx_le
 // ========================================================================
 // Capture CUDA Graphs for Zero-Overhead T=1/8/16/32/64 and DFlash2!
 // ========================================================================
+inline cudaGraphExec_t Qwen4IQEngine::ensure_df_draft_graph(int lane) {
+    if (!has_dflash || lane < 0 || lane >= max_slots) return nullptr;
+    if (lane == 0 && graph_df_draft != nullptr) return graph_df_draft;
+    if (graph_df_draft_slot[lane] != nullptr) return graph_df_draft_slot[lane];
+    bind_slot(lane);
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ge = nullptr;
+    in_graph_capture = true;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    dflash2_draft_body(d_df_ctx_len, 0);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+    in_graph_capture = false;
+    CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphDestroy(g));
+    graph_df_draft_slot[lane] = ge;
+    return ge;
+}
+
 inline void Qwen4IQEngine::capture_graphs() {
     auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
     clr(graph_t1_dense);         clr(graph_t1_sparse);
@@ -334,6 +352,7 @@ inline void Qwen4IQEngine::capture_graphs() {
     clr(graph_t64_dense);        clr(graph_t64_sparse);
     clr(graph_t128_dense);       clr(graph_t128_sparse);
     clr(graph_df_draft);
+    for (int s = 0; s < 16; ++s) clr(graph_df_draft_slot[s]);
     clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
     for (int i = 0; i < 8; ++i) clr(graph_commit[i]);
     for (int l = 0; l < NUM_LAYERS; ++l) {
