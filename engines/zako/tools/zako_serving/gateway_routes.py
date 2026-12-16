@@ -776,6 +776,8 @@ def _handle_post_internal_cluster(handler: Any, router: ClusterRouter, path: str
             return True
         try:
             node = _node_from_json(body)
+            if isinstance(body.get("radix_kv"), dict):
+                node.apply_radix_update(body["radix_kv"])
             registered_node = router.register_node(node)
         except ValueError as exc:
             handler._send_error(400, str(exc), "invalid_request_error", "invalid_node")
@@ -837,6 +839,7 @@ def _handle_post_internal_cluster(handler: Any, router: ClusterRouter, path: str
             models=hb_models,
             draining=body.get("draining"),
             system_resources=hb_sys_res,
+            radix_kv=body.get("radix_kv") if isinstance(body.get("radix_kv"), dict) else None,
         )
         if updated_node is None:
             handler._send_error(
@@ -844,6 +847,32 @@ def _handle_post_internal_cluster(handler: Any, router: ClusterRouter, path: str
             )
             return True
         handler._send_json(200, {"ok": True, "node": updated_node})
+        return True
+
+    if path == "/internal/cluster/radix_delta":
+        if not handler._require_worker_secret():
+            return True
+        body = handler._read_json_object()
+        if body is None:
+            return True
+        name = str(body.get("name") or "").strip()
+        if not name:
+            handler._send_error(
+                400, "Field 'name' is required", "invalid_request_error", "invalid_request"
+            )
+            return True
+        radix_kv = body.get("radix_kv")
+        if not isinstance(radix_kv, dict):
+            handler._send_error(
+                400, "Field 'radix_kv' must be an object", "invalid_request_error", "invalid_request"
+            )
+            return True
+        if not router.update_node_radix_telemetry(name, radix_kv):
+            handler._send_error(
+                404, f"Node '{name}' not found", "invalid_request_error", "node_not_found"
+            )
+            return True
+        handler._send_json(200, {"ok": True})
         return True
 
     if path == "/internal/cluster/drain":

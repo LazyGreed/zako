@@ -480,6 +480,14 @@ int main(int argc, char** argv) {
         }
         printf("READY %d %d\n", eng.max_slots, max_ctx_limit);
         fflush(stdout);
+        {
+            bool radix_telemetry = true;
+            if (const char* env_rt = std::getenv("ZAKO_RADIX_TELEMETRY")) {
+                radix_telemetry = (std::atoi(env_rt) != 0);
+            }
+            eng.radix_telemetry_enabled = radix_telemetry;
+            eng.radix_kv.set_delta_tracking(radix_telemetry);
+        }
 
         const bool allow_batch_dflash = eng.has_dflash && (mode != "nospec" && mode != "lookup");
         int kv_admit_headroom = 2048;
@@ -632,6 +640,7 @@ int main(int argc, char** argv) {
                     prefilling.push_back(std::move(next_r));
                 }
             }
+            eng.flush_radix_telemetry_stdout();
 
             if (active.empty() && prefilling.empty()) {
                 std::unique_lock<std::mutex> lk(q_mtx);
@@ -702,6 +711,7 @@ int main(int argc, char** argv) {
                         fflush(stdout);
                     }
                 }
+                eng.flush_radix_telemetry_stdout();
                 if (active.empty()) continue;
             }
 
@@ -732,6 +742,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (freed_any) fflush(stdout);
+                eng.flush_radix_telemetry_stdout();
                 active.swap(runnable);
                 if (active.empty()) continue;
             }

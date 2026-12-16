@@ -40,6 +40,7 @@ public:
         uint64_t edge_key = 0ULL;
         std::vector<int64_t> tokens;
         std::vector<int32_t> phys_pages;
+        std::vector<uint64_t> page_hashes;
         std::unordered_map<uint64_t, std::unique_ptr<Node>> children;
         uint64_t last_used = 0ULL;
         std::shared_ptr<RadixGdnCheckpoint> gdn_ckpt;
@@ -58,7 +59,47 @@ public:
         : page_tokens_(std::max<int32_t>(1, page_tokens)),
           root_(std::make_unique<Node>()) {}
 
+    using DeltaCallback = std::function<void(bool is_insert, uint64_t page_hash)>;
+
+    static constexpr uint64_t kFnv1aOffsetBasis = 0xcbf29ce484222325ULL;
+    static constexpr uint64_t kFnv1aPrime = 0x100000001b3ULL;
+
+    void set_delta_callback(DeltaCallback cb) {
+        delta_cb_ = std::move(cb);
+    }
+
+    void set_delta_tracking(bool enabled) noexcept {
+        delta_tracking_ = enabled;
+        if (!enabled) {
+            pending_deltas_.clear();
+            pending_cleared_ = false;
+        }
+    }
+
+    bool delta_tracking() const noexcept { return delta_tracking_; }
+
+    bool has_pending_deltas() const noexcept {
+        return pending_cleared_ || !pending_deltas_.empty();
+    }
+
+    bool drain_deltas(std::vector<std::pair<bool, uint64_t>>& out_events, bool& out_cleared) {
+        if (!pending_cleared_ && pending_deltas_.empty()) {
+            out_cleared = false;
+            out_events.clear();
+            return false;
+        }
+        out_cleared = pending_cleared_;
+        out_events.swap(pending_deltas_);
+        pending_deltas_.clear();
+        pending_cleared_ = false;
+        return true;
+    }
+
     void reset(PagedKvPool* pool = nullptr) {
+        const bool had_pages = (cached_pages_ > 0);
+        if (delta_cb_ && had_pages) {
+            emit_evict_subtree(root_.get());
+        }
         if (pool) unpin_subtree(root_.get(), *pool);
         root_ = std::make_unique<Node>();
         cached_pages_ = 0;
@@ -68,15 +109,23 @@ public:
         hits_ = 0;
         misses_ = 0;
         evictions_ = 0;
+        if (delta_tracking_ && had_pages) {
+            pending_deltas_.clear();
+            pending_cleared_ = true;
+        }
+    }
+
+    static uint64_t hash_page_chain(uint64_t prev_hash, const int64_t* toks, int32_t page_tokens) noexcept {
+        uint64_t h = prev_hash;
+        for (int32_t i = 0; i < page_tokens; ++i) {
+            h ^= static_cast<uint64_t>(toks[i]);
+            h *= kFnv1aPrime;
+        }
+        return h;
     }
 
     static uint64_t hash_single_page(const int64_t* toks, int32_t page_tokens) noexcept {
-        uint64_t h = 0xcbf29ce484222325ULL;
-        for (int32_t i = 0; i < page_tokens; ++i) {
-            h ^= static_cast<uint64_t>(toks[i]);
-            h *= 0x100000001b3ULL;
-        }
-        return h;
+        return hash_page_chain(kFnv1aOffsetBasis, toks, page_tokens);
     }
 
     MatchResult match_prefix(const std::vector<int64_t>& prompt_ids) {
@@ -140,6 +189,7 @@ public:
         const uint64_t now = ++clock_;
         Node* cur = root_.get();
         cur->last_used = now;
+        uint64_t cur_hash = kFnv1aOffsetBasis;
         int pg_off = 0;
         int newly_pinned = 0;
 
@@ -169,6 +219,16 @@ public:
                 if (!pin_ok) {
                     for (int32_t p : leaf->phys_pages) pool.unpin_page(p);
                     return newly_pinned;
+                }
+                leaf->page_hashes.reserve(static_cast<size_t>(rem));
+                for (int i = 0; i < rem; ++i) {
+                    cur_hash = hash_page_chain(
+                        cur_hash,
+                        leaf->tokens.data() + static_cast<size_t>(i) * page_tokens_,
+                        page_tokens_
+                    );
+                    leaf->page_hashes.push_back(cur_hash);
+                    record_delta(true, cur_hash);
                 }
                 newly_pinned += rem;
                 cached_pages_ += rem;
@@ -200,6 +260,10 @@ public:
                     child->phys_pages.begin(),
                     child->phys_pages.begin() + common
                 );
+                split_parent->page_hashes.assign(
+                    child->page_hashes.begin(),
+                    child->page_hashes.begin() + common
+                );
 
                 std::unique_ptr<Node> moved_child = std::move(it->second);
                 cur->children.erase(it);
@@ -212,6 +276,10 @@ public:
                     moved_child->phys_pages.begin(),
                     moved_child->phys_pages.begin() + common
                 );
+                moved_child->page_hashes.erase(
+                    moved_child->page_hashes.begin(),
+                    moved_child->page_hashes.begin() + common
+                );
                 moved_child->parent = split_parent.get();
                 moved_child->edge_key = hash_single_page(moved_child->tokens.data(), page_tokens_);
                 const uint64_t tail_key = moved_child->edge_key;
@@ -220,12 +288,14 @@ public:
                 Node* sp_ptr = split_parent.get();
                 cur->children.emplace(sp_ptr->edge_key, std::move(split_parent));
                 cur = sp_ptr;
+                if (!cur->page_hashes.empty()) cur_hash = cur->page_hashes.back();
                 pg_off += common;
                 continue;
             }
 
             child->last_used = now;
             cur = child;
+            if (!cur->page_hashes.empty()) cur_hash = cur->page_hashes.back();
             pg_off += edge_pages;
         }
 
@@ -240,6 +310,9 @@ public:
         while (freed < min_pages) {
             Node* victim = find_oldest_evictable_leaf(root_.get(), pool);
             if (!victim) break;
+            for (uint64_t h : victim->page_hashes) {
+                record_delta(false, h);
+            }
             for (int32_t p : victim->phys_pages) {
                 pool.unpin_page(p);
                 ++freed;
@@ -346,16 +419,36 @@ private:
         return best;
     }
 
+    void record_delta(bool is_insert, uint64_t page_hash) {
+        if (delta_tracking_) {
+            pending_deltas_.emplace_back(is_insert, page_hash);
+        }
+        if (delta_cb_) {
+            delta_cb_(is_insert, page_hash);
+        }
+    }
+
+    void emit_evict_subtree(Node* cur) {
+        if (!cur) return;
+        for (auto& kv : cur->children) emit_evict_subtree(kv.second.get());
+        for (uint64_t h : cur->page_hashes) delta_cb_(false, h);
+    }
+
     void unpin_subtree(Node* cur, PagedKvPool& pool) {
         if (!cur) return;
         for (auto& kv : cur->children) unpin_subtree(kv.second.get(), pool);
         for (int32_t p : cur->phys_pages) pool.unpin_page(p);
         cur->phys_pages.clear();
+        cur->page_hashes.clear();
         cur->gdn_ckpt.reset();
         cur->children.clear();
     }
 
     int32_t page_tokens_ = 256;
+    bool delta_tracking_ = false;
+    bool pending_cleared_ = false;
+    std::vector<std::pair<bool, uint64_t>> pending_deltas_;
+    DeltaCallback delta_cb_;
     std::unique_ptr<Node> root_;
     int32_t cached_pages_ = 0;
     size_t gdn_ckpt_bytes_ = 0;

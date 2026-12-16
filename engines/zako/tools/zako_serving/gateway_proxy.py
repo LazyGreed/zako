@@ -61,6 +61,7 @@ class ParsedInferenceRequest:
     is_stream: bool
     prompt_tokens_est: int
     requested_max_tokens: Optional[int]
+    prompt_page_hashes: Tuple[int, ...] = ()
 
 
 @dataclass
@@ -245,6 +246,7 @@ def parse_and_translate_request(
     if not ok_mt:
         return None
 
+    prompt_page_hashes = router.compute_request_page_hashes(forwarded_body, model)
     return ParsedInferenceRequest(
         raw_model=raw_model,
         model=model,
@@ -253,6 +255,7 @@ def parse_and_translate_request(
         is_stream=is_stream,
         prompt_tokens_est=prompt_tokens_est,
         requested_max_tokens=requested_max_tokens,
+        prompt_page_hashes=prompt_page_hashes,
     )
 
 
@@ -317,6 +320,7 @@ def select_candidate_node(
     tried: Set[str],
     last_5xx: Optional[Saved5xx],
     last_exc: Optional[Exception],
+    prompt_page_hashes: Tuple[int, ...] = (),
 ) -> Optional[Tuple[BackendNode, str, str]]:
     """Select and acquire the next candidate backend node, or write the terminal error response."""
     try:
@@ -326,6 +330,7 @@ def select_candidate_node(
             max_tokens=effective_max_tokens,
             prefix_key=prefix_key,
             exclude=tried,
+            prompt_page_hashes=prompt_page_hashes,
         )
     except ClusterSaturatedError as exc:
         handler._send_error(
@@ -768,6 +773,7 @@ def handle_inference_proxy(
                 tried=tried,
                 last_5xx=last_5xx,
                 last_exc=last_exc,
+                prompt_page_hashes=req.prompt_page_hashes,
             )
             if selected is None:
                 return

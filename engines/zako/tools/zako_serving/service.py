@@ -628,7 +628,33 @@ class ServerContext:
             "default_max_tokens": self.default_max_tokens,
             **({"kv_mode": self.kv_mode} if self.kv_mode else {}),
         }
+        radix_snap = self.radix_telemetry_snapshot()
+        if radix_snap is not None:
+            payload["radix_kv"] = radix_snap
         return (200 if ready else 503), payload
+
+    def radix_telemetry_snapshot(self) -> Optional[Dict[str, Any]]:
+        if hasattr(self.worker, "radix_snapshot"):
+            try:
+                return self.worker.radix_snapshot()
+            except Exception:
+                return None
+        return None
+
+    def peek_radix_telemetry_delta(self) -> Optional[Dict[str, Any]]:
+        if hasattr(self.worker, "peek_radix_delta"):
+            try:
+                return self.worker.peek_radix_delta()
+            except Exception:
+                return None
+        return None
+
+    def ack_radix_telemetry_delta(self, seq: int) -> None:
+        if hasattr(self.worker, "ack_radix_delta"):
+            try:
+                self.worker.ack_radix_delta(seq)
+            except Exception:
+                pass
 
     def record_prefix_cache(self, prompt_ids: List[int], stats: Dict[str, Any]) -> int:
         engine_cached = stats.get("cached_tokens") if isinstance(stats, dict) else None
@@ -1012,7 +1038,34 @@ class MultiModelRouter:
             "requests_cancelled": total_cancelled,
             "rss_mib": _current_rss_mib(),
         }
+        radix_by_model = self.radix_telemetry_snapshot()
+        if radix_by_model:
+            payload["radix_kv"] = radix_by_model
         return (200 if all_ready else 503), payload
+
+    def radix_telemetry_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for mid, c in self.contexts.items():
+            if hasattr(c, "radix_telemetry_snapshot"):
+                snap = c.radix_telemetry_snapshot()
+                if snap is not None:
+                    out[mid] = snap
+        return out
+
+    def peek_radix_telemetry_deltas(self) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for mid, c in self.contexts.items():
+            if hasattr(c, "peek_radix_telemetry_delta"):
+                delta = c.peek_radix_telemetry_delta()
+                if delta is not None:
+                    out[mid] = delta
+        return out
+
+    def ack_radix_telemetry_deltas(self, seqs: Dict[str, int]) -> None:
+        for mid, seq in seqs.items():
+            c = self.contexts.get(mid)
+            if c is not None and hasattr(c, "ack_radix_telemetry_delta"):
+                c.ack_radix_telemetry_delta(seq)
 
     def apply_model_policy(
         self,
