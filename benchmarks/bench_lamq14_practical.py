@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path.home() / "gemini-workspace/zako"
+ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "engines/zako/zako-lamq14"
 MODEL_DIR = ROOT / "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB"
 DFLASH = ROOT / "models/DFlash2/dflash2_q4.q4iq"

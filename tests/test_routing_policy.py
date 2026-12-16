@@ -183,16 +183,16 @@ def test_cooldown_threshold_backoff_expiry_and_reset() -> None:
 def test_cooldown_clear_and_all_statuses() -> None:
     tracker = NodeCooldownTracker(failure_threshold=1, base_cooldown_sec=10.0)
     tracker.record_failure("dgx", error="oom", now=500.0)
-    tracker.record_failure("nightcord", error="conn refused", now=500.0)
+    tracker.record_failure("workstation-1", error="conn refused", now=500.0)
 
     statuses = tracker.all_statuses(now=505.0)
-    assert set(statuses.keys()) == {"dgx", "nightcord"}
+    assert set(statuses.keys()) == {"dgx", "workstation-1"}
     assert statuses["dgx"]["cooling_down"] is True
     assert statuses["dgx"]["remaining_sec"] == pytest.approx(5.0)
 
     tracker.clear("dgx")
     assert tracker.is_cooling_down("dgx", now=505.0) is False
-    assert set(tracker.all_statuses(now=505.0).keys()) == {"nightcord"}
+    assert set(tracker.all_statuses(now=505.0).keys()) == {"workstation-1"}
 
 
 # ---------------------------------------------------------------------------

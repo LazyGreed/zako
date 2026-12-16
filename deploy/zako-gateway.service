@@ -24,7 +24,7 @@ Wants=network-online.target
 [Service]
 UMask=0077
 Type=simple
-WorkingDirectory=%h/gemini-workspace/zako
+WorkingDirectory=%h/zako
 
 # Default gateway & durability parameters (override in ~/.config/zako/gateway.env)
 Environment=ZAKO_UV_BIN=/usr/bin/uv

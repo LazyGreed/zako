@@ -121,6 +121,10 @@
             <span class="nav-text">Workers</span>
             <span id="nav-count-nodes" class="nav-pill">0</span>
           </a>
+          <a href="#leaderboard" class="side-link" data-view="leaderboard">
+            <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 13.5v-5h3v5M6.5 13.5v-10h3v10M10.5 13.5v-7h3v7"/></svg>
+            <span class="nav-text">Leaderboard</span>
+          </a>
         </div>
 
         <div class="nav-group">
@@ -799,6 +803,63 @@
           </div>
         </section>
 
+
+        <!-- 07 / LEADERBOARD -->
+        <section id="sec-leaderboard" class="panel view-panel" data-view="leaderboard" aria-labelledby="leaderboard-heading" hidden>
+          <div class="workspace-heading">
+            <div>
+              <p class="workspace-kicker">Monitoring / Leaderboard</p>
+              <h2 id="leaderboard-heading" class="workspace-title">Usage Leaderboard</h2>
+            </div>
+            <div id="leaderboard-metric-tabs" class="workspace-actions lb-metric-tabs" role="group" aria-label="Sort leaderboard by metric"></div>
+          </div>
+
+          <div id="leaderboard-podium" class="lb-podium-grid"></div>
+
+          <div class="sub-card">
+            <div class="sub-card-head">
+              <div><h3 class="sub-title">Users ranked</h3></div>
+            </div>
+            <div class="table-wrap">
+              <table id="leaderboard-users-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Rank</th>
+                    <th scope="col">User</th>
+                    <th scope="col">Total tokens</th>
+                    <th scope="col">Prompt / completion</th>
+                    <th scope="col">Requests / errors</th>
+                    <th scope="col">Avg / max latency</th>
+                    <th scope="col">Top model</th>
+                  </tr>
+                </thead>
+                <tbody id="leaderboard-users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="sub-card-head">
+              <div><h3 class="sub-title">Models ranked</h3></div>
+            </div>
+            <div class="table-wrap">
+              <table id="leaderboard-models-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Rank</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">Total tokens</th>
+                    <th scope="col">Prompt / completion</th>
+                    <th scope="col">Requests / errors</th>
+                    <th scope="col">Avg latency</th>
+                  </tr>
+                </thead>
+                <tbody id="leaderboard-models-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
       </main>
 
       <footer class="dash-footer">
@@ -968,6 +1029,7 @@
   <script src="/admin/admin/keys.js"></script>
   <script src="/admin/admin/users.js"></script>
   <script src="/admin/admin/operations.js"></script>
+  <script src="/admin/admin/leaderboard.js"></script>
   <script src="/admin/admin/overview.js"></script>
   <script src="/admin/admin_ui.js?bootstrap=1"></script>
 </body>

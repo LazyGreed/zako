@@ -24,7 +24,7 @@ Wants=network-online.target
 [Service]
 UMask=0077
 Type=simple
-WorkingDirectory=%h/gemini-workspace/zako
+WorkingDirectory=%h/zako
 
 # Default hardware & runtime parameters (override in ~/.config/zako/serve.env)
 Environment=ZAKO_PROFILE=auto

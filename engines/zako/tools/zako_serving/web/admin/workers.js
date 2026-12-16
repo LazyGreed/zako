@@ -520,8 +520,17 @@
       const ramText = fmtMib(node.ram_available_mib);
       let memText = "—";
       let memTitle = "VRAM free / RAM available";
-      if (vramText && ramText) {
-        memText = vramText + " / " + ramText;
+      const isUnifiedMem = Boolean(
+        vramText && ramText && (
+          (Array.isArray(node.gpus) && node.gpus.some((g) => g && g.unified_memory)) ||
+          vramText === ramText
+        )
+      );
+      if (isUnifiedMem) {
+        memText = ramText + " unified";
+        memTitle = "Unified memory available: " + ramText;
+      } else if (vramText && ramText) {
+        memText = "VRAM " + vramText + " · RAM " + ramText;
         memTitle = "VRAM free: " + vramText + " · RAM available: " + ramText;
       } else if (vramText) {
         memText = "VRAM " + vramText;
@@ -675,13 +684,13 @@
         });
 
         return el("div", { className: "worker-model-pill" }, [
-          el("div", { className: "worker-model-main" }, [
+          el("div", { className: "worker-model-head" }, [
             el("span", { className: "worker-model-id", textContent: mid, title: mid }),
             el("span", { className: stateClass, textContent: stateLabel }),
-            metaParts.length > 0
-              ? el("span", { className: "worker-model-meta", textContent: metaParts.join(" · ") })
-              : null,
           ]),
+          metaParts.length > 0
+            ? el("div", { className: "worker-model-meta", textContent: metaParts.join(" · ") })
+            : null,
           el("div", { className: "worker-model-actions" }, [warmBtn, unloadBtn]),
         ]);
       }).filter(Boolean);

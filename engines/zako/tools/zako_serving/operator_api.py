@@ -36,6 +36,7 @@ UI_ASSETS: Dict[str, Tuple[str, str]] = {
     "/admin/admin/users.js": ("admin/users.js", "application/javascript; charset=utf-8"),
     "/admin/admin/operations.js": ("admin/operations.js", "application/javascript; charset=utf-8"),
     "/admin/admin/overview.js": ("admin/overview.js", "application/javascript; charset=utf-8"),
+    "/admin/admin/leaderboard.js": ("admin/leaderboard.js", "application/javascript; charset=utf-8"),
     "/account": ("account_ui.html", "text/html; charset=utf-8"),
     "/account/": ("account_ui.html", "text/html; charset=utf-8"),
     "/account/account_ui.css": ("account_ui.css", "text/css; charset=utf-8"),
@@ -213,7 +214,7 @@ def serve_ui_asset(
     if path == "/admin/admin_ui.js" and "bootstrap=1" not in str(getattr(handler, "path", "")):
         base_dir = web_dir or WEB_DIR
         parts = []
-        for mod in ("core.js", "workers.js", "models.js", "keys.js", "users.js", "operations.js", "overview.js"):
+        for mod in ("core.js", "workers.js", "models.js", "keys.js", "users.js", "operations.js", "leaderboard.js", "overview.js"):
             mod_path = base_dir / "admin" / mod
             if mod_path.is_file():
                 parts.append(mod_path.read_bytes())

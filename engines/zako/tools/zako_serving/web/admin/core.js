@@ -53,6 +53,7 @@
     users: "Users",
     policy: "Policy",
     operations: "Operations",
+    leaderboard: "Leaderboard",
   };
 
   const VIEW_ALIASES = {
@@ -65,6 +66,10 @@
     users: "users",
     "panel-users": "users",
     cluster: "cluster",
+    clusters: "cluster",
+    leaderboard: "leaderboard",
+    ranks: "leaderboard",
+    top: "leaderboard",
     "panel-cluster": "cluster",
     resources: "cluster",
     nodes: "cluster",
