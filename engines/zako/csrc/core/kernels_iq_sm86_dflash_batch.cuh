@@ -1812,6 +1812,159 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_iq(
     }
 }
 
+// Opt-in ZAKO_GDN_STATE_BF16 read-only batched verify kernel:
+// Identical FP32 recurrence & register accumulators to k_gdn_recurrence_batch_verify_iq,
+// but loads initial state from BF16 via 128-bit uint4 streaming loads (halving DRAM read
+// traffic from 60 -> 30 MiB/slot across 30 GDN layers).
+__global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_bf16_iq(
+    const __nv_bfloat16* __restrict__ qkvz,       // [B_slots * vt, 12288]
+    const float* __restrict__ ba_raw,             // [B_slots * vt, 64]
+    const float* __restrict__ ssm_a,              // [32]
+    const float* __restrict__ dt_bias,            // [32]
+    const __nv_bfloat16* __restrict__ state_bf16, // [max_slots, 32, 128, 128]
+    const int* __restrict__ slot_ids,             // [B_slots]
+    __nv_bfloat16* __restrict__ out_bf16,         // [B_slots * vt, 4096]
+    int vt,
+    const int* __restrict__ n_acc_arr             // [B_slots] (nullptr on verify -> run all vt)
+) {
+    const int vh      = blockIdx.x;
+    const int vtile   = blockIdx.y;
+    const int b       = blockIdx.z;
+    const int sl      = slot_ids[b];
+    const int steps   = (n_acc_arr != nullptr) ? n_acc_arr[b] : vt;
+    if (steps <= 0) return;
+    const int kh      = vh & 15;
+    const int tid     = threadIdx.x;
+    const int v_local = tid >> 4;
+    const int k_lane  = tid & 15;
+    const int v_idx   = vtile * 8 + v_local;
+    const int k0      = k_lane * 8;
+
+    const __nv_bfloat16* st_slot = state_bf16 + (size_t)sl * (32ULL * 128ULL * 128ULL);
+    const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
+    const uint4* sp_ptr = reinterpret_cast<const uint4*>(st_slot + s_off);
+    float S[8];
+    {
+        uint4 raw = __ldcs(sp_ptr);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float2 p0 = __bfloat1622float2(b2[0]);
+        float2 p1 = __bfloat1622float2(b2[1]);
+        float2 p2 = __bfloat1622float2(b2[2]);
+        float2 p3 = __bfloat1622float2(b2[3]);
+        S[0] = p0.x; S[1] = p0.y; S[2] = p1.x; S[3] = p1.y;
+        S[4] = p2.x; S[5] = p2.y; S[6] = p3.x; S[7] = p3.y;
+    }
+    const float nA  = ssm_a[vh];
+    const float dtb = dt_bias[vh];
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    __shared__ float s_q[128], s_k[128], s_v[8], smem_q[4], smem_k[4];
+
+    for (int k = 0; k < steps; ++k) {
+        if (k > 0) __syncthreads();
+        const size_t idx = (size_t)(b * vt + k);
+        const __nv_bfloat16* row = qkvz + idx * 12288;
+        float qv = __bfloat162float(row[kh * 128 + tid]);
+        float kv = __bfloat162float(row[2048 + kh * 128 + tid]);
+        s_q[tid] = qv;
+        s_k[tid] = kv;
+        if (tid < 8) s_v[tid] = __bfloat162float(row[4096 + vh * 128 + vtile * 8 + tid]);
+
+        float qsq = warp_reduce_sum(qv * qv);
+        float ksq = warp_reduce_sum(kv * kv);
+        if ((tid & 31) == 0) { smem_q[tid >> 5] = qsq; smem_k[tid >> 5] = ksq; }
+        __syncthreads();
+
+        float q_inv = rsqrtf((smem_q[0] + smem_q[1]) + (smem_q[2] + smem_q[3]) + 1e-6f) * Q_SCALE;
+        float k_inv = rsqrtf((smem_k[0] + smem_k[1]) + (smem_k[2] + smem_k[3]) + 1e-6f);
+
+        float kt[8], qt[8];
+        float4 kf0 = reinterpret_cast<const float4*>(s_k + k0)[0];
+        float4 kf1 = reinterpret_cast<const float4*>(s_k + k0)[1];
+        float4 qf0 = reinterpret_cast<const float4*>(s_q + k0)[0];
+        float4 qf1 = reinterpret_cast<const float4*>(s_q + k0)[1];
+        kt[0]=kf0.x*k_inv; kt[1]=kf0.y*k_inv; kt[2]=kf0.z*k_inv; kt[3]=kf0.w*k_inv;
+        kt[4]=kf1.x*k_inv; kt[5]=kf1.y*k_inv; kt[6]=kf1.z*k_inv; kt[7]=kf1.w*k_inv;
+        qt[0]=qf0.x*q_inv; qt[1]=qf0.y*q_inv; qt[2]=qf0.z*q_inv; qt[3]=qf0.w*q_inv;
+        qt[4]=qf1.x*q_inv; qt[5]=qf1.y*q_inv; qt[6]=qf1.z*q_inv; qt[7]=qf1.w*q_inv;
+
+        float beta_t = sigmoid_f32(ba_raw[idx * 64 + vh]);
+        float a_in   = ba_raw[idx * 64 + 32 + vh] + dtb;
+        float sp_val = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
+        float decay_t = __expf(nA * sp_val);
+
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] *= decay_t;
+            kv_mem = fmaf(S[j], kt[j], kv_mem);
+        }
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+
+        float delta_v = (s_v[v_local] - kv_mem) * beta_t;
+        float out_v = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] = fmaf(kt[j], delta_v, S[j]);
+            out_v = fmaf(S[j], qt[j], out_v);
+        }
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 8);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
+
+        if (k_lane == 0 && out_bf16 != nullptr) {
+            out_bf16[idx * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+        }
+    }
+}
+
+// Mirror FP32 GDN state -> BF16 GDN state for a single slot across all 30 layers
+// (used after prefill or prefix-cache restore).
+// Grid: dim3(256, 30), Block: (256)  [256 * 256 * 8 = 524,288 elems/layer]
+__global__ void __launch_bounds__(256) k_gdn_sync_fp32_to_bf16_slot(
+    const GdnCommitLayerDesc* __restrict__ descs,
+    __nv_bfloat16* const* __restrict__ state_bf16_ptrs,
+    int slot_id
+) {
+    const int gi = blockIdx.y;
+    const size_t idx8 = ((size_t)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (idx8 >= GDN_BATCH_STATE_SLOT_STRIDE) return;
+
+    const float4* src = reinterpret_cast<const float4*>(
+        descs[gi].state_all + (size_t)slot_id * GDN_BATCH_STATE_SLOT_STRIDE + idx8);
+    uint4* dst = reinterpret_cast<uint4*>(
+        state_bf16_ptrs[gi] + (size_t)slot_id * GDN_BATCH_STATE_SLOT_STRIDE + idx8);
+
+    float4 f0 = __ldcs(src + 0);
+    float4 f1 = __ldcs(src + 1);
+    uint4 out_raw;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out_raw);
+    o2[0] = __floats2bfloat162_rn(f0.x, f0.y);
+    o2[1] = __floats2bfloat162_rn(f0.z, f0.w);
+    o2[2] = __floats2bfloat162_rn(f1.x, f1.y);
+    o2[3] = __floats2bfloat162_rn(f1.z, f1.w);
+    __stcs(dst, out_raw);
+}
+
+// Zero-init BF16 GDN state for a single slot across all 30 layers in 1 launch
+// (used on slot reset).
+// Grid: dim3(256, 30), Block: (256)
+__global__ void __launch_bounds__(256) k_gdn_zero_bf16_slot(
+    __nv_bfloat16* const* __restrict__ state_bf16_ptrs,
+    int slot_id
+) {
+    const int gi = blockIdx.y;
+    const size_t idx8 = ((size_t)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (idx8 >= GDN_BATCH_STATE_SLOT_STRIDE) return;
+
+    uint4* dst = reinterpret_cast<uint4*>(
+        state_bf16_ptrs[gi] + (size_t)slot_id * GDN_BATCH_STATE_SLOT_STRIDE + idx8);
+    __stcs(dst, make_uint4(0u, 0u, 0u, 0u));
+}
+
 __global__ void __launch_bounds__(256) k_scatter_cold_part8(
     const float* __restrict__ packed_src, // [n_cold, 2048]
     const int* __restrict__ dst_indices,  // [n_cold]
