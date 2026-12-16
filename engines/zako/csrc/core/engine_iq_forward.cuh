@@ -116,6 +116,87 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         matmul_iq(lw.gdn_out, d_gdn_core, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
     } else {
         int qi = l >> 2;
+        const int* kv_pt_arg = nullptr;
+        int kv_pt_stride = 0;
+        const int* kv_pt_slots = nullptr;
+        if (d_kv_page_table != nullptr) {
+            if (is_multi_slot) {
+                kv_pt_arg = d_kv_page_table;
+                kv_pt_stride = kv_num_pages;
+                kv_pt_slots = d_batch_slots;
+            } else if (cur_paged_slot >= 0) {
+                kv_pt_arg = d_kv_page_table + (size_t)cur_paged_slot * kv_num_pages;
+                kv_pt_stride = kv_num_pages;
+                kv_pt_slots = nullptr;
+            }
+        }
+        // QSA indexer is only active on single-slot contiguous KV (slot 0); in paged / multi-slot mode
+        // d_idx_qk is never consumed, so skip attn_idx_qk matmul & indexer kernels cleanly (100% lossless!).
+        const bool need_qsa_idx = (!is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr);
+        const bool use_exact_idx = exact_path || (B <= 64);
+        const bool idx_uses_direct_kernel =
+            (use_exact_idx && (lw.attn_idx_qk.gtype == GGML_TYPE_BF16 || lw.attn_idx_qk.gtype == GGML_TYPE_F32)) ||
+            (use_exact_idx && lw.attn_idx_qk.is_s8tc && need_dense_q8 && d_q8_2048 != nullptr) ||
+            (!lw.attn_idx_qk.is_s8tc && need_dense_q8 && d_q8_2048 != nullptr && B <= 8 &&
+             lw.attn_idx_qk.gtype != GGML_TYPE_BF16 && lw.attn_idx_qk.gtype != GGML_TYPE_F32);
+        const bool overlap_idx_full = need_qsa_idx && use_indexer_stream && (indexer_stream != nullptr) && idx_uses_direct_kernel;
+        const bool overlap_idx_post = need_qsa_idx && use_indexer_stream && (indexer_stream != nullptr) && !idx_uses_direct_kernel;
+        cudaStream_t idx_s = (overlap_idx_full || overlap_idx_post) ? indexer_stream : stream;
+
+        auto launch_qsa_indexer_post = [&]() {
+            k_qsa_idx_rope_store_iq<<<dim3(B, 5), 128, 0, idx_s>>>(
+                d_idx_qk, lw.attn_idx_qn, lw.attn_idx_kn, d_idx_tail[qi],
+                d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                is_verify ? d_idx_raw_save[qi] : nullptr,
+                pos_ptr, pos_imm);
+            if (!is_verify) {
+                k_qsa_idx_tail_commit<<<1, 128, 0, idx_s>>>(
+                    d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
+            }
+            if (use_sparse) {
+                if (B == 1) {
+                    k_qsa_idx_score_s8tc<1><<<256, 128, 0, idx_s>>>(
+                        d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                        d_qsa_scores, pos_ptr, pos_imm, max_groups, 1);
+                    k_qsa_topk_512grp_iq<<<1, 512, 0, idx_s>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups);
+                } else if (B <= 8) {
+                    k_qsa_idx_score_s8tc<8><<<256, 128, 0, idx_s>>>(
+                        d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                        d_qsa_scores, pos_ptr, pos_imm, max_groups, B);
+                    k_qsa_topk_512grp_iq<<<B, 512, 0, idx_s>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups);
+                } else if (idx_batch >= 64) {
+                    for (int q0 = 0; q0 < B; q0 += 64) {
+                        int qb = std::min(64, B - q0);
+                        k_qsa_idx_score_s8tc_b64<<<256, 256, 0, idx_s>>>(
+                            d_idx_q_s8 + (size_t)q0 * 512, d_idx_q_sc + (size_t)q0 * 4,
+                            d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            d_qsa_scores, pos_ptr, pos_imm + q0, max_groups, qb);
+                        k_qsa_topk_512grp_iq<<<qb, 512, 0, idx_s>>>(
+                            d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups);
+                    }
+                } else {
+                    for (int q0 = 0; q0 < B; q0 += 16) {
+                        int qb = std::min(16, B - q0);
+                        k_qsa_idx_score_s8tc<16><<<256, 128, 0, idx_s>>>(
+                            d_idx_q_s8 + (size_t)q0 * 512, d_idx_q_sc + (size_t)q0 * 4,
+                            d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            d_qsa_scores, pos_ptr, pos_imm + q0, max_groups, qb);
+                        k_qsa_topk_512grp_iq<<<qb, 512, 0, idx_s>>>(
+                            d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups);
+                    }
+                }
+            }
+        };
+
+        if (overlap_idx_full) {
+            // Fork full QSA indexer pipeline onto indexer_stream concurrently with QKV projections & KV store!
+            CUDA_CHECK(cudaEventRecord(ev_idx_start, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(indexer_stream, ev_idx_start, 0));
+            matmul_iq(lw.attn_idx_qk, d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_idx_qk, B, false, false, exact_path, false, indexer_stream);
+            launch_qsa_indexer_post();
+            CUDA_CHECK(cudaEventRecord(ev_idx_done, indexer_stream));
+        }
+
         matmul_iq(lw.attn_q,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_q_raw, B, false, false, exact_path);
         if (exact_path && B <= 128 && lw.attn_k.is_s8tc && lw.attn_v.is_s8tc &&
             lw.attn_k.gtype == lw.attn_v.gtype && lw.attn_k.N == lw.attn_v.N && lw.attn_k.K == lw.attn_v.K &&
@@ -158,27 +239,22 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             matmul_iq(lw.attn_k,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_k_raw, B, false, false, exact_path, true);
             matmul_iq(lw.attn_v,      d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_v_raw, B, false, false, exact_path, true);
         }
-        matmul_iq(lw.attn_idx_qk, d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_idx_qk, B, false, false, exact_path, true);
-
-        const int* kv_pt_arg = nullptr;
-        int kv_pt_stride = 0;
-        const int* kv_pt_slots = nullptr;
-        if (d_kv_page_table != nullptr) {
-            if (is_multi_slot) {
-                kv_pt_arg = d_kv_page_table;
-                kv_pt_stride = kv_num_pages;
-                kv_pt_slots = d_batch_slots;
-            } else if (cur_paged_slot >= 0) {
-                kv_pt_arg = d_kv_page_table + (size_t)cur_paged_slot * kv_num_pages;
-                kv_pt_stride = kv_num_pages;
-                kv_pt_slots = nullptr;
+        if (need_qsa_idx && !overlap_idx_full) {
+            matmul_iq(lw.attn_idx_qk, d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, d_idx_qk, B, false, false, exact_path, true);
+            if (overlap_idx_post) {
+                // Fork post-matmul indexer (RoPE + group-4 compress + score + top-K) concurrently with QKV store!
+                CUDA_CHECK(cudaEventRecord(ev_idx_start, stream));
+                CUDA_CHECK(cudaStreamWaitEvent(indexer_stream, ev_idx_start, 0));
+                launch_qsa_indexer_post();
+                CUDA_CHECK(cudaEventRecord(ev_idx_done, indexer_stream));
             }
         }
+
         void* const* k_ptrs_arg  = (d_kv_page_table != nullptr) ? d_k_page_ptrs[qi]  : nullptr;
         void* const* v_ptrs_arg  = (d_kv_page_table != nullptr) ? d_v_page_ptrs[qi]  : nullptr;
         half* const* ks_ptrs_arg = (d_kv_page_table != nullptr) ? d_ks_page_ptrs[qi] : nullptr;
         half* const* vs_ptrs_arg = (d_kv_page_table != nullptr) ? d_vs_page_ptrs[qi] : nullptr;
-        k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
+        k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 20), 256, 0, stream>>>(
             d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
             lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
             d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
@@ -191,46 +267,13 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             is_multi_slot ? 0 : cur_kv_base,
             kv_pt_arg, kv_pt_stride, kv_pt_slots,
             k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
-        if (!is_verify && !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr) {
-            k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
-                d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
-        }
 
-        const int* topk_arg = nullptr;
-        if (use_sparse) {
-            if (B == 1) {
-                k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
-                    d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                    d_qsa_scores, pos_ptr, pos_imm, max_groups, 1);
-                k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups);
-            } else if (B <= 8) {
-                k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
-                    d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                    d_qsa_scores, pos_ptr, pos_imm, max_groups, B);
-                k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups);
-            } else if (idx_batch >= 64) {
-                for (int q0 = 0; q0 < B; q0 += 64) {
-                    int qb = std::min(64, B - q0);
-                    k_qsa_idx_score_s8tc_b64<<<256, 256, 0, stream>>>(
-                        d_idx_q_s8 + (size_t)q0 * 512, d_idx_q_sc + (size_t)q0 * 4,
-                        d_idx_k_grp[qi], d_idx_k_sc[qi],
-                        d_qsa_scores, pos_ptr, pos_imm + q0, max_groups, qb);
-                    k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
-                        d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups);
-                }
-            } else {
-                for (int q0 = 0; q0 < B; q0 += 16) {
-                    int qb = std::min(16, B - q0);
-                    k_qsa_idx_score_s8tc<16><<<256, 128, 0, stream>>>(
-                        d_idx_q_s8 + (size_t)q0 * 512, d_idx_q_sc + (size_t)q0 * 4,
-                        d_idx_k_grp[qi], d_idx_k_sc[qi],
-                        d_qsa_scores, pos_ptr, pos_imm + q0, max_groups, qb);
-                    k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
-                        d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups);
-                }
-            }
-            topk_arg = d_qsa_topk;
+        if (overlap_idx_full || overlap_idx_post) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_idx_done, 0));
+        } else if (need_qsa_idx) {
+            launch_qsa_indexer_post();
         }
+        const int* topk_arg = (need_qsa_idx && use_sparse) ? d_qsa_topk : nullptr;
         double tqsa_mid = 0.0;
         if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); tqsa_mid = now_sec(); prof_qsa_idx_ms += (tqsa_mid - pt0) * 1e3; }
 

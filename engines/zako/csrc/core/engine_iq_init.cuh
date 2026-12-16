@@ -26,6 +26,12 @@ inline void Qwen4IQEngine::init(
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_uva_pf_done, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_h2d_done[0], cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_h2d_done[1], cudaEventDisableTiming));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&indexer_stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_idx_start, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_idx_done, cudaEventDisableTiming));
+    if (const char* e_idx = std::getenv("ZAKO_QSA_INDEXER_STREAM")) {
+        use_indexer_stream = (std::atoi(e_idx) != 0);
+    }
     // Wave 117: keep use_async_pf_stage enabled for max_slots > 1 (+2.19x multi-slot prefill + idle-slab decode cache!)
     if (const char* e = std::getenv("BW_ASYNC_PF_STAGE")) use_async_pf_stage = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_DYNAMIC_RESIDENCY")) use_dynamic_residency = (atoi(e) != 0);

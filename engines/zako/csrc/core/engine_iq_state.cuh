@@ -68,6 +68,10 @@ struct Qwen4IQEngine {
     cudaEvent_t  ev_uva_pf       = nullptr;
     cudaEvent_t  ev_uva_pf_done  = nullptr;
     cudaEvent_t  ev_pf_h2d_done[2]{};
+    cudaStream_t indexer_stream  = nullptr;
+    cudaEvent_t  ev_idx_start    = nullptr;
+    cudaEvent_t  ev_idx_done     = nullptr;
+    bool use_indexer_stream      = true;
     bool use_async_pf_stage      = true;
     bool use_uva_prefetch        = true;
     int  vram_budget_mb          = 0;       // Optional --vram-budget / --vram-target-mib override (MiB)
@@ -708,7 +712,8 @@ struct Qwen4IQEngine {
         const block_q8_1* X_q8,
         void* Y,
         int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false,
-        bool reuse_x_fp8 = false
+        bool reuse_x_fp8 = false,
+        cudaStream_t exec_stream = nullptr
     );
     void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off = 0);
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm);
