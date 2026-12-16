@@ -35,6 +35,13 @@ __all__ = [
     "ClusterSaturatedError",
     "parse_node_spec",
     "extract_prefix_key",
+    "RADIX_PAGE_TOKENS",
+    "FNV1A_64_OFFSET_BASIS",
+    "FNV1A_64_PRIME",
+    "hash_single_page",
+    "hash_page_chain",
+    "compute_prefix_page_hashes",
+    "match_resident_prefix_pages",
     "estimate_prompt_tokens",
     "ClusterRouter",
     "_VALID_TIERS",
@@ -67,6 +74,87 @@ _EDITABLE_NODE_FIELDS = frozenset({
 _TRUTHY_STR = frozenset({"1", "true", "yes", "on"})
 _FALSY_STR = frozenset({"0", "false", "no", "off"})
 _CODE_SYMBOL_CHARS = frozenset("{}[]();:<>/*=+-_\\|&^%$#@~`\"'")
+
+
+RADIX_PAGE_TOKENS: int = 256
+FNV1A_64_OFFSET_BASIS: int = 0xCBF29CE484222325
+FNV1A_64_PRIME: int = 0x100000001B3
+_UINT64_MASK: int = 0xFFFFFFFFFFFFFFFF
+
+
+def hash_page_chain(
+    prev_hash: int,
+    tokens: Sequence[int],
+    page_tokens: int = RADIX_PAGE_TOKENS,
+) -> int:
+    """FNV-1a 64-bit page hash chained from `prev_hash`, matching `RadixKvTree::hash_page_chain` verbatim."""
+    h = int(prev_hash) & _UINT64_MASK
+    for i in range(int(page_tokens)):
+        h ^= int(tokens[i]) & _UINT64_MASK
+        h = (h * FNV1A_64_PRIME) & _UINT64_MASK
+    return h
+
+
+def hash_single_page(
+    tokens: Sequence[int],
+    page_tokens: int = RADIX_PAGE_TOKENS,
+) -> int:
+    """Standalone FNV-1a 64-bit hash of one `page_tokens`-token block, matching `RadixKvTree::hash_single_page`."""
+    return hash_page_chain(FNV1A_64_OFFSET_BASIS, tokens, page_tokens)
+
+
+def compute_prefix_page_hashes(
+    token_ids: Sequence[int],
+    page_tokens: int = RADIX_PAGE_TOKENS,
+) -> List[int]:
+    """Compute prefix-chained 64-bit FNV-1a page hashes for every full `page_tokens` chunk of `token_ids`."""
+    pt = max(1, int(page_tokens))
+    n_pages = len(token_ids) // pt
+    if n_pages <= 0:
+        return []
+    out: List[int] = []
+    h = FNV1A_64_OFFSET_BASIS
+    for p in range(n_pages):
+        base = p * pt
+        for i in range(pt):
+            h ^= int(token_ids[base + i]) & _UINT64_MASK
+            h = (h * FNV1A_64_PRIME) & _UINT64_MASK
+        out.append(h)
+    return out
+
+
+def match_resident_prefix_pages(
+    page_hashes: Sequence[int],
+    resident_pages: AbstractSet[int],
+) -> int:
+    """Return the longest contiguous prefix match (in pages) present in `resident_pages`."""
+    if not page_hashes or not resident_pages:
+        return 0
+    matched = 0
+    for h in page_hashes:
+        if h in resident_pages:
+            matched += 1
+        else:
+            break
+    return matched
+
+
+def _parse_page_hash(raw: Any) -> Optional[int]:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw & _UINT64_MASK
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        if s[0] in ("+", "-"):
+            s = s[1:]
+        try:
+            return int(s, 16) & _UINT64_MASK
+        except ValueError:
+            return None
+    return None
 
 
 class ClusterSaturatedError(RuntimeError):
@@ -126,6 +214,12 @@ class BackendNode:
     cache_lookups: int = 0
     _recent_prefixes: collections.OrderedDict = field(
         default_factory=collections.OrderedDict, repr=False, compare=False
+    )
+    _radix_pages_by_model: Dict[str, Set[int]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _radix_seq_by_model: Dict[str, int] = field(
+        default_factory=dict, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -346,6 +440,81 @@ class BackendNode:
             )
         return details
 
+    def radix_cached_pages(self) -> int:
+        return sum(len(s) for s in self._radix_pages_by_model.values())
+
+    def _apply_single_model_radix_update(self, model_key: str, entry: Dict[str, Any]) -> None:
+        if not isinstance(entry, dict):
+            return
+        pages = self._radix_pages_by_model.setdefault(model_key, set())
+        seq_raw = entry.get("seq")
+        if isinstance(seq_raw, int) and not isinstance(seq_raw, bool):
+            prev_seq = self._radix_seq_by_model.get(model_key, -1)
+            if seq_raw < prev_seq and not entry.get("clear") and "resident_hashes" not in entry:
+                return
+            self._radix_seq_by_model[model_key] = seq_raw
+
+        if isinstance(entry.get("resident_hashes"), list):
+            new_pages: Set[int] = set()
+            for item in entry["resident_hashes"]:
+                h = _parse_page_hash(item)
+                if h is not None:
+                    new_pages.add(h)
+            self._radix_pages_by_model[model_key] = new_pages
+            return
+
+        if entry.get("clear"):
+            pages.clear()
+        evict_list = entry.get("evict")
+        if isinstance(evict_list, list):
+            for item in evict_list:
+                h = _parse_page_hash(item)
+                if h is not None:
+                    pages.discard(h)
+        ins_list = entry.get("ins")
+        if isinstance(ins_list, list):
+            for item in ins_list:
+                h = _parse_page_hash(item)
+                if h is not None:
+                    pages.add(h)
+
+    def apply_radix_update(self, radix_kv: Any, *, default_model: str = "") -> None:
+        if not isinstance(radix_kv, dict):
+            return
+        flat_keys = ("ins", "evict", "clear", "resident_hashes")
+        if any(k in radix_kv for k in flat_keys):
+            mkey = (
+                str(default_model).strip()
+                or (self.models[0] if self.models else "")
+                or (self.discovered_models[0] if self.discovered_models else "")
+            )
+            self._apply_single_model_radix_update(mkey, radix_kv)
+            return
+        for mid, entry in radix_kv.items():
+            if isinstance(entry, dict):
+                self._apply_single_model_radix_update(str(mid).strip(), entry)
+
+    def radix_prefix_match_pages(self, model: str, page_hashes: Sequence[int]) -> int:
+        if not page_hashes or not self._radix_pages_by_model:
+            return 0
+        mkey = str(model or "").strip()
+        resident = self._radix_pages_by_model.get(mkey)
+        if not resident and mkey:
+            low = mkey.lower()
+            for k, v in self._radix_pages_by_model.items():
+                if k.lower() == low:
+                    resident = v
+                    break
+        if not resident:
+            resident = self._radix_pages_by_model.get("")
+        if not resident and len(self._radix_pages_by_model) == 1:
+            sole_key, sole_val = next(iter(self._radix_pages_by_model.items()))
+            if not mkey or not sole_key or self.supports_model(mkey):
+                resident = sole_val
+        if not resident:
+            return 0
+        return match_resident_prefix_pages(page_hashes, resident)
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize node metadata and live runtime status without exposing api_key."""
         return {
@@ -402,6 +571,7 @@ class BackendNode:
                 if self.ttft_samples > 0
                 else 0.0
             ),
+            "radix_cached_pages": self.radix_cached_pages(),
             "cache_hit_rate": (
                 round(self.cache_hits / self.cache_lookups, 4)
                 if self.cache_lookups > 0
@@ -803,6 +973,7 @@ class ClusterRouter:
         strict_node_concurrency: bool = True,
         worker_secret: str = "",
         access_control: Optional[AccessController] = None,
+        tokenizer_fn: Optional[Callable[[Dict[str, Any], str], Optional[Sequence[int]]]] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._nodes: Dict[str, BackendNode] = {}
@@ -826,6 +997,7 @@ class ClusterRouter:
 
         self._stop_event = threading.Event()
         self._health_thread: Optional[threading.Thread] = None
+        self._tokenizer_fn = tokenizer_fn
 
         if nodes:
             for node in nodes:
@@ -989,6 +1161,41 @@ class ClusterRouter:
             self._nodes[node.name] = node
             return node.to_dict()
 
+    def set_tokenizer(
+        self, tokenizer_fn: Optional[Callable[[Dict[str, Any], str], Optional[Sequence[int]]]]
+    ) -> None:
+        with self._lock:
+            self._tokenizer_fn = tokenizer_fn
+
+    def compute_request_page_hashes(
+        self, body: Dict[str, Any], model: str = ""
+    ) -> Tuple[int, ...]:
+        """Compute 256-token Radix page hashes for an incoming request body when tokens are available."""
+        raw_ids = body.get("prompt_token_ids")
+        if isinstance(raw_ids, (list, tuple)) and len(raw_ids) >= RADIX_PAGE_TOKENS:
+            try:
+                tok_ids = [int(t) for t in raw_ids]
+                return tuple(compute_prefix_page_hashes(tok_ids))
+            except (TypeError, ValueError):
+                pass
+        tok_fn = self._tokenizer_fn
+        if tok_fn is not None:
+            try:
+                tok_ids_opt = tok_fn(body, model)
+                if tok_ids_opt is not None and len(tok_ids_opt) >= RADIX_PAGE_TOKENS:
+                    return tuple(compute_prefix_page_hashes(tok_ids_opt))
+            except Exception:
+                pass
+        return ()
+
+    def update_node_radix_telemetry(self, name: str, radix_kv: Any) -> bool:
+        with self._lock:
+            node = self._nodes.get(name)
+            if node is None:
+                return False
+            node.apply_radix_update(radix_kv)
+            return True
+
     def register_node(self, node: BackendNode) -> Dict[str, Any]:
         if not isinstance(node, BackendNode):
             raise TypeError("node must be a BackendNode instance")
@@ -1010,6 +1217,9 @@ class ClusterRouter:
                 node.cache_hits = existing.cache_hits
                 node.cache_lookups = existing.cache_lookups
                 node._recent_prefixes = existing._recent_prefixes
+                if not node._radix_pages_by_model and existing._radix_pages_by_model:
+                    node._radix_pages_by_model = existing._radix_pages_by_model
+                    node._radix_seq_by_model = existing._radix_seq_by_model
                 if not node.discovered_models and existing.discovered_models:
                     node.discovered_models = list(existing.discovered_models)
                 node.discovered_metadata = dict(existing.discovered_metadata)
@@ -1042,6 +1252,7 @@ class ClusterRouter:
         models: Optional[List[str]] = None,
         draining: Optional[bool] = None,
         system_resources: Optional[Dict[str, Any]] = None,
+        radix_kv: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
             node = self._nodes.get(name)
@@ -1086,6 +1297,8 @@ class ClusterRouter:
                 node.draining = bool(draining)
             if isinstance(system_resources, dict):
                 node.system_resources = dict(system_resources)
+            if isinstance(radix_kv, dict):
+                node.apply_radix_update(radix_kv)
             self._apply_node_policy(node)
             node.last_heartbeat_at = time.time()
             if not node.draining:
@@ -1438,6 +1651,8 @@ class ClusterRouter:
         prefix_key: str = "",
         messages: Optional[Sequence[Dict[str, Any]]] = None,
         exclude: Optional[Set[str]] = None,
+        prompt_page_hashes: Optional[Sequence[int]] = None,
+        prompt_token_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[BackendNode, str, str]:
         """Internal locked selection returning (node, reason, resolved_model)."""
         excluded = exclude or set()
@@ -1517,13 +1732,52 @@ class ClusterRouter:
             chosen_tier = ""
             tier_candidates: List[BackendNode] = []
             sticky_hit = False
+            radix_matched_pages = 0
             chosen: Optional[BackendNode] = None
+
+            resolved_page_hashes: Sequence[int] = ()
+            if prompt_page_hashes:
+                resolved_page_hashes = prompt_page_hashes
+            elif prompt_token_ids and len(prompt_token_ids) >= RADIX_PAGE_TOKENS:
+                resolved_page_hashes = compute_prefix_page_hashes(prompt_token_ids)
+
+            # Live Radix KV residency-aware routing: score eligible workers by longest
+            # resident 256-token page-hash prefix match, breaking ties by load/slot availability.
+            if resolved_page_hashes:
+                radix_pool = active_pool
+                if ctx_overflow:
+                    for tier_name in tier_order:
+                        cands = [n for n in active_pool if n.tier == tier_name]
+                        if cands:
+                            radix_pool = cands
+                            break
+                radix_model = canonical_model or model
+                best_radix: Optional[Tuple[int, Tuple[float, int, float, str], BackendNode]] = None
+                for cand_node in radix_pool:
+                    m_pages = cand_node.radix_prefix_match_pages(radix_model, resolved_page_hashes)
+                    if m_pages <= 0:
+                        continue
+                    load_key = (
+                        float(1 + max(0, cand_node.active_requests) + max(0, cand_node.queue_depth))
+                        / float(cand_node.effective_weight),
+                        max(0, cand_node.active_requests) + max(0, cand_node.queue_depth),
+                        cand_node.last_rtt_ms if cand_node.last_rtt_ms is not None else 0.0,
+                        cand_node.name,
+                    )
+                    if best_radix is None or m_pages > best_radix[0] or (
+                        m_pages == best_radix[0] and load_key < best_radix[1]
+                    ):
+                        best_radix = (m_pages, load_key, cand_node)
+                if best_radix is not None:
+                    radix_matched_pages = best_radix[0]
+                    chosen = best_radix[2]
+                    chosen_tier = chosen.tier
 
             # Preserve warm prefix-cache affinity across tiers when not in ctx_overflow:
             # if a session spilled to a capacity node while fast was busy, keep it pinned
             # to that healthy, non-saturated node instead of bouncing it back to fast and
             # thrashing both nodes' prefix caches.
-            if prefix_key and not ctx_overflow:
+            if chosen is None and prefix_key and not ctx_overflow:
                 pinned_name = self.sticky_sessions.get(prefix_key, canonical_model or model)
                 if pinned_name:
                     for cand_node in active_pool:
@@ -1553,7 +1807,7 @@ class ClusterRouter:
                                 break
 
             if chosen is not None:
-                strategy_tag = "sticky"
+                strategy_tag = "radix_kv" if radix_matched_pages > 0 else "sticky"
             elif prefix_key:
                 chosen = max(
                     tier_candidates,
@@ -1576,7 +1830,7 @@ class ClusterRouter:
                 reason = f"failover:{chosen_tier}"
             elif ctx_overflow:
                 reason = f"tier:{chosen_tier}+ctx_overflow"
-            elif chosen_tier != tier_order[0] and not sticky_hit:
+            elif chosen_tier != tier_order[0] and not sticky_hit and radix_matched_pages == 0:
                 reason = f"spill:{chosen_tier}+{strategy_tag}"
             elif saturated_fallback:
                 reason = f"tier:{chosen_tier}+saturated"
@@ -1595,6 +1849,7 @@ class ClusterRouter:
                     "node": chosen.name,
                     "reason": reason,
                     "sticky_hit": sticky_hit,
+                    "radix_matched_pages": radix_matched_pages,
                     "candidates": list(candidates),
                     "candidate_index": cand_idx,
                     "failover": bool(excluded) or cand_idx > 0,
@@ -1612,6 +1867,7 @@ class ClusterRouter:
                     "node": chosen.name,
                     "reason": reason,
                     "sticky_hit": sticky_hit,
+                    "radix_matched_pages": radix_matched_pages,
                     "candidates": list(candidates),
                     "candidate_index": cand_idx,
                     "failover": bool(excluded) or cand_idx > 0,
@@ -1631,8 +1887,10 @@ class ClusterRouter:
         prefix_key: str = "",
         messages: Optional[Sequence[Dict[str, Any]]] = None,
         exclude: Optional[Set[str]] = None,
+        prompt_page_hashes: Optional[Sequence[int]] = None,
+        prompt_token_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[BackendNode, str]:
-        """Select the best backend node using Tier-A context/memory/saturation + Tier-B HRW."""
+        """Select the best backend node using Tier-A context/memory/saturation + live Radix KV residency / HRW."""
         with self._lock:
             chosen, reason, _ = self._select_node_locked(
                 model=model,
@@ -1641,6 +1899,8 @@ class ClusterRouter:
                 prefix_key=prefix_key,
                 messages=messages,
                 exclude=exclude,
+                prompt_page_hashes=prompt_page_hashes,
+                prompt_token_ids=prompt_token_ids,
             )
             return chosen, reason
 
@@ -1652,6 +1912,8 @@ class ClusterRouter:
         max_tokens: int = 0,
         prefix_key: str = "",
         exclude: Optional[Set[str]] = None,
+        prompt_page_hashes: Optional[Sequence[int]] = None,
+        prompt_token_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[BackendNode, str, str]:
         """Atomically select a backend node + resolved model and reserve an active slot."""
         with self._lock:
@@ -1661,6 +1923,8 @@ class ClusterRouter:
                 max_tokens=max_tokens,
                 prefix_key=prefix_key,
                 exclude=exclude,
+                prompt_page_hashes=prompt_page_hashes,
+                prompt_token_ids=prompt_token_ids,
             )
             chosen.active_requests += 1
             return chosen, reason, resolved_model
@@ -1673,6 +1937,8 @@ class ClusterRouter:
         max_tokens: int = 0,
         prefix_key: str = "",
         exclude: Optional[Set[str]] = None,
+        prompt_page_hashes: Optional[Sequence[int]] = None,
+        prompt_token_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[BackendNode, str]:
         """Atomically select a backend node and reserve an active slot under one lock."""
         chosen, reason, _ = self.select_and_acquire_node_with_model(
@@ -1681,6 +1947,8 @@ class ClusterRouter:
             max_tokens=max_tokens,
             prefix_key=prefix_key,
             exclude=exclude,
+            prompt_page_hashes=prompt_page_hashes,
+            prompt_token_ids=prompt_token_ids,
         )
         return chosen, reason
 
@@ -1731,6 +1999,7 @@ class ClusterRouter:
         probed_max_memory_gib: Optional[float] = None
         probed_max_queue: Optional[int] = None
         probed_model_slots: Dict[str, int] = {}
+        probed_radix_kv: Optional[Dict[str, Any]] = None
 
         conn: Optional[http.client.HTTPConnection] = None
         try:
@@ -1764,6 +2033,9 @@ class ClusterRouter:
                                 iv = positive_int(v)
                                 if mid_k and iv is not None:
                                     probed_model_slots[mid_k] = iv
+                        rk = parsed_health.get("radix_kv")
+                        if isinstance(rk, dict):
+                            probed_radix_kv = rk
                 except Exception:
                     pass
             else:
@@ -1837,6 +2109,8 @@ class ClusterRouter:
                 node.max_memory_gib = probed_max_memory_gib
             if probed_max_queue is not None:
                 node.max_queue = probed_max_queue
+            if probed_radix_kv is not None:
+                node.apply_radix_update(probed_radix_kv)
             self._apply_node_policy(node)
             if healthy and discovered_metadata and self._model_policies:
                 for mid_k, meta in discovered_metadata.items():

@@ -332,6 +332,7 @@ class _WorkerClusterClient:
         if not self.gateway_url:
             return False
         caps = self.capabilities()
+        radix_full, radix_seqs = self._collect_radix_full()
         payload = {
             "name": self.name,
             "url": self.url,
@@ -348,17 +349,75 @@ class _WorkerClusterClient:
             "ram_available_mib": caps["ram_available_mib"],
             "system_resources": collect_system_resources(),
         }
+        if radix_full:
+            payload["radix_kv"] = radix_full
         status, body = self._post("/internal/cluster/register", payload)
         if 200 <= status < 300:
+            self._ack_radix_deltas(radix_seqs)
             print(f"[cluster] Registered worker '{self.name}' ({self.url}) with {self.gateway_url}", flush=True)
             return True
         sys.stderr.write(f"[cluster] Register failed ({status}): {body}\n")
         return False
 
+    def _collect_radix_full(self) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        seqs: Dict[str, int] = {}
+        if self._is_pool and hasattr(self._ctx, "radix_telemetry_snapshot"):
+            snaps = self._ctx.radix_telemetry_snapshot()  # type: ignore[union-attr]
+            for mid, snap in snaps.items():
+                out[mid] = {
+                    "page_tokens": int(snap.get("page_tokens", 256)),
+                    "seq": int(snap.get("seq", 0)),
+                    "clear": True,
+                    "ins": list(snap.get("resident_hashes", ())),
+                    "evict": [],
+                }
+                seqs[mid] = int(snap.get("seq", 0))
+        elif hasattr(self._ctx, "radix_telemetry_snapshot"):
+            snap = self._ctx.radix_telemetry_snapshot()  # type: ignore[union-attr]
+            if snap is not None:
+                mid = str(getattr(self._ctx, "model_id", "") or "")
+                out[mid] = {
+                    "page_tokens": int(snap.get("page_tokens", 256)),
+                    "seq": int(snap.get("seq", 0)),
+                    "clear": True,
+                    "ins": list(snap.get("resident_hashes", ())),
+                    "evict": [],
+                }
+                seqs[mid] = int(snap.get("seq", 0))
+        return out, seqs
+
+    def _peek_radix_deltas(self) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        seqs: Dict[str, int] = {}
+        if self._is_pool and hasattr(self._ctx, "peek_radix_telemetry_deltas"):
+            deltas = self._ctx.peek_radix_telemetry_deltas()  # type: ignore[union-attr]
+            for mid, delta in deltas.items():
+                if delta.get("clear") or delta.get("ins") or delta.get("evict"):
+                    out[mid] = delta
+                    seqs[mid] = int(delta.get("seq", 0))
+        elif hasattr(self._ctx, "peek_radix_telemetry_delta"):
+            delta = self._ctx.peek_radix_telemetry_delta()  # type: ignore[union-attr]
+            if delta is not None and (delta.get("clear") or delta.get("ins") or delta.get("evict")):
+                mid = str(getattr(self._ctx, "model_id", "") or "")
+                out[mid] = delta
+                seqs[mid] = int(delta.get("seq", 0))
+        return out, seqs
+
+    def _ack_radix_deltas(self, seqs: Dict[str, int]) -> None:
+        if not seqs:
+            return
+        if self._is_pool and hasattr(self._ctx, "ack_radix_telemetry_deltas"):
+            self._ctx.ack_radix_telemetry_deltas(seqs)  # type: ignore[union-attr]
+        elif hasattr(self._ctx, "ack_radix_telemetry_delta"):
+            for seq in seqs.values():
+                self._ctx.ack_radix_telemetry_delta(seq)  # type: ignore[union-attr]
+
     def _heartbeat_once(self) -> bool:
         if not self.gateway_url:
             return False
         caps = self.capabilities()
+        radix_deltas, radix_seqs = self._peek_radix_deltas()
         payload = {
             "name": self.name,
             "url": self.url,
@@ -366,11 +425,14 @@ class _WorkerClusterClient:
             **caps,
             "system_resources": collect_system_resources(),
         }
+        if radix_deltas:
+            payload["radix_kv"] = radix_deltas
         status, body = self._post("/internal/cluster/heartbeat", payload)
         if status == 404:
             sys.stderr.write(f"[cluster] Heartbeat 404 from {self.gateway_url}; re-registering...\n")
             return self.register()
         if 200 <= status < 300:
+            self._ack_radix_deltas(radix_seqs)
             return True
         sys.stderr.write(f"[cluster] Heartbeat failed ({status}): {body}\n")
         return False

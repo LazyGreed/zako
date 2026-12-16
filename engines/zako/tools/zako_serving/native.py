@@ -99,6 +99,48 @@ def _engine_subprocess_env(
 
     return env
 
+def parse_kv_delta_line(parts: Sequence[str]) -> Tuple[bool, List[Tuple[bool, int]]]:
+    """Parse a `KV_DELTA`, `KV_INS`, or `KV_EVICT` stdout line into (cleared, [(is_insert, hash64), ...]).
+
+    Never raises on malformed tokens; unknown or invalid tokens are skipped safely so
+    telemetry lines can never disrupt `TOK`/`DONE`/`ERR` stream parsing.
+    """
+    if not parts:
+        return False, []
+    tag = parts[0]
+    cleared = False
+    events: List[Tuple[bool, int]] = []
+    if tag == "KV_DELTA":
+        for tok in parts[1:]:
+            if tok == "CLEAR":
+                cleared = True
+                events.clear()
+                continue
+            if len(tok) >= 2 and tok[0] in ("+", "-"):
+                try:
+                    h = int(tok[1:], 16) & 0xFFFFFFFFFFFFFFFF
+                except ValueError:
+                    continue
+                events.append((tok[0] == "+", h))
+    elif tag == "KV_INS":
+        for tok in parts[1:]:
+            raw = tok[1:] if tok.startswith("+") else tok
+            try:
+                h = int(raw, 16) & 0xFFFFFFFFFFFFFFFF
+            except ValueError:
+                continue
+            events.append((True, h))
+    elif tag == "KV_EVICT":
+        for tok in parts[1:]:
+            raw = tok[1:] if tok.startswith("-") else tok
+            try:
+                h = int(raw, 16) & 0xFFFFFFFFFFFFFFFF
+            except ValueError:
+                continue
+            events.append((False, h))
+    return cleared, events
+
+
 class EngineWorker:
     """Thread-safe manager around `--serve-stdin` or concurrent `--serve-batch` CUDA engine.
     Enforces explicit lifecycle, bounded queues, request deadlines, and cancellation."""
@@ -170,6 +212,15 @@ class EngineWorker:
         self._stdout_buf = bytearray()
         self._start_count = 0
         self.restarts = 0
+        self._radix_lock = threading.Lock()
+        self._radix_pages: Set[int] = set()
+        self._radix_seq: int = 0
+        self._radix_pending_clear: bool = False
+        self._radix_pending_events: List[Tuple[bool, int]] = []
+        self._radix_total_ins: int = 0
+        self._radix_total_evict: int = 0
+        self._radix_page_tokens: int = 256
+        self._on_radix_delta: Optional[Callable[[bool, List[Tuple[bool, int]]], None]] = None
         if auto_start:
             self.start()
 
@@ -245,6 +296,92 @@ class EngineWorker:
                 self._enqueue_bounded(q, ("err", reason))
             self._queues.clear()
 
+    def set_radix_delta_callback(
+        self, cb: Optional[Callable[[bool, List[Tuple[bool, int]]], None]]
+    ) -> None:
+        with self._radix_lock:
+            self._on_radix_delta = cb
+
+    def _reset_radix_state(self) -> None:
+        with self._radix_lock:
+            had_state = bool(self._radix_pages) or bool(self._radix_pending_events)
+            self._radix_pages.clear()
+            self._radix_pending_events.clear()
+            if had_state:
+                self._radix_pending_clear = True
+                self._radix_seq += 1
+
+    def _handle_radix_telemetry_parts(self, parts: Sequence[str]) -> None:
+        try:
+            cleared, events = parse_kv_delta_line(parts)
+            if not cleared and not events:
+                return
+            with self._radix_lock:
+                if cleared:
+                    self._radix_pages.clear()
+                    self._radix_pending_events.clear()
+                    self._radix_pending_clear = True
+                for is_ins, h in events:
+                    if is_ins:
+                        self._radix_pages.add(h)
+                        self._radix_total_ins += 1
+                    else:
+                        self._radix_pages.discard(h)
+                        self._radix_total_evict += 1
+                    self._radix_pending_events.append((is_ins, h))
+                self._radix_seq += 1
+                cb = self._on_radix_delta
+            if cb is not None:
+                try:
+                    cb(cleared, list(events))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def radix_snapshot(self, *, max_hashes: int = 8192) -> Dict[str, Any]:
+        with self._radix_lock:
+            hashes = sorted(self._radix_pages)
+            truncated = len(hashes) > max_hashes
+            if truncated:
+                hashes = hashes[:max_hashes]
+            return {
+                "page_tokens": self._radix_page_tokens,
+                "seq": self._radix_seq,
+                "resident_count": len(self._radix_pages),
+                "total_inserts": self._radix_total_ins,
+                "total_evictions": self._radix_total_evict,
+                "resident_hashes": [f"{h:016x}" for h in hashes],
+                "truncated": truncated,
+            }
+
+    def peek_radix_delta(self) -> Dict[str, Any]:
+        """Return compact pending Radix KV deltas without clearing until ack_radix_delta(seq)."""
+        with self._radix_lock:
+            ins_set: Set[int] = set()
+            evict_set: Set[int] = set()
+            for is_ins, h in self._radix_pending_events:
+                if is_ins:
+                    evict_set.discard(h)
+                    ins_set.add(h)
+                else:
+                    ins_set.discard(h)
+                    evict_set.add(h)
+            return {
+                "page_tokens": self._radix_page_tokens,
+                "seq": self._radix_seq,
+                "clear": self._radix_pending_clear,
+                "ins": [f"{h:016x}" for h in sorted(ins_set)],
+                "evict": [f"{h:016x}" for h in sorted(evict_set)],
+                "resident_count": len(self._radix_pages),
+            }
+
+    def ack_radix_delta(self, seq: int) -> None:
+        with self._radix_lock:
+            if seq >= self._radix_seq:
+                self._radix_pending_clear = False
+                self._radix_pending_events.clear()
+
     def _batch_reader_loop(self) -> None:
         proc = self.proc
         if proc is None or proc.stdout is None:
@@ -288,6 +425,8 @@ class EngineWorker:
                     q = self._queues.pop(rid, None)
                 if q is not None:
                     self._enqueue_bounded(q, ("err", msg))
+            elif tag in ("KV_DELTA", "KV_INS", "KV_EVICT"):
+                self._handle_radix_telemetry_parts(parts)
         self._fail_all_queues("Engine process exited unexpectedly")
 
     def start(self) -> None:
@@ -340,6 +479,7 @@ class EngineWorker:
     def stop(self) -> None:
         self._stop_ev.set()
         self._fail_all_queues("Engine worker stopped")
+        self._reset_radix_state()
         proc = self.proc
         self.proc = None
         if proc is not None:

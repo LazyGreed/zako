@@ -342,6 +342,26 @@ inline std::shared_ptr<zako_kv::RadixGdnCheckpoint> Qwen4IQEngine::capture_slot_
     return ckpt;
 }
 
+inline void Qwen4IQEngine::flush_radix_telemetry_stdout() {
+    if (!radix_telemetry_enabled || !radix_kv.has_pending_deltas()) return;
+    bool cleared = false;
+    std::vector<std::pair<bool, uint64_t>> events;
+    if (!radix_kv.drain_deltas(events, cleared)) return;
+    if (!cleared && events.empty()) return;
+    std::string line;
+    line.reserve(16 + (cleared ? 6 : 0) + events.size() * 19);
+    line += "KV_DELTA";
+    if (cleared) line += " CLEAR";
+    char buf[24];
+    for (const auto& ev : events) {
+        int n = std::snprintf(buf, sizeof(buf), " %c%016llx", ev.first ? '+' : '-', (unsigned long long)ev.second);
+        if (n > 0) line.append(buf, static_cast<size_t>(n));
+    }
+    line.push_back('\n');
+    std::fwrite(line.data(), 1, line.size(), stdout);
+    std::fflush(stdout);
+}
+
 inline void Qwen4IQEngine::insert_slot_radix_prefix(
     int slot, const std::vector<int64_t>& prompt_ids, int pos_aligned,
     bool save_gdn_ckpt, bool has_next_tok, int64_t next_tok
