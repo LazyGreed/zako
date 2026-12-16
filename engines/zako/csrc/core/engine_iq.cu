@@ -132,6 +132,7 @@ int main(int argc, char** argv) {
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
     int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 256, force_vram = 0, vram_budget = 0, df_vocab = VOCAB_SIZE;
+    int df_verify_t_cli = 0;
     Qwen4IQEngine::SamplingParams cli_sp;
     float cvec_scale = 1.0f;
     bool profile_step = false;
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf")        ple_path     = next();
         else if (a == "--dflash")          dflash_path  = next();
         else if (a == "--df-vocab")        df_vocab     = std::stoi(next());
+        else if (a == "--df-verify-t")     df_verify_t_cli = std::max(2, std::min(8, std::stoi(next())));
         else if (a == "--cvec")            cvec_path    = next();
         else if (a == "--cvec-scale")      cvec_scale   = std::stof(next());
         else if (a == "--lamq-experts")    lamq_experts = next();
@@ -222,6 +224,10 @@ int main(int argc, char** argv) {
     eng.max_parked_slots = std::max(0, std::min(48, max_parked_slots));
     eng.total_slots = std::min(64, eng.max_slots + eng.max_parked_slots);
     eng.df_vocab_limit = df_vocab;
+    if (df_verify_t_cli >= 2 && df_verify_t_cli <= 8) {
+        eng.df_verify_T = df_verify_t_cli;
+        eng.df_verify_T_explicit = true;
+    }
     eng.disable_wy = no_wy;
     // Auto-discover sibling LAMQ 5.3-bit expert bundle when not explicitly disabled (ZAKO_NO_LAMQ=1)
     if (lamq_meta.empty() && lamq_experts.empty() && !std::getenv("ZAKO_NO_LAMQ")) {
@@ -540,7 +546,6 @@ int main(int argc, char** argv) {
             if (v >= 0.0 && v <= 1e6) prefix_sched_age_tps = v;
         }
         const int ckpt_iv = Qwen4IQEngine::gdn_checkpoint_interval();
-        int df_owner_slot = -1;
         std::vector<Req> active;
         std::deque<Req> prefilling;
         std::vector<float> h_batch_logits;
@@ -630,9 +635,7 @@ int main(int argc, char** argv) {
                 int free_sl = eng.slot_scheduler.acquire_active();
                 if (free_sl < 0) break;
                 next_r.slot = free_sl;
-                const bool solo_admit = active.empty() && prefilling.empty();
-                next_r.pop_df = allow_batch_dflash && solo_admit;
-                if (!solo_admit) df_owner_slot = -1;
+                next_r.pop_df = allow_batch_dflash;
 
                 if (eng.d_kv_page_table != nullptr) {
                     int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + std::min(next_r.max_new, kv_admit_headroom) + 1);
@@ -652,12 +655,12 @@ int main(int argc, char** argv) {
                         eng.prefix_cache_hits++;
                         next_r.pf_off = radix_toks;
                         next_r.matched_prefix_idx = -1;
-                        next_r.pop_df = false;
+                        next_r.pop_df = allow_batch_dflash && (((int)next_r.prompt.size() - radix_toks) >= DF_SLIDING_WIN);
+                        if (free_sl >= 0 && free_sl < 16) eng.slot_df_valid[free_sl] = false;
                         next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
                         if (radix_toks == (int)next_r.prompt.size() && radix_has_next) {
                             next_r.pos = radix_toks;
                             next_r.cur_tok = radix_next;
-                            df_owner_slot = -1;
                             exact_hit_done = true;
                         }
                         radix_restored = true;
@@ -685,7 +688,6 @@ int main(int argc, char** argv) {
                             eng.register_slot_prefix_pages(free_sl, next_r.prompt);
                             next_r.pos = N;
                             next_r.cur_tok = cached_next;
-                            df_owner_slot = next_r.pop_df ? free_sl : -1;
                             exact_hit_done = true;
                         }
                     } else {
@@ -715,13 +717,12 @@ int main(int argc, char** argv) {
                         printf("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
                         eng.release_slot_kv_pages(free_sl);
                         eng.slot_scheduler.release_slot(free_sl);
-                        if (df_owner_slot == free_sl) df_owner_slot = -1;
+                        if (free_sl >= 0 && free_sl < 16) eng.slot_df_valid[free_sl] = false;
                     } else {
                         active.push_back(std::move(next_r));
                     }
                     fflush(stdout);
                 } else {
-                    if (next_r.pop_df) df_owner_slot = free_sl;
                     prefilling.push_back(std::move(next_r));
                 }
             }
@@ -755,7 +756,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     const bool is_last = (pr.pf_off + B == n);
-                    const bool do_df = pr.pop_df && (df_owner_slot == pr.slot);
+                    const bool do_df = pr.pop_df;
                     int64_t first_tok = 0;
                     auto t_pf0 = std::chrono::high_resolution_clock::now();
                     bool pf_ok = eng.prefill_slot_chunk(
@@ -767,7 +768,7 @@ int main(int argc, char** argv) {
                         fflush(stdout);
                         eng.release_slot_kv_pages(pr.slot);
                         eng.slot_scheduler.release_slot(pr.slot);
-                        if (df_owner_slot == pr.slot) df_owner_slot = -1;
+                        if (pr.slot >= 0 && pr.slot < 16) eng.slot_df_valid[pr.slot] = false;
                         prefilling.pop_front();
                         continue;
                     }
@@ -799,7 +800,7 @@ int main(int argc, char** argv) {
                             printf("DONE %s %d %.1f 0.0\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps);
                             eng.release_slot_kv_pages(done_pf.slot);
                             eng.slot_scheduler.release_slot(done_pf.slot);
-                            if (df_owner_slot == done_pf.slot) df_owner_slot = -1;
+                            if (done_pf.slot >= 0 && done_pf.slot < 16) eng.slot_df_valid[done_pf.slot] = false;
                         } else {
                             active.push_back(std::move(done_pf));
                         }
@@ -827,7 +828,7 @@ int main(int argc, char** argv) {
                         printf("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
                         eng.release_slot_kv_pages(r.slot);
                         eng.slot_scheduler.release_slot(r.slot);
-                        if (df_owner_slot == r.slot) df_owner_slot = -1;
+                        if (r.slot >= 0 && r.slot < 16) eng.slot_df_valid[r.slot] = false;
                         freed_any = true;
                     } else {
                         if (r.slot >= 0 && r.slot < (int)eng.slot_kv_reserved_pages.size()) {
@@ -845,80 +846,154 @@ int main(int argc, char** argv) {
                 if (active.empty()) continue;
             }
 
-            // 2a. Single-active-user DFlash2 fast path (2x+ decode speedup when solo; yields immediately on new arrival!)
-            bool pending_empty = true;
-            if (active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot) {
-                std::lock_guard<std::mutex> lk(q_mtx);
-                pending_empty = pending.empty();
-            }
-            bool hs_allow_df = true;
-            if (eng.use_hybridspec_adaptive && active.size() == 1) {
-                int ak = eng.adaptive_spec_ctrl.recommended_draft_k(1);
-                if (ak <= 0) {
-                    hs_allow_df = false;
-                } else {
-                    eng.df_verify_T = std::clamp(ak + 1, 2, std::min(8, eng.max_verify_T));
+            // 2a. DFlash2 Speculative Decode fast path: Single-slot (B=1) AND Batched Multi-Slot (B=2..10)!
+            if (allow_batch_dflash && active.size() == 1 && prefilling.empty()) {
+                auto& r0 = active[0];
+                bool pending_empty = true;
+                if (r0.slot >= 0 && r0.slot < 16 && eng.slot_df_valid[r0.slot]) {
+                    std::lock_guard<std::mutex> lk(q_mtx);
+                    pending_empty = pending.empty();
                 }
-            }
-            const bool df_use_sample = (active.size() == 1) && active[0].sp.needs_sampling(active[0].in_think);
-            const bool df_budget_safe = (active.size() == 1) && (df_use_sample || !(active[0].think_budget > 0 &&
-                (active[0].in_think
-                    ? (active[0].think_tokens_generated + eng.df_verify_T > active[0].think_budget)
-                    : (active[0].think_budget < eng.df_verify_T))));
-            if (hs_allow_df && active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
-                df_budget_safe && active[0].pos + eng.df_verify_T < max_ctx_limit - 2 && active[0].gen_cnt < active[0].max_new) {
-                auto& r = active[0];
-                int64_t df_toks[16];
-                int max_acc = std::min(r.max_new - r.gen_cnt, max_ctx_limit - 2 - r.pos);
-                const int used_vt_sb = eng.df_verify_T;
-                auto t_df0 = std::chrono::high_resolution_clock::now();
-                int n_acc = df_use_sample
-                    ? eng.forward_slot_dflash_step_sampled(
-                        r.slot, r.pos, r.cur_tok, max_acc, r.stops,
-                        r.sp, r.rng, r.gen_counts, r.recent_set,
-                        r.in_think, r.think_tokens_generated, h_batch_logits, df_toks)
-                    : eng.forward_slot_dflash_step(r.slot, r.pos, r.cur_tok, max_acc, r.stops, df_toks);
-                if (n_acc > 0) {
-                    auto t_now = std::chrono::high_resolution_clock::now();
-                    if (eng.use_hybridspec_adaptive) {
-                        double df_ms = std::chrono::duration<double, std::milli>(t_now - t_df0).count();
-                        eng.adaptive_spec_ctrl.observe(1, used_vt_sb - 1, n_acc, df_ms);
+                bool hs_allow_df = true;
+                if (eng.use_hybridspec_adaptive) {
+                    int ak = eng.adaptive_spec_ctrl.recommended_draft_k(1);
+                    if (ak <= 0) {
+                        hs_allow_df = false;
+                    } else {
+                        eng.df_verify_T = std::clamp(ak + 1, 2, std::min(8, eng.max_verify_T));
                     }
-                    bool hit_stop = false;
-                    Qwen4IQEngine::SamplingParams sp_tb;
-                    sp_tb.thinking_token_budget = r.think_budget;
-                    for (int k = 0; k < n_acc; ++k) {
-                        r.pos++;
-                        r.cur_tok = df_toks[k];
-                        if (!df_use_sample) {
-                            sp_tb.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
-                            r.gen_counts[r.cur_tok]++;
-                            r.recent_set.insert(r.cur_tok);
+                }
+                const bool df_use_sample = r0.sp.needs_sampling(r0.in_think);
+                const bool df_budget_safe = df_use_sample || !(r0.think_budget > 0 &&
+                    (r0.in_think
+                        ? (r0.think_tokens_generated + eng.df_verify_T > r0.think_budget)
+                        : (r0.think_budget < eng.df_verify_T)));
+                if (hs_allow_df && r0.slot >= 0 && r0.slot < 16 && eng.slot_df_valid[r0.slot] && pending_empty &&
+                    df_budget_safe && r0.pos + eng.df_verify_T < max_ctx_limit - 2 && r0.gen_cnt < r0.max_new) {
+                    int64_t df_toks[16];
+                    int max_acc = std::min(r0.max_new - r0.gen_cnt, max_ctx_limit - 2 - r0.pos);
+                    const int used_vt_sb = eng.df_verify_T;
+                    auto t_df0 = std::chrono::high_resolution_clock::now();
+                    int n_acc = df_use_sample
+                        ? eng.forward_slot_dflash_step_sampled(
+                            r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops,
+                            r0.sp, r0.rng, r0.gen_counts, r0.recent_set,
+                            r0.in_think, r0.think_tokens_generated, h_batch_logits, df_toks)
+                        : eng.forward_slot_dflash_step(r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops, df_toks);
+                    if (n_acc > 0) {
+                        auto t_now = std::chrono::high_resolution_clock::now();
+                        if (eng.use_hybridspec_adaptive) {
+                            double df_ms = std::chrono::duration<double, std::milli>(t_now - t_df0).count();
+                            eng.adaptive_spec_ctrl.observe(1, used_vt_sb - 1, n_acc, df_ms);
                         }
-                        r.gen_cnt++;
-                        printf("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
-                        for (auto st : r.stops) if (r.cur_tok == st) hit_stop = true;
+                        bool hit_stop = false;
+                        Qwen4IQEngine::SamplingParams sp_tb;
+                        sp_tb.thinking_token_budget = r0.think_budget;
+                        for (int k = 0; k < n_acc; ++k) {
+                            r0.pos++;
+                            r0.cur_tok = df_toks[k];
+                            if (!df_use_sample) {
+                                sp_tb.apply_think_budget(r0.in_think, r0.think_tokens_generated, r0.cur_tok);
+                                r0.gen_counts[r0.cur_tok]++;
+                                r0.recent_set.insert(r0.cur_tok);
+                            }
+                            r0.gen_cnt++;
+                            printf("TOK %s %lld\n", r0.id.c_str(), (long long)r0.cur_tok);
+                            for (auto st : r0.stops) if (r0.cur_tok == st) hit_stop = true;
+                        }
+                        r0.df_steps++;
+                        r0.df_acc_sum += n_acc;
+                        if (hit_stop || r0.gen_cnt >= r0.max_new || r0.pos >= max_ctx_limit - 2) {
+                            double dec_s = std::chrono::duration<double>(t_now - r0.t_dec0).count();
+                            double pf_tps = (double)r0.prompt.size() / std::max(1e-9, r0.pf_s);
+                            double dec_tps = (r0.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r0.gen_cnt - 1) / dec_s) : 0.0;
+                            double avg_acc = (r0.df_steps > 0) ? ((double)r0.df_acc_sum / (double)r0.df_steps) : 1.0;
+                            printf("DONE %s %d %.1f %.1f %.3f\n", r0.id.c_str(), r0.gen_cnt, pf_tps, dec_tps, avg_acc);
+                            eng.release_slot_kv_pages(r0.slot);
+                            eng.slot_scheduler.release_slot(r0.slot);
+                            eng.slot_df_valid[r0.slot] = false;
+                            active.clear();
+                            eng.rebalance_experts(6);
+                        }
+                        fflush(stdout);
+                        continue;
                     }
-                    r.df_steps++;
-                    r.df_acc_sum += n_acc;
-                    if (hit_stop || r.gen_cnt >= r.max_new || r.pos >= max_ctx_limit - 2) {
-                        double dec_s = std::chrono::duration<double>(t_now - r.t_dec0).count();
-                        double pf_tps = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
-                        double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
-                        double avg_acc = (r.df_steps > 0) ? ((double)r.df_acc_sum / (double)r.df_steps) : 1.0;
-                        printf("DONE %s %d %.1f %.1f %.3f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, avg_acc);
-                        eng.release_slot_kv_pages(r.slot);
-                        eng.slot_scheduler.release_slot(r.slot);
-                        df_owner_slot = -1;
-                        active.clear();
-                        eng.rebalance_experts(6);
-                    }
-                    fflush(stdout);
-                    continue;
                 }
-                df_owner_slot = -1;
+            } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= 10) {
+                const int B_df = (int)active.size();
+                const int vt = eng.df_verify_T;
+                bool all_df_ready = (B_df * vt <= eng.max_verify_T) && (B_df * vt <= 256);
+                for (int b = 0; b < B_df && all_df_ready; ++b) {
+                    const auto& rb = active[b];
+                    if (rb.slot < 0 || rb.slot >= 16 || !eng.slot_df_valid[rb.slot] ||
+                        rb.pos + vt >= max_ctx_limit - 2 || rb.gen_cnt >= rb.max_new) {
+                        all_df_ready = false;
+                    }
+                }
+                if (all_df_ready) {
+                    int b_slots[16], b_pos[16], b_max_acc[16], b_n_acc[16];
+                    int64_t b_anchors[16], b_out_toks[16 * 8];
+                    const std::vector<int64_t>* b_stops[16];
+                    const Qwen4IQEngine::SamplingParams* b_sps[16];
+                    std::mt19937_64* b_rngs[16];
+                    std::unordered_map<int64_t, int>* b_gc[16];
+                    std::unordered_set<int64_t>* b_rs[16];
+                    bool* b_in_th[16];
+                    int* b_th_gen[16];
+                    for (int b = 0; b < B_df; ++b) {
+                        auto& rb = active[b];
+                        b_slots[b]   = rb.slot;
+                        b_pos[b]     = rb.pos;
+                        b_anchors[b] = rb.cur_tok;
+                        b_max_acc[b] = std::min(rb.max_new - rb.gen_cnt, max_ctx_limit - 2 - rb.pos);
+                        b_stops[b]   = &rb.stops;
+                        b_sps[b]     = &rb.sp;
+                        b_rngs[b]    = &rb.rng;
+                        b_gc[b]      = &rb.gen_counts;
+                        b_rs[b]      = &rb.recent_set;
+                        b_in_th[b]   = &rb.in_think;
+                        b_th_gen[b]  = &rb.think_tokens_generated;
+                    }
+                    if (eng.forward_batch_dflash_step(
+                            B_df, b_slots, b_pos, b_anchors, b_max_acc,
+                            b_stops, b_sps, b_rngs, b_gc, b_rs, b_in_th, b_th_gen,
+                            h_batch_logits, b_n_acc, b_out_toks)) {
+                        std::vector<Req> still_active;
+                        still_active.reserve(B_df);
+                        auto t_now = std::chrono::high_resolution_clock::now();
+                        for (int b = 0; b < B_df; ++b) {
+                            auto& rb = active[b];
+                            int na = b_n_acc[b];
+                            bool hit_stop = false;
+                            for (int k = 0; k < na; ++k) {
+                                rb.pos++;
+                                rb.cur_tok = b_out_toks[(size_t)b * 8 + k];
+                                rb.gen_cnt++;
+                                printf("TOK %s %lld\n", rb.id.c_str(), (long long)rb.cur_tok);
+                                for (auto st : rb.stops) if (rb.cur_tok == st) hit_stop = true;
+                            }
+                            rb.df_steps++;
+                            rb.df_acc_sum += na;
+                            if (hit_stop || rb.gen_cnt >= rb.max_new || rb.pos >= max_ctx_limit - 2) {
+                                double dec_s = std::chrono::duration<double>(t_now - rb.t_dec0).count();
+                                double pf_tps = (double)rb.prompt.size() / std::max(1e-9, rb.pf_s);
+                                double dec_tps = (rb.gen_cnt > 1 && dec_s > 0.0) ? ((double)(rb.gen_cnt - 1) / dec_s) : 0.0;
+                                double avg_acc = (rb.df_steps > 0) ? ((double)rb.df_acc_sum / (double)rb.df_steps) : 1.0;
+                                printf("DONE %s %d %.1f %.1f %.3f\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc);
+                                eng.release_slot_kv_pages(rb.slot);
+                                eng.slot_scheduler.release_slot(rb.slot);
+                                if (rb.slot >= 0 && rb.slot < 16) eng.slot_df_valid[rb.slot] = false;
+                            } else {
+                                still_active.push_back(std::move(rb));
+                            }
+                        }
+                        fflush(stdout);
+                        active.swap(still_active);
+                        if (active.empty() && prefilling.empty()) eng.rebalance_experts(6);
+                        continue;
+                    }
+                }
             }
-            df_owner_slot = -1;
 
             // 2b. Step all active concurrent users in ONE batched forward pass!
             auto t_ar0 = std::chrono::high_resolution_clock::now();
@@ -985,6 +1060,9 @@ int main(int argc, char** argv) {
             } else {
                 eng.forward_batch_decode(B, slots, toks, pos, out_toks);
             }
+            if (allow_batch_dflash) {
+                eng.commit_batch_decode_dflash_taps(B, slots, pos);
+            }
 
             std::vector<Req> still_active;
             still_active.reserve(B);
@@ -1012,6 +1090,7 @@ int main(int argc, char** argv) {
                     printf("DONE %s %d %.1f %.1f %.3f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, avg_acc);
                     eng.release_slot_kv_pages(r.slot);
                     eng.slot_scheduler.release_slot(r.slot);
+                    if (r.slot >= 0 && r.slot < 16) eng.slot_df_valid[r.slot] = false;
                 } else {
                     still_active.push_back(std::move(r));
                 }

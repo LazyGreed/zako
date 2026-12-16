@@ -35,7 +35,10 @@ inline void Qwen4IQEngine::init(
     // Wave 117: keep use_async_pf_stage enabled for max_slots > 1 (+2.19x multi-slot prefill + idle-slab decode cache!)
     if (const char* e = std::getenv("BW_ASYNC_PF_STAGE")) use_async_pf_stage = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_DYNAMIC_RESIDENCY")) use_dynamic_residency = (atoi(e) != 0);
-    if (const char* e = std::getenv("BW_VERIFY_T")) { int v = atoi(e); if (v >= 2 && v <= 8) df_verify_T = v; }
+    if (!df_verify_T_explicit) {
+        if (const char* e = std::getenv("ZAKO_DF_VERIFY_T")) { int v = atoi(e); if (v >= 2 && v <= 8) df_verify_T = v; }
+        else if (const char* e = std::getenv("BW_VERIFY_T")) { int v = atoi(e); if (v >= 2 && v <= 8) df_verify_T = v; }
+    }
     if (const char* e = std::getenv("ZAKO_ADAPTIVE_SPEC")) use_hybridspec_adaptive = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_FUSED_GDN_COMMIT")) use_fused_gdn_commit = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_CPU_COLD_MOE")) use_cpu_cold_moe = (atoi(e) != 0);
@@ -131,9 +134,11 @@ inline void Qwen4IQEngine::init(
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_packed, h_cold_packed, 0));
     pinned_alloc(&h_cold_dst_idx, NUM_LAYERS * 16 * 8 * sizeof(int), cudaHostAllocMapped, "h_cold_dst_idx");
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_dst_idx, h_cold_dst_idx, 0));
-    vram_alloc(&d_batch_slots, 16 * sizeof(int), "d_batch_slots");
-    vram_alloc(&d_batch_pos, 16 * sizeof(int), "d_batch_pos");
-    vram_alloc(&d_batch_kv_base, 16 * sizeof(int), "d_batch_kv_base");
+    vram_alloc(&d_batch_slots, 256 * sizeof(int), "d_batch_slots");
+    vram_alloc(&d_batch_pos, 256 * sizeof(int), "d_batch_pos");
+    vram_alloc(&d_batch_kv_base, 256 * sizeof(int), "d_batch_kv_base");
+    vram_alloc(&d_batch_slot_ids, 16 * sizeof(int), "d_batch_slot_ids");
+    vram_alloc(&d_batch_n_acc, 16 * sizeof(int), "d_batch_n_acc");
     CUBLAS_CHECK(cublasCreate(&cublas_h));
     CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
     vram_alloc(&d_cublas_ws, 4ULL << 20, "d_cublas_ws");
@@ -1329,9 +1334,13 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
 
     if (has_dflash) {
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-            vram_alloc(&d_df_k_cache[l], (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16), "d_df_k_cache[l]");
-            vram_alloc(&d_df_v_cache[l], (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16), "d_df_v_cache[l]");
+            size_t df_slot_bytes = (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16);
+            alloc_slot_buf(&d_df_k_cache_all[l], (size_t)max_slots * df_slot_bytes, "d_df_k_cache_all[l]");
+            alloc_slot_buf(&d_df_v_cache_all[l], (size_t)max_slots * df_slot_bytes, "d_df_v_cache_all[l]");
+            d_df_k_cache[l] = d_df_k_cache_all[l];
+            d_df_v_cache[l] = d_df_v_cache_all[l];
         }
+        for (int s = 0; s < 16; ++s) { slot_df_ctx_len[s] = 0; slot_df_valid[s] = false; }
     }
 
     int C = pf_chunk;

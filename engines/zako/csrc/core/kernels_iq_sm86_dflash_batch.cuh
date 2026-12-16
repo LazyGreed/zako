@@ -1093,6 +1093,302 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_batch_iq(
     sp_ptr[1] = make_float4(S[4], S[5], S[6], S[7]);
 }
 
+
+// ============================================================================
+// Batched Multi-Slot DFlash2 Verify & Commit Kernels (B_slots = 2..10, vt = 2..8)
+// ============================================================================
+__global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup_batch_verify(
+    const int64_t* __restrict__ token_ids,     // [B_slots * vt]
+    const int* __restrict__ slot_ids,          // [B_slots]
+    const int64_t* __restrict__ prev_toks_all, // [max_slots * 2]
+    const int64_t* __restrict__ multipliers,   // [3]
+    const int64_t* __restrict__ offsets,       // [16]
+    const int64_t* __restrict__ vocab_sizes,   // [16]
+    const block_iq4_nl* __restrict__ ple_tbl,
+    __nv_bfloat16* __restrict__ ple_emb_out,   // [B_slots * vt, 2048]
+    int vt
+) {
+    int idx = blockIdx.x;
+    int h   = blockIdx.y;
+    int d   = threadIdx.x;
+    int b   = idx / vt;
+    int k   = idx - b * vt;
+    int sl  = slot_ids[b];
+    const int64_t* pt = prev_toks_all + (size_t)sl * 2;
+    int64_t t0 = token_ids[idx];
+    int64_t t1 = (k >= 1) ? token_ids[idx - 1] : pt[1];
+    int64_t t2 = (k >= 2) ? token_ids[idx - 2] : ((k == 1) ? pt[1] : pt[0]);
+    if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
+    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
+    if (h >= 8) mixed ^= (t2 * multipliers[2]);
+    int64_t vs  = vocab_sizes[h];
+    int64_t rem = mixed % vs;
+    if (rem < 0) rem += vs;
+    int64_t row = rem + offsets[h];
+    int blk = d >> 5;
+    int inb = d & 31;
+    const block_iq4_nl* bp = ple_tbl + (size_t)row * 4 + blk;
+    float scale = __half2float(bp->d);
+    uint8_t byte_q = bp->qs[inb & 15];
+    int nib = (inb < 16) ? (byte_q & 0xF) : (byte_q >> 4);
+    float val = scale * (float)kvalues_iq4nl[nib];
+    ple_emb_out[(size_t)idx * PLE_IN_DIM + h * PLE_HEAD_DIM + d] = __float2bfloat16(val);
+}
+
+__global__ void __launch_bounds__(256) k_ple_dilated_conv_add_batch_verify(
+    __nv_bfloat16* __restrict__ hyper_io,           // [B_slots * vt, 8192]
+    const __nv_bfloat16* __restrict__ gated_val,    // [B_slots * vt, 8192]
+    const __nv_bfloat16* __restrict__ gv_normed,    // [B_slots * vt, 8192]
+    const __nv_bfloat16* __restrict__ conv_w,       // [8192, 4]
+    const __nv_bfloat16* __restrict__ conv_state_all, // [max_slots, 9, 8192] (read-only!)
+    const int* __restrict__ slot_ids,               // [B_slots]
+    int vt
+) {
+    int c = blockIdx.x * 256 + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= HC_DIM) return;
+    int sl = slot_ids[b];
+    const __nv_bfloat16* cs = conv_state_all + (size_t)sl * 9 * HC_DIM;
+    float w0 = __bfloat162float(conv_w[c * 4 + 0]);
+    float w1 = __bfloat162float(conv_w[c * 4 + 1]);
+    float w2 = __bfloat162float(conv_w[c * 4 + 2]);
+    float w3 = __bfloat162float(conv_w[c * 4 + 3]);
+    float ring[9];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) ring[i] = __bfloat162float(cs[(size_t)i * HC_DIM + c]);
+    int head = 0;
+    for (int k = 0; k < vt; ++k) {
+        size_t idx = (size_t)(b * vt + k);
+        float x  = __bfloat162float(gv_normed[idx * HC_DIM + c]);
+        float t9 = ring[head];
+        float t6 = ring[(head + 3) % 9];
+        float t3 = ring[(head + 6) % 9];
+        float acc = fmaf(w0, t9, fmaf(w1, t6, fmaf(w2, t3, w3 * x)));
+        float gv = __bfloat162float(gated_val[idx * HC_DIM + c]);
+        float h  = __bfloat162float(hyper_io[idx * HC_DIM + c]);
+        hyper_io[idx * HC_DIM + c] = __float2bfloat16(h + gv + silu_f32(acc));
+        ring[head] = x;
+        head = (head + 1 == 9) ? 0 : (head + 1);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_ple_dilated_conv_add_batch_commit(
+    const __nv_bfloat16* __restrict__ gv_normed,    // [B_slots * vt, 8192]
+    __nv_bfloat16* __restrict__ conv_state_all,     // [max_slots, 9, 8192]
+    const int* __restrict__ slot_ids,               // [B_slots]
+    const int* __restrict__ n_acc_arr,              // [B_slots]
+    int vt
+) {
+    int c = blockIdx.x * 256 + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= HC_DIM) return;
+    int sl = slot_ids[b];
+    int na = n_acc_arr[b];
+    if (na <= 0) return;
+    __nv_bfloat16* cs = conv_state_all + (size_t)sl * 9 * HC_DIM;
+    float ring[9];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) ring[i] = __bfloat162float(cs[(size_t)i * HC_DIM + c]);
+    int head = 0;
+    for (int k = 0; k < na; ++k) {
+        size_t idx = (size_t)(b * vt + k);
+        ring[head] = __bfloat162float(gv_normed[idx * HC_DIM + c]);
+        head = (head + 1 == 9) ? 0 : (head + 1);
+    }
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        cs[(size_t)i * HC_DIM + c] = __float2bfloat16(ring[(head + i) % 9]);
+    }
+}
+
+__global__ void __launch_bounds__(32) k_ple_prev_commit_batch_verify(
+    int64_t* __restrict__ prev_toks_all,       // [max_slots * 2]
+    const int* __restrict__ slot_ids,          // [B_slots]
+    const int64_t* __restrict__ token_ids,     // [B_slots * vt]
+    const int* __restrict__ n_acc_arr,         // [B_slots]
+    int B_slots, int vt
+) {
+    int b = threadIdx.x;
+    if (b >= B_slots) return;
+    int sl = slot_ids[b];
+    int na = n_acc_arr[b];
+    if (na <= 0) return;
+    int64_t* pt = prev_toks_all + (size_t)sl * 2;
+    int base = b * vt;
+    if (na >= 2) {
+        pt[0] = token_ids[base + na - 2];
+        pt[1] = token_ids[base + na - 1];
+    } else {
+        pt[0] = pt[1];
+        pt[1] = token_ids[base];
+    }
+}
+
+__global__ void __launch_bounds__(128) k_gdn_conv1d_silu_batch_verify_iq(
+    __nv_bfloat16* __restrict__ qkvz,          // [B_slots * vt, 12288]
+    const float* __restrict__ conv_w,          // [8192, 4]
+    const float* __restrict__ conv_state_all,  // [max_slots, 3, 8192] (read-only!)
+    __nv_bfloat16* __restrict__ preconv_save,  // [B_slots * vt, 8192]
+    const int* __restrict__ slot_ids,          // [B_slots]
+    int vt
+) {
+    int c = blockIdx.x * 128 + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= GDN_QKV_DIM) return;
+    int sl = slot_ids[b];
+    const float* cs = conv_state_all + (size_t)sl * 3 * GDN_QKV_DIM;
+    float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+    float h0 = cs[0 * GDN_QKV_DIM + c];
+    float h1 = cs[1 * GDN_QKV_DIM + c];
+    float h2 = cs[2 * GDN_QKV_DIM + c];
+    for (int k = 0; k < vt; ++k) {
+        size_t idx = (size_t)(b * vt + k);
+        __nv_bfloat16 x_bf = qkvz[idx * 12288 + c];
+        preconv_save[idx * GDN_QKV_DIM + c] = x_bf;
+        float x = __bfloat162float(x_bf);
+        float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
+        qkvz[idx * 12288 + c] = __float2bfloat16(silu_f32(y));
+        h0 = h1; h1 = h2; h2 = x;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_gdn_conv1d_silu_batch_commit_iq(
+    const __nv_bfloat16* __restrict__ preconv_save, // [B_slots * vt, 8192]
+    __nv_bfloat16* __restrict__ qkvz,               // [B_slots * vt, 12288]
+    const float* __restrict__ conv_w,               // [8192, 4]
+    float* __restrict__ conv_state_all,             // [max_slots, 3, 8192]
+    const int* __restrict__ slot_ids,               // [B_slots]
+    const int* __restrict__ n_acc_arr,              // [B_slots]
+    int vt
+) {
+    int c = blockIdx.x * 128 + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= GDN_QKV_DIM) return;
+    int sl = slot_ids[b];
+    int na = n_acc_arr[b];
+    if (na <= 0) return;
+    float* cs = conv_state_all + (size_t)sl * 3 * GDN_QKV_DIM;
+    float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+    float h0 = cs[0 * GDN_QKV_DIM + c];
+    float h1 = cs[1 * GDN_QKV_DIM + c];
+    float h2 = cs[2 * GDN_QKV_DIM + c];
+    for (int k = 0; k < na; ++k) {
+        size_t idx = (size_t)(b * vt + k);
+        float x = __bfloat162float(preconv_save[idx * GDN_QKV_DIM + c]);
+        float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
+        qkvz[idx * 12288 + c] = __float2bfloat16(silu_f32(y));
+        h0 = h1; h1 = h2; h2 = x;
+    }
+    cs[0 * GDN_QKV_DIM + c] = h0;
+    cs[1 * GDN_QKV_DIM + c] = h1;
+    cs[2 * GDN_QKV_DIM + c] = h2;
+}
+
+__global__ void __launch_bounds__(128) k_gdn_recurrence_batch_verify_iq(
+    const __nv_bfloat16* __restrict__ qkvz,  // [B_slots * vt, 12288]
+    const float* __restrict__ ba_raw,        // [B_slots * vt, 64]
+    const float* __restrict__ ssm_a,         // [32]
+    const float* __restrict__ dt_bias,       // [32]
+    float* __restrict__ state_all,           // [max_slots, 32, 128, 128]
+    const int* __restrict__ slot_ids,        // [B_slots]
+    __nv_bfloat16* __restrict__ out_bf16,    // [B_slots * vt, 4096] (nullptr on commit)
+    int vt,
+    const int* __restrict__ n_acc_arr,       // [B_slots] (nullptr on verify -> run all vt)
+    bool write_state
+) {
+    const int vh      = blockIdx.x;
+    const int vtile   = blockIdx.y;
+    const int b       = blockIdx.z;
+    const int sl      = slot_ids[b];
+    const int steps   = (n_acc_arr != nullptr) ? n_acc_arr[b] : vt;
+    if (steps <= 0) return;
+    const int kh      = vh & 15;
+    const int tid     = threadIdx.x;
+    const int v_local = tid >> 4;
+    const int k_lane  = tid & 15;
+    const int v_idx   = vtile * 8 + v_local;
+    const int k0      = k_lane * 8;
+
+    float* st_slot = state_all + (size_t)sl * (32ULL * 128ULL * 128ULL);
+    const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
+    float4* sp_ptr = reinterpret_cast<float4*>(st_slot + s_off);
+    float S[8];
+    {
+        float4 f0 = sp_ptr[0], f1 = sp_ptr[1];
+        S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
+        S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
+    }
+    const float nA  = ssm_a[vh];
+    const float dtb = dt_bias[vh];
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    __shared__ float s_q[128], s_k[128], s_v[8], smem_q[4], smem_k[4];
+
+    for (int k = 0; k < steps; ++k) {
+        if (k > 0) __syncthreads();
+        const size_t idx = (size_t)(b * vt + k);
+        const __nv_bfloat16* row = qkvz + idx * 12288;
+        float qv = __bfloat162float(row[kh * 128 + tid]);
+        float kv = __bfloat162float(row[2048 + kh * 128 + tid]);
+        s_q[tid] = qv;
+        s_k[tid] = kv;
+        if (tid < 8) s_v[tid] = __bfloat162float(row[4096 + vh * 128 + vtile * 8 + tid]);
+
+        float qsq = warp_reduce_sum(qv * qv);
+        float ksq = warp_reduce_sum(kv * kv);
+        if ((tid & 31) == 0) { smem_q[tid >> 5] = qsq; smem_k[tid >> 5] = ksq; }
+        __syncthreads();
+
+        float q_inv = rsqrtf((smem_q[0] + smem_q[1]) + (smem_q[2] + smem_q[3]) + 1e-6f) * Q_SCALE;
+        float k_inv = rsqrtf((smem_k[0] + smem_k[1]) + (smem_k[2] + smem_k[3]) + 1e-6f);
+
+        float kt[8], qt[8];
+        float4 kf0 = reinterpret_cast<const float4*>(s_k + k0)[0];
+        float4 kf1 = reinterpret_cast<const float4*>(s_k + k0)[1];
+        float4 qf0 = reinterpret_cast<const float4*>(s_q + k0)[0];
+        float4 qf1 = reinterpret_cast<const float4*>(s_q + k0)[1];
+        kt[0]=kf0.x*k_inv; kt[1]=kf0.y*k_inv; kt[2]=kf0.z*k_inv; kt[3]=kf0.w*k_inv;
+        kt[4]=kf1.x*k_inv; kt[5]=kf1.y*k_inv; kt[6]=kf1.z*k_inv; kt[7]=kf1.w*k_inv;
+        qt[0]=qf0.x*q_inv; qt[1]=qf0.y*q_inv; qt[2]=qf0.z*q_inv; qt[3]=qf0.w*q_inv;
+        qt[4]=qf1.x*q_inv; qt[5]=qf1.y*q_inv; qt[6]=qf1.z*q_inv; qt[7]=qf1.w*q_inv;
+
+        float beta_t = sigmoid_f32(ba_raw[idx * 64 + vh]);
+        float a_in   = ba_raw[idx * 64 + 32 + vh] + dtb;
+        float sp_val = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
+        float decay_t = __expf(nA * sp_val);
+
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] *= decay_t;
+            kv_mem = fmaf(S[j], kt[j], kv_mem);
+        }
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+
+        float delta_v = (s_v[v_local] - kv_mem) * beta_t;
+        float out_v = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] = fmaf(kt[j], delta_v, S[j]);
+            out_v = fmaf(S[j], qt[j], out_v);
+        }
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 8);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
+
+        if (k_lane == 0 && out_bf16 != nullptr) {
+            out_bf16[idx * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+        }
+    }
+    if (write_state) {
+        sp_ptr[0] = make_float4(S[0], S[1], S[2], S[3]);
+        sp_ptr[1] = make_float4(S[4], S[5], S[6], S[7]);
+    }
+}
+
 __global__ void __launch_bounds__(256) k_scatter_cold_part8(
     const float* __restrict__ packed_src, // [n_cold, 2048]
     const int* __restrict__ dst_indices,  // [n_cold]

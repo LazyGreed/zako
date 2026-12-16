@@ -25,6 +25,7 @@ struct Qwen4IQEngine {
     int max_verify_T = 8;
     int df_verify_T = 4;
     int df_verify_graph_T = 4;
+    bool df_verify_T_explicit = false;
     bool use_hybridspec_adaptive = false;
     bool use_fused_gdn_commit = true;
     int cur_bound_lane = 0;
@@ -212,9 +213,12 @@ struct Qwen4IQEngine {
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
     float*         d_gdn_state_all[30]{};
     float*         d_gdn_conv_state_all[30]{};
-    int*           d_batch_slots   = nullptr; // [16]
-    int*           d_batch_pos     = nullptr; // [16]
-    int*           d_batch_kv_base = nullptr; // [16]
+    int*           d_batch_slots    = nullptr; // [256] per-token slot id
+    int*           d_batch_pos      = nullptr; // [256] per-token pos
+    int*           d_batch_kv_base  = nullptr; // [256] per-token kv_base
+    int*           d_batch_slot_ids = nullptr; // [16] unique slot ids for B_slots
+    int*           d_batch_n_acc    = nullptr; // [16] accepted counts per slot for batched verify commit
+    int            batch_verify_vt  = 1;       // >1 during batched multi-slot DFlash2 verify
     size_t dyn_residency_steps   = 0;
     uint8_t* h_embed_uva    = nullptr; // zero-copy UVA pinned RAM for token_embd on <=16GB GPUs
     const __nv_bfloat16* d_embed = nullptr;
@@ -232,7 +236,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
     __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
     __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
-    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[128 * 32]; int32_t lm_top32_i[128 * 32]; };
+    struct PinnedStepIO { StepIn in; StepIn batch_in[16]; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[128 * 32]; int32_t lm_top32_i[128 * 32]; };
     float*   d_lm_top32_v = nullptr;
     int*     d_lm_top32_i = nullptr;
     PinnedStepIO* h_io = nullptr;
@@ -357,9 +361,14 @@ struct Qwen4IQEngine {
     __nv_bfloat16* d_idx_tail[NUM_QSA_LAYERS]{};      // [3, 128]
     __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // [8, 128]
 
-    // DFlash2 KV Cache (circular window 2048)
+    // DFlash2 KV Cache (per-slot circular window 2048: 10 MiB/slot!)
+    __nv_bfloat16* d_df_k_cache_all[DF_NUM_LAYERS]{};
+    __nv_bfloat16* d_df_v_cache_all[DF_NUM_LAYERS]{};
     __nv_bfloat16* d_df_k_cache[DF_NUM_LAYERS]{};
     __nv_bfloat16* d_df_v_cache[DF_NUM_LAYERS]{};
+    int            slot_df_ctx_len[16]{};
+    bool           slot_df_valid[16]{};
+    cudaGraphExec_t graph_df_draft_slot[16]{};
 
     // Scratch / Activations (sized for pf_chunk = 256!)
     int64_t* d_tok_ids    = nullptr; // [pf_chunk]
@@ -666,6 +675,25 @@ struct Qwen4IQEngine {
         std::vector<float>& h_logits_scratch,
         int64_t* h_out_toks
     );
+    void commit_batch_decode_dflash_taps(int B, const int* h_slots, const int* h_pos);
+    void commit_verify_state_batch(int B_slots, int vt, const int* h_slots, const int* h_pos, const int* h_n_acc);
+    bool forward_batch_dflash_step(
+        int B_slots,
+        const int* h_slots,
+        const int* h_pos,
+        const int64_t* h_anchors,
+        const int* h_max_acc,
+        const std::vector<int64_t>* const* h_stops,
+        const SamplingParams* const* h_sps,
+        std::mt19937_64* const* h_rngs,
+        std::unordered_map<int64_t, int>* const* h_gen_counts,
+        std::unordered_set<int64_t>* const* h_recent_sets,
+        bool* const* h_in_think,
+        int* const* h_think_gen,
+        std::vector<float>& h_logits_scratch,
+        int* h_out_n_acc,
+        int64_t* h_out_toks
+    );
     size_t kv_token_bytes_per_layer() const;
     size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx = true) const;
     static size_t prefix_cache_max_bytes();
@@ -717,6 +745,7 @@ struct Qwen4IQEngine {
     );
     void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off = 0);
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm);
+    cudaGraphExec_t ensure_df_draft_graph(int lane);
     void capture_graphs();
 
     // --- engine_iq_forward.cuh: Canonical GDN/attention/MoE layer forward pass, target body, and output HC/LM-head launchers ---

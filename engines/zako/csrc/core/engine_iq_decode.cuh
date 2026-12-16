@@ -478,7 +478,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
                 ? cur_df_T
                 : (use_hybridspec_adaptive
                     ? std::clamp(adaptive_spec_ctrl.recommended_verify_T(1), 2, std::min(8, max_verify_T))
-                    : (use_lamq && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T));
+                    : (use_lamq && !df_verify_T_explicit && !std::getenv("ZAKO_DF_VERIFY_T") && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T));
             const float draft_temp = sp.effective_temperature(in_think);
             const bool df_stochastic = use_sample && (draft_temp > 0.0f);
             if (use_sample || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts) || (vt != df_verify_graph_T)) {

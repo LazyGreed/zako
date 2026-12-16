@@ -136,8 +136,15 @@ inline void Qwen4IQEngine::cpu_ple_compute_host(int B, bool is_multi_slot) {
             int64_t t1, t2;
             if (ctx->is_multi_slot) {
                 int sl = s->h_ple_slots_tmp[b];
-                t1 = s->h_ple_prev_tmp[sl * 2 + 1];
-                t2 = s->h_ple_prev_tmp[sl * 2 + 0];
+                int vt = s->batch_verify_vt;
+                if (vt > 1) {
+                    int k = b % vt;
+                    t1 = (k >= 1) ? s->h_ple_tok_tmp[b - 1] : s->h_ple_prev_tmp[sl * 2 + 1];
+                    t2 = (k >= 2) ? s->h_ple_tok_tmp[b - 2] : ((k == 1) ? s->h_ple_prev_tmp[sl * 2 + 1] : s->h_ple_prev_tmp[sl * 2 + 0]);
+                } else {
+                    t1 = s->h_ple_prev_tmp[sl * 2 + 1];
+                    t2 = s->h_ple_prev_tmp[sl * 2 + 0];
+                }
             } else {
                 t1 = (b >= 1) ? s->h_ple_tok_tmp[b - 1] : s->h_ple_prev_tmp[1];
                 t2 = (b >= 2) ? s->h_ple_tok_tmp[b - 2] : ((b == 1) ? s->h_ple_prev_tmp[1] : s->h_ple_prev_tmp[0]);
