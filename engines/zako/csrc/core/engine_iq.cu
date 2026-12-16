@@ -742,16 +742,22 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(q_mtx);
                 pending_empty = pending.empty();
             }
-            const bool df_budget_safe = (active.size() == 1) && !active[0].sp.needs_sampling(active[0].in_think) && !(active[0].think_budget > 0 &&
+            const bool df_use_sample = (active.size() == 1) && active[0].sp.needs_sampling(active[0].in_think);
+            const bool df_budget_safe = (active.size() == 1) && (df_use_sample || !(active[0].think_budget > 0 &&
                 (active[0].in_think
                     ? (active[0].think_tokens_generated + eng.df_verify_T > active[0].think_budget)
-                    : (active[0].think_budget < eng.df_verify_T)));
+                    : (active[0].think_budget < eng.df_verify_T))));
             if (active.size() == 1 && prefilling.empty() && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
                 df_budget_safe && active[0].pos + eng.df_verify_T < max_ctx_limit - 2 && active[0].gen_cnt < active[0].max_new) {
                 auto& r = active[0];
                 int64_t df_toks[16];
                 int max_acc = std::min(r.max_new - r.gen_cnt, max_ctx_limit - 2 - r.pos);
-                int n_acc = eng.forward_slot_dflash_step(r.slot, r.pos, r.cur_tok, max_acc, r.stops, df_toks);
+                int n_acc = df_use_sample
+                    ? eng.forward_slot_dflash_step_sampled(
+                        r.slot, r.pos, r.cur_tok, max_acc, r.stops,
+                        r.sp, r.rng, r.gen_counts, r.recent_set,
+                        r.in_think, r.think_tokens_generated, h_batch_logits, df_toks)
+                    : eng.forward_slot_dflash_step(r.slot, r.pos, r.cur_tok, max_acc, r.stops, df_toks);
                 if (n_acc > 0) {
                     auto t_now = std::chrono::high_resolution_clock::now();
                     bool hit_stop = false;
@@ -760,7 +766,11 @@ int main(int argc, char** argv) {
                     for (int k = 0; k < n_acc; ++k) {
                         r.pos++;
                         r.cur_tok = df_toks[k];
-                        sp_tb.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
+                        if (!df_use_sample) {
+                            sp_tb.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
+                            r.gen_counts[r.cur_tok]++;
+                            r.recent_set.insert(r.cur_tok);
+                        }
                         r.gen_cnt++;
                         printf("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
                         for (auto st : r.stops) if (r.cur_tok == st) hit_stop = true;
@@ -796,25 +806,55 @@ int main(int argc, char** argv) {
                 toks[b]  = active[b].cur_tok;
             }
             bool any_sample = false;
+            bool all_gpu_top32 = eng.w_lm_head.is_s8tc;
             for (int b = 0; b < B; ++b) {
-                if (active[b].sp.needs_sampling(active[b].in_think)) { any_sample = true; break; }
+                const bool need = active[b].sp.needs_sampling(active[b].in_think);
+                if (need) {
+                    any_sample = true;
+                    if (!Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
+                        all_gpu_top32 = false;
+                    }
+                }
             }
-            if (any_sample) {
+            if (any_sample && all_gpu_top32) {
+                eng.forward_batch_decode_topk32(B, slots, toks, pos);
+                for (int b = 0; b < B; ++b) {
+                    auto& r = active[b];
+                    const float* tv = eng.h_io->lm_top32_v + (size_t)b * 32;
+                    const int32_t* ti = eng.h_io->lm_top32_i + (size_t)b * 32;
+                    if (r.sp.needs_sampling(r.in_think)) {
+                        out_toks[b] = Qwen4IQEngine::sample_from_topk(
+                            tv, ti, 32, r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
+                        ).first;
+                    } else {
+                        int best_j = 0;
+                        for (int j = 1; j < 32; ++j) if (tv[j] > tv[best_j]) best_j = j;
+                        out_toks[b] = (int64_t)ti[best_j];
+                    }
+                }
+            } else if (any_sample) {
                 if (h_batch_logits.size() < (size_t)B * (size_t)VOCAB_SIZE) {
                     h_batch_logits.resize((size_t)B * (size_t)VOCAB_SIZE);
                 }
                 eng.forward_batch_decode_logits(B, slots, toks, pos, h_batch_logits.data());
-                for (int b = 0; b < B; ++b) {
-                    auto& r = active[b];
-                    out_toks[b] = eng.sample_from_full_logits(
-                        h_batch_logits.data() + (size_t)b * (size_t)VOCAB_SIZE,
-                        VOCAB_SIZE,
-                        r.gen_counts,
-                        r.recent_set,
-                        r.sp,
-                        r.rng,
-                        -1,
-                        r.in_think
+                if (B > 1) {
+                    std::vector<std::future<int64_t>> futs;
+                    futs.reserve(B);
+                    for (int b = 0; b < B; ++b) {
+                        futs.push_back(std::async(std::launch::async, [&, b]() -> int64_t {
+                            auto& r = active[b];
+                            return eng.sample_from_full_logits(
+                                h_batch_logits.data() + (size_t)b * (size_t)VOCAB_SIZE,
+                                VOCAB_SIZE, r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
+                            ).first;
+                        }));
+                    }
+                    for (int b = 0; b < B; ++b) out_toks[b] = futs[b].get();
+                } else {
+                    auto& r = active[0];
+                    out_toks[0] = eng.sample_from_full_logits(
+                        h_batch_logits.data(), VOCAB_SIZE,
+                        r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
                     ).first;
                 }
             } else {

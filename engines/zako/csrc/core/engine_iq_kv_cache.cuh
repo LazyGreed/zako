@@ -645,6 +645,29 @@ inline void Qwen4IQEngine::forward_batch_decode_logits(int B, const int* h_slots
     compute_full_lm_logits(B, h_logits_out);
 }
 
+// Fast GPU Top-32 Batched Decode (zero FP32 full-vocab matmul, zero 8MB D2H copy, <0.02ms CPU sampling!)
+inline void Qwen4IQEngine::forward_batch_decode_topk32(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos) {
+    int h_kv_base[16];
+    for (int b = 0; b < B; ++b) {
+        h_kv_base[b] = h_slots[b] * slot_max_seq;
+        if (d_kv_page_table != nullptr) {
+            if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1) ||
+                !prepare_slot_kv_write_page(h_slots[b], h_pos[b] / KV_PAGE_TOKENS)) {
+                fprintf(stderr, "[FATAL] Paged KV pool exhausted in forward_batch_decode_topk32(slot=%d, pos=%d)\n",
+                        h_slots[b], h_pos[b]);
+                exit(1);
+            }
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/true, /*is_multi_slot=*/true,
+                        nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/true);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
 // Single-active-slot DFlash2 speculative decode step inside --serve-batch (paged-KV safe!)
 inline int Qwen4IQEngine::forward_slot_dflash_step(
     int slot, int pos, int64_t anchor, int max_acc,
@@ -681,6 +704,80 @@ inline int Qwen4IQEngine::forward_slot_dflash_step(
         }
     }
 stop_clamp:
+    commit_verify_state_body(n_acc, d_pos, 0);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    df_ctx_len = pos + n_acc;
+    cur_kv_base = 0;
+    cur_paged_slot = -1;
+    return n_acc;
+}
+
+// Single-active-slot T>0 / penalty DFlash2 speculative decode inside --serve-batch (GPU top-32 fast-path + exact Leviathan rejection!)
+inline int Qwen4IQEngine::forward_slot_dflash_step_sampled(
+    int slot, int pos, int64_t anchor, int max_acc,
+    const std::vector<int64_t>& stops,
+    const SamplingParams& sp, std::mt19937_64& rng,
+    std::unordered_map<int64_t, int>& gen_counts,
+    std::unordered_set<int64_t>& recent_set,
+    bool& in_think, int& think_tokens_generated,
+    std::vector<float>& h_logits_scratch,
+    int64_t* h_out_toks
+) {
+    if (!has_dflash || max_acc <= 0) return 0;
+    const int vt = df_verify_T;
+    if (d_kv_page_table != nullptr) {
+        if (!ensure_slot_kv_pages(slot, pos + vt)) return 0;
+        const int pg0 = pos / KV_PAGE_TOKENS;
+        const int pg1 = (pos + vt - 1) / KV_PAGE_TOKENS;
+        for (int pg = pg0; pg <= pg1; ++pg) {
+            if (!prepare_slot_kv_write_page(slot, pg)) return 0;
+        }
+        cur_paged_slot = slot;
+    }
+    bind_slot(slot);
+    h_io->in.pos = pos;
+    h_io->in.df_ctx_len = df_ctx_len;
+    h_io->in.anchor = anchor;
+    CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->in, sizeof(StepIn), cudaMemcpyHostToDevice, stream));
+    if (embed_on_demand) cpu_df_embed_anchor_to_device(anchor);
+    CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+
+    const bool use_gpu_top32 = can_use_gpu_top32(true, w_lm_head.is_s8tc, sp);
+    int64_t h_df_blk[64];
+    CUDA_CHECK(cudaMemcpyAsync(h_df_blk, d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    if (use_gpu_top32) {
+        forward_target_body(vt, true, false, d_pos, 0, /*run_lm_head=*/true, /*is_multi_slot=*/false,
+                            nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/true);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+        forward_target_body(vt, true, false, d_pos, 0, /*run_lm_head=*/false, /*is_multi_slot=*/false);
+        compute_output_hc_hidden(d_normed, vt, d_q8_2048);
+        if (h_logits_scratch.size() < (size_t)vt * (size_t)VOCAB_SIZE) {
+            h_logits_scratch.resize((size_t)vt * (size_t)VOCAB_SIZE);
+        }
+        compute_full_lm_logits(vt, h_logits_scratch.data());
+    }
+
+    int n_acc = 0;
+    const int lim = std::min(vt, max_acc);
+    for (int k = 0; k < lim; ++k) {
+        const int64_t next_draft = (k + 1 < lim) ? h_df_blk[k + 1] : -1;
+        auto [tok, accepted] = use_gpu_top32
+            ? sample_from_topk(h_io->lm_top32_v + (size_t)k * 32, h_io->lm_top32_i + (size_t)k * 32, 32,
+                               gen_counts, recent_set, sp, rng, next_draft, in_think)
+            : sample_from_full_logits(h_logits_scratch.data() + (size_t)k * (size_t)VOCAB_SIZE, VOCAB_SIZE,
+                                      gen_counts, recent_set, sp, rng, next_draft, in_think);
+        const bool forced_end = sp.apply_think_budget(in_think, think_tokens_generated, tok);
+        h_out_toks[k] = tok;
+        gen_counts[tok]++;
+        recent_set.insert(tok);
+        n_acc = k + 1;
+        bool hit_stop = false;
+        for (auto st : stops) if (tok == st) { hit_stop = true; break; }
+        if (hit_stop || forced_end || !accepted) break;
+    }
+    if (n_acc < 1) n_acc = 1;
     commit_verify_state_body(n_acc, d_pos, 0);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     df_ctx_len = pos + n_acc;

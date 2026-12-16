@@ -624,7 +624,18 @@ struct Qwen4IQEngine {
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     void forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks);
     void forward_batch_decode_logits(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, float* h_logits_out);
+    void forward_batch_decode_topk32(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos);
     int forward_slot_dflash_step(int slot, int pos, int64_t anchor, int max_acc, const std::vector<int64_t>& stops, int64_t* h_out_toks);
+    int forward_slot_dflash_step_sampled(
+        int slot, int pos, int64_t anchor, int max_acc,
+        const std::vector<int64_t>& stops,
+        const SamplingParams& sp, std::mt19937_64& rng,
+        std::unordered_map<int64_t, int>& gen_counts,
+        std::unordered_set<int64_t>& recent_set,
+        bool& in_think, int& think_tokens_generated,
+        std::vector<float>& h_logits_scratch,
+        int64_t* h_out_toks
+    );
     size_t kv_token_bytes_per_layer() const;
     size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx = true) const;
     static size_t prefix_cache_max_bytes();
