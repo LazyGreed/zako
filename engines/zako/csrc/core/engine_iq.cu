@@ -729,7 +729,7 @@ int main(int argc, char** argv) {
                         eng.prefix_cache_hits++;
                         next_r.pf_off = radix_toks;
                         next_r.matched_prefix_idx = -1;
-                        next_r.pop_df = allow_batch_dflash && (((int)next_r.prompt.size() - radix_toks) >= DF_SLIDING_WIN);
+                        next_r.pop_df = allow_batch_dflash && ((int)next_r.prompt.size() > radix_toks);
                         if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[free_sl] = false;
                         next_r.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_admit0).count();
                         if (radix_toks == (int)next_r.prompt.size() && radix_has_next) {

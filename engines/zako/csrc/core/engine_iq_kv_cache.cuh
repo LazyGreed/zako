@@ -304,6 +304,13 @@ inline void Qwen4IQEngine::reset_slot(int slot) {
     bind_slot(slot);
     int lane = (slot >= 0 && slot < max_slots) ? slot : slot_scheduler.compute_lane(slot);
     if (lane >= 0 && lane < MAX_BATCH_SLOTS) { slot_df_ctx_len[lane] = 0; slot_df_valid[lane] = false; }
+    if (has_dflash) {
+        const size_t df_slot_bytes = (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16);
+        for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+            if (d_df_k_cache[l]) CUDA_CHECK(cudaMemsetAsync(d_df_k_cache[l], 0, df_slot_bytes, stream));
+            if (d_df_v_cache[l]) CUDA_CHECK(cudaMemsetAsync(d_df_v_cache[l], 0, df_slot_bytes, stream));
+        }
+    }
     int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
     CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
@@ -444,9 +451,17 @@ inline bool Qwen4IQEngine::restore_slot_radix_prefix(
     out_matched_tokens = 0;
     if (out_has_next) *out_has_next = false;
     if (out_next_tok) *out_next_tok = 0;
-    if (d_kv_page_table == nullptr || (int)prompt_ids.size() < KV_PAGE_TOKENS) return false;
+    const int n_prompt = (int)prompt_ids.size();
+    if (d_kv_page_table == nullptr || n_prompt <= KV_PAGE_TOKENS) return false;
 
-    auto m = radix_kv.match_prefix(prompt_ids);
+    // Leave at least 1 tail token so prefill_slot_chunk always runs and populates DFlash2.
+    std::vector<int64_t> match_ids;
+    const std::vector<int64_t>* match_ptr = &prompt_ids;
+    if ((n_prompt % KV_PAGE_TOKENS) == 0) {
+        match_ids.assign(prompt_ids.begin(), prompt_ids.end() - 1);
+        match_ptr = &match_ids;
+    }
+    auto m = radix_kv.match_prefix(*match_ptr);
     if (m.ckpt_pages <= 0 || !m.gdn_ckpt) return false;
 
     reset_slot(slot);
