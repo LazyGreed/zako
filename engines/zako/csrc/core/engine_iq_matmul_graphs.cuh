@@ -4,12 +4,129 @@
 // ========================================================================
 // Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
 // ========================================================================
+inline bool Qwen4IQEngine::matmul_fp8_lt_blackwell(
+    const GMat& W,
+    const __nv_bfloat16* X_bf16,
+    void* Y,
+    int B, bool out_f32, bool reuse_x_fp8
+) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (!apx_fp8_prefill || !lt_fp8_op_desc || out_f32 || d_pf_A_f16 == nullptr || d_pf_W_bf16 == nullptr) {
+        return false;
+    }
+    const int B_pad = (B + 15) & ~15;
+    if (B_pad <= 0 || B_pad > pf_chunk || (W.N & 15) != 0 || (W.K & 15) != 0 || W.K > 8192) {
+        return false;
+    }
+    if ((size_t)W.N * (size_t)W.K > (size_t)12288 * 2048 * 2) {
+        return false;
+    }
+    if (!W.is_s8tc && W.gtype != GGML_TYPE_BF16) {
+        return false;
+    }
+
+    uint8_t* d_x_fp8 = reinterpret_cast<uint8_t*>(d_pf_A_f16);
+    uint8_t* d_w_fp8 = reinterpret_cast<uint8_t*>(d_pf_W_bf16);
+
+    // 1. Quantize X_bf16 -> FP8 E4M3 (skip when consecutive sibling projection reuses identical X!)
+    if (!(reuse_x_fp8 && fp8_x_valid)) {
+        CUDA_CHECK(cudaMemsetAsync(d_fp8_x_amax_u32, 0, sizeof(uint32_t), stream));
+        int64_t nx = (int64_t)B * W.K;
+        int blk_r = (int)std::min<int64_t>(256, ((nx >> 3) + 255) / 256 + 1);
+        k_bf16_amax_reduce<<<blk_r, 256, 0, stream>>>(X_bf16, d_fp8_x_amax_u32, nx);
+        int64_t nx_pad8 = ((int64_t)B_pad * W.K) >> 3;
+        int blk_q = (int)std::min<int64_t>(1024, (nx_pad8 + 255) / 256 + 1);
+        k_bf16_to_fp8_quant<<<blk_q, 256, 0, stream>>>(X_bf16, d_x_fp8, d_fp8_x_amax_u32, d_fp8_x_scale, B, B_pad, W.K);
+    }
+
+    // 2. Direct single-pass W -> FP8 E4M3 (uses precomputed W.fp8_scale when available!)
+    if (W.is_s8tc) {
+        int n_tiles = (W.N + 15) >> 4;
+        int total_w = n_tiles * (W.K >> 5);
+        if (W.fp8_scale <= 0.0f) {
+            CUDA_CHECK(cudaMemsetAsync(d_fp8_w_amax_u32, 0, sizeof(uint32_t), stream));
+            int blk_r = std::min(512, (total_w + 3) / 4);
+            #define CALL_WA_S8(GT) k_s8tc_amax_reduce<GT><<<blk_r, 128, 0, stream>>>(W.ptr, d_fp8_w_amax_u32, W.N, W.K)
+            DISPATCH_S8TC_TYPE(W.gtype, CALL_WA_S8);
+            #undef CALL_WA_S8
+        }
+        #define CALL_DQ_S8FP8(GT) k_dequant_s8tc_to_fp8<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(             W.ptr, d_w_fp8, W.fp8_scale, d_fp8_w_amax_u32, d_fp8_w_scale, W.N, W.K, W.N)
+        DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8FP8);
+        #undef CALL_DQ_S8FP8
+    } else {
+        int64_t nw = (int64_t)W.N * W.K;
+        if (W.fp8_scale > 0.0f) {
+            int blk_q = (int)std::min<int64_t>(1024, ((nw >> 3) + 255) / 256 + 1);
+            k_bf16_to_fp8_static<<<blk_q, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(W.ptr), d_w_fp8, W.fp8_scale, d_fp8_w_scale, nw);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(d_fp8_w_amax_u32, 0, sizeof(uint32_t), stream));
+            int blk_r = (int)std::min<int64_t>(256, ((nw >> 3) + 255) / 256 + 1);
+            k_bf16_amax_reduce<<<blk_r, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(W.ptr), d_fp8_w_amax_u32, nw);
+            int blk_q = (int)std::min<int64_t>(1024, ((nw >> 3) + 255) / 256 + 1);
+            k_bf16_to_fp8_quant<<<blk_q, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(W.ptr), d_w_fp8, d_fp8_w_amax_u32, d_fp8_w_scale, W.N, W.N, W.K);
+        }
+    }
+
+    // 3. cuBLASLt FP8 E4M3 x FP8 E4M3 -> BF16 (FP32 accum, cached heuristic algo)
+    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+    if (cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_8F_E4M3, W.K, W.N, W.K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8F_E4M3, W.K, B_pad, W.K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF, W.N, B_pad, W.N) != CUBLAS_STATUS_SUCCESS) {
+        if (aDesc) cublasLtMatrixLayoutDestroy(aDesc);
+        if (bDesc) cublasLtMatrixLayoutDestroy(bDesc);
+        if (cDesc) cublasLtMatrixLayoutDestroy(cDesc);
+        return false;
+    }
+
+    uint64_t key = ((uint64_t)W.N << 40) | ((uint64_t)B_pad << 20) | (uint64_t)W.K;
+    auto it = lt_fp8_algo_cache.find(key);
+    cublasLtMatmulAlgo_t algo{};
+    bool have_algo = (it != lt_fp8_algo_cache.end());
+    if (have_algo) {
+        algo = it->second;
+    } else {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = lt_ws_bytes;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+        cublasLtMatmulHeuristicResult_t heur{};
+        int ret = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, lt_fp8_op_desc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+            algo = heur.algo;
+            lt_fp8_algo_cache.emplace(key, algo);
+            have_algo = true;
+        }
+        cublasLtMatmulPreferenceDestroy(pref);
+    }
+
+    bool ok = false;
+    if (have_algo) {
+        float alpha = 1.0f, beta = 0.0f;
+        ok = (cublasLtMatmul(
+            cublas_lt, lt_fp8_op_desc, &alpha,
+            d_w_fp8, aDesc, d_x_fp8, bDesc, &beta,
+            Y, cDesc, Y, cDesc,
+            &algo, d_lt_ws, lt_ws_bytes, stream) == CUBLAS_STATUS_SUCCESS);
+    }
+    cublasLtMatrixLayoutDestroy(aDesc);
+    cublasLtMatrixLayoutDestroy(bDesc);
+    cublasLtMatrixLayoutDestroy(cDesc);
+    return ok;
+#else
+    (void)W; (void)X_bf16; (void)Y; (void)B; (void)out_f32; (void)reuse_x_fp8;
+    return false;
+#endif
+}
+
 inline void Qwen4IQEngine::matmul_iq(
     const GMat& W,
     const __nv_bfloat16* X_bf16,
     const block_q8_1* X_q8,
     void* Y,
-    int B, bool out_f32, bool allow_s8tc_drafter, bool exact_verify
+    int B, bool out_f32, bool allow_s8tc_drafter, bool exact_verify,
+    bool reuse_x_fp8
 ) {
     bool use_exact = exact_verify || (B <= 64);
     if (W.gtype == GGML_TYPE_BF16 && use_exact) {
@@ -164,6 +281,15 @@ inline void Qwen4IQEngine::matmul_iq(
         else        launch_mmvq(std::integral_constant<int, 8>{});
         return;
     }
+
+    // P0 Blackwell FP8-E4M3 cuBLASLt Prefill Fast Path (2x Tensor Core TFLOPS + 2x less W/X DRAM traffic!)
+    if (apx_fp8_prefill && !out_f32 && B >= 128) {
+        if (matmul_fp8_lt_blackwell(W, X_bf16, Y, B, out_f32, reuse_x_fp8)) {
+            fp8_x_valid = true;
+            return;
+        }
+    }
+    fp8_x_valid = false;
 
     // Wave 4.6 Prefill (B > 64, or unpacked > 8):
     //   - out_f32==false & s8tc & K<=4096 -> 114-TFLOPS FP16-TC (CUBLAS_COMPUTE_16F, 1.8x faster on RTX 3090!)

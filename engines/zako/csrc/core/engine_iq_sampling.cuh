@@ -30,7 +30,7 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         df_taps_host.resize((size_t)N * 10240);
         df_final_h_host.resize((size_t)N * HIDDEN_SIZE);
     }
-    bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 2048 && N > 0);
+    bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 32768 && N > 0);
     __nv_bfloat16* emb_bufs[2] = {h_embed_hyper_tmp, h_embed_hyper_pf_alt};
     __nv_bfloat16* ple_bufs[2] = {h_ple_emb_tmp, h_ple_emb_pf_alt};
     bool ev_recorded[2] = {false, false};

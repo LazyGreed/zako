@@ -5,6 +5,18 @@ struct Qwen4IQEngine {
     cudaStream_t stream = nullptr;
     cublasHandle_t cublas_h = nullptr;
     void* d_cublas_ws = nullptr;
+    cublasLtHandle_t cublas_lt = nullptr;
+    cublasLtMatmulDesc_t lt_fp8_op_desc = nullptr;
+    void* d_lt_ws = nullptr;
+    size_t lt_ws_bytes = 0;
+    float* d_fp8_w_scale = nullptr;
+    float* d_fp8_x_scale = nullptr;
+    uint32_t* d_fp8_w_amax_u32 = nullptr;
+    uint32_t* d_fp8_x_amax_u32 = nullptr;
+    bool apx_fp8_prefill = false;
+    bool fp8_x_valid = false;
+    int max_moe_tiles = 1024;
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> lt_fp8_algo_cache;
     int max_seq = 262144;
     int max_groups = 65536;
     bool kv_in_uva = false;
@@ -178,6 +190,8 @@ struct Qwen4IQEngine {
             h_kv_page_table_mapped = nullptr;
             d_kv_page_table = nullptr;
         }
+        if (lt_fp8_op_desc) { cublasLtMatmulDescDestroy(lt_fp8_op_desc); lt_fp8_op_desc = nullptr; }
+        if (cublas_lt)      { cublasLtDestroy(cublas_lt);                cublas_lt = nullptr; }
     }
     int64_t*       d_ple_prev_all = nullptr;
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
@@ -670,12 +684,19 @@ struct Qwen4IQEngine {
     void update_stage_decode_cache_incremental();
 
     // --- engine_iq_matmul_graphs.cuh: Universal IQ/s8tc/BF16-TC matmul dispatcher, DFlash2 draft/commit, and CUDA graph capture ---
+    bool matmul_fp8_lt_blackwell(
+        const GMat& W,
+        const __nv_bfloat16* X_bf16,
+        void* Y,
+        int B, bool out_f32, bool reuse_x_fp8
+    );
     void matmul_iq(
         const GMat& W,
         const __nv_bfloat16* X_bf16,
         const block_q8_1* X_q8,
         void* Y,
-        int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false
+        int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false,
+        bool reuse_x_fp8 = false
     );
     void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, int taps_off = 0);
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm);
