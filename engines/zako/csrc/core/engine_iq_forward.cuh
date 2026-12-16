@@ -286,7 +286,13 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
 
         static const bool qsa_verify_f16tc = (std::getenv("QWEN4_QSA_VERIFY_F16TC") && atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
         bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot && (kv_pt_arg != nullptr ? (kv_pool.host_pages() == 0) : (cur_kv_base == 0)));
-        int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4)) : ((is_multi_slot && is_verify) ? ((B <= 16) ? 8 : ((B <= 32) ? 4 : ((B <= 64) ? 2 : 1))) : ((is_verify || B == 1) ? 16 : 1));
+        const bool use_ms_verify_qt = (is_multi_slot && is_verify && batch_verify_vt > 1 && (B % batch_verify_vt) == 0 && topk_arg == nullptr);
+        const int ms_qt_tiles_per_slot = use_ms_verify_qt ? ((batch_verify_vt + 3) / 4) : 1;
+        const int ms_qt_grid_x = use_ms_verify_qt ? ((B / batch_verify_vt) * ms_qt_tiles_per_slot) : B;
+        int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4))
+                     : (use_ms_verify_qt ? ((ms_qt_grid_x <= 4) ? 16 : ((ms_qt_grid_x <= 8) ? 8 : ((ms_qt_grid_x <= 16) ? 4 : ((ms_qt_grid_x <= 32) ? 2 : 1))))
+                     : ((is_multi_slot && is_verify) ? ((B <= 16) ? 8 : ((B <= 32) ? 4 : ((B <= 64) ? 2 : 1)))
+                     : ((is_verify || B == 1) ? 16 : 1)));
         bool can_stage_kv = (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && d_kv_stage_k != nullptr &&
                              !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
         if (can_stage_kv) {
@@ -434,6 +440,32 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg);
                 }
+            }
+        } else if (use_ms_verify_qt) {
+            if (kv_mode == 0) {
+                k_qsa_splitkv_gqa8_qt_iq<0, 4><<<dim3(ms_qt_grid_x, 2, n_splits), 256, 0, stream>>>(
+                    d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr,
+                    d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
+                    d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                    k_ptrs_arg, v_ptrs_arg, nullptr, nullptr);
+            } else if (kv_mode == 1) {
+                k_qsa_splitkv_gqa8_qt_iq<1, 4><<<dim3(ms_qt_grid_x, 2, n_splits), 256, 0, stream>>>(
+                    d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                    d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
+                    d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+            } else if (kv_mode == 2) {
+                k_qsa_splitkv_gqa8_qt_iq<2, 4><<<dim3(ms_qt_grid_x, 2, n_splits), 256, 0, stream>>>(
+                    d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                    d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
+                    d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
+            } else {
+                k_qsa_splitkv_gqa8_qt_iq<3, 4><<<dim3(ms_qt_grid_x, 2, n_splits), 256, 0, stream>>>(
+                    d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                    d_part_O, d_part_m, d_part_l, batch_verify_vt, ms_qt_tiles_per_slot, n_splits,
+                    d_batch_pos, d_batch_kv_base, kv_pt_arg, kv_pt_stride, kv_pt_slots,
+                    k_ptrs_arg, v_ptrs_arg, ks_ptrs_arg, vs_ptrs_arg);
             }
         } else {
             if (kv_mode == 0) {
@@ -692,7 +724,9 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
         #undef CALL_MOE_DN_T1
         if (do_iq_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_uva_pf_done, 0));
     } else {
-        bool use_wl = (!exact_path);
+        const bool verify_s8tc_ok = (exact_path && B >= 32 && !do_cpu_cold &&
+            (gtype_supports_moe_s8tc(lw.gu_type) || gtype_supports_moe_s8tc(lw.dn_type)));
+        const bool use_wl = (!exact_path) || verify_s8tc_ok;
         k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
             d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
             use_wl ? d_tile_exp : nullptr, use_wl ? d_tile_start : nullptr,
@@ -704,7 +738,12 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                 CUDA_CHECK(cudaStreamWaitEvent(stream, ev_stage_done, 0));
                 exact_ptrs = lw.d_exp_ptrs_staged;
             }
-            if (B <= 4) {
+            const int wl_grid = std::min(max_moe_tiles, 256 + (B * 8 + 63) / 64);
+            if (verify_s8tc_ok && gtype_supports_moe_s8tc(lw.gu_type)) {
+                #define CALL_MOE_GU_VWL(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(exact_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_VWL);
+                #undef CALL_MOE_GU_VWL
+            } else if (B <= 4) {
                 #define CALL_MOE_GU_GRP(GT) k_moe_gu_silu_q8_grouped_v2<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
                 DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_GRP);
                 #undef CALL_MOE_GU_GRP
@@ -713,12 +752,18 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                 DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_SM121);
                 #undef CALL_MOE_GU_SM121
             }
-            #define CALL_MOE_DN_GRP(GT) do { \
-                constexpr int RPHW = 2; \
-                k_moe_down_grouped_sm121<GT, RPHW><<<dim3(max_exp_grid, HIDDEN_SIZE / (8 * RPHW)), 128, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off); \
-            } while (0)
-            DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
-            #undef CALL_MOE_DN_GRP
+            if (verify_s8tc_ok && gtype_supports_moe_s8tc(lw.dn_type)) {
+                #define CALL_MOE_DN_VWL(GT) k_moe_down_s8tc_pf_wl<GT, false><<<dim3(wl_grid, 64), 256, 0, stream>>>(exact_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                DISPATCH_MOE_S8TC_TYPE(lw.dn_type, CALL_MOE_DN_VWL);
+                #undef CALL_MOE_DN_VWL
+            } else {
+                #define CALL_MOE_DN_GRP(GT) do { \
+                    constexpr int RPHW = 2; \
+                    k_moe_down_grouped_sm121<GT, RPHW><<<dim3(max_exp_grid, HIDDEN_SIZE / (8 * RPHW)), 128, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off); \
+                } while (0)
+                DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
+                #undef CALL_MOE_DN_GRP
+            }
             if (stage_this_layer) {
                 CUDA_CHECK(cudaEventRecord(ev_moe_done, stream));
                 stage_busy = true;

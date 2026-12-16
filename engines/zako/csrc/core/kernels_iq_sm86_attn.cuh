@@ -1087,6 +1087,233 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     }
 }
 
+// Query-Tiled (QT=4) Multi-Slot PagedKV Split-KV Verification Attention!
+// Shares ONE KV cache read across QT=min(vt, 4) verify tokens belonging to the SAME slot,
+// eliminating vt-x redundant KV DRAM bandwidth while preserving exact per-query causal mask (pos_q >= pos_k).
+// Supports BF16 (0), INT8 (1), INT4 (2), and FP4 E2M1 (3) KV caches (paged or contiguous).
+// Static SMEM = sK[8][256] (8 KB) + sV[8][256] (8 KB) + s_pos[8] (32 B) = 16,416 B (16.03 KB).
+// Grid: (B_slots * ceil(vt / QT), 2 /*KV heads*/, n_splits), Block: (256 = 8 warps = 8 Q heads)
+template<int KV_MODE, int QT = 4>
+__global__ void __launch_bounds__(256, 2) k_qsa_splitkv_gqa8_qt_iq(
+    const __nv_bfloat16* __restrict__ Q,       // [B_slots * vt, 16, 256]
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    const half* __restrict__ K_scales,
+    const half* __restrict__ V_scales,
+    float* __restrict__ part_O,                // [B_slots * vt, 16, n_splits, 256]
+    float* __restrict__ part_m,                // [B_slots * vt, 16, n_splits]
+    float* __restrict__ part_l,                // [B_slots * vt, 16, n_splits]
+    int vt, int tiles_per_slot, int n_splits,
+    const int* __restrict__ d_batch_pos,
+    const int* __restrict__ d_batch_kv_base,
+    const int* __restrict__ d_kv_page_table, int kv_page_stride,
+    const int* __restrict__ d_batch_slots,
+    void* const* __restrict__ d_k_page_ptrs = nullptr,
+    void* const* __restrict__ d_v_page_ptrs = nullptr,
+    half* const* __restrict__ d_ks_page_ptrs = nullptr,
+    half* const* __restrict__ d_vs_page_ptrs = nullptr
+) {
+    int slot_idx     = blockIdx.x / tiles_per_slot;
+    int tile_in_slot = blockIdx.x - slot_idx * tiles_per_slot;
+    int k0           = tile_in_slot * QT;
+    int q_cnt        = min(QT, vt - k0);
+    int b0           = slot_idx * vt + k0;
+
+    int kh   = blockIdx.y; // 0 or 1
+    int sp   = blockIdx.z;
+    int wid  = threadIdx.x >> 5; // 0..7 -> Q head offset inside KV group
+    int lane = threadIdx.x & 31; // 0..31 -> 8 dims: lane*8 .. lane*8+7
+    int qh   = kh * 8 + wid;
+
+    int q_pos[QT];
+    int max_valid_len = 0;
+    #pragma unroll
+    for (int q = 0; q < QT; ++q) {
+        if (q < q_cnt) {
+            int qp = d_batch_pos[b0 + q];
+            q_pos[q] = qp;
+            if (qp + 1 > max_valid_len) max_valid_len = qp + 1;
+        } else {
+            q_pos[q] = -1;
+        }
+    }
+
+    int slot_kv_off = (d_batch_kv_base != nullptr) ? d_batch_kv_base[b0] : 0;
+    const int* slot_pt = nullptr;
+    if (d_kv_page_table != nullptr) {
+        slot_pt = (d_batch_slots != nullptr)
+            ? (d_kv_page_table + (size_t)d_batch_slots[b0] * kv_page_stride)
+            : d_kv_page_table;
+    }
+
+    int chunk = (max_valid_len + n_splits - 1) / n_splits;
+    int i0 = sp * chunk;
+    int i1 = min(max_valid_len, i0 + chunk);
+
+    // Load Q[b0 + q, qh, lane*8 .. +7] ONCE into registers for all q in 0..q_cnt-1
+    float qf[QT][8];
+    float acc[QT][8];
+    float m_run[QT];
+    float l_run[QT];
+    #pragma unroll
+    for (int q = 0; q < QT; ++q) {
+        m_run[q] = -1e30f;
+        l_run[q] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[q][j] = 0.0f;
+        if (q < q_cnt) {
+            uint4 qv4 = reinterpret_cast<const uint4*>(Q + ((size_t)(b0 + q) * 16 + qh) * 256)[lane];
+            const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv4);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(q2[j]);
+                qf[q][2 * j + 0] = f.x * 0.0625f;
+                qf[q][2 * j + 1] = f.y * 0.0625f;
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) qf[q][j] = 0.0f;
+        }
+    }
+
+    __shared__ float sK[8][256]; // 8,192 B
+    __shared__ float sV[8][256]; // 8,192 B
+    __shared__ int   s_pos[8];   //    32 B -> Total 16,416 B (16.03 KB)
+    static_assert(sizeof(sK) + sizeof(sV) + sizeof(s_pos) == 16416, "QSA QT SMEM footprint check");
+
+    int blk32 = lane >> 2;
+
+    for (int ii = i0; ii < i1; ii += 8) {
+        // Phase 1: All 8 warps cooperatively load 8 KV tokens ONCE for all QT queries!
+        int pos = ii + wid;
+        bool ok = (pos < i1);
+        if (lane == 0) s_pos[wid] = ok ? pos : -1;
+
+        if (ok) {
+            const void* k_src = K_cache;
+            const void* v_src = V_cache;
+            const half* ks_src = K_scales;
+            const half* vs_src = V_scales;
+            int phys_pos;
+            if (slot_pt != nullptr) {
+                int phys_pg = slot_pt[pos >> 8];
+                int in_pg = pos & 255;
+                if (d_k_page_ptrs != nullptr) {
+                    k_src = d_k_page_ptrs[phys_pg];
+                    v_src = d_v_page_ptrs[phys_pg];
+                    if constexpr (KV_MODE != 0) {
+                        ks_src = d_ks_page_ptrs[phys_pg];
+                        vs_src = d_vs_page_ptrs[phys_pg];
+                    }
+                    phys_pos = in_pg;
+                } else {
+                    phys_pos = (phys_pg << 8) | in_pg;
+                }
+            } else {
+                phys_pos = slot_kv_off + pos;
+            }
+            size_t kv_base = (size_t)phys_pos * 2 + kh;
+            float kf[8], vf[8];
+            if constexpr (KV_MODE == 0) {
+                uint4 ku = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(k_src) + kv_base * 256)[lane];
+                uint4 vu = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(v_src) + kv_base * 256)[lane];
+                const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
+                const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 fk = __bfloat1622float2(kp[j]), fv = __bfloat1622float2(vp[j]);
+                    kf[2*j] = fk.x; kf[2*j+1] = fk.y;
+                    vf[2*j] = fv.x; vf[2*j+1] = fv.y;
+                }
+            } else if constexpr (KV_MODE == 1) {
+                float ksc = __half2float(ks_src[kv_base * 8 + blk32]);
+                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
+                uint2 ku = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(k_src) + kv_base * 256)[lane];
+                uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(v_src) + kv_base * 256)[lane];
+                const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
+                const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    kf[j] = (float)kp[j] * ksc;
+                    vf[j] = (float)vp[j] * vsc;
+                }
+            } else {
+                const uint8_t* Kc_p = reinterpret_cast<const uint8_t*>(k_src);
+                const uint8_t* Vc_p = reinterpret_cast<const uint8_t*>(v_src);
+                float ksc = __half2float(ks_src[kv_base * 8 + blk32]);
+                float vsc = __half2float(vs_src[kv_base * 8 + blk32]);
+                uint32_t kw = reinterpret_cast<const uint32_t*>(Kc_p + kv_base * 128)[lane];
+                uint32_t vw = reinterpret_cast<const uint32_t*>(Vc_p + kv_base * 128)[lane];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
+                    uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
+                    if constexpr (KV_MODE == 3) {
+                        kf[2*j+0] = e2m1_to_f32(kb & 0xFu) * ksc;
+                        kf[2*j+1] = e2m1_to_f32(kb >> 4)   * ksc;
+                        vf[2*j+0] = e2m1_to_f32(vb & 0xFu) * vsc;
+                        vf[2*j+1] = e2m1_to_f32(vb >> 4)   * vsc;
+                    } else {
+                        kf[2*j+0] = (float)((int)(kb & 0xF) - 8) * ksc;
+                        kf[2*j+1] = (float)((int)(kb >> 4)  - 8) * ksc;
+                        vf[2*j+0] = (float)((int)(vb & 0xF) - 8) * vsc;
+                        vf[2*j+1] = (float)((int)(vb >> 4)  - 8) * vsc;
+                    }
+                }
+            }
+            reinterpret_cast<float4*>(sK[wid] + lane * 8)[0] = make_float4(kf[0], kf[1], kf[2], kf[3]);
+            reinterpret_cast<float4*>(sK[wid] + lane * 8)[1] = make_float4(kf[4], kf[5], kf[6], kf[7]);
+            reinterpret_cast<float4*>(sV[wid] + lane * 8)[0] = make_float4(vf[0], vf[1], vf[2], vf[3]);
+            reinterpret_cast<float4*>(sV[wid] + lane * 8)[1] = make_float4(vf[4], vf[5], vf[6], vf[7]);
+        }
+        __syncthreads();
+
+        // Phase 2: All 8 warps (8 Q heads) attend to all 8 cached KV tokens across QT queries with exact causal mask!
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int k_pos = s_pos[j];
+            if (k_pos < 0) continue;
+            float4 k0 = reinterpret_cast<const float4*>(sK[j] + lane * 8)[0];
+            float4 k1 = reinterpret_cast<const float4*>(sK[j] + lane * 8)[1];
+            float4 v0 = reinterpret_cast<const float4*>(sV[j] + lane * 8)[0];
+            float4 v1 = reinterpret_cast<const float4*>(sV[j] + lane * 8)[1];
+            #pragma unroll
+            for (int q = 0; q < QT; ++q) {
+                if (q >= q_cnt || k_pos > q_pos[q]) continue;
+                float dp = fmaf(qf[q][0], k0.x, fmaf(qf[q][1], k0.y, fmaf(qf[q][2], k0.z, fmaf(qf[q][3], k0.w,
+                           fmaf(qf[q][4], k1.x, fmaf(qf[q][5], k1.y, fmaf(qf[q][6], k1.z, qf[q][7] * k1.w)))))));
+                float score = warp_reduce_sum(dp);
+
+                float m_new = fmaxf(m_run[q], score);
+                float alpha = __expf(m_run[q] - m_new);
+                float p     = __expf(score - m_new);
+
+                acc[q][0] = fmaf(acc[q][0], alpha, p * v0.x); acc[q][1] = fmaf(acc[q][1], alpha, p * v0.y);
+                acc[q][2] = fmaf(acc[q][2], alpha, p * v0.z); acc[q][3] = fmaf(acc[q][3], alpha, p * v0.w);
+                acc[q][4] = fmaf(acc[q][4], alpha, p * v1.x); acc[q][5] = fmaf(acc[q][5], alpha, p * v1.y);
+                acc[q][6] = fmaf(acc[q][6], alpha, p * v1.z); acc[q][7] = fmaf(acc[q][7], alpha, p * v1.w);
+                l_run[q] = fmaf(l_run[q], alpha, p);
+                m_run[q] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int q = 0; q < QT; ++q) {
+        if (q < q_cnt) {
+            size_t out_idx = ((size_t)(b0 + q) * 16 + qh) * n_splits + sp;
+            float* dst_o = part_O + out_idx * 256 + lane * 8;
+            reinterpret_cast<float4*>(dst_o)[0] = make_float4(acc[q][0], acc[q][1], acc[q][2], acc[q][3]);
+            reinterpret_cast<float4*>(dst_o)[1] = make_float4(acc[q][4], acc[q][5], acc[q][6], acc[q][7]);
+            if (lane == 0) {
+                part_m[out_idx] = m_run[q];
+                part_l[out_idx] = l_run[q];
+            }
+        }
+    }
+}
+
 // Unified QSA Split-KV Attention (Dense <= 2051 OR Sparse Top-512 Groups + <=3 Tail!)
 // Works identically across BF16 (0), INT8 (1), and Block-32 INT4 (2) KV!
 template<int KV_MODE>
