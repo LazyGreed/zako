@@ -28,6 +28,7 @@ struct Qwen4IQEngine {
     bool df_verify_T_explicit = false;
     bool use_hybridspec_adaptive = false;
     bool use_fused_gdn_commit = true;
+    bool use_gdn_state_bf16 = false;
     int cur_bound_lane = 0;
     zako::AdaptiveSpecController adaptive_spec_ctrl;
     int idx_batch = 64;
@@ -209,10 +210,26 @@ struct Qwen4IQEngine {
         }
         if (lt_fp8_op_desc) { cublasLtMatmulDescDestroy(lt_fp8_op_desc); lt_fp8_op_desc = nullptr; }
         if (cublas_lt)      { cublasLtDestroy(cublas_lt);                cublas_lt = nullptr; }
+        if (d_gdn_state_bf16_ptrs) {
+            cudaFree(d_gdn_state_bf16_ptrs);
+            d_gdn_state_bf16_ptrs = nullptr;
+        }
+        for (int i = 0; i < 30; ++i) {
+            if (h_gdn_state_bf16_mapped[i]) {
+                cudaFreeHost(h_gdn_state_bf16_mapped[i]);
+                h_gdn_state_bf16_mapped[i] = nullptr;
+                d_gdn_state_bf16_all[i] = nullptr;
+            } else if (d_gdn_state_bf16_all[i]) {
+                cudaFree(d_gdn_state_bf16_all[i]);
+                d_gdn_state_bf16_all[i] = nullptr;
+            }
+        }
     }
     int64_t*       d_ple_prev_all = nullptr;
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
     float*         d_gdn_state_all[30]{};
+    __nv_bfloat16* d_gdn_state_bf16_all[30]{};
+    void*          h_gdn_state_bf16_mapped[30]{};
     float*         d_gdn_conv_state_all[30]{};
     int*           d_batch_slots    = nullptr; // [256] per-token slot id
     int*           d_batch_pos      = nullptr; // [256] per-token pos
@@ -349,6 +366,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* d_gdn_preconv[30]{};   // [max_verify_T, 8192] BF16 (bit-exact!)
     float** d_gdn_conv_ptrs = nullptr;
     __nv_bfloat16** d_gdn_preconv_ptrs = nullptr;
+    __nv_bfloat16** d_gdn_state_bf16_ptrs = nullptr;
     float* d_gdn_ba_save[30]{};           // [8, 64]
     GdnCommitLayerDesc* d_gdn_commit_desc = nullptr; // [30] fused single-launch GDN commit descriptors
 

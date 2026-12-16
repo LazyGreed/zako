@@ -41,6 +41,7 @@ inline void Qwen4IQEngine::init(
     }
     if (const char* e = std::getenv("ZAKO_ADAPTIVE_SPEC")) use_hybridspec_adaptive = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_FUSED_GDN_COMMIT")) use_fused_gdn_commit = (atoi(e) != 0);
+    if (const char* e = std::getenv("ZAKO_GDN_STATE_BF16")) use_gdn_state_bf16 = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_CPU_COLD_MOE")) use_cpu_cold_moe = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_UVA_PREFETCH")) use_uva_prefetch = (atoi(e) != 0);
     {
@@ -1270,6 +1271,25 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
     vram_alloc(&d_gdn_preconv_ptrs, 30 * sizeof(__nv_bfloat16*), "d_gdn_preconv_ptrs");
     CUDA_CHECK(cudaMemcpy(d_gdn_conv_ptrs, d_gdn_conv_state, 30 * sizeof(float*), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_gdn_preconv_ptrs, d_gdn_preconv, 30 * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    if (use_gdn_state_bf16) {
+        const size_t gdn_bf16_bytes = (size_t)max_slots * 32ULL * 128ULL * 128ULL * sizeof(__nv_bfloat16);
+        for (int i = 0; i < 30; ++i) {
+            if (zero_extra_slot_vram) {
+                void* h_ptr = nullptr;
+                void* dev_ptr = nullptr;
+                pinned_alloc(&h_ptr, gdn_bf16_bytes, cudaHostAllocMapped, "d_gdn_state_bf16_all[i]");
+                std::memset(h_ptr, 0, gdn_bf16_bytes);
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, h_ptr, 0));
+                h_gdn_state_bf16_mapped[i] = h_ptr;
+                d_gdn_state_bf16_all[i] = reinterpret_cast<__nv_bfloat16*>(dev_ptr);
+            } else {
+                vram_alloc(&d_gdn_state_bf16_all[i], gdn_bf16_bytes, "d_gdn_state_bf16_all[i]");
+                CUDA_CHECK(cudaMemset(d_gdn_state_bf16_all[i], 0, gdn_bf16_bytes));
+            }
+        }
+        vram_alloc(&d_gdn_state_bf16_ptrs, 30 * sizeof(__nv_bfloat16*), "d_gdn_state_bf16_ptrs");
+        CUDA_CHECK(cudaMemcpy(d_gdn_state_bf16_ptrs, d_gdn_state_bf16_all, 30 * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    }
     {
         GdnCommitLayerDesc h_gdn_desc[30];
         for (int gi = 0; gi < 30; ++gi) {
