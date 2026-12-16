@@ -11,7 +11,11 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+#include <cuda_fp8.h>
+#endif
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cstdio>
 #include <fcntl.h>
 #include <malloc.h>
@@ -498,9 +502,13 @@ int main(int argc, char** argv) {
             if (v >= 64 && v <= max_ctx_limit) kv_admit_headroom = v;
         }
         int pf_interleave_chunk = 1024;
+        bool pf_interleave_user_set = false;
         if (const char* env_pfc = std::getenv("ZAKO_CHUNKED_PREFILL_TOKENS")) {
             int v = std::atoi(env_pfc);
-            if (v >= 64 && v <= 2048) pf_interleave_chunk = v;
+            if (v >= 64 && v <= 32768) {
+                pf_interleave_chunk = v;
+                pf_interleave_user_set = true;
+            }
         }
         if (const char* epc = std::getenv("ZAKO_PREFIX_CACHE")) {
             eng.use_prefix_cache = (std::atoi(epc) != 0);
@@ -655,7 +663,12 @@ int main(int argc, char** argv) {
             if (!prefilling.empty()) {
                 auto& pr = prefilling.front();
                 const int n = (int)pr.prompt.size();
-                const int chunk_cap = active.empty() ? eng.pf_chunk : std::min(eng.pf_chunk, pf_interleave_chunk);
+                int eff_interleave = pf_interleave_chunk;
+                if (!pf_interleave_user_set && !active.empty()) {
+                    // Adaptive preemption chunk: keep decode ITL snappy under higher concurrency
+                    eff_interleave = (active.size() >= 5) ? 256 : ((active.size() >= 3) ? 512 : 1024);
+                }
+                const int chunk_cap = active.empty() ? eng.pf_chunk : std::min(eng.pf_chunk, eff_interleave);
                 int B = std::min(chunk_cap, n - pr.pf_off);
                 if (ckpt_iv > 0) {
                     int next_ckpt = ((pr.pf_off / ckpt_iv) + 1) * ckpt_iv;

@@ -158,11 +158,39 @@ inline void Qwen4IQEngine::init(
     else if (eff_total_b >= (14ULL << 30)) max_verify_T = (!lamq_meta_path.empty() ? 128 : 64);
     else if (eff_total_b >= (10ULL << 30)) max_verify_T = (!lamq_meta_path.empty() ? 256 : 64);
     else                                   max_verify_T = 16; // Wave 14B: 6GB sm_86 reclaims +420 MiB scratch for hot experts
-    if (eff_total_b >= (20ULL << 30))      pf_chunk = (req_max_seq <= 262144) ? 2048 : ((req_max_seq <= 524544) ? 1024 : 512);
-    else if (eff_total_b >= (14ULL << 30)) pf_chunk = 512;
-    else if (eff_total_b >= (10ULL << 30)) pf_chunk = 256;
-    else                                   pf_chunk = (!lamq_meta_path.empty() ? 256 : 128);
-    if (const char* e = std::getenv("QWEN4_PF_CHUNK")) { int v = atoi(e); if (v >= 64 && v <= 2048) pf_chunk = v; }
+    // P0 Adaptive Chunked Prefill sizing: scale pf_chunk from 2048 up to 4096-16384 (32768 via env)
+    // when post-model VRAM headroom permits, amortizing weight dequant & MoE reads across 2-4x more
+    // tokens on solo prefill (especially GB10 LPDDR5X) while never sacrificing hot expert residency.
+    size_t est_model_b = 0;
+    for (const auto& kv : mf.map) est_model_b += kv.second.nbytes;
+    size_t est_headroom_b = (eff_total_b > est_model_b + (2ULL << 30))
+                          ? (eff_total_b - est_model_b - (2ULL << 30)) : 0;
+    if (eff_total_b >= (20ULL << 30)) {
+        if (req_max_seq <= 262144) {
+            if (est_headroom_b >= (12ULL << 30) && gpu_sm_major >= 12)     pf_chunk = 16384;
+            else if (est_headroom_b >= (5ULL << 30) && gpu_sm_major >= 12) pf_chunk = 8192;
+            else if (est_headroom_b >= (3ULL << 30))                       pf_chunk = 4096;
+            else                                                           pf_chunk = 2048;
+        } else if (req_max_seq <= 524544) {
+            pf_chunk = (est_headroom_b >= (4ULL << 30) && gpu_sm_major >= 12) ? 4096 : 1024;
+        } else {
+            pf_chunk = 512;
+        }
+    } else if (eff_total_b >= (14ULL << 30)) {
+        pf_chunk = (est_headroom_b >= (3ULL << 30) && gpu_sm_major >= 12) ? 1024 : 512;
+    } else if (eff_total_b >= (10ULL << 30)) {
+        pf_chunk = 256;
+    } else {
+        pf_chunk = (!lamq_meta_path.empty() ? 256 : 128);
+    }
+    if (const char* e = std::getenv("ZAKO_PF_CHUNK")) {
+        int v = (atoi(e) / 64) * 64;
+        if (v >= 64 && v <= 32768) pf_chunk = v;
+    }
+    if (const char* e = std::getenv("QWEN4_PF_CHUNK")) {
+        int v = (atoi(e) / 64) * 64;
+        if (v >= 64 && v <= 32768) pf_chunk = v;
+    }
     if (const char* e = std::getenv("QWEN4_MAX_VERIFY_T")) { int v = atoi(e); if (v >= 8 && v <= 256) max_verify_T = v; }
     if (max_slots > max_verify_T) max_verify_T = max_slots;
     bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (18ULL << 30));
@@ -1059,7 +1087,98 @@ inline void Qwen4IQEngine::init(
         alloc_ledger.print_summary(stdout);
     }
 
-    // Warm up cuBLAS BF16-TC + FP16-TC kernels during init() so the very first cold prefill pays ZERO JIT overhead!
+    // P0 Blackwell cuBLASLt FP8 E4M3 Prefill GEMM setup + static weight scale precomputation
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    {
+        bool want_fp8 = (gpu_sm_major >= 12) && (d_pf_A_f16 != nullptr) && (d_pf_W_bf16 != nullptr);
+        if (const char* e = std::getenv("ZAKO_APX_FORCE")) {
+            if (bw_contract::contains_ci(e, "bf16")) want_fp8 = false;
+            else if (bw_contract::contains_ci(e, "fp8") && gpu_sm_major >= 9) want_fp8 = true;
+        }
+        if (const char* e = std::getenv("ZAKO_CORE_FP8_PREFILL")) {
+            want_fp8 = (atoi(e) != 0) && (gpu_sm_major >= 9) && (d_pf_A_f16 != nullptr) && (d_pf_W_bf16 != nullptr);
+        }
+        if (want_fp8 && cublasLtCreate(&cublas_lt) == CUBLAS_STATUS_SUCCESS) {
+            lt_ws_bytes = 16ULL << 20;
+            vram_alloc(&d_lt_ws, lt_ws_bytes, "d_lt_ws");
+            vram_alloc(&d_fp8_w_scale, sizeof(float), "d_fp8_w_scale");
+            vram_alloc(&d_fp8_x_scale, sizeof(float), "d_fp8_x_scale");
+            vram_alloc(&d_fp8_w_amax_u32, sizeof(uint32_t), "d_fp8_w_amax_u32");
+            vram_alloc(&d_fp8_x_amax_u32, sizeof(uint32_t), "d_fp8_x_amax_u32");
+            if (cublasLtMatmulDescCreate(&lt_fp8_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+                cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+                cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+                cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+                cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_fp8_w_scale, sizeof(d_fp8_w_scale));
+                cublasLtMatmulDescSetAttribute(lt_fp8_op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_fp8_x_scale, sizeof(d_fp8_x_scale));
+                apx_fp8_prefill = true;
+
+                // Precompute static per-tensor FP8 weight scales once at init() so prefill dequant is single-pass!
+                std::vector<GMat*> fp8_mats;
+                fp8_mats.reserve(NUM_LAYERS * 10 + 4);
+                auto reg_mat = [&](GMat& m) {
+                    if (m.ptr != nullptr && (m.N & 15) == 0 && (m.K & 15) == 0 &&
+                        (m.is_s8tc || m.gtype == GGML_TYPE_BF16)) {
+                        fp8_mats.push_back(&m);
+                    }
+                };
+                if (w_ple_key.ptr) reg_mat(w_ple_key);
+                if (w_ple_val.ptr) reg_mat(w_ple_val);
+                for (int l = 0; l < NUM_LAYERS; ++l) {
+                    auto& lw = layers[l];
+                    reg_mat(lw.ahc_up);
+                    reg_mat(lw.mhc_up);
+                    if (l % 4 != 3) {
+                        reg_mat(lw.gdn_qkvz);
+                        reg_mat(lw.gdn_out);
+                    } else {
+                        reg_mat(lw.attn_q);
+                        reg_mat(lw.attn_k);
+                        reg_mat(lw.attn_v);
+                        reg_mat(lw.attn_o);
+                        reg_mat(lw.attn_idx_qk);
+                    }
+                    reg_mat(lw.moe_sh_g);
+                    reg_mat(lw.moe_sh_u);
+                    reg_mat(lw.moe_sh_d);
+                }
+                if (!fp8_mats.empty()) {
+                    uint32_t* d_all_amax = nullptr;
+                    vram_alloc(&d_all_amax, fp8_mats.size() * sizeof(uint32_t), "d_fp8_init_amax");
+                    CUDA_CHECK(cudaMemsetAsync(d_all_amax, 0, fp8_mats.size() * sizeof(uint32_t), stream));
+                    for (size_t i = 0; i < fp8_mats.size(); ++i) {
+                        const GMat& m = *fp8_mats[i];
+                        if (m.is_s8tc) {
+                            int n_tiles = (m.N + 15) >> 4;
+                            int total_w = n_tiles * (m.K >> 5);
+                            int blk = std::min(512, (total_w + 3) / 4);
+                            #define CALL_AMAX_S8(GT) k_s8tc_amax_reduce<GT><<<blk, 128, 0, stream>>>(m.ptr, d_all_amax + i, m.N, m.K)
+                            DISPATCH_S8TC_TYPE(m.gtype, CALL_AMAX_S8);
+                            #undef CALL_AMAX_S8
+                        } else if (m.gtype == GGML_TYPE_BF16) {
+                            int64_t ne = (int64_t)m.N * m.K;
+                            int blk = (int)std::min<int64_t>(256, ((ne >> 3) + 255) / 256 + 1);
+                            k_bf16_amax_reduce<<<blk, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(m.ptr), d_all_amax + i, ne);
+                        }
+                    }
+                    std::vector<uint32_t> h_amax(fp8_mats.size(), 0u);
+                    CUDA_CHECK(cudaMemcpyAsync(h_amax.data(), d_all_amax, fp8_mats.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    for (size_t i = 0; i < fp8_mats.size(); ++i) {
+                        float amax = 0.0f;
+                        memcpy(&amax, &h_amax[i], sizeof(float));
+                        fp8_mats[i]->fp8_scale = std::max(amax * (1.0f / 448.0f), 1e-12f);
+                    }
+                    vram_free(d_all_amax);
+                }
+                printf("  Blackwell FP8-E4M3 cuBLASLt prefill enabled (%zu dense matrices pre-scaled, pf_chunk=%d, 16 MiB Lt WS)\n",
+                       fp8_mats.size(), pf_chunk);
+            }
+        }
+    }
+#endif
+
+    // Warm up cuBLAS BF16-TC + FP16-TC + Blackwell FP8-TC kernels during init() so cold prefill pays ZERO JIT overhead!
     {
         float al = 1.0f, be = 0.0f;
         half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
@@ -1074,6 +1193,16 @@ inline void Qwen4IQEngine::init(
             CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, 12288, wb, 2048, &al16,
                 d_pf_W_bf16, CUDA_R_16F, 2048, d_pf_A_f16, CUDA_R_16F, 2048, &be16,
                 d_gdn_qkvz, CUDA_R_16F, 12288, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        if (apx_fp8_prefill && layers[0].gdn_qkvz.ptr != nullptr) {
+            (void)matmul_fp8_lt_blackwell(layers[0].gdn_qkvz, d_mixed, d_gdn_qkvz, wb, false, false);
+            if (layers[0].gdn_out.ptr != nullptr) {
+                (void)matmul_fp8_lt_blackwell(layers[0].gdn_out, d_gdn_core, d_block_out, wb, false, false);
+            }
+            if (NUM_LAYERS > 3 && layers[3].attn_q.ptr != nullptr) {
+                (void)matmul_fp8_lt_blackwell(layers[3].attn_q, d_mixed, d_q_raw, wb, false, false);
+            }
+            fp8_x_valid = false;
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
@@ -1236,9 +1365,10 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
     vram_alloc(&d_n_act, sizeof(int), "d_n_act");
     vram_alloc(&d_sorted_tok, (size_t)C * 8 * sizeof(int), "d_sorted_tok");
     vram_alloc(&d_sorted_slot, (size_t)C * 8 * sizeof(int), "d_sorted_slot");
-    vram_alloc(&d_tile_exp, 1024 * sizeof(int), "d_tile_exp");
-    vram_alloc(&d_tile_start, 1024 * sizeof(int), "d_tile_start");
-    vram_alloc(&d_tile_cnt, 1024 * sizeof(int), "d_tile_cnt");
+    max_moe_tiles = std::max(1024, 256 + (C * 8) / 64 + 16);
+    vram_alloc(&d_tile_exp, (size_t)max_moe_tiles * sizeof(int), "d_tile_exp");
+    vram_alloc(&d_tile_start, (size_t)max_moe_tiles * sizeof(int), "d_tile_start");
+    vram_alloc(&d_tile_cnt, (size_t)max_moe_tiles * sizeof(int), "d_tile_cnt");
     vram_alloc(&d_n_tiles, sizeof(int), "d_n_tiles");
     vram_alloc(&d_hc_part4, (size_t)4 * std::max(max_verify_T, 64) * 260 * sizeof(float), "d_hc_part4");
     if (lamq_meta_path.empty()) {

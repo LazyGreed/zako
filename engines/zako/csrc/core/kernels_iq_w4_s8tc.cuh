@@ -1341,4 +1341,270 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed(
     }
 }
 
+// ============================================================================
+// Blackwell FP8 E4M3 Prefill Quantization & Direct s8tc->FP8 Dequant Kernels
+// Compiles cleanly on sm_86+ (native cvt.rn.satfinite.e4m3x2.f32 on sm_89+/sm_120+).
+// ============================================================================
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_u8(float v) {
+    __nv_fp8_storage_t s = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    return static_cast<uint8_t>(s);
+}
+
+__global__ void __launch_bounds__(256) k_bf16_amax_reduce(
+    const __nv_bfloat16* __restrict__ src,
+    uint32_t* __restrict__ d_amax_u32,
+    int64_t n
+) {
+    float local_max = 0.0f;
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    int64_t n8 = n >> 3;
+    const uint4* src8 = reinterpret_cast<const uint4*>(src);
+    for (int64_t i = tid; i < n8; i += stride) {
+        uint4 v = src8[i];
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(p[j]);
+            local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    int64_t rem0 = n8 << 3;
+    for (int64_t i = rem0 + tid; i < n; i += stride) {
+        local_max = fmaxf(local_max, fabsf(__bfloat162float(src[i])));
+    }
+    // Warp reduction
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+    __shared__ float s_wmax[8];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    if (lane == 0) s_wmax[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 8) ? s_wmax[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xFFu, m, off));
+        }
+        if (lane == 0 && m > 0.0f) {
+            atomicMax(d_amax_u32, __float_as_uint(m));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_bf16_to_fp8_quant(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    const uint32_t* __restrict__ d_amax_u32,
+    float* __restrict__ d_scale_out,
+    int B_valid, int B_pad, int K
+) {
+    float amax = __uint_as_float(*d_amax_u32);
+    float scale = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+    float inv_scale = 1.0f / scale;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *d_scale_out = scale;
+    }
+    int64_t valid_n8 = ((int64_t)B_valid * K) >> 3;
+    int64_t pad_n8   = ((int64_t)B_pad * K) >> 3;
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    const uint4* src8 = reinterpret_cast<const uint4*>(src);
+    uint2* dst8 = reinterpret_cast<uint2*>(dst);
+    for (int64_t i = tid; i < pad_n8; i += stride) {
+        if (i < valid_n8) {
+            uint4 v = src8[i];
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+            uint8_t b[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(p[j]);
+                b[2 * j]     = f32_to_fp8_e4m3_u8(f.x * inv_scale);
+                b[2 * j + 1] = f32_to_fp8_e4m3_u8(f.y * inv_scale);
+            }
+            uint2 out;
+            out.x = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+            out.y = (uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
+            dst8[i] = out;
+        } else {
+            dst8[i] = make_uint2(0u, 0u);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_bf16_to_fp8_static(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    float w_scale,
+    float* __restrict__ d_scale_out,
+    int64_t n
+) {
+    float scale = fmaxf(w_scale, 1e-12f);
+    float inv_scale = 1.0f / scale;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *d_scale_out = scale;
+    }
+    int64_t n8 = n >> 3;
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    const uint4* src8 = reinterpret_cast<const uint4*>(src);
+    uint2* dst8 = reinterpret_cast<uint2*>(dst);
+    for (int64_t i = tid; i < n8; i += stride) {
+        uint4 v = src8[i];
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+        uint8_t b[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(p[j]);
+            b[2 * j]     = f32_to_fp8_e4m3_u8(f.x * inv_scale);
+            b[2 * j + 1] = f32_to_fp8_e4m3_u8(f.y * inv_scale);
+        }
+        uint2 out;
+        out.x = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+        out.y = (uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
+        dst8[i] = out;
+    }
+}
+
+template<int GTYPE>
+__global__ void __launch_bounds__(128) k_s8tc_amax_reduce(
+    const uint8_t* __restrict__ W_tiles,
+    uint32_t* __restrict__ d_amax_u32,
+    int N, int K
+) {
+    int n_blks  = K >> 5;
+    int n_tiles = (N + 15) >> 4;
+    int total_w = n_tiles * n_blks;
+    int wid0    = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int wstride = gridDim.x * 4;
+    int lane    = threadIdx.x & 31;
+    int gid     = lane >> 2;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+
+    float local_max = 0.0f;
+    for (int wid = wid0; wid < total_w; wid += wstride) {
+        int tile_idx = wid / n_blks;
+        uint32_t a0, a1, a2, a3;
+        float dw0, dm0, dw1, dm1;
+        unpack_s8tc_tile<GTYPE>(W_tiles + (size_t)wid * TB, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+        auto scan4 = [&](int r, uint32_t word, float dw, float dm, bool is_hi_q6) {
+            if (r >= N) return;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float fv;
+                if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+                    int8_t b = (int8_t)((word >> (j * 8)) & 0xFF);
+                    fv = (is_hi_q6 ? dm : dw) * (float)b;
+                } else if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_Q4_K || GTYPE == GGML_TYPE_Q5_K) {
+                    int b = (int)((word >> (j * 8)) & 0xFF);
+                    fv = dw * (float)b - dm;
+                } else {
+                    int8_t b = (int8_t)((word >> (j * 8)) & 0xFF);
+                    fv = dw * (float)b;
+                }
+                local_max = fmaxf(local_max, fabsf(fv));
+            }
+        };
+        int r0 = tile_idx * 16 + gid;
+        int r1 = r0 + 8;
+        scan4(r0, a0, dw0, dm0, false);
+        scan4(r1, a1, dw1, dm1, false);
+        scan4(r0, a2, dw0, dm0, true);
+        scan4(r1, a3, dw1, dm1, true);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+    __shared__ float s_wmax[4];
+    int lwid = threadIdx.x >> 5;
+    if (lane == 0) s_wmax[lwid] = local_max;
+    __syncthreads();
+    if (lwid == 0 && lane < 4) {
+        float m = s_wmax[lane];
+        m = fmaxf(m, __shfl_xor_sync(0xFu, m, 2));
+        m = fmaxf(m, __shfl_xor_sync(0xFu, m, 1));
+        if (lane == 0 && m > 0.0f) {
+            atomicMax(d_amax_u32, __float_as_uint(m));
+        }
+    }
+}
+
+// Single-pass direct s8tc -> FP8 E4M3 dequantization (half DRAM write traffic vs BF16!)
+template<int GTYPE>
+__global__ void __launch_bounds__(128) k_dequant_s8tc_to_fp8(
+    const uint8_t* __restrict__ W_tiles,
+    uint8_t* __restrict__ dst_fp8,
+    float w_scale_static,
+    const uint32_t* __restrict__ d_amax_u32,
+    float* __restrict__ d_scale_out,
+    int N, int K, int N_pad = 0
+) {
+    float scale = (w_scale_static > 0.0f)
+        ? w_scale_static
+        : fmaxf(__uint_as_float(*d_amax_u32) * (1.0f / 448.0f), 1e-12f);
+    float inv_scale = 1.0f / scale;
+    if (blockIdx.x == 0 && threadIdx.x == 0 && d_scale_out != nullptr) {
+        *d_scale_out = scale;
+    }
+    int n_blks  = K >> 5;
+    int n_tiles = (N + 15) >> 4;
+    int wid     = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (wid >= n_tiles * n_blks) return;
+    int tile_idx = wid / n_blks;
+    int blk      = wid % n_blks;
+    int lane = threadIdx.x & 31;
+    int gid  = lane >> 2;
+    int gth  = lane & 3;
+    int N_lim = (N_pad > N) ? N_pad : N;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+
+    uint32_t a0, a1, a2, a3;
+    float dw0, dm0, dw1, dm1;
+    unpack_s8tc_tile<GTYPE>(W_tiles + (size_t)wid * TB, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+
+    auto store4_fp8 = [&](int r, int k_off, uint32_t word, float dw, float dm, bool is_hi_q6) {
+        if (r >= N_lim) return;
+        if (r >= N) {
+            *reinterpret_cast<uint32_t*>(dst_fp8 + (size_t)r * K + k_off) = 0u;
+            return;
+        }
+        uint8_t b[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float fv;
+            if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+                int8_t qb = (int8_t)((word >> (j * 8)) & 0xFF);
+                fv = (is_hi_q6 ? dm : dw) * (float)qb;
+            } else if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_Q4_K || GTYPE == GGML_TYPE_Q5_K) {
+                int qb = (int)((word >> (j * 8)) & 0xFF);
+                fv = dw * (float)qb - dm;
+            } else {
+                int8_t qb = (int8_t)((word >> (j * 8)) & 0xFF);
+                fv = dw * (float)qb;
+            }
+            b[j] = f32_to_fp8_e4m3_u8(fv * inv_scale);
+        }
+        uint32_t packed = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+        *reinterpret_cast<uint32_t*>(dst_fp8 + (size_t)r * K + k_off) = packed;
+    };
+
+    int r0 = tile_idx * 16 + gid;
+    int r1 = r0 + 8;
+    int k0 = blk * 32 + gth * 4;
+    int k1 = k0 + 16;
+    store4_fp8(r0, k0, a0, dw0, dm0, false);
+    store4_fp8(r1, k0, a1, dw1, dm1, false);
+    store4_fp8(r0, k1, a2, dw0, dm0, true);
+    store4_fp8(r1, k1, a3, dw1, dm1, true);
+}
+
+#endif // CUDART_VERSION >= 12000
+
 } // namespace q4iq

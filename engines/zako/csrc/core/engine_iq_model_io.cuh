@@ -75,10 +75,12 @@ struct GMat {
     size_t row_bytes   = 0;
     size_t nbytes      = 0;
     bool is_s8tc       = false;
+    float fp8_scale    = 0.0f; // precomputed amax/448.0f for Blackwell FP8-TC prefill
 
     GMat slice_rows(int row0, int new_N) const {
         GMat m = *this;
         m.N = new_N;
+        m.fp8_scale = 0.0f;
         if (is_s8tc) {
             size_t tb = s8tc_tile_bytes_rt(gtype);
             m.ptr += (size_t)(row0 >> 4) * (size_t)(K >> 5) * tb;

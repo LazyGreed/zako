@@ -79,7 +79,7 @@ zako: csrc/zako_main.cpp
 	$(CXX) -O3 -std=c++17 -o $@ $<
 
 zako-core: $(CORE_DEPS)
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_CORE)" -o $@ csrc/core/engine_iq.cu -lcublas -lpthread
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -Xcompiler "$(CXXFLAGS_CORE)" -o $@ csrc/core/engine_iq.cu -lcublas -lcublasLt -lpthread
 
 zako-lamq14: $(LAMQ14_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
