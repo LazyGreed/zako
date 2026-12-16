@@ -203,7 +203,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* h_embed_hyper_pf_alt = nullptr; // Wave 113: double-buffered prefill embed (8 MiB)
     __nv_bfloat16* h_df_anchor_emb   = nullptr; // [2048] pinned (4 KB)
     __nv_bfloat16* d_df_mask7        = nullptr; // [7, 2048] VRAM (28 KB)
-    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[128 * 32]; int32_t lm_top32_i[128 * 32]; };
+    struct PinnedStepIO { StepIn in; StepOut out; int64_t draft_blk[256]; int64_t verify_ids[256]; float df_probs[8]; int64_t df_q_ids[7 * 16]; float df_q_probs[7 * 16]; float lm_top32_v[128 * 32]; int32_t lm_top32_i[128 * 32]; int64_t batch_toks[16]; int batch_slots[16]; int batch_pos[16]; int batch_kv_base[16]; int64_t batch_out_ids[16]; };
     float*   d_lm_top32_v = nullptr;
     int*     d_lm_top32_i = nullptr;
     PinnedStepIO* h_io = nullptr;
@@ -446,6 +446,19 @@ struct Qwen4IQEngine {
     std::vector<int> g_mb_lru;
     int  mb_graph_cache_max = 8;
     bool use_batch_graphs = true;
+    // Multi-slot full-step (and split-PLE) batched decode CUDA Graphs (gated by ZAKO_BATCH_CUDAGRAPH=1)
+    static constexpr int BATCH_CG_N = 6;
+    static constexpr int BATCH_CG_B[BATCH_CG_N] = {1, 2, 4, 6, 8, 10};
+    static inline int batch_cg_index(int B) {
+        for (int i = 0; i < BATCH_CG_N; ++i) if (BATCH_CG_B[i] == B) return i;
+        return -1;
+    }
+    cudaGraphExec_t graph_batch_decode[BATCH_CG_N]{};
+    cudaGraphExec_t graph_batch_decode_topk32[BATCH_CG_N]{};
+    cudaGraphExec_t graph_batch_ple_l0[BATCH_CG_N]{};
+    cudaGraphExec_t graph_batch_ple_tail[BATCH_CG_N]{};
+    cudaGraphExec_t graph_batch_ple_tail_topk32[BATCH_CG_N]{};
+    bool use_batch_cudagraph = false;
     bw_contract::MemoryBudgetContract budget_contract;
     bw_contract::SpeculativeStateGuard spec_guard;
     bw_contract::ColdSchedulePolicy cold_sched_policy;
@@ -622,6 +635,11 @@ struct Qwen4IQEngine {
     bool restore_slot_radix_prefix(int slot, const std::vector<int64_t>& prompt_ids, int& out_matched_tokens, bool* out_has_next = nullptr, int64_t* out_next_tok = nullptr);
     bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1);
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
+    bool can_use_batch_cudagraph(int B, bool topk32) const;
+    void clear_batch_decode_graphs();
+    void ensure_batch_decode_graph(int B, bool topk32);
+    void forward_batch_decode_launch(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, bool topk32);
+    void forward_batch_decode_sync();
     void forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks);
     void forward_batch_decode_logits(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, float* h_logits_out);
     void forward_batch_decode_topk32(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos);

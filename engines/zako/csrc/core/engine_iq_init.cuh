@@ -98,6 +98,7 @@ inline void Qwen4IQEngine::init(
     if (const char* e = std::getenv("BW_DECODE_PLE_OVERLAP")) use_decode_ple_overlap = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_PREFILL_PLE_PIPE"))   use_prefill_ple_pipe   = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_BATCH_GRAPHS"))       use_batch_graphs       = (atoi(e) != 0);
+    if (const char* e = std::getenv("ZAKO_BATCH_CUDAGRAPH"))  use_batch_cudagraph    = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_PAGED_KV"))           use_paged_kv           = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_BATCH_GRAPH_CACHE_MAX")) {
         mb_graph_cache_max = std::max(1, std::min(MAX_MB_B, atoi(e)));

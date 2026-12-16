@@ -599,34 +599,149 @@ inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>&
     return first_tok;
 }
 
-// Lockstep Continuous Batched Decode for B (1..max_slots) concurrent users!
-inline void Qwen4IQEngine::forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks) {
-    int h_kv_base[16];
+// Multi-slot batched decode CUDA Graph safety guard & lazy per-B capture/replay (gated by ZAKO_BATCH_CUDAGRAPH=1).
+// Paged-KV safe: d_kv_page_table / d_k_page_ptrs / d_batch_slots / d_batch_pos / d_tok_ids are fixed device pointers
+// updated via mapped host page table + cudaMemcpyAsync before graph launch.
+// Cold-MoE CPU/NVMe fallback excluded: requires all experts VRAM-resident (vram_experts >= total_experts, !use_lamq, exp_direct_fd < 0).
+inline bool Qwen4IQEngine::can_use_batch_cudagraph(int B, bool topk32) const {
+    if (!use_batch_cudagraph) return false;
+    if (batch_cg_index(B) < 0) return false;
+    if (B > max_slots || B > max_verify_T || B > 16) return false;
+    if (in_graph_capture || profile_layers != 0) return false;
+    if (embed_on_demand || use_lamq || exp_direct_fd >= 0) return false;
+    if (vram_experts < total_experts) return false;
+    if (topk32 && (!w_lm_head.is_s8tc || !d_lm_top32_v || !d_lm_top32_i)) return false;
+    if (ple_on_demand && (!h_ple_tok_tmp || !h_ple_slots_tmp || !h_ple_prev_tmp || !h_ple_emb_tmp)) return false;
+    return true;
+}
+
+inline void Qwen4IQEngine::clear_batch_decode_graphs() {
+    auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
+    for (int i = 0; i < BATCH_CG_N; ++i) {
+        clr(graph_batch_decode[i]);
+        clr(graph_batch_decode_topk32[i]);
+        clr(graph_batch_ple_l0[i]);
+        clr(graph_batch_ple_tail[i]);
+        clr(graph_batch_ple_tail_topk32[i]);
+    }
+}
+
+inline void Qwen4IQEngine::ensure_batch_decode_graph(int B, bool topk32) {
+    int idx = batch_cg_index(B);
+    if (idx < 0 || !can_use_batch_cudagraph(B, topk32)) return;
+    auto cap = [&](auto fn) -> cudaGraphExec_t {
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        in_graph_capture = true;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        fn();
+        CUDA_CHECK(cudaStreamEndCapture(stream, &gr));
+        in_graph_capture = false;
+        CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(gr));
+        return ex;
+    };
+    if (ple_on_demand) {
+        if (!graph_batch_ple_l0[idx]) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            graph_batch_ple_l0[idx] = cap([&]() {
+                forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/false, /*is_multi_slot=*/true,
+                                    nullptr, nullptr, nullptr, 0, 1, /*lm_topk32=*/false);
+            });
+        }
+        cudaGraphExec_t& tail = topk32 ? graph_batch_ple_tail_topk32[idx] : graph_batch_ple_tail[idx];
+        if (!tail) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            tail = cap([&]() {
+                forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/true, /*is_multi_slot=*/true,
+                                    nullptr, nullptr, nullptr, 1, NUM_LAYERS, /*lm_topk32=*/topk32);
+            });
+            fprintf(stderr, "[CUDAGRAPH] Captured split-PLE batch decode graph B=%d topk32=%d paged_kv=%d\n",
+                    B, topk32 ? 1 : 0, d_kv_page_table != nullptr ? 1 : 0);
+        }
+    } else {
+        cudaGraphExec_t& full = topk32 ? graph_batch_decode_topk32[idx] : graph_batch_decode[idx];
+        if (!full) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            full = cap([&]() {
+                forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/true, /*is_multi_slot=*/true,
+                                    nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/topk32);
+            });
+            fprintf(stderr, "[CUDAGRAPH] Captured full-step batch decode graph B=%d topk32=%d paged_kv=%d\n",
+                    B, topk32 ? 1 : 0, d_kv_page_table != nullptr ? 1 : 0);
+        }
+    }
+}
+
+// Asynchronous multi-slot batched decode launcher (returns immediately while GPU executes so CPU bookkeeping overlaps!)
+inline void Qwen4IQEngine::forward_batch_decode_launch(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, bool topk32) {
     for (int b = 0; b < B; ++b) {
-        h_kv_base[b] = h_slots[b] * slot_max_seq;
+        h_io->batch_toks[b]    = h_toks[b];
+        h_io->batch_slots[b]   = h_slots[b];
+        h_io->batch_pos[b]     = h_pos[b];
+        h_io->batch_kv_base[b] = h_slots[b] * slot_max_seq;
         if (d_kv_page_table != nullptr) {
             if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1) ||
                 !prepare_slot_kv_write_page(h_slots[b], h_pos[b] / KV_PAGE_TOKENS)) {
-                fprintf(stderr, "[FATAL] Paged KV pool exhausted in forward_batch_decode(slot=%d, pos=%d)\n",
+                fprintf(stderr, "[FATAL] Paged KV pool exhausted in forward_batch_decode_launch(slot=%d, pos=%d)\n",
                         h_slots[b], h_pos[b]);
                 exit(1);
             }
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    forward_target_body(B, false, false, nullptr, 0, true, true);
-    CUDA_CHECK(cudaMemcpyAsync(h_out_toks, d_out_ids, (size_t)B * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    const bool use_cg = can_use_batch_cudagraph(B, topk32);
+    if (use_cg) {
+        ensure_batch_decode_graph(B, topk32);
+    }
+    if (use_cg && ple_on_demand) {
+        for (int b = 0; b < B; ++b) {
+            h_ple_tok_tmp[b]   = h_toks[b];
+            h_ple_slots_tmp[b] = h_slots[b];
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_ple_prev_tmp, d_ple_prev_all, (size_t)max_slots * 2 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_io->batch_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_io->batch_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_io->batch_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_io->batch_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    if (use_cg) {
+        int idx = batch_cg_index(B);
+        if (ple_on_demand) {
+            CUDA_CHECK(cudaGraphLaunch(graph_batch_ple_l0[idx], stream));
+            cpu_ple_compute_host(B, /*is_multi_slot=*/true);
+            cpu_ple_commit_h2d(B);
+            CUDA_CHECK(cudaGraphLaunch(topk32 ? graph_batch_ple_tail_topk32[idx] : graph_batch_ple_tail[idx], stream));
+        } else {
+            CUDA_CHECK(cudaGraphLaunch(topk32 ? graph_batch_decode_topk32[idx] : graph_batch_decode[idx], stream));
+        }
+    } else {
+        forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/true, /*is_multi_slot=*/true,
+                            nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/topk32);
+    }
+    if (!topk32) {
+        CUDA_CHECK(cudaMemcpyAsync(h_io->batch_out_ids, d_out_ids, (size_t)B * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    }
+}
+
+inline void Qwen4IQEngine::forward_batch_decode_sync() {
     CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+// Lockstep Continuous Batched Decode for B (1..max_slots) concurrent users!
+inline void Qwen4IQEngine::forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks) {
+    forward_batch_decode_launch(B, h_slots, h_toks, h_pos, /*topk32=*/false);
+    forward_batch_decode_sync();
+    std::memcpy(h_out_toks, h_io->batch_out_ids, (size_t)B * sizeof(int64_t));
 }
 
 // Lockstep Continuous Batched Decode returning full-vocab FP32 logits [B, VOCAB_SIZE] for per-slot T>0 / penalty sampling.
 inline void Qwen4IQEngine::forward_batch_decode_logits(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, float* h_logits_out) {
-    int h_kv_base[16];
     for (int b = 0; b < B; ++b) {
-        h_kv_base[b] = h_slots[b] * slot_max_seq;
+        h_io->batch_toks[b]    = h_toks[b];
+        h_io->batch_slots[b]   = h_slots[b];
+        h_io->batch_pos[b]     = h_pos[b];
+        h_io->batch_kv_base[b] = h_slots[b] * slot_max_seq;
         if (d_kv_page_table != nullptr) {
             if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1) ||
                 !prepare_slot_kv_write_page(h_slots[b], h_pos[b] / KV_PAGE_TOKENS)) {
@@ -636,10 +751,10 @@ inline void Qwen4IQEngine::forward_batch_decode_logits(int B, const int* h_slots
             }
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_io->batch_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_io->batch_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_io->batch_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_io->batch_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
     forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/false, /*is_multi_slot=*/true);
     compute_output_hc_hidden(d_normed, B, d_q8_2048);
     compute_full_lm_logits(B, h_logits_out);
@@ -647,25 +762,8 @@ inline void Qwen4IQEngine::forward_batch_decode_logits(int B, const int* h_slots
 
 // Fast GPU Top-32 Batched Decode (zero FP32 full-vocab matmul, zero 8MB D2H copy, <0.02ms CPU sampling!)
 inline void Qwen4IQEngine::forward_batch_decode_topk32(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos) {
-    int h_kv_base[16];
-    for (int b = 0; b < B; ++b) {
-        h_kv_base[b] = h_slots[b] * slot_max_seq;
-        if (d_kv_page_table != nullptr) {
-            if (!ensure_slot_kv_pages(h_slots[b], h_pos[b] + 1) ||
-                !prepare_slot_kv_write_page(h_slots[b], h_pos[b] / KV_PAGE_TOKENS)) {
-                fprintf(stderr, "[FATAL] Paged KV pool exhausted in forward_batch_decode_topk32(slot=%d, pos=%d)\n",
-                        h_slots[b], h_pos[b]);
-                exit(1);
-            }
-        }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,       h_toks,    (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_slots,   h_slots,   (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_pos,     h_pos,     (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_base, h_kv_base, (size_t)B * sizeof(int),     cudaMemcpyHostToDevice, stream));
-    forward_target_body(B, false, false, nullptr, 0, /*run_lm_head=*/true, /*is_multi_slot=*/true,
-                        nullptr, nullptr, nullptr, 0, NUM_LAYERS, /*lm_topk32=*/true);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    forward_batch_decode_launch(B, h_slots, h_toks, h_pos, /*topk32=*/true);
+    forward_batch_decode_sync();
 }
 
 // Single-active-slot DFlash2 speculative decode step inside --serve-batch (paged-KV safe!)
