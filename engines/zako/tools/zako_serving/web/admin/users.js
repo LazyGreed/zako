@@ -194,6 +194,109 @@
     }
   }
 
+
+  function collectUserSelectableModelIds(extraModels) {
+    const ids = new Set();
+    const addModel = (m) => {
+      if (!m) return;
+      if (typeof m === "string") {
+        const s = m.trim();
+        if (s && s !== "*") ids.add(s);
+        return;
+      }
+      if (typeof m === "object") {
+        const s = String(m.model_id || m.id || "").trim();
+        if (s && s !== "*") ids.add(s);
+      }
+    };
+    if (Array.isArray(state.models)) state.models.forEach(addModel);
+    if (Array.isArray(state.observedModels)) state.observedModels.forEach(addModel);
+    if (Array.isArray(state.plannedModels)) state.plannedModels.forEach(addModel);
+    if (Array.isArray(state.cluster?.nodes)) {
+      for (const n of state.cluster.nodes) {
+        if (Array.isArray(n?.models)) n.models.forEach(addModel);
+        if (n?.model_slots && typeof n.model_slots === "object" && !Array.isArray(n.model_slots)) {
+          Object.keys(n.model_slots).forEach(addModel);
+        }
+      }
+    }
+    if (Array.isArray(state.routingGroupNames)) state.routingGroupNames.forEach(addModel);
+    if (Array.isArray(extraModels)) extraModels.forEach(addModel);
+    return [...ids].sort((a, b) => a.localeCompare(b));
+  }
+
+  let _userModelsAllWired = false;
+  function renderUserAllowedModelsPicker(rawAllowed) {
+    const listEl = document.getElementById("u-allowed-models-list");
+    const allCb = document.getElementById("u-allowed-models-all");
+    if (!listEl) return;
+
+    if (allCb && !_userModelsAllWired) {
+      _userModelsAllWired = true;
+      allCb.addEventListener("change", () => {
+        if (allCb.checked) {
+          listEl.querySelectorAll("input.user-allowed-model-cb").forEach((cb) => {
+            cb.checked = false;
+          });
+        } else {
+          const anyChecked = Boolean(listEl.querySelector("input.user-allowed-model-cb:checked"));
+          if (!anyChecked) {
+            const first = listEl.querySelector("input.user-allowed-model-cb");
+            if (first) first.checked = true;
+            else allCb.checked = true;
+          }
+        }
+      });
+    }
+
+    const parsed = Array.isArray(rawAllowed)
+      ? rawAllowed.map((s) => String(s || "").trim()).filter(Boolean)
+      : parseAllowedModelsInput(rawAllowed);
+    const useAll = !parsed.length || parsed.includes("*");
+    const selectedSet = new Set(useAll ? [] : parsed);
+    const modelIds = collectUserSelectableModelIds(parsed);
+
+    clearNode(listEl);
+    if (allCb) allCb.checked = useAll || !modelIds.length;
+
+    if (!modelIds.length) {
+      listEl.appendChild(
+        el("span", { className: "model-picker-empty", textContent: "No cluster models detected yet." })
+      );
+      return;
+    }
+
+    for (const mid of modelIds) {
+      const cb = el("input", {
+        type: "checkbox",
+        className: "user-allowed-model-cb",
+        value: mid,
+      });
+      cb.checked = !useAll && selectedSet.has(mid);
+      cb.addEventListener("change", () => {
+        if (!allCb) return;
+        const anyChecked = Boolean(listEl.querySelector("input.user-allowed-model-cb:checked"));
+        allCb.checked = !anyChecked;
+      });
+      listEl.appendChild(
+        el("label", { className: "model-picker-option", title: mid }, [
+          cb,
+          el("span", { textContent: mid }),
+        ])
+      );
+    }
+  }
+
+  function readUserAllowedModelsPicker() {
+    const allCb = document.getElementById("u-allowed-models-all");
+    const listEl = document.getElementById("u-allowed-models-list");
+    if (!listEl || (allCb && allCb.checked)) return ["*"];
+    const picked = Array.from(listEl.querySelectorAll("input.user-allowed-model-cb:checked"))
+      .map((cb) => cb.value.trim())
+      .filter(Boolean);
+    return picked.length ? picked : ["*"];
+  }
+
   function openUserModal(user) {
     const overlay = document.getElementById("user-modal-overlay");
     const kicker = document.getElementById("user-modal-kicker");
@@ -220,7 +323,7 @@
       document.getElementById("u-max-tokens").value = user.max_tokens ?? "";
       document.getElementById("u-max-rpm").value = user.max_rpm ?? "";
       document.getElementById("u-max-concurrent").value = user.max_concurrent ?? "";
-      document.getElementById("u-allowed-models").value = normalizeAllowedModels(user.allowed_models);
+      renderUserAllowedModelsPicker(user.allowed_models);
     } else {
       state.editingUserId = null;
       kicker.textContent = "New user";
@@ -236,7 +339,7 @@
       document.getElementById("u-max-tokens").value = "";
       document.getElementById("u-max-rpm").value = "";
       document.getElementById("u-max-concurrent").value = "";
-      document.getElementById("u-allowed-models").value = "*";
+      renderUserAllowedModelsPicker(["*"]);
     }
 
     overlay.hidden = false;
@@ -265,7 +368,7 @@
     const maxTokens = parseOptionalPositiveInt(document.getElementById("u-max-tokens").value);
     const maxRpm = parseOptionalPositiveInt(document.getElementById("u-max-rpm").value);
     const maxConcurrent = parseOptionalPositiveInt(document.getElementById("u-max-concurrent").value);
-    const allowedModels = parseAllowedModelsInput(document.getElementById("u-allowed-models").value);
+    const allowedModels = readUserAllowedModelsPicker();
 
     if (!state.editingUserId && !username) {
       errEl.textContent = "Username is required.";

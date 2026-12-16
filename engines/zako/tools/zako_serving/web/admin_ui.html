@@ -949,8 +949,16 @@
           </div>
         </div>
         <div class="field">
-          <label for="u-allowed-models">Allowed Models</label>
-          <input id="u-allowed-models" type="text" spellcheck="false" placeholder="* (or comma-separated model IDs)">
+          <span id="u-allowed-models-label" class="field-label">Allowed Models</span>
+          <div id="u-allowed-models-box" class="model-picker-box" role="group" aria-labelledby="u-allowed-models-label">
+            <label class="model-picker-option model-picker-all">
+              <input id="u-allowed-models-all" type="checkbox" value="*" checked>
+              <span>All models (<code>*</code>)</span>
+            </label>
+            <div id="u-allowed-models-list" class="model-picker-list">
+              <span class="model-picker-empty">No cluster models detected yet.</span>
+            </div>
+          </div>
         </div>
         <p id="user-modal-error" class="form-error" role="alert" hidden></p>
         <div class="modal-actions">
