@@ -988,15 +988,11 @@ inline void Qwen4IQEngine::commit_verify_state_batch(
     int B_slots, int vt, const int* h_slots, const int* h_pos, const int* h_n_acc
 ) {
     CUDA_CHECK(cudaMemcpyAsync(d_batch_n_acc, h_n_acc, (size_t)B_slots * sizeof(int), cudaMemcpyHostToDevice, stream));
-    for (int gi = 0; gi < 30; ++gi) {
-        int l = gi + gi / 3;
-        k_gdn_conv1d_silu_batch_commit_iq<<<dim3(64, B_slots), 128, 0, stream>>>(
-            d_gdn_preconv[gi], d_gdn_qkvz, layers[l].gdn_conv,
-            d_gdn_conv_state_all[gi], d_batch_slot_ids, d_batch_n_acc, vt);
-        k_gdn_recurrence_batch_verify_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
-            d_gdn_qkvz, d_gdn_ba_save[gi], layers[l].gdn_neg_A, layers[l].gdn_dt_bias,
-            d_gdn_state_all[gi], d_batch_slot_ids, nullptr, vt, d_batch_n_acc, true);
-    }
+    q4iq::GdnBatchCommitDesc gdn_desc{
+        d_gdn_commit_desc, d_gdn_conv_ptrs, d_gdn_preconv_ptrs,
+        d_batch_slot_ids, d_batch_n_acc, B_slots, vt, 30, nullptr
+    };
+    q4iq::launch_gdn_batch_commit_fused(gdn_desc, stream);
     k_ple_dilated_conv_add_batch_commit<<<dim3(32, B_slots), 256, 0, stream>>>(
         d_ple_gvn, d_ple_conv_state_all, d_batch_slot_ids, d_batch_n_acc, vt);
     k_ple_prev_commit_batch_verify<<<1, 32, 0, stream>>>(
@@ -1051,7 +1047,7 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
     int* h_out_n_acc,
     int64_t* h_out_toks
 ) {
-    if (!has_dflash || B_slots < 2 || B_slots > 16) return false;
+    if (!has_dflash || B_slots < 2 || B_slots > MAX_BATCH_SLOTS) return false;
     const int vt = df_verify_T;
     const int T_tot = B_slots * vt;
     if (T_tot > max_verify_T || T_tot > 256) return false;
@@ -1070,7 +1066,7 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
 
     // 2. True batched [B_slots, 8] DFlash2 drafting (1 shared read of DFlash2 layers + d_df_lm_q4,
     //    deterministic greedy argmax tokens even for T > 0, zero sync between draft and verify!)
-    int h_lanes[16], h_ctx_lens[16];
+    int h_lanes[MAX_BATCH_SLOTS], h_ctx_lens[MAX_BATCH_SLOTS];
     for (int b = 0; b < B_slots; ++b) {
         int sl = h_slots[b];
         int lane = (sl >= 0 && sl < max_slots) ? sl : slot_scheduler.compute_lane(sl);
@@ -1116,7 +1112,7 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
 
     // 4. Determine sampling mode across the batch (greedy vs GPU top-32 fast-path vs full-vocab fallback)
     bool any_sample = false;
-    bool all_gpu_top32 = w_lm_head.is_s8tc && (T_tot <= 128);
+    bool all_gpu_top32 = w_lm_head.is_s8tc && (T_tot <= 256);
     for (int b = 0; b < B_slots; ++b) {
         if (h_sps[b]->needs_sampling(*h_in_think[b])) {
             any_sample = true;

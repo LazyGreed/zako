@@ -7,5 +7,6 @@
 #include "kernels_iq_sm86_moe_ops.cuh"
 #include "kernels_iq_sm86_attn.cuh"
 #include "kernels_iq_sm86_gdn_lmhead.cuh"
+#include "kernels_iq_gdn_batch_commit.cuh"
 #include "kernels_iq_sm86_dflash_batch.cuh"
 #include "kernels_iq_w4.cuh"
