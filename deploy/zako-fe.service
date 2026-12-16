@@ -1,0 +1,51 @@
+# Zako Rust HTTP/SSE Frontend Proxy — systemd user service template
+#
+# Quick setup:
+#   cd services/zako-fe && cargo build --release
+#   mkdir -p ~/.config/systemd/user ~/.config/zako
+#   cp deploy/zako-fe.service ~/.config/systemd/user/zako-fe.service
+#   # Optional: create ~/.config/zako/fe.env for host/routing overrides:
+#   #   cat <<'EOF' > ~/.config/zako/fe.env
+#   #   ZAKO_FE_LISTEN=127.0.0.1:8991
+#   #   ZAKO_FE_WORKERS=http://127.0.0.1:8990
+#   #   ZAKO_FE_PD_THRESHOLD=16384
+#   #   # ZAKO_FE_PREFILL_WORKERS=http://100.x.x.x:8989
+#   #   # ZAKO_FE_API_KEY=change-me-optional-edge-key
+#   #   ZAKO_FE_EXTRA_ARGS=
+#   #   EOF
+#   # Note: adjust WorkingDirectory if your repo is not at ~/zako (e.g., %h/gemini-workspace/zako).
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now zako-fe.service
+#   journalctl --user -u zako-fe.service -f
+
+[Unit]
+StartLimitIntervalSec=120
+StartLimitBurst=5
+Description=Zako Rust HTTP/SSE Frontend Proxy (Zero-GIL Fan-Out & PD Router)
+After=network-online.target zako-gateway.service
+Wants=network-online.target
+
+[Service]
+UMask=0077
+Type=simple
+WorkingDirectory=%h/zako
+
+# Default frontend proxy parameters (override in ~/.config/zako/fe.env)
+Environment=ZAKO_FE_LISTEN=127.0.0.1:8991
+Environment=ZAKO_FE_WORKERS=http://127.0.0.1:8990
+Environment=ZAKO_FE_PD_THRESHOLD=16384
+Environment=ZAKO_FE_EXTRA_ARGS=
+EnvironmentFile=-%h/.config/zako/fe.env
+
+ExecStart=/bin/sh -c 'exec "$PWD/services/zako-fe/target/release/zako-fe" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" --pd-threshold-tokens "${ZAKO_FE_PD_THRESHOLD_TOKENS:-${ZAKO_FE_PD_THRESHOLD}}" ${ZAKO_FE_EXTRA_ARGS}'
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
