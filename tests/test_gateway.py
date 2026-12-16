@@ -1728,3 +1728,791 @@ def test_mid_stream_client_disconnect_propagates_cancellation_standalone_and_gat
         gw.server_close()
         standalone.shutdown()
         standalone.server_close()
+
+
+def test_cluster_router_update_node_unit() -> None:
+    node = BackendNode(
+        "worker-1",
+        "http://127.0.0.1:8081",
+        tier="auto",
+        max_ctx=32768,
+        max_concurrent=2,
+        max_memory_gib=16.0,
+        weight=1,
+    )
+    router = ClusterRouter([node])
+
+    assert router.update_node("missing", {"tier": "fast"}) is None
+
+    updated = router.update_node(
+        "worker-1",
+        {
+            "url": "https://worker-1.internal:9443/",
+            "tier": "FAST",
+            "max_ctx": 65536,
+            "max_concurrent": 4,
+            "max_memory_gib": 24.5,
+            "weight": 1.5,
+            "draining": True,
+        },
+    )
+    assert updated is not None
+    assert updated["url"] == "https://worker-1.internal:9443"
+    assert updated["tier"] == "fast"
+    assert updated["max_ctx"] == 65536
+    assert updated["max_concurrent"] == 4
+    assert updated["max_memory_gib"] == 24.5
+    assert updated["effective_max_memory_gib"] == 24.5
+    assert updated["weight"] == 1.5
+    assert updated["effective_weight"] == 1.5
+    assert updated["draining"] is True
+
+    # Heartbeat must not overwrite operator edits
+    after_hb = router.heartbeat_node(
+        "worker-1",
+        max_concurrent=1,
+        max_memory_gib=8.0,
+        draining=False,
+    )
+    assert after_hb is not None
+    assert after_hb["max_concurrent"] == 4
+    assert after_hb["max_memory_gib"] == 24.5
+    assert after_hb["draining"] is True
+
+    with pytest.raises(ValueError, match="Unsupported field"):
+        router.update_node("worker-1", {"unknown_field": 1})
+    with pytest.raises(ValueError, match="At least one editable field"):
+        router.update_node("worker-1", {})
+    with pytest.raises(ValueError, match="weight"):
+        router.update_node("worker-1", {"weight": 0})
+
+
+def test_admin_edit_registered_worker_patch_put_validation_and_persistence(tmp_path: Path) -> None:
+    db = tmp_path / "edit_worker.db"
+    ac = AccessController(db, require_auth=True, bootstrap_admin_key="adm-edit-key")
+    user = ac.create_user("regular-user", role="user", password="UserPass123!", must_change_password=False)
+    user_key = ac.create_key(user["id"], "u1")["raw_key"]
+    admin = ac.create_user("ops-admin", role="admin", password="AdminPass123!", must_change_password=False)
+    admin_key = ac.create_key(admin["id"], "a1")["raw_key"]
+
+    drain_calls: List[bool] = []
+
+    class _DrainHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            if self.path == "/internal/drain":
+                payload = json.loads(raw.decode("utf-8"))
+                drain_calls.append(bool(payload.get("draining")))
+                body = json.dumps({"ok": True, "draining": drain_calls[-1]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    drain_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DrainHandler)
+    drain_port = drain_srv.server_address[1]
+    drain_thread = threading.Thread(target=drain_srv.serve_forever, daemon=True)
+    drain_thread.start()
+
+    node = BackendNode(
+        "dgx-1",
+        f"http://127.0.0.1:{drain_port}",
+        tier="auto",
+        max_ctx=32768,
+        max_concurrent=2,
+        max_memory_gib=64.0,
+        weight=1,
+        models=["model-x"],
+    )
+    router = ClusterRouter([node])
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gateway.server_address[1]
+    gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gw_thread.start()
+
+    admin_hdrs = {"Authorization": f"Bearer {admin_key}"}
+    user_hdrs = {"Authorization": f"Bearer {user_key}"}
+
+    try:
+        # 1. Auth checks: 401 without auth, 403 for non-admin
+        st, _, _ = _http_req(gw_port, "PATCH", "/admin/api/cluster/nodes/dgx-1", body={"tier": "fast"})
+        assert st == 401
+        st, _, _ = _http_req(gw_port, "PUT", "/admin/api/cluster/nodes/dgx-1", body={"tier": "fast"}, headers=user_hdrs)
+        assert st == 403
+
+        # 2. Unknown node -> 404 for both PATCH and PUT
+        st, _, raw = _http_req(gw_port, "PATCH", "/admin/api/cluster/nodes/ghost", body={"tier": "fast"}, headers=admin_hdrs)
+        assert st == 404
+        assert "not found" in json.loads(raw)["error"]["message"].lower()
+
+        st, _, raw = _http_req(gw_port, "PUT", "/admin/api/cluster/nodes/ghost", body={"tier": "fast"}, headers=admin_hdrs)
+        assert st == 404
+
+        # 3. Strict validation errors -> 400
+        invalid_payloads = [
+            {},
+            {"unknown": 123},
+            {"url": "ftp://127.0.0.1:8080"},
+            {"url": "not-a-url"},
+            {"url": "http://bad host:8080"},
+            {"url": 123},
+            {"tier": "turbo"},
+            {"tier": 1},
+            {"max_ctx": 0},
+            {"max_ctx": -100},
+            {"max_ctx": 1.5},
+            {"max_ctx": True},
+            {"max_concurrent": 0},
+            {"max_concurrent": -1},
+            {"max_concurrent": 2.5},
+            {"max_concurrent": False},
+            {"max_memory_gib": -0.1},
+            {"max_memory_gib": True},
+            {"max_memory_gib": "16"},
+            {"weight": 0},
+            {"weight": -1.5},
+            {"weight": True},
+            {"weight": "2"},
+            {"draining": "true"},
+            {"draining": 1},
+            {"draining": None},
+        ]
+        for bad in invalid_payloads:
+            st, _, raw = _http_req(
+                gw_port, "PATCH", "/admin/api/cluster/nodes/dgx-1", body=bad, headers=admin_hdrs
+            )
+            assert st == 400, f"Expected 400 for {bad!r}, got {st}: {raw!r}"
+            assert json.loads(raw)["error"]["message"]
+
+        # 4. Valid partial PATCH update (including draining=True -> forwards drain)
+        st, _, raw = _http_req(
+            gw_port,
+            "PATCH",
+            "/admin/api/cluster/nodes/dgx-1",
+            body={"tier": "capacity", "max_ctx": 131072, "draining": True},
+            headers=admin_hdrs,
+        )
+        assert st == 200
+        resp = json.loads(raw)
+        assert resp["ok"] is True
+        assert resp["node"]["name"] == "dgx-1"
+        assert resp["node"]["tier"] == "capacity"
+        assert resp["node"]["max_ctx"] == 131072
+        assert resp["node"]["max_concurrent"] == 2
+        assert resp["node"]["draining"] is True
+        assert drain_calls == [True]
+
+        # 5. Valid full PUT update
+        st, _, raw = _http_req(
+            gw_port,
+            "PUT",
+            "/admin/api/cluster/nodes/dgx-1",
+            body={
+                "url": f"http://127.0.0.1:{drain_port}/",
+                "tier": "fast",
+                "max_ctx": 65536,
+                "max_concurrent": 6,
+                "max_memory_gib": 48.5,
+                "weight": 2.5,
+                "draining": False,
+            },
+            headers=admin_hdrs,
+        )
+        assert st == 200
+        resp2 = json.loads(raw)
+        assert resp2["ok"] is True
+        n2 = resp2["node"]
+        assert n2["url"] == f"http://127.0.0.1:{drain_port}"
+        assert n2["tier"] == "fast"
+        assert n2["max_ctx"] == 65536
+        assert n2["max_concurrent"] == 6
+        assert n2["max_memory_gib"] == 48.5
+        assert n2["effective_max_memory_gib"] == 48.5
+        assert n2["weight"] == 2.5
+        assert n2["effective_weight"] == 2.5
+        assert n2["draining"] is False
+        assert drain_calls == [True, False]
+
+        # 6. Persistence across subsequent worker heartbeat and re-registration
+        hb = router.heartbeat_node(
+            "dgx-1",
+            max_concurrent=1,
+            max_memory_gib=128.0,
+            draining=True,
+        )
+        assert hb is not None
+        assert hb["tier"] == "fast"
+        assert hb["max_ctx"] == 65536
+        assert hb["max_concurrent"] == 6
+        assert hb["max_memory_gib"] == 48.5
+        assert hb["weight"] == 2.5
+        assert hb["draining"] is False
+
+        rereg = router.register_node(
+            BackendNode("dgx-1", "http://127.0.0.1:9999", tier="auto", max_ctx=8192, max_concurrent=1, max_memory_gib=0.0, weight=1)
+        )
+        assert rereg["url"] == f"http://127.0.0.1:{drain_port}"
+        assert rereg["tier"] == "fast"
+        assert rereg["max_ctx"] == 65536
+        assert rereg["max_concurrent"] == 6
+        assert rereg["max_memory_gib"] == 48.5
+        assert rereg["weight"] == 2.5
+        assert rereg["draining"] is False
+
+        # 7. Audit & operator events recorded
+        audit_events = ac.list_audit_events(limit=20, event_type="node.updated")
+        assert len(audit_events) >= 2
+        assert audit_events[0]["target_id"] == "dgx-1"
+        assert audit_events[0]["actor_name"] == "ops-admin"
+        op_methods = {e["method"] for e in ac.list_operator_events(limit=20)}
+        assert {"PATCH", "PUT"} <= op_methods
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        gw_thread.join(timeout=2)
+        drain_srv.shutdown()
+        drain_srv.server_close()
+        drain_thread.join(timeout=2)
+        ac.close()
+
+    # 8. Persistence across gateway restart (fresh AccessController + ClusterRouter)
+    reopened = AccessController(db)
+    try:
+        fresh_node = BackendNode("dgx-1", "http://127.0.0.1:1111", tier="auto", max_ctx=4096, max_concurrent=1, max_memory_gib=0.0, weight=1)
+        restored_router = ClusterRouter([fresh_node])
+        restored_router.load_node_policies(reopened.list_node_policies())
+        restored = restored_router.get_node("dgx-1")
+        assert restored is not None
+        assert restored.url == f"http://127.0.0.1:{drain_port}"
+        assert restored.tier == "fast"
+        assert restored.max_ctx == 65536
+        assert restored.max_concurrent == 6
+        assert restored.max_memory_gib == 48.5
+        assert restored.effective_max_memory_gib == 48.5
+        assert restored.weight == 2.5
+        assert restored.effective_weight == 2.5
+        assert restored.draining is False
+    finally:
+        reopened.close()
+
+
+# ----------------------------------------------------------------------
+# Multi-protocol translation, routing groups, cooldowns & scoped keys
+# ----------------------------------------------------------------------
+
+
+def test_multi_protocol_translation_routes_and_auth() -> None:
+    backend = _StubBackend("proto-node", ["shared-model"])
+    ac = AccessController(
+        ":memory:",
+        require_auth=True,
+        bootstrap_admin_key="zako_adm_proto",
+    )
+    user = ac.create_user(username="proto_user", role="user", max_tokens=512)
+    user_key = ac.create_key(user["id"], name="proto-key")["raw_key"]
+
+    router = ClusterRouter(
+        [
+            BackendNode(
+                name="proto-node",
+                url=backend.url,
+                tier="fast",
+                max_ctx=32768,
+                max_concurrent=4,
+                models=["shared-model"],
+            )
+        ]
+    )
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gateway.server_address[1]
+    gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gw_thread.start()
+
+    try:
+        # 1. Anthropic /v1/messages non-streaming via x-api-key
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1/messages",
+            headers={"x-api-key": user_key},
+            body={
+                "model": "shared-model",
+                "max_tokens": 128,
+                "system": "Be concise",
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+        )
+        assert st == 200, raw
+        anth = json.loads(raw)
+        assert anth["type"] == "message"
+        assert anth["role"] == "assistant"
+        assert anth["content"][0]["text"] == "reply-from-proto-node"
+
+        # 2. Anthropic /v1/messages streaming via x-api-key
+        st, hdrs, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1/messages",
+            headers={"x-api-key": user_key},
+            body={
+                "model": "shared-model",
+                "max_tokens": 128,
+                "stream": True,
+                "messages": [{"role": "user", "content": "Stream me"}],
+            },
+        )
+        assert st == 200
+        assert "text/event-stream" in hdrs.get("content-type", "")
+        sse_text = raw.decode("utf-8")
+        assert "event: message_start" in sse_text
+        assert "event: content_block_delta" in sse_text
+        assert "event: message_stop" in sse_text
+
+        # 3. OpenAI Responses /v1/responses non-streaming via Authorization: Bearer
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {user_key}"},
+            body={
+                "model": "shared-model",
+                "input": "Hello responses",
+            },
+        )
+        assert st == 200, raw
+        resp_obj = json.loads(raw)
+        assert resp_obj["object"] == "response"
+        assert resp_obj["status"] == "completed"
+        assert resp_obj["output"][0]["content"][0]["text"] == "reply-from-proto-node"
+
+        # 4. OpenAI Responses /v1/responses streaming
+        st, hdrs, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {user_key}"},
+            body={
+                "model": "shared-model",
+                "input": "Stream responses",
+                "stream": True,
+            },
+        )
+        assert st == 200
+        sse_resp = raw.decode("utf-8")
+        assert "event: response.created" in sse_resp
+        assert "event: response.output_text.delta" in sse_resp
+        assert "event: response.completed" in sse_resp
+
+        # 5. Gemini :generateContent via x-goog-api-key
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1beta/models/shared-model:generateContent",
+            headers={"x-goog-api-key": user_key},
+            body={
+                "contents": [{"role": "user", "parts": [{"text": "Hello Gemini"}]}],
+            },
+        )
+        assert st == 200, raw
+        gem = json.loads(raw)
+        assert gem["candidates"][0]["content"]["parts"][0]["text"] == "reply-from-proto-node"
+
+        # 6. Gemini :streamGenerateContent via ?key= query param
+        st, hdrs, raw = _http_req(
+            gw_port,
+            "POST",
+            f"/v1beta/models/shared-model:streamGenerateContent?key={user_key}",
+            body={
+                "contents": [{"role": "user", "parts": [{"text": "Stream Gemini"}]}],
+            },
+        )
+        assert st == 200, raw
+        assert "text/event-stream" in hdrs.get("content-type", "")
+        assert "candidates" in raw.decode("utf-8")
+
+        # 7. Missing auth rejected with 401
+        st, _, _ = _http_req(
+            gw_port,
+            "POST",
+            "/v1/messages",
+            body={"model": "shared-model", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert st == 401
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        gw_thread.join(timeout=2)
+        backend.stop()
+        ac.close()
+
+
+def test_routing_groups_crud_persistence_and_5xx_failover(tmp_path: Path) -> None:
+    db = tmp_path / "routing_groups.db"
+    ac = AccessController(
+        str(db),
+        require_auth=True,
+        bootstrap_admin_key="zako_adm_rg",
+    )
+    user = ac.create_user(username="rg_user", role="user", max_tokens=256)
+    user_key = ac.create_key(user["id"], name="rg-key")["raw_key"]
+
+    # Primary backend always returns HTTP 500
+    primary_hits: List[Dict[str, Any]] = []
+
+    class _Failing500Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            primary_hits.append(body)
+            raw = json.dumps({"error": {"message": "upstream boom"}}).encode("utf-8")
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    fail_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Failing500Handler)
+    fail_port = fail_srv.server_address[1]
+    fail_thread = threading.Thread(target=fail_srv.serve_forever, daemon=True)
+    fail_thread.start()
+
+    backup_backend = _StubBackend("backup-node", ["backup-model"])
+
+    router = ClusterRouter(
+        [
+            BackendNode(
+                name="primary-node",
+                url=f"http://127.0.0.1:{fail_port}",
+                tier="fast",
+                max_ctx=32768,
+                max_concurrent=4,
+                models=["primary-model"],
+            ),
+            BackendNode(
+                name="backup-node",
+                url=backup_backend.url,
+                tier="fast",
+                max_ctx=32768,
+                max_concurrent=4,
+                models=["backup-model"],
+            ),
+        ],
+        access_control=ac,
+    )
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gateway.server_address[1]
+    gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gw_thread.start()
+
+    admin_hdrs = {"Authorization": "Bearer zako_adm_rg"}
+    user_hdrs = {"Authorization": f"Bearer {user_key}"}
+
+    try:
+        # 1. Create routing group via POST
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/routing/groups",
+            headers=admin_hdrs,
+            body={
+                "name": "coding-group",
+                "members": ["primary-model", "backup-model"],
+                "strategy": "priority",
+                "description": "Primary with failover",
+            },
+        )
+        assert st == 200, raw
+        assert json.loads(raw)["ok"] is True
+
+        # 2. List groups via GET
+        st, _, raw = _http_req(gw_port, "GET", "/admin/api/routing/groups", headers=admin_hdrs)
+        assert st == 200
+        groups = json.loads(raw)["groups"]
+        assert "coding-group" in groups
+        assert groups["coding-group"]["members"] == ["primary-model", "backup-model"]
+
+        # 3. Send inference request to "coding-group": primary-node 500s -> failover to backup-node
+        st, hdrs, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            headers=user_hdrs,
+            body={
+                "model": "coding-group",
+                "messages": [{"role": "user", "content": "Hello failover"}],
+            },
+        )
+        assert st == 200, raw
+        assert hdrs.get("x-zako-node") == "backup-node"
+        assert len(primary_hits) == 1
+        assert primary_hits[0]["model"] == "primary-model"
+        assert backup_backend.received_bodies[-1]["model"] == "backup-model"
+        assert router.cooldowns.status("primary-node")["consecutive_failures"] == 1
+
+        # 4. PUT update group
+        st, _, raw = _http_req(
+            gw_port,
+            "PUT",
+            "/admin/api/routing/groups/coding-group",
+            headers=admin_hdrs,
+            body={"members": ["backup-model"], "strategy": "round_robin", "description": "Updated"},
+        )
+        assert st == 200
+        assert json.loads(raw)["group"]["strategy"] == "round_robin"
+
+        # 5. Persistence across fresh ClusterRouter
+        fresh_router = ClusterRouter(access_control=ac)
+        assert "coding-group" in fresh_router.routing_groups.list_groups()
+        assert fresh_router.routing_groups.list_groups()["coding-group"]["strategy"] == "round_robin"
+
+        # 6. DELETE group (200 then 404)
+        st, _, raw = _http_req(
+            gw_port, "DELETE", "/admin/api/routing/groups/coding-group", headers=admin_hdrs
+        )
+        assert st == 200
+        assert json.loads(raw)["ok"] is True
+
+        st, _, _ = _http_req(
+            gw_port, "DELETE", "/admin/api/routing/groups/coding-group", headers=admin_hdrs
+        )
+        assert st == 404
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        gw_thread.join(timeout=2)
+        fail_srv.shutdown()
+        fail_srv.server_close()
+        fail_thread.join(timeout=2)
+        backup_backend.stop()
+        ac.close()
+
+
+def test_circuit_breaker_cooldown_clear_and_routing_decisions_log() -> None:
+    node_a_backend = _StubBackend("node-a", ["shared-model"])
+    node_b_backend = _StubBackend("node-b", ["shared-model"])
+    ac = AccessController(
+        ":memory:",
+        require_auth=True,
+        bootstrap_admin_key="zako_adm_cb",
+    )
+    user = ac.create_user(username="cb_user", role="user", max_tokens=256)
+    user_key = ac.create_key(user["id"], name="cb-key")["raw_key"]
+
+    router = ClusterRouter(
+        [
+            BackendNode(name="node-a", url=node_a_backend.url, tier="fast", max_ctx=32768, max_concurrent=4),
+            BackendNode(name="node-b", url=node_b_backend.url, tier="fast", max_ctx=32768, max_concurrent=4),
+        ]
+    )
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gateway.server_address[1]
+    gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gw_thread.start()
+
+    admin_hdrs = {"Authorization": "Bearer zako_adm_cb"}
+    user_hdrs = {"Authorization": f"Bearer {user_key}"}
+
+    try:
+        # Trip circuit breaker on node-a (3 consecutive failures)
+        for i in range(3):
+            router.cooldowns.record_failure("node-a", f"err-{i}")
+        assert router.cooldowns.is_cooling_down("node-a") is True
+
+        # list_nodes() includes cooldown status
+        nodes_info = {n["name"]: n for n in router.list_nodes()}
+        assert nodes_info["node-a"]["cooldown"]["cooling_down"] is True
+        assert nodes_info["node-b"]["cooldown"]["cooling_down"] is False
+
+        # Requests avoid cooling-down node-a and route to node-b
+        for _ in range(3):
+            st, hdrs, _ = _http_req(
+                gw_port,
+                "POST",
+                "/v1/chat/completions",
+                headers=user_hdrs,
+                body={"model": "shared-model", "messages": [{"role": "user", "content": "ping"}]},
+            )
+            assert st == 200
+            assert hdrs.get("x-zako-node") == "node-b"
+
+        # Routing decisions log endpoint returns decisions, sticky stats, and cooldowns
+        st, _, raw = _http_req(
+            gw_port, "GET", "/admin/api/routing/decisions?limit=10", headers=admin_hdrs
+        )
+        assert st == 200
+        dec = json.loads(raw)
+        assert len(dec["decisions"]) >= 3
+        assert dec["decisions"][0]["node"] == "node-b"
+        assert dec["sticky"]["active_entries"] >= 1
+        assert dec["cooldowns"]["node-a"]["cooling_down"] is True
+
+        # Clear cooldown via admin API
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/cluster/nodes/node-a/cooldown/clear",
+            headers=admin_hdrs,
+        )
+        assert st == 200
+        cleared = json.loads(raw)
+        assert cleared["ok"] is True
+        assert cleared["cooldown"]["cooling_down"] is False
+        assert router.cooldowns.is_cooling_down("node-a") is False
+
+        # Unknown node returns 404
+        st, _, _ = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/cluster/nodes/missing-node/cooldown/clear",
+            headers=admin_hdrs,
+        )
+        assert st == 404
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        gw_thread.join(timeout=2)
+        node_a_backend.stop()
+        node_b_backend.stop()
+        ac.close()
+
+
+def test_scoped_virtual_key_policy_enforcement() -> None:
+    backend = _StubBackend("kp-node", ["model-a", "model-b"])
+    ac = AccessController(
+        ":memory:",
+        require_auth=True,
+        bootstrap_admin_key="zako_adm_kp",
+    )
+    user = ac.create_user(username="kp_user", role="user", max_tokens=256)
+
+    router = ClusterRouter(
+        [
+            BackendNode(
+                name="kp-node",
+                url=backend.url,
+                tier="fast",
+                max_ctx=32768,
+                max_concurrent=4,
+                models=["model-a", "model-b"],
+            )
+        ]
+    )
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gateway.server_address[1]
+    gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gw_thread.start()
+
+    admin_hdrs = {"Authorization": "Bearer zako_adm_kp"}
+
+    try:
+        # 1. Create scoped key via POST /admin/api/keys with policy
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/admin/api/keys",
+            headers=admin_hdrs,
+            body={
+                "user_id": user["id"],
+                "name": "scoped-key",
+                "policy": {"allowed_models": ["model-a"], "rpm_limit": 2},
+            },
+        )
+        assert st == 201, raw
+        created = json.loads(raw)
+        key_id = created["key"]["id"]
+        scoped_raw_key = created["raw_key"]
+        assert created["key"]["policy"]["allowed_models"] == ["model-a"]
+        assert created["key"]["policy"]["rpm_limit"] == 2
+
+        # Verify list_api_keys and verify_api_key include policy
+        listed = {k["id"]: k for k in ac.list_api_keys(user["id"])}
+        assert listed[key_id]["policy"]["allowed_models"] == ["model-a"]
+        auth_ctx = ac.verify_api_key(scoped_raw_key)
+        assert auth_ctx.policy is not None
+        assert auth_ctx.policy["rpm_limit"] == 2
+
+        key_hdrs = {"Authorization": f"Bearer {scoped_raw_key}"}
+
+        # 2. Disallowed model -> 403
+        st, _, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            headers=key_hdrs,
+            body={"model": "model-b", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert st == 403
+        assert json.loads(raw)["error"]["code"] == "model_not_allowed"
+
+        # 3. Allowed model succeeds up to rpm_limit=2, then 3rd hits 429 with Retry-After
+        for _ in range(2):
+            st, _, _ = _http_req(
+                gw_port,
+                "POST",
+                "/v1/chat/completions",
+                headers=key_hdrs,
+                body={"model": "model-a", "messages": [{"role": "user", "content": "ok"}]},
+            )
+            assert st == 200
+
+        st, hdrs, raw = _http_req(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            headers=key_hdrs,
+            body={"model": "model-a", "messages": [{"role": "user", "content": "over"}]},
+        )
+        assert st == 429
+        assert "retry-after" in hdrs
+        assert json.loads(raw)["error"]["code"] == "rate_limit_rpm"
+
+        # 4. PATCH /admin/api/keys/<key_id>/policy updates allowed_models & rpm_limit
+        st, _, raw = _http_req(
+            gw_port,
+            "PATCH",
+            f"/admin/api/keys/{key_id}/policy",
+            headers=admin_hdrs,
+            body={"allowed_models": ["model-a", "model-b"], "rpm_limit": 10},
+        )
+        assert st == 200, raw
+        patched = json.loads(raw)
+        assert patched["ok"] is True
+        assert patched["policy"]["allowed_models"] == ["model-a", "model-b"]
+        assert patched["policy"]["rpm_limit"] == 10
+
+        # model-b now succeeds
+        st, _, _ = _http_req(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            headers=key_hdrs,
+            body={"model": "model-b", "messages": [{"role": "user", "content": "now allowed"}]},
+        )
+        assert st == 200
+
+        # Unknown key_id -> 404
+        st, _, _ = _http_req(
+            gw_port,
+            "PATCH",
+            "/admin/api/keys/nonexistent-key/policy",
+            headers=admin_hdrs,
+            body={"rpm_limit": 5},
+        )
+        assert st == 404
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        gw_thread.join(timeout=2)
+        backend.stop()
+        ac.close()

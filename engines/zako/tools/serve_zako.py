@@ -65,7 +65,8 @@ from zako_serving.access_control import AccessController, DEFAULT_USAGE_FLUSH_IN
 from zako_serving.model_configs import compute_budget_max_slots
 from zako_serving.http_adapter import SSE_TOOL_KEEPALIVE_INTERVAL_S, ZakoHTTPServer, make_handler
 from zako_serving.configuration import (
-    DEFAULT_MAX_TOKENS, AuthConfig, resolve_auth_config, 
+    DEFAULT_GEMMA4_MAX_CTX, DEFAULT_MAX_TOKENS, DEFAULT_QWEN4_MAX_CTX,
+    AuthConfig, resolve_auth_config, 
     detect_nvidia_gpu, detect_nvidia_compute_cap, detect_gpu_profile,
     track_for_gpu_profile, _exe, _resolve_env_dflash, _synthesize_spec_from_path,
     _normalize_gemma4_kv, _resolve_gemma4_assistant_path, resolve_model_selection,
@@ -129,7 +130,7 @@ def build_pool_from_config(
                 max_memory_gib,
                 model_id=_mid_for_budget,
                 family=_fam_for_budget,
-                max_ctx=max_seq or (65536 if _is_g4_budget else 131072),
+                max_ctx=max_seq or (DEFAULT_GEMMA4_MAX_CTX if _is_g4_budget else DEFAULT_QWEN4_MAX_CTX),
                 kv_mode=_normalize_gemma4_kv(kv) if _is_g4_budget else kv,
                 max_slots_cap=4 if _is_g4_budget else 8,
             )
@@ -149,8 +150,8 @@ def build_pool_from_config(
                 gemma_kv = _normalize_gemma4_kv(kv)
                 if gemma_assistant:
                     cmd += ["--assistant", gemma_assistant]
-                if max_seq:
-                    cmd += ["--max-seq", str(max_seq)]
+                eff_gemma_seq = max_seq or DEFAULT_GEMMA4_MAX_CTX
+                cmd += ["--max-seq", str(eff_gemma_seq)]
                 if max_slots > 1:
                     gemma_slots = max(2, min(4, int(max_slots)))
                     cmd += ["--kv", gemma_kv, "--serve-batch", "--max-slots", str(gemma_slots)]
@@ -171,8 +172,8 @@ def build_pool_from_config(
                     cmd += ["--lamq-meta", str(cfg["lamq_meta"])]
                 if cfg.get("lamq_experts") and cfg.get("router_mode"):
                     cmd += ["--router-mode", str(cfg["router_mode"])]
-                if max_seq:
-                    cmd += ["--max-seq", str(max_seq)]
+                eff_qwen_seq = max_seq or DEFAULT_QWEN4_MAX_CTX
+                cmd += ["--max-seq", str(eff_qwen_seq)]
                 if kv:
                     cmd += ["--kv", kv]
                 if max_slots > 1:
@@ -733,7 +734,7 @@ def main() -> None:
     ap.add_argument("--track", choices=["auto", "core", "lamq14", "gb10", "nvfp4", "iq3_xxs", "gemma4"], default="auto", help="Weight/backend track (default: auto-detects sm_86->core, sm_120a->lamq14, gb10->gb10)")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
-    ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
+    ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (default: 131072 for Qwen4, 65536 for Gemma4)")
     ap.add_argument("--engine", "--engine-bin", dest="engine", default=None, help="Path to zako engine binary")
     ap.add_argument("--model", default=None, help="Registered model ID/alias (lamq14, Cyber-Q4_K_M, LookAtMyQuant-5.3-13.5GB, Swift-Qwen4-35B-A3B*, Gemma-4-26B-A4B-IT*, iq3_xxs, nvfp4) or direct path")
     ap.add_argument("--ple-gguf", dest="ple_gguf", default=None, help="Path to source GGUF for PLE weights")
@@ -749,7 +750,7 @@ def main() -> None:
     ap.add_argument("--max-slots", type=int, default=1, help="Concurrent slots (>1 enables --serve-batch)")
     ap.add_argument("--max-queue", type=int, default=16, help="Max bounded pending requests before HTTP 429 (default: 16)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default=None, help="Default Qwen4 reasoning effort (auto: xhigh for Swift-Qwen4-35B-A3B*, high for stock)")
-    ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
+    ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="Default max_tokens when omitted by client (default: 32768)")
     ap.add_argument("--sampling-preset", choices=["qwen4", "gemma4", "greedy"], default="qwen4", help="Mode-aware sampling preset (qwen4: thinking 1.0/0.95/20/min_p=0.0, non-thinking 0.0 greedy; gemma4: 1.0/0.95/64; greedy: 0-DIFF)")
     ap.add_argument("--default-temperature", type=float, default=None, help="Optional static override for default sampling temperature")
     ap.add_argument("--think-temp", "--default-think-temperature", dest="think_temp", type=float, default=None, help="Optional phase-split temperature while inside <think>...</think> (switches to temperature after </think>)")
@@ -1068,7 +1069,7 @@ def main() -> None:
             effective_max_memory_gib,
             model_id=args.model_id or (resolved_spec.model_id if resolved_spec else ""),
             family=resolved_spec.family if resolved_spec else None,
-            max_ctx=args.max_seq or (65536 if _is_g4_single else 131072),
+            max_ctx=args.max_seq or (DEFAULT_GEMMA4_MAX_CTX if _is_g4_single else DEFAULT_QWEN4_MAX_CTX),
             kv_mode=_normalize_gemma4_kv(args.kv) if _is_g4_single else args.kv,
             max_slots_cap=4 if _is_g4_single else 8,
         )
@@ -1091,8 +1092,14 @@ def main() -> None:
             cmd += ["--lamq-meta", args.lamq_meta]
         if args.lamq_experts and args.router_mode:
             cmd += ["--router-mode", args.router_mode]
-        if args.max_seq:
-            cmd += ["--max-seq", str(args.max_seq)]
+        _is_g4_direct = (
+            Path(str(args.engine)).name == "zako-gemma4"
+            or args.track == "gemma4"
+            or resolved_track == "gemma4"
+            or (resolved_spec is not None and resolved_spec.family == _model_registry.FAMILY_GEMMA4)
+        )
+        eff_direct_seq = args.max_seq or (DEFAULT_GEMMA4_MAX_CTX if _is_g4_direct else DEFAULT_QWEN4_MAX_CTX)
+        cmd += ["--max-seq", str(eff_direct_seq)]
         if args.kv:
             cmd += ["--kv", args.kv]
         if effective_max_slots > 1:

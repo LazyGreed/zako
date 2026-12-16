@@ -30,6 +30,7 @@
     refreshInFlight: false,
     settingsDirty: false,
     editingUserId: null,
+    editingNodeName: null,
     confirmAction: null,
     lastUpdatedAt: null,
     calcTimer: null,
@@ -443,7 +444,7 @@
     state.authMode = "key";
     state.currentUser = null;
     state.summary = null;
-    for (const id of ["ops-nodes","ops-sessions","ops-audit"]) document.getElementById(id)?.replaceChildren();
+    for (const id of ["ops-nodes","ops-sessions","ops-audit","routing-groups-tbody","routing-decisions-tbody"]) document.getElementById(id)?.replaceChildren();
     state.cluster = null;
     state.models = [];
     state.sysRes = null;
@@ -1327,6 +1328,33 @@
     return "active";
   }
 
+  function buildKeyPolicyBadges(policy) {
+    if (!policy || typeof policy !== "object") return null;
+    const pills = [];
+    if (Array.isArray(policy.allowed_models) && policy.allowed_models.length > 0) {
+      const cleaned = policy.allowed_models.map((m) => String(m).trim()).filter(Boolean);
+      if (cleaned.length > 0 && !(cleaned.length === 1 && cleaned[0] === "*")) {
+        const preview = cleaned.length > 2 ? `${cleaned.slice(0, 2).join(", ")} +${cleaned.length - 2}` : cleaned.join(", ");
+        pills.push(el("span", {
+          className: "key-policy-badge",
+          title: "Allowed models: " + cleaned.join(", "),
+          textContent: "models: " + preview,
+        }));
+      }
+    }
+    if (policy.rpm_limit !== undefined && policy.rpm_limit !== null && Number.isFinite(Number(policy.rpm_limit))) {
+      pills.push(el("span", { className: "key-policy-badge", textContent: "RPM " + fmtInt(policy.rpm_limit) }));
+    }
+    if (policy.tpm_limit !== undefined && policy.tpm_limit !== null && Number.isFinite(Number(policy.tpm_limit))) {
+      pills.push(el("span", { className: "key-policy-badge", textContent: "TPM " + fmtCompact(policy.tpm_limit) }));
+    }
+    if (policy.max_total_tokens !== undefined && policy.max_total_tokens !== null && Number.isFinite(Number(policy.max_total_tokens))) {
+      pills.push(el("span", { className: "key-policy-badge", textContent: "Cap " + fmtCompact(policy.max_total_tokens) + " tok" }));
+    }
+    if (!pills.length) return null;
+    return el("div", { className: "key-policy-badges" }, pills);
+  }
+
   function renderKeysTable() {
     const tbody = document.getElementById("keys-tbody");
     const badge = document.getElementById("keys-count-badge");
@@ -1399,10 +1427,15 @@
         onClick: () => confirmRevokeKey(k, owner),
       });
 
+      const policyBadges = buildKeyPolicyBadges(k.policy);
+      const labelCell = policyBadges
+        ? el("td", null, [el("div", { textContent: label }), policyBadges])
+        : el("td", { textContent: label });
+
       const tr = el("tr", null, [
         el("td", { className: "mono-cell", textContent: prefix }),
         el("td", { textContent: owner }),
-        el("td", { textContent: label }),
+        labelCell,
         el("td", null, el("span", { className: "badge " + statusBadgeClass, textContent: status })),
         el("td", { className: "muted-cell", title: created.title, textContent: created.text }),
         el("td", { className: "muted-cell", title: lastUsed.title, textContent: lastUsed.text }),
@@ -1532,8 +1565,21 @@
           })
         : null;
 
+      const cooldown = node.cooldown && node.cooldown.cooling_down ? node.cooldown : null;
+      const cooldownSec = cooldown ? Math.max(0, Math.ceil(Number(cooldown.cooldown_remaining_s || 0))) : 0;
+      const cooldownBadge = cooldown
+        ? el("span", {
+            className: "badge badge-warn node-cooldown-pill",
+            title: [
+              cooldown.consecutive_failures ? `${cooldown.consecutive_failures} consecutive failures` : "",
+              cooldown.last_error ? String(cooldown.last_error) : "",
+            ].filter(Boolean).join(" · ") || "Worker in cooldown",
+            textContent: `Cooldown ${cooldownSec}s`,
+          })
+        : null;
+
       const statusCell = el("td", null, [
-        el("div", { className: "row-actions" }, [statusPill, drainingBadge, node.operator_hold ? el("span",{className:"badge badge-expired",textContent:"Operator hold"}) : null]),
+        el("div", { className: "row-actions" }, [statusPill, drainingBadge, cooldownBadge, node.operator_hold ? el("span",{className:"badge badge-expired",textContent:"Operator hold"}) : null]),
         !healthy && lastErr
           ? el("div", { className: "node-error-sub", title: lastErr, textContent: lastErr })
           : null,
@@ -1703,12 +1749,28 @@
         textContent: modelsText,
       });
 
+      const editBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-xs",
+        textContent: "Edit",
+        onClick: () => openNodeModal(node),
+      });
+
       const drainBtn = el("button", {
         type: "button",
         className: "btn-outline btn-xs",
         textContent: draining ? "Undrain" : "Drain",
         onClick: (e) => handleToggleDrainNode(node, e.currentTarget),
       });
+
+      const resetCooldownBtn = cooldown
+        ? el("button", {
+            type: "button",
+            className: "btn-outline btn-xs ops-cooldown-btn",
+            textContent: "Reset Cooldown",
+            onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
+          })
+        : null;
 
       const removeBtn = el("button", {
         type: "button",
@@ -1726,7 +1788,7 @@
         stackCell(["tok/s",tpsCell],["TTFT ms",ttftCell]),
         stackCell(["Cache",cacheHitCell],["Slots",utilCell]),
         memCell, reqsCell, modelsCell,
-        el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [drainBtn, removeBtn])),
+        el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [editBtn, drainBtn, resetCooldownBtn, removeBtn])),
       ]);
       tbody.appendChild(tr);
     }
@@ -2045,16 +2107,66 @@
       expiresAt = d.toISOString();
     }
 
+    const policyModelsInput = document.getElementById("key-policy-models-input");
+    const policyRpmInput = document.getElementById("key-policy-rpm-input");
+    const policyTpmInput = document.getElementById("key-policy-tpm-input");
+    const policyMaxTokensInput = document.getElementById("key-policy-max-tokens-input");
+
+    const policy = {};
+    if (policyModelsInput && policyModelsInput.value.trim()) {
+      const models = policyModelsInput.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (models.length > 0) policy.allowed_models = models;
+    }
+    if (policyRpmInput && policyRpmInput.value.trim() !== "") {
+      const rpm = parseOptionalPositiveInt(policyRpmInput.value);
+      if (Number.isNaN(rpm)) {
+        showToast("RPM limit must be a positive integer.", "error");
+        policyRpmInput.focus();
+        return;
+      }
+      if (rpm !== null) policy.rpm_limit = rpm;
+    }
+    if (policyTpmInput && policyTpmInput.value.trim() !== "") {
+      const tpm = parseOptionalPositiveInt(policyTpmInput.value);
+      if (Number.isNaN(tpm)) {
+        showToast("TPM limit must be a positive integer.", "error");
+        policyTpmInput.focus();
+        return;
+      }
+      if (tpm !== null) policy.tpm_limit = tpm;
+    }
+    if (policyMaxTokensInput && policyMaxTokensInput.value.trim() !== "") {
+      const maxTok = parseOptionalPositiveInt(policyMaxTokensInput.value);
+      if (Number.isNaN(maxTok)) {
+        showToast("Max total tokens must be a positive integer.", "error");
+        policyMaxTokensInput.focus();
+        return;
+      }
+      if (maxTok !== null) policy.max_total_tokens = maxTok;
+    }
+
+    const payload = {
+      user_id: userId,
+      name,
+      expires_at: expiresAt,
+    };
+    if (Object.keys(policy).length > 0) {
+      payload.policy = policy;
+    }
+
     btn.disabled = true;
     btn.textContent = "Creating…";
     try {
-      const res = await apiRequest("POST", "/admin/api/keys", {
-        user_id: userId,
-        name,
-        expires_at: expiresAt,
-      });
+      const res = await apiRequest("POST", "/admin/api/keys", payload);
       nameInput.value = "";
       expiresInput.value = "";
+      if (policyModelsInput) policyModelsInput.value = "";
+      if (policyRpmInput) policyRpmInput.value = "";
+      if (policyTpmInput) policyTpmInput.value = "";
+      if (policyMaxTokensInput) policyMaxTokensInput.value = "";
       if (res && res.raw_key) {
         showKeyRevealBanner(res.raw_key);
       }
@@ -2064,7 +2176,7 @@
       showToast("Failed to create key: " + err.message, "error");
     } finally {
       btn.disabled = false;
-      btn.textContent = "+ Create key";
+      btn.textContent = "Create Key";
     }
   }
 
@@ -2084,6 +2196,24 @@
   }
 
   // --- Cluster actions ---
+  async function handleClearNodeCooldown(name, button) {
+    if (!name) return;
+    if (button) button.disabled = true;
+    try {
+      await apiRequest("POST", "/admin/api/cluster/nodes/" + encodeURIComponent(name) + "/cooldown/clear");
+      showToast("Cooldown cleared for " + name + ".", "ok");
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+      if (state.activeView === "operations") {
+        await refreshOperations();
+      }
+    } catch (err) {
+      showToast("Failed to clear cooldown: " + err.message, "error");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
   async function handleProbeCluster() {
     const btn = document.getElementById("probe-cluster-btn");
     if (!btn) return;
@@ -2208,6 +2338,124 @@
         btn.disabled = false;
         btn.textContent = node.draining === true ? "Undrain" : "Drain";
       }
+    }
+  }
+
+  function openNodeModal(node) {
+    if (!node || !node.name) return;
+    const overlay = document.getElementById("node-modal-overlay");
+    const title = document.getElementById("node-modal-title");
+    const errEl = document.getElementById("node-modal-error");
+    const nameInput = document.getElementById("n-name");
+    const urlInput = document.getElementById("n-url");
+    const tierSelect = document.getElementById("n-tier");
+    const maxCtxInput = document.getElementById("n-max-ctx");
+    const maxConcInput = document.getElementById("n-max-concurrent");
+    const maxMemInput = document.getElementById("n-max-memory-gib");
+    const weightInput = document.getElementById("n-weight");
+    const drainingInput = document.getElementById("n-draining");
+    if (!overlay || !nameInput || !urlInput) return;
+
+    state.editingNodeName = String(node.name);
+    if (errEl) {
+      errEl.hidden = true;
+      errEl.textContent = "";
+    }
+    if (title) title.textContent = state.editingNodeName;
+
+    nameInput.value = state.editingNodeName;
+    urlInput.value = node.url || "";
+    const tier = String(node.tier || "auto").toLowerCase();
+    tierSelect.value = ["fast", "capacity", "auto"].includes(tier) ? tier : "auto";
+    maxCtxInput.value = node.max_ctx !== undefined && node.max_ctx !== null ? String(node.max_ctx) : "131072";
+    const concVal = node.max_concurrent ?? node.effective_concurrency ?? 16;
+    maxConcInput.value = concVal !== undefined && concVal !== null ? String(concVal) : "16";
+    const memVal = node.max_memory_gib ?? node.policy?.max_memory_gib;
+    maxMemInput.value = memVal !== undefined && memVal !== null && Number.isFinite(Number(memVal)) ? String(memVal) : "0";
+    const weightVal = node.weight ?? node.effective_weight ?? 1;
+    weightInput.value = weightVal !== undefined && weightVal !== null && Number.isFinite(Number(weightVal)) ? String(weightVal) : "1";
+    drainingInput.checked = Boolean(node.draining);
+
+    overlay.hidden = false;
+    urlInput.focus();
+  }
+
+  function closeNodeModal() {
+    const overlay = document.getElementById("node-modal-overlay");
+    if (overlay) overlay.hidden = true;
+    state.editingNodeName = null;
+  }
+
+  async function handleNodeModalSubmit(e) {
+    e.preventDefault();
+    const name = state.editingNodeName;
+    if (!name) return;
+
+    const errEl = document.getElementById("node-modal-error");
+    const submitBtn = document.getElementById("node-modal-submit");
+    if (errEl) {
+      errEl.hidden = true;
+      errEl.textContent = "";
+    }
+
+    const url = document.getElementById("n-url").value.trim();
+    const tier = document.getElementById("n-tier").value;
+    const maxCtx = Number(document.getElementById("n-max-ctx").value);
+    const maxConcurrent = Number(document.getElementById("n-max-concurrent").value);
+    const maxMemRaw = document.getElementById("n-max-memory-gib").value.trim();
+    const maxMemoryGib = maxMemRaw === "" ? 0 : Number(maxMemRaw);
+    const weight = Number(document.getElementById("n-weight").value);
+    const draining = Boolean(document.getElementById("n-draining").checked);
+
+    const fail = (msg) => {
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.hidden = false;
+      }
+    };
+
+    if (!url) return fail("Worker URL is required.");
+    if (!["fast", "capacity", "auto"].includes(tier)) return fail("Tier must be fast, capacity, or auto.");
+    if (!Number.isInteger(maxCtx) || maxCtx < 1) return fail("Max context must be an integer greater than 0.");
+    if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) return fail("Max concurrent must be an integer greater than 0.");
+    if (!Number.isFinite(maxMemoryGib) || maxMemoryGib < 0) return fail("Max memory budget must be 0 or greater.");
+    if (!Number.isFinite(weight) || weight <= 0) return fail("Weight must be greater than 0.");
+
+    const body = {
+      url,
+      tier,
+      max_ctx: maxCtx,
+      max_concurrent: maxConcurrent,
+      max_memory_gib: maxMemoryGib,
+      weight,
+      draining,
+    };
+
+    submitBtn.disabled = true;
+    const prevLabel = submitBtn.textContent;
+    submitBtn.textContent = "Saving…";
+
+    try {
+      const res = await apiRequest(
+        "PATCH",
+        "/admin/api/cluster/nodes/" + encodeURIComponent(name),
+        body
+      );
+      const updated = (res && res.node) || res;
+      const updatedName = (updated && updated.name) || name;
+      showToast("Worker " + updatedName + " updated.", "ok");
+      closeNodeModal();
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+      renderKpis();
+      renderSidebarCounts();
+      renderOverviewQuickTables();
+      if (state.activeView === "operations") await refreshOperations();
+    } catch (err) {
+      fail(err.message || "Failed to update worker.");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevLabel;
     }
   }
 
@@ -2904,6 +3152,16 @@
       weight.disabled = cap.disabled = memBudget.disabled = !privileged;
       const save = el("button",{type:"button",className:"btn-primary btn-sm",textContent:"Apply routing policy"});
       const toggle = el("button",{type:"button",className:"btn-outline btn-sm",textContent:hold?"Resume routing":"Hold routing"});
+      const editBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-sm ops-edit-btn",
+        textContent: "Edit",
+        title: n ? "Edit worker configuration for " + name : "Worker must be registered to edit",
+      });
+      editBtn.disabled = !n;
+      editBtn.addEventListener("click", () => {
+        if (n) openNodeModal(n);
+      });
       const draining = Boolean(n?.draining);
       const drainBtn = el("button",{
         type:"button",
@@ -2991,10 +3249,33 @@
           opStats.push(el("span", { textContent: "model slots: " + ms.join(", ") }));
         }
       }
+      const cooldown = n && n.cooldown && n.cooldown.cooling_down ? n.cooldown : null;
+      const cooldownSec = cooldown ? Math.max(0, Math.ceil(Number(cooldown.cooldown_remaining_s || 0))) : 0;
+      const cooldownPill = cooldown
+        ? el("span", {
+            className: "badge badge-warn node-cooldown-pill",
+            title: [
+              cooldown.consecutive_failures ? `${cooldown.consecutive_failures} consecutive failures` : "",
+              cooldown.last_error ? String(cooldown.last_error) : "",
+            ].filter(Boolean).join(" · ") || "Worker in cooldown",
+            textContent: `Cooldown ${cooldownSec}s`,
+          })
+        : null;
+      const resetCooldownBtn = cooldown
+        ? el("button", {
+            type: "button",
+            className: "btn-outline btn-sm ops-cooldown-btn",
+            textContent: "Reset Cooldown",
+            onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
+          })
+        : null;
       root.append(el("article",{className:"ops-node"},[
-        el("div",{className:"ops-node-head"},[el("div",null,[el("h4",{textContent:name}),el("p",{className:"muted",textContent:n?.url||"Waiting for worker registration"})]),el("span",{className:"badge",textContent:status})]),
+        el("div",{className:"ops-node-head"},[
+          el("div",null,[el("h4",{textContent:name}),el("p",{className:"muted",textContent:n?.url||"Waiting for worker registration"})]),
+          el("div",{className:"row-actions"},[cooldownPill, el("span",{className:"badge",textContent:status})]),
+        ]),
         el("div",{className:"ops-node-stats"},opStats),
-        el("div",{className:"ops-controls"},[el("label",null,["Weight",weight]),el("label",null,["Gateway slot cap",cap]),el("label",null,["Max memory budget (GiB)",memBudget]),el("div",{className:"row-actions"},[save,toggle,drainBtn])])
+        el("div",{className:"ops-controls"},[el("label",null,["Weight",weight]),el("label",null,["Gateway slot cap",cap]),el("label",null,["Max memory budget (GiB)",memBudget]),el("div",{className:"row-actions"},[save,editBtn,toggle,drainBtn,resetCooldownBtn])])
       ]));
     }
   }
@@ -3091,6 +3372,227 @@
       if (refreshBtn) refreshBtn.disabled = false;
     }
   }
+  async function loadRoutingGroups() {
+    const section = document.getElementById("ops-routing-groups-section");
+    const tbody = document.getElementById("routing-groups-tbody");
+    const refreshBtn = document.getElementById("ops-groups-refresh");
+    if (!section || !tbody) return;
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const data = await apiRequest("GET", "/admin/api/routing/groups");
+      section.hidden = false;
+      const rawGroups = data && typeof data === "object" ? data.groups : null;
+      const entries = rawGroups && typeof rawGroups === "object" && !Array.isArray(rawGroups)
+        ? Object.entries(rawGroups)
+        : [];
+      if (!entries.length) {
+        opsEmpty(tbody, 5, "No routing groups configured.");
+        return;
+      }
+      tbody.replaceChildren();
+      entries.sort(([a], [b]) => a.localeCompare(b));
+      for (const [name, cfg] of entries) {
+        const members = Array.isArray(cfg?.members) ? cfg.members.map(String) : [];
+        const strategy = cfg?.strategy || "priority";
+        const desc = cfg?.description || "—";
+        const editBtn = el("button", {
+          type: "button",
+          className: "btn-outline btn-xs",
+          textContent: "Edit",
+          onClick: () => {
+            const nameEl = document.getElementById("rg-name-input");
+            const membersEl = document.getElementById("rg-members-input");
+            const stratEl = document.getElementById("rg-strategy-select");
+            const descEl = document.getElementById("rg-description-input");
+            if (nameEl) nameEl.value = name;
+            if (membersEl) membersEl.value = members.join(", ");
+            if (stratEl) stratEl.value = strategy === "round_robin" ? "round_robin" : "priority";
+            if (descEl) descEl.value = cfg?.description || "";
+            if (nameEl) nameEl.focus();
+          },
+        });
+        const delBtn = el("button", {
+          type: "button",
+          className: "btn-danger-ghost btn-xs",
+          textContent: "Delete",
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            try {
+              await apiRequest("DELETE", "/admin/api/routing/groups/" + encodeURIComponent(name));
+              showToast("Deleted routing group " + name + ".", "ok");
+              await loadRoutingGroups();
+            } catch (err) {
+              showToast("Failed to delete group: " + err.message, "error");
+              btn.disabled = false;
+            }
+          },
+        });
+        tbody.append(el("tr", null, [
+          el("td", { className: "mono-cell", textContent: name }),
+          el("td", null, el("span", { className: "badge", textContent: strategy })),
+          el("td", { className: "mono-cell", textContent: members.length ? members.join(", ") : "—" }),
+          el("td", { className: "muted-cell", textContent: desc }),
+          el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [editBtn, delBtn])),
+        ]));
+      }
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 405 || err.status === 501)) {
+        section.hidden = true;
+      } else if (err && (err.status === 401 || err.status === 403)) {
+        section.hidden = false;
+        opsEmpty(tbody, 5, "Administrator access required.");
+      } else {
+        section.hidden = false;
+        opsEmpty(tbody, 5, "Routing groups unavailable.");
+      }
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  async function handleSaveRoutingGroup(e) {
+    e.preventDefault();
+    const nameEl = document.getElementById("rg-name-input");
+    const membersEl = document.getElementById("rg-members-input");
+    const stratEl = document.getElementById("rg-strategy-select");
+    const descEl = document.getElementById("rg-description-input");
+    const submitBtn = document.getElementById("rg-submit-btn");
+    if (!nameEl || !membersEl || !stratEl) return;
+
+    const name = nameEl.value.trim();
+    const members = membersEl.value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const strategy = stratEl.value || "priority";
+    const description = descEl ? descEl.value.trim() : "";
+
+    if (!name) {
+      showToast("Enter a group name (e.g. group/default).", "error");
+      nameEl.focus();
+      return;
+    }
+    if (!members.length) {
+      showToast("Enter at least one member model.", "error");
+      membersEl.focus();
+      return;
+    }
+
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Saving…";
+    }
+    try {
+      await apiRequest("POST", "/admin/api/routing/groups", {
+        name,
+        members,
+        strategy,
+        description,
+      });
+      nameEl.value = "";
+      membersEl.value = "";
+      if (descEl) descEl.value = "";
+      showToast("Saved routing group " + name + ".", "ok");
+      await loadRoutingGroups();
+    } catch (err) {
+      showToast("Failed to save routing group: " + err.message, "error");
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Save Group";
+      }
+    }
+  }
+
+  async function loadRoutingDecisions() {
+    const section = document.getElementById("ops-routing-inspector-section");
+    const tbody = document.getElementById("routing-decisions-tbody");
+    const refreshBtn = document.getElementById("ops-decisions-refresh");
+    if (!section || !tbody) return;
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const data = await apiRequest("GET", "/admin/api/routing/decisions");
+      section.hidden = false;
+      const rows = data && Array.isArray(data.decisions) ? data.decisions : [];
+      if (!rows.length) {
+        opsEmpty(tbody, 5, "No recent routing decisions.");
+        return;
+      }
+      tbody.replaceChildren();
+      for (const d of rows) {
+        const tsText = formatAuditTimestamp(d.ts);
+        const tsDate = parseTimestamp(d.ts);
+        const reqModel = d.requested_model || "—";
+        const resModel = d.resolved_model || "";
+        const modelChildren = resModel && resModel !== reqModel
+          ? [
+              el("span", { className: "mono-cell", textContent: reqModel }),
+              el("span", { className: "routing-decision-arrow", textContent: "→" }),
+              el("span", { className: "mono-cell", textContent: resModel }),
+            ]
+          : [el("span", { className: "mono-cell", textContent: reqModel })];
+        if (d.group) {
+          modelChildren.push(el("div", { className: "user-cell-sub", textContent: "group: " + d.group }));
+        }
+
+        const nodeChildren = [el("span", { className: "mono-cell", textContent: d.selected_node || "—" })];
+        if (d.tier) {
+          nodeChildren.push(el("span", { className: "badge", textContent: String(d.tier) }));
+        }
+
+        const flagNodes = [];
+        if (d.reason) {
+          flagNodes.push(el("span", { className: "audit-detail", textContent: String(d.reason) }));
+        }
+        if (d.sticky_hit) {
+          flagNodes.push(el("span", { className: "badge badge-cobalt", textContent: "sticky" }));
+        }
+        if (Number(d.fallback_index) > 0) {
+          flagNodes.push(el("span", { className: "badge badge-warn", textContent: `fallback #${Number(d.fallback_index)}` }));
+        }
+        if (!flagNodes.length) {
+          flagNodes.push(el("span", { className: "muted-cell", textContent: "—" }));
+        }
+
+        const rawStatus = d.status !== undefined && d.status !== null ? String(d.status) : "—";
+        const statusNum = Number(d.status);
+        const statusLower = rawStatus.toLowerCase();
+        const statusCls =
+          statusLower === "ok" || statusLower === "success" || (Number.isFinite(statusNum) && statusNum >= 200 && statusNum < 300)
+            ? "badge badge-ok"
+            : statusLower === "error" || statusLower === "failed" || (Number.isFinite(statusNum) && statusNum >= 400)
+              ? "badge badge-danger"
+              : "badge";
+        const hasLat = d.latency_ms !== undefined && d.latency_ms !== null && Number.isFinite(Number(d.latency_ms));
+        const latText = hasLat ? `${Math.round(Number(d.latency_ms))} ms` : null;
+
+        tbody.append(el("tr", null, [
+          el("td", { className: "audit-ts", textContent: tsText, title: tsDate ? tsDate.toLocaleString() : "" }),
+          el("td", null, modelChildren),
+          el("td", null, el("div", { className: "routing-flags" }, nodeChildren)),
+          el("td", null, el("div", { className: "routing-flags" }, flagNodes)),
+          el("td", null, el("div", { className: "routing-status-cell" }, [
+            el("span", { className: statusCls, textContent: rawStatus }),
+            latText ? el("span", { className: "mono-meta", textContent: latText }) : null,
+          ])),
+        ]));
+      }
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 405 || err.status === 501)) {
+        section.hidden = true;
+      } else if (err && (err.status === 401 || err.status === 403)) {
+        section.hidden = false;
+        opsEmpty(tbody, 5, "Administrator access required.");
+      } else {
+        section.hidden = false;
+        opsEmpty(tbody, 5, "Routing inspector unavailable.");
+      }
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
   async function refreshOperations() {
     if (opsLoading) return;
     opsLoading=true;
@@ -3109,13 +3611,23 @@
         opsEmpty(document.getElementById("ops-sessions"),4,"Super-admin access required.");
         opsEmpty(document.getElementById("ops-audit"),4,"Super-admin access required.");
       }
-      await loadRecentAuditEvents();
+      await Promise.all([
+        loadRoutingGroups(),
+        loadRoutingDecisions(),
+        loadRecentAuditEvents(),
+      ]);
       opsMessage("Last refreshed "+new Date().toLocaleTimeString()+".");
     } catch(err) { opsMessage(err.message); }
     finally {opsLoading=false;}
   }
   function initOperations() {
     document.getElementById("ops-refresh").addEventListener("click",refreshOperations);
+    const groupsRefresh = document.getElementById("ops-groups-refresh");
+    if (groupsRefresh) groupsRefresh.addEventListener("click", () => loadRoutingGroups());
+    const groupForm = document.getElementById("routing-group-form");
+    if (groupForm) groupForm.addEventListener("submit", handleSaveRoutingGroup);
+    const decisionsRefresh = document.getElementById("ops-decisions-refresh");
+    if (decisionsRefresh) decisionsRefresh.addEventListener("click", () => loadRoutingDecisions());
     const recentAuditRefresh = document.getElementById("recent-audit-refresh");
     if (recentAuditRefresh) recentAuditRefresh.addEventListener("click", () => loadRecentAuditEvents());
     document.getElementById("ops-older").addEventListener("click",()=>loadOpsAudit(true).catch(e=>opsMessage(e.message)));
@@ -3222,9 +3734,21 @@
     document.getElementById("key-reveal-copy").addEventListener("click", copyRevealedKey);
     document.getElementById("key-reveal-dismiss").addEventListener("click", hideKeyRevealBanner);
 
-    // Cluster panel
+    // Cluster panel & worker edit modal
     document.getElementById("probe-cluster-btn").addEventListener("click", handleProbeCluster);
     document.getElementById("add-node-form").addEventListener("submit", handleAddNode);
+    const nodeModalClose = document.getElementById("node-modal-close");
+    const nodeModalCancel = document.getElementById("node-modal-cancel");
+    const nodeModalForm = document.getElementById("node-modal-form");
+    const nodeModalOverlay = document.getElementById("node-modal-overlay");
+    if (nodeModalClose) nodeModalClose.addEventListener("click", closeNodeModal);
+    if (nodeModalCancel) nodeModalCancel.addEventListener("click", closeNodeModal);
+    if (nodeModalForm) nodeModalForm.addEventListener("submit", handleNodeModalSubmit);
+    if (nodeModalOverlay) {
+      nodeModalOverlay.addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) closeNodeModal();
+      });
+    }
 
     // Confirm modal
     document.getElementById("confirm-cancel").addEventListener("click", closeConfirmModal);
@@ -3238,6 +3762,8 @@
       if (e.key === "Escape") {
         if (!document.getElementById("confirm-overlay").hidden) {
           closeConfirmModal();
+        } else if (nodeModalOverlay && !nodeModalOverlay.hidden) {
+          closeNodeModal();
         } else if (!document.getElementById("user-modal-overlay").hidden) {
           closeUserModal();
         }

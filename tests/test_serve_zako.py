@@ -2492,5 +2492,85 @@ class TestStreamingToolCallParser(unittest.TestCase):
         self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
 
 
+class TestDefaultContextAndMaxTokens(unittest.TestCase):
+    """Enforce canonical Qwen4 (131072 ctx / 32768 max_tokens) and Gemma4 (65536 ctx) defaults."""
+
+    def test_canonical_constants_and_presets(self) -> None:
+        import model_registry
+        from zako_serving import model_configs
+
+        self.assertEqual(model_registry.QWEN4_DEFAULT_MAX_CTX, 131072)
+        self.assertEqual(model_registry.QWEN4_DEFAULT_MAX_TOKENS, 32768)
+        self.assertEqual(model_registry.GEMMA4_DEFAULT_MAX_CTX, 65536)
+
+        self.assertEqual(serving_configuration.DEFAULT_QWEN4_MAX_CTX, 131072)
+        self.assertEqual(serving_configuration.DEFAULT_QWEN4_MAX_TOKENS, 32768)
+        self.assertEqual(serving_configuration.DEFAULT_MAX_TOKENS, 32768)
+        self.assertEqual(serving_configuration.DEFAULT_GEMMA4_MAX_CTX, 65536)
+
+        presets = {p["model_id"]: p for p in model_configs.DEFAULT_MODEL_PRESETS}
+        self.assertEqual(presets["qwen4-35b-a3b"]["max_ctx"], 131072)
+        self.assertEqual(presets["qwen4-35b-a3b"]["max_tokens"], 32768)
+        self.assertEqual(presets["gemma-4-26b-a4b-it"]["max_ctx"], 65536)
+
+    def test_launch_script_defaults(self) -> None:
+        launch = (Path(__file__).resolve().parent.parent / "scripts" / "launch.sh").read_text(encoding="utf-8")
+        self.assertIn('MAX_SEQ="${MAX_SEQ:-131072}"', launch)
+        self.assertIn('MAX_TOKENS="${MAX_TOKENS:-32768}"', launch)
+        self.assertIn('MAX_SEQ_GB10:-131072', launch)
+        self.assertIn('MAX_TOKENS_GB10:-32768', launch)
+        self.assertIn('MAX_SEQ_LAMQ14:-131072', launch)
+        self.assertNotIn('MAX_SEQ_LAMQ14:-32768', launch)
+        self.assertIn('GEMMA4_MAX_SEQ="${GEMMA4_MAX_SEQ:-65536}"', launch)
+
+    def test_pool_direct_engine_default_ctx_and_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tok_dir = root / "tok"
+            tok_dir.mkdir()
+            (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+            with unittest.mock.patch.object(srv, "load_qwen4_tokenizer", return_value=unittest.mock.MagicMock()):
+                router = srv.build_pool_from_config(
+                    [
+                        {
+                            "model_id": "qwen4-def",
+                            "engine": "/bin/zako-core",
+                            "model": "/tmp/q.q4iq",
+                            "tokenizer": str(tok_dir),
+                            "lazy_load": True,
+                        },
+                        {
+                            "model_id": "gemma4-def",
+                            "engine": "/bin/zako-gemma4",
+                            "model": "/tmp/g.g4fp4",
+                            "tokenizer": str(tok_dir),
+                            "track": "gemma4",
+                            "family": "gemma4-26b-a4b",
+                            "kv": "fp8",
+                            "lazy_load": True,
+                        },
+                        {
+                            "model_id": "qwen4-ovr",
+                            "engine": "/bin/zako-core",
+                            "model": "/tmp/q2.q4iq",
+                            "tokenizer": str(tok_dir),
+                            "max_seq": 262144,
+                            "max_tokens": 16384,
+                            "lazy_load": True,
+                        },
+                    ],
+                    repo_root=root,
+                    models_dir=root,
+                )
+            q_ctx = router.contexts["qwen4-def"]
+            g_ctx = router.contexts["gemma4-def"]
+            o_ctx = router.contexts["qwen4-ovr"]
+            self.assertEqual(q_ctx.max_seq, 131072)
+            self.assertEqual(q_ctx.default_max_tokens, 32768)
+            self.assertEqual(g_ctx.max_seq, 65536)
+            self.assertEqual(o_ctx.max_seq, 262144)
+            self.assertEqual(o_ctx.default_max_tokens, 16384)
+
+
 if __name__ == "__main__":
     unittest.main()

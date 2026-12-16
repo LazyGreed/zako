@@ -625,7 +625,7 @@
             </div>
           </div>
 
-          <details class="editor-disclosure"><summary><span><strong>Create API key</strong><small>Choose an account, name and optional expiry.</small></span><span class="disclosure-indicator"></span></summary><form id="create-key-form" class="inline-bar create-key-bar">
+          <details class="editor-disclosure"><summary><span><strong>Create API key</strong><small>Choose an account, name, optional expiry and scoped policy.</small></span><span class="disclosure-indicator"></span></summary><form id="create-key-form" class="inline-bar create-key-bar">
             <div class="field">
               <label for="key-user-select">Owner</label>
               <select id="key-user-select" required>
@@ -643,6 +643,27 @@
             <div class="field field-submit">
               <button id="create-key-btn" class="btn-primary btn-sm" type="submit">Create Key</button>
             </div>
+            <details id="key-policy-disclosure" class="key-policy-disclosure">
+              <summary><span>Scoped policy (optional)</span><small>Restrict models, RPM, TPM or total token budget for this key.</small></summary>
+              <div class="key-policy-grid">
+                <div class="field">
+                  <label for="key-policy-models-input">Allowed models</label>
+                  <input id="key-policy-models-input" type="text" placeholder="e.g. model-a, group/fast" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="key-policy-rpm-input">RPM limit</label>
+                  <input id="key-policy-rpm-input" type="number" min="1" step="1" placeholder="Unlimited">
+                </div>
+                <div class="field">
+                  <label for="key-policy-tpm-input">TPM limit</label>
+                  <input id="key-policy-tpm-input" type="number" min="1" step="1" placeholder="Unlimited">
+                </div>
+                <div class="field">
+                  <label for="key-policy-max-tokens-input">Max total tokens</label>
+                  <input id="key-policy-max-tokens-input" type="number" min="1" step="1" placeholder="Unlimited">
+                </div>
+              </div>
+            </details>
           </form></details>
 
           <div class="table-wrap">
@@ -736,6 +757,80 @@
           <div class="ops-section">
             <div class="ops-section-head"><div><h3>Worker routing policies</h3><p>Holds persist across gateway restarts and worker heartbeats. Live capacity remains worker-owned.</p></div></div>
             <div id="ops-nodes" class="ops-nodes"></div>
+          </div>
+          <div id="ops-routing-groups-section" class="ops-section">
+            <div class="ops-section-head">
+              <div>
+                <h3>Routing Groups</h3>
+                <p>Virtual model groups (<code>group/...</code>) with priority failover or round-robin dispatch.</p>
+              </div>
+              <button id="ops-groups-refresh" class="btn-outline btn-sm" type="button">Refresh</button>
+            </div>
+            <form id="routing-group-form" class="inline-bar routing-group-form">
+              <div class="field">
+                <label for="rg-name-input">Group name</label>
+                <input id="rg-name-input" type="text" placeholder="group/default" autocomplete="off" spellcheck="false" required>
+              </div>
+              <div class="field">
+                <label for="rg-members-input">Member models</label>
+                <input id="rg-members-input" type="text" placeholder="model-a, model-b" autocomplete="off" spellcheck="false" required>
+              </div>
+              <div class="field">
+                <label for="rg-strategy-select">Strategy</label>
+                <select id="rg-strategy-select">
+                  <option value="priority">priority</option>
+                  <option value="round_robin">round_robin</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="rg-description-input">Description</label>
+                <input id="rg-description-input" type="text" placeholder="Optional note" autocomplete="off">
+              </div>
+              <div class="field field-submit">
+                <button id="rg-submit-btn" class="btn-primary btn-sm" type="submit">Save Group</button>
+              </div>
+            </form>
+            <div class="table-wrap">
+              <table id="routing-groups-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Group</th>
+                    <th scope="col">Strategy</th>
+                    <th scope="col">Members</th>
+                    <th scope="col">Description</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="routing-groups-tbody">
+                  <tr><td colspan="5" class="empty-cell">No routing groups configured.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div id="ops-routing-inspector-section" class="ops-section">
+            <div class="ops-section-head">
+              <div>
+                <h3>Live Routing Inspector</h3>
+                <p>Recent gateway routing decisions, sticky affinity hits, and fallback transitions.</p>
+              </div>
+              <button id="ops-decisions-refresh" class="btn-outline btn-sm" type="button">Refresh</button>
+            </div>
+            <div class="table-wrap">
+              <table id="routing-decisions-table" class="data-table audit-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Time</th>
+                    <th scope="col">Requested → Resolved</th>
+                    <th scope="col">Node</th>
+                    <th scope="col">Reason / Flags</th>
+                    <th scope="col">Status / Latency</th>
+                  </tr>
+                </thead>
+                <tbody id="routing-decisions-tbody">
+                  <tr><td colspan="5" class="empty-cell">No recent routing decisions.</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
           <div class="ops-section">
             <div class="ops-section-head"><div><h3>Active sessions</h3><p>Revocation takes effect on the next authenticated request. API keys are managed separately.</p></div><button id="ops-export" class="btn-outline btn-sm" type="button">Export snapshot</button></div>
@@ -844,6 +939,70 @@
         <div class="modal-actions">
           <button id="user-modal-cancel" class="btn-outline btn-sm" type="button">Cancel</button>
           <button id="user-modal-submit" class="btn-primary btn-sm" type="submit">Save User</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- WORKER EDIT MODAL -->
+  <div id="node-modal-overlay" class="modal-overlay" hidden>
+    <div id="node-modal-dialog" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="node-modal-title">
+      <div class="modal-head">
+        <div>
+          <span id="node-modal-kicker" class="index-label">WORKER NODE</span>
+          <h2 id="node-modal-title" class="modal-title">Edit Worker</h2>
+        </div>
+        <button id="node-modal-close" class="icon-btn" type="button" aria-label="Close dialog">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3L3 13"/></svg>
+        </button>
+      </div>
+      <form id="node-modal-form" class="modal-form">
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="n-name">Worker Name</label>
+            <input id="n-name" class="mono-cell" type="text" autocomplete="off" spellcheck="false" readonly disabled>
+          </div>
+          <div class="field">
+            <label for="n-tier">Tier</label>
+            <select id="n-tier" required>
+              <option value="auto">auto</option>
+              <option value="fast">fast</option>
+              <option value="capacity">capacity</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="n-url">Worker URL</label>
+          <input id="n-url" type="url" autocomplete="off" spellcheck="false" placeholder="http://10.0.0.2:8080" required>
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="n-max-ctx">Max Context</label>
+            <input id="n-max-ctx" type="number" min="1" step="1" required>
+          </div>
+          <div class="field">
+            <label for="n-max-concurrent">Max Concurrent</label>
+            <input id="n-max-concurrent" type="number" min="1" step="1" required>
+          </div>
+          <div class="field">
+            <label for="n-max-memory-gib">Max Memory Budget (GiB)</label>
+            <input id="n-max-memory-gib" type="number" min="0" max="4096" step="0.5" placeholder="0 (Auto)">
+          </div>
+          <div class="field">
+            <label for="n-weight">Weight</label>
+            <input id="n-weight" type="number" min="0.01" step="any" required>
+          </div>
+        </div>
+        <div class="node-modal-draining-row">
+          <label class="check-field">
+            <input id="n-draining" type="checkbox">
+            <span><strong>Draining</strong> — stop routing new requests to this worker</span>
+          </label>
+        </div>
+        <p id="node-modal-error" class="form-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button id="node-modal-cancel" class="btn-outline btn-sm" type="button">Cancel</button>
+          <button id="node-modal-submit" class="btn-primary btn-sm" type="submit">Save Worker</button>
         </div>
       </form>
     </div>

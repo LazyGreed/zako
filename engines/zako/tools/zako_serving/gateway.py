@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib
 import json
 import math
 from pathlib import Path
@@ -60,6 +61,17 @@ from .operator_api import (
 )
 from .telemetry import collect_system_resources
 
+_SERVING_PKG = __package__ or "zako_serving"
+_protocol_translation = importlib.import_module(".protocol_translation", _SERVING_PKG)
+_routing_policy = importlib.import_module(".routing_policy", _SERVING_PKG)
+_key_policies = importlib.import_module(".key_policies", _SERVING_PKG)
+
+RoutingGroupRegistry = _routing_policy.RoutingGroupRegistry
+NodeCooldownTracker = _routing_policy.NodeCooldownTracker
+StickySessionStore = _routing_policy.StickySessionStore
+RoutingDecisionLog = _routing_policy.RoutingDecisionLog
+KeyPolicyEnforcer = _key_policies.KeyPolicyEnforcer
+
 __all__ = [
     "BackendNode",
     "ClusterSaturatedError",
@@ -73,6 +85,15 @@ __all__ = [
 ]
 
 _VALID_TIERS = frozenset({"fast", "capacity", "auto"})
+_EDITABLE_NODE_FIELDS = frozenset({
+    "url",
+    "tier",
+    "max_ctx",
+    "max_concurrent",
+    "max_memory_gib",
+    "weight",
+    "draining",
+})
 _TRUTHY_STR = frozenset({"1", "true", "yes", "on"})
 _FALSY_STR = frozenset({"0", "false", "no", "off"})
 _CODE_SYMBOL_CHARS = frozenset("{}[]();:<>/*=+-_\\|&^%$#@~`\"'")
@@ -93,7 +114,7 @@ class BackendNode:
     max_concurrent: int = 1
     max_memory_gib: float = 0.0
     models: List[str] = field(default_factory=lambda: ["*"])
-    weight: int = 1
+    weight: float = 1
     api_key: Optional[str] = None
     enabled: bool = True
 
@@ -117,7 +138,7 @@ class BackendNode:
     queue_depth: int = 0
     draining: bool = False
     operator_hold: bool = False
-    operator_weight: Optional[int] = None
+    operator_weight: Optional[float] = None
     operator_concurrency_cap: Optional[int] = None
     operator_max_memory_gib: Optional[float] = None
 
@@ -167,9 +188,14 @@ class BackendNode:
             raise ValueError("BackendNode.max_memory_gib must be a non-negative number")
         self.max_memory_gib = max(0.0, float(self.max_memory_gib or 0.0))
 
-        if isinstance(self.weight, bool) or int(self.weight) < 1:
-            raise ValueError("BackendNode.weight must be a positive integer")
-        self.weight = int(self.weight)
+        if (
+            isinstance(self.weight, bool)
+            or not isinstance(self.weight, (int, float))
+            or not math.isfinite(self.weight)
+            or float(self.weight) <= 0.0
+        ):
+            raise ValueError("BackendNode.weight must be a positive number")
+        self.weight = int(self.weight) if type(self.weight) is int else float(self.weight)
 
         if not self.models:
             self.models = ["*"]
@@ -192,7 +218,7 @@ class BackendNode:
         self.max_queue = max(0, int(self.max_queue or 0)) if not isinstance(self.max_queue, bool) else 0
 
     @property
-    def effective_weight(self) -> int:
+    def effective_weight(self) -> float:
         return self.operator_weight if self.operator_weight is not None else self.weight
 
     @property
@@ -416,6 +442,84 @@ def parse_node_spec(spec: str) -> BackendNode:
         kwargs["models"] = parsed_models or ["*"]
 
     return BackendNode(**kwargs)
+
+
+def _validate_node_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and normalize partial worker update fields strictly."""
+    if not isinstance(updates, dict):
+        raise ValueError("Update payload must be a JSON object")
+    unknown = sorted(set(updates) - _EDITABLE_NODE_FIELDS)
+    if unknown:
+        raise ValueError(f"Unsupported field(s): {', '.join(unknown)}")
+    if not updates:
+        raise ValueError("At least one editable field must be provided")
+
+    cleaned: Dict[str, Any] = {}
+    if "url" in updates:
+        raw_url = updates["url"]
+        if not isinstance(raw_url, str):
+            raise ValueError("Field 'url' must be a valid http or https URL")
+        clean_url = raw_url.strip().rstrip("/")
+        parsed = urlsplit(clean_url)
+        if (
+            not clean_url
+            or any(ch.isspace() for ch in clean_url)
+            or parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+        ):
+            raise ValueError("Field 'url' must be a valid http or https URL")
+        cleaned["url"] = clean_url
+
+    if "tier" in updates:
+        raw_tier = updates["tier"]
+        if not isinstance(raw_tier, str):
+            raise ValueError(f"Field 'tier' must be one of {sorted(_VALID_TIERS)}")
+        tier = raw_tier.strip().lower()
+        if tier not in _VALID_TIERS:
+            raise ValueError(f"Field 'tier' must be one of {sorted(_VALID_TIERS)}")
+        cleaned["tier"] = tier
+
+    if "max_ctx" in updates:
+        raw_ctx = updates["max_ctx"]
+        if isinstance(raw_ctx, bool) or not isinstance(raw_ctx, int) or raw_ctx <= 0:
+            raise ValueError("Field 'max_ctx' must be a positive integer")
+        cleaned["max_ctx"] = int(raw_ctx)
+
+    if "max_concurrent" in updates:
+        raw_mc = updates["max_concurrent"]
+        if isinstance(raw_mc, bool) or not isinstance(raw_mc, int) or raw_mc <= 0:
+            raise ValueError("Field 'max_concurrent' must be a positive integer")
+        cleaned["max_concurrent"] = int(raw_mc)
+
+    if "max_memory_gib" in updates:
+        raw_mem = updates["max_memory_gib"]
+        if (
+            isinstance(raw_mem, bool)
+            or not isinstance(raw_mem, (int, float))
+            or not math.isfinite(raw_mem)
+            or float(raw_mem) < 0.0
+        ):
+            raise ValueError("Field 'max_memory_gib' must be a non-negative number")
+        cleaned["max_memory_gib"] = float(raw_mem)
+
+    if "weight" in updates:
+        raw_w = updates["weight"]
+        if (
+            isinstance(raw_w, bool)
+            or not isinstance(raw_w, (int, float))
+            or not math.isfinite(raw_w)
+            or float(raw_w) <= 0.0
+        ):
+            raise ValueError("Field 'weight' must be a positive number")
+        cleaned["weight"] = int(raw_w) if type(raw_w) is int else float(raw_w)
+
+    if "draining" in updates:
+        raw_drain = updates["draining"]
+        if not isinstance(raw_drain, bool):
+            raise ValueError("Field 'draining' must be a boolean")
+        cleaned["draining"] = raw_drain
+
+    return cleaned
 
 
 def _node_from_json(payload: Dict[str, Any]) -> BackendNode:
@@ -653,6 +757,7 @@ class ClusterRouter:
         probe_timeout_s: float = 3.0,
         strict_node_concurrency: bool = True,
         worker_secret: str = "",
+        access_control: Optional[AccessController] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._nodes: Dict[str, BackendNode] = {}
@@ -663,6 +768,16 @@ class ClusterRouter:
         self.probe_timeout_s = max(0.2, float(probe_timeout_s))
         self.strict_node_concurrency = bool(strict_node_concurrency)
         self.worker_secret = str(worker_secret or "")
+
+        self.routing_groups = RoutingGroupRegistry()
+        self.cooldowns = NodeCooldownTracker()
+        self.sticky_sessions = StickySessionStore()
+        self.routing_log = RoutingDecisionLog()
+        if access_control is not None:
+            try:
+                self.routing_groups.load_groups(access_control.list_routing_groups())
+            except Exception:
+                pass
 
         self._stop_event = threading.Event()
         self._health_thread: Optional[threading.Thread] = None
@@ -681,6 +796,21 @@ class ClusterRouter:
         node.operator_weight = policy.get("weight")
         node.operator_concurrency_cap = policy.get("concurrency_cap")
         node.operator_max_memory_gib = policy.get("max_memory_gib")
+        if policy.get("url") is not None:
+            node.url = str(policy["url"])
+        if policy.get("tier") is not None:
+            node.tier = str(policy["tier"])
+        if policy.get("max_ctx") is not None:
+            node.max_ctx = int(policy["max_ctx"])
+        if policy.get("max_concurrent") is not None:
+            node.max_concurrent = int(policy["max_concurrent"])
+        if policy.get("max_memory_gib") is not None:
+            node.max_memory_gib = max(0.0, float(policy["max_memory_gib"]))
+        if policy.get("weight") is not None:
+            w = policy["weight"]
+            node.weight = int(w) if type(w) is int else float(w)
+        if policy.get("draining") is not None:
+            node.draining = bool(policy["draining"])
 
     def load_node_policies(self, policies: Dict[str, Dict[str, Any]]) -> None:
         with self._lock:
@@ -787,6 +917,20 @@ class ClusterRouter:
             node = self._nodes.get(name)
             if node is None:
                 return None
+            self._apply_node_policy(node)
+            return node.to_dict()
+
+    def update_node(self, name: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Validate and apply partial operator edits to a registered node and its policy."""
+        cleaned = _validate_node_updates(updates)
+        with self._lock:
+            node = self._nodes.get(name)
+            if node is None:
+                return None
+            policy = dict(self._node_policies.get(name, {}))
+            policy.update(cleaned)
+            policy["updated_at"] = time.time()
+            self._node_policies[name] = policy
             self._apply_node_policy(node)
             return node.to_dict()
 
@@ -897,6 +1041,7 @@ class ClusterRouter:
                 node.draining = bool(draining)
             if isinstance(system_resources, dict):
                 node.system_resources = dict(system_resources)
+            self._apply_node_policy(node)
             node.last_heartbeat_at = time.time()
             if not node.draining:
                 node.healthy = True
@@ -909,6 +1054,10 @@ class ClusterRouter:
             if node is None:
                 return None
             node.draining = bool(draining)
+            policy = self._node_policies.get(name)
+            if policy is not None and policy.get("draining") is not None:
+                policy["draining"] = bool(draining)
+                policy["updated_at"] = time.time()
             return node.to_dict()
 
     def forward_drain_to_node(self, name: str, draining: bool = True) -> Tuple[bool, Optional[int]]:
@@ -983,9 +1132,14 @@ class ClusterRouter:
         with self._lock:
             return self._nodes.get(name)
 
+    def _serialize_node(self, node: BackendNode) -> Dict[str, Any]:
+        data = node.to_dict()
+        data["cooldown"] = self.cooldowns.status(node.name)
+        return data
+
     def list_nodes(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return [n.to_dict() for n in self._nodes.values()]
+            return [self._serialize_node(n) for n in self._nodes.values()]
 
     def get_cluster_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -1005,7 +1159,7 @@ class ClusterRouter:
                 "active_requests": active_total,
                 "total_requests": total_reqs,
                 "total_errors": total_errs,
-                "nodes": [n.to_dict() for n in nodes_list],
+                "nodes": [self._serialize_node(n) for n in nodes_list],
             }
 
     def collect_observed_models(self) -> Dict[str, Dict[str, Any]]:
@@ -1158,7 +1312,7 @@ class ClusterRouter:
         with self._lock:
             return self._resolve_model_id_locked(requested_model)
 
-    def select_node(
+    def _select_node_locked(
         self,
         *,
         model: str = "",
@@ -1167,8 +1321,8 @@ class ClusterRouter:
         prefix_key: str = "",
         messages: Optional[Sequence[Dict[str, Any]]] = None,
         exclude: Optional[Set[str]] = None,
-    ) -> Tuple[BackendNode, str]:
-        """Select the best backend node using Tier-A context/memory/saturation + Tier-B HRW."""
+    ) -> Tuple[BackendNode, str, str]:
+        """Internal locked selection returning (node, reason, resolved_model)."""
         excluded = exclude or set()
         prompt_est = max(0, int(prompt_tokens_est))
         output_est = max(0, int(max_tokens))
@@ -1176,8 +1330,12 @@ class ClusterRouter:
         if not prefix_key and messages:
             prefix_key = extract_prefix_key({"model": model, "messages": list(messages)})
 
-        with self._lock:
-            canonical_model = self._resolve_model_id_locked(model)
+        candidates = self.routing_groups.resolve_candidates(model) if model else [""]
+        last_error: Optional[Exception] = None
+        fallback_cooling: Optional[Tuple[BackendNode, str, str, bool, int]] = None
+
+        for cand_idx, cand_raw in enumerate(candidates):
+            canonical_model = self._resolve_model_id_locked(cand_raw) if cand_raw else ""
             eligible = [
                 n
                 for n in self._nodes.values()
@@ -1189,34 +1347,49 @@ class ClusterRouter:
                 and n.supports_model(canonical_model)
             ]
             if not eligible:
-                raise LookupError("No healthy backend nodes available")
+                if last_error is None:
+                    last_error = LookupError("No healthy backend nodes available")
+                continue
 
             ctx_capable = [n for n in eligible if required_ctx <= n.context_limit(canonical_model)]
             if not ctx_capable:
-                raise LookupError("No healthy backend supports requested context length")
+                if not isinstance(last_error, ClusterSaturatedError):
+                    last_error = LookupError("No healthy backend supports requested context length")
+                continue
 
             within_memory = [n for n in ctx_capable if not n.is_memory_over_budget()]
             if not within_memory:
-                raise ClusterSaturatedError(
+                last_error = ClusterSaturatedError(
                     "All eligible backend nodes exceed their configured memory budget"
                 )
+                continue
 
             non_saturated = [
                 n for n in within_memory if n.active_requests < n.concurrency_limit(canonical_model)
             ]
             if not non_saturated:
                 if self.strict_node_concurrency:
-                    raise ClusterSaturatedError(
+                    last_error = ClusterSaturatedError(
                         "All eligible backend nodes are at max_concurrent capacity"
                     )
-                pool = [n for n in within_memory if n.operator_concurrency_cap is None
-                        or n.active_requests < n.operator_concurrency_cap]
+                    continue
+                pool = [
+                    n
+                    for n in within_memory
+                    if n.operator_concurrency_cap is None
+                    or n.active_requests < n.operator_concurrency_cap
+                ]
                 if not pool:
-                    raise ClusterSaturatedError("All eligible nodes reached operator concurrency caps")
+                    last_error = ClusterSaturatedError("All eligible nodes reached operator concurrency caps")
+                    continue
                 saturated_fallback = True
             else:
                 pool = non_saturated
                 saturated_fallback = False
+
+            non_cooling = [n for n in pool if not self.cooldowns.is_cooling_down(n.name)]
+            used_cooling = not bool(non_cooling)
+            active_pool = non_cooling if non_cooling else pool
 
             ctx_overflow = required_ctx > self.fast_ctx_threshold
             if ctx_overflow:
@@ -1227,7 +1400,7 @@ class ClusterRouter:
             chosen_tier = ""
             tier_candidates: List[BackendNode] = []
             for tier_name in tier_order:
-                cands = [n for n in pool if n.tier == tier_name]
+                cands = [n for n in active_pool if n.tier == tier_name]
                 if cands:
                     chosen_tier = tier_name
                     tier_candidates = cands
@@ -1235,7 +1408,20 @@ class ClusterRouter:
 
             assert tier_candidates, "pool was non-empty so at least one tier must match"
 
+            sticky_hit = False
+            chosen: Optional[BackendNode] = None
             if prefix_key:
+                pinned_name = self.sticky_sessions.get(prefix_key, canonical_model or model)
+                if pinned_name:
+                    for cand_node in tier_candidates:
+                        if cand_node.name == pinned_name:
+                            chosen = cand_node
+                            sticky_hit = True
+                            break
+
+            if chosen is not None:
+                strategy_tag = "sticky"
+            elif prefix_key:
                 chosen = max(
                     tier_candidates,
                     key=lambda n: (self._hrw_score(prefix_key, n), n.name),
@@ -1257,14 +1443,94 @@ class ClusterRouter:
                 reason = f"failover:{chosen_tier}"
             elif ctx_overflow:
                 reason = f"tier:{chosen_tier}+ctx_overflow"
-            elif chosen_tier != tier_order[0]:
+            elif chosen_tier != tier_order[0] and not sticky_hit:
                 reason = f"spill:{chosen_tier}+{strategy_tag}"
             elif saturated_fallback:
                 reason = f"tier:{chosen_tier}+saturated"
             else:
                 reason = f"tier:{chosen_tier}+{strategy_tag}"
 
+            if used_cooling:
+                if fallback_cooling is None:
+                    fallback_cooling = (chosen, reason, canonical_model, sticky_hit, cand_idx)
+                continue
+
+            self.routing_log.record(
+                {
+                    "requested_model": model,
+                    "resolved_model": canonical_model,
+                    "node": chosen.name,
+                    "reason": reason,
+                    "sticky_hit": sticky_hit,
+                    "candidates": list(candidates),
+                    "candidate_index": cand_idx,
+                    "failover": bool(excluded) or cand_idx > 0,
+                    "cooling_fallback": False,
+                }
+            )
+            return chosen, reason, canonical_model
+
+        if fallback_cooling is not None:
+            chosen, reason, canonical_model, sticky_hit, cand_idx = fallback_cooling
+            self.routing_log.record(
+                {
+                    "requested_model": model,
+                    "resolved_model": canonical_model,
+                    "node": chosen.name,
+                    "reason": reason,
+                    "sticky_hit": sticky_hit,
+                    "candidates": list(candidates),
+                    "candidate_index": cand_idx,
+                    "failover": bool(excluded) or cand_idx > 0,
+                    "cooling_fallback": True,
+                }
+            )
+            return chosen, reason, canonical_model
+
+        raise last_error if last_error is not None else LookupError("No healthy backend nodes available")
+
+    def select_node(
+        self,
+        *,
+        model: str = "",
+        prompt_tokens_est: int = 0,
+        max_tokens: int = 0,
+        prefix_key: str = "",
+        messages: Optional[Sequence[Dict[str, Any]]] = None,
+        exclude: Optional[Set[str]] = None,
+    ) -> Tuple[BackendNode, str]:
+        """Select the best backend node using Tier-A context/memory/saturation + Tier-B HRW."""
+        with self._lock:
+            chosen, reason, _ = self._select_node_locked(
+                model=model,
+                prompt_tokens_est=prompt_tokens_est,
+                max_tokens=max_tokens,
+                prefix_key=prefix_key,
+                messages=messages,
+                exclude=exclude,
+            )
             return chosen, reason
+
+    def select_and_acquire_node_with_model(
+        self,
+        *,
+        model: str = "",
+        prompt_tokens_est: int = 0,
+        max_tokens: int = 0,
+        prefix_key: str = "",
+        exclude: Optional[Set[str]] = None,
+    ) -> Tuple[BackendNode, str, str]:
+        """Atomically select a backend node + resolved model and reserve an active slot."""
+        with self._lock:
+            chosen, reason, resolved_model = self._select_node_locked(
+                model=model,
+                prompt_tokens_est=prompt_tokens_est,
+                max_tokens=max_tokens,
+                prefix_key=prefix_key,
+                exclude=exclude,
+            )
+            chosen.active_requests += 1
+            return chosen, reason, resolved_model
 
     def select_and_acquire_node(
         self,
@@ -1276,16 +1542,14 @@ class ClusterRouter:
         exclude: Optional[Set[str]] = None,
     ) -> Tuple[BackendNode, str]:
         """Atomically select a backend node and reserve an active slot under one lock."""
-        with self._lock:
-            chosen, reason = self.select_node(
-                model=model,
-                prompt_tokens_est=prompt_tokens_est,
-                max_tokens=max_tokens,
-                prefix_key=prefix_key,
-                exclude=exclude,
-            )
-            chosen.active_requests += 1
-            return chosen, reason
+        chosen, reason, _ = self.select_and_acquire_node_with_model(
+            model=model,
+            prompt_tokens_est=prompt_tokens_est,
+            max_tokens=max_tokens,
+            prefix_key=prefix_key,
+            exclude=exclude,
+        )
+        return chosen, reason
 
     def acquire_node(self, node_name: str) -> None:
         with self._lock:
@@ -1440,6 +1704,7 @@ class ClusterRouter:
                 node.max_memory_gib = probed_max_memory_gib
             if probed_max_queue is not None:
                 node.max_queue = probed_max_queue
+            self._apply_node_policy(node)
             if healthy and discovered_metadata and self._model_policies:
                 for mid_k, meta in discovered_metadata.items():
                     if not isinstance(meta, dict):
@@ -1580,7 +1845,12 @@ def make_gateway_handler(
     if access_controller is not None:
         router.load_node_policies(access_controller.list_node_policies())
         router.load_model_policies(access_controller.list_model_configs())
+        try:
+            router.routing_groups.load_groups(access_controller.list_routing_groups())
+        except Exception:
+            pass
     effective_worker_secret = str(worker_secret or router.worker_secret or "")
+    key_policy_enforcer = KeyPolicyEnforcer()
 
     class GatewayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1608,7 +1878,7 @@ def make_gateway_handler(
             self._drain_request_body()
             actor = getattr(self, "_operator_actor", None)
             route = self.path.split("?", 1)[0]
-            if actor is not None and access_controller is not None and self.command in ("POST", "PATCH", "DELETE") and (
+            if actor is not None and access_controller is not None and self.command in ("POST", "PUT", "PATCH", "DELETE") and (
                     route.startswith("/admin/api/") or route.startswith("/model/")):
                 self._operator_actor = None
                 try:
@@ -1695,17 +1965,74 @@ def make_gateway_handler(
                 server_label="gateway",
             )
 
-        def _authenticate_inference(self) -> Optional[AuthContext]:
+        def _authenticate_inference(self, query_str: str = "") -> Optional[AuthContext]:
             assert access_controller is not None
+            headers_for_auth: Any = self.headers
+            if not (self.headers.get("Authorization") or "").strip():
+                alt_key = (
+                    (self.headers.get("x-api-key") or "").strip()
+                    or (self.headers.get("x-goog-api-key") or "").strip()
+                )
+                if not alt_key and query_str:
+                    qs = parse_qs(query_str)
+                    q_keys = qs.get("key")
+                    if q_keys and q_keys[0].strip():
+                        alt_key = q_keys[0].strip()
+                if alt_key:
+                    headers_copy: Dict[str, str] = {k: v for k, v in self.headers.items()}
+                    headers_copy["Authorization"] = f"Bearer {alt_key}"
+                    headers_for_auth = headers_copy
             try:
                 return access_controller.authenticate_request(
-                    self.headers,
+                    headers_for_auth,
                     require_admin=False,
                     allow_password_change_pending=False,
                 )
             except AccessControlError as exc:
                 self._send_access_error(exc)
                 return None
+
+        def _enforce_key_policy(
+            self,
+            auth_ctx: Optional[AuthContext],
+            *,
+            model: str = "",
+            estimated_tokens: int = 0,
+        ) -> bool:
+            if auth_ctx is None or not auth_ctx.key_id or not auth_ctx.policy:
+                return True
+            try:
+                pol = _key_policies.validate_key_policy(auth_ctx.policy)
+            except ValueError as exc:
+                self._send_error(403, str(exc), "permission_error", "invalid_key_policy")
+                return False
+            decision = key_policy_enforcer.check_request(
+                auth_ctx.key_id,
+                pol,
+                model=model or None,
+                estimated_tokens=max(0, int(estimated_tokens)),
+                total_tokens_used=max(0, int(getattr(auth_ctx, "total_tokens_used", 0) or 0)),
+            )
+            if not decision.allowed:
+                err_type = (
+                    "authentication_error"
+                    if decision.status_code == 401
+                    else ("permission_error" if decision.status_code == 403 else "rate_limit_error")
+                )
+                extra_headers = (
+                    {"Retry-After": str(decision.retry_after_s)}
+                    if decision.retry_after_s is not None
+                    else None
+                )
+                self._send_error(
+                    decision.status_code,
+                    decision.message,
+                    err_type,
+                    decision.error_code,
+                    extra_headers=extra_headers,
+                )
+                return False
+            return True
 
         def _read_json_object(self) -> Optional[Dict[str, Any]]:
             try:
@@ -1784,6 +2111,31 @@ def make_gateway_handler(
                         cluster_status["config_drift"] = reconciled["config_drift"]
                         cluster_status["unplanned_models"] = reconciled["unplanned_models"]
                     self._send_json(200, cluster_status)
+                    return
+
+                if path == "/admin/api/routing/groups":
+                    if self._require_admin() is None:
+                        return
+                    self._send_json(200, {"groups": router.routing_groups.list_groups()})
+                    return
+
+                if path == "/admin/api/routing/decisions":
+                    if self._require_admin() is None:
+                        return
+                    qs = parse_qs(query_str)
+                    raw_limit = (qs.get("limit") or ["100"])[0]
+                    try:
+                        limit = max(1, min(1000, int(raw_limit)))
+                    except (TypeError, ValueError):
+                        limit = 100
+                    self._send_json(
+                        200,
+                        {
+                            "decisions": router.routing_log.list_recent(limit),
+                            "sticky": router.sticky_sessions.stats(),
+                            "cooldowns": router.cooldowns.all_statuses(),
+                        },
+                    )
                     return
 
                 if path in ("/v1/models", "/models"):
@@ -1903,11 +2255,107 @@ def make_gateway_handler(
                 merged.append(best)
             self._send_json(200, {"object": "list", "data": merged})
 
+        def _handle_cluster_node_update(self, path: str) -> bool:
+            if not path.startswith("/admin/api/cluster/nodes/"):
+                return False
+            raw_name = path[len("/admin/api/cluster/nodes/") :]
+            if not raw_name or "/" in raw_name:
+                return False
+            actor = self._require_admin()
+            if actor is None:
+                return True
+            name = unquote(raw_name)
+            existing = router.get_node(name)
+            if existing is None:
+                self._send_error(
+                    404,
+                    f"Node '{name}' not found",
+                    "invalid_request_error",
+                    "node_not_found",
+                )
+                return True
+            body = self._read_json_object()
+            if body is None:
+                return True
+            try:
+                cleaned = _validate_node_updates(body)
+            except ValueError as exc:
+                self._send_error(
+                    400, str(exc), "invalid_request_error", "invalid_node"
+                )
+                return True
+            old_draining = existing.draining
+            if access_controller is not None:
+                persisted = access_controller.set_node_policy(
+                    name,
+                    cleaned,
+                    strict_policy_bounds=False,
+                    actor_id=actor.user_id,
+                    actor_name=actor.username,
+                    event_type="node.updated",
+                )
+                updated_node = router.set_node_policy(name, persisted)
+            else:
+                updated_node = router.update_node(name, cleaned)
+            if updated_node is None:
+                self._send_error(
+                    404,
+                    f"Node '{name}' not found",
+                    "invalid_request_error",
+                    "node_not_found",
+                )
+                return True
+            if "draining" in cleaned and bool(cleaned["draining"]) != old_draining:
+                router.forward_drain_to_node(name, draining=bool(cleaned["draining"]))
+            self._send_json(200, {"ok": True, "node": updated_node})
+            return True
+
         def do_PATCH(self) -> None:
             self._operator_actor = None
             self._body_consumed = False
             try:
                 path = self.path.split("?", 1)[0]
+                if path.startswith("/admin/api/keys/") and path.endswith("/policy"):
+                    raw_kid = path[len("/admin/api/keys/") : -len("/policy")]
+                    if raw_kid and "/" not in raw_kid:
+                        if self._require_admin() is None:
+                            return
+                        assert access_controller is not None
+                        key_id = unquote(raw_kid)
+                        body = self._read_json_object()
+                        if body is None:
+                            return
+                        policy_raw = body["policy"] if "policy" in body else body
+                        if policy_raw is not None and not isinstance(policy_raw, dict):
+                            self._send_error(
+                                400,
+                                "Field 'policy' must be a JSON object or null",
+                                "invalid_request_error",
+                                "invalid_policy",
+                            )
+                            return
+                        try:
+                            validated = _key_policies.validate_key_policy(policy_raw)
+                        except ValueError as exc:
+                            self._send_error(
+                                400, str(exc), "invalid_request_error", "invalid_policy"
+                            )
+                            return
+                        updated = access_controller.update_api_key_policy(key_id, policy_raw)
+                        if not updated:
+                            self._send_error(
+                                404,
+                                f"API key '{key_id}' not found",
+                                "invalid_request_error",
+                                "key_not_found",
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {"ok": True, "policy": _key_policies.policy_to_dict(validated)},
+                        )
+                        return
+
                 if handle_management_patch(
                     self,
                     access_controller,
@@ -1915,11 +2363,60 @@ def make_gateway_handler(
                     on_model_config_updated=router.set_model_policy,
                 ):
                     return
+                if self._handle_cluster_node_update(path):
+                    return
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
             except AccessControlError as exc:
                 self._send_access_error(exc)
             except Exception as exc:
                 sys.stderr.write(f"[gateway] PATCH failed: {exc}\n")
+                self._send_error(500, str(exc), "server_error", "internal_error")
+            finally:
+                self._drain_request_body()
+
+        def do_PUT(self) -> None:
+            self._operator_actor = None
+            self._body_consumed = False
+            try:
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/admin/api/routing/groups/"):
+                    raw_name = path[len("/admin/api/routing/groups/") :]
+                    if raw_name and "/" not in raw_name:
+                        if self._require_admin() is None:
+                            return
+                        name = unquote(raw_name)
+                        body = self._read_json_object()
+                        if body is None:
+                            return
+                        try:
+                            group = router.routing_groups.set_group(
+                                name,
+                                members=body.get("members") or [],
+                                strategy=str(body.get("strategy") or "priority"),
+                                description=str(body.get("description") or ""),
+                            )
+                            if access_controller is not None:
+                                access_controller.upsert_routing_group(
+                                    name,
+                                    group["members"],
+                                    strategy=group["strategy"],
+                                    description=group["description"],
+                                )
+                        except ValueError as exc:
+                            self._send_error(
+                                400, str(exc), "invalid_request_error", "invalid_routing_group"
+                            )
+                            return
+                        self._send_json(200, {"ok": True, "group": group})
+                        return
+
+                if self._handle_cluster_node_update(path):
+                    return
+                self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
+            except AccessControlError as exc:
+                self._send_access_error(exc)
+            except Exception as exc:
+                sys.stderr.write(f"[gateway] PUT failed: {exc}\n")
                 self._send_error(500, str(exc), "server_error", "internal_error")
             finally:
                 self._drain_request_body()
@@ -1931,6 +2428,29 @@ def make_gateway_handler(
                 path = self.path.split("?", 1)[0]
                 if handle_management_delete(self, access_controller, path):
                     return
+
+                if path.startswith("/admin/api/routing/groups/"):
+                    raw_name = path[len("/admin/api/routing/groups/") :]
+                    if raw_name and "/" not in raw_name:
+                        if self._require_admin() is None:
+                            return
+                        name = unquote(raw_name)
+                        deleted_mem = router.routing_groups.delete_group(name)
+                        deleted_db = (
+                            access_controller.delete_routing_group(name)
+                            if access_controller is not None
+                            else False
+                        )
+                        if not (deleted_mem or deleted_db):
+                            self._send_error(
+                                404,
+                                f"Routing group '{name}' not found",
+                                "invalid_request_error",
+                                "routing_group_not_found",
+                            )
+                            return
+                        self._send_json(200, {"ok": True})
+                        return
 
                 if path.startswith("/admin/api/cluster/nodes/"):
                     raw_name = path[len("/admin/api/cluster/nodes/") :]
@@ -1962,7 +2482,100 @@ def make_gateway_handler(
             self._operator_actor = None
             self._body_consumed = False
             try:
-                path = self.path.split("?", 1)[0]
+                path, _, query_str = self.path.partition("?")
+                if path == "/admin/api/keys":
+                    if self._require_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    assert access_controller is not None
+                    raw_uid = body.get("user_id")
+                    if not isinstance(raw_uid, str) or not raw_uid.strip():
+                        self._send_error(
+                            400,
+                            "Field 'user_id' must be a non-empty string",
+                            "invalid_request_error",
+                            "invalid_request",
+                        )
+                        return
+                    expires_at = parse_expires_at(body.get("expires_at"))
+                    policy_raw = body.get("policy")
+                    if policy_raw is not None and not isinstance(policy_raw, dict):
+                        self._send_error(
+                            400,
+                            "Field 'policy' must be a JSON object",
+                            "invalid_request_error",
+                            "invalid_policy",
+                        )
+                        return
+                    if policy_raw is not None:
+                        try:
+                            _key_policies.validate_key_policy(policy_raw)
+                        except ValueError as exc:
+                            self._send_error(
+                                400, str(exc), "invalid_request_error", "invalid_policy"
+                            )
+                            return
+                    created_key = access_controller.create_key(
+                        user_id=raw_uid.strip(),
+                        name=body.get("name", "default"),
+                        expires_at=expires_at,
+                        policy=policy_raw,
+                    )
+                    self._send_json(201, created_key)
+                    return
+
+                if path == "/admin/api/routing/groups":
+                    if self._require_admin() is None:
+                        return
+                    body = self._read_json_object()
+                    if body is None:
+                        return
+                    name = str(body.get("name") or "").strip()
+                    try:
+                        group = router.routing_groups.set_group(
+                            name,
+                            members=body.get("members") or [],
+                            strategy=str(body.get("strategy") or "priority"),
+                            description=str(body.get("description") or ""),
+                        )
+                        if access_controller is not None:
+                            access_controller.upsert_routing_group(
+                                name,
+                                group["members"],
+                                strategy=group["strategy"],
+                                description=group["description"],
+                            )
+                    except ValueError as exc:
+                        self._send_error(
+                            400, str(exc), "invalid_request_error", "invalid_routing_group"
+                        )
+                        return
+                    self._send_json(200, {"ok": True, "group": group})
+                    return
+
+                if path.startswith("/admin/api/cluster/nodes/") and path.endswith("/cooldown/clear"):
+                    raw_name = path[len("/admin/api/cluster/nodes/") : -len("/cooldown/clear")]
+                    if raw_name and "/" not in raw_name:
+                        if self._require_admin() is None:
+                            return
+                        name = unquote(raw_name)
+                        if router.get_node(name) is None:
+                            self._send_error(
+                                404,
+                                f"Node '{name}' not found",
+                                "invalid_request_error",
+                                "node_not_found",
+                            )
+                            return
+                        router.cooldowns.clear(name)
+                        self._send_json(
+                            200,
+                            {"ok": True, "cooldown": router.cooldowns.status(name)},
+                        )
+                        return
+
                 if handle_management_post(
                     self,
                     access_controller,
@@ -2042,6 +2655,14 @@ def make_gateway_handler(
                                 "node_not_found",
                             )
                             return
+                        if access_controller is not None:
+                            existing_pol = access_controller.list_node_policies().get(name)
+                            if existing_pol is not None and existing_pol.get("draining") is not None:
+                                access_controller.set_node_policy(
+                                    name,
+                                    {"draining": draining_flag},
+                                    strict_policy_bounds=False,
+                                )
                         worker_forwarded, worker_status = router.forward_drain_to_node(
                             name, draining=draining_flag
                         )
@@ -2204,8 +2825,36 @@ def make_gateway_handler(
                     return
 
                 if path in ("/v1/chat/completions", "/v1/completions"):
-                    self._handle_inference_proxy(path)
+                    self._handle_inference_proxy(path, protocol="openai", query_str=query_str)
                     return
+
+                if path == "/v1/messages":
+                    self._handle_inference_proxy(
+                        "/v1/chat/completions", protocol="anthropic", query_str=query_str
+                    )
+                    return
+
+                if path == "/v1/responses":
+                    self._handle_inference_proxy(
+                        "/v1/chat/completions", protocol="responses", query_str=query_str
+                    )
+                    return
+
+                if path.startswith("/v1beta/models/") and (
+                    path.endswith(":generateContent") or path.endswith(":streamGenerateContent")
+                ):
+                    is_gem_stream = path.endswith(":streamGenerateContent")
+                    suffix = ":streamGenerateContent" if is_gem_stream else ":generateContent"
+                    raw_model_part = path[len("/v1beta/models/") : -len(suffix)]
+                    if raw_model_part and "/" not in raw_model_part:
+                        self._handle_inference_proxy(
+                            "/v1/chat/completions",
+                            protocol="gemini",
+                            query_str=query_str,
+                            gemini_model=unquote(raw_model_part),
+                            gemini_stream=is_gem_stream,
+                        )
+                        return
 
                 self._send_error(404, f"Not found: {path}", "invalid_request_error", "not_found")
             except AccessControlError as exc:
@@ -2216,20 +2865,49 @@ def make_gateway_handler(
             finally:
                 self._drain_request_body()
 
-        def _handle_inference_proxy(self, path: str) -> None:
+        def _handle_inference_proxy(
+            self,
+            path: str,
+            *,
+            protocol: str = "openai",
+            query_str: str = "",
+            gemini_model: str = "",
+            gemini_stream: bool = False,
+        ) -> None:
             auth_ctx: Optional[AuthContext] = None
             if access_controller is not None and access_controller.is_auth_enabled():
-                auth_ctx = self._authenticate_inference()
+                auth_ctx = self._authenticate_inference(query_str=query_str)
                 if auth_ctx is None:
                     return
 
-            body = self._read_json_object()
-            if body is None:
+            raw_body = self._read_json_object()
+            if raw_body is None:
+                return
+
+            try:
+                if protocol == "anthropic":
+                    body = _protocol_translation.anthropic_to_openai_request(raw_body)
+                elif protocol == "responses":
+                    body = _protocol_translation.responses_to_openai_request(raw_body)
+                elif protocol == "gemini":
+                    body = _protocol_translation.gemini_to_openai_request(raw_body, gemini_model)
+                    body["stream"] = bool(gemini_stream)
+                else:
+                    body = raw_body
+            except (ValueError, TypeError, KeyError) as exc:
+                self._send_error(400, str(exc), "invalid_request_error", "invalid_request")
                 return
 
             raw_model = str(body.get("model") or "").strip()
             model = router.resolve_model_id(raw_model) if raw_model else ""
             prompt_tokens_est = estimate_prompt_tokens(body)
+            if not self._enforce_key_policy(
+                auth_ctx,
+                model=raw_model or model,
+                estimated_tokens=prompt_tokens_est,
+            ):
+                return
+
             forwarded_body = dict(body)
             if model and model != raw_model:
                 forwarded_body["model"] = model
@@ -2286,14 +2964,26 @@ def make_gateway_handler(
             recorded_completion_tokens = 0
             recorded_error = True
             try:
-                encoded_body = json.dumps(forwarded_body, ensure_ascii=False).encode("utf-8")
                 tried: Set[str] = set()
-                max_attempts = 3
+                max_attempts = max(3, min(8, len(router.list_nodes()) + 1))
                 last_exc: Optional[Exception] = None
+                last_5xx: Optional[Tuple[int, str, bytes, str, str]] = None
+
+                def _send_saved_5xx(saved: Tuple[int, str, bytes, str, str]) -> None:
+                    st_code, st_ct, st_body, st_node, st_reason = saved
+                    self.send_response(st_code)
+                    self._send_cors()
+                    self.send_header("Content-Type", st_ct)
+                    self.send_header("Content-Length", str(len(st_body)))
+                    self.send_header("X-Zako-Node", st_node)
+                    self.send_header("X-Zako-Route", st_reason)
+                    self.end_headers()
+                    self.wfile.write(st_body)
+                    self.wfile.flush()
 
                 for _attempt in range(max_attempts):
                     try:
-                        node, reason = router.select_and_acquire_node(
+                        node, reason, resolved_model = router.select_and_acquire_node_with_model(
                             model=model,
                             prompt_tokens_est=prompt_tokens_est,
                             max_tokens=effective_max_tokens,
@@ -2310,7 +3000,9 @@ def make_gateway_handler(
                         )
                         return
                     except LookupError as exc:
-                        if last_exc is not None:
+                        if last_5xx is not None:
+                            _send_saved_5xx(last_5xx)
+                        elif last_exc is not None:
                             self._send_error(
                                 502,
                                 f"All backend nodes failed: {last_exc}",
@@ -2332,6 +3024,11 @@ def make_gateway_handler(
                                 err_code,
                             )
                         return
+
+                    attempt_body = dict(forwarded_body)
+                    if resolved_model:
+                        attempt_body["model"] = resolved_model
+                    encoded_body = json.dumps(attempt_body, ensure_ascii=False).encode("utf-8")
 
                     conn: Optional[http.client.HTTPConnection] = None
                     resp: Optional[http.client.HTTPResponse] = None
@@ -2366,21 +3063,40 @@ def make_gateway_handler(
                                     close_http_connection_immediately(conn, resp)
                                     return
 
+                                if resp.status >= 500:
+                                    err_body = resp.read()
+                                    err_ct = resp.getheader("Content-Type") or "application/json; charset=utf-8"
+                                    router.cooldowns.record_failure(node.name, f"HTTP {resp.status}")
+                                    tried.add(node.name)
+                                    last_5xx = (resp.status, err_ct, err_body, node.name, reason)
+                                    continue
+
                                 # Response received from backend — no more failover retries.
                                 response_started = True
                                 upstream_ok = 200 <= resp.status < 500
                                 if 200 <= resp.status < 400:
                                     recorded_error = False
+                                if 200 <= resp.status < 300:
+                                    router.cooldowns.record_success(node.name)
+                                    if prefix_key:
+                                        router.sticky_sessions.pin(
+                                            prefix_key, node.name, resolved_model or model
+                                        )
                                 upstream_ct = resp.getheader("Content-Type") or "text/event-stream; charset=utf-8"
 
                                 if (
                                     "text/event-stream" in upstream_ct.lower()
                                     or (200 <= resp.status < 300)
                                 ):
+                                    out_ct = (
+                                        "text/event-stream; charset=utf-8"
+                                        if protocol != "openai"
+                                        else upstream_ct
+                                    )
                                     try:
                                         self.send_response(resp.status)
                                         self._send_cors()
-                                        self.send_header("Content-Type", upstream_ct)
+                                        self.send_header("Content-Type", out_ct)
                                         self.send_header("Cache-Control", "no-cache")
                                         self.send_header("Connection", "close")
                                         self.send_header("X-Zako-Node", node.name)
@@ -2391,6 +3107,16 @@ def make_gateway_handler(
                                         return
                                     self.close_connection = True
 
+                                    stream_translator: Any = None
+                                    if protocol == "anthropic":
+                                        stream_translator = _protocol_translation.AnthropicStreamTranslator(
+                                            requested_model=raw_model or resolved_model or None
+                                        )
+                                    elif protocol == "responses":
+                                        stream_translator = _protocol_translation.ResponsesStreamTranslator(
+                                            requested_model=raw_model or resolved_model or None
+                                        )
+                                    stream_finished = False
                                     first_chunk_t: Optional[float] = None
                                     while not disc_mon.cancel_event.is_set():
                                         try:
@@ -2400,9 +3126,13 @@ def make_gateway_handler(
                                             return
                                         if not line:
                                             break
+                                        chunk_obj: Any = None
+                                        is_done_marker = False
                                         if line.startswith(b"data:"):
                                             payload_bytes = line[5:].strip()
-                                            if payload_bytes and payload_bytes != b"[DONE]":
+                                            if payload_bytes == b"[DONE]":
+                                                is_done_marker = True
+                                            elif payload_bytes:
                                                 if first_chunk_t is None:
                                                     first_chunk_t = time.monotonic()
                                                 try:
@@ -2415,11 +3145,58 @@ def make_gateway_handler(
                                                 except Exception:
                                                     pass
                                         try:
-                                            self.wfile.write(line)
+                                            if protocol == "openai":
+                                                self.wfile.write(line)
+                                                self.wfile.flush()
+                                            elif stream_translator is not None:
+                                                if isinstance(chunk_obj, dict):
+                                                    for ev_name, ev_data in stream_translator.feed_chunk(chunk_obj):
+                                                        ev_bytes = (
+                                                            f"event: {ev_name}\n"
+                                                            f"data: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
+                                                        ).encode("utf-8")
+                                                        self.wfile.write(ev_bytes)
+                                                    self.wfile.flush()
+                                                elif is_done_marker and not stream_finished:
+                                                    stream_finished = True
+                                                    for ev_name, ev_data in stream_translator.finish():
+                                                        ev_bytes = (
+                                                            f"event: {ev_name}\n"
+                                                            f"data: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
+                                                        ).encode("utf-8")
+                                                        self.wfile.write(ev_bytes)
+                                                    self.wfile.flush()
+                                            elif protocol == "gemini":
+                                                if isinstance(chunk_obj, dict):
+                                                    gem_chunk = _protocol_translation.openai_chunk_to_gemini_chunk(
+                                                        chunk_obj
+                                                    )
+                                                    if gem_chunk is not None:
+                                                        self.wfile.write(
+                                                            f"data: {json.dumps(gem_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                                                        )
+                                                        self.wfile.flush()
+                                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                            close_http_connection_immediately(conn, resp)
+                                            return
+
+                                    if (
+                                        stream_translator is not None
+                                        and not stream_finished
+                                        and not disc_mon.cancel_event.is_set()
+                                    ):
+                                        try:
+                                            for ev_name, ev_data in stream_translator.finish():
+                                                ev_bytes = (
+                                                    f"event: {ev_name}\n"
+                                                    f"data: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
+                                                ).encode("utf-8")
+                                                self.wfile.write(ev_bytes)
                                             self.wfile.flush()
                                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                                             close_http_connection_immediately(conn, resp)
                                             return
+
                                     if disc_mon.cancel_event.is_set():
                                         close_http_connection_immediately(conn, resp)
                                         return
@@ -2442,15 +3219,30 @@ def make_gateway_handler(
                             resp = conn.getresponse()
                             resp_headers_t = time.monotonic()
 
+                            if resp.status >= 500:
+                                err_body = resp.read()
+                                err_ct = resp.getheader("Content-Type") or "application/json; charset=utf-8"
+                                router.cooldowns.record_failure(node.name, f"HTTP {resp.status}")
+                                tried.add(node.name)
+                                last_5xx = (resp.status, err_ct, err_body, node.name, reason)
+                                continue
+
                             # Response received from backend — no more failover retries.
                             response_started = True
                             upstream_ok = 200 <= resp.status < 500
                             if 200 <= resp.status < 400:
                                 recorded_error = False
+                            if 200 <= resp.status < 300:
+                                router.cooldowns.record_success(node.name)
+                                if prefix_key:
+                                    router.sticky_sessions.pin(
+                                        prefix_key, node.name, resolved_model or model
+                                    )
                             upstream_ct = resp.getheader("Content-Type") or "application/json; charset=utf-8"
 
                         raw_resp = resp.read()
                         done_t = time.monotonic()
+                        resp_obj: Any = None
                         try:
                             resp_obj = json.loads(raw_resp.decode("utf-8"))
                             pt, ct = _extract_usage_from_obj(resp_obj)
@@ -2471,6 +3263,21 @@ def make_gateway_handler(
                                 completion_tokens=recorded_completion_tokens,
                                 prefix_key=prefix_key,
                             )
+                            if protocol != "openai" and isinstance(resp_obj, dict):
+                                if protocol == "anthropic":
+                                    translated = _protocol_translation.openai_to_anthropic_response(
+                                        resp_obj, requested_model=raw_model or resolved_model or None
+                                    )
+                                elif protocol == "responses":
+                                    translated = _protocol_translation.openai_to_responses_response(
+                                        resp_obj, requested_model=raw_model or resolved_model or None
+                                    )
+                                else:
+                                    translated = _protocol_translation.openai_to_gemini_response(
+                                        resp_obj
+                                    )
+                                raw_resp = json.dumps(translated, ensure_ascii=False).encode("utf-8")
+                                upstream_ct = "application/json; charset=utf-8"
 
                         self.send_response(resp.status)
                         self._send_cors()
@@ -2489,12 +3296,17 @@ def make_gateway_handler(
                             return
                         last_exc = exc
                         tried.add(node.name)
+                        router.cooldowns.record_failure(node.name, str(exc))
                         router.mark_unhealthy(node.name, str(exc))
                         continue
                     finally:
                         router.release_node(node.name, ok=upstream_ok)
                         if resp is not None or conn is not None:
                             close_http_connection_immediately(conn, resp)
+
+                if last_5xx is not None:
+                    _send_saved_5xx(last_5xx)
+                    return
 
                 self._send_error(
                     502,
@@ -2503,6 +3315,12 @@ def make_gateway_handler(
                     "bad_gateway",
                 )
             finally:
+                if auth_ctx is not None and auth_ctx.key_id and not recorded_error:
+                    total_toks = max(0, int(recorded_prompt_tokens)) + max(
+                        0, int(recorded_completion_tokens)
+                    )
+                    if total_toks > 0:
+                        key_policy_enforcer.record_tokens(auth_ctx.key_id, total_toks)
                 if lease is not None:
                     lease.release(
                         prompt_tokens=recorded_prompt_tokens,
@@ -2512,6 +3330,7 @@ def make_gateway_handler(
                         model=model,
                     )
 
+    GatewayHandler.key_policy_enforcer = key_policy_enforcer
     return GatewayHandler
 
 

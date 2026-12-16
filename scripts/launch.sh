@@ -3,7 +3,7 @@
 # Usage:
 #   TRACK=lamq13 ./scripts/launch.sh          # LookAtMyQuant-5.3-13.5GB (rtr3/rtr4, sm_86 & sm_120a)
 #   TRACK=cyber  ./scripts/launch.sh          # Cyber Q4_K_M + DFlash2 (sm_86 & sm_120a)
-#   TRACK=lamq14 ./scripts/launch.sh          # LookAtMyQuant-14.7GB 32K default (sm_120a Blackwell)
+#   TRACK=lamq14 ./scripts/launch.sh          # LookAtMyQuant-14.7GB 128K default (sm_120a Blackwell)
 #   TRACK=gb10     ./scripts/launch.sh        # DGX Spark GB10 Swift-Qwen4-35B-A3B Q4_K_XL 128K default (sm_121a)
 #   TRACK=dgx-dual ./scripts/launch.sh        # DGX Spark GB10 dual-model router (Gemma 4 pinned + Qwen4 lazy)
 set -euo pipefail
@@ -16,6 +16,7 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8989}"
 KV_MODE="${KV_MODE:-int8}"
 MAX_SEQ="${MAX_SEQ:-131072}"
+MAX_TOKENS="${MAX_TOKENS:-32768}"
 MODE="${MODE:-hybrid}"
 ROUTER_MODE="${ROUTER_MODE:-stock}"
 SAMPLING_PRESET="${SAMPLING_PRESET:-qwen4}"
@@ -196,7 +197,8 @@ if [[ "$TRACK" == "lamq14" ]]; then
   exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_lamq14.py" \
     --model "$LAMQ14_DIR" \
     --host "$HOST" --port "$PORT" \
-    --max-seq "${MAX_SEQ_LAMQ14:-32768}" \
+    --max-seq "${MAX_SEQ_LAMQ14:-131072}" \
+    --max-tokens "${MAX_TOKENS_LAMQ14:-$MAX_TOKENS}" \
     --sampling-preset "$SAMPLING_PRESET" \
     --reasoning-effort "$REASONING_EFFORT" \
     "$@"
@@ -216,6 +218,7 @@ ARGS=(
   --host "$HOST" --port "$PORT"
   --kv "$KV_MODE"
   --max-seq "$MAX_SEQ"
+  --max-tokens "$MAX_TOKENS"
   --mode "$MODE"
   --sampling-preset "$SAMPLING_PRESET"
   --reasoning-effort "$REASONING_EFFORT"

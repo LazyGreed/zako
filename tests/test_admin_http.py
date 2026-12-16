@@ -193,6 +193,54 @@ def test_admin_static_assets_and_public_routes(admin_server):
         assert len(raw) > 0
 
     # Health remains public; chat requires a signed-in browser session
+    status, _hdrs, html_raw = _request(port, "GET", "/admin")
+    assert status == 200
+    html_text = html_raw.decode("utf-8")
+    for elem_id in (
+        'id="node-modal-overlay"',
+        'id="node-modal-form"',
+        'id="n-name"',
+        'id="n-url"',
+        'id="n-tier"',
+        'id="n-max-ctx"',
+        'id="n-max-concurrent"',
+        'id="n-max-memory-gib"',
+        'id="n-weight"',
+        'id="n-draining"',
+        'id="node-modal-error"',
+        'id="ops-routing-groups-section"',
+        'id="routing-group-form"',
+        'id="rg-name-input"',
+        'id="rg-members-input"',
+        'id="rg-strategy-select"',
+        'id="rg-description-input"',
+        'id="routing-groups-table"',
+        'id="ops-routing-inspector-section"',
+        'id="routing-decisions-table"',
+        'id="ops-decisions-refresh"',
+        'id="key-policy-disclosure"',
+        'id="key-policy-models-input"',
+        'id="key-policy-rpm-input"',
+        'id="key-policy-tpm-input"',
+        'id="key-policy-max-tokens-input"',
+    ):
+        assert elem_id in html_text, f"Missing admin UI element {elem_id}"
+
+    status, _hdrs, js_raw = _request(port, "GET", "/admin/admin_ui.js")
+    assert status == 200
+    js_text = js_raw.decode("utf-8")
+    assert "function openNodeModal(" in js_text
+    assert "function handleNodeModalSubmit(" in js_text
+    assert '"/admin/api/cluster/nodes/" + encodeURIComponent(name)' in js_text
+    assert '"PATCH"' in js_text
+    assert '"/admin/api/routing/groups"' in js_text
+    assert '"/admin/api/routing/decisions"' in js_text
+    assert '"/cooldown/clear"' in js_text
+    assert "function handleClearNodeCooldown(" in js_text
+    assert "function loadRoutingGroups(" in js_text
+    assert "function loadRoutingDecisions(" in js_text
+    assert "function buildKeyPolicyBadges(" in js_text
+
     status, _hdrs, health = _request_json(port, "GET", "/health")
     assert status == 200
     assert health["status"] == "ok"

@@ -8,7 +8,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const $ = id => document.getElementById(id);
   const elements = {
     sidebar: $("sidebar"), history: $("history"), newChat: $("new-chat"),
-    clear: $("clear-history"), menu: $("menu"),
+    clear: $("clear-history"), menu: $("menu"), sidebarToggle: $("desktop-sidebar-toggle"),
     model: $("model"), modelValue: $("model-value"), modelMenu: $("model-menu"),
     thinking: $("thinking"), thinkingValue: $("thinking-value"), thinkingMenu: $("thinking-menu"),
     refresh: $("refresh"), connection: $("connection"), settings: $("settings"),
@@ -270,14 +270,21 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   const app = document.querySelector(".app");
-  try { if(localStorage.getItem("zako.chat.sidebar")==="collapsed") app.classList.add("chat-sidebar-collapsed"); }catch{}
-  elements.menu.addEventListener("click", () => {
-    if (matchMedia("(min-width:901px)").matches) {
-      const collapsed=app.classList.toggle("chat-sidebar-collapsed");
-      elements.menu.setAttribute("aria-expanded",String(!collapsed));
-      try{localStorage.setItem("zako.chat.sidebar",collapsed?"collapsed":"open")}catch{}
-      return;
+  const applySidebarCollapsed = collapsed => {
+    if (app) app.classList.toggle("chat-sidebar-collapsed", collapsed);
+    if (elements.sidebarToggle) {
+      elements.sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+      elements.sidebarToggle.setAttribute("aria-label", collapsed ? "Expand sidebar" : "Collapse sidebar");
     }
+  };
+  try { applySidebarCollapsed(localStorage.getItem("zako.chat.sidebar") === "collapsed"); } catch {}
+  elements.sidebarToggle?.addEventListener("click", () => {
+    if (!app) return;
+    const next = !app.classList.contains("chat-sidebar-collapsed");
+    applySidebarCollapsed(next);
+    try { localStorage.setItem("zako.chat.sidebar", next ? "collapsed" : "open"); } catch {}
+  });
+  elements.menu?.addEventListener("click", () => {
     const open = elements.sidebar.classList.toggle("is-open");
     elements.menu.setAttribute("aria-expanded", String(open));
     if (open) elements.newChat.focus();

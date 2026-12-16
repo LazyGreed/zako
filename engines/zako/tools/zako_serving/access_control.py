@@ -6,7 +6,9 @@ import collections
 import dataclasses
 import hashlib
 import hmac
+import importlib
 import json
+import math
 import os
 import pathlib
 import secrets
@@ -14,6 +16,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 from .model_configs import (
     DEFAULT_MODEL_PRESETS,
@@ -26,6 +29,8 @@ from zako_serving.totp import (
     generate_totp_secret,
     compute_totp_code,
 )
+
+_key_policies = importlib.import_module(".key_policies", __package__ or "zako_serving")
 
 __all__ = [
     "DEFAULT_USER_PASSWORD",
@@ -174,6 +179,8 @@ class AuthContext:
     email: str | None = None
     must_change_password: bool = False
     auth_method: str = "api_key"
+    policy: dict[str, Any] | None = None
+    total_tokens_used: int = 0
 
 
 @dataclasses.dataclass
@@ -521,7 +528,8 @@ class AccessController:
                 created_at REAL NOT NULL,
                 expires_at REAL,
                 last_used_at REAL,
-                total_requests INTEGER NOT NULL DEFAULT 0
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                policy_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS usage_by_model (
@@ -591,9 +599,14 @@ class AccessController:
             CREATE TABLE IF NOT EXISTS node_policies (
                 node_name TEXT PRIMARY KEY,
                 hold INTEGER NOT NULL DEFAULT 0,
-                weight INTEGER,
+                weight REAL,
                 concurrency_cap INTEGER,
                 max_memory_gib REAL,
+                url TEXT,
+                tier TEXT,
+                max_ctx INTEGER,
+                max_concurrent INTEGER,
+                draining INTEGER,
                 updated_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -607,11 +620,26 @@ class AccessController:
                 details TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS audit_events_type_idx ON audit_events(event_type);
+            CREATE TABLE IF NOT EXISTS routing_groups (
+                name TEXT PRIMARY KEY,
+                members_json TEXT NOT NULL,
+                strategy TEXT NOT NULL DEFAULT 'priority',
+                description TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL
+            );
         """)
 
         np_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(node_policies)").fetchall()}
-        if "max_memory_gib" not in np_cols:
-            self._conn.execute("ALTER TABLE node_policies ADD COLUMN max_memory_gib REAL")
+        for col_name, col_def in (
+            ("max_memory_gib", "REAL"),
+            ("url", "TEXT"),
+            ("tier", "TEXT"),
+            ("max_ctx", "INTEGER"),
+            ("max_concurrent", "INTEGER"),
+            ("draining", "INTEGER"),
+        ):
+            if col_name not in np_cols:
+                self._conn.execute(f"ALTER TABLE node_policies ADD COLUMN {col_name} {col_def}")
 
         # Safe additive schema migrations for existing SQLite WAL databases.
         user_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
@@ -641,6 +669,7 @@ class AccessController:
             ("total_errors", "INTEGER NOT NULL DEFAULT 0"),
             ("total_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
             ("max_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
+            ("policy_json", "TEXT"),
         ):
             if col_name not in key_cols:
                 self._conn.execute(f"ALTER TABLE api_keys ADD COLUMN {col_name} {col_def}")
@@ -907,6 +936,8 @@ class AccessController:
         *,
         key_id: str,
         auth_method: str,
+        policy: dict[str, Any] | None = None,
+        total_tokens_used: int = 0,
     ) -> AuthContext:
         settings = self._load_settings()
         eff_max_ctx = row["max_ctx"] if row["max_ctx"] is not None else settings.default_max_ctx
@@ -936,7 +967,19 @@ class AccessController:
             allowed_models=list(allowed_models),
             must_change_password=bool(row["must_change_password"]),
             auth_method=auth_method,
+            policy=policy,
+            total_tokens_used=max(0, int(total_tokens_used)),
         )
+
+    @staticmethod
+    def _parse_policy_json(raw: Any) -> dict[str, Any] | None:
+        if raw is None or not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            parsed = _key_policies.policy_from_json(raw)
+            return _key_policies.policy_to_dict(parsed)
+        except ValueError:
+            return None
 
     def authenticate(
         self,
@@ -961,6 +1004,9 @@ class AccessController:
                     k.key_hash AS key_hash,
                     k.enabled AS key_enabled,
                     k.expires_at AS key_expires_at,
+                    k.policy_json AS key_policy_json,
+                    k.total_prompt_tokens AS key_prompt_tokens,
+                    k.total_completion_tokens AS key_completion_tokens,
                     u.id AS user_id,
                     u.username AS username,
                     u.email AS email,
@@ -1011,9 +1057,26 @@ class AccessController:
                     error_code="password_change_required",
                 )
 
-            return self._build_auth_context_from_user_row(
-                row, key_id=row["key_id"], auth_method="api_key"
+            key_id = row["key_id"]
+            parsed_policy = self._parse_policy_json(row["key_policy_json"])
+            total_tokens_used = int(row["key_prompt_tokens"] or 0) + int(
+                row["key_completion_tokens"] or 0
             )
+            ram = self._key_usage_ram.get(key_id)
+            if ram is not None:
+                total_tokens_used += int(ram.get("total_prompt_tokens", 0)) + int(
+                    ram.get("total_completion_tokens", 0)
+                )
+
+            return self._build_auth_context_from_user_row(
+                row,
+                key_id=key_id,
+                auth_method="api_key",
+                policy=parsed_policy,
+                total_tokens_used=total_tokens_used,
+            )
+
+    verify_api_key = authenticate
 
     def authenticate_session(
         self,
@@ -1271,58 +1334,173 @@ class AccessController:
                     "weight": r["weight"],
                     "concurrency_cap": r["concurrency_cap"],
                     "max_memory_gib": r["max_memory_gib"],
+                    "url": r["url"],
+                    "tier": r["tier"],
+                    "max_ctx": r["max_ctx"],
+                    "max_concurrent": r["max_concurrent"],
+                    "draining": None if r["draining"] is None else bool(r["draining"]),
                     "updated_at": r["updated_at"],
                 }
                 for r in self._conn.execute("SELECT * FROM node_policies")
             }
 
-    def set_node_policy(self, name: str, patch: dict[str, Any]) -> dict[str, Any]:
-        if not patch or set(patch) - {"hold", "weight", "concurrency_cap", "max_memory_gib"}:
+    def set_node_policy(
+        self,
+        name: str,
+        patch: dict[str, Any],
+        *,
+        strict_policy_bounds: bool = True,
+        actor_id: str = "",
+        actor_name: str = "",
+        event_type: str = "policy.updated",
+    ) -> dict[str, Any]:
+        allowed_keys = {
+            "hold",
+            "weight",
+            "concurrency_cap",
+            "max_memory_gib",
+            "url",
+            "tier",
+            "max_ctx",
+            "max_concurrent",
+            "draining",
+        }
+        if not patch or set(patch) - allowed_keys:
             raise AccessControlError(
-                "Expected hold, weight, concurrency_cap or max_memory_gib",
+                "Expected hold, weight, concurrency_cap, max_memory_gib, url, tier, max_ctx, max_concurrent or draining",
                 http_status=400,
                 error_code="invalid_node_policy",
             )
-        if "hold" in patch and not isinstance(patch["hold"], bool):
+        normalized = dict(patch)
+        if "hold" in normalized and not isinstance(normalized["hold"], bool):
             raise AccessControlError("hold must be boolean", http_status=400, error_code="invalid_node_policy")
-        for key, maximum in (("weight", 100), ("concurrency_cap", 4096)):
-            if key in patch and patch[key] is not None and (type(patch[key]) is not int or not 1 <= patch[key] <= maximum):
-                raise AccessControlError(f"{key} must be null or an integer 1..{maximum}",
-                                         http_status=400, error_code="invalid_node_policy")
-        if "max_memory_gib" in patch and patch["max_memory_gib"] is not None:
-            raw_mem = patch["max_memory_gib"]
-            if isinstance(raw_mem, bool) or not isinstance(raw_mem, (int, float)) or float(raw_mem) < 0.0 or float(raw_mem) > 65536.0:
+        if "draining" in normalized and normalized["draining"] is not None and not isinstance(normalized["draining"], bool):
+            raise AccessControlError("draining must be null or boolean", http_status=400, error_code="invalid_node_policy")
+        if "weight" in normalized and normalized["weight"] is not None:
+            raw_w = normalized["weight"]
+            if strict_policy_bounds:
+                if type(raw_w) is not int or not 1 <= raw_w <= 100:
+                    raise AccessControlError(
+                        "weight must be null or an integer 1..100",
+                        http_status=400,
+                        error_code="invalid_node_policy",
+                    )
+            else:
+                if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)) or not math.isfinite(raw_w) or float(raw_w) <= 0.0:
+                    raise AccessControlError(
+                        "weight must be null or a positive number",
+                        http_status=400,
+                        error_code="invalid_node_policy",
+                    )
+                normalized["weight"] = int(raw_w) if type(raw_w) is int else float(raw_w)
+        if "concurrency_cap" in normalized and normalized["concurrency_cap"] is not None:
+            raw_cap = normalized["concurrency_cap"]
+            if type(raw_cap) is not int or not 1 <= raw_cap <= 4096:
                 raise AccessControlError(
-                    "max_memory_gib must be null or a number 0..65536",
+                    "concurrency_cap must be null or an integer 1..4096",
                     http_status=400,
                     error_code="invalid_node_policy",
                 )
-            patch = {**patch, "max_memory_gib": float(raw_mem)}
+        if "max_ctx" in normalized and normalized["max_ctx"] is not None:
+            raw_ctx = normalized["max_ctx"]
+            if isinstance(raw_ctx, bool) or not isinstance(raw_ctx, int) or raw_ctx <= 0:
+                raise AccessControlError(
+                    "max_ctx must be null or a positive integer",
+                    http_status=400,
+                    error_code="invalid_node_policy",
+                )
+        if "max_concurrent" in normalized and normalized["max_concurrent"] is not None:
+            raw_mc = normalized["max_concurrent"]
+            if isinstance(raw_mc, bool) or not isinstance(raw_mc, int) or raw_mc <= 0:
+                raise AccessControlError(
+                    "max_concurrent must be null or a positive integer",
+                    http_status=400,
+                    error_code="invalid_node_policy",
+                )
+        if "max_memory_gib" in normalized and normalized["max_memory_gib"] is not None:
+            raw_mem = normalized["max_memory_gib"]
+            if (
+                isinstance(raw_mem, bool)
+                or not isinstance(raw_mem, (int, float))
+                or not math.isfinite(raw_mem)
+                or float(raw_mem) < 0.0
+                or (strict_policy_bounds and float(raw_mem) > 65536.0)
+            ):
+                raise AccessControlError(
+                    "max_memory_gib must be null or a number 0..65536"
+                    if strict_policy_bounds
+                    else "max_memory_gib must be null or a non-negative number",
+                    http_status=400,
+                    error_code="invalid_node_policy",
+                )
+            normalized["max_memory_gib"] = float(raw_mem)
+        if "url" in normalized and normalized["url"] is not None:
+            raw_url = normalized["url"]
+            if not isinstance(raw_url, str):
+                raise AccessControlError("url must be null or a valid http/https URL", http_status=400, error_code="invalid_node_policy")
+            clean_url = raw_url.strip().rstrip("/")
+            parsed = urlsplit(clean_url)
+            if not clean_url or any(ch.isspace() for ch in clean_url) or parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise AccessControlError("url must be null or a valid http/https URL", http_status=400, error_code="invalid_node_policy")
+            normalized["url"] = clean_url
+        if "tier" in normalized and normalized["tier"] is not None:
+            raw_tier = normalized["tier"]
+            if not isinstance(raw_tier, str) or raw_tier.strip().lower() not in ("fast", "capacity", "auto"):
+                raise AccessControlError("tier must be null or one of fast, capacity, auto", http_status=400, error_code="invalid_node_policy")
+            normalized["tier"] = raw_tier.strip().lower()
         with self._lock:
             old = self.list_node_policies().get(
                 name,
-                {"hold": False, "weight": None, "concurrency_cap": None, "max_memory_gib": None},
+                {
+                    "hold": False,
+                    "weight": None,
+                    "concurrency_cap": None,
+                    "max_memory_gib": None,
+                    "url": None,
+                    "tier": None,
+                    "max_ctx": None,
+                    "max_concurrent": None,
+                    "draining": None,
+                },
             )
-            result = {**old, **patch, "updated_at": time.time()}
+            result = {**old, **normalized, "updated_at": time.time()}
+            draining_db = None if result["draining"] is None else int(bool(result["draining"]))
             self._conn.execute(
-                """INSERT INTO node_policies(node_name,hold,weight,concurrency_cap,max_memory_gib,updated_at)
-                VALUES (?,?,?,?,?,?) ON CONFLICT(node_name) DO UPDATE SET hold=excluded.hold,
-                weight=excluded.weight, concurrency_cap=excluded.concurrency_cap,
-                max_memory_gib=excluded.max_memory_gib, updated_at=excluded.updated_at""",
+                """INSERT INTO node_policies(
+                    node_name,hold,weight,concurrency_cap,max_memory_gib,url,tier,max_ctx,max_concurrent,draining,updated_at
+                )
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node_name) DO UPDATE SET
+                    hold=excluded.hold,
+                    weight=excluded.weight,
+                    concurrency_cap=excluded.concurrency_cap,
+                    max_memory_gib=excluded.max_memory_gib,
+                    url=excluded.url,
+                    tier=excluded.tier,
+                    max_ctx=excluded.max_ctx,
+                    max_concurrent=excluded.max_concurrent,
+                    draining=excluded.draining,
+                    updated_at=excluded.updated_at""",
                 (
                     name,
                     int(result["hold"]),
                     result["weight"],
                     result["concurrency_cap"],
                     result["max_memory_gib"],
+                    result["url"],
+                    result["tier"],
+                    result["max_ctx"],
+                    result["max_concurrent"],
+                    draining_db,
                     result["updated_at"],
                 ),
             )
             self._record_audit_locked(
-                "policy.updated",
+                event_type,
+                actor_id=actor_id,
+                actor_name=actor_name,
                 target_type="node",
                 target_id=name,
-                details=patch,
+                details=normalized,
             )
             self._conn.commit()
             return result
@@ -2566,6 +2744,7 @@ class AccessController:
             if ram_used is not None:
                 last_used_at = ram_used if last_used_at is None else max(last_used_at, ram_used)
         avg_latency_ms = round(total_latency_ms / total_requests, 2) if total_requests > 0 else 0.0
+        raw_policy = row["policy_json"] if "policy_json" in row.keys() else None
         return {
             "id": key_id,
             "user_id": row["user_id"],
@@ -2584,6 +2763,7 @@ class AccessController:
             "total_latency_ms": round(total_latency_ms, 2),
             "avg_latency_ms": avg_latency_ms,
             "max_latency_ms": round(max_latency_ms, 2),
+            "policy": self._parse_policy_json(raw_policy),
         }
 
     def list_keys(self, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -2594,7 +2774,7 @@ class AccessController:
                     SELECT k.id, k.user_id, u.username, k.name, k.key_prefix,
                            k.enabled, k.created_at, k.expires_at, k.last_used_at,
                            k.total_requests, k.total_prompt_tokens, k.total_completion_tokens,
-                           k.total_errors, k.total_latency_ms, k.max_latency_ms
+                           k.total_errors, k.total_latency_ms, k.max_latency_ms, k.policy_json
                     FROM api_keys k
                     JOIN users u ON u.id = k.user_id
                     WHERE k.user_id = ?
@@ -2608,7 +2788,7 @@ class AccessController:
                     SELECT k.id, k.user_id, u.username, k.name, k.key_prefix,
                            k.enabled, k.created_at, k.expires_at, k.last_used_at,
                            k.total_requests, k.total_prompt_tokens, k.total_completion_tokens,
-                           k.total_errors, k.total_latency_ms, k.max_latency_ms
+                           k.total_errors, k.total_latency_ms, k.max_latency_ms, k.policy_json
                     FROM api_keys k
                     JOIN users u ON u.id = k.user_id
                     ORDER BY k.created_at ASC
@@ -2616,11 +2796,14 @@ class AccessController:
                 ).fetchall()
             return [self._serialize_key_row(row) for row in rows]
 
+    list_api_keys = list_keys
+
     def create_key(
         self,
         user_id: str,
         name: str = "default",
         expires_at: float | None = None,
+        policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(name, str) or not name.strip():
             raise AccessControlError(
@@ -2636,6 +2819,17 @@ class AccessController:
                     http_status=400,
                     error_code="invalid_request",
                 )
+        policy_json: str | None = None
+        if policy is not None:
+            try:
+                validated_policy = _key_policies.validate_key_policy(policy)
+            except ValueError as exc:
+                raise AccessControlError(
+                    str(exc),
+                    http_status=400,
+                    error_code="invalid_request",
+                ) from exc
+            policy_json = _key_policies.policy_to_json(validated_policy)
 
         with self._lock:
             user = self._conn.execute(
@@ -2658,8 +2852,8 @@ class AccessController:
                     id, user_id, name, key_hash, key_prefix, enabled,
                     created_at, expires_at, last_used_at, total_requests,
                     total_prompt_tokens, total_completion_tokens,
-                    total_errors, total_latency_ms, max_latency_ms
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL, 0, 0, 0, 0, 0.0, 0.0)
+                    total_errors, total_latency_ms, max_latency_ms, policy_json
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL, 0, 0, 0, 0, 0.0, 0.0, ?)
                 """,
                 (
                     key_id,
@@ -2669,6 +2863,7 @@ class AccessController:
                     _make_key_prefix(raw_key),
                     now,
                     None if expires_at is None else float(expires_at),
+                    policy_json,
                 ),
             )
             self._conn.commit()
@@ -2678,7 +2873,7 @@ class AccessController:
                 SELECT k.id, k.user_id, u.username, k.name, k.key_prefix,
                        k.enabled, k.created_at, k.expires_at, k.last_used_at,
                        k.total_requests, k.total_prompt_tokens, k.total_completion_tokens,
-                       k.total_errors, k.total_latency_ms, k.max_latency_ms
+                       k.total_errors, k.total_latency_ms, k.max_latency_ms, k.policy_json
                 FROM api_keys k
                 JOIN users u ON u.id = k.user_id
                 WHERE k.id = ?
@@ -2697,6 +2892,42 @@ class AccessController:
                 "key": self._serialize_key_row(row),
                 "raw_key": raw_key,
             }
+
+    create_api_key = create_key
+
+    def update_api_key_policy(
+        self,
+        key_id: str,
+        policy: dict[str, Any] | None,
+    ) -> bool:
+        if not isinstance(key_id, str) or not key_id.strip():
+            return False
+        policy_json: str | None = None
+        if policy is not None:
+            try:
+                validated_policy = _key_policies.validate_key_policy(policy)
+            except ValueError as exc:
+                raise AccessControlError(
+                    str(exc),
+                    http_status=400,
+                    error_code="invalid_request",
+                ) from exc
+            policy_json = _key_policies.policy_to_json(validated_policy)
+        clean_id = key_id.strip()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE api_keys SET policy_json = ? WHERE id = ?",
+                (policy_json, clean_id),
+            )
+            if cur.rowcount > 0:
+                self._record_audit_locked(
+                    "key.policy_updated",
+                    target_type="api_key",
+                    target_id=clean_id,
+                    details={"has_policy": policy is not None},
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def create_own_key(
         self,
@@ -3160,6 +3391,114 @@ class AccessController:
                     "model.deleted",
                     target_type="model",
                     target_id=model_id.strip(),
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_routing_groups(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT name, members_json, strategy, description, updated_at
+                FROM routing_groups
+                ORDER BY name ASC
+                """
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                try:
+                    members = json.loads(row["members_json"])
+                    if not isinstance(members, list):
+                        members = []
+                except (TypeError, json.JSONDecodeError):
+                    members = []
+                out[row["name"]] = {
+                    "name": row["name"],
+                    "members": [str(m).strip() for m in members if str(m).strip()],
+                    "strategy": str(row["strategy"] or "priority"),
+                    "description": str(row["description"] or ""),
+                    "updated_at": float(row["updated_at"]),
+                }
+            return out
+
+    def upsert_routing_group(
+        self,
+        name: str,
+        members: Any,
+        strategy: str = "priority",
+        description: str = "",
+    ) -> dict[str, Any]:
+        if not isinstance(name, str) or not name.strip():
+            raise AccessControlError(
+                "Routing group name must be a non-empty string",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        clean_name = name.strip()
+        if isinstance(members, (str, bytes)) or not isinstance(members, (list, tuple)):
+            raise AccessControlError(
+                "Field 'members' must be a list of model names",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        cleaned_members: list[str] = []
+        seen: set[str] = set()
+        for raw in members:
+            item = str(raw).strip()
+            if item and item not in seen:
+                seen.add(item)
+                cleaned_members.append(item)
+        strat = str(strategy or "priority").strip().lower()
+        if strat not in ("priority", "round_robin"):
+            raise AccessControlError(
+                f"Invalid routing strategy '{strategy}'; expected 'priority' or 'round_robin'",
+                http_status=400,
+                error_code="invalid_request",
+            )
+        desc = str(description or "")
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO routing_groups (name, members_json, strategy, description, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    members_json = excluded.members_json,
+                    strategy = excluded.strategy,
+                    description = excluded.description,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_name, json.dumps(cleaned_members), strat, desc, now),
+            )
+            self._record_audit_locked(
+                "routing_group.upserted",
+                target_type="routing_group",
+                target_id=clean_name,
+                details={"members": cleaned_members, "strategy": strat},
+            )
+            self._conn.commit()
+            return {
+                "name": clean_name,
+                "members": cleaned_members,
+                "strategy": strat,
+                "description": desc,
+                "updated_at": now,
+            }
+
+    def delete_routing_group(self, name: str) -> bool:
+        if not isinstance(name, str) or not name.strip():
+            return False
+        clean_name = name.strip()
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM routing_groups WHERE name = ?",
+                (clean_name,),
+            )
+            if cur.rowcount > 0:
+                self._record_audit_locked(
+                    "routing_group.deleted",
+                    target_type="routing_group",
+                    target_id=clean_name,
                 )
             self._conn.commit()
             return cur.rowcount > 0

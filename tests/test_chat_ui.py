@@ -293,3 +293,37 @@ def test_chat_ui_mermaid_rendering_and_csp():
     finally:
         _stop_test_server(server, ctx, thread)
         ac.close()
+
+
+def test_chat_ui_sidebar_collapse_toggle_in_sidebar():
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[1]
+    web_dir = repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web"
+    html = (web_dir / "chat_ui.html").read_text(encoding="utf-8")
+    css = (web_dir / "chat_ui.css").read_text(encoding="utf-8")
+    js = (web_dir / "chat_ui.js").read_text(encoding="utf-8")
+
+    aside_start = html.index('<aside class="sidebar" id="sidebar"')
+    aside_end = html.index("</aside>", aside_start)
+    sidebar_html = html[aside_start:aside_end]
+    topbar_start = html.index('<header class="topbar">')
+    topbar_end = html.index("</header>", topbar_start)
+    topbar_html = html[topbar_start:topbar_end]
+
+    assert 'class="brand sidebar-head"' in sidebar_html
+    assert 'id="desktop-sidebar-toggle"' in sidebar_html
+    assert 'class="icon-btn desktop-sidebar-toggle"' in sidebar_html
+    assert 'aria-label="Collapse sidebar"' in sidebar_html
+    assert '<rect x="2" y="3" width="12" height="10"/>' in sidebar_html
+    assert 'id="desktop-sidebar-toggle"' not in topbar_html
+    assert 'id="menu"' in topbar_html
+
+    assert ".desktop-sidebar-toggle" in css
+    assert ".app.chat-sidebar-collapsed { grid-template-columns:64px minmax(0,1fr); }" in css
+    assert ".app.chat-sidebar-collapsed .sidebar { display:none; }" not in css
+
+    assert 'sidebarToggle: $("desktop-sidebar-toggle")' in js
+    assert 'elements.sidebarToggle?.addEventListener("click"' in js
+    assert '"Expand sidebar" : "Collapse sidebar"' in js
+    assert 'localStorage.setItem("zako.chat.sidebar"' in js
+    assert 'elements.sidebar.classList.toggle("is-open")' in js
