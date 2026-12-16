@@ -292,6 +292,60 @@ class BackendNode:
             return resolved in self.models or resolved in self.discovered_models
         return False
 
+    def _serialize_model_details(self) -> List[Dict[str, Any]]:
+        mids: List[str] = []
+        seen: Set[str] = set()
+        source_ids = (
+            list(self.discovered_models)
+            if self.discovered_models
+            else [m for m in self.models if m != "*"]
+        )
+        for mid in source_ids + list(self.model_slots.keys()) + list(self.discovered_metadata.keys()):
+            mid_s = str(mid or "").strip()
+            if not mid_s or mid_s == "*" or mid_s in seen:
+                continue
+            if self.discovered_models and mid_s not in self.discovered_models:
+                continue
+            seen.add(mid_s)
+            mids.append(mid_s)
+
+        details: List[Dict[str, Any]] = []
+        for mid in mids:
+            meta = self.discovered_metadata.get(mid) or {}
+            slots = self.concurrency_limit(mid)
+            raw_avail = meta.get("available_slots")
+            avail_slots = (
+                min(max(0, int(raw_avail)), slots)
+                if isinstance(raw_avail, int) and not isinstance(raw_avail, bool)
+                else None
+            )
+            engine_state = meta.get("engine_state") if isinstance(meta.get("engine_state"), str) else None
+            raw_loaded = meta.get("engine_loaded")
+            if isinstance(raw_loaded, bool):
+                engine_loaded: Optional[bool] = raw_loaded
+            elif engine_state == "loaded":
+                engine_loaded = True
+            elif engine_state == "unloaded":
+                engine_loaded = False
+            else:
+                engine_loaded = None
+            raw_kv = meta.get("kv_mode")
+            kv_mode = raw_kv.strip() if isinstance(raw_kv, str) and raw_kv.strip() else None
+            details.append(
+                {
+                    "id": mid,
+                    "engine_state": engine_state,
+                    "engine_loaded": engine_loaded,
+                    "kv_mode": kv_mode,
+                    "execution_slots": slots,
+                    "available_slots": avail_slots,
+                    "pin": bool(meta["pin"]) if isinstance(meta.get("pin"), bool) else None,
+                    "lazy_load": bool(meta["lazy_load"]) if isinstance(meta.get("lazy_load"), bool) else None,
+                    "context_window": self.context_limit(mid),
+                }
+            )
+        return details
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize node metadata and live runtime status without exposing api_key."""
         return {
@@ -322,6 +376,7 @@ class BackendNode:
             "total_requests": self.total_requests,
             "total_errors": self.total_errors,
             "discovered_models": list(self.discovered_models),
+            "model_details": self._serialize_model_details(),
             "last_check_ts": self.last_check_ts,
             "last_error": self.last_error,
             "vram_total_mib": round(float(self.vram_total_mib), 2),
@@ -1082,6 +1137,78 @@ class ClusterRouter:
                     conn.close()
                 except Exception:
                     pass
+
+    def forward_model_lifecycle_to_node(
+        self,
+        name: str,
+        model_id: str,
+        action: str,
+        *,
+        force: bool = False,
+        timeout_s: Optional[float] = None,
+    ) -> Tuple[bool, Optional[int], Dict[str, Any]]:
+        """Forward a per-model unload or warm command to a worker and re-probe the node."""
+        if action not in ("unload", "warm"):
+            raise ValueError(f"Unsupported model lifecycle action: {action!r}")
+        with self._lock:
+            node = self._nodes.get(name)
+            if node is None:
+                return False, None, {"error": f"Node '{name}' not found"}
+            node_url = node.url
+            node_api_key = node.api_key
+
+        headers: Dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if node_api_key:
+            headers["Authorization"] = f"Bearer {node_api_key}"
+        if self.worker_secret:
+            headers["X-Zako-Worker-Secret"] = self.worker_secret
+
+        payload_obj: Dict[str, Any] = {"model": str(model_id)}
+        if action == "unload" and force:
+            payload_obj["force"] = True
+        payload = json.dumps(payload_obj).encode("utf-8")
+
+        req_timeout = (
+            float(timeout_s)
+            if timeout_s is not None
+            else (max(self.probe_timeout_s, 120.0) if action == "warm" else max(self.probe_timeout_s, 30.0))
+        )
+        conn: Optional[http.client.HTTPConnection] = None
+        ok = False
+        status_code: Optional[int] = None
+        parsed_body: Dict[str, Any] = {}
+        try:
+            conn, base_path = _open_http_connection(node_url, timeout=req_timeout)
+            conn.request("POST", f"{base_path}/internal/{action}", body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status_code = int(resp.status)
+            ok = 200 <= status_code < 300
+            if raw:
+                try:
+                    decoded = json.loads(raw.decode("utf-8"))
+                    parsed_body = decoded if isinstance(decoded, dict) else {"value": decoded}
+                except Exception:
+                    parsed_body = {"raw": raw.decode("utf-8", errors="replace")}
+        except Exception as exc:
+            parsed_body = {"error": str(exc)}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        refreshed_node = self.get_node(name)
+        if refreshed_node is not None:
+            try:
+                self.probe_node(refreshed_node)
+            except Exception:
+                pass
+        return ok, status_code, parsed_body
 
     def record_node_metrics(
         self,

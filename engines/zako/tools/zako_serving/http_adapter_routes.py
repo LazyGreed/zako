@@ -152,6 +152,12 @@ def handle_post(handler: Any, rt: AdapterRuntime) -> None:
 
 def _do_post_inner(handler: Any, rt: AdapterRuntime, request_started: float) -> None:
     path = handler.path.split("?", 1)[0]
+    if path == "/internal/unload":
+        _handle_post_internal_unload(handler, rt)
+        return
+    if path in ("/internal/warm", "/internal/load"):
+        _handle_post_internal_warm(handler, rt)
+        return
     if not handler._allow_worker_route(path):
         return
     if handle_management_post(
@@ -405,6 +411,119 @@ def _handle_post_drain(handler: Any, rt: AdapterRuntime) -> None:
     active = _compute_live_load(rt.ctx, rt.is_pool)["active_requests"]
     handler._send_json(200, {"draining": rt.draining_flag[0], "active_requests": active})
     return
+
+
+def _check_internal_lifecycle_auth(handler: Any, rt: AdapterRuntime) -> bool:
+    if rt.is_cluster_worker or rt.expected_worker_secret:
+        return bool(handler._check_worker_secret(required=True))
+    if rt.access_controller is not None and rt.access_controller.is_auth_enabled():
+        return handler._require_admin() is not None
+    return True
+
+
+def _resolve_lifecycle_ctx(handler: Any, rt: AdapterRuntime, ctrl: Dict[str, Any]) -> Any:
+    req_model = ctrl.get("model") or ctrl.get("model_id")
+    if rt.is_pool:
+        try:
+            return rt.ctx.resolve(req_model)
+        except KeyError as e:
+            handler._send_error(404, str(e), "invalid_request_error", "model_not_found")
+            return None
+    if req_model:
+        req_low = str(req_model).strip().lower()
+        known = {str(rt.ctx.model_id).strip().lower()} | {
+            str(a).strip().lower() for a in (getattr(rt.ctx, "model_aliases", None) or [])
+        }
+        if req_low not in known:
+            handler._send_error(
+                404,
+                f"Unknown model '{req_model}'",
+                "invalid_request_error",
+                "model_not_found",
+            )
+            return None
+    return rt.ctx
+
+
+def _handle_post_internal_unload(handler: Any, rt: AdapterRuntime) -> None:
+    if not _check_internal_lifecycle_auth(handler, rt):
+        return
+    ctrl = handler._read_optional_ctrl_body()
+    if ctrl is None:
+        return
+    rctx = _resolve_lifecycle_ctx(handler, rt, ctrl)
+    if rctx is None:
+        return
+    ok, status_msg = rctx.unload_engine(reason="admin_manual", force=bool(ctrl.get("force", False)))
+    lc = rctx.lifecycle_snapshot()
+    if not ok:
+        handler._send_json(
+            409,
+            {
+                "ok": False,
+                "model": rctx.model_id,
+                "error": {
+                    "message": status_msg,
+                    "type": "conflict_error",
+                    "code": "engine_pinned" if "pinned" in status_msg.lower() else "engine_busy",
+                },
+                "engine_state": lc["engine_state"],
+                "engine_loaded": lc["engine_loaded"],
+                "active_requests": lc["active_requests"],
+                "load_count": lc["load_count"],
+                "unload_count": lc["unload_count"],
+            },
+        )
+        return
+    handler._send_json(
+        200,
+        {
+            "ok": True,
+            "status": status_msg,
+            "model": rctx.model_id,
+            "engine_state": lc["engine_state"],
+            "engine_loaded": lc["engine_loaded"],
+            "active_requests": lc["active_requests"],
+            "load_count": lc["load_count"],
+            "unload_count": lc["unload_count"],
+        },
+    )
+
+
+def _handle_post_internal_warm(handler: Any, rt: AdapterRuntime) -> None:
+    if not _check_internal_lifecycle_auth(handler, rt):
+        return
+    ctrl = handler._read_optional_ctrl_body()
+    if ctrl is None:
+        return
+    rctx = _resolve_lifecycle_ctx(handler, rt, ctrl)
+    if rctx is None:
+        return
+    try:
+        rctx.ensure_engine_loaded()
+    except ServiceUnavailableError as e:
+        handler._send_error(
+            503,
+            str(e),
+            "server_error",
+            "service_unavailable",
+            extra_headers={"Retry-After": "1"},
+        )
+        return
+    lc = rctx.lifecycle_snapshot()
+    handler._send_json(
+        200,
+        {
+            "ok": True,
+            "status": "loaded",
+            "model": rctx.model_id,
+            "engine_state": lc["engine_state"],
+            "engine_loaded": lc["engine_loaded"],
+            "active_requests": lc["active_requests"],
+            "load_count": lc["load_count"],
+            "unload_count": lc["unload_count"],
+        },
+    )
 
 
 def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, request_started: float) -> None:

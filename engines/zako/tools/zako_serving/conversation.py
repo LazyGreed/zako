@@ -503,6 +503,36 @@ class _StopStringFilter:
         self.buf = ""
         return out
 
+def _canonicalize_json_value(value: Any) -> Any:
+    """Recursively sort dict keys (preserving list order) for deterministic prompt rendering."""
+    if isinstance(value, dict):
+        return {k: _canonicalize_json_value(value[k]) for k in sorted(value.keys(), key=str)}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_json_value(item) for item in value]
+    return value
+
+
+def canonicalize_tools(tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Return a copy of OpenAI tool schemas with recursively sorted dict keys.
+
+    Preserves the caller's tool list order while removing dict-key-order drift so
+    both `| tojson` (Qwen4) and `| items` (Gemma4) chat templates render identical
+    token prefixes across requests and maximize cross-request KV prefix-cache hits.
+    """
+    if not tools:
+        return []
+    return [_canonicalize_json_value(t) for t in tools]
+
+
+def _deterministic_tojson(
+    value: Any,
+    indent: Optional[int] = None,
+    sort_keys: bool = True,
+) -> str:
+    """Deterministic Jinja2 `tojson` filter (sorted keys by default for prefix-cache stability)."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=sort_keys, indent=indent)
+
+
 class LightweightQwen4Tokenizer:
     """Zero-transformers fallback using only `tokenizers` + `jinja2`."""
 
@@ -537,7 +567,7 @@ class LightweightQwen4Tokenizer:
             lstrip_blocks=False,
             keep_trailing_newline=True,
         )
-        env.filters["tojson"] = lambda v: json.dumps(v, ensure_ascii=False)
+        env.filters["tojson"] = _deterministic_tojson
         env.filters["items"] = lambda d: d.items()
         def _raise(msg: str):
             raise ValueError(msg)
@@ -562,14 +592,16 @@ class LightweightQwen4Tokenizer:
         tokenize: bool = True,
         enable_thinking: Optional[bool] = None,
         reasoning_effort: Optional[str] = None,
+        preserve_thinking: Optional[bool] = None,
         **_extra: Any,
     ) -> Any:
         tpl_vars: Dict[str, Any] = {
             "messages": messages,
-            "tools": tools or [],
+            "tools": canonicalize_tools(tools),
             "add_generation_prompt": add_generation_prompt,
             "enable_thinking": enable_thinking,
             "reasoning_effort": reasoning_effort,
+            "preserve_thinking": preserve_thinking,
             "bos_token": self._bos_token,
             "eos_token": self._eos_token,
         }
@@ -640,7 +672,7 @@ class PurePythonQwen4Tokenizer:
         tpl_text = (tok_dir / "chat_template.jinja").read_text(encoding="utf-8")
         tpl_text = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tpl_text)
         env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False, keep_trailing_newline=True)
-        env.filters["tojson"] = lambda v: json.dumps(v, ensure_ascii=False)
+        env.filters["tojson"] = _deterministic_tojson
         env.filters["items"] = lambda d: d.items()
         def _raise(msg: str):
             raise ValueError(msg)
@@ -738,7 +770,7 @@ class PurePythonQwen4Tokenizer:
         tpl_vars: Dict[str, Any] = {
             "messages": messages,
             "add_generation_prompt": add_generation_prompt,
-            "tools": tools,
+            "tools": canonicalize_tools(tools),
             "enable_thinking": enable_thinking,
             "reasoning_effort": reasoning_effort,
             "preserve_thinking": preserve_thinking,

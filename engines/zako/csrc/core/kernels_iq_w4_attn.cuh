@@ -4,7 +4,29 @@
 namespace q4iq {
 
 // ============================================================================
-// 5. GQA-8 FP16-TC Attention (BF16 / INT8 / INT4 KV -> 3.23x faster prefill QSA!)
+#ifndef ZAKO_E2M1_KV_HELPERS
+#define ZAKO_E2M1_KV_HELPERS
+__device__ __forceinline__ uint8_t f32_to_e2m1(float x) {
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float ax = fabsf(x);
+    uint8_t mag = (ax < 0.25f) ? 0u :
+                  (ax < 0.75f) ? 1u :
+                  (ax < 1.25f) ? 2u :
+                  (ax < 1.75f) ? 3u :
+                  (ax < 2.50f) ? 4u :
+                  (ax < 3.50f) ? 5u :
+                  (ax < 5.00f) ? 6u : 7u;
+    return sign | mag;
+}
+__device__ __forceinline__ float e2m1_to_f32(uint8_t n) {
+    static constexpr float kLut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kLut[n & 0xFu];
+}
+#endif
+// 5. GQA-8 FP16-TC Attention (BF16 / INT8 / INT4 / FP4 E2M1 KV -> 3.23x faster prefill QSA!)
 // ============================================================================
 
 // ============================================================================
@@ -253,8 +275,13 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     for (int j = 0; j < 4; ++j) {
                         uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
                         uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
-                        hk[j] = __floats2half2_rn((float)((int)(kb & 0xF) - 8) * ksc, (float)((int)(kb >> 4) - 8) * ksc);
-                        hv[j] = __floats2half2_rn((float)((int)(vb & 0xF) - 8) * vsc, (float)((int)(vb >> 4) - 8) * vsc);
+                        if constexpr (KV_MODE == 3) {
+                            hk[j] = __floats2half2_rn(e2m1_to_f32(kb & 0xFu) * ksc, e2m1_to_f32(kb >> 4) * ksc);
+                            hv[j] = __floats2half2_rn(e2m1_to_f32(vb & 0xFu) * vsc, e2m1_to_f32(vb >> 4) * vsc);
+                        } else {
+                            hk[j] = __floats2half2_rn((float)((int)(kb & 0xF) - 8) * ksc, (float)((int)(kb >> 4) - 8) * ksc);
+                            hv[j] = __floats2half2_rn((float)((int)(vb & 0xF) - 8) * vsc, (float)((int)(vb >> 4) - 8) * vsc);
+                        }
                     }
                 }
                 *reinterpret_cast<uint4*>(&sK[kt][c]) = *reinterpret_cast<const uint4*>(hk);
@@ -463,8 +490,13 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_qt_iq(
                     for (int j = 0; j < 4; ++j) {
                         uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
                         uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
-                        hk[j] = __floats2half2_rn((float)((int)(kb & 0xF) - 8) * ksc, (float)((int)(kb >> 4) - 8) * ksc);
-                        hv[j] = __floats2half2_rn((float)((int)(vb & 0xF) - 8) * vsc, (float)((int)(vb >> 4) - 8) * vsc);
+                        if constexpr (KV_MODE == 3) {
+                            hk[j] = __floats2half2_rn(e2m1_to_f32(kb & 0xFu) * ksc, e2m1_to_f32(kb >> 4) * ksc);
+                            hv[j] = __floats2half2_rn(e2m1_to_f32(vb & 0xFu) * vsc, e2m1_to_f32(vb >> 4) * vsc);
+                        } else {
+                            hk[j] = __floats2half2_rn((float)((int)(kb & 0xF) - 8) * ksc, (float)((int)(kb >> 4) - 8) * ksc);
+                            hv[j] = __floats2half2_rn((float)((int)(vb & 0xF) - 8) * vsc, (float)((int)(vb >> 4) - 8) * vsc);
+                        }
                     }
                 }
                 *reinterpret_cast<uint4*>(&sK[kt][c]) = *reinterpret_cast<const uint4*>(hk);

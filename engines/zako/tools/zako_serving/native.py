@@ -56,6 +56,8 @@ def _engine_subprocess_env(
     env.setdefault("CUDA_CACHE_DISABLE", "1")
     env.setdefault("ZAKO_NO_NVME_WRITES", "1")
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env.setdefault("ZAKO_PREFIX_CACHE", "1")
+    env.setdefault("ZAKO_GEMMA4_PREFIX_CACHE", "1")
     if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
         env.setdefault("TMPDIR", "/dev/shm")
         env.setdefault("CUDA_CACHE_PATH", "/dev/shm/zako-cuda-cache")

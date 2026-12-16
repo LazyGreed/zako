@@ -636,6 +636,107 @@ def _handle_post_admin_cluster(
             )
             return True
 
+    if path.startswith("/admin/api/cluster/nodes/") and (
+        path.endswith("/unload") or path.endswith("/warm")
+    ):
+        action = "unload" if path.endswith("/unload") else "warm"
+        suffix = "/" + action
+        inner = path[len("/admin/api/cluster/nodes/") : -len(suffix)]
+        marker = "/models/"
+        if marker in inner:
+            raw_name, raw_model = inner.split(marker, 1)
+            if raw_name and "/" not in raw_name and raw_model:
+                if handler._require_admin() is None:
+                    return True
+                name = unquote(raw_name)
+                model_id = unquote(raw_model)
+                if router.get_node(name) is None:
+                    handler._send_error(
+                        404,
+                        f"Node '{name}' not found",
+                        "invalid_request_error",
+                        "node_not_found",
+                    )
+                    return True
+                body = (
+                    handler._read_json_object()
+                    if int(handler.headers.get("Content-Length") or "0") > 0
+                    else {}
+                )
+                if body is None:
+                    return True
+                force = bool(body.get("force", False)) if isinstance(body, dict) else False
+                ok, worker_status, worker_resp = router.forward_model_lifecycle_to_node(
+                    name,
+                    model_id,
+                    action,
+                    force=force,
+                )
+                updated_node = router.get_node(name)
+                node_dict = router._serialize_node(updated_node) if updated_node is not None else None
+                if not ok:
+                    http_status = (
+                        worker_status
+                        if worker_status in (400, 401, 403, 404, 409, 503)
+                        else 502
+                    )
+                    err_obj = worker_resp.get("error") if isinstance(worker_resp, dict) else None
+                    if isinstance(err_obj, dict):
+                        err_msg = str(err_obj.get("message") or f"Worker {action} failed")
+                        err_code = str(err_obj.get("code") or f"worker_{action}_failed")
+                    elif isinstance(err_obj, str) and err_obj:
+                        err_msg = err_obj
+                        err_code = f"worker_{action}_failed"
+                    else:
+                        err_msg = f"Worker {action} failed"
+                        err_code = f"worker_{action}_failed"
+                    handler._send_json(
+                        http_status,
+                        {
+                            "ok": False,
+                            "action": action,
+                            "node_name": name,
+                            "model": model_id,
+                            "worker_status": worker_status,
+                            "worker_response": worker_resp,
+                            "node": node_dict,
+                            "error": {
+                                "message": err_msg,
+                                "type": "conflict_error" if http_status == 409 else "server_error",
+                                "code": err_code,
+                            },
+                        },
+                    )
+                    return True
+                handler._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "action": action,
+                        "node_name": name,
+                        "model": model_id,
+                        "status": (
+                            worker_resp.get("status")
+                            if isinstance(worker_resp, dict) and worker_resp.get("status")
+                            else ("unloaded" if action == "unload" else "loaded")
+                        ),
+                        "engine_state": (
+                            worker_resp.get("engine_state")
+                            if isinstance(worker_resp, dict)
+                            else None
+                        ),
+                        "engine_loaded": (
+                            worker_resp.get("engine_loaded")
+                            if isinstance(worker_resp, dict)
+                            else None
+                        ),
+                        "worker_status": worker_status,
+                        "worker_response": worker_resp,
+                        "node": node_dict,
+                    },
+                )
+                return True
+
     if path == "/admin/api/cluster/probe":
         if handler._require_admin() is None:
             return True

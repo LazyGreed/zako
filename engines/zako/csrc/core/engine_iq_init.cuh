@@ -11,7 +11,7 @@ inline void Qwen4IQEngine::init(
     const std::string& cvec_path,
     const std::string& exp_prof_path,
     int req_max_seq,
-    int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4
+    int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4, 3=fp4
     int vram_reserve_mb,
     int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
     float cvec_scale
@@ -583,7 +583,7 @@ inline void Qwen4IQEngine::init(
             if (const char* e = std::getenv("ZAKO_KV_UVA")) kv_in_uva = (atoi(e) != 0);
         }
         if (kv_in_uva) {
-            const char* km = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4");
+            const char* km = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : (kv_mode == 3 ? "FP4" : "INT4"));
             printf("  KV cache (%s, max_seq=%d, %.1f MiB) -> zero-copy pinned UVA RAM (frees %.1f MiB VRAM for hot experts!)\n",
                    km, max_seq, total_kv_b / 1048576.0, total_kv_b / 1048576.0);
         }
@@ -1005,7 +1005,7 @@ inline void Qwen4IQEngine::init(
     malloc_trim(0);
 
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4");
+    const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : (kv_mode == 3 ? "FP4" : "INT4"));
     printf("Experts resident: %d/%d (%.1f%% VRAM = %.2f GiB, UVA RAM = %.2f GiB, profile=%s) loaded in %.2fs\n",
            vram_experts, total_experts, 100.0 * vram_experts / total_experts,
            vram_exp_bytes / 1073741824.0, uva_exp_bytes / 1073741824.0,
@@ -1283,7 +1283,7 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
         // Wave 5: Carve Zero-Extra-VRAM Union-KV staging buffer from unused Phase 2b arena tail!
         if (const char* e = std::getenv("ZAKO_KV_STAGE")) use_kv_stage = (atoi(e) != 0);
         size_t qsa_tail = (arena_bytes > off) ? (arena_bytes - off) : 0;
-        if (use_kv_stage && kv_in_uva && kv_mode == 2 && qsa_tail >= (10ULL << 20)) {
+        if (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && qsa_tail >= (10ULL << 20)) {
             int cap_g = (qsa_tail >= (38ULL << 20)) ? 16384 : ((qsa_tail >= (20ULL << 20)) ? 8192 : 4096);
             kv_stage_max_groups = cap_g;
             kv_stage_max_qt = std::min(32, cap_g / 512);

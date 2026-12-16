@@ -450,7 +450,29 @@ __device__ __forceinline__ void rope_cos_sin_64(int pos, int pair, float& cs, fl
 
 // ============================================================================
 // 9. QSA QKV Norm + Partial RoPE + KV Store + Group-4 Indexer Compress
-//    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32)
+#ifndef ZAKO_E2M1_KV_HELPERS
+#define ZAKO_E2M1_KV_HELPERS
+__device__ __forceinline__ uint8_t f32_to_e2m1(float x) {
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float ax = fabsf(x);
+    uint8_t mag = (ax < 0.25f) ? 0u :
+                  (ax < 0.75f) ? 1u :
+                  (ax < 1.25f) ? 2u :
+                  (ax < 1.75f) ? 3u :
+                  (ax < 2.50f) ? 4u :
+                  (ax < 3.50f) ? 5u :
+                  (ax < 5.00f) ? 6u : 7u;
+    return sign | mag;
+}
+__device__ __forceinline__ float e2m1_to_f32(uint8_t n) {
+    static constexpr float kLut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kLut[n & 0xFu];
+}
+#endif
+//    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32), 3=FP4 E2M1 (block-32)
 // ============================================================================
 __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const __nv_bfloat16* __restrict__ q_raw,     // [B, 8192]
@@ -561,13 +583,23 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(k_dst)[base_k * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
-        } else {
+        } else if (kv_mode == 2) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
             int q = (amax > 0.0f) ? max(-7, min(7, __float2int_rn(x * (7.0f / amax)))) : 0;
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
+                reinterpret_cast<uint8_t*>(k_dst)[base_k * 128 + (d >> 1)] = packed;
+            }
+            if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
+        } else {
+            float amax = warp_reduce_max(fabsf(x));
+            float sc = amax * (1.0f / 6.0f);
+            int q = (amax > 0.0f) ? (int)f32_to_e2m1(x * (6.0f / amax)) : 0;
+            int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
+            if ((d & 1) == 0) {
+                uint8_t packed = (uint8_t)(q & 0xF) | (uint8_t)((q_hi & 0xF) << 4);
                 reinterpret_cast<uint8_t*>(k_dst)[base_k * 128 + (d >> 1)] = packed;
             }
             if ((d & 31) == 0) ks_dst[base_k * 8 + (d >> 5)] = __float2half(sc);
@@ -586,13 +618,23 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(v_dst)[base_v * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) vs_dst[base_v * 8 + (d >> 5)] = __float2half(sc);
-        } else {
+        } else if (kv_mode == 2) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
             int q = (amax > 0.0f) ? max(-7, min(7, __float2int_rn(x * (7.0f / amax)))) : 0;
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
+                reinterpret_cast<uint8_t*>(v_dst)[base_v * 128 + (d >> 1)] = packed;
+            }
+            if ((d & 31) == 0) vs_dst[base_v * 8 + (d >> 5)] = __float2half(sc);
+        } else {
+            float amax = warp_reduce_max(fabsf(x));
+            float sc = amax * (1.0f / 6.0f);
+            int q = (amax > 0.0f) ? (int)f32_to_e2m1(x * (6.0f / amax)) : 0;
+            int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
+            if ((d & 1) == 0) {
+                uint8_t packed = (uint8_t)(q & 0xF) | (uint8_t)((q_hi & 0xF) << 4);
                 reinterpret_cast<uint8_t*>(v_dst)[base_v * 128 + (d >> 1)] = packed;
             }
             if ((d & 31) == 0) vs_dst[base_v * 8 + (d >> 5)] = __float2half(sc);
@@ -884,10 +926,17 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                 for (int j = 0; j < 4; ++j) {
                     uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
                     uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
-                    kf[2*j+0] = (float)((int)(kb & 0xF) - 8) * ksc;
-                    kf[2*j+1] = (float)((int)(kb >> 4)  - 8) * ksc;
-                    vf[2*j+0] = (float)((int)(vb & 0xF) - 8) * vsc;
-                    vf[2*j+1] = (float)((int)(vb >> 4)  - 8) * vsc;
+                    if constexpr (KV_MODE == 3) {
+                        kf[2*j+0] = e2m1_to_f32(kb & 0xFu) * ksc;
+                        kf[2*j+1] = e2m1_to_f32(kb >> 4)   * ksc;
+                        vf[2*j+0] = e2m1_to_f32(vb & 0xFu) * vsc;
+                        vf[2*j+1] = e2m1_to_f32(vb >> 4)   * vsc;
+                    } else {
+                        kf[2*j+0] = (float)((int)(kb & 0xF) - 8) * ksc;
+                        kf[2*j+1] = (float)((int)(kb >> 4)  - 8) * ksc;
+                        vf[2*j+0] = (float)((int)(vb & 0xF) - 8) * vsc;
+                        vf[2*j+1] = (float)((int)(vb >> 4)  - 8) * vsc;
+                    }
                 }
             }
             reinterpret_cast<float4*>(sK[wid] + lane * 8)[0] = make_float4(kf[0], kf[1], kf[2], kf[3]);
@@ -1002,10 +1051,15 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage1_iq(
             float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
             uint8_t kb = reinterpret_cast<const uint8_t*>(K_cache)[kv_base * 128 + (d >> 1)];
             uint8_t vb = reinterpret_cast<const uint8_t*>(V_cache)[kv_base * 128 + (d >> 1)];
-            int kq = ((d & 1) ? (kb >> 4) : (kb & 0xF)) - 8;
-            int vq = ((d & 1) ? (vb >> 4) : (vb & 0xF)) - 8;
-            kv = (float)kq * ksc;
-            vv = (float)vq * vsc;
+            if constexpr (KV_MODE == 3) {
+                kv = e2m1_to_f32((d & 1) ? (kb >> 4) : (kb & 0xFu)) * ksc;
+                vv = e2m1_to_f32((d & 1) ? (vb >> 4) : (vb & 0xFu)) * vsc;
+            } else {
+                int kq = ((d & 1) ? (kb >> 4) : (kb & 0xF)) - 8;
+                int vq = ((d & 1) ? (vb >> 4) : (vb & 0xF)) - 8;
+                kv = (float)kq * ksc;
+                vv = (float)vq * vsc;
+            }
         }
 
         float dp = warp_reduce_sum(qv * kv);

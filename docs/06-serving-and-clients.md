@@ -55,7 +55,7 @@ For remote access, put the existing API and chat behind your authenticated rever
 
 ## Endpoints
 
-The engine and context-inspection control routes are standalone/local interfaces. Cluster workers expose only their explicit worker allowlist, and the gateway does not proxy these lifecycle actions. Use the administrator handbook's held-node procedure for maintenance.
+The engine and context-inspection control routes are standalone/local interfaces. Cluster workers expose only their explicit worker allowlist; on the cluster gateway, admins can trigger per-worker model warm/unload via `/admin` -> **Workers** (`POST /admin/api/cluster/nodes/<name>/models/<model>/warm` and `/unload`), authenticated to workers with `X-Zako-Worker-Secret`. Use the administrator handbook's held-node procedure for maintenance.
 
 | Method & Path | Behavior |
 | :--- | :--- |
@@ -175,7 +175,7 @@ uv run python engines/zako/tools/serve_zako.py \
 
 ## Client Setup: `pi` (`~/.pi/agent/models.json`)
 
-By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. Use `contextWindow: 131072` / `maxTokens: 32768` for Qwen 4 (`32768` ctx on 16 GB `lamq14`, `65536` ctx / `8192` maxTokens for Gemma 4) and `thinkingLevelMap` to unlock `low`/`high`/`xhigh` (alongside built-in `off`) per request on both `sm_120a` (`lamq14`) and GB10 (`Swift-Qwen4-35B-A3B`):
+By default, `pi` hides `xhigh` and clamps it down to `high` unless `thinkingLevelMap.xhigh` is explicitly configured on the model entry. On a cluster gateway, `/account` displays an **Available models** table with one-click copyable model IDs and auto-fills the **Pi setup** quickstart JSON under **API keys** directly from your allowed models (no manual `REPLACE_WITH_MODEL_ID` placeholder needed). Use `contextWindow: 131072` / `maxTokens: 32768` for Qwen 4 (`32768` ctx on 16 GB `lamq14`, `65536` ctx / `8192` maxTokens for Gemma 4) and `thinkingLevelMap` to unlock `low`/`high`/`xhigh` (alongside built-in `off`) per request on both `sm_120a` (`lamq14`) and GB10 (`Swift-Qwen4-35B-A3B`):
 
 ```json
 {
@@ -333,7 +333,7 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
 
 - **Stateless inference:** Neither the gateway nor workers persist chat transcripts. Always send the complete `messages[]` history and preserve `tool_call_id` plus `tool` role outputs across turns. After a worker restart or pre-stream failover, the surviving worker reconstructs KV state from `messages[]` transparently. Never blindly retry a partially delivered SSE stream.
 - **Effective quotas via `/v1/models`:** Inspect `GET /v1/models` with your bearer key to see exact served model IDs, `context_window`, `max_output_tokens`, `max_concurrent`, `available_slots`, and your account's effective `limits` object. Do not rely on static catalog estimates.
-- **Context-aware routing:** The gateway routes requests whose estimated `required_ctx` (prompt tokens + `max_tokens`) fits within `--fast-ctx-threshold` (default `32768`) to `fast`-tier workers (e.g. FTC RTX 5070 Ti, `1` slot default), spilling automatically to `capacity`/`auto`-tier workers (e.g. DGX GB10 `128K` Qwen 4 / `64K` Gemma 4 default, `max_memory_gib`-scaled concurrency) on context overflow or fast-tier saturation. If a request fails with `503` even though workers are healthy, lower `max_tokens` so `prompt_tokens + max_tokens` fits within the model's `context_window`.
+- **Context-aware routing:** The gateway routes requests whose estimated `required_ctx` (prompt tokens + `max_tokens`) fits within `--fast-ctx-threshold` (`ZAKO_FAST_CTX_THRESHOLD`, default `32768`; set `ZAKO_FAST_CTX_THRESHOLD=131072` in `gateway.env` when routing up to 128K on fast-tier hosts) to `fast`-tier workers (e.g. FTC RTX 5070 Ti, `1` slot default), spilling automatically to `capacity`/`auto`-tier workers (e.g. DGX GB10 `128K` Qwen 4 / `64K` Gemma 4 default, `max_memory_gib`-scaled concurrency) on context overflow or fast-tier saturation. If a request fails with `503` even though workers are healthy, lower `max_tokens` so `prompt_tokens + max_tokens` fits within the model's `context_window`.
 - **Common client errors:** `401` means missing/invalid API key; `403` means account disabled, `password_change_required`, or model excluded from `allowed_models`; `429` means RPM, account concurrency, or worker queue saturation (honor `Retry-After` and reduce parallel agent calls); `503` means no eligible un-held worker satisfies the model and context window.
 
 ## Cluster operations and storage
@@ -361,6 +361,7 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
   - On first login (`POST /auth/login` -> `HttpOnly; SameSite=Strict` HMAC-SHA256 signed session cookie), users with `must_change_password = 1` are blocked (`HTTP 403`, `code: "password_change_required"`) from creating API keys (`/api/me/keys`) and running inference (`/v1/*`) until they set a new password (`POST /auth/password`, min 6 chars, cannot reuse `zako666`).
 - **Self-Service User Portal (`/account`)**:
   - Users can sign in, change their password, create their own API keys (`POST /api/me/keys`, capped at `max_keys_per_user`, raw secret displayed once), revoke their own keys (`DELETE /api/me/keys/<id>`, ownership-enforced), and inspect their live + persisted usage (`GET /api/me`).
+  - `/account` includes an **Available models** table (showing `Model ID`, `Context`, `Max output`, and `Residency` with one-click copyable IDs) and an auto-filled **Pi setup** quickstart JSON under **API keys** populated from the user's allowed models (no manual `REPLACE_WITH_MODEL_ID` placeholder).
   - Users can never modify their own `role`, `enabled`, or quota limits (`max_ctx`, `max_tokens`, `max_rpm`, `max_concurrent`, `allowed_models`).
 
 ## 2. Usage Accounting & 10-Second Batched SQLite WAL Persistence
@@ -482,8 +483,17 @@ The write figures above are recorded workload observations, not a guarantee of p
 - **Bootstrap Admin (`super_admin`)**: On a fresh database, `zako-gateway` creates the default `admin` account with role `super_admin` and password `admin` (`ZAKO_ADMIN_PASSWORD` overrides). When using the default password without an explicit `ZAKO_ADMIN_PASSWORD` or `ZAKO_ADMIN_KEY`, `must_change_password=1` is enforced on first interactive login and **no** bootstrap API key is auto-minted.
 - **Role Hierarchy**: `super_admin` > `admin` > `user`. Only `super_admin` can create, promote, demote, or delete `admin`/`super_admin` accounts or link/promote an account via `POST /admin/api/super-admin/link`. Admins change their own password via `POST /admin/api/password` (or `/auth/password`).
 - **Password + TOTP 2FA Login (`/admin`, `/account`)**: Both web dashboards use the Living Notebook design system (left sidebar navigation, vertical reading order, System/Light/Dark 3-state theme preference) and authenticate strictly via username/email + password session cookies (`POST /auth/login`). When RFC 6238 TOTP 2FA is enabled (`POST /api/me/2fa/{setup,enable,disable}` with pure-stdlib QR SVG enrollment), the 6-digit TOTP input appears only after username/password verification succeeds (`401 totp_required`).
-- **Per-Model Configuration & Resource Calculator**: Configure per-model limits, `keep_hot` (default `false` / `on_demand`, `idle_timeout_sec=300`), and live VRAM/KV/DFlash/overhead/headroom estimates via `/admin/api/models*` and LiteLLM-compatible `/model/{info,new,update,delete}` endpoints.
+- **Per-Model Gateway Policy (`/admin` -> Models)**: Configure gateway-enforced model policy (`Model ID`, `Display name`, `Max Context`, `Max Output Tokens`, `RPM Limit`, `TPM Limit`, `Idle Timeout (s)`, `Keep hot`, and `Enabled`) via `/admin/api/models*` and LiteLLM-compatible `/model/{info,new,update,delete}` endpoints. Saving `keep_hot` or `idle_timeout_sec` syncs live to registered workers on save and on cluster probe. Per-worker quantization, KV cache mode, and slot counts are configured on each worker (`worker-pool.json` / `worker.env`).
+- **Per-Worker Model Controls (`/admin` -> Workers)**: Displays per-worker model status (`Loaded` / `Unloaded`) with one-click **Warm** and **Unload** controls (`POST /admin/api/cluster/nodes/<name>/models/<model>/warm` and `/unload`).
+- **Tailscale Funnel & Gateway Environment (`~/.config/zako/gateway.env`)**:
+  - Bind the gateway on port `8990` with `ZAKO_GATEWAY_HOST=0.0.0.0` (so Tailscale/LAN workers and local proxies can reach it) and set `ZAKO_FAST_CTX_THRESHOLD=131072` in `~/.config/zako/gateway.env`.
+  - Expose only the OpenAI-compatible `/v1` endpoint publicly via Tailscale Funnel while keeping `/admin` and `/account` restricted to your private tailnet:
+
+```bash
+tailscale funnel --bg --set-path=/v1 http://127.0.0.1:8990/v1
+```
+
 - **Network & Worker Hardening**:
-  - `serve_gateway.py` and `deploy/zako-gateway.service` bind to `127.0.0.1` by default (override `ZAKO_GATEWAY_HOST` explicitly to a private Tailscale/LAN interface in `~/.config/zako/gateway.env`).
+  - `serve_gateway.py` and `deploy/zako-gateway.service` bind to `127.0.0.1` by default (set `ZAKO_GATEWAY_HOST=0.0.0.0` or a specific Tailscale/LAN interface in `~/.config/zako/gateway.env` when serving cluster workers or Funnel).
   - `_require_worker_secret()` fails closed (`503 worker_secret_not_configured`) when `ZAKO_WORKER_SECRET` is unset.
   - All `deploy/zako-*.service` templates place `StartLimitIntervalSec` and `StartLimitBurst` under `[Unit]` and contain no hardcoded host IPs.

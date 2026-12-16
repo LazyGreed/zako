@@ -582,27 +582,117 @@
         node.model_slots && typeof node.model_slots === "object" && !Array.isArray(node.model_slots)
           ? node.model_slots
           : null;
-      const modelSlotEntries = modelSlotsMap ? Object.entries(modelSlotsMap) : [];
-      const formattedModels =
-        rawModels.length > 0
-          ? rawModels.map((mid) => {
-              if (modelSlotsMap && Object.prototype.hasOwnProperty.call(modelSlotsMap, mid)) {
-                const s = modelSlotsMap[mid];
-                const slotVal = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
-                if (slotVal !== undefined && slotVal !== null) return `${mid} (${fmtInt(slotVal)}s)`;
-              }
-              return mid;
-            })
-          : modelSlotEntries.map(([mid, s]) => {
-              const slotVal = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
-              return slotVal !== undefined && slotVal !== null ? `${mid} (${fmtInt(slotVal)}s)` : mid;
-            });
-      const modelsText = formattedModels.length > 0 ? formattedModels.join(", ") : "—";
-      const modelsCell = el("td", {
-        className: "models-cell num",
-        title: modelsText,
-        textContent: modelsText,
-      });
+      const modelDetails =
+        Array.isArray(node.model_details) && node.model_details.length > 0
+          ? node.model_details
+          : rawModels
+              .filter((mid) => typeof mid === "string" && mid.trim())
+              .map((mid) => {
+                const s =
+                  modelSlotsMap && Object.prototype.hasOwnProperty.call(modelSlotsMap, mid)
+                    ? modelSlotsMap[mid]
+                    : null;
+                const slotVal =
+                  typeof s === "object" && s !== null
+                    ? (s.execution_slots ?? s.slots ?? s.total_slots)
+                    : s;
+                return {
+                  id: mid,
+                  engine_state: null,
+                  engine_loaded: null,
+                  kv_mode: null,
+                  execution_slots:
+                    slotVal !== undefined && slotVal !== null && Number.isFinite(Number(slotVal))
+                      ? Number(slotVal)
+                      : null,
+                  available_slots: null,
+                  pin: null,
+                };
+              });
+
+      const modelPills = modelDetails.map((md) => {
+        const mid = String((md && md.id) || "").trim();
+        if (!mid) return null;
+        if (mid === "*") {
+          return el("div", { className: "worker-model-pill worker-model-wildcard" }, [
+            el("span", { className: "worker-model-id", textContent: "*" }),
+          ]);
+        }
+        const engState = md.engine_state ? String(md.engine_state).toLowerCase() : "";
+        const isLoading = engState === "loading";
+        const isLoaded = !isLoading && (md.engine_loaded === true || engState === "loaded");
+        const isUnloaded = !isLoading && (md.engine_loaded === false || engState === "unloaded");
+        const stateLabel = isLoading
+          ? "Loading"
+          : isLoaded
+            ? "Loaded"
+            : isUnloaded
+              ? "Unloaded"
+              : "Unknown";
+        const stateClass = isLoading
+          ? "badge badge-warn worker-model-state"
+          : isLoaded
+            ? "badge badge-ok worker-model-state"
+            : "badge badge-muted worker-model-state";
+
+        const metaParts = [];
+        if (md.kv_mode) metaParts.push("kv " + String(md.kv_mode));
+        if (
+          md.execution_slots !== undefined &&
+          md.execution_slots !== null &&
+          Number.isFinite(Number(md.execution_slots))
+        ) {
+          const totalS = fmtInt(md.execution_slots);
+          if (
+            md.available_slots !== undefined &&
+            md.available_slots !== null &&
+            Number.isFinite(Number(md.available_slots))
+          ) {
+            metaParts.push(fmtInt(md.available_slots) + "/" + totalS + " slots");
+          } else {
+            metaParts.push(totalS + " slots");
+          }
+        }
+        if (md.pin === true) metaParts.push("pinned");
+
+        const warmBtn = el("button", {
+          type: "button",
+          className: "btn-outline btn-xs worker-model-btn",
+          textContent: "Warm",
+          title: "Warm / load " + mid + " on " + name,
+          disabled: isLoading || isLoaded,
+          dataset: { workerModelAction: "warm", nodeName: name, modelId: mid },
+          onClick: (e) => handleWorkerModelLifecycle(node, mid, "warm", e.currentTarget),
+        });
+        const unloadBtn = el("button", {
+          type: "button",
+          className: "btn-outline btn-xs worker-model-btn",
+          textContent: "Unload",
+          title: "Unload " + mid + " on " + name,
+          disabled: isLoading || isUnloaded,
+          dataset: { workerModelAction: "unload", nodeName: name, modelId: mid },
+          onClick: (e) => handleWorkerModelLifecycle(node, mid, "unload", e.currentTarget),
+        });
+
+        return el("div", { className: "worker-model-pill" }, [
+          el("div", { className: "worker-model-main" }, [
+            el("span", { className: "worker-model-id", textContent: mid, title: mid }),
+            el("span", { className: stateClass, textContent: stateLabel }),
+            metaParts.length > 0
+              ? el("span", { className: "worker-model-meta", textContent: metaParts.join(" · ") })
+              : null,
+          ]),
+          el("div", { className: "worker-model-actions" }, [warmBtn, unloadBtn]),
+        ]);
+      }).filter(Boolean);
+
+      const modelsCell = el(
+        "td",
+        { className: "models-cell" },
+        modelPills.length > 0
+          ? el("div", { className: "worker-models-list" }, modelPills)
+          : el("span", { className: "muted", textContent: "—" })
+      );
 
       const editBtn = el("button", {
         type: "button",
@@ -661,6 +751,49 @@
       tbody.appendChild(tr);
     }
     Z.renderKeyPolicyModelsPicker();
+  }
+
+  async function handleWorkerModelLifecycle(node, modelId, action, button) {
+    if (!node || !node.name || !modelId) return;
+    const isWarm = action === "warm";
+    const origText = button ? button.textContent : isWarm ? "Warm" : "Unload";
+    if (button) {
+      button.disabled = true;
+      button.textContent = isWarm ? "Warming…" : "Unloading…";
+    }
+    try {
+      const url =
+        "/admin/api/cluster/nodes/" +
+        encodeURIComponent(node.name) +
+        "/models/" +
+        encodeURIComponent(modelId) +
+        "/" +
+        action;
+      await apiRequest("POST", url, {});
+      showToast(
+        (isWarm ? "Warmed " : "Unloaded ") + modelId + " on " + node.name + ".",
+        "ok"
+      );
+      await fetchCluster(undefined, true);
+      renderClusterPanel();
+      if (state.activeView === "operations" && typeof Z.refreshOperations === "function") {
+        await Z.refreshOperations();
+      }
+    } catch (err) {
+      showToast(
+        "Failed to " + action + " " + modelId + " on " + node.name + ": " + err.message,
+        "error"
+      );
+      try {
+        await fetchCluster(undefined, true);
+        renderClusterPanel();
+      } catch (_ignored) {}
+    } finally {
+      if (button && document.contains(button)) {
+        button.disabled = false;
+        button.textContent = origText;
+      }
+    }
   }
 
   async function handleClearNodeCooldown(name, button) {

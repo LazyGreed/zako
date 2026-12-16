@@ -272,7 +272,7 @@ inline void Qwen4IQEngine::reset_slot(int slot) {
 }
 
 // Prefill a prompt into a specific slot (0..max_slots-1) and return its first generated token!
-inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec) {
+inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash) {
     reset_slot(slot);
     auto t0 = std::chrono::high_resolution_clock::now();
     int n = (int)prompt_ids.size();
@@ -285,6 +285,7 @@ inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>&
         cur_paged_slot = slot;
     }
     int pos = 0;
+    int df_win_start = std::max(0, n - DF_SLIDING_WIN);
     bool do_pf_pipe = (use_prefill_ple_pipe && (embed_on_demand || ple_on_demand) && pf_chunk <= 2048 && n > 0);
     __nv_bfloat16* emb_bufs[2] = {h_embed_hyper_tmp, h_embed_hyper_pf_alt};
     __nv_bfloat16* ple_bufs[2] = {h_ple_emb_tmp, h_ple_emb_pf_alt};
@@ -330,8 +331,17 @@ inline int64_t Qwen4IQEngine::prefill_slot(int slot, const std::vector<int64_t>&
             do_pf_pipe ? ev_pf_h2d_done[cur_slot] : nullptr
         );
         if (do_pf_pipe) ev_recorded[cur_slot] = true;
+        if (populate_dflash && has_dflash && off + B > df_win_start) {
+            int skip = std::max(0, df_win_start - off);
+            if (skip == 0) {
+                dflash2_commit_ctx(B, nullptr, off);
+            } else {
+                dflash2_commit_ctx(B - skip, nullptr, off + skip, skip);
+            }
+        }
         pos += B;
     }
+    if (populate_dflash && has_dflash) df_ctx_len = pos;
     int64_t first_tok = 0;
     CUDA_CHECK(cudaMemcpyAsync(&first_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -384,6 +394,50 @@ inline void Qwen4IQEngine::forward_batch_decode(int B, const int* h_slots, const
     forward_target_body(B, false, false, nullptr, 0, true, true);
     CUDA_CHECK(cudaMemcpyAsync(h_out_toks, d_out_ids, (size_t)B * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+// Single-active-slot DFlash2 speculative decode step inside --serve-batch (paged-KV safe!)
+inline int Qwen4IQEngine::forward_slot_dflash_step(
+    int slot, int pos, int64_t anchor, int max_acc,
+    const std::vector<int64_t>& stops, int64_t* h_out_toks
+) {
+    if (!has_dflash || max_acc <= 0) return 0;
+    int vt = df_verify_T;
+    if (d_kv_page_table != nullptr) {
+        if (!ensure_slot_kv_pages(slot, pos + vt)) return 0;
+        int pg0 = pos / KV_PAGE_TOKENS;
+        int pg1 = (pos + vt - 1) / KV_PAGE_TOKENS;
+        for (int pg = pg0; pg <= pg1; ++pg) {
+            if (!prepare_slot_kv_write_page(slot, pg)) return 0;
+        }
+        cur_paged_slot = slot;
+    }
+    bind_slot(slot);
+    h_io->in.pos = pos;
+    h_io->in.df_ctx_len = df_ctx_len;
+    h_io->in.anchor = anchor;
+    CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->in, sizeof(StepIn), cudaMemcpyHostToDevice, stream));
+    if (embed_on_demand) cpu_df_embed_anchor_to_device(anchor);
+    CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, (size_t)vt * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+    forward_target_body(vt, true, false, d_pos, 0, true, false);
+    k_df_pack_step_res<<<1, 32, 0, stream>>>(d_out_ids, d_df_block, d_step_out, vt);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    int n_acc = std::min(h_io->out.n_acc, max_acc);
+    if (n_acc < 1) n_acc = 1;
+    for (int k = 0; k < n_acc; ++k) {
+        h_out_toks[k] = h_io->out.verify_ids[k];
+        for (auto st : stops) {
+            if (h_out_toks[k] == st) { n_acc = k + 1; goto stop_clamp; }
+        }
+    }
+stop_clamp:
+    commit_verify_state_body(n_acc, d_pos, 0);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    df_ctx_len = pos + n_acc;
+    cur_kv_base = 0;
+    cur_paged_slot = -1;
+    return n_acc;
 }
 
 inline size_t Qwen4IQEngine::kv_token_bytes_per_layer() const {

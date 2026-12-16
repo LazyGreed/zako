@@ -194,6 +194,7 @@ int main(int argc, char** argv) {
             if      (km == "bf16") kv_mode = 0;
             else if (km == "int8") kv_mode = 1;
             else if (km == "int4") kv_mode = 2;
+            else if (km == "fp4" || km == "nvfp4" || km == "e2m1") kv_mode = 3;
             else                   kv_mode = -1;
         }
     }
@@ -361,6 +362,8 @@ int main(int argc, char** argv) {
             int max_new = 512;
             int gen_cnt = 0;
             int pos = 0;
+            int df_steps = 0;
+            int df_acc_sum = 0;
             int64_t cur_tok = 0;
             double pf_s = 0.0;
             std::chrono::high_resolution_clock::time_point t_dec0;
@@ -421,6 +424,8 @@ int main(int argc, char** argv) {
         printf("READY %d %d\n", eng.max_slots, max_ctx_limit);
         fflush(stdout);
 
+        const bool allow_batch_dflash = eng.has_dflash && (mode != "nospec" && mode != "lookup");
+        int df_owner_slot = -1;
         std::vector<Req> active;
         while (true) {
             // 1. Admit pending requests into free slots (KV-page-aware dynamic admission with host overflow & MemAvailable backpressure!)
@@ -459,7 +464,9 @@ int main(int argc, char** argv) {
                 int free_sl = eng.slot_scheduler.acquire_active();
                 if (free_sl < 0) break;
                 next_r.slot = free_sl;
-                next_r.cur_tok = eng.prefill_slot(free_sl, next_r.prompt, next_r.pos, next_r.pf_s);
+                bool pop_df = allow_batch_dflash && active.empty();
+                next_r.cur_tok = eng.prefill_slot(free_sl, next_r.prompt, next_r.pos, next_r.pf_s, pop_df);
+                df_owner_slot = pop_df ? free_sl : -1;
                 if (eng.d_kv_page_table != nullptr) {
                     int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + next_r.max_new + 1);
                     if (free_sl < (int)eng.slot_kv_reserved_pages.size()) {
@@ -513,7 +520,50 @@ int main(int argc, char** argv) {
                 if (active.empty()) continue;
             }
 
-            // 2. Step all active concurrent users in ONE batched forward pass!
+            // 2a. Single-active-user DFlash2 fast path (2x+ decode speedup when solo; yields immediately on new arrival!)
+            bool pending_empty = true;
+            if (active.size() == 1 && allow_batch_dflash && df_owner_slot == active[0].slot) {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                pending_empty = pending.empty();
+            }
+            if (active.size() == 1 && allow_batch_dflash && df_owner_slot == active[0].slot && pending_empty &&
+                active[0].pos + eng.df_verify_T < max_ctx_limit - 2 && active[0].gen_cnt < active[0].max_new) {
+                auto& r = active[0];
+                int64_t df_toks[16];
+                int max_acc = std::min(r.max_new - r.gen_cnt, max_ctx_limit - 2 - r.pos);
+                int n_acc = eng.forward_slot_dflash_step(r.slot, r.pos, r.cur_tok, max_acc, r.stops, df_toks);
+                if (n_acc > 0) {
+                    auto t_now = std::chrono::high_resolution_clock::now();
+                    bool hit_stop = false;
+                    for (int k = 0; k < n_acc; ++k) {
+                        r.pos++;
+                        r.cur_tok = df_toks[k];
+                        r.gen_cnt++;
+                        printf("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
+                        for (auto st : r.stops) if (r.cur_tok == st) hit_stop = true;
+                    }
+                    r.df_steps++;
+                    r.df_acc_sum += n_acc;
+                    if (hit_stop || r.gen_cnt >= r.max_new || r.pos >= max_ctx_limit - 2) {
+                        double dec_s = std::chrono::duration<double>(t_now - r.t_dec0).count();
+                        double pf_tps = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
+                        double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
+                        double avg_acc = (r.df_steps > 0) ? ((double)r.df_acc_sum / (double)r.df_steps) : 1.0;
+                        printf("DONE %s %d %.1f %.1f %.3f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, avg_acc);
+                        eng.release_slot_kv_pages(r.slot);
+                        eng.slot_scheduler.release_slot(r.slot);
+                        df_owner_slot = -1;
+                        active.clear();
+                        eng.rebalance_experts(6);
+                    }
+                    fflush(stdout);
+                    continue;
+                }
+                df_owner_slot = -1;
+            }
+            df_owner_slot = -1;
+
+            // 2b. Step all active concurrent users in ONE batched forward pass!
             int B = (int)active.size();
             int slots[16], pos[16];
             int64_t toks[16], out_toks[16];
@@ -539,7 +589,8 @@ int main(int argc, char** argv) {
                     double dec_s = std::chrono::duration<double>(t_now - r.t_dec0).count();
                     double pf_tps = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
                     double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
-                    printf("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
+                    double avg_acc = (r.df_steps > 0) ? ((double)r.df_acc_sum / (double)r.df_steps) : 1.0;
+                    printf("DONE %s %d %.1f %.1f %.3f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, avg_acc);
                     eng.release_slot_kv_pages(r.slot);
                     eng.slot_scheduler.release_slot(r.slot);
                 } else {

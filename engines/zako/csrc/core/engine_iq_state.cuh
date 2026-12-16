@@ -8,7 +8,7 @@ struct Qwen4IQEngine {
     int max_seq = 262144;
     int max_groups = 65536;
     bool kv_in_uva = false;
-    int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
+    int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4, 3=FP4(E2M1)
     int pf_chunk = 256;
     int max_verify_T = 8;
     int df_verify_T = 4;
@@ -546,7 +546,7 @@ struct Qwen4IQEngine {
         const std::string& cvec_path,
         const std::string& exp_prof_path,
         int req_max_seq,
-        int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4
+        int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4, 3=fp4
         int vram_reserve_mb,
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
         float cvec_scale
@@ -573,8 +573,9 @@ struct Qwen4IQEngine {
     bool ensure_slot_kv_pages(int slot, int needed_tokens);
     void release_slot_kv_pages(int slot);
     void reset_slot(int slot);
-    int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec);
+    int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     void forward_batch_decode(int B, const int* h_slots, const int64_t* h_toks, const int* h_pos, int64_t* h_out_toks);
+    int forward_slot_dflash_step(int slot, int pos, int64_t anchor, int max_acc, const std::vector<int64_t>& stops, int64_t* h_out_toks);
     size_t kv_token_bytes_per_layer() const;
     size_t prefix_snapshot_bytes(int pos, int df_len) const;
     void save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok);
