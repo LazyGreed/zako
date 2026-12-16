@@ -124,22 +124,22 @@ inline void Qwen4IQEngine::init(
     if (gpu_cold_pct < 0) gpu_cold_pct = 0;
     pinned_alloc(&h_cold_topk_ids, LAMQ_CHUNK_B * 8 * sizeof(int), cudaHostAllocMapped, "h_cold_topk_ids");
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_ids, h_cold_topk_ids, 0));
-    pinned_alloc(&h_cold_topk_w, 16 * 8 * sizeof(float), cudaHostAllocMapped, "h_cold_topk_w");
+    pinned_alloc(&h_cold_topk_w, MAX_BATCH_SLOTS * 8 * sizeof(float), cudaHostAllocMapped, "h_cold_topk_w");
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_topk_w, h_cold_topk_w, 0));
-    pinned_alloc(&h_cold_x_q8, 16 * 64 * sizeof(block_q8_1), cudaHostAllocMapped, "h_cold_x_q8");
+    pinned_alloc(&h_cold_x_q8, MAX_BATCH_SLOTS * 64 * sizeof(block_q8_1), cudaHostAllocMapped, "h_cold_x_q8");
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_x_q8, h_cold_x_q8, 0));
-    pinned_alloc(&h_cold_x_f32, 16 * HIDDEN_SIZE * sizeof(float), cudaHostAllocMapped, "h_cold_x_f32");
+    pinned_alloc(&h_cold_x_f32, MAX_BATCH_SLOTS * HIDDEN_SIZE * sizeof(float), cudaHostAllocMapped, "h_cold_x_f32");
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_x_f32, h_cold_x_f32, 0));
-    pinned_alloc(&h_cold_part8, 16 * 8 * 2048 * sizeof(float), cudaHostAllocDefault, "h_cold_part8");
-    pinned_alloc(&h_cold_packed, 16 * 2048 * sizeof(float), cudaHostAllocMapped, "h_cold_packed");
+    pinned_alloc(&h_cold_part8, MAX_BATCH_SLOTS * 8 * 2048 * sizeof(float), cudaHostAllocDefault, "h_cold_part8");
+    pinned_alloc(&h_cold_packed, MAX_BATCH_SLOTS * 2048 * sizeof(float), cudaHostAllocMapped, "h_cold_packed");
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_packed, h_cold_packed, 0));
-    pinned_alloc(&h_cold_dst_idx, NUM_LAYERS * 16 * 8 * sizeof(int), cudaHostAllocMapped, "h_cold_dst_idx");
+    pinned_alloc(&h_cold_dst_idx, NUM_LAYERS * MAX_BATCH_SLOTS * 8 * sizeof(int), cudaHostAllocMapped, "h_cold_dst_idx");
     CUDA_CHECK(cudaHostGetDevicePointer(&d_cold_dst_idx, h_cold_dst_idx, 0));
     vram_alloc(&d_batch_slots, 256 * sizeof(int), "d_batch_slots");
     vram_alloc(&d_batch_pos, 256 * sizeof(int), "d_batch_pos");
     vram_alloc(&d_batch_kv_base, 256 * sizeof(int), "d_batch_kv_base");
-    vram_alloc(&d_batch_slot_ids, 16 * sizeof(int), "d_batch_slot_ids");
-    vram_alloc(&d_batch_n_acc, 16 * sizeof(int), "d_batch_n_acc");
+    vram_alloc(&d_batch_slot_ids, MAX_BATCH_SLOTS * sizeof(int), "d_batch_slot_ids");
+    vram_alloc(&d_batch_n_acc, MAX_BATCH_SLOTS * sizeof(int), "d_batch_n_acc");
     CUBLAS_CHECK(cublasCreate(&cublas_h));
     CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
     vram_alloc(&d_cublas_ws, 4ULL << 20, "d_cublas_ws");
@@ -207,6 +207,7 @@ inline void Qwen4IQEngine::init(
     }
     if (const char* e = std::getenv("QWEN4_MAX_VERIFY_T")) { int v = atoi(e); if (v >= 8 && v <= 256) max_verify_T = v; }
     if (max_slots > max_verify_T) max_verify_T = max_slots;
+    if (max_slots > 16 && eff_total_b >= (20ULL << 30) && max_verify_T < 256) max_verify_T = 256;
     bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (18ULL << 30));
 
     // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
@@ -1226,7 +1227,7 @@ inline void Qwen4IQEngine::init(
 }
 
 inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
-    max_slots = std::max(1, std::min(16, max_slots));
+    max_slots = std::max(1, std::min(MAX_BATCH_SLOTS, max_slots));
     max_parked_slots = std::max(0, std::min(48, max_parked_slots));
     total_slots = std::min(64, max_slots + max_parked_slots);
     slot_scheduler.init(max_slots, max_parked_slots);
@@ -1341,12 +1342,12 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             d_df_k_cache[l] = d_df_k_cache_all[l];
             d_df_v_cache[l] = d_df_v_cache_all[l];
         }
-        for (int s = 0; s < 16; ++s) { slot_df_ctx_len[s] = 0; slot_df_valid[s] = false; }
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) { slot_df_ctx_len[s] = 0; slot_df_valid[s] = false; }
     }
 
     int C = pf_chunk;
     vram_alloc(&d_tok_ids, C * sizeof(int64_t), "d_tok_ids");
-    vram_alloc(&d_out_ids, (size_t)max_verify_T * sizeof(int64_t), "d_out_ids");
+    vram_alloc(&d_out_ids, (size_t)std::max(max_verify_T, 256) * sizeof(int64_t), "d_out_ids");
     vram_alloc(&d_step_in, sizeof(StepIn), "d_step_in");
     CUDA_CHECK(cudaMemset(d_step_in, 0, sizeof(StepIn)));
     d_pos        = &d_step_in->pos;
@@ -1510,8 +1511,8 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
     vram_alloc(&d_sh_out, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16), "d_sh_out");
     vram_alloc(&d_sh_gate_f32, (size_t)C * sizeof(float), "d_sh_gate_f32");
 
-    vram_alloc(&d_lm_part_v, (size_t)max_verify_T * 512 * sizeof(float), "d_lm_part_v");
-    vram_alloc(&d_lm_part_i, (size_t)max_verify_T * 512 * sizeof(int), "d_lm_part_i");
+    vram_alloc(&d_lm_part_v, (size_t)std::max(max_verify_T, 256) * 512 * sizeof(float), "d_lm_part_v");
+    vram_alloc(&d_lm_part_i, (size_t)std::max(max_verify_T, 256) * 512 * sizeof(int), "d_lm_part_i");
 
     // Wave 11: Alias d_pf_W_bf16 (48 MiB) into tail of d_phase_arena when Phase 1/2a/2b all leave >=48 MiB tail!
     // Phase 3a (Shared Expert) uses d_pf_W_bf16 before Phase 3b (Routed LAMQ) writes d_lamq_xr_gu/dn (last 48 MiB).

@@ -6,11 +6,17 @@
 // for pure autoregressive bypass). Target distribution is never altered.
 //
 // Core model:
-//   - Batch-size-aware verify length ladder:
-//       B == 1       -> k in {0, 2, 4, 6, 7} (init k = 6)
-//       B in [2, 4]  -> k in {0, 2, 4}       (init k = 4)
-//       B in [5, 10] -> k in {0, 2, 3}       (init k = 2)
-//       B > 10       -> k = 0 (compute-bound bypass)
+//   - Batch-size-aware verify length ladder (with isolated per-bucket state):
+//       Bucket 0: B == 1       -> k in {0, 2, 4, 6, 7} (init k = 6)
+//       Bucket 1: B in [2, 4]  -> k in {0, 2, 4}       (init k = 4)
+//       Bucket 2: B in [5, 10] -> k in {0, 2, 3}       (init k = 2)
+//       Bucket 3: B > 10       -> k = 0 (compute-bound bypass)
+//   - Instant upshift on batch drop:
+//       * Dropping from B > 1 to B == 1 ALWAYS immediately restores full
+//         single-slot T_max (k = max_k_for_batch(1)) and clears bypass state,
+//         so stale B>=8 EMA/bypass never throttles single-slot decode.
+//       * Dropping from a larger batch bucket to a smaller multi-slot bucket
+//         immediately upshifts to at least initial_k_for_batch(B).
 //   - Expected accepted tokens (geometric acceptance with EMA p):
 //       G(M) = (1 - p^M) / (1 - p)   for M = k + 1 (G(1) = 1.0)
 //   - Latency model L(B, k):
@@ -58,33 +64,52 @@ struct AdaptiveSpecStats {
 
 class AdaptiveSpecController {
 public:
+    static constexpr int kNumBuckets = 4;
+
     explicit AdaptiveSpecController(const AdaptiveSpecConfig& cfg = AdaptiveSpecConfig{})
         : cfg_(cfg) {
         reset();
     }
 
+    static int bucket_for_batch(int batch_size) {
+        if (batch_size <= 1)  return 0;
+        if (batch_size <= 4)  return 1;
+        if (batch_size <= 10) return 2;
+        return 3;
+    }
+
     void reset() {
         cfg_.max_verify_T = std::clamp(cfg_.max_verify_T, 2, 8);
-        p_ema_            = std::clamp(cfg_.init_p_ema, 0.05f, 0.99f);
         ar_base_ms_       = std::max(1.0f, cfg_.ar_base_ms);
+        ar_base_observed_ = false;
         verify_slope_b1_  = std::max(0.1f, cfg_.verify_slope_b1_ms);
         last_batch_size_  = 1;
-        cur_k_            = initial_k_for_batch(1);
-        pending_k_        = -1;
-        pending_streak_   = 0;
         total_steps_      = 0;
         spec_steps_       = 0;
         bypass_steps_     = 0;
         probe_steps_      = 0;
         switches_         = 0;
-        bypass_ar_streak_ = 0;
-        rho_              = expected_gain(cur_k_ + 1, p_ema_) /
-                            std::max(1.0f, estimate_latency_ms(1, cur_k_));
+
+        static constexpr int kRepBatch[kNumBuckets] = {1, 2, 8, 12};
+        for (int i = 0; i < kNumBuckets; ++i) {
+            auto& bk = buckets_[i];
+            bk.p_ema            = std::clamp(cfg_.init_p_ema, 0.05f, 0.99f);
+            bk.cur_k            = initial_k_for_batch(kRepBatch[i]);
+            bk.pending_k        = -1;
+            bk.pending_streak   = 0;
+            bk.bypass_ar_streak = 0;
+            bk.steps            = 0;
+            bk.rho              = expected_gain(bk.cur_k <= 0 ? 1 : bk.cur_k + 1, bk.p_ema) /
+                                  std::max(1.0f, estimate_latency_ms(kRepBatch[i], bk.cur_k));
+        }
     }
 
     void set_max_verify_T(int max_vt) {
         cfg_.max_verify_T = std::clamp(max_vt, 2, 8);
-        cur_k_ = std::min(cur_k_, max_k_for_batch(last_batch_size_));
+        static constexpr int kRepBatch[kNumBuckets] = {1, 2, 8, 12};
+        for (int i = 0; i < kNumBuckets; ++i) {
+            buckets_[i].cur_k = std::min(buckets_[i].cur_k, max_k_for_batch(kRepBatch[i]));
+        }
     }
 
     // Batch-size-aware maximum draft length k (verify window M = k + 1, or k = 0 bypass).
@@ -133,17 +158,33 @@ public:
         const int b = std::max(1, batch_size);
         const int cap = max_k_for_batch(b);
         if (cap <= 0) return 0;
-        // If batch size changed since last observation, clamp immediately to the new ladder.
-        if (b != last_batch_size_) {
-            if (cur_k_ == 0 && bypass_ar_streak_ < cfg_.bypass_probe_interval) return 0;
-            return std::min(cur_k_ > 0 ? cur_k_ : initial_k_for_batch(b), cap);
+
+        const int bkt = bucket_for_batch(b);
+        const auto& bk = buckets_[bkt];
+
+        // Returning to single-slot B == 1 from any multi-slot batch ALWAYS immediately
+        // restores full single-slot T_max (never throttled by stale B>=2 EMA/bypass).
+        if (b == 1 && last_batch_size_ > 1) {
+            return cap;
         }
+
+        // Instant upshift when dropping from a larger batch bucket to a smaller bucket.
+        if (bkt < bucket_for_batch(last_batch_size_)) {
+            return std::clamp(std::max(bk.cur_k, initial_k_for_batch(b)), 0, cap);
+        }
+
+        // Moving to a larger batch bucket immediately clamps to the target bucket's ladder.
+        if (b != last_batch_size_) {
+            if (bk.cur_k == 0 && bk.bypass_ar_streak < cfg_.bypass_probe_interval) return 0;
+            return std::min(bk.cur_k > 0 ? bk.cur_k : initial_k_for_batch(b), cap);
+        }
+
         // In bypass mode, periodically probe with k = 2 (clamped to cap) to detect regime recovery.
-        if (cur_k_ == 0 && cfg_.bypass_probe_interval > 0 &&
-            bypass_ar_streak_ >= cfg_.bypass_probe_interval) {
+        if (bk.cur_k == 0 && cfg_.bypass_probe_interval > 0 &&
+            bk.bypass_ar_streak >= cfg_.bypass_probe_interval) {
             return std::min(2, cap);
         }
-        return std::clamp(cur_k_, 0, cap);
+        return std::clamp(bk.cur_k, 0, cap);
     }
 
     // Recommend verify window T = (k == 0 ? 1 : k + 1).
@@ -156,139 +197,156 @@ public:
     // Pass step_ms <= 0.0 to use the analytical latency prior.
     int observe(int batch_size, int draft_k, int n_accepted_total, double step_ms = 0.0) {
         const int b = std::max(1, batch_size);
-        const bool batch_changed = (b != last_batch_size_);
+        const int prev_b = last_batch_size_;
+        const bool batch_changed = (b != prev_b);
+        const int prev_bkt = bucket_for_batch(prev_b);
+        const int bkt = bucket_for_batch(b);
         last_batch_size_ = b;
         total_steps_++;
 
+        auto& bk = buckets_[bkt];
         const int cap = max_k_for_batch(b);
-        if (draft_k <= 0) {
-            return observe_ar_internal(b, step_ms, batch_changed);
+
+        // Instant restore/upshift on batch drop before evaluating the step.
+        if (b == 1 && prev_b > 1) {
+            restore_single_slot_bucket();
+        } else if (bkt < prev_bkt && bk.cur_k < initial_k_for_batch(b)) {
+            set_bucket_k(bk, initial_k_for_batch(b));
         }
 
-        const bool was_probe = (cur_k_ == 0);
+        if (draft_k <= 0) {
+            return observe_ar_internal(b, prev_b, step_ms, batch_changed);
+        }
+
+        const bool was_probe = (bk.cur_k == 0);
         spec_steps_++;
+        bk.steps++;
         if (was_probe) {
             probe_steps_++;
-            bypass_ar_streak_ = 0;
+            bk.bypass_ar_streak = 0;
         }
 
-        // Update acceptance probability EMA from tested draft positions.
+        // Update acceptance probability EMA strictly inside this batch bucket.
         const int clamped_acc = std::clamp(n_accepted_total, 1, draft_k + 1);
         const int tested = std::min(clamped_acc, draft_k);
         if (tested > 0) {
             const float obs_p = static_cast<float>(clamped_acc - 1) / static_cast<float>(tested);
             const float a = std::clamp(cfg_.ema_alpha, 0.01f, 0.9f);
-            p_ema_ = std::clamp((1.0f - a) * p_ema_ + a * obs_p, 0.05f, 0.99f);
+            bk.p_ema = std::clamp((1.0f - a) * bk.p_ema + a * obs_p, 0.05f, 0.99f);
         }
 
         // Update online latency model if real timing was provided.
+        // Only adapt verify_slope_b1_ once ar_base_ms_ has been calibrated at B=1 so an
+        // uncalibrated base latency prior cannot inflate verify_slope_b1_ and throttle B=1.
         if (step_ms > 0.5 && step_ms < 5000.0) {
-            const float pred = estimate_latency_ms(b, draft_k);
-            const float err  = static_cast<float>(step_ms) - pred;
-            const float al   = std::clamp(cfg_.lat_ema_alpha, 0.01f, 0.5f);
-            if (b == 1) {
+            const float al = std::clamp(cfg_.lat_ema_alpha, 0.01f, 0.5f);
+            if (b == 1 && ar_base_observed_) {
+                const float pred = estimate_latency_ms(b, draft_k);
+                const float err  = static_cast<float>(step_ms) - pred;
                 verify_slope_b1_ = std::clamp(
                     verify_slope_b1_ + al * err / static_cast<float>(std::max(1, draft_k)),
                     0.2f, 25.0f);
             }
             const float obs_rho = static_cast<float>(clamped_acc) / static_cast<float>(step_ms);
-            rho_ = (rho_ <= 0.0f) ? obs_rho : ((1.0f - al) * rho_ + al * obs_rho);
+            bk.rho = (bk.rho <= 0.0f) ? obs_rho : ((1.0f - al) * bk.rho + al * obs_rho);
         } else {
-            const float model_rho = expected_gain(draft_k + 1, p_ema_) /
+            const float model_rho = expected_gain(draft_k + 1, bk.p_ema) /
                                     std::max(1.0f, estimate_latency_ms(b, draft_k));
-            rho_ = (rho_ <= 0.0f) ? model_rho : (0.5f * rho_ + 0.5f * model_rho);
+            bk.rho = (bk.rho <= 0.0f) ? model_rho : (0.5f * bk.rho + 0.5f * model_rho);
         }
 
         // Immediate safety clamp if batch size increased above current k's cap.
         if (cap == 0) {
-            set_cur_k(0);
+            set_bucket_k(bk, 0);
             return 0;
         }
-        if (batch_changed && cur_k_ > cap) {
-            set_cur_k(initial_k_for_batch(b));
+        if (batch_changed && bk.cur_k > cap) {
+            set_bucket_k(bk, initial_k_for_batch(b));
         }
 
-        // Warmup: hold batch-appropriate initial k while EMA stabilizes.
-        if (static_cast<int>(total_steps_) < cfg_.warmup_steps) {
-            if (batch_changed) set_cur_k(initial_k_for_batch(b));
-            return cur_k_;
+        // Warmup: hold batch-appropriate initial k while this bucket's EMA stabilizes.
+        if (static_cast<int>(bk.steps) < cfg_.warmup_steps) {
+            if (batch_changed && b != 1) set_bucket_k(bk, initial_k_for_batch(b));
+            return bk.cur_k;
         }
 
         // Fast bypass guard for low-EMA prose.
-        if (p_ema_ < cfg_.bypass_ema_threshold) {
-            if (cur_k_ != 0) set_cur_k(0);
-            pending_k_ = -1;
-            pending_streak_ = 0;
+        if (bk.p_ema < cfg_.bypass_ema_threshold) {
+            if (bk.cur_k != 0) set_bucket_k(bk, 0);
+            bk.pending_k = -1;
+            bk.pending_streak = 0;
             return 0;
         }
 
         // Evaluate Dinkelbach score S(M) = G(M) - rho * L(B, k) across batch ladder.
-        int best_k = select_best_dinkelbach_k(b, p_ema_, rho_);
+        int best_k = select_best_dinkelbach_k(b, bk.p_ema, bk.rho);
 
         // If we were probing out of bypass and Dinkelbach wants k > 0, re-engage immediately.
         if (was_probe && best_k > 0) {
-            set_cur_k(best_k);
-            return cur_k_;
+            set_bucket_k(bk, best_k);
+            return bk.cur_k;
         }
 
-        // Hysteresis check before switching cur_k_.
-        if (best_k == cur_k_) {
-            pending_k_ = -1;
-            pending_streak_ = 0;
-            return cur_k_;
+        // Hysteresis check before switching cur_k.
+        if (best_k == bk.cur_k) {
+            bk.pending_k = -1;
+            bk.pending_streak = 0;
+            return bk.cur_k;
         }
 
-        const float cur_score  = dinkelbach_score(b, cur_k_,  p_ema_, rho_);
-        const float best_score = dinkelbach_score(b, best_k,  p_ema_, rho_);
-        const float cur_tps    = expected_gain(cur_k_ <= 0 ? 1 : cur_k_ + 1, p_ema_) /
-                                 std::max(1.0f, estimate_latency_ms(b, cur_k_));
-        const float best_tps   = expected_gain(best_k <= 0 ? 1 : best_k + 1, p_ema_) /
+        const float cur_score  = dinkelbach_score(b, bk.cur_k, bk.p_ema, bk.rho);
+        const float best_score = dinkelbach_score(b, best_k,   bk.p_ema, bk.rho);
+        const float cur_tps    = expected_gain(bk.cur_k <= 0 ? 1 : bk.cur_k + 1, bk.p_ema) /
+                                 std::max(1.0f, estimate_latency_ms(b, bk.cur_k));
+        const float best_tps   = expected_gain(best_k <= 0 ? 1 : best_k + 1, bk.p_ema) /
                                  std::max(1.0f, estimate_latency_ms(b, best_k));
         const float margin     = std::max(0.0f, cfg_.hysteresis_margin);
 
         const bool beats_margin = (best_score > cur_score) &&
                                   (best_tps >= cur_tps * (1.0f + margin));
         if (!beats_margin) {
-            pending_k_ = -1;
-            pending_streak_ = 0;
-            return cur_k_;
+            bk.pending_k = -1;
+            bk.pending_streak = 0;
+            return bk.cur_k;
         }
 
-        if (pending_k_ == best_k) {
-            pending_streak_++;
+        if (bk.pending_k == best_k) {
+            bk.pending_streak++;
         } else {
-            pending_k_ = best_k;
-            pending_streak_ = 1;
+            bk.pending_k = best_k;
+            bk.pending_streak = 1;
         }
 
-        if (pending_streak_ >= std::max(1, cfg_.hysteresis_streak)) {
-            set_cur_k(best_k);
+        if (bk.pending_streak >= std::max(1, cfg_.hysteresis_streak)) {
+            set_bucket_k(bk, best_k);
             // Refresh Dinkelbach operating throughput rho at newly chosen operating point.
-            rho_ = expected_gain(cur_k_ <= 0 ? 1 : cur_k_ + 1, p_ema_) /
-                   std::max(1.0f, estimate_latency_ms(b, cur_k_));
+            bk.rho = expected_gain(bk.cur_k <= 0 ? 1 : bk.cur_k + 1, bk.p_ema) /
+                     std::max(1.0f, estimate_latency_ms(b, bk.cur_k));
         }
-        return cur_k_;
+        return bk.cur_k;
     }
 
     // Observe an autoregressive (bypass / k = 0) step.
     int observe_ar(int batch_size, double step_ms = 0.0) {
         const int b = std::max(1, batch_size);
-        const bool batch_changed = (b != last_batch_size_);
+        const int prev_b = last_batch_size_;
+        const bool batch_changed = (b != prev_b);
         last_batch_size_ = b;
         total_steps_++;
-        return observe_ar_internal(b, step_ms, batch_changed);
+        return observe_ar_internal(b, prev_b, step_ms, batch_changed);
     }
 
     AdaptiveSpecStats stats() const {
+        const auto& bk = buckets_[bucket_for_batch(last_batch_size_)];
         AdaptiveSpecStats s;
         s.total_steps     = total_steps_;
         s.spec_steps      = spec_steps_;
         s.bypass_steps    = bypass_steps_;
         s.probe_steps     = probe_steps_;
         s.switches        = switches_;
-        s.p_ema           = p_ema_;
-        s.rho_tok_per_ms  = rho_;
-        s.cur_k           = cur_k_;
+        s.p_ema           = bk.p_ema;
+        s.rho_tok_per_ms  = bk.rho;
+        s.cur_k           = bk.cur_k;
         s.last_batch_size = last_batch_size_;
         return s;
     }
@@ -296,23 +354,59 @@ public:
     const AdaptiveSpecConfig& config() const { return cfg_; }
 
 private:
-    int observe_ar_internal(int b, double step_ms, bool batch_changed) {
+    struct BucketState {
+        float    p_ema            = 0.72f;
+        float    rho              = 0.0f;
+        int      cur_k            = 6;
+        int      pending_k        = -1;
+        int      pending_streak   = 0;
+        int      bypass_ar_streak = 0;
+        uint64_t steps            = 0;
+    };
+
+    void restore_single_slot_bucket() {
+        auto& b0 = buckets_[0];
+        const int full_k = max_k_for_batch(1);
+        b0.p_ema = std::max(b0.p_ema, std::clamp(cfg_.init_p_ema, 0.05f, 0.99f));
+        set_bucket_k(b0, full_k);
+        b0.bypass_ar_streak = 0;
+        b0.rho = expected_gain(full_k + 1, b0.p_ema) /
+                 std::max(1.0f, estimate_latency_ms(1, full_k));
+    }
+
+    int observe_ar_internal(int b, int prev_b, double step_ms, bool batch_changed) {
+        const int bkt = bucket_for_batch(b);
+        const int prev_bkt = bucket_for_batch(prev_b);
+        auto& bk = buckets_[bkt];
+
         bypass_steps_++;
-        bypass_ar_streak_++;
         if (step_ms > 0.5 && step_ms < 5000.0 && b == 1) {
             const float al = std::clamp(cfg_.lat_ema_alpha, 0.01f, 0.5f);
-            ar_base_ms_ = std::clamp((1.0f - al) * ar_base_ms_ + al * static_cast<float>(step_ms),
-                                     1.0f, 500.0f);
+            ar_base_ms_ = ar_base_observed_
+                ? std::clamp((1.0f - al) * ar_base_ms_ + al * static_cast<float>(step_ms), 1.0f, 500.0f)
+                : std::clamp(static_cast<float>(step_ms), 1.0f, 500.0f);
+            ar_base_observed_ = true;
         }
+
+        // Transitioning from multi-slot batch down to B == 1 immediately restores full
+        // single-slot speculation instead of inheriting bypass state from the batch.
+        if (b == 1 && prev_b > 1) {
+            restore_single_slot_bucket();
+            return bk.cur_k;
+        }
+
+        bk.bypass_ar_streak++;
         const int cap = max_k_for_batch(b);
         if (cap == 0) {
-            if (cur_k_ != 0) set_cur_k(0);
+            if (bk.cur_k != 0) set_bucket_k(bk, 0);
             return 0;
         }
-        if (batch_changed && cur_k_ > cap) {
-            set_cur_k(initial_k_for_batch(b));
+        if (bkt < prev_bkt && bk.cur_k < initial_k_for_batch(b)) {
+            set_bucket_k(bk, initial_k_for_batch(b));
+        } else if (batch_changed && bk.cur_k > cap) {
+            set_bucket_k(bk, initial_k_for_batch(b));
         }
-        return cur_k_;
+        return bk.cur_k;
     }
 
     int select_best_dinkelbach_k(int batch_size, float p, float rho) const {
@@ -347,26 +441,22 @@ private:
         return best_k;
     }
 
-    void set_cur_k(int next_k) {
-        if (next_k != cur_k_) {
-            cur_k_ = next_k;
+    void set_bucket_k(BucketState& bk, int next_k) {
+        if (next_k != bk.cur_k) {
+            bk.cur_k = next_k;
             switches_++;
         }
-        pending_k_ = -1;
-        pending_streak_ = 0;
-        if (cur_k_ != 0) bypass_ar_streak_ = 0;
+        bk.pending_k = -1;
+        bk.pending_streak = 0;
+        if (bk.cur_k != 0) bk.bypass_ar_streak = 0;
     }
 
     AdaptiveSpecConfig cfg_;
-    float    p_ema_            = 0.72f;
+    BucketState buckets_[kNumBuckets];
     float    ar_base_ms_       = 18.0f;
+    bool     ar_base_observed_ = false;
     float    verify_slope_b1_  = 1.1f;
-    float    rho_              = 0.0f;
     int      last_batch_size_  = 1;
-    int      cur_k_            = 6;
-    int      pending_k_        = -1;
-    int      pending_streak_   = 0;
-    int      bypass_ar_streak_ = 0;
     uint64_t total_steps_      = 0;
     uint64_t spec_steps_       = 0;
     uint64_t bypass_steps_     = 0;
