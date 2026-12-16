@@ -724,7 +724,14 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
         #undef CALL_MOE_DN_T1
         if (do_iq_uva_pf) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_uva_pf_done, 0));
     } else {
-        const bool verify_s8tc_ok = (exact_path && B >= 32 && !do_cpu_cold &&
+        // Gate verify s8tc worklist path to high token/expert density (default B>=192 => avg >=6 tok/expert across 256 experts);
+        // smaller verify batches (e.g. c8/c10/c16, M=32..128) stay on CHUNK=32 grouped_sm121 kernels.
+        // ZAKO_VERIFY_S8TC_MIN_B overrides threshold (<=0 disables verify s8tc).
+        static const int verify_s8tc_min_b = []() {
+            const char* env = std::getenv("ZAKO_VERIFY_S8TC_MIN_B");
+            return (env && env[0]) ? std::atoi(env) : 192;
+        }();
+        const bool verify_s8tc_ok = (exact_path && verify_s8tc_min_b > 0 && B >= verify_s8tc_min_b && !do_cpu_cold &&
             (gtype_supports_moe_s8tc(lw.gu_type) || gtype_supports_moe_s8tc(lw.dn_type)));
         const bool use_wl = (!exact_path) || verify_s8tc_ok;
         k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
