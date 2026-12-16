@@ -201,16 +201,18 @@ class BackendNode:
             return max(0.0, float(self.operator_max_memory_gib))
         return max(0.0, float(self.max_memory_gib or 0.0))
 
-    def memory_used_gib(self) -> Optional[float]:
-        if self.vram_total_mib > 0.0:
-            used_mib = max(0.0, float(self.vram_total_mib) - max(0.0, float(self.vram_free_mib)))
-            return used_mib / 1024.0
-        if isinstance(self.system_resources, dict):
-            raw_used = self.system_resources.get("memory_used_gib")
-            if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool):
-                return max(0.0, float(raw_used))
-            raw_total = self.system_resources.get("memory_total_gib")
-            raw_avail = self.system_resources.get("memory_available_gib")
+    def _host_memory_used_gib(self) -> Optional[float]:
+        if not isinstance(self.system_resources, dict):
+            return None
+        mem_obj = self.system_resources.get("memory")
+        sources = [mem_obj, self.system_resources] if isinstance(mem_obj, dict) else [self.system_resources]
+        for src in sources:
+            for key in ("used_gib", "memory_used_gib"):
+                raw_used = src.get(key)
+                if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool):
+                    return max(0.0, float(raw_used))
+            raw_total = src.get("total_gib") if "total_gib" in src else src.get("memory_total_gib")
+            raw_avail = src.get("available_gib") if "available_gib" in src else src.get("memory_available_gib")
             if (
                 isinstance(raw_total, (int, float))
                 and not isinstance(raw_total, bool)
@@ -220,6 +222,24 @@ class BackendNode:
             ):
                 return max(0.0, float(raw_total) - max(0.0, float(raw_avail)))
         return None
+
+    def _is_unified_memory_gpu(self) -> bool:
+        if not isinstance(self.system_resources, dict):
+            return False
+        gpus = self.system_resources.get("gpus")
+        if isinstance(gpus, list):
+            return any(isinstance(g, dict) and bool(g.get("unified_memory")) for g in gpus)
+        return False
+
+    def memory_used_gib(self) -> Optional[float]:
+        if self._is_unified_memory_gpu():
+            host_used = self._host_memory_used_gib()
+            if host_used is not None:
+                return host_used
+        if self.vram_total_mib > 0.0:
+            used_mib = max(0.0, float(self.vram_total_mib) - max(0.0, float(self.vram_free_mib)))
+            return used_mib / 1024.0
+        return self._host_memory_used_gib()
 
     def is_memory_over_budget(self) -> bool:
         budget = self.effective_max_memory_gib

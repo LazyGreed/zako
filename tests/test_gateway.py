@@ -2646,3 +2646,38 @@ def test_model_policy_sync_on_probe_and_admin_patch(tmp_path):
         srv.server_close()
         w_thread.join(timeout=2)
         ac.close()
+
+
+def test_unified_memory_gpu_excludes_page_cache_from_budget():
+    """On unified-memory GPUs (e.g. GB10), memory_used_gib() must use host MemTotal-MemAvailable
+    instead of raw cudaMemGetInfo vram_total-vram_free which counts reclaimable page cache."""
+    node = BackendNode(
+        name="dgx",
+        url="http://127.0.0.1:8989",
+        tier="capacity",
+        max_memory_gib=100.0,
+        vram_total_mib=124610.0,
+        vram_free_mib=10240.0,  # ~111.7 GiB if page cache counted
+        system_resources={
+            "memory": {"total_gib": 121.69, "used_gib": 86.5, "available_gib": 35.19},
+            "gpus": [{"index": 0, "name": "NVIDIA GB10", "unified_memory": True}],
+        },
+    )
+    assert abs(node.memory_used_gib() - 86.5) < 1e-6
+    assert node.is_memory_over_budget() is False
+
+    # Discrete GPU still uses VRAM total - free
+    discrete = BackendNode(
+        name="ftc",
+        url="http://127.0.0.1:8989",
+        tier="fast",
+        max_memory_gib=14.0,
+        vram_total_mib=16384.0,
+        vram_free_mib=1024.0,  # 15 GiB used
+        system_resources={
+            "memory": {"total_gib": 64.0, "used_gib": 12.0, "available_gib": 52.0},
+            "gpus": [{"index": 0, "name": "RTX 5070 Ti", "unified_memory": False}],
+        },
+    )
+    assert abs(discrete.memory_used_gib() - 15.0) < 1e-6
+    assert discrete.is_memory_over_budget() is True
