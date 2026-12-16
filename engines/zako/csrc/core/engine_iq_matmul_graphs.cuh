@@ -493,6 +493,7 @@ inline void Qwen4IQEngine::capture_graphs() {
     }
     layer_graphs_captured = false;
     lamq_layer_graphs_captured = false;
+    clear_batch_decode_graphs();
 
     auto cap = [&](auto fn) -> cudaGraphExec_t {
         cudaGraph_t g = nullptr;

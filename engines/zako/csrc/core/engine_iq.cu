@@ -1,3 +1,4 @@
+#include <cstdarg>
 // qwen4_fast_iq: Multi-Arch C++17 + CUDA Engine for Qwen4-35B-A3B GSQ-RCO / GGUF
 // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
 //
@@ -399,10 +400,80 @@ int main(int argc, char** argv) {
             std::vector<int64_t> prompt;
             std::vector<int64_t> stops;
         };
+        // Zero-bubble async protocol stdout writer: overlaps fwrite/fflush syscalls with GPU kernels
+        // while preserving strict FIFO ordering across reader-thread ERR lines and decode TOK/DONE batches.
+        struct AsyncProtoWriter {
+            std::mutex mtx;
+            std::condition_variable cv;
+            std::deque<std::string> q;
+            bool ready = false;
+            bool stop = false;
+            std::thread th;
+
+            AsyncProtoWriter() {
+                th = std::thread([this]() {
+                    while (true) {
+                        std::deque<std::string> local;
+                        {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cv.wait(lk, [this]() { return ready && (!q.empty() || stop); });
+                            if (q.empty() && stop) break;
+                            local.swap(q);
+                        }
+                        for (const auto& chunk : local) {
+                            if (!chunk.empty()) fwrite(chunk.data(), 1, chunk.size(), stdout);
+                        }
+                        fflush(stdout);
+                    }
+                });
+            }
+            void start_after_dup2() {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    ready = true;
+                }
+                cv.notify_one();
+            }
+            void push(std::string s) {
+                if (s.empty()) return;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    q.push_back(std::move(s));
+                }
+                cv.notify_one();
+            }
+            void shutdown() {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    ready = true;
+                    stop = true;
+                }
+                cv.notify_all();
+                if (th.joinable()) th.join();
+            }
+            ~AsyncProtoWriter() { shutdown(); }
+        };
+        AsyncProtoWriter proto_writer;
+        auto fmt_proto = [](const char* fmt, ...) -> std::string {
+            char buf[512];
+            va_list ap;
+            va_start(ap, fmt);
+            int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+            va_end(ap);
+            if (n <= 0) return {};
+            if ((size_t)n < sizeof(buf)) return std::string(buf, (size_t)n);
+            std::string out((size_t)n, '\0');
+            va_start(ap, fmt);
+            vsnprintf(&out[0], (size_t)n + 1, fmt, ap);
+            va_end(ap);
+            return out;
+        };
+
         std::mutex q_mtx;
         std::condition_variable q_cv;
         std::deque<Req> pending;
         uint64_t next_enqueue_seq = 0;
+        std::atomic<int> pending_count{0};
         std::atomic<bool> quit_flag{false};
         std::thread reader([&]() {
             std::string line;
@@ -414,8 +485,7 @@ int main(int argc, char** argv) {
                 std::string cmd, req_id, req_stops_str, req_ids_str;
                 int req_max_new = 512;
                 if (!(iss >> cmd >> req_id >> req_max_new >> req_stops_str >> req_ids_str) || cmd != "ADD") {
-                    printf("ERR %s bad_request\n", req_id.empty() ? "-" : req_id.c_str());
-                    fflush(stdout);
+                    proto_writer.push(fmt_proto("ERR %s bad_request\n", req_id.empty() ? "-" : req_id.c_str()));
                     continue;
                 }
                 Req r;
@@ -469,8 +539,7 @@ int main(int argc, char** argv) {
                 int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
                 char ctx_err[256] = {};
                 if (!bw_contract::HardwareProfile::validate_context_bounds((int)r.prompt.size(), req_max_new, max_ctx_limit, false, ctx_err, sizeof(ctx_err))) {
-                    printf("ERR %s context_overflow %s\n", req_id.c_str(), ctx_err);
-                    fflush(stdout);
+                    proto_writer.push(fmt_proto("ERR %s context_overflow %s\n", req_id.c_str(), ctx_err));
                     continue;
                 }
                 int batch_avail = max_ctx_limit - (int)r.prompt.size() - 16;
@@ -480,6 +549,7 @@ int main(int argc, char** argv) {
                     r.enqueue_seq = next_enqueue_seq++;
                     r.enqueued_at = std::chrono::steady_clock::now();
                     pending.push_back(std::move(r));
+                    pending_count.fetch_add(1, std::memory_order_release);
                 }
                 q_cv.notify_one();
             }
@@ -497,8 +567,8 @@ int main(int argc, char** argv) {
             close(saved_proto_stdout_fd);
             saved_proto_stdout_fd = -1;
         }
-        printf("READY %d %d\n", eng.max_slots, max_ctx_limit);
-        fflush(stdout);
+        proto_writer.start_after_dup2();
+        proto_writer.push(fmt_proto("READY %d %d\n", eng.max_slots, max_ctx_limit));
         {
             bool radix_telemetry = true;
             if (const char* env_rt = std::getenv("ZAKO_RADIX_TELEMETRY")) {
@@ -549,9 +619,12 @@ int main(int argc, char** argv) {
         std::vector<Req> active;
         std::deque<Req> prefilling;
         std::vector<float> h_batch_logits;
+        bool inflight_batch = false;
+        bool inflight_topk32 = false;
         while (true) {
+            if (!inflight_batch) {
             // 1. Admit pending requests into free slots (prefix-clustered admission w/ anti-starvation + headroom-bounded KV!)
-            while ((int)(active.size() + prefilling.size()) < eng.max_slots) {
+            while (pending_count.load(std::memory_order_acquire) > 0 && (int)(active.size() + prefilling.size()) < eng.max_slots) {
                 Req next_r;
                 bool kv_wait = false;
                 bool kv_impossible = false;
@@ -613,6 +686,7 @@ int main(int argc, char** argv) {
                         if (res_pg > eng.kv_num_pages || (active.empty() && prefilling.empty() && res_pg > total_cap_pg)) {
                             next_r = std::move(pending[chosen_idx]);
                             pending.erase(pending.begin() + (ptrdiff_t)chosen_idx);
+                            pending_count.fetch_sub(1, std::memory_order_release);
                             kv_impossible = true;
                         } else if (eng.kv_unreserved_pages() < res_pg || eng.kv_total_free_and_expandable_pages() < prompt_pg) {
                             kv_wait = true;
@@ -624,11 +698,11 @@ int main(int argc, char** argv) {
                         }
                         next_r = std::move(pending[chosen_idx]);
                         pending.erase(pending.begin() + (ptrdiff_t)chosen_idx);
+                        pending_count.fetch_sub(1, std::memory_order_release);
                     }
                 }
                 if (kv_impossible) {
-                    printf("ERR %s oom_kv\n", next_r.id.c_str());
-                    fflush(stdout);
+                    proto_writer.push(fmt_proto("ERR %s oom_kv\n", next_r.id.c_str()));
                     continue;
                 }
                 if (kv_wait) break;
@@ -709,19 +783,19 @@ int main(int argc, char** argv) {
                     next_r.recent_set.insert(next_r.cur_tok);
                     next_r.gen_cnt = 1;
                     next_r.t_dec0 = std::chrono::high_resolution_clock::now();
-                    printf("TOK %s %lld\n", next_r.id.c_str(), (long long)next_r.cur_tok);
+                    std::string out_msg = fmt_proto("TOK %s %lld\n", next_r.id.c_str(), (long long)next_r.cur_tok);
                     bool hit_stop = false;
                     for (auto st : next_r.stops) if (next_r.cur_tok == st) hit_stop = true;
                     if (hit_stop || next_r.gen_cnt >= next_r.max_new || next_r.pos >= max_ctx_limit - 2) {
                         double pf_tps = (double)next_r.prompt.size() / std::max(1e-9, next_r.pf_s);
-                        printf("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
+                        out_msg += fmt_proto("DONE %s %d %.1f 0.0\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps);
                         eng.release_slot_kv_pages(free_sl);
                         eng.slot_scheduler.release_slot(free_sl);
                         if (free_sl >= 0 && free_sl < 16) eng.slot_df_valid[free_sl] = false;
                     } else {
                         active.push_back(std::move(next_r));
                     }
-                    fflush(stdout);
+                    proto_writer.push(std::move(out_msg));
                 } else {
                     prefilling.push_back(std::move(next_r));
                 }
@@ -764,8 +838,7 @@ int main(int argc, char** argv) {
                     pr.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_pf0).count();
                     pf_budget -= B;
                     if (!pf_ok) {
-                        printf("ERR %s oom_kv\n", pr.id.c_str());
-                        fflush(stdout);
+                        proto_writer.push(fmt_proto("ERR %s oom_kv\n", pr.id.c_str()));
                         eng.release_slot_kv_pages(pr.slot);
                         eng.slot_scheduler.release_slot(pr.slot);
                         if (pr.slot >= 0 && pr.slot < 16) eng.slot_df_valid[pr.slot] = false;
@@ -792,19 +865,19 @@ int main(int argc, char** argv) {
                         done_pf.recent_set.insert(done_pf.cur_tok);
                         done_pf.gen_cnt = 1;
                         done_pf.t_dec0 = std::chrono::high_resolution_clock::now();
-                        printf("TOK %s %lld\n", done_pf.id.c_str(), (long long)done_pf.cur_tok);
+                        std::string out_msg = fmt_proto("TOK %s %lld\n", done_pf.id.c_str(), (long long)done_pf.cur_tok);
                         bool hit_stop = false;
                         for (auto st : done_pf.stops) if (done_pf.cur_tok == st) hit_stop = true;
                         if (hit_stop || done_pf.gen_cnt >= done_pf.max_new || done_pf.pos >= max_ctx_limit - 2) {
                             double pf_tps = (double)done_pf.prompt.size() / std::max(1e-9, done_pf.pf_s);
-                            printf("DONE %s %d %.1f 0.0\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps);
+                            out_msg += fmt_proto("DONE %s %d %.1f 0.0\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps);
                             eng.release_slot_kv_pages(done_pf.slot);
                             eng.slot_scheduler.release_slot(done_pf.slot);
                             if (done_pf.slot >= 0 && done_pf.slot < 16) eng.slot_df_valid[done_pf.slot] = false;
                         } else {
                             active.push_back(std::move(done_pf));
                         }
-                        fflush(stdout);
+                        proto_writer.push(std::move(out_msg));
                     } else {
                         // Long prefill still has remaining tokens: yield immediately to interleave decode.
                         break;
@@ -819,17 +892,16 @@ int main(int argc, char** argv) {
                 std::vector<Req> runnable;
                 runnable.reserve(active.size());
                 auto t_chk = std::chrono::high_resolution_clock::now();
-                bool freed_any = false;
+                std::string freed_msg;
                 for (auto& r : active) {
                     if (!eng.ensure_slot_kv_pages(r.slot, r.pos + 1)) {
                         double dec_s = std::chrono::duration<double>(t_chk - r.t_dec0).count();
                         double pf_tps = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
                         double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
-                        printf("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
+                        freed_msg += fmt_proto("DONE %s %d %.1f %.1f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps);
                         eng.release_slot_kv_pages(r.slot);
                         eng.slot_scheduler.release_slot(r.slot);
                         if (r.slot >= 0 && r.slot < 16) eng.slot_df_valid[r.slot] = false;
-                        freed_any = true;
                     } else {
                         if (r.slot >= 0 && r.slot < (int)eng.slot_kv_reserved_pages.size()) {
                             int cur_pg = eng.kv_pages_needed_for(r.pos + 1);
@@ -840,7 +912,7 @@ int main(int argc, char** argv) {
                         runnable.push_back(std::move(r));
                     }
                 }
-                if (freed_any) fflush(stdout);
+                if (!freed_msg.empty()) proto_writer.push(std::move(freed_msg));
                 eng.flush_radix_telemetry_stdout();
                 active.swap(runnable);
                 if (active.empty()) continue;
@@ -898,7 +970,7 @@ int main(int argc, char** argv) {
                                 r0.recent_set.insert(r0.cur_tok);
                             }
                             r0.gen_cnt++;
-                            printf("TOK %s %lld\n", r0.id.c_str(), (long long)r0.cur_tok);
+                            proto_writer.push(fmt_proto("TOK %s %lld\n", r0.id.c_str(), (long long)r0.cur_tok));
                             for (auto st : r0.stops) if (r0.cur_tok == st) hit_stop = true;
                         }
                         r0.df_steps++;
@@ -908,15 +980,14 @@ int main(int argc, char** argv) {
                             double pf_tps = (double)r0.prompt.size() / std::max(1e-9, r0.pf_s);
                             double dec_tps = (r0.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r0.gen_cnt - 1) / dec_s) : 0.0;
                             double avg_acc = (r0.df_steps > 0) ? ((double)r0.df_acc_sum / (double)r0.df_steps) : 1.0;
-                            printf("DONE %s %d %.1f %.1f %.3f\n", r0.id.c_str(), r0.gen_cnt, pf_tps, dec_tps, avg_acc);
+                            proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f\n", r0.id.c_str(), r0.gen_cnt, pf_tps, dec_tps, avg_acc));
                             eng.release_slot_kv_pages(r0.slot);
                             eng.slot_scheduler.release_slot(r0.slot);
                             eng.slot_df_valid[r0.slot] = false;
                             active.clear();
                             eng.rebalance_experts(6);
                         }
-                        fflush(stdout);
-                        continue;
+                            continue;
                     }
                 }
             } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= 10) {
@@ -969,7 +1040,7 @@ int main(int argc, char** argv) {
                                 rb.pos++;
                                 rb.cur_tok = b_out_toks[(size_t)b * 8 + k];
                                 rb.gen_cnt++;
-                                printf("TOK %s %lld\n", rb.id.c_str(), (long long)rb.cur_tok);
+                                proto_writer.push(fmt_proto("TOK %s %lld\n", rb.id.c_str(), (long long)rb.cur_tok);
                                 for (auto st : rb.stops) if (rb.cur_tok == st) hit_stop = true;
                             }
                             rb.df_steps++;
@@ -979,7 +1050,7 @@ int main(int argc, char** argv) {
                                 double pf_tps = (double)rb.prompt.size() / std::max(1e-9, rb.pf_s);
                                 double dec_tps = (rb.gen_cnt > 1 && dec_s > 0.0) ? ((double)(rb.gen_cnt - 1) / dec_s) : 0.0;
                                 double avg_acc = (rb.df_steps > 0) ? ((double)rb.df_acc_sum / (double)rb.df_steps) : 1.0;
-                                printf("DONE %s %d %.1f %.1f %.3f\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc);
+                                proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc));
                                 eng.release_slot_kv_pages(rb.slot);
                                 eng.slot_scheduler.release_slot(rb.slot);
                                 if (rb.slot >= 0 && rb.slot < 16) eng.slot_df_valid[rb.slot] = false;
@@ -987,83 +1058,122 @@ int main(int argc, char** argv) {
                                 still_active.push_back(std::move(rb));
                             }
                         }
-                        fflush(stdout);
-                        active.swap(still_active);
+                            active.swap(still_active);
                         if (active.empty() && prefilling.empty()) eng.rebalance_experts(6);
                         continue;
                     }
                 }
             }
 
-            // 2b. Step all active concurrent users in ONE batched forward pass!
+            } // end if (!inflight_batch)
+
+            // 2b. Zero-bubble batched decode: harvest in-flight step (or launch fresh), then immediately
+            // pre-launch next GPU step BEFORE updating gen_counts/recent_set and pushing async stdout!
             auto t_ar0 = std::chrono::high_resolution_clock::now();
             int B = (int)active.size();
-            int slots[16], pos[16];
-            int64_t toks[16], out_toks[16];
-            for (int b = 0; b < B; ++b) {
-                slots[b] = active[b].slot;
-                pos[b]   = active[b].pos;
-                toks[b]  = active[b].cur_tok;
-            }
-            bool any_sample = false;
-            bool all_gpu_top32 = eng.w_lm_head.is_s8tc;
-            for (int b = 0; b < B; ++b) {
-                const bool need = active[b].sp.needs_sampling(active[b].in_think);
-                if (need) {
-                    any_sample = true;
-                    if (!Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
-                        all_gpu_top32 = false;
-                    }
-                }
-            }
-            if (any_sample && all_gpu_top32) {
-                eng.forward_batch_decode_topk32(B, slots, toks, pos);
-                for (int b = 0; b < B; ++b) {
-                    auto& r = active[b];
-                    const float* tv = eng.h_io->lm_top32_v + (size_t)b * 32;
-                    const int32_t* ti = eng.h_io->lm_top32_i + (size_t)b * 32;
-                    if (r.sp.needs_sampling(r.in_think)) {
-                        out_toks[b] = Qwen4IQEngine::sample_from_topk(
-                            tv, ti, 32, r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
-                        ).first;
-                    } else {
-                        int best_j = 0;
-                        for (int j = 1; j < 32; ++j) if (tv[j] > tv[best_j]) best_j = j;
-                        out_toks[b] = (int64_t)ti[best_j];
-                    }
-                }
-            } else if (any_sample) {
-                if (h_batch_logits.size() < (size_t)B * (size_t)VOCAB_SIZE) {
-                    h_batch_logits.resize((size_t)B * (size_t)VOCAB_SIZE);
-                }
-                eng.forward_batch_decode_logits(B, slots, toks, pos, h_batch_logits.data());
-                if (B > 1) {
-                    std::vector<std::future<int64_t>> futs;
-                    futs.reserve(B);
+            int64_t out_toks[16];
+            if (inflight_batch) {
+                eng.forward_batch_decode_sync();
+                if (inflight_topk32) {
                     for (int b = 0; b < B; ++b) {
-                        futs.push_back(std::async(std::launch::async, [&, b]() -> int64_t {
-                            auto& r = active[b];
-                            return eng.sample_from_full_logits(
-                                h_batch_logits.data() + (size_t)b * (size_t)VOCAB_SIZE,
-                                VOCAB_SIZE, r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
+                        auto& r = active[b];
+                        const float* tv = eng.h_io->lm_top32_v + (size_t)b * 32;
+                        const int32_t* ti = eng.h_io->lm_top32_i + (size_t)b * 32;
+                        if (r.sp.needs_sampling(r.in_think)) {
+                            out_toks[b] = Qwen4IQEngine::sample_from_topk(
+                                tv, ti, 32, r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
                             ).first;
-                        }));
+                        } else {
+                            int best_j = 0;
+                            for (int j = 1; j < 32; ++j) if (tv[j] > tv[best_j]) best_j = j;
+                            out_toks[b] = (int64_t)ti[best_j];
+                        }
                     }
-                    for (int b = 0; b < B; ++b) out_toks[b] = futs[b].get();
                 } else {
-                    auto& r = active[0];
-                    out_toks[0] = eng.sample_from_full_logits(
-                        h_batch_logits.data(), VOCAB_SIZE,
-                        r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
-                    ).first;
+                    std::memcpy(out_toks, eng.h_io->batch_out_ids, (size_t)B * sizeof(int64_t));
                 }
+                inflight_batch = false;
+                inflight_topk32 = false;
             } else {
-                eng.forward_batch_decode(B, slots, toks, pos, out_toks);
+                int slots[16], pos[16];
+                int64_t toks[16];
+                for (int b = 0; b < B; ++b) {
+                    slots[b] = active[b].slot;
+                    pos[b]   = active[b].pos;
+                    toks[b]  = active[b].cur_tok;
+                }
+                bool any_sample = false;
+                bool all_gpu_top32 = eng.w_lm_head.is_s8tc;
+                for (int b = 0; b < B; ++b) {
+                    const bool need = active[b].sp.needs_sampling(active[b].in_think);
+                    if (need) {
+                        any_sample = true;
+                        if (!Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
+                            all_gpu_top32 = false;
+                        }
+                    }
+                }
+                if (any_sample && all_gpu_top32) {
+                    eng.forward_batch_decode_topk32(B, slots, toks, pos);
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[b];
+                        const float* tv = eng.h_io->lm_top32_v + (size_t)b * 32;
+                        const int32_t* ti = eng.h_io->lm_top32_i + (size_t)b * 32;
+                        if (r.sp.needs_sampling(r.in_think)) {
+                            out_toks[b] = Qwen4IQEngine::sample_from_topk(
+                                tv, ti, 32, r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
+                            ).first;
+                        } else {
+                            int best_j = 0;
+                            for (int j = 1; j < 32; ++j) if (tv[j] > tv[best_j]) best_j = j;
+                            out_toks[b] = (int64_t)ti[best_j];
+                        }
+                    }
+                } else if (any_sample) {
+                    if (h_batch_logits.size() < (size_t)B * (size_t)VOCAB_SIZE) {
+                        h_batch_logits.resize((size_t)B * (size_t)VOCAB_SIZE);
+                    }
+                    eng.forward_batch_decode_logits(B, slots, toks, pos, h_batch_logits.data());
+                    if (B > 1) {
+                        std::vector<std::future<int64_t>> futs;
+                        futs.reserve(B);
+                        for (int b = 0; b < B; ++b) {
+                            futs.push_back(std::async(std::launch::async, [&, b]() -> int64_t {
+                                auto& r = active[b];
+                                return eng.sample_from_full_logits(
+                                    h_batch_logits.data() + (size_t)b * (size_t)VOCAB_SIZE,
+                                    VOCAB_SIZE, r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
+                                ).first;
+                            }));
+                        }
+                        for (int b = 0; b < B; ++b) out_toks[b] = futs[b].get();
+                    } else {
+                        auto& r = active[0];
+                        out_toks[0] = eng.sample_from_full_logits(
+                            h_batch_logits.data(), VOCAB_SIZE,
+                            r.gen_counts, r.recent_set, r.sp, r.rng, -1, r.in_think
+                        ).first;
+                    }
+                } else {
+                    eng.forward_batch_decode(B, slots, toks, pos, out_toks);
+                }
             }
             if (allow_batch_dflash) {
                 eng.commit_batch_decode_dflash_taps(B, slots, pos);
             }
 
+            // Fast state advance & stop detection (defer gen_counts/recent_set + stdout formatting until AFTER next GPU launch!)
+            struct EmitRec {
+                std::string id;
+                int64_t tok = 0;
+                bool is_done = false;
+                int gen_cnt = 0;
+                double pf_tps = 0.0;
+                double dec_tps = 0.0;
+                double avg_acc = 1.0;
+            };
+            std::vector<EmitRec> emit_recs;
+            emit_recs.reserve(B);
             std::vector<Req> still_active;
             still_active.reserve(B);
             auto t_now = std::chrono::high_resolution_clock::now();
@@ -1076,30 +1186,85 @@ int main(int argc, char** argv) {
                 r.pos++;
                 r.cur_tok = out_toks[b];
                 r.sp.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
-                r.gen_counts[r.cur_tok]++;
-                r.recent_set.insert(r.cur_tok);
                 r.gen_cnt++;
-                printf("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
+                EmitRec er;
+                er.id = r.id;
+                er.tok = r.cur_tok;
                 bool hit_stop = false;
                 for (auto st : r.stops) if (r.cur_tok == st) hit_stop = true;
                 if (hit_stop || r.gen_cnt >= r.max_new || r.pos >= max_ctx_limit - 2) {
                     double dec_s = std::chrono::duration<double>(t_now - r.t_dec0).count();
-                    double pf_tps = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
-                    double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
-                    double avg_acc = (r.df_steps > 0) ? ((double)r.df_acc_sum / (double)r.df_steps) : 1.0;
-                    printf("DONE %s %d %.1f %.1f %.3f\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, avg_acc);
+                    er.is_done = true;
+                    er.gen_cnt = r.gen_cnt;
+                    er.pf_tps  = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
+                    er.dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
+                    er.avg_acc = (r.df_steps > 0) ? ((double)r.df_acc_sum / (double)r.df_steps) : 1.0;
                     eng.release_slot_kv_pages(r.slot);
                     eng.slot_scheduler.release_slot(r.slot);
                     if (r.slot >= 0 && r.slot < 16) eng.slot_df_valid[r.slot] = false;
                 } else {
                     still_active.push_back(std::move(r));
                 }
+                emit_recs.push_back(std::move(er));
             }
-            fflush(stdout);
             active.swap(still_active);
-            if (active.empty() && prefilling.empty()) eng.rebalance_experts(6);
+
+            // Pre-launch next GPU decode step immediately when no arrivals/prefills/KV-pressure block us!
+            if (!active.empty() && prefilling.empty() && pending_count.load(std::memory_order_acquire) == 0) {
+                const int next_B = (int)active.size();
+                bool kv_safe = (eng.d_kv_page_table == nullptr) || (eng.kv_total_free_and_expandable_pages() >= next_B);
+                bool next_any_sample = false;
+                bool next_all_gpu_top32 = eng.w_lm_head.is_s8tc;
+                for (int b = 0; b < next_B; ++b) {
+                    const bool need = active[b].sp.needs_sampling(active[b].in_think);
+                    if (need) {
+                        next_any_sample = true;
+                        if (!Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, active[b].sp)) {
+                            next_all_gpu_top32 = false;
+                        }
+                    }
+                }
+                if (kv_safe && (!next_any_sample || next_all_gpu_top32)) {
+                    int next_slots[16], next_pos[16];
+                    int64_t next_toks[16];
+                    for (int b = 0; b < next_B; ++b) {
+                        next_slots[b] = active[b].slot;
+                        next_pos[b]   = active[b].pos;
+                        next_toks[b]  = active[b].cur_tok;
+                        if (eng.d_kv_page_table != nullptr && active[b].slot >= 0 &&
+                            active[b].slot < (int)eng.slot_kv_reserved_pages.size()) {
+                            int cur_pg = eng.kv_pages_needed_for(active[b].pos + 1);
+                            if (cur_pg > eng.slot_kv_reserved_pages[active[b].slot]) {
+                                eng.slot_kv_reserved_pages[active[b].slot] = cur_pg;
+                            }
+                        }
+                    }
+                    const bool next_topk32 = (next_any_sample && next_all_gpu_top32);
+                    eng.forward_batch_decode_launch(next_B, next_slots, next_toks, next_pos, next_topk32);
+                    inflight_batch = true;
+                    inflight_topk32 = next_topk32;
+                }
+            }
+
+            // Overlapped CPU bookkeeping (executes concurrently with in-flight GPU step t+1!)
+            for (auto& r : active) {
+                r.gen_counts[r.cur_tok]++;
+                r.recent_set.insert(r.cur_tok);
+            }
+            std::string proto_batch;
+            proto_batch.reserve(emit_recs.size() * 48);
+            for (const auto& er : emit_recs) {
+                proto_batch += fmt_proto("TOK %s %lld\n", er.id.c_str(), (long long)er.tok);
+                if (er.is_done) {
+                    proto_batch += fmt_proto("DONE %s %d %.1f %.1f %.3f\n",
+                                             er.id.c_str(), er.gen_cnt, er.pf_tps, er.dec_tps, er.avg_acc);
+                }
+            }
+            proto_writer.push(std::move(proto_batch));
+            if (!inflight_batch && active.empty() && prefilling.empty()) eng.rebalance_experts(6);
         }
         if (reader.joinable()) reader.join();
+        proto_writer.shutdown();
         return 0;
     }
 
