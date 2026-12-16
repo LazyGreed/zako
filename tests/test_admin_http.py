@@ -219,12 +219,29 @@ def test_admin_static_assets_and_public_routes(admin_server):
         'id="routing-decisions-table"',
         'id="ops-decisions-refresh"',
         'id="key-policy-disclosure"',
-        'id="key-policy-models-input"',
+        'id="key-policy-models-box"',
+        'id="key-policy-models-all"',
+        'id="key-policy-models-list"',
         'id="key-policy-rpm-input"',
         'id="key-policy-tpm-input"',
         'id="key-policy-max-tokens-input"',
     ):
         assert elem_id in html_text, f"Missing admin UI element {elem_id}"
+
+    # Account security belongs exclusively in /account, not /admin
+    assert 'id="panel-security"' not in html_text
+    assert 'href="/account#security"' not in html_text
+    assert "Account security" not in html_text
+
+    # Username links next to Sign Out and in sidebar footer navigate to /account
+    assert (
+        '<a id="topbar-admin-badge" class="user-badge user-badge-link" href="/account" title="Manage account &amp; security">'
+        in html_text
+    )
+    assert (
+        '<a id="sidebar-admin-user" class="sidebar-user-val sidebar-user-link" href="/account" title="Manage account &amp; security">'
+        in html_text
+    )
 
     status, _hdrs, js_raw = _request(port, "GET", "/admin/admin_ui.js")
     assert status == 200
@@ -240,6 +257,12 @@ def test_admin_static_assets_and_public_routes(admin_server):
     assert "function loadRoutingGroups(" in js_text
     assert "function loadRoutingDecisions(" in js_text
     assert "function buildKeyPolicyBadges(" in js_text
+    assert "function enhanceSelect(" in js_text
+    assert "function renderKeyPolicyModelsPicker(" in js_text
+    assert "ops-node-inputs" in js_text
+    assert "ops-node-actions" in js_text
+    assert "cell-stack-row" in js_text
+    assert '"panel-security"' not in js_text
 
     status, _hdrs, health = _request_json(port, "GET", "/health")
     assert status == 200

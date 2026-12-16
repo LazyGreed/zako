@@ -152,7 +152,6 @@
             <svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h12"/><circle cx="6" cy="4" r="1.7" fill="var(--paper)"/><circle cx="10" cy="8" r="1.7" fill="var(--paper)"/><circle cx="5" cy="12" r="1.7" fill="var(--paper)"/></svg>
             <span class="nav-text">Operations</span>
           </a>
-          <a href="/account#security" class="side-link" title="Account security"><svg class="nav-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="7" width="10" height="7"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span class="nav-text">Account security</span></a>
         </div>
       </nav>
 
@@ -164,7 +163,7 @@
         </div>
         <div class="sidebar-identity">
           <span class="index-label">Signed in as</span>
-          <span id="sidebar-admin-user" class="sidebar-user-val">—</span>
+          <a id="sidebar-admin-user" class="sidebar-user-val sidebar-user-link" href="/account" title="Manage account &amp; security">—</a>
           <span id="sidebar-admin-email" class="sidebar-user-email" hidden></span>
           <span id="sidebar-admin-role" class="sidebar-user-role" hidden></span>
         </div>
@@ -198,7 +197,7 @@
             <label class="theme-opt"><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
           </div>
 
-          <span id="topbar-admin-badge" class="user-badge" title="Current administrator">—</span>
+          <a id="topbar-admin-badge" class="user-badge user-badge-link" href="/account" title="Manage account &amp; security">—</a>
           <button id="sign-out-btn" class="btn-outline btn-xs" type="button">Sign out</button>
         </div>
       </header>
@@ -646,9 +645,17 @@
             <details id="key-policy-disclosure" class="key-policy-disclosure">
               <summary><span>Scoped policy (optional)</span><small>Restrict models, RPM, TPM or total token budget for this key.</small></summary>
               <div class="key-policy-grid">
-                <div class="field">
-                  <label for="key-policy-models-input">Allowed models</label>
-                  <input id="key-policy-models-input" type="text" placeholder="e.g. model-a, group/fast" autocomplete="off" spellcheck="false">
+                <div class="field key-policy-models-field">
+                  <span id="key-policy-models-label" class="field-label">Allowed models</span>
+                  <div id="key-policy-models-box" class="model-picker-box" role="group" aria-labelledby="key-policy-models-label">
+                    <label class="model-picker-option model-picker-all">
+                      <input id="key-policy-models-all" type="checkbox" value="*" checked>
+                      <span>All models (<code>*</code>)</span>
+                    </label>
+                    <div id="key-policy-models-list" class="model-picker-list">
+                      <span class="model-picker-empty">No models loaded yet.</span>
+                    </div>
+                  </div>
                 </div>
                 <div class="field">
                   <label for="key-policy-rpm-input">RPM limit</label>
@@ -749,7 +756,7 @@
           </form>
         </section>
 
-        <!-- 06 / SECURITY & 2FA -->
+        <!-- 06 / OPERATIONS -->
         <section class="panel view-panel" id="panel-operations" data-view="operations" aria-labelledby="ops-heading" hidden>
           <div class="panel-head"><div><span class="index-label">CONTROL PLANE</span><h2 id="ops-heading" class="panel-title">Operations</h2><p class="muted">Routing, maintenance, sessions and audit history.</p></div>
             <div class="panel-actions"><button class="btn-outline btn-sm" id="ops-refresh" type="button">Refresh</button><a class="btn-outline btn-sm" href="/docs/operations">Runbook</a></div></div>
@@ -865,11 +872,6 @@
               </table>
             </div>
           </div>
-        </section>
-
-        <section class="panel view-panel" id="panel-security" data-view="security" aria-labelledby="security-heading" hidden>
-          <div class="panel-head"><div><h2 id="security-heading" class="panel-title">Security</h2><p class="workspace-description">Account credentials are managed in your personal account.</p></div></div>
-          <div class="security-box"><h3 class="sub-title">Password and two-factor authentication</h3><p>Review your own credentials in Account. Administrative session revocation and audit history are available in Operations.</p><div class="row-actions"><a class="btn-primary btn-sm" href="/account#security">Account security</a><a class="btn-outline btn-sm" href="#operations" data-jump-view="operations">Operations</a></div></div>
         </section>
 
       </main>

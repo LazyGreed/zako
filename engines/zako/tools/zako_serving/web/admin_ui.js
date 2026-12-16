@@ -18,6 +18,7 @@
     plannedModels: [],
     observedModels: [],
     unplannedModels: [],
+    routingGroupNames: [],
     configDrift: null,
     sysRes: null,
     sysResLive: true,
@@ -44,7 +45,6 @@
     keys: "API keys",
     users: "Users",
     policy: "Policy",
-    security: "Security",
     operations: "Operations",
   };
 
@@ -64,8 +64,6 @@
     policy: "policy",
     settings: "policy",
     "panel-settings": "policy",
-    security: "security",
-    "panel-security": "security",
     operations: "operations",
     "panel-operations": "operations",
   };
@@ -229,6 +227,352 @@
 
   function clearNode(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  // --- Living Notebook custom <select> enhancer ---
+  const lnSelectRegistry = new Set();
+  let lnSelectGlobalsBound = false;
+
+  function closeAllCustomSelects(exceptWrap) {
+    for (const ctrl of lnSelectRegistry) {
+      if (ctrl.wrap !== exceptWrap) ctrl.close(false);
+    }
+  }
+
+  function bindCustomSelectGlobals() {
+    if (lnSelectGlobalsBound) return;
+    lnSelectGlobalsBound = true;
+    document.addEventListener("click", (e) => {
+      for (const ctrl of lnSelectRegistry) {
+        if (ctrl.isOpen() && !ctrl.wrap.contains(e.target)) {
+          ctrl.close(false);
+        }
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        for (const ctrl of lnSelectRegistry) {
+          if (ctrl.isOpen()) {
+            e.stopPropagation();
+            ctrl.close(true);
+            break;
+          }
+        }
+      }
+    });
+  }
+
+  function enhanceSelect(selectEl) {
+    if (!selectEl || selectEl.tagName !== "SELECT" || selectEl.dataset.lnSelectEnhanced === "1") {
+      return;
+    }
+    bindCustomSelectGlobals();
+    selectEl.dataset.lnSelectEnhanced = "1";
+
+    const wrap = el("div", {
+      className: "ln-select" + (selectEl.classList.contains("select-sm") ? " ln-select-sm" : ""),
+    });
+    const labelSpan = el("span", { className: "ln-select-label" });
+    const caretSpan = el("span", { className: "ln-select-caret", "aria-hidden": "true" });
+    const menuId = (selectEl.id || "ln-sel-" + Math.random().toString(36).slice(2, 8)) + "-menu";
+    const trigger = el(
+      "button",
+      {
+        type: "button",
+        className: "ln-select-trigger",
+        "aria-haspopup": "listbox",
+        "aria-expanded": "false",
+        "aria-controls": menuId,
+      },
+      [labelSpan, caretSpan]
+    );
+    const ariaLabel = selectEl.getAttribute("aria-label");
+    if (ariaLabel) trigger.setAttribute("aria-label", ariaLabel);
+
+    const menu = el("ul", {
+      id: menuId,
+      className: "ln-select-menu",
+      role: "listbox",
+      tabindex: "-1",
+      hidden: true,
+    });
+
+    const parent = selectEl.parentNode;
+    if (!parent) return;
+    parent.insertBefore(wrap, selectEl);
+    wrap.appendChild(selectEl);
+    wrap.appendChild(trigger);
+    wrap.appendChild(menu);
+
+    selectEl.classList.add("ln-select-native");
+    selectEl.tabIndex = -1;
+    selectEl.setAttribute("aria-hidden", "true");
+
+    let focusedIdx = -1;
+    let optionNodes = [];
+
+    function isOpen() {
+      return wrap.classList.contains("is-open");
+    }
+
+    function setFocused(idx) {
+      if (!optionNodes.length) {
+        focusedIdx = -1;
+        return;
+      }
+      const clamped = Math.max(0, Math.min(optionNodes.length - 1, idx));
+      focusedIdx = clamped;
+      optionNodes.forEach((li, i) => {
+        li.classList.toggle("is-focused", i === clamped);
+      });
+      if (optionNodes[clamped] && typeof optionNodes[clamped].scrollIntoView === "function") {
+        optionNodes[clamped].scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    function syncUI() {
+      const opts = Array.from(selectEl.options);
+      const selectedOpt = opts[selectEl.selectedIndex] || opts[0] || null;
+      labelSpan.textContent = selectedOpt ? selectedOpt.textContent : "";
+      trigger.disabled = Boolean(selectEl.disabled);
+
+      clearNode(menu);
+      optionNodes = [];
+      opts.forEach((opt, i) => {
+        const selected = i === selectEl.selectedIndex;
+        const li = el("li", {
+          role: "option",
+          className:
+            "ln-select-option" +
+            (selected ? " is-selected" : "") +
+            (opt.disabled ? " is-disabled" : ""),
+          "aria-selected": selected ? "true" : "false",
+          dataset: { value: opt.value, index: String(i) },
+          textContent: opt.textContent,
+        });
+        li.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (opt.disabled) return;
+          selectIndex(i);
+        });
+        li.addEventListener("mouseenter", () => {
+          if (!opt.disabled) setFocused(i);
+        });
+        menu.appendChild(li);
+        optionNodes.push(li);
+      });
+    }
+
+    function open() {
+      if (selectEl.disabled) return;
+      closeAllCustomSelects(wrap);
+      syncUI();
+      wrap.classList.add("is-open");
+      menu.hidden = false;
+      trigger.setAttribute("aria-expanded", "true");
+      setFocused(selectEl.selectedIndex >= 0 ? selectEl.selectedIndex : 0);
+    }
+
+    function close(restoreFocus) {
+      if (!isOpen()) return;
+      wrap.classList.remove("is-open");
+      menu.hidden = true;
+      trigger.setAttribute("aria-expanded", "false");
+      focusedIdx = -1;
+      if (restoreFocus) trigger.focus();
+    }
+
+    function selectIndex(idx) {
+      const opts = Array.from(selectEl.options);
+      if (idx < 0 || idx >= opts.length || opts[idx].disabled) return;
+      const changed = selectEl.selectedIndex !== idx;
+      selectEl.selectedIndex = idx;
+      syncUI();
+      close(true);
+      if (changed) {
+        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+
+    function moveFocus(delta) {
+      const opts = Array.from(selectEl.options);
+      if (!opts.length) return;
+      let next = focusedIdx < 0 ? (selectEl.selectedIndex >= 0 ? selectEl.selectedIndex : 0) : focusedIdx;
+      for (let step = 0; step < opts.length; step++) {
+        next = (next + delta + opts.length) % opts.length;
+        if (!opts[next].disabled) {
+          setFocused(next);
+          return;
+        }
+      }
+    }
+
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (isOpen()) close(false);
+      else open();
+    });
+
+    trigger.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!isOpen()) open();
+        else moveFocus(1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!isOpen()) open();
+        else moveFocus(-1);
+      } else if (e.key === "Home" && isOpen()) {
+        e.preventDefault();
+        setFocused(0);
+      } else if (e.key === "End" && isOpen()) {
+        e.preventDefault();
+        setFocused(optionNodes.length - 1);
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        if (!isOpen()) open();
+        else if (focusedIdx >= 0) selectIndex(focusedIdx);
+      } else if (e.key === "Escape" && isOpen()) {
+        e.preventDefault();
+        e.stopPropagation();
+        close(true);
+      } else if (e.key === "Tab" && isOpen()) {
+        close(false);
+      }
+    });
+
+    // Clicking an associated <label for="selectId"> focuses the native select — forward to trigger
+    selectEl.addEventListener("focus", () => {
+      if (!selectEl.disabled) trigger.focus();
+    });
+    selectEl.addEventListener("change", syncUI);
+    if (selectEl.form) {
+      selectEl.form.addEventListener("reset", () => window.setTimeout(syncUI, 0));
+    }
+
+    // Keep programmatic `selectEl.value = ...` automatically synced
+    const valDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    if (valDesc && valDesc.get && valDesc.set) {
+      Object.defineProperty(selectEl, "value", {
+        configurable: true,
+        get() {
+          return valDesc.get.call(this);
+        },
+        set(v) {
+          valDesc.set.call(this, v);
+          syncUI();
+        },
+      });
+    }
+
+    // Watch dynamic option additions/removals (e.g. renderKeyUserSelectors)
+    if (typeof MutationObserver === "function") {
+      const mo = new MutationObserver(syncUI);
+      mo.observe(selectEl, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    }
+
+    lnSelectRegistry.add({ wrap, close, isOpen, syncUI });
+    syncUI();
+  }
+
+  function enhanceAllSelects(root) {
+    const scope = root || document;
+    scope.querySelectorAll("select").forEach(enhanceSelect);
+  }
+
+  // --- API Key Allowed Models multi-select picker ---
+  function collectAvailableModelIds() {
+    const ids = new Set();
+    const addModel = (m) => {
+      if (!m) return;
+      if (typeof m === "string") {
+        const s = m.trim();
+        if (s && s !== "*") ids.add(s);
+        return;
+      }
+      if (typeof m === "object") {
+        const s = String(m.model_id || m.id || "").trim();
+        if (s && s !== "*") ids.add(s);
+      }
+    };
+    if (Array.isArray(state.models)) state.models.forEach(addModel);
+    if (Array.isArray(state.observedModels)) state.observedModels.forEach(addModel);
+    if (Array.isArray(state.plannedModels)) state.plannedModels.forEach(addModel);
+    if (Array.isArray(state.cluster?.nodes)) {
+      for (const n of state.cluster.nodes) {
+        if (Array.isArray(n?.models)) n.models.forEach(addModel);
+        if (n?.model_slots && typeof n.model_slots === "object" && !Array.isArray(n.model_slots)) {
+          Object.keys(n.model_slots).forEach(addModel);
+        }
+      }
+    }
+    if (Array.isArray(state.routingGroupNames)) {
+      state.routingGroupNames.forEach(addModel);
+    }
+    return [...ids].sort((a, b) => a.localeCompare(b));
+  }
+
+  function renderKeyPolicyModelsPicker() {
+    const listEl = document.getElementById("key-policy-models-list");
+    const allCb = document.getElementById("key-policy-models-all");
+    if (!listEl) return;
+
+    const checkedBefore = new Set(
+      Array.from(listEl.querySelectorAll("input.key-policy-model-cb:checked")).map((cb) => cb.value)
+    );
+    const modelIds = collectAvailableModelIds();
+    clearNode(listEl);
+
+    if (!modelIds.length) {
+      listEl.appendChild(
+        el("span", { className: "model-picker-empty", textContent: "No cluster models detected yet." })
+      );
+      if (allCb) allCb.checked = true;
+      return;
+    }
+
+    const useAll = !allCb || allCb.checked;
+    for (const mid of modelIds) {
+      const cb = el("input", {
+        type: "checkbox",
+        className: "key-policy-model-cb",
+        value: mid,
+      });
+      cb.checked = !useAll && checkedBefore.has(mid);
+      cb.addEventListener("change", () => {
+        if (!allCb) return;
+        const anyChecked = Boolean(listEl.querySelector("input.key-policy-model-cb:checked"));
+        allCb.checked = !anyChecked;
+      });
+      listEl.appendChild(
+        el("label", { className: "model-picker-option", title: mid }, [
+          cb,
+          el("span", { textContent: mid }),
+        ])
+      );
+    }
+  }
+
+  function wireKeyPolicyModelsPicker() {
+    const allCb = document.getElementById("key-policy-models-all");
+    const listEl = document.getElementById("key-policy-models-list");
+    if (allCb && listEl) {
+      allCb.addEventListener("change", () => {
+        if (allCb.checked) {
+          listEl.querySelectorAll("input.key-policy-model-cb").forEach((cb) => {
+            cb.checked = false;
+          });
+        } else {
+          const anyChecked = Boolean(listEl.querySelector("input.key-policy-model-cb:checked"));
+          if (!anyChecked) {
+            const first = listEl.querySelector("input.key-policy-model-cb");
+            if (first) first.checked = true;
+            else allCb.checked = true;
+          }
+        }
+      });
+    }
+    renderKeyPolicyModelsPicker();
   }
 
   // --- Formatting helpers ---
@@ -1008,6 +1352,7 @@
     }
     renderUsersTable();
     renderKeyUserSelectors();
+    renderKeyPolicyModelsPicker();
     renderKeysTable();
     renderClusterPanel();
     renderModelsTable();
@@ -1779,9 +2124,22 @@
         onClick: () => confirmRemoveNode(node),
       });
 
-      nameCell.appendChild(el("div", {className:"user-cell-sub",textContent:url,title:url}));
-      const stackCell = (...pairs) => el("td",null,el("div",{className:"cell-stack"},pairs.map(([label,cell]) =>
-        el("div",null,[el("span",{className:"muted",textContent:label+" "}),el("span",{className:"num",textContent:cell.textContent})]))));
+      nameCell.appendChild(el("div", { className: "user-cell-sub cluster-endpoint", textContent: url, title: url }));
+      const stackCell = (...pairs) =>
+        el(
+          "td",
+          { className: "cluster-metric-cell" },
+          el(
+            "div",
+            { className: "cell-stack" },
+            pairs.map(([label, cell]) =>
+              el("div", { className: "cell-stack-row" }, [
+                el("span", { className: "cell-stack-label muted", textContent: label }),
+                el("span", { className: "cell-stack-val num", textContent: cell.textContent }),
+              ])
+            )
+          )
+        );
       const tr = el("tr", null, [
         nameCell, tierCell, statusCell, maxCtxCell,
         stackCell([execSlots !== null ? "Exec" : "Active", concCell], [hasMaxQueue ? "Queue" : "Queued", queueCell]),
@@ -1792,6 +2150,7 @@
       ]);
       tbody.appendChild(tr);
     }
+    renderKeyPolicyModelsPicker();
   }
 
   function renderFooterTimestamp() {
@@ -2107,18 +2466,22 @@
       expiresAt = d.toISOString();
     }
 
-    const policyModelsInput = document.getElementById("key-policy-models-input");
+    const policyModelsAll = document.getElementById("key-policy-models-all");
+    const policyModelsList = document.getElementById("key-policy-models-list");
     const policyRpmInput = document.getElementById("key-policy-rpm-input");
     const policyTpmInput = document.getElementById("key-policy-tpm-input");
     const policyMaxTokensInput = document.getElementById("key-policy-max-tokens-input");
 
     const policy = {};
-    if (policyModelsInput && policyModelsInput.value.trim()) {
-      const models = policyModelsInput.value
-        .split(",")
-        .map((s) => s.trim())
+    if (policyModelsList && (!policyModelsAll || !policyModelsAll.checked)) {
+      const selectedModels = Array.from(
+        policyModelsList.querySelectorAll("input.key-policy-model-cb:checked")
+      )
+        .map((cb) => cb.value.trim())
         .filter(Boolean);
-      if (models.length > 0) policy.allowed_models = models;
+      if (selectedModels.length > 0) {
+        policy.allowed_models = selectedModels;
+      }
     }
     if (policyRpmInput && policyRpmInput.value.trim() !== "") {
       const rpm = parseOptionalPositiveInt(policyRpmInput.value);
@@ -2163,7 +2526,12 @@
       const res = await apiRequest("POST", "/admin/api/keys", payload);
       nameInput.value = "";
       expiresInput.value = "";
-      if (policyModelsInput) policyModelsInput.value = "";
+      if (policyModelsAll) policyModelsAll.checked = true;
+      if (policyModelsList) {
+        policyModelsList.querySelectorAll("input.key-policy-model-cb").forEach((cb) => {
+          cb.checked = false;
+        });
+      }
       if (policyRpmInput) policyRpmInput.value = "";
       if (policyTpmInput) policyTpmInput.value = "";
       if (policyMaxTokensInput) policyMaxTokensInput.value = "";
@@ -3079,7 +3447,7 @@
     });
   }
 
-  // --- Admin Security (Password + 2FA) ---
+  // --- Admin Identity Badges ---
   function renderAdminSecurityStatus() {
     const sideUser = document.getElementById("sidebar-admin-user");
     const sideEmail = document.getElementById("sidebar-admin-email");
@@ -3088,7 +3456,7 @@
     if (sideUser) {
       const name = u ? (u.username || u.email || "admin") : "—";
       sideUser.textContent = name;
-      sideUser.title = name;
+      sideUser.title = "Manage account & security";
     }
     if (sideEmail) {
       const showEmail = Boolean(u && u.email && u.email !== u.username);
@@ -3104,10 +3472,9 @@
     }
     const headerUser = document.getElementById("topbar-admin-badge");
     if (headerUser) {
-      const u = state.currentUser;
       headerUser.hidden = !u;
       headerUser.textContent = u ? (u.username || u.email || "admin") : "";
-      headerUser.title = u ? (u.role || "admin") : "Current administrator";
+      headerUser.title = "Manage account & security";
     }
   }
 
@@ -3269,14 +3636,31 @@
             onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
           })
         : null;
-      root.append(el("article",{className:"ops-node"},[
-        el("div",{className:"ops-node-head"},[
-          el("div",null,[el("h4",{textContent:name}),el("p",{className:"muted",textContent:n?.url||"Waiting for worker registration"})]),
-          el("div",{className:"row-actions"},[cooldownPill, el("span",{className:"badge",textContent:status})]),
-        ]),
-        el("div",{className:"ops-node-stats"},opStats),
-        el("div",{className:"ops-controls"},[el("label",null,["Weight",weight]),el("label",null,["Gateway slot cap",cap]),el("label",null,["Max memory budget (GiB)",memBudget]),el("div",{className:"row-actions"},[save,editBtn,toggle,drainBtn,resetCooldownBtn])])
-      ]));
+      root.append(
+        el("article", { className: "ops-node" }, [
+          el("div", { className: "ops-node-head" }, [
+            el("div", { className: "ops-node-ident" }, [
+              el("h4", { textContent: name }),
+              el("p", {
+                className: "muted ops-node-endpoint",
+                textContent: n?.url || "Waiting for worker registration",
+                title: n?.url || "",
+              }),
+            ]),
+            el("div", { className: "ops-node-status-wrap" }, [
+              cooldownPill,
+              el("span", { className: "badge", textContent: status }),
+            ]),
+          ]),
+          el("div", { className: "ops-node-stats" }, opStats),
+          el("div", { className: "ops-node-inputs" }, [
+            el("label", { className: "ops-node-field" }, [el("span", { textContent: "Weight" }), weight]),
+            el("label", { className: "ops-node-field" }, [el("span", { textContent: "Gateway slot cap" }), cap]),
+            el("label", { className: "ops-node-field" }, [el("span", { textContent: "Max memory budget (GiB)" }), memBudget]),
+          ]),
+          el("div", { className: "ops-node-actions" }, [save, editBtn, toggle, drainBtn, resetCooldownBtn]),
+        ])
+      );
     }
   }
   function renderOpsSessions(rows) {
@@ -3385,6 +3769,8 @@
       const entries = rawGroups && typeof rawGroups === "object" && !Array.isArray(rawGroups)
         ? Object.entries(rawGroups)
         : [];
+      state.routingGroupNames = entries.map(([name]) => name);
+      renderKeyPolicyModelsPicker();
       if (!entries.length) {
         opsEmpty(tbody, 5, "No routing groups configured.");
         return;
@@ -3910,27 +4296,9 @@
     const mcPresetGemma4 = document.getElementById("mc-preset-gemma4");
     if (mcPresetGemma4) mcPresetGemma4.addEventListener("click", () => applyModelPreset("gemma4"));
 
-    // Admin security: password & 2FA
-    const adminPwForm = document.getElementById("admin-pw-form");
-    if (adminPwForm) {
-      adminPwForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const errEl = document.getElementById("admin-pw-error");
-        errEl.hidden = true;
-        try {
-          await apiRequest("POST", "/admin/api/password", {
-            current_password: document.getElementById("admin-pw-current").value,
-            new_password: document.getElementById("admin-pw-new").value,
-          });
-          document.getElementById("admin-pw-current").value = "";
-          document.getElementById("admin-pw-new").value = "";
-          showToast("Admin password updated.", "ok");
-        } catch (err) {
-          errEl.textContent = err.message || "Failed to update password.";
-          errEl.hidden = false;
-        }
-      });
-    }
+    // Living Notebook custom selects & allowed-models picker
+    enhanceAllSelects(document);
+    wireKeyPolicyModelsPicker();
 
     // Session-only authentication (username/password + TOTP)
     writeStorage("sessionStorage", SESSION_KEY, null);

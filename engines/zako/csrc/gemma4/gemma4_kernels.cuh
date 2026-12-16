@@ -1974,10 +1974,14 @@ __global__ void moe_bucket_tokens_kernel(
     }
     __syncthreads();
 
+    const int lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < total_pairs; i += blockDim.x) {
         int eid = topk_ids[i];
         if (eid >= 0 && eid < num_experts) {
-            atomicAdd(&s_counts[eid], 1);
+            uint32_t peers = __match_any_sync(__activemask(), eid);
+            if (lane == (__ffs(peers) - 1)) {
+                atomicAdd(&s_counts[eid], __popc(peers));
+            }
         }
     }
     __syncthreads();
@@ -1997,7 +2001,14 @@ __global__ void moe_bucket_tokens_kernel(
     for (int i = threadIdx.x; i < total_pairs; i += blockDim.x) {
         int eid = topk_ids[i];
         if (eid >= 0 && eid < num_experts) {
-            int pos = atomicAdd(&s_counts[eid], 1);
+            uint32_t peers = __match_any_sync(__activemask(), eid);
+            int leader = __ffs(peers) - 1;
+            int base = 0;
+            if (lane == leader) {
+                base = atomicAdd(&s_counts[eid], __popc(peers));
+            }
+            base = __shfl_sync(peers, base, leader);
+            int pos = base + __popc(peers & ((1u << lane) - 1u));
             int dst = s_offsets[eid] + pos;
             exp_slots[dst]   = i;
             exp_inv_slots[i] = dst;

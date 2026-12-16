@@ -1543,6 +1543,407 @@ body { font-size: 14px; line-height: 1.5; }
   color: var(--graphite);
   white-space: nowrap;
 }
+
+/* =====================================================================
+   LIVING NOTEBOOK ADMIN POLISH (0px radius, high-specificity overrides)
+   ===================================================================== */
+
+/* 1. Registered Workers table: zero mid-word / mid-IP wrapping */
+#panel-cluster .table-wrap {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+#cluster-table.data-table {
+  width: 100%;
+  min-width: 1180px;
+  table-layout: auto;
+  border-collapse: collapse;
+}
+#cluster-table.data-table th {
+  white-space: nowrap;
+  padding: 12px 16px;
+}
+#cluster-table.data-table td {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+  padding: 12px 16px;
+  vertical-align: middle;
+}
+#cluster-table.data-table td .user-cell-name,
+#cluster-table.data-table td .user-cell-sub,
+#cluster-table.data-table td .cluster-endpoint,
+#cluster-table.data-table td .badge,
+#cluster-table.data-table td .node-status-pill {
+  white-space: nowrap;
+}
+#cluster-table.data-table td .node-error-sub {
+  white-space: normal;
+  max-width: 240px;
+  overflow-wrap: break-word;
+}
+#cluster-table.data-table td.models-cell {
+  white-space: nowrap;
+}
+#cluster-table.data-table td.actions-col .row-actions {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+#cluster-table.data-table .cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: max-content;
+}
+#cluster-table.data-table .cell-stack-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+#cluster-table.data-table .cell-stack-label,
+#cluster-table.data-table .cell-stack-val {
+  white-space: nowrap;
+}
+
+/* 2. Living Notebook Custom Select (0px radius, paper/ink/cobalt) */
+.ln-select {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  display: block;
+}
+.ln-select.ln-select-sm {
+  width: auto;
+  min-width: 150px;
+  display: inline-block;
+}
+.ln-select-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.ln-select-trigger {
+  width: 100%;
+  min-height: 37px;
+  height: 37px;
+  padding: 0 32px 0 10px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  position: relative;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.ln-select.ln-select-sm .ln-select-trigger {
+  min-height: 36px;
+  height: 36px;
+  font-size: 12px;
+}
+.ln-select-trigger:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--paper-alt);
+}
+.ln-select.is-open .ln-select-trigger,
+.ln-select-trigger:focus-visible {
+  outline: none;
+  border-color: var(--cobalt);
+  background: var(--paper);
+}
+.ln-select-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: var(--paper-alt);
+}
+.ln-select-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ln-select-caret {
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--graphite);
+  border-bottom: 1.5px solid var(--graphite);
+  transform: translateY(-65%) rotate(45deg);
+  transition: transform 0.12s ease, border-color 0.12s ease;
+  pointer-events: none;
+}
+.ln-select.is-open .ln-select-caret {
+  transform: translateY(-30%) rotate(225deg);
+  border-color: var(--cobalt);
+}
+.ln-select-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  right: 0;
+  min-width: 100%;
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 2px 0;
+  list-style: none;
+  background: var(--paper);
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  z-index: 120;
+  box-shadow: 0 6px 18px rgba(23, 25, 27, 0.12);
+}
+.ln-select-option {
+  padding: 7px 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-left: 2px solid transparent;
+  transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+}
+.ln-select-option:hover,
+.ln-select-option.is-focused {
+  background: var(--paper-alt);
+  color: var(--ink);
+}
+.ln-select-option.is-selected {
+  background: var(--selected, var(--paper-alt));
+  color: var(--cobalt-deep, var(--cobalt));
+  border-left-color: var(--cobalt);
+  font-weight: 600;
+}
+.ln-select-option.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 3. API Key Creation: Allowed Models multi-select box */
+.key-policy-models-field {
+  grid-column: 1 / -1;
+}
+.key-policy-models-field .field-label {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--graphite);
+}
+.model-picker-box {
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  background: var(--paper);
+  display: flex;
+  flex-direction: column;
+}
+.model-picker-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  margin: 0;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink);
+  user-select: none;
+  transition: background 0.1s ease;
+}
+.model-picker-option:hover {
+  background: var(--paper-alt);
+}
+.model-picker-option input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--cobalt);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.model-picker-all {
+  background: var(--paper-alt);
+  border-bottom: 1px solid var(--rules);
+  font-weight: 600;
+}
+.model-picker-all code {
+  font-family: var(--font-mono);
+  color: var(--cobalt-deep, var(--cobalt));
+}
+.model-picker-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  max-height: 156px;
+  overflow-y: auto;
+  padding: 4px;
+  gap: 2px;
+}
+.model-picker-empty {
+  grid-column: 1 / -1;
+  padding: 8px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--graphite);
+}
+
+/* 4. Worker Routing Policies cards (#ops-nodes) */
+#ops-nodes.ops-nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
+  gap: 14px;
+}
+#ops-nodes .ops-node {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  background: var(--paper);
+}
+#ops-nodes .ops-node-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+#ops-nodes .ops-node-ident {
+  min-width: 0;
+  flex: 1;
+}
+#ops-nodes .ops-node-head h4 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+}
+#ops-nodes .ops-node-endpoint {
+  margin: 3px 0 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--graphite);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#ops-nodes .ops-node-status-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+#ops-nodes .ops-node-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 8px 0;
+  border-top: 1px solid var(--rules);
+  border-bottom: 1px solid var(--rules);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--graphite);
+  font-variant-numeric: tabular-nums;
+}
+#ops-nodes .ops-node-inputs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+#ops-nodes .ops-node-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--graphite);
+}
+#ops-nodes .ops-node-field > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#ops-nodes .ops-node-field input {
+  width: 100%;
+  min-width: 0;
+}
+#ops-nodes .ops-node-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding-top: 12px;
+  border-top: 1px solid var(--rules);
+  margin-top: auto;
+}
+@media (max-width: 680px) {
+  #ops-nodes .ops-node-inputs {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 6. Clickable username link to /account */
+.topbar .user-badge-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 31px;
+  padding: 4px 10px;
+  text-decoration: none;
+  cursor: pointer;
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  background: var(--paper-alt);
+  color: var(--ink);
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.topbar .user-badge-link:hover {
+  background: var(--control-hover, var(--paper));
+  border-color: var(--cobalt);
+  color: var(--cobalt-deep, var(--cobalt));
+}
+.sidebar-identity .sidebar-user-link {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 6px;
+  margin-left: -6px;
+  text-decoration: none;
+  border: 1px solid transparent;
+  border-radius: 0;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.sidebar-identity .sidebar-user-link:hover {
+  background: var(--paper);
+  border-color: var(--rules);
+  color: var(--cobalt-deep, var(--cobalt));
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }

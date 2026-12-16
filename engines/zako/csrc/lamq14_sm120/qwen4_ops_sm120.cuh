@@ -1897,21 +1897,25 @@ __global__ void qwen4_qsa_topk512_sm120_kernel(
             agg_add(__float_as_uint(v.z));
             agg_add(__float_as_uint(v.w));
         }
+        auto agg_add_div = [&](uint32_t bits) {
+            if ((bits & mask) == pfx) {
+                uint32_t bin = (bits >> shift) & bmask;
+                uint32_t peers = __match_any_sync(__activemask(), bin);
+                if ((tid & 31) == (__ffs(peers) - 1)) {
+                    atomicAdd(&s_hist[bin], (uint32_t)__popc(peers));
+                }
+            }
+        };
         for (int g4 = n4_full + tid; g4 < n4; g4 += 256) {
             float4 v = sc4[g4];
-            uint32_t b0 = __float_as_uint(v.x);
-            uint32_t b1 = __float_as_uint(v.y);
-            uint32_t b2 = __float_as_uint(v.z);
-            uint32_t b3 = __float_as_uint(v.w);
-            if ((b0 & mask) == pfx) atomicAdd(&s_hist[(b0 >> shift) & bmask], 1u);
-            if ((b1 & mask) == pfx) atomicAdd(&s_hist[(b1 >> shift) & bmask], 1u);
-            if ((b2 & mask) == pfx) atomicAdd(&s_hist[(b2 >> shift) & bmask], 1u);
-            if ((b3 & mask) == pfx) atomicAdd(&s_hist[(b3 >> shift) & bmask], 1u);
+            agg_add_div(__float_as_uint(v.x));
+            agg_add_div(__float_as_uint(v.y));
+            agg_add_div(__float_as_uint(v.z));
+            agg_add_div(__float_as_uint(v.w));
         }
         int g_tail = (n4 << 2) + tid;
         if (g_tail < completed) {
-            uint32_t bits = __float_as_uint(sc[g_tail]);
-            if ((bits & mask) == pfx) atomicAdd(&s_hist[(bits >> shift) & bmask], 1u);
+            agg_add_div(__float_as_uint(sc[g_tail]));
         }
         __syncthreads();
 

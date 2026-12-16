@@ -3411,7 +3411,11 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     __syncthreads();
 
     int total = B * TOP_K;
-    for (int i = tid; i < total; i += 256) atomicAdd(&s_cnt[topk_ids[i]], 1);
+    for (int i = tid; i < total; i += 256) {
+        int e = topk_ids[i];
+        uint32_t peers = __match_any_sync(__activemask(), e);
+        if (lane == (__ffs(peers) - 1)) atomicAdd(&s_cnt[e], __popc(peers));
+    }
     __syncthreads();
 
     int c = s_cnt[tid];
@@ -3473,7 +3477,12 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
 
     for (int i = tid; i < total; i += 256) {
         int e = topk_ids[i];
-        int pos = s_off[e] + atomicAdd(&s_cnt[e], 1);
+        uint32_t peers = __match_any_sync(__activemask(), e);
+        int leader = __ffs(peers) - 1;
+        int base = 0;
+        if (lane == leader) base = atomicAdd(&s_cnt[e], __popc(peers));
+        base = __shfl_sync(peers, base, leader);
+        int pos = s_off[e] + base + __popc(peers & ((1u << lane) - 1u));
         sorted_tok[pos]  = i >> 3;
         sorted_slot[pos] = i & 7;
     }
