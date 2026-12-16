@@ -86,9 +86,15 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             int B_slots = B / batch_verify_vt;
             k_gdn_conv1d_silu_batch_verify_iq<<<dim3(64, B_slots), 128, 0, stream>>>(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_gdn_preconv[gi], d_batch_slot_ids, batch_verify_vt);
-            k_gdn_recurrence_batch_verify_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
-                qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                d_gdn_state_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, false);
+            if (use_gdn_state_bf16 && d_gdn_state_bf16_all[gi]) {
+                k_gdn_recurrence_batch_verify_bf16_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
+                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                    d_gdn_state_bf16_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr);
+            } else {
+                k_gdn_recurrence_batch_verify_iq<<<dim3(32, 16, B_slots), 128, 0, stream>>>(
+                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                    d_gdn_state_all[gi], d_batch_slot_ids, d_gdn_core, batch_verify_vt, nullptr, false);
+            }
         } else if (is_multi_slot) {
             k_gdn_conv1d_silu_batch_iq<<<dim3(64, B), 128, 0, stream>>>(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state_all[gi], d_batch_slots);

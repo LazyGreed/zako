@@ -1965,6 +1965,33 @@ __global__ void __launch_bounds__(256) k_gdn_zero_bf16_slot(
     __stcs(dst, make_uint4(0u, 0u, 0u, 0u));
 }
 
+// Mirror BF16 GDN state -> FP32 GDN state for a single slot across all 30 layers
+// (used when a slot transitions from BF16 batch-verify back to FP32 B=1/decode/checkpoint).
+// Grid: dim3(256, 30), Block: (256)
+__global__ void __launch_bounds__(256) k_gdn_sync_bf16_to_fp32_slot(
+    const GdnCommitLayerDesc* __restrict__ descs,
+    __nv_bfloat16* const* __restrict__ state_bf16_ptrs,
+    int slot_id
+) {
+    const int gi = blockIdx.y;
+    const size_t idx8 = ((size_t)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (idx8 >= GDN_BATCH_STATE_SLOT_STRIDE) return;
+
+    const uint4* src = reinterpret_cast<const uint4*>(
+        state_bf16_ptrs[gi] + (size_t)slot_id * GDN_BATCH_STATE_SLOT_STRIDE + idx8);
+    float4* dst = reinterpret_cast<float4*>(
+        descs[gi].state_all + (size_t)slot_id * GDN_BATCH_STATE_SLOT_STRIDE + idx8);
+
+    uint4 raw = __ldcs(src);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float2 p0 = __bfloat1622float2(b2[0]);
+    float2 p1 = __bfloat1622float2(b2[1]);
+    float2 p2 = __bfloat1622float2(b2[2]);
+    float2 p3 = __bfloat1622float2(b2[3]);
+    __stcs(dst + 0, make_float4(p0.x, p0.y, p1.x, p1.y));
+    __stcs(dst + 1, make_float4(p2.x, p2.y, p3.x, p3.y));
+}
+
 __global__ void __launch_bounds__(256) k_scatter_cold_part8(
     const float* __restrict__ packed_src, // [n_cold, 2048]
     const int* __restrict__ dst_indices,  // [n_cold]

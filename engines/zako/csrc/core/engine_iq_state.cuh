@@ -387,6 +387,10 @@ struct Qwen4IQEngine {
     __nv_bfloat16* d_df_v_cache[DF_NUM_LAYERS]{};
     int            slot_df_ctx_len[MAX_BATCH_SLOTS]{};
     bool           slot_df_valid[MAX_BATCH_SLOTS]{};
+    bool           slot_gdn_bf16_dirty[MAX_BATCH_SLOTS]{};
+    bool           slot_gdn_fp32_dirty[MAX_BATCH_SLOTS]{};
+    inline void ensure_slot_gdn_bf16(int lane);
+    inline void ensure_slot_gdn_fp32(int lane);
     cudaGraphExec_t graph_df_draft_slot[MAX_BATCH_SLOTS]{};
 
     // Scratch / Activations (sized for pf_chunk = 256!)
