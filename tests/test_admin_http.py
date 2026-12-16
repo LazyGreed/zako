@@ -233,15 +233,28 @@ def test_admin_static_assets_and_public_routes(admin_server):
     assert 'href="/account#security"' not in html_text
     assert "Account security" not in html_text
 
-    # Username links next to Sign Out and in sidebar footer navigate to /account
-    assert (
-        '<a id="topbar-admin-badge" class="user-badge user-badge-link" href="/account" title="Manage account &amp; security">'
-        in html_text
-    )
+    # Header User Menu dropdown (My Account + icon-only Appearance + Sign Out) and sidebar footer link
+    assert 'id="theme-preference"' not in html_text
+    assert 'id="user-menu-trigger"' in html_text
+    assert 'id="user-menu-dropdown"' in html_text
+    assert 'id="topbar-admin-badge"' in html_text
+    assert 'id="user-menu-account-link"' in html_text
+    assert 'href="/account"' in html_text
+    assert 'data-theme-value="system"' in html_text
+    assert 'data-theme-value="light"' in html_text
+    assert 'data-theme-value="dark"' in html_text
+    assert 'id="sign-out-btn"' in html_text
     assert (
         '<a id="sidebar-admin-user" class="sidebar-user-val sidebar-user-link" href="/account" title="Manage account &amp; security">'
         in html_text
     )
+
+    # Overview drops duplicated Host resources; Workers owns Worker routing policies (#ops-nodes)
+    assert 'id="overview-sysres-grid"' not in html_text
+    cluster_section = html_text.split('id="panel-cluster"', 1)[1].split('id="panel-models"', 1)[0]
+    ops_section = html_text.split('id="panel-operations"', 1)[1]
+    assert 'id="ops-nodes"' in cluster_section
+    assert 'id="ops-nodes"' not in ops_section
 
     status, _hdrs, js_raw = _request(port, "GET", "/admin/admin_ui.js")
     assert status == 200
@@ -261,6 +274,10 @@ def test_admin_static_assets_and_public_routes(admin_server):
     assert "function renderKeyPolicyModelsPicker(" in js_text
     assert "ops-node-inputs" in js_text
     assert "ops-node-actions" in js_text
+    assert "ops-node-metrics" in js_text
+    assert "ops-model-chip" in js_text
+    assert "quota-cell-wrap" in js_text
+    assert "function refreshWorkerPolicies(" in js_text
     assert "cell-stack-row" in js_text
     assert '"panel-security"' not in js_text
 

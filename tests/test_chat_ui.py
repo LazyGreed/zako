@@ -327,3 +327,65 @@ def test_chat_ui_sidebar_collapse_toggle_in_sidebar():
     assert '"Expand sidebar" : "Collapse sidebar"' in js
     assert 'localStorage.setItem("zako.chat.sidebar"' in js
     assert 'elements.sidebar.classList.toggle("is-open")' in js
+def test_chat_ui_user_menu_and_native_control_scrub():
+    import re
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[1]
+    web_dir = repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web"
+    html = (web_dir / "chat_ui.html").read_text(encoding="utf-8")
+    css = (web_dir / "chat_ui.css").read_text(encoding="utf-8")
+    js = (web_dir / "chat_ui.js").read_text(encoding="utf-8")
+
+    aside_start = html.index('<aside class="sidebar" id="sidebar"')
+    aside_end = html.index("</aside>", aside_start)
+    sidebar_html = html[aside_start:aside_end]
+    topbar_start = html.index('<header class="topbar">')
+    topbar_end = html.index("</header>", topbar_start)
+    topbar_html = html[topbar_start:topbar_end]
+
+    # Sidebar theme switch removed; no standalone Account link in topbar
+    assert "theme-switch" not in sidebar_html
+    assert 'data-theme-choice=' not in sidebar_html
+    assert '<a class="quiet account-link" href="/account">Account</a>' not in topbar_html
+
+    # User Menu Dropdown present in topbar
+    assert 'id="user-menu"' in topbar_html
+    assert 'id="user-menu-trigger"' in topbar_html
+    assert 'id="user-menu-label"' in topbar_html
+    assert 'id="user-menu-panel"' in topbar_html
+    assert 'href="/account"' in topbar_html and "My Account" in topbar_html
+    assert 'id="user-menu-logout"' in topbar_html
+    assert 'id="user-menu-signin"' in topbar_html
+
+    # 3 icon-only theme buttons (no visible text inside buttons)
+    for choice in ("system", "light", "dark"):
+        m = re.search(
+            rf'<button[^>]*data-theme-choice="{choice}"[^>]*>(.*?)</button>',
+            topbar_html,
+            re.DOTALL,
+        )
+        assert m is not None, f"missing theme button {choice}"
+        btn_tag = m.group(0)
+        inner = m.group(1)
+        assert 'title="' in btn_tag and 'aria-label="' in btn_tag
+        stripped_text = re.sub(r"<[^>]+>", "", inner).strip()
+        assert stripped_text == "", f"theme button {choice} must be icon-only, got {stripped_text!r}"
+
+    # Zero native <select>, checkbox, radio, or range inputs
+    assert "<select" not in html.lower()
+    for bad_type in ('type="checkbox"', 'type="radio"', 'type="range"'):
+        assert bad_type not in html.lower()
+
+    # CSS scrubs native number spin buttons & native progress bar, styles user menu
+    assert "::-webkit-inner-spin-button" in css
+    assert "::-webkit-outer-spin-button" in css
+    assert "-moz-appearance:textfield" in css
+    assert "::-webkit-progress-bar" in css
+    assert "::-webkit-progress-value" in css
+    assert ".user-menu-panel" in css
+    assert '.user-menu-theme-btn[aria-pressed="true"]' in css
+
+    # JS wires user menu state, dismissal, and logout
+    assert "setUserMenuState" in js
+    assert "closeUserMenu" in js
+    assert '"/auth/logout"' in js

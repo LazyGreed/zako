@@ -219,7 +219,7 @@ input:focus,select:focus,textarea:focus { border-color:var(--cobalt); outline-co
   .topbar { display:grid; grid-template-columns:auto auto minmax(0,1fr); align-items:center; gap:8px 6px; }
   .topbar-left { grid-column:1 / 3; grid-row:1; }
   .topbar-right { display:contents; }
-  .topbar #sign-out-btn,.topbar #btn-logout { grid-column:3; grid-row:1; justify-self:end; }
+  .topbar #sign-out-btn,.topbar #btn-logout,.topbar .user-menu { grid-column:3; grid-row:1; justify-self:end; }
   .topbar #auto-refresh-toggle { grid-column:1; grid-row:2; }
   .topbar #refresh-btn { grid-column:2; grid-row:2; }
   .topbar #btn-refresh { grid-column:1 / 3; grid-row:2; justify-self:start; }
@@ -311,4 +311,224 @@ input:focus,select:focus,textarea:focus { border-color:var(--cobalt); outline-co
  .usage-summary > div:nth-child(-n+2) { border-bottom:1px solid var(--rules); }
  .usage-summary > div:nth-child(2n) { border-right:0; }
  .sysres-val { font-size:11px; }
+}
+
+/* Native OS control scrub: number spinners & flat Living Notebook checkboxes. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+input[type="checkbox"]:not(.switch-input):not(.toggle-switch) {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-content: center;
+  background: var(--surface);
+  border: 1px solid var(--graphite);
+  border-radius: 0;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+input[type="checkbox"]:not(.switch-input):not(.toggle-switch)::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid var(--paper);
+  border-bottom: 2px solid var(--paper);
+  transform: translateY(-1px) rotate(45deg) scale(0);
+  transition: transform 0.1s ease;
+}
+input[type="checkbox"]:not(.switch-input):not(.toggle-switch):hover:not(:disabled) {
+  border-color: var(--cobalt);
+}
+input[type="checkbox"]:not(.switch-input):not(.toggle-switch):checked {
+  background: var(--cobalt);
+  border-color: var(--cobalt);
+}
+input[type="checkbox"]:not(.switch-input):not(.toggle-switch):checked::after {
+  transform: translateY(-1px) rotate(45deg) scale(1);
+}
+input[type="checkbox"]:not(.switch-input):not(.toggle-switch):focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: 2px;
+}
+input[type="checkbox"]:not(.switch-input):not(.toggle-switch):disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.switch input[type="checkbox"] {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+}
+.switch input[type="checkbox"]::after {
+  display: none;
+}
+
+/* Shared Living Notebook header User Menu Dropdown (/account & /admin). */
+.user-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.user-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 31px;
+  min-height: 31px;
+  max-width: 200px;
+  padding: 0 10px;
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.user-menu-trigger:hover,
+.user-menu-trigger[aria-expanded="true"] {
+  background: var(--control-hover);
+  border-color: var(--graphite);
+}
+.user-menu-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.user-menu-chevron {
+  flex-shrink: 0;
+  color: var(--graphite);
+  transition: transform 0.14s ease;
+}
+.user-menu-trigger[aria-expanded="true"] .user-menu-chevron {
+  transform: rotate(180deg);
+}
+.user-menu-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 214px;
+  max-width: calc(100vw - 24px);
+  z-index: 90;
+  background: var(--surface);
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  padding: 4px 0;
+  display: flex;
+  flex-direction: column;
+  box-shadow: none;
+}
+.user-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-decoration: none;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.user-menu-item svg {
+  flex-shrink: 0;
+  color: var(--graphite);
+}
+.user-menu-item:hover,
+.user-menu-item:focus-visible {
+  background: var(--control-hover);
+  color: var(--cobalt-deep);
+}
+.user-menu-item:hover svg,
+.user-menu-item:focus-visible svg {
+  color: currentColor;
+}
+.user-menu-item.is-danger:hover,
+.user-menu-item.is-danger:focus-visible {
+  color: var(--danger);
+}
+.user-menu-divider {
+  height: 1px;
+  background: var(--rules);
+  margin: 4px 0;
+  border: 0;
+}
+.user-menu-appearance {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+}
+.user-menu-appearance-label {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--graphite);
+}
+.user-menu-theme-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--rules);
+  border-radius: 0;
+  background: var(--paper-alt);
+  padding: 2px;
+  gap: 2px;
+}
+.user-menu-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--graphite);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.user-menu-theme-btn:hover {
+  background: var(--control-hover);
+  color: var(--ink);
+}
+.user-menu-theme-btn.is-active,
+.user-menu-theme-btn[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--cobalt-deep);
+  border-color: var(--cobalt);
 }

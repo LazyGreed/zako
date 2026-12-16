@@ -12,6 +12,9 @@ document.addEventListener("DOMContentLoaded", () => {
     model: $("model"), modelValue: $("model-value"), modelMenu: $("model-menu"),
     thinking: $("thinking"), thinkingValue: $("thinking-value"), thinkingMenu: $("thinking-menu"),
     refresh: $("refresh"), connection: $("connection"), settings: $("settings"),
+    userMenu: $("user-menu"), userMenuTrigger: $("user-menu-trigger"),
+    userMenuLabel: $("user-menu-label"), userMenuPanel: $("user-menu-panel"),
+    userMenuLogout: $("user-menu-logout"), userMenuSignin: $("user-menu-signin"),
     maxOutput: $("max-output"), apiKey: $("api-key"), thread: $("thread"), messages: $("messages"),
     welcome: $("welcome"), contextLine: $("context-line"), contextLabel: $("context-label"),
     contextProgress: $("context-progress"), contextPanel: $("context-panel"), form: $("composer"), prompt: $("prompt"),
@@ -194,6 +197,22 @@ document.addEventListener("DOMContentLoaded", () => {
   function closeSettings() {
     if (elements.settings?.open) elements.settings.open = false;
   }
+  function closeUserMenu(restoreFocus = false) {
+    if (!elements.userMenuPanel || elements.userMenuPanel.hidden) return;
+    elements.userMenuPanel.hidden = true;
+    elements.userMenuTrigger?.setAttribute("aria-expanded", "false");
+    if (restoreFocus) elements.userMenuTrigger?.focus();
+  }
+  function setUserMenuState(user) {
+    const label = user?.username || "Account";
+    if (elements.userMenuLabel) {
+      elements.userMenuLabel.textContent = label;
+      elements.userMenuLabel.title = label;
+    }
+    const signedIn = Boolean(user?.id);
+    if (elements.userMenuLogout) elements.userMenuLogout.hidden = !signedIn;
+    if (elements.userMenuSignin) elements.userMenuSignin.hidden = signedIn;
+  }
   function closeContextPanel(restoreFocus = false) {
     if (!elements.contextPanel || elements.contextPanel.hidden) return;
     elements.contextPanel.hidden = true;
@@ -225,6 +244,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (trigger.disabled) return;
       if (openPicker && openPicker !== name) closePicker(openPicker);
       closeSettings();
+      closeUserMenu();
       closeContextPanel();
       menu.hidden = false;
       trigger.setAttribute("aria-expanded", "true");
@@ -290,9 +310,32 @@ document.addEventListener("DOMContentLoaded", () => {
     if (open) elements.newChat.focus();
   });
   $("close-sidebar")?.addEventListener("click", () => { closeSidebar(); elements.menu.focus(); });
+  elements.userMenuTrigger?.addEventListener("click", () => {
+    if (!elements.userMenuPanel) return;
+    if (elements.userMenuPanel.hidden) {
+      closePicker();
+      closeSettings();
+      closeContextPanel();
+      elements.userMenuPanel.hidden = false;
+      elements.userMenuTrigger.setAttribute("aria-expanded", "true");
+    } else {
+      closeUserMenu(true);
+    }
+  });
+  elements.userMenuLogout?.addEventListener("click", async () => {
+    elements.userMenuLogout.disabled = true;
+    try {
+      await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch (_) {}
+    location.replace("/account");
+  });
+  elements.settings?.addEventListener("toggle", () => {
+    if (elements.settings.open) { closePicker(); closeUserMenu(); closeContextPanel(); }
+  });
   document.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       if (openPicker) { closePicker(openPicker, true); return; }
+      if (!elements.userMenuPanel?.hidden) { closeUserMenu(true); return; }
       if (!elements.contextPanel?.hidden) { closeContextPanel(true); return; }
       if (elements.settings?.open) { closeSettings(); elements.settings.querySelector("summary")?.focus(); return; }
       if (elements.sidebar.classList.contains("is-open")) { closeSidebar(); elements.menu.focus(); }
@@ -302,6 +345,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (openPicker) {
       const p = pickers[openPicker];
       if (p && !p.menu.contains(event.target) && !p.trigger.contains(event.target)) closePicker(openPicker);
+    }
+    if (!elements.userMenuPanel?.hidden && !elements.userMenu?.contains(event.target)) {
+      closeUserMenu();
     }
     if (!elements.contextPanel?.hidden && !elements.contextPanel.contains(event.target) && !elements.contextLine.contains(event.target)) {
       closeContextPanel();
@@ -1256,6 +1302,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!response.ok) throw new Error("Sign in required");
       const data = await response.json();
       if (!data.user?.id || data.user.must_change_password) throw new Error("Sign in required");
+      setUserMenuState(data.user);
       CHAT_KEY += ":" + data.user.id;
       removeStorage("localStorage", API_KEY_STORAGE);
       removeStorage("sessionStorage", API_KEY_STORAGE);

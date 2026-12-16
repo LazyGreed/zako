@@ -191,14 +191,37 @@
           </button>
           <button id="refresh-btn" class="btn-outline btn-xs" type="button">Refresh</button>
 
-          <div id="theme-preference" class="theme-group" data-theme-group role="radiogroup" aria-label="Color theme">
-            <label class="theme-opt"><input type="radio" name="theme-dash" value="system"><span>System</span></label>
-            <label class="theme-opt"><input type="radio" name="theme-dash" value="light"><span>Light</span></label>
-            <label class="theme-opt"><input type="radio" name="theme-dash" value="dark"><span>Dark</span></label>
+          <div id="user-menu" class="user-menu">
+            <button id="user-menu-trigger" class="user-menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu-dropdown" title="Account &amp; appearance">
+              <span id="topbar-admin-badge" class="user-menu-name">—</span>
+              <svg class="user-menu-caret" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5"/></svg>
+            </button>
+            <div id="user-menu-dropdown" class="user-menu-dropdown" role="menu" aria-label="Account menu" hidden>
+              <a id="user-menu-account-link" class="user-menu-item" href="/account" role="menuitem">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="5.2" r="2.7"/><path d="M2.5 13.8c.5-2.6 2.7-4.3 5.5-4.3s5 1.7 5.5 4.3"/></svg>
+                <span>My Account</span>
+              </a>
+              <div class="user-menu-appearance" role="group" aria-label="Appearance">
+                <span class="user-menu-section-label">Appearance</span>
+                <div class="user-menu-theme-btns" data-theme-buttons>
+                  <button type="button" class="user-menu-theme-btn" data-theme-value="system" title="System theme" aria-label="System theme" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>
+                  </button>
+                  <button type="button" class="user-menu-theme-btn" data-theme-value="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3"/></svg>
+                  </button>
+                  <button type="button" class="user-menu-theme-btn" data-theme-value="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3z"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="user-menu-divider" role="separator"></div>
+              <button id="sign-out-btn" class="user-menu-item user-menu-signout" type="button" role="menuitem">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6 2.5H3v11h3M10.5 5l3 3-3 3M13.5 8H6"/></svg>
+                <span>Sign Out</span>
+              </button>
+            </div>
           </div>
-
-          <a id="topbar-admin-badge" class="user-badge user-badge-link" href="/account" title="Manage account &amp; security">—</a>
-          <button id="sign-out-btn" class="btn-outline btn-xs" type="button">Sign out</button>
         </div>
       </header>
 
@@ -296,20 +319,6 @@
 
           </div>
 
-          <!-- Realtime System Resources Grid -->
-          <div class="sub-block">
-            <div class="sub-head">
-              <div>
-                <span class="index-label">TELEMETRY</span>
-                <h3 class="sub-title">Host resources</h3>
-              </div>
-              <span id="overview-host-count" class="mono-meta">Awaiting telemetry</span>
-            </div>
-            <div id="overview-sysres-grid" class="sysres-grid" aria-live="polite">
-              <div class="sysres-empty">Loading live system telemetry…</div>
-            </div>
-          </div>
-
           <div class="overview-bottom">
             <section class="sub-block overview-account-summary" aria-label="Access and catalog">
               <div class="sub-head"><h3 class="sub-title">Access &amp; catalog</h3><a href="#policy" data-jump-view="policy" class="text-link">Policy</a></div>
@@ -381,6 +390,18 @@
             <div id="cluster-sysres-grid" class="sysres-grid" aria-live="polite">
               <div class="sysres-empty">Loading live system telemetry…</div>
             </div>
+          </div>
+
+          <div class="sub-block" id="cluster-routing-policies-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">ROUTING POLICIES</span>
+                <h3 class="sub-title">Worker routing policies</h3>
+                <p class="sub-desc">Holds persist across gateway restarts and worker heartbeats. Live capacity remains worker-owned.</p>
+              </div>
+              <span id="cluster-ops-status" class="mono-meta" role="status"></span>
+            </div>
+            <div id="ops-nodes" class="ops-nodes"></div>
           </div>
 
           <details class="editor-disclosure worker-registration">
@@ -761,10 +782,6 @@
           <div class="panel-head"><div><span class="index-label">CONTROL PLANE</span><h2 id="ops-heading" class="panel-title">Operations</h2><p class="muted">Routing, maintenance, sessions and audit history.</p></div>
             <div class="panel-actions"><button class="btn-outline btn-sm" id="ops-refresh" type="button">Refresh</button><a class="btn-outline btn-sm" href="/docs/operations">Runbook</a></div></div>
           <p id="ops-status" class="muted" role="status">Loading controls…</p>
-          <div class="ops-section">
-            <div class="ops-section-head"><div><h3>Worker routing policies</h3><p>Holds persist across gateway restarts and worker heartbeats. Live capacity remains worker-owned.</p></div></div>
-            <div id="ops-nodes" class="ops-nodes"></div>
-          </div>
           <div id="ops-routing-groups-section" class="ops-section">
             <div class="ops-section-head">
               <div>

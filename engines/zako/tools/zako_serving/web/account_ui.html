@@ -30,10 +30,16 @@
           <span class="brand-wordmark">zako<span>.</span></span>
           <span class="index-label">Account Portal</span>
         </div>
-        <div class="theme-group" data-theme-group role="radiogroup" aria-label="Color theme">
-          <label class="theme-opt"><input type="radio" name="theme-gate" value="system"><span>System</span></label>
-          <label class="theme-opt"><input type="radio" name="theme-gate" value="light"><span>Light</span></label>
-          <label class="theme-opt"><input type="radio" name="theme-gate" value="dark"><span>Dark</span></label>
+        <div class="user-menu-theme-group" data-theme-buttons role="group" aria-label="Color theme">
+          <button class="user-menu-theme-btn" type="button" data-theme-value="system" title="System theme" aria-label="System theme" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>
+          </button>
+          <button class="user-menu-theme-btn" type="button" data-theme-value="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="2.75"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06"/></svg>
+          </button>
+          <button class="user-menu-theme-btn" type="button" data-theme-value="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1z"/></svg>
+          </button>
         </div>
       </div>
 
@@ -165,13 +171,38 @@
         <div class="topbar-right">
           <button id="btn-refresh" class="btn btn-xs" type="button">Refresh</button>
 
-          <div id="theme-preference" class="theme-group" data-theme-group role="radiogroup" aria-label="Color theme">
-            <label class="theme-opt"><input type="radio" name="theme-portal" value="system"><span>System</span></label>
-            <label class="theme-opt"><input type="radio" name="theme-portal" value="light"><span>Light</span></label>
-            <label class="theme-opt"><input type="radio" name="theme-portal" value="dark"><span>Dark</span></label>
+          <div id="user-menu" class="user-menu">
+            <button id="user-menu-trigger" class="user-menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu-dropdown">
+              <span id="topbar-user-name" class="user-menu-name">Account</span>
+              <svg class="user-menu-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+            </button>
+            <div id="user-menu-dropdown" class="user-menu-dropdown" role="menu" hidden>
+              <a id="user-menu-account" class="user-menu-item" href="#overview" role="menuitem">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="5.5" r="2.75"/><path d="M2.75 13.5c.6-2.4 2.65-3.75 5.25-3.75s4.65 1.35 5.25 3.75"/></svg>
+                <span>My Account</span>
+              </a>
+              <div class="user-menu-divider" role="separator"></div>
+              <div class="user-menu-appearance" role="group" aria-label="Appearance">
+                <span class="user-menu-appearance-label">Appearance</span>
+                <div class="user-menu-theme-group" data-theme-buttons>
+                  <button class="user-menu-theme-btn" type="button" data-theme-value="system" title="System theme" aria-label="System theme" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>
+                  </button>
+                  <button class="user-menu-theme-btn" type="button" data-theme-value="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="2.75"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06"/></svg>
+                  </button>
+                  <button class="user-menu-theme-btn" type="button" data-theme-value="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1z"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="user-menu-divider" role="separator"></div>
+              <button id="btn-logout" class="user-menu-item is-danger" type="button" role="menuitem">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6.5 2.5H3.25v11H6.5M10 11l3-3-3-3M13 8H6"/></svg>
+                <span>Sign Out</span>
+              </button>
+            </div>
           </div>
-
-          <button id="btn-logout" class="btn btn-xs" type="button">Sign out</button>
         </div>
       </header>
 

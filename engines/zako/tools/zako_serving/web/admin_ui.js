@@ -94,6 +94,7 @@
     });
 
     if (view === "operations" && state.authenticated) refreshOperations();
+    if (view === "cluster" && state.authenticated) refreshWorkerPolicies();
 
     const titleEl = document.getElementById("active-view-title");
     if (titleEl) {
@@ -170,6 +171,11 @@
     document.documentElement.dataset.theme = pref;
     document.querySelectorAll("[data-theme-group] input[type='radio']").forEach((input) => {
       input.checked = input.value === pref;
+    });
+    document.querySelectorAll("[data-theme-buttons] [data-theme-value]").forEach((btn) => {
+      const active = btn.dataset.themeValue === pref;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
     });
     if (persist) {
       writeStorage("localStorage", THEME_KEY, pref);
@@ -475,9 +481,26 @@
     syncUI();
   }
 
+  let lnSelectBodyObserverBound = false;
   function enhanceAllSelects(root) {
     const scope = root || document;
     scope.querySelectorAll("select").forEach(enhanceSelect);
+    if (!lnSelectBodyObserverBound && typeof MutationObserver === "function" && document.body) {
+      lnSelectBodyObserverBound = true;
+      const bodyObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const node of m.addedNodes) {
+            if (!node || node.nodeType !== 1) continue;
+            if (node.tagName === "SELECT") {
+              enhanceSelect(node);
+            } else if (node.querySelectorAll) {
+              node.querySelectorAll("select").forEach(enhanceSelect);
+            }
+          }
+        }
+      });
+      bodyObserver.observe(document.body, { childList: true, subtree: true });
+    }
   }
 
   // --- API Key Allowed Models multi-select picker ---
@@ -1323,6 +1346,7 @@
         apiRequest("GET", "/admin/api/summary"),
         fetchCluster(undefined, true),
         fetchModels(undefined, true),
+        refreshWorkerPolicies(true),
       ]);
       state.summary = data;
       state.lastUpdatedAt = new Date();
@@ -1475,16 +1499,16 @@
     const hasOverride = overrideVal !== null && overrideVal !== undefined && overrideVal !== "";
     const effective = hasOverride ? overrideVal : defaultVal;
     td.appendChild(
-      el("span", {
-        className: hasOverride ? "quota-override" : "quota-inherited",
-        textContent: effective !== undefined && effective !== null ? fmtInt(effective) : "—",
-      })
-    );
-    td.appendChild(
-      el("span", {
-        className: "quota-tag",
-        textContent: hasOverride ? "override" : "default",
-      })
+      el("span", { className: "quota-cell-wrap" }, [
+        el("span", {
+          className: hasOverride ? "quota-override" : "quota-inherited",
+          textContent: effective !== undefined && effective !== null ? fmtInt(effective) : "—",
+        }),
+        el("span", {
+          className: "quota-tag" + (hasOverride ? " quota-tag-override" : ""),
+          textContent: hasOverride ? "override" : "default",
+        }),
+      ])
     );
     return td;
   }
@@ -1556,6 +1580,7 @@
 
       const toggleInput = el("input", {
         type: "checkbox",
+        className: "switch-input",
         "aria-label": "Enable user " + (u.username || uid),
       });
       toggleInput.checked = enabled;
@@ -1570,12 +1595,13 @@
         ])
       );
 
+      const totalErrs = Number(u.total_errors ?? u.error_count ?? u.errors ?? 0);
       const reqsCell = el("td", {
         className: "num",
-        title: fmtInt(totalReqs) + " requests · " + fmtInt(totalTok) + " tokens",
+        title: fmtInt(totalReqs) + " requests · " + fmtInt(totalErrs) + " errors · " + fmtInt(totalTok) + " tokens",
       }, [
-        el("div", { textContent: fmtCompact(totalReqs) + " reqs" }),
-        el("div", { className: "quota-tag", textContent: fmtCompact(totalTok) + " tok" }),
+        el("div", { className: "user-reqs-main", textContent: fmtCompact(totalReqs) + " reqs · " + fmtCompact(totalErrs) + " err" }),
+        el("div", { className: "user-cell-sub", textContent: fmtCompact(totalTok) + " tok" }),
       ]);
 
       const actionsCell = el(
@@ -2572,6 +2598,7 @@
       showToast("Cooldown cleared for " + name + ".", "ok");
       await fetchCluster(undefined, true);
       renderClusterPanel();
+      await refreshWorkerPolicies(true);
       if (state.activeView === "operations") {
         await refreshOperations();
       }
@@ -2596,6 +2623,7 @@
       }
       await fetchCluster(undefined, true);
       renderClusterPanel();
+      await refreshWorkerPolicies(true);
       showToast("Cluster probe complete.", "ok");
     } catch (err) {
       showToast("Cluster probe failed: " + err.message, "error");
@@ -2818,6 +2846,7 @@
       renderKpis();
       renderSidebarCounts();
       renderOverviewQuickTables();
+      await refreshWorkerPolicies(true);
       if (state.activeView === "operations") await refreshOperations();
     } catch (err) {
       fail(err.message || "Failed to update worker.");
@@ -2839,6 +2868,7 @@
         showToast("Removed node " + name + ".", "ok");
         await fetchCluster(undefined, true);
         renderClusterPanel();
+        await refreshWorkerPolicies(true);
       },
     });
   }
@@ -2944,11 +2974,11 @@
       ? Number(calc.utilization_pct)
       : (hostVram > 0 ? (totalEst / hostVram) * 100 : 0);
 
-    document.getElementById("calc-weights-gib").textContent = weights.toFixed(2);
-    document.getElementById("calc-kv-slot-gib").textContent = kvSlot.toFixed(2);
-    document.getElementById("calc-total-kv-gib").textContent = totalKv.toFixed(2);
-    document.getElementById("calc-overhead-gib").textContent = overhead.toFixed(2);
-    document.getElementById("calc-total-est-gib").textContent = totalEst.toFixed(2);
+    document.getElementById("calc-weights-gib").textContent = weights.toFixed(2) + " GiB";
+    document.getElementById("calc-kv-slot-gib").textContent = kvSlot.toFixed(2) + " GiB";
+    document.getElementById("calc-total-kv-gib").textContent = totalKv.toFixed(2) + " GiB";
+    document.getElementById("calc-overhead-gib").textContent = overhead.toFixed(2) + " GiB";
+    document.getElementById("calc-total-est-gib").textContent = totalEst.toFixed(2) + " GiB";
 
     const resBadge = document.getElementById("calc-residency-badge");
     if (resBadge) {
@@ -2958,17 +2988,22 @@
 
     const fitEl = document.getElementById("calc-host-fit");
     const barEl = document.getElementById("calc-fit-bar");
+    const previewCard = document.getElementById("mc-calc-preview");
     let fitKind = "";
     if (hostVram > 0) {
       const fitLabel = utilPct > 100 ? "Exceeds" : utilPct > 85 ? "Tight" : "Fits";
       fitKind = utilPct > 100 ? "danger" : utilPct > 85 ? "warn" : "ok";
       fitEl.textContent = fitLabel + " (" + utilPct.toFixed(1) + "%)";
+      fitEl.dataset.fit = fitKind;
       barEl.style.width = Math.min(100, Math.max(0, utilPct)).toFixed(1) + "%";
       barEl.dataset.fit = fitKind;
+      if (previewCard) previewCard.dataset.fit = fitKind;
     } else {
       fitEl.textContent = "—";
+      delete fitEl.dataset.fit;
       barEl.style.width = "0%";
       delete barEl.dataset.fit;
+      if (previewCard) delete previewCard.dataset.fit;
     }
 
     // Stacked VRAM Breakdown Bar (Weights + KV Cache + DFlash + Overhead)
@@ -3294,19 +3329,20 @@
     for (const m of models) {
       const keepHot = Boolean(m.keep_hot);
       const enabled = m.enabled !== undefined ? Boolean(m.enabled) : true;
-      const modelCell = el("td", null, [
-        el("div", { className: "user-cell-name" }, [
-          m.model_id || "—",
-          " ",
+      const modelCell = el("td", { className: "model-id-cell" }, [
+        el("span", { className: "model-id-text", textContent: m.model_id || "—" }),
+        el("div", { className: "model-meta-row" }, [
           el("span", {
             className: "badge " + (keepHot ? "badge-hot" : "badge-ondemand"),
-            textContent: keepHot ? "Hot" : "On-demand",
+            textContent: keepHot ? "Pinned" : "On-demand",
           }),
           !enabled
             ? el("span", { className: "badge badge-revoked", textContent: "disabled" })
             : null,
+          m.display_name && m.display_name !== m.model_id
+            ? el("span", { className: "model-display-sub", textContent: m.display_name })
+            : null,
         ]),
-        m.display_name ? el("div", { className: "user-cell-sub", textContent: m.display_name }) : null,
       ]);
 
       const kvBytes = kvBytesForMode(m.kv_mode);
@@ -3362,15 +3398,14 @@
         obs.max_seq !== undefined && obs.max_seq !== null && Number(obs.max_seq) > 0
           ? fmtInt(obs.max_seq) + " × " + fmtInt(obsSlots || 1)
           : "—";
-      const modelCell = el("td", null, [
-        el("div", { className: "user-cell-name" }, [
-          u.model_id,
-          " ",
+      const modelCell = el("td", { className: "model-id-cell" }, [
+        el("span", { className: "model-id-text", textContent: u.model_id }),
+        el("div", { className: "model-meta-row" }, [
           el("span", { className: "badge badge-cobalt", textContent: "Unplanned" }),
+          Array.isArray(obs.nodes) && obs.nodes.length > 0
+            ? el("span", { className: "model-display-sub", textContent: "Workers: " + obs.nodes.join(", ") })
+            : null,
         ]),
-        Array.isArray(obs.nodes) && obs.nodes.length > 0
-          ? el("div", { className: "user-cell-sub", textContent: "Workers: " + obs.nodes.join(", ") })
-          : null,
       ]);
 
       const tr = el("tr", { className: "is-unplanned-row" }, [
@@ -3481,7 +3516,22 @@
   // --- Boot & Event Wiring ---
   let opsCursor = null;
   let opsLoading = false;
-  function opsMessage(msg) { document.getElementById("ops-status").textContent = msg; }
+  function opsMessage(msg) {
+    const opsEl = document.getElementById("ops-status");
+    if (opsEl) opsEl.textContent = msg;
+    const clusterOpsEl = document.getElementById("cluster-ops-status");
+    if (clusterOpsEl) clusterOpsEl.textContent = msg;
+  }
+  async function refreshWorkerPolicies(silent) {
+    const root = document.getElementById("ops-nodes");
+    if (!root || !state.authenticated) return;
+    try {
+      const data = await apiRequest("GET", "/admin/api/operations/overview");
+      renderOperationNodes(data);
+    } catch (err) {
+      if (!silent) opsMessage(err.message || "Failed to load worker policies.");
+    }
+  }
   function opsEmpty(target, cols, text) {
     target.replaceChildren(el("tr", null, el("td", {colspan: String(cols), className:"empty-cell", textContent:text})));
   }
@@ -3501,24 +3551,67 @@
   }
   function renderOperationNodes(data) {
     const root = document.getElementById("ops-nodes");
+    if (!root) return;
     root.replaceChildren();
     if (!data.cluster_supported) {
-      root.append(el("p", {className:"muted",textContent:"Standalone server: cluster routing controls are not available."}));
+      root.append(el("p", { className: "muted", textContent: "Standalone server: cluster routing controls are not available." }));
       return;
     }
-    const live = new Map((data.nodes || []).map(node => [node.name, node]));
-    const names = [...new Set([...live.keys(), ...Object.keys(data.node_policies || {})])].sort();
-    if (!names.length) { root.append(el("p",{className:"muted",textContent:"No workers registered."})); return; }
+    const clusterNodes = state.cluster && Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
+    const clusterMap = new Map(clusterNodes.map((node) => [node.name, node]));
+    const live = new Map((data.nodes || []).map((node) => [node.name, node]));
+    const names = [...new Set([...live.keys(), ...clusterMap.keys(), ...Object.keys(data.node_policies || {})])].sort();
+    if (!names.length) {
+      root.append(el("p", { className: "muted", textContent: "No workers registered." }));
+      return;
+    }
     const privileged = data.role === "super_admin";
+    const fmtMib = (raw) => {
+      if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) return null;
+      const mib = Number(raw);
+      return mib >= 1024 ? (mib / 1024).toFixed(1) + " GiB" : Math.round(mib) + " MiB";
+    };
+
     for (const name of names) {
-      const n = live.get(name), policy = data.node_policies?.[name] || {};
+      const liveNode = live.get(name) || null;
+      const clusterNode = clusterMap.get(name) || null;
+      const n = liveNode && clusterNode ? { ...clusterNode, ...liveNode } : (liveNode || clusterNode);
+      const policy = data.node_policies?.[name] || {};
       const hold = Boolean(n?.operator_hold || policy.hold);
-      const weight = el("input", {type:"number",min:"1",max:"100",placeholder:"Worker default",value:policy.weight ?? "", style:{fontVariantNumeric:"tabular-nums"}, "aria-label":"Routing weight for " + name});
-      const cap = el("input", {type:"number",min:"1",max:"4096",placeholder:"Worker default",value:policy.concurrency_cap ?? "", style:{fontVariantNumeric:"tabular-nums"}, "aria-label":"Concurrency cap for " + name});
-      const memBudget = el("input", {type:"number",min:"1",max:"4096",step:"0.5",placeholder:"Auto (VRAM+RAM)",value:policy.max_memory_gib ?? n?.max_memory_gib ?? "", style:{fontVariantNumeric:"tabular-nums"}, "aria-label":"Max memory budget (GiB) for " + name});
+      const draining = Boolean(n?.draining);
+
+      const weight = el("input", {
+        type: "number",
+        min: "1",
+        max: "100",
+        placeholder: "Worker default",
+        value: policy.weight ?? "",
+        style: { fontVariantNumeric: "tabular-nums" },
+        "aria-label": "Routing weight for " + name,
+      });
+      const cap = el("input", {
+        type: "number",
+        min: "1",
+        max: "4096",
+        placeholder: "Worker default",
+        value: policy.concurrency_cap ?? "",
+        style: { fontVariantNumeric: "tabular-nums" },
+        "aria-label": "Concurrency cap for " + name,
+      });
+      const memBudget = el("input", {
+        type: "number",
+        min: "1",
+        max: "4096",
+        step: "0.5",
+        placeholder: "Auto (VRAM+RAM)",
+        value: policy.max_memory_gib ?? n?.max_memory_gib ?? "",
+        style: { fontVariantNumeric: "tabular-nums" },
+        "aria-label": "Max memory budget (GiB) for " + name,
+      });
       weight.disabled = cap.disabled = memBudget.disabled = !privileged;
-      const save = el("button",{type:"button",className:"btn-primary btn-sm",textContent:"Apply routing policy"});
-      const toggle = el("button",{type:"button",className:"btn-outline btn-sm",textContent:hold?"Resume routing":"Hold routing"});
+
+      const save = el("button", { type: "button", className: "btn-primary btn-sm", textContent: "Apply routing policy" });
+      const toggle = el("button", { type: "button", className: "btn-outline btn-sm", textContent: hold ? "Resume routing" : "Hold routing" });
       const editBtn = el("button", {
         type: "button",
         className: "btn-outline btn-sm ops-edit-btn",
@@ -3529,18 +3622,19 @@
       editBtn.addEventListener("click", () => {
         if (n) openNodeModal(n);
       });
-      const draining = Boolean(n?.draining);
-      const drainBtn = el("button",{
-        type:"button",
-        className:"btn-outline btn-sm ops-drain-btn",
-        textContent:draining?"Undrain":"Drain",
-        title:n ? (draining ? "Resume accepting new traffic on " + name : "Gracefully drain active requests on " + name) : "Worker must be registered to drain",
-        dataset:{draining:String(draining)},
+      const drainBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-sm ops-drain-btn",
+        textContent: draining ? "Undrain" : "Drain",
+        title: n
+          ? (draining ? "Resume accepting new traffic on " + name : "Gracefully drain active requests on " + name)
+          : "Worker must be registered to drain",
+        dataset: { draining: String(draining) },
       });
-      save.disabled=toggle.disabled=!privileged;
-      drainBtn.disabled=!n;
-      toggle.addEventListener("click",()=>opsMutation("node-policy",{node:name,hold:!hold},toggle,"Updating routing hold…"));
-      drainBtn.addEventListener("click",()=>{
+      save.disabled = toggle.disabled = !privileged;
+      drainBtn.disabled = !n;
+      toggle.addEventListener("click", () => opsMutation("node-policy", { node: name, hold: !hold }, toggle, "Updating routing hold…"));
+      drainBtn.addEventListener("click", () => {
         const nextDraining = !draining;
         openConfirmModal({
           title: (nextDraining ? "Drain worker " : "Undrain worker ") + name + "?",
@@ -3565,9 +3659,9 @@
                 : `Worker ${name} undrained.`;
               showToast(doneMsg, "ok");
               opsMessage(doneMsg);
-              await refreshOperations();
               await fetchCluster(undefined, true);
               renderClusterPanel();
+              await refreshWorkerPolicies(true);
             } catch (err) {
               opsMessage(err.message);
               drainBtn.disabled = !n;
@@ -3577,54 +3671,67 @@
           },
         });
       });
-      save.addEventListener("click",()=>{
+      save.addEventListener("click", () => {
         const w = weight.value === "" ? null : Number(weight.value);
         const c = cap.value === "" ? null : Number(cap.value);
         const m = memBudget.value === "" ? null : Number(memBudget.value);
-        if ((w!==null && (!Number.isInteger(w)||w<1||w>100)) || (c!==null && (!Number.isInteger(c)||c<1||c>4096)) || (m!==null && (!Number.isFinite(m)||m<=0||m>4096))) return opsMessage("Weight must be 1–100; cap 1–4096; max memory budget > 0–4096 GiB.");
-        const patch = {node:name,weight:w,concurrency_cap:c};
-        if (m !== null || policy.max_memory_gib !== undefined) patch.max_memory_gib = m;
-        opsMutation("node-policy",patch,save,"Saving policy…");
-      });
-      const status = !n ? "Offline / saved policy" : hold ? "Held" : n.draining ? "Worker draining" : n.healthy ? "Ready" : "Unhealthy";
-      const opStats = [
-        el("span", { textContent: (n?.active_requests ?? "—") + " active" }),
-        el("span", {
-          textContent:
-            n?.max_queue !== undefined && n?.max_queue !== null
-              ? `${n?.queue_depth ?? 0}/${n.max_queue} queue`
-              : (n?.queue_depth ?? "—") + " queued",
-        }),
-      ];
-      if (n?.execution_slots !== undefined && n?.execution_slots !== null) {
-        opStats.push(el("span", { textContent: `${n.execution_slots} exec slots` }));
-      }
-      opStats.push(el("span", { textContent: (n?.effective_concurrency ?? "—") + " effective slots" }));
-      opStats.push(el("span", { textContent: "weight " + (n?.effective_weight ?? policy.weight ?? "—") }));
-      const effMemBudget = policy.max_memory_gib ?? n?.max_memory_gib;
-      if (effMemBudget !== undefined && effMemBudget !== null && Number.isFinite(Number(effMemBudget))) {
-        opStats.push(el("span", { textContent: `budget ${Number(effMemBudget).toFixed(1)} GiB` }));
-      }
-      if (n?.model_slots && typeof n.model_slots === "object" && !Array.isArray(n.model_slots)) {
-        const ms = Object.entries(n.model_slots)
-          .map(([mid, s]) => {
-            const val = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
-            return val !== undefined && val !== null ? `${mid}=${val}` : mid;
-          })
-          .filter(Boolean);
-        if (ms.length > 0) {
-          opStats.push(el("span", { textContent: "model slots: " + ms.join(", ") }));
+        if (
+          (w !== null && (!Number.isInteger(w) || w < 1 || w > 100)) ||
+          (c !== null && (!Number.isInteger(c) || c < 1 || c > 4096)) ||
+          (m !== null && (!Number.isFinite(m) || m <= 0 || m > 4096))
+        ) {
+          return opsMessage("Weight must be 1–100; cap 1–4096; max memory budget > 0–4096 GiB.");
         }
+        const patch = { node: name, weight: w, concurrency_cap: c };
+        if (m !== null || policy.max_memory_gib !== undefined) patch.max_memory_gib = m;
+        opsMutation("node-policy", patch, save, "Saving policy…");
+      });
+
+      // Header status & tier & latency
+      const tier = n?.tier ? String(n.tier).toLowerCase() : null;
+      const tierClass =
+        tier === "fast"
+          ? "badge-tier-fast"
+          : tier === "capacity"
+            ? "badge-tier-capacity"
+            : "badge-tier-auto";
+      const hasRtt =
+        n?.last_rtt_ms !== null &&
+        n?.last_rtt_ms !== undefined &&
+        Number.isFinite(Number(n.last_rtt_ms));
+      const rttText = hasRtt ? Math.round(Number(n.last_rtt_ms)) + " ms" : "";
+
+      let statusText = "Offline";
+      let statusCls = "badge-offline";
+      if (!n) {
+        statusText = "Offline";
+        statusCls = "badge-offline";
+      } else if (hold) {
+        statusText = "Held";
+        statusCls = "badge-warn";
+      } else if (draining) {
+        statusText = "Draining";
+        statusCls = "badge-warn";
+      } else if (n.healthy) {
+        statusText = "Ready";
+        statusCls = "badge-ok";
+      } else {
+        statusText = "Offline";
+        statusCls = "badge-offline";
       }
+
       const cooldown = n && n.cooldown && n.cooldown.cooling_down ? n.cooldown : null;
       const cooldownSec = cooldown ? Math.max(0, Math.ceil(Number(cooldown.cooldown_remaining_s || 0))) : 0;
       const cooldownPill = cooldown
         ? el("span", {
             className: "badge badge-warn node-cooldown-pill",
-            title: [
-              cooldown.consecutive_failures ? `${cooldown.consecutive_failures} consecutive failures` : "",
-              cooldown.last_error ? String(cooldown.last_error) : "",
-            ].filter(Boolean).join(" · ") || "Worker in cooldown",
+            title:
+              [
+                cooldown.consecutive_failures ? `${cooldown.consecutive_failures} consecutive failures` : "",
+                cooldown.last_error ? String(cooldown.last_error) : "",
+              ]
+                .filter(Boolean)
+                .join(" · ") || "Worker in cooldown",
             textContent: `Cooldown ${cooldownSec}s`,
           })
         : null;
@@ -3636,11 +3743,100 @@
             onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
           })
         : null;
+
+      // Metric stat strip (5 mini-tiles)
+      const activeReqVal = n?.active_requests ?? 0;
+      const execSlotsVal = n?.execution_slots ?? n?.effective_concurrency ?? n?.max_concurrent;
+      const effSlotsVal = n?.effective_concurrency ?? n?.max_concurrent;
+      const slotsMain = execSlotsVal !== undefined && execSlotsVal !== null ? `${activeReqVal} / ${execSlotsVal}` : `${activeReqVal} / —`;
+      const slotsSub = effSlotsVal !== undefined && effSlotsVal !== null ? `${effSlotsVal} eff` : "—";
+
+      const qDepth = n?.queue_depth ?? 0;
+      const qMax = n?.max_queue;
+      const queueMain = qMax !== undefined && qMax !== null ? `${qDepth} / ${qMax}` : `${qDepth}`;
+      const queueSub = qMax !== undefined && qMax !== null ? "depth / cap" : "queued";
+
+      const vramFree = fmtMib(n?.vram_free_mib);
+      const ramAvail = fmtMib(n?.ram_available_mib);
+      const memMain = vramFree && ramAvail ? `${vramFree} / ${ramAvail}` : (vramFree || ramAvail || "—");
+      const effMemBudget = policy.max_memory_gib ?? n?.max_memory_gib;
+      const hasBudget = effMemBudget !== undefined && effMemBudget !== null && Number.isFinite(Number(effMemBudget)) && Number(effMemBudget) > 0;
+      const memSub = hasBudget ? `budget ${Number(effMemBudget).toFixed(1)} GiB` : "Auto budget";
+
+      const tpsVal = n?.avg_tps !== undefined && n?.avg_tps !== null && Number.isFinite(Number(n.avg_tps))
+        ? `${Number(n.avg_tps).toFixed(1)} tok/s`
+        : "0.0 tok/s";
+      const cacheRaw = n?.cache_hit_rate;
+      const cachePct = cacheRaw !== undefined && cacheRaw !== null && Number.isFinite(Number(cacheRaw))
+        ? Math.round(Number(cacheRaw) <= 1 ? Number(cacheRaw) * 100 : Number(cacheRaw))
+        : 0;
+      const perfSub = `${cachePct}% cache`;
+
+      const effWeight = n?.effective_weight ?? policy.weight ?? n?.weight ?? 1;
+      const weightSub = policy.weight !== undefined && policy.weight !== null ? "override" : "default";
+
+      const makeTile = (label, val, sub) =>
+        el("div", { className: "ops-metric-tile" }, [
+          el("span", { className: "ops-metric-label", textContent: label }),
+          el("strong", { className: "ops-metric-val", textContent: val }),
+          el("span", { className: "ops-metric-sub", textContent: sub }),
+        ]);
+
+      const metricsStrip = el("div", { className: "ops-node-metrics" }, [
+        makeTile("Active / Slots", slotsMain, slotsSub),
+        makeTile("Queue", queueMain, queueSub),
+        makeTile("Memory / Budget", memMain, memSub),
+        makeTile("Perf / Cache", tpsVal, perfSub),
+        makeTile("Weight", String(effWeight), weightSub),
+      ]);
+
+      // Loaded Models row
+      const modelChips = [];
+      if (n?.model_slots && typeof n.model_slots === "object" && !Array.isArray(n.model_slots)) {
+        for (const [mid, s] of Object.entries(n.model_slots)) {
+          const val = typeof s === "object" && s !== null ? (s.execution_slots ?? s.slots ?? s.total_slots) : s;
+          const slotLabel =
+            val !== undefined && val !== null && Number.isFinite(Number(val))
+              ? `${Number(val)} ${Number(val) === 1 ? "slot" : "slots"}`
+              : null;
+          modelChips.push(
+            el("span", { className: "ops-model-chip" }, [
+              el("span", { className: "ops-model-chip-id", textContent: mid }),
+              slotLabel ? el("span", { className: "ops-model-chip-slots", textContent: slotLabel }) : null,
+            ])
+          );
+        }
+      } else if (Array.isArray(n?.models) && n.models.length > 0) {
+        for (const mEntry of n.models) {
+          const mid = typeof mEntry === "string" ? mEntry : (mEntry && (mEntry.id || mEntry.model_id));
+          if (!mid) continue;
+          modelChips.push(
+            el("span", { className: "ops-model-chip" }, [
+              el("span", { className: "ops-model-chip-id", textContent: mid }),
+            ])
+          );
+        }
+      }
+
+      const modelsRow = el("div", { className: "ops-node-models" }, [
+        el("span", { className: "ops-models-label", textContent: "Loaded models" }),
+        el(
+          "div",
+          { className: "ops-model-chips" },
+          modelChips.length > 0
+            ? modelChips
+            : [el("span", { className: "ops-models-empty", textContent: "No loaded models reported" })]
+        ),
+      ]);
+
       root.append(
         el("article", { className: "ops-node" }, [
           el("div", { className: "ops-node-head" }, [
             el("div", { className: "ops-node-ident" }, [
-              el("h4", { textContent: name }),
+              el("div", { className: "ops-node-title-row" }, [
+                el("h4", { textContent: name }),
+                tier ? el("span", { className: "badge " + tierClass, textContent: tier }) : null,
+              ]),
               el("p", {
                 className: "muted ops-node-endpoint",
                 textContent: n?.url || "Waiting for worker registration",
@@ -3649,10 +3845,12 @@
             ]),
             el("div", { className: "ops-node-status-wrap" }, [
               cooldownPill,
-              el("span", { className: "badge", textContent: status }),
+              rttText ? el("span", { className: "ops-node-rtt mono-meta", textContent: rttText }) : null,
+              el("span", { className: "badge " + statusCls, textContent: statusText }),
             ]),
           ]),
-          el("div", { className: "ops-node-stats" }, opStats),
+          metricsStrip,
+          modelsRow,
           el("div", { className: "ops-node-inputs" }, [
             el("label", { className: "ops-node-field" }, [el("span", { textContent: "Weight" }), weight]),
             el("label", { className: "ops-node-field" }, [el("span", { textContent: "Gateway slot cap" }), cap]),
@@ -4048,7 +4246,7 @@
     });
     updateThemeButtons();
 
-    // 3-state theme radio group + cross-tab sync
+    // 3-state theme controls (auth-gate radios + user-menu icon buttons) + cross-tab sync
     document.querySelectorAll("[data-theme-group]").forEach((group) => {
       group.addEventListener("change", (ev) => {
         if (ev.target && ev.target.matches("input[type='radio']")) {
@@ -4056,11 +4254,50 @@
         }
       });
     });
+    document.querySelectorAll("[data-theme-buttons] [data-theme-value]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyTheme(btn.dataset.themeValue, true);
+      });
+    });
     window.addEventListener("storage", (e) => {
       if (e.key === THEME_KEY || e.key === null) {
         applyTheme(e.key === null ? "system" : e.newValue, false);
       }
     });
+
+    // Header User Menu Dropdown
+    const userMenu = document.getElementById("user-menu");
+    const userMenuTrigger = document.getElementById("user-menu-trigger");
+    const userMenuDropdown = document.getElementById("user-menu-dropdown");
+    const closeUserMenu = (restoreFocus) => {
+      if (!userMenu || !userMenuTrigger || !userMenuDropdown || userMenuDropdown.hidden) return;
+      userMenuDropdown.hidden = true;
+      userMenu.classList.remove("is-open");
+      userMenuTrigger.setAttribute("aria-expanded", "false");
+      if (restoreFocus) userMenuTrigger.focus();
+    };
+    const openUserMenu = () => {
+      if (!userMenu || !userMenuTrigger || !userMenuDropdown) return;
+      userMenuDropdown.hidden = false;
+      userMenu.classList.add("is-open");
+      userMenuTrigger.setAttribute("aria-expanded", "true");
+    };
+    if (userMenuTrigger && userMenuDropdown) {
+      userMenuTrigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (userMenuDropdown.hidden) openUserMenu();
+        else closeUserMenu(false);
+      });
+      document.addEventListener("click", (e) => {
+        if (userMenu && !userMenu.contains(e.target)) closeUserMenu(false);
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !userMenuDropdown.hidden) {
+          e.stopPropagation();
+          closeUserMenu(true);
+        }
+      });
+    }
 
     // LiteLLM-style tabbed sidebar navigation + hash routing
     const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link[data-view]"));
@@ -4086,6 +4323,7 @@
     });
 
     document.getElementById("sign-out-btn").addEventListener("click", () => {
+      closeUserMenu(false);
       signOut("");
     });
 

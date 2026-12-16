@@ -22,12 +22,6 @@
       <div class="section-label">Conversations</div>
       <nav id="history" class="history" aria-label="Saved conversations"></nav>
       <div class="sidebar-bottom">
-        <div class="section-label">Appearance</div>
-        <div class="theme-switch" role="group" aria-label="Color theme">
-          <button data-theme-choice="system" type="button">System</button>
-          <button data-theme-choice="light" type="button">Light</button>
-          <button data-theme-choice="dark" type="button">Dark</button>
-        </div>
         <p class="note">History stays in this browser tab. Prompts are sent to the connected Zako server.</p>
         <button class="quiet" id="clear-history" type="button">Clear conversations</button>
       </div>
@@ -48,7 +42,35 @@
           </div>
         </div>
         <div class="top-right">
-          <a class="quiet account-link" href="/account">Account</a>
+          <div class="user-menu" id="user-menu">
+            <button id="user-menu-trigger" class="user-menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu-panel">
+              <span id="user-menu-label" class="user-menu-label">Account</span>
+              <svg class="picker-chevron" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2.5 4.25 6 7.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+            </button>
+            <div id="user-menu-panel" class="user-menu-panel" role="menu" aria-labelledby="user-menu-trigger" hidden>
+              <a class="user-menu-item" href="/account" role="menuitem">
+                <svg class="user-menu-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="5.25" r="2.75"/><path d="M3 13.5c.8-2.4 2.7-3.5 5-3.5s4.2 1.1 5 3.5"/></svg>
+                <span>My Account</span>
+              </a>
+              <div class="user-menu-theme" role="group" aria-label="Appearance">
+                <span class="user-menu-theme-label">Appearance</span>
+                <div class="user-menu-theme-btns">
+                  <button class="user-menu-theme-btn" type="button" data-theme-choice="system" title="System theme" aria-label="System theme" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg></button>
+                  <button class="user-menu-theme-btn" type="button" data-theme-choice="light" title="Light theme" aria-label="Light theme" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="2.75"/><path d="M8 1.5v1.75M8 12.75v1.75M1.5 8h1.75M12.75 8h1.75M3.4 3.4l1.25 1.25M11.35 11.35l1.25 1.25M12.6 3.4l-1.25 1.25M4.65 11.35 3.4 12.6"/></svg></button>
+                  <button class="user-menu-theme-btn" type="button" data-theme-choice="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3Z"/></svg></button>
+                </div>
+              </div>
+              <div class="user-menu-divider" role="separator"></div>
+              <button id="user-menu-logout" class="user-menu-item user-menu-danger" type="button" role="menuitem" hidden>
+                <svg class="user-menu-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6 2.5H3v11h3M10.5 5 13.5 8l-3 3M6 8h7.5"/></svg>
+                <span>Sign Out</span>
+              </button>
+              <a id="user-menu-signin" class="user-menu-item" href="/account" role="menuitem">
+                <svg class="user-menu-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 2.5h3v11h-3M6.5 5 9.5 8l-3 3M2.5 8H9.5"/></svg>
+                <span>Sign In</span>
+              </a>
+            </div>
+          </div>
           <a class="quiet account-link" href="/docs">Docs</a>
           <button id="refresh" class="quiet refresh" type="button" title="Refresh available models" aria-label="Refresh available models">↻</button>
           <span id="connection" class="connection" role="status">Connecting</span>

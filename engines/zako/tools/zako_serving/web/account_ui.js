@@ -170,13 +170,21 @@
     return data;
   }
 
+  function closeUserMenu() {
+    const trigger = $("user-menu-trigger");
+    const dropdown = $("user-menu-dropdown");
+    if (dropdown) dropdown.hidden = true;
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
+  }
+
   function setView(name) {
+    closeUserMenu();
     $("session-check").hidden = true;
     $("view-login").hidden = name !== "login";
     $("view-force-pw").hidden = name !== "force-pw";
     $("view-portal").hidden = name !== "portal";
-    $("btn-logout").hidden = name === "login";
-    $("role-pill").hidden = name === "login";
+    if ($("btn-logout")) $("btn-logout").hidden = name === "login";
+    if ($("role-pill")) $("role-pill").hidden = name === "login";
     if (name === "portal") {
       setActiveDashboardView(window.location.hash, { updateHash: false, scrollTop: false });
     }
@@ -278,6 +286,11 @@
     const welcomeEl = $("portal-welcome");
     welcomeEl.textContent = u.username || "Account";
     welcomeEl.title = u.username || "Account";
+    const topbarUserEl = $("topbar-user-name");
+    if (topbarUserEl) {
+      topbarUserEl.textContent = u.username || "Account";
+      topbarUserEl.title = u.username || "Account";
+    }
     const emailEl = $("portal-email");
     if (emailEl) {
       emailEl.textContent = u.email || "";
@@ -562,6 +575,7 @@
   });
 
   $("btn-logout").addEventListener("click", async () => {
+    closeUserMenu();
     await api("/auth/logout", { method: "POST" }).catch(() => {});
     $("new-key-banner").hidden = true;
     $("totp-setup-box").hidden = true;
@@ -580,8 +594,10 @@
   function applyTheme(value, persist) {
     const pref = VALID_THEMES.includes(value) ? value : "system";
     document.documentElement.dataset.theme = pref;
-    document.querySelectorAll("[data-theme-group] input[type='radio']").forEach((input) => {
-      input.checked = input.value === pref;
+    document.querySelectorAll("[data-theme-buttons] [data-theme-value]").forEach((btn) => {
+      const active = btn.dataset.themeValue === pref;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
     });
     if (persist) {
       try {
@@ -592,13 +608,49 @@
     }
   }
 
+  function initUserMenu() {
+    const menu = $("user-menu");
+    const trigger = $("user-menu-trigger");
+    const dropdown = $("user-menu-dropdown");
+    const accountLink = $("user-menu-account");
+    if (!menu || !trigger || !dropdown) return;
+
+    trigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const willOpen = dropdown.hidden;
+      dropdown.hidden = !willOpen;
+      trigger.setAttribute("aria-expanded", String(willOpen));
+    });
+
+    if (accountLink) {
+      accountLink.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        closeUserMenu();
+        setActiveDashboardView("overview", { updateHash: true, scrollTop: true });
+      });
+    }
+
+    document.addEventListener("click", (ev) => {
+      if (!dropdown.hidden && !menu.contains(ev.target)) {
+        closeUserMenu();
+      }
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !dropdown.hidden) {
+        const wasInside = menu.contains(document.activeElement);
+        closeUserMenu();
+        if (wasInside) trigger.focus();
+      }
+    });
+  }
+
   function initThemeAndSidebar() {
     applyTheme(document.documentElement.dataset.theme || "system", false);
-    document.querySelectorAll("[data-theme-group]").forEach((group) => {
-      group.addEventListener("change", (ev) => {
-        if (ev.target && ev.target.matches("input[type='radio']")) {
-          applyTheme(ev.target.value, true);
-        }
+    document.querySelectorAll("[data-theme-buttons]").forEach((group) => {
+      group.addEventListener("click", (ev) => {
+        const btn = ev.target && ev.target.closest("[data-theme-value]");
+        if (btn) applyTheme(btn.dataset.themeValue, true);
       });
     });
     window.addEventListener("storage", (ev) => {
@@ -606,6 +658,7 @@
         applyTheme(ev.key === null ? "system" : ev.newValue, false);
       }
     });
+    initUserMenu();
 
     const sideLinks = Array.from(document.querySelectorAll(".sidebar-nav .side-link[data-view]"));
     sideLinks.forEach((link) => {

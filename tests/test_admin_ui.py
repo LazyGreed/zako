@@ -50,7 +50,8 @@ assert.equal(groupTelemetryHosts({host}).length,1);
 
 def test_worker_registry_precedes_diagnostics_and_registration():
     html = (WEB / "admin_ui.html").read_text()
-    assert html.index('id="overview-nodes-tbody"') < html.index('id="overview-sysres-grid"')
+    assert 'id="overview-sysres-grid"' not in html
+    assert html.index('id="cluster-tbody"') < html.index('id="ops-nodes"')
     assert html.index('id="cluster-tbody"') < html.index('id="cluster-sysres-grid"')
     assert html.index('id="cluster-sysres-grid"') < html.index('id="add-node-form"')
     assert '<details class="editor-disclosure worker-registration">' in html

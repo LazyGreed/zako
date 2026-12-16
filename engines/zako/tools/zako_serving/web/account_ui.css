@@ -196,6 +196,11 @@ input[type="search"] {
   font-size: 13px;
 }
 input:focus { outline: none; border-color: var(--cobalt); }
+input[type="search"]::-webkit-search-decoration,
+input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
 .search-input { width: 220px; height: 32px; font-size: 12px; }
 
 .error-box {
