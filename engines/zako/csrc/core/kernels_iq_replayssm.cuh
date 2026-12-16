@@ -28,10 +28,23 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
+#include <mutex>
 
 #include "kernels_iq_gdn_batch_commit.cuh"
 
 namespace q4iq {
+
+// Cached runtime check for ZAKO_REPLAYSSM_GDN (default ON: 0 bit diffs FP32,
+// compatible with ZAKO_GDN_STATE_BF16=1 and ZAKO_VERIFY_CUDAGRAPH=ON; set "0" to disable).
+inline bool zako_replayssm_gdn_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("ZAKO_REPLAYSSM_GDN");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
 
 static constexpr int REPLAYSSM_DEFAULT_L = 16;
 static constexpr int REPLAYSSM_NUM_KH    = 16;
@@ -53,6 +66,7 @@ struct ReplaySsmRingView {
     int*           d_ring_len;    // [max_slots] int in [0 .. L-1]
     int            max_slots;
     int            num_layers;
+    uint64_t*      d_ring_conv_hash = nullptr; // [max_slots] conv1d state fingerprint for stale-ring guard
 };
 
 // Owning host container for the ReplaySSM ring buffer across all GDN layers.
@@ -63,14 +77,15 @@ struct ReplaySsmRingState {
     static constexpr int K_DIM      = REPLAYSSM_K_DIM;             // 2048
     static constexpr int V_DIM      = REPLAYSSM_V_DIM;             // 4096
 
-    __nv_bfloat16* d_ring_k     = nullptr;
-    __nv_bfloat16* d_ring_v     = nullptr;
-    float*         d_ring_k_inv = nullptr;
-    float*         d_ring_g     = nullptr;
-    float*         d_ring_beta  = nullptr;
-    int*           d_ring_len   = nullptr;
-    int            max_slots    = 0;
-    int            num_layers   = NUM_LAYERS;
+    __nv_bfloat16* d_ring_k         = nullptr;
+    __nv_bfloat16* d_ring_v         = nullptr;
+    float*         d_ring_k_inv     = nullptr;
+    float*         d_ring_g         = nullptr;
+    float*         d_ring_beta      = nullptr;
+    int*           d_ring_len       = nullptr;
+    uint64_t*      d_ring_conv_hash = nullptr;
+    int            max_slots        = 0;
+    int            num_layers       = NUM_LAYERS;
 
     static constexpr size_t bytes_per_step_per_layer() {
         return (size_t)K_DIM * sizeof(__nv_bfloat16)
@@ -85,7 +100,7 @@ struct ReplaySsmRingState {
 
     static constexpr size_t total_bytes(int max_slots_, int n_layers = NUM_LAYERS) {
         return (size_t)max_slots_ * (size_t)L * bytes_per_step_all_layers(n_layers)
-             + (size_t)max_slots_ * sizeof(int);
+             + (size_t)max_slots_ * (sizeof(int) + sizeof(uint64_t));
     }
 
     cudaError_t allocate(int max_slots_, int num_layers_ = NUM_LAYERS) {
@@ -95,41 +110,52 @@ struct ReplaySsmRingState {
         const size_t total_steps = (size_t)num_layers * (size_t)max_slots * (size_t)L;
 
         cudaError_t err = cudaSuccess;
-        if ((err = cudaMalloc(&d_ring_k,     total_steps * K_DIM * sizeof(__nv_bfloat16))) != cudaSuccess) { destroy(); return err; }
-        if ((err = cudaMalloc(&d_ring_v,     total_steps * V_DIM * sizeof(__nv_bfloat16))) != cudaSuccess) { destroy(); return err; }
-        if ((err = cudaMalloc(&d_ring_k_inv, total_steps * REPLAYSSM_NUM_KH * sizeof(float))) != cudaSuccess) { destroy(); return err; }
-        if ((err = cudaMalloc(&d_ring_g,     total_steps * REPLAYSSM_NUM_VH * sizeof(float))) != cudaSuccess) { destroy(); return err; }
-        if ((err = cudaMalloc(&d_ring_beta,  total_steps * REPLAYSSM_NUM_VH * sizeof(float))) != cudaSuccess) { destroy(); return err; }
-        if ((err = cudaMalloc(&d_ring_len,   (size_t)max_slots * sizeof(int))) != cudaSuccess) { destroy(); return err; }
-        if ((err = cudaMemset(d_ring_len, 0, (size_t)max_slots * sizeof(int))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMalloc(&d_ring_k,         total_steps * K_DIM * sizeof(__nv_bfloat16))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMalloc(&d_ring_v,         total_steps * V_DIM * sizeof(__nv_bfloat16))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMalloc(&d_ring_k_inv,     total_steps * REPLAYSSM_NUM_KH * sizeof(float))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMalloc(&d_ring_g,         total_steps * REPLAYSSM_NUM_VH * sizeof(float))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMalloc(&d_ring_beta,      total_steps * REPLAYSSM_NUM_VH * sizeof(float))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMalloc(&d_ring_len,       (size_t)max_slots * sizeof(int))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMalloc(&d_ring_conv_hash, (size_t)max_slots * sizeof(uint64_t))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMemset(d_ring_len,       0, (size_t)max_slots * sizeof(int))) != cudaSuccess) { destroy(); return err; }
+        if ((err = cudaMemset(d_ring_conv_hash, 0, (size_t)max_slots * sizeof(uint64_t))) != cudaSuccess) { destroy(); return err; }
         return cudaSuccess;
     }
 
     void destroy() {
-        if (d_ring_k)     { cudaFree(d_ring_k);     d_ring_k     = nullptr; }
-        if (d_ring_v)     { cudaFree(d_ring_v);     d_ring_v     = nullptr; }
-        if (d_ring_k_inv) { cudaFree(d_ring_k_inv); d_ring_k_inv = nullptr; }
-        if (d_ring_g)     { cudaFree(d_ring_g);     d_ring_g     = nullptr; }
-        if (d_ring_beta)  { cudaFree(d_ring_beta);  d_ring_beta  = nullptr; }
-        if (d_ring_len)   { cudaFree(d_ring_len);   d_ring_len   = nullptr; }
+        if (d_ring_k)         { cudaFree(d_ring_k);         d_ring_k         = nullptr; }
+        if (d_ring_v)         { cudaFree(d_ring_v);         d_ring_v         = nullptr; }
+        if (d_ring_k_inv)     { cudaFree(d_ring_k_inv);     d_ring_k_inv     = nullptr; }
+        if (d_ring_g)         { cudaFree(d_ring_g);         d_ring_g         = nullptr; }
+        if (d_ring_beta)      { cudaFree(d_ring_beta);      d_ring_beta      = nullptr; }
+        if (d_ring_len)       { cudaFree(d_ring_len);       d_ring_len       = nullptr; }
+        if (d_ring_conv_hash) { cudaFree(d_ring_conv_hash); d_ring_conv_hash = nullptr; }
         max_slots  = 0;
         num_layers = 0;
     }
 
     cudaError_t reset_all(cudaStream_t stream = nullptr) {
         if (!d_ring_len || max_slots <= 0) return cudaSuccess;
+        if (d_ring_conv_hash) {
+            cudaError_t e = cudaMemsetAsync(d_ring_conv_hash, 0, (size_t)max_slots * sizeof(uint64_t), stream);
+            if (e != cudaSuccess) return e;
+        }
         return cudaMemsetAsync(d_ring_len, 0, (size_t)max_slots * sizeof(int), stream);
     }
 
     cudaError_t reset_slot(int slot_id, cudaStream_t stream = nullptr) {
         if (!d_ring_len || slot_id < 0 || slot_id >= max_slots) return cudaSuccess;
+        if (d_ring_conv_hash) {
+            cudaError_t e = cudaMemsetAsync(d_ring_conv_hash + slot_id, 0, sizeof(uint64_t), stream);
+            if (e != cudaSuccess) return e;
+        }
         return cudaMemsetAsync(d_ring_len + slot_id, 0, sizeof(int), stream);
     }
 
     ReplaySsmRingView<L> view() const {
         return ReplaySsmRingView<L>{
             d_ring_k, d_ring_v, d_ring_k_inv, d_ring_g, d_ring_beta,
-            d_ring_len, max_slots, num_layers
+            d_ring_len, max_slots, num_layers, d_ring_conv_hash
         };
     }
 };
@@ -806,6 +832,230 @@ inline void launch_replayssm_force_flush(
     const int upd_blocks = (desc.B_slots + 31) / 32;
     k_gdn_replayssm_update_ring_len_iq<L><<<upd_blocks, 32, 0, stream>>>(
         desc.ring.d_ring_len, desc.slot_ids, nullptr, desc.B_slots, true);
+}
+
+// ============================================================================
+// 6. Live Engine Guards: Conv1D Fingerprint Validation, Single-Slot Flush &
+//    Registry Dispatch (100% CUDA-Graph-Capturable)
+// ============================================================================
+__device__ __forceinline__ uint64_t replayssm_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ uint64_t replayssm_hash_conv_warp(const float* __restrict__ cs_slot) {
+    const int lane = threadIdx.x & 31;
+    const uint32_t b0 = __float_as_uint(__ldg(cs_slot + 0 * GDN_QKV_DIM + lane * 256));
+    const uint32_t b1 = __float_as_uint(__ldg(cs_slot + 1 * GDN_QKV_DIM + lane * 256 + 64));
+    const uint32_t b2 = __float_as_uint(__ldg(cs_slot + 2 * GDN_QKV_DIM + lane * 256 + 128));
+    const uint32_t b3 = __float_as_uint(__ldg(cs_slot + 2 * GDN_QKV_DIM + lane * 256 + 192));
+    uint64_t h = replayssm_splitmix64((((uint64_t)b0 << 32) | (uint64_t)b1) ^ ((uint64_t)lane * 0x517cc1b727220a95ULL));
+    h ^= replayssm_splitmix64((((uint64_t)b2 << 32) | (uint64_t)b3) ^ ((uint64_t)(lane + 32) * 0x2545f4914f6cdd1dULL));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t lo = __shfl_xor_sync(0xFFFFFFFFu, (uint32_t)(h & 0xFFFFFFFFULL), off);
+        uint32_t hi = __shfl_xor_sync(0xFFFFFFFFu, (uint32_t)(h >> 32), off);
+        h ^= (((uint64_t)hi << 32) | (uint64_t)lo);
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+__global__ void __launch_bounds__(32) k_gdn_replayssm_stamp_conv_hash_iq(
+    const float* __restrict__ conv0_all,
+    const int* __restrict__ d_ring_len,
+    uint64_t* __restrict__ d_ring_conv_hash,
+    const int* __restrict__ slot_ids,
+    int B_slots
+) {
+    const int b = blockIdx.x;
+    if (b >= B_slots) return;
+    const int sl = slot_ids[b];
+    if (d_ring_len[sl] <= 0) {
+        if (threadIdx.x == 0) d_ring_conv_hash[sl] = 0ULL;
+        return;
+    }
+    const uint64_t h = replayssm_hash_conv_warp(conv0_all + (size_t)sl * GDN_BATCH_CONV_SLOT_STRIDE);
+    if (threadIdx.x == 0) d_ring_conv_hash[sl] = h;
+}
+
+__global__ void __launch_bounds__(32) k_gdn_replayssm_validate_slots_iq(
+    const float* __restrict__ conv0_all,
+    int* __restrict__ d_ring_len,
+    uint64_t* __restrict__ d_ring_conv_hash,
+    const int* __restrict__ slot_ids, // nullptr => use single_slot
+    int B_slots,
+    int single_slot
+) {
+    const int b = blockIdx.x;
+    if (b >= B_slots) return;
+    const int sl = (slot_ids != nullptr) ? slot_ids[b] : single_slot;
+    if (d_ring_len[sl] <= 0) return;
+    const uint64_t h = replayssm_hash_conv_warp(conv0_all + (size_t)sl * GDN_BATCH_CONV_SLOT_STRIDE);
+    if (threadIdx.x == 0 && h != d_ring_conv_hash[sl]) {
+        d_ring_len[sl] = 0;
+        d_ring_conv_hash[sl] = 0ULL;
+    }
+}
+
+template <int L = REPLAYSSM_DEFAULT_L>
+__global__ void __launch_bounds__(128) k_gdn_replayssm_flush_single_slot_fp32_iq(
+    const GdnCommitLayerDesc* __restrict__ descs,
+    ReplaySsmRingView<L> ring,
+    int sl
+) {
+    const int rlen = ring.d_ring_len[sl];
+    if (rlen <= 0) return;
+
+    const int gi      = blockIdx.y;
+    const int vh      = blockIdx.x >> 4;
+    const int vtile   = blockIdx.x & 15;
+    const int kh      = vh & 15;
+    const int tid     = threadIdx.x;
+    const int v_local = tid >> 4;
+    const int k_lane  = tid & 15;
+    const int v_idx   = vtile * 8 + v_local;
+    const int k0      = k_lane * 8;
+
+    const GdnCommitLayerDesc d = descs[gi];
+    void* state_base = static_cast<void*>(d.state_all + (size_t)sl * GDN_BATCH_STATE_SLOT_STRIDE);
+    const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
+
+    float S[8];
+    replayssm_load_state8<false>(state_base, s_off, S);
+    replayssm_replay_ring_in_regs<L>(ring, gi, sl, rlen, kh, vh, v_idx, k0, S);
+    replayssm_store_state8<false>(state_base, s_off, S);
+}
+
+__global__ void __launch_bounds__(32) k_gdn_replayssm_clear_single_slot_iq(
+    int* __restrict__ d_ring_len,
+    uint64_t* __restrict__ d_ring_conv_hash,
+    int sl
+) {
+    if (threadIdx.x == 0) {
+        d_ring_len[sl] = 0;
+        if (d_ring_conv_hash) d_ring_conv_hash[sl] = 0ULL;
+    }
+}
+
+template <int L = REPLAYSSM_DEFAULT_L>
+inline void launch_replayssm_validate_slots(
+    const float* conv0_all,
+    const ReplaySsmRingView<L>& ring,
+    const int* slot_ids,
+    int B_slots,
+    int single_slot,
+    cudaStream_t stream
+) {
+    if (!conv0_all || !ring.d_ring_len || !ring.d_ring_conv_hash || B_slots <= 0) return;
+    k_gdn_replayssm_validate_slots_iq<<<B_slots, 32, 0, stream>>>(
+        conv0_all, ring.d_ring_len, ring.d_ring_conv_hash, slot_ids, B_slots, single_slot);
+}
+
+template <int L = REPLAYSSM_DEFAULT_L>
+inline void launch_replayssm_flush_single_slot_fp32(
+    const GdnCommitLayerDesc* layer_descs,
+    const float* conv0_all,
+    const ReplaySsmRingView<L>& ring,
+    int sl,
+    int num_layers,
+    cudaStream_t stream
+) {
+    if (!layer_descs || !ring.d_ring_len || sl < 0 || sl >= ring.max_slots || num_layers <= 0) return;
+    launch_replayssm_validate_slots(conv0_all, ring, nullptr, 1, sl, stream);
+    k_gdn_replayssm_flush_single_slot_fp32_iq<L><<<dim3(512, num_layers), 128, 0, stream>>>(
+        layer_descs, ring, sl);
+    k_gdn_replayssm_clear_single_slot_iq<<<1, 32, 0, stream>>>(
+        ring.d_ring_len, ring.d_ring_conv_hash, sl);
+}
+
+struct ReplaySsmEngineBinding {
+    const GdnCommitLayerDesc* layer_descs = nullptr;
+    ReplaySsmRingView<REPLAYSSM_DEFAULT_L> ring{};
+    const float* conv0_all = nullptr;
+    bool enabled = false;
+};
+
+struct ReplaySsmRegistry {
+    static constexpr int MAX_ENGINES = 8;
+    std::mutex mu;
+    ReplaySsmEngineBinding entries[MAX_ENGINES]{};
+
+    static ReplaySsmRegistry& instance() {
+        static ReplaySsmRegistry reg;
+        return reg;
+    }
+
+    void bind(const GdnCommitLayerDesc* descs, const ReplaySsmRingView<REPLAYSSM_DEFAULT_L>& ring, const float* conv0_all, bool enabled) {
+        if (!descs) return;
+        std::lock_guard<std::mutex> lk(mu);
+        int free_idx = -1;
+        for (int i = 0; i < MAX_ENGINES; ++i) {
+            if (entries[i].layer_descs == descs) {
+                entries[i] = ReplaySsmEngineBinding{descs, ring, conv0_all, enabled};
+                return;
+            }
+            if (free_idx < 0 && entries[i].layer_descs == nullptr) free_idx = i;
+        }
+        if (free_idx >= 0) {
+            entries[free_idx] = ReplaySsmEngineBinding{descs, ring, conv0_all, enabled};
+        }
+    }
+
+    void unbind(const GdnCommitLayerDesc* descs) {
+        if (!descs) return;
+        std::lock_guard<std::mutex> lk(mu);
+        for (int i = 0; i < MAX_ENGINES; ++i) {
+            if (entries[i].layer_descs == descs) {
+                entries[i] = ReplaySsmEngineBinding{};
+            }
+        }
+    }
+
+    bool lookup(const GdnCommitLayerDesc* descs, ReplaySsmEngineBinding& out) {
+        if (!descs) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        for (int i = 0; i < MAX_ENGINES; ++i) {
+            if (entries[i].layer_descs == descs && entries[i].enabled && entries[i].ring.d_ring_len != nullptr) {
+                out = entries[i];
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// Drop-in dispatcher for Qwen4IQEngine::commit_verify_state_batch and
+// Qwen4IQEngine::ensure_batch_verify_commit_graph (100% CUDA-Graph-capturable).
+inline void launch_gdn_batch_commit_or_replayssm(
+    const GdnBatchCommitDesc& desc,
+    cudaStream_t stream
+) {
+    ReplaySsmEngineBinding binding;
+    if (ReplaySsmRegistry::instance().lookup(desc.layer_descs, binding)) {
+        ReplaySsmCommitDesc<REPLAYSSM_DEFAULT_L> rdesc{};
+        rdesc.layer_descs     = desc.layer_descs;
+        rdesc.state_bf16_ptrs = desc.state_bf16_ptrs;
+        rdesc.conv_ptrs       = desc.conv_ptrs;
+        rdesc.preconv_ptrs    = desc.preconv_ptrs;
+        rdesc.ring            = binding.ring;
+        rdesc.slot_ids        = desc.slot_ids;
+        rdesc.n_acc_arr       = desc.n_acc_arr;
+        rdesc.B_slots         = desc.B_slots;
+        rdesc.vt              = desc.vt;
+        rdesc.num_layers      = desc.num_layers;
+        rdesc.use_bf16_ckpt   = (desc.state_bf16_ptrs != nullptr);
+        rdesc.commit_conv     = true;
+        launch_replayssm_commit<REPLAYSSM_DEFAULT_L>(rdesc, stream);
+        if (binding.conv0_all != nullptr && binding.ring.d_ring_conv_hash != nullptr && desc.B_slots > 0) {
+            k_gdn_replayssm_stamp_conv_hash_iq<<<desc.B_slots, 32, 0, stream>>>(
+                binding.conv0_all, binding.ring.d_ring_len, binding.ring.d_ring_conv_hash,
+                desc.slot_ids, desc.B_slots);
+        }
+        return;
+    }
+    launch_gdn_batch_commit_fused(desc, stream);
 }
 
 } // namespace q4iq

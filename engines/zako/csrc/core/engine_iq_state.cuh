@@ -1,6 +1,8 @@
 #pragma once
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
+#include "kernels_iq_replayssm.cuh"
+
 struct Qwen4IQEngine {
     cudaStream_t stream = nullptr;
     cublasHandle_t cublas_h = nullptr;
@@ -29,6 +31,9 @@ struct Qwen4IQEngine {
     bool use_hybridspec_adaptive = false;
     bool use_fused_gdn_commit = true;
     bool use_gdn_state_bf16 = false;
+    bool use_replayssm_gdn = q4iq::zako_replayssm_gdn_enabled();
+    bool replayssm_alloc_failed = false;
+    q4iq::ReplaySsmRingState<q4iq::REPLAYSSM_DEFAULT_L> replayssm_ring;
     int cur_bound_lane = 0;
     zako::AdaptiveSpecController adaptive_spec_ctrl;
     int idx_batch = 64;
@@ -210,6 +215,10 @@ struct Qwen4IQEngine {
         }
         if (lt_fp8_op_desc) { cublasLtMatmulDescDestroy(lt_fp8_op_desc); lt_fp8_op_desc = nullptr; }
         if (cublas_lt)      { cublasLtDestroy(cublas_lt);                cublas_lt = nullptr; }
+        if (d_gdn_commit_desc) {
+            q4iq::ReplaySsmRegistry::instance().unbind(d_gdn_commit_desc);
+        }
+        replayssm_ring.destroy();
         if (d_gdn_state_bf16_ptrs) {
             cudaFree(d_gdn_state_bf16_ptrs);
             d_gdn_state_bf16_ptrs = nullptr;
@@ -405,6 +414,33 @@ struct Qwen4IQEngine {
     bool           slot_gdn_fp32_dirty[MAX_BATCH_SLOTS]{};
     inline void ensure_slot_gdn_bf16(int lane);
     inline void ensure_slot_gdn_fp32(int lane);
+    inline bool replayssm_ready() const {
+        return use_replayssm_gdn && !replayssm_alloc_failed &&
+               replayssm_ring.d_ring_len != nullptr &&
+               replayssm_ring.max_slots == max_slots &&
+               d_gdn_commit_desc != nullptr &&
+               d_gdn_conv_state_all[0] != nullptr;
+    }
+    inline bool ensure_replayssm_ring() {
+        if (!use_replayssm_gdn || replayssm_alloc_failed) return false;
+        if (max_slots <= 1 || !d_gdn_commit_desc || !d_gdn_conv_state_all[0]) return false;
+        if (replayssm_ring.d_ring_len != nullptr && replayssm_ring.max_slots == max_slots) return true;
+        if (in_graph_capture) return false;
+        cudaError_t err = replayssm_ring.allocate(max_slots, 30);
+        if (err != cudaSuccess) {
+            replayssm_alloc_failed = true;
+            fprintf(stderr, "[ReplaySSM] Lazy ring allocation failed (%s); falling back to fused GDN commit\n",
+                    cudaGetErrorString(err));
+            return false;
+        }
+        q4iq::ReplaySsmRegistry::instance().bind(
+            d_gdn_commit_desc, replayssm_ring.view(), d_gdn_conv_state_all[0], true);
+        fprintf(stderr, "[ReplaySSM] Enabled GDN ring buffer (L=%d, max_slots=%d, %.1f MiB, bf16_ckpt=%d)\n",
+                q4iq::REPLAYSSM_DEFAULT_L, max_slots,
+                (double)q4iq::ReplaySsmRingState<q4iq::REPLAYSSM_DEFAULT_L>::total_bytes(max_slots, 30) / (1024.0 * 1024.0),
+                (use_gdn_state_bf16 && d_gdn_state_bf16_ptrs != nullptr) ? 1 : 0);
+        return true;
+    }
     cudaGraphExec_t graph_df_draft_slot[MAX_BATCH_SLOTS]{};
 
     // Scratch / Activations (sized for pf_chunk = 256!)
@@ -916,3 +952,7 @@ struct Qwen4IQEngine {
     );
     bool verify_state_rollback_integrity(const std::vector<int64_t>& prompt_ids, int gen_tokens);
 };
+
+// Route batched GDN verify-commit calls in engine_iq_kv_cache.cuh (eager + CUDA Graph)
+// through ReplaySSM when active, falling back to launch_gdn_batch_commit_fused otherwise.
+#define launch_gdn_batch_commit_fused launch_gdn_batch_commit_or_replayssm
