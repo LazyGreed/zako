@@ -23,6 +23,31 @@ async fn main() {
         "[zako-fe] listening on http://{addr} | workers={:?} | prefill={:?} | pd_threshold={}",
         cfg.workers, cfg.prefill_workers, cfg.pd_threshold_tokens
     );
-    let _ = tokio::signal::ctrl_c().await;
+    shutdown_signal().await;
+    eprintln!("[zako-fe] shutdown signal received, stopping");
     handle.abort();
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

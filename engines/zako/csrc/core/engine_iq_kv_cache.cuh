@@ -1388,6 +1388,7 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
 
     // Check sampling / penalty eligibility upfront so tree path can run with zero redundant drafting
     bool any_sample = false;
+    bool all_sampled = true;
     bool all_gpu_top32 = w_lm_head.is_s8tc && (T_tot <= 256);
     bool any_penalty = false;
     for (int b = 0; b < B_slots; ++b) {
@@ -1395,6 +1396,9 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
         if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f ||
             (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f)) {
             any_penalty = true;
+        }
+        if (sp.effective_temperature(*h_in_think[b]) <= 0.0f) {
+            all_sampled = false;
         }
         if (sp.needs_sampling(*h_in_think[b])) {
             any_sample = true;
@@ -1405,8 +1409,11 @@ inline bool Qwen4IQEngine::forward_batch_dflash_step(
     }
 
     // Opt-in true branching iso-budget skinny-tree multi-slot path (ZAKO_DFLASH_TREE=1)
+    // Auto-gated to T > 0 (all active slots sampled) unless ZAKO_DFLASH_TREE_FORCE_GREEDY=1,
+    // so greedy batches stay 100% on the exact linear path (0% regression, exact char parity).
     if (use_dflash_tree && vt >= 2 && vt <= q4iq::DF_TREE_MAX_N &&
         w_lm_head.is_s8tc && h_tree_rngs != nullptr && !any_penalty &&
+        (all_sampled || df_tree_force_greedy) &&
         (!any_sample || all_gpu_top32)) {
         ensure_dflash_tree_buffers();
         for (int b = 0; b < B_slots; ++b) {

@@ -28,9 +28,11 @@ Wants=network-online.target
 [Service]
 UMask=0077
 Type=simple
-WorkingDirectory=%h/zako
+WorkingDirectory=%h/gemini-workspace/zako
 
 # Default frontend proxy parameters (override in ~/.config/zako/fe.env)
+Environment=ZAKO_NO_NVME_WRITES=1
+Environment=TMPDIR=/dev/shm
 Environment=ZAKO_FE_LISTEN=127.0.0.1:8991
 Environment=ZAKO_FE_WORKERS=http://127.0.0.1:8990
 Environment=ZAKO_FE_PD_THRESHOLD=16384

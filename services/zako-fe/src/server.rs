@@ -1,7 +1,10 @@
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderValue, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use hyper::header::{
+    HeaderName, HeaderValue, ACCEPT, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ORIGIN,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -135,7 +138,9 @@ async fn handle_request(
         return Ok(text_response(StatusCode::OK, out));
     }
 
-    if !check_auth(&req, &state.config.api_key) {
+    let is_cors_preflight = method == Method::OPTIONS && path.starts_with("/v1/");
+
+    if !is_cors_preflight && !check_auth(&req, &state.config.api_key) {
         return Ok(json_response(
             StatusCode::UNAUTHORIZED,
             "{\"error\":{\"message\":\"invalid bearer token\"}}".into(),
@@ -143,10 +148,15 @@ async fn handle_request(
     }
 
     let is_inference = method == Method::POST
-        && (path == "/v1/chat/completions" || path == "/v1/completions");
+        && matches!(
+            path.as_str(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses"
+        );
     let is_models = method == Method::GET && path == "/v1/models";
+    let is_v1_health = method == Method::GET && path == "/v1/health";
+    let is_pi_setup = path == "/v1/pi-setup" || path.starts_with("/v1/pi-setup/");
 
-    if !is_inference && !is_models {
+    if !is_inference && !is_models && !is_v1_health && !is_pi_setup && !is_cors_preflight {
         return Ok(json_response(
             StatusCode::NOT_FOUND,
             "{\"error\":{\"message\":\"route not found\"}}".into(),
@@ -197,11 +207,26 @@ async fn handle_request(
         };
 
         let mut builder = Request::builder().method(method.clone()).uri(target_uri);
-        if let Some(ct) = orig_headers.get(CONTENT_TYPE) {
-            builder = builder.header(CONTENT_TYPE, ct.clone());
+        let forwarded_headers: [HeaderName; 9] = [
+            CONTENT_TYPE,
+            ACCEPT,
+            ORIGIN,
+            ACCESS_CONTROL_REQUEST_METHOD,
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("x-goog-api-key"),
+            HeaderName::from_static("anthropic-version"),
+            HeaderName::from_static("x-forwarded-for"),
+        ];
+        for hdr_name in &forwarded_headers {
+            for val in orig_headers.get_all(hdr_name) {
+                builder = builder.header(hdr_name, val.clone());
+            }
         }
-        if let Some(auth) = orig_headers.get(AUTHORIZATION) {
-            builder = builder.header(AUTHORIZATION, auth.clone());
+        if state.config.api_key.is_none() {
+            for val in orig_headers.get_all(AUTHORIZATION) {
+                builder = builder.header(AUTHORIZATION, val.clone());
+            }
         }
         builder = builder.header("x-zako-pd-route", pd_route_hdr);
         if is_inference {

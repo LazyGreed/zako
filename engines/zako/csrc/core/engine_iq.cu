@@ -117,6 +117,9 @@ static bool can_use_dflash_tree_slot(
     if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) return false;
     if (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) return false;
     const float eff_temp = sp.effective_temperature(in_think);
+    // Auto-gate tree verification to T > 0 (sampling) unless ZAKO_DFLASH_TREE_FORCE_GREEDY=1.
+    // Keeps T = 0 greedy requests on the exact linear path (0% regression, exact char parity).
+    if (!eng.df_tree_force_greedy && eff_temp <= 0.0f) return false;
     if (eff_temp > 0.0f && !Qwen4IQEngine::can_use_gpu_top32(true, eng.w_lm_head.is_s8tc, sp)) {
         return false;
     }
@@ -726,6 +729,9 @@ int main(int argc, char** argv) {
         if (const char* env_dft = std::getenv("ZAKO_DFLASH_TREE"); env_dft && env_dft[0] != '\0') {
             eng.use_dflash_tree = (std::atoi(env_dft) != 0);
         }
+        if (const char* env_fg = std::getenv("ZAKO_DFLASH_TREE_FORCE_GREEDY"); env_fg && env_fg[0] != '\0') {
+            eng.df_tree_force_greedy = (std::atoi(env_fg) != 0);
+        }
         if (const char* env_br = std::getenv("ZAKO_DFLASH_TREE_BRANCH_ROOT"); env_br && env_br[0] != '\0') {
             int v = std::atoi(env_br);
             if (v >= 1 && v <= 8) eng.df_tree_branch_root = v;
@@ -740,8 +746,9 @@ int main(int argc, char** argv) {
         }
         if (eng.use_dflash_tree) {
             eng.ensure_dflash_tree_buffers();
-            fprintf(stderr, "[zako-core] ZAKO_DFLASH_TREE=1 enabled (branch_root=%d branch_inner=%d tree_temp=%.2f B=1+batched)\n",
-                    eng.df_tree_branch_root, eng.df_tree_branch_inner, eng.df_tree_temp);
+            fprintf(stderr, "[zako-core] ZAKO_DFLASH_TREE=1 enabled (branch_root=%d branch_inner=%d tree_temp=%.2f B=1+batched %s)\n",
+                    eng.df_tree_branch_root, eng.df_tree_branch_inner, eng.df_tree_temp,
+                    eng.df_tree_force_greedy ? "force_greedy=1" : "t>0 auto-gated");
         }
         int kv_admit_headroom = 2048;
         if (const char* env_hr = std::getenv("ZAKO_KV_ADMIT_HEADROOM")) {

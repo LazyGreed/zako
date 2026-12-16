@@ -259,3 +259,213 @@ async fn test_failover_and_pd_disagg_routing_header() {
 
     fe_handle.abort();
 }
+
+async fn spawn_mock_echo_worker() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let io = TokioIo::new(stream);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let headers = req.headers().clone();
+                    let _ = req.into_body().collect().await;
+
+                    if method == Method::OPTIONS {
+                        let origin = headers
+                            .get("origin")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("*");
+                        let req_method = headers
+                            .get("access-control-request-method")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("POST");
+                        let req_headers = headers
+                            .get("access-control-request-headers")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("content-type,authorization,x-api-key");
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .header("access-control-allow-origin", origin)
+                                .header("access-control-allow-methods", req_method)
+                                .header("access-control-allow-headers", req_headers)
+                                .header("vary", "Origin")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+
+                    let get_hdr = |k: &str| -> String {
+                        headers
+                            .get(k)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let body = serde_json::json!({
+                        "method": method.as_str(),
+                        "path": path,
+                        "x_api_key": get_hdr("x-api-key"),
+                        "x_goog_api_key": get_hdr("x-goog-api-key"),
+                        "anthropic_version": get_hdr("anthropic-version"),
+                        "authorization": get_hdr("authorization"),
+                        "origin": get_hdr("origin"),
+                        "accept": get_hdr("accept"),
+                        "x_forwarded_for": get_hdr("x-forwarded-for"),
+                        "content_type": get_hdr("content-type"),
+                    })
+                    .to_string();
+
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "application/json")
+                            .header("access-control-allow-origin", "https://example.com")
+                            .header("vary", "Origin")
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    addr
+}
+
+#[tokio::test]
+async fn test_messages_responses_health_cors_and_header_forwarding() {
+    let upstream_addr = spawn_mock_echo_worker().await;
+    let cfg = FeConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        workers: vec![format!("http://{upstream_addr}")],
+        ..FeConfig::default()
+    };
+    let state = Arc::new(FeState::new(cfg));
+    let (fe_addr, fe_handle) = spawn_server(Arc::clone(&state)).await.unwrap();
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+
+    // 1. POST /v1/messages with x-api-key + anthropic-version + x-forwarded-for + authorization
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{fe_addr}/v1/messages"))
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-api-key", "sk-ant-test-123")
+        .header("anthropic-version", "2023-06-01")
+        .header("x-goog-api-key", "goog-test-456")
+        .header("authorization", "Bearer upstream-tok")
+        .header("origin", "https://example.com")
+        .header("accept", "application/json")
+        .header("x-forwarded-for", "10.0.0.5")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://example.com")
+    );
+    assert_eq!(
+        resp.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(val["path"], "/v1/messages");
+    assert_eq!(val["x_api_key"], "sk-ant-test-123");
+    assert_eq!(val["anthropic_version"], "2023-06-01");
+    assert_eq!(val["x_goog_api_key"], "goog-test-456");
+    assert_eq!(val["authorization"], "Bearer upstream-tok");
+    assert_eq!(val["origin"], "https://example.com");
+    assert_eq!(val["accept"], "application/json");
+    assert_eq!(val["x_forwarded_for"], "10.0.0.5");
+    assert_eq!(val["content_type"], "application/json");
+
+    // 2. OPTIONS /v1/chat/completions CORS preflight pass-through
+    let cors_req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri(format!("http://{fe_addr}/v1/chat/completions"))
+        .header("origin", "https://example.com")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "authorization,content-type")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let cors_resp = client.request(cors_req).await.unwrap();
+    assert_eq!(cors_resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        cors_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://example.com")
+    );
+    assert_eq!(
+        cors_resp
+            .headers()
+            .get("access-control-allow-methods")
+            .and_then(|v| v.to_str().ok()),
+        Some("POST")
+    );
+    assert_eq!(
+        cors_resp
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|v| v.to_str().ok()),
+        Some("authorization,content-type")
+    );
+    assert_eq!(
+        cors_resp.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+
+    // 3. GET /v1/health
+    let v1_health = client
+        .get(format!("http://{fe_addr}/v1/health").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(v1_health.status(), StatusCode::OK);
+    let v1_health_val: serde_json::Value =
+        serde_json::from_slice(&v1_health.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v1_health_val["path"], "/v1/health");
+
+    // 4. POST /v1/responses
+    let resp_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{fe_addr}/v1/responses"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"qwen4-35b-a3b","input":"hello"}"#,
+        )))
+        .unwrap();
+    let resp_out = client.request(resp_req).await.unwrap();
+    assert_eq!(resp_out.status(), StatusCode::OK);
+    let resp_val: serde_json::Value =
+        serde_json::from_slice(&resp_out.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(resp_val["path"], "/v1/responses");
+
+    // 5. GET /v1/pi-setup/config
+    let pi_resp = client
+        .get(format!("http://{fe_addr}/v1/pi-setup/config").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(pi_resp.status(), StatusCode::OK);
+    let pi_val: serde_json::Value =
+        serde_json::from_slice(&pi_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pi_val["path"], "/v1/pi-setup/config");
+
+    fe_handle.abort();
+}

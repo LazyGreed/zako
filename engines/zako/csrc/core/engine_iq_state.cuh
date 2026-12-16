@@ -555,6 +555,7 @@ struct Qwen4IQEngine {
 
     // Unified fixed-address DFlash2 True-Branching Tree Verification buffers (lazy init, 0 overhead when OFF)
     bool  use_dflash_tree        = false;
+    bool  df_tree_force_greedy   = false;
     int   df_tree_branch_root    = 3;
     int   df_tree_branch_inner   = 2;
     float df_tree_temp           = 0.6f;
