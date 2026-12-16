@@ -408,6 +408,8 @@ class AccessCatalogMixin:
             ):
                 if key in payload:
                     merged[key] = payload[key]
+            if "idle_timeout_sec" not in payload and "idle_timeout_s" in payload:
+                merged["idle_timeout_sec"] = payload["idle_timeout_s"]
 
             kv_mode = str(merged["kv_mode"]).strip()
             if kv_mode not in KV_BYTES_PER_ELEM:

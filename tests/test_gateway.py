@@ -2516,3 +2516,133 @@ def test_scoped_virtual_key_policy_enforcement() -> None:
         gw_thread.join(timeout=2)
         backend.stop()
         ac.close()
+
+
+def test_model_policy_sync_on_probe_and_admin_patch(tmp_path):
+    """probe_node must populate discovered_metadata and auto-reconcile pin/idle_timeout_sec,
+    and PATCH /admin/api/models/<id> must immediately push policy updates to live workers."""
+    import http.server
+
+    policy_calls = []
+    worker_state = {"pin": False, "idle_timeout_sec": 0.0}
+
+    class _PolicyWorkerHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args, **kwargs):
+            return
+
+        def do_GET(self):
+            if self.path == "/health":
+                payload = json.dumps({"status": "ok"}).encode()
+            elif self.path == "/v1/models":
+                payload = json.dumps({
+                    "object": "list",
+                    "data": [{
+                        "id": "qwen4-35b-a3b",
+                        "object": "model",
+                        "pin": worker_state["pin"],
+                        "idle_timeout_sec": worker_state["idle_timeout_sec"],
+                        "engine_state": "loaded",
+                    }],
+                }).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            if self.path == "/internal/engine/policy":
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                policy_calls.append(body)
+                worker_state["pin"] = bool(body.get("pin", worker_state["pin"]))
+                worker_state["idle_timeout_sec"] = float(
+                    body.get("idle_timeout_sec", worker_state["idle_timeout_sec"])
+                )
+                resp = json.dumps({
+                    "model": body.get("model", "qwen4-35b-a3b"),
+                    "pin": worker_state["pin"],
+                    "idle_timeout_sec": worker_state["idle_timeout_sec"],
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PolicyWorkerHandler)
+    w_port = srv.server_address[1]
+    w_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    w_thread.start()
+
+    ac = AccessController(
+        db_path=str(tmp_path / "access.db"),
+        require_auth=True,
+        bootstrap_admin_key="sk-zako-admin-policy-test",
+    )
+    ac.upsert_model_config({
+        "model_id": "qwen4-35b-a3b",
+        "keep_hot": False,
+        "idle_timeout_sec": 300,
+    })
+    node = BackendNode(
+        name="worker-1",
+        url=f"http://127.0.0.1:{w_port}",
+        tier="capacity",
+        models=["qwen4-35b-a3b"],
+    )
+    router = ClusterRouter(nodes=[node], probe_timeout_s=2.0)
+    gateway = create_gateway_server("127.0.0.1", 0, router, ac)
+    gw_port = gateway.server_address[1]
+    gw_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gw_thread.start()
+    try:
+        # 1. probe_node discovers metadata and reconciles idle_timeout_sec=0.0 -> 300.0
+        assert router.probe_node(node) is True
+        assert "qwen4-35b-a3b" in node.discovered_metadata
+        assert worker_state["idle_timeout_sec"] == 300.0
+        assert len(policy_calls) == 1
+        assert policy_calls[0]["pin"] is False
+        assert policy_calls[0]["idle_timeout_sec"] == 300.0
+
+        # 2. PATCH /admin/api/models/<id> immediately pushes keep_hot=True, idle_timeout_sec=0
+        admin_hdrs = {"Authorization": "Bearer sk-zako-admin-policy-test"}
+        st, _, raw = _http_req(
+            gw_port,
+            "PATCH",
+            "/admin/api/models/qwen4-35b-a3b",
+            headers=admin_hdrs,
+            body={"keep_hot": True, "idle_timeout_sec": 0},
+        )
+        assert st == 200, raw
+        assert worker_state["pin"] is True
+        assert worker_state["idle_timeout_sec"] == 0.0
+        assert len(policy_calls) == 2
+
+        # 3. Fallback idle_timeout_s alias also accepted and synced
+        st, _, raw = _http_req(
+            gw_port,
+            "PATCH",
+            "/admin/api/models/qwen4-35b-a3b",
+            headers=admin_hdrs,
+            body={"keep_hot": False, "idle_timeout_s": 180},
+        )
+        assert st == 200, raw
+        assert worker_state["pin"] is False
+        assert worker_state["idle_timeout_sec"] == 180.0
+        assert len(policy_calls) == 3
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        gw_thread.join(timeout=2)
+        srv.shutdown()
+        srv.server_close()
+        w_thread.join(timeout=2)
+        ac.close()

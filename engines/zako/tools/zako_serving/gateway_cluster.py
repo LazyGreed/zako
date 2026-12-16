@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from .model_discovery import (
     positive_int,
+    public_model,
     reconcile_model_catalog,
     resolve_model_alias,
 )

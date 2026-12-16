@@ -69,7 +69,7 @@
       host_vram_gib: Number(document.getElementById("mc-host-vram-gib").value || 0),
       rpm_limit: Number(document.getElementById("mc-rpm-limit").value || 0),
       tpm_limit: Number(document.getElementById("mc-tpm-limit").value || 0),
-      idle_timeout_s: Number(document.getElementById("m-idle-timeout").value || 300),
+      idle_timeout_sec: Math.max(0, Number(document.getElementById("m-idle-timeout").value ?? 300)),
       keep_hot: document.getElementById("m-keep-hot").checked,
       enabled: document.getElementById("mc-enabled").checked,
     };
@@ -228,7 +228,7 @@
     document.getElementById("mc-host-vram-gib").value = m.host_vram_gib ?? 24;
     document.getElementById("mc-rpm-limit").value = m.rpm_limit ?? 60;
     document.getElementById("mc-tpm-limit").value = m.tpm_limit ?? 100000;
-    document.getElementById("m-idle-timeout").value = m.idle_timeout_s ?? 300;
+    document.getElementById("m-idle-timeout").value = m.idle_timeout_sec ?? m.idle_timeout_s ?? 300;
     document.getElementById("m-keep-hot").checked = Boolean(m.keep_hot);
     document.getElementById("mc-enabled").checked = m.enabled !== undefined ? Boolean(m.enabled) : true;
     recalculateModelResources();
