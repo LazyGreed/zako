@@ -448,7 +448,18 @@ class EngineWorker:
                 if len(self._queues) >= self.max_inflight:
                     raise RuntimeError(f"Server overloaded: {self.max_inflight} inflight requests")
                 self._queues[rid] = q
-            batch_suffix = (" " + " ".join(grammar_kv)) if grammar_kv else ""
+            batch_kv: List[str] = list(grammar_kv)
+            if sampling:
+                raw_tb = sampling.get("thinking_token_budget")
+                if raw_tb is not None:
+                    tb_val = int(raw_tb)
+                    if tb_val > 0:
+                        batch_kv.append(f"think_budget={tb_val}")
+                    elif tb_val == 0:
+                        batch_kv.append("think_budget=0")
+                if bool(sampling.get("starts_in_think", False)):
+                    batch_kv.append("in_think=1")
+            batch_suffix = (" " + " ".join(batch_kv)) if batch_kv else ""
             req_line = f"ADD {rid} {max_new} {stops_csv} {prompt_csv}{batch_suffix}\n"
             try:
                 with self.lock:
