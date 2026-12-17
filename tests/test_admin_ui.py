@@ -146,6 +146,89 @@ for (const [meta, expected, warm, unload] of [
                    check=True, timeout=10)
 
 
+def test_worker_drain_controls_and_gateway_capabilities():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    checks = """
+const assert = require("node:assert/strict");
+const worker = {name:"node a+%20", healthy:true, cooldown:{cooling_down:true}};
+const cluster = {nodes:[worker]};
+const requests = [], messages = [], rendered = [];
+const fields = {
+  "panel-cluster":{}, "cluster-tbody":{appendChild(){}},
+  "ops-nodes":{replaceChildren(){}, append(){}},
+  "node-registration-hint":{}, "add-node-btn":{}, "probe-cluster-btn":{},
+};
+global.document = {getElementById: id => fields[id] || null};
+let modal, failed = false;
+const Z = {
+  _loaded:{}, state:{cluster, authenticated:true}, fmtInt:String, fmtCompact:String,
+  clearNode(){ rendered.length = 0; }, renderKeyPolicyModelsPicker(){},
+  el(tag, props) {
+    const item = {tag, ...props, addEventListener(type, fn){ this[type] = fn; }};
+    rendered.push(item);
+    return item;
+  },
+  openConfirmModal(options){ modal = options; },
+  showToast(message, kind){ messages.push([message, kind]); },
+  async apiRequest(method, path, body) {
+    requests.push([method, path, body]);
+    if (method === "PATCH") worker.draining = body.draining;
+    if (path === "/admin/api/cluster") {
+      if (failed) throw {status:503};
+      return cluster;
+    }
+    if (path === "/admin/api/operations/overview") return {cluster_supported:true, cluster};
+    return {node:worker};
+  },
+};
+global.window = {ZakoAdmin:Z};
+require(process.argv[1]);
+const button = label => rendered.find(e => e.tag === "button" && e.textContent === label);
+(async () => {
+  Z.renderClusterPanel();
+  assert.equal(fields["add-node-btn"].disabled, false);
+  assert.equal(button("Reset Cooldown").disabled, false);
+  cluster.node_registration_supported = cluster.cooldown_reset_supported = false;
+  Z.renderClusterPanel();
+  assert.equal(fields["add-node-btn"].disabled, true);
+  assert.match(fields["node-registration-hint"].textContent, /heartbeat/);
+  assert.equal(button("Cooldown reset unavailable").disabled, true);
+  await Z.handleAddNode({preventDefault(){}});
+  assert.equal(requests.length, 0);
+  for (const operations of [false, true]) {
+    for (const draining of [true, false]) {
+      requests.length = 0;
+      const label = draining ? "Drain" : "Undrain";
+      if (operations) {
+        const control = rendered.find(e => e.className?.includes("ops-drain-btn"));
+        assert.equal(control.textContent, label);
+        control.click();
+        assert.equal(requests.length, 0);
+        assert.equal(modal.confirmLabel, label);
+        await modal.onConfirm();
+      } else {
+        const control = button(label);
+        await control.onClick({currentTarget:control});
+      }
+      assert.deepEqual(requests[0], ["PATCH", "/admin/api/cluster/nodes/node%20a%2B%2520", {draining}]);
+      assert.ok(requests.some(([m,p]) => m === "GET" && p === "/admin/api/cluster"));
+      assert.ok(requests.some(([m,p]) => m === "GET" && p === "/admin/api/operations/overview"));
+    }
+  }
+  await Z.handleProbeCluster();
+  assert.equal(fields["probe-cluster-btn"].textContent, "Refresh status");
+  assert.deepEqual(messages.at(-1), ["Worker status refreshed.", "ok"]);
+  failed = true;
+  await Z.handleProbeCluster();
+  assert.equal(messages.at(-1)[1], "error");
+  assert.equal(fields["probe-cluster-btn"].disabled, false);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    subprocess.run([node, "-e", checks, str(WEB / "admin" / "workers.js")], check=True, timeout=10)
+
+
 def test_account_model_badges_and_logout_during_refresh():
     node = shutil.which("node")
     if node is None:

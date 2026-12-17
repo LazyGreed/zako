@@ -365,7 +365,7 @@
               <span id="cluster-threshold-badge" class="count-pill" hidden></span>
               <span id="cluster-sysres-clock" class="mono-meta">Telemetry —</span>
               <button id="cluster-sysres-toggle" class="btn-outline btn-xs" type="button" aria-pressed="true" data-sysres-toggle>Live 3s</button>
-              <button id="probe-cluster-btn" class="btn-primary btn-xs" type="button">Probe Cluster</button>
+              <button id="probe-cluster-btn" class="btn-primary btn-xs" type="button">Refresh status</button>
             </div>
           </div>
 
@@ -511,7 +511,7 @@
           </div>
 
           <details class="editor-disclosure worker-registration">
-            <summary><span><strong>Register a worker</strong><small>Add a logical inference endpoint to the gateway.</small></span><span class="disclosure-indicator" aria-hidden="true"></span></summary>
+            <summary><span><strong>Register a worker</strong><small id="node-registration-hint">Checking worker registration support…</small></span><span class="disclosure-indicator" aria-hidden="true"></span></summary>
             <form id="add-node-form" class="inline-bar cluster-node-bar">
               <div class="field">
                 <label for="node-name-input">Node name</label>
@@ -542,7 +542,7 @@
                 <input id="node-max-memory-gib-input" type="number" min="1" max="4096" step="0.5" placeholder="Auto (VRAM+RAM)" style="font-variant-numeric: tabular-nums;">
               </div>
               <div class="field field-submit">
-                <button id="add-node-btn" class="btn-primary btn-sm" type="submit">Add Node</button>
+                <button id="add-node-btn" class="btn-primary btn-sm" type="submit" disabled>Add Node</button>
               </div>
             </form>
           </details>

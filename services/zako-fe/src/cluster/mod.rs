@@ -840,11 +840,11 @@ impl ClusterState {
             .collect();
 
         if candidates.is_empty() {
-            // Fallback: any non-held, non-excluded node with a URL.
+            // Fallback can relax health and model checks, but must respect operator controls.
             let fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
-                .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && !n.hold)
+                .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && !n.hold && !n.draining)
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .collect();
             return fallback
@@ -1160,6 +1160,15 @@ mod tests {
         cluster.record_probe_err(&previous, "late error".into(), 6.0);
         assert!(snapshot().models.is_empty());
         assert!(snapshot().last_error.is_none());
+    }
+
+    #[test]
+    fn fallback_skips_draining_nodes_until_undrained() {
+        let cluster = ClusterState::new(&["http://worker.invalid".into()], &[]);
+        cluster.update_node_fields("worker-0", &json!({"draining": true})).unwrap();
+        assert!(cluster.select_node(None, None, &[]).is_none());
+        cluster.update_node_fields("worker-0", &json!({"draining": false})).unwrap();
+        assert_eq!(cluster.select_node(None, None, &[]).unwrap().name, "worker-0");
     }
 
     #[test]

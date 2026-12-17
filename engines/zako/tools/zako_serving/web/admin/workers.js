@@ -358,9 +358,20 @@
     };
   }
 
+  function renderNodeRegistration() {
+    const hint = document.getElementById("node-registration-hint");
+    const button = document.getElementById("add-node-btn");
+    if (!hint || !button) return;
+    button.disabled = !state.cluster || state.cluster.node_registration_supported === false;
+    hint.textContent = !state.cluster ? "Worker status unavailable. Refresh to retry."
+      : button.disabled ? "This gateway does not support manual registration. Configure a worker to send heartbeats."
+      : "Add a logical inference endpoint to the gateway.";
+  }
+
   function renderClusterPanel() {
     const panel = document.getElementById("panel-cluster");
     if (!panel) return;
+    renderNodeRegistration();
     if (!state.cluster) {
       const countBadge = document.getElementById("cluster-count-badge");
       if (countBadge) countBadge.textContent = "0 / 0";
@@ -770,14 +781,7 @@
         onClick: (e) => handleToggleDrainNode(node, e.currentTarget),
       });
 
-      const resetCooldownBtn = cooldown
-        ? el("button", {
-            type: "button",
-            className: "btn-outline btn-xs ops-cooldown-btn",
-            textContent: "Reset Cooldown",
-            onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
-          })
-        : null;
+      const resetCooldownBtn = cooldown ? cooldownButton(name, "btn-xs", state.cluster) : null;
 
       const removeBtn = el("button", {
         type: "button",
@@ -886,6 +890,17 @@
     }
   }
 
+  function cooldownButton(name, size, cluster) {
+    const disabled = cluster?.cooldown_reset_supported === false;
+    return el("button", {
+      type: "button",
+      className: "btn-outline " + size + " ops-cooldown-btn",
+      textContent: disabled ? "Cooldown reset unavailable" : "Reset Cooldown",
+      disabled,
+      onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
+    });
+  }
+
   async function handleClearNodeCooldown(name, button) {
     if (!name) return;
     if (button) button.disabled = true;
@@ -909,23 +924,27 @@
     const btn = document.getElementById("probe-cluster-btn");
     if (!btn) return;
     btn.disabled = true;
-    btn.textContent = "Probing…";
+    btn.textContent = "Refreshing…";
     try {
       await apiRequest("POST", "/admin/api/cluster/probe");
-      await fetchCluster(undefined, true);
+      if (!await fetchCluster(undefined, true)) {
+        showToast("Could not refresh worker status.", "error");
+        return;
+      }
       renderClusterPanel();
       await refreshWorkerPolicies(true);
-      showToast("Cluster probe complete.", "ok");
+      showToast("Worker status refreshed.", "ok");
     } catch (err) {
-      showToast("Cluster probe failed: " + err.message, "error");
+      showToast("Could not refresh worker status: " + err.message, "error");
     } finally {
       btn.disabled = false;
-      btn.textContent = "Probe All";
+      btn.textContent = "Refresh status";
     }
   }
 
   async function handleAddNode(e) {
     e.preventDefault();
+    if (!state.cluster || state.cluster.node_registration_supported === false) return;
     const nameInput = document.getElementById("node-name-input");
     const urlInput = document.getElementById("node-url-input");
     const tierSelect = document.getElementById("node-tier-select");
@@ -991,9 +1010,13 @@
     } catch (err) {
       showToast("Failed to add node: " + err.message, "error");
     } finally {
-      btn.disabled = false;
-      btn.textContent = "+ Add Node";
+      renderNodeRegistration();
+      btn.textContent = "Add Node";
     }
+  }
+
+  function setNodeDraining(name, draining) {
+    return apiRequest("PATCH", "/admin/api/cluster/nodes/" + encodeURIComponent(name), { draining });
   }
 
   async function handleToggleDrainNode(node, btn) {
@@ -1005,17 +1028,14 @@
       btn.textContent = nextDraining ? "Draining…" : "Undraining…";
     }
     try {
-      await apiRequest(
-        "POST",
-        "/admin/api/cluster/nodes/" + encodeURIComponent(name) + "/drain",
-        { draining: nextDraining }
-      );
+      await setNodeDraining(name, nextDraining);
       showToast(
         nextDraining ? "Node " + name + " set to draining." : "Node " + name + " undrained.",
         "ok"
       );
       await fetchCluster(undefined, true);
       renderClusterPanel();
+      await refreshWorkerPolicies(true);
     } catch (err) {
       showToast(
         "Failed to " + (nextDraining ? "drain" : "undrain") + " node " + name + ": " + err.message,
@@ -1302,12 +1322,8 @@
             drainBtn.textContent = nextDraining ? "Draining…" : "Undraining…";
             opsMessage((nextDraining ? "Draining worker " : "Undraining worker ") + name + "…");
             try {
-              const res = await apiRequest(
-                "POST",
-                `/admin/api/cluster/nodes/${encodeURIComponent(name)}/drain`,
-                { draining: nextDraining }
-              );
-              const activeReq = res && typeof res.active_requests === "number" ? res.active_requests : null;
+              const res = await setNodeDraining(name, nextDraining);
+              const activeReq = res?.node?.active_requests ?? res?.active_requests ?? null;
               const suffix = nextDraining && activeReq !== null ? ` (${activeReq} active)` : "";
               const doneMsg = nextDraining
                 ? `Worker ${name} set to draining${suffix}.`
@@ -1390,14 +1406,7 @@
             textContent: `Cooldown ${cooldownSec}s`,
           })
         : null;
-      const resetCooldownBtn = cooldown
-        ? el("button", {
-            type: "button",
-            className: "btn-outline btn-sm ops-cooldown-btn",
-            textContent: "Reset Cooldown",
-            onClick: (e) => handleClearNodeCooldown(name, e.currentTarget),
-          })
-        : null;
+      const resetCooldownBtn = cooldown ? cooldownButton(name, "btn-sm", data.cluster || state.cluster) : null;
 
       // Metric stat strip (5 mini-tiles)
       const activeReqVal = n?.active_requests ?? 0;

@@ -187,6 +187,8 @@ fn build_cluster_admin_payload(cluster: &ClusterState, can_control: impl Fn(&str
         "routable_count": status.routable_count,
         "total_active_requests": status.total_active_requests,
         "total_free_slots": status.total_free_slots,
+        "node_registration_supported": false,
+        "cooldown_reset_supported": false,
         "routing_groups": status.routing_groups,
         "nodes": nodes_json,
         "models": status.models,
@@ -1279,16 +1281,22 @@ pub fn handle_admin_route(
         return Some(ok_json(json!({"nodes": nodes, "cluster": cluster_payload})));
     }
 
-    if let Some(node_name) = path.strip_prefix("/admin/api/cluster/nodes/") {
+    if let Some(raw_name) = path.strip_prefix("/admin/api/cluster/nodes/") {
+        if raw_name.contains('/') {
+            return Some(not_found("Unknown node route"));
+        }
+        let Some(node_name) = decode_segment(raw_name) else {
+            return Some(bad_req("Invalid node identifier"));
+        };
         if *method == Method::PATCH || *method == Method::PUT {
-            let Some(updated) = state.cluster.update_node_fields(node_name, &body) else {
+            let Some(updated) = state.cluster.update_node_fields(&node_name, &body) else {
                 return Some(not_found("node not found"));
             };
             log_operator_event(&state, &ctx, method.as_str(), path, 200);
             return Some(ok_json(json!({"node": updated.to_admin_json()})));
         }
         if *method == Method::DELETE {
-            let removed = state.cluster.delete_node(node_name);
+            let removed = state.cluster.delete_node(&node_name);
             log_operator_event(&state, &ctx, method.as_str(), path, if removed { 200 } else { 404 });
             return if removed {
                 Some(ok_json(json!({"status": "deleted", "node": node_name})))
@@ -2105,6 +2113,8 @@ mod tests {
         assert_eq!(by_name("node-d")["status"], "degraded");
 
         let cl = build_cluster_admin_payload(&cluster, |_| false);
+        assert_eq!(cl["node_registration_supported"], false);
+        assert_eq!(cl["cooldown_reset_supported"], false);
         assert_eq!(cl["healthy_nodes"], 3);
         assert_eq!(cl["total_nodes"], 4);
         assert_eq!(cl["eligible_nodes"], 1);
@@ -2267,6 +2277,36 @@ mod tests {
         )));
         fe.store = Some(Arc::clone(&store));
         Arc::new(fe)
+    }
+
+    #[tokio::test]
+    async fn drain_and_delete_decode_one_node_segment() {
+        let state = login_fixture();
+        state.store.as_ref().unwrap().with_conn(|conn| {
+            conn.execute("UPDATE users SET role='admin'", [])?;
+            Ok(())
+        }).unwrap();
+        let login = handle_admin_route(
+            state.clone(), &Method::POST, "/auth/login", &"/auth/login".parse().unwrap(), &HeaderMap::new(),
+            &Bytes::from(json!({"identifier":"https_user", "password":"correct-horse-battery"}).to_string()),
+        ).unwrap();
+        let cookie = login.headers()[SET_COOKIE].to_str().unwrap().split(';').next().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(hyper::header::COOKIE, cookie.parse().unwrap());
+        let name = "node a+%20";
+        let path = "/admin/api/cluster/nodes/node%20a%2B%2520";
+        state.cluster.apply_heartbeat(name, &json!({"url":"http://worker.invalid"}), 1.0);
+        let request = |method, path: &str, body: Value| {
+            handle_admin_route(state.clone(), &method, path, &path.parse().unwrap(), &headers,
+                &Bytes::from(body.to_string())).unwrap().status()
+        };
+        for draining in [true, false] {
+            assert_eq!(request(Method::PATCH, path, json!({"draining": draining})), StatusCode::OK);
+            assert_eq!(state.cluster.get_node(name).unwrap().draining, draining);
+        }
+        assert_eq!(request(Method::PATCH, &format!("{path}/drain"), json!({"draining": true})), StatusCode::NOT_FOUND);
+        assert_eq!(request(Method::DELETE, path, json!({})), StatusCode::OK);
+        assert!(state.cluster.get_node(name).is_none());
     }
 
     #[tokio::test]
