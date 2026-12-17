@@ -656,6 +656,20 @@ fn not_found(msg: impl Into<String>) -> Response<RespBody> {
     )
 }
 
+fn forbidden(msg: impl Into<String>) -> Response<RespBody> {
+    json_response(
+        StatusCode::FORBIDDEN,
+        json!({"error": {"message": msg.into()}}).to_string(),
+    )
+}
+
+fn query_param<'a>(uri: &'a Uri, key: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key { Some(v) } else { None }
+    })
+}
+
 fn err_500(msg: impl Into<String>) -> Response<RespBody> {
     json_response(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1618,32 +1632,240 @@ pub fn handle_admin_route(
         })));
     }
     if let Some(suffix) = path.strip_prefix("/admin/api/operations/") {
+        let is_super_admin = ctx.role == "super_admin";
         if *method == Method::GET {
             return match suffix {
-                "overview" => Some(ok_json(json!({
-                    "cluster_supported": true,
-                    "cluster": build_cluster_admin_payload(&state.cluster),
-                    "policies": store.list_node_policies().unwrap_or_default(),
-                    "routing_groups": store.list_routing_groups().unwrap_or_default(),
-                    "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
-                    "usage_by_model": store.list_usage_by_model().unwrap_or_default(),
-                }))),
-                "sessions" => Some(ok_json(json!({
-                    "sessions": store.list_sessions().unwrap_or_default(),
-                }))),
-                "audit" => Some(ok_json(json!({
-                    "audit_events": store.list_audit_events().unwrap_or_default(),
-                    "operator_events": store.list_operator_events().unwrap_or_default(),
-                }))),
-                "export" => Some(ok_json(json!({
-                    "users": store.list_users().unwrap_or_default(),
-                    "settings": store.list_settings().unwrap_or_default(),
-                    "model_configs": store.list_model_configs().unwrap_or_default(),
-                    "node_policies": store.list_node_policies().unwrap_or_default(),
-                    "routing_groups": store.list_routing_groups().unwrap_or_default(),
-                    "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
-                    "cluster": build_cluster_admin_payload(&state.cluster),
-                }))),
+                "overview" => {
+                    let cluster_payload = build_cluster_admin_payload(&state.cluster);
+                    let policies = store.list_node_policies().unwrap_or_default();
+                    let mut node_policies_map = serde_json::Map::new();
+                    for p in &policies {
+                        if let Ok(v) = serde_json::to_value(p) {
+                            node_policies_map.insert(p.node_name.clone(), v);
+                        }
+                    }
+                    let nodes = cluster_payload
+                        .get("nodes")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    Some(ok_json(json!({
+                        "role": ctx.role,
+                        "is_super_admin": is_super_admin,
+                        "cluster_supported": true,
+                        "cluster": cluster_payload,
+                        "nodes": nodes,
+                        "policies": policies,
+                        "node_policies": Value::Object(node_policies_map),
+                        "routing_groups": store.list_routing_groups().unwrap_or_default(),
+                        "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
+                        "usage_by_model": store.list_usage_by_model().unwrap_or_default(),
+                    })))
+                }
+                "sessions" => {
+                    if !is_super_admin {
+                        return Some(forbidden("Super-admin access required."));
+                    }
+                    let now_secs = unix_now_f64() as i64;
+                    let users_by_id: HashMap<String, (String, String)> = store
+                        .list_users()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|u| (u.id, (u.username, u.role)))
+                        .collect();
+                    let sessions: Vec<Value> = store
+                        .list_sessions()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| s.expires_at > now_secs)
+                        .map(|s| {
+                            let (username, role) = users_by_id
+                                .get(&s.user_id)
+                                .cloned()
+                                .unwrap_or_else(|| (s.user_id.clone(), "user".to_string()));
+                            json!({
+                                "id": s.id,
+                                "user_id": s.user_id,
+                                "username": username,
+                                "role": role,
+                                "expires_at": s.expires_at,
+                            })
+                        })
+                        .collect();
+                    Some(ok_json(json!({ "sessions": sessions })))
+                }
+                "audit" => {
+                    if !is_super_admin {
+                        return Some(forbidden("Super-admin access required."));
+                    }
+                    let limit: usize = query_param(uri, "limit")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(100)
+                        .clamp(1, 500);
+                    let before: Option<i64> =
+                        query_param(uri, "before").and_then(|v| v.parse::<i64>().ok());
+                    let all_op_events = store.list_operator_events().unwrap_or_default();
+                    let mut filtered: Vec<_> = all_op_events
+                        .iter()
+                        .rev()
+                        .filter(|e| before.map(|b| e.id < b).unwrap_or(true))
+                        .take(limit)
+                        .cloned()
+                        .collect();
+                    let next_before = filtered.last().map(|e| e.id);
+                    let events = std::mem::take(&mut filtered);
+                    Some(ok_json(json!({
+                        "events": events,
+                        "next_before": next_before,
+                        "audit_events": store.list_audit_events().unwrap_or_default(),
+                        "operator_events": all_op_events,
+                    })))
+                }
+                "export" => {
+                    if !is_super_admin {
+                        return Some(forbidden("Super-admin access required."));
+                    }
+                    Some(ok_json(json!({
+                        "users": store.list_users().unwrap_or_default(),
+                        "settings": store.list_settings().unwrap_or_default(),
+                        "model_configs": store.list_model_configs().unwrap_or_default(),
+                        "node_policies": store.list_node_policies().unwrap_or_default(),
+                        "routing_groups": store.list_routing_groups().unwrap_or_default(),
+                        "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
+                        "cluster": build_cluster_admin_payload(&state.cluster),
+                    })))
+                }
+                _ => Some(not_found("unknown operations endpoint")),
+            };
+        }
+        if *method == Method::POST {
+            if !is_super_admin {
+                return Some(forbidden("Super-admin access required."));
+            }
+            return match suffix {
+                "sessions/revoke" => {
+                    let sid = body
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if sid.is_empty() {
+                        return Some(bad_req("session id is required"));
+                    }
+                    let deleted = store
+                        .with_conn(|conn| {
+                            conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])
+                        })
+                        .unwrap_or(0);
+                    log_operator_event(&state, &ctx, "POST", path, 200);
+                    Some(ok_json(json!({
+                        "status": "revoked",
+                        "id": sid,
+                        "revoked": deleted,
+                    })))
+                }
+                "sessions/revoke-user" => {
+                    let uid = body
+                        .get("user_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if uid.is_empty() {
+                        return Some(bad_req("user_id is required"));
+                    }
+                    let deleted = store
+                        .with_conn(|conn| {
+                            conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![uid])
+                        })
+                        .unwrap_or(0);
+                    log_operator_event(&state, &ctx, "POST", path, 200);
+                    Some(ok_json(json!({
+                        "status": "revoked",
+                        "user_id": uid,
+                        "revoked": deleted,
+                    })))
+                }
+                "node-policy" => {
+                    let node_name = body
+                        .get("node")
+                        .or_else(|| body.get("node_name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if node_name.is_empty() {
+                        return Some(bad_req("node is required"));
+                    }
+                    let existing = store
+                        .list_node_policies()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|p| p.node_name == node_name);
+                    let pol = NodePolicyRecord {
+                        node_name: node_name.to_string(),
+                        hold: body
+                            .get("hold")
+                            .and_then(Value::as_bool)
+                            .unwrap_or_else(|| existing.as_ref().map(|p| p.hold).unwrap_or(false)),
+                        weight: if body.get("weight").is_some() {
+                            body.get("weight").and_then(Value::as_f64)
+                        } else {
+                            existing.as_ref().and_then(|p| p.weight)
+                        },
+                        concurrency_cap: if body.get("concurrency_cap").is_some() {
+                            body.get("concurrency_cap").and_then(Value::as_i64)
+                        } else {
+                            existing.as_ref().and_then(|p| p.concurrency_cap)
+                        },
+                        max_memory_gib: if body.get("max_memory_gib").is_some() {
+                            body.get("max_memory_gib").and_then(Value::as_f64)
+                        } else {
+                            existing.as_ref().and_then(|p| p.max_memory_gib)
+                        },
+                        url: if body.get("url").is_some() {
+                            body.get("url").and_then(Value::as_str).map(ToString::to_string)
+                        } else {
+                            existing.as_ref().and_then(|p| p.url.clone())
+                        },
+                        tier: if body.get("tier").is_some() {
+                            body.get("tier").and_then(Value::as_str).map(ToString::to_string)
+                        } else {
+                            existing.as_ref().and_then(|p| p.tier.clone())
+                        },
+                        max_ctx: if body.get("max_ctx").is_some() {
+                            body.get("max_ctx").and_then(Value::as_i64)
+                        } else {
+                            existing.as_ref().and_then(|p| p.max_ctx)
+                        },
+                        max_concurrent: if body.get("max_concurrent").is_some() {
+                            body.get("max_concurrent").and_then(Value::as_i64)
+                        } else {
+                            existing.as_ref().and_then(|p| p.max_concurrent)
+                        },
+                        draining: if body.get("draining").is_some() {
+                            body.get("draining").and_then(Value::as_bool).map(|b| b as i64)
+                        } else {
+                            existing.as_ref().and_then(|p| p.draining)
+                        },
+                        updated_at: unix_now_f64(),
+                    };
+                    let _ = store.with_conn(|conn| {
+                        conn.execute(
+                            "INSERT INTO node_policies (node_name, hold, weight, concurrency_cap, max_memory_gib, url, tier, max_ctx, max_concurrent, draining, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                             ON CONFLICT(node_name) DO UPDATE SET hold=excluded.hold, weight=excluded.weight, concurrency_cap=excluded.concurrency_cap,
+                             max_memory_gib=excluded.max_memory_gib, url=excluded.url, tier=excluded.tier, max_ctx=excluded.max_ctx,
+                             max_concurrent=excluded.max_concurrent, draining=excluded.draining, updated_at=excluded.updated_at",
+                            params![
+                                pol.node_name, pol.hold as i64, pol.weight, pol.concurrency_cap, pol.max_memory_gib,
+                                pol.url, pol.tier, pol.max_ctx, pol.max_concurrent, pol.draining, pol.updated_at
+                            ],
+                        )?;
+                        Ok(())
+                    });
+                    state.cluster.upsert_policy(&pol);
+                    log_operator_event(&state, &ctx, "POST", path, 200);
+                    log_audit_event(&state, "policy_updated", &ctx, "node", &pol.node_name, body);
+                    Some(ok_json(json!({"policy": pol})))
+                }
                 _ => Some(not_found("unknown operations endpoint")),
             };
         }
@@ -2009,5 +2231,195 @@ mod tests {
             .expect("Set-Cookie present");
         assert!(!sc_logout_plain.contains("Secure"));
         assert!(sc_logout_plain.contains("Max-Age=0"));
+    }
+
+    #[tokio::test]
+    async fn operations_overview_and_privileged_endpoints_enforce_super_admin() {
+        let store = Arc::new(AccessStore::open_in_memory().expect("in-memory store"));
+        let now = unix_now_f64();
+        let make_user = |id: &str, username: &str, role: &str| UserRecord {
+            id: id.to_string(),
+            username: username.to_string(),
+            role: role.to_string(),
+            enabled: true,
+            max_ctx: Some(32_768),
+            max_tokens: Some(4_096),
+            max_rpm: Some(60),
+            max_concurrent: Some(4),
+            allowed_models: r#"["*"]"#.to_string(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: now,
+            last_seen_at: None,
+            email: None,
+            password_hash: None,
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        store
+            .insert_user(&make_user("usr_sa", "root_sa", "super_admin"))
+            .expect("insert super_admin");
+        store
+            .insert_user(&make_user("usr_adm", "mod_adm", "admin"))
+            .expect("insert admin");
+
+        let mut fe = FeState::new(crate::config::FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret.clone(),
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        let state = Arc::new(fe);
+
+        let exp = now as i64 + 3600;
+        let sa_sess = SessionRecord {
+            id: "sess_sa".to_string(),
+            user_id: "usr_sa".to_string(),
+            expires_at: exp,
+        };
+        let adm_sess = SessionRecord {
+            id: "sess_adm".to_string(),
+            user_id: "usr_adm".to_string(),
+            expires_at: exp,
+        };
+        store.insert_session(&sa_sess).expect("insert sa session");
+        store.insert_session(&adm_sess).expect("insert adm session");
+
+        let cookie_for = |sid: &str, uid: &str, role: &str| {
+            let tok = sign_session_token(
+                &secret,
+                &SessionPayload {
+                    uid: uid.to_string(),
+                    role: role.to_string(),
+                    sid: sid.to_string(),
+                    iat: now as i64,
+                    exp,
+                },
+            )
+            .expect("sign session");
+            let mut h = HeaderMap::new();
+            h.insert(
+                hyper::header::COOKIE,
+                format!("{}={tok}", crate::auth::session::SESSION_COOKIE_NAME)
+                    .parse()
+                    .unwrap(),
+            );
+            h
+        };
+        let sa_headers = cookie_for("sess_sa", "usr_sa", "super_admin");
+        let adm_headers = cookie_for("sess_adm", "usr_adm", "admin");
+
+        // 1. /admin/api/operations/overview returns role for both super_admin and admin
+        let ov_uri: Uri = "/admin/api/operations/overview".parse().unwrap();
+        let sa_ov = handle_admin_route(
+            Arc::clone(&state),
+            &Method::GET,
+            "/admin/api/operations/overview",
+            &ov_uri,
+            &sa_headers,
+            &Bytes::new(),
+        )
+        .expect("handled sa overview");
+        assert_eq!(sa_ov.status(), StatusCode::OK);
+        let sa_ov_body: Value =
+            serde_json::from_slice(&sa_ov.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sa_ov_body["role"], "super_admin");
+        assert_eq!(sa_ov_body["is_super_admin"], true);
+        assert!(sa_ov_body["nodes"].is_array());
+        assert!(sa_ov_body["node_policies"].is_object());
+
+        let adm_ov = handle_admin_route(
+            Arc::clone(&state),
+            &Method::GET,
+            "/admin/api/operations/overview",
+            &ov_uri,
+            &adm_headers,
+            &Bytes::new(),
+        )
+        .expect("handled adm overview");
+        assert_eq!(adm_ov.status(), StatusCode::OK);
+        let adm_ov_body: Value =
+            serde_json::from_slice(&adm_ov.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(adm_ov_body["role"], "admin");
+        assert_eq!(adm_ov_body["is_super_admin"], false);
+
+        // 2. Privileged GET endpoints allow super_admin and reject admin with 403
+        for path in [
+            "/admin/api/operations/sessions",
+            "/admin/api/operations/audit?limit=10",
+            "/admin/api/operations/export",
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            let route = uri.path();
+            let adm_resp = handle_admin_route(
+                Arc::clone(&state),
+                &Method::GET,
+                route,
+                &uri,
+                &adm_headers,
+                &Bytes::new(),
+            )
+            .expect("handled adm privileged");
+            assert_eq!(adm_resp.status(), StatusCode::FORBIDDEN, "admin blocked on {route}");
+
+            let sa_resp = handle_admin_route(
+                Arc::clone(&state),
+                &Method::GET,
+                route,
+                &uri,
+                &sa_headers,
+                &Bytes::new(),
+            )
+            .expect("handled sa privileged");
+            assert_eq!(sa_resp.status(), StatusCode::OK, "super_admin allowed on {route}");
+            let body: Value =
+                serde_json::from_slice(&sa_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            if route.ends_with("/sessions") {
+                let sessions = body["sessions"].as_array().expect("sessions array");
+                assert_eq!(sessions.len(), 2);
+                assert!(sessions.iter().any(|s| s["username"] == "root_sa" && s["role"] == "super_admin"));
+            } else if route.ends_with("/audit") {
+                assert!(body["events"].is_array());
+            }
+        }
+
+        // 3. POST /admin/api/operations/sessions/revoke enforces super_admin and deletes session
+        let rev_uri: Uri = "/admin/api/operations/sessions/revoke".parse().unwrap();
+        let rev_body = Bytes::from(json!({"id": "sess_adm"}).to_string());
+        let adm_rev = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/admin/api/operations/sessions/revoke",
+            &rev_uri,
+            &adm_headers,
+            &rev_body,
+        )
+        .expect("handled adm revoke");
+        assert_eq!(adm_rev.status(), StatusCode::FORBIDDEN);
+
+        let sa_rev = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/admin/api/operations/sessions/revoke",
+            &rev_uri,
+            &sa_headers,
+            &rev_body,
+        )
+        .expect("handled sa revoke");
+        assert_eq!(sa_rev.status(), StatusCode::OK);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
     }
 }
