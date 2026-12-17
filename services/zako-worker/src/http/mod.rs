@@ -17,9 +17,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use zako_ipc::{AddRequest, DoneStats};
 use zako_mm::{
     expand_audio_tokens, expand_image_tokens, extract_multimodal_from_messages_with_native_audio,
-    has_multimodal_blocks, preprocess_gemma4_audio_wav, preprocess_gemma4_image,
+    has_multimodal_blocks, preprocess_gemma4_audio, preprocess_gemma4_image_with,
     validate_wav_bytes, write_audio_shm_with, write_vision_shm_with, AudioShmHandle, SttBackend,
-    VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, ZKVI_FLAG_BF16,
+    VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, GEMMA4_PATCH_SIZE,
+    GEMMA4_POOLING_KERNEL, ZKVI_FLAG_BF16,
 };
 
 use crate::domain::{
@@ -319,8 +320,15 @@ fn prepare_multimodal(
 
     let (vis_handle, vis_soft_counts) = if !extracted.images.is_empty() {
         let mut processed = Vec::with_capacity(extracted.images.len());
+        // Use 560 soft tokens (2x pixel area vs 280 default, within Gemma 4's 1120 native cap)
+        // for sharper OCR on dense scripts (e.g. Khmer stacked subscripts) while keeping encode <20ms.
         for img in &extracted.images {
-            processed.push(preprocess_gemma4_image(&img.data)?);
+            processed.push(preprocess_gemma4_image_with(
+                &img.data,
+                GEMMA4_PATCH_SIZE,
+                GEMMA4_POOLING_KERNEL,
+                560,
+            )?);
         }
         let handle = write_vision_shm_with(
             &processed,
@@ -338,7 +346,7 @@ fn prepare_multimodal(
     let (aud_handle, aud_token_counts) = if native_audio && !extracted.audio_clips.is_empty() {
         let mut processed = Vec::with_capacity(extracted.audio_clips.len());
         for clip in &extracted.audio_clips {
-            processed.push(preprocess_gemma4_audio_wav(&clip.data)?);
+            processed.push(preprocess_gemma4_audio(&clip.data)?);
         }
         let handle = write_audio_shm_with(
             &processed,
@@ -418,10 +426,10 @@ pub fn resolve_think_budget(
         None if is_gemma4 => match normalize_reasoning_effort(effort) {
             Some("off") => 0,
             Some("low") => 512,
-            Some("medium") => 2048,
-            Some("high") | None => 8192,
+            Some("medium") => 1024,
+            Some("high") | None => 2048,
             Some("xhigh") => 0, // unlimited before headroom clamp
-            Some(_) => 8192,
+            Some(_) => 2048,
         },
         None => 0,
     };
@@ -682,12 +690,12 @@ async fn handle_chat_completions(
         .total_prompt_tokens
         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
 
-    let vis_shm_name = mm
-        .vis_handle
-        .as_ref()
-        .map(|h| h.shm_name.clone())
-        .or_else(|| mm.aud_handle.as_ref().map(|h| h.shm_name.clone()))
-        .unwrap_or_default();
+    let vis_shm_name = match (mm.vis_handle.as_ref(), mm.aud_handle.as_ref()) {
+        (Some(v), Some(a)) => format!("{}|{}", v.shm_name, a.shm_name),
+        (Some(v), None) => v.shm_name.clone(),
+        (None, Some(a)) => a.shm_name.clone(),
+        (None, None) => String::new(),
+    };
 
     let sampling = resolve_sampling(&entry, &req);
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
@@ -1024,7 +1032,17 @@ async fn handle_chat_completions(
                                 }
                                 break;
                             }
-                            EngineEvent::Error { .. } => {
+                            EngineEvent::Error { code, message } => {
+                                let err_payload = serde_json::json!({
+                                    "error": {
+                                        "message": message,
+                                        "type": "server_error",
+                                        "code": code,
+                                    }
+                                });
+                                if let Ok(j) = serde_json::to_string(&err_payload) {
+                                    let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                }
                                 failed = true;
                                 break;
                             }
@@ -1033,7 +1051,7 @@ async fn handle_chat_completions(
                 }
             }
 
-            if !aborted {
+            if !aborted && !failed {
                 let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
             }
             state_cl

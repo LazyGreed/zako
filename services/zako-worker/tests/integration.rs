@@ -1020,15 +1020,15 @@ fn gemma4_sampling_defaults_and_five_tier_think_budget_headroom() {
     // 5-tier Gemma 4 mapping under large max_tokens (32768 -> headroom cap 26215)
     assert_eq!(zako_worker::resolve_think_budget(true, false, Some("off"), None, 32768), 0);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("low"), None, 32768), 512);
-    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("medium"), None, 32768), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), None, 32768), 8192);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("medium"), None, 32768), 1024);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), None, 32768), 2048);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("xhigh"), None, 32768), 26215);
 
     // Headroom clamp under max_tokens=4096 (4096 - max(256, 819) = 3277)
     assert_eq!(zako_worker::resolve_think_budget(true, false, Some("off"), None, 4096), 0);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("low"), None, 4096), 512);
-    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("medium"), None, 4096), 2048);
-    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), None, 4096), 3277);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("medium"), None, 4096), 1024);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), None, 4096), 2048);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("xhigh"), None, 4096), 3277);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(1000), 4096), 1000);
     assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(10000), 4096), 3277);
@@ -1196,7 +1196,7 @@ async fn zkip_v1_forwards_gemma4_sampling_think_budget_in_think_and_seed() {
     assert!((g_req.repetition_penalty - 1.08).abs() < 1e-6);
     assert!((g_req.presence_penalty - 0.0).abs() < 1e-6);
     assert!((g_req.frequency_penalty - 0.0).abs() < 1e-6);
-    assert_eq!(g_req.think_budget, 3277);
+    assert_eq!(g_req.think_budget, 2048);
     assert_eq!(g_req.seed, 123456);
 
     let (m2, q_flags, q_req) = &recs[1];

@@ -282,18 +282,43 @@ int main(int argc, char** argv) {
                 gemma4::Gemma4Engine::parse_csv_strings(areq.schema_keys, req_sp.schema_keys);
             }
 
+            std::string ipc_vis_shm;
+            std::string ipc_aud_shm;
+            if (!areq.vis_shm.empty()) {
+                size_t start = 0;
+                while (start <= areq.vis_shm.size()) {
+                    size_t bar = areq.vis_shm.find('|', start);
+                    std::string tok = (bar == std::string::npos)
+                        ? areq.vis_shm.substr(start)
+                        : areq.vis_shm.substr(start, bar - start);
+                    if (!tok.empty()) {
+                        std::string clean = gemma4::vis_detail::sanitize_shm_name(tok);
+                        if (clean.rfind("zako_aud_", 0) == 0) {
+                            ipc_aud_shm = tok;
+                        } else {
+                            ipc_vis_shm = tok;
+                        }
+                    }
+                    if (bar == std::string::npos) break;
+                    start = bar + 1;
+                }
+            }
+
             __nv_bfloat16* d_vis_emb = nullptr;
             int n_vis = 0;
-            const bool has_vision = !areq.vis_shm.empty();
+            const bool has_vision = !ipc_vis_shm.empty();
             if (has_vision) {
                 if (!engine.vision || !engine.vision->is_loaded()) {
-                    unlink_vis_shm_safe(areq.vis_shm);
+                    unlink_vis_shm_safe(ipc_vis_shm);
+                    if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
                     if (!client.send_err(hdr.req_id, 4u, "vision_not_loaded")) break;
                     continue;
                 }
                 gemma4::VisionShmPacket vis_pkt;
                 std::string vis_err;
-                if (!engine.vision->read_vis_shm(areq.vis_shm, vis_pkt, &vis_err)) {
+                if (!engine.vision->read_vis_shm(ipc_vis_shm, vis_pkt, &vis_err)) {
+                    if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
+                    std::fprintf(stderr, "[zako-gemma4] read_vis_shm failed: %s\n", vis_err.c_str());
                     if (!client.send_err(hdr.req_id, 5u, "vision_shm_error")) break;
                     continue;
                 }
@@ -302,12 +327,15 @@ int main(int argc, char** argv) {
                     const size_t vis_bytes = static_cast<size_t>(est_vis) *
                                              static_cast<size_t>(engine.cfg.hidden_size) * sizeof(__nv_bfloat16);
                     if (cudaMalloc(&d_vis_emb, vis_bytes) != cudaSuccess) {
+                        if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
                         if (!client.send_err(hdr.req_id, 6u, "vision_oom")) break;
                         continue;
                     }
                     if (!engine.vision->encode(vis_pkt, d_vis_emb, n_vis, engine.stream, &vis_err)) {
                         cudaFree(d_vis_emb);
                         d_vis_emb = nullptr;
+                        if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
+                        std::fprintf(stderr, "[zako-gemma4] vision encode failed: %s\n", vis_err.c_str());
                         if (!client.send_err(hdr.req_id, 7u, "vision_encode_failed")) break;
                         continue;
                     }
@@ -315,19 +343,82 @@ int main(int argc, char** argv) {
                 engine.active_vis_emb    = d_vis_emb;
                 engine.active_vis_n      = n_vis;
                 engine.active_vis_offset = 0;
+            }
+
+            __nv_bfloat16* d_aud_emb = nullptr;
+            int n_aud = 0;
+            const bool has_audio = !ipc_aud_shm.empty();
+            if (has_audio) {
+                auto drop_vis_on_err = [&]() {
+                    if (d_vis_emb != nullptr) {
+                        CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                        cudaFree(d_vis_emb);
+                        d_vis_emb = nullptr;
+                    }
+                    engine.active_vis_emb    = nullptr;
+                    engine.active_vis_n      = 0;
+                    engine.active_vis_offset = 0;
+                };
+                if (!engine.vision || !engine.vision->supports_audio()) {
+                    unlink_vis_shm_safe(ipc_aud_shm);
+                    drop_vis_on_err();
+                    if (!client.send_err(hdr.req_id, 8u, "audio_not_loaded")) break;
+                    continue;
+                }
+                gemma4::AudioShmPacket aud_pkt;
+                std::string aud_err;
+                if (!engine.vision->read_aud_shm(ipc_aud_shm, aud_pkt, &aud_err)) {
+                    drop_vis_on_err();
+                    std::fprintf(stderr, "[zako-gemma4] read_aud_shm failed: %s\n", aud_err.c_str());
+                    if (!client.send_err(hdr.req_id, 9u, "audio_shm_error")) break;
+                    continue;
+                }
+                const int est_aud = aud_pkt.total_tokens;
+                if (est_aud > 0) {
+                    const size_t aud_bytes = static_cast<size_t>(est_aud) *
+                                             static_cast<size_t>(engine.cfg.hidden_size) * sizeof(__nv_bfloat16);
+                    if (cudaMalloc(&d_aud_emb, aud_bytes) != cudaSuccess) {
+                        drop_vis_on_err();
+                        if (!client.send_err(hdr.req_id, 10u, "audio_oom")) break;
+                        continue;
+                    }
+                    if (!engine.vision->encode_audio(aud_pkt, d_aud_emb, n_aud, engine.stream, &aud_err)) {
+                        cudaFree(d_aud_emb);
+                        d_aud_emb = nullptr;
+                        drop_vis_on_err();
+                        std::fprintf(stderr, "[zako-gemma4] audio encode failed: %s\n", aud_err.c_str());
+                        if (!client.send_err(hdr.req_id, 11u, "audio_encode_failed")) break;
+                        continue;
+                    }
+                }
+                engine.active_aud_emb    = d_aud_emb;
+                engine.active_aud_n      = n_aud;
+                engine.active_aud_offset = 0;
+            }
+
+            if (has_vision || has_audio) {
                 engine.prefix_cache.reset();
                 engine.release_global_kv_pages(0);
             }
 
             auto cleanup_vision = [&]() {
-                if (has_vision) {
+                if (has_vision || has_audio) {
                     engine.active_vis_emb    = nullptr;
                     engine.active_vis_n      = 0;
                     engine.active_vis_offset = 0;
-                    if (d_vis_emb != nullptr) {
+                    engine.active_aud_emb    = nullptr;
+                    engine.active_aud_n      = 0;
+                    engine.active_aud_offset = 0;
+                    if (d_vis_emb != nullptr || d_aud_emb != nullptr) {
                         CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                    }
+                    if (d_vis_emb != nullptr) {
                         cudaFree(d_vis_emb);
                         d_vis_emb = nullptr;
+                    }
+                    if (d_aud_emb != nullptr) {
+                        cudaFree(d_aud_emb);
+                        d_aud_emb = nullptr;
                     }
                     engine.prefix_cache.reset();
                     engine.release_global_kv_pages(0);

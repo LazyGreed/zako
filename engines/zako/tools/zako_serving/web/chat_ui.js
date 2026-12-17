@@ -156,7 +156,13 @@ document.addEventListener("DOMContentLoaded", () => {
   let chats = [];
   let selected = null;
   let models = [];
-  let busy = null;
+  const activeStreams = new Map();
+  function activeStream(chat = current()) {
+    return chat ? activeStreams.get(chat.id) || null : null;
+  }
+  function isStreaming(chat = current()) {
+    return !!activeStream(chat);
+  }
   let loadingModels = false;
   let openPicker = null;
   function restoreChats() {
@@ -293,7 +299,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   registerPicker("model", elements.model, elements.modelMenu, value => {
     const chat = current();
-    if (!chat || busy) return;
+    if (!chat || isStreaming(chat)) return;
     chat.model = value;
     const savedForModel = getThinkingForModel(value);
     const nextInfo = models.find(m => m.id === value);
@@ -302,7 +308,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   registerPicker("thinking", elements.thinking, elements.thinkingMenu, value => {
     const chat = current();
-    if (!chat || busy) return;
+    if (!chat || isStreaming(chat)) return;
     const info = modelInfo(chat);
     const options = thinkingOptionsFor(info);
     if (!options.some(o => o.value === value)) return;
@@ -472,7 +478,7 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.thinkingValue.textContent = activeOpt.label;
     elements.thinking.dataset.thinking = mode;
     elements.thinking.dataset.thinkingActive = String(effective !== "off");
-    elements.thinking.disabled = !!busy || options.length <= 1;
+    elements.thinking.disabled = isStreaming(chat) || options.length <= 1;
     elements.thinking.title = "Thinking mode: " + activeOpt.label + " (" + activeOpt.meta + ")";
 
     elements.thinkingMenu.replaceChildren();
@@ -495,43 +501,50 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function updateControls() {
-    const active = !!busy;
+    const stream = activeStream();
+    const active = !!stream;
+    const anyActive = activeStreams.size > 0;
     elements.model.disabled = active || loadingModels || !models.length;
     elements.thinking.disabled = active || thinkingOptionsFor(modelInfo()).length <= 1;
-    elements.refresh.disabled = active || loadingModels;
-    if (elements.apiKey) elements.apiKey.disabled = active;
-    elements.newChat.disabled = active;
-    elements.clear.disabled = active;
+    elements.refresh.disabled = anyActive || loadingModels;
+    if (elements.apiKey) elements.apiKey.disabled = anyActive;
+    elements.newChat.disabled = false;
+    elements.clear.disabled = anyActive;
     if (elements.attachBtn) elements.attachBtn.disabled = active;
     if (elements.micBtn) elements.micBtn.disabled = active;
     elements.send.disabled = active || loadingModels || !modelInfo() || (!elements.prompt.value.trim() && pendingAttachments.length === 0);
     elements.stop.hidden = !active;
-    elements.stop.disabled = !!busy?.controller.signal.aborted;
-    elements.history.querySelectorAll("button").forEach(b => b.disabled = active);
+    elements.stop.disabled = !!stream?.controller.signal.aborted;
+    elements.history.querySelectorAll(".history-select").forEach(b => b.disabled = false);
+    elements.history.querySelectorAll(".history-delete").forEach(b => b.disabled = activeStreams.has(b.dataset.chatId));
     if (active && openPicker) closePicker(openPicker);
   }
   function renderHistory() {
     elements.history.replaceChildren();
     for (const chat of chats) {
-      const row = create("div", "history-item");
+      const row = create("div", "history-item" + (activeStreams.has(chat.id) ? " is-streaming" : ""));
       const button = create("button", "history-select", chat.title || "New conversation");
       button.type = "button";
       button.title = chat.title || "New conversation";
       button.setAttribute("aria-current", String(chat.id === selected));
+      button.dataset.streaming = String(activeStreams.has(chat.id));
       button.addEventListener("click", () => {
-        if (busy) return;
         selected = chat.id;
         elements.prompt.value = "";
+        pendingAttachments = [];
+        renderAttachments();
         save(); render();
-        setActivity("Ready"); closeSidebar();
+        const s = activeStream();
+        setActivity(s ? s.activity : "Ready"); closeSidebar();
       });
       const del = create("button", "history-delete", "×");
       del.type = "button";
+      del.dataset.chatId = chat.id;
       del.title = "Delete conversation";
       del.setAttribute("aria-label", "Delete conversation " + (chat.title || "New conversation"));
       del.addEventListener("click", event => {
         event.stopPropagation();
-        if (busy) return;
+        if (activeStreams.has(chat.id)) return;
         const idx = chats.findIndex(c => c.id === chat.id);
         if (idx === -1) return;
         const fallbackModel = chat.model;
@@ -589,7 +602,7 @@ document.addEventListener("DOMContentLoaded", () => {
     renderThinking();
   }
   async function loadModels() {
-    if (busy || loadingModels) return;
+    if (activeStreams.size > 0 || loadingModels) return;
     loadingModels = true;
     const hadModels = models.length > 0;
     if (!hadModels) {
@@ -1088,6 +1101,9 @@ document.addEventListener("DOMContentLoaded", () => {
   elements.contextLine.addEventListener("click", toggleContextPanel);
   function addMessage(message, index) {
     const article = create("article", "message " + message.role);
+    article._msgRef = message;
+    article._renderedTextLen = (message.content || "").length;
+    article._renderedReasonLen = (message.reasoning || "").length;
     article.setAttribute("aria-label", message.role === "user" ? "Your message" : "Assistant response");
     const label = create("div", "message-label");
     label.append(create("strong", "", message.role === "user" ? "You" : "Zako"));
@@ -1138,9 +1154,9 @@ document.addEventListener("DOMContentLoaded", () => {
         } else if (message.finishReason === "length") actions.append(create("span", "message-state", "Output limit reached"));
         if (index === current().messages.length - 1) {
           const retry = create("button", "quiet", "Retry"); retry.type = "button";
-          retry.disabled = !!busy;
+          retry.disabled = isStreaming();
           retry.addEventListener("click", () => {
-            if (busy) return;
+            if (isStreaming()) return;
             const chat = current();
             if (chat.messages[index] !== message || chat.messages[index - 1]?.role !== "user") return;
             const prevUser = chat.messages[index - 1];
@@ -1175,10 +1191,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   function render() { chooseModel(); renderHistory(); renderThread(); updateContext(); updateControls(); }
   elements.newChat.addEventListener("click", () => {
-    if (busy) return;
     const prev = current();
     if (prev?.messages.length) makeChat(prev.model, prev.thinking);
     elements.prompt.value = "";
+    pendingAttachments = [];
+    renderAttachments();
     save(); render(); closeSidebar(); elements.prompt.focus(); setActivity("Ready");
   });
   function openClearConfirm() {
@@ -1199,7 +1216,7 @@ document.addEventListener("DOMContentLoaded", () => {
     save(); render(); closeSidebar(); setActivity("Conversations cleared");
   }
   elements.clear.addEventListener("click", () => {
-    if (busy) return;
+    if (activeStreams.size > 0) return;
     openClearConfirm();
   });
   elements.confirmCancel?.addEventListener("click", closeClearConfirm);
@@ -1221,7 +1238,7 @@ document.addEventListener("DOMContentLoaded", () => {
       else removeStorage("sessionStorage", API_KEY_STORAGE);
     });
     elements.apiKey.addEventListener("change", () => {
-      if (!busy && !models.length) loadModels();
+      if (activeStreams.size === 0 && !models.length) loadModels();
     });
   }
   elements.refresh.addEventListener("click", loadModels);
@@ -1235,7 +1252,13 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.prompt.value = button.dataset.prompt; updateControls(); elements.prompt.focus();
   }));
   elements.stop.addEventListener("click", () => {
-    if (busy) { busy.controller.abort(); elements.stop.disabled = true; setActivity("Stopping…"); }
+    const s = activeStream();
+    if (s) {
+      s.controller.abort();
+      s.activity = "Stopping…";
+      elements.stop.disabled = true;
+      setActivity("Stopping…");
+    }
   });
 
   // SSE framing: handle arbitrary UTF-8 network chunks, CRLF, comments and multiline data.
@@ -1505,11 +1528,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    if (!window.isSecureContext) {
-      setActivity("Microphone requires HTTPS (open via HTTPS URL, or tap attach for audio files).", true);
-      return;
-    }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       if (typeof document !== "undefined" && document.createElement) {
         const picker = document.createElement("input");
         picker.type = "file";
@@ -1523,9 +1542,13 @@ document.addEventListener("DOMContentLoaded", () => {
         picker.addEventListener("cancel", () => picker.remove());
         document.body.appendChild(picker);
         picker.click();
-        setActivity("Live mic API unavailable; opened audio file picker.");
+        setActivity(!window.isSecureContext
+          ? "HTTP mode: opened audio capture/file picker (HTTPS required for live in-browser mic)."
+          : "Live mic API unavailable; opened audio file picker.");
       } else {
-        setActivity("Microphone unavailable (navigator.mediaDevices.getUserMedia unsupported).", true);
+        setActivity(!window.isSecureContext
+          ? "Microphone requires HTTPS (open via HTTPS URL, or tap attach for audio files)."
+          : "Microphone unavailable (navigator.mediaDevices.getUserMedia unsupported).", true);
       }
       return;
     }
@@ -1625,7 +1648,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const chat = current();
     const text = elements.prompt.value.trim();
     const attachments = pendingAttachments.slice();
-    if (busy || (!text && !attachments.length) || !modelInfo(chat)) return;
+    const chatId = chat.id;
+    if (activeStreams.has(chatId) || (!text && !attachments.length) || !modelInfo(chat)) return;
     if (!chat.messages.length) {
       const fallbackTitle = attachments.some(a => a.kind === "image") ? "Image attachment" : "Audio attachment";
       chat.title = (text || fallbackTitle).replace(/\s+/g, " ").slice(0, 72);
@@ -1644,39 +1668,54 @@ document.addEventListener("DOMContentLoaded", () => {
     const reply = {role: "assistant", model: chat.model, content: "", reasoning: "", status: "streaming", metrics: null};
     chat.messages.push(reply);
     const controller = new AbortController();
-    busy = {controller};
+    const streamState = {controller, reply, chatId, activity: "Preparing response…"};
+    activeStreams.set(chatId, streamState);
+    const isSelected = () => selected === chatId;
+    const setStreamActivity = (msg, err = false) => {
+      streamState.activity = msg;
+      if (isSelected()) setActivity(msg, err);
+    };
+    const findLiveArticle = () => {
+      if (!isSelected()) return null;
+      const last = elements.messages.lastElementChild;
+      return last && last._msgRef === reply ? last : null;
+    };
     elements.prompt.value = "";
-    save(); renderHistory(); renderThread(); updateControls(); setActivity("Preparing response…");
-    const article = elements.messages.lastElementChild;
-    const body = article.querySelector(".body");
-    const reasoning = article.querySelector(".reasoning");
-    const reasoningSummary = reasoning.querySelector("summary");
-    const reasonBody = reasoning.querySelector("pre");
-    const messageState = article.querySelector(".message-state");
-    let pendingText = "", pendingReason = "", frame = 0;
+    save(); renderHistory(); renderThread(); updateControls(); setStreamActivity("Preparing response…");
+    let frame = 0;
     const started = performance.now();
     let clientFirst = null, gotFinal = false;
     function flush() {
       frame = 0;
+      const article = findLiveArticle();
+      if (!article) return;
       const follow = nearBottom();
-      if (pendingReason) {
+      const body = article.querySelector(".body");
+      const reasoning = article.querySelector(".reasoning");
+      const reasoningSummary = reasoning?.querySelector("summary");
+      const reasonBody = reasoning?.querySelector("pre");
+      const rLen = article._renderedReasonLen || 0;
+      if (reply.reasoning.length > rLen && reasoning && reasonBody) {
+        const deltaR = reply.reasoning.slice(rLen);
         reasoning.hidden = false;
         reasoning.classList.add("is-thinking");
-        reasoningSummary.textContent = "Thinking…";
-        reasonBody.append(document.createTextNode(pendingReason));
-        pendingReason = "";
+        if (reasoningSummary) reasoningSummary.textContent = "Thinking…";
+        reasonBody.append(document.createTextNode(deltaR));
+        article._renderedReasonLen = reply.reasoning.length;
       }
-      if (pendingText) {
-        if (reasoning.classList.contains("is-thinking")) {
+      const tLen = article._renderedTextLen || 0;
+      if (reply.content.length > tLen && body) {
+        const deltaT = reply.content.slice(tLen);
+        if (reasoning && reasoning.classList.contains("is-thinking")) {
           reasoning.classList.remove("is-thinking");
-          reasoningSummary.textContent = "Reasoning";
+          if (reasoningSummary) reasoningSummary.textContent = "Reasoning";
         }
-        body.append(document.createTextNode(pendingText));
-        pendingText = "";
+        body.append(document.createTextNode(deltaT));
+        article._renderedTextLen = reply.content.length;
       }
       if (follow) bottom();
     }
-    function schedule() { if (!frame) frame = requestAnimationFrame(flush); }
+    function schedule() { if (!frame && isSelected()) frame = requestAnimationFrame(flush); }
     try {
       const response = await fetch("/v1/chat/completions", {
         method: "POST", headers: authHeaders({"Content-Type": "application/json", "Accept": "text/event-stream"}),
@@ -1694,12 +1733,13 @@ document.addEventListener("DOMContentLoaded", () => {
         if (chunk.error) throw new Error(chunk.error.message || "The engine returned an error.");
         if (chunk.zako_metrics) {
           reply.metrics = {...(reply.metrics || {}), ...chunk.zako_metrics};
-          updateContext(reply.metrics);
+          if (isSelected()) updateContext(reply.metrics);
           if (chunk.zako_metrics.phase === "complete") gotFinal = true;
           if (chunk.zako_metrics.phase === "generating") {
             const count = fmt(reply.metrics.output_tokens);
-            setActivity("Generating · " + count + " tokens · " + seconds(reply.metrics.ttft_ms) + " to first token");
-            messageState.textContent = "Generating…";
+            setStreamActivity("Generating · " + count + " tokens · " + seconds(reply.metrics.ttft_ms) + " to first token");
+            const ms = findLiveArticle()?.querySelector(".message-state");
+            if (ms) ms.textContent = "Generating…";
           }
         }
         if (chunk.usage) {
@@ -1707,7 +1747,7 @@ document.addEventListener("DOMContentLoaded", () => {
           // Compatibility with a server that exposes usage but not the Zako extension.
           reply.metrics = {...(reply.metrics || {}),
             prompt_tokens: u.prompt_tokens, output_tokens: u.completion_tokens, context_used: u.total_tokens};
-          updateContext(reply.metrics);
+          if (isSelected()) updateContext(reply.metrics);
           gotFinal = true;
         }
         const choice = chunk.choices?.[0];
@@ -1718,29 +1758,38 @@ document.addEventListener("DOMContentLoaded", () => {
         const thought = typeof delta.reasoning_content === "string" ? delta.reasoning_content : "";
         if ((content || thought) && clientFirst === null) {
           clientFirst = performance.now() - started;
-          if (!finite(reply.metrics?.ttft_ms)) setActivity("Generating · first streamed text in " + seconds(clientFirst));
-          messageState.textContent = thought && !content ? "Thinking…" : "Generating…";
+          if (!finite(reply.metrics?.ttft_ms)) setStreamActivity("Generating · first streamed text in " + seconds(clientFirst));
+          const ms = findLiveArticle()?.querySelector(".message-state");
+          if (ms) ms.textContent = thought && !content ? "Thinking…" : "Generating…";
         }
-        if (content) { reply.content += content; pendingText += content; }
-        if (thought) { reply.reasoning += thought; pendingReason += thought; }
+        if (content) reply.content += content;
+        if (thought) reply.reasoning += thought;
         if (content || thought) schedule();
       });
       if (!gotFinal && !reply.finishReason) throw new Error("Incomplete response; no final metrics or finish reason.");
       reply.status = "complete";
-      setActivity(reply.finishReason === "length" ? "Output limit reached" : "Response complete");
+      setStreamActivity(reply.finishReason === "length" ? "Output limit reached" : "Response complete");
     } catch (err) {
       reply.status = controller.signal.aborted ? "stopped" : "error";
       reply.error = controller.signal.aborted ? "" : err.message;
-      setActivity(controller.signal.aborted ? "" : "Request failed · " + err.message, !controller.signal.aborted);
+      setStreamActivity(controller.signal.aborted ? "" : "Request failed · " + err.message, !controller.signal.aborted);
     } finally {
       if (frame) cancelAnimationFrame(frame);
-      const follow = nearBottom();
-      flush();
-      busy = null;
+      const onThisChat = isSelected();
+      const follow = onThisChat && nearBottom();
+      if (onThisChat) flush();
+      activeStreams.delete(chatId);
       // Partial stream data must not be presented as a completed engine receipt.
       if (reply.status !== "complete" && !gotFinal) reply.metrics = null;
-      save(); renderThread(false); if (follow) bottom(); updateContext(); updateControls();
-      elements.prompt.focus({preventScroll: true});
+      save();
+      renderHistory();
+      if (onThisChat) {
+        renderThread(false);
+        if (follow) bottom();
+        updateContext();
+        elements.prompt.focus({preventScroll: true});
+      }
+      updateControls();
     }
   }
   elements.form.addEventListener("submit", generate);
