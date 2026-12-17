@@ -323,6 +323,12 @@ async fn handle_request(
             );
         }
 
+        if method == Method::POST && path.starts_with("/admin/api/cluster/nodes/")
+            && path.contains("/models/")
+        {
+            return Ok(crate::admin::handle_model_control(&state, &path, &orig_headers).await);
+        }
+
         if let Some(admin_resp) =
             handle_admin_route(state, &method, &path, &uri, &orig_headers, &body_bytes)
         {

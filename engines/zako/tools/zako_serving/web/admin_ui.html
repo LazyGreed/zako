@@ -77,12 +77,12 @@
           <input id="admin-fpw-current" type="password" autocomplete="current-password" required>
         </div>
         <div class="field">
-          <label for="admin-fpw-new">New password (min 6 characters)</label>
-          <input id="admin-fpw-new" type="password" autocomplete="new-password" minlength="6" required>
+          <label for="admin-fpw-new">New password (min 8 characters)</label>
+          <input id="admin-fpw-new" type="password" autocomplete="new-password" minlength="8" required>
         </div>
         <div class="field">
           <label for="admin-fpw-confirm">Confirm new password</label>
-          <input id="admin-fpw-confirm" type="password" autocomplete="new-password" minlength="6" required>
+          <input id="admin-fpw-confirm" type="password" autocomplete="new-password" minlength="8" required>
         </div>
         <p id="admin-fpw-error" class="form-error" role="alert" hidden></p>
         <div class="auth-actions">
@@ -515,7 +515,7 @@
             <form id="add-node-form" class="inline-bar cluster-node-bar">
               <div class="field">
                 <label for="node-name-input">Node name</label>
-                <input id="node-name-input" type="text" placeholder="e.g. ftc-5070ti" maxlength="120" autocomplete="off" spellcheck="false" required>
+                <input id="node-name-input" type="text" placeholder="e.g. worker-b" maxlength="120" autocomplete="off" spellcheck="false" required>
               </div>
               <div class="field">
                 <label for="node-url-input">Worker URL</label>

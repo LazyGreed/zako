@@ -68,6 +68,7 @@
     "panel-users": "users",
     cluster: "cluster",
     clusters: "cluster",
+    clusteres: "cluster",
     leaderboard: "leaderboard",
     ranks: "leaderboard",
     top: "leaderboard",
@@ -734,6 +735,7 @@
 
 
     // Escape closes modals
+    const nodeModalOverlay = document.getElementById("node-modal-overlay");
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         if (!document.getElementById("confirm-overlay").hidden) {

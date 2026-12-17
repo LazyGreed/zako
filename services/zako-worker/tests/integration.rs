@@ -384,6 +384,155 @@ async fn pool_lru_eviction_respects_resident_and_capabilities() {
 }
 
 #[tokio::test]
+async fn reload_waits_for_socket_shutdown() {
+    let factory = Arc::new(MockEngineFactory::new(vec![1]));
+    let entry = make_entry("reload", 2.0, false, 1, false, false);
+    let pool = ModelPool::new(32.0, None, vec![entry], factory.clone());
+    let (_, engine) = pool.acquire("reload", false, false).await.unwrap();
+    pool.release("reload").await;
+
+    // Poll once on the single-thread runtime so ping holds the IPC lock until
+    // the mock server gets a turn. Shutdown must wait, and so must the reload.
+    let mut ping = std::pin::pin!(engine.ping(vec![1]));
+    let mut unload = std::pin::pin!(pool.unload("reload"));
+    let mut reload = std::pin::pin!(pool.acquire("reload", false, false));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(ping.as_mut().poll(&mut cx).is_pending());
+    assert!(unload.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(pool.list_models().await[0].engine_state, SlotState::Evicting);
+    assert!(reload.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(factory.loads.load(Ordering::Relaxed), 1);
+    ping.await.unwrap();
+    unload.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), reload).await.unwrap().unwrap();
+    assert_eq!(factory.loads.load(Ordering::Relaxed), 2);
+    pool.release("reload").await;
+    pool.shutdown_all().await;
+}
+
+struct GatedFactory {
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    engine: MockEngineFactory,
+}
+impl EngineFactory for GatedFactory {
+    fn load<'a>(
+        &'a self,
+        entry: &'a ModelPoolEntry,
+    ) -> Pin<Box<dyn Future<Output = WorkerResult<EngineHandle>> + Send + 'a>> {
+        Box::pin(async move {
+            if entry.model_id == "broken" {
+                return Err(WorkerError::Internal("/private/engine".into()));
+            }
+            self.started.notify_one();
+            self.resume.notified().await;
+            self.engine.load(entry).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelled_cold_acquire_finishes_eviction_and_load_without_a_lease() {
+    let factory = Arc::new(GatedFactory {
+        started: Default::default(),
+        resume: Default::default(),
+        engine: MockEngineFactory::new(vec![1]),
+    });
+    let entries = ["victim", "target"].map(|id| make_entry(id, 6.0, false, 1, false, false));
+    let pool = ModelPool::new(10.0, None, entries.into(), factory.clone());
+    factory.resume.notify_one();
+    pool.acquire("victim", false, false).await.unwrap();
+    factory.started.notified().await;
+    pool.release("victim").await;
+
+    // Drop before the background task can run on this single-thread runtime.
+    {
+        let mut request = std::pin::pin!(pool.acquire("target", false, false));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let models = pool.list_models().await;
+        assert_eq!(models[0].engine_state, SlotState::Loading);
+        assert_eq!(models[1].engine_state, SlotState::Evicting);
+    }
+    tokio::time::timeout(Duration::from_secs(3), factory.started.notified()).await.unwrap();
+    assert_eq!(pool.list_models().await[1].engine_state, SlotState::Unloaded);
+    let mut waiter = std::pin::pin!(pool.acquire("target", false, false));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    factory.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().unwrap();
+    assert_eq!(pool.health_snapshot().await.active_requests, 1);
+    pool.release("target").await;
+    assert_eq!(pool.health_snapshot().await.active_requests, 0);
+    assert_eq!(factory.engine.loads.load(Ordering::Relaxed), 2);
+    pool.unload("target").await.unwrap();
+}
+
+#[tokio::test]
+async fn model_controls_auth_singleflight_and_unload_guards() {
+    let factory = Arc::new(GatedFactory {
+        started: Default::default(),
+        resume: Default::default(),
+        engine: MockEngineFactory::new(vec![1]),
+    });
+    let entries = vec![
+        make_entry("org/m", 2.0, false, 2, false, false),
+        make_entry("pinned", 2.0, true, 2, false, false),
+        make_entry("broken", 2.0, false, 2, false, false),
+    ];
+    let pool = ModelPool::new(32.0, None, entries, factory.clone());
+    let app = |secret| build_router(AppState::new(
+        pool.clone(), secret, None, None, PathBuf::from("/dev/shm"),
+    ));
+    let request = |id: &str, action: &str, secret: Option<&str>| {
+        let mut builder = Request::post(format!("/internal/models/{action}"))
+            .header("content-type", "application/json");
+        if let Some(s) = secret {
+            builder = builder.header(WORKER_SECRET_HEADER, s);
+        }
+        builder.body(Body::from(serde_json::json!({"model_id":id}).to_string())).unwrap()
+    };
+    for secret in [None, Some(String::new()), Some("  ".into())] {
+        let response = app(secret).oneshot(request("org/m", "warm", None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let router = app(Some("worker-key".into()));
+    for secret in [None, Some("wrong")] {
+        let response = router.clone().oneshot(request("org/m", "warm", secret)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let send = |id: &str, action: &str| router.clone().oneshot(request(id, action, Some("worker-key")));
+    assert_eq!(send("missing", "warm").await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(send("pinned", "unload").await.unwrap().status(), StatusCode::CONFLICT);
+    let first = tokio::spawn(send("org/m", "warm"));
+    tokio::time::timeout(Duration::from_secs(3), factory.started.notified()).await.unwrap();
+    assert_eq!(send("org/m", "unload").await.unwrap().status(), StatusCode::CONFLICT);
+    let second = tokio::spawn(send("org/m", "warm"));
+    factory.resume.notify_one();
+    for task in [first, second] {
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap();
+        assert_eq!(result.unwrap().unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(factory.engine.loads.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.health_snapshot().await.active_requests, 0);
+    let _lease = pool.acquire("org/m", false, false).await.unwrap();
+    assert_eq!(send("org/m", "unload").await.unwrap().status(), StatusCode::CONFLICT);
+    pool.release("org/m").await;
+    let response = send("org/m", "unload").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let model = body["data"].as_array().unwrap().iter().find(|m| m["id"] == "org/m").unwrap();
+    assert_eq!(model["engine_state"], "unloaded");
+    assert_eq!(model["unload_count"], 1);
+    assert_eq!(pool.health_snapshot().await.loaded_models, 0);
+    let response = send("broken", "warm").await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&bytes).contains("/private"));
+}
+
+#[tokio::test]
 async fn http_health_models_auth_and_sse_streaming() {
     let factory = Arc::new(MockEngineFactory::new(vec![1, 2, 4]));
     let entry = make_entry("qwen4-35b-a3b", 2.0, true, 2, false, false);

@@ -780,7 +780,7 @@ pub async fn handle_inference(
             Err(e) => {
                 state
                     .cluster
-                    .record_probe_err(&node.name, e.to_string(), unix_now_f64());
+                    .record_probe_err(&node, e.to_string(), unix_now_f64());
                 last_err = format!("node {} failed: {e}", node.name);
             }
         }
