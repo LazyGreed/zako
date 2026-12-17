@@ -617,6 +617,34 @@ fn build_complete_metrics(
     }
 }
 
+struct InferenceLease {
+    pool: ModelPool,
+    model: Option<String>,
+}
+
+impl InferenceLease {
+    fn new(pool: &ModelPool, id: &str) -> Self {
+        Self { pool: pool.clone(), model: Some(id.to_owned()) }
+    }
+
+    async fn release(mut self) {
+        // Stay armed while waiting for the pool mutex. Once acquired, release never yields.
+        if let Some(id) = &self.model {
+            self.pool.release(id).await;
+            self.model = None;
+        }
+    }
+}
+
+impl Drop for InferenceLease {
+    fn drop(&mut self) {
+        if let Some(id) = self.model.take() {
+            let pool = self.pool.clone();
+            tokio::spawn(async move { pool.release(&id).await });
+        }
+    }
+}
+
 async fn handle_chat_completions(
     state: AppState,
     req: ChatCompletionRequest,
@@ -634,11 +662,12 @@ async fn handle_chat_completions(
         .acquire(&req.model, needs_vision, needs_audio)
         .await?;
     let canonical = entry.model_id.clone();
+    let lease = InferenceLease::new(&state.pool, &canonical);
 
     let tok = match state.get_tokenizer(&canonical).await {
         Ok(t) => t,
         Err(e) => {
-            state.pool.release(&canonical).await;
+            lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
@@ -654,7 +683,7 @@ async fn handle_chat_completions(
     ) {
         Ok(m) => m,
         Err(e) => {
-            state.pool.release(&canonical).await;
+            lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
@@ -706,7 +735,7 @@ async fn handle_chat_completions(
     let mut prompt_ids = match tok.encode(&prompt_text, false) {
         Ok(ids) => ids,
         Err(e) => {
-            state.pool.release(&canonical).await;
+            lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
@@ -715,7 +744,7 @@ async fn handle_chat_completions(
         prompt_ids = match expand_image_tokens(&prompt_ids, &mm.vis_soft_counts) {
             Ok(ids) => ids,
             Err(e) => {
-                state.pool.release(&canonical).await;
+                lease.release().await;
                 state.failed_requests.fetch_add(1, Ordering::Relaxed);
                 return Err(e.into());
             }
@@ -725,7 +754,7 @@ async fn handle_chat_completions(
         prompt_ids = match expand_audio_tokens(&prompt_ids, &mm.aud_token_counts) {
             Ok(ids) => ids,
             Err(e) => {
-                state.pool.release(&canonical).await;
+                lease.release().await;
                 state.failed_requests.fetch_add(1, Ordering::Relaxed);
                 return Err(e.into());
             }
@@ -788,7 +817,7 @@ async fn handle_chat_completions(
     let (_, mut rx) = match handle.generate_stream_with_flags(add_req, extra_flags).await {
         Ok(r) => r,
         Err(e) => {
-            state.pool.release(&canonical).await;
+            lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
@@ -853,7 +882,7 @@ async fn handle_chat_completions(
             if let Ok(j) = serde_json::to_string(&first) {
                 if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
                     drop(rx);
-                    state_cl.pool.release(&canonical_cl).await;
+                    lease.release().await;
                     return;
                 }
             }
@@ -1109,7 +1138,7 @@ async fn handle_chat_completions(
             } else {
                 state_cl.completed_requests.fetch_add(1, Ordering::Relaxed);
             }
-            state_cl.pool.release(&canonical_cl).await;
+            lease.release().await;
         });
 
         let stream = ReceiverStream::new(sse_rx);
@@ -1139,7 +1168,7 @@ async fn handle_chat_completions(
                 break;
             }
             EngineEvent::Error { code, message } => {
-                state.pool.release(&canonical).await;
+                lease.release().await;
                 state.failed_requests.fetch_add(1, Ordering::Relaxed);
                 return Err(WorkerError::Engine { code, message });
             }
@@ -1171,7 +1200,7 @@ async fn handle_chat_completions(
         .total_completion_tokens
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
     state.completed_requests.fetch_add(1, Ordering::Relaxed);
-    state.pool.release(&canonical).await;
+    lease.release().await;
 
     let resp = ChatCompletionResponse {
         id: req_id_str,
@@ -1225,11 +1254,12 @@ async fn completions(
 async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerResult<Response> {
     let (entry, handle) = state.pool.acquire(&req.model, false, false).await?;
     let canonical = entry.model_id.clone();
+    let lease = InferenceLease::new(&state.pool, &canonical);
 
     let tok = match state.get_tokenizer(&canonical).await {
         Ok(t) => t,
         Err(e) => {
-            state.pool.release(&canonical).await;
+            lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
@@ -1238,7 +1268,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
     let prompt_ids = match tok.encode(&req.prompt, false) {
         Ok(ids) => ids,
         Err(e) => {
-            state.pool.release(&canonical).await;
+            lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
@@ -1271,7 +1301,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
     let (_, mut rx) = match handle.generate_stream(add_req).await {
         Ok(r) => r,
         Err(e) => {
-            state.pool.release(&canonical).await;
+            lease.release().await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
@@ -1290,7 +1320,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
                 break;
             }
             EngineEvent::Error { code, message } => {
-                state.pool.release(&canonical).await;
+                lease.release().await;
                 state.failed_requests.fetch_add(1, Ordering::Relaxed);
                 return Err(WorkerError::Engine { code, message });
             }
@@ -1303,7 +1333,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
         .total_completion_tokens
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
     state.completed_requests.fetch_add(1, Ordering::Relaxed);
-    state.pool.release(&canonical).await;
+    lease.release().await;
 
     let resp = CompletionResponse {
         id: state.next_id("cmpl"),

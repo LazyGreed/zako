@@ -312,6 +312,7 @@ pub struct ClusterState {
     inner: Arc<RwLock<ClusterInner>>,
     rr_cursor: Arc<AtomicUsize>,
     serial_models: Arc<HashSet<String>>,
+    serial_wait: Duration,
     changed: Arc<tokio::sync::Notify>,
 }
 
@@ -337,6 +338,9 @@ impl ClusterState {
             serial_models: Arc::new(serial::parse_models(
                 &std::env::var("ZAKO_SERIAL_MODELS").unwrap_or_default(),
             )),
+            serial_wait: serial::parse_wait(
+                &std::env::var("ZAKO_SERIAL_WAIT_SECS").unwrap_or_default(),
+            ),
             changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -866,10 +870,35 @@ impl ClusterState {
         group_hint: Option<&str>,
         exclude: &[String],
     ) -> Option<ClusterNode> {
+        self.select_snapshot(model, group_hint, exclude, false)
+    }
+
+    fn select_snapshot(
+        &self,
+        model: Option<&str>,
+        group_hint: Option<&str>,
+        exclude: &[String],
+        ordinary_only: bool,
+    ) -> Option<ClusterNode> {
         let inner = self.inner.read().ok()?;
-        let model_str = model.unwrap_or("").trim();
-        // Snapshot only. Proxy traffic uses reserve() so selection and admission are atomic.
-        let serial = self.is_serial(model_str);
+        let requested = model.unwrap_or("").trim();
+        let canonical = self.serial_id(&inner, requested);
+        let serial = canonical.is_some();
+        if serial && ordinary_only {
+            // An alias appeared between classification and selection. Fail closed.
+            return None;
+        }
+        let model_str = canonical.as_deref().unwrap_or(requested);
+        // Thin observations can omit aliases. Do not forward an unknown name to
+        // an unprobed or serial-capable node through the ordinary fallback.
+        let ordinary_target = |node: &ClusterNode| {
+            if requested.is_empty() || self.serial_models.is_empty() {
+                return true;
+            }
+            !node.models.is_empty()
+                && (!node.models.iter().any(|id| self.configured_serial(id))
+                    || node.models.iter().any(|id| node.advertises(id, requested)))
+        };
 
         let (ordered_names, strategy): (Vec<String>, String) = if let Some(gname) = group_hint {
             if let Some(g) = inner.routing_groups.get(gname) {
@@ -892,7 +921,11 @@ impl ClusterState {
             .filter(|n| !exclude.iter().any(|e| e == &n.name))
             .filter(|n| n.is_routable())
             .filter(|n| model_str.is_empty() || n.supports_model(model_str))
-            .filter(|n| !serial || (!n.models.is_empty() && inner.serial.idle(n)))
+            .filter(|n| if serial {
+                !n.models.is_empty() && inner.serial.idle(n) && n.advertises(model_str, requested)
+            } else {
+                ordinary_target(n)
+            })
             .collect();
 
         if candidates.is_empty() {
@@ -905,6 +938,7 @@ impl ClusterState {
                 .values()
                 .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && !n.hold && !n.draining)
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
+                .filter(|n| ordinary_target(n))
                 .collect();
             return fallback
                 .into_iter()

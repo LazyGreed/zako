@@ -91,6 +91,21 @@ pub fn is_model_allowed(ctx: &AuthContext, model: &str) -> bool {
     true
 }
 
+// Keep the original request policy check. An alias also needs permission to
+// use its actual target, including if the advertisement changes during retry.
+fn check_serial_model(
+    ctx: Option<&AuthContext>,
+    requested: &str,
+    canonical: Option<&str>,
+) -> Result<(), AuthError> {
+    if let (Some(c), Some(id)) = (ctx, canonical) {
+        if !is_model_allowed(c, requested) || !is_model_allowed(c, id) {
+            return Err(AuthError::Forbidden("Model not allowed for this key".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Handle `POST /internal/cluster/heartbeat`.
 pub async fn handle_cluster_heartbeat(
     state: Arc<FeState>,
@@ -560,6 +575,10 @@ pub async fn handle_inference(
                     .to_string(),
             );
         }
+        let canonical = state.cluster.serial_model(model_ref);
+        if let Err(e) = check_serial_model(Some(c), model_ref, canonical.as_deref()) {
+            return auth_err_response(e);
+        }
         let decision = auth.enforce_key_policy(c, requested_model.as_deref(), est_tokens, None);
         if !decision.allowed {
             let status = StatusCode::from_u16(decision.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
@@ -588,6 +607,9 @@ pub async fn handle_inference(
                 if !exclude.is_empty() || !state.cluster.is_serial(model_ref) => break,
             Err(err) => return dispatch_error(err),
         };
+        if let Err(e) = check_serial_model(ctx.as_ref(), model_ref, lease.serial_model.as_deref()) {
+            return auth_err_response(e);
+        }
         exclude.push(node.name.clone());
 
         let target_uri: Uri = match format!("{}{}", node.base_url, upstream_path).parse() {
@@ -829,6 +851,9 @@ pub async fn handle_audio_transcription(
         }
         Err(err) => return dispatch_error(err),
     };
+    if let Err(e) = check_serial_model(ctx.as_ref(), &parsed.model, lease.serial_model.as_deref()) {
+        return auth_err_response(e);
+    }
     let Ok(uri) = format!("{}/v1/audio/transcriptions", node.base_url).parse::<Uri>() else {
         return json_response(
             StatusCode::BAD_GATEWAY,
@@ -1139,6 +1164,22 @@ impl<B> Drop for TranslatedSseBody<B> {
 mod tests {
     use super::*;
     use crate::config::FeConfig;
+
+    #[test]
+    fn serial_alias_requires_both_requested_and_canonical_permissions() {
+        let mut ctx: AuthContext = serde_json::from_value(json!({
+            "user_id":"u", "username":"u", "role":"user", "key_id":"k",
+            "eff_max_ctx":0, "eff_max_tokens":0, "eff_max_rpm":0, "eff_max_concurrent":1,
+            "allowed_models":["fast"], "must_change_password":false, "auth_method":"api_key",
+            "total_tokens_used":0, "policy":{"allowed_models":["fast"]}
+        })).unwrap();
+        assert!(check_serial_model(Some(&ctx), "fast", Some("q")).is_err());
+        ctx.allowed_models.push("q".into());
+        assert!(check_serial_model(Some(&ctx), "fast", Some("q")).is_err());
+        ctx.policy = None;
+        assert!(check_serial_model(Some(&ctx), "fast", Some("q")).is_ok());
+        assert!(check_serial_model(Some(&ctx), "FAST", Some("q")).is_err());
+    }
 
     #[tokio::test]
     async fn serial_proxy_rejects_unknown_groups_and_releases_failed_retries() {

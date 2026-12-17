@@ -67,19 +67,27 @@ impl ZkipConn {
         }
     }
 
-    /// O(1) framing read: `read_exact(24)` + validate header/cap + `read_exact(payload_len)`.
+    // read_buf is cancellation safe. Keep the bytes on the connection so the
+    // cancellation drain can resume even halfway through a header or payload.
+    async fn fill_to(&mut self, len: usize) -> io::Result<()> {
+        while self.read_buf.len() < len {
+            let remaining = len - self.read_buf.len();
+            self.read_buf.reserve(remaining);
+            let mut reader = (&mut self.stream).take(remaining as u64);
+            if reader.read_buf(&mut self.read_buf).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
+    }
+
     pub async fn read_frame(&mut self) -> Result<ZkipFrame, ZkipError> {
-        let mut hdr_buf = [0u8; ZKIP_HEADER_LEN];
-        self.stream.read_exact(&mut hdr_buf).await?;
-        let header = ZkipHeader::from_bytes(&hdr_buf)?;
-        let n = header.payload_len as usize;
-        if self.read_buf.len() < n {
-            self.read_buf.resize(n, 0);
-        }
-        if n > 0 {
-            self.stream.read_exact(&mut self.read_buf[..n]).await?;
-        }
-        decode_frame(&header, &self.read_buf[..n])
+        self.fill_to(ZKIP_HEADER_LEN).await?;
+        let header = ZkipHeader::from_bytes(self.read_buf[..ZKIP_HEADER_LEN].try_into().unwrap())?;
+        self.fill_to(ZKIP_HEADER_LEN + header.payload_len as usize).await?;
+        let frame = decode_frame(&header, &self.read_buf[ZKIP_HEADER_LEN..]);
+        self.read_buf.clear();
+        frame
     }
 
     /// O(1) framing write: encode payload into reusable buffer, then single `writev`
@@ -192,5 +200,32 @@ impl ZkipClient {
     pub async fn send_resume(&mut self, req_id: u64) -> Result<(), ZkipError> {
         self.write_frame(&ZkipFrame::new(req_id, 0, ZkipMessage::Resume))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::Opcode;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn cancelled_reads_preserve_partial_header_and_payload() {
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        let mut conn = ZkipConn::new(stream);
+        let header = ZkipHeader::new(Opcode::Pong, 7, 4, 0).to_bytes();
+        for fragment in [&header[..5], &header[5..], b"ab".as_slice()] {
+            peer.write_all(fragment).await.unwrap();
+            assert!(timeout(Duration::from_millis(10), conn.read_frame()).await.is_err());
+        }
+        peer.write_all(b"cd").await.unwrap();
+        peer.write_all(&ZkipHeader::new(Opcode::Quit, 8, 0, 0).to_bytes()).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let frame = conn.read_frame().await.unwrap();
+        assert_eq!(frame.req_id, 7);
+        assert!(matches!(frame.message, ZkipMessage::Pong(bytes) if bytes == b"abcd"));
+        assert_eq!(conn.read_frame().await.unwrap().req_id, 8);
+        assert!(matches!(conn.read_frame().await, Err(ZkipError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
     }
 }

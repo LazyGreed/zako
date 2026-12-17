@@ -44,7 +44,11 @@ fn test_tokenizer_json() -> String {
     .to_string()
 }
 
-fn spawn_mock_zkip_server(tag: &str, reply_tokens: Vec<u32>) -> (PathBuf, tokio::task::JoinHandle<()>) {
+fn spawn_mock_zkip_server(
+    tag: &str,
+    reply_tokens: Vec<u32>,
+    wait_for_cancel: Option<Arc<tokio::sync::Notify>>,
+) -> (PathBuf, tokio::task::JoinHandle<()>) {
     static SEQ: AtomicUsize = AtomicUsize::new(1);
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = PathBuf::from(format!(
@@ -83,6 +87,12 @@ fn spawn_mock_zkip_server(tag: &str, reply_tokens: Vec<u32>) -> (PathBuf, tokio:
                         .await;
                 }
                 ZkipMessage::Add(_req) => {
+                    if let Some(started) = &wait_for_cancel {
+                        started.notify_one();
+                        let cancel = conn.read_frame().await.unwrap();
+                        assert_eq!(cancel.req_id, frame.req_id);
+                        assert!(matches!(cancel.message, ZkipMessage::Cancel));
+                    }
                     for tok in &reply_tokens {
                         let _ = conn
                             .write_frame(&ZkipFrame::new(
@@ -126,6 +136,7 @@ fn spawn_mock_zkip_server(tag: &str, reply_tokens: Vec<u32>) -> (PathBuf, tokio:
 
 struct MockEngineFactory {
     reply_tokens: Vec<u32>,
+    wait_for_cancel: Option<Arc<tokio::sync::Notify>>,
     loads: AtomicUsize,
 }
 
@@ -133,6 +144,7 @@ impl MockEngineFactory {
     fn new(reply_tokens: Vec<u32>) -> Self {
         Self {
             reply_tokens,
+            wait_for_cancel: None,
             loads: AtomicUsize::new(0),
         }
     }
@@ -146,8 +158,9 @@ impl EngineFactory for MockEngineFactory {
         let idx = self.loads.fetch_add(1, Ordering::Relaxed);
         let tag = format!("{}_{}", entry.model_id.replace('/', "_"), idx);
         let toks = self.reply_tokens.clone();
+        let wait_for_cancel = self.wait_for_cancel.clone();
         Box::pin(async move {
-            let (path, _jh) = spawn_mock_zkip_server(&tag, toks);
+            let (path, _jh) = spawn_mock_zkip_server(&tag, toks, wait_for_cancel);
             EngineHandle::connect_uds(path, None, Duration::from_secs(3)).await
         })
     }
@@ -330,7 +343,7 @@ fn chat_templates_gemma_and_qwen() {
 
 #[tokio::test]
 async fn zkip_uds_roundtrip_and_park_resume() {
-    let (path, _jh) = spawn_mock_zkip_server("roundtrip", vec![1, 2, 4]);
+    let (path, _jh) = spawn_mock_zkip_server("roundtrip", vec![1, 2, 4], None);
     let handle = EngineHandle::connect_uds(path, None, Duration::from_secs(3))
         .await
         .expect("connect");
@@ -530,6 +543,75 @@ async fn model_controls_auth_singleflight_and_unload_guards() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert!(!String::from_utf8_lossy(&bytes).contains("/private"));
+}
+
+#[tokio::test]
+async fn abort_before_response_releases_only_the_cancelled_request() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let pool = ModelPool::new(
+        32.0, Some("q".into()), vec![make_entry("q", 2.0, false, 4, false, false)],
+        Arc::new(MockEngineFactory {
+            wait_for_cancel: Some(started.clone()),
+            ..MockEngineFactory::new(vec![])
+        }),
+    );
+    let state = AppState::new(pool.clone(), None, None, None, PathBuf::from("/dev/shm"));
+    let app = build_router(state.clone());
+    let send = |path: &str, payload: serde_json::Value| app.clone().oneshot(
+        Request::post(path).header("content-type", "application/json")
+            .body(Body::from(payload.to_string())).unwrap(),
+    );
+    // Configured defaults are advertised, but model is required by both request types.
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        assert_eq!(send(path, serde_json::json!({"messages":[], "prompt":"hello"})).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (_, engine) = pool.acquire("q", false, false).await.unwrap();
+    let pool_ref = &pool;
+    let wait_for_count = |expected| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool_ref.health_snapshot().await.active_requests != expected {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+    };
+    // Hold tokenizer lookup at the first await after pool acquisition.
+    let guard = state.tokenizers.write().await;
+    for (path, body) in [
+        ("/v1/chat/completions", serde_json::json!({"model":"Q", "messages":[]})),
+        ("/v1/chat/completions", serde_json::json!({"model":"q", "messages":[], "stream":true})),
+        ("/v1/completions", serde_json::json!({"model":"q", "prompt":"hello"})),
+    ] {
+        let task = tokio::spawn(send(path, body));
+        wait_for_count(2).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        wait_for_count(1).await;
+    }
+    drop(guard);
+    state.register_tokenizer("q", TokenizerWrapper::from_json_str(&test_tokenizer_json()).unwrap()).await;
+    // Abort after Add, while the non-streaming handler is waiting for engine output.
+    let task = tokio::spawn(send("/v1/chat/completions", serde_json::json!({
+        "model":"q", "messages":[{"role":"user", "content":"hello"}]
+    })));
+    tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+    assert_eq!(pool.health_snapshot().await.active_requests, 2);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    wait_for_count(1).await;
+    tokio::time::timeout(Duration::from_secs(2), engine.ping(vec![1])).await.unwrap().unwrap();
+
+    let response = send("/v1/chat/completions", serde_json::json!({
+        "model":"q", "messages":[{"role":"user", "content":"hello"}], "stream":true
+    })).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+    assert_eq!(pool.health_snapshot().await.active_requests, 2);
+    drop(response);
+    wait_for_count(1).await;
+    tokio::time::timeout(Duration::from_secs(2), engine.ping(vec![2])).await.unwrap().unwrap();
+    pool.release("q").await;
+    assert_eq!(pool.health_snapshot().await.active_requests, 0);
+    pool.unload("q").await.unwrap();
 }
 
 #[tokio::test]
