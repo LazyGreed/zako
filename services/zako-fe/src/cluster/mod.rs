@@ -475,7 +475,8 @@ impl ClusterState {
 
     pub fn update_node_fields(&self, node_name: &str, patch: &Value) -> Option<ClusterNode> {
         let mut inner = self.inner.write().ok()?;
-        let node = inner.nodes.get_mut(node_name)?;
+        let ClusterInner { nodes, policies, .. } = &mut *inner;
+        let node = nodes.get_mut(node_name)?;
         if let Some(u) = patch.get("url").or_else(|| patch.get("base_url")).and_then(Value::as_str) {
             node.set_url(u);
         }
@@ -484,6 +485,10 @@ impl ClusterState {
         }
         if let Some(d) = patch.get("draining").and_then(Value::as_bool) {
             node.draining = d;
+            // Heartbeats reapply explicit drain settings from the in-memory policy.
+            if let Some(value) = policies.get_mut(node_name).and_then(|p| p.draining.as_mut()) {
+                *value = i64::from(d);
+            }
         }
         if let Some(w) = patch.get("weight").and_then(Value::as_f64) {
             node.weight = w;
@@ -1169,6 +1174,38 @@ mod tests {
         assert!(cluster.select_node(None, None, &[]).is_none());
         cluster.update_node_fields("worker-0", &json!({"draining": false})).unwrap();
         assert_eq!(cluster.select_node(None, None, &[]).unwrap().name, "worker-0");
+    }
+
+    #[test]
+    fn runtime_drain_survives_heartbeat_until_policy_update() {
+        let cluster = ClusterState::new(&["http://worker.invalid".into()], &[]);
+        let mut policy = NodePolicyRecord {
+            node_name: "worker-0".into(),
+            hold: false,
+            weight: None,
+            concurrency_cap: None,
+            max_memory_gib: None,
+            url: None,
+            tier: None,
+            max_ctx: None,
+            max_concurrent: None,
+            draining: Some(0),
+            updated_at: 1.0,
+        };
+        cluster.upsert_policy(&policy);
+        let heartbeat = |now| {
+            cluster.apply_heartbeat("worker-0", &json!({"ready": true, "free_slots": 1}), now)
+        };
+        for (now, draining) in [(2.0, true), (3.0, false)] {
+            cluster.update_node_fields("worker-0", &json!({"draining": draining})).unwrap();
+            assert_eq!(heartbeat(now).draining, draining);
+            assert_eq!(cluster.select_node(None, None, &[]).is_none(), draining);
+        }
+        policy.draining = Some(1);
+        policy.updated_at = 4.0;
+        cluster.upsert_policy(&policy);
+        assert!(heartbeat(5.0).draining);
+        assert!(cluster.select_node(None, None, &[]).is_none());
     }
 
     #[test]
