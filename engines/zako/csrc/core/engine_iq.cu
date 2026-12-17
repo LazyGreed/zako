@@ -1717,7 +1717,7 @@ int main(int argc, char** argv) {
             }
             double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
-            printf("DONE %zu %.1f %.1f %.3f cached_tokens=0\n", out.size(), pf_tps, dec_tps, avg_acc);
+            printf("DONE %zu %.1f %.1f %.3f cached_tokens=%u\n", out.size(), pf_tps, dec_tps, avg_acc, eng.last_cached_tokens);
             fflush(stdout);
             eng.rebalance_experts(6);
         }
