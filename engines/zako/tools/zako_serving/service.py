@@ -1504,6 +1504,8 @@ class MultiModelRouter:
         entries: List[Dict[str, Any]] = []
         for c in self.contexts.values():
             lc = c.lifecycle_snapshot()
+            is_gemma4 = "gemma" in str(getattr(c, "resolved_family", "") or c.model_id).lower()
+            reasoning_efforts = ["off", "high"] if is_gemma4 else ["off", "low", "medium", "high", "xhigh"]
             entry: Dict[str, Any] = {
                 "id": c.model_id,
                 "object": "model",
@@ -1525,6 +1527,10 @@ class MultiModelRouter:
                 "context_safety_margin": c.context_safety_margin,
                 "metadata_source": "worker",
                 "default_reasoning_effort": c.default_reasoning_effort,
+                "supports_thinking": True,
+                "reasoning_efforts": reasoning_efforts,
+                "supports_vision": bool(getattr(c, "supports_vision", False)),
+                "supports_audio": bool(getattr(c, "supports_audio", False)),
             }
             if c.kv_mode:
                 entry["kv_mode"] = c.kv_mode
