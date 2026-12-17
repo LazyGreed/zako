@@ -347,6 +347,14 @@ def test_operator_table_header_counts():
     assert 'id="desktop-sidebar-toggle"' in text and 'id="desktop-sidebar-toggle"' in account
 
 
+@pytest.mark.parametrize("field", ["mc-max-ctx", "mc-max-tokens", "mc-tpm-limit", "m-idle-timeout"])
+def test_model_catalog_accepts_integer_steps(field):
+    import re
+    html = (WEB / "admin_ui.html").read_text()
+    control = re.search(rf'<input\b[^>]*id="{field}"[^>]*>', html)
+    assert control and 'step="1"' in control.group()
+
+
 def test_model_catalog_refresh_edit_and_new():
     node = shutil.which("node")
     if node is None:
@@ -375,9 +383,9 @@ global.window = {ZakoAdmin:Z};
 (async()=>{
   Z.initModels();
   const tbody=get("models-tbody"), editor=get("model-editor");
-  const form={model_id:"org/q",display_name:"Q",max_ctx:65536,max_tokens:8192,rpm_limit:4,
-    tpm_limit:10000,enabled:false,keep_hot:true,idle_timeout_sec:300};
-  const snapshot={models:[{...form,drift:{diffs:[{field:"idle_timeout_sec",planned:300,observed:1800}]}}],
+  const form={model_id:"org/q",display_name:"Q",max_ctx:65537,max_tokens:8193,rpm_limit:4,
+    tpm_limit:1500,enabled:false,keep_hot:true,idle_timeout_sec:45};
+  const snapshot={models:[{...form,drift:{diffs:[{field:"idle_timeout_sec",planned:45,observed:1800}]}}],
     observed_models:[{model_id:"org/q",worker_count:2,loaded_count:0,max_concurrent:88},
       {model_id:"extra",worker_count:1,max_seq:65536,max_output:8192}],
     unplanned_models:["extra","extra"],config_drift:{drifted_models:1,unplanned_count:1}};
@@ -392,7 +400,7 @@ global.window = {ZakoAdmin:Z};
   const rows=tbody.children;
   assert.equal(rows.length,2);
   assert.match(JSON.stringify(rows[0]),/2 workers · 0 loaded/);
-  assert.match(JSON.stringify(rows[0]),/saved 300 · reported 1800/);
+  assert.match(JSON.stringify(rows[0]),/saved 45 · reported 1800/);
   assert.doesNotMatch(JSON.stringify(rows[0]),/88 slots|No worker/);
   assert.match(JSON.stringify(rows[1]),/1 worker/);
   const buttons=row=>row.children[5].children[0].children;

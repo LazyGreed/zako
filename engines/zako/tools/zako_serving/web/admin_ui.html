@@ -601,11 +601,11 @@
                 </div>
                 <div class="field">
                   <label for="mc-max-ctx">Max Context (required)</label>
-                  <input id="mc-max-ctx" type="number" required min="512" step="512" value="131072">
+                  <input id="mc-max-ctx" type="number" required min="512" step="1" value="131072">
                 </div>
                 <div class="field">
                   <label for="mc-max-tokens">Max Output Tokens (required)</label>
-                  <input id="mc-max-tokens" type="number" required min="256" step="256" value="32768">
+                  <input id="mc-max-tokens" type="number" required min="256" step="1" value="32768">
                 </div>
                 <div class="field">
                   <label for="mc-rpm-limit">RPM Limit</label>
@@ -613,11 +613,11 @@
                 </div>
                 <div class="field">
                   <label for="mc-tpm-limit">TPM Limit</label>
-                  <input id="mc-tpm-limit" type="number" min="0" step="1000" placeholder="Unlimited">
+                  <input id="mc-tpm-limit" type="number" min="0" step="1" placeholder="Unlimited">
                 </div>
                 <div class="field">
                   <label for="m-idle-timeout">Idle timeout (seconds, required)</label>
-                  <input id="m-idle-timeout" type="number" required min="30" max="86400" step="30" value="300">
+                  <input id="m-idle-timeout" type="number" required min="30" max="86400" step="1" value="300">
                 </div>
               </div>
 
