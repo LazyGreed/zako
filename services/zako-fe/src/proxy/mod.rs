@@ -1,11 +1,10 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Frame, Incoming};
+use hyper::body::{Body, Frame};
 use hyper::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST,
 };
@@ -14,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::auth::policy::glob_match;
 use crate::auth::{AuthContext, AuthError, AuthRequirements, Authenticator};
-use crate::cluster::{unix_now_f64, ClusterState};
+use crate::cluster::{unix_now_f64, DispatchError, NodeLease};
 use crate::protocol::anthropic::{
     anthropic_to_openai_request, openai_to_anthropic_response, AnthropicStreamTranslator,
 };
@@ -29,32 +28,13 @@ use crate::protocol::SseEvent;
 use crate::server::{is_hop_by_hop, json_response, FeState, RespBody};
 use crate::storage::usage::UsageEvent;
 
-/// RAII guard for cluster node `active_requests`.
-struct NodeLease {
-    cluster: ClusterState,
-    name: String,
-    started_at: Instant,
-}
-
-impl NodeLease {
-    fn new(cluster: ClusterState, name: String) -> Self {
-        cluster.inc_active(&name);
-        Self {
-            cluster,
-            name,
-            started_at: Instant::now(),
-        }
-    }
-
-    fn elapsed_ms(&self) -> f64 {
-        self.started_at.elapsed().as_secs_f64() * 1000.0
-    }
-}
-
-impl Drop for NodeLease {
-    fn drop(&mut self) {
-        self.cluster.dec_active(&self.name);
-    }
+fn dispatch_error(error: DispatchError) -> Response<RespBody> {
+    let (status, message) = match error {
+        DispatchError::Full => (StatusCode::TOO_MANY_REQUESTS, "inference queue full"),
+        DispatchError::Timeout => (StatusCode::SERVICE_UNAVAILABLE, "inference queue timed out"),
+        DispatchError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "no eligible worker"),
+    };
+    json_response(status, json!({"error": {"message": message}}).to_string())
 }
 
 /// Extract API key or session cookie and authenticate against `AccessStore`.
@@ -596,13 +576,18 @@ pub async fn handle_inference(
     let mut last_err = String::new();
 
     for _ in 0..max_attempts {
-        let Some(node) = state
-            .cluster
-            .select_node(requested_model.as_deref(), group_hint, &exclude)
-        else {
-            break;
+        let (node, mut lease) = match state.cluster.reserve(
+            model_ref,
+            group_hint,
+            &exclude,
+            ctx.as_ref().map(|c| (c.user_id.as_str(), c.eff_max_concurrent)),
+            &forward_bytes,
+        ).await {
+            Ok(pair) => pair,
+            Err(DispatchError::Unavailable)
+                if !exclude.is_empty() || !state.cluster.is_serial(model_ref) => break,
+            Err(err) => return dispatch_error(err),
         };
-        let lease = NodeLease::new(state.cluster.clone(), node.name.clone());
         exclude.push(node.name.clone());
 
         let target_uri: Uri = match format!("{}{}", node.base_url, upstream_path).parse() {
@@ -709,7 +694,7 @@ pub async fn handle_inference(
                         &ctx,
                         model_ref,
                         &body_bytes,
-                        lease.elapsed_ms(),
+                        &mut lease,
                     );
                     return Response::builder()
                         .status(status)
@@ -757,7 +742,12 @@ pub async fn handle_inference(
                     .await
                     .map(|b| b.to_bytes())
                     .unwrap_or_default();
-                let oai_resp: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                let oai_resp: Value = serde_json::from_slice(&raw).map(|val: Value| {
+                    if val.is_object() && val["error"].is_null() {
+                        lease.success();
+                    }
+                    val
+                }).unwrap_or_else(|_| json!({}));
                 record_usage_from_value(
                     &state.usage_buffer,
                     &ctx,
@@ -821,16 +811,24 @@ pub async fn handle_audio_transcription(
         }
     };
 
-    let Some(node) = state
-        .cluster
-        .select_node(if parsed.model.is_empty() { None } else { Some(parsed.model.as_str()) }, None, &[])
-    else {
-        return json_response(
-            StatusCode::BAD_GATEWAY,
-            json!({"error": {"message": "no healthy audio node available"}}).to_string(),
-        );
+    let group = headers.get("x-zako-routing-group").and_then(|v| v.to_str().ok())
+        .filter(|_| state.cluster.is_serial(&parsed.model));
+    let (node, lease) = match state.cluster.reserve(
+        &parsed.model,
+        group,
+        &[],
+        ctx.as_ref().map(|c| (c.user_id.as_str(), c.eff_max_concurrent)),
+        &[],
+    ).await {
+        Ok(pair) => pair,
+        Err(DispatchError::Unavailable) if !state.cluster.is_serial(&parsed.model) => {
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": {"message": "no healthy audio node available"}}).to_string(),
+            );
+        }
+        Err(err) => return dispatch_error(err),
     };
-    let lease = NodeLease::new(state.cluster.clone(), node.name.clone());
     let Ok(uri) = format!("{}/v1/audio/transcriptions", node.base_url).parse::<Uri>() else {
         return json_response(
             StatusCode::BAD_GATEWAY,
@@ -889,13 +887,16 @@ fn record_usage_from_json(
     ctx: &Option<AuthContext>,
     model: &str,
     body: &[u8],
-    latency_ms: f64,
+    lease: &mut NodeLease,
 ) {
-    if usage_buffer.is_none() || ctx.is_none() {
+    if !lease.has_hint() && (usage_buffer.is_none() || ctx.is_none()) {
         return;
     }
     let val: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    record_usage_from_value(usage_buffer, ctx, model, &val, latency_ms);
+    if val.is_object() && val["error"].is_null() {
+        lease.success();
+    }
+    record_usage_from_value(usage_buffer, ctx, model, &val, lease.elapsed_ms());
 }
 
 fn record_usage_from_value(
@@ -953,12 +954,14 @@ impl StreamTranslator {
     }
 }
 
-struct TranslatedSseBody {
-    inner: Incoming,
+struct TranslatedSseBody<B> {
+    inner: B,
     translator: Option<StreamTranslator>,
     line_buf: BytesMut,
     pending_out: BytesMut,
     finished: bool,
+    saw_done: bool,
+    saw_error: bool,
     lease: Option<NodeLease>,
     usage_buffer: Option<Arc<crate::storage::usage::UsageBuffer>>,
     ctx: Option<AuthContext>,
@@ -967,9 +970,9 @@ struct TranslatedSseBody {
     completion_tokens: i64,
 }
 
-impl TranslatedSseBody {
+impl<B> TranslatedSseBody<B> {
     fn passthrough(
-        inner: Incoming,
+        inner: B,
         lease: NodeLease,
         usage_buffer: Option<Arc<crate::storage::usage::UsageBuffer>>,
         ctx: Option<AuthContext>,
@@ -978,6 +981,8 @@ impl TranslatedSseBody {
         Self {
             inner,
             translator: None,
+            saw_done: false,
+            saw_error: false,
             line_buf: BytesMut::new(),
             pending_out: BytesMut::new(),
             finished: false,
@@ -991,26 +996,16 @@ impl TranslatedSseBody {
     }
 
     fn translated(
-        inner: Incoming,
+        inner: B,
         translator: StreamTranslator,
         lease: NodeLease,
         usage_buffer: Option<Arc<crate::storage::usage::UsageBuffer>>,
         ctx: Option<AuthContext>,
         model: String,
     ) -> Self {
-        Self {
-            inner,
-            translator: Some(translator),
-            line_buf: BytesMut::new(),
-            pending_out: BytesMut::new(),
-            finished: false,
-            lease: Some(lease),
-            usage_buffer,
-            ctx,
-            model,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        }
+        let mut body = Self::passthrough(inner, lease, usage_buffer, ctx, model);
+        body.translator = Some(translator);
+        body
     }
 
     fn flush_usage(&mut self) {
@@ -1041,6 +1036,7 @@ impl TranslatedSseBody {
             if let Some(payload_str) = trimmed.strip_prefix("data:") {
                 let payload_str = payload_str.trim();
                 if payload_str == "[DONE]" {
+                    self.saw_done = true;
                     if let Some(ref mut tr) = self.translator {
                         for ev in tr.finish() {
                             self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
@@ -1049,6 +1045,7 @@ impl TranslatedSseBody {
                     continue;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(payload_str) {
+                    self.saw_error |= !val["error"].is_null();
                     if let Some(u) = val.get("usage") {
                         if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
                             self.prompt_tokens = self.prompt_tokens.max(pt);
@@ -1068,9 +1065,9 @@ impl TranslatedSseBody {
     }
 }
 
-impl Body for TranslatedSseBody {
+impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = B::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -1114,6 +1111,11 @@ impl Body for TranslatedSseBody {
                             self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
                         }
                     }
+                    if self.saw_done && !self.saw_error {
+                        if let Some(lease) = self.lease.as_mut() {
+                            lease.success();
+                        }
+                    }
                     self.flush_usage();
                     if !self.pending_out.is_empty() {
                         let out = self.pending_out.split().freeze();
@@ -1127,7 +1129,7 @@ impl Body for TranslatedSseBody {
     }
 }
 
-impl Drop for TranslatedSseBody {
+impl<B> Drop for TranslatedSseBody<B> {
     fn drop(&mut self) {
         self.flush_usage();
     }
@@ -1137,6 +1139,57 @@ impl Drop for TranslatedSseBody {
 mod tests {
     use super::*;
     use crate::config::FeConfig;
+
+    #[tokio::test]
+    async fn serial_proxy_rejects_unknown_groups_and_releases_failed_retries() {
+        let mut state = FeState::new(FeConfig::default());
+        state.cluster = crate::cluster::ClusterState::with_serial_models("q");
+        for name in ["a", "b"] {
+            // Invalid URIs exercise both attempts without opening a connection.
+            state.cluster.apply_heartbeat(
+                name, &json!({"url": format!("invalid url {name}"), "models": ["q"]}), 1.0,
+            );
+        }
+        let state = Arc::new(state);
+        let send = |headers| handle_inference(
+            state.clone(), Method::POST, "/v1/completions", "/v1/completions", headers,
+            Bytes::from_static(br#"{"model":"q","prompt":"test"}"#),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-zako-routing-group", "unknown".parse().unwrap());
+        assert_eq!(send(headers).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(send(HeaderMap::new()).await.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(state.cluster.status().total_active_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn serial_sse_releases_on_disconnect_or_eof_and_only_remembers_success() {
+        for (data, disconnect, success) in [
+            ("data: [DONE]\n\n", true, false),
+            ("data: {\"error\":{}}\n\ndata: [DONE]\n\n", false, false),
+            ("data: [DONE]\n\n", false, true),
+        ] {
+            let c = crate::cluster::ClusterState::with_serial_models("q");
+            for name in ["a", "b"] {
+                c.apply_heartbeat(name, &json!({"url": format!("http://{name}"), "models": ["q"]}), 1.0);
+            }
+            let reserve = || c.reserve("q", None, &[], Some(("user", 1)), br#"{"prompt":"cache me"}"#);
+            let (first, lease) = reserve().await.unwrap();
+            let mut body = TranslatedSseBody::passthrough(
+                Full::new(Bytes::from_static(data.as_bytes())), lease, None, None, "q".into(),
+            );
+            assert!(body.frame().await.is_some());
+            assert_eq!(c.status().total_active_requests, 1);
+            if !disconnect {
+                assert!(body.frame().await.is_none());
+                assert_eq!(c.status().total_active_requests, 0);
+            }
+            drop(body);
+            assert_eq!(c.status().total_active_requests, 0);
+            let (second, _lease) = reserve().await.unwrap();
+            assert_eq!(first.name == second.name, success);
+        }
+    }
 
     #[tokio::test]
     async fn list_models_propagates_worker_capability_metadata() {

@@ -1,0 +1,637 @@
+use super::{ClusterInner, ClusterNode, ClusterState, RoutingGroupState};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::sync::{atomic::Ordering, Arc, LockResult, OnceLock, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+const MAX_PENDING: usize = 64;
+const WAIT_LIMIT: Duration = Duration::from_secs(120);
+const FIFO_AFTER: u64 = 16;
+const MAX_HINTS: usize = 256;
+const HINT_TTL: Duration = Duration::from_secs(300);
+
+pub(super) fn parse_models(value: &str) -> HashSet<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+// Hash only a stable leading portion of the normalized request. No anonymous affinity.
+fn prefix(user: &str, model: &str, body: &[u8]) -> Option<u64> {
+    if user.is_empty() || body.is_empty() {
+        return None;
+    }
+    let payload: Value = serde_json::from_slice(body).ok()?;
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let mut hash = KEY.get_or_init(RandomState::new).build_hasher();
+    (user, model).hash(&mut hash);
+    let mut remaining = 512;
+    if let Some(prompt) = payload["prompt"].as_str() {
+        if prompt.is_empty() {
+            return None;
+        }
+        hash.write(&prompt.as_bytes()[..prompt.len().min(remaining)]);
+    } else {
+        for message in payload["messages"].as_array()? {
+            let role = message["role"].as_str()?;
+            let text = message["content"].as_str()?;
+            role.hash(&mut hash);
+            let n = text.len().min(remaining);
+            text.as_bytes()[..n].hash(&mut hash);
+            remaining -= n;
+            if remaining == 0 || role == "user" {
+                break;
+            }
+        }
+        if remaining == 512 {
+            return None;
+        }
+    }
+    Some(hash.finish())
+}
+
+#[derive(Debug)]
+struct Waiter {
+    user: String,
+    limit: i64,
+    model: String,
+    group: Option<String>,
+    exclude: Vec<String>,
+    arrival: u64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Dispatcher {
+    // Endpoint identity survives a bootstrap node being renamed by its first heartbeat.
+    pub(super) active: HashMap<String, String>,
+    pending: Vec<Arc<Waiter>>,
+    served: VecDeque<String>,
+    turn: u64,
+    hints: VecDeque<(u64, String, Instant)>,
+}
+
+impl Dispatcher {
+    pub(super) fn idle(&self, node: &ClusterNode) -> bool {
+        node.active_requests == 0
+            && node.free_slots > 0
+            && !self.active.contains_key(&node.base_url)
+    }
+}
+
+impl ClusterInner {
+    fn group(&self, w: &Waiter) -> Option<&RoutingGroupState> {
+        self.routing_groups
+            .get(w.group.as_deref().unwrap_or(&w.model))
+    }
+
+    fn candidates<'a>(&'a self, w: &'a Waiter) -> impl Iterator<Item = &'a ClusterNode> {
+        let group = self.group(w);
+        self.nodes.values().filter(move |n| {
+            !n.base_url.is_empty()
+                && n.role != "prefill"
+                && !n.hold
+                && !n.draining
+                && n.ready
+                && n.healthy
+                && n.models.contains(&w.model)
+                && !w.exclude.contains(&n.name)
+                && group.map_or(w.group.is_none(), |g| g.members.contains(&n.name))
+        })
+    }
+
+    fn idle<'a>(&'a self, w: &'a Waiter) -> impl Iterator<Item = &'a ClusterNode> {
+        self.candidates(w)
+            .filter(|n| self.serial.idle(n) && n.is_routable())
+    }
+
+    fn next(&self) -> Option<&Arc<Waiter>> {
+        let d = &self.serial;
+        d.pending
+            .iter()
+            .filter_map(|w| {
+                let running = d.active.values().filter(|u| **u == w.user).count();
+                if (w.limit > 0 && running >= w.limit as usize) || self.idle(w).next().is_none() {
+                    return None;
+                }
+                // Reserve periodic FIFO turns without letting an aged burst monopolize the pool.
+                let rank = if d.turn.is_multiple_of(FIFO_AFTER)
+                    && d.turn.saturating_sub(w.arrival) >= FIFO_AFTER
+                {
+                    (false, 0, 0)
+                } else {
+                    let recent = d
+                        .served
+                        .iter()
+                        .position(|u| *u == w.user)
+                        .map_or(0, |i| i + 1);
+                    (true, running, recent)
+                };
+                Some((rank, w))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, w)| w)
+    }
+
+    fn choose(&self, w: &Waiter, hint: Option<u64>, cluster: &ClusterState) -> ClusterNode {
+        let mut nodes: Vec<_> = self.idle(w).collect();
+        let group = self.group(w);
+        if let Some(g) = group {
+            nodes.sort_by_key(|n| g.members.iter().position(|name| name == &n.name));
+            if g.strategy == "priority" {
+                return nodes[0].clone();
+            }
+        }
+        let cursor = cluster.rr_cursor.fetch_add(1, Ordering::Relaxed);
+        if !group.is_some_and(|g| g.strategy == "round_robin") {
+            if let Some(key) = hint {
+                if let Some((_, url, _)) = self
+                    .serial
+                    .hints
+                    .iter()
+                    .rev()
+                    .find(|(k, _, at)| *k == key && at.elapsed() < HINT_TTL)
+                {
+                    if let Some(node) = nodes.iter().find(|n| n.base_url == *url) {
+                        return (*node).clone();
+                    }
+                }
+            }
+        }
+        nodes[cursor % nodes.len()].clone()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DispatchError {
+    Unavailable,
+    Full,
+    Timeout,
+}
+
+struct Ticket<'a> {
+    cluster: &'a ClusterState,
+    waiter: Arc<Waiter>,
+    queued: bool,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if self.queued {
+            if let Ok(mut inner) = self.cluster.update() {
+                inner
+                    .serial
+                    .pending
+                    .retain(|w| !Arc::ptr_eq(w, &self.waiter));
+            }
+        }
+    }
+}
+
+impl ClusterState {
+    // Notify while holding the write lock. Rechecking waiters must observe the mutation.
+    pub(super) fn update(&self) -> LockResult<RwLockWriteGuard<'_, ClusterInner>> {
+        let inner = self.inner.write()?;
+        if !inner.serial.pending.is_empty() {
+            self.changed.notify_waiters();
+        }
+        Ok(inner)
+    }
+
+    pub(crate) fn is_serial(&self, model: &str) -> bool {
+        self.serial_models.contains(model.trim())
+    }
+
+    pub(crate) async fn reserve(
+        &self,
+        model: &str,
+        group: Option<&str>,
+        exclude: &[String],
+        identity: Option<(&str, i64)>,
+        body: &[u8],
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        let model = model.trim();
+        if !self.is_serial(model) {
+            let node = self
+                .select_node(Some(model), group, exclude)
+                .ok_or(DispatchError::Unavailable)?;
+            self.inc_active(&node.name);
+            let lease = NodeLease {
+                cluster: self.clone(),
+                name: node.name.clone(),
+                serial_url: None,
+                hint: None,
+                started_at: Instant::now(),
+            };
+            return Ok((node, lease));
+        }
+        let (user, limit) = identity.unwrap_or_default();
+        let waiter = Waiter {
+            user: user.into(),
+            limit,
+            model: model.into(),
+            group: group.map(str::to_owned),
+            exclude: exclude.to_vec(),
+            arrival: 0,
+        };
+        self.reserve_serial(waiter, prefix(user, model, body), WAIT_LIMIT)
+            .await
+    }
+
+    async fn reserve_serial(
+        &self,
+        waiter: Waiter,
+        hint: Option<u64>,
+        timeout: Duration,
+    ) -> Result<(ClusterNode, NodeLease), DispatchError> {
+        let mut ticket = Ticket {
+            cluster: self,
+            waiter: Arc::new(waiter),
+            queued: false,
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DispatchError::Timeout);
+            }
+            // notify_waiters also covers a Notified created but not yet polled.
+            let changed = self.changed.notified();
+            {
+                let mut inner = self.inner.write().map_err(|_| DispatchError::Unavailable)?;
+                if !ticket.queued {
+                    if inner.candidates(&ticket.waiter).next().is_none() {
+                        return Err(DispatchError::Unavailable);
+                    }
+                    Arc::get_mut(&mut ticket.waiter).unwrap().arrival = inner.serial.turn;
+                    inner.serial.pending.push(ticket.waiter.clone());
+                    ticket.queued = true;
+                }
+                if inner.next().is_some_and(|w| Arc::ptr_eq(w, &ticket.waiter)) {
+                    let node = inner.choose(&ticket.waiter, hint, self);
+                    let d = &mut inner.serial;
+                    d.pending.retain(|w| !Arc::ptr_eq(w, &ticket.waiter));
+                    ticket.queued = false;
+                    let user = ticket.waiter.user.as_str();
+                    d.turn += 1;
+                    d.served.retain(|u| u != user);
+                    if d.served.len() == MAX_PENDING {
+                        d.served.pop_front();
+                    }
+                    d.served.push_back(user.to_owned());
+                    d.active.insert(node.base_url.clone(), user.to_owned());
+                    inner.nodes.get_mut(&node.name).unwrap().acquire();
+                    let lease = NodeLease {
+                        cluster: self.clone(),
+                        name: node.name.clone(),
+                        serial_url: Some(node.base_url.clone()),
+                        hint,
+                        started_at: Instant::now(),
+                    };
+                    self.changed.notify_waiters();
+                    return Ok((node, lease));
+                }
+                // Full queues may still admit immediately serviceable work for an idle group.
+                if inner.serial.pending.len() > MAX_PENDING {
+                    inner.serial.pending.pop();
+                    ticket.queued = false;
+                    return Err(DispatchError::Full);
+                }
+            }
+            tokio::time::timeout_at(deadline, changed)
+                .await
+                .map_err(|_| DispatchError::Timeout)?;
+        }
+    }
+}
+
+#[cfg(test)]
+impl ClusterState {
+    pub(crate) fn with_serial_models(models: &str) -> Self {
+        let mut cluster = Self::new(&[], &[]);
+        cluster.serial_models = Arc::new(parse_models(models));
+        cluster
+    }
+}
+
+pub(crate) struct NodeLease {
+    cluster: ClusterState,
+    name: String,
+    serial_url: Option<String>,
+    hint: Option<u64>,
+    started_at: Instant,
+}
+
+impl NodeLease {
+    pub(crate) fn elapsed_ms(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub(crate) fn has_hint(&self) -> bool {
+        self.hint.is_some()
+    }
+
+    pub(crate) fn success(&mut self) {
+        if let (Some(key), Some(url)) = (self.hint.take(), &self.serial_url) {
+            if let Ok(mut inner) = self.cluster.inner.write() {
+                let hints = &mut inner.serial.hints;
+                if hints.len() == MAX_HINTS {
+                    hints.pop_front();
+                }
+                hints.push_back((key, url.clone(), Instant::now()));
+            }
+        }
+    }
+}
+
+impl Drop for NodeLease {
+    fn drop(&mut self) {
+        let Some(url) = &self.serial_url else {
+            self.cluster.dec_active(&self.name);
+            return;
+        };
+        if let Ok(mut inner) = self.cluster.update() {
+            inner.serial.active.remove(url);
+            for node in inner
+                .nodes
+                .values_mut()
+                .filter(|n| n.base_url == *url && n.gateway_active != 0)
+            {
+                node.release();
+                // A heartbeat during the lease may have reported the last slot in use.
+                if node.active_requests == 0 {
+                    node.free_slots = node.free_slots.max(1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::schema::RoutingGroupRecord;
+    use serde_json::json;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+    use tokio::time::timeout;
+
+    const PROMPT: &[u8] = br#"{"messages":[{"role":"user","content":"remember this"}]}"#;
+
+    fn pool(size: usize) -> ClusterState {
+        let c = ClusterState::with_serial_models(" q, ,q2 ");
+        for name in ["a", "b"].into_iter().take(size) {
+            c.apply_heartbeat(
+                name,
+                &json!({
+                    "url": format!("http://{name}"), "models": ["q", "q2", "other"],
+                    "max_slots":24, "free_slots":24, "active_requests":0,
+                }),
+                1.0,
+            );
+        }
+        c
+    }
+
+    async fn request(c: &ClusterState, user: &str, limit: i64) -> (ClusterNode, NodeLease) {
+        timeout(
+            Duration::from_secs(2),
+            c.reserve("q", None, &[], Some((user, limit)), PROMPT),
+        )
+        .await
+        .expect("dispatch stalled")
+        .unwrap()
+    }
+
+    fn pending<F: Future>(mut f: Pin<&mut F>) {
+        assert!(f
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn contention_never_overbooks_or_loses_wakeups() {
+        let c = pool(2);
+        let busy = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..32 {
+            let (c, busy) = (c.clone(), busy.clone());
+            tasks.spawn(async move {
+                let (node, _lease) = request(&c, &format!("user-{}", i % 4), 0).await;
+                assert!(busy.lock().unwrap().insert(node.name.clone()));
+                tokio::task::yield_now().await;
+                c.apply_heartbeat(&node.name, &json!({"active_requests":0}), 2.0);
+                assert_eq!(c.get_node(&node.name).unwrap().active_requests, 1);
+                assert!(busy.lock().unwrap().remove(&node.name));
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(c.status().total_active_requests, 0);
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fair_turns_even_on_one_worker_and_fifo_within_user() {
+        let c = pool(1);
+        let first = request(&c, "a", 0).await;
+        let mut a1 = Box::pin(request(&c, "a", 0));
+        let mut a2 = Box::pin(request(&c, "a", 0));
+        let mut b = Box::pin(request(&c, "b", 0));
+        pending(a1.as_mut());
+        pending(a2.as_mut());
+        pending(b.as_mut());
+        drop(first);
+        pending(a1.as_mut());
+        drop(b.await);
+        pending(a2.as_mut());
+        drop(a1.await);
+        drop(a2.await);
+    }
+
+    #[tokio::test]
+    async fn sustained_new_users_cannot_starve_an_older_request() {
+        let c = pool(1);
+        let mut current = request(&c, "a", 0).await;
+        let mut older = Box::pin(request(&c, "a", 0));
+        pending(older.as_mut());
+        for i in 1..FIFO_AFTER * 2 {
+            let user = format!("new-{i}");
+            let mut other = Box::pin(request(&c, &user, 0));
+            pending(other.as_mut());
+            drop(current);
+            current = other.await;
+        }
+        let mut last = Box::pin(request(&c, "latest", 0));
+        pending(last.as_mut());
+        drop(current);
+        pending(last.as_mut());
+        drop(older.await);
+        drop(last.await);
+    }
+
+    #[tokio::test]
+    async fn caps_skip_blocked_users_and_release_on_cancellation() {
+        let c = pool(2);
+        let first = request(&c, "a", 1).await;
+        let mut blocked = Box::pin(c.reserve("q2", None, &[], Some(("a", 1)), PROMPT));
+        pending(blocked.as_mut());
+        let other = request(&c, "b", 1).await;
+        assert_ne!(first.0.name, other.0.name);
+        let mut next = Box::pin(request(&c, "c", 1));
+        pending(next.as_mut());
+        drop(blocked);
+        drop(first);
+        drop(next.await);
+        drop(other);
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        assert_eq!(c.status().total_active_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn timeout_and_full_queue_do_not_leak() {
+        let c = pool(1);
+        let first = request(&c, "a", 0).await;
+        let w = Waiter {
+            user: "b".into(),
+            limit: 0,
+            model: "q".into(),
+            group: None,
+            exclude: vec![],
+            arrival: 0,
+        };
+        assert!(matches!(
+            c.reserve_serial(w, None, Duration::from_millis(5)).await,
+            Err(DispatchError::Timeout)
+        ));
+        let mut queue = Vec::new();
+        for _ in 0..MAX_PENDING {
+            let mut f = Box::pin(request(&c, "b", 0));
+            pending(f.as_mut());
+            queue.push(f);
+        }
+        assert!(matches!(
+            c.reserve("q", None, &[], None, &[]).await,
+            Err(DispatchError::Full)
+        ));
+        drop(queue);
+        drop(first);
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        drop(request(&c, "b", 0).await);
+    }
+
+    #[tokio::test]
+    async fn busy_report_and_bootstrap_rename_preserve_reservation() {
+        let c = pool(0);
+        c.apply_heartbeat("worker-0", &json!({"url":"http://a", "models":["q"]}), 1.0);
+        let first = request(&c, "a", 0).await;
+        c.apply_heartbeat(
+            "real",
+            &json!({"url":"http://a", "models":["q"], "active_requests":0}),
+            2.0,
+        );
+        let mut second = Box::pin(request(&c, "b", 0));
+        pending(second.as_mut());
+        c.apply_heartbeat("real", &json!({"active_requests":1,"free_slots":0}), 3.0);
+        drop(first);
+        drop(second.await);
+        assert_eq!(c.status().total_active_requests, 0);
+        c.apply_heartbeat("real", &json!({"active_requests":1,"free_slots":23}), 4.0);
+        let mut third = Box::pin(request(&c, "c", 0));
+        pending(third.as_mut());
+        c.apply_heartbeat("real", &json!({"active_requests":0,"free_slots":24}), 5.0);
+        drop(third.await);
+    }
+
+    #[tokio::test]
+    async fn mixed_model_heartbeats_do_not_clear_or_leak_leases() {
+        let c = pool(1);
+        let serial = request(&c, "a", 0).await;
+        let normal = c.reserve("other", None, &[], None, &[]).await.unwrap();
+        c.apply_heartbeat("a", &json!({"active_requests":0}), 2.0);
+        assert_eq!(c.status().total_active_requests, 2);
+        drop(serial);
+        assert_eq!(c.status().total_active_requests, 1);
+        let mut next = Box::pin(request(&c, "a", 0));
+        pending(next.as_mut());
+        drop(normal);
+        drop(next.await);
+        assert_eq!(c.status().total_active_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn affinity_is_private_success_only_and_never_waits_for_busy_worker() {
+        let c = pool(2);
+        let (first, mut lease) = request(&c, "a", 0).await;
+        lease.success();
+        drop(lease);
+        let (warm, busy) = request(&c, "a", 0).await;
+        assert_eq!(first.name, warm.name);
+        assert_ne!(request(&c, "a", 0).await.0.name, warm.name);
+        drop(busy);
+        assert_ne!(request(&c, "b", 0).await.0.name, warm.name);
+        assert_eq!(c.inner.read().unwrap().serial.hints.len(), 1);
+        let extended = br#"{"messages":[{"role":"user","content":"remember this"},{"role":"assistant","content":"ok"}]}"#;
+        assert_eq!(prefix("a", "q", PROMPT), prefix("a", "q", extended));
+        assert_ne!(prefix("a", "q", PROMPT), prefix("a", "q2", PROMPT));
+        assert_eq!(prefix("", "q", PROMPT), None);
+    }
+
+    #[tokio::test]
+    async fn routing_groups_retries_and_operator_controls_are_strict() {
+        let c = pool(2);
+        let group = |strategy: &str, members: &str| {
+            c.apply_routing_groups(&[RoutingGroupRecord {
+                name: "q".into(),
+                members_json: members.into(),
+                strategy: strategy.into(),
+                description: String::new(),
+                updated_at: 1.0,
+            }])
+        };
+        let (_, mut lease) = request(&c, "a", 0).await;
+        lease.success();
+        drop(lease);
+        group("priority", r#"["b","a"]"#);
+        assert_eq!(request(&c, "a", 0).await.0.name, "b");
+        assert_eq!(
+            c.reserve("q", None, &["b".into()], None, &[])
+                .await
+                .unwrap()
+                .0
+                .name,
+            "a"
+        );
+        group("round_robin", r#"["a","b"]"#);
+        let first = request(&c, "a", 0).await.0.name;
+        assert_ne!(request(&c, "a", 0).await.0.name, first);
+        group("least_loaded", r#"["a"]"#);
+        assert!(matches!(
+            c.reserve("q", Some("unknown"), &[], None, &[]).await,
+            Err(DispatchError::Unavailable)
+        ));
+        for patch in [json!({"hold":true}), json!({"hold":false,"draining":true})] {
+            c.update_node_fields("a", &patch);
+            assert!(matches!(
+                c.reserve("q", None, &[], None, &[]).await,
+                Err(DispatchError::Unavailable)
+            ));
+        }
+        c.update_node_fields("a", &json!({"draining":false}));
+        for report in [json!({"ready":false}), json!({"models":["other"]})] {
+            c.apply_heartbeat("a", &report, 2.0);
+            assert!(matches!(
+                c.reserve("q", None, &[], None, &[]).await,
+                Err(DispatchError::Unavailable)
+            ));
+        }
+        assert!(c.select_node(Some("q"), None, &[]).is_none());
+        assert!(c.select_node(Some("other"), None, &[]).is_some());
+        assert!(parse_models(" , ").is_empty());
+    }
+}

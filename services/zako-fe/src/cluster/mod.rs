@@ -13,6 +13,9 @@ use serde_json::Value;
 
 use crate::storage::schema::{NodePolicyRecord, RoutingGroupRecord, WarmScheduleRecord};
 
+mod serial;
+pub(crate) use serial::{DispatchError, NodeLease};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterNode {
     pub name: String,
@@ -33,6 +36,8 @@ pub struct ClusterNode {
     pub free_slots: usize,
     pub max_slots: usize,
     pub active_requests: usize,
+    #[serde(skip)]
+    gateway_active: usize,
     pub max_ctx: Option<i64>,
     pub max_concurrent: Option<i64>,
     pub max_memory_gib: Option<f64>,
@@ -63,6 +68,7 @@ impl ClusterNode {
             free_slots: 1,
             max_slots: 1,
             active_requests: 0,
+            gateway_active: 0,
             max_ctx: None,
             max_concurrent: None,
             max_memory_gib: None,
@@ -74,6 +80,16 @@ impl ClusterNode {
             consecutive_failures: 0,
             system_resources: None,
         }
+    }
+
+    fn acquire(&mut self) {
+        self.gateway_active += 1;
+        self.active_requests = self.active_requests.saturating_add(1);
+    }
+
+    fn release(&mut self) {
+        self.gateway_active = self.gateway_active.saturating_sub(1);
+        self.active_requests = self.active_requests.saturating_sub(1).max(self.gateway_active);
     }
 
     pub fn is_routable(&self) -> bool {
@@ -138,6 +154,8 @@ impl ClusterNode {
             self.observation = Arc::new(());
             self.models.clear();
             self.model_metadata.clear();
+            self.active_requests = 0;
+            self.gateway_active = 0;
             self.base_url = url.to_owned();
         }
     }
@@ -274,6 +292,7 @@ pub struct ClusterStatus {
 struct ClusterInner {
     nodes: BTreeMap<String, ClusterNode>,
     policies: HashMap<String, NodePolicyRecord>,
+    serial: serial::Dispatcher,
     routing_groups: BTreeMap<String, RoutingGroupState>,
 }
 
@@ -292,6 +311,8 @@ impl ClusterInner {
 pub struct ClusterState {
     inner: Arc<RwLock<ClusterInner>>,
     rr_cursor: Arc<AtomicUsize>,
+    serial_models: Arc<HashSet<String>>,
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl ClusterState {
@@ -309,14 +330,19 @@ impl ClusterState {
             inner: Arc::new(RwLock::new(ClusterInner {
                 nodes,
                 policies: HashMap::new(),
+                serial: serial::Dispatcher::default(),
                 routing_groups: BTreeMap::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
+            serial_models: Arc::new(serial::parse_models(
+                &std::env::var("ZAKO_SERIAL_MODELS").unwrap_or_default(),
+            )),
+            changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
     pub fn apply_node_policies(&self, policies: &[NodePolicyRecord]) {
-        let Ok(mut inner) = self.inner.write() else {
+        let Ok(mut inner) = self.update() else {
             return;
         };
         inner.policies.clear();
@@ -334,7 +360,7 @@ impl ClusterState {
     }
 
     pub fn upsert_policy(&self, pol: &NodePolicyRecord) {
-        let Ok(mut inner) = self.inner.write() else {
+        let Ok(mut inner) = self.update() else {
             return;
         };
         inner.policies.insert(pol.node_name.clone(), pol.clone());
@@ -350,7 +376,7 @@ impl ClusterState {
     }
 
     pub fn remove_policy(&self, node_name: &str) {
-        let Ok(mut inner) = self.inner.write() else {
+        let Ok(mut inner) = self.update() else {
             return;
         };
         inner.policies.remove(node_name);
@@ -365,7 +391,7 @@ impl ClusterState {
     }
 
     pub fn apply_routing_groups(&self, groups: &[RoutingGroupRecord]) {
-        let Ok(mut inner) = self.inner.write() else {
+        let Ok(mut inner) = self.update() else {
             return;
         };
         inner.routing_groups.clear();
@@ -384,7 +410,7 @@ impl ClusterState {
     }
 
     pub fn apply_heartbeat(&self, node_name: &str, payload: &Value, now_secs: f64) -> ClusterNode {
-        let Ok(mut inner) = self.inner.write() else {
+        let Ok(mut inner) = self.update() else {
             return ClusterNode::from_url(node_name.to_string(), String::new(), "decode");
         };
         let url_from_payload = payload
@@ -412,7 +438,8 @@ impl ClusterState {
             }
         }
 
-        let node = inner.nodes.entry(node_name.to_string()).or_insert_with(|| {
+        let ClusterInner { nodes, serial, .. } = &mut *inner;
+        let node = nodes.entry(node_name.to_string()).or_insert_with(|| {
             ClusterNode::from_url(
                 node_name.to_string(),
                 url_from_payload.clone().unwrap_or_default(),
@@ -454,6 +481,12 @@ impl ClusterState {
         if let Some(active) = payload.get("active_requests").and_then(Value::as_u64) {
             node.active_requests = active as usize;
         }
+        if serial.active.contains_key(&node.base_url) {
+            node.gateway_active = node.gateway_active.max(1);
+        }
+        if !self.serial_models.is_empty() {
+            node.active_requests = node.active_requests.max(node.gateway_active);
+        }
         node.update_models(payload);
         if let Some(res) = payload.get("system_resources") {
             node.system_resources = Some(res.clone());
@@ -474,7 +507,7 @@ impl ClusterState {
     }
 
     pub fn update_node_fields(&self, node_name: &str, patch: &Value) -> Option<ClusterNode> {
-        let mut inner = self.inner.write().ok()?;
+        let mut inner = self.update().ok()?;
         let ClusterInner { nodes, policies, .. } = &mut *inner;
         let node = nodes.get_mut(node_name)?;
         if let Some(u) = patch.get("url").or_else(|| patch.get("base_url")).and_then(Value::as_str) {
@@ -512,7 +545,7 @@ impl ClusterState {
     }
 
     pub fn delete_node(&self, node_name: &str) -> bool {
-        let Ok(mut inner) = self.inner.write() else {
+        let Ok(mut inner) = self.update() else {
             return false;
         };
         inner.nodes.remove(node_name).is_some()
@@ -572,7 +605,7 @@ impl ClusterState {
     }
 
     fn record_probe_ok(&self, target: &ClusterNode, body: Option<&Value>, now_secs: f64) -> Option<ClusterNode> {
-        let mut inner = self.inner.write().ok()?;
+        let mut inner = self.update().ok()?;
         let node = inner.accept_observation(target)?;
         node.healthy = true;
         node.consecutive_failures = 0;
@@ -596,6 +629,11 @@ impl ClusterState {
                     node.max_slots = ms as usize;
                 }
             }
+            if !self.serial_models.is_empty() {
+                if let Some(active) = val.get("active_requests").and_then(Value::as_u64) {
+                    node.active_requests = (active as usize).max(node.gateway_active);
+                }
+            }
             node.update_models(val);
         }
         Some(node.clone())
@@ -603,19 +641,19 @@ impl ClusterState {
 
     /// Record rich model objects fetched from `GET <worker>/v1/models`.
     pub fn record_models_probe(&self, target: &ClusterNode, data: &[Value]) {
-        let Ok(mut inner) = self.inner.write() else { return };
+        let Ok(mut inner) = self.update() else { return };
         let Some(node) = inner.accept_observation(target) else { return };
         node.replace_models(Some(data), None);
     }
 
     pub fn refresh_control_models(&self, target: &ClusterNode, models: &[Value]) {
-        let Ok(mut inner) = self.inner.write() else { return };
+        let Ok(mut inner) = self.update() else { return };
         let Some(node) = inner.accept_observation(target) else { return };
         node.replace_models(None, Some(models));
     }
 
     pub fn invalidate_model_state(&self, target: &ClusterNode) {
-        let Ok(mut inner) = self.inner.write() else { return };
+        let Ok(mut inner) = self.update() else { return };
         let Some(node) = inner.accept_observation(target) else { return };
         for meta in node.model_metadata.values_mut().filter_map(Value::as_object_mut) {
             for key in ["engine_state", "state", "engine_loaded", "active_requests", "available_slots"] {
@@ -787,7 +825,7 @@ impl ClusterState {
     }
 
     pub fn record_probe_err(&self, target: &ClusterNode, err: String, now_secs: f64) {
-        let Ok(mut inner) = self.inner.write() else { return };
+        let Ok(mut inner) = self.update() else { return };
         let Some(node) = inner.accept_observation(target) else { return };
         node.consecutive_failures += 1;
         node.last_probe_at = Some(now_secs);
@@ -798,17 +836,25 @@ impl ClusterState {
     }
 
     pub fn inc_active(&self, node_name: &str) {
-        if let Ok(mut inner) = self.inner.write() {
+        if let Ok(mut inner) = self.update() {
             if let Some(n) = inner.nodes.get_mut(node_name) {
-                n.active_requests = n.active_requests.saturating_add(1);
+                if self.serial_models.is_empty() {
+                    n.active_requests = n.active_requests.saturating_add(1);
+                } else {
+                    n.acquire();
+                }
             }
         }
     }
 
     pub fn dec_active(&self, node_name: &str) {
-        if let Ok(mut inner) = self.inner.write() {
+        if let Ok(mut inner) = self.update() {
             if let Some(n) = inner.nodes.get_mut(node_name) {
-                n.active_requests = n.active_requests.saturating_sub(1);
+                if self.serial_models.is_empty() {
+                    n.active_requests = n.active_requests.saturating_sub(1);
+                } else {
+                    n.release();
+                }
             }
         }
     }
@@ -822,10 +868,14 @@ impl ClusterState {
     ) -> Option<ClusterNode> {
         let inner = self.inner.read().ok()?;
         let model_str = model.unwrap_or("").trim();
+        // Snapshot only. Proxy traffic uses reserve() so selection and admission are atomic.
+        let serial = self.is_serial(model_str);
 
         let (ordered_names, strategy): (Vec<String>, String) = if let Some(gname) = group_hint {
             if let Some(g) = inner.routing_groups.get(gname) {
                 (g.members.clone(), g.strategy.clone())
+            } else if serial {
+                return None;
             } else {
                 (inner.nodes.keys().cloned().collect(), "least_loaded".into())
             }
@@ -842,9 +892,13 @@ impl ClusterState {
             .filter(|n| !exclude.iter().any(|e| e == &n.name))
             .filter(|n| n.is_routable())
             .filter(|n| model_str.is_empty() || n.supports_model(model_str))
+            .filter(|n| !serial || (!n.models.is_empty() && inner.serial.idle(n)))
             .collect();
 
         if candidates.is_empty() {
+            if serial {
+                return None;
+            }
             // Fallback can relax health and model checks, but must respect operator controls.
             let fallback: Vec<&ClusterNode> = inner
                 .nodes
