@@ -411,3 +411,23 @@ def test_chat_ui_user_menu_and_native_control_scrub():
     assert '"super_admin"' in js
     assert "closeUserMenu" in js
     assert '"/auth/logout"' in js
+
+
+def test_chat_ui_me_shape_normalization_and_no_redirect_loop():
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[1]
+    js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
+
+    # Supports both nested {user:{id,role,...}} and flat {user_id,role,...} /api/me payloads
+    assert "function normalizeMeUser(data)" in js
+    assert "raw.id ?? raw.user_id" in js
+    assert "user?.id ?? user?.user_id" in js
+    assert "Boolean(user?.is_admin)" in js
+    assert "user = normalizeMeUser(data);" in js
+
+    # Avoids redirect loop on 403 or post-auth errors and avoids Connecting flicker on refresh
+    assert 'fetch("/v1/models", {cache: "no-store", credentials: "same-origin"' in js
+    assert "if (response.status === 401) {" in js
+    assert "if (response.status === 401 || response.status === 403) {\n          location.replace" not in js
+    assert "const hadModels = models.length > 0;" in js
+    assert "if (!hadModels) {\n      elements.connection.textContent = \"Connecting\";" in js

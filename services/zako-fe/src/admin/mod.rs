@@ -29,6 +29,7 @@ use crate::storage::schema::{
     ApiKeyRecord, NodePolicyRecord, RoutingGroupRecord, SessionRecord, UserRecord,
     WarmScheduleRecord,
 };
+use crate::storage::AccessStore;
 
 const PI_SETUP_TTL_SEC: f64 = 900.0;
 const PI_SETUP_MAX_BUNDLES: usize = 256;
@@ -506,6 +507,137 @@ fn log_audit_event(
     }
 }
 
+fn build_me_payload(store: &AccessStore, ctx: &AuthContext) -> Value {
+    let user_rec = store.get_user_by_id(&ctx.user_id).ok().flatten();
+    let is_admin = matches!(ctx.role.as_str(), "admin" | "super_admin");
+    let total_requests = user_rec.as_ref().map(|u| u.total_requests).unwrap_or(0);
+    let total_prompt_tokens = user_rec
+        .as_ref()
+        .map(|u| u.total_prompt_tokens)
+        .unwrap_or(0);
+    let total_completion_tokens = user_rec
+        .as_ref()
+        .map(|u| u.total_completion_tokens)
+        .unwrap_or(0);
+    let total_errors = user_rec.as_ref().map(|u| u.total_errors).unwrap_or(0);
+    let total_latency_ms = user_rec.as_ref().map(|u| u.total_latency_ms).unwrap_or(0.0);
+    let max_latency_ms = user_rec.as_ref().map(|u| u.max_latency_ms).unwrap_or(0.0);
+    let avg_latency_ms = if total_requests > 0 {
+        ((total_latency_ms / total_requests as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let totp_enabled = user_rec.as_ref().map(|u| u.totp_enabled).unwrap_or(false);
+
+    let by_model: Vec<Value> = store
+        .list_usage_by_model()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.user_id == ctx.user_id)
+        .map(|m| {
+            let avg = if m.total_requests > 0 {
+                ((m.total_latency_ms / m.total_requests as f64) * 100.0).round() / 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "user_id": m.user_id,
+                "model": m.model,
+                "total_requests": m.total_requests,
+                "total_prompt_tokens": m.total_prompt_tokens,
+                "total_completion_tokens": m.total_completion_tokens,
+                "total_errors": m.total_errors,
+                "total_latency_ms": m.total_latency_ms,
+                "avg_latency_ms": avg,
+                "max_latency_ms": m.max_latency_ms,
+                "last_used_at": m.last_used_at,
+            })
+        })
+        .collect();
+
+    let by_key: Vec<Value> = store
+        .list_api_keys()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| k.user_id == ctx.user_id)
+        .map(|k| {
+            let avg = if k.total_requests > 0 {
+                ((k.total_latency_ms / k.total_requests as f64) * 100.0).round() / 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "id": k.id,
+                "user_id": k.user_id,
+                "name": k.name,
+                "key_prefix": k.key_prefix,
+                "enabled": k.enabled,
+                "created_at": k.created_at,
+                "expires_at": k.expires_at,
+                "last_used_at": k.last_used_at,
+                "total_requests": k.total_requests,
+                "total_prompt_tokens": k.total_prompt_tokens,
+                "total_completion_tokens": k.total_completion_tokens,
+                "total_errors": k.total_errors,
+                "total_latency_ms": k.total_latency_ms,
+                "avg_latency_ms": avg,
+                "max_latency_ms": k.max_latency_ms,
+            })
+        })
+        .collect();
+
+    json!({
+        "user": {
+            "id": ctx.user_id,
+            "username": ctx.username,
+            "email": ctx.email,
+            "role": ctx.role,
+            "is_admin": is_admin,
+            "enabled": user_rec.as_ref().map(|u| u.enabled).unwrap_or(true),
+            "must_change_password": ctx.must_change_password,
+            "totp_enabled": totp_enabled,
+            "max_ctx": user_rec.as_ref().and_then(|u| u.max_ctx),
+            "max_tokens": user_rec.as_ref().and_then(|u| u.max_tokens),
+            "max_rpm": user_rec.as_ref().and_then(|u| u.max_rpm),
+            "max_concurrent": user_rec.as_ref().and_then(|u| u.max_concurrent),
+            "allowed_models": ctx.allowed_models,
+            "total_requests": total_requests,
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+            "total_errors": total_errors,
+            "total_latency_ms": total_latency_ms,
+            "avg_latency_ms": avg_latency_ms,
+            "max_latency_ms": max_latency_ms,
+            "created_at": user_rec.as_ref().map(|u| u.created_at),
+            "last_seen_at": user_rec.as_ref().and_then(|u| u.last_seen_at),
+        },
+        "quotas": {
+            "max_ctx": ctx.eff_max_ctx,
+            "max_tokens": ctx.eff_max_tokens,
+            "max_rpm": ctx.eff_max_rpm,
+            "max_concurrent": ctx.eff_max_concurrent,
+            "allowed_models": ctx.allowed_models,
+        },
+        "live": {
+            "active_requests": 0,
+            "rpm_used": 0,
+        },
+        "by_model": by_model,
+        "by_key": by_key,
+        "user_id": ctx.user_id,
+        "username": ctx.username,
+        "email": ctx.email,
+        "role": ctx.role,
+        "is_admin": is_admin,
+        "eff_max_ctx": ctx.eff_max_ctx,
+        "eff_max_tokens": ctx.eff_max_tokens,
+        "eff_max_rpm": ctx.eff_max_rpm,
+        "eff_max_concurrent": ctx.eff_max_concurrent,
+        "allowed_models": ctx.allowed_models,
+        "must_change_password": ctx.must_change_password,
+    })
+}
+
 fn ok_json(val: Value) -> Response<RespBody> {
     json_response(StatusCode::OK, val.to_string())
 }
@@ -744,22 +876,18 @@ pub fn handle_admin_route(
     // /api/me* (authenticated user self-service)
     // ------------------------------------------------------------------
     if path == "/api/me" && *method == Method::GET {
-        let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+        let ctx = match require_auth(
+            &state,
+            headers,
+            AuthRequirements {
+                allow_password_change_pending: true,
+                ..Default::default()
+            },
+        ) {
             Ok(c) => c,
             Err(r) => return Some(r),
         };
-        return Some(ok_json(json!({
-            "user_id": ctx.user_id,
-            "username": ctx.username,
-            "email": ctx.email,
-            "role": ctx.role,
-            "eff_max_ctx": ctx.eff_max_ctx,
-            "eff_max_tokens": ctx.eff_max_tokens,
-            "eff_max_rpm": ctx.eff_max_rpm,
-            "eff_max_concurrent": ctx.eff_max_concurrent,
-            "allowed_models": ctx.allowed_models,
-            "must_change_password": ctx.must_change_password,
-        })));
+        return Some(ok_json(build_me_payload(store, &ctx)));
     }
 
     if path == "/api/me/keys" && *method == Method::GET {
@@ -1651,5 +1779,100 @@ mod tests {
             .unwrap();
         assert_eq!(cl_d["operator_hold"], true);
         assert_eq!(cl_d["status"], "degraded");
+    }
+
+    #[tokio::test]
+    async fn api_me_returns_nested_user_and_quotas_when_password_change_pending() {
+        let store = Arc::new(AccessStore::open_in_memory().expect("in-memory store"));
+        let now = unix_now_f64();
+        let user = UserRecord {
+            id: "usr_me_test".to_string(),
+            username: "admin_me".to_string(),
+            role: "admin".to_string(),
+            enabled: true,
+            max_ctx: Some(65_536),
+            max_tokens: Some(8_192),
+            max_rpm: Some(120),
+            max_concurrent: Some(8),
+            allowed_models: r#"["*"]"#.to_string(),
+            total_requests: 4,
+            total_prompt_tokens: 100,
+            total_completion_tokens: 200,
+            created_at: now,
+            last_seen_at: Some(now),
+            email: Some("admin@example.test".to_string()),
+            password_hash: None,
+            must_change_password: true,
+            total_errors: 0,
+            total_latency_ms: 400.0,
+            max_latency_ms: 150.0,
+            totp_secret: None,
+            totp_enabled: true,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        store.insert_user(&user).expect("insert user");
+        let exp = (now as i64) + 3600;
+        store
+            .insert_session(&SessionRecord {
+                id: "sess_me_test".to_string(),
+                user_id: user.id.clone(),
+                expires_at: exp,
+            })
+            .expect("insert session");
+
+        let mut fe = FeState::new(crate::config::FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret.clone(),
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        let state = Arc::new(fe);
+
+        let token = sign_session_token(
+            &secret,
+            &SessionPayload {
+                uid: user.id.clone(),
+                role: user.role.clone(),
+                sid: "sess_me_test".to_string(),
+                iat: now as i64,
+                exp,
+            },
+        )
+        .expect("sign session");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            hyper::header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}={token}").parse().unwrap(),
+        );
+        let uri: Uri = "/api/me".parse().unwrap();
+        let resp = handle_admin_route(state, &Method::GET, "/api/me", &uri, &headers, &Bytes::new())
+            .expect("handled /api/me");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("valid json");
+
+        assert_eq!(body["user"]["id"], "usr_me_test");
+        assert_eq!(body["user"]["username"], "admin_me");
+        assert_eq!(body["user"]["role"], "admin");
+        assert_eq!(body["user"]["is_admin"], true);
+        assert_eq!(body["user"]["must_change_password"], true);
+        assert_eq!(body["user"]["totp_enabled"], true);
+        assert_eq!(body["user"]["avg_latency_ms"], 100.0);
+        assert_eq!(body["quotas"]["max_ctx"], 65_536);
+        assert_eq!(body["quotas"]["max_tokens"], 8_192);
+        assert_eq!(body["quotas"]["max_rpm"], 120);
+        assert_eq!(body["quotas"]["max_concurrent"], 8);
+        assert_eq!(body["quotas"]["allowed_models"], json!(["*"]));
+        assert_eq!(body["live"]["active_requests"], 0);
+        assert_eq!(body["live"]["rpm_used"], 0);
+        assert!(body["by_model"].is_array());
+        assert!(body["by_key"].is_array());
+        assert_eq!(body["user_id"], "usr_me_test");
+        assert_eq!(body["is_admin"], true);
+        assert_eq!(body["must_change_password"], true);
     }
 }

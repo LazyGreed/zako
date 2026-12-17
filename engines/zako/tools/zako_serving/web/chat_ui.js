@@ -202,15 +202,29 @@ document.addEventListener("DOMContentLoaded", () => {
     elements.userMenuTrigger?.setAttribute("aria-expanded", "false");
     if (restoreFocus) elements.userMenuTrigger?.focus();
   }
+  function normalizeMeUser(data) {
+    const raw = (data && typeof data.user === "object" && data.user) ? data.user : data;
+    if (!raw || typeof raw !== "object") return null;
+    const uid = raw.id ?? raw.user_id ?? data?.user_id ?? null;
+    if (!uid) return null;
+    return {
+      ...raw,
+      id: String(uid),
+      username: raw.username ?? data?.username ?? "",
+      role: raw.role ?? data?.role ?? "",
+      is_admin: Boolean(raw.is_admin ?? data?.is_admin),
+      must_change_password: Boolean(raw.must_change_password ?? data?.must_change_password),
+    };
+  }
   function setUserMenuState(user) {
     const label = user?.username || "Account";
     if (elements.userMenuLabel) {
       elements.userMenuLabel.textContent = label;
       elements.userMenuLabel.title = label;
     }
-    const signedIn = Boolean(user?.id);
+    const signedIn = Boolean(user?.id ?? user?.user_id);
     const role = String(user?.role || "").toLowerCase();
-    const isAdmin = signedIn && (role === "admin" || role === "super_admin");
+    const isAdmin = signedIn && (role === "admin" || role === "super_admin" || Boolean(user?.is_admin));
     if (elements.userMenuAdmin) elements.userMenuAdmin.hidden = !isAdmin;
     if (elements.userMenuLogout) elements.userMenuLogout.hidden = !signedIn;
     if (elements.userMenuSignin) elements.userMenuSignin.hidden = signedIn;
@@ -501,13 +515,16 @@ document.addEventListener("DOMContentLoaded", () => {
   async function loadModels() {
     if (busy || loadingModels) return;
     loadingModels = true;
-    elements.connection.textContent = "Connecting";
-    elements.connection.dataset.state = "loading";
+    const hadModels = models.length > 0;
+    if (!hadModels) {
+      elements.connection.textContent = "Connecting";
+      elements.connection.dataset.state = "loading";
+    }
     updateControls();
     try {
-      const response = await fetch("/v1/models", {cache: "no-store", headers: authHeaders()});
+      const response = await fetch("/v1/models", {cache: "no-store", credentials: "same-origin", headers: authHeaders()});
       if (!response.ok) {
-        if (response.status === 401 || response.status === 403) {
+        if (response.status === 401) {
           location.replace("/account?next=%2Fchat");
           return;
         }
@@ -519,7 +536,7 @@ document.addEventListener("DOMContentLoaded", () => {
       elements.connection.dataset.state = models.length ? "online" : "offline";
       setActivity(models.length ? "" : "Configure a model on the server.", !models.length);
     } catch (err) {
-      models = [];
+      if (!hadModels) models = [];
       elements.connection.textContent = "Disconnected";
       elements.connection.dataset.state = "offline";
       setActivity(err.message + " · Refresh to retry.", true);
@@ -1604,19 +1621,34 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   elements.form.addEventListener("submit", generate);
   async function startPlayground() {
+    let user = null;
     try {
-      const response = await fetch("/api/me",{cache:"no-store",credentials:"same-origin"});
-      if (!response.ok) throw new Error("Sign in required");
+      const response = await fetch("/api/me", {cache: "no-store", credentials: "same-origin"});
+      if (response.status === 401 || response.status === 403) {
+        location.replace("/account?next=%2Fchat");
+        return;
+      }
+      if (!response.ok) throw new Error("Account check failed (HTTP " + response.status + ")");
       const data = await response.json();
-      if (!data.user?.id || data.user.must_change_password) throw new Error("Sign in required");
-      setUserMenuState(data.user);
-      CHAT_KEY += ":" + data.user.id;
-      removeStorage("localStorage", API_KEY_STORAGE);
-      removeStorage("sessionStorage", API_KEY_STORAGE);
-      restoreChats();
-      render();
-      await loadModels();
-    } catch { location.replace("/account?next=%2Fchat"); }
+      user = normalizeMeUser(data);
+      if (!user || user.must_change_password) {
+        location.replace("/account?next=%2Fchat");
+        return;
+      }
+    } catch (err) {
+      elements.connection.textContent = "Disconnected";
+      elements.connection.dataset.state = "offline";
+      setActivity((err && err.message ? err.message : "Unable to reach server") + " · Refresh to retry.", true);
+      chooseModel(); updateControls();
+      return;
+    }
+    setUserMenuState(user);
+    CHAT_KEY += ":" + user.id;
+    removeStorage("localStorage", API_KEY_STORAGE);
+    removeStorage("sessionStorage", API_KEY_STORAGE);
+    restoreChats();
+    render();
+    await loadModels();
   }
   startPlayground();
 });
