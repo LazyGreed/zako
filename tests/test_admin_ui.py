@@ -347,6 +347,87 @@ def test_operator_table_header_counts():
     assert 'id="desktop-sidebar-toggle"' in text and 'id="desktop-sidebar-toggle"' in account
 
 
+def test_model_catalog_refresh_edit_and_new():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    source = (WEB / "admin" / "models.js").read_text()
+    harness = """
+const assert = require("node:assert/strict");
+const elements = {};
+const get = id => elements[id] ??= {
+  dataset:{}, children:[], addEventListener(name, fn){this[name] = fn;},
+  appendChild(child){this.children.push(child);}, focus(){document.activeElement = this;},
+  set value(v){this.text = String(v);}, get value(){return this.text || "";}
+};
+global.document = {getElementById:get};
+let response, confirm;
+const calls = [];
+const state = {authenticated:true, summary:{observed_models:[{model_id:"org/q",worker_count:99}],
+  unplanned_models:["obsolete"],config_drift:{unserved_count:5}}};
+const Z = {state, _loaded:{}, apiRequest:async (...args)=>{calls.push(args);return response;},
+  el:(tag,props,children)=>({tag,...props,children:[children].flat().filter(Boolean)}),
+  clearNode:node=>{node.children=[];},fmtInt:String,fmtCompact:String,showToast:()=>{},
+  openConfirmModal:options=>{confirm=options.onConfirm;}};
+global.window = {ZakoAdmin:Z};
+"""
+    checks = """
+(async()=>{
+  Z.initModels();
+  const tbody=get("models-tbody"), editor=get("model-editor");
+  const form={model_id:"org/q",display_name:"Q",max_ctx:65536,max_tokens:8192,rpm_limit:4,
+    tpm_limit:10000,enabled:false,keep_hot:true,idle_timeout_sec:300};
+  const snapshot={models:[{...form,drift:{diffs:[{field:"idle_timeout_sec",planned:300,observed:1800}]}}],
+    observed_models:[{model_id:"org/q",worker_count:2,loaded_count:0,max_concurrent:88},
+      {model_id:"extra",worker_count:1,max_seq:65536,max_output:8192}],
+    unplanned_models:["extra","extra"],config_drift:{drifted_models:1,unplanned_count:1}};
+  let resolveOld;
+  response=new Promise(resolve=>{resolveOld=resolve;});
+  const old=Z.fetchModels();
+  response=snapshot;
+  await Z.fetchModels();
+  resolveOld({models:[]});
+  await old;
+  Z.renderModelsTable();
+  const rows=tbody.children;
+  assert.equal(rows.length,2);
+  assert.match(JSON.stringify(rows[0]),/2 workers · 0 loaded/);
+  assert.match(JSON.stringify(rows[0]),/saved 300 · reported 1800/);
+  assert.doesNotMatch(JSON.stringify(rows[0]),/88 slots|No worker/);
+  assert.match(JSON.stringify(rows[1]),/1 worker/);
+  const buttons=row=>row.children[5].children[0].children;
+  buttons(rows[1])[0].onClick();
+  assert.equal(Z.readModelFormPayload().max_tokens,8192);
+  editor.open=false;
+  buttons(rows[0])[0].onClick();
+  assert.equal(editor.open,true);
+  assert.deepEqual(Z.readModelFormPayload(),form);
+  await get("model-config-form").submit({preventDefault(){}});
+  assert.deepEqual(calls.at(-2),["POST","/admin/api/models",form]);
+  editor.open=false;
+  get("mc-reset-btn").click();
+  assert.equal(editor.open,true);
+  assert.equal(document.activeElement,get("mc-model-id"));
+  assert.deepEqual(Z.readModelFormPayload(),{model_id:"",display_name:"",max_ctx:131072,max_tokens:32768,
+    rpm_limit:null,tpm_limit:null,enabled:true,keep_hot:false,idle_timeout_sec:300});
+  buttons(tbody.children[0])[1].onClick();
+  response={models:[form],observed_models:[],unplanned_models:[]};
+  await confirm();
+  assert.deepEqual(calls.at(-2),["DELETE","/admin/api/models/org%2Fq"]);
+  assert.equal(tbody.children.length,1);
+  assert.doesNotMatch(JSON.stringify(tbody.children),/obsolete|99 workers|No worker/);
+  assert.equal(get("models-drift-callout").hidden,true);
+  response=[{...form, observed:{worker_count:0}}];
+  await Z.fetchModels(); Z.renderModelsTable();
+  assert.match(JSON.stringify(tbody.children),/No worker/);
+  response=null;
+  await Z.fetchModels(); Z.renderModelsTable();
+  assert.match(JSON.stringify(tbody.children),/Could not load/);
+})().catch(err=>{console.error(err);process.exitCode=1;});
+"""
+    subprocess.run([node, "-e", harness + source + checks], check=True, timeout=10)
+
+
 def test_models_panel_hides_non_enforced_worker_fields():
     import re
     html = (WEB / "admin_ui.html").read_text()

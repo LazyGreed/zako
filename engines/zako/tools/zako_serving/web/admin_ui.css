@@ -2174,13 +2174,23 @@ body input[type="date"]::-webkit-calendar-picker-indicator:hover {
 #models-table.data-table td.model-id-cell {
   min-width: 210px;
 }
+#models-table.data-table td.drift-cell {
+  min-width: 200px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#models-table .drift-cell-top {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
 #models-table .model-id-text {
   display: block;
   font-family: var(--font-mono);
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ink);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 #models-table .model-meta-row {
   display: flex;
@@ -2193,7 +2203,8 @@ body input[type="date"]::-webkit-calendar-picker-indicator:hover {
   font-family: var(--font-sans);
   font-size: 11.5px;
   color: var(--graphite);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 #models-table.data-table td.actions-col .row-actions {
   display: inline-flex;

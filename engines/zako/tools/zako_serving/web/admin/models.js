@@ -5,30 +5,29 @@
   Z._loaded.models = true;
   const { state, el, clearNode, fmtInt, fmtCompact, showToast, apiRequest, openConfirmModal } = Z;
 
+  let modelRequest = 0;
+  let catalogError = false;
+
   async function fetchModels(keyOverride, silent) {
+    const request = ++modelRequest;
+    const signedIn = state.authenticated;
+    const current = () => request === modelRequest && (!signedIn || state.authenticated);
     try {
       const data = await apiRequest("GET", "/admin/api/models", undefined, keyOverride);
-      if (Array.isArray(data)) {
-        state.models = data;
-        state.plannedModels = [];
-        state.observedModels = [];
-        state.unplannedModels = [];
-        state.configDrift = null;
-      } else if (data && typeof data === "object") {
-        state.models = Array.isArray(data.models) ? data.models : [];
-        state.plannedModels = Array.isArray(data.planned_models) ? data.planned_models : [];
-        state.observedModels = Array.isArray(data.observed_models) ? data.observed_models : [];
-        state.unplannedModels = Array.isArray(data.unplanned_models) ? data.unplanned_models : [];
-        state.configDrift = data.config_drift || null;
-      } else {
-        state.models = [];
-        state.plannedModels = [];
-        state.observedModels = [];
-        state.unplannedModels = [];
-        state.configDrift = null;
-      }
-      return state.models;
+      if (!current()) return state.models;
+      const models = Array.isArray(data) ? data : data?.models;
+      if (!Array.isArray(models)) throw new Error("Invalid model catalog response");
+      state.models = models;
+      state.plannedModels = Array.isArray(data.planned_models) ? data.planned_models : [];
+      state.observedModels = Array.isArray(data.observed_models) ? data.observed_models : [];
+      state.configDrift = data.config_drift || null;
+      const unplanned = data.unplanned_models ?? state.configDrift?.unplanned_models;
+      state.unplannedModels = Array.isArray(unplanned) ? unplanned : [];
+      catalogError = false;
+      return models;
     } catch (err) {
+      if (!current()) return state.models;
+      catalogError = true;
       if (!silent) showToast("Failed to load models: " + err.message, "error");
       return [];
     }
@@ -79,26 +78,15 @@
     const idleEl = document.getElementById("m-idle-timeout");
     if (idleEl) idleEl.value = m.idle_timeout_sec !== undefined ? m.idle_timeout_sec : (m.idle_timeout_s !== undefined ? m.idle_timeout_s : 300);
     document.getElementById("mc-enabled").checked = m.enabled !== undefined ? Boolean(m.enabled) : true;
-    document.getElementById("mc-model-id").scrollIntoView({ behavior: "smooth", block: "center" });
     document.getElementById("mc-model-id").focus();
   }
 
   function resetModelForm() {
-    document.getElementById("mc-model-id").value = "";
-    document.getElementById("mc-display-name").value = "";
-    document.getElementById("mc-max-ctx").value = 131072;
-    document.getElementById("mc-max-tokens").value = 32768;
-    document.getElementById("mc-rpm-limit").value = "";
-    document.getElementById("mc-tpm-limit").value = "";
-    const keepHotEl = document.getElementById("m-keep-hot");
-    if (keepHotEl) keepHotEl.checked = false;
-    const idleEl = document.getElementById("m-idle-timeout");
-    if (idleEl) idleEl.value = 300;
-    document.getElementById("mc-enabled").checked = true;
-    document.getElementById("mc-model-id").focus();
+    populateModelForm({});
   }
 
   function formatDriftValue(val) {
+    if (Array.isArray(val)) return val.map(formatDriftValue).join(" / ");
     if (val === null || val === undefined || val === "") return "—";
     if (typeof val === "boolean") return val ? "true" : "false";
     if (typeof val === "number") return Number.isInteger(val) ? fmtInt(val) : String(val);
@@ -106,20 +94,21 @@
   }
 
   function formatObservedMeta(obs) {
-    if (!obs || typeof obs !== "object") return "0 workers";
-    const workers = Number(obs.worker_count || 0);
+    if (obs?.worker_count == null) return "Worker count unavailable";
+    const workers = Number(obs.worker_count);
     const parts = [fmtInt(workers) + (workers === 1 ? " worker" : " workers")];
-    const execSlots = obs.execution_slots ?? obs.total_slots ?? obs.max_concurrent;
-    if (execSlots !== undefined && execSlots !== null && Number.isFinite(Number(execSlots))) {
-      const qPart =
-        obs.max_queue !== undefined && obs.max_queue !== null && Number.isFinite(Number(obs.max_queue))
-          ? " / q " + fmtInt(obs.max_queue)
-          : "";
-      parts.push(fmtInt(execSlots) + " slots" + qPart);
+    if (obs.loaded_count != null && (obs.load_reports ?? workers) > 0) {
+      parts.push(fmtInt(obs.loaded_count) + " loaded");
+      if (obs.load_reports < workers) parts.push(fmtInt(workers - obs.load_reports) + " unknown");
+    }
+    if (obs.execution_slots != null && Number.isFinite(Number(obs.execution_slots))) {
+      parts.push(fmtInt(obs.execution_slots) + (obs.execution_slots === 1 ? " execution slot" : " execution slots"));
     }
     if (obs.max_seq !== undefined && obs.max_seq !== null && Number.isFinite(Number(obs.max_seq)) && Number(obs.max_seq) > 0) {
       parts.push("ctx " + fmtInt(obs.max_seq));
     }
+    const output = obs.max_output_tokens ?? obs.max_output;
+    if (Number(output) > 0) parts.push("output " + fmtInt(output));
     if (obs.kv) {
       parts.push("kv " + String(obs.kv));
     }
@@ -145,9 +134,9 @@
     }
 
     const parts = [];
-    if (drifted > 0) parts.push(fmtInt(drifted) + (drifted === 1 ? " drifted model" : " drifted models"));
+    if (drifted > 0) parts.push(fmtInt(drifted) + (drifted === 1 ? " model differs" : " models differ"));
     if (unplannedCount > 0) parts.push(fmtInt(unplannedCount) + " unconfigured live " + (unplannedCount === 1 ? "model" : "models"));
-    if (unservedCount > 0) parts.push(fmtInt(unservedCount) + " unserved");
+    if (unservedCount > 0) parts.push(fmtInt(unservedCount) + " without workers");
 
     callout.hidden = false;
     callout.dataset.severity = drifted > 0 || unservedCount > 0 ? "warn" : "info";
@@ -155,18 +144,18 @@
     const unplannedNames = (unplannedRows || []).map((u) => u.model_id).filter(Boolean);
     const details = [];
     if (drifted > 0) {
-      details.push("Live worker settings differ from catalog values on one or more models.");
+      details.push("Saved limits may differ from worker capacity. Saving here leaves workers unchanged.");
     }
     if (unplannedNames.length > 0) {
-      details.push("Workers are serving " + unplannedNames.join(", ") + " without a gateway policy entry.");
+      details.push("Workers advertise " + unplannedNames.join(", ") + " without a gateway policy entry.");
     }
     if (unservedCount > 0) {
-      details.push("Some configured models have no healthy worker serving them.");
+      details.push("Some saved models have no healthy worker advertising them.");
     }
     detailEl.textContent = details.join(" ");
   }
 
-  const IGNORED_WORKER_DRIFT_FIELDS = new Set(["kv", "max_concurrent"]);
+  const IGNORED_WORKER_DRIFT_FIELDS = new Set(["kv", "kv_mode", "max_concurrent", "max_slots", "execution_slots"]);
 
   function filterPolicyDiffs(drift) {
     const raw = Array.isArray(drift && drift.diffs)
@@ -175,28 +164,27 @@
     return raw.filter((d) => d && !IGNORED_WORKER_DRIFT_FIELDS.has(String(d.field || "")));
   }
 
+  const POLICY_LABELS = new Map([["max_ctx", "Context"], ["max_tokens", "Output"],
+    ["idle_timeout_sec", "Idle (s)"], ["keep_hot", "Pinned"], ["pin", "Pinned"]]);
+
   function buildObservedDriftCell(obs, drift) {
     const mismatches = filterPolicyDiffs(drift);
-    const status = (drift && drift.status) || (obs && Number(obs.worker_count || 0) > 0 ? "matched" : "unserved");
-    const hasWorkers = Boolean(obs && Number(obs.worker_count || 0) > 0);
-    const hasPolicyDrift = mismatches.length > 0;
+    const status = drift?.status;
     let badgeClass = "badge badge-ok";
-    let badgeText = "Synced";
+    let badgeText = status === "matched" ? "Matched" : "Advertised";
     if (status === "unplanned") {
       badgeClass = "badge badge-cobalt";
       badgeText = "Unconfigured";
-    } else if (status === "unserved" || (!hasWorkers && status !== "unplanned")) {
+    } else if (obs?.worker_count == null) {
+      badgeClass = "badge badge-muted";
+      badgeText = "Unknown";
+    } else if (Number(obs.worker_count) === 0) {
       badgeClass = "badge badge-warn";
       badgeText = "No worker";
-    } else if (hasPolicyDrift) {
+    } else if (mismatches.length) {
       badgeClass = "badge badge-warn";
-      badgeText = "Drift (" + fmtInt(mismatches.length) + ")";
+      badgeText = "Differs";
     }
-    const mismatchText = mismatches
-      .slice(0, 2)
-      .map((mm) => (mm.field || "field") + ": " + formatDriftValue(mm.planned) + " → " + formatDriftValue(mm.observed))
-      .join(" · ");
-    const moreCount = mismatches.length > 2 ? " (+" + (mismatches.length - 2) + ")" : "";
 
     return el("td", { className: "drift-cell" }, [
       el("div", { className: "drift-cell-stack" }, [
@@ -204,9 +192,11 @@
           el("span", { className: badgeClass, textContent: badgeText }),
           el("span", { className: "drift-observed-meta", textContent: formatObservedMeta(obs) }),
         ]),
-        mismatchText
-          ? el("div", { className: "drift-mismatch-line", textContent: mismatchText + moreCount })
-          : null,
+        ...mismatches.map((mm) => el("div", {
+          className: "drift-mismatch-line",
+          textContent: (POLICY_LABELS.get(mm.field) || mm.field) + " · saved " + formatDriftValue(mm.planned)
+            + " · reported " + formatDriftValue(mm.observed),
+        })),
       ]),
     ]);
   }
@@ -222,24 +212,23 @@
     const badge = document.getElementById("models-count-badge");
     if (!tbody || !badge) return;
     const models = Array.isArray(state.models) ? state.models : [];
-    const configDrift = state.configDrift || (state.summary && state.summary.config_drift) || null;
+    if (catalogError) {
+      renderModelsDriftCallout(null, []);
+      badge.textContent = "Unavailable";
+      clearNode(tbody);
+      tbody.appendChild(el("tr", null, el("td", { colspan: "6", className: "empty-cell",
+        textContent: "Could not load the model catalog. Refresh to retry." })));
+      return;
+    }
+    const configDrift = state.configDrift;
     const observedMap = new Map();
-    const observedList = Array.isArray(state.observedModels) && state.observedModels.length
-      ? state.observedModels
-      : (state.summary && Array.isArray(state.summary.observed_models) ? state.summary.observed_models : []);
+    const observedList = state.observedModels || [];
     for (const o of observedList) {
       if (o && o.model_id) observedMap.set(o.model_id, o);
     }
 
     const plannedIds = new Set(models.map((m) => m && m.model_id).filter(Boolean));
-    const rawUnplanned =
-      Array.isArray(state.unplannedModels) && state.unplannedModels.length
-        ? state.unplannedModels
-        : state.summary && Array.isArray(state.summary.unplanned_models) && state.summary.unplanned_models.length
-          ? state.summary.unplanned_models
-          : configDrift && Array.isArray(configDrift.unplanned_models)
-            ? configDrift.unplanned_models
-            : [];
+    const rawUnplanned = state.unplannedModels || [];
     const unplannedRows = [];
     const seenUnplanned = new Set();
     for (const entry of rawUnplanned) {
@@ -248,14 +237,14 @@
       seenUnplanned.add(mid);
       const obs =
         typeof entry === "object" && entry !== null
-          ? (entry.observed || entry)
+          ? (entry.observed || observedMap.get(mid) || entry)
           : (observedMap.get(mid) || { model_id: mid });
       unplannedRows.push({ model_id: mid, observed: obs });
     }
 
     const policyDriftedCount = models.filter((m) => filterPolicyDiffs(m.drift || m.config_drift).length > 0).length;
     renderModelsDriftCallout(
-      configDrift ? Object.assign({}, configDrift, { drifted_models: policyDriftedCount }) : null,
+      { ...configDrift, drifted_models: policyDriftedCount, unplanned_count: unplannedRows.length },
       unplannedRows
     );
 
@@ -325,10 +314,6 @@
 
     for (const u of unplannedRows) {
       const obs = u.observed || {};
-      const obsCtxText =
-        obs.max_seq !== undefined && obs.max_seq !== null && Number(obs.max_seq) > 0
-          ? fmtInt(obs.max_seq) + " / " + (obs.max_output ? fmtInt(obs.max_output) : "—")
-          : "—";
       const modelCell = el("td", { className: "model-id-cell" }, [
         el("span", { className: "model-id-text", textContent: u.model_id }),
         el("div", { className: "model-meta-row" }, [
@@ -341,7 +326,7 @@
 
       const tr = el("tr", { className: "is-unplanned-row" }, [
         modelCell,
-        el("td", { className: "num", textContent: obsCtxText }),
+        el("td", { className: "num muted-cell", textContent: "—" }),
         el("td", { className: "num muted-cell", textContent: "—" }),
         el("td", { className: "num muted-cell", textContent: "—" }),
         buildObservedDriftCell(obs, { has_drift: true, status: "unplanned", count: 1 }),
@@ -358,7 +343,7 @@
                 populateModelForm({
                   model_id: u.model_id,
                   max_ctx: obs.max_seq || defaults.max_ctx,
-                  max_tokens: obs.max_output || defaults.max_tokens,
+                  max_tokens: obs.max_output_tokens || obs.max_output || defaults.max_tokens,
                 });
               },
             }),
@@ -414,11 +399,7 @@
     }
     const mcResetBtn = document.getElementById("mc-reset-btn");
     if (mcResetBtn) {
-      mcResetBtn.addEventListener("click", () => {
-        const editor = document.getElementById("model-editor");
-        if (editor) editor.open = true;
-        resetModelForm();
-      });
+      mcResetBtn.addEventListener("click", resetModelForm);
     }
   }
 

@@ -21,7 +21,7 @@ use crate::auth::session::{
 };
 use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
 use crate::auth::{AuthContext, AuthError, AuthRequirements};
-use crate::cluster::{evaluate_warm_schedules, unix_now_f64, ClusterState};
+use crate::cluster::{evaluate_warm_schedules, unix_now_f64, ClusterState, ClusterStatus};
 use crate::protocol::new_id;
 use crate::proxy::authenticate_request;
 use crate::server::{json_response, FeState, RespBody};
@@ -30,6 +30,8 @@ use crate::storage::schema::{
     WarmScheduleRecord,
 };
 use crate::storage::AccessStore;
+
+mod catalog;
 
 const PI_SETUP_TTL_SEC: f64 = 900.0;
 const PI_SETUP_MAX_BUNDLES: usize = 256;
@@ -159,8 +161,7 @@ fn build_system_resources_payload(cluster: &ClusterState) -> Value {
     })
 }
 
-fn build_cluster_admin_payload(cluster: &ClusterState, can_control: impl Fn(&str) -> bool) -> Value {
-    let status = cluster.status();
+fn build_cluster_admin_payload(status: &ClusterStatus, catalog: &Value, can_control: impl Fn(&str) -> bool) -> Value {
     let held_nodes = status.nodes.iter().filter(|n| n.hold).count();
     let nodes_json: Vec<Value> = status
         .nodes
@@ -192,9 +193,9 @@ fn build_cluster_admin_payload(cluster: &ClusterState, can_control: impl Fn(&str
         "routing_groups": status.routing_groups,
         "nodes": nodes_json,
         "models": status.models,
-        "observed_models": status.models.iter().map(|m| json!({"model_id": m})).collect::<Vec<_>>(),
-        "config_drift": [],
-        "unplanned_models": [],
+        "observed_models": catalog["observed_models"],
+        "config_drift": catalog["config_drift"],
+        "unplanned_models": catalog["unplanned_models"],
     })
 }
 
@@ -1163,22 +1164,30 @@ pub fn handle_admin_route(
         Err(r) => return Some(r),
     };
 
-    let cluster_admin_payload = || build_cluster_admin_payload(&state.cluster, |id| {
-        state.config.worker_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && crate::proxy::is_model_allowed(&ctx, id)
-    });
+    let cluster_snapshot = || {
+        let status = state.cluster.status();
+        let catalog = store.list_model_configs().map(|configs| {
+            catalog::payload(&configs, &status.nodes, state.config.health_probe_interval_secs)
+        }).unwrap_or(Value::Null);
+        let payload = build_cluster_admin_payload(&status, &catalog, |id| {
+            state.config.worker_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && crate::proxy::is_model_allowed(&ctx, id)
+        });
+        (payload, catalog)
+    };
+    let cluster_admin_payload = || cluster_snapshot().0;
 
     // Cluster summary, probe, system-resources, dashboard summary, pi-setup
     if path == "/admin/api/cluster" && *method == Method::GET {
         return Some(ok_json(cluster_admin_payload()));
     }
     if path == "/admin/api/cluster/probe" && *method == Method::POST {
-        let status = state.cluster.status();
+        let cluster = cluster_admin_payload();
         return Some(ok_json(json!({
             "status": "ok",
-            "healthy_nodes": status.healthy_count,
-            "total_nodes": status.node_count,
-            "cluster": cluster_admin_payload(),
+            "healthy_nodes": cluster["healthy_nodes"],
+            "total_nodes": cluster["total_nodes"],
+            "cluster": cluster,
         })));
     }
     if path == "/admin/api/system-resources" && *method == Method::GET {
@@ -1189,7 +1198,10 @@ pub fn handle_admin_route(
         let users = store.list_users().unwrap_or_default();
         let keys = store.list_api_keys().unwrap_or_default();
         let by_model = store.list_usage_by_model().unwrap_or_default();
-        let model_configs = store.list_model_configs().unwrap_or_default();
+        let (cluster_payload, catalog) = cluster_snapshot();
+        if catalog.is_null() {
+            return Some(err_500("Unable to read model policies"));
+        }
         let now = unix_now_f64();
         let enabled_users = users.iter().filter(|u| u.enabled).count();
         let active_keys = keys
@@ -1204,8 +1216,6 @@ pub fn handle_admin_route(
         } else {
             0.0
         };
-        let status = state.cluster.status();
-        let cluster_payload = cluster_admin_payload();
         return Some(ok_json(json!({
             "settings": settings,
             "stats": {
@@ -1214,7 +1224,7 @@ pub fn handle_admin_route(
                 "max_users": settings.max_users,
                 "total_keys": keys.len(),
                 "active_keys": active_keys,
-                "active_requests": status.total_active_requests,
+                "active_requests": cluster_payload["active_requests"],
                 "global_max_concurrent": settings.global_max_concurrent,
                 "total_requests": total_reqs,
                 "total_prompt_tokens": users.iter().map(|u| u.total_prompt_tokens).sum::<i64>(),
@@ -1232,11 +1242,11 @@ pub fn handle_admin_route(
             "users": users,
             "keys": keys,
             "usage_by_model": by_model,
-            "models": model_configs,
-            "planned_models": model_configs,
-            "observed_models": status.models,
-            "unplanned_models": [],
-            "config_drift": [],
+            "models": catalog["models"],
+            "planned_models": catalog["planned_models"],
+            "observed_models": catalog["observed_models"],
+            "unplanned_models": catalog["unplanned_models"],
+            "config_drift": catalog["config_drift"],
             "cluster": cluster_payload,
         })));
     }
@@ -1487,7 +1497,15 @@ pub fn handle_admin_route(
 
     // Model configs
     if path == "/admin/api/models" && *method == Method::GET {
-        return Some(ok_json(json!({"models": store.list_model_configs().unwrap_or_default()})));
+        return Some(match store.list_model_configs() {
+            Ok(configs) => ok_json(catalog::payload(&configs, &state.cluster.list_nodes(), state.config.health_probe_interval_secs)),
+            Err(_) => err_500("Unable to read model policies"),
+        });
+    }
+    if path == "/admin/api/models" && *method == Method::POST {
+        let response = catalog::save(store, body);
+        log_operator_event(&state, &ctx, method.as_str(), path, response.status().as_u16());
+        return Some(response);
     }
     if path == "/admin/api/models/calculate" && *method == Method::POST {
         let weights = body.get("weights_gib").and_then(Value::as_f64).unwrap_or(18.0);
@@ -1557,11 +1575,19 @@ pub fn handle_admin_route(
             return Some(ok_json(json!({"status": "updated", "model_id": mid})));
         }
         if *method == Method::DELETE {
-            let _ = store.with_conn(|conn| {
-                conn.execute("DELETE FROM model_configs WHERE model_id = ?1", params![mid])?;
-                Ok(())
+            let Some(id) = decode_segment(mid) else {
+                return Some(bad_req("Invalid model identifier"));
+            };
+            let result = store.with_conn(|conn| {
+                conn.execute("DELETE FROM model_configs WHERE model_id = ?1", params![id])
             });
-            return Some(ok_json(json!({"status": "deleted", "model_id": mid})));
+            let response = match result {
+                Ok(1) => ok_json(json!({"status":"deleted", "model_id": id})),
+                Ok(_) => not_found("Unknown model policy"),
+                Err(_) => err_500("Unable to delete model policy"),
+            };
+            log_operator_event(&state, &ctx, method.as_str(), path, response.status().as_u16());
+            return Some(response);
         }
     }
 
@@ -2112,7 +2138,7 @@ mod tests {
         assert_eq!(by_name("node-c")["status"], "draining");
         assert_eq!(by_name("node-d")["status"], "degraded");
 
-        let cl = build_cluster_admin_payload(&cluster, |_| false);
+        let cl = build_cluster_admin_payload(&cluster.status(), &json!({}), |_| false);
         assert_eq!(cl["node_registration_supported"], false);
         assert_eq!(cl["cooldown_reset_supported"], false);
         assert_eq!(cl["healthy_nodes"], 3);
@@ -2279,8 +2305,7 @@ mod tests {
         Arc::new(fe)
     }
 
-    #[tokio::test]
-    async fn drain_and_delete_decode_one_node_segment() {
+    fn admin_fixture() -> (Arc<FeState>, HeaderMap) {
         let state = login_fixture();
         state.store.as_ref().unwrap().with_conn(|conn| {
             conn.execute("UPDATE users SET role='admin'", [])?;
@@ -2293,6 +2318,127 @@ mod tests {
         let cookie = login.headers()[SET_COOKIE].to_str().unwrap().split(';').next().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(hyper::header::COOKIE, cookie.parse().unwrap());
+        (state, headers)
+    }
+
+    #[tokio::test]
+    async fn catalog_crud_and_observations() {
+        let (state, headers) = admin_fixture();
+        let store = state.store.as_ref().unwrap();
+        let path = "/admin/api/models";
+        let request = |method, path: &str, body: Value| {
+            handle_admin_route(state.clone(), &method, path, &path.parse().unwrap(), &headers,
+                &Bytes::from(body.to_string())).expect("model route")
+        };
+        let get = |path: &str| {
+            let response = request(Method::GET, path, Value::Null);
+            async move {
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        let policy = json!({
+            "model_id":"org/qwen+%20", "display_name":"Qwen4", "enabled":true, "keep_hot":false,
+            "max_ctx":131072, "max_tokens":32768, "idle_timeout_sec":300, "rpm_limit":20, "tpm_limit":5000
+        });
+        assert_eq!(handle_admin_route(state.clone(), &Method::POST, path, &path.parse().unwrap(),
+            &HeaderMap::new(), &Bytes::from(policy.to_string())).unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(request(Method::POST, path, policy.clone()).status(), StatusCode::OK);
+        store.with_conn(|c| c.execute("UPDATE model_configs SET max_slots=9, notes='retain'", [])).unwrap();
+        let mut edit = policy.clone();
+        edit["enabled"] = json!(false);
+        edit["keep_hot"] = json!(true);
+        edit["rpm_limit"] = Value::Null;
+        edit["tpm_limit"] = json!(12000);
+        edit["max_ctx"] = json!(65536);
+        edit["max_tokens"] = json!(8192);
+        edit["idle_timeout_sec"] = json!(900);
+        edit["display_name"] = json!("Updated");
+        assert_eq!(request(Method::POST, path, edit.clone()).status(), StatusCode::OK);
+        let saved = get(path).await;
+        for (key, value) in edit.as_object().unwrap() {
+            assert_eq!(&saved["models"][0][key], value, "{key}");
+        }
+        assert_eq!(saved["models"][0]["notes"], "retain");
+        assert_eq!(saved["models"][0]["max_slots"], 9);
+        for (field, invalid) in [("model_id", json!(" ")), ("max_ctx", json!(-1)),
+            ("max_tokens", json!(0)), ("idle_timeout_sec", json!(86401)), ("enabled", json!(1)),
+            ("keep_hot", json!("false")), ("rpm_limit", json!(-1)), ("tpm_limit", json!(0.1))] {
+            let mut bad = policy.clone();
+            bad[field] = invalid;
+            assert_eq!(request(Method::POST, path, bad).status(), StatusCode::BAD_REQUEST, "{field}");
+        }
+        assert_eq!(get(path).await, saved);
+        for (id, tokens) in [("gemma12", 32768), ("gemma26", 8192), ("org/qwen+%20", 32768)] {
+            let mut payload = policy.clone();
+            payload["model_id"] = json!(id);
+            payload["max_tokens"] = json!(tokens);
+            assert_eq!(request(Method::POST, path, payload).status(), StatusCode::OK);
+        }
+        let now = unix_now_f64();
+        let qwen = json!({"id":"org/qwen+%20", "engine_loaded":false, "pin":false,
+            "idle_timeout_sec":1800, "execution_slots":1, "private":"SECRET"});
+        state.cluster.apply_heartbeat("one", &json!({
+            "models":["gemma12", "org/qwen+%20", "org/qwen+%20", "*", "extra"],
+            "model_metadata":[qwen, {"id":"gemma12", "context_window":65536, "engine_loaded":false},
+                {"id":"extra", "pin":"SECRET"}, {"id":"obsolete"}]
+        }), now);
+        state.cluster.apply_heartbeat("two", &json!({"models":[
+            {"id":"gemma26", "max_output_tokens":32768},
+            {"id":"org/qwen+%20", "pin":true, "engine_loaded":true, "max_slots":99, "idle_timeout_sec":300}
+        ]}), now);
+        state.cluster.apply_heartbeat("down", &json!({"ready":false, "models":[qwen, "offline"]}), now);
+        state.cluster.apply_heartbeat("old", &json!({"models":[qwen, "stale"]}), now - 3600.0);
+        let data = get(path).await;
+        assert!(!data.to_string().contains("SECRET"));
+        assert_eq!(data["observed_models"].as_array().unwrap().len(), 4);
+        assert_eq!(data["unplanned_models"][0]["model_id"], "extra");
+        assert_eq!(data["config_drift"]["unplanned_count"], 1);
+        assert_eq!(data["config_drift"]["drifted_models"], 3);
+        let rows = data["models"].as_array().unwrap();
+        for (row, count) in rows.iter().zip([1, 1, 2]) {
+            assert_eq!(row["observed"]["worker_count"], count);
+            assert!(data["observed_models"].as_array().unwrap().contains(&row["observed"]));
+        }
+        assert_eq!(rows[0]["observed"]["loaded_count"], 0);
+        assert_eq!(rows[0]["observed"]["load_reports"], 1);
+        assert_eq!(rows[1]["observed"]["load_reports"], 0);
+        assert_eq!(rows[0]["drift"]["diffs"][0]["observed"], 65536);
+        assert_eq!(rows[1]["drift"]["diffs"][0]["observed"], 32768);
+        assert_eq!(rows[2]["observed"]["loaded_count"], 1);
+        assert!(rows[2]["observed"]["execution_slots"].is_null());
+        let diffs = rows[2]["drift"]["diffs"].as_array().unwrap();
+        assert_eq!(diffs.len(), 2);
+        assert!(diffs.iter().any(|d| d["field"] == "idle_timeout_sec" && d["planned"] == 300 && d["observed"] == json!([300,1800])));
+        assert!(diffs.iter().any(|d| d["field"] == "keep_hot"));
+        let summary = get("/admin/api/summary").await;
+        for key in ["models", "observed_models", "unplanned_models", "config_drift"] {
+            assert_eq!(data[key], summary[key]);
+        }
+        let cluster = get("/admin/api/cluster").await;
+        assert_eq!(cluster["observed_models"], data["observed_models"]);
+        assert_eq!(cluster["unplanned_models"], data["unplanned_models"]);
+        state.cluster.apply_heartbeat("one", &json!({"models":[]}), now);
+        state.cluster.delete_node("two");
+        let empty = get(path).await;
+        assert_eq!(empty["observed_models"], json!([]));
+        assert_eq!(empty["models"][2]["observed"]["worker_count"], 0);
+        assert_eq!(empty["config_drift"]["unserved_count"], 3);
+        assert_eq!(request(Method::DELETE, "/admin/api/models/%zz", Value::Null).status(), StatusCode::BAD_REQUEST);
+        let target = "/admin/api/models/org%2Fqwen%2B%2520";
+        assert_eq!(request(Method::DELETE, target, Value::Null).status(), StatusCode::OK);
+        assert_eq!(get(path).await["models"].as_array().unwrap().len(), 2);
+        assert_eq!(request(Method::DELETE, target, Value::Null).status(), StatusCode::NOT_FOUND);
+        store.with_conn(|c| c.execute("DROP TABLE model_configs", [])).unwrap();
+        for response in [request(Method::POST, path, policy), request(Method::DELETE, target, Value::Null),
+            request(Method::GET, path, Value::Null)] {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_and_delete_decode_one_node_segment() {
+        let (state, headers) = admin_fixture();
         let name = "node a+%20";
         let path = "/admin/api/cluster/nodes/node%20a%2B%2520";
         state.cluster.apply_heartbeat(name, &json!({"url":"http://worker.invalid"}), 1.0);

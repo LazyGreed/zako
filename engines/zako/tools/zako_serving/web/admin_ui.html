@@ -561,10 +561,10 @@
             </div>
           </div>
 
-          <p class="muted">Gateway-enforced model limits and worker residency policies. Per-worker quantization, KV cache, and slot counts are configured on each worker.</p>
+          <p class="muted">The catalog shows saved limits and residency settings. Worker counts include healthy workers advertising unloaded models.</p>
           <div id="models-drift-callout" class="drift-callout" role="status" aria-live="polite" hidden>
             <div class="drift-callout-head">
-              <span class="index-label drift-callout-kicker">CONFIG DRIFT</span>
+              <span class="index-label drift-callout-kicker">CATALOG CHECK</span>
               <strong id="models-drift-title" class="drift-callout-title"></strong>
             </div>
             <p id="models-drift-detail" class="drift-callout-detail"></p>
@@ -574,10 +574,10 @@
               <thead>
                 <tr>
                   <th>Model</th>
-                  <th>Max Context / Output</th>
+                  <th>Saved context / output</th>
                   <th>RPM / TPM</th>
-                  <th>Idle Timeout</th>
-                  <th>Observed Workers</th>
+                  <th>Saved idle</th>
+                  <th>Observed workers</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -589,10 +589,10 @@
 
           <details id="model-editor" class="editor-disclosure">
             <summary><span class="editor-summary-title">Configure model policy</span><span class="editor-summary-hint">Context, output, rate limits, and VRAM residency</span></summary>
-            <form id="model-config-form" class="model-fields-col">
+            <form id="model-config-form" class="model-fields-col" aria-label="Configure model policy">
               <div class="form-grid form-grid-3">
                 <div class="field">
-                  <label for="mc-model-id">Model ID</label>
+                  <label for="mc-model-id">Model ID (required)</label>
                   <input id="mc-model-id" type="text" required placeholder="qwen4-35b-a3b" autocomplete="off" spellcheck="false">
                 </div>
                 <div class="field">
@@ -600,12 +600,12 @@
                   <input id="mc-display-name" type="text" placeholder="Qwen4 35B A3B" autocomplete="off">
                 </div>
                 <div class="field">
-                  <label for="mc-max-ctx">Max Context</label>
-                  <input id="mc-max-ctx" type="number" min="512" step="512" value="131072">
+                  <label for="mc-max-ctx">Max Context (required)</label>
+                  <input id="mc-max-ctx" type="number" required min="512" step="512" value="131072">
                 </div>
                 <div class="field">
-                  <label for="mc-max-tokens">Max Output Tokens</label>
-                  <input id="mc-max-tokens" type="number" min="256" step="256" value="32768">
+                  <label for="mc-max-tokens">Max Output Tokens (required)</label>
+                  <input id="mc-max-tokens" type="number" required min="256" step="256" value="32768">
                 </div>
                 <div class="field">
                   <label for="mc-rpm-limit">RPM Limit</label>
@@ -616,8 +616,8 @@
                   <input id="mc-tpm-limit" type="number" min="0" step="1000" placeholder="Unlimited">
                 </div>
                 <div class="field">
-                  <label for="m-idle-timeout">Idle Timeout (s)</label>
-                  <input id="m-idle-timeout" type="number" min="30" max="86400" step="30" value="300">
+                  <label for="m-idle-timeout">Idle timeout (seconds, required)</label>
+                  <input id="m-idle-timeout" type="number" required min="30" max="86400" step="30" value="300">
                 </div>
               </div>
 
