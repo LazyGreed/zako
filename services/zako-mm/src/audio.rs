@@ -143,31 +143,44 @@ fn sanitize_or_generate_audio_rid(request_id: Option<&str>) -> String {
 
 /// Inspect a `.g4vis` file header to detect whether it contains a `UCFG` unified audio projection.
 pub fn inspect_g4vis_supports_audio(path: &Path) -> bool {
-    let Ok(raw) = fs::read(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+
+    // G4VIS header: <QIIQQ (32 bytes): magic(u64="ZKG4VIS1"), version(u32), n_tensors(u32), data_off(u64), res(u64)
+    const G4VIS_MAGIC_U64: u64 = u64::from_le_bytes(*b"ZKG4VIS1");
+    const G4VIS_HEADER_SIZE: u64 = 32;
+    const G4VIS_ENTRY_SIZE: u64 = 184;
+    const UCFG_META_SIZE: usize = 64;
+
+    let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
-    // G4VIS header: <QIIII (24 bytes): magic(u64), version(u32), n_tensors(u32), data_off(u32), res(u32)
-    const G4VIS_MAGIC_U64: u64 = 0x5349_5634_474B_415A; // "ZAKG4VIS" LE
-    const G4VIS_HEADER_SIZE: usize = 24;
-    const G4VIS_ENTRY_SIZE: usize = 160;
-    const UCFG_MIN_SIZE: usize = 40;
-    if raw.len() < G4VIS_HEADER_SIZE {
+    let mut hdr = [0u8; G4VIS_HEADER_SIZE as usize];
+    if f.read_exact(&mut hdr).is_err() {
         return false;
     }
-    let magic = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let magic = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
     if magic != G4VIS_MAGIC_U64 {
         return false;
     }
-    let n_tensors = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
-    let meta_off = G4VIS_HEADER_SIZE.saturating_add(n_tensors.saturating_mul(G4VIS_ENTRY_SIZE));
-    if meta_off + UCFG_MIN_SIZE > raw.len() {
+    let n_tensors = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as u64;
+    let Some(meta_off) = n_tensors
+        .checked_mul(G4VIS_ENTRY_SIZE)
+        .and_then(|v| v.checked_add(G4VIS_HEADER_SIZE))
+    else {
+        return false;
+    };
+    if f.seek(SeekFrom::Start(meta_off)).is_err() {
         return false;
     }
-    if &raw[meta_off..meta_off + 4] != b"UCFG" {
+    let mut meta = [0u8; UCFG_META_SIZE];
+    if f.read_exact(&mut meta).is_err() {
+        return false;
+    }
+    if &meta[0..4] != b"UCFG" {
         return false;
     }
     // Field 8 (offset 4 + 7*4 = 32..36) is unified audio flag
-    let audio_flag = u32::from_le_bytes(raw[meta_off + 32..meta_off + 36].try_into().unwrap());
+    let audio_flag = u32::from_le_bytes(meta[32..36].try_into().unwrap());
     audio_flag != 0
 }
 
@@ -1092,5 +1105,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn inspect_g4vis_supports_audio_reads_zkg4vis1_ucfg_header() {
+        let path = std::env::temp_dir().join(format!("zako_g4vis_test_{}.g4vis", std::process::id()));
+        let mut buf = vec![0u8; 32 + 2 * 184 + 64];
+        buf[0..8].copy_from_slice(b"ZKG4VIS1");
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let meta_off = 32 + 2 * 184;
+        buf[meta_off..meta_off + 4].copy_from_slice(b"UCFG");
+        buf[meta_off + 32..meta_off + 36].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, &buf).unwrap();
+        assert!(inspect_g4vis_supports_audio(&path));
+
+        // Audio flag = 0 -> false
+        buf[meta_off + 32..meta_off + 36].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&path, &buf).unwrap();
+        assert!(!inspect_g4vis_supports_audio(&path));
+
+        // VCFG (SigLIP vision-only) -> false
+        buf[meta_off..meta_off + 4].copy_from_slice(b"VCFG");
+        buf[meta_off + 32..meta_off + 36].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, &buf).unwrap();
+        assert!(!inspect_g4vis_supports_audio(&path));
+        let _ = fs::remove_file(&path);
     }
 }
