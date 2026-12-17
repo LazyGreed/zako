@@ -1,0 +1,26 @@
+[package]
+name = "zako-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust distributed inference worker for Zako (Phase R2)"
+license = "Apache-2.0"
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+bytes = "1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process", "signal", "fs"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+zako-ipc = { path = "../zako-ipc" }
+zako-mm = { path = "../zako-mm" }
+
+[dev-dependencies]
+http = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

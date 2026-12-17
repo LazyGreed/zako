@@ -518,10 +518,13 @@ public:
 
     // Optional multimodal vision encoder (nullptr when --vision is omitted: 0 B extra VRAM)
     std::unique_ptr<Gemma4VisionEncoder> vision;
-    // Active single-stream prefill vision embeddings (--serve-stdin GEN; nullptr for text-only)
+    // Active single-stream prefill vision/audio embeddings (--serve-stdin GEN; nullptr for text-only)
     const __nv_bfloat16* active_vis_emb    = nullptr;
     int                  active_vis_n      = 0;
     int                  active_vis_offset = 0;
+    const __nv_bfloat16* active_aud_emb    = nullptr;
+    int                  active_aud_n      = 0;
+    int                  active_aud_offset = 0;
 
 
     // Sampling & generation result types
@@ -625,12 +628,16 @@ public:
     void forward_device(int B, int pos_offset, const int32_t* pos_ptr,
                         bool compute_logits, bool all_logits = false,
                         const __nv_bfloat16* d_vis_emb = nullptr,
-                        int n_vis = 0, int vis_offset = 0);
+                        int n_vis = 0, int vis_offset = 0,
+                        const __nv_bfloat16* d_aud_emb = nullptr,
+                        int n_aud = 0, int aud_offset = 0);
 
     void forward_chunk(const int32_t* ids, int B, int pos_offset,
                        bool compute_logits, bool all_logits = false,
                        const __nv_bfloat16* d_vis_emb = nullptr,
-                       int n_vis = 0, int vis_offset = 0);
+                       int n_vis = 0, int vis_offset = 0,
+                       const __nv_bfloat16* d_aud_emb = nullptr,
+                       int n_aud = 0, int aud_offset = 0);
 
     void argmax_batch(int B, int32_t* h_out_ids);
     void forward_decode_b1(int32_t tok, int pos);

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -10,6 +11,12 @@ pub struct FeConfig {
     pub max_body_bytes: usize,
     pub connect_timeout: Duration,
     pub api_key: Option<String>,
+    pub access_db_path: Option<PathBuf>,
+    pub session_secret: Option<String>,
+    pub worker_secret: Option<String>,
+    pub web_dir: Option<PathBuf>,
+    pub health_probe_interval_secs: u64,
+    pub usage_flush_interval_secs: u64,
 }
 
 impl Default for FeConfig {
@@ -22,6 +29,12 @@ impl Default for FeConfig {
             max_body_bytes: 16 * 1024 * 1024,
             connect_timeout: Duration::from_secs(5),
             api_key: None,
+            access_db_path: None,
+            session_secret: None,
+            worker_secret: None,
+            web_dir: None,
+            health_probe_interval_secs: 15,
+            usage_flush_interval_secs: 5,
         }
     }
 }
@@ -49,6 +62,31 @@ impl FeConfig {
                 cfg.api_key = Some(v.trim().to_string());
             }
         }
+        if let Ok(v) = std::env::var("ZAKO_ACCESS_DB") {
+            if !v.trim().is_empty() {
+                cfg.access_db_path = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("ZAKO_SESSION_SECRET") {
+            if !v.trim().is_empty() {
+                cfg.session_secret = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("ZAKO_WORKER_SECRET") {
+            if !v.trim().is_empty() {
+                cfg.worker_secret = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("ZAKO_WEB_DIR") {
+            if !v.trim().is_empty() {
+                cfg.web_dir = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("ZAKO_PROBE_INTERVAL_SECS") {
+            cfg.health_probe_interval_secs = v
+                .parse()
+                .map_err(|e| format!("invalid ZAKO_PROBE_INTERVAL_SECS: {e}"))?;
+        }
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -75,9 +113,31 @@ impl FeConfig {
                     let val = args.next().ok_or("--api-key requires a value")?;
                     cfg.api_key = Some(val);
                 }
+                "--access-db" => {
+                    let val = args.next().ok_or("--access-db requires a value")?;
+                    cfg.access_db_path = Some(PathBuf::from(val));
+                }
+                "--session-secret" => {
+                    let val = args.next().ok_or("--session-secret requires a value")?;
+                    cfg.session_secret = Some(val);
+                }
+                "--worker-secret" => {
+                    let val = args.next().ok_or("--worker-secret requires a value")?;
+                    cfg.worker_secret = Some(val);
+                }
+                "--web-dir" => {
+                    let val = args.next().ok_or("--web-dir requires a value")?;
+                    cfg.web_dir = Some(PathBuf::from(val));
+                }
+                "--probe-interval-secs" => {
+                    let val = args.next().ok_or("--probe-interval-secs requires a value")?;
+                    cfg.health_probe_interval_secs = val
+                        .parse()
+                        .map_err(|e| format!("invalid --probe-interval-secs: {e}"))?;
+                }
                 "--help" | "-h" => {
                     return Err(
-                        "Usage: zako-fe [--listen HOST:PORT] [--workers URL1,URL2] [--prefill-workers URL1,...] [--pd-threshold-tokens 8192] [--api-key KEY]"
+                        "Usage: zako-fe [--listen HOST:PORT] [--workers URL1,URL2] [--prefill-workers URL1,...] [--pd-threshold-tokens 8192] [--api-key KEY] [--access-db PATH] [--session-secret SEC] [--worker-secret SEC] [--web-dir DIR] [--probe-interval-secs 15]"
                             .to_string(),
                     );
                 }
@@ -85,8 +145,8 @@ impl FeConfig {
             }
         }
 
-        if cfg.workers.is_empty() {
-            return Err("at least one worker URL must be configured".to_string());
+        if cfg.workers.is_empty() && cfg.access_db_path.is_none() {
+            return Err("at least one worker URL or --access-db must be configured".to_string());
         }
         Ok(cfg)
     }

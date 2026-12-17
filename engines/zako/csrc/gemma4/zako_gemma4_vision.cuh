@@ -21,11 +21,14 @@
 
 namespace gemma4 {
 
-static constexpr char     ZKG4VIS_MAGIC[8]   = {'Z', 'K', 'G', '4', 'V', 'I', 'S', '1'};
-static constexpr char     G4VIS_META_MAGIC[4] = {'V', 'C', 'F', 'G'};
-static constexpr char     ZKVI_SHM_MAGIC[4]  = {'Z', 'K', 'V', 'I'};
-static constexpr uint32_t G4VIS_VERSION      = 1;
-static constexpr uint32_t ZKVI_SHM_VERSION   = 1;
+static constexpr char     ZKG4VIS_MAGIC[8]         = {'Z', 'K', 'G', '4', 'V', 'I', 'S', '1'};
+static constexpr char     G4VIS_META_MAGIC[4]      = {'V', 'C', 'F', 'G'};
+static constexpr char     G4VIS_UNIFIED_MAGIC[4]   = {'U', 'C', 'F', 'G'};
+static constexpr char     ZKVI_SHM_MAGIC[4]        = {'Z', 'K', 'V', 'I'};
+static constexpr char     ZKAU_SHM_MAGIC[4]        = {'Z', 'K', 'A', 'U'};
+static constexpr uint32_t G4VIS_VERSION            = 1;
+static constexpr uint32_t ZKVI_SHM_VERSION         = 1;
+static constexpr uint32_t ZKAU_SHM_VERSION         = 1;
 static constexpr uint64_t G4VIS_ALIGN        = 64;
 static constexpr uint32_t G4VIS_DTYPE_F32    = 0;
 static constexpr uint32_t G4VIS_DTYPE_BF16   = 2;
@@ -67,6 +70,24 @@ struct G4VisMetaBlock {
     uint32_t reserved;
 };
 
+struct G4UnifiedMetaBlock {
+    char     meta_magic[4];         // "UCFG"
+    uint32_t hidden_size;           // 3840
+    uint32_t patch_in_dim;          // 6912
+    uint32_t pos_emb_size;          // 1120
+    uint32_t patch_size;            // 16
+    uint32_t pooling_kernel_size;   // 3
+    uint32_t proj_out_dim;          // 3840
+    uint32_t image_token_id;        // 258880
+    uint32_t has_audio;             // 0 or 1
+    uint32_t audio_embed_dim;       // 640
+    uint32_t audio_token_id;        // 258881
+    float    rms_norm_eps;          // 1e-6
+    float    ln_eps;                // 1e-5
+    uint32_t default_output_length; // 280
+    uint32_t reserved[2];           // 0, 0
+};
+
 struct VisionShmHeader {
     char     magic[4];       // "ZKVI"
     uint32_t version;        // 1
@@ -74,6 +95,15 @@ struct VisionShmHeader {
     uint32_t total_patches;  // sum(grid_h * grid_w)
     uint32_t patch_dim;      // 768 (= 3 * 16 * 16)
     uint32_t flags;          // bit 0: 0=FP32 patches, 1=BF16 patches
+};
+
+struct AudioShmHeader {
+    char     magic[4];       // "ZKAU"
+    uint32_t version;        // 1
+    uint32_t num_clips;      // number of audio clips in packet
+    uint32_t total_tokens;   // total audio frame tokens T
+    uint32_t frame_dim;      // 640 (16 kHz / 25 Hz = 640 samples/tok)
+    uint32_t flags;          // bit 0: 0=FP32 frames, 1=BF16 frames
 };
 
 struct VisionImageEntryWire {
@@ -92,7 +122,9 @@ struct VisionPatchCoord {
 static_assert(sizeof(G4VisFileHeader) == 32, "G4VisFileHeader must be 32 bytes");
 static_assert(sizeof(G4VisTensorEntry) == 184, "G4VisTensorEntry must be 184 bytes");
 static_assert(sizeof(G4VisMetaBlock) == 64, "G4VisMetaBlock must be 64 bytes");
+static_assert(sizeof(G4UnifiedMetaBlock) == 64, "G4UnifiedMetaBlock must be 64 bytes");
 static_assert(sizeof(VisionShmHeader) == 24, "VisionShmHeader must be 24 bytes");
+static_assert(sizeof(AudioShmHeader) == 24, "AudioShmHeader must be 24 bytes");
 static_assert(sizeof(VisionImageEntryWire) == 16, "VisionImageEntryWire must be 16 bytes");
 static_assert(sizeof(VisionPatchCoord) == 8, "VisionPatchCoord must be 8 bytes");
 
@@ -104,6 +136,7 @@ struct VisionImageGrid {
 };
 
 struct Gemma4VisionConfig {
+    bool  is_unified              = false;
     int   hidden_size             = 1152;
     int   intermediate_size       = 4304;
     int   num_layers              = 27;
@@ -111,6 +144,7 @@ struct Gemma4VisionConfig {
     int   head_dim                = 72;
     int   patch_size              = 16;
     int   patch_dim               = 768;
+    int   patch_in_dim            = 6912;
     int   pooling_kernel_size     = 3;
     int   position_embedding_size = 10240;
     int   proj_out_dim            = 2816;
@@ -119,8 +153,13 @@ struct Gemma4VisionConfig {
     bool  standardize             = true;
     float rope_theta              = 100.0f;
     float rms_norm_eps            = 1e-6f;
+    float ln_eps                  = 1e-5f;
+    bool  has_audio               = false;
+    int   audio_embed_dim         = 640;
+    int   audio_token_id          = 258881;
 
     void apply_meta(const G4VisMetaBlock& m) {
+        is_unified              = false;
         hidden_size             = static_cast<int>(m.hidden_size);
         intermediate_size       = static_cast<int>(m.intermediate_size);
         num_layers              = static_cast<int>(m.num_layers);
@@ -136,7 +175,40 @@ struct Gemma4VisionConfig {
         rope_theta              = m.rope_theta;
         rms_norm_eps            = m.rms_norm_eps;
         default_output_length   = static_cast<int>(m.default_output_length);
+        has_audio               = false;
     }
+
+    void apply_unified_meta(const G4UnifiedMetaBlock& m) {
+        is_unified              = true;
+        hidden_size             = static_cast<int>(m.hidden_size);
+        intermediate_size       = 0;
+        num_layers              = 0;
+        num_heads               = 0;
+        head_dim                = 0;
+        patch_size              = static_cast<int>(m.patch_size);
+        patch_dim               = 3 * patch_size * patch_size;
+        patch_in_dim            = static_cast<int>(m.patch_in_dim);
+        pooling_kernel_size     = static_cast<int>(m.pooling_kernel_size);
+        position_embedding_size = static_cast<int>(m.pos_emb_size);
+        proj_out_dim            = static_cast<int>(m.proj_out_dim);
+        standardize             = false;
+        image_token_id          = static_cast<int>(m.image_token_id);
+        has_audio               = (m.has_audio != 0);
+        audio_embed_dim         = static_cast<int>(m.audio_embed_dim);
+        audio_token_id          = static_cast<int>(m.audio_token_id);
+        rms_norm_eps            = m.rms_norm_eps;
+        ln_eps                  = m.ln_eps;
+        default_output_length   = static_cast<int>(m.default_output_length);
+    }
+};
+
+struct AudioShmPacket {
+    uint32_t              version      = ZKAU_SHM_VERSION;
+    uint32_t              num_clips    = 0;
+    uint32_t              total_tokens = 0;
+    uint32_t              frame_dim    = 640;
+    uint32_t              flags        = 0;
+    std::vector<uint16_t> frames_bf16; // [total_tokens * frame_dim], raw BF16 bits
 };
 
 struct VisionShmPacket {
@@ -221,12 +293,18 @@ inline bool parse_g4vis_file_meta(
         return false;
     }
 
-    // Optional 64B VCFG metadata block immediately after tensor table
+    // Optional 64B VCFG (SigLIP) or UCFG (Unified) metadata block immediately after tensor table
     if (hdr_out.data_offset >= table_end + sizeof(G4VisMetaBlock)) {
-        G4VisMetaBlock meta{};
-        std::memcpy(&meta, base + table_end, sizeof(G4VisMetaBlock));
-        if (std::memcmp(meta.meta_magic, G4VIS_META_MAGIC, 4) == 0) {
+        char meta_magic[4];
+        std::memcpy(meta_magic, base + table_end, 4);
+        if (std::memcmp(meta_magic, G4VIS_META_MAGIC, 4) == 0) {
+            G4VisMetaBlock meta{};
+            std::memcpy(&meta, base + table_end, sizeof(G4VisMetaBlock));
             cfg_out.apply_meta(meta);
+        } else if (std::memcmp(meta_magic, G4VIS_UNIFIED_MAGIC, 4) == 0) {
+            G4UnifiedMetaBlock umeta{};
+            std::memcpy(&umeta, base + table_end, sizeof(G4UnifiedMetaBlock));
+            cfg_out.apply_unified_meta(umeta);
         }
     }
 
@@ -387,6 +465,99 @@ inline bool read_vis_shm(
     return true;
 }
 
+// Read a ZKAU audio frame packet from /dev/shm/<shm_name> and unlink it cleanly.
+inline bool read_aud_shm(
+    const std::string& shm_name,
+    AudioShmPacket& out_pkt,
+    std::string* err_out = nullptr)
+{
+    std::string clean = vis_detail::sanitize_shm_name(shm_name);
+    if (clean.empty()) {
+        if (err_out) *err_out = "invalid audio shm_name: " + shm_name;
+        return false;
+    }
+    const std::string shm_path = "/dev/shm/" + clean;
+    const std::string unlink_name = "/" + clean;
+
+    int fd = ::open(shm_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err_out) *err_out = "failed to open " + shm_path;
+        return false;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(AudioShmHeader))) {
+        ::close(fd);
+        ::shm_unlink(unlink_name.c_str());
+        if (err_out) *err_out = "audio shm segment too small or fstat failed: " + shm_path;
+        return false;
+    }
+    const uint64_t seg_size = static_cast<uint64_t>(st.st_size);
+    void* mapped = ::mmap(nullptr, seg_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        ::shm_unlink(unlink_name.c_str());
+        if (err_out) *err_out = "mmap failed for " + shm_path;
+        return false;
+    }
+
+    auto cleanup = [&]() {
+        ::munmap(mapped, seg_size);
+        ::shm_unlink(unlink_name.c_str());
+    };
+
+    const uint8_t* ptr = static_cast<const uint8_t*>(mapped);
+    AudioShmHeader hdr{};
+    std::memcpy(&hdr, ptr, sizeof(AudioShmHeader));
+
+    if (std::memcmp(hdr.magic, ZKAU_SHM_MAGIC, 4) != 0) {
+        cleanup();
+        if (err_out) *err_out = "bad ZKAU magic in " + shm_path;
+        return false;
+    }
+    if (hdr.version != ZKAU_SHM_VERSION) {
+        cleanup();
+        if (err_out) *err_out = "unsupported ZKAU version " + std::to_string(hdr.version);
+        return false;
+    }
+    if (hdr.frame_dim == 0u) {
+        cleanup();
+        if (err_out) *err_out = "invalid ZKAU frame_dim=0 in " + shm_path;
+        return false;
+    }
+
+    const bool     is_bf16     = (hdr.flags & 1u) != 0u;
+    const uint64_t elem_bytes  = is_bf16 ? 2ull : 4ull;
+    const uint64_t data_off    = sizeof(AudioShmHeader);
+    const uint64_t total_elems = static_cast<uint64_t>(hdr.total_tokens) * static_cast<uint64_t>(hdr.frame_dim);
+    const uint64_t data_bytes  = total_elems * elem_bytes;
+    if (data_off > seg_size || data_bytes > seg_size - data_off) {
+        cleanup();
+        if (err_out) *err_out = "truncated ZKAU payload in " + shm_path;
+        return false;
+    }
+
+    out_pkt.version      = hdr.version;
+    out_pkt.num_clips    = hdr.num_clips;
+    out_pkt.total_tokens = hdr.total_tokens;
+    out_pkt.frame_dim    = hdr.frame_dim;
+    out_pkt.flags        = hdr.flags;
+    out_pkt.frames_bf16.resize(total_elems);
+    if (is_bf16) {
+        if (data_bytes > 0) {
+            std::memcpy(out_pkt.frames_bf16.data(), ptr + data_off, data_bytes);
+        }
+    } else {
+        const float* src_f32 = reinterpret_cast<const float*>(ptr + data_off);
+        for (uint64_t i = 0; i < total_elems; ++i) {
+            out_pkt.frames_bf16[i] = vis_detail::f32_to_bf16_rne(src_f32[i]);
+        }
+    }
+
+    cleanup();
+    return true;
+}
+
 #ifdef __CUDACC__
 
 struct Gemma4VisionLayerWeights {
@@ -408,12 +579,24 @@ struct Gemma4VisionLayerWeights {
 struct Gemma4VisionWeights {
     uint8_t*                             d_slab          = nullptr;
     size_t                               slab_bytes      = 0;
-    const __nv_bfloat16*                 patch_input_proj = nullptr; // [1152, 768]
-    const __nv_bfloat16*                 pos_embed_table  = nullptr; // [2, 10240, 1152]
-    const __nv_bfloat16*                 std_bias         = nullptr; // [1152]
-    const __nv_bfloat16*                 std_scale        = nullptr; // [1152]
-    const __nv_bfloat16*                 embed_proj       = nullptr; // [2816, 1152]
+    const __nv_bfloat16*                 patch_input_proj = nullptr; // [1152, 768] (VCFG)
+    const __nv_bfloat16*                 pos_embed_table  = nullptr; // [2, 10240, 1152] (VCFG)
+    const __nv_bfloat16*                 std_bias         = nullptr; // [1152] (VCFG)
+    const __nv_bfloat16*                 std_scale        = nullptr; // [1152] (VCFG)
+    const __nv_bfloat16*                 embed_proj       = nullptr; // [2816, 1152] or [3840, 3840]
     std::vector<Gemma4VisionLayerWeights> layers;
+
+    // Unified Gemma 4 12B vision + audio weights (UCFG)
+    const __nv_bfloat16*                 u_patch_ln1_w    = nullptr; // [6912]
+    const __nv_bfloat16*                 u_patch_ln1_b    = nullptr; // [6912]
+    const __nv_bfloat16*                 u_patch_dense_w  = nullptr; // [3840, 6912]
+    const __nv_bfloat16*                 u_patch_dense_b  = nullptr; // [3840]
+    const __nv_bfloat16*                 u_patch_ln2_w    = nullptr; // [3840]
+    const __nv_bfloat16*                 u_patch_ln2_b    = nullptr; // [3840]
+    const __nv_bfloat16*                 u_pos_embedding  = nullptr; // [1120, 2, 3840]
+    const __nv_bfloat16*                 u_pos_norm_w     = nullptr; // [3840]
+    const __nv_bfloat16*                 u_pos_norm_b     = nullptr; // [3840]
+    const __nv_bfloat16*                 embed_audio_proj = nullptr; // [3840, 640] (optional)
 
     void release() {
         if (d_slab != nullptr) {
@@ -427,6 +610,16 @@ struct Gemma4VisionWeights {
         std_scale        = nullptr;
         embed_proj       = nullptr;
         layers.clear();
+        u_patch_ln1_w    = nullptr;
+        u_patch_ln1_b    = nullptr;
+        u_patch_dense_w  = nullptr;
+        u_patch_dense_b  = nullptr;
+        u_patch_ln2_w    = nullptr;
+        u_patch_ln2_b    = nullptr;
+        u_pos_embedding  = nullptr;
+        u_pos_norm_w     = nullptr;
+        u_pos_norm_b     = nullptr;
+        embed_audio_proj = nullptr;
     }
 };
 
@@ -808,6 +1001,140 @@ __global__ void vis_standardize_bf16_kernel(
     h[idx] = __float2bfloat16((v - b) * s);
 }
 
+// Unified Gemma-4 12B: merge K x K cells of P x P x 3 patches from ZKVI [N_p, 768]
+// into row-major (K*P) x (K*P) x 3 vectors [N_vis, 6912] keeping raw [0, 1] range.
+// Also records cell coords (row=cy, col=cx) for 2D pos embedding.
+__global__ void vis_unified_merge_3x3_kernel(
+    const __nv_bfloat16* __restrict__ patches,    // [N_p, patch_dim]
+    __nv_bfloat16*       __restrict__ merged,     // [N_vis, patch_in_dim]
+    int32_t*             __restrict__ cell_row,   // [N_vis]
+    int32_t*             __restrict__ cell_col,   // [N_vis]
+    int patch_offset, int vis_offset,
+    int H_p, int W_p, int P, int K, int patch_dim, int patch_in_dim)
+{
+    const int H_out = H_p / K;
+    const int W_out = W_p / K;
+    const int out_idx = blockIdx.y;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (out_idx >= H_out * W_out || e >= patch_in_dim) return;
+
+    const int cy = out_idx / W_out;
+    const int cx = out_idx - cy * W_out;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        cell_row[vis_offset + out_idx] = cy;
+        cell_col[vis_offset + out_idx] = cx;
+    }
+
+    const int cell_side = K * P; // 48
+    const int c   = e % 3;
+    const int pix = e / 3;
+    const int y48 = pix / cell_side;
+    const int x48 = pix - y48 * cell_side;
+    const int ky  = y48 / P;
+    const int dy  = y48 - ky * P;
+    const int kx  = x48 / P;
+    const int dx  = x48 - kx * P;
+
+    const int py = cy * K + ky;
+    const int px = cx * K + kx;
+    const int src_p = patch_offset + py * W_p + px;
+    const int src_e = (dy * P + dx) * 3 + c;
+    merged[static_cast<int64_t>(vis_offset + out_idx) * patch_in_dim + e] =
+        patches[static_cast<int64_t>(src_p) * patch_dim + src_e];
+}
+
+// Standard LayerNorm in FP32 -> BF16: y = ((x - mean) / sqrt(var + eps)) * w + b
+__global__ void vis_layernorm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x, // [N, D]
+    const __nv_bfloat16* __restrict__ w, // [D]
+    const __nv_bfloat16* __restrict__ b, // [D]
+    __nv_bfloat16*       __restrict__ y, // [N, D]
+    int D, float eps)
+{
+    const int row = blockIdx.x;
+    const __nv_bfloat16* xrow = x + static_cast<int64_t>(row) * D;
+    __nv_bfloat16*       yrow = y + static_cast<int64_t>(row) * D;
+
+    const int lane   = threadIdx.x & 31;
+    const int wid    = threadIdx.x >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+    __shared__ float smem[32];
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        sum += __bfloat162float(xrow[i]);
+    }
+    sum = vis_warp_reduce_sum(sum);
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+
+    float tot_sum = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) tot_sum = vis_warp_reduce_sum(tot_sum);
+    if (threadIdx.x == 0) smem[0] = tot_sum / static_cast<float>(D);
+    __syncthreads();
+    const float mean = smem[0];
+
+    float var_sum = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float diff = __bfloat162float(xrow[i]) - mean;
+        var_sum += diff * diff;
+    }
+    var_sum = vis_warp_reduce_sum(var_sum);
+    if (lane == 0) smem[wid] = var_sum;
+    __syncthreads();
+
+    float tot_var = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) tot_var = vis_warp_reduce_sum(tot_var);
+    if (threadIdx.x == 0) smem[0] = rsqrtf(tot_var / static_cast<float>(D) + eps);
+    __syncthreads();
+    const float inv_std = smem[0];
+
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = (__bfloat162float(xrow[i]) - mean) * inv_std;
+        v = v * __bfloat162float(w[i]) + __bfloat162float(b[i]);
+        yrow[i] = __float2bfloat16(v);
+    }
+}
+
+// Add 1D bias to BF16 matrix rows in FP32 -> BF16
+__global__ void vis_add_bias_bf16_kernel(
+    __nv_bfloat16*       __restrict__ h,    // [N, D]
+    const __nv_bfloat16* __restrict__ bias, // [D]
+    int N, int D)
+{
+    const int row = blockIdx.y;
+    const int d   = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= N || d >= D) return;
+    const int64_t idx = static_cast<int64_t>(row) * D + d;
+    float v = __bfloat162float(h[idx]) + __bfloat162float(bias[d]);
+    h[idx] = __float2bfloat16(v);
+}
+
+// Unified Gemma-4 12B 2D position embedding addition:
+// pos_emb has shape [pos_size, 2, D]; h[i, d] += pos_emb[cx, 0, d] + pos_emb[cy, 1, d]
+__global__ void vis_unified_add_pos_embed_kernel(
+    __nv_bfloat16*       __restrict__ h,        // [N_vis, D]
+    const __nv_bfloat16* __restrict__ pos_emb,  // [pos_size, 2, D]
+    const int32_t*       __restrict__ cell_row, // [N_vis]
+    const int32_t*       __restrict__ cell_col, // [N_vis]
+    int N_vis, int D, int pos_size)
+{
+    const int i = blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N_vis || d >= D) return;
+    int cx = cell_col[i];
+    int cy = cell_row[i];
+    if (cx < 0) cx = 0; else if (cx >= pos_size) cx = pos_size - 1;
+    if (cy < 0) cy = 0; else if (cy >= pos_size) cy = pos_size - 1;
+    const int64_t h_idx = static_cast<int64_t>(i) * D + d;
+    const int64_t x_idx = (static_cast<int64_t>(cx) * 2 + 0) * D + d;
+    const int64_t y_idx = (static_cast<int64_t>(cy) * 2 + 1) * D + d;
+    float v = __bfloat162float(h[h_idx])
+            + __bfloat162float(pos_emb[x_idx])
+            + __bfloat162float(pos_emb[y_idx]);
+    h[h_idx] = __float2bfloat16(v);
+}
+
 } // namespace vis_detail
 
 // Scatter projected vision embeddings into text hidden states wherever d_tokens[i] == image_token_id (258880).
@@ -913,6 +1240,10 @@ public:
     const Gemma4VisionConfig& config() const { return cfg_; }
     const Gemma4VisionWeights& weights() const { return weights_; }
     bool is_loaded() const { return loaded_; }
+    bool is_unified() const { return cfg_.is_unified; }
+    bool supports_audio() const {
+        return loaded_ && cfg_.has_audio && weights_.embed_audio_proj != nullptr;
+    }
     size_t gpu_weight_bytes() const { return weights_.slab_bytes; }
 
     void release() {
@@ -996,44 +1327,70 @@ public:
             return reinterpret_cast<const __nv_bfloat16*>(weights_.d_slab + rel);
         };
 
-        weights_.patch_input_proj = resolve("patch_embedder.input_proj", true);
-        weights_.pos_embed_table  = resolve("patch_embedder.position_embedding_table", true);
-        weights_.embed_proj       = resolve("embed_vision.embedding_projection", true);
-        weights_.std_bias         = resolve("std_bias", false);
-        weights_.std_scale        = resolve("std_scale", false);
-        if (!weights_.patch_input_proj || !weights_.pos_embed_table || !weights_.embed_proj) {
-            release();
-            return false;
-        }
-        if (cfg_.standardize && (!weights_.std_bias || !weights_.std_scale)) {
-            if (err_out) *err_out = "standardize=true but std_bias/std_scale missing";
-            release();
-            return false;
-        }
-
-        weights_.layers.resize(static_cast<size_t>(cfg_.num_layers));
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            const std::string p = "L" + std::to_string(l) + ".";
-            auto& lw = weights_.layers[static_cast<size_t>(l)];
-            lw.input_layernorm            = resolve(p + "input_layernorm", true);
-            lw.post_attention_layernorm   = resolve(p + "post_attention_layernorm", true);
-            lw.pre_feedforward_layernorm  = resolve(p + "pre_feedforward_layernorm", true);
-            lw.post_feedforward_layernorm = resolve(p + "post_feedforward_layernorm", true);
-            lw.q_norm                     = resolve(p + "attn.q_norm", true);
-            lw.k_norm                     = resolve(p + "attn.k_norm", true);
-            lw.q_proj                     = resolve(p + "attn.q_proj", true);
-            lw.k_proj                     = resolve(p + "attn.k_proj", true);
-            lw.v_proj                     = resolve(p + "attn.v_proj", true);
-            lw.o_proj                     = resolve(p + "attn.o_proj", true);
-            lw.gate_proj                  = resolve(p + "mlp.gate_proj", true);
-            lw.up_proj                    = resolve(p + "mlp.up_proj", true);
-            lw.down_proj                  = resolve(p + "mlp.down_proj", true);
-            if (!lw.input_layernorm || !lw.post_attention_layernorm ||
-                !lw.pre_feedforward_layernorm || !lw.post_feedforward_layernorm ||
-                !lw.q_norm || !lw.k_norm || !lw.q_proj || !lw.k_proj ||
-                !lw.v_proj || !lw.o_proj || !lw.gate_proj || !lw.up_proj || !lw.down_proj) {
+        if (cfg_.is_unified) {
+            weights_.u_patch_ln1_w   = resolve("vision_embedder.patch_ln1.weight", true);
+            weights_.u_patch_ln1_b   = resolve("vision_embedder.patch_ln1.bias", true);
+            weights_.u_patch_dense_w = resolve("vision_embedder.patch_dense.weight", true);
+            weights_.u_patch_dense_b = resolve("vision_embedder.patch_dense.bias", true);
+            weights_.u_patch_ln2_w   = resolve("vision_embedder.patch_ln2.weight", true);
+            weights_.u_patch_ln2_b   = resolve("vision_embedder.patch_ln2.bias", true);
+            weights_.u_pos_embedding = resolve("vision_embedder.pos_embedding", true);
+            weights_.u_pos_norm_w    = resolve("vision_embedder.pos_norm.weight", true);
+            weights_.u_pos_norm_b    = resolve("vision_embedder.pos_norm.bias", true);
+            weights_.embed_proj      = resolve("embed_vision.embedding_projection", true);
+            weights_.embed_audio_proj = resolve("embed_audio.embedding_projection", cfg_.has_audio);
+            if (!weights_.u_patch_ln1_w || !weights_.u_patch_ln1_b ||
+                !weights_.u_patch_dense_w || !weights_.u_patch_dense_b ||
+                !weights_.u_patch_ln2_w || !weights_.u_patch_ln2_b ||
+                !weights_.u_pos_embedding || !weights_.u_pos_norm_w ||
+                !weights_.u_pos_norm_b || !weights_.embed_proj ||
+                (cfg_.has_audio && !weights_.embed_audio_proj)) {
                 release();
                 return false;
+            }
+            if (weights_.embed_audio_proj != nullptr) {
+                cfg_.has_audio = true;
+            }
+        } else {
+            weights_.patch_input_proj = resolve("patch_embedder.input_proj", true);
+            weights_.pos_embed_table  = resolve("patch_embedder.position_embedding_table", true);
+            weights_.embed_proj       = resolve("embed_vision.embedding_projection", true);
+            weights_.std_bias         = resolve("std_bias", false);
+            weights_.std_scale        = resolve("std_scale", false);
+            if (!weights_.patch_input_proj || !weights_.pos_embed_table || !weights_.embed_proj) {
+                release();
+                return false;
+            }
+            if (cfg_.standardize && (!weights_.std_bias || !weights_.std_scale)) {
+                if (err_out) *err_out = "standardize=true but std_bias/std_scale missing";
+                release();
+                return false;
+            }
+
+            weights_.layers.resize(static_cast<size_t>(cfg_.num_layers));
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const std::string p = "L" + std::to_string(l) + ".";
+                auto& lw = weights_.layers[static_cast<size_t>(l)];
+                lw.input_layernorm            = resolve(p + "input_layernorm", true);
+                lw.post_attention_layernorm   = resolve(p + "post_attention_layernorm", true);
+                lw.pre_feedforward_layernorm  = resolve(p + "pre_feedforward_layernorm", true);
+                lw.post_feedforward_layernorm = resolve(p + "post_feedforward_layernorm", true);
+                lw.q_norm                     = resolve(p + "attn.q_norm", true);
+                lw.k_norm                     = resolve(p + "attn.k_norm", true);
+                lw.q_proj                     = resolve(p + "attn.q_proj", true);
+                lw.k_proj                     = resolve(p + "attn.k_proj", true);
+                lw.v_proj                     = resolve(p + "attn.v_proj", true);
+                lw.o_proj                     = resolve(p + "attn.o_proj", true);
+                lw.gate_proj                  = resolve(p + "mlp.gate_proj", true);
+                lw.up_proj                    = resolve(p + "mlp.up_proj", true);
+                lw.down_proj                  = resolve(p + "mlp.down_proj", true);
+                if (!lw.input_layernorm || !lw.post_attention_layernorm ||
+                    !lw.pre_feedforward_layernorm || !lw.post_feedforward_layernorm ||
+                    !lw.q_norm || !lw.k_norm || !lw.q_proj || !lw.k_proj ||
+                    !lw.v_proj || !lw.o_proj || !lw.gate_proj || !lw.up_proj || !lw.down_proj) {
+                    release();
+                    return false;
+                }
             }
         }
 
@@ -1051,6 +1408,14 @@ public:
         std::string* err_out = nullptr)
     {
         return ::gemma4::read_vis_shm(shm_name, out_pkt, err_out);
+    }
+
+    static bool read_aud_shm(
+        const std::string& shm_name,
+        AudioShmPacket& out_pkt,
+        std::string* err_out = nullptr)
+    {
+        return ::gemma4::read_aud_shm(shm_name, out_pkt, err_out);
     }
 
     bool encode(
@@ -1072,6 +1437,10 @@ public:
         if (static_cast<int>(pkt.patch_dim) != cfg_.patch_dim) {
             if (err_out) *err_out = "packet patch_dim mismatch";
             return false;
+        }
+
+        if (cfg_.is_unified) {
+            return encode_unified(pkt, d_out_vis_emb, out_n_vis, stream, err_out);
         }
 
         const int D  = cfg_.hidden_size;
@@ -1248,6 +1617,80 @@ public:
         return vis_detail::check_cuda(cudaGetLastError(), __FILE__, __LINE__, err_out);
     }
 
+    bool encode_audio(
+        const AudioShmPacket& pkt,
+        __nv_bfloat16* d_out_aud_emb,
+        int& out_n_aud,
+        cudaStream_t stream,
+        std::string* err_out = nullptr)
+    {
+        out_n_aud = 0;
+        if (!supports_audio()) {
+            if (err_out) *err_out = "Gemma4 audio encoder not loaded";
+            return false;
+        }
+        const int T = static_cast<int>(pkt.total_tokens);
+        if (T <= 0) {
+            return true;
+        }
+        if (static_cast<int>(pkt.frame_dim) != cfg_.audio_embed_dim) {
+            if (err_out) *err_out = "audio packet frame_dim mismatch";
+            return false;
+        }
+        if (!ensure_audio_scratch(T, err_out)) return false;
+        if (!vis_detail::check_cublas(cublasSetStream(cublas_, stream), __FILE__, __LINE__, err_out)) {
+            return false;
+        }
+
+        cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+        const bool timing_ok =
+            (cudaEventCreate(&ev_start) == cudaSuccess) &&
+            (cudaEventCreate(&ev_stop) == cudaSuccess);
+        auto cleanup_events = [&]() {
+            if (ev_start) cudaEventDestroy(ev_start);
+            if (ev_stop)  cudaEventDestroy(ev_stop);
+        };
+        if (timing_ok) {
+            cudaEventRecord(ev_start, stream);
+        }
+
+        const int D_aud = cfg_.audio_embed_dim;
+        const int D_out = cfg_.proj_out_dim;
+        if (!vis_detail::check_cuda(
+                cudaMemcpyAsync(d_aud_in_, pkt.frames_bf16.data(),
+                                static_cast<size_t>(T) * D_aud * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, stream),
+                __FILE__, __LINE__, err_out)) {
+            cleanup_events();
+            return false;
+        }
+
+        // Scale-free RMSNorm (eps=1e-6, FP32 -> BF16) + embed_audio projection [3840, 640]
+        vis_detail::vis_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(
+            d_aud_in_, nullptr, d_aud_norm_, D_aud, cfg_.rms_norm_eps);
+
+        if (!gemm_bf16(d_aud_norm_, weights_.embed_audio_proj, d_out_aud_emb,
+                       T, D_out, D_aud, err_out)) {
+            cleanup_events();
+            return false;
+        }
+
+        if (timing_ok) {
+            cudaEventRecord(ev_stop, stream);
+            if (cudaEventSynchronize(ev_stop) == cudaSuccess) {
+                float aud_ms = 0.0f;
+                if (cudaEventElapsedTime(&aud_ms, ev_start, ev_stop) == cudaSuccess) {
+                    std::fprintf(stderr, "[zako-gemma4] audio encode: %.3f ms (%d tokens)\n",
+                                 aud_ms, T);
+                }
+            }
+        }
+        cleanup_events();
+
+        out_n_aud = T;
+        return vis_detail::check_cuda(cudaGetLastError(), __FILE__, __LINE__, err_out);
+    }
+
     static void scatter_vision_embeddings(
         float* d_h,
         const __nv_bfloat16* d_vis_emb,
@@ -1350,9 +1793,202 @@ private:
         cap_vis_ = 0;
     }
 
+    bool encode_unified(
+        const VisionShmPacket& pkt,
+        __nv_bfloat16* d_out_vis_emb,
+        int& out_n_vis,
+        cudaStream_t stream,
+        std::string* err_out = nullptr)
+    {
+        const int N_p   = pkt.total_patches();
+        const int K     = cfg_.pooling_kernel_size;
+        const int P     = cfg_.patch_size;
+        const int D     = cfg_.hidden_size;
+        const int D_in  = cfg_.patch_in_dim;
+        const int D_out = cfg_.proj_out_dim;
+
+        int total_vis = 0;
+        for (const auto& img : pkt.images) {
+            if ((img.h_patches % K) != 0 || (img.w_patches % K) != 0) {
+                if (err_out) *err_out = "image patch grid not divisible by pooling_kernel_size";
+                return false;
+            }
+            const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
+            if (n_vis_img > cfg_.default_output_length) {
+                if (err_out) *err_out = "pooled soft tokens exceed default_output_length (280)";
+                return false;
+            }
+            total_vis += n_vis_img;
+        }
+
+        if (!ensure_unified_scratch(N_p, total_vis, err_out)) return false;
+        if (!vis_detail::check_cublas(cublasSetStream(cublas_, stream), __FILE__, __LINE__, err_out)) {
+            return false;
+        }
+
+        cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+        const bool timing_ok =
+            (cudaEventCreate(&ev_start) == cudaSuccess) &&
+            (cudaEventCreate(&ev_stop) == cudaSuccess);
+        auto cleanup_events = [&]() {
+            if (ev_start) cudaEventDestroy(ev_start);
+            if (ev_stop)  cudaEventDestroy(ev_stop);
+        };
+        if (timing_ok) {
+            cudaEventRecord(ev_start, stream);
+        }
+
+        // Upload raw [0, 1] patches [N_p, 768] (NO 2*(x-0.5) scaling for UCFG)
+        if (!vis_detail::check_cuda(
+                cudaMemcpyAsync(d_patches_, pkt.patches_bf16.data(),
+                                static_cast<size_t>(N_p) * cfg_.patch_dim * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, stream),
+                __FILE__, __LINE__, err_out)) {
+            cleanup_events();
+            return false;
+        }
+
+        // 1. Merge 3x3 cells of 16x16x3 patches into [total_vis, 6912] + cell coords
+        int vis_off = 0;
+        for (const auto& img : pkt.images) {
+            const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
+            dim3 blk(256);
+            dim3 grd((D_in + 255) / 256, n_vis_img);
+            vis_detail::vis_unified_merge_3x3_kernel<<<grd, blk, 0, stream>>>(
+                d_patches_, d_u_merged_, d_u_cell_row_, d_u_cell_col_,
+                img.patch_offset, vis_off,
+                img.h_patches, img.w_patches, P, K, cfg_.patch_dim, D_in);
+            vis_off += n_vis_img;
+        }
+
+        // 2. h = LayerNorm(x [N, 6912], patch_ln1.w, patch_ln1.b, eps=1e-5)
+        vis_detail::vis_layernorm_bf16_kernel<<<total_vis, 256, 0, stream>>>(
+            d_u_merged_, weights_.u_patch_ln1_w, weights_.u_patch_ln1_b,
+            d_u_merged_norm_, D_in, cfg_.ln_eps);
+
+        // 3. h = h @ patch_dense.weight^T + patch_dense.bias -> [N, 3840]
+        if (!gemm_bf16(d_u_merged_norm_, weights_.u_patch_dense_w, d_pooled_,
+                       total_vis, D, D_in, err_out)) {
+            cleanup_events();
+            return false;
+        }
+        {
+            dim3 blk(256);
+            dim3 grd((D + 255) / 256, total_vis);
+            vis_detail::vis_add_bias_bf16_kernel<<<grd, blk, 0, stream>>>(
+                d_pooled_, weights_.u_patch_dense_b, total_vis, D);
+        }
+
+        // 4. h = LayerNorm(h, patch_ln2.w, patch_ln2.b, eps=1e-5)
+        vis_detail::vis_layernorm_bf16_kernel<<<total_vis, 256, 0, stream>>>(
+            d_pooled_, weights_.u_patch_ln2_w, weights_.u_patch_ln2_b,
+            d_pooled_norm_, D, cfg_.ln_eps);
+
+        // 5. h += pos_embedding[cx, 0, :] + pos_embedding[cy, 1, :]
+        {
+            dim3 blk(256);
+            dim3 grd((D + 255) / 256, total_vis);
+            vis_detail::vis_unified_add_pos_embed_kernel<<<grd, blk, 0, stream>>>(
+                d_pooled_norm_, weights_.u_pos_embedding,
+                d_u_cell_row_, d_u_cell_col_,
+                total_vis, D, cfg_.position_embedding_size);
+        }
+
+        // 6. h = LayerNorm(h, pos_norm.w, pos_norm.b, eps=1e-5)
+        vis_detail::vis_layernorm_bf16_kernel<<<total_vis, 256, 0, stream>>>(
+            d_pooled_norm_, weights_.u_pos_norm_w, weights_.u_pos_norm_b,
+            d_pooled_, D, cfg_.ln_eps);
+
+        // 7. Scale-free RMSNorm (eps=1e-6, FP32 -> BF16) + embed_vision.embedding_projection^T
+        vis_detail::vis_rmsnorm_bf16_kernel<<<total_vis, 256, 0, stream>>>(
+            d_pooled_, nullptr, d_pooled_norm_, D, cfg_.rms_norm_eps);
+
+        if (!gemm_bf16(d_pooled_norm_, weights_.embed_proj, d_out_vis_emb,
+                       total_vis, D_out, D, err_out)) {
+            cleanup_events();
+            return false;
+        }
+
+        if (timing_ok) {
+            cudaEventRecord(ev_stop, stream);
+            if (cudaEventSynchronize(ev_stop) == cudaSuccess) {
+                float vis_ms = 0.0f;
+                if (cudaEventElapsedTime(&vis_ms, ev_start, ev_stop) == cudaSuccess) {
+                    std::fprintf(stderr, "[zako-gemma4] unified vision encode: %.3f ms (%d patches -> %d soft tokens)\n",
+                                 vis_ms, N_p, total_vis);
+                }
+            }
+        }
+        cleanup_events();
+
+        out_n_vis = total_vis;
+        return vis_detail::check_cuda(cudaGetLastError(), __FILE__, __LINE__, err_out);
+    }
+
+    bool ensure_unified_scratch(int N_p, int N_vis, std::string* err_out = nullptr) {
+        if (N_p > cap_patches_) {
+            if (d_patches_) { cudaFree(d_patches_); d_patches_ = nullptr; }
+            const size_t np = static_cast<size_t>(N_p);
+            const size_t pd = static_cast<size_t>(cfg_.patch_dim);
+            if (!vis_detail::check_cuda(cudaMalloc(&d_patches_, np * pd * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out)) {
+                cap_patches_ = 0;
+                return false;
+            }
+            cap_patches_ = N_p;
+        }
+        if (N_vis > cap_vis_) {
+            free_vis_scratch();
+            free_unified_scratch();
+            const size_t nv   = static_cast<size_t>(N_vis);
+            const size_t d    = static_cast<size_t>(cfg_.hidden_size);
+            const size_t d_in = static_cast<size_t>(cfg_.patch_in_dim);
+            if (!vis_detail::check_cuda(cudaMalloc(&d_pooled_,        nv * d    * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_pooled_norm_,   nv * d    * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_u_merged_,      nv * d_in * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_u_merged_norm_, nv * d_in * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_u_cell_row_,    nv * sizeof(int32_t)),              __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_u_cell_col_,    nv * sizeof(int32_t)),              __FILE__, __LINE__, err_out)) {
+                free_vis_scratch();
+                free_unified_scratch();
+                return false;
+            }
+            cap_vis_ = N_vis;
+        }
+        return true;
+    }
+
+    bool ensure_audio_scratch(int T, std::string* err_out = nullptr) {
+        if (T > cap_aud_) {
+            free_audio_scratch();
+            const size_t t = static_cast<size_t>(T);
+            const size_t d = static_cast<size_t>(cfg_.audio_embed_dim);
+            if (!vis_detail::check_cuda(cudaMalloc(&d_aud_in_,   t * d * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_aud_norm_, t * d * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out)) {
+                free_audio_scratch();
+                return false;
+            }
+            cap_aud_ = T;
+        }
+        return true;
+    }
+
+    void free_unified_scratch() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_u_merged_); cf(d_u_merged_norm_);
+        cf(d_u_cell_row_); cf(d_u_cell_col_);
+    }
+
+    void free_audio_scratch() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_aud_in_); cf(d_aud_norm_);
+        cap_aud_ = 0;
+    }
+
     void free_scratch() {
         free_patch_scratch();
         free_vis_scratch();
+        free_unified_scratch();
+        free_audio_scratch();
     }
 
     Gemma4VisionConfig  cfg_{};
@@ -1360,21 +1996,28 @@ private:
     cublasHandle_t      cublas_ = nullptr;
     bool                loaded_ = false;
 
-    int            cap_patches_   = 0;
-    int            cap_vis_       = 0;
-    __nv_bfloat16* d_patches_     = nullptr;
-    int32_t*       d_pos_row_     = nullptr;
-    int32_t*       d_pos_col_     = nullptr;
-    __nv_bfloat16* d_h_           = nullptr;
-    __nv_bfloat16* d_norm_        = nullptr;
-    __nv_bfloat16* d_q_           = nullptr;
-    __nv_bfloat16* d_k_           = nullptr;
-    __nv_bfloat16* d_v_           = nullptr;
-    __nv_bfloat16* d_attn_out_    = nullptr;
-    __nv_bfloat16* d_mlp_gate_    = nullptr;
-    __nv_bfloat16* d_mlp_up_      = nullptr;
-    __nv_bfloat16* d_pooled_      = nullptr;
-    __nv_bfloat16* d_pooled_norm_ = nullptr;
+    int            cap_patches_     = 0;
+    int            cap_vis_         = 0;
+    int            cap_aud_         = 0;
+    __nv_bfloat16* d_patches_       = nullptr;
+    int32_t*       d_pos_row_       = nullptr;
+    int32_t*       d_pos_col_       = nullptr;
+    __nv_bfloat16* d_h_             = nullptr;
+    __nv_bfloat16* d_norm_          = nullptr;
+    __nv_bfloat16* d_q_             = nullptr;
+    __nv_bfloat16* d_k_             = nullptr;
+    __nv_bfloat16* d_v_             = nullptr;
+    __nv_bfloat16* d_attn_out_      = nullptr;
+    __nv_bfloat16* d_mlp_gate_      = nullptr;
+    __nv_bfloat16* d_mlp_up_        = nullptr;
+    __nv_bfloat16* d_pooled_        = nullptr;
+    __nv_bfloat16* d_pooled_norm_   = nullptr;
+    __nv_bfloat16* d_u_merged_      = nullptr;
+    __nv_bfloat16* d_u_merged_norm_ = nullptr;
+    int32_t*       d_u_cell_row_    = nullptr;
+    int32_t*       d_u_cell_col_    = nullptr;
+    __nv_bfloat16* d_aud_in_        = nullptr;
+    __nv_bfloat16* d_aud_norm_      = nullptr;
 };
 
 #endif // __CUDACC__

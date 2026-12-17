@@ -1,4 +1,10 @@
+pub mod admin;
+pub mod auth;
+pub mod cluster;
 pub mod config;
+pub mod protocol;
+pub mod proxy;
 pub mod router;
 pub mod server;
 pub mod sse;
+pub mod storage;

@@ -12,14 +12,23 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use rand::RngCore;
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+use crate::admin::handle_admin_route;
+use crate::auth::Authenticator;
+use crate::cluster::ClusterState;
 use crate::config::FeConfig;
+use crate::proxy::{
+    handle_audio_transcription, handle_cluster_heartbeat, handle_inference, handle_list_models,
+};
 use crate::router::{estimate_prompt_tokens_from_json, WorkerPool, WorkerSnapshot};
 use crate::sse::SsePassThroughBody;
+use crate::storage::usage::UsageBuffer;
+use crate::storage::AccessStore;
 
 pub type RespBody = BoxBody<Bytes, hyper::Error>;
 
@@ -27,6 +36,11 @@ pub struct FeState {
     pub config: FeConfig,
     pub decode_pool: WorkerPool,
     pub prefill_pool: WorkerPool,
+    pub cluster: ClusterState,
+    pub store: Option<Arc<AccessStore>>,
+    pub auth: Option<Arc<Authenticator>>,
+    pub usage_buffer: Option<Arc<UsageBuffer>>,
+    session_secret: Vec<u8>,
     pub client: Client<HttpConnector, Full<Bytes>>,
 }
 
@@ -40,13 +54,69 @@ impl FeState {
             .build(connector);
         let decode_pool = WorkerPool::new(&config.workers);
         let prefill_pool = WorkerPool::new(&config.prefill_workers);
+        let cluster = ClusterState::new(&config.workers, &config.prefill_workers);
+        let session_secret = derive_session_secret(&config);
+
         Self {
             config,
             decode_pool,
             prefill_pool,
+            cluster,
+            store: None,
+            auth: None,
+            usage_buffer: None,
+            session_secret,
             client,
         }
     }
+
+    pub fn from_config_with_store(config: FeConfig) -> Result<Self, String> {
+        let mut state = Self::new(config.clone());
+        if let Some(ref db_path) = config.access_db_path {
+            let store = Arc::new(
+                AccessStore::open(db_path)
+                    .map_err(|e| format!("failed to open access db {}: {e}", db_path.display()))?,
+            );
+            if let Ok(policies) = store.list_node_policies() {
+                state.cluster.apply_node_policies(&policies);
+            }
+            if let Ok(groups) = store.list_routing_groups() {
+                state.cluster.apply_routing_groups(&groups);
+            }
+            let usage_buffer = Arc::new(UsageBuffer::new());
+            let secret = if config.session_secret.is_some() {
+                state.session_secret.clone()
+            } else if let Ok(Some(saved)) = store.get_setting("session_secret") {
+                saved.into_bytes()
+            } else {
+                state.session_secret.clone()
+            };
+            let auth = Arc::new(Authenticator::new(
+                Arc::clone(&store),
+                secret.clone(),
+                config.worker_secret.clone(),
+                Some(Arc::clone(&usage_buffer)),
+            ));
+            state.session_secret = secret;
+            state.store = Some(store);
+            state.auth = Some(auth);
+            state.usage_buffer = Some(usage_buffer);
+        }
+        Ok(state)
+    }
+
+    pub fn session_secret_bytes(&self) -> Vec<u8> {
+        self.session_secret.clone()
+    }
+}
+
+fn derive_session_secret(cfg: &FeConfig) -> Vec<u8> {
+    if let Some(s) = &cfg.session_secret {
+        return s.as_bytes().to_vec();
+    }
+    let mut buf = vec![0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf
 }
 
 #[derive(Serialize)]
@@ -57,7 +127,7 @@ struct HealthResponse {
     prefill_workers: Vec<WorkerSnapshot>,
 }
 
-fn json_response(status: StatusCode, body: String) -> Response<RespBody> {
+pub fn json_response(status: StatusCode, body: String) -> Response<RespBody> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
@@ -81,7 +151,7 @@ fn text_response(status: StatusCode, body: String) -> Response<RespBody> {
         .expect("valid text response")
 }
 
-fn is_hop_by_hop(name: &HeaderName) -> bool {
+pub fn is_hop_by_hop(name: &HeaderName) -> bool {
     *name == CONNECTION
         || *name == TRANSFER_ENCODING
         || *name == PROXY_AUTHENTICATE
@@ -109,9 +179,9 @@ async fn handle_request(
     state: Arc<FeState>,
 ) -> Result<Response<RespBody>, hyper::Error> {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let path_and_query = req
-        .uri()
+    let uri = req.uri().clone();
+    let path = uri.path().to_string();
+    let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
@@ -152,6 +222,83 @@ async fn handle_request(
 
     let is_cors_preflight = method == Method::OPTIONS;
 
+    // Gateway mode (`access_store` configured): handle native `/health`, web UI, auth, admin, cluster, and translated protocol APIs.
+    if state.store.is_some() {
+        if is_cors_preflight {
+            return Ok(Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header("access-control-allow-origin", "*")
+                .header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+                .header("access-control-allow-headers", "authorization, content-type, x-api-key, x-goog-api-key, x-zako-routing-group")
+                .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                .expect("valid cors response"));
+        }
+        if method == Method::GET && path == "/health" {
+            let status = state.cluster.status();
+            let body = serde_json::json!({
+                "status": "ok",
+                "mode": "gateway",
+                "cluster": status,
+            })
+            .to_string();
+            return Ok(json_response(StatusCode::OK, body));
+        }
+
+        let orig_headers = req.headers().clone();
+        // Fast path for GET/HEAD UI assets without buffering body.
+        if (method == Method::GET || method == Method::HEAD)
+            && crate::admin::lookup_ui_asset(&path).is_some()
+        {
+            if let Some(resp) = crate::admin::serve_ui_asset(&state, &path, &uri, &orig_headers) {
+                return Ok(resp);
+            }
+        }
+
+        let body_bytes = req.into_body().collect().await?.to_bytes();
+        if body_bytes.len() > state.config.max_body_bytes {
+            return Ok(json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{\"error\":{\"message\":\"request body exceeds max_body_bytes\"}}".into(),
+            ));
+        }
+
+        if method == Method::POST && path == "/internal/cluster/heartbeat" {
+            return Ok(handle_cluster_heartbeat(state, &orig_headers, &uri, body_bytes).await);
+        }
+
+        if method == Method::GET && path == "/v1/models" {
+            return Ok(handle_list_models(state, &orig_headers));
+        }
+
+        if method == Method::POST && path == "/v1/audio/transcriptions" {
+            return Ok(handle_audio_transcription(state, orig_headers, body_bytes).await);
+        }
+
+        if method == Method::POST
+            && (matches!(
+                path.as_str(),
+                "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses"
+            ) || path.starts_with("/v1beta/models/"))
+        {
+            return Ok(
+                handle_inference(state, method, &path, &path_and_query, orig_headers, body_bytes)
+                    .await,
+            );
+        }
+
+        if let Some(admin_resp) =
+            handle_admin_route(state, &method, &path, &uri, &orig_headers, &body_bytes)
+        {
+            return Ok(admin_resp);
+        }
+
+        return Ok(json_response(
+            StatusCode::NOT_FOUND,
+            "{\"error\":{\"message\":\"not found\"}}".into(),
+        ));
+    }
+
+    // Pass-through proxy mode (no access.db configured): preserves existing `sse_proxy_test.rs` contract.
     if !is_cors_preflight && !check_auth(&req, &state.config.api_key) {
         return Ok(json_response(
             StatusCode::UNAUTHORIZED,

@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <cstdlib>
+#include "../include/zako_ipc_uds.hpp"
 #include <cstring>
 #include <cstdint>
 #include <cmath>
@@ -285,6 +286,7 @@ int main(int argc, char** argv) {
     bool ignore_eos = false;
     bool serve_stdin = false;
     bool serve_batch = false;
+    std::string ipc_uds_path = "";
     int max_slots = 1;
     int max_parked_slots = 0;
     if (const char* env_ps = std::getenv("ZAKO_MAX_PARKED_SLOTS"); env_ps && env_ps[0] != '\0') {
@@ -318,6 +320,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--serve-batch")     serve_batch  = true;
+        else if (a == "--ipc-uds")         ipc_uds_path = next();
         else if (a == "--max-slots")       max_slots    = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
         else if (a == "--max-parked-slots") max_parked_slots = std::max(0, std::min(48, std::stoi(next())));
         else if (a == "--bench-batch")     bench_batch  = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
@@ -512,6 +515,155 @@ int main(int argc, char** argv) {
                (double)total_pf_toks / std::max(1e-9, total_pf_s),
                agg_tps, per_user_tps, (dec_s * 1000.0) / steps, match_n, cmp_n);
         fflush(stdout);
+        return 0;
+    }
+
+    if (!ipc_uds_path.empty()) {
+        std::vector<int64_t> w_ids = {9707, 1879};
+        double wp = 0.0, wd = 0.0, wa = 1.0;
+        eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
+        if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
+
+        zako_ipc::ZkipUdsServer server;
+        if (!server.listen_path(ipc_uds_path)) {
+            fprintf(stderr, "[zako-core] Failed to bind --ipc-uds %s\n", ipc_uds_path.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[zako-core] ZKIP v1 UDS listening: %s\n", ipc_uds_path.c_str());
+        zako_ipc::ZkipUdsClient client;
+        if (!server.accept_client(client)) {
+            fprintf(stderr, "[zako-core] Failed to accept on --ipc-uds %s\n", ipc_uds_path.c_str());
+            return 1;
+        }
+        const uint32_t caps = eng.has_dflash ? 1u : 0u;
+        if (!client.send_ready(0, 1u, static_cast<uint32_t>(eng.max_seq), caps)) {
+            return 1;
+        }
+
+        zako_ipc::ZkipHeader hdr{};
+        std::vector<uint8_t> payload;
+        while (client.recv_frame(hdr, payload)) {
+            const auto op = static_cast<zako_ipc::Opcode>(hdr.msg_type);
+            if (op == zako_ipc::Opcode::QUIT) break;
+            if (op == zako_ipc::Opcode::PING) {
+                if (!client.send_pong(hdr.req_id, payload.data(), static_cast<uint32_t>(payload.size()))) break;
+                continue;
+            }
+            if (op == zako_ipc::Opcode::CANCEL) continue;
+            if (op != zako_ipc::Opcode::ADD) {
+                if (!client.send_err(hdr.req_id, 1u, "unsupported_opcode")) break;
+                continue;
+            }
+
+            zako_ipc::ZkipAddReq areq;
+            if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), areq)) {
+                if (!client.send_err(hdr.req_id, 2u, "bad_add_payload")) break;
+                continue;
+            }
+            if (areq.prompt_ids.empty()) {
+                if (!client.send_err(hdr.req_id, 3u, "empty_prompt")) break;
+                continue;
+            }
+            int req_max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+            char ctx_err[256] = {};
+            if (!bw_contract::HardwareProfile::validate_context_bounds(
+                    static_cast<int>(areq.prompt_ids.size()), req_max_new, eng.max_seq, false, ctx_err, sizeof(ctx_err))) {
+                if (!client.send_err(hdr.req_id, 4u, std::string("context_overflow: ") + ctx_err)) break;
+                continue;
+            }
+            const int avail = eng.max_seq - static_cast<int>(areq.prompt_ids.size()) - 16;
+            if (req_max_new > avail) req_max_new = std::max(1, avail);
+
+            std::vector<int64_t> req_prompt;
+            req_prompt.reserve(areq.prompt_ids.size());
+            for (uint32_t id : areq.prompt_ids) req_prompt.push_back(static_cast<int64_t>(id));
+            std::vector<int64_t> req_stops;
+            req_stops.reserve(areq.stop_ids.size());
+            for (uint32_t id : areq.stop_ids) req_stops.push_back(static_cast<int64_t>(id));
+
+            Qwen4IQEngine::SamplingParams sp = cli_sp;
+            sp.temperature           = std::max(0.0f, areq.hdr.temperature);
+            sp.think_temperature     = std::max(0.0f, areq.hdr.think_temperature);
+            sp.top_p                 = areq.hdr.top_p;
+            sp.top_k                 = static_cast<int>(areq.hdr.top_k);
+            sp.min_p                 = std::max(0.0f, std::min(1.0f, areq.hdr.min_p));
+            sp.presence_penalty      = areq.hdr.presence_penalty;
+            sp.frequency_penalty     = areq.hdr.frequency_penalty;
+            sp.repetition_penalty    = areq.hdr.repetition_penalty;
+            sp.seed                  = areq.hdr.seed;
+            sp.thinking_token_budget = static_cast<int>(areq.hdr.think_budget);
+            sp.start_in_think        = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
+
+            std::string eff_mode = mode;
+            if (areq.hdr.mode_id == 1)      eff_mode = "nospec";
+            else if (areq.hdr.mode_id == 2) eff_mode = "dflash2";
+            else if (areq.hdr.mode_id == 3) eff_mode = "lookup";
+            else if (areq.hdr.mode_id == 4) eff_mode = "hybrid";
+
+            bool cancelled = false;
+            bool quit_during_gen = false;
+            auto check_ipc_cancel = [&]() -> bool {
+                while (zako_ipc::poll_readable(client.fd(), 0)) {
+                    zako_ipc::ZkipHeader chdr{};
+                    std::vector<uint8_t> cpay;
+                    if (!client.recv_frame(chdr, cpay)) {
+                        cancelled = true;
+                        quit_during_gen = true;
+                        return true;
+                    }
+                    const auto cop = static_cast<zako_ipc::Opcode>(chdr.msg_type);
+                    if (cop == zako_ipc::Opcode::PING) {
+                        client.send_pong(chdr.req_id, cpay.data(), static_cast<uint32_t>(cpay.size()));
+                    } else if (cop == zako_ipc::Opcode::CANCEL && (chdr.req_id == hdr.req_id || chdr.req_id == 0)) {
+                        cancelled = true;
+                        return true;
+                    } else if (cop == zako_ipc::Opcode::QUIT) {
+                        cancelled = true;
+                        quit_during_gen = true;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
+            std::vector<int64_t> out;
+            if (eff_mode == "nospec" || (eff_mode != "lookup" && !eng.has_dflash)) {
+                out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, false, sp, check_ipc_cancel);
+            } else if (eff_mode == "lookup") {
+                out = eng.generate_spec(req_prompt, req_max_new, req_stops, true, pf_s, dec_s, avg_acc, false, false, sp, false, check_ipc_cancel);
+            } else {
+                const bool use_pl = (eff_mode == "hybrid");
+                const bool strict_hc = (eff_mode == "hybrid-copy") || (std::getenv("QWEN4_HYBRID_COPY") != nullptr);
+                out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, false, strict_hc, sp, true, check_ipc_cancel);
+            }
+
+            bool send_ok = true;
+            if (!out.empty()) {
+                std::vector<uint32_t> tok_buf;
+                tok_buf.reserve(out.size());
+                for (int64_t t : out) tok_buf.push_back(static_cast<uint32_t>(t));
+                for (size_t off = 0; off < tok_buf.size() && send_ok; off += 65535u) {
+                    const uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(65535u, tok_buf.size() - off));
+                    send_ok = client.send_tok(hdr.req_id, 0u, tok_buf.data() + off, cnt);
+                }
+            }
+            if (!send_ok) break;
+
+            const double pf_tps = (pf_s > 0.0) ? (static_cast<double>(req_prompt.size()) / pf_s) : 0.0;
+            const double dec_tps = (out.size() > 1 && dec_s > 0.0) ? (static_cast<double>(out.size() - 1) / dec_s) : 0.0;
+            zako_ipc::ZkipDone done{};
+            done.completion_tokens = static_cast<uint32_t>(out.size());
+            done.cached_tokens     = 0u;
+            done.prefill_tps       = static_cast<float>(pf_tps);
+            done.decode_tps        = static_cast<float>(dec_tps);
+            done.avg_accept        = static_cast<float>(avg_acc);
+            done.prefix_hit_ns     = 0u;
+            done.vram_mib          = 0.0f;
+            const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
+            if (!client.send_done(hdr.req_id, done_flags, done) || quit_during_gen) break;
+            eng.rebalance_experts(6);
+        }
         return 0;
     }
 

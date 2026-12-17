@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use zako_fe::config::FeConfig;
 use zako_fe::server::{spawn_server, FeState};
 
@@ -11,8 +12,35 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let state = Arc::new(FeState::new(cfg.clone()));
-    let (addr, handle) = match spawn_server(state).await {
+    let state = match FeState::from_config_with_store(cfg.clone()) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("[zako-fe] init failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let flush_handle = if let (Some(buf), Some(store)) = (&state.usage_buffer, &state.store) {
+        Some(Arc::clone(buf).spawn_periodic_flush(
+            Arc::clone(store),
+            Duration::from_secs(cfg.usage_flush_interval_secs.max(1)),
+            shutdown_rx,
+        ))
+    } else {
+        None
+    };
+
+    let probe_handle = if state.store.is_some() && cfg.health_probe_interval_secs > 0 {
+        Some(state.cluster.spawn_health_probe_loop(
+            state.client.clone(),
+            Duration::from_secs(cfg.health_probe_interval_secs),
+        ))
+    } else {
+        None
+    };
+
+    let (addr, server_handle) = match spawn_server(Arc::clone(&state)).await {
         Ok(x) => x,
         Err(e) => {
             eprintln!("[zako-fe] failed to bind {}: {e}", cfg.listen_addr);
@@ -20,12 +48,32 @@ async fn main() {
         }
     };
     eprintln!(
-        "[zako-fe] listening on http://{addr} | workers={:?} | prefill={:?} | pd_threshold={}",
-        cfg.workers, cfg.prefill_workers, cfg.pd_threshold_tokens
+        "[zako-fe] listening on http://{addr} | mode={} | workers={:?} | prefill={:?} | pd_threshold={}",
+        if state.store.is_some() { "gateway" } else { "proxy" },
+        cfg.workers,
+        cfg.prefill_workers,
+        cfg.pd_threshold_tokens
     );
+
     shutdown_signal().await;
-    eprintln!("[zako-fe] shutdown signal received, stopping");
-    handle.abort();
+    eprintln!("[zako-fe] shutdown signal received, draining");
+    server_handle.abort();
+    if let Some(h) = probe_handle {
+        h.abort();
+    }
+    let _ = shutdown_tx.send(true);
+    if let Some(h) = flush_handle {
+        let _ = h.await;
+    }
+    if let (Some(buf), Some(store)) = (&state.usage_buffer, &state.store) {
+        match buf.flush_now(store) {
+            Ok(stats) => eprintln!(
+                "[zako-fe] drained usage buffer: users={} keys={} models={}",
+                stats.users_flushed, stats.keys_flushed, stats.models_flushed
+            ),
+            Err(e) => eprintln!("[zako-fe] usage buffer drain error: {e}"),
+        }
+    }
 }
 
 async fn shutdown_signal() {

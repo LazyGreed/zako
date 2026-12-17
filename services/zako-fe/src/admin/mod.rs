@@ -1,0 +1,1251 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE};
+use hyper::{HeaderMap, Method, Response, StatusCode, Uri};
+use rusqlite::params;
+use serde_json::{json, Value};
+
+use crate::auth::crypto::{
+    generate_raw_api_key, hash_api_key, hash_password, key_prefix, verify_password,
+};
+use crate::auth::session::{
+    build_session_cookie_header, extract_session_cookie, sign_session_token, SessionPayload,
+    DEFAULT_SESSION_TTL_S, SESSION_COOKIE_NAME,
+};
+use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
+use crate::auth::{AuthContext, AuthError, AuthRequirements};
+use crate::cluster::{evaluate_warm_schedules, unix_now_f64};
+use crate::protocol::new_id;
+use crate::proxy::authenticate_request;
+use crate::server::{json_response, FeState, RespBody};
+use crate::storage::schema::{
+    ApiKeyRecord, NodePolicyRecord, RoutingGroupRecord, SessionRecord, UserRecord,
+    WarmScheduleRecord,
+};
+
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'";
+
+const ADMIN_JS_MODULES: &[&str] = &[
+    "core.js",
+    "workers.js",
+    "models.js",
+    "keys.js",
+    "users.js",
+    "operations.js",
+    "leaderboard.js",
+    "pi_setup.js",
+    "overview.js",
+];
+
+pub fn lookup_ui_asset(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "/" | "/index.html" | "/chat" => ("chat_ui.html", "text/html; charset=utf-8"),
+        "/chat.css" | "/chat_ui.css" => ("chat_ui.css", "text/css; charset=utf-8"),
+        "/chat.js" | "/chat_ui.js" => ("chat_ui.js", "application/javascript; charset=utf-8"),
+        "/favicon.svg" | "/favicon.ico" => ("favicon.svg", "image/svg+xml"),
+        "/admin" | "/admin/" => ("admin_ui.html", "text/html; charset=utf-8"),
+        "/admin/admin_ui.css" => ("admin_ui.css", "text/css; charset=utf-8"),
+        "/admin/admin_ui.js" => ("admin_ui.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/core.js" => ("admin/core.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/workers.js" => ("admin/workers.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/models.js" => ("admin/models.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/keys.js" => ("admin/keys.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/users.js" => ("admin/users.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/operations.js" => ("admin/operations.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/overview.js" => ("admin/overview.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/leaderboard.js" => ("admin/leaderboard.js", "application/javascript; charset=utf-8"),
+        "/admin/admin/pi_setup.js" => ("admin/pi_setup.js", "application/javascript; charset=utf-8"),
+        "/account" | "/account/" => ("account_ui.html", "text/html; charset=utf-8"),
+        "/account/account_ui.css" => ("account_ui.css", "text/css; charset=utf-8"),
+        "/account/account_ui.js" => ("account_ui.js", "application/javascript; charset=utf-8"),
+        "/console.css" => ("console.css", "text/css; charset=utf-8"),
+        "/theme_init.js" => ("theme_init.js", "application/javascript; charset=utf-8"),
+        "/docs" | "/docs/" => ("docs/index.html", "text/html; charset=utf-8"),
+        "/docs/user" => ("docs/user.html", "text/html; charset=utf-8"),
+        "/docs/admin" => ("docs/admin.html", "text/html; charset=utf-8"),
+        "/docs/super-admin" => ("docs/super-admin.html", "text/html; charset=utf-8"),
+        "/docs/operations" => ("docs/operations.html", "text/html; charset=utf-8"),
+        "/docs/serving" => ("docs/serving.html", "text/html; charset=utf-8"),
+        "/docs/api" => ("docs/api.html", "text/html; charset=utf-8"),
+        "/docs/cli" => ("docs/cli.html", "text/html; charset=utf-8"),
+        "/docs/architecture" => ("docs/architecture.html", "text/html; charset=utf-8"),
+        "/docs/models" => ("docs/models.html", "text/html; charset=utf-8"),
+        "/docs/benchmarks" => ("docs/benchmarks.html", "text/html; charset=utf-8"),
+        "/docs/research" => ("docs/research.html", "text/html; charset=utf-8"),
+        "/docs/provenance" => ("docs/provenance.html", "text/html; charset=utf-8"),
+        "/docs/docs.css" => ("docs/docs.css", "text/css; charset=utf-8"),
+        "/docs/docs.js" => ("docs/docs.js", "application/javascript; charset=utf-8"),
+        _ => return None,
+    })
+}
+
+fn role_rank(role: &str) -> i32 {
+    match role {
+        "user" => 0,
+        "admin" => 1,
+        "super_admin" => 2,
+        _ => -1,
+    }
+}
+
+fn required_doc_role(path: &str) -> &'static str {
+    let slug = path.strip_prefix("/docs/").unwrap_or("").trim_matches('/');
+    match slug {
+        "operations" | "super-admin" => "super_admin",
+        "serving" | "api" | "cli" | "admin" => "admin",
+        _ => "user",
+    }
+}
+
+fn is_chat_page(path: &str) -> bool {
+    matches!(path, "/" | "/index.html" | "/chat")
+}
+
+fn is_docs_page(path: &str) -> bool {
+    path == "/docs" || path == "/docs/" || (path.starts_with("/docs/") && !path.contains('.'))
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Strip `<a data-doc-role="...">...</a>` anchors above the caller's role rank.
+fn filter_documentation(raw: &[u8], role: &str) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return raw.to_vec();
+    };
+    let caller_rank = role_rank(role);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<a data-doc-role=\"") {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + "<a data-doc-role=\"".len()..];
+        let Some(role_end) = after_prefix.find('"') else {
+            out.push_str(&rest[start..]);
+            return out.into_bytes();
+        };
+        let doc_role = &after_prefix[..role_end];
+        let Some(close_rel) = rest[start..].find("</a>") else {
+            out.push_str(&rest[start..]);
+            return out.into_bytes();
+        };
+        let end = start + close_rel + "</a>".len();
+        if caller_rank >= role_rank(doc_role) {
+            out.push_str(&rest[start..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out.into_bytes()
+}
+
+pub fn resolve_web_dir(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = configured {
+        if p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let candidates = [
+        PathBuf::from("engines/zako/tools/zako_serving/web"),
+        PathBuf::from("../../engines/zako/tools/zako_serving/web"),
+    ];
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+pub fn serve_ui_asset(
+    state: &FeState,
+    path: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<Response<RespBody>> {
+    let (mut name, content_type) = lookup_ui_asset(path)?;
+    let role: String = if is_chat_page(path) || is_docs_page(path) {
+        let Some(auth) = &state.auth else {
+            return Some(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": {"message": "Account service is not configured"}}).to_string(),
+            ));
+        };
+        let cookie_hdr = headers
+            .get("cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let session_tok = extract_session_cookie(cookie_hdr);
+        let auth_res = match session_tok {
+            Some(tok) => auth.authenticate_session(&tok, AuthRequirements::default(), None),
+            None => Err(AuthError::Unauthorized("missing session".into())),
+        };
+        let ctx = match auth_res {
+            Ok(c) => c,
+            Err(_) => {
+                let target = if is_chat_page(path) { "/chat" } else { path };
+                let loc = format!("/account?next={}", percent_encode_query(target));
+                return Some(
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(LOCATION, loc)
+                        .header(CACHE_CONTROL, "no-store")
+                        .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                        .expect("valid redirect"),
+                );
+            }
+        };
+        if is_docs_page(path) && role_rank(&ctx.role) < role_rank(required_doc_role(path)) {
+            return Some(json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error": {"message": "This documentation requires a higher account role"}})
+                    .to_string(),
+            ));
+        }
+        ctx.role
+    } else {
+        "public".to_string()
+    };
+
+    if path == "/docs" || path == "/docs/" {
+        name = match role.as_str() {
+            "super_admin" => "docs/super-admin.html",
+            "admin" => "docs/admin.html",
+            _ => "docs/user.html",
+        };
+    }
+
+    let Some(web_dir) = resolve_web_dir(state.config.web_dir.as_deref()) else {
+        return Some(json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": {"message": "UI asset directory not found"}}).to_string(),
+        ));
+    };
+
+    let full_path = web_dir.join(name);
+    let Ok(mut raw) = std::fs::read(&full_path) else {
+        return Some(json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": {"message": "UI asset not installed"}}).to_string(),
+        ));
+    };
+
+    let is_bootstrap = uri
+        .query()
+        .map(|q| q.contains("bootstrap=1"))
+        .unwrap_or(false);
+    if path == "/admin/admin_ui.js" && !is_bootstrap {
+        let mut combined = Vec::with_capacity(raw.len() + 64 * 1024);
+        for mod_name in ADMIN_JS_MODULES {
+            let p = web_dir.join("admin").join(mod_name);
+            if let Ok(part) = std::fs::read(p) {
+                combined.extend_from_slice(&part);
+                combined.push(b'\n');
+            }
+        }
+        combined.extend_from_slice(&raw);
+        raw = combined;
+    }
+
+    if name.starts_with("docs/") && name.ends_with(".html") {
+        raw = filter_documentation(&raw, &role);
+    }
+
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, content_type)
+            .header(CACHE_CONTROL, "no-store")
+            .header("x-content-type-options", "nosniff")
+            .header("referrer-policy", "no-referrer")
+            .header("content-security-policy", CSP_HEADER)
+            .body(Full::new(Bytes::from(raw)).map_err(|n| match n {}).boxed())
+            .expect("valid asset response"),
+    )
+}
+
+fn require_auth(
+    state: &FeState,
+    headers: &HeaderMap,
+    reqs: AuthRequirements,
+) -> Result<AuthContext, Response<RespBody>> {
+    let Some(auth) = &state.auth else {
+        return Err(json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"message": "Access store not configured"}}).to_string(),
+        ));
+    };
+    authenticate_request(auth, headers, reqs).map_err(|err| {
+        let status = match err {
+            AuthError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            AuthError::Forbidden(_) => StatusCode::FORBIDDEN,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        json_response(status, json!({"error": {"message": err.to_string()}}).to_string())
+    })
+}
+
+fn log_operator_event(state: &FeState, ctx: &AuthContext, method: &str, route: &str, status: u16) {
+    if let Some(store) = &state.store {
+        let _ = store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO operator_events (timestamp, actor_id, actor_name, method, route, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![unix_now_f64(), ctx.user_id, ctx.username, method, route, status as i64],
+            )?;
+            Ok(())
+        });
+    }
+}
+
+fn log_audit_event(
+    state: &FeState,
+    event_type: &str,
+    ctx: &AuthContext,
+    target_type: &str,
+    target_id: &str,
+    details: Value,
+) {
+    if let Some(store) = &state.store {
+        let _ = store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO audit_events (timestamp, event_type, actor_id, actor_name, target_type, target_id, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    unix_now_f64(),
+                    event_type,
+                    ctx.user_id,
+                    ctx.username,
+                    target_type,
+                    target_id,
+                    details.to_string(),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+}
+
+fn ok_json(val: Value) -> Response<RespBody> {
+    json_response(StatusCode::OK, val.to_string())
+}
+
+fn bad_req(msg: impl Into<String>) -> Response<RespBody> {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        json!({"error": {"message": msg.into()}}).to_string(),
+    )
+}
+
+fn not_found(msg: impl Into<String>) -> Response<RespBody> {
+    json_response(
+        StatusCode::NOT_FOUND,
+        json!({"error": {"message": msg.into()}}).to_string(),
+    )
+}
+
+fn err_500(msg: impl Into<String>) -> Response<RespBody> {
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"error": {"message": msg.into()}}).to_string(),
+    )
+}
+
+/// Dispatch all `/auth/*`, `/api/me/*`, `/admin/*`, `/model/*` management routes.
+/// Returns `None` if the path is not an admin/auth route.
+pub fn handle_admin_route(
+    state: Arc<FeState>,
+    method: &Method,
+    path: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body_bytes: &Bytes,
+) -> Option<Response<RespBody>> {
+    // Only handle UI assets if request is GET/HEAD.
+    if *method == Method::GET || *method == Method::HEAD {
+        if let Some(asset_resp) = serve_ui_asset(&state, path, uri, headers) {
+            return Some(asset_resp);
+        }
+    }
+
+    let is_mgmt_path = path.starts_with("/auth/")
+        || path.starts_with("/api/me")
+        || path.starts_with("/admin/api/")
+        || path == "/admin/nodes"
+        || path == "/model/update"
+        || path == "/model/delete";
+    if !is_mgmt_path {
+        return None;
+    }
+
+    let store = match &state.store {
+        Some(s) => s,
+        None => {
+            // In pass-through mode (no access.db), let `/admin/nodes` fall through to proxy.
+            if path == "/admin/nodes" {
+                return None;
+            }
+            return Some(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": {"message": "Access store not configured"}}).to_string(),
+            ));
+        }
+    };
+
+    let body: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+
+    // ------------------------------------------------------------------
+    // /auth/*
+    // ------------------------------------------------------------------
+    if path == "/auth/login" && *method == Method::POST {
+        let ident = body
+            .get("username")
+            .or_else(|| body.get("email"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+        if ident.is_empty() || password.is_empty() {
+            return Some(bad_req("username and password required"));
+        }
+        let user = match store.get_user_by_username_or_email(ident) {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                return Some(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": {"message": "invalid credentials"}}).to_string(),
+                ));
+            }
+            Err(e) => return Some(err_500(e.to_string())),
+        };
+        if !user.enabled {
+            return Some(json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error": {"message": "account disabled"}}).to_string(),
+            ));
+        }
+        let pw_ok = user
+            .password_hash
+            .as_deref()
+            .map(|h| verify_password(password, h))
+            .unwrap_or(false);
+        if !pw_ok {
+            return Some(json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"message": "invalid credentials"}}).to_string(),
+            ));
+        }
+        if user.totp_enabled {
+            let code = body.get("totp_code").and_then(Value::as_str).unwrap_or("");
+            let secret = user.totp_secret.as_deref().unwrap_or("");
+            let now = unix_now_f64() as i64;
+            match verify_and_consume_totp(store, &user.id, secret, code, now.max(0) as u64) {
+                Ok(_) => {}
+                Err(e) => {
+                    return Some(json_response(
+                        StatusCode::UNAUTHORIZED,
+                        json!({"error": {"message": e.to_string(), "totp_required": true}}).to_string(),
+                    ));
+                }
+            }
+        }
+
+        let sid = new_id("sess");
+        let now_i = unix_now_f64() as i64;
+        let exp_i = now_i + DEFAULT_SESSION_TTL_S as i64;
+        if let Err(e) = store.insert_session(&SessionRecord {
+            id: sid.clone(),
+            user_id: user.id.clone(),
+            expires_at: exp_i,
+        }) {
+            return Some(err_500(e.to_string()));
+        }
+        let secret = state.session_secret_bytes();
+        let token = match sign_session_token(
+            &secret,
+            &SessionPayload {
+                uid: user.id.clone(),
+                role: user.role.clone(),
+                sid,
+                iat: now_i,
+                exp: exp_i,
+            },
+        ) {
+            Ok(t) => t,
+            Err(e) => return Some(err_500(e.to_string())),
+        };
+        let cookie = build_session_cookie_header(&token, DEFAULT_SESSION_TTL_S, false);
+        return Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .header(SET_COOKIE, cookie)
+                .body(
+                    Full::new(Bytes::from(
+                        json!({
+                            "status": "ok",
+                            "user": {
+                                "id": user.id,
+                                "username": user.username,
+                                "role": user.role,
+                                "must_change_password": user.must_change_password
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .map_err(|n| match n {})
+                    .boxed(),
+                )
+                .expect("valid login response"),
+        );
+    }
+
+    if path == "/auth/logout" && *method == Method::POST {
+        if let Some(cookie_hdr) = headers.get("cookie").and_then(|v| v.to_str().ok()) {
+            if let Some(tok) = extract_session_cookie(cookie_hdr) {
+                if let Some(payload) = crate::auth::session::verify_session_token(
+                    &state.session_secret_bytes(),
+                    &tok,
+                    unix_now_f64() as i64,
+                ) {
+                    let _ = store.delete_session(&payload.sid, &payload.uid);
+                }
+            }
+        }
+        let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+        return Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .header(SET_COOKIE, clear)
+                .body(
+                    Full::new(Bytes::from(r#"{"status":"ok"}"#))
+                        .map_err(|n| match n {})
+                        .boxed(),
+                )
+                .expect("valid logout response"),
+        );
+    }
+
+    if path == "/auth/password" && *method == Method::POST {
+        let ctx = match require_auth(
+            &state,
+            headers,
+            AuthRequirements {
+                allow_password_change_pending: true,
+                ..Default::default()
+            },
+        ) {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        let new_pw = body.get("new_password").and_then(Value::as_str).unwrap_or("");
+        if new_pw.len() < 8 {
+            return Some(bad_req("new_password must be at least 8 characters"));
+        }
+        let hashed = match hash_password(new_pw) {
+            Ok(h) => h,
+            Err(e) => return Some(err_500(e.to_string())),
+        };
+        if let Err(e) = store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE id = ?2",
+                params![hashed, ctx.user_id],
+            )?;
+            Ok(())
+        }) {
+            return Some(err_500(e.to_string()));
+        }
+        log_audit_event(&state, "password_changed", &ctx, "user", &ctx.user_id, json!({}));
+        return Some(ok_json(json!({"status": "ok"})));
+    }
+
+    // ------------------------------------------------------------------
+    // /api/me* (authenticated user self-service)
+    // ------------------------------------------------------------------
+    if path == "/api/me" && *method == Method::GET {
+        let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        return Some(ok_json(json!({
+            "user_id": ctx.user_id,
+            "username": ctx.username,
+            "email": ctx.email,
+            "role": ctx.role,
+            "eff_max_ctx": ctx.eff_max_ctx,
+            "eff_max_tokens": ctx.eff_max_tokens,
+            "eff_max_rpm": ctx.eff_max_rpm,
+            "eff_max_concurrent": ctx.eff_max_concurrent,
+            "allowed_models": ctx.allowed_models,
+            "must_change_password": ctx.must_change_password,
+        })));
+    }
+
+    if path == "/api/me/keys" && *method == Method::GET {
+        let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        let keys = store.list_api_keys().unwrap_or_default();
+        let mine: Vec<_> = keys.into_iter().filter(|k| k.user_id == ctx.user_id).collect();
+        return Some(ok_json(json!({"keys": mine})));
+    }
+
+    if path == "/api/me/keys" && *method == Method::POST {
+        let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        let name = body.get("name").and_then(Value::as_str).unwrap_or("default");
+        let raw_key = generate_raw_api_key();
+        let rec = ApiKeyRecord {
+            id: new_id("key"),
+            user_id: ctx.user_id.clone(),
+            name: name.to_string(),
+            key_hash: hash_api_key(&raw_key),
+            key_prefix: key_prefix(&raw_key),
+            enabled: true,
+            created_at: unix_now_f64(),
+            expires_at: body.get("expires_at").and_then(Value::as_f64),
+            last_used_at: None,
+            total_requests: 0,
+            policy_json: body.get("policy").map(|v| v.to_string()),
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+        };
+        if let Err(e) = store.insert_api_key(&rec) {
+            return Some(err_500(e.to_string()));
+        }
+        return Some(ok_json(json!({"api_key": raw_key, "record": rec})));
+    }
+
+    if let Some(key_id) = path.strip_prefix("/api/me/keys/") {
+        if *method == Method::DELETE {
+            let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+                Ok(c) => c,
+                Err(r) => return Some(r),
+            };
+            let deleted = store
+                .with_conn(|conn| {
+                    let n = conn.execute(
+                        "DELETE FROM api_keys WHERE id = ?1 AND user_id = ?2",
+                        params![key_id, ctx.user_id],
+                    )?;
+                    Ok(n > 0)
+                })
+                .unwrap_or(false);
+            return if deleted {
+                Some(ok_json(json!({"status": "deleted", "id": key_id})))
+            } else {
+                Some(not_found("api key not found"))
+            };
+        }
+    }
+
+    if path == "/api/me/2fa/setup" && *method == Method::POST {
+        let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        let secret = match generate_totp_secret(20) {
+            Ok(s) => s,
+            Err(e) => return Some(err_500(e.to_string())),
+        };
+        let _ = store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET totp_pending_secret = ?1 WHERE id = ?2",
+                params![secret, ctx.user_id],
+            )?;
+            Ok(())
+        });
+        return Some(ok_json(json!({"secret": secret})));
+    }
+
+    if path == "/api/me/2fa/enable" && *method == Method::POST {
+        let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+        let Ok(Some(user)) = store.get_user_by_id(&ctx.user_id) else {
+            return Some(not_found("user not found"));
+        };
+        let Some(pending) = user.totp_pending_secret.as_deref() else {
+            return Some(bad_req("no pending 2FA setup"));
+        };
+        match verify_and_consume_totp(store, &ctx.user_id, pending, code, unix_now_f64().max(0.0) as u64) {
+            Ok(_) => {
+                let _ = store.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE users SET totp_secret = totp_pending_secret, totp_pending_secret = NULL, totp_enabled = 1 WHERE id = ?1",
+                        params![ctx.user_id],
+                    )?;
+                    Ok(())
+                });
+                return Some(ok_json(json!({"status": "enabled"})));
+            }
+            Err(e) => return Some(bad_req(e.to_string())),
+        }
+    }
+
+    if path == "/api/me/2fa/disable" && *method == Method::POST {
+        let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        let _ = store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0, totp_last_step = -1 WHERE id = ?1",
+                params![ctx.user_id],
+            )?;
+            Ok(())
+        });
+        return Some(ok_json(json!({"status": "disabled"})));
+    }
+
+    // ------------------------------------------------------------------
+    // /admin/* (require admin role)
+    // ------------------------------------------------------------------
+    let admin_reqs = AuthRequirements {
+        require_admin: true,
+        ..Default::default()
+    };
+    let ctx = match require_auth(&state, headers, admin_reqs) {
+        Ok(c) => c,
+        Err(r) => return Some(r),
+    };
+
+    // Nodes
+    if (path == "/admin/nodes" || path == "/admin/api/cluster/nodes") && *method == Method::GET {
+        let status = state.cluster.status();
+        return Some(ok_json(json!({"nodes": status.nodes, "cluster": status})));
+    }
+
+    if let Some(node_name) = path.strip_prefix("/admin/api/cluster/nodes/") {
+        if *method == Method::PATCH || *method == Method::PUT {
+            let Some(updated) = state.cluster.update_node_fields(node_name, &body) else {
+                return Some(not_found("node not found"));
+            };
+            log_operator_event(&state, &ctx, method.as_str(), path, 200);
+            return Some(ok_json(json!({"node": updated})));
+        }
+        if *method == Method::DELETE {
+            let removed = state.cluster.delete_node(node_name);
+            log_operator_event(&state, &ctx, method.as_str(), path, if removed { 200 } else { 404 });
+            return if removed {
+                Some(ok_json(json!({"status": "deleted", "node": node_name})))
+            } else {
+                Some(not_found("node not found"))
+            };
+        }
+    }
+
+    // Users
+    if path == "/admin/api/users" && *method == Method::GET {
+        let users = store.list_users().unwrap_or_default();
+        return Some(ok_json(json!({"users": users})));
+    }
+    if path == "/admin/api/users" && *method == Method::POST {
+        let username = body.get("username").and_then(Value::as_str).unwrap_or("").trim();
+        if username.is_empty() {
+            return Some(bad_req("username required"));
+        }
+        let pw_hash = body
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| hash_password(p).ok());
+        let user = UserRecord {
+            id: new_id("usr"),
+            username: username.to_string(),
+            role: body.get("role").and_then(Value::as_str).unwrap_or("user").to_string(),
+            enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            max_ctx: body.get("max_ctx").and_then(Value::as_i64),
+            max_tokens: body.get("max_tokens").and_then(Value::as_i64),
+            max_rpm: body.get("max_rpm").and_then(Value::as_i64),
+            max_concurrent: body.get("max_concurrent").and_then(Value::as_i64),
+            allowed_models: body
+                .get("allowed_models")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| r#"["*"]"#.to_string()),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: unix_now_f64(),
+            last_seen_at: None,
+            email: body.get("email").and_then(Value::as_str).map(ToString::to_string),
+            password_hash: pw_hash,
+            must_change_password: body.get("must_change_password").and_then(Value::as_bool).unwrap_or(false),
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        if let Err(e) = store.insert_user(&user) {
+            return Some(err_500(e.to_string()));
+        }
+        log_audit_event(&state, "user_created", &ctx, "user", &user.id, json!({"username": user.username}));
+        return Some(ok_json(json!({"user": user})));
+    }
+    if let Some(rest) = path.strip_prefix("/admin/api/users/") {
+        if let Some(uid) = rest.strip_suffix("/reset-password") {
+            if *method == Method::POST {
+                let new_pw = body.get("password").and_then(Value::as_str).unwrap_or("");
+                if new_pw.len() < 8 {
+                    return Some(bad_req("password must be at least 8 characters"));
+                }
+                let hashed = match hash_password(new_pw) {
+                    Ok(h) => h,
+                    Err(e) => return Some(err_500(e.to_string())),
+                };
+                let _ = store.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE users SET password_hash = ?1, must_change_password = 1 WHERE id = ?2",
+                        params![hashed, uid],
+                    )?;
+                    Ok(())
+                });
+                log_audit_event(&state, "password_reset", &ctx, "user", uid, json!({}));
+                return Some(ok_json(json!({"status": "ok", "id": uid})));
+            }
+        } else if *method == Method::PATCH {
+            let _ = store.with_conn(|conn| {
+                if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                    conn.execute("UPDATE users SET enabled = ?1 WHERE id = ?2", params![enabled as i64, rest])?;
+                }
+                if let Some(role) = body.get("role").and_then(Value::as_str) {
+                    conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![role, rest])?;
+                }
+                if let Some(am) = body.get("allowed_models") {
+                    conn.execute("UPDATE users SET allowed_models = ?1 WHERE id = ?2", params![am.to_string(), rest])?;
+                }
+                if let Some(v) = body.get("max_ctx").and_then(Value::as_i64) {
+                    conn.execute("UPDATE users SET max_ctx = ?1 WHERE id = ?2", params![v, rest])?;
+                }
+                if let Some(v) = body.get("max_tokens").and_then(Value::as_i64) {
+                    conn.execute("UPDATE users SET max_tokens = ?1 WHERE id = ?2", params![v, rest])?;
+                }
+                if let Some(v) = body.get("max_rpm").and_then(Value::as_i64) {
+                    conn.execute("UPDATE users SET max_rpm = ?1 WHERE id = ?2", params![v, rest])?;
+                }
+                if let Some(v) = body.get("max_concurrent").and_then(Value::as_i64) {
+                    conn.execute("UPDATE users SET max_concurrent = ?1 WHERE id = ?2", params![v, rest])?;
+                }
+                Ok(())
+            });
+            log_audit_event(&state, "user_updated", &ctx, "user", rest, body);
+            return Some(ok_json(json!({"status": "updated", "id": rest})));
+        } else if *method == Method::DELETE {
+            let deleted = store
+                .with_conn(|conn| Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![rest])? > 0))
+                .unwrap_or(false);
+            log_audit_event(&state, "user_deleted", &ctx, "user", rest, json!({}));
+            return if deleted {
+                Some(ok_json(json!({"status": "deleted", "id": rest})))
+            } else {
+                Some(not_found("user not found"))
+            };
+        }
+    }
+
+    // API Keys
+    if path == "/admin/api/keys" && *method == Method::GET {
+        return Some(ok_json(json!({"keys": store.list_api_keys().unwrap_or_default()})));
+    }
+    if path == "/admin/api/keys" && *method == Method::POST {
+        let user_id = body
+            .get("user_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&ctx.user_id)
+            .to_string();
+        let name = body.get("name").and_then(Value::as_str).unwrap_or("default");
+        let raw_key = generate_raw_api_key();
+        let rec = ApiKeyRecord {
+            id: new_id("key"),
+            user_id,
+            name: name.to_string(),
+            key_hash: hash_api_key(&raw_key),
+            key_prefix: key_prefix(&raw_key),
+            enabled: true,
+            created_at: unix_now_f64(),
+            expires_at: body.get("expires_at").and_then(Value::as_f64),
+            last_used_at: None,
+            total_requests: 0,
+            policy_json: body.get("policy").map(|v| v.to_string()),
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+        };
+        if let Err(e) = store.insert_api_key(&rec) {
+            return Some(err_500(e.to_string()));
+        }
+        log_audit_event(&state, "key_created", &ctx, "api_key", &rec.id, json!({"name": rec.name}));
+        return Some(ok_json(json!({"api_key": raw_key, "record": rec})));
+    }
+    if let Some(kid) = path.strip_prefix("/admin/api/keys/") {
+        if *method == Method::DELETE {
+            let deleted = store
+                .with_conn(|conn| Ok(conn.execute("DELETE FROM api_keys WHERE id = ?1", params![kid])? > 0))
+                .unwrap_or(false);
+            log_audit_event(&state, "key_deleted", &ctx, "api_key", kid, json!({}));
+            return if deleted {
+                Some(ok_json(json!({"status": "deleted", "id": kid})))
+            } else {
+                Some(not_found("api key not found"))
+            };
+        }
+    }
+
+    // Settings
+    if path == "/admin/api/settings" && *method == Method::GET {
+        return Some(ok_json(json!({"settings": store.list_settings().unwrap_or_default()})));
+    }
+    if path == "/admin/api/settings" && *method == Method::PATCH {
+        if let Some(obj) = body.as_object() {
+            for (k, v) in obj {
+                let s = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let _ = store.set_setting(k, &s);
+            }
+        }
+        log_operator_event(&state, &ctx, method.as_str(), path, 200);
+        return Some(ok_json(json!({"settings": store.list_settings().unwrap_or_default()})));
+    }
+
+    // Model configs
+    if path == "/admin/api/models" && *method == Method::GET {
+        return Some(ok_json(json!({"models": store.list_model_configs().unwrap_or_default()})));
+    }
+    if path == "/admin/api/models/calculate" && *method == Method::POST {
+        let weights = body.get("weights_gib").and_then(Value::as_f64).unwrap_or(18.0);
+        let overhead = body.get("runtime_overhead_gib").and_then(Value::as_f64).unwrap_or(1.2);
+        let dflash = body.get("dflash_gib").and_then(Value::as_f64).unwrap_or(0.45);
+        let layers = body.get("num_layers").and_then(Value::as_f64).unwrap_or(40.0);
+        let kv_heads = body.get("num_kv_heads").and_then(Value::as_f64).unwrap_or(4.0);
+        let head_dim = body.get("head_dim").and_then(Value::as_f64).unwrap_or(256.0);
+        let ctx_len = body.get("max_ctx").and_then(Value::as_f64).unwrap_or(32768.0);
+        let kv_bytes = match body.get("kv_mode").and_then(Value::as_str).unwrap_or("int8") {
+            "fp16" | "bf16" => 2.0,
+            "fp8" | "int8" => 1.0,
+            "fp4" | "turbo4" => 0.5,
+            "turbo3" => 0.375,
+            _ => 1.0,
+        };
+        let kv_gib = (2.0 * layers * kv_heads * head_dim * ctx_len * kv_bytes) / (1024.0_f64.powi(3));
+        return Some(ok_json(json!({
+            "weights_gib": weights,
+            "kv_gib": (kv_gib * 100.0).round() / 100.0,
+            "dflash_gib": dflash,
+            "runtime_overhead_gib": overhead,
+            "total_gib": ((weights + kv_gib + dflash + overhead) * 100.0).round() / 100.0,
+        })));
+    }
+    if path == "/model/update" && *method == Method::POST {
+        let model_id = body.get("model_id").and_then(Value::as_str).unwrap_or("").trim();
+        if model_id.is_empty() {
+            return Some(bad_req("model_id required"));
+        }
+        let _ = store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO model_configs (model_id, display_name, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(model_id) DO UPDATE SET display_name = excluded.display_name, updated_at = excluded.updated_at",
+                params![
+                    model_id,
+                    body.get("display_name").and_then(Value::as_str).unwrap_or(model_id),
+                    unix_now_f64()
+                ],
+            )?;
+            Ok(())
+        });
+        return Some(ok_json(json!({"status": "ok", "model_id": model_id})));
+    }
+    if path == "/model/delete" && *method == Method::POST {
+        let model_id = body.get("model_id").and_then(Value::as_str).unwrap_or("").trim();
+        let _ = store.with_conn(|conn| {
+            conn.execute("DELETE FROM model_configs WHERE model_id = ?1", params![model_id])?;
+            Ok(())
+        });
+        return Some(ok_json(json!({"status": "deleted", "model_id": model_id})));
+    }
+    if let Some(mid) = path.strip_prefix("/admin/api/models/") {
+        if *method == Method::PATCH {
+            let _ = store.with_conn(|conn| {
+                if let Some(en) = body.get("enabled").and_then(Value::as_bool) {
+                    conn.execute("UPDATE model_configs SET enabled = ?1, updated_at = ?2 WHERE model_id = ?3", params![en as i64, unix_now_f64(), mid])?;
+                }
+                if let Some(dn) = body.get("display_name").and_then(Value::as_str) {
+                    conn.execute("UPDATE model_configs SET display_name = ?1, updated_at = ?2 WHERE model_id = ?3", params![dn, unix_now_f64(), mid])?;
+                }
+                if let Some(mc) = body.get("max_ctx").and_then(Value::as_i64) {
+                    conn.execute("UPDATE model_configs SET max_ctx = ?1, updated_at = ?2 WHERE model_id = ?3", params![mc, unix_now_f64(), mid])?;
+                }
+                Ok(())
+            });
+            return Some(ok_json(json!({"status": "updated", "model_id": mid})));
+        }
+        if *method == Method::DELETE {
+            let _ = store.with_conn(|conn| {
+                conn.execute("DELETE FROM model_configs WHERE model_id = ?1", params![mid])?;
+                Ok(())
+            });
+            return Some(ok_json(json!({"status": "deleted", "model_id": mid})));
+        }
+    }
+
+    // Node policies
+    if path == "/admin/api/policies" && *method == Method::GET {
+        return Some(ok_json(json!({"policies": store.list_node_policies().unwrap_or_default()})));
+    }
+    if let Some(node_name) = path.strip_prefix("/admin/api/policies/") {
+        if *method == Method::PUT || *method == Method::PATCH {
+            let pol = NodePolicyRecord {
+                node_name: node_name.to_string(),
+                hold: body.get("hold").and_then(Value::as_bool).unwrap_or(false),
+                weight: body.get("weight").and_then(Value::as_f64),
+                concurrency_cap: body.get("concurrency_cap").and_then(Value::as_i64),
+                max_memory_gib: body.get("max_memory_gib").and_then(Value::as_f64),
+                url: body.get("url").and_then(Value::as_str).map(ToString::to_string),
+                tier: body.get("tier").and_then(Value::as_str).map(ToString::to_string),
+                max_ctx: body.get("max_ctx").and_then(Value::as_i64),
+                max_concurrent: body.get("max_concurrent").and_then(Value::as_i64),
+                draining: body.get("draining").and_then(Value::as_bool).map(|b| b as i64),
+                updated_at: unix_now_f64(),
+            };
+            let _ = store.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO node_policies (node_name, hold, weight, concurrency_cap, max_memory_gib, url, tier, max_ctx, max_concurrent, draining, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(node_name) DO UPDATE SET hold=excluded.hold, weight=excluded.weight, concurrency_cap=excluded.concurrency_cap,
+                     max_memory_gib=excluded.max_memory_gib, url=excluded.url, tier=excluded.tier, max_ctx=excluded.max_ctx,
+                     max_concurrent=excluded.max_concurrent, draining=excluded.draining, updated_at=excluded.updated_at",
+                    params![
+                        pol.node_name, pol.hold as i64, pol.weight, pol.concurrency_cap, pol.max_memory_gib,
+                        pol.url, pol.tier, pol.max_ctx, pol.max_concurrent, pol.draining.map(|b| b as i64), pol.updated_at
+                    ],
+                )?;
+                Ok(())
+            });
+            state.cluster.upsert_policy(&pol);
+            log_audit_event(&state, "policy_updated", &ctx, "node", node_name, body);
+            return Some(ok_json(json!({"policy": pol})));
+        }
+        if *method == Method::DELETE {
+            let _ = store.with_conn(|conn| {
+                conn.execute("DELETE FROM node_policies WHERE node_name = ?1", params![node_name])?;
+                Ok(())
+            });
+            state.cluster.remove_policy(node_name);
+            return Some(ok_json(json!({"status": "deleted", "node_name": node_name})));
+        }
+    }
+
+    // Routing groups
+    if path == "/admin/api/routing-groups" && *method == Method::GET {
+        return Some(ok_json(json!({"routing_groups": store.list_routing_groups().unwrap_or_default()})));
+    }
+    if path == "/admin/api/routing-groups" && *method == Method::POST {
+        let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if name.is_empty() {
+            return Some(bad_req("name required"));
+        }
+        let rec = RoutingGroupRecord {
+            name: name.to_string(),
+            members_json: body
+                .get("members")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "[]".to_string()),
+            strategy: body.get("strategy").and_then(Value::as_str).unwrap_or("priority").to_string(),
+            description: body.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+            updated_at: unix_now_f64(),
+        };
+        let _ = store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO routing_groups (name, members_json, strategy, description, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(name) DO UPDATE SET members_json=excluded.members_json, strategy=excluded.strategy,
+                 description=excluded.description, updated_at=excluded.updated_at",
+                params![rec.name, rec.members_json, rec.strategy, rec.description, rec.updated_at],
+            )?;
+            Ok(())
+        });
+        if let Ok(all) = store.list_routing_groups() {
+            state.cluster.apply_routing_groups(&all);
+        }
+        return Some(ok_json(json!({"routing_group": rec})));
+    }
+    if let Some(name) = path.strip_prefix("/admin/api/routing-groups/") {
+        if *method == Method::DELETE {
+            let _ = store.with_conn(|conn| {
+                conn.execute("DELETE FROM routing_groups WHERE name = ?1", params![name])?;
+                Ok(())
+            });
+            if let Ok(all) = store.list_routing_groups() {
+                state.cluster.apply_routing_groups(&all);
+            }
+            return Some(ok_json(json!({"status": "deleted", "name": name})));
+        }
+    }
+
+    // Warm schedules
+    if path == "/admin/api/warm-schedules" && *method == Method::GET {
+        let scheds = store.list_warm_schedules().unwrap_or_default();
+        let eval = evaluate_warm_schedules(&scheds, unix_now_f64() as i64);
+        return Some(ok_json(json!({"warm_schedules": scheds, "evaluation": eval})));
+    }
+    if path == "/admin/api/warm-schedules" && *method == Method::POST {
+        let node_name = body.get("node_name").and_then(Value::as_str).unwrap_or("").trim();
+        let model_id = body.get("model_id").and_then(Value::as_str).unwrap_or("").trim();
+        if node_name.is_empty() || model_id.is_empty() {
+            return Some(bad_req("node_name and model_id required"));
+        }
+        let rec = WarmScheduleRecord {
+            node_name: node_name.to_string(),
+            model_id: model_id.to_string(),
+            enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            timezone: body.get("timezone").and_then(Value::as_str).unwrap_or("+07:00").to_string(),
+            days_json: body
+                .get("days")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| r#"["mon","tue","wed","thu","fri","sat","sun"]"#.to_string()),
+            warm_start: body.get("warm_start").and_then(Value::as_str).unwrap_or("08:00").to_string(),
+            warm_end: body.get("warm_end").and_then(Value::as_str).unwrap_or("23:00").to_string(),
+            cold_idle_timeout_sec: body.get("cold_idle_timeout_sec").and_then(Value::as_i64).unwrap_or(300),
+            unload_on_cold: body.get("unload_on_cold").and_then(Value::as_bool).unwrap_or(false),
+            updated_at: unix_now_f64(),
+        };
+        let _ = store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO warm_schedules (node_name, model_id, enabled, timezone, days_json, warm_start, warm_end, cold_idle_timeout_sec, unload_on_cold, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(node_name, model_id) DO UPDATE SET enabled=excluded.enabled, timezone=excluded.timezone,
+                 days_json=excluded.days_json, warm_start=excluded.warm_start, warm_end=excluded.warm_end,
+                 cold_idle_timeout_sec=excluded.cold_idle_timeout_sec, unload_on_cold=excluded.unload_on_cold,
+                 updated_at=excluded.updated_at",
+                params![
+                    rec.node_name, rec.model_id, rec.enabled as i64, rec.timezone, rec.days_json,
+                    rec.warm_start, rec.warm_end, rec.cold_idle_timeout_sec, rec.unload_on_cold as i64, rec.updated_at
+                ],
+            )?;
+            Ok(())
+        });
+        return Some(ok_json(json!({"warm_schedule": rec})));
+    }
+    if let Some(id) = path.strip_prefix("/admin/api/warm-schedules/") {
+        if *method == Method::DELETE {
+            if let Some((node_name, model_id)) = id.split_once(':') {
+                let _ = store.with_conn(|conn| {
+                    conn.execute(
+                        "DELETE FROM warm_schedules WHERE node_name = ?1 AND model_id = ?2",
+                        params![node_name, model_id],
+                    )?;
+                    Ok(())
+                });
+            }
+            return Some(ok_json(json!({"status": "deleted", "id": id})));
+        }
+    }
+
+    // Audit & Operations
+    if path == "/admin/api/audit" && *method == Method::GET {
+        return Some(ok_json(json!({
+            "audit_events": store.list_audit_events().unwrap_or_default(),
+            "operator_events": store.list_operator_events().unwrap_or_default(),
+        })));
+    }
+    if let Some(suffix) = path.strip_prefix("/admin/api/operations/") {
+        if *method == Method::GET {
+            return match suffix {
+                "overview" => Some(ok_json(json!({
+                    "cluster_supported": true,
+                    "cluster": state.cluster.status(),
+                    "policies": store.list_node_policies().unwrap_or_default(),
+                    "routing_groups": store.list_routing_groups().unwrap_or_default(),
+                    "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
+                    "usage_by_model": store.list_usage_by_model().unwrap_or_default(),
+                }))),
+                "sessions" => Some(ok_json(json!({
+                    "sessions": store.list_sessions().unwrap_or_default(),
+                }))),
+                "audit" => Some(ok_json(json!({
+                    "audit_events": store.list_audit_events().unwrap_or_default(),
+                    "operator_events": store.list_operator_events().unwrap_or_default(),
+                }))),
+                "export" => Some(ok_json(json!({
+                    "users": store.list_users().unwrap_or_default(),
+                    "settings": store.list_settings().unwrap_or_default(),
+                    "model_configs": store.list_model_configs().unwrap_or_default(),
+                    "node_policies": store.list_node_policies().unwrap_or_default(),
+                    "routing_groups": store.list_routing_groups().unwrap_or_default(),
+                    "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
+                    "cluster": state.cluster.status(),
+                }))),
+                _ => Some(not_found("unknown operations endpoint")),
+            };
+        }
+    }
+
+    // Usage flush
+    if path == "/admin/api/flush" && *method == Method::POST {
+        if let Some(buf) = &state.usage_buffer {
+            match buf.flush_now(store) {
+                Ok(stats) => {
+                    return Some(ok_json(json!({
+                        "status": "flushed",
+                        "users_flushed": stats.users_flushed,
+                        "keys_flushed": stats.keys_flushed,
+                        "models_flushed": stats.models_flushed,
+                    })));
+                }
+                Err(e) => return Some(err_500(e.to_string())),
+            }
+        }
+        return Some(ok_json(json!({"status": "noop"})));
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_documentation_respects_roles() {
+        let html = br#"<nav><a data-doc-role="user" href="/docs/user">User</a><a data-doc-role="admin" href="/docs/admin">Admin</a><a data-doc-role="super_admin" href="/docs/ops">Ops</a></nav>"#;
+        let u = String::from_utf8(filter_documentation(html, "user")).unwrap();
+        assert!(u.contains("User"));
+        assert!(!u.contains("Admin"));
+        assert!(!u.contains("Ops"));
+
+        let a = String::from_utf8(filter_documentation(html, "admin")).unwrap();
+        assert!(a.contains("User"));
+        assert!(a.contains("Admin"));
+        assert!(!a.contains("Ops"));
+
+        let s = String::from_utf8(filter_documentation(html, "super_admin")).unwrap();
+        assert!(s.contains("Ops"));
+    }
+
+    #[test]
+    fn ui_asset_lookup_covers_core_routes() {
+        assert_eq!(lookup_ui_asset("/chat"), Some(("chat_ui.html", "text/html; charset=utf-8")));
+        assert_eq!(lookup_ui_asset("/admin/admin_ui.js"), Some(("admin_ui.js", "application/javascript; charset=utf-8")));
+        assert_eq!(lookup_ui_asset("/docs/operations"), Some(("docs/operations.html", "text/html; charset=utf-8")));
+        assert!(lookup_ui_asset("/nonexistent").is_none());
+    }
+}

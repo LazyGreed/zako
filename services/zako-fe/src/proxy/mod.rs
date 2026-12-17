@@ -1,0 +1,868 @@
+use std::collections::BTreeSet;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri};
+use serde_json::{json, Value};
+
+use crate::auth::policy::glob_match;
+use crate::auth::{AuthContext, AuthError, AuthRequirements, Authenticator};
+use crate::cluster::{unix_now_f64, ClusterState};
+use crate::protocol::anthropic::{
+    anthropic_to_openai_request, openai_to_anthropic_response, AnthropicStreamTranslator,
+};
+use crate::protocol::audio::parse_transcription_request;
+use crate::protocol::gemini::{
+    gemini_to_openai_request, openai_to_gemini_response, GeminiStreamTranslator,
+};
+use crate::protocol::responses::{
+    openai_to_responses_response, responses_to_openai_request, ResponsesStreamTranslator,
+};
+use crate::protocol::SseEvent;
+use crate::server::{is_hop_by_hop, json_response, FeState, RespBody};
+use crate::storage::usage::UsageEvent;
+
+/// RAII guard for cluster node `active_requests`.
+struct NodeLease {
+    cluster: ClusterState,
+    name: String,
+    started_at: Instant,
+}
+
+impl NodeLease {
+    fn new(cluster: ClusterState, name: String) -> Self {
+        cluster.inc_active(&name);
+        Self {
+            cluster,
+            name,
+            started_at: Instant::now(),
+        }
+    }
+
+    fn elapsed_ms(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+impl Drop for NodeLease {
+    fn drop(&mut self) {
+        self.cluster.dec_active(&self.name);
+    }
+}
+
+/// Extract API key or session cookie and authenticate against `AccessStore`.
+pub fn authenticate_request(
+    auth: &Authenticator,
+    headers: &HeaderMap,
+    reqs: AuthRequirements,
+) -> Result<AuthContext, AuthError> {
+    if let Some(raw_key) = extract_api_key(headers) {
+        return auth.authenticate_api_key(&raw_key, reqs, None);
+    }
+    if let Some(cookie_hdr) = headers.get("cookie").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = crate::auth::session::extract_session_cookie(cookie_hdr) {
+            return auth.authenticate_session(&tok, reqs, None);
+        }
+    }
+    Err(AuthError::Unauthorized("Missing credentials".into()))
+}
+
+pub fn extract_api_key(headers: &HeaderMap) -> Option<String> {
+    let auth_hdr = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let x_api_key = headers
+        .get("x-api-key")
+        .or_else(|| headers.get("x-goog-api-key"))
+        .and_then(|v| v.to_str().ok());
+    crate::auth::session::extract_bearer_or_api_key(auth_hdr, x_api_key)
+}
+
+fn auth_err_response(err: AuthError) -> Response<RespBody> {
+    let (status, code) = match &err {
+        AuthError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
+        AuthError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        AuthError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    json_response(
+        status,
+        json!({"error": {"message": err.to_string(), "type": code}}).to_string(),
+    )
+}
+
+pub fn is_model_allowed(ctx: &AuthContext, model: &str) -> bool {
+    let user_ok = ctx.allowed_models.is_empty()
+        || ctx
+            .allowed_models
+            .iter()
+            .any(|p| p == "*" || glob_match(p, model));
+    if !user_ok {
+        return false;
+    }
+    if let Some(pol) = &ctx.policy {
+        return pol.allows_model(model);
+    }
+    true
+}
+
+/// Handle `POST /internal/cluster/heartbeat`.
+pub async fn handle_cluster_heartbeat(
+    state: Arc<FeState>,
+    headers: &HeaderMap,
+    uri: &Uri,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    if let Some(auth) = &state.auth {
+        let provided = headers
+            .get("x-zako-worker-secret")
+            .and_then(|v| v.to_str().ok());
+        if !auth.verify_worker_header(provided) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"message": "invalid worker secret"}}).to_string(),
+            );
+        }
+    }
+
+    let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let query_node = uri.query().and_then(|q| {
+        q.split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == "node")
+            .map(|(_, v)| v.to_string())
+    });
+    let node_name = payload
+        .get("node")
+        .or_else(|| payload.get("node_name"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or(query_node)
+        .unwrap_or_else(|| "default".to_string());
+
+    let node = state
+        .cluster
+        .apply_heartbeat(&node_name, &payload, unix_now_f64());
+    json_response(
+        StatusCode::OK,
+        json!({"status": "ok", "node": node}).to_string(),
+    )
+}
+
+/// Handle `GET /v1/models` using live cluster registry + `model_configs` + role/policy filtering.
+pub fn handle_list_models(
+    state: Arc<FeState>,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
+    let ctx = if let Some(auth) = &state.auth {
+        match authenticate_request(auth, headers, AuthRequirements::default()) {
+            Ok(c) => Some(c),
+            Err(e) => return auth_err_response(e),
+        }
+    } else {
+        None
+    };
+
+    let mut model_ids: BTreeSet<String> = state.cluster.known_models().into_iter().collect();
+    if let Some(store) = &state.store {
+        if let Ok(cfgs) = store.list_model_configs() {
+            for cfg in cfgs {
+                if cfg.enabled {
+                    model_ids.insert(cfg.model_id);
+                }
+            }
+        }
+    }
+
+    let data: Vec<Value> = model_ids
+        .into_iter()
+        .filter(|m| ctx.as_ref().map(|c| is_model_allowed(c, m)).unwrap_or(true))
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "zako",
+            })
+        })
+        .collect();
+
+    json_response(
+        StatusCode::OK,
+        json!({"object": "list", "data": data}).to_string(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ProtocolKind {
+    OpenAi,
+    Anthropic,
+    Responses,
+    Gemini,
+}
+
+/// Unified handler for inference endpoints:
+/// - `/v1/chat/completions`, `/v1/completions`
+/// - `/v1/messages`
+/// - `/v1/responses`
+/// - `/v1beta/models/{model}:generateContent` | `:streamGenerateContent`
+pub async fn handle_inference(
+    state: Arc<FeState>,
+    method: Method,
+    path: &str,
+    path_and_query: &str,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    let ctx = if let Some(auth) = &state.auth {
+        match authenticate_request(auth, &headers, AuthRequirements::default()) {
+            Ok(c) => Some(c),
+            Err(e) => return auth_err_response(e),
+        }
+    } else {
+        None
+    };
+
+    // Parse protocol & normalize request payload into OpenAI format for translation routes.
+    let (kind, requested_model, is_stream, upstream_path, forward_bytes) = if path == "/v1/messages" {
+        let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "invalid JSON body"}}).to_string(),
+            );
+        };
+        let req_model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        let oai = anthropic_to_openai_request(&payload);
+        let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
+        (ProtocolKind::Anthropic, req_model, stream, "/v1/chat/completions".to_string(), out)
+    } else if path == "/v1/responses" {
+        let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "invalid JSON body"}}).to_string(),
+            );
+        };
+        let req_model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        let oai = responses_to_openai_request(&payload);
+        let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
+        (ProtocolKind::Responses, req_model, stream, "/v1/chat/completions".to_string(), out)
+    } else if let Some(rest) = path.strip_prefix("/v1beta/models/") {
+        let (model_part, stream) = if let Some(m) = rest.strip_suffix(":streamGenerateContent") {
+            (m, true)
+        } else if let Some(m) = rest.strip_suffix(":generateContent") {
+            (m, false)
+        } else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({"error": {"message": "unsupported Gemini endpoint"}}).to_string(),
+            );
+        };
+        let Ok(payload) = serde_json::from_slice::<Value>(&body_bytes) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "invalid JSON body"}}).to_string(),
+            );
+        };
+        let mut oai = gemini_to_openai_request(&payload, model_part);
+        if stream {
+            oai["stream"] = json!(true);
+        }
+        let out = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
+        (
+            ProtocolKind::Gemini,
+            Some(model_part.to_string()),
+            stream,
+            "/v1/chat/completions".to_string(),
+            out,
+        )
+    } else {
+        let parsed = serde_json::from_slice::<Value>(&body_bytes).ok();
+        let req_model = parsed
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let stream = parsed
+            .as_ref()
+            .and_then(|v| v.get("stream"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        (ProtocolKind::OpenAi, req_model, stream, path_and_query.to_string(), body_bytes)
+    };
+
+    let model_ref = requested_model.as_deref().unwrap_or("");
+    let est_tokens = crate::router::estimate_prompt_tokens_from_json(&forward_bytes) as u64;
+
+    if let (Some(auth), Some(c)) = (&state.auth, &ctx) {
+        if !model_ref.is_empty() && !is_model_allowed(c, model_ref) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error": {"message": format!("model '{model_ref}' not allowed for this key")}})
+                    .to_string(),
+            );
+        }
+        let decision = auth.enforce_key_policy(c, requested_model.as_deref(), est_tokens, None);
+        if !decision.allowed {
+            let status = StatusCode::from_u16(decision.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+            return json_response(
+                status,
+                json!({"error": {"message": decision.message, "type": "policy_error"}}).to_string(),
+            );
+        }
+    }
+
+    let group_hint = headers.get("x-zako-routing-group").and_then(|v| v.to_str().ok());
+    let mut exclude = Vec::new();
+    let max_attempts = state.cluster.list_nodes().len().max(1);
+    let mut last_err = String::new();
+
+    for _ in 0..max_attempts {
+        let Some(node) = state
+            .cluster
+            .select_node(requested_model.as_deref(), group_hint, &exclude)
+        else {
+            break;
+        };
+        let lease = NodeLease::new(state.cluster.clone(), node.name.clone());
+        exclude.push(node.name.clone());
+
+        let target_uri: Uri = match format!("{}{}", node.base_url, upstream_path).parse() {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = format!("invalid upstream uri: {e}");
+                continue;
+            }
+        };
+
+        let mut builder = Request::builder().method(method.clone()).uri(target_uri);
+        for (name, val) in &headers {
+            if is_hop_by_hop(name)
+                || *name == HOST
+                || *name == CONTENT_LENGTH
+                || *name == AUTHORIZATION
+                || name.as_str().eq_ignore_ascii_case("cookie")
+                || name.as_str().eq_ignore_ascii_case("x-api-key")
+                || name.as_str().eq_ignore_ascii_case("x-goog-api-key")
+            {
+                continue;
+            }
+            builder = builder.header(name, val.clone());
+        }
+        builder = builder.header(CONTENT_TYPE, "application/json");
+        if let Some(wk) = &state.config.worker_secret {
+            builder = builder.header("x-zako-worker-secret", wk.as_str());
+        }
+
+        let upstream_req = match builder.body(Full::new(forward_bytes.clone())) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+
+        match state.client.request(upstream_req).await {
+            Ok(upstream_resp) => {
+                let status = upstream_resp.status();
+                let resp_headers = upstream_resp.headers().clone();
+                let upstream_is_sse = resp_headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|ct| ct.contains("text/event-stream"))
+                    .unwrap_or(false);
+
+                if !status.is_success() {
+                    if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
+                        buf.record(UsageEvent {
+                            user_id: c.user_id.clone(),
+                            key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+                            model: model_ref.to_string(),
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            error: true,
+                            latency_ms: lease.elapsed_ms(),
+                            timestamp: unix_now_f64(),
+                        });
+                    }
+                    let body = upstream_resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|b| b.to_bytes())
+                        .unwrap_or_default();
+                    return Response::builder()
+                        .status(status)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(body).map_err(|n| match n {}).boxed())
+                        .expect("valid error response");
+                }
+
+                // Non-streaming translation or OpenAI passthrough.
+                if matches!(kind, ProtocolKind::OpenAi) {
+                    if upstream_is_sse || is_stream {
+                        let mut out_builder = Response::builder().status(status);
+                        for (n, v) in &resp_headers {
+                            if !is_hop_by_hop(n) {
+                                out_builder = out_builder.header(n, v);
+                            }
+                        }
+                        out_builder = out_builder
+                            .header(CACHE_CONTROL, "no-cache")
+                            .header("x-accel-buffering", "no")
+                            .header("x-zako-node", node.name.as_str());
+                        let body = TranslatedSseBody::passthrough(
+                            upstream_resp.into_body(),
+                            lease,
+                            state.usage_buffer.clone(),
+                            ctx,
+                            model_ref.to_string(),
+                        );
+                        return out_builder.body(body.boxed()).expect("valid sse response");
+                    }
+                    let body_bytes = upstream_resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|b| b.to_bytes())
+                        .unwrap_or_default();
+                    record_usage_from_json(
+                        &state.usage_buffer,
+                        &ctx,
+                        model_ref,
+                        &body_bytes,
+                        lease.elapsed_ms(),
+                    );
+                    return Response::builder()
+                        .status(status)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header("x-zako-node", node.name.as_str())
+                        .body(Full::new(body_bytes).map_err(|n| match n {}).boxed())
+                        .expect("valid json response");
+                }
+
+                // Translated protocol (Anthropic / Responses / Gemini)
+                if upstream_is_sse || is_stream {
+                    let translator = match kind {
+                        ProtocolKind::Anthropic => StreamTranslator::Anthropic(
+                            AnthropicStreamTranslator::new(requested_model.clone(), None),
+                        ),
+                        ProtocolKind::Responses => StreamTranslator::Responses(
+                            ResponsesStreamTranslator::new(requested_model.clone(), None),
+                        ),
+                        ProtocolKind::Gemini => {
+                            StreamTranslator::Gemini(GeminiStreamTranslator::new())
+                        }
+                        ProtocolKind::OpenAi => unreachable!(),
+                    };
+                    let body = TranslatedSseBody::translated(
+                        upstream_resp.into_body(),
+                        translator,
+                        lease,
+                        state.usage_buffer.clone(),
+                        ctx,
+                        model_ref.to_string(),
+                    );
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .header(CACHE_CONTROL, "no-cache")
+                        .header("x-accel-buffering", "no")
+                        .header("x-zako-node", node.name.as_str())
+                        .body(body.boxed())
+                        .expect("valid translated sse response");
+                }
+
+                let raw = upstream_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|b| b.to_bytes())
+                    .unwrap_or_default();
+                let oai_resp: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                record_usage_from_value(
+                    &state.usage_buffer,
+                    &ctx,
+                    model_ref,
+                    &oai_resp,
+                    lease.elapsed_ms(),
+                );
+                let translated = match kind {
+                    ProtocolKind::Anthropic => {
+                        openai_to_anthropic_response(&oai_resp, requested_model.as_deref())
+                    }
+                    ProtocolKind::Responses => {
+                        openai_to_responses_response(&oai_resp, requested_model.as_deref())
+                    }
+                    ProtocolKind::Gemini => openai_to_gemini_response(&oai_resp),
+                    ProtocolKind::OpenAi => oai_resp,
+                };
+                return json_response(StatusCode::OK, translated.to_string());
+            }
+            Err(e) => {
+                state
+                    .cluster
+                    .record_probe_err(&node.name, e.to_string(), unix_now_f64());
+                last_err = format!("node {} failed: {e}", node.name);
+            }
+        }
+    }
+
+    json_response(
+        StatusCode::BAD_GATEWAY,
+        json!({"error": {"message": format!("all upstream nodes failed: {last_err}")}}).to_string(),
+    )
+}
+
+/// Handle `POST /v1/audio/transcriptions` (validates multipart/WAV then forwards upstream).
+pub async fn handle_audio_transcription(
+    state: Arc<FeState>,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    let ctx = if let Some(auth) = &state.auth {
+        match authenticate_request(auth, &headers, AuthRequirements::default()) {
+            Ok(c) => Some(c),
+            Err(e) => return auth_err_response(e),
+        }
+    } else {
+        None
+    };
+
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let parsed = match parse_transcription_request(content_type, &body_bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": e.to_string()}}).to_string(),
+            );
+        }
+    };
+
+    let Some(node) = state
+        .cluster
+        .select_node(if parsed.model.is_empty() { None } else { Some(parsed.model.as_str()) }, None, &[])
+    else {
+        return json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": {"message": "no healthy audio node available"}}).to_string(),
+        );
+    };
+    let lease = NodeLease::new(state.cluster.clone(), node.name.clone());
+    let Ok(uri) = format!("{}/v1/audio/transcriptions", node.base_url).parse::<Uri>() else {
+        return json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": {"message": "invalid upstream audio URI"}}).to_string(),
+        );
+    };
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(CONTENT_TYPE, content_type);
+    if let Some(wk) = &state.config.worker_secret {
+        builder = builder.header("x-zako-worker-secret", wk.as_str());
+    }
+    let Ok(req) = builder.body(Full::new(body_bytes)) else {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"message": "failed to build upstream audio request"}}).to_string(),
+        );
+    };
+    match state.client.request(req).await {
+        Ok(resp) => {
+            let status = resp.status();
+            let raw = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            if let (Some(buf), Some(c)) = (&state.usage_buffer, &ctx) {
+                buf.record(UsageEvent {
+                    user_id: c.user_id.clone(),
+                    key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+                    model: if parsed.model.is_empty() { "whisper".into() } else { parsed.model },
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    error: !status.is_success(),
+                    latency_ms: lease.elapsed_ms(),
+                    timestamp: unix_now_f64(),
+                });
+            }
+            Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(raw).map_err(|n| match n {}).boxed())
+                .expect("valid audio response")
+        }
+        Err(e) => json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": {"message": e.to_string()}}).to_string(),
+        ),
+    }
+}
+
+fn record_usage_from_json(
+    usage_buffer: &Option<Arc<crate::storage::usage::UsageBuffer>>,
+    ctx: &Option<AuthContext>,
+    model: &str,
+    body: &[u8],
+    latency_ms: f64,
+) {
+    if usage_buffer.is_none() || ctx.is_none() {
+        return;
+    }
+    let val: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    record_usage_from_value(usage_buffer, ctx, model, &val, latency_ms);
+}
+
+fn record_usage_from_value(
+    usage_buffer: &Option<Arc<crate::storage::usage::UsageBuffer>>,
+    ctx: &Option<AuthContext>,
+    model: &str,
+    val: &Value,
+    latency_ms: f64,
+) {
+    let (Some(buf), Some(c)) = (usage_buffer, ctx) else {
+        return;
+    };
+    let usage = val.get("usage");
+    let pt = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ct = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    buf.record(UsageEvent {
+        user_id: c.user_id.clone(),
+        key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+        model: model.to_string(),
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        error: false,
+        latency_ms,
+        timestamp: unix_now_f64(),
+    });
+}
+
+enum StreamTranslator {
+    Anthropic(AnthropicStreamTranslator),
+    Responses(ResponsesStreamTranslator),
+    Gemini(GeminiStreamTranslator),
+}
+
+impl StreamTranslator {
+    fn feed(&mut self, chunk: &Value) -> Vec<SseEvent> {
+        match self {
+            Self::Anthropic(t) => t.feed_chunk(chunk),
+            Self::Responses(t) => t.feed_chunk(chunk),
+            Self::Gemini(t) => t.feed_chunk(chunk),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<SseEvent> {
+        match self {
+            Self::Anthropic(t) => t.finish(),
+            Self::Responses(t) => t.finish(),
+            Self::Gemini(t) => t.finish(),
+        }
+    }
+}
+
+struct TranslatedSseBody {
+    inner: Incoming,
+    translator: Option<StreamTranslator>,
+    line_buf: BytesMut,
+    pending_out: BytesMut,
+    finished: bool,
+    lease: Option<NodeLease>,
+    usage_buffer: Option<Arc<crate::storage::usage::UsageBuffer>>,
+    ctx: Option<AuthContext>,
+    model: String,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+}
+
+impl TranslatedSseBody {
+    fn passthrough(
+        inner: Incoming,
+        lease: NodeLease,
+        usage_buffer: Option<Arc<crate::storage::usage::UsageBuffer>>,
+        ctx: Option<AuthContext>,
+        model: String,
+    ) -> Self {
+        Self {
+            inner,
+            translator: None,
+            line_buf: BytesMut::new(),
+            pending_out: BytesMut::new(),
+            finished: false,
+            lease: Some(lease),
+            usage_buffer,
+            ctx,
+            model,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }
+    }
+
+    fn translated(
+        inner: Incoming,
+        translator: StreamTranslator,
+        lease: NodeLease,
+        usage_buffer: Option<Arc<crate::storage::usage::UsageBuffer>>,
+        ctx: Option<AuthContext>,
+        model: String,
+    ) -> Self {
+        Self {
+            inner,
+            translator: Some(translator),
+            line_buf: BytesMut::new(),
+            pending_out: BytesMut::new(),
+            finished: false,
+            lease: Some(lease),
+            usage_buffer,
+            ctx,
+            model,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }
+    }
+
+    fn flush_usage(&mut self) {
+        if let (Some(buf), Some(c), Some(lease)) = (&self.usage_buffer, &self.ctx, self.lease.take()) {
+            buf.record(UsageEvent {
+                user_id: c.user_id.clone(),
+                key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+                model: self.model.clone(),
+                prompt_tokens: self.prompt_tokens,
+                completion_tokens: self.completion_tokens,
+                error: false,
+                latency_ms: lease.elapsed_ms(),
+                timestamp: unix_now_f64(),
+            });
+        } else {
+            self.lease.take();
+        }
+    }
+
+    fn process_sse_bytes(&mut self, data: &[u8]) {
+        self.line_buf.extend_from_slice(data);
+        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
+            let line = self.line_buf.split_to(pos + 1);
+            let Ok(text) = std::str::from_utf8(&line) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if let Some(payload_str) = trimmed.strip_prefix("data:") {
+                let payload_str = payload_str.trim();
+                if payload_str == "[DONE]" {
+                    if let Some(ref mut tr) = self.translator {
+                        for ev in tr.finish() {
+                            self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
+                        }
+                    }
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(payload_str) {
+                    if let Some(u) = val.get("usage") {
+                        if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
+                            self.prompt_tokens = self.prompt_tokens.max(pt);
+                        }
+                        if let Some(ct) = u.get("completion_tokens").and_then(Value::as_i64) {
+                            self.completion_tokens = self.completion_tokens.max(ct);
+                        }
+                    }
+                    if let Some(ref mut tr) = self.translator {
+                        for ev in tr.feed(&val) {
+                            self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Body for TranslatedSseBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if !self.pending_out.is_empty() {
+            let out = self.pending_out.split().freeze();
+            return Poll::Ready(Some(Ok(Frame::data(out))));
+        }
+        if self.finished {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        if self.translator.is_some() {
+                            self.process_sse_bytes(data);
+                            if !self.pending_out.is_empty() {
+                                let out = self.pending_out.split().freeze();
+                                return Poll::Ready(Some(Ok(Frame::data(out))));
+                            }
+                            continue;
+                        } else {
+                            self.process_sse_bytes(data);
+                            return Poll::Ready(Some(Ok(frame)));
+                        }
+                    }
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.finished = true;
+                    self.flush_usage();
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(None) => {
+                    self.finished = true;
+                    if let Some(ref mut tr) = self.translator {
+                        for ev in tr.finish() {
+                            self.pending_out.extend_from_slice(ev.to_sse_frame().as_bytes());
+                        }
+                    }
+                    self.flush_usage();
+                    if !self.pending_out.is_empty() {
+                        let out = self.pending_out.split().freeze();
+                        return Poll::Ready(Some(Ok(Frame::data(out))));
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl Drop for TranslatedSseBody {
+    fn drop(&mut self) {
+        self.flush_usage();
+    }
+}

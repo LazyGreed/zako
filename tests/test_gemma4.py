@@ -226,3 +226,97 @@ def test_gemma4_sampling_and_bos_contracts():
     assert "ZAKO_GEMMA4_APX_NVFP4" in cu
     assert "fp8_amax_reduce_kernel" in kernels
     assert "ZAKO_GEMMA4_APX_FP8" in cu
+
+
+def test_gemma4_12b_budget_allows_two_slots_turbo4_on_15gib(tmp_path: Path, monkeypatch):
+    model_file = tmp_path / "gemma4_12b.g4fp4"
+    model_file.write_bytes(b"G4FP")
+    engine_bin = REPO_ROOT / "engines" / "zako" / "zako-gemma4"
+
+    class _DummyTok:
+        def convert_tokens_to_ids(self, _):
+            return -1
+
+    monkeypatch.setattr(serve_zako, "load_qwen4_tokenizer", lambda _d: _DummyTok())
+
+    def _build(kv: str, max_slots=2, max_memory_gib: float = 15.0):
+        entry = {
+            "model_id": "gemma-4-12b-it",
+            "engine": str(engine_bin),
+            "model": str(model_file),
+            "tokenizer": str(tmp_path),
+            "track": "gemma4",
+            "family": "gemma4-26b-a4b",
+            "kv": kv,
+            "max_seq": 65536,
+            "max_memory_gib": max_memory_gib,
+            "pin": False,
+            "lazy_load": True,
+        }
+        if max_slots is not None:
+            entry["max_slots"] = max_slots
+        return serve_zako.build_pool_from_config(
+            [entry],
+            repo_root=REPO_ROOT / "engines" / "zako",
+            models_dir=REPO_ROOT / "models",
+        ).contexts["gemma-4-12b-it"]
+
+    # 15 GiB GPU prod: Gemma 4 12B + turbo4 + 64K + 15 GiB budget -> 2 batch slots
+    ctx_t4 = _build(kv="turbo4", max_slots=2)
+    assert ctx_t4.worker.execution_slots == 2
+    assert "--serve-batch" in ctx_t4.worker.cmd
+    assert ctx_t4.worker.cmd[ctx_t4.worker.cmd.index("--max-slots") + 1] == "2"
+    assert ctx_t4.worker.cmd[ctx_t4.worker.cmd.index("--kv") + 1] == "turbo4"
+
+    # Auto-sized (no explicit max_slots) also picks 2 slots on 15 GiB with turbo4
+    ctx_auto = _build(kv="turbo4", max_slots=None)
+    assert ctx_auto.worker.execution_slots == 2
+    assert "--serve-batch" in ctx_auto.worker.cmd
+
+    # turbo3 also fits 2 slots on 15 GiB
+    ctx_t3 = _build(kv="turbo3", max_slots=2)
+    assert ctx_t3.worker.execution_slots == 2
+    assert "--serve-batch" in ctx_t3.worker.cmd
+
+    # fp8 KV at 64K exceeds 15 GiB for 2 slots -> safely clamped to 1
+    ctx_fp8 = _build(kv="fp8", max_slots=2)
+    assert ctx_fp8.worker.execution_slots == 1
+    assert "--serve-stdin" in ctx_fp8.worker.cmd
+
+
+def test_gemma4_26b_budget_clamped_on_15gib(tmp_path: Path, monkeypatch):
+    model_file = tmp_path / "gemma4_26b_a4b.g4fp4"
+    model_file.write_bytes(b"G4FP")
+    engine_bin = REPO_ROOT / "engines" / "zako" / "zako-gemma4"
+
+    class _DummyTok:
+        def convert_tokens_to_ids(self, _):
+            return -1
+
+    monkeypatch.setattr(serve_zako, "load_qwen4_tokenizer", lambda _d: _DummyTok())
+
+    for kv in ("turbo4", "fp8"):
+        cfg = [
+            {
+                "model_id": "gemma-4-26b-a4b-it",
+                "engine": str(engine_bin),
+                "model": str(model_file),
+                "tokenizer": str(tmp_path),
+                "track": "gemma4",
+                "family": "gemma4-26b-a4b",
+                "kv": kv,
+                "max_seq": 65536,
+                "max_slots": 4,
+                "max_memory_gib": 15.0,
+                "pin": False,
+                "lazy_load": True,
+            }
+        ]
+        ctx = serve_zako.build_pool_from_config(
+            cfg,
+            repo_root=REPO_ROOT / "engines" / "zako",
+            models_dir=REPO_ROOT / "models",
+        ).contexts["gemma-4-26b-a4b-it"]
+        assert ctx.worker.execution_slots == 1
+        assert "--serve-stdin" in ctx.worker.cmd
+        assert "--serve-batch" not in ctx.worker.cmd

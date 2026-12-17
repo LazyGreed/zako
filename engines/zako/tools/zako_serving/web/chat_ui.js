@@ -1365,8 +1365,28 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    if (!window.isSecureContext) {
+      setActivity("Microphone requires HTTPS (open via HTTPS URL, or tap attach for audio files).", true);
+      return;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setActivity("Microphone unavailable in this browser.", true);
+      if (typeof document !== "undefined" && document.createElement) {
+        const picker = document.createElement("input");
+        picker.type = "file";
+        picker.accept = "audio/*";
+        picker.setAttribute("capture", "user");
+        picker.style.display = "none";
+        picker.addEventListener("change", () => {
+          if (picker.files?.length) addFiles(picker.files);
+          picker.remove();
+        });
+        picker.addEventListener("cancel", () => picker.remove());
+        document.body.appendChild(picker);
+        picker.click();
+        setActivity("Live mic API unavailable; opened audio file picker.");
+      } else {
+        setActivity("Microphone unavailable (navigator.mediaDevices.getUserMedia unsupported).", true);
+      }
       return;
     }
     try {

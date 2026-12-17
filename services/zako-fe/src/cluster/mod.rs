@@ -1,0 +1,765 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::storage::schema::{NodePolicyRecord, RoutingGroupRecord, WarmScheduleRecord};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterNode {
+    pub name: String,
+    pub base_url: String,
+    pub role: String,
+    pub tier: String,
+    pub weight: f64,
+    pub hold: bool,
+    pub draining: bool,
+    pub healthy: bool,
+    pub ready: bool,
+    pub free_slots: usize,
+    pub max_slots: usize,
+    pub active_requests: usize,
+    pub max_ctx: Option<i64>,
+    pub max_concurrent: Option<i64>,
+    pub max_memory_gib: Option<f64>,
+    pub models: Vec<String>,
+    pub last_heartbeat: Option<f64>,
+    pub last_probe_at: Option<f64>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: usize,
+    pub system_resources: Option<Value>,
+}
+
+impl ClusterNode {
+    pub fn from_url(name: String, base_url: String, role: &str) -> Self {
+        Self {
+            name,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            role: role.to_string(),
+            tier: "auto".to_string(),
+            weight: 1.0,
+            hold: false,
+            draining: false,
+            healthy: true,
+            ready: true,
+            free_slots: 1,
+            max_slots: 1,
+            active_requests: 0,
+            max_ctx: None,
+            max_concurrent: None,
+            max_memory_gib: None,
+            models: Vec::new(),
+            last_heartbeat: None,
+            last_probe_at: None,
+            last_error: None,
+            consecutive_failures: 0,
+            system_resources: None,
+        }
+    }
+
+    pub fn is_routable(&self) -> bool {
+        if self.hold || self.draining || !self.healthy || !self.ready {
+            return false;
+        }
+        if let Some(cap) = self.max_concurrent {
+            if cap > 0 && self.active_requests >= cap as usize {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn supports_model(&self, model: &str) -> bool {
+        if model.is_empty() || self.models.is_empty() {
+            return true;
+        }
+        self.models.iter().any(|m| m == model)
+    }
+
+    pub fn load_score(&self) -> f64 {
+        let w = self.weight.max(0.01);
+        (self.active_requests as f64) / w
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoutingGroupState {
+    pub name: String,
+    pub members: Vec<String>,
+    pub strategy: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WarmScheduleDecision {
+    pub node_name: String,
+    pub model_id: String,
+    pub is_warm: bool,
+    pub cold_idle_timeout_sec: i64,
+    pub unload_on_cold: bool,
+    pub local_day: String,
+    pub local_hhmm: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterStatus {
+    pub node_count: usize,
+    pub healthy_count: usize,
+    pub routable_count: usize,
+    pub total_active_requests: usize,
+    pub total_free_slots: usize,
+    pub models: Vec<String>,
+    pub routing_groups: Vec<RoutingGroupState>,
+    pub nodes: Vec<ClusterNode>,
+}
+
+#[derive(Debug, Default)]
+struct ClusterInner {
+    nodes: BTreeMap<String, ClusterNode>,
+    policies: HashMap<String, NodePolicyRecord>,
+    routing_groups: BTreeMap<String, RoutingGroupState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterState {
+    inner: Arc<RwLock<ClusterInner>>,
+    rr_cursor: Arc<AtomicUsize>,
+}
+
+impl ClusterState {
+    pub fn new(decode_urls: &[String], prefill_urls: &[String]) -> Self {
+        let mut nodes = BTreeMap::new();
+        for (i, u) in decode_urls.iter().enumerate() {
+            let name = format!("worker-{i}");
+            nodes.insert(name.clone(), ClusterNode::from_url(name, u.clone(), "decode"));
+        }
+        for (i, u) in prefill_urls.iter().enumerate() {
+            let name = format!("prefill-{i}");
+            nodes.insert(name.clone(), ClusterNode::from_url(name, u.clone(), "prefill"));
+        }
+        Self {
+            inner: Arc::new(RwLock::new(ClusterInner {
+                nodes,
+                policies: HashMap::new(),
+                routing_groups: BTreeMap::new(),
+            })),
+            rr_cursor: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn apply_node_policies(&self, policies: &[NodePolicyRecord]) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        inner.policies.clear();
+        for pol in policies {
+            inner.policies.insert(pol.node_name.clone(), pol.clone());
+            let entry = inner.nodes.entry(pol.node_name.clone()).or_insert_with(|| {
+                ClusterNode::from_url(
+                    pol.node_name.clone(),
+                    pol.url.clone().unwrap_or_default(),
+                    "decode",
+                )
+            });
+            apply_policy_to_node(entry, pol);
+        }
+    }
+
+    pub fn upsert_policy(&self, pol: &NodePolicyRecord) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        inner.policies.insert(pol.node_name.clone(), pol.clone());
+        if let Some(node) = inner.nodes.get_mut(&pol.node_name) {
+            apply_policy_to_node(node, pol);
+        } else if let Some(url) = &pol.url {
+            if !url.is_empty() {
+                let mut node = ClusterNode::from_url(pol.node_name.clone(), url.clone(), "decode");
+                apply_policy_to_node(&mut node, pol);
+                inner.nodes.insert(pol.node_name.clone(), node);
+            }
+        }
+    }
+
+    pub fn remove_policy(&self, node_name: &str) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        inner.policies.remove(node_name);
+        if let Some(node) = inner.nodes.get_mut(node_name) {
+            node.hold = false;
+            node.draining = false;
+            node.weight = 1.0;
+            node.max_concurrent = None;
+            node.max_memory_gib = None;
+            node.max_ctx = None;
+        }
+    }
+
+    pub fn apply_routing_groups(&self, groups: &[RoutingGroupRecord]) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        inner.routing_groups.clear();
+        for g in groups {
+            let members: Vec<String> = serde_json::from_str(&g.members_json).unwrap_or_default();
+            inner.routing_groups.insert(
+                g.name.clone(),
+                RoutingGroupState {
+                    name: g.name.clone(),
+                    members,
+                    strategy: g.strategy.clone(),
+                    description: g.description.clone(),
+                },
+            );
+        }
+    }
+
+    pub fn apply_heartbeat(&self, node_name: &str, payload: &Value, now_secs: f64) -> ClusterNode {
+        let Ok(mut inner) = self.inner.write() else {
+            return ClusterNode::from_url(node_name.to_string(), String::new(), "decode");
+        };
+        let url_from_payload = payload
+            .get("url")
+            .or_else(|| payload.get("base_url"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        let node = inner.nodes.entry(node_name.to_string()).or_insert_with(|| {
+            ClusterNode::from_url(
+                node_name.to_string(),
+                url_from_payload.clone().unwrap_or_default(),
+                payload
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("decode"),
+            )
+        });
+
+        if let Some(u) = url_from_payload {
+            node.base_url = u;
+        }
+        if let Some(r) = payload.get("role").and_then(Value::as_str) {
+            node.role = r.to_string();
+        }
+        if let Some(ready) = payload.get("ready").and_then(Value::as_bool) {
+            node.ready = ready;
+            node.healthy = ready;
+        } else {
+            node.healthy = true;
+            node.ready = true;
+        }
+        if let Some(slots) = payload.get("free_slots").and_then(Value::as_u64) {
+            node.free_slots = slots as usize;
+        }
+        if let Some(ms) = payload.get("max_slots").and_then(Value::as_u64) {
+            node.max_slots = ms as usize;
+        }
+        if let Some(active) = payload.get("active_requests").and_then(Value::as_u64) {
+            node.active_requests = active as usize;
+        }
+        if let Some(models) = payload.get("models").and_then(Value::as_array) {
+            node.models = models
+                .iter()
+                .filter_map(|v| {
+                    if let Some(s) = v.as_str() {
+                        Some(s.to_string())
+                    } else {
+                        v.get("id").and_then(Value::as_str).map(ToString::to_string)
+                    }
+                })
+                .collect();
+        }
+        if let Some(res) = payload.get("system_resources") {
+            node.system_resources = Some(res.clone());
+        }
+        node.last_heartbeat = Some(now_secs);
+        node.last_error = None;
+        node.consecutive_failures = 0;
+
+        let cloned = node.clone();
+        let _ = node;
+        if let Some(pol) = inner.policies.get(node_name).cloned() {
+            if let Some(n) = inner.nodes.get_mut(node_name) {
+                apply_policy_to_node(n, &pol);
+                return n.clone();
+            }
+        }
+        cloned
+    }
+
+    pub fn update_node_fields(&self, node_name: &str, patch: &Value) -> Option<ClusterNode> {
+        let mut inner = self.inner.write().ok()?;
+        let node = inner.nodes.get_mut(node_name)?;
+        if let Some(u) = patch.get("url").or_else(|| patch.get("base_url")).and_then(Value::as_str) {
+            node.base_url = u.trim_end_matches('/').to_string();
+        }
+        if let Some(h) = patch.get("hold").and_then(Value::as_bool) {
+            node.hold = h;
+        }
+        if let Some(d) = patch.get("draining").and_then(Value::as_bool) {
+            node.draining = d;
+        }
+        if let Some(w) = patch.get("weight").and_then(Value::as_f64) {
+            node.weight = w;
+        }
+        if let Some(t) = patch.get("tier").and_then(Value::as_str) {
+            node.tier = t.to_string();
+        }
+        if let Some(mc) = patch.get("max_concurrent").and_then(Value::as_i64) {
+            node.max_concurrent = Some(mc);
+        }
+        if let Some(ctx) = patch.get("max_ctx").and_then(Value::as_i64) {
+            node.max_ctx = Some(ctx);
+        }
+        if let Some(mem) = patch.get("max_memory_gib").and_then(Value::as_f64) {
+            node.max_memory_gib = Some(mem);
+        }
+        if let Some(r) = patch.get("role").and_then(Value::as_str) {
+            node.role = r.to_string();
+        }
+        Some(node.clone())
+    }
+
+    pub fn delete_node(&self, node_name: &str) -> bool {
+        let Ok(mut inner) = self.inner.write() else {
+            return false;
+        };
+        inner.nodes.remove(node_name).is_some()
+    }
+
+    pub fn get_node(&self, node_name: &str) -> Option<ClusterNode> {
+        self.inner.read().ok()?.nodes.get(node_name).cloned()
+    }
+
+    pub fn list_nodes(&self) -> Vec<ClusterNode> {
+        self.inner
+            .read()
+            .map(|inner| inner.nodes.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn list_routing_groups(&self) -> Vec<RoutingGroupState> {
+        self.inner
+            .read()
+            .map(|inner| inner.routing_groups.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn known_models(&self) -> Vec<String> {
+        let Ok(inner) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut set = HashSet::new();
+        for node in inner.nodes.values() {
+            for m in &node.models {
+                set.insert(m.clone());
+            }
+        }
+        let mut out: Vec<String> = set.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    pub fn status(&self) -> ClusterStatus {
+        let nodes = self.list_nodes();
+        let routing_groups = self.list_routing_groups();
+        let models = self.known_models();
+        let healthy_count = nodes.iter().filter(|n| n.healthy).count();
+        let routable_count = nodes.iter().filter(|n| n.is_routable()).count();
+        let total_active_requests = nodes.iter().map(|n| n.active_requests).sum();
+        let total_free_slots = nodes.iter().map(|n| n.free_slots).sum();
+        ClusterStatus {
+            node_count: nodes.len(),
+            healthy_count,
+            routable_count,
+            total_active_requests,
+            total_free_slots,
+            models,
+            routing_groups,
+            nodes,
+        }
+    }
+
+    pub fn record_probe_ok(&self, node_name: &str, body: Option<&Value>, now_secs: f64) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        let Some(node) = inner.nodes.get_mut(node_name) else {
+            return;
+        };
+        node.healthy = true;
+        node.consecutive_failures = 0;
+        node.last_probe_at = Some(now_secs);
+        node.last_error = None;
+        if let Some(val) = body {
+            if let Some(r) = val.get("ready").and_then(Value::as_bool) {
+                node.ready = r;
+            } else {
+                node.ready = true;
+            }
+            if let Some(fs) = val.get("free_slots").and_then(Value::as_u64) {
+                node.free_slots = fs as usize;
+            }
+            if let Some(models) = val.get("models").and_then(Value::as_array) {
+                node.models = models
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(ToString::to_string)
+                            .or_else(|| v.get("id").and_then(Value::as_str).map(ToString::to_string))
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    pub fn record_probe_err(&self, node_name: &str, err: String, now_secs: f64) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        let Some(node) = inner.nodes.get_mut(node_name) else {
+            return;
+        };
+        node.consecutive_failures += 1;
+        node.last_probe_at = Some(now_secs);
+        node.last_error = Some(err);
+        if node.consecutive_failures >= 2 {
+            node.healthy = false;
+        }
+    }
+
+    pub fn inc_active(&self, node_name: &str) {
+        if let Ok(mut inner) = self.inner.write() {
+            if let Some(n) = inner.nodes.get_mut(node_name) {
+                n.active_requests = n.active_requests.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn dec_active(&self, node_name: &str) {
+        if let Ok(mut inner) = self.inner.write() {
+            if let Some(n) = inner.nodes.get_mut(node_name) {
+                n.active_requests = n.active_requests.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Select best node for `model`, optionally constrained by a `routing_groups` entry.
+    pub fn select_node(
+        &self,
+        model: Option<&str>,
+        group_hint: Option<&str>,
+        exclude: &[String],
+    ) -> Option<ClusterNode> {
+        let inner = self.inner.read().ok()?;
+        let model_str = model.unwrap_or("").trim();
+
+        let (ordered_names, strategy): (Vec<String>, String) = if let Some(gname) = group_hint {
+            if let Some(g) = inner.routing_groups.get(gname) {
+                (g.members.clone(), g.strategy.clone())
+            } else {
+                (inner.nodes.keys().cloned().collect(), "least_loaded".into())
+            }
+        } else if let Some(g) = inner.routing_groups.get(model_str) {
+            (g.members.clone(), g.strategy.clone())
+        } else {
+            (inner.nodes.keys().cloned().collect(), "least_loaded".into())
+        };
+
+        let candidates: Vec<&ClusterNode> = ordered_names
+            .iter()
+            .filter_map(|name| inner.nodes.get(name))
+            .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
+            .filter(|n| !exclude.iter().any(|e| e == &n.name))
+            .filter(|n| n.is_routable())
+            .filter(|n| model_str.is_empty() || n.supports_model(model_str))
+            .collect();
+
+        if candidates.is_empty() {
+            // Fallback: any non-held, non-excluded node with a URL.
+            let fallback: Vec<&ClusterNode> = inner
+                .nodes
+                .values()
+                .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && !n.hold)
+                .filter(|n| !exclude.iter().any(|e| e == &n.name))
+                .collect();
+            return fallback
+                .into_iter()
+                .min_by(|a, b| a.load_score().total_cmp(&b.load_score()))
+                .cloned();
+        }
+
+        match strategy.as_str() {
+            "priority" => candidates.first().cloned().cloned(),
+            "round_robin" => {
+                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                Some(candidates[idx].clone())
+            }
+            _ => {
+                let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                let mut best: Option<&ClusterNode> = None;
+                for offset in 0..candidates.len() {
+                    let cand = candidates[(start + offset) % candidates.len()];
+                    match best {
+                        None => best = Some(cand),
+                        Some(b) if cand.load_score() < b.load_score() => best = Some(cand),
+                        _ => {}
+                    }
+                }
+                best.cloned()
+            }
+        }
+    }
+
+    pub fn spawn_health_probe_loop(
+        &self,
+        client: Client<HttpConnector, Full<Bytes>>,
+        interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let cluster = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let nodes = cluster.list_nodes();
+                let now = unix_now_f64();
+                for node in nodes {
+                    if node.base_url.is_empty() {
+                        continue;
+                    }
+                    let url = format!("{}/health", node.base_url);
+                    let Ok(uri) = url.parse::<hyper::Uri>() else {
+                        continue;
+                    };
+                    let Ok(req) = Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Full::new(Bytes::new()))
+                    else {
+                        continue;
+                    };
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        client.request(req),
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok(resp)) if resp.status().is_success() => {
+                            let body = resp.into_body().collect().await.ok().map(|b| b.to_bytes());
+                            let parsed = body
+                                .as_deref()
+                                .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+                            cluster.record_probe_ok(&node.name, parsed.as_ref(), now);
+                        }
+                        Ok(Ok(resp)) => {
+                            cluster.record_probe_err(
+                                &node.name,
+                                format!("HTTP {}", resp.status().as_u16()),
+                                now,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            cluster.record_probe_err(&node.name, e.to_string(), now);
+                        }
+                        Err(_) => {
+                            cluster.record_probe_err(&node.name, "probe timeout".into(), now);
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn apply_policy_to_node(node: &mut ClusterNode, pol: &NodePolicyRecord) {
+    node.hold = pol.hold;
+    if let Some(d) = pol.draining {
+        node.draining = d != 0;
+    }
+    if let Some(w) = pol.weight {
+        node.weight = w;
+    }
+    if let Some(ref t) = pol.tier {
+        node.tier = t.clone();
+    }
+    if let Some(ref u) = pol.url {
+        if !u.trim().is_empty() {
+            node.base_url = u.trim_end_matches('/').to_string();
+        }
+    }
+    node.max_ctx = pol.max_ctx;
+    node.max_concurrent = pol.max_concurrent.or(pol.concurrency_cap);
+    node.max_memory_gib = pol.max_memory_gib;
+}
+
+/// Evaluate `warm_schedules` rows at `now_unix_secs` (pure UTC + offset civil math, zero extra crates).
+pub fn evaluate_warm_schedules(
+    schedules: &[WarmScheduleRecord],
+    now_unix_secs: i64,
+) -> Vec<WarmScheduleDecision> {
+    schedules
+        .iter()
+        .map(|s| {
+            let offset_secs = parse_tz_offset_secs(&s.timezone);
+            let local_secs = now_unix_secs + offset_secs;
+            let days_since_epoch = local_secs.div_euclid(86_400);
+            let secs_of_day = local_secs.rem_euclid(86_400);
+            let hour = secs_of_day / 3600;
+            let min = (secs_of_day % 3600) / 60;
+            let local_hhmm = format!("{hour:02}:{min:02}");
+            // 1970-01-01 was Thursday (index 3 when mon=0).
+            let dow_idx = (days_since_epoch + 3).rem_euclid(7) as usize;
+            const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+            let local_day = DAYS[dow_idx].to_string();
+
+            let allowed_days: Vec<String> = serde_json::from_str(&s.days_json)
+                .unwrap_or_else(|_| DAYS.iter().map(|d| d.to_string()).collect());
+            let day_match = allowed_days
+                .iter()
+                .any(|d| d.trim().eq_ignore_ascii_case(&local_day));
+            let in_window = is_hhmm_in_window(&local_hhmm, &s.warm_start, &s.warm_end);
+            let is_warm = s.enabled && day_match && in_window;
+
+            WarmScheduleDecision {
+                node_name: s.node_name.clone(),
+                model_id: s.model_id.clone(),
+                is_warm,
+                cold_idle_timeout_sec: s.cold_idle_timeout_sec,
+                unload_on_cold: s.unload_on_cold,
+                local_day,
+                local_hhmm,
+            }
+        })
+        .collect()
+}
+
+fn parse_tz_offset_secs(tz: &str) -> i64 {
+    let t = tz.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("utc") || t.eq_ignore_ascii_case("z") {
+        return 0;
+    }
+    let (sign, rest) = if let Some(r) = t.strip_prefix('+') {
+        (1i64, r)
+    } else if let Some(r) = t.strip_prefix('-') {
+        (-1i64, r)
+    } else {
+        (1i64, t)
+    };
+    let mut parts = rest.split(':');
+    let h: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let m: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    sign * (h * 3600 + m * 60)
+}
+
+fn hhmm_to_mins(s: &str) -> Option<i32> {
+    let mut parts = s.trim().split(':');
+    let h: i32 = parts.next()?.parse().ok()?;
+    let m: i32 = parts.next()?.parse().ok()?;
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+fn is_hhmm_in_window(now: &str, start: &str, end: &str) -> bool {
+    let (Some(n), Some(s), Some(e)) = (hhmm_to_mins(now), hhmm_to_mins(start), hhmm_to_mins(end))
+    else {
+        return false;
+    };
+    if s == e {
+        return true;
+    }
+    if s < e {
+        n >= s && n < e
+    } else {
+        n >= s || n < e
+    }
+}
+
+pub fn unix_now_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn heartbeat_and_policy_routing() {
+        let cluster = ClusterState::new(
+            &["http://127.0.0.1:9001".into(), "http://127.0.0.1:9002".into()],
+            &[],
+        );
+        cluster.apply_heartbeat(
+            "worker-0",
+            &json!({"ready": true, "free_slots": 8, "models": ["qwen4-35b-a3b"]}),
+            100.0,
+        );
+        cluster.apply_heartbeat(
+            "worker-1",
+            &json!({"ready": true, "free_slots": 4, "models": ["qwen4-35b-a3b", "gemma-4-26b-a4b-it"]}),
+            100.0,
+        );
+
+        let n = cluster.select_node(Some("gemma-4-26b-a4b-it"), None, &[]).unwrap();
+        assert_eq!(n.name, "worker-1");
+
+        // Drain worker-0 -> routes qwen4 to worker-1
+        cluster.upsert_policy(&NodePolicyRecord {
+            node_name: "worker-0".into(),
+            hold: false,
+            weight: Some(1.0),
+            concurrency_cap: None,
+            max_memory_gib: None,
+            url: None,
+            tier: None,
+            max_ctx: None,
+            max_concurrent: None,
+            draining: Some(1),
+            updated_at: 101.0,
+        });
+        let q = cluster.select_node(Some("qwen4-35b-a3b"), None, &[]).unwrap();
+        assert_eq!(q.name, "worker-1");
+    }
+
+    #[test]
+    fn warm_schedule_evaluation_utc_plus_7() {
+        let sched = WarmScheduleRecord {
+            node_name: "worker-a".into(),
+            model_id: "qwen4-35b-a3b".into(),
+            enabled: true,
+            timezone: "+07:00".into(),
+            days_json: r#"["thu"]"#.into(),
+            warm_start: "08:00".into(),
+            warm_end: "20:00".into(),
+            cold_idle_timeout_sec: 300,
+            unload_on_cold: false,
+            updated_at: 0.0,
+        };
+        // 1970-01-01 03:00 UTC == 1970-01-01 10:00 +07:00 (Thursday)
+        let warm = evaluate_warm_schedules(&[sched.clone()], 3 * 3600);
+        assert!(warm[0].is_warm);
+        assert_eq!(warm[0].local_day, "thu");
+        assert_eq!(warm[0].local_hhmm, "10:00");
+
+        // 1970-01-01 15:00 UTC == 22:00 +07:00 -> cold
+        let cold = evaluate_warm_schedules(&[sched], 15 * 3600);
+        assert!(!cold[0].is_warm);
+        assert_eq!(cold[0].local_hhmm, "22:00");
+    }
+}

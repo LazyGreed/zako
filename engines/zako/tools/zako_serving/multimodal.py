@@ -10,6 +10,7 @@ import re
 import struct
 import urllib.request
 import uuid
+import wave
 import zlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -40,17 +41,36 @@ GEMMA4_IMAGE_SOFT_TOKEN_ID: int = 258880
 GEMMA4_EOI_TOKEN_ID: int = 258882
 IMAGE_PLACEHOLDER_STR: str = "<|image|>"
 
+ZKAU_MAGIC: bytes = b"ZKAU"
+ZKAU_VERSION: int = 1
+ZKAU_HEADER_STRUCT = struct.Struct("<4sIIIII")  # 24 bytes
+
+GEMMA4_AUDIO_SAMPLE_RATE: int = 16000
+GEMMA4_AUDIO_FRAME_DIM: int = 640
+GEMMA4_MAX_AUDIO_TOKENS: int = 750  # 30 s @ 25 tok/s (640 samples/tok)
+GEMMA4_BOA_TOKEN_ID: int = 256000
+GEMMA4_AUDIO_SOFT_TOKEN_ID: int = 258881
+GEMMA4_EOA_TOKEN_ID: int = 258883
+AUDIO_PLACEHOLDER_STR: str = "<|audio|>"
+
 SHM_DIR: str = "/dev/shm"
 SHM_PREFIX: str = "zako_vis_"
+AUDIO_SHM_PREFIX: str = "zako_aud_"
 MAX_IMAGE_BYTES: int = 20 * 1024 * 1024
 MAX_IMAGES_PER_REQUEST: int = 16
 REMOTE_FETCH_TIMEOUT_S: float = 10.0
+
+_G4VIS_HEADER_STRUCT = struct.Struct("<QIIQQ")  # 32 bytes
+_G4VIS_MAGIC_U64: int = int.from_bytes(b"ZKG4VIS1", "little")
+_G4VIS_ENTRY_SIZE: int = 184
+_G4VIS_UNIFIED_META_STRUCT = struct.Struct("<4s10Iff3I")  # 64 bytes
 
 _DATA_URL_RE = re.compile(
     r"^data:(?P<mime>image/[a-zA-Z0-9.+-]+)(?:;[a-zA-Z0-9=.+-]+)*;base64,(?P<b64>.+)$",
     re.DOTALL,
 )
 _SAFE_SHM_NAME_RE = re.compile(r"^zako_vis_[A-Za-z0-9_-]{4,64}$")
+_SAFE_AUDIO_SHM_NAME_RE = re.compile(r"^zako_aud_[A-Za-z0-9_-]{4,64}$")
 
 
 class MultimodalError(ValueError):
@@ -117,6 +137,17 @@ class ProcessedImage:
     n_soft_tokens: int
 
 
+@dataclass(frozen=True, slots=True)
+class ProcessedAudio:
+    """Gemma 4 unified audio frames ready for ZKAU SHM serialization."""
+
+    frames_f32: bytes  # [T, 640] little-endian float32 PCM in [-1.0, 1.0]
+    n_tokens: int
+    frame_dim: int = GEMMA4_AUDIO_FRAME_DIM
+    sample_rate: int = GEMMA4_AUDIO_SAMPLE_RATE
+    n_samples: int = 0
+
+
 @dataclass(slots=True)
 class VisionShmHandle:
     """Handle to a `/dev/shm/zako_vis_<rid>` binary vision payload."""
@@ -131,6 +162,32 @@ class VisionShmHandle:
 
     def unlink(self) -> bool:
         """Idempotently remove the SHM file if it still exists."""
+        if self._unlinked:
+            return False
+        self._unlinked = True
+        try:
+            os.unlink(self.shm_path)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+
+
+@dataclass(slots=True)
+class AudioShmHandle:
+    """Handle to a `/dev/shm/zako_aud_<rid>` binary audio payload."""
+
+    shm_name: str
+    shm_path: str
+    n_clips: int
+    total_tokens: int
+    token_counts: Tuple[int, ...]
+    byte_size: int
+    _unlinked: bool = False
+
+    def unlink(self) -> bool:
+        """Idempotently remove the audio SHM file if it still exists."""
         if self._unlinked:
             return False
         self._unlinked = True
@@ -282,6 +339,7 @@ def extract_multimodal_from_messages(
     *,
     allow_remote_urls: Optional[bool] = None,
     transcribe_fn: Optional[Callable[[AudioPayload], str]] = None,
+    native_audio: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[ImagePayload], List[AudioPayload]]:
     """Parse OpenAI `messages[].content` list blocks into normalized messages, images, and audio.
 
@@ -338,7 +396,9 @@ def extract_multimodal_from_messages(
                 audio_obj = block.get("input_audio") if isinstance(block.get("input_audio"), dict) else block
                 clip = _decode_input_audio(audio_obj)
                 audio_clips.append(clip)
-                if transcribe_fn is not None:
+                if native_audio:
+                    parts.append(AUDIO_PLACEHOLDER_STR)
+                elif transcribe_fn is not None:
                     transcript = (transcribe_fn(clip) or "").strip()
                     parts.append(f"[Audio transcript]: {transcript}")
                 else:
@@ -763,3 +823,301 @@ def expand_image_tokens(
 def estimate_vision_token_budget(soft_token_counts: Sequence[int]) -> int:
     """Return total prompt tokens consumed by images (`N_soft + 2` per image for BOI/EOI)."""
     return sum(int(n) + 2 for n in soft_token_counts)
+
+
+# ---------------------------------------------------------------------------
+# Gemma 4 Unified Audio Preprocessing, ZKAU SHM & Token Expansion
+# ---------------------------------------------------------------------------
+
+
+def inspect_g4vis_supports_audio(path: Optional[str]) -> bool:
+    """Return True iff `path` is a `.g4vis` UCFG file containing the unified audio projection."""
+    if not path or not isinstance(path, str):
+        return False
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(_G4VIS_HEADER_STRUCT.size)
+            if len(hdr) < _G4VIS_HEADER_STRUCT.size:
+                return False
+            magic, _version, n_tensors, _data_off, _res = _G4VIS_HEADER_STRUCT.unpack(hdr)
+            if magic != _G4VIS_MAGIC_U64:
+                return False
+            meta_off = _G4VIS_HEADER_STRUCT.size + int(n_tensors) * _G4VIS_ENTRY_SIZE
+            f.seek(meta_off)
+            meta_raw = f.read(_G4VIS_UNIFIED_META_STRUCT.size)
+            if len(meta_raw) < _G4VIS_UNIFIED_META_STRUCT.size:
+                return False
+            fields = _G4VIS_UNIFIED_META_STRUCT.unpack(meta_raw)
+            return fields[0] == b"UCFG" and int(fields[8]) != 0
+    except OSError:
+        return False
+
+
+def unlink_audio_shm(shm_name: str, *, shm_dir: str = SHM_DIR) -> bool:
+    """Safely unlink `/dev/shm/zako_aud_<rid>` if present."""
+    clean = str(shm_name or "").strip()
+    if not _SAFE_AUDIO_SHM_NAME_RE.match(clean):
+        return False
+    path = os.path.join(shm_dir, clean)
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def preprocess_gemma4_audio_wav(
+    wav_bytes: bytes,
+    *,
+    target_sr: int = GEMMA4_AUDIO_SAMPLE_RATE,
+    frame_dim: int = GEMMA4_AUDIO_FRAME_DIM,
+    max_tokens: int = GEMMA4_MAX_AUDIO_TOKENS,
+) -> ProcessedAudio:
+    """Decode PCM WAV to 16 kHz mono float32 in `[-1.0, 1.0]`, pad to `frame_dim`, cap `<= max_tokens`."""
+    if not wav_bytes or not isinstance(wav_bytes, (bytes, bytearray, memoryview)):
+        raise MultimodalError("Empty audio bytes", code="invalid_audio_data")
+    try:
+        with wave.open(io.BytesIO(bytes(wav_bytes)), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            n_frames = wf.getnframes()
+            comptype = wf.getcomptype()
+            raw_pcm = wf.readframes(n_frames)
+    except (wave.Error, EOFError, struct.error) as e:
+        raise MultimodalError(f"Invalid WAV audio payload: {e}", code="invalid_audio_data") from e
+
+    if comptype != "NONE":
+        raise MultimodalError(f"Unsupported WAV compression: {comptype}", code="invalid_audio_data")
+    if n_channels < 1 or framerate <= 0 or sampwidth not in (1, 2, 3, 4):
+        raise MultimodalError(
+            f"Unsupported WAV format (ch={n_channels}, sr={framerate}, width={sampwidth})",
+            code="invalid_audio_data",
+        )
+    if n_frames <= 0 or not raw_pcm:
+        raise MultimodalError("WAV audio clip contains zero samples", code="invalid_audio_data")
+
+    frame_stride = n_channels * sampwidth
+    actual_frames = len(raw_pcm) // frame_stride
+    if actual_frames <= 0:
+        raise MultimodalError("WAV audio clip truncated before first frame", code="invalid_audio_data")
+    raw_pcm = raw_pcm[: actual_frames * frame_stride]
+
+    if _np is not None:
+        if sampwidth == 1:
+            samples = (_np.frombuffer(raw_pcm, dtype=_np.uint8).astype(_np.float32) - 128.0) / 128.0
+        elif sampwidth == 2:
+            samples = _np.frombuffer(raw_pcm, dtype="<i2").astype(_np.float32) / 32768.0
+        elif sampwidth == 3:
+            b = _np.frombuffer(raw_pcm, dtype=_np.uint8).reshape(-1, 3)
+            v = (
+                b[:, 0].astype(_np.int32)
+                | (b[:, 1].astype(_np.int32) << 8)
+                | (b[:, 2].astype(_np.int32) << 16)
+            )
+            v = _np.where(v >= 0x800000, v - 0x1000000, v)
+            samples = v.astype(_np.float32) / 8388608.0
+        else:
+            samples = _np.frombuffer(raw_pcm, dtype="<i4").astype(_np.float32) / 2147483648.0
+
+        if n_channels > 1:
+            samples = samples.reshape(actual_frames, n_channels).mean(axis=1, dtype=_np.float32)
+
+        if framerate != target_sr and samples.size > 1:
+            out_len = max(1, int(round(samples.size * float(target_sr) / float(framerate))))
+            x_old = _np.linspace(0.0, float(samples.size - 1), num=samples.size, dtype=_np.float64)
+            x_new = _np.linspace(0.0, float(samples.size - 1), num=out_len, dtype=_np.float64)
+            samples = _np.interp(x_new, x_old, samples.astype(_np.float64)).astype(_np.float32)
+
+        samples = _np.clip(samples, -1.0, 1.0)
+        max_samples = int(max_tokens) * int(frame_dim)
+        if samples.size > max_samples:
+            samples = samples[:max_samples]
+        n_samples = int(samples.size)
+        n_tokens = max(1, (n_samples + frame_dim - 1) // frame_dim)
+        padded_len = n_tokens * frame_dim
+        if padded_len > n_samples:
+            padded = _np.zeros(padded_len, dtype="<f4")
+            padded[:n_samples] = samples
+        else:
+            padded = _np.ascontiguousarray(samples, dtype="<f4")
+        frames_bytes = padded.tobytes()
+    else:
+        mono: List[float] = []
+        for fi in range(actual_frames):
+            base = fi * frame_stride
+            acc = 0.0
+            for ch in range(n_channels):
+                off = base + ch * sampwidth
+                if sampwidth == 1:
+                    val = (raw_pcm[off] - 128.0) / 128.0
+                elif sampwidth == 2:
+                    val = struct.unpack_from("<h", raw_pcm, off)[0] / 32768.0
+                elif sampwidth == 3:
+                    v = raw_pcm[off] | (raw_pcm[off + 1] << 8) | (raw_pcm[off + 2] << 16)
+                    if v >= 0x800000:
+                        v -= 0x1000000
+                    val = v / 8388608.0
+                else:
+                    val = struct.unpack_from("<i", raw_pcm, off)[0] / 2147483648.0
+                acc += val
+            mono.append(acc / float(n_channels))
+
+        if framerate != target_sr and len(mono) > 1:
+            in_len = len(mono)
+            out_len = max(1, int(round(in_len * float(target_sr) / float(framerate))))
+            resampled: List[float] = []
+            scale = float(in_len - 1) / float(max(1, out_len - 1)) if out_len > 1 else 0.0
+            for i in range(out_len):
+                pos = i * scale
+                lo = int(pos)
+                hi = min(in_len - 1, lo + 1)
+                frac = pos - lo
+                resampled.append(mono[lo] * (1.0 - frac) + mono[hi] * frac)
+            mono = resampled
+
+        max_samples = int(max_tokens) * int(frame_dim)
+        if len(mono) > max_samples:
+            mono = mono[:max_samples]
+        n_samples = len(mono)
+        n_tokens = max(1, (n_samples + frame_dim - 1) // frame_dim)
+        padded_len = n_tokens * frame_dim
+        arr = array.array("f", (max(-1.0, min(1.0, x)) for x in mono))
+        if padded_len > n_samples:
+            arr.extend([0.0] * (padded_len - n_samples))
+        if struct.pack("=I", 1) != struct.pack("<I", 1):  # pragma: no cover
+            arr.byteswap()
+        frames_bytes = arr.tobytes()
+
+    return ProcessedAudio(
+        frames_f32=frames_bytes,
+        n_tokens=n_tokens,
+        frame_dim=int(frame_dim),
+        sample_rate=int(target_sr),
+        n_samples=n_samples,
+    )
+
+
+def write_audio_shm(
+    processed_clips: Sequence[ProcessedAudio],
+    *,
+    request_id: Optional[str] = None,
+    shm_dir: str = SHM_DIR,
+    frame_dim: int = GEMMA4_AUDIO_FRAME_DIM,
+) -> AudioShmHandle:
+    """Serialize preprocessed Gemma 4 unified audio frames into `/dev/shm/zako_aud_<rid>`."""
+    if not processed_clips:
+        raise MultimodalError("No audio clips to serialize to audio SHM", code="invalid_audio_data")
+
+    rid = re.sub(r"[^A-Za-z0-9_-]", "", str(request_id or "")) or uuid.uuid4().hex[:16]
+    shm_name = f"{AUDIO_SHM_PREFIX}{rid}"
+    shm_path = os.path.join(shm_dir, shm_name)
+
+    n_clips = len(processed_clips)
+    total_tokens = sum(int(c.n_tokens) for c in processed_clips)
+    token_counts = tuple(int(c.n_tokens) for c in processed_clips)
+
+    header = ZKAU_HEADER_STRUCT.pack(
+        ZKAU_MAGIC,
+        ZKAU_VERSION,
+        n_clips,
+        total_tokens,
+        int(frame_dim),
+        0,
+    )
+
+    fd = os.open(shm_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    total_bytes = 0
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(header)
+            total_bytes += len(header)
+            for clip in processed_clips:
+                f.write(clip.frames_f32)
+                total_bytes += len(clip.frames_f32)
+    except Exception:
+        try:
+            os.unlink(shm_path)
+        except OSError:
+            pass
+        raise
+
+    return AudioShmHandle(
+        shm_name=shm_name,
+        shm_path=shm_path,
+        n_clips=n_clips,
+        total_tokens=total_tokens,
+        token_counts=token_counts,
+        byte_size=total_bytes,
+    )
+
+
+def read_audio_shm(path_or_name: str, *, shm_dir: str = SHM_DIR) -> Dict[str, Any]:
+    """Read and validate a `ZKAU` binary SHM file (used by tests and diagnostics)."""
+    path = path_or_name if os.path.isabs(path_or_name) else os.path.join(shm_dir, path_or_name)
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < ZKAU_HEADER_STRUCT.size:
+        raise ValueError("ZKAU payload truncated before header")
+    magic, version, num_clips, total_tokens, frame_dim, flags = ZKAU_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != ZKAU_MAGIC:
+        raise ValueError(f"Invalid ZKAU magic: {magic!r}")
+    if version != ZKAU_VERSION:
+        raise ValueError(f"Unsupported ZKAU version: {version}")
+    expected_total = ZKAU_HEADER_STRUCT.size + int(total_tokens) * int(frame_dim) * 4
+    if len(raw) != expected_total:
+        raise ValueError(f"ZKAU byte size mismatch: got {len(raw)}, expected {expected_total}")
+    return {
+        "magic": magic,
+        "version": version,
+        "num_clips": num_clips,
+        "total_tokens": total_tokens,
+        "frame_dim": frame_dim,
+        "flags": flags,
+        "frames_f32": raw[ZKAU_HEADER_STRUCT.size :],
+    }
+
+
+def expand_audio_tokens(
+    token_ids: Sequence[int],
+    audio_token_counts: Sequence[int],
+    *,
+    placeholder_token_id: int = GEMMA4_BOA_TOKEN_ID,
+    boa_token_id: int = GEMMA4_BOA_TOKEN_ID,
+    soft_token_id: int = GEMMA4_AUDIO_SOFT_TOKEN_ID,
+    eoa_token_id: int = GEMMA4_EOA_TOKEN_ID,
+    max_audio_tokens: int = GEMMA4_MAX_AUDIO_TOKENS,
+) -> List[int]:
+    """Expand each `<|audio|>` placeholder token into `[256000, 258881 * T, 258883]`."""
+    if not audio_token_counts:
+        return list(token_ids)
+
+    for idx, n_tok in enumerate(audio_token_counts):
+        if n_tok < 1 or n_tok > max_audio_tokens:
+            raise MultimodalError(
+                f"Audio {idx} token count {n_tok} out of bounds [1, {max_audio_tokens}]",
+                code="invalid_audio_tokens",
+            )
+
+    expanded: List[int] = []
+    aud_idx = 0
+    n_clips = len(audio_token_counts)
+    for tid in token_ids:
+        if tid == placeholder_token_id and aud_idx < n_clips:
+            n_tok = int(audio_token_counts[aud_idx])
+            expanded.append(int(boa_token_id))
+            expanded.extend([int(soft_token_id)] * n_tok)
+            expanded.append(int(eoa_token_id))
+            aud_idx += 1
+        else:
+            expanded.append(int(tid))
+
+    while aud_idx < n_clips:
+        n_tok = int(audio_token_counts[aud_idx])
+        prefix = [int(boa_token_id)] + [int(soft_token_id)] * n_tok + [int(eoa_token_id)]
+        expanded = prefix + expanded
+        aud_idx += 1
+
+    return expanded

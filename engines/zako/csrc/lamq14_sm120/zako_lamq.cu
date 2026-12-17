@@ -22,6 +22,7 @@
 #include <fstream>
 #include <unistd.h>
 #include <poll.h>
+#include "../include/zako_ipc_uds.hpp"
 
 #include "safetensors_mmap.hpp"
 #include "json_lite.hpp"
@@ -292,6 +293,7 @@ int main(int argc, char** argv) {
     bool use_graph = true;
     bool daemon_mode = false;
     bool serve_stdin = false;
+    std::string ipc_uds_path = "";
     bool self_test_rollback = false;
     bool debug_norms = false;
     bool do_profile = false;
@@ -355,6 +357,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-graph") use_graph = false;
         else if (a == "--daemon") { daemon_mode = true; default_sp.stop_on_eos = true; }
         else if (a == "--serve-stdin") serve_stdin = true;
+        else if (a == "--ipc-uds" && i + 1 < argc) ipc_uds_path = argv[++i];
         else if (a == "--self-test-rollback") self_test_rollback = true;
         else if (a == "--debug-norms") debug_norms = true;
         else if (a == "--profile") do_profile = true;
@@ -479,7 +482,7 @@ int main(int argc, char** argv) {
     }
     eng.disable_adapt = (adapt_mode < 0);
     eng.preserve_exp_counts = !dump_cme_trace_path.empty();
-    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback, kv_mode);
+    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || !ipc_uds_path.empty() || self_test_rollback, kv_mode);
     bw_contract::ExpertResidencyManager residency_mgr;
     {
         bool policy_ok = true;
@@ -528,6 +531,216 @@ int main(int argc, char** argv) {
         std::vector<int64_t> pids = parse_i64_csv(prompt_ids_str);
         bool ok = eng.self_test_rollback(pids);
         return ok ? 0 : 1;
+    }
+
+    if (!ipc_uds_path.empty()) {
+        if (eng.spec_enabled && !eng.spec_graphs_ready) eng.capture_spec_graphs();
+        if (use_graph && !eng.graph_ready) eng.capture_decode_graph();
+
+        zako_ipc::ZkipUdsServer server;
+        if (!server.listen_path(ipc_uds_path)) {
+            fprintf(stderr, "[FATAL] Failed to bind --ipc-uds %s\n", ipc_uds_path.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[zako-lamq14] ZKIP v1 UDS listening: %s\n", ipc_uds_path.c_str());
+        zako_ipc::ZkipUdsClient client;
+        if (!server.accept_client(client)) {
+            fprintf(stderr, "[FATAL] Failed to accept on --ipc-uds %s\n", ipc_uds_path.c_str());
+            return 1;
+        }
+        const uint32_t caps = eng.dflash.enabled ? 1u : 0u;
+        if (!client.send_ready(0, 1u, static_cast<uint32_t>(eng.cache.max_seq), caps)) {
+            return 1;
+        }
+
+        zako_ipc::ZkipHeader hdr{};
+        std::vector<uint8_t> payload;
+        while (client.recv_frame(hdr, payload)) {
+            const auto op = static_cast<zako_ipc::Opcode>(hdr.msg_type);
+            if (op == zako_ipc::Opcode::QUIT) break;
+            if (op == zako_ipc::Opcode::PING) {
+                if (!client.send_pong(hdr.req_id, payload.data(), static_cast<uint32_t>(payload.size()))) break;
+                continue;
+            }
+            if (op == zako_ipc::Opcode::CANCEL) continue;
+            if (op != zako_ipc::Opcode::ADD) {
+                if (!client.send_err(hdr.req_id, 1u, "unsupported_opcode")) break;
+                continue;
+            }
+
+            zako_ipc::ZkipAddReq areq;
+            if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), areq)) {
+                if (!client.send_err(hdr.req_id, 2u, "bad_add_payload")) break;
+                continue;
+            }
+            static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+            const int max_prompt_len = std::max(1, eng.cache.max_seq - CONTEXT_SAFETY_MARGIN);
+            if (areq.prompt_ids.empty() || static_cast<int>(areq.prompt_ids.size()) >= max_prompt_len) {
+                if (!client.send_err(hdr.req_id, 3u, "context_length_exceeded")) break;
+                continue;
+            }
+
+            std::vector<int64_t> pids;
+            pids.reserve(areq.prompt_ids.size());
+            for (uint32_t id : areq.prompt_ids) pids.push_back(static_cast<int64_t>(id));
+            std::vector<int> stop_ids;
+            stop_ids.reserve(areq.stop_ids.size());
+            for (uint32_t id : areq.stop_ids) stop_ids.push_back(static_cast<int>(id));
+
+            auto sp = default_sp;
+            sp.temperature        = areq.hdr.temperature;
+            sp.think_temperature  = areq.hdr.think_temperature;
+            sp.top_p              = areq.hdr.top_p;
+            sp.top_k              = static_cast<int>(areq.hdr.top_k);
+            sp.min_p              = areq.hdr.min_p;
+            sp.presence_penalty   = areq.hdr.presence_penalty;
+            sp.frequency_penalty  = areq.hdr.frequency_penalty;
+            sp.repetition_penalty = areq.hdr.repetition_penalty;
+            sp.seed               = areq.hdr.seed;
+            sp.start_in_think     = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
+            sp.stop_on_eos        = !stop_ids.empty();
+
+            std::string eff_mode = spec_mode;
+            if (areq.hdr.mode_id == 1)      eff_mode = "nospec";
+            else if (areq.hdr.mode_id == 2) eff_mode = "dflash2";
+            else if (areq.hdr.mode_id == 3) eff_mode = "lookup";
+            else if (areq.hdr.mode_id == 4) eff_mode = "hybrid";
+            if (eff_mode == "dflash2" && !eng.dflash.enabled) {
+                if (!client.send_err(hdr.req_id, 4u, "dflash_not_loaded")) break;
+                continue;
+            }
+
+            zako_grammar::JsonGrammarMask* active_grammar = nullptr;
+            if (areq.hdr.grammar_mode != 0) {
+                if (!eng.ensure_grammar_ready()) {
+                    if (!client.send_err(hdr.req_id, 5u, "grammar_vocab_load_failed")) break;
+                    continue;
+                }
+                const auto gmode = (areq.hdr.grammar_mode == 2)
+                    ? zako_grammar::GrammarMode::JSON_VALUE
+                    : zako_grammar::GrammarMode::JSON_OBJECT;
+                std::vector<std::string> schema_keys_vec;
+                if (!areq.schema_keys.empty()) {
+                    size_t pos = 0;
+                    while (pos < areq.schema_keys.size()) {
+                        size_t c = areq.schema_keys.find(',', pos);
+                        if (c == std::string::npos) c = areq.schema_keys.size();
+                        if (c > pos) schema_keys_vec.push_back(areq.schema_keys.substr(pos, c - pos));
+                        if (c == areq.schema_keys.size()) break;
+                        pos = c + 1;
+                    }
+                }
+                eng.grammar_mask.reset(gmode, schema_keys_vec);
+                active_grammar = &eng.grammar_mask;
+                eff_mode = "nospec";
+            }
+
+            const int req_max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+            const int n_gen = std::max(1, std::min(req_max_new, eng.cache.max_seq - static_cast<int>(pids.size())));
+            std::unordered_map<int, int> token_counts;
+            std::mt19937_64 rng(sp.seed);
+
+            auto tp0 = std::chrono::steady_clock::now();
+            int tok = eng.prefill(pids, sp, token_counts, rng, active_grammar);
+            eng.adapt_hot_experts(20, 1, 0.20f, 1.05f);
+            auto tp1 = std::chrono::steady_clock::now();
+            if (tok < 0) {
+                if (!client.send_err(hdr.req_id, 6u, "prefill_failed")) break;
+                continue;
+            }
+            if (active_grammar) active_grammar->advance(tok);
+            const double pf_s = std::chrono::duration<double>(tp1 - tp0).count();
+            const double pf_tps = static_cast<double>(pids.size()) / std::max(1e-6, pf_s);
+
+            std::vector<int> out;
+            out.reserve(n_gen);
+            out.push_back(tok);
+            token_counts[tok]++;
+            uint32_t tok_u32 = static_cast<uint32_t>(tok);
+            if (!client.send_tok(hdr.req_id, 0u, &tok_u32, 1u)) break;
+
+            auto is_stop_id = [&](int t) {
+                for (int sid : stop_ids) if (t == sid) return true;
+                return false;
+            };
+
+            bool cancelled = false;
+            bool quit_during_gen = false;
+            auto check_ipc_cancel = [&]() -> bool {
+                while (zako_ipc::poll_readable(client.fd(), 0)) {
+                    zako_ipc::ZkipHeader chdr{};
+                    std::vector<uint8_t> cpay;
+                    if (!client.recv_frame(chdr, cpay)) {
+                        cancelled = true;
+                        quit_during_gen = true;
+                        return true;
+                    }
+                    const auto cop = static_cast<zako_ipc::Opcode>(chdr.msg_type);
+                    if (cop == zako_ipc::Opcode::PING) {
+                        client.send_pong(chdr.req_id, cpay.data(), static_cast<uint32_t>(cpay.size()));
+                    } else if (cop == zako_ipc::Opcode::CANCEL && (chdr.req_id == hdr.req_id || chdr.req_id == 0)) {
+                        cancelled = true;
+                        return true;
+                    } else if (cop == zako_ipc::Opcode::QUIT) {
+                        cancelled = true;
+                        quit_during_gen = true;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            auto td0 = std::chrono::steady_clock::now();
+            double avg_acc = 1.0;
+            if (!is_stop_id(tok) && !(active_grammar && active_grammar->is_done()) && n_gen > 1) {
+                if (eff_mode != "nospec") {
+                    BlackwellLAMQEngine::SpecStats sst;
+                    std::vector<uint32_t> batch_u32;
+                    auto on_toks = [&](const int* toks, int cnt) {
+                        if (cnt <= 0) return;
+                        batch_u32.resize(static_cast<size_t>(cnt));
+                        for (int i = 0; i < cnt; ++i) batch_u32[static_cast<size_t>(i)] = static_cast<uint32_t>(toks[i]);
+                        client.send_tok(hdr.req_id, 0u, batch_u32.data(), static_cast<uint16_t>(cnt));
+                    };
+                    eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks, structured_flag, check_ipc_cancel);
+                    avg_acc = static_cast<double>(sst.total_emitted) / std::max(1, sst.steps);
+                } else {
+                    bool in_think = sp.detect_in_think_from_prompt(pids);
+                    sp.update_think_state(in_think, tok);
+                    for (int s = 1; s < n_gen; ++s) {
+                        if (check_ipc_cancel()) break;
+                        tok = eng.decode_step(tok, sp, token_counts, rng, use_graph, in_think, active_grammar);
+                        if (tok < 0) break;
+                        if (active_grammar) active_grammar->advance(tok);
+                        sp.update_think_state(in_think, tok);
+                        out.push_back(tok);
+                        token_counts[tok]++;
+                        tok_u32 = static_cast<uint32_t>(tok);
+                        if (!client.send_tok(hdr.req_id, 0u, &tok_u32, 1u)) {
+                            quit_during_gen = true;
+                            break;
+                        }
+                        if (is_stop_id(tok) || (active_grammar && active_grammar->is_done())) break;
+                    }
+                }
+            }
+            auto td1 = std::chrono::steady_clock::now();
+            const double dec_s = std::chrono::duration<double>(td1 - td0).count();
+            const int dec_cnt = std::max(0, static_cast<int>(out.size()) - 1);
+            const double dec_tps = (dec_cnt > 0) ? (static_cast<double>(dec_cnt) / std::max(1e-6, dec_s)) : 0.0;
+
+            zako_ipc::ZkipDone done{};
+            done.completion_tokens = static_cast<uint32_t>(out.size());
+            done.cached_tokens     = 0u;
+            done.prefill_tps       = static_cast<float>(pf_tps);
+            done.decode_tps        = static_cast<float>(dec_tps);
+            done.avg_accept        = static_cast<float>(avg_acc);
+            done.prefix_hit_ns     = 0u;
+            done.vram_mib          = static_cast<float>(static_cast<double>(lamq_alloc_ledger().vram_peak_bytes) / (1024.0 * 1024.0));
+            const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
+            if (!client.send_done(hdr.req_id, done_flags, done) || quit_during_gen) break;
+        }
+        return 0;
     }
 
     if (serve_stdin) {

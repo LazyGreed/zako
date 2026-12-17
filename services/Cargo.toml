@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "zako-ipc",
+    "zako-mm",
+    "zako-worker",
+    "zako-fe",
+    "zako-pack",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

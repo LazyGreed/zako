@@ -10,7 +10,7 @@ from .access_control import AccessControlError, AuthContext, RequestLease
 from .http_adapter_common import AdapterRuntime
 from .http_adapter_metrics import _collect_observed_models, _compute_live_load
 from .model_discovery import context_model, public_model
-from .multimodal import MultimodalError, VisionShmHandle
+from .multimodal import AudioShmHandle, MultimodalError, VisionShmHandle
 from .stt import (
     AudioValidationError,
     MAX_AUDIO_BYTES,
@@ -761,9 +761,17 @@ def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, reques
     tools = body.get("tools")
 
     vis_handle: Optional[VisionShmHandle] = None
+    aud_handle: Optional[AudioShmHandle] = None
     try:
         if hasattr(rctx, "prepare_multimodal_chat"):
-            prompt_ids, starts_in_think, vis_handle = rctx.prepare_multimodal_chat(messages, tools, body)
+            try:
+                mm_res = rctx.prepare_multimodal_chat(messages, tools, body, return_audio_handle=True)
+            except TypeError:
+                mm_res = rctx.prepare_multimodal_chat(messages, tools, body)
+            if len(mm_res) == 4:
+                prompt_ids, starts_in_think, vis_handle, aud_handle = mm_res
+            else:
+                prompt_ids, starts_in_think, vis_handle = mm_res
         else:
             prompt_ids, starts_in_think = rctx.encode_chat(messages, tools, body)
     except MultimodalError as e:
@@ -786,9 +794,12 @@ def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, reques
             handler._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
             return
 
-        if vis_handle is not None:
+        if vis_handle is not None or aud_handle is not None:
             req_sampling = dict(req_sampling)
-            req_sampling["vis_shm"] = vis_handle.shm_name
+            if vis_handle is not None:
+                req_sampling["vis_shm"] = vis_handle.shm_name
+            if aud_handle is not None:
+                req_sampling["aud_shm"] = aud_handle.shm_name
 
         prompt_tok_count = len(prompt_ids)
         try:
@@ -857,4 +868,6 @@ def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, reques
     finally:
         if vis_handle is not None:
             vis_handle.unlink()
+        if aud_handle is not None:
+            aud_handle.unlink()
 

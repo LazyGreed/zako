@@ -4,6 +4,7 @@
 #include "zako_gemma4_forward.cuh"
 #include "zako_gemma4_sampling.cuh"
 #include "zako_gemma4_serve.cuh"
+#include "../include/zako_ipc_uds.hpp"
 
 namespace gemma4 {
 
@@ -42,6 +43,7 @@ static void print_usage(const char* prog) {
         "  --schema-keys <csv>  Optional allowed JSON object keys (comma-separated)\n"
         "  --serve-stdin        Run persistent READY/GEN/T/DONE/QUIT stdin server\n"
         "  --serve-batch        Run multi-slot ADD/TOK/DONE/CANCEL batch stdin server\n"
+        "  --ipc-uds <path>     Run binary ZKIP v1 Unix Domain Socket server\n"
         "  --max-slots <int>    Concurrent active batch slots 1..16 for --serve-batch (default: 2)\n"
         "  --max-parked-slots <int> Optional parked slots 0..48 for --serve-batch (default: 0, env ZAKO_MAX_PARKED_SLOTS)\n"
         "  --prompt-ids <csv>   One-shot prompt token IDs (non-serve mode)\n"
@@ -70,6 +72,7 @@ int main(int argc, char** argv) {
     gemma4::Gemma4Engine::SamplingParams default_sp{};
     bool        serve_stdin  = false;
     bool        serve_batch  = false;
+    std::string ipc_uds_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -115,6 +118,8 @@ int main(int argc, char** argv) {
             serve_stdin = true;
         } else if (a == "--serve-batch") {
             serve_batch = true;
+        } else if (a == "--ipc-uds" && i + 1 < argc) {
+            ipc_uds_path = argv[++i];
         } else if (a == "--max-slots" && i + 1 < argc) {
             max_slots = std::atoi(argv[++i]);
             max_slots_set = true;
@@ -184,13 +189,271 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fprintf(stderr,
-                     "[zako-gemma4] Vision encoder loaded: %s (%.2f MiB, layers=%d, proj_out=%d, img_tok=%d)\n",
+                     "[zako-gemma4] Vision encoder loaded: %s (%.2f MiB, unified=%d, layers=%d, proj_out=%d, img_tok=%d, supports_audio=%d)\n",
                      vision_path.c_str(),
                      static_cast<double>(vis->gpu_weight_bytes()) / (1024.0 * 1024.0),
+                     vis->is_unified() ? 1 : 0,
                      vis->config().num_layers,
                      vis->config().proj_out_dim,
-                     vis->config().image_token_id);
+                     vis->config().image_token_id,
+                     vis->supports_audio() ? 1 : 0);
         engine.vision = std::move(vis);
+    }
+
+    if (!ipc_uds_path.empty()) {
+        zako_ipc::ZkipUdsServer server;
+        if (!server.listen_path(ipc_uds_path)) {
+            std::fprintf(stderr, "[zako-gemma4] Failed to bind --ipc-uds %s\n", ipc_uds_path.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[zako-gemma4] ZKIP v1 UDS listening: %s\n", ipc_uds_path.c_str());
+        zako_ipc::ZkipUdsClient client;
+        if (!server.accept_client(client)) {
+            std::fprintf(stderr, "[zako-gemma4] Failed to accept on --ipc-uds %s\n", ipc_uds_path.c_str());
+            return 1;
+        }
+        uint32_t caps = 0u;
+        if (engine.has_assistant) caps |= 1u;
+        if (engine.vision && engine.vision->is_loaded()) caps |= 2u;
+        if (!client.send_ready(0, 1u, static_cast<uint32_t>(engine.max_seq), caps)) {
+            return 1;
+        }
+
+        auto unlink_vis_shm_safe = [](const std::string& raw) {
+            std::string clean = gemma4::vis_detail::sanitize_shm_name(raw);
+            if (!clean.empty()) {
+                std::string unlink_name = "/" + clean;
+                ::shm_unlink(unlink_name.c_str());
+            }
+        };
+
+        zako_ipc::ZkipHeader hdr{};
+        std::vector<uint8_t> payload;
+        while (client.recv_frame(hdr, payload)) {
+            const auto op = static_cast<zako_ipc::Opcode>(hdr.msg_type);
+            if (op == zako_ipc::Opcode::QUIT) break;
+            if (op == zako_ipc::Opcode::PING) {
+                if (!client.send_pong(hdr.req_id, payload.data(), static_cast<uint32_t>(payload.size()))) break;
+                continue;
+            }
+            if (op == zako_ipc::Opcode::CANCEL) continue;
+            if (op != zako_ipc::Opcode::ADD) {
+                if (!client.send_err(hdr.req_id, 1u, "unsupported_opcode")) break;
+                continue;
+            }
+
+            zako_ipc::ZkipAddReq areq;
+            if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), areq)) {
+                if (!client.send_err(hdr.req_id, 2u, "bad_add_payload")) break;
+                continue;
+            }
+            if (areq.prompt_ids.empty() || static_cast<int>(areq.prompt_ids.size()) >= engine.max_seq) {
+                if (!areq.vis_shm.empty()) unlink_vis_shm_safe(areq.vis_shm);
+                if (!client.send_err(hdr.req_id, 3u, "invalid_prompt_length")) break;
+                continue;
+            }
+
+            std::vector<int32_t> pids;
+            pids.reserve(areq.prompt_ids.size());
+            for (uint32_t id : areq.prompt_ids) pids.push_back(static_cast<int32_t>(id));
+            std::unordered_set<int32_t> stops;
+            if (areq.stop_ids.empty()) {
+                stops.insert(engine.cfg.eos_token_id);
+                stops.insert(engine.cfg.eot_token_id);
+            } else {
+                for (uint32_t id : areq.stop_ids) stops.insert(static_cast<int32_t>(id));
+            }
+
+            gemma4::Gemma4Engine::SamplingParams req_sp = default_sp;
+            req_sp.temp  = areq.hdr.temperature;
+            req_sp.top_p = areq.hdr.top_p;
+            req_sp.top_k = static_cast<int>(areq.hdr.top_k);
+            req_sp.min_p = areq.hdr.min_p;
+            req_sp.pres  = areq.hdr.presence_penalty;
+            req_sp.freq  = areq.hdr.frequency_penalty;
+            req_sp.rep   = areq.hdr.repetition_penalty;
+            req_sp.seed  = areq.hdr.seed;
+            if (areq.hdr.grammar_mode == 1)      req_sp.grammar_mode = zako_grammar::GrammarMode::JSON_OBJECT;
+            else if (areq.hdr.grammar_mode == 2) req_sp.grammar_mode = zako_grammar::GrammarMode::JSON_VALUE;
+            if (!areq.schema_keys.empty()) {
+                gemma4::Gemma4Engine::parse_csv_strings(areq.schema_keys, req_sp.schema_keys);
+            }
+
+            __nv_bfloat16* d_vis_emb = nullptr;
+            int n_vis = 0;
+            const bool has_vision = !areq.vis_shm.empty();
+            if (has_vision) {
+                if (!engine.vision || !engine.vision->is_loaded()) {
+                    unlink_vis_shm_safe(areq.vis_shm);
+                    if (!client.send_err(hdr.req_id, 4u, "vision_not_loaded")) break;
+                    continue;
+                }
+                gemma4::VisionShmPacket vis_pkt;
+                std::string vis_err;
+                if (!engine.vision->read_vis_shm(areq.vis_shm, vis_pkt, &vis_err)) {
+                    if (!client.send_err(hdr.req_id, 5u, "vision_shm_error")) break;
+                    continue;
+                }
+                const int est_vis = vis_pkt.total_soft_tokens(engine.vision->config().pooling_kernel_size);
+                if (est_vis > 0) {
+                    const size_t vis_bytes = static_cast<size_t>(est_vis) *
+                                             static_cast<size_t>(engine.cfg.hidden_size) * sizeof(__nv_bfloat16);
+                    if (cudaMalloc(&d_vis_emb, vis_bytes) != cudaSuccess) {
+                        if (!client.send_err(hdr.req_id, 6u, "vision_oom")) break;
+                        continue;
+                    }
+                    if (!engine.vision->encode(vis_pkt, d_vis_emb, n_vis, engine.stream, &vis_err)) {
+                        cudaFree(d_vis_emb);
+                        d_vis_emb = nullptr;
+                        if (!client.send_err(hdr.req_id, 7u, "vision_encode_failed")) break;
+                        continue;
+                    }
+                }
+                engine.active_vis_emb    = d_vis_emb;
+                engine.active_vis_n      = n_vis;
+                engine.active_vis_offset = 0;
+                engine.prefix_cache.reset();
+                engine.release_global_kv_pages(0);
+            }
+
+            auto cleanup_vision = [&]() {
+                if (has_vision) {
+                    engine.active_vis_emb    = nullptr;
+                    engine.active_vis_n      = 0;
+                    engine.active_vis_offset = 0;
+                    if (d_vis_emb != nullptr) {
+                        CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                        cudaFree(d_vis_emb);
+                        d_vis_emb = nullptr;
+                    }
+                    engine.prefix_cache.reset();
+                    engine.release_global_kv_pages(0);
+                }
+            };
+
+            bool cancelled = false;
+            bool quit_during_gen = false;
+            auto check_ipc_cancel = [&]() -> bool {
+                while (zako_ipc::poll_readable(client.fd(), 0)) {
+                    zako_ipc::ZkipHeader chdr{};
+                    std::vector<uint8_t> cpay;
+                    if (!client.recv_frame(chdr, cpay)) {
+                        cancelled = true;
+                        quit_during_gen = true;
+                        return true;
+                    }
+                    const auto cop = static_cast<zako_ipc::Opcode>(chdr.msg_type);
+                    if (cop == zako_ipc::Opcode::PING) {
+                        client.send_pong(chdr.req_id, cpay.data(), static_cast<uint32_t>(cpay.size()));
+                    } else if (cop == zako_ipc::Opcode::CANCEL && (chdr.req_id == hdr.req_id || chdr.req_id == 0)) {
+                        cancelled = true;
+                        return true;
+                    } else if (cop == zako_ipc::Opcode::QUIT) {
+                        cancelled = true;
+                        quit_during_gen = true;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            engine.prefix_cache.load_env_override();
+            int n_prompt = static_cast<int>(pids.size());
+            if (n_prompt >= engine.max_seq) n_prompt = engine.max_seq - 1;
+            const int reuse_len = engine.prefix_cache.compute_reuse_len(pids, n_prompt);
+            if (reuse_len == 0) engine.release_global_kv_pages(0);
+            int pos = reuse_len;
+            auto t_pf0 = std::chrono::steady_clock::now();
+            bool kv_oom = false;
+            while (pos < n_prompt) {
+                if (check_ipc_cancel()) break;
+                const int step = std::min(engine.chunk_cap, n_prompt - pos);
+                const bool is_last = (pos + step == n_prompt);
+                if (!engine.prepare_global_write_range(0, pos, step)) {
+                    kv_oom = true;
+                    break;
+                }
+                engine.forward_chunk(pids.data() + pos, step, pos, is_last, false);
+                pos += step;
+            }
+            if (kv_oom) {
+                engine.prefix_cache.reset();
+                engine.release_global_kv_pages(0);
+                cleanup_vision();
+                if (!client.send_err(hdr.req_id, 8u, "kv_oom")) break;
+                continue;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+            if (cancelled) {
+                engine.prefix_cache.reset();
+                engine.release_global_kv_pages(0);
+                cleanup_vision();
+                zako_ipc::ZkipDone done{};
+                done.cached_tokens = static_cast<uint32_t>(reuse_len);
+                if (!client.send_done(hdr.req_id, zako_ipc::FLAG_CANCELLED, done) || quit_during_gen) break;
+                continue;
+            }
+
+            engine.prefix_cache.commit_prefill(pids.data(), reuse_len, n_prompt);
+            engine.dedup_or_register_cow_prefix_pages(0, pids.data(), n_prompt);
+            auto t_pf1 = std::chrono::steady_clock::now();
+            const double pf_sec = std::chrono::duration<double>(t_pf1 - t_pf0).count();
+            const double pf_tps = (pf_sec > 1e-9) ? (static_cast<double>(n_prompt) / pf_sec) : 0.0;
+
+            zako_grammar::JsonGrammarMask* active_grammar = nullptr;
+            if (req_sp.has_grammar() && engine.ensure_vocab_loaded()) {
+                engine.single_grammar.reset(req_sp.grammar_mode, req_sp.schema_keys);
+                active_grammar = &engine.single_grammar;
+            }
+
+            uint64_t rng = req_sp.seed ? req_sp.seed : 42ULL;
+            std::unordered_map<int32_t, int> token_counts;
+            std::vector<gemma4::Gemma4Engine::ProbCand> scratch_dist;
+            const int req_max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+            auto t_dec0 = std::chrono::steady_clock::now();
+            int generated = 0;
+
+            int32_t next_tok = engine.sample_token_with_grammar(req_sp, rng, token_counts, scratch_dist, active_grammar, 0);
+            for (int step = 0; step < req_max_new && pos < engine.max_seq; ++step) {
+                uint32_t tok_u32 = static_cast<uint32_t>(next_tok);
+                if (!client.send_tok(hdr.req_id, 0u, &tok_u32, 1u)) {
+                    quit_during_gen = true;
+                    break;
+                }
+                token_counts[next_tok]++;
+                generated++;
+                if (active_grammar != nullptr) {
+                    active_grammar->advance(next_tok);
+                    if (active_grammar->is_done()) break;
+                }
+                if (stops.find(next_tok) != stops.end()) break;
+                if (step + 1 >= req_max_new || pos + 1 >= engine.max_seq) break;
+                if (check_ipc_cancel()) break;
+                if (!engine.prepare_global_write_range(0, pos, 1)) break;
+                engine.forward_decode_b1(next_tok, pos);
+                engine.prefix_cache.append_token(next_tok);
+                pos += 1;
+                next_tok = engine.sample_token_with_grammar(req_sp, rng, token_counts, scratch_dist, active_grammar, 0);
+            }
+            auto t_dec1 = std::chrono::steady_clock::now();
+            const double dec_sec = std::chrono::duration<double>(t_dec1 - t_dec0).count();
+            const double dec_tps = (generated > 1 && dec_sec > 1e-9)
+                ? (static_cast<double>(generated - 1) / dec_sec) : 0.0;
+
+            cleanup_vision();
+
+            zako_ipc::ZkipDone done{};
+            done.completion_tokens = static_cast<uint32_t>(generated);
+            done.cached_tokens     = static_cast<uint32_t>(reuse_len);
+            done.prefill_tps       = static_cast<float>(pf_tps);
+            done.decode_tps        = static_cast<float>(dec_tps);
+            done.avg_accept        = 1.0f;
+            done.prefix_hit_ns     = 0u;
+            done.vram_mib          = 0.0f;
+            const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
+            if (!client.send_done(hdr.req_id, done_flags, done) || quit_during_gen) break;
+        }
+        return 0;
     }
 
     if (serve_batch) {
@@ -227,6 +490,7 @@ int main(int argc, char** argv) {
 
             gemma4::Gemma4Engine::SamplingParams req_sp = default_sp;
             std::string vis_shm;
+            std::string aud_shm;
             std::string kv_tok;
             while (iss >> kv_tok) {
                 size_t eq = kv_tok.find('=');
@@ -244,6 +508,7 @@ int main(int argc, char** argv) {
                 else if (k == "grammar") req_sp.grammar_mode = gemma4::Gemma4Engine::parse_grammar_mode_str(v);
                 else if (k == "schema_keys") gemma4::Gemma4Engine::parse_csv_strings(v, req_sp.schema_keys);
                 else if (k == "vis_shm") vis_shm = v;
+                else if (k == "aud_shm") aud_shm = v;
             }
 
             auto unlink_vis_shm_safe = [](const std::string& raw) {
@@ -257,6 +522,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> pids;
             if (!gemma4::parse_i32_csv(ids_csv, pids)) {
                 if (!vis_shm.empty()) unlink_vis_shm_safe(vis_shm);
+                if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                 std::printf("ERR invalid_prompt_ids\n");
                 std::fflush(stdout);
                 continue;
@@ -269,12 +535,14 @@ int main(int argc, char** argv) {
             if (has_vision) {
                 if (!engine.vision || !engine.vision->is_loaded()) {
                     unlink_vis_shm_safe(vis_shm);
+                    if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                     std::printf("ERR vision_not_loaded\n");
                     std::fflush(stdout);
                     continue;
                 }
                 std::string vis_err;
                 if (!engine.vision->read_vis_shm(vis_shm, vis_pkt, &vis_err)) {
+                    if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                     std::fprintf(stderr, "[zako-gemma4] read_vis_shm failed: %s\n", vis_err.c_str());
                     std::printf("ERR vision_shm_error\n");
                     std::fflush(stdout);
@@ -286,6 +554,7 @@ int main(int argc, char** argv) {
                                              static_cast<size_t>(engine.cfg.hidden_size) * sizeof(__nv_bfloat16);
                     cudaError_t alloc_err = cudaMalloc(&d_vis_emb, vis_bytes);
                     if (alloc_err != cudaSuccess) {
+                        if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                         std::fprintf(stderr, "[zako-gemma4] vision alloc failed: %s\n",
                                      cudaGetErrorString(alloc_err));
                         std::printf("ERR vision_oom\n");
@@ -295,18 +564,97 @@ int main(int argc, char** argv) {
                     if (!engine.vision->encode(vis_pkt, d_vis_emb, n_vis, engine.stream, &vis_err)) {
                         cudaFree(d_vis_emb);
                         d_vis_emb = nullptr;
+                        if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                         std::fprintf(stderr, "[zako-gemma4] vision encode failed: %s\n", vis_err.c_str());
                         std::printf("ERR vision_encode_failed\n");
                         std::fflush(stdout);
                         continue;
                     }
                 }
-                // Bypass prefix-cache reuse for image-bearing prompts
-                engine.prefix_cache.reset();
-                engine.release_global_kv_pages(0);
                 engine.active_vis_emb    = d_vis_emb;
                 engine.active_vis_n      = n_vis;
                 engine.active_vis_offset = 0;
+            }
+
+            __nv_bfloat16* d_aud_emb = nullptr;
+            int n_aud = 0;
+            gemma4::AudioShmPacket aud_pkt;
+            const bool has_audio = !aud_shm.empty();
+            if (has_audio) {
+                if (!engine.vision || !engine.vision->supports_audio()) {
+                    unlink_vis_shm_safe(aud_shm);
+                    if (d_vis_emb != nullptr) {
+                        CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                        cudaFree(d_vis_emb);
+                        d_vis_emb = nullptr;
+                    }
+                    engine.active_vis_emb = nullptr;
+                    engine.active_vis_n = 0;
+                    engine.active_vis_offset = 0;
+                    std::printf("ERR audio_not_loaded\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::string aud_err;
+                if (!engine.vision->read_aud_shm(aud_shm, aud_pkt, &aud_err)) {
+                    if (d_vis_emb != nullptr) {
+                        CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                        cudaFree(d_vis_emb);
+                        d_vis_emb = nullptr;
+                    }
+                    engine.active_vis_emb = nullptr;
+                    engine.active_vis_n = 0;
+                    engine.active_vis_offset = 0;
+                    std::fprintf(stderr, "[zako-gemma4] read_aud_shm failed: %s\n", aud_err.c_str());
+                    std::printf("ERR audio_shm_error\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int est_aud = aud_pkt.total_tokens;
+                if (est_aud > 0) {
+                    const size_t aud_bytes = static_cast<size_t>(est_aud) *
+                                             static_cast<size_t>(engine.cfg.hidden_size) * sizeof(__nv_bfloat16);
+                    cudaError_t alloc_err = cudaMalloc(&d_aud_emb, aud_bytes);
+                    if (alloc_err != cudaSuccess) {
+                        if (d_vis_emb != nullptr) {
+                            CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                            cudaFree(d_vis_emb);
+                            d_vis_emb = nullptr;
+                        }
+                        engine.active_vis_emb = nullptr;
+                        engine.active_vis_n = 0;
+                        engine.active_vis_offset = 0;
+                        std::fprintf(stderr, "[zako-gemma4] audio alloc failed: %s\n",
+                                     cudaGetErrorString(alloc_err));
+                        std::printf("ERR audio_oom\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (!engine.vision->encode_audio(aud_pkt, d_aud_emb, n_aud, engine.stream, &aud_err)) {
+                        cudaFree(d_aud_emb);
+                        d_aud_emb = nullptr;
+                        if (d_vis_emb != nullptr) {
+                            CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                            cudaFree(d_vis_emb);
+                            d_vis_emb = nullptr;
+                        }
+                        engine.active_vis_emb = nullptr;
+                        engine.active_vis_n = 0;
+                        engine.active_vis_offset = 0;
+                        std::fprintf(stderr, "[zako-gemma4] audio encode failed: %s\n", aud_err.c_str());
+                        std::printf("ERR audio_encode_failed\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+                engine.active_aud_emb    = d_aud_emb;
+                engine.active_aud_n      = n_aud;
+                engine.active_aud_offset = 0;
+            }
+            if (has_vision || has_audio) {
+                // Bypass prefix-cache reuse for image/audio-bearing prompts
+                engine.prefix_cache.reset();
+                engine.release_global_kv_pages(0);
             }
 
             std::unordered_set<int32_t> stops;
@@ -324,16 +672,25 @@ int main(int argc, char** argv) {
                 ? default_mode
                 : req_mode;
             auto st = engine.generate(pids, req_max_new, stops, req_sp, true, active_mode, gamma);
-            if (has_vision) {
+            if (has_vision || has_audio) {
                 engine.active_vis_emb    = nullptr;
                 engine.active_vis_n      = 0;
                 engine.active_vis_offset = 0;
-                if (d_vis_emb != nullptr) {
+                engine.active_aud_emb    = nullptr;
+                engine.active_aud_n      = 0;
+                engine.active_aud_offset = 0;
+                if (d_vis_emb != nullptr || d_aud_emb != nullptr) {
                     CUDA_CHECK(cudaStreamSynchronize(engine.stream));
-                    cudaFree(d_vis_emb);
-                    d_vis_emb = nullptr;
+                    if (d_vis_emb != nullptr) {
+                        cudaFree(d_vis_emb);
+                        d_vis_emb = nullptr;
+                    }
+                    if (d_aud_emb != nullptr) {
+                        cudaFree(d_aud_emb);
+                        d_aud_emb = nullptr;
+                    }
                 }
-                // Disable prefix-cache retention for image-bearing prompts
+                // Disable prefix-cache retention for image/audio-bearing prompts
                 engine.prefix_cache.reset();
                 engine.release_global_kv_pages(0);
             }

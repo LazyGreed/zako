@@ -1,0 +1,618 @@
+use bytes::{BufMut, BytesMut};
+
+use crate::frame::{
+    AddHeader, Opcode, ZkipError, ZkipHeader, ADD_HEADER_LEN, DONE_PAYLOAD_LEN,
+    KV_DELTA_HEADER_LEN, READY_PAYLOAD_LEN, ZKIP_HEADER_LEN, ZKIP_MAX_PAYLOAD,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddRequest {
+    pub max_new: u32,
+    pub temperature: f32,
+    pub think_temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: u32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub seed: u64,
+    pub think_budget: u32,
+    pub grammar_mode: u8,
+    pub mode_id: u8,
+    pub stop_ids: Vec<u32>,
+    pub prompt_ids: Vec<u32>,
+    pub vis_shm: String,
+    pub schema_keys: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyInfo {
+    pub max_slots: u32,
+    pub max_ctx: u32,
+    pub caps_flags: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoneStats {
+    pub completion_tokens: u32,
+    pub cached_tokens: u32,
+    pub prefill_tps: f32,
+    pub decode_tps: f32,
+    pub avg_accept: f32,
+    pub prefix_hit_ns: u64,
+    pub vram_mib: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvDelta {
+    pub clear: bool,
+    pub inserted: Vec<u64>,
+    pub evicted: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZkipMessage {
+    // Worker -> Engine
+    Add(AddRequest),
+    Cancel,
+    Ping(Vec<u8>),
+    Quit,
+    Park,
+    Resume,
+    // Engine -> Worker
+    Ready(ReadyInfo),
+    Tok(Vec<u32>),
+    Done(DoneStats),
+    Err { code: u16, message: String },
+    Pong(Vec<u8>),
+    KvDelta(KvDelta),
+    Parked,
+    Resumed,
+}
+
+impl ZkipMessage {
+    #[inline]
+    pub const fn opcode(&self) -> Opcode {
+        match self {
+            Self::Add(_) => Opcode::Add,
+            Self::Cancel => Opcode::Cancel,
+            Self::Ping(_) => Opcode::Ping,
+            Self::Quit => Opcode::Quit,
+            Self::Park => Opcode::Park,
+            Self::Resume => Opcode::Resume,
+            Self::Ready(_) => Opcode::Ready,
+            Self::Tok(_) => Opcode::Tok,
+            Self::Done(_) => Opcode::Done,
+            Self::Err { .. } => Opcode::Err,
+            Self::Pong(_) => Opcode::Pong,
+            Self::KvDelta(_) => Opcode::KvDelta,
+            Self::Parked => Opcode::Parked,
+            Self::Resumed => Opcode::Resumed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZkipFrame {
+    pub req_id: u64,
+    pub flags: u32,
+    pub message: ZkipMessage,
+}
+
+impl ZkipFrame {
+    #[inline]
+    pub const fn new(req_id: u64, flags: u32, message: ZkipMessage) -> Self {
+        Self {
+            req_id,
+            flags,
+            message,
+        }
+    }
+}
+
+/// Zero-copy borrowed view over an encoded payload (avoids heap allocations on hot path).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZkipPayloadRef<'a> {
+    Add {
+        header: AddHeader,
+        stops_le: &'a [u8],
+        prompt_le: &'a [u8],
+        vis_shm: &'a str,
+        schema_keys: &'a str,
+    },
+    Cancel,
+    Ping(&'a [u8]),
+    Quit,
+    Park,
+    Resume,
+    Ready(ReadyInfo),
+    Tok {
+        count: u16,
+        tokens_le: &'a [u8],
+    },
+    Done(DoneStats),
+    Err {
+        code: u16,
+        message: &'a str,
+    },
+    Pong(&'a [u8]),
+    KvDelta {
+        clear: bool,
+        n_ins: u32,
+        n_evict: u32,
+        hashes_le: &'a [u8],
+    },
+    Parked,
+    Resumed,
+}
+
+#[inline]
+fn write_u32_slice_le(dst: &mut BytesMut, src: &[u32]) {
+    dst.reserve(src.len() * 4);
+    for &v in src {
+        dst.put_u32_le(v);
+    }
+}
+
+#[inline]
+fn write_u64_slice_le(dst: &mut BytesMut, src: &[u64]) {
+    dst.reserve(src.len() * 8);
+    for &v in src {
+        dst.put_u64_le(v);
+    }
+}
+
+#[inline]
+fn read_u32_vec_le(src: &[u8], count: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(count);
+    for chunk in src.chunks_exact(4) {
+        out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    out
+}
+
+#[inline]
+fn read_u64_vec_le(src: &[u8], count: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(count);
+    for chunk in src.chunks_exact(8) {
+        out.push(u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+    out
+}
+
+/// Encode only the message payload into `dst` (cleared before writing) and return the 24-byte header.
+/// Designed for `writev` (`IoSlice` header + payload) without copying the payload twice.
+pub fn encode_payload(
+    req_id: u64,
+    flags: u32,
+    msg: &ZkipMessage,
+    dst: &mut BytesMut,
+) -> Result<ZkipHeader, ZkipError> {
+    dst.clear();
+    match msg {
+        ZkipMessage::Add(req) => {
+            let n_stops = u16::try_from(req.stop_ids.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let n_prompt = u32::try_from(req.prompt_ids.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let vis_shm_len = u16::try_from(req.vis_shm.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let schema_keys_len =
+                u16::try_from(req.schema_keys.len()).map_err(|_| ZkipError::LengthOverflow)?;
+
+            let total_len = ADD_HEADER_LEN
+                .checked_add(req.stop_ids.len().checked_mul(4).ok_or(ZkipError::LengthOverflow)?)
+                .and_then(|n| n.checked_add(req.prompt_ids.len().checked_mul(4)?))
+                .and_then(|n| n.checked_add(req.vis_shm.len()))
+                .and_then(|n| n.checked_add(req.schema_keys.len()))
+                .ok_or(ZkipError::LengthOverflow)?;
+
+            if total_len > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(
+                    u32::try_from(total_len).unwrap_or(u32::MAX),
+                ));
+            }
+
+            let hdr = AddHeader {
+                max_new: req.max_new,
+                temperature: req.temperature,
+                think_temperature: req.think_temperature,
+                top_p: req.top_p,
+                min_p: req.min_p,
+                top_k: req.top_k,
+                presence_penalty: req.presence_penalty,
+                frequency_penalty: req.frequency_penalty,
+                repetition_penalty: req.repetition_penalty,
+                _pad0: 0,
+                seed: req.seed,
+                think_budget: req.think_budget,
+                n_stops,
+                grammar_mode: req.grammar_mode,
+                mode_id: req.mode_id,
+                n_prompt,
+                vis_shm_len,
+                schema_keys_len,
+            };
+
+            dst.reserve(total_len);
+            dst.extend_from_slice(&hdr.to_bytes());
+            write_u32_slice_le(dst, &req.stop_ids);
+            write_u32_slice_le(dst, &req.prompt_ids);
+            dst.extend_from_slice(req.vis_shm.as_bytes());
+            dst.extend_from_slice(req.schema_keys.as_bytes());
+        }
+        ZkipMessage::Cancel | ZkipMessage::Quit | ZkipMessage::Park | ZkipMessage::Resume | ZkipMessage::Parked | ZkipMessage::Resumed => {}
+        ZkipMessage::Ping(data) | ZkipMessage::Pong(data) => {
+            if data.len() > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(
+                    u32::try_from(data.len()).unwrap_or(u32::MAX),
+                ));
+            }
+            dst.extend_from_slice(data);
+        }
+        ZkipMessage::Ready(info) => {
+            dst.reserve(READY_PAYLOAD_LEN);
+            dst.put_u32_le(info.max_slots);
+            dst.put_u32_le(info.max_ctx);
+            dst.put_u32_le(info.caps_flags);
+        }
+        ZkipMessage::Tok(tokens) => {
+            let count = u16::try_from(tokens.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let total_len = 4 + tokens.len() * 4;
+            if total_len > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(total_len as u32));
+            }
+            dst.reserve(total_len);
+            dst.put_u16_le(count);
+            dst.put_u16_le(0);
+            write_u32_slice_le(dst, tokens);
+        }
+        ZkipMessage::Done(stats) => {
+            dst.reserve(DONE_PAYLOAD_LEN);
+            dst.put_u32_le(stats.completion_tokens);
+            dst.put_u32_le(stats.cached_tokens);
+            dst.put_u32_le(stats.prefill_tps.to_bits());
+            dst.put_u32_le(stats.decode_tps.to_bits());
+            dst.put_u32_le(stats.avg_accept.to_bits());
+            dst.put_u64_le(stats.prefix_hit_ns);
+            dst.put_u32_le(stats.vram_mib.to_bits());
+        }
+        ZkipMessage::Err { code, message } => {
+            let total_len = 2usize
+                .checked_add(message.len())
+                .ok_or(ZkipError::LengthOverflow)?;
+            if total_len > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(
+                    u32::try_from(total_len).unwrap_or(u32::MAX),
+                ));
+            }
+            dst.reserve(total_len);
+            dst.put_u16_le(*code);
+            dst.extend_from_slice(message.as_bytes());
+        }
+        ZkipMessage::KvDelta(delta) => {
+            let n_ins = u32::try_from(delta.inserted.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let n_evict = u32::try_from(delta.evicted.len()).map_err(|_| ZkipError::LengthOverflow)?;
+            let total_hashes = delta
+                .inserted
+                .len()
+                .checked_add(delta.evicted.len())
+                .ok_or(ZkipError::LengthOverflow)?;
+            let total_len = KV_DELTA_HEADER_LEN
+                .checked_add(total_hashes.checked_mul(8).ok_or(ZkipError::LengthOverflow)?)
+                .ok_or(ZkipError::LengthOverflow)?;
+            if total_len > ZKIP_MAX_PAYLOAD as usize {
+                return Err(ZkipError::PayloadTooLarge(
+                    u32::try_from(total_len).unwrap_or(u32::MAX),
+                ));
+            }
+            dst.reserve(total_len);
+            dst.put_u8(u8::from(delta.clear));
+            dst.extend_from_slice(&[0u8; 3]);
+            dst.put_u32_le(n_ins);
+            dst.put_u32_le(n_evict);
+            write_u64_slice_le(dst, &delta.inserted);
+            write_u64_slice_le(dst, &delta.evicted);
+        }
+    }
+
+    let payload_len = u32::try_from(dst.len()).map_err(|_| ZkipError::LengthOverflow)?;
+    if payload_len > ZKIP_MAX_PAYLOAD {
+        return Err(ZkipError::PayloadTooLarge(payload_len));
+    }
+    Ok(ZkipHeader::new(msg.opcode(), req_id, payload_len, flags))
+}
+
+/// Encode full 24-byte header + payload into a single contiguous `BytesMut`.
+pub fn encode_frame(frame: &ZkipFrame, dst: &mut BytesMut) -> Result<(), ZkipError> {
+    dst.clear();
+    dst.resize(ZKIP_HEADER_LEN, 0);
+    let mut payload_buf = dst.split_off(ZKIP_HEADER_LEN);
+    let hdr = encode_payload(frame.req_id, frame.flags, &frame.message, &mut payload_buf)?;
+    dst[..ZKIP_HEADER_LEN].copy_from_slice(&hdr.to_bytes());
+    dst.unsplit(payload_buf);
+    Ok(())
+}
+
+/// Zero-copy decode of payload bytes given an already-validated header.
+pub fn decode_payload_ref<'a>(
+    header: &ZkipHeader,
+    payload: &'a [u8],
+) -> Result<ZkipPayloadRef<'a>, ZkipError> {
+    let expected = header.payload_len as usize;
+    if payload.len() < expected {
+        return Err(ZkipError::TruncatedPayload {
+            expected,
+            actual: payload.len(),
+        });
+    }
+    if payload.len() > expected {
+        return Err(ZkipError::TrailingBytes {
+            expected,
+            actual: payload.len(),
+        });
+    }
+    let op = header.opcode()?;
+    match op {
+        Opcode::Add => {
+            if payload.len() < ADD_HEADER_LEN {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: ADD_HEADER_LEN,
+                    actual: payload.len(),
+                });
+            }
+            let hdr_arr: &[u8; ADD_HEADER_LEN] = payload[..ADD_HEADER_LEN].try_into().unwrap();
+            let add_hdr = AddHeader::from_bytes(hdr_arr);
+            let stops_bytes = (add_hdr.n_stops as usize)
+                .checked_mul(4)
+                .ok_or(ZkipError::LengthOverflow)?;
+            let prompt_bytes = (add_hdr.n_prompt as usize)
+                .checked_mul(4)
+                .ok_or(ZkipError::LengthOverflow)?;
+            let vis_bytes = add_hdr.vis_shm_len as usize;
+            let schema_bytes = add_hdr.schema_keys_len as usize;
+
+            let total = ADD_HEADER_LEN
+                .checked_add(stops_bytes)
+                .and_then(|n| n.checked_add(prompt_bytes))
+                .and_then(|n| n.checked_add(vis_bytes))
+                .and_then(|n| n.checked_add(schema_bytes))
+                .ok_or(ZkipError::LengthOverflow)?;
+            if payload.len() < total {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: total,
+                    actual: payload.len(),
+                });
+            }
+            if payload.len() > total {
+                return Err(ZkipError::TrailingBytes {
+                    expected: total,
+                    actual: payload.len(),
+                });
+            }
+            let mut off = ADD_HEADER_LEN;
+            let stops_le = &payload[off..off + stops_bytes];
+            off += stops_bytes;
+            let prompt_le = &payload[off..off + prompt_bytes];
+            off += prompt_bytes;
+            let vis_shm = std::str::from_utf8(&payload[off..off + vis_bytes])?;
+            off += vis_bytes;
+            let schema_keys = std::str::from_utf8(&payload[off..off + schema_bytes])?;
+            Ok(ZkipPayloadRef::Add {
+                header: add_hdr,
+                stops_le,
+                prompt_le,
+                vis_shm,
+                schema_keys,
+            })
+        }
+        Opcode::Cancel | Opcode::Quit | Opcode::Park | Opcode::Resume | Opcode::Parked | Opcode::Resumed => {
+            if !payload.is_empty() {
+                return Err(ZkipError::TrailingBytes {
+                    expected: 0,
+                    actual: payload.len(),
+                });
+            }
+            Ok(match op {
+                Opcode::Cancel => ZkipPayloadRef::Cancel,
+                Opcode::Quit => ZkipPayloadRef::Quit,
+                Opcode::Park => ZkipPayloadRef::Park,
+                Opcode::Resume => ZkipPayloadRef::Resume,
+                Opcode::Parked => ZkipPayloadRef::Parked,
+                Opcode::Resumed => ZkipPayloadRef::Resumed,
+                _ => unreachable!(),
+            })
+        }
+        Opcode::Ping => Ok(ZkipPayloadRef::Ping(payload)),
+        Opcode::Pong => Ok(ZkipPayloadRef::Pong(payload)),
+        Opcode::Ready => {
+            if payload.len() != READY_PAYLOAD_LEN {
+                return Err(if payload.len() < READY_PAYLOAD_LEN {
+                    ZkipError::TruncatedPayload {
+                        expected: READY_PAYLOAD_LEN,
+                        actual: payload.len(),
+                    }
+                } else {
+                    ZkipError::TrailingBytes {
+                        expected: READY_PAYLOAD_LEN,
+                        actual: payload.len(),
+                    }
+                });
+            }
+            let max_slots = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+            let max_ctx = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+            let caps_flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            Ok(ZkipPayloadRef::Ready(ReadyInfo {
+                max_slots,
+                max_ctx,
+                caps_flags,
+            }))
+        }
+        Opcode::Tok => {
+            if payload.len() < 4 {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: 4,
+                    actual: payload.len(),
+                });
+            }
+            let count = u16::from_le_bytes([payload[0], payload[1]]);
+            let total = 4 + (count as usize) * 4;
+            if payload.len() < total {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: total,
+                    actual: payload.len(),
+                });
+            }
+            if payload.len() > total {
+                return Err(ZkipError::TrailingBytes {
+                    expected: total,
+                    actual: payload.len(),
+                });
+            }
+            Ok(ZkipPayloadRef::Tok {
+                count,
+                tokens_le: &payload[4..total],
+            })
+        }
+        Opcode::Done => {
+            if payload.len() != DONE_PAYLOAD_LEN {
+                return Err(if payload.len() < DONE_PAYLOAD_LEN {
+                    ZkipError::TruncatedPayload {
+                        expected: DONE_PAYLOAD_LEN,
+                        actual: payload.len(),
+                    }
+                } else {
+                    ZkipError::TrailingBytes {
+                        expected: DONE_PAYLOAD_LEN,
+                        actual: payload.len(),
+                    }
+                });
+            }
+            let u32_at = |o: usize| u32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
+            let f32_at = |o: usize| f32::from_bits(u32_at(o));
+            let prefix_hit_ns = u64::from_le_bytes(payload[20..28].try_into().unwrap());
+            Ok(ZkipPayloadRef::Done(DoneStats {
+                completion_tokens: u32_at(0),
+                cached_tokens: u32_at(4),
+                prefill_tps: f32_at(8),
+                decode_tps: f32_at(12),
+                avg_accept: f32_at(16),
+                prefix_hit_ns,
+                vram_mib: f32_at(28),
+            }))
+        }
+        Opcode::Err => {
+            if payload.len() < 2 {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: 2,
+                    actual: payload.len(),
+                });
+            }
+            let code = u16::from_le_bytes([payload[0], payload[1]]);
+            let message = std::str::from_utf8(&payload[2..])?;
+            Ok(ZkipPayloadRef::Err { code, message })
+        }
+        Opcode::KvDelta => {
+            if payload.len() < KV_DELTA_HEADER_LEN {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: KV_DELTA_HEADER_LEN,
+                    actual: payload.len(),
+                });
+            }
+            let clear = payload[0] != 0;
+            let n_ins = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+            let n_evict = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            let total_hashes = (n_ins as usize)
+                .checked_add(n_evict as usize)
+                .ok_or(ZkipError::LengthOverflow)?;
+            let total = KV_DELTA_HEADER_LEN
+                .checked_add(total_hashes.checked_mul(8).ok_or(ZkipError::LengthOverflow)?)
+                .ok_or(ZkipError::LengthOverflow)?;
+            if payload.len() < total {
+                return Err(ZkipError::TruncatedPayload {
+                    expected: total,
+                    actual: payload.len(),
+                });
+            }
+            if payload.len() > total {
+                return Err(ZkipError::TrailingBytes {
+                    expected: total,
+                    actual: payload.len(),
+                });
+            }
+            Ok(ZkipPayloadRef::KvDelta {
+                clear,
+                n_ins,
+                n_evict,
+                hashes_le: &payload[KV_DELTA_HEADER_LEN..total],
+            })
+        }
+    }
+}
+
+/// Decode an owned `ZkipFrame` from a validated header and payload slice.
+pub fn decode_frame(header: &ZkipHeader, payload: &[u8]) -> Result<ZkipFrame, ZkipError> {
+    let view = decode_payload_ref(header, payload)?;
+    let message = match view {
+        ZkipPayloadRef::Add {
+            header: h,
+            stops_le,
+            prompt_le,
+            vis_shm,
+            schema_keys,
+        } => ZkipMessage::Add(AddRequest {
+            max_new: h.max_new,
+            temperature: h.temperature,
+            think_temperature: h.think_temperature,
+            top_p: h.top_p,
+            min_p: h.min_p,
+            top_k: h.top_k,
+            presence_penalty: h.presence_penalty,
+            frequency_penalty: h.frequency_penalty,
+            repetition_penalty: h.repetition_penalty,
+            seed: h.seed,
+            think_budget: h.think_budget,
+            grammar_mode: h.grammar_mode,
+            mode_id: h.mode_id,
+            stop_ids: read_u32_vec_le(stops_le, h.n_stops as usize),
+            prompt_ids: read_u32_vec_le(prompt_le, h.n_prompt as usize),
+            vis_shm: vis_shm.to_owned(),
+            schema_keys: schema_keys.to_owned(),
+        }),
+        ZkipPayloadRef::Cancel => ZkipMessage::Cancel,
+        ZkipPayloadRef::Ping(b) => ZkipMessage::Ping(b.to_vec()),
+        ZkipPayloadRef::Quit => ZkipMessage::Quit,
+        ZkipPayloadRef::Park => ZkipMessage::Park,
+        ZkipPayloadRef::Resume => ZkipMessage::Resume,
+        ZkipPayloadRef::Ready(info) => ZkipMessage::Ready(info),
+        ZkipPayloadRef::Tok { count, tokens_le } => {
+            ZkipMessage::Tok(read_u32_vec_le(tokens_le, count as usize))
+        }
+        ZkipPayloadRef::Done(stats) => ZkipMessage::Done(stats),
+        ZkipPayloadRef::Err { code, message } => ZkipMessage::Err {
+            code,
+            message: message.to_owned(),
+        },
+        ZkipPayloadRef::Pong(b) => ZkipMessage::Pong(b.to_vec()),
+        ZkipPayloadRef::KvDelta {
+            clear,
+            n_ins,
+            n_evict,
+            hashes_le,
+        } => {
+            let ins_bytes = (n_ins as usize) * 8;
+            ZkipMessage::KvDelta(KvDelta {
+                clear,
+                inserted: read_u64_vec_le(&hashes_le[..ins_bytes], n_ins as usize),
+                evicted: read_u64_vec_le(&hashes_le[ins_bytes..], n_evict as usize),
+            })
+        }
+        ZkipPayloadRef::Parked => ZkipMessage::Parked,
+        ZkipPayloadRef::Resumed => ZkipMessage::Resumed,
+    };
+    Ok(ZkipFrame {
+        req_id: header.req_id,
+        flags: header.flags,
+        message,
+    })
+}

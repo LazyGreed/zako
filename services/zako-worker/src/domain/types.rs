@@ -1,0 +1,320 @@
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+
+pub const WORKER_SECRET_HEADER: &str = "x-zako-worker-secret";
+
+/// Constant-time verification of `X-Zako-Worker-Secret`.
+/// Returns `true` if no secret is configured (`None` or empty) or if header matches exactly.
+pub fn verify_worker_secret(expected: Option<&str>, provided: Option<&str>) -> bool {
+    let Some(exp) = expected.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(got) = provided else {
+        return false;
+    };
+    exp.as_bytes().ct_eq(got.as_bytes()).into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotState {
+    Unloaded,
+    Loading,
+    Ready,
+    Parked,
+    Evicting,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ModelCapabilities {
+    pub supports_vision: bool,
+    pub supports_audio: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: serde_json::Value,
+}
+
+impl ChatMessage {
+    pub fn content_text(&self) -> String {
+        match &self.content {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(t);
+                    }
+                }
+                out
+            }
+            serde_json::Value::Null => String::new(),
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default)]
+    pub min_p: f32,
+    #[serde(default)]
+    pub top_k: u32,
+    #[serde(default)]
+    pub presence_penalty: f32,
+    #[serde(default)]
+    pub frequency_penalty: f32,
+    #[serde(default = "default_repetition_penalty")]
+    pub repetition_penalty: f32,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub stop: Option<serde_json::Value>,
+    #[serde(default)]
+    pub think_budget: u32,
+    #[serde(default)]
+    pub think_temperature: Option<f32>,
+}
+
+fn default_max_tokens() -> u32 {
+    512
+}
+fn default_temperature() -> f32 {
+    0.7
+}
+fn default_top_p() -> f32 {
+    0.95
+}
+fn default_repetition_penalty() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub prompt: String,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default)]
+    pub min_p: f32,
+    #[serde(default)]
+    pub top_k: u32,
+    #[serde(default)]
+    pub presence_penalty: f32,
+    #[serde(default)]
+    pub frequency_penalty: f32,
+    #[serde(default = "default_repetition_penalty")]
+    pub repetition_penalty: f32,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub stream: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatChoice {
+    pub index: u32,
+    pub message: ChatMessage,
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    pub usage: UsageStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatChunkChoice {
+    pub index: u32,
+    pub delta: ChatDelta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionChunk {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatChunkChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChoice {
+    pub index: u32,
+    pub text: String,
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChoice>,
+    pub usage: UsageStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioTranscriptionResponse {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub object: &'static str,
+    pub owned_by: &'static str,
+    pub state: SlotState,
+    pub resident: bool,
+    pub max_seq: u32,
+    pub max_slots: u32,
+    pub estimated_memory_gib: f64,
+    pub supports_vision: bool,
+    pub supports_audio: bool,
+    pub kv: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelsListResponse {
+    pub object: &'static str,
+    pub data: Vec<ModelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: &'static str,
+    pub service: &'static str,
+    pub loaded_models: usize,
+    pub memory_used_gib: f64,
+    pub memory_budget_gib: f64,
+    pub models: Vec<ModelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub message: String,
+    #[serde(rename = "type")]
+    pub error_type: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub error: ErrorBody,
+}
+
+#[derive(Debug, Error)]
+pub enum WorkerError {
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("model not found: {0}")]
+    ModelNotFound(String),
+    #[error("insufficient memory budget: need {needed_gib:.2} GiB, budget {budget_gib:.2} GiB")]
+    InsufficientMemory { needed_gib: f64, budget_gib: f64 },
+    #[error("unsupported capability: {0}")]
+    UnsupportedCapability(String),
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    #[error("engine error ({code}): {message}")]
+    Engine { code: u16, message: String },
+    #[error("ipc error: {0}")]
+    Ipc(#[from] zako_ipc::ZkipError),
+    #[error("multimodal error: {0}")]
+    Multimodal(#[from] zako_mm::MmError),
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl WorkerError {
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::Unauthorized => 401,
+            Self::ModelNotFound(_) => 404,
+            Self::InsufficientMemory { .. } => 507,
+            Self::UnsupportedCapability(_) => 400,
+            Self::BadRequest(_) => 400,
+            Self::Multimodal(e) => e.http_status(),
+            Self::Engine { .. } | Self::Ipc(_) | Self::Tokenizer(_) | Self::Io(_) | Self::Internal(_) => 500,
+        }
+    }
+
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::ModelNotFound(_) => "model_not_found",
+            Self::InsufficientMemory { .. } => "insufficient_memory",
+            Self::UnsupportedCapability(_) => "unsupported_capability",
+            Self::BadRequest(_) => "bad_request",
+            Self::Multimodal(e) => e.code(),
+            Self::Engine { .. } => "engine_error",
+            Self::Ipc(_) => "ipc_error",
+            Self::Tokenizer(_) => "tokenizer_error",
+            Self::Io(_) => "io_error",
+            Self::Internal(_) => "internal_error",
+        }
+    }
+
+    pub fn to_error_response(&self) -> ErrorResponse {
+        ErrorResponse {
+            error: ErrorBody {
+                message: self.to_string(),
+                error_type: "worker_error".to_string(),
+                code: self.code().to_string(),
+            },
+        }
+    }
+}
+
+pub type WorkerResult<T> = Result<T, WorkerError>;

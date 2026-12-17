@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import io
 import json
 import os
@@ -681,3 +682,223 @@ def test_input_audio_splicing_in_prepare_multimodal_chat():
     assert vis_handle is None
     assert ids == [1, 2, 3, 4]
     assert "[Audio transcript]: turn on the lights" in str(captured_messages[0]["content"])
+
+
+# ---------------------------------------------------------------------------
+# 6. Gemma 4 12B Unified Audio: WAV Framing, ZKAU SHM, Token Expansion & Routing
+# ---------------------------------------------------------------------------
+
+
+def _make_pcm_wav_bytes(
+    *,
+    sample_rate: int = 16000,
+    n_channels: int = 1,
+    n_frames: int = 1600,
+    amp: float = 0.5,
+) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(n_channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        frames = bytearray()
+        for i in range(n_frames):
+            val = int(max(-32768, min(32767, round(amp * 32767.0 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate)))))
+            sample_b = struct.pack("<h", val)
+            for _ in range(n_channels):
+                frames.extend(sample_b)
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def test_gemma4_audio_wav_framing_mono_stereo_resample_and_cap():
+    # 16 kHz mono, 1000 samples -> ceil(1000 / 640) = 2 tokens (1280 float32 samples, zero-padded)
+    wav_1k = _make_pcm_wav_bytes(sample_rate=16000, n_channels=1, n_frames=1000, amp=0.5)
+    proc = multimodal.preprocess_gemma4_audio_wav(wav_1k)
+    assert proc.n_tokens == 2
+    assert proc.frame_dim == 640
+    assert proc.n_samples == 1000
+    assert len(proc.frames_f32) == 2 * 640 * 4
+    vals = struct.unpack(f"<{2 * 640}f", proc.frames_f32)
+    assert max(abs(v) for v in vals) <= 1.0
+    assert all(v == 0.0 for v in vals[1000:])
+
+    # Stereo 32 kHz, 3200 frames (0.1 s) -> mono 16 kHz ~1600 frames -> ceil(1600 / 640) = 3 tokens
+    wav_stereo = _make_pcm_wav_bytes(sample_rate=32000, n_channels=2, n_frames=3200, amp=0.25)
+    proc_s = multimodal.preprocess_gemma4_audio_wav(wav_stereo)
+    assert proc_s.n_tokens == 3
+    assert proc_s.n_samples == 1600
+    assert len(proc_s.frames_f32) == 3 * 640 * 4
+
+    # 31 s @ 16 kHz -> capped at 750 tokens (30 s = 480,000 samples)
+    wav_long = _make_pcm_wav_bytes(sample_rate=16000, n_channels=1, n_frames=16000 * 31, amp=0.1)
+    proc_long = multimodal.preprocess_gemma4_audio_wav(wav_long)
+    assert proc_long.n_tokens == 750
+    assert proc_long.n_samples == 750 * 640
+    assert len(proc_long.frames_f32) == 750 * 640 * 4
+
+
+def test_zkau_audio_shm_roundtrip_and_unlink(tmp_path):
+    clip1 = multimodal.preprocess_gemma4_audio_wav(_make_pcm_wav_bytes(n_frames=640))
+    clip2 = multimodal.preprocess_gemma4_audio_wav(_make_pcm_wav_bytes(n_frames=1281))
+    assert clip1.n_tokens == 1
+    assert clip2.n_tokens == 3
+
+    handle = multimodal.write_audio_shm([clip1, clip2], request_id="test_aud_rt", shm_dir=str(tmp_path))
+    try:
+        assert handle.shm_name == "zako_aud_test_aud_rt"
+        assert handle.n_clips == 2
+        assert handle.total_tokens == 4
+        assert handle.token_counts == (1, 3)
+        assert handle.byte_size == 24 + 4 * 640 * 4
+
+        parsed = multimodal.read_audio_shm(handle.shm_name, shm_dir=str(tmp_path))
+        assert parsed["magic"] == b"ZKAU"
+        assert parsed["version"] == 1
+        assert parsed["num_clips"] == 2
+        assert parsed["total_tokens"] == 4
+        assert parsed["frame_dim"] == 640
+        assert parsed["flags"] == 0
+        assert parsed["frames_f32"] == clip1.frames_f32 + clip2.frames_f32
+    finally:
+        handle.unlink()
+    assert not os.path.exists(handle.shm_path)
+
+
+def test_expand_audio_tokens_sequence():
+    # Single clip T=3
+    ids = [10, multimodal.GEMMA4_BOA_TOKEN_ID, 20]
+    out = multimodal.expand_audio_tokens(ids, [3])
+    assert out == [10, 256000, 258881, 258881, 258881, 258883, 20]
+
+    # Multiple clips T=2, T=1
+    ids2 = [1, multimodal.GEMMA4_BOA_TOKEN_ID, 2, multimodal.GEMMA4_BOA_TOKEN_ID, 3]
+    out2 = multimodal.expand_audio_tokens(ids2, [2, 1])
+    assert out2 == [1, 256000, 258881, 258881, 258883, 2, 256000, 258881, 258883, 3]
+
+
+def test_inspect_g4vis_supports_audio_ucfg_vs_vcfg(tmp_path):
+    def _write_dummy_g4vis(path, meta_bytes: bytes, n_tensors: int = 11):
+        hdr = struct.pack("<QIIQQ", int.from_bytes(b"ZKG4VIS1", "little"), 1, n_tensors, 64, 0)
+        table = b"\x00" * (n_tensors * 184)
+        path.write_bytes(hdr + table + meta_bytes)
+
+    ucfg_aud = struct.pack(
+        "<4s10Iff3I",
+        b"UCFG", 3840, 6912, 1120, 16, 3, 3840, 258880, 1, 640, 258881, 1e-6, 1e-5, 280, 0, 0,
+    )
+    ucfg_no_aud = struct.pack(
+        "<4s10Iff3I",
+        b"UCFG", 3840, 6912, 1120, 16, 3, 3840, 258880, 0, 640, 258881, 1e-6, 1e-5, 280, 0, 0,
+    )
+    vcfg = struct.pack(
+        "<4s11Iff2I",
+        b"VCFG", 1152, 4304, 27, 16, 72, 16, 3, 10240, 2816, 258880, 280, 1e-6, 100.0, 0, 0,
+    )
+    p_aud = tmp_path / "unified_aud.g4vis"
+    p_no = tmp_path / "unified_no_aud.g4vis"
+    p_sig = tmp_path / "siglip.g4vis"
+    _write_dummy_g4vis(p_aud, ucfg_aud, 11)
+    _write_dummy_g4vis(p_no, ucfg_no_aud, 10)
+    _write_dummy_g4vis(p_sig, vcfg, 326)
+
+    assert multimodal.inspect_g4vis_supports_audio(str(p_aud)) is True
+    assert multimodal.inspect_g4vis_supports_audio(str(p_no)) is False
+    assert multimodal.inspect_g4vis_supports_audio(str(p_sig)) is False
+    assert multimodal.inspect_g4vis_supports_audio(str(tmp_path / "missing.g4vis")) is False
+
+
+def test_native_audio_routing_vs_whisper_fallback():
+    class _FakeAudioTokenizer:
+        eos_token_id = 1
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            if tok == multimodal.AUDIO_PLACEHOLDER_STR:
+                return multimodal.GEMMA4_BOA_TOKEN_ID
+            return -1
+
+        def apply_chat_template(self, messages, **kwargs):
+            content = str(messages[0]["content"])
+            if multimodal.AUDIO_PLACEHOLDER_STR in content:
+                return [10, multimodal.GEMMA4_BOA_TOKEN_ID, 20]
+            return [10, 99, 20]
+
+    class _FailIfCalledStt(stt.SttBackend):
+        def is_available(self) -> bool:
+            return True
+
+        def transcribe(self, audio_bytes: bytes, **kwargs) -> stt.TranscriptionResult:
+            raise AssertionError("Whisper STT must NOT be invoked when supports_audio=True")
+
+    class _SpyStt(stt.SttBackend):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def transcribe(self, audio_bytes: bytes, **kwargs) -> stt.TranscriptionResult:
+            self.calls += 1
+            return stt.TranscriptionResult(text="hello from whisper", backend="spy")
+
+    class _FakeWorker:
+        cmd = ["zako-gemma4"]
+        supports_vision = True
+        supports_audio = True
+
+    b64_wav = base64.b64encode(_make_pcm_wav_bytes(n_frames=1280)).decode("ascii")  # 2 tokens
+    msgs = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Listen:"},
+                {"type": "input_audio", "input_audio": {"data": b64_wav, "format": "wav"}},
+            ],
+        }
+    ]
+
+    # Case 1: supports_audio=True -> native ZKAU SHM, NO Whisper call
+    ctx_native = service.ServerContext(
+        model_id="gemma-4-12b-it",
+        tokenizer=_FakeAudioTokenizer(),
+        worker=_FakeWorker(),
+        max_seq=4096,
+        default_reasoning_effort="none",
+        default_max_tokens=256,
+        backend_desc="test",
+        supports_vision=True,
+        supports_audio=True,
+    )
+    ids, _, vis_handle, aud_handle = ctx_native.prepare_multimodal_chat(
+        msgs, None, {}, stt_backend=_FailIfCalledStt(), return_audio_handle=True
+    )
+    try:
+        assert vis_handle is None
+        assert aud_handle is not None
+        assert aud_handle.total_tokens == 2
+        assert aud_handle.shm_name.startswith("zako_aud_")
+        assert ids == [10, 256000, 258881, 258881, 258883, 20]
+    finally:
+        if aud_handle is not None:
+            aud_handle.unlink()
+
+    # Case 2: supports_audio=False -> Whisper STT fallback, aud_handle is None
+    spy = _SpyStt()
+    ctx_fallback = service.ServerContext(
+        model_id="gemma-4-26b-a4b",
+        tokenizer=_FakeAudioTokenizer(),
+        worker=_FakeWorker(),
+        max_seq=4096,
+        default_reasoning_effort="none",
+        default_max_tokens=256,
+        backend_desc="test",
+        supports_vision=True,
+        supports_audio=False,
+    )
+    ids_fb, _, vis_fb, aud_fb = ctx_fallback.prepare_multimodal_chat(
+        msgs, None, {}, stt_backend=spy, return_audio_handle=True
+    )
+    assert spy.calls == 1
+    assert vis_fb is None
+    assert aud_fb is None
+    assert ids_fb == [10, 99, 20]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Zero-PyTorch safetensors -> 64B-aligned flat binary packer for Gemma-4 NVFP4 (.g4fp4,
-both MoE e.g. 26B-A4B and dense e.g. 12B) and Gemma-4 Assistant (.g4as) on DGX / zako.
+both MoE e.g. 26B-A4B and dense e.g. 12B) and Gemma-4 Assistant (.g4as) on zako.
 
 Binary format (little-endian, matches zako Q4IQ flat-binary conventions):
   Header (32 bytes, '<QIIQQ'):
@@ -42,6 +42,9 @@ ENTRY_SIZE = struct.calcsize(ENTRY_FMT)    # 184
 VIS_META_FMT = "<4s11Iff2I"
 VIS_META_SIZE = struct.calcsize(VIS_META_FMT)  # 64
 VIS_META_MAGIC = b"VCFG"
+UNIFIED_VIS_META_FMT = "<4s10Iff3I"
+UNIFIED_VIS_META_SIZE = struct.calcsize(UNIFIED_VIS_META_FMT)  # 64
+UNIFIED_VIS_META_MAGIC = b"UCFG"
 
 DTYPE_F32     = 0
 DTYPE_F16     = 1
@@ -202,15 +205,43 @@ class SafetensorsReader:
 
 
 def load_gemma4_vision_config(src_path: str | Path) -> dict:
-    """Load vision_config and top-level multimodal fields from sibling config.json."""
+    """Load vision_config (and audio_config for gemma4_unified) from sibling config.json."""
     p = Path(src_path)
     model_dir = p if p.is_dir() else p.parent
     cfg_path = model_dir / "config.json"
     raw = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
     vcfg = raw.get("vision_config") if isinstance(raw.get("vision_config"), dict) else {}
+    acfg = raw.get("audio_config") if isinstance(raw.get("audio_config"), dict) else {}
     tcfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else {}
     rope_params = vcfg.get("rope_parameters") if isinstance(vcfg.get("rope_parameters"), dict) else {}
+    is_unified = (
+        raw.get("model_type") == "gemma4_unified"
+        or vcfg.get("model_type") == "gemma4_unified_vision"
+    )
+    if is_unified:
+        patch_size = int(vcfg.get("patch_size", 16))
+        pooling_kernel_size = int(vcfg.get("pooling_kernel_size", 3))
+        hidden_size = int(vcfg.get("mm_embed_dim", vcfg.get("hidden_size", 3840)))
+        return {
+            "is_unified": True,
+            "hidden_size": hidden_size,
+            "patch_in_dim": 3 * (patch_size * pooling_kernel_size) ** 2,
+            "pos_emb_size": int(vcfg.get("mm_posemb_size", vcfg.get("position_embedding_size", 1120))),
+            "patch_size": patch_size,
+            "pooling_kernel_size": pooling_kernel_size,
+            "proj_out_dim": int(vcfg.get("output_proj_dims", tcfg.get("hidden_size", hidden_size))),
+            "image_token_id": int(raw.get("image_token_id", 258880)),
+            "audio_embed_dim": int(acfg.get("audio_embed_dim", 640)),
+            "audio_token_id": int(raw.get("audio_token_id", 258881)),
+            "rms_norm_eps": float(vcfg.get("rms_norm_eps", 1e-6)),
+            "ln_eps": float(vcfg.get("layer_norm_eps", 1e-5)),
+            "default_output_length": int(
+                vcfg.get("num_soft_tokens", vcfg.get("default_output_length", 280))
+            ),
+            "num_layers": 0,
+        }
     return {
+        "is_unified": False,
         "hidden_size": int(vcfg.get("hidden_size", 1152)),
         "intermediate_size": int(vcfg.get("intermediate_size", 4304)),
         "num_layers": int(vcfg.get("num_hidden_layers", 27)),
@@ -632,11 +663,11 @@ def pack_gemma4_assistant(src_path: Path, out_path: Path, num_layers: int | None
 
 
 def pack_gemma4_vision(src_path: Path, out_path: Path) -> dict:
-    """Pack all BF16 Gemma-4 vision tower + multimodal projector tensors into a 64B-aligned .g4vis sidecar."""
+    """Pack all BF16 Gemma-4 vision (SigLIP VCFG or Unified UCFG + Audio) tensors into a 64B-aligned .g4vis sidecar."""
     t0 = time.perf_counter()
     reader = SafetensorsReader(src_path)
     vcfg = load_gemma4_vision_config(src_path)
-    num_layers = vcfg["num_layers"]
+    is_unified = bool(vcfg.get("is_unified")) or ("model.vision_embedder.patch_dense.weight" in reader.tensors)
     consumed: set[str] = set()
 
     def mark(name: str) -> str:
@@ -646,6 +677,109 @@ def pack_gemma4_vision(src_path: Path, out_path: Path) -> dict:
         assert dt_str == "BF16", f"Expected BF16 for vision tensor {name}, got {dt_str}"
         consumed.add(name)
         return name
+
+    if is_unified:
+        has_audio = "model.embed_audio.embedding_projection.weight" in reader.tensors
+        _, dense_shape, _, _ = reader.tensors["model.vision_embedder.patch_dense.weight"]
+        _, pos_shape, _, _ = reader.tensors["model.vision_embedder.pos_embedding"]
+        _, proj_shape, _, _ = reader.tensors["model.embed_vision.embedding_projection.weight"]
+        hidden_size = int(vcfg.get("hidden_size", dense_shape[0]))
+        if hidden_size != int(dense_shape[0]):
+            hidden_size = int(dense_shape[0])
+        patch_in_dim = int(dense_shape[1])
+        pos_emb_size = int(pos_shape[0])
+        patch_size = int(vcfg.get("patch_size", 16))
+        pooling_kernel_size = int(vcfg.get("pooling_kernel_size", 3))
+        proj_out_dim = int(proj_shape[0])
+        image_token_id = int(vcfg.get("image_token_id", 258880))
+        audio_token_id = int(vcfg.get("audio_token_id", 258881))
+        if has_audio:
+            _, aud_shape, _, _ = reader.tensors["model.embed_audio.embedding_projection.weight"]
+            audio_embed_dim = int(aud_shape[1])
+        else:
+            audio_embed_dim = int(vcfg.get("audio_embed_dim", 640))
+        rms_norm_eps = float(vcfg.get("rms_norm_eps", 1e-6))
+        ln_eps = float(vcfg.get("ln_eps", 1e-5))
+        default_output_length = int(vcfg.get("default_output_length", 280))
+
+        expected_n = 11 if has_audio else 10
+        meta_bytes = struct.pack(
+            UNIFIED_VIS_META_FMT,
+            UNIFIED_VIS_META_MAGIC,
+            hidden_size,
+            patch_in_dim,
+            pos_emb_size,
+            patch_size,
+            pooling_kernel_size,
+            proj_out_dim,
+            image_token_id,
+            1 if has_audio else 0,
+            audio_embed_dim,
+            audio_token_id,
+            rms_norm_eps,
+            ln_eps,
+            default_output_length,
+            0,
+            0,
+        )
+        assert len(meta_bytes) == UNIFIED_VIS_META_SIZE == VIS_META_SIZE
+
+        writer = FlatBinaryWriter(out_path, G4VIS_MAGIC, expected_n, extra_meta=meta_bytes)
+        writer.add_from_reader("vision_embedder.patch_ln1.weight", reader, mark("model.vision_embedder.patch_ln1.weight"))
+        writer.add_from_reader("vision_embedder.patch_ln1.bias", reader, mark("model.vision_embedder.patch_ln1.bias"))
+        writer.add_from_reader("vision_embedder.patch_dense.weight", reader, mark("model.vision_embedder.patch_dense.weight"))
+        writer.add_from_reader("vision_embedder.patch_dense.bias", reader, mark("model.vision_embedder.patch_dense.bias"))
+        writer.add_from_reader("vision_embedder.patch_ln2.weight", reader, mark("model.vision_embedder.patch_ln2.weight"))
+        writer.add_from_reader("vision_embedder.patch_ln2.bias", reader, mark("model.vision_embedder.patch_ln2.bias"))
+        writer.add_from_reader("vision_embedder.pos_embedding", reader, mark("model.vision_embedder.pos_embedding"))
+        writer.add_from_reader("vision_embedder.pos_norm.weight", reader, mark("model.vision_embedder.pos_norm.weight"))
+        writer.add_from_reader("vision_embedder.pos_norm.bias", reader, mark("model.vision_embedder.pos_norm.bias"))
+        writer.add_from_reader("embed_vision.embedding_projection", reader, mark("model.embed_vision.embedding_projection.weight"))
+        if has_audio:
+            writer.add_from_reader("embed_audio.embedding_projection", reader, mark("model.embed_audio.embedding_projection.weight"))
+
+        all_mm_src = {
+            k for k in reader.tensors
+            if k.startswith(("model.vision_tower.", "model.embed_vision.", "model.vision_embedder.", "model.embed_audio."))
+        }
+        unaccounted = all_mm_src - consumed
+        assert not unaccounted, f"Unaccounted unified multimodal tensors in {src_path}: {sorted(unaccounted)[:10]}"
+
+        n_tensors, total_size = writer.finalize()
+        reader.close()
+        evict_page_cache(src_path, is_output=False)
+        evict_page_cache(out_path, is_output=True)
+
+        unified_cfg = {
+            "is_unified": True,
+            "hidden_size": hidden_size,
+            "patch_in_dim": patch_in_dim,
+            "pos_emb_size": pos_emb_size,
+            "patch_size": patch_size,
+            "pooling_kernel_size": pooling_kernel_size,
+            "proj_out_dim": proj_out_dim,
+            "image_token_id": image_token_id,
+            "has_audio": 1 if has_audio else 0,
+            "audio_embed_dim": audio_embed_dim,
+            "audio_token_id": audio_token_id,
+            "rms_norm_eps": rms_norm_eps,
+            "ln_eps": ln_eps,
+            "default_output_length": default_output_length,
+            "num_layers": 0,
+        }
+        return {
+            "is_unified": True,
+            "has_audio": has_audio,
+            "vision_config": unified_cfg,
+            "src_vision_tensors": len(all_mm_src),
+            "consumed_src_tensors": len(consumed),
+            "out_tensors": n_tensors,
+            "data_offset": writer.data_offset,
+            "total_size": total_size,
+            "elapsed_sec": time.perf_counter() - t0,
+        }
+
+    num_layers = vcfg["num_layers"]
 
     def mark_linear(prefix: str, proj: str) -> str:
         cand_wrapped = f"{prefix}{proj}.linear.weight"
@@ -960,33 +1094,46 @@ def main() -> None:
         print(f"Packing Vision: {vis_src} -> {vis_out}", flush=True)
         info = pack_gemma4_vision(vis_src, vis_out)
         print(f"  Pack stats: {json.dumps(info)}", flush=True)
-        last_l = info["vision_config"]["num_layers"] - 1
-        reader_chk = SafetensorsReader(vis_src)
-        try:
-            q0_src = (
-                "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight"
-                if "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight" in reader_chk.tensors
-                else "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight"
-            )
-            dlast_src = (
-                f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.linear.weight"
-                if f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.linear.weight" in reader_chk.tensors
-                else f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.weight"
-            )
-            has_std = "model.vision_tower.std_bias" in reader_chk.tensors
-        finally:
-            reader_chk.close()
-        spot_checks = [
-            ("patch_embedder.input_proj", "model.vision_tower.patch_embedder.input_proj.weight", 0),
-            ("patch_embedder.position_embedding_table", "model.vision_tower.patch_embedder.position_embedding_table", 0),
-            ("embed_vision.embedding_projection", "model.embed_vision.embedding_projection.weight", 0),
-            ("L0.input_layernorm", "model.vision_tower.encoder.layers.0.input_layernorm.weight", 0),
-            ("L0.attn.q_proj", q0_src, 0),
-            (f"L{last_l}.mlp.down_proj", dlast_src, 0),
-        ]
-        if has_std:
-            spot_checks.append(("std_bias", "model.vision_tower.std_bias", 0))
-            spot_checks.append(("std_scale", "model.vision_tower.std_scale", 0))
+        if info.get("is_unified"):
+            spot_checks = [
+                ("vision_embedder.patch_ln1.weight", "model.vision_embedder.patch_ln1.weight", 0),
+                ("vision_embedder.patch_dense.weight", "model.vision_embedder.patch_dense.weight", 0),
+                ("vision_embedder.pos_embedding", "model.vision_embedder.pos_embedding", 0),
+                ("vision_embedder.pos_norm.weight", "model.vision_embedder.pos_norm.weight", 0),
+                ("embed_vision.embedding_projection", "model.embed_vision.embedding_projection.weight", 0),
+            ]
+            if info.get("has_audio"):
+                spot_checks.append(
+                    ("embed_audio.embedding_projection", "model.embed_audio.embedding_projection.weight", 0)
+                )
+        else:
+            last_l = info["vision_config"]["num_layers"] - 1
+            reader_chk = SafetensorsReader(vis_src)
+            try:
+                q0_src = (
+                    "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight"
+                    if "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight" in reader_chk.tensors
+                    else "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight"
+                )
+                dlast_src = (
+                    f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.linear.weight"
+                    if f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.linear.weight" in reader_chk.tensors
+                    else f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.weight"
+                )
+                has_std = "model.vision_tower.std_bias" in reader_chk.tensors
+            finally:
+                reader_chk.close()
+            spot_checks = [
+                ("patch_embedder.input_proj", "model.vision_tower.patch_embedder.input_proj.weight", 0),
+                ("patch_embedder.position_embedding_table", "model.vision_tower.patch_embedder.position_embedding_table", 0),
+                ("embed_vision.embedding_projection", "model.embed_vision.embedding_projection.weight", 0),
+                ("L0.input_layernorm", "model.vision_tower.encoder.layers.0.input_layernorm.weight", 0),
+                ("L0.attn.q_proj", q0_src, 0),
+                (f"L{last_l}.mlp.down_proj", dlast_src, 0),
+            ]
+            if has_std:
+                spot_checks.append(("std_bias", "model.vision_tower.std_bias", 0))
+                spot_checks.append(("std_scale", "model.vision_tower.std_scale", 0))
         ver = verify_packed_file(
             vis_out,
             G4VIS_MAGIC,

@@ -316,7 +316,8 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
 inline void Gemma4Engine::forward_device(
     int B, int pos_offset, const int32_t* pos_ptr,
     bool compute_logits, bool all_logits,
-    const __nv_bfloat16* d_vis_emb, int n_vis, int vis_offset)
+    const __nv_bfloat16* d_vis_emb, int n_vis, int vis_offset,
+    const __nv_bfloat16* d_aud_emb, int n_aud, int aud_offset)
 {
     const int D = cfg.hidden_size;
     const float embed_scale = std::sqrt(static_cast<float>(D));
@@ -346,6 +347,19 @@ inline void Gemma4Engine::forward_device(
             D,
             stream,
             img_tok);
+    }
+
+    if (d_aud_emb != nullptr && n_aud > 0 && aud_offset < n_aud) {
+        const int aud_tok = vision ? vision->config().audio_token_id : 258881;
+        Gemma4VisionEncoder::scatter_vision_embeddings(
+            d_h,
+            d_aud_emb + static_cast<int64_t>(aud_offset) * D,
+            d_token_ids,
+            B,
+            n_aud - aud_offset,
+            D,
+            stream,
+            aud_tok);
     }
 
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -835,7 +849,8 @@ inline void Gemma4Engine::forward_device(
 inline void Gemma4Engine::forward_chunk(
     const int32_t* ids, int B, int pos_offset,
     bool compute_logits, bool all_logits,
-    const __nv_bfloat16* d_vis_emb, int n_vis, int vis_offset)
+    const __nv_bfloat16* d_vis_emb, int n_vis, int vis_offset,
+    const __nv_bfloat16* d_aud_emb, int n_aud, int aud_offset)
 {
     const bool using_active_vis =
         (d_vis_emb == nullptr && !all_logits && active_vis_emb != nullptr && active_vis_n > 0);
@@ -844,8 +859,17 @@ inline void Gemma4Engine::forward_chunk(
         n_vis      = active_vis_n;
         vis_offset = active_vis_offset;
     }
+    const bool using_active_aud =
+        (d_aud_emb == nullptr && !all_logits && active_aud_emb != nullptr && active_aud_n > 0);
+    if (using_active_aud) {
+        d_aud_emb  = active_aud_emb;
+        n_aud      = active_aud_n;
+        aud_offset = active_aud_offset;
+    }
     CUDA_CHECK(cudaMemcpyAsync(d_token_ids, ids, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    forward_device(B, pos_offset, nullptr, compute_logits, all_logits, d_vis_emb, n_vis, vis_offset);
+    forward_device(B, pos_offset, nullptr, compute_logits, all_logits,
+                   d_vis_emb, n_vis, vis_offset,
+                   d_aud_emb, n_aud, aud_offset);
     if (using_active_vis) {
         const int img_tok = vision ? vision->config().image_token_id : 258880;
         int chunk_img = 0;
@@ -857,6 +881,19 @@ inline void Gemma4Engine::forward_chunk(
             active_vis_emb    = nullptr;
             active_vis_n      = 0;
             active_vis_offset = 0;
+        }
+    }
+    if (using_active_aud) {
+        const int aud_tok = vision ? vision->config().audio_token_id : 258881;
+        int chunk_aud = 0;
+        for (int i = 0; i < B; ++i) {
+            if (ids[i] == aud_tok) ++chunk_aud;
+        }
+        active_aud_offset += chunk_aud;
+        if (compute_logits) {
+            active_aud_emb    = nullptr;
+            active_aud_n      = 0;
+            active_aud_offset = 0;
         }
     }
 }

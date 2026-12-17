@@ -1,0 +1,401 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Gemma 4 5:1 hybrid attention geometry (only 8 of 48 layers scale KV with `max_seq`).
+pub const GEMMA4_HYBRID_NUM_LAYERS: u32 = 8;
+pub const GEMMA4_HYBRID_NUM_KV_HEADS: u32 = 4;
+pub const GEMMA4_HYBRID_HEAD_DIM: u32 = 512;
+pub const GEMMA4_HYBRID_BASE_OVERHEAD_GIB: f64 = 1.2;
+
+/// KV cache quantization formats matching `engines/zako/tools/zako_serving/model_configs.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KvMode {
+    Bf16,
+    Fp16,
+    #[default]
+    Fp8,
+    Int8,
+    Int4,
+    Fp4,
+    Nvfp4,
+    E2m1,
+    Turbo4,
+    Turbo3,
+}
+
+impl KvMode {
+    pub fn bytes_per_element(self) -> f64 {
+        match self {
+            Self::Bf16 | Self::Fp16 => 2.0,
+            Self::Fp8 | Self::Int8 => 1.0,
+            Self::Int4 | Self::Fp4 | Self::Nvfp4 | Self::E2m1 => 0.5,
+            Self::Turbo4 => 132.0 / 256.0,
+            Self::Turbo3 => 100.0 / 256.0,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp16 => "fp16",
+            Self::Fp8 => "fp8",
+            Self::Int8 => "int8",
+            Self::Int4 => "int4",
+            Self::Fp4 => "fp4",
+            Self::Nvfp4 => "nvfp4",
+            Self::E2m1 => "e2m1",
+            Self::Turbo4 => "turbo4",
+            Self::Turbo3 => "turbo3",
+        }
+    }
+}
+
+/// Top-level worker pool configuration loaded from JSON (`--config`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerConfig {
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default = "default_memory_budget_gib")]
+    pub memory_budget_gib: f64,
+    #[serde(default)]
+    pub worker_secret: Option<String>,
+    #[serde(default)]
+    pub whisper_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub whisper_model: Option<PathBuf>,
+    #[serde(default = "default_shm_dir")]
+    pub shm_dir: PathBuf,
+    #[serde(default)]
+    pub models: Vec<ModelPoolEntry>,
+}
+
+fn default_memory_budget_gib() -> f64 {
+    105.0
+}
+
+fn default_shm_dir() -> PathBuf {
+    PathBuf::from("/dev/shm")
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            default_model: None,
+            memory_budget_gib: default_memory_budget_gib(),
+            worker_secret: None,
+            whisper_bin: None,
+            whisper_model: None,
+            shm_dir: default_shm_dir(),
+            models: Vec::new(),
+        }
+    }
+}
+
+impl WorkerConfig {
+    pub fn from_json_file(path: &std::path::Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse config {}: {e}", path.display()))
+    }
+}
+
+/// Per-model entry matching `worker-pool.json` plus explicit R2 fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelPoolEntry {
+    pub model_id: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub track: Option<String>,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub weight_format: Option<String>,
+    #[serde(default)]
+    pub engine: Option<PathBuf>,
+    #[serde(default)]
+    pub model: Option<PathBuf>,
+    #[serde(default)]
+    pub assistant: Option<PathBuf>,
+    #[serde(default)]
+    pub tokenizer: Option<PathBuf>,
+    #[serde(default)]
+    pub vision: Option<PathBuf>,
+    #[serde(default = "default_max_seq")]
+    pub max_seq: u32,
+    #[serde(default = "default_max_slots")]
+    pub max_slots: u32,
+    #[serde(default)]
+    pub kv: KvMode,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default = "default_lazy_load")]
+    pub lazy_load: bool,
+    #[serde(default, alias = "pin", alias = "keep_hot")]
+    pub resident: bool,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub max_memory_gib: Option<f64>,
+    #[serde(default = "default_idle_timeout_sec")]
+    pub idle_timeout_sec: u64,
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+    #[serde(default)]
+    pub supports_audio: Option<bool>,
+    #[serde(default)]
+    pub weights_gib: Option<f64>,
+    #[serde(default)]
+    pub dflash_gib: Option<f64>,
+    #[serde(default)]
+    pub runtime_overhead_gib: Option<f64>,
+    #[serde(default)]
+    pub base_overhead_gib: Option<f64>,
+    #[serde(default)]
+    pub num_layers: Option<u32>,
+    #[serde(default)]
+    pub num_kv_heads: Option<u32>,
+    #[serde(default)]
+    pub head_dim: Option<u32>,
+}
+
+fn default_max_seq() -> u32 {
+    32768
+}
+fn default_max_slots() -> u32 {
+    1
+}
+fn default_lazy_load() -> bool {
+    true
+}
+fn default_idle_timeout_sec() -> u64 {
+    300
+}
+
+impl ModelPoolEntry {
+    pub fn supports_vision(&self) -> bool {
+        self.supports_vision.unwrap_or_else(|| self.vision.is_some())
+    }
+
+    pub fn supports_audio(&self) -> bool {
+        self.supports_audio.unwrap_or(false)
+    }
+
+    /// Build the resource calculation config matching Python `model_configs.py`
+    /// and `serve_cli_pool.py` (including Gemma 4 5:1 hybrid geometry).
+    pub fn resource_config(&self, slots_override: Option<u32>) -> ModelResourceConfig {
+        let mut cfg = if self.is_gemma4_hybrid() {
+            gemma4_hybrid_config(
+                self.weights_gib.unwrap_or(8.6),
+                self.dflash_gib.unwrap_or(if self.assistant.is_some() { 0.8 } else { 0.0 }),
+                self.max_seq,
+                self.kv,
+            )
+        } else if self.is_gemma4() {
+            ModelResourceConfig {
+                weights_gib: self.weights_gib.unwrap_or(15.2),
+                num_layers: 32,
+                num_kv_heads: 4,
+                head_dim: 128,
+                max_ctx: self.max_seq,
+                max_slots: self.max_slots.max(1),
+                kv_mode: self.kv,
+                dflash_gib: self.dflash_gib.unwrap_or(0.8),
+                runtime_overhead_gib: self.runtime_overhead_gib.or(Some(1.7)),
+                base_overhead_gib: self.base_overhead_gib.unwrap_or(0.5),
+            }
+        } else {
+            qwen4_preset_config(self.max_seq, self.kv)
+        };
+
+        if let Some(w) = self.weights_gib {
+            cfg.weights_gib = w;
+        }
+        if let Some(l) = self.num_layers {
+            cfg.num_layers = l;
+        }
+        if let Some(h) = self.num_kv_heads {
+            cfg.num_kv_heads = h;
+        }
+        if let Some(d) = self.head_dim {
+            cfg.head_dim = d;
+        }
+        if let Some(df) = self.dflash_gib {
+            cfg.dflash_gib = df;
+        }
+        if let Some(ov) = self.runtime_overhead_gib {
+            cfg.runtime_overhead_gib = Some(ov);
+        }
+        if let Some(bov) = self.base_overhead_gib {
+            cfg.base_overhead_gib = bov;
+        }
+        if let Some(s) = slots_override {
+            cfg.max_slots = s.max(1);
+        } else {
+            cfg.max_slots = self.max_slots.max(1);
+        }
+        cfg
+    }
+
+    pub fn is_gemma4(&self) -> bool {
+        let id = self.model_id.to_ascii_lowercase();
+        let fam = self.family.as_deref().unwrap_or("").to_ascii_lowercase();
+        id.contains("gemma") || fam.contains("gemma")
+    }
+
+    pub fn is_gemma4_hybrid(&self) -> bool {
+        let id = self.model_id.to_ascii_lowercase();
+        let fam = self.family.as_deref().unwrap_or("").to_ascii_lowercase();
+        let is_gemma = id.contains("gemma") || fam.contains("gemma");
+        let is_12b = id.contains("12b") || fam.contains("12b");
+        let is_large = id.contains("26b") || id.contains("27b") || id.contains("31b") || id.contains("35b");
+        is_gemma && is_12b && !is_large
+    }
+
+    pub fn effective_max_slots(&self, global_budget_gib: f64) -> u32 {
+        let budget = self.max_memory_gib.unwrap_or(global_budget_gib);
+        let cfg = self.resource_config(None);
+        compute_budget_max_slots(budget, &cfg, self.max_slots.max(1))
+    }
+
+    pub fn estimated_memory_gib(&self, slots: u32) -> f64 {
+        let cfg = self.resource_config(Some(slots));
+        calculate_model_resources(&cfg, None).total_memory_gib
+    }
+}
+
+/// Resource config used for KV cache and VRAM budget math.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelResourceConfig {
+    pub weights_gib: f64,
+    pub num_layers: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub max_ctx: u32,
+    pub max_slots: u32,
+    pub kv_mode: KvMode,
+    pub dflash_gib: f64,
+    pub runtime_overhead_gib: Option<f64>,
+    pub base_overhead_gib: f64,
+}
+
+/// Output of `calculate_model_resources` matching Python `model_configs.py`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelResources {
+    pub weights_gib: f64,
+    pub kv_bytes_per_token: f64,
+    pub kv_per_slot_gib: f64,
+    pub kv_total_gib: f64,
+    pub dflash_gib: f64,
+    pub runtime_overhead_gib: f64,
+    pub total_memory_gib: f64,
+    pub host_vram_gib: Option<f64>,
+    pub headroom_gib: Option<f64>,
+    pub fits_host: Option<bool>,
+}
+
+/// Gemma 4 5:1 hybrid sliding/global preset:
+/// `num_layers=8, num_kv_heads=4, head_dim=512, base_overhead_gib=1.2`.
+pub fn gemma4_hybrid_config(
+    weights_gib: f64,
+    dflash_gib: f64,
+    max_ctx: u32,
+    kv_mode: KvMode,
+) -> ModelResourceConfig {
+    ModelResourceConfig {
+        weights_gib,
+        num_layers: GEMMA4_HYBRID_NUM_LAYERS,
+        num_kv_heads: GEMMA4_HYBRID_NUM_KV_HEADS,
+        head_dim: GEMMA4_HYBRID_HEAD_DIM,
+        max_ctx,
+        max_slots: 1,
+        kv_mode,
+        dflash_gib,
+        runtime_overhead_gib: None,
+        base_overhead_gib: GEMMA4_HYBRID_BASE_OVERHEAD_GIB,
+    }
+}
+
+/// Qwen4-35B-A3B preset matching `DEFAULT_MODEL_PRESETS[0]` in `model_configs.py`.
+pub fn qwen4_preset_config(max_ctx: u32, kv_mode: KvMode) -> ModelResourceConfig {
+    ModelResourceConfig {
+        weights_gib: 20.4,
+        num_layers: 40,
+        num_kv_heads: 4,
+        head_dim: 128,
+        max_ctx,
+        max_slots: 1,
+        kv_mode,
+        dflash_gib: 1.2,
+        runtime_overhead_gib: Some(1.1),
+        base_overhead_gib: 0.5,
+    }
+}
+
+#[inline]
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+pub fn calculate_model_resources(
+    cfg: &ModelResourceConfig,
+    host_vram_gib: Option<f64>,
+) -> ModelResources {
+    let bytes_per_elem = cfg.kv_mode.bytes_per_element();
+    // 2 tensors per layer per token (Key + Value)
+    let kv_bytes_per_token =
+        2.0 * (cfg.num_layers as f64) * (cfg.num_kv_heads as f64) * (cfg.head_dim as f64) * bytes_per_elem;
+    let kv_per_slot_gib = (kv_bytes_per_token * (cfg.max_ctx as f64)) / GIB;
+    let kv_total_gib = kv_per_slot_gib * (cfg.max_slots as f64);
+    let runtime_overhead_gib = cfg
+        .runtime_overhead_gib
+        .unwrap_or(cfg.base_overhead_gib + 0.15 * (cfg.max_slots as f64));
+    let total_memory_gib = cfg.weights_gib + kv_total_gib + cfg.dflash_gib + runtime_overhead_gib;
+
+    let (host_vram_gib, headroom_gib, fits_host) = match host_vram_gib {
+        Some(h) if h > 0.0 => (Some(round4(h)), Some(round4(h - total_memory_gib)), Some(total_memory_gib <= h)),
+        _ => (None, None, None),
+    };
+
+    ModelResources {
+        weights_gib: round4(cfg.weights_gib),
+        kv_bytes_per_token,
+        kv_per_slot_gib: round4(kv_per_slot_gib),
+        kv_total_gib: round4(kv_total_gib),
+        dflash_gib: round4(cfg.dflash_gib),
+        runtime_overhead_gib: round4(runtime_overhead_gib),
+        total_memory_gib: round4(total_memory_gib),
+        host_vram_gib,
+        headroom_gib,
+        fits_host,
+    }
+}
+
+/// Compute maximum safe concurrent slots fitting within `max_memory_gib` (minimum 1).
+pub fn compute_budget_max_slots(
+    max_memory_gib: f64,
+    cfg: &ModelResourceConfig,
+    max_slots_cap: u32,
+) -> u32 {
+    if max_memory_gib <= 0.0 {
+        return 1;
+    }
+    let cap = max_slots_cap.max(1);
+    let mut best = 1;
+    for slots in 1..=cap {
+        let mut probe = cfg.clone();
+        probe.max_slots = slots;
+        let res = calculate_model_resources(&probe, Some(max_memory_gib));
+        if res.total_memory_gib <= max_memory_gib {
+            best = slots;
+        } else {
+            break;
+        }
+    }
+    best.max(1)
+}

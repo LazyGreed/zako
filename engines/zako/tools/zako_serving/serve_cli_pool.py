@@ -28,6 +28,90 @@ from .model_configs import compute_budget_max_slots
 from .native import EngineWorker, _extract_kv_mode_from_cmd, _extract_max_seq_from_cmd, _extract_max_slots_from_cmd, _extract_weight_paths_from_cmd
 from .service import MultiModelRouter, ServerContext
 
+_GIB_BYTES = 1024**3
+_MIN_WEIGHT_FILE_BYTES = _GIB_BYTES
+_MIN_AUX_WEIGHT_FILE_BYTES = 64 * 1024 * 1024
+_GEMMA4_12B_MAX_WEIGHT_GIB = 13.0
+_GEMMA4_12B_DEFAULT_WEIGHTS_GIB = 10.3
+
+
+def _existing_file_gib(path_val: Any, *, min_bytes: int = _MIN_WEIGHT_FILE_BYTES) -> Optional[float]:
+    """Return file size in GiB when path_val points to a real file >= min_bytes."""
+    if not path_val:
+        return None
+    try:
+        p = Path(str(path_val))
+        if p.is_file():
+            size = p.stat().st_size
+            if size >= min_bytes:
+                return size / float(_GIB_BYTES)
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_gemma4_budget_model_cfg(
+    *,
+    cfg: Dict[str, Any],
+    model_id: str,
+    family: Optional[str],
+    model_arg: Any,
+    assistant_arg: Any,
+    vision_arg: Any,
+    resolved_spec: Optional[_model_registry.ModelSpec],
+) -> Optional[Dict[str, Any]]:
+    """Build an accurate Gemma 4 resource model_cfg for compute_budget_max_slots().
+
+    Dense Gemma 4 12B shares the generic ``gemma4-26b-a4b`` engine family and
+    uses 5:1 hybrid sliding/global attention (only 8 of 48 layers scale KV with
+    ``max_seq``; the 40 sliding-window layers use fixed ring buffers). Respect
+    on-disk ``.g4`` weight size when present so 12B fits 2 slots under ``turbo4``
+    on 15 GiB GPUs without weakening 26B/35B OOM protection.
+    """
+    weight_path = model_arg or (resolved_spec.model_file if resolved_spec else None)
+    weight_file_gib = _existing_file_gib(weight_path)
+
+    low_id = (model_id or "").strip().lower()
+    low_fam = (family or "").strip().lower()
+    low_model = str(weight_path or "").strip().lower()
+    has_12b_hint = "12b" in low_id or "12b" in low_fam or "12b" in low_model
+    has_large_hint = any(tag in low_id for tag in ("26b", "27b", "31b", "35b"))
+
+    if weight_file_gib is not None:
+        is_dense_12b = weight_file_gib < _GEMMA4_12B_MAX_WEIGHT_GIB
+    else:
+        is_dense_12b = has_12b_hint and not has_large_hint
+
+    if not is_dense_12b:
+        return None
+
+    if cfg.get("weights_gib") is not None:
+        weights_gib = float(cfg["weights_gib"])
+    elif weight_file_gib is not None:
+        weights_gib = weight_file_gib
+    else:
+        weights_gib = _GEMMA4_12B_DEFAULT_WEIGHTS_GIB
+
+    dflash_gib = (
+        (_existing_file_gib(assistant_arg, min_bytes=_MIN_AUX_WEIGHT_FILE_BYTES) or 0.8)
+        if assistant_arg
+        else 0.0
+    )
+    vision_gib = (
+        (_existing_file_gib(vision_arg, min_bytes=_MIN_AUX_WEIGHT_FILE_BYTES) or 1.1)
+        if vision_arg
+        else 0.0
+    )
+    return {
+        "model_id": model_id or "gemma-4-12b-it",
+        "weights_gib": weights_gib + vision_gib,
+        "num_layers": 8,
+        "num_kv_heads": 4,
+        "head_dim": 512,
+        "dflash_gib": dflash_gib,
+        "base_overhead_gib": 1.2,
+    }
+
 
 def build_pool_from_config(
     pool_entries: Sequence[Dict[str, Any]],
@@ -82,6 +166,20 @@ def build_pool_from_config(
                 track == "gemma4"
                 or resolved_track == "gemma4"
                 or str(_fam_for_budget or "").startswith("gemma4")
+                or bool(engine_arg and Path(str(engine_arg)).name == "zako-gemma4")
+            )
+            _budget_model_cfg = (
+                _resolve_gemma4_budget_model_cfg(
+                    cfg=cfg,
+                    model_id=_mid_for_budget,
+                    family=_fam_for_budget,
+                    model_arg=model_arg,
+                    assistant_arg=cfg.get("assistant") or dflash_arg,
+                    vision_arg=vision_arg,
+                    resolved_spec=resolved_spec,
+                )
+                if _is_g4_budget
+                else None
             )
             _explicit_slots = int(cfg["max_slots"]) if cfg.get("max_slots") is not None else 0
             _budget_slots = compute_budget_max_slots(
@@ -91,6 +189,7 @@ def build_pool_from_config(
                 max_ctx=max_seq or (DEFAULT_GEMMA4_MAX_CTX if _is_g4_budget else DEFAULT_QWEN4_MAX_CTX),
                 kv_mode=_normalize_gemma4_kv(kv) if _is_g4_budget else kv,
                 max_slots_cap=4 if _is_g4_budget else 32,
+                model_cfg=_budget_model_cfg,
             )
             max_slots = min(_explicit_slots, _budget_slots) if _explicit_slots > 0 else _budget_slots
 

@@ -26,6 +26,7 @@ from .native import (
     _extract_kv_mode_from_cmd,
     _extract_max_slots_from_cmd,
     _extract_weight_paths_from_cmd,
+    _has_audio_in_vision_cmd,
     _has_vision_flag_in_cmd,
     evict_page_cache,
 )
@@ -38,13 +39,21 @@ GEMMA4_BOI_TOKEN_ID = _mm.GEMMA4_BOI_TOKEN_ID
 GEMMA4_IMAGE_SOFT_TOKEN_ID = _mm.GEMMA4_IMAGE_SOFT_TOKEN_ID
 GEMMA4_EOI_TOKEN_ID = _mm.GEMMA4_EOI_TOKEN_ID
 IMAGE_PLACEHOLDER_STR = _mm.IMAGE_PLACEHOLDER_STR
+GEMMA4_BOA_TOKEN_ID = _mm.GEMMA4_BOA_TOKEN_ID
+GEMMA4_AUDIO_SOFT_TOKEN_ID = _mm.GEMMA4_AUDIO_SOFT_TOKEN_ID
+GEMMA4_EOA_TOKEN_ID = _mm.GEMMA4_EOA_TOKEN_ID
+AUDIO_PLACEHOLDER_STR = _mm.AUDIO_PLACEHOLDER_STR
 VisionShmHandle = _mm.VisionShmHandle
+AudioShmHandle = _mm.AudioShmHandle
 VisionUnsupportedError = _mm.VisionUnsupportedError
 expand_image_tokens = _mm.expand_image_tokens
+expand_audio_tokens = _mm.expand_audio_tokens
 extract_multimodal_from_messages = _mm.extract_multimodal_from_messages
 has_multimodal_blocks = _mm.has_multimodal_blocks
 preprocess_gemma4_image = _mm.preprocess_gemma4_image
+preprocess_gemma4_audio_wav = _mm.preprocess_gemma4_audio_wav
 write_vision_shm = _mm.write_vision_shm
+write_audio_shm = _mm.write_audio_shm
 SttBackend = _stt_mod.SttBackend
 get_default_stt_backend = _stt_mod.get_default_stt_backend
 from .telemetry import PrefixCacheTracker
@@ -391,6 +400,7 @@ class ServerContext:
         kv_bytes_per_token: Optional[float] = None,
         vram_headroom_mib: float = 1024.0,
         supports_vision: Optional[bool] = None,
+        supports_audio: Optional[bool] = None,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -459,6 +469,14 @@ class ServerContext:
             else bool(
                 getattr(worker, "supports_vision", False)
                 or _has_vision_flag_in_cmd(getattr(worker, "cmd", ()))
+            )
+        )
+        self.supports_audio: bool = (
+            bool(supports_audio)
+            if supports_audio is not None
+            else bool(
+                getattr(worker, "supports_audio", False)
+                or _has_audio_in_vision_cmd(getattr(worker, "cmd", ()))
             )
         )
         if (
@@ -914,6 +932,7 @@ class ServerContext:
             "max_output_tokens": min(32768, self.default_max_tokens),
             "default_max_tokens": self.default_max_tokens,
             "supports_vision": self.supports_vision,
+            "supports_audio": self.supports_audio,
             **({"kv_mode": self.kv_mode} if self.kv_mode else {}),
         }
         radix_snap = self.radix_telemetry_snapshot()
@@ -1218,55 +1237,99 @@ class ServerContext:
         body: Dict[str, Any],
         *,
         stt_backend: Optional[SttBackend] = None,
-    ) -> Tuple[List[int], bool, Optional[VisionShmHandle]]:
+        return_audio_handle: bool = False,
+    ) -> Any:
         """Encode chat messages with optional vision/audio multimodal blocks.
 
-        Text-only requests bypass all multimodal work and return `(ids, starts_in_think, None)`.
+        Text-only requests bypass all multimodal work and return `(ids, starts_in_think, None)`
+        (or 4-tuple with `aud_handle=None` when `return_audio_handle=True`).
+        When `self.supports_audio` is True, `input_audio` clips are routed natively via `ZKAU`
+        SHM without invoking Whisper STT; otherwise the existing Whisper STT fallback is used.
         """
         if not has_multimodal_blocks(messages):
             ids, starts_in_think = self.encode_chat(messages, tools, body)
+            if return_audio_handle:
+                return ids, starts_in_think, None, None
             return ids, starts_in_think, None
 
-        backend = stt_backend or get_default_stt_backend()
+        if self.supports_audio:
+            norm_messages, images, audio_clips = extract_multimodal_from_messages(
+                messages,
+                native_audio=True,
+            )
+        else:
+            backend = stt_backend or get_default_stt_backend()
 
-        def _transcribe_clip(clip: Any) -> str:
-            res = backend.transcribe(clip.data, audio_format=clip.audio_format)
-            return res.text
+            def _transcribe_clip(clip: Any) -> str:
+                res = backend.transcribe(clip.data, audio_format=clip.audio_format)
+                return res.text
 
-        norm_messages, images, _audio_clips = extract_multimodal_from_messages(
-            messages,
-            transcribe_fn=_transcribe_clip,
-        )
+            norm_messages, images, audio_clips = extract_multimodal_from_messages(
+                messages,
+                transcribe_fn=_transcribe_clip,
+            )
 
-        if not images:
+        use_native_audio = bool(self.supports_audio and audio_clips)
+        if not images and not use_native_audio:
             ids, starts_in_think = self.encode_chat(norm_messages, tools, body)
+            if return_audio_handle:
+                return ids, starts_in_think, None, None
             return ids, starts_in_think, None
 
-        if not self.supports_vision:
+        if images and not self.supports_vision:
             raise VisionUnsupportedError("Model does not support vision inputs")
 
-        processed = [preprocess_gemma4_image(img.data) for img in images]
-        vis_handle = write_vision_shm(processed)
+        vis_handle: Optional[VisionShmHandle] = None
+        aud_handle: Optional[AudioShmHandle] = None
         try:
+            if images:
+                processed = [preprocess_gemma4_image(img.data) for img in images]
+                vis_handle = write_vision_shm(processed)
+            if use_native_audio:
+                processed_audio = [preprocess_gemma4_audio_wav(clip.data) for clip in audio_clips]
+                aud_handle = write_audio_shm(processed_audio)
+
             ids, starts_in_think = self.encode_chat(norm_messages, tools, body)
-            placeholder_id = GEMMA4_BOI_TOKEN_ID
-            try:
-                conv_id = self.tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER_STR)
-                if isinstance(conv_id, int) and conv_id >= 0:
-                    placeholder_id = conv_id
-            except Exception:
-                pass
-            expanded_ids = expand_image_tokens(
-                ids,
-                vis_handle.soft_token_counts,
-                placeholder_token_id=placeholder_id,
-                boi_token_id=GEMMA4_BOI_TOKEN_ID,
-                soft_token_id=GEMMA4_IMAGE_SOFT_TOKEN_ID,
-                eoi_token_id=GEMMA4_EOI_TOKEN_ID,
-            )
-            return expanded_ids, starts_in_think, vis_handle
+            if vis_handle is not None:
+                placeholder_id = GEMMA4_BOI_TOKEN_ID
+                try:
+                    conv_id = self.tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER_STR)
+                    if isinstance(conv_id, int) and conv_id >= 0:
+                        placeholder_id = conv_id
+                except Exception:
+                    pass
+                ids = expand_image_tokens(
+                    ids,
+                    vis_handle.soft_token_counts,
+                    placeholder_token_id=placeholder_id,
+                    boi_token_id=GEMMA4_BOI_TOKEN_ID,
+                    soft_token_id=GEMMA4_IMAGE_SOFT_TOKEN_ID,
+                    eoi_token_id=GEMMA4_EOI_TOKEN_ID,
+                )
+            if aud_handle is not None:
+                aud_placeholder_id = GEMMA4_BOA_TOKEN_ID
+                try:
+                    conv_aud_id = self.tokenizer.convert_tokens_to_ids(AUDIO_PLACEHOLDER_STR)
+                    if isinstance(conv_aud_id, int) and conv_aud_id >= 0:
+                        aud_placeholder_id = conv_aud_id
+                except Exception:
+                    pass
+                ids = expand_audio_tokens(
+                    ids,
+                    aud_handle.token_counts,
+                    placeholder_token_id=aud_placeholder_id,
+                    boa_token_id=GEMMA4_BOA_TOKEN_ID,
+                    soft_token_id=GEMMA4_AUDIO_SOFT_TOKEN_ID,
+                    eoa_token_id=GEMMA4_EOA_TOKEN_ID,
+                )
+            if return_audio_handle:
+                return ids, starts_in_think, vis_handle, aud_handle
+            return ids, starts_in_think, vis_handle
         except Exception:
-            vis_handle.unlink()
+            if vis_handle is not None:
+                vis_handle.unlink()
+            if aud_handle is not None:
+                aud_handle.unlink()
             raise
 
 
