@@ -479,3 +479,35 @@ def test_chat_ui_thinking_efforts_and_model_capabilities():
     assert gm["supports_vision"] is True
     assert gm["supports_audio"] is False
 
+
+
+def test_chat_ui_accepts_universal_audio_extensions():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    html = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.html").read_text(encoding="utf-8")
+    js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
+
+    # File input accept covers audio/* plus broad audio extensions
+    for token in (
+        "image/*,audio/*",
+        ".wav",
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".ogg",
+        ".opus",
+        ".flac",
+        ".webm",
+        ".amr",
+        ".caf",
+        ".wma",
+        ".3gp",
+    ):
+        assert token in html, f"missing {token} in chat_ui.html"
+
+    # Client-side validation accepts any audio extension or octet-stream non-image audio
+    assert "AUDIO_EXTENSIONS" in js
+    assert "function isAudioFile(" in js
+    assert "application/octet-stream" in js
+    assert "AUDIO_ACCEPT" in js

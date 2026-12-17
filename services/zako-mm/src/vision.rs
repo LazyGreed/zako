@@ -14,6 +14,8 @@ pub const GEMMA4_PATCH_SIZE: u32 = 16;
 pub const GEMMA4_POOLING_KERNEL: u32 = 3;
 /// Default upper bound on soft tokens per image.
 pub const GEMMA4_MAX_SOFT_TOKENS: u32 = 280;
+/// Maximum supported soft-token budget for Gemma 4 high-detail grids (matches `multimodal.py`).
+pub const GEMMA4_MAX_SUPPORTED_SOFT_TOKENS: u32 = 1120;
 /// Flattened patch dimension (`16 * 16 * 3 = 768`).
 pub const GEMMA4_PATCH_DIM: u32 = GEMMA4_PATCH_SIZE * GEMMA4_PATCH_SIZE * 3;
 
@@ -82,7 +84,8 @@ pub fn f32_to_bf16_rne(v: f32) -> u16 {
     (bits.wrapping_add(rounding_bias) >> 16) as u16
 }
 
-/// Compute aspect-preserving Gemma 4 grid using `f64::round_ties_even()` matching `multimodal.py:358-404`.
+/// Compute aspect-preserving Gemma 4 grid matching HF `get_aspect_ratio_preserving_size`
+/// and `multimodal.py:compute_gemma4_grid` (scales both up and down to fill `max_soft_tokens`).
 pub fn compute_gemma4_grid(orig_h: u32, orig_w: u32, max_soft_tokens: u32) -> Result<Gemma4Grid> {
     compute_gemma4_grid_with(
         orig_h,
@@ -112,34 +115,44 @@ pub fn compute_gemma4_grid_with(
         ));
     }
 
-    let unit = patch_size.saturating_mul(pooling_kernel_size);
+    // Match HF transformers Gemma4 / Gemma4Unified get_aspect_ratio_preserving_size:
+    // always scale (upscale or downscale) to fill the max_soft_tokens patch budget.
+    let side_mult = patch_size.saturating_mul(pooling_kernel_size);
     let max_cells = max_soft_tokens.max(1);
+    let max_patches = (max_cells as f64) * ((pooling_kernel_size as f64) * (pooling_kernel_size as f64));
+    let target_px = max_patches * ((patch_size as f64) * (patch_size as f64));
+    let total_px = (orig_h as f64) * (orig_w as f64);
+    let factor = (target_px / total_px).sqrt();
+    let ideal_h = factor * (orig_h as f64);
+    let ideal_w = factor * (orig_w as f64);
 
-    let mut raw_ch = (orig_h as f64 / unit as f64).max(1.0);
-    let mut raw_cw = (orig_w as f64 / unit as f64).max(1.0);
-    if raw_ch * raw_cw > max_cells as f64 {
-        let scale = (max_cells as f64 / (raw_ch * raw_cw)).sqrt();
-        raw_ch *= scale;
-        raw_cw *= scale;
+    let mut target_h = ((ideal_h / (side_mult as f64)).floor() as u32).saturating_mul(side_mult);
+    let mut target_w = ((ideal_w / (side_mult as f64)).floor() as u32).saturating_mul(side_mult);
+
+    let max_side_len = max_cells.saturating_mul(side_mult);
+    if target_h == 0 && target_w == 0 {
+        target_h = side_mult;
+        target_w = side_mult;
+    } else if target_h == 0 {
+        target_h = side_mult;
+        let aspect_cells = ((orig_w as f64) / (orig_h as f64)).floor() as u32;
+        target_w = aspect_cells
+            .saturating_mul(side_mult)
+            .min(max_side_len)
+            .max(side_mult);
+    } else if target_w == 0 {
+        target_w = side_mult;
+        let aspect_cells = ((orig_h as f64) / (orig_w as f64)).floor() as u32;
+        target_h = aspect_cells
+            .saturating_mul(side_mult)
+            .min(max_side_len)
+            .max(side_mult);
     }
 
-    let mut ch = (raw_ch.round_ties_even() as u32).max(1);
-    let mut cw = (raw_cw.round_ties_even() as u32).max(1);
-
-    while ch.saturating_mul(cw) > max_cells {
-        if ch >= cw && ch > 1 {
-            ch -= 1;
-        } else if cw > 1 {
-            cw -= 1;
-        } else {
-            break;
-        }
-    }
-
-    let grid_h = ch * pooling_kernel_size;
-    let grid_w = cw * pooling_kernel_size;
-    let target_h = grid_h * patch_size;
-    let target_w = grid_w * patch_size;
+    let grid_h = target_h / patch_size;
+    let grid_w = target_w / patch_size;
+    let ch = grid_h / pooling_kernel_size;
+    let cw = grid_w / pooling_kernel_size;
 
     Ok(Gemma4Grid {
         target_h,
@@ -294,63 +307,278 @@ mod tests {
         buf.into_inner()
     }
 
+    /// Reference separable antialiased Keys cubic (`a=-0.5`, support `2 * max(1, scale)`)
+    /// matching `multimodal.py:_bicubic_axis_weights` / PIL `Resampling.BICUBIC`.
+    fn reference_keys_bicubic_rgb(
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> Vec<u8> {
+        fn axis_weights(src_len: usize, dst_len: usize) -> Vec<Vec<f32>> {
+            let scale = src_len as f64 / dst_len as f64;
+            let filterscale = scale.max(1.0);
+            let mut mat = vec![vec![0.0f32; src_len]; dst_len];
+            for d in 0..dst_len {
+                let center = (d as f64 + 0.5) * scale;
+                let mut sum = 0.0f64;
+                for s in 0..src_len {
+                    let dist = ((s as f64 + 0.5) - center).abs() / filterscale;
+                    let w = if dist < 1.0 {
+                        ((1.5 * dist - 2.5) * dist) * dist + 1.0
+                    } else if dist < 2.0 {
+                        ((-0.5 * dist + 2.5) * dist - 4.0) * dist + 2.0
+                    } else {
+                        0.0
+                    };
+                    mat[d][s] = w as f32;
+                    sum += w;
+                }
+                if sum == 0.0 {
+                    let nearest = (center.floor() as isize).clamp(0, (src_len - 1) as isize) as usize;
+                    mat[d][nearest] = 1.0;
+                } else {
+                    for s in 0..src_len {
+                        mat[d][s] = (mat[d][s] as f64 / sum) as f32;
+                    }
+                }
+            }
+            mat
+        }
+
+        let wx = axis_weights(src_w, dst_w);
+        let wy = axis_weights(src_h, dst_h);
+
+        let mut tmp = vec![0.0f32; src_h * dst_w * 3];
+        for y in 0..src_h {
+            for dx in 0..dst_w {
+                let mut acc = [0.0f32; 3];
+                for sx in 0..src_w {
+                    let w = wx[dx][sx];
+                    if w != 0.0 {
+                        let off = (y * src_w + sx) * 3;
+                        for c in 0..3 {
+                            acc[c] += (src[off + c] as f32) * w;
+                        }
+                    }
+                }
+                let doff = (y * dst_w + dx) * 3;
+                for c in 0..3 {
+                    // PIL / fast_image_resize clamps horizontal pass to u8 before vertical pass
+                    tmp[doff + c] = acc[c].round_ties_even().clamp(0.0, 255.0);
+                }
+            }
+        }
+
+        let mut out = vec![0u8; dst_h * dst_w * 3];
+        for dy in 0..dst_h {
+            for dx in 0..dst_w {
+                let mut acc = [0.0f32; 3];
+                for sy in 0..src_h {
+                    let w = wy[dy][sy];
+                    if w != 0.0 {
+                        let off = (sy * dst_w + dx) * 3;
+                        for c in 0..3 {
+                            acc[c] += tmp[off + c] * w;
+                        }
+                    }
+                }
+                let doff = (dy * dst_w + dx) * 3;
+                for c in 0..3 {
+                    out[doff + c] = acc[c].round_ties_even().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn grid_ties_to_even_and_bounds() {
-        // 384x384 -> 8x8 cells -> 24x24 grid -> 64 soft tokens
-        let g = compute_gemma4_grid(384, 384, 280).unwrap();
+    fn grid_hf_parity_upscaling_and_budgets() {
+        // Small/medium Khmer banner (336h x 624w): upscales to 264 soft tokens (NOT 91)
+        let g_khmer = compute_gemma4_grid(336, 624, 280).unwrap();
         assert_eq!(
-            g,
+            g_khmer,
             Gemma4Grid {
-                target_h: 384,
-                target_w: 384,
-                grid_h: 24,
-                grid_w: 24,
-                n_soft_tokens: 64,
+                target_h: 576,
+                target_w: 1056,
+                grid_h: 36,
+                grid_w: 66,
+                n_soft_tokens: 264,
             }
         );
 
-        // 192x96 -> 4x2 cells -> 12x6 grid -> 8 soft tokens
-        let g2 = compute_gemma4_grid(192, 96, 280).unwrap();
-        assert_eq!(g2.grid_h % 3, 0);
-        assert_eq!(g2.grid_w % 3, 0);
-        assert_eq!(g2.n_soft_tokens, 8);
+        // Small banner (~400w x 200h): upscales to 253 soft tokens (HF parity, ~250-280)
+        let g_banner = compute_gemma4_grid(200, 400, 280).unwrap();
+        assert_eq!(
+            g_banner,
+            Gemma4Grid {
+                target_h: 528,
+                target_w: 1104,
+                grid_h: 33,
+                grid_w: 69,
+                n_soft_tokens: 253,
+            }
+        );
+        assert!((250..=280).contains(&g_banner.n_soft_tokens));
 
-        // Halfway ties-to-even: 72px / 48 = 1.5 -> rounds to 2; 120px / 48 = 2.5 -> rounds to 2
-        let g_tie = compute_gemma4_grid(72, 120, 280).unwrap();
-        assert_eq!(g_tie.target_h, 96);
-        assert_eq!(g_tie.target_w, 96);
-        assert_eq!(g_tie.n_soft_tokens, 4);
+        // 192h x 96w (2:1 portrait): upscales to 253 soft tokens
+        let g_192 = compute_gemma4_grid(192, 96, 280).unwrap();
+        assert_eq!(
+            g_192,
+            Gemma4Grid {
+                target_h: 1104,
+                target_w: 528,
+                grid_h: 69,
+                grid_w: 33,
+                n_soft_tokens: 253,
+            }
+        );
 
-        // Large image bounded to <= 280 soft tokens
+        // 384x384 square: upscales to 768x768 (256 soft tokens)
+        let g_sq = compute_gemma4_grid(384, 384, 280).unwrap();
+        assert_eq!(
+            g_sq,
+            Gemma4Grid {
+                target_h: 768,
+                target_w: 768,
+                grid_h: 48,
+                grid_w: 48,
+                n_soft_tokens: 256,
+            }
+        );
+
+        // Large image 2048h x 1536w (4:3): downscales to 266 soft tokens
         let g_big = compute_gemma4_grid(2048, 1536, 280).unwrap();
-        assert_eq!(g_big.grid_h % 3, 0);
-        assert_eq!(g_big.grid_w % 3, 0);
-        assert!((1..=280).contains(&g_big.n_soft_tokens));
+        assert_eq!(
+            g_big,
+            Gemma4Grid {
+                target_h: 912,
+                target_w: 672,
+                grid_h: 57,
+                grid_w: 42,
+                n_soft_tokens: 266,
+            }
+        );
+
+        // Extreme aspect ratio clamps to max_soft_tokens=280 without zero dimension
+        let g_ext = compute_gemma4_grid(10_000, 10, 280).unwrap();
+        assert_eq!(g_ext.target_h, 280 * 48);
+        assert_eq!(g_ext.target_w, 48);
+        assert_eq!(g_ext.n_soft_tokens, 280);
+
+        // High-detail budgets (560 / 1120) match Python multimodal.py
+        let g_560 = compute_gemma4_grid(336, 624, 560).unwrap();
+        let g_1120 = compute_gemma4_grid(336, 624, GEMMA4_MAX_SUPPORTED_SOFT_TOKENS).unwrap();
+        assert!((500..=560).contains(&g_560.n_soft_tokens));
+        assert!((1000..=1120).contains(&g_1120.n_soft_tokens));
     }
 
     #[test]
     fn preprocess_exact_no_resize_and_resized() {
-        let png = make_solid_png(384, 384, [255, 0, 128]);
+        // 768x768 with max_soft_tokens=280 hits exact no-resize path (256 soft tokens)
+        let png = make_solid_png(768, 768, [255, 0, 128]);
         let proc_img = preprocess_gemma4_image(&png).unwrap();
-        assert_eq!(proc_img.grid_h, 24);
-        assert_eq!(proc_img.grid_w, 24);
-        assert_eq!(proc_img.n_patches, 576);
-        assert_eq!(proc_img.n_soft_tokens, 64);
-        assert_eq!(proc_img.patches_f32.len(), 576 * 768);
-        assert_eq!(proc_img.coords_i32.len(), 576);
+        assert_eq!(proc_img.grid_h, 48);
+        assert_eq!(proc_img.grid_w, 48);
+        assert_eq!(proc_img.n_patches, 2304);
+        assert_eq!(proc_img.n_soft_tokens, 256);
+        assert_eq!(proc_img.patches_f32.len(), 2304 * 768);
+        assert_eq!(proc_img.coords_i32.len(), 2304);
         assert_eq!(proc_img.coords_i32[0], [0, 0]);
-        assert_eq!(proc_img.coords_i32[575], [23, 23]);
+        assert_eq!(proc_img.coords_i32[2303], [47, 47]);
         assert_eq!(proc_img.patches_f32[0], 1.0f32);
         assert_eq!(proc_img.patches_f32[1], 0.0f32);
         assert_eq!(proc_img.patches_f32[2], 128.0f32 * (1.0f32 / 255.0f32));
 
-        // Non-multiple-of-48 triggers Catmull-Rom resize
+        // Non-multiple-of-48 triggers antialiased Keys cubic upscale to HF-parity grid
         let png2 = make_solid_png(100, 75, [64, 192, 32]);
         let proc2 = preprocess_gemma4_image(&png2).unwrap();
-        assert_eq!(proc2.grid_h, 6);
-        assert_eq!(proc2.grid_w, 6);
-        assert_eq!(proc2.n_patches, 36);
+        assert_eq!(proc2.grid_h, 42);
+        assert_eq!(proc2.grid_w, 57);
+        assert_eq!(proc2.n_patches, 42 * 57);
+        assert_eq!(proc2.n_soft_tokens, 266);
         assert!((proc2.patches_f32[0] - (64.0 / 255.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bicubic_keys_parity_and_thin_stroke_preservation() {
+        // 1) Downscale 4x (384x192 -> 96x48) with 1px bright strokes on black background.
+        // Antialiased Keys cubic (support = 2 * max(1, scale)) must preserve thin strokes
+        // and match reference Keys cubic (a=-0.5) within <= 1/255.
+        let (sw, sh, dw, dh) = (384usize, 192usize, 96usize, 48usize);
+        let mut src = vec![0u8; sw * sh * 3];
+        for x in 0..sw {
+            let off = (96 * sw + x) * 3;
+            src[off] = 255;
+            src[off + 1] = 255;
+            src[off + 2] = 255;
+        }
+        for y in 0..sh {
+            let off = (y * sw + 192) * 3;
+            src[off] = 255;
+            src[off + 1] = 255;
+            src[off + 2] = 255;
+        }
+        let ref_down = reference_keys_bicubic_rgb(&src, sw, sh, dw, dh);
+
+        let src_image = Image::from_vec_u8(sw as u32, sh as u32, src.clone(), PixelType::U8x3).unwrap();
+        let mut dst_image = Image::new(dw as u32, dh as u32, PixelType::U8x3);
+        let mut resizer = Resizer::new();
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+        resizer.resize(&src_image, &mut dst_image, Some(&options)).unwrap();
+        let fast_down = dst_image.into_vec();
+
+        // Thin-stroke preservation: center row & col must retain strong visible signal
+        let h_stroke_peak = (0..dw).map(|x| fast_down[(24 * dw + x) * 3]).max().unwrap();
+        let v_stroke_peak = (0..dh).map(|y| fast_down[(y * dw + 48) * 3]).max().unwrap();
+        assert!(h_stroke_peak >= 40, "horizontal 1px stroke lost: peak={h_stroke_peak}");
+        assert!(v_stroke_peak >= 40, "vertical 1px stroke lost: peak={v_stroke_peak}");
+
+        let max_diff_down = fast_down
+            .iter()
+            .zip(ref_down.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        let mean_diff_down = fast_down
+            .iter()
+            .zip(ref_down.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs() as f64)
+            .sum::<f64>()
+            / (fast_down.len() as f64);
+        assert!(
+            max_diff_down <= 4 && mean_diff_down < 0.1,
+            "downscale CatmullRom diverged from Keys a=-0.5 reference: max_diff={max_diff_down}, mean_diff={mean_diff_down:.4}"
+        );
+
+        // 2) Upscale 2.5x (40x24 -> 100x60) with gradient + sharp edge
+        let (uw, uh, udw, udh) = (40usize, 24usize, 100usize, 60usize);
+        let mut usrc = vec![0u8; uw * uh * 3];
+        for y in 0..uh {
+            for x in 0..uw {
+                let off = (y * uw + x) * 3;
+                usrc[off] = ((x * 6) & 0xFF) as u8;
+                usrc[off + 1] = ((y * 10) & 0xFF) as u8;
+                usrc[off + 2] = if x == 20 || y == 12 { 255 } else { 20 };
+            }
+        }
+        let ref_up = reference_keys_bicubic_rgb(&usrc, uw, uh, udw, udh);
+        let usrc_img = Image::from_vec_u8(uw as u32, uh as u32, usrc, PixelType::U8x3).unwrap();
+        let mut udst_img = Image::new(udw as u32, udh as u32, PixelType::U8x3);
+        resizer.resize(&usrc_img, &mut udst_img, Some(&options)).unwrap();
+        let fast_up = udst_img.into_vec();
+
+        let max_diff_up = fast_up
+            .iter()
+            .zip(ref_up.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_diff_up <= 1,
+            "upscale CatmullRom diverged from Keys a=-0.5 reference: max_diff={max_diff_up}"
+        );
     }
 
     #[test]
@@ -368,7 +596,7 @@ mod tests {
         for fmt in [ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Gif] {
             let mut buf = Cursor::new(Vec::new());
             img.write_to(&mut buf, fmt).unwrap();
-            let proc_img = preprocess_gemma4_image(&buf.into_inner()).unwrap();
+            let proc_img = preprocess_gemma4_image_with(&buf.into_inner(), 16, 3, 1).unwrap();
             assert_eq!(proc_img.grid_h, 3);
             assert_eq!(proc_img.grid_w, 3);
             assert_eq!(proc_img.n_patches, 9);

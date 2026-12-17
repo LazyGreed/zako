@@ -625,7 +625,7 @@ def test_chat_ui_multimodal_assets():
     js = (web / "chat_ui.js").read_text(encoding="utf-8")
     css = (web / "chat_ui.css").read_text(encoding="utf-8")
 
-    for token in ('id="attachment-strip"', 'id="file-input"', 'accept="image/*,audio/*"', 'id="attach-btn"', 'id="mic-btn"'):
+    for token in ('id="attachment-strip"', 'id="file-input"', 'accept="image/*,audio/*,', 'id="attach-btn"', 'id="mic-btn"'):
         assert token in html
     for token in ("encodeWav16kMono", "/v1/audio/transcriptions", "image_url", "input_audio", '"paste"', '"drop"'):
         assert token in js
@@ -991,3 +991,113 @@ def test_gemma4_unified_audio_exact_waveform_and_expansion():
     # Verify exact HF Gemma4Unified audio token expansion: boa=256000, soft=258881*T, eoa=258883
     exp = multimodal.expand_audio_tokens([2, 105, 258881, 106], [proc.n_tokens])
     assert exp == [2, 105, 256000] + [258881] * 26 + [258883, 106]
+
+
+def test_universal_audio_decodes_mp3_ogg_opus_m4a_flac_webm_and_cleans_shm():
+    import base64
+    import io
+    import math
+    import os
+    import subprocess
+    import wave
+
+    ffmpeg = multimodal.find_ffmpeg_bin()
+    if not ffmpeg:
+        pytest.skip("ffmpeg not available in environment")
+
+    # Verify _decode_input_audio accepts arbitrary extensions and MIME strings
+    sample_b64 = base64.b64encode(b"ID3test-payload").decode("ascii")
+    for fmt in (
+        "audio/ogg; codecs=opus",
+        "audio/x-m4a",
+        "application/octet-stream",
+        ".amr",
+        ".caf",
+        "flac",
+        "",
+    ):
+        clip = multimodal._decode_input_audio({"data": sample_b64, "format": fmt})
+        assert clip.data == b"ID3test-payload"
+
+    # Empty and corrupt audio payloads must raise MultimodalError
+    with pytest.raises(multimodal.MultimodalError):
+        multimodal.preprocess_gemma4_audio(b"")
+    with pytest.raises(multimodal.MultimodalError):
+        multimodal.preprocess_gemma4_audio(b"not-valid-audio-container-bytes-0123456789")
+
+    # Build 0.25s 440 Hz 16 kHz mono WAV reference in memory
+    sr = 16000
+    n_samples = sr // 4
+    pcm_vals = [int(round(16000.0 * math.sin(2.0 * math.pi * 440.0 * i / sr))) for i in range(n_samples)]
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack("<" + "h" * n_samples, *pcm_vals))
+    wav_bytes = wav_buf.getvalue()
+
+    pid = os.getpid()
+    in_wav = Path(f"/dev/shm/zako_test_py_in_{pid}.wav")
+    in_wav.write_bytes(wav_bytes)
+
+    cases = [
+        ("mp3", ["-c:a", "libmp3lame", "-b:a", "128k"]),
+        ("ogg", ["-c:a", "libvorbis", "-q:a", "4"]),
+        ("opus", ["-c:a", "libopus", "-b:a", "64k"]),
+        ("m4a", ["-c:a", "aac", "-b:a", "128k"]),
+        ("flac", ["-c:a", "flac"]),
+        ("webm", ["-c:a", "libopus", "-b:a", "64k"]),
+    ]
+
+    try:
+        # Native WAV fast path
+        wav_proc = multimodal.preprocess_gemma4_audio(wav_bytes)
+        assert wav_proc.sample_rate == 16000
+        assert wav_proc.frame_dim == 640
+        assert wav_proc.n_samples == n_samples
+
+        for ext, enc_args in cases:
+            out_path = Path(f"/dev/shm/zako_test_py_out_{pid}.{ext}")
+            try:
+                res = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-threads",
+                        "2",
+                        "-i",
+                        str(in_wav),
+                        *enc_args,
+                        str(out_path),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    env={**os.environ, "TMPDIR": "/dev/shm"},
+                    check=False,
+                )
+                assert res.returncode == 0, f"ffmpeg encode failed for {ext}: {res.stderr.decode('utf-8', 'replace')}"
+                encoded = out_path.read_bytes()
+            finally:
+                if out_path.exists():
+                    out_path.unlink()
+
+            proc = multimodal.preprocess_gemma4_audio(encoded)
+            assert proc.sample_rate == 16000, ext
+            assert proc.frame_dim == 640, ext
+            assert 3200 <= proc.n_samples <= 6000, (ext, proc.n_samples)
+            assert proc.n_tokens == (proc.n_samples + 639) // 640, ext
+            floats = struct.unpack("<" + "f" * proc.n_samples, proc.frames_f32[: proc.n_samples * 4])
+            rms = math.sqrt(sum(x * x for x in floats) / len(floats))
+            assert rms > 0.05, (ext, rms)
+    finally:
+        if in_wav.exists():
+            in_wav.unlink()
+
+    # Ensure zero leftover /dev/shm temp files from this process
+    leaked = [p.name for p in Path("/dev/shm").glob(f"zako_ff_{pid}_*")]
+    assert not leaked, f"leaked /dev/shm temp files: {leaked}"

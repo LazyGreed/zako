@@ -1,7 +1,7 @@
 //! Gemma 4 image token expansion and context budget accounting.
 
 use crate::error::{MmError, Result};
-use crate::vision::GEMMA4_MAX_SOFT_TOKENS;
+use crate::vision::GEMMA4_MAX_SUPPORTED_SOFT_TOKENS;
 
 /// Beginning-of-image token ID for Gemma 4.
 pub const GEMMA4_BOI_TOKEN_ID: u32 = 255_999;
@@ -26,7 +26,7 @@ pub fn expand_image_tokens(token_ids: &[u32], soft_token_counts: &[u32]) -> Resu
         GEMMA4_BOI_TOKEN_ID,
         GEMMA4_IMAGE_SOFT_TOKEN_ID,
         GEMMA4_EOI_TOKEN_ID,
-        GEMMA4_MAX_SOFT_TOKENS,
+        GEMMA4_MAX_SUPPORTED_SOFT_TOKENS,
     )
 }
 
@@ -112,7 +112,7 @@ mod tests {
             GEMMA4_BOI_TOKEN_ID,
             GEMMA4_IMAGE_SOFT_TOKEN_ID,
             GEMMA4_EOI_TOKEN_ID,
-            GEMMA4_MAX_SOFT_TOKENS,
+            GEMMA4_MAX_SUPPORTED_SOFT_TOKENS,
         )
         .unwrap();
         let expected = vec![
@@ -138,7 +138,10 @@ mod tests {
     fn expand_rejects_out_of_bounds_soft_count() {
         let err = expand_image_tokens(&[1, 2], &[0]).unwrap_err();
         assert_eq!(err.code(), "invalid_image_tokens");
-        let err2 = expand_image_tokens(&[1, 2], &[281]).unwrap_err();
+        // High-detail budget up to 1120 is supported
+        let ok_hi = expand_image_tokens(&[1, GEMMA4_IMAGE_SOFT_TOKEN_ID, 2], &[1120]).unwrap();
+        assert_eq!(ok_hi.len(), 2 + 2 + 1120);
+        let err2 = expand_image_tokens(&[1, 2], &[1121]).unwrap_err();
         assert_eq!(err2.code(), "invalid_image_tokens");
     }
 }

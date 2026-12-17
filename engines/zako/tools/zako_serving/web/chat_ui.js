@@ -1279,12 +1279,57 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  const AUDIO_ACCEPT = "audio/*,.wav,.mp3,.m4a,.aac,.ogg,.oga,.opus,.flac,.webm,.weba,.mp4,.amr,.aiff,.aif,.wma,.3gp,.mka,.caf,.alac,.spx,.wv,.ape,.ac3,.dts,.mpeg,.mpga,.mp2,.ra,.mid,.midi,.m4b,.m4r";
+  const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "heic", "heif", "tif", "tiff", "svg"]);
+  const AUDIO_EXTENSIONS = new Set([
+    "wav", "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "webm", "weba", "mp4",
+    "amr", "aiff", "aif", "wma", "3gp", "mka", "caf", "alac", "spx", "wv", "ape",
+    "ac3", "dts", "mpeg", "mpga", "mp2", "ra", "mid", "midi", "m4b", "m4r", "au",
+    "snd", "voc", "gsm", "tak", "tta", "mpc", "ofr", "shn", "dsf", "dff",
+  ]);
+
+  function fileExtension(name) {
+    const base = String(name || "").trim();
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0 || dot === base.length - 1) return "";
+    return base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, "");
+  }
+
+  function isImageFile(file) {
+    const mime = (file?.type || "").split(";")[0].trim().toLowerCase();
+    if (mime.startsWith("image/")) return true;
+    const ext = fileExtension(file?.name);
+    return !mime && IMAGE_EXTENSIONS.has(ext);
+  }
+
+  function isAudioFile(file) {
+    const mime = (file?.type || "").split(";")[0].trim().toLowerCase();
+    const ext = fileExtension(file?.name);
+    if (mime.startsWith("audio/")) return true;
+    if (mime === "application/ogg") return true;
+    if (AUDIO_EXTENSIONS.has(ext)) return true;
+    // Allow unknown/generic MIME types (e.g. application/octet-stream or empty) for any non-image audio file
+    if ((!mime || mime === "application/octet-stream") && !IMAGE_EXTENSIONS.has(ext)) return true;
+    return false;
+  }
+
   function inferAudioFormat(name, mime) {
-    const ext = (name || "").split(".").pop().toLowerCase();
-    if (["wav", "mp3", "ogg", "flac", "m4a", "webm"].includes(ext)) return ext;
-    if ((mime || "").includes("mpeg") || (mime || "").includes("mp3")) return "mp3";
-    if ((mime || "").includes("ogg")) return "ogg";
-    if ((mime || "").includes("webm")) return "webm";
+    const ext = fileExtension(name);
+    if (ext && !IMAGE_EXTENSIONS.has(ext)) {
+      return ext === "mpeg" ? "mp3" : ext;
+    }
+    const cleanMime = (mime || "").split(";")[0].trim().toLowerCase();
+    if (cleanMime.includes("mpeg") || cleanMime.includes("mp3")) return "mp3";
+    if (cleanMime.includes("opus")) return "opus";
+    if (cleanMime.includes("ogg")) return "ogg";
+    if (cleanMime.includes("webm")) return "webm";
+    if (cleanMime.includes("flac")) return "flac";
+    if (cleanMime.includes("mp4") || cleanMime.includes("m4a")) return "m4a";
+    if (cleanMime.includes("aac")) return "aac";
+    if (cleanMime.startsWith("audio/")) {
+      const sub = cleanMime.slice(6).replace(/^x-/, "");
+      if (sub) return sub;
+    }
     return "wav";
   }
 
@@ -1292,7 +1337,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!fileList || !fileList.length) return;
     for (const file of Array.from(fileList)) {
       const mime = (file.type || "").toLowerCase();
-      if (mime.startsWith("image/")) {
+      if (isImageFile(file)) {
         if (file.size > 16 * 1024 * 1024) {
           setActivity("Image exceeds 16 MB limit.", true);
           continue;
@@ -1303,13 +1348,13 @@ document.addEventListener("DOMContentLoaded", () => {
             id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
             kind: "image",
             name: file.name || "image.png",
-            mime,
+            mime: mime || "image/png",
             dataUrl,
           });
         } catch (_) {
           setActivity("Could not read image file.", true);
         }
-      } else if (mime.startsWith("audio/")) {
+      } else if (isAudioFile(file)) {
         if (file.size > 25 * 1024 * 1024) {
           setActivity("Audio exceeds 25 MB limit.", true);
           continue;
@@ -1318,13 +1363,14 @@ document.addEventListener("DOMContentLoaded", () => {
           const dataUrl = await readFileAsDataUrl(file);
           const comma = dataUrl.indexOf(",");
           const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+          const format = inferAudioFormat(file.name, mime);
           pendingAttachments.push({
             id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
             kind: "audio",
-            name: file.name || "audio.wav",
-            mime,
+            name: file.name || ("audio." + format),
+            mime: mime || ("audio/" + format),
             base64,
-            format: inferAudioFormat(file.name, mime),
+            format,
           });
         } catch (_) {
           setActivity("Could not read audio file.", true);
@@ -1428,7 +1474,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (typeof document !== "undefined" && document.createElement) {
         const picker = document.createElement("input");
         picker.type = "file";
-        picker.accept = "audio/*";
+        picker.accept = AUDIO_ACCEPT;
         picker.setAttribute("capture", "user");
         picker.style.display = "none";
         picker.addEventListener("change", () => {
@@ -1482,7 +1528,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!items) return;
       const pasted = [];
       for (const item of Array.from(items)) {
-        if (item.kind === "file" && (item.type || "").startsWith("image/")) {
+        if (item.kind === "file" && ((item.type || "").startsWith("image/") || (item.type || "").startsWith("audio/"))) {
           const f = item.getAsFile();
           if (f) pasted.push(f);
         }

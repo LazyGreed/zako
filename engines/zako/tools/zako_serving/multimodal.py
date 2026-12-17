@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import array
 import base64
+import glob
 import io
 import math
 import os
 import re
+import shutil
 import struct
+import subprocess
 import urllib.request
 import uuid
 import wave
@@ -302,11 +305,18 @@ def _decode_input_audio(audio_obj: Any) -> AudioPayload:
     raw_b64 = audio_obj.get("data")
     if not isinstance(raw_b64, str) or not raw_b64.strip():
         raise MultimodalError("`input_audio.data` must be a non-empty base64 string", code="invalid_audio")
-    fmt = str(audio_obj.get("format") or "wav").strip().lower()
-    if fmt.startswith("audio/"):
-        fmt = fmt.split("/", 1)[1]
-    if fmt == "mpeg":
-        fmt = "mp3"
+    raw_fmt = str(audio_obj.get("format") or "wav").split(";", 1)[0].strip().lstrip(".").lower()
+    for prefix in ("audio/", "video/", "application/"):
+        if raw_fmt.startswith(prefix):
+            raw_fmt = raw_fmt[len(prefix) :]
+            break
+    if raw_fmt.startswith("x-"):
+        raw_fmt = raw_fmt[2:]
+    if raw_fmt == "mpeg":
+        raw_fmt = "mp3"
+    elif raw_fmt in ("", "octet-stream"):
+        raw_fmt = "audio"
+    fmt = raw_fmt
     try:
         data = base64.b64decode(re.sub(r"\s+", "", raw_b64), validate=True)
     except Exception as exc:
@@ -314,7 +324,7 @@ def _decode_input_audio(audio_obj: Any) -> AudioPayload:
     if not data:
         raise MultimodalError("`input_audio.data` decoded to empty bytes", code="invalid_audio")
     mime = f"audio/{fmt}" if fmt else "audio/wav"
-    return AudioPayload(data=data, audio_format=fmt or "wav", mime_type=mime)
+    return AudioPayload(data=data, audio_format=fmt or "audio", mime_type=mime)
 
 
 def has_multimodal_blocks(messages: Sequence[Dict[str, Any]]) -> bool:
@@ -921,6 +931,204 @@ def unlink_audio_shm(shm_name: str, *, shm_dir: str = SHM_DIR) -> bool:
         return False
 
 
+MAX_AUDIO_BYTES: int = 25 * 1024 * 1024
+
+
+def find_ffmpeg_bin() -> Optional[str]:
+    """Resolve executable `ffmpeg` via `ZAKO_FFMPEG_BIN`, `PATH`, or standard system/conda dirs."""
+    env_bin = (os.environ.get("ZAKO_FFMPEG_BIN") or "").strip()
+    if env_bin:
+        resolved = shutil.which(env_bin) or (env_bin if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK) else None)
+        if resolved:
+            return resolved
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for static_path in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"):
+        if os.path.isfile(static_path) and os.access(static_path, os.X_OK):
+            return static_path
+    for pattern in ("/opt/miniforge/envs/*/bin/ffmpeg", "/opt/conda/envs/*/bin/ffmpeg"):
+        for candidate in sorted(glob.glob(pattern)):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def _needs_seekable_audio_input(data: bytes) -> bool:
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        return True  # MP4 / M4A / 3GP / MOV / ALAC-in-M4A
+    if len(data) >= 4 and data[:4] in (b"caff", b"FORM", b"MAC ", b"wvpk", b"\x30\x26\xb2\x75"):
+        return True  # CAF, AIFF, APE, WavPack, ASF/WMA
+    return False
+
+
+def _run_ffmpeg_decode(
+    ffmpeg_bin: str,
+    audio_bytes: bytes,
+    target_sr: int,
+    max_duration_sec: Optional[float],
+    *,
+    use_shm_file: bool,
+) -> bytes:
+    env = dict(os.environ)
+    if os.path.isdir(SHM_DIR):
+        env["TMPDIR"] = SHM_DIR
+
+    dur_args: List[str] = ["-t", f"{max_duration_sec:.3f}"] if max_duration_sec is not None else []
+    if not use_shm_file:
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            str(int(target_sr)),
+            *dur_args,
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "pipe:1",
+        ]
+        res = subprocess.run(cmd, input=audio_bytes, capture_output=True, env=env, timeout=60, check=False)
+        if res.returncode != 0 or len(res.stdout) < 4:
+            err = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err or f"ffmpeg pipe decode failed (rc={res.returncode})")
+        return res.stdout
+
+    tmp_dir = SHM_DIR if os.path.isdir(SHM_DIR) else "/tmp"
+    tmp_path = os.path.join(tmp_dir, f"zako_ff_{os.getpid()}_{uuid.uuid4().hex[:12]}.bin")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(audio_bytes)
+        cmd = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-i",
+            tmp_path,
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            str(int(target_sr)),
+            *dur_args,
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "pipe:1",
+        ]
+        res = subprocess.run(cmd, capture_output=True, env=env, timeout=60, check=False)
+        if res.returncode != 0 or len(res.stdout) < 4:
+            err = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err or f"ffmpeg file decode failed (rc={res.returncode})")
+        return res.stdout
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _transcode_audio_ffmpeg(
+    audio_bytes: bytes,
+    *,
+    target_sr: int,
+    max_duration_sec: Optional[float] = None,
+) -> bytes:
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise MultimodalError(
+            f"Audio payload exceeds {MAX_AUDIO_BYTES // (1024 * 1024)} MiB limit",
+            code="invalid_audio_data",
+        )
+    ffmpeg_bin = find_ffmpeg_bin()
+    if not ffmpeg_bin:
+        raise MultimodalError(
+            "Non-WAV audio requires ffmpeg (install ffmpeg or set ZAKO_FFMPEG_BIN)",
+            code="invalid_audio_data",
+        )
+    try:
+        if _needs_seekable_audio_input(audio_bytes):
+            return _run_ffmpeg_decode(ffmpeg_bin, audio_bytes, target_sr, max_duration_sec, use_shm_file=True)
+        try:
+            return _run_ffmpeg_decode(ffmpeg_bin, audio_bytes, target_sr, max_duration_sec, use_shm_file=False)
+        except Exception:
+            return _run_ffmpeg_decode(ffmpeg_bin, audio_bytes, target_sr, max_duration_sec, use_shm_file=True)
+    except MultimodalError:
+        raise
+    except Exception as exc:
+        raise MultimodalError(f"Audio decode failed: {exc}", code="invalid_audio_data") from exc
+
+
+def _finalize_f32le_mono(
+    raw_f32le: bytes,
+    *,
+    target_sr: int,
+    frame_dim: int,
+    max_tokens: int,
+) -> ProcessedAudio:
+    usable = (len(raw_f32le) // 4) * 4
+    if usable < 4:
+        raise MultimodalError("Decoded audio clip contains zero samples", code="invalid_audio_data")
+    raw_f32le = raw_f32le[:usable]
+    max_samples = int(max_tokens) * int(frame_dim)
+
+    if _np is not None:
+        samples = _np.frombuffer(raw_f32le, dtype="<f4").copy()
+        samples = _np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0)
+        samples = _np.clip(samples, -1.0, 1.0)
+        if samples.size > max_samples:
+            samples = samples[:max_samples]
+        n_samples = int(samples.size)
+        n_tokens = max(1, (n_samples + frame_dim - 1) // frame_dim)
+        padded_len = n_tokens * frame_dim
+        if padded_len > n_samples:
+            padded = _np.zeros(padded_len, dtype="<f4")
+            padded[:n_samples] = samples
+        else:
+            padded = _np.ascontiguousarray(samples, dtype="<f4")
+        frames_bytes = padded.tobytes()
+    else:
+        count = usable // 4
+        vals = list(struct.unpack(f"<{count}f", raw_f32le))
+        if len(vals) > max_samples:
+            vals = vals[:max_samples]
+        n_samples = len(vals)
+        n_tokens = max(1, (n_samples + frame_dim - 1) // frame_dim)
+        padded_len = n_tokens * frame_dim
+        arr = array.array("f", (0.0 if math.isnan(x) else max(-1.0, min(1.0, x)) for x in vals))
+        if padded_len > n_samples:
+            arr.extend([0.0] * (padded_len - n_samples))
+        if struct.pack("=I", 1) != struct.pack("<I", 1):  # pragma: no cover
+            arr.byteswap()
+        frames_bytes = arr.tobytes()
+
+    return ProcessedAudio(
+        frames_f32=frames_bytes,
+        n_tokens=n_tokens,
+        frame_dim=int(frame_dim),
+        sample_rate=int(target_sr),
+        n_samples=n_samples,
+    )
+
+
 def preprocess_gemma4_audio_wav(
     wav_bytes: bytes,
     *,
@@ -928,29 +1136,35 @@ def preprocess_gemma4_audio_wav(
     frame_dim: int = GEMMA4_AUDIO_FRAME_DIM,
     max_tokens: int = GEMMA4_MAX_AUDIO_TOKENS,
 ) -> ProcessedAudio:
-    """Decode PCM WAV to 16 kHz mono float32 in `[-1.0, 1.0]`, pad to `frame_dim`, cap `<= max_tokens`."""
+    """Decode PCM WAV natively or transcode any audio container/codec via `ffmpeg` to 16 kHz mono
+    float32 in `[-1.0, 1.0]`, right-padded to `frame_dim`, capped `<= max_tokens`.
+    """
     if not wav_bytes or not isinstance(wav_bytes, (bytes, bytearray, memoryview)):
         raise MultimodalError("Empty audio bytes", code="invalid_audio_data")
-    try:
-        with wave.open(io.BytesIO(bytes(wav_bytes)), "rb") as wf:
-            n_channels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            framerate = wf.getframerate()
-            n_frames = wf.getnframes()
-            comptype = wf.getcomptype()
-            raw_pcm = wf.readframes(n_frames)
-    except (wave.Error, EOFError, struct.error) as e:
-        raise MultimodalError(f"Invalid WAV audio payload: {e}", code="invalid_audio_data") from e
+    raw_bytes = bytes(wav_bytes)
 
-    if comptype != "NONE":
-        raise MultimodalError(f"Unsupported WAV compression: {comptype}", code="invalid_audio_data")
-    if n_channels < 1 or framerate <= 0 or sampwidth not in (1, 2, 3, 4):
-        raise MultimodalError(
-            f"Unsupported WAV format (ch={n_channels}, sr={framerate}, width={sampwidth})",
-            code="invalid_audio_data",
-        )
-    if n_frames <= 0 or not raw_pcm:
-        raise MultimodalError("WAV audio clip contains zero samples", code="invalid_audio_data")
+    native_wav_ok = False
+    n_channels = sampwidth = framerate = n_frames = 0
+    comptype = ""
+    raw_pcm = b""
+    if len(raw_bytes) >= 44 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                n_channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                framerate = wf.getframerate()
+                n_frames = wf.getnframes()
+                comptype = wf.getcomptype()
+                raw_pcm = wf.readframes(n_frames)
+            if comptype == "NONE" and n_channels >= 1 and framerate > 0 and sampwidth in (1, 2, 3, 4) and n_frames > 0 and raw_pcm:
+                native_wav_ok = True
+        except (wave.Error, EOFError, struct.error):
+            native_wav_ok = False
+
+    if not native_wav_ok:
+        max_dur = (float(int(max_tokens) * int(frame_dim)) / float(max(1, int(target_sr)))) + 0.5
+        f32le = _transcode_audio_ffmpeg(raw_bytes, target_sr=int(target_sr), max_duration_sec=max_dur)
+        return _finalize_f32le_mono(f32le, target_sr=int(target_sr), frame_dim=int(frame_dim), max_tokens=int(max_tokens))
 
     frame_stride = n_channels * sampwidth
     actual_frames = len(raw_pcm) // frame_stride
@@ -1051,6 +1265,9 @@ def preprocess_gemma4_audio_wav(
         sample_rate=int(target_sr),
         n_samples=n_samples,
     )
+
+
+preprocess_gemma4_audio = preprocess_gemma4_audio_wav
 
 
 def write_audio_shm(

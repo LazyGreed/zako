@@ -455,8 +455,8 @@ mod tests {
         assert_eq!(parsed.n_images, 2);
         assert_eq!(parsed.total_patches, p1.n_patches + p2.n_patches);
         assert_eq!(parsed.grids.len(), 2);
-        assert_eq!(parsed.grids[0].n_soft_tokens, 1);
-        assert_eq!(parsed.grids[1].n_soft_tokens, 2);
+        assert_eq!(parsed.grids[0].n_soft_tokens, 256);
+        assert_eq!(parsed.grids[1].n_soft_tokens, 253);
         drop(handle);
         assert!(!Path::new("/dev/shm/zako_vis_rust_unit_multi").exists());
     }

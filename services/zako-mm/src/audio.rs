@@ -7,14 +7,16 @@
 //! - Expand `<|audio|>` placeholder tokens into `[256000, 258881 * T, 258883]`.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{MmError, Result};
 use crate::shm::SHM_DIR;
+use crate::stt::MAX_AUDIO_BYTES;
 
 /// 4-byte binary magic header for Zako Audio SHM payloads.
 pub const ZKAU_MAGIC: [u8; 4] = *b"ZKAU";
@@ -42,6 +44,7 @@ pub const GEMMA4_EOA_TOKEN_ID: u32 = 258_883;
 pub const AUDIO_PLACEHOLDER_STR: &str = "<|audio|>";
 
 static AUDIO_SHM_SEQ: AtomicU64 = AtomicU64::new(1);
+static FFMPEG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Preprocessed Gemma 4 unified audio frames ready for ZKAU SHM serialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,31 +171,314 @@ pub fn inspect_g4vis_supports_audio(path: &Path) -> bool {
     audio_flag != 0
 }
 
-/// Decode RIFF/WAVE PCM bytes to 16 kHz mono float32 in `[-1.0, 1.0]`, right-padded to a
-/// multiple of `frame_dim` (`640`), capped at `max_tokens` (`750`).
-pub fn preprocess_gemma4_audio_wav(wav_bytes: &[u8]) -> Result<ProcessedAudio> {
-    preprocess_gemma4_audio_wav_with(
-        wav_bytes,
-        GEMMA4_AUDIO_SAMPLE_RATE,
-        GEMMA4_AUDIO_FRAME_DIM,
-        GEMMA4_MAX_AUDIO_TOKENS,
-    )
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
 }
 
-pub fn preprocess_gemma4_audio_wav_with(
-    wav_bytes: &[u8],
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let p = Path::new(binary);
+    if p.components().count() > 1 {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolve an executable `ffmpeg` binary via `ZAKO_FFMPEG_BIN`, `PATH`, or standard system/conda dirs.
+pub fn find_ffmpeg_bin() -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var("ZAKO_FFMPEG_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            if let Some(found) = find_in_path(trimmed) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(found) = find_in_path("ffmpeg") {
+        return Some(found);
+    }
+    for static_path in [
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/opt/homebrew/bin/ffmpeg",
+    ] {
+        let p = Path::new(static_path);
+        if is_executable_file(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+    for envs_root in ["/opt/miniforge/envs", "/opt/conda/envs"] {
+        let root = Path::new(envs_root);
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut candidates: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().join("bin").join("ffmpeg"))
+            .filter(|p| is_executable_file(p))
+            .collect();
+        candidates.sort();
+        if let Some(first) = candidates.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// RAII temporary input file in `/dev/shm` for seek-requiring audio containers (`m4a`/`mp4`/etc.).
+struct FfmpegTempFile {
+    path: PathBuf,
+    unlinked: AtomicBool,
+}
+
+impl FfmpegTempFile {
+    fn create(data: &[u8]) -> Result<Self> {
+        let shm = Path::new(SHM_DIR);
+        let dir = if shm.is_dir() {
+            shm.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let pid = std::process::id();
+        let seq = FFMPEG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let path = dir.join(format!("zako_ff_{pid}_{seq}_{nanos:x}.bin"));
+
+        let write_res: std::io::Result<()> = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            f.write_all(data)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&path);
+            return Err(MmError::invalid_audio(format!(
+                "Failed writing audio temp file {}: {err}",
+                path.display()
+            )));
+        }
+
+        Ok(Self {
+            path,
+            unlinked: AtomicBool::new(false),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for FfmpegTempFile {
+    fn drop(&mut self) {
+        if !self.unlinked.swap(true, Ordering::AcqRel) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn needs_seekable_input(data: &[u8]) -> bool {
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        return true; // MP4 / M4A / 3GP / MOV / ALAC-in-M4A
+    }
+    if data.len() >= 4
+        && matches!(
+            &data[0..4],
+            b"caff" | b"FORM" | b"MAC " | b"wvpk" | b"\x30\x26\xb2\x75"
+        )
+    {
+        return true; // CAF, AIFF, APE, WavPack, ASF/WMA
+    }
+    false
+}
+
+fn run_ffmpeg_pipe(
+    ffmpeg: &Path,
+    audio_bytes: &[u8],
     target_sr: u32,
-    frame_dim: u32,
-    max_tokens: u32,
-) -> Result<ProcessedAudio> {
+    max_duration_sec: Option<f64>,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "2",
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+    ])
+    .arg(target_sr.to_string());
+    if let Some(dur) = max_duration_sec {
+        cmd.arg("-t").arg(format!("{dur:.3}"));
+    }
+    cmd.args(["-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"])
+        .env("TMPDIR", SHM_DIR)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
+
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let (out_res, err_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            if let Some(mut si) = stdin.take() {
+                let _ = si.write_all(audio_bytes);
+                drop(si);
+            }
+        });
+        let err_reader = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut se) = stderr.take() {
+                let _ = se.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut out_buf = Vec::new();
+        if let Some(mut so) = stdout.take() {
+            let _ = so.read_to_end(&mut out_buf);
+        }
+        let _ = writer.join();
+        let err_buf = err_reader.join().unwrap_or_default();
+        (out_buf, err_buf)
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting on ffmpeg: {e}"))?;
+    if !status.success() || out_res.len() < 4 {
+        let err_msg = String::from_utf8_lossy(&err_res).trim().to_string();
+        return Err(if err_msg.is_empty() {
+            format!("ffmpeg pipe decode failed (rc={:?})", status.code())
+        } else {
+            err_msg
+        });
+    }
+    Ok(out_res)
+}
+
+fn run_ffmpeg_shm_file(
+    ffmpeg: &Path,
+    audio_bytes: &[u8],
+    target_sr: u32,
+    max_duration_sec: Option<f64>,
+) -> std::result::Result<Vec<u8>, String> {
+    let tmp = FfmpegTempFile::create(audio_bytes).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "2",
+        "-i",
+    ])
+    .arg(tmp.path())
+    .args(["-vn", "-sn", "-dn", "-ac", "1", "-ar"])
+    .arg(target_sr.to_string());
+    if let Some(dur) = max_duration_sec {
+        cmd.arg("-t").arg(format!("{dur:.3}"));
+    }
+    cmd.args(["-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"])
+        .env("TMPDIR", SHM_DIR);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
+    // Explicitly drop tmp immediately after ffmpeg finishes
+    drop(tmp);
+    if !output.status.success() || output.stdout.len() < 4 {
+        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err_msg.is_empty() {
+            format!("ffmpeg file decode failed (rc={:?})", output.status.code())
+        } else {
+            err_msg
+        });
+    }
+    Ok(output.stdout)
+}
+
+/// Transcode arbitrary audio container/codec bytes to mono f32 samples at `target_sr` via `ffmpeg`.
+///
+/// Uses in-memory `pipe:0` for streamable formats and an RAII `/dev/shm` temp file for
+/// seek-requiring containers (`m4a`, `mp4`, `3gp`, `caf`, `aiff`, `wma`, etc.) or on pipe fallback.
+pub fn transcode_audio_to_f32le_mono(
+    audio_bytes: &[u8],
+    target_sr: u32,
+    max_duration_sec: Option<f64>,
+) -> Result<Vec<f32>> {
+    if audio_bytes.is_empty() {
+        return Err(MmError::invalid_audio("Audio payload is empty"));
+    }
+    if audio_bytes.len() > MAX_AUDIO_BYTES {
+        return Err(MmError::invalid_audio(format!(
+            "Audio payload exceeds {} MiB limit",
+            MAX_AUDIO_BYTES / (1024 * 1024)
+        )));
+    }
+    let ffmpeg = find_ffmpeg_bin().ok_or_else(|| {
+        MmError::invalid_audio(
+            "Non-WAV audio requires ffmpeg (install ffmpeg or set ZAKO_FFMPEG_BIN)",
+        )
+    })?;
+
+    let raw_f32le = if needs_seekable_input(audio_bytes) {
+        run_ffmpeg_shm_file(&ffmpeg, audio_bytes, target_sr, max_duration_sec)
+    } else {
+        match run_ffmpeg_pipe(&ffmpeg, audio_bytes, target_sr, max_duration_sec) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => run_ffmpeg_shm_file(&ffmpeg, audio_bytes, target_sr, max_duration_sec),
+        }
+    }
+    .map_err(|msg| MmError::invalid_audio(format!("Audio decode failed: {msg}")))?;
+
+    let n_samples = raw_f32le.len() / 4;
+    if n_samples == 0 {
+        return Err(MmError::invalid_audio(
+            "Decoded audio clip contains zero samples",
+        ));
+    }
+    let mut mono = Vec::with_capacity(n_samples);
+    for chunk in raw_f32le.chunks_exact(4) {
+        mono.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(mono)
+}
+
+fn decode_native_wav_mono(wav_bytes: &[u8], target_sr: u32) -> Result<Vec<f32>> {
     if wav_bytes.len() < 44 {
         return Err(MmError::invalid_audio("WAV audio payload is too short"));
     }
     if &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
         return Err(MmError::invalid_audio("Invalid RIFF/WAVE header"));
-    }
-    if target_sr == 0 || frame_dim == 0 || max_tokens == 0 {
-        return Err(MmError::invalid_audio("Invalid audio target parameters"));
     }
 
     let mut offset = 12usize;
@@ -241,7 +527,7 @@ pub fn preprocess_gemma4_audio_wav_with(
         .ok_or_else(|| MmError::invalid_audio("WAV file missing bits per sample"))?;
     let raw_pcm = pcm_data.ok_or_else(|| MmError::invalid_audio("WAV file missing data chunk"))?;
 
-    // Support uncompressed PCM (1) and IEEE float (3)
+    // Support uncompressed PCM (1) and IEEE float (3) natively
     if audio_format != 1 && audio_format != 3 {
         return Err(MmError::invalid_audio(format!(
             "Unsupported WAV format code: {audio_format} (expected 1=PCM or 3=IEEE float)"
@@ -320,6 +606,18 @@ pub fn preprocess_gemma4_audio_wav_with(
         mono = resampled;
     }
 
+    Ok(mono)
+}
+
+fn finalize_mono_f32(
+    mut mono: Vec<f32>,
+    target_sr: u32,
+    frame_dim: u32,
+    max_tokens: u32,
+) -> Result<ProcessedAudio> {
+    if mono.is_empty() {
+        return Err(MmError::invalid_audio("Audio clip contains zero samples"));
+    }
     let max_samples = (max_tokens as usize) * (frame_dim as usize);
     if mono.len() > max_samples {
         mono.truncate(max_samples);
@@ -346,6 +644,61 @@ pub fn preprocess_gemma4_audio_wav_with(
         sample_rate: target_sr,
         n_samples: n_samples as u32,
     })
+}
+
+/// Decode any audio container/codec (native fast path for PCM/float WAV, `ffmpeg` fallback for
+/// MP3/M4A/AAC/OGG/Opus/FLAC/WebM/MP4/AMR/AIFF/WMA/3GP/CAF/etc.) to 16 kHz mono float32 in
+/// `[-1.0, 1.0]`, right-padded to a multiple of `frame_dim` (`640`), capped at `max_tokens` (`750`).
+pub fn preprocess_gemma4_audio(audio_bytes: &[u8]) -> Result<ProcessedAudio> {
+    preprocess_gemma4_audio_wav(audio_bytes)
+}
+
+/// Parameterized universal audio preprocessor (alias for [`preprocess_gemma4_audio_wav_with`]).
+pub fn preprocess_gemma4_audio_with(
+    audio_bytes: &[u8],
+    target_sr: u32,
+    frame_dim: u32,
+    max_tokens: u32,
+) -> Result<ProcessedAudio> {
+    preprocess_gemma4_audio_wav_with(audio_bytes, target_sr, frame_dim, max_tokens)
+}
+
+/// Decode RIFF/WAVE PCM natively or transcode any other audio format via `ffmpeg` to 16 kHz mono
+/// float32 in `[-1.0, 1.0]`, right-padded to a multiple of `frame_dim` (`640`), capped at `max_tokens` (`750`).
+pub fn preprocess_gemma4_audio_wav(wav_bytes: &[u8]) -> Result<ProcessedAudio> {
+    preprocess_gemma4_audio_wav_with(
+        wav_bytes,
+        GEMMA4_AUDIO_SAMPLE_RATE,
+        GEMMA4_AUDIO_FRAME_DIM,
+        GEMMA4_MAX_AUDIO_TOKENS,
+    )
+}
+
+pub fn preprocess_gemma4_audio_wav_with(
+    wav_bytes: &[u8],
+    target_sr: u32,
+    frame_dim: u32,
+    max_tokens: u32,
+) -> Result<ProcessedAudio> {
+    if wav_bytes.is_empty() {
+        return Err(MmError::invalid_audio("Audio payload is empty"));
+    }
+    if target_sr == 0 || frame_dim == 0 || max_tokens == 0 {
+        return Err(MmError::invalid_audio("Invalid audio target parameters"));
+    }
+
+    // Fast zero-subprocess path for standard uncompressed PCM / IEEE float RIFF WAV
+    if wav_bytes.len() >= 44 && &wav_bytes[0..4] == b"RIFF" && &wav_bytes[8..12] == b"WAVE" {
+        if let Ok(mono) = decode_native_wav_mono(wav_bytes, target_sr) {
+            return finalize_mono_f32(mono, target_sr, frame_dim, max_tokens);
+        }
+    }
+
+    // Universal fallback via ffmpeg for any other format/container/codec (or compressed WAV)
+    let max_samples = (max_tokens as f64) * (frame_dim as f64);
+    let max_dur = (max_samples / (target_sr as f64)) + 0.5;
+    let mono = transcode_audio_to_f32le_mono(wav_bytes, target_sr, Some(max_dur))?;
+    finalize_mono_f32(mono, target_sr, frame_dim, max_tokens)
 }
 
 /// Serialize preprocessed audio clips into an exact `ZKAU` v1 byte buffer.
@@ -639,5 +992,105 @@ mod tests {
         let ids = [10, GEMMA4_AUDIO_SOFT_TOKEN_ID, 20];
         let exp = expand_audio_tokens(&ids, &[3]).unwrap();
         assert_eq!(exp, vec![10, 256_000, 258_881, 258_881, 258_881, 258_883, 20]);
+    }
+
+    #[test]
+    fn rejects_empty_and_corrupt_audio_payloads() {
+        assert!(preprocess_gemma4_audio(b"").is_err());
+        assert!(preprocess_gemma4_audio(b"not valid audio bytes at all").is_err());
+    }
+
+    #[test]
+    fn universal_audio_decodes_mp3_ogg_opus_m4a_flac_webm_and_cleans_shm() {
+        let Some(ffmpeg) = find_ffmpeg_bin() else {
+            // Skip cleanly on hosts without ffmpeg installed
+            return;
+        };
+        // Generate 0.25s 440 Hz sine wave @ 16 kHz PCM16 WAV (4000 samples)
+        let n = 4000usize;
+        let samples: Vec<i16> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / 16_000.0;
+                (16_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()).round() as i16
+            })
+            .collect();
+        let src_wav = make_pcm16_wav(16_000, 1, &samples);
+
+        // Native WAV baseline
+        let wav_proc = preprocess_gemma4_audio(&src_wav).unwrap();
+        assert_eq!(wav_proc.n_samples, 4000);
+        assert_eq!(wav_proc.n_tokens, 7);
+
+        let pid = std::process::id();
+        let tmp_wav = Path::new(SHM_DIR).join(format!("zako_test_src_{pid}.wav"));
+        fs::write(&tmp_wav, &src_wav).unwrap();
+
+        let formats: &[(&str, &[&str])] = &[
+            ("mp3", &["-c:a", "libmp3lame", "-b:a", "64k"]),
+            ("ogg", &["-c:a", "libvorbis", "-q:a", "3"]),
+            ("opus", &["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"]),
+            ("m4a", &["-c:a", "aac", "-b:a", "64k"]),
+            ("flac", &["-c:a", "flac"]),
+            ("webm", &["-c:a", "libopus", "-b:a", "32k", "-f", "webm"]),
+        ];
+
+        for (ext, args) in formats {
+            let out_path = Path::new(SHM_DIR).join(format!("zako_test_enc_{pid}.{ext}"));
+            let status = Command::new(&ffmpeg)
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&tmp_wav)
+                .args(*args)
+                .arg(&out_path)
+                .env("TMPDIR", SHM_DIR)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ffmpeg failed encoding .{ext}");
+            let encoded = fs::read(&out_path).unwrap();
+            let _ = fs::remove_file(&out_path);
+            assert!(!encoded.is_empty(), "empty encoded .{ext}");
+
+            let proc_aud = preprocess_gemma4_audio(&encoded)
+                .unwrap_or_else(|e| panic!("failed decoding .{ext}: {e}"));
+            assert_eq!(proc_aud.sample_rate, 16_000, ".{ext} sample_rate");
+            assert_eq!(proc_aud.frame_dim, 640, ".{ext} frame_dim");
+            assert!(
+                (3200..=5200).contains(&proc_aud.n_samples),
+                ".{ext} unexpected sample count {}",
+                proc_aud.n_samples
+            );
+            assert_eq!(
+                proc_aud.frames_f32.len(),
+                (proc_aud.n_tokens as usize) * 640 * 4,
+                ".{ext} frame buffer length"
+            );
+
+            // Verify non-silent decoded signal
+            let sum_sq: f64 = proc_aud
+                .frames_f32
+                .chunks_exact(4)
+                .take(proc_aud.n_samples as usize)
+                .map(|b| {
+                    let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+                    v * v
+                })
+                .sum();
+            let rms = (sum_sq / (proc_aud.n_samples as f64)).sqrt();
+            assert!(rms > 0.05, ".{ext} decoded audio appears silent (rms={rms})");
+        }
+
+        let _ = fs::remove_file(&tmp_wav);
+
+        // Verify zero leaked zako_ff_<pid>_* temp files in /dev/shm
+        let prefix = format!("zako_ff_{pid}_");
+        if let Ok(entries) = fs::read_dir(SHM_DIR) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    assert!(
+                        !name.starts_with(&prefix),
+                        "leaked ffmpeg temp file in /dev/shm: {name}"
+                    );
+                }
+            }
+        }
     }
 }

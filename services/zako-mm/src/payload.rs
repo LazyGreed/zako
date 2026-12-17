@@ -216,16 +216,24 @@ pub fn decode_input_audio(audio_obj: &Value) -> Result<AudioPayload> {
         .get("format")
         .and_then(Value::as_str)
         .unwrap_or("wav")
+        .split(';')
+        .next()
+        .unwrap_or("wav")
         .trim()
+        .trim_start_matches('.')
         .to_ascii_lowercase();
-    if let Some(sub) = fmt.strip_prefix("audio/") {
+    if let Some(sub) = fmt.strip_prefix("audio/").or_else(|| fmt.strip_prefix("video/")) {
+        fmt = sub.to_string();
+    } else if let Some(sub) = fmt.strip_prefix("application/") {
+        fmt = sub.to_string();
+    }
+    if let Some(sub) = fmt.strip_prefix("x-") {
         fmt = sub.to_string();
     }
     if fmt == "mpeg" {
         fmt = "mp3".to_string();
-    }
-    if fmt.is_empty() {
-        fmt = "wav".to_string();
+    } else if fmt == "octet-stream" || fmt.is_empty() {
+        fmt = "audio".to_string();
     }
 
     let cleaned = strip_ascii_whitespace(raw_b64);

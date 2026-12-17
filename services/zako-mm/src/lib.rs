@@ -14,9 +14,10 @@ pub mod tokens;
 pub mod vision;
 
 pub use audio::{
-    expand_audio_tokens, expand_audio_tokens_with, inspect_g4vis_supports_audio,
-    is_safe_audio_shm_name, parse_zkau_bytes, preprocess_gemma4_audio_wav,
-    preprocess_gemma4_audio_wav_with, read_audio_shm, serialize_zkau_bytes, unlink_audio_shm,
+    expand_audio_tokens, expand_audio_tokens_with, find_ffmpeg_bin, inspect_g4vis_supports_audio,
+    is_safe_audio_shm_name, parse_zkau_bytes, preprocess_gemma4_audio,
+    preprocess_gemma4_audio_wav, preprocess_gemma4_audio_wav_with, preprocess_gemma4_audio_with,
+    read_audio_shm, serialize_zkau_bytes, transcode_audio_to_f32le_mono, unlink_audio_shm,
     write_audio_shm, write_audio_shm_with, AudioShmHandle, ParsedAudioShm, ProcessedAudio,
     AUDIO_PLACEHOLDER_STR, AUDIO_SHM_PREFIX, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_AUDIO_SAMPLE_RATE,
     GEMMA4_AUDIO_SOFT_TOKEN_ID, GEMMA4_BOA_TOKEN_ID, GEMMA4_EOA_TOKEN_ID, GEMMA4_MAX_AUDIO_TOKENS,
@@ -46,6 +47,6 @@ pub use tokens::{
 pub use vision::{
     compute_gemma4_grid, compute_gemma4_grid_with, f32_to_bf16_rne, patchify_rgb8,
     preprocess_gemma4_image, preprocess_gemma4_image_with, Gemma4Grid, ProcessedImage,
-    VisionProfileNs, GEMMA4_MAX_SOFT_TOKENS, GEMMA4_PATCH_DIM, GEMMA4_PATCH_SIZE,
-    GEMMA4_POOLING_KERNEL, U8_TO_F32_LUT,
+    VisionProfileNs, GEMMA4_MAX_SOFT_TOKENS, GEMMA4_MAX_SUPPORTED_SOFT_TOKENS, GEMMA4_PATCH_DIM,
+    GEMMA4_PATCH_SIZE, GEMMA4_POOLING_KERNEL, U8_TO_F32_LUT,
 };
