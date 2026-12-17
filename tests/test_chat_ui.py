@@ -200,3 +200,61 @@ def test_chat_ui_accepts_universal_audio_extensions():
     assert "function isAudioFile(" in js
     assert "application/octet-stream" in js
     assert "AUDIO_ACCEPT" in js
+
+
+def test_chat_ui_sidebar_delete_streaming_and_collapsed_rail_css():
+    import re
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    css = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.css").read_text(encoding="utf-8")
+
+    # Delete button stays in flex flow (position:static), never overlapping truncated title
+    delete_rules = re.findall(r"\.history-item\s+\.history-delete\s*\{[^}]*\}", css)
+    assert any("position:static" in r for r in delete_rules)
+    assert all("position:absolute" not in r for r in delete_rules)
+
+    # .history-select shrinks cleanly in flex row and is not clobbered by padding:9px 10px
+    select_rules = re.findall(r"\.history-item\s+\.history-select\s*\{[^}]*\}", css)
+    assert any("min-width:0" in r for r in select_rules)
+    assert all("padding:9px 10px" not in r for r in select_rules)
+
+    # Streaming indicator styling for active background/foreground chats
+    assert ".history-item.is-streaming {" in css
+    assert ".history-item.is-streaming::before {" in css
+    assert "@keyframes history-stream-pulse" in css
+
+    # Collapsed sidebar rail centers .new-chat via inline-grid
+    collapsed_new_chat = re.findall(r"\.app\.chat-sidebar-collapsed\s+\.new-chat\s*\{[^}]*\}", css)
+    assert any("display:inline-grid" in r and "place-items:center" in r for r in collapsed_new_chat)
+
+
+def test_chat_ui_per_chat_background_streaming():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
+
+    for token in (
+        "const activeStreams = new Map()",
+        "activeStreams.set(chatId",
+        "activeStreams.delete(chatId)",
+        "const isSelected = () => selected === chatId",
+        "findLiveArticle",
+        "activeStreams.has(b.dataset.chatId)",
+    ):
+        assert token in js, f"missing {token!r} in chat_ui.js"
+
+
+def test_chat_ui_http_mic_capture_fallback():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
+
+    for token in (
+        "!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia",
+        'picker.setAttribute("capture", "user")',
+        "picker.accept = AUDIO_ACCEPT",
+    ):
+        assert token in js, f"missing {token!r} in chat_ui.js"
