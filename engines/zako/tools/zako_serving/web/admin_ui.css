@@ -3080,6 +3080,55 @@ body .switch input:focus-visible + .switch-track {
   gap: 8px;
   margin-top: 8px;
 }
+.pi-agent-card {
+  margin-top: 16px;
+}
+.pi-agent-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.pi-agent-model-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.pi-agent-model-select {
+  min-width: 210px;
+}
+.pi-agent-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.pi-agent-tab {
+  appearance: none;
+  border: 1px solid var(--rules);
+  background: var(--paper-alt);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.pi-agent-tab:hover {
+  border-color: var(--ink);
+}
+.pi-agent-tab.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+.pi-agent-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  margin-bottom: 6px;
+}
 .input.is-invalid {
   border-color: var(--err, #c43);
 }

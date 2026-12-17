@@ -55,6 +55,18 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             : max_seq);
 
     slot_scheduler.init(max_batch_slots, max_parked_slots);
+    IdleKvRetention slot_retention;
+    slot_retention.init(total_kv_slots, max_batch_slots, max_parked_slots);
+
+    if (static_cast<int>(slot_prefix_caches.size()) < total_kv_slots) {
+        const int sliding_cache_cap = std::min(max_seq, cfg.sliding_window + chunk_cap);
+        slot_prefix_caches.resize(static_cast<size_t>(total_kv_slots));
+        for (int sid = 0; sid < total_kv_slots; ++sid) {
+            slot_prefix_caches[static_cast<size_t>(sid)].configure(cfg.sliding_window, sliding_cache_cap);
+            slot_prefix_caches[static_cast<size_t>(sid)].load_env_override();
+        }
+    }
+
     std::vector<zako_grammar::BatchSlotState> slots(static_cast<size_t>(total_kv_slots));
     for (int sid = 0; sid < total_kv_slots; ++sid) {
         auto& s = slots[static_cast<size_t>(sid)];
@@ -74,6 +86,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         std::vector<ProbCand> scratch_dist;
         int32_t next_tok = 0;
         int pos = 0;
+        int prematched_reuse_len = 0;
+        int64_t prefix_hit_ns = 0;
         double pf_tps = 0.0;
         std::chrono::steady_clock::time_point t_dec0{};
         bool has_next_tok = false;
@@ -99,7 +113,40 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         return true;
     };
 
-    auto release_batch_slot = [&](int sid) {
+    // Evicts the least-recently-used IDLE_WARM slot holding global KV pages.
+    // Complexity: Time O(S + P_victim), Space O(1).
+    auto evict_lru_warm_slot = [&](int exclude_sid) -> int32_t {
+        const int victim = slot_retention.pick_lru_warm_victim(
+            exclude_sid,
+            [&](int sid) { return slot_global_kv_page_count(*this, sid) > 0; });
+        if (victim < 0) return 0;
+        const int32_t pages_before = slot_global_kv_page_count(*this, victim);
+        slot_prefix_caches[static_cast<size_t>(victim)].reset();
+        release_global_kv_pages(victim);
+        slot_retention.mark_idle_cold(victim);
+        return pages_before;
+    };
+
+    struct EvictCallbackGuard {
+        zako_kv::PagedKvPool* pool;
+        ~EvictCallbackGuard() {
+            if (pool) pool->set_evict_callback(nullptr);
+        }
+    } evict_guard{use_paged_global_kv ? &global_kv_pool : nullptr};
+
+    if (use_paged_global_kv) {
+        global_kv_pool.set_evict_callback([&](int32_t min_pages) -> int32_t {
+            int32_t freed = 0;
+            while (freed < min_pages) {
+                const int32_t f = evict_lru_warm_slot(-1);
+                if (f <= 0) break;
+                freed += f;
+            }
+            return freed;
+        });
+    }
+
+    auto release_batch_slot = [&](int sid, bool retain_kv) {
         if (sid < 0 || sid >= total_kv_slots) return;
         auto& s = slots[static_cast<size_t>(sid)];
         s.status = zako_grammar::SlotStatus::IDLE;
@@ -112,9 +159,17 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         s.stop_tokens.clear();
         s.finish_reason.clear();
         s.grammar.reset(zako_grammar::GrammarMode::NONE, {});
-        slot_prefix_caches[static_cast<size_t>(sid)].reset();
-        release_global_kv_pages(sid);
-        slot_scheduler.release_slot(sid);
+
+        auto& pcache = slot_prefix_caches[static_cast<size_t>(sid)];
+        if (retain_kv && pcache.enabled && pcache.valid_len > 0) {
+            const int64_t done_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            slot_retention.mark_idle_warm(sid, done_ns);
+        } else {
+            pcache.reset();
+            release_global_kv_pages(sid);
+            slot_retention.mark_idle_cold(sid);
+        }
     };
 
     auto step_slot_token = [&](int sid, int32_t tok) -> bool {
@@ -149,28 +204,77 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
     };
 
     auto admit_pending = [&]() {
-        while (!pending.empty() && slot_scheduler.active_count() < slot_scheduler.max_active()) {
+        while (!pending.empty() && slot_retention.active_count() < slot_retention.max_active()) {
             const PendingReq& front = pending.front();
             const int prompt_len = static_cast<int>(front.prompt.size());
-            if (use_paged_global_kv && prompt_len > 0 && prompt_len < slot_seq_cap) {
-                const size_t needed_pages = static_cast<size_t>(
-                    (prompt_len + kGemma4KvPageTokens - 1) >> kGemma4KvPageShift);
-                const size_t avail_pages =
-                    global_kv_pool.total_free_count() + global_kv_pool.max_expandable_pages();
-                if (avail_pages < needed_pages) {
-                    if (slot_scheduler.active_count() > 0 || slot_scheduler.parked_count() > 0) {
+            if (prompt_len <= 0 || prompt_len >= slot_seq_cap) {
+                std::printf("ERR %s prompt_too_long\n", front.rid.c_str());
+                std::fflush(stdout);
+                pending.pop_front();
+                continue;
+            }
+
+            const char* pc_env = std::getenv("ZAKO_GEMMA4_PREFIX_CACHE");
+            const bool pc_enabled = (pc_env == nullptr) || (std::atoi(pc_env) != 0);
+            for (int i = 0; i < total_kv_slots; ++i) {
+                slot_prefix_caches[static_cast<size_t>(i)].enabled = pc_enabled;
+            }
+
+            // O(S * L) LCP scan across IDLE_WARM slots with cold-first / LRU-warm fallback.
+            PrefixMatchResult match = PrefixSlotMatcher::select_idle_slot(
+                slot_retention, slot_prefix_caches, front.prompt, prompt_len);
+            if (match.slot_id < 0) break;
+
+            if (use_paged_global_kv) {
+                const int32_t needed_pages =
+                    (prompt_len + kGemma4KvPageTokens - 1) >> kGemma4KvPageShift;
+                auto incremental_pages_needed = [&]() -> int32_t {
+                    if (match.reuse_len <= 0) return needed_pages;
+                    const int32_t cur_slot_pages = slot_global_kv_page_count(*this, match.slot_id);
+                    const int32_t keep_pages =
+                        (match.reuse_len + kGemma4KvPageTokens - 1) >> kGemma4KvPageShift;
+                    const int32_t reused_pages = std::min(cur_slot_pages, keep_pages);
+                    return (needed_pages > reused_pages) ? (needed_pages - reused_pages) : 0;
+                };
+                auto avail_pages = [&]() -> int32_t {
+                    return global_kv_pool.total_free_count() + global_kv_pool.max_expandable_pages();
+                };
+
+                int32_t inc_needed = incremental_pages_needed();
+                while (avail_pages() < inc_needed) {
+                    if (evict_lru_warm_slot(match.slot_id) <= 0) break;
+                }
+                if (avail_pages() < inc_needed && match.reuse_len == 0 &&
+                    slot_global_kv_page_count(*this, match.slot_id) > 0) {
+                    slot_prefix_caches[static_cast<size_t>(match.slot_id)].reset();
+                    release_global_kv_pages(match.slot_id);
+                    slot_retention.mark_idle_cold(match.slot_id);
+                    match.was_warm = false;
+                }
+                if (avail_pages() < inc_needed) {
+                    if (slot_retention.active_count() > 0 || slot_retention.parked_count() > 0) {
                         // Backpressure: wait for active/parked slots to finish and release pages
                         break;
                     }
-                    std::printf("ERR %s kv_oom\n", front.rid.c_str());
-                    std::fflush(stdout);
-                    pending.pop_front();
-                    continue;
+                    if (match.reuse_len > 0) {
+                        slot_prefix_caches[static_cast<size_t>(match.slot_id)].reset();
+                        release_global_kv_pages(match.slot_id);
+                        slot_retention.mark_idle_cold(match.slot_id);
+                        match.reuse_len = 0;
+                        match.was_warm = false;
+                        inc_needed = needed_pages;
+                    }
+                    if (avail_pages() < inc_needed) {
+                        std::printf("ERR %s kv_oom\n", front.rid.c_str());
+                        std::fflush(stdout);
+                        pending.pop_front();
+                        continue;
+                    }
                 }
             }
 
-            int sid = slot_scheduler.acquire_active();
-            if (sid < 0) break;
+            const int sid = match.slot_id;
+            if (!slot_retention.mark_active(sid)) break;
 
             PendingReq req = std::move(pending.front());
             pending.pop_front();
@@ -215,6 +319,8 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             r.scratch_dist.clear();
             r.next_tok = 0;
             r.pos = 0;
+            r.prematched_reuse_len = match.reuse_len;
+            r.prefix_hit_ns = match.match_ns;
             r.pf_tps = 0.0;
             r.has_next_tok = false;
         }
@@ -256,7 +362,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             for (int sid = 0; sid < total_kv_slots; ++sid) {
                 auto& s = slots[static_cast<size_t>(sid)];
                 if (s.is_active() && s.request_id == rid) {
-                    if (slot_scheduler.park_slot(sid)) {
+                    if (slot_retention.park_slot(sid)) {
                         std::printf("PARKED %s\n", rid.c_str());
                     } else {
                         std::printf("ERR %s park_failed\n", rid.c_str());
@@ -276,7 +382,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             for (int sid = 0; sid < total_kv_slots; ++sid) {
                 auto& s = slots[static_cast<size_t>(sid)];
                 if (s.is_active() && s.request_id == rid) {
-                    if (slot_scheduler.resume_slot(sid)) {
+                    if (slot_retention.resume_slot(sid)) {
                         std::printf("RESUMED %s\n", rid.c_str());
                     } else {
                         std::printf("ERR %s resume_failed\n", rid.c_str());
@@ -296,7 +402,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             // Remove from pending queue first
             for (auto it = pending.begin(); it != pending.end(); ++it) {
                 if (it->rid == rid) {
-                    std::printf("DONE %s 0 0.00 0.00 1.000 cached_tokens=0 cancelled=1\n", rid.c_str());
+                    std::printf("DONE %s 0 0.00 0.00 1.000 cached_tokens=0 prefix_hit_ns=0 cancelled=1\n", rid.c_str());
                     std::fflush(stdout);
                     pending.erase(it);
                     return;
@@ -311,10 +417,15 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         : 0.0;
                     double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
                         ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
-                    std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d cancelled=1\n",
-                                rid.c_str(), s.generated_tokens, r.pf_tps, dec_tps, s.cached_prefix_len);
+                    std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d prefix_hit_ns=%lld cancelled=1\n",
+                                rid.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
+                                s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
                     std::fflush(stdout);
-                    release_batch_slot(sid);
+                    const bool kv_consistent =
+                        (s.status == zako_grammar::SlotStatus::DECODE) &&
+                        (r.pos > 0) &&
+                        (slot_prefix_caches[static_cast<size_t>(sid)].valid_len == r.pos);
+                    release_batch_slot(sid, kv_consistent);
                     return;
                 }
             }
@@ -369,7 +480,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
     };
 
     while (!quit_requested) {
-        bool has_work = (slot_scheduler.active_count() > 0) || !pending.empty();
+        bool has_work = (slot_retention.active_count() > 0) || !pending.empty();
         if (!stdin_eof) {
             struct pollfd pfd{};
             pfd.fd = STDIN_FILENO;
@@ -397,14 +508,14 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
         admit_pending();
 
-        if (slot_scheduler.active_count() == 0) {
+        if (slot_retention.active_count() == 0) {
             if (stdin_eof && pending.empty()) {
                 if (!stdin_buf.empty()) {
                     std::string tail = std::move(stdin_buf);
                     stdin_buf.clear();
                     process_line(std::move(tail));
                     admit_pending();
-                    if (slot_scheduler.active_count() == 0 && pending.empty()) break;
+                    if (slot_retention.active_count() == 0 && pending.empty()) break;
                 } else {
                     break;
                 }
@@ -414,7 +525,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
         // 1) Prefill any ACTIVE slots in PREFILL state
         for (int sid = 0; sid < total_kv_slots; ++sid) {
-            if (slot_scheduler.slot_state(sid) != zako_kv::ParkedSlotScheduler::SlotState::ACTIVE) continue;
+            if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
             auto& s = slots[static_cast<size_t>(sid)];
             if (s.status != zako_grammar::SlotStatus::PREFILL) continue;
             auto& r = rt[static_cast<size_t>(sid)];
@@ -424,18 +535,22 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             if (prompt_len <= 0 || prompt_len >= slot_seq_cap) {
                 std::printf("ERR %s prompt_too_long\n", s.request_id.c_str());
                 std::fflush(stdout);
-                release_batch_slot(sid);
+                release_batch_slot(sid, false);
                 continue;
             }
 
             auto& pcache = slot_prefix_caches[static_cast<size_t>(sid)];
-            pcache.load_env_override();
-            int cached_len = pcache.compute_reuse_len(s.prompt_tokens, prompt_len);
+            int cached_len = r.prematched_reuse_len;
             if (cached_len > 0 && cached_len >= prompt_len) {
                 cached_len = prompt_len - 1;
             }
-            if (cached_len == 0) {
+            if (cached_len <= 0) {
+                cached_len = 0;
+                pcache.reset();
                 release_global_kv_pages(sid);
+            } else {
+                // Preserve [0 .. cached_len - 1] zero-copy and reclaim tail global pages > cached_len.
+                trim_slot_global_kv_pages(*this, sid, cached_len);
             }
             int compute_tokens = prompt_len - cached_len;
             auto t_pf0 = std::chrono::steady_clock::now();
@@ -450,7 +565,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                         s.request_id.c_str(), sid, pos, c);
                     std::printf("ERR %s kv_oom\n", s.request_id.c_str());
                     std::fflush(stdout);
-                    release_batch_slot(sid);
+                    release_batch_slot(sid, false);
                     prefill_oom = true;
                     break;
                 }
@@ -485,7 +600,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
         // 2) One round-robin decode step across all ACTIVE DECODE slots
         for (int sid = 0; sid < total_kv_slots; ++sid) {
-            if (slot_scheduler.slot_state(sid) != zako_kv::ParkedSlotScheduler::SlotState::ACTIVE) continue;
+            if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
             auto& s = slots[static_cast<size_t>(sid)];
             if (s.status != zako_grammar::SlotStatus::DECODE) continue;
             auto& r = rt[static_cast<size_t>(sid)];
@@ -502,14 +617,14 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
                     ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
                 std::fprintf(stderr,
-                    "[zako-gemma4-batch] DONE rid=%s slot=%d n=%d cached=%d pf=%.2f dec=%.2f reason=%s\n",
+                    "[zako-gemma4-batch] DONE rid=%s slot=%d n=%d cached=%d prefix_hit_ns=%lld pf=%.2f dec=%.2f reason=%s\n",
                     s.request_id.c_str(), sid, s.generated_tokens, s.cached_prefix_len,
-                    r.pf_tps, dec_tps, s.finish_reason.c_str());
-                std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d\n",
+                    static_cast<long long>(r.prefix_hit_ns), r.pf_tps, dec_tps, s.finish_reason.c_str());
+                std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d prefix_hit_ns=%lld\n",
                             s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
-                            s.cached_prefix_len);
+                            s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
                 std::fflush(stdout);
-                release_batch_slot(sid);
+                release_batch_slot(sid, true);
                 continue;
             }
 
@@ -521,11 +636,11 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 std::fprintf(stderr,
                     "[zako-gemma4-batch] KV OOM backpressure rid=%s slot=%d pos=%d\n",
                     s.request_id.c_str(), sid, r.pos);
-                std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d\n",
+                std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d prefix_hit_ns=%lld\n",
                             s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
-                            s.cached_prefix_len);
+                            s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
                 std::fflush(stdout);
-                release_batch_slot(sid);
+                release_batch_slot(sid, false);
                 continue;
             }
 

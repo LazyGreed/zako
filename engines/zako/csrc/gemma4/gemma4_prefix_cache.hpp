@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -136,6 +137,258 @@ struct Gemma4PrefixCache {
         if (high > written_len) {
             written_len = high;
         }
+    }
+};
+
+// ============================================================================
+// Retained Prefix Cache Domain Model for Continuous Batching
+// ============================================================================
+
+enum class SlotRetentionState : uint8_t {
+    IDLE_COLD = 0, // Free slot; no valid retained KV state
+    IDLE_WARM = 1, // Free slot; retains valid token history + sliding/global KV
+    ACTIVE    = 2, // Executing PREFILL or DECODE (holds a compute lane)
+    PARKED    = 3, // Explicitly parked via PARK (retains in-flight state, no lane)
+};
+
+struct PrefixMatchResult {
+    int     slot_id   = -1;
+    int     reuse_len = 0;  // Exact sliding-window-safe reusable prefix length
+    int64_t match_ns  = 0;  // Measured via std::chrono::steady_clock
+    bool    was_warm  = false;
+};
+
+// Slot retention lifecycle and LRU eviction metadata for S = total_kv_slots.
+// Invariants:
+//   - active_count_ <= max_active_
+//   - parked_count_ <= max_parked_
+//   - IDLE_WARM slots have valid monotonic (last_done_ns, done_seq) for O(S) LRU eviction
+//   - Space: O(S)
+class IdleKvRetention {
+public:
+    void init(int total_slots, int max_active, int max_parked) {
+        total_slots_ = std::max(1, total_slots);
+        max_active_  = std::max(1, std::min(max_active, total_slots_));
+        max_parked_  = std::max(0, std::min(max_parked, total_slots_));
+        states_.assign(static_cast<size_t>(total_slots_), SlotRetentionState::IDLE_COLD);
+        last_done_ns_.assign(static_cast<size_t>(total_slots_), 0);
+        done_seq_.assign(static_cast<size_t>(total_slots_), 0ULL);
+        active_count_ = 0;
+        parked_count_ = 0;
+        seq_counter_  = 0ULL;
+    }
+
+    int total_slots() const noexcept { return total_slots_; }
+    int max_active() const noexcept { return max_active_; }
+    int max_parked() const noexcept { return max_parked_; }
+    int active_count() const noexcept { return active_count_; }
+    int parked_count() const noexcept { return parked_count_; }
+
+    SlotRetentionState state(int sid) const noexcept {
+        if (!valid_slot(sid)) return SlotRetentionState::IDLE_COLD;
+        return states_[static_cast<size_t>(sid)];
+    }
+
+    bool is_idle(int sid) const noexcept {
+        if (!valid_slot(sid)) return false;
+        const SlotRetentionState st = states_[static_cast<size_t>(sid)];
+        return st == SlotRetentionState::IDLE_COLD || st == SlotRetentionState::IDLE_WARM;
+    }
+
+    int64_t last_done_ns(int sid) const noexcept {
+        return valid_slot(sid) ? last_done_ns_[static_cast<size_t>(sid)] : 0;
+    }
+
+    bool is_older_lru(int lhs, int rhs) const noexcept {
+        const size_t a = static_cast<size_t>(lhs);
+        const size_t b = static_cast<size_t>(rhs);
+        if (last_done_ns_[a] != last_done_ns_[b]) {
+            return last_done_ns_[a] < last_done_ns_[b];
+        }
+        return done_seq_[a] < done_seq_[b];
+    }
+
+    bool is_newer_mru(int lhs, int rhs) const noexcept {
+        const size_t a = static_cast<size_t>(lhs);
+        const size_t b = static_cast<size_t>(rhs);
+        if (last_done_ns_[a] != last_done_ns_[b]) {
+            return last_done_ns_[a] > last_done_ns_[b];
+        }
+        return done_seq_[a] > done_seq_[b];
+    }
+
+    // Transitions IDLE_COLD or IDLE_WARM -> ACTIVE. O(1).
+    bool mark_active(int sid) noexcept {
+        if (!valid_slot(sid) || active_count_ >= max_active_ || !is_idle(sid)) {
+            return false;
+        }
+        states_[static_cast<size_t>(sid)] = SlotRetentionState::ACTIVE;
+        ++active_count_;
+        return true;
+    }
+
+    // Transitions ACTIVE or PARKED -> IDLE_WARM, retaining KV with LRU timestamp. O(1).
+    bool mark_idle_warm(int sid, int64_t done_ns) noexcept {
+        if (!valid_slot(sid)) return false;
+        const size_t idx = static_cast<size_t>(sid);
+        const SlotRetentionState prev = states_[idx];
+        if (prev == SlotRetentionState::ACTIVE) {
+            --active_count_;
+        } else if (prev == SlotRetentionState::PARKED) {
+            --parked_count_;
+        } else if (prev != SlotRetentionState::IDLE_WARM) {
+            return false;
+        }
+        states_[idx]       = SlotRetentionState::IDLE_WARM;
+        last_done_ns_[idx] = done_ns;
+        done_seq_[idx]     = ++seq_counter_;
+        return true;
+    }
+
+    // Transitions any state -> IDLE_COLD, clearing LRU metadata. O(1).
+    bool mark_idle_cold(int sid) noexcept {
+        if (!valid_slot(sid)) return false;
+        const size_t idx = static_cast<size_t>(sid);
+        const SlotRetentionState prev = states_[idx];
+        if (prev == SlotRetentionState::ACTIVE) {
+            --active_count_;
+        } else if (prev == SlotRetentionState::PARKED) {
+            --parked_count_;
+        }
+        states_[idx]       = SlotRetentionState::IDLE_COLD;
+        last_done_ns_[idx] = 0;
+        done_seq_[idx]     = 0ULL;
+        return true;
+    }
+
+    // Transitions ACTIVE -> PARKED. O(1).
+    bool park_slot(int sid) noexcept {
+        if (!valid_slot(sid) || parked_count_ >= max_parked_) return false;
+        const size_t idx = static_cast<size_t>(sid);
+        if (states_[idx] != SlotRetentionState::ACTIVE) return false;
+        states_[idx] = SlotRetentionState::PARKED;
+        --active_count_;
+        ++parked_count_;
+        return true;
+    }
+
+    // Transitions PARKED -> ACTIVE. O(1).
+    bool resume_slot(int sid) noexcept {
+        if (!valid_slot(sid) || active_count_ >= max_active_) return false;
+        const size_t idx = static_cast<size_t>(sid);
+        if (states_[idx] != SlotRetentionState::PARKED) return false;
+        states_[idx] = SlotRetentionState::ACTIVE;
+        --parked_count_;
+        ++active_count_;
+        return true;
+    }
+
+    // Picks the oldest IDLE_WARM slot matching `eligible_fn(sid)` for LRU eviction.
+    // Complexity: Time O(S), Space O(1), where S = total_kv_slots.
+    template <typename EligibleFn>
+    int pick_lru_warm_victim(int exclude_sid, EligibleFn&& eligible_fn) const {
+        int victim = -1;
+        for (int sid = 0; sid < total_slots_; ++sid) {
+            if (sid == exclude_sid) continue;
+            if (states_[static_cast<size_t>(sid)] != SlotRetentionState::IDLE_WARM) continue;
+            if (!eligible_fn(sid)) continue;
+            if (victim < 0 || is_older_lru(sid, victim)) {
+                victim = sid;
+            }
+        }
+        return victim;
+    }
+
+private:
+    bool valid_slot(int sid) const noexcept {
+        return sid >= 0 && sid < total_slots_;
+    }
+
+    int                             total_slots_  = 0;
+    int                             max_active_   = 0;
+    int                             max_parked_   = 0;
+    int                             active_count_ = 0;
+    int                             parked_count_ = 0;
+    uint64_t                        seq_counter_  = 0ULL;
+    std::vector<SlotRetentionState> states_;
+    std::vector<int64_t>            last_done_ns_;
+    std::vector<uint64_t>           done_seq_;
+};
+
+// Stateless domain matcher selecting the optimal idle slot for an incoming prompt.
+// Selection policy:
+//   1) Maximum sliding-window-safe LCP across IDLE_WARM slots (MRU tie-break).
+//   2) If no warm slot matches (LCP == 0), prefer lowest-index IDLE_COLD slot
+//      to preserve warm KV prefixes in other slots.
+//   3) If all idle slots are IDLE_WARM with LCP == 0, evict the LRU warm slot
+//      (minimum last_done_ns).
+//
+// Exact Complexity:
+//   Time:  O(S * L) worst-case, where S = total_kv_slots and
+//          L = min(prompt_len, max_{s in IDLE_WARM} cached_len_s).
+//          Cold/active/parked slots skip in O(1); mismatched warm slots early-exit
+//          at the first differing token.
+//   Space: O(1) auxiliary space (zero heap allocations).
+struct PrefixSlotMatcher {
+    static PrefixMatchResult select_idle_slot(
+        const IdleKvRetention& retention,
+        const std::vector<Gemma4PrefixCache>& slot_caches,
+        const std::vector<int32_t>& prompt_ids,
+        int effective_prompt_len)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        PrefixMatchResult res{};
+
+        int best_match_sid = -1;
+        int best_reuse     = 0;
+        int first_cold_sid = -1;
+        int lru_warm_sid   = -1;
+
+        const int total_slots = retention.total_slots();
+        const int n_caches    = static_cast<int>(slot_caches.size());
+        for (int sid = 0; sid < total_slots; ++sid) {
+            const SlotRetentionState st = retention.state(sid);
+            if (st == SlotRetentionState::IDLE_COLD) {
+                if (first_cold_sid < 0) {
+                    first_cold_sid = sid;
+                }
+                continue;
+            }
+            if (st != SlotRetentionState::IDLE_WARM) {
+                continue;
+            }
+            if (lru_warm_sid < 0 || retention.is_older_lru(sid, lru_warm_sid)) {
+                lru_warm_sid = sid;
+            }
+            if (sid < n_caches) {
+                const int reuse = slot_caches[static_cast<size_t>(sid)].compute_reuse_len(
+                    prompt_ids, effective_prompt_len);
+                if (reuse > best_reuse ||
+                    (reuse > 0 && reuse == best_reuse &&
+                     (best_match_sid < 0 || retention.is_newer_mru(sid, best_match_sid)))) {
+                    best_reuse     = reuse;
+                    best_match_sid = sid;
+                }
+            }
+        }
+
+        if (best_match_sid >= 0) {
+            res.slot_id   = best_match_sid;
+            res.reuse_len = best_reuse;
+            res.was_warm  = true;
+        } else if (first_cold_sid >= 0) {
+            res.slot_id   = first_cold_sid;
+            res.reuse_len = 0;
+            res.was_warm  = false;
+        } else if (lru_warm_sid >= 0) {
+            res.slot_id   = lru_warm_sid;
+            res.reuse_len = 0;
+            res.was_warm  = true;
+        }
+
+        res.match_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        return res;
     }
 };
 

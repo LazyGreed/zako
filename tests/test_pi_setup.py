@@ -25,7 +25,7 @@ def test_build_pi_models_payload_valid() -> None:
     payload = build_pi_models_payload(
         {
             "provider": "zako",
-            "baseUrl": "https://dgx.tail00ea52.ts.net/v1",
+            "baseUrl": "https://zako.example.com/v1",
             "apiKey": "zako_abc123",
             "api": "openai-completions",
             "models": [
@@ -50,7 +50,7 @@ def test_build_pi_models_payload_valid() -> None:
     )
     assert payload["$schema"] == "https://pi.dev/schemas/models.schema.json"
     prov = payload["providers"]["zako"]
-    assert prov["baseUrl"] == "https://dgx.tail00ea52.ts.net/v1"
+    assert prov["baseUrl"] == "https://zako.example.com/v1"
     assert prov["apiKey"] == "zako_abc123"
     assert prov["api"] == "openai-completions"
     assert len(prov["models"]) == 2
@@ -63,7 +63,7 @@ def test_build_pi_models_payload_rejects_missing_key() -> None:
         build_pi_models_payload(
             {
                 "provider": "zako",
-                "baseUrl": "https://dgx.tail00ea52.ts.net/v1",
+                "baseUrl": "https://zako.example.com/v1",
                 "apiKey": "",
                 "models": [{"id": "qwen4-35b-a3b", "contextWindow": 131072, "maxTokens": 32768}],
             }

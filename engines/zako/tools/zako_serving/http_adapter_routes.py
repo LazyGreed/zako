@@ -16,7 +16,14 @@ from .operator_api import (
     handle_management_patch,
     handle_management_post,
 )
-from .service import MultiModelRouter, ServerContext, ServerOverloadedError, ServiceUnavailableError, parse_response_format
+from .service import (
+    ContextOverflowError,
+    MultiModelRouter,
+    ServerContext,
+    ServerOverloadedError,
+    ServiceUnavailableError,
+    parse_response_format,
+)
 from .telemetry import collect_system_resources
 
 
@@ -350,13 +357,11 @@ def _handle_post_engine_load(handler: Any, rt: AdapterRuntime) -> None:
 
 
 def _handle_post_engine_policy(handler: Any, rt: AdapterRuntime) -> None:
-    if rt.is_cluster_worker:
-        if not handler._check_worker_secret(required=True):
-            return
-    elif rt.access_controller is not None and rt.access_controller.is_auth_enabled():
-        if handler._require_admin() is None:
-            return
+    if not _check_internal_lifecycle_auth(handler, rt):
+        return
     ctrl = handler._read_optional_ctrl_body()
+    if ctrl is None:
+        return
     req_model = ctrl.get("model") or ctrl.get("model_id")
     if rt.is_pool:
         try:
@@ -617,7 +622,10 @@ def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, reques
 
         prompt_tok_count = len(prompt_ids)
         try:
-            eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens)
+            eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens, param="prompt")
+        except ContextOverflowError as e:
+            handler._send_json(e.http_status, e.to_openai_error(param="prompt"))
+            return
         except ValueError as e:
             handler._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
             return
@@ -703,7 +711,10 @@ def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, reques
 
     prompt_tok_count = len(prompt_ids)
     try:
-        eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens)
+        eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens, param="messages")
+    except ContextOverflowError as e:
+        handler._send_json(e.http_status, e.to_openai_error(param="messages"))
+        return
     except ValueError as e:
         handler._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
         return

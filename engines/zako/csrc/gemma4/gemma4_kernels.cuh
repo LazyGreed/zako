@@ -1065,10 +1065,33 @@ __global__ void gemm_f8_e4m3_batch_kernel(
 // 7. NVFP4 (E2M1 + F8_E4M3 block-16 scale + F32 weight_global_scale) GEMV/GEMM
 // ============================================================================
 
+// Shared Blackwell NVFP4 UE4M3 block-scale swizzle index (128x4 tile layout)
+__device__ __forceinline__ size_t nvfp4_sf_swizzle_idx(int r, int kb, int num_k_tiles) {
+    int row_tile = r >> 7;
+    int r_in     = r & 127;
+    int r_grp    = r_in >> 5;
+    int r_lane   = r_in & 31;
+    int k_tile   = kb >> 2;
+    int k_in     = kb & 3;
+    return (((static_cast<size_t>(row_tile) * num_k_tiles + k_tile) * 32 + r_lane) * 16)
+           + r_grp * 4 + k_in;
+}
+
+inline size_t nvfp4_swizzled_scale_bytes(int N, int K) {
+    size_t rows_pad = static_cast<size_t>(((N + 127) >> 7) << 7);
+    size_t k_pad    = static_cast<size_t>((((K >> 4) + 3) >> 2) << 2);
+    return rows_pad * k_pad;
+}
+
+inline bool nvfp4_can_swizzle_inplace(int N, int K) {
+    return ((N & 127) == 0) && (((K >> 4) & 3) == 0);
+}
+
+template <bool SwizzledScale = false>
 __global__ void gemm_nvfp4_kernel(
     const float*   __restrict__ X,        // [M, K]
     const uint8_t* __restrict__ W_packed, // [N, K/2]
-    const uint8_t* __restrict__ W_scale,  // [N, K/16] (F8_E4M3)
+    const uint8_t* __restrict__ W_scale,  // [N, K/16] linear or Blackwell-swizzled (F8_E4M3)
     float*         __restrict__ Y,        // [M, N]
     int M, int N, int K,
     float inv_global_scale,
@@ -1085,10 +1108,11 @@ __global__ void gemm_nvfp4_kernel(
     int m = blockIdx.y;
     if (m >= M) return;
 
-    int n_blocks16 = K >> 4;
+    int n_blocks16  = K >> 4;
+    int num_k_tiles = (n_blocks16 + 3) >> 2;
     const float*   xrow = X + static_cast<int64_t>(m) * K;
     const uint8_t* wrow = (n < N) ? (W_packed + static_cast<int64_t>(n) * (K >> 1)) : nullptr;
-    const uint8_t* srow = (n < N) ? (W_scale  + static_cast<int64_t>(n) * n_blocks16) : nullptr;
+    const uint8_t* srow = (!SwizzledScale && n < N) ? (W_scale + static_cast<int64_t>(n) * n_blocks16) : nullptr;
 
     float acc = 0.0f;
     for (int k_off = 0; k_off < K; k_off += 4096) {
@@ -1105,12 +1129,15 @@ __global__ void gemm_nvfp4_kernel(
             int blk_start = k_off >> 4;
             int chunk_blk = chunk >> 4;
             const uint2*   wrow8  = reinterpret_cast<const uint2*>(wrow + (k_off >> 1));
-            const uint8_t* sc_ptr = srow + blk_start;
+            const uint8_t* sc_ptr = SwizzledScale ? nullptr : (srow + blk_start);
             const float4*  sx4    = reinterpret_cast<const float4*>(s_x);
 
             for (int blk = lane; blk < chunk_blk; blk += 32) {
                 uint2 wp = wrow8[blk];
-                float bs = fp8_e4m3_to_f32(sc_ptr[blk]);
+                uint8_t s_byte = SwizzledScale
+                    ? W_scale[nvfp4_sf_swizzle_idx(n, blk_start + blk, num_k_tiles)]
+                    : sc_ptr[blk];
+                float bs = fp8_e4m3_to_f32(s_byte);
 
                 float4 x0 = sx4[blk * 4 + 0];
                 float4 x1 = sx4[blk * 4 + 1];
@@ -1621,17 +1648,17 @@ inline void launch_gemm_f8(
 inline void launch_gemm_nvfp4(
     const float* X, const uint8_t* W_packed, const uint8_t* W_scale, float* Y,
     int M, int N, int K, float inv_global_scale,
-    float out_scale, bool accumulate, cudaStream_t stream)
+    float out_scale, bool accumulate, cudaStream_t stream,
+    bool swizzled_scale = false)
 {
     constexpr int kWarpsPerBlock = 8; // 256 threads
     dim3 block(kWarpsPerBlock * 32);
-    if (false && M >= 2 && M <= 8) {
-        dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, 1);
-        gemm_nvfp4_batch_kernel<8><<<grid, block, 0, stream>>>(
+    dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, M);
+    if (swizzled_scale) {
+        gemm_nvfp4_kernel<true><<<grid, block, 0, stream>>>(
             X, W_packed, W_scale, Y, M, N, K, inv_global_scale, out_scale, accumulate);
     } else {
-        dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, M);
-        gemm_nvfp4_kernel<<<grid, block, 0, stream>>>(
+        gemm_nvfp4_kernel<false><<<grid, block, 0, stream>>>(
             X, W_packed, W_scale, Y, M, N, K, inv_global_scale, out_scale, accumulate);
     }
 }
@@ -1686,9 +1713,10 @@ __global__ void dequant_f8_e4m3_to_bf16_kernel(
     dst2[idx4 * 2 + 1] = __floats2bfloat162_rn(f2, f3);
 }
 
+template <bool SwizzledScale = false>
 __global__ void dequant_nvfp4_to_bf16_kernel(
     const uint8_t* __restrict__ W_packed, // [N, K/2]
-    const uint8_t* __restrict__ W_scale,  // [N, K/16]
+    const uint8_t* __restrict__ W_scale,  // [N, K/16] linear or Blackwell-swizzled
     __nv_bfloat16* __restrict__ W_bf16,   // [N, K]
     int N, int K, float inv_global_scale)
 {
@@ -1698,7 +1726,15 @@ __global__ void dequant_nvfp4_to_bf16_kernel(
     if (blk >= total_blk) return;
 
     uint2 wp = reinterpret_cast<const uint2*>(W_packed)[blk];
-    float sc = fp8_e4m3_to_f32(W_scale[blk]) * inv_global_scale;
+    uint8_t s_byte;
+    if (SwizzledScale) {
+        int n  = static_cast<int>(blk / n_blocks16);
+        int kb = static_cast<int>(blk % n_blocks16);
+        s_byte = W_scale[nvfp4_sf_swizzle_idx(n, kb, (n_blocks16 + 3) >> 2)];
+    } else {
+        s_byte = W_scale[blk];
+    }
+    float sc = fp8_e4m3_to_f32(s_byte) * inv_global_scale;
 
     __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(W_bf16) + blk * 8;
     uint32_t lo = wp.x;
@@ -1739,11 +1775,16 @@ inline void launch_dequant_f8_to_bf16(
 
 inline void launch_dequant_nvfp4_to_bf16(
     const uint8_t* W_packed, const uint8_t* W_scale, __nv_bfloat16* W_bf16,
-    int N, int K, float inv_global_scale, cudaStream_t stream)
+    int N, int K, float inv_global_scale, cudaStream_t stream,
+    bool swizzled_scale = false)
 {
     int64_t total_blk = static_cast<int64_t>(N) * (K >> 4);
     int blocks = static_cast<int>((total_blk + 255) / 256);
-    dequant_nvfp4_to_bf16_kernel<<<blocks, 256, 0, stream>>>(W_packed, W_scale, W_bf16, N, K, inv_global_scale);
+    if (swizzled_scale) {
+        dequant_nvfp4_to_bf16_kernel<true><<<blocks, 256, 0, stream>>>(W_packed, W_scale, W_bf16, N, K, inv_global_scale);
+    } else {
+        dequant_nvfp4_to_bf16_kernel<false><<<blocks, 256, 0, stream>>>(W_packed, W_scale, W_bf16, N, K, inv_global_scale);
+    }
 }
 
 // ============================================================================
@@ -2110,13 +2151,9 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
     constexpr int TILE_T = 16;
     for (int t0 = 0; t0 < cnt; t0 += TILE_T) {
         int t_len = min(TILE_T, cnt - t0);
-        int slots[TILE_T];
-        const float4* xptrs[TILE_T];
+        int b_rows[TILE_T];
         for (int t = 0; t < t_len; ++t) {
-            int sl = exp_slots[start + t0 + t];
-            slots[t] = sl;
-            int b = sl / top_k;
-            xptrs[t] = reinterpret_cast<const float4*>(X + static_cast<int64_t>(b) * K);
+            b_rows[t] = exp_slots[start + t0 + t] / top_k;
         }
 
         float acc_g[TILE_T];
@@ -2145,7 +2182,8 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
             }
 
             for (int t = 0; t < t_len; ++t) {
-                const float4* xp = xptrs[t] + blk * 4;
+                const float4* xp = reinterpret_cast<const float4*>(
+                    X + static_cast<int64_t>(b_rows[t]) * K) + blk * 4;
                 float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
                 acc_g[t] += x0.x*gw[0]  + x0.y*gw[1]  + x0.z*gw[2]  + x0.w*gw[3]
                           + x1.x*gw[4]  + x1.y*gw[5]  + x1.z*gw[6]  + x1.w*gw[7]
@@ -2162,7 +2200,8 @@ __global__ void moe_nvfp4_grouped_gate_up_geglu_kernel(
             float ag = warp_reduce_sum(acc_g[t]);
             float au = warp_reduce_sum(acc_u[t]);
             if (lane == 0) {
-                act_out[static_cast<int64_t>(slots[t]) * exp_inter + n] =
+                int sl = exp_slots[start + t0 + t];
+                act_out[static_cast<int64_t>(sl) * exp_inter + n] =
                     gelu_pytorch_tanh(ag * g_igs) * (au * u_igs);
             }
         }
@@ -2203,11 +2242,8 @@ __global__ void moe_nvfp4_grouped_down_kernel(
     for (int t0 = 0; t0 < cnt; t0 += TILE_T) {
         int t_len = min(TILE_T, cnt - t0);
         int slots[TILE_T];
-        const float4* aptrs[TILE_T];
         for (int t = 0; t < t_len; ++t) {
-            int sl = exp_slots[start + t0 + t];
-            slots[t] = sl;
-            aptrs[t] = reinterpret_cast<const float4*>(act_in + static_cast<int64_t>(sl) * exp_inter);
+            slots[t] = exp_slots[start + t0 + t];
         }
 
         float acc[TILE_T];
@@ -2225,7 +2261,8 @@ __global__ void moe_nvfp4_grouped_down_kernel(
                 dw[j + 8] = e2m1_nibble_to_f32((hi >> (j * 4)) & 0xfu) * bs;
             }
             for (int t = 0; t < t_len; ++t) {
-                const float4* ap = aptrs[t] + blk * 4;
+                const float4* ap = reinterpret_cast<const float4*>(
+                    act_in + static_cast<int64_t>(slots[t]) * exp_inter) + blk * 4;
                 float4 a0 = ap[0], a1 = ap[1], a2 = ap[2], a3 = ap[3];
                 acc[t] += a0.x*dw[0]  + a0.y*dw[1]  + a0.z*dw[2]  + a0.w*dw[3]
                         + a1.x*dw[4]  + a1.y*dw[5]  + a1.z*dw[6]  + a1.w*dw[7]
@@ -2829,17 +2866,8 @@ __global__ void topk64_stage2_kernel(
 
 // ============================================================================
 // APX Phase 2B: Blackwell Native NVFP4 (E2M1 + VEC16_UE4M3) Swizzle & Quant
+// (nvfp4_sf_swizzle_idx defined above alongside NVFP4 GEMM kernels)
 // ============================================================================
-__device__ __forceinline__ size_t nvfp4_sf_swizzle_idx(int r, int kb, int num_k_tiles) {
-    int row_tile = r >> 7;
-    int r_in     = r & 127;
-    int r_grp    = r_in >> 5;
-    int r_lane   = r_in & 31;
-    int k_tile   = kb >> 2;
-    int k_in     = kb & 3;
-    return (((static_cast<size_t>(row_tile) * num_k_tiles + k_tile) * 32 + r_lane) * 16)
-           + r_grp * 4 + k_in;
-}
 
 __device__ __forceinline__ uint8_t f32_to_e2m1_nib(float x) {
     uint8_t sign = (x < 0.0f) ? 8u : 0u;

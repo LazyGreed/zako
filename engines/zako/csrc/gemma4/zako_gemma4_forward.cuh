@@ -97,7 +97,13 @@ inline bool Gemma4Engine::gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLin
     if (!reuse_x_fp4) {
         launch_quantize_to_nvfp4_swiz<ActT>(X, d_x_fp4, d_x_scale_swiz, B_valid, w.K, stream);
     }
-    launch_swizzle_nvfp4_scales(w.weight_scale, d_w_scale_swiz, w.N, w.K >> 4, stream);
+    const uint8_t* pre_swiz = detail::engine_aux(this).nvfp4_scales.lookup(w.weight_scale);
+    const uint8_t* a_scale_ptr = pre_swiz ? pre_swiz : d_w_scale_swiz;
+    if (!pre_swiz) {
+        launch_swizzle_nvfp4_scales(w.weight_scale, d_w_scale_swiz, w.N, w.K >> 4, stream);
+    }
+    cublasLtMatmulDescSetAttribute(
+        lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale_ptr, sizeof(a_scale_ptr));
 
     cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
     cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_4F_E2M1, w.K, w.N, w.K);
@@ -146,6 +152,7 @@ inline bool Gemma4Engine::gemm_nvfp4_lt_blackwell(const ActT* X, const DeviceLin
 }
 
 inline void Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinearNVFP4& w, float* Y, int B) {
+    const bool swiz_inplace = detail::engine_aux(this).nvfp4_scales.is_inplace(w.weight_scale);
     if (B >= 16) {
         int b_pad = (B + 15) & ~15;
         if (apx_nvfp4_prefill && B >= 64 && b_pad <= chunk_cap) {
@@ -155,7 +162,7 @@ inline void Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinear
             }
         }
         launch_f32_to_bf16(X, d_x_bf16, static_cast<int64_t>(B) * w.K, stream);
-        launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream);
+        launch_dequant_nvfp4_to_bf16(w.weight_packed, w.weight_scale, d_w_bf16, w.N, w.K, w.inv_global_scale, stream, swiz_inplace);
         float alpha = 1.0f, beta = 0.0f;
         CUBLAS_CHECK(cublasGemmEx(
             cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -167,7 +174,7 @@ inline void Gemma4Engine::gemm_nvfp4_dispatch(const float* X, const DeviceLinear
             Y, CUDA_R_32F, w.N,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     } else {
-        launch_gemm_nvfp4(X, w.weight_packed, w.weight_scale, Y, B, w.N, w.K, w.inv_global_scale, 1.0f, false, stream);
+        launch_gemm_nvfp4(X, w.weight_packed, w.weight_scale, Y, B, w.N, w.K, w.inv_global_scale, 1.0f, false, stream, swiz_inplace);
     }
 }
 
@@ -281,6 +288,12 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
     const float embed_scale = std::sqrt(static_cast<float>(D));
     const float inv_sqrt_d  = 1.0f / embed_scale;
 
+    auto& aux = detail::engine_aux(this);
+    const bool do_prof = aux.profiler.enabled && (pos_ptr == nullptr) && (B >= 8) && (cfg.num_hidden_layers > 0);
+    if (do_prof) {
+        aux.profiler.ensure_init(cfg.num_hidden_layers);
+    }
+
     {
         dim3 block(256);
         dim3 grid((D + 255) / 256, B);
@@ -346,6 +359,7 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
         }
 
         // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
+        if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_attn_start[static_cast<size_t>(l)], stream));
         if (B == 1 && !kv.is_sliding && dl.head_dim == 512 &&
             dl.n_kv_heads > 0 && (n_q_heads % dl.n_kv_heads) == 0 && (n_q_heads / dl.n_kv_heads) <= 8 &&
             use_flash_decode && flash_decode_scratch.valid()) {
@@ -455,6 +469,7 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
                     kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
             }
         }
+        if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_attn_end[static_cast<size_t>(l)], stream));
 
         // 6) Output projection + post_attention_layernorm + residual add
         gemm_f8_dispatch(d_attn_out, dl.o_proj, d_o_out, B);
@@ -480,6 +495,17 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
         }
 
         // 8) MoE branch (Zero-CPU-sync GPU-native top-8 of 128 NVFP4 experts)
+        // Complexity per layer (L=30, E=128, k=8, D=2816, I_moe=704):
+        //   - Zero-sync grouped path (8 <= B <= moe_grouped_max_b, default 512):
+        //       * Host syncs: 0 (vs O(L)=30 D2H syncs/chunk in serial loop)
+        //       * Kernel launches: O(1) = 4/layer (vs O(E) <= 384/layer in serial loop)
+        //       * Bucketing work: O(B*k + E) in 1 CTA (warp-aggregated shared atomics)
+        //       * GEMM compute: O(B*k*D*I_moe) FLOPs; expert weight reads amortized by TILE_T=16
+        //   - Large-chunk Blackwell cuBLASLt path (B > moe_grouped_max_b):
+        //       * E[cnt_e] = B*k/E > 32 -> hits Blackwell NVFP4 Tensor Cores per expert
+        //   - Small-batch warp-GEMV path (B < 8, decode B=1 & spec verify B=2..7):
+        //       * 2 fixed-grid launches/layer, CUDA-Graph safe
+        if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_moe_start[static_cast<size_t>(l)], stream));
         if (dl.router_proj != nullptr && !dl.experts.empty()) {
             launch_rmsnorm(d_h, dl.router_scale, d_h_norm, B, D, cfg.rms_norm_eps, inv_sqrt_d, stream);
             {
@@ -495,7 +521,7 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
             launch_rmsnorm(d_h, dl.pre_ff_layernorm_2, d_h_norm, B, D, cfg.rms_norm_eps, 1.0f, stream);
 
             constexpr int kWarpsPerBlock = 8;
-            if (B >= 128) {
+            if (B > aux.moe_grouped_max_b) {
                 const int total_pairs = B * cfg.top_k_experts;
                 moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
                     d_topk_ids, d_exp_counts, d_exp_offsets, d_exp_slots, d_exp_inv_slots,
@@ -543,6 +569,24 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
                 moe_scatter_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, stream>>>(
                     d_exp_down_out, d_exp_inv_slots, d_topk_weights, d_moe_out,
                     B, cfg.top_k_experts, D);
+            } else if (B >= 8 && cfg.num_experts <= 128) {
+                const int total_pairs = B * cfg.top_k_experts;
+                moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
+                    d_topk_ids, d_exp_counts, d_exp_offsets, d_exp_slots, d_exp_inv_slots,
+                    total_pairs, cfg.num_experts);
+                dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, cfg.num_experts);
+                moe_nvfp4_grouped_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(
+                    d_h_norm, d_exp_counts, d_exp_offsets, d_exp_slots,
+                    dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                    dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                    d_exp_act, cfg.top_k_experts, cfg.moe_intermediate_size, D);
+                dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, cfg.num_experts);
+                moe_nvfp4_grouped_down_kernel<<<g_dn, kWarpsPerBlock * 32, 0, stream>>>(
+                    d_exp_act, d_topk_weights, d_exp_counts, d_exp_offsets, d_exp_slots,
+                    dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                    d_exp_down_out, D, cfg.moe_intermediate_size);
+                moe_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, stream>>>(
+                    d_exp_down_out, d_moe_out, B, cfg.top_k_experts, D);
             } else {
                 dim3 g_gu((cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, B * cfg.top_k_experts);
                 moe_nvfp4_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, stream>>>(
@@ -566,6 +610,7 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
             residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
                 d_mlp_out, d_mlp_out, d_moe_out, total, 1.0f);
         }
+        if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_moe_end[static_cast<size_t>(l)], stream));
 
         // 9) post_feedforward_layernorm + residual add + layer_scalar
         launch_rmsnorm(d_mlp_out, dl.post_ff_layernorm, d_mlp_out, B, D, cfg.rms_norm_eps, 1.0f, stream);
@@ -574,6 +619,27 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
             residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
                 d_h, d_h, d_mlp_out, total, dl.layer_scalar);
         }
+    }
+
+    if (do_prof) {
+        CUDA_CHECK(cudaEventSynchronize(aux.profiler.ev_moe_end[static_cast<size_t>(cfg.num_hidden_layers - 1)]));
+        double attn_ns = 0.0;
+        double moe_ns  = 0.0;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            float ms_a = 0.0f, ms_m = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms_a, aux.profiler.ev_attn_start[static_cast<size_t>(l)],
+                                            aux.profiler.ev_attn_end[static_cast<size_t>(l)]));
+            CUDA_CHECK(cudaEventElapsedTime(&ms_m, aux.profiler.ev_moe_start[static_cast<size_t>(l)],
+                                            aux.profiler.ev_moe_end[static_cast<size_t>(l)]));
+            attn_ns += static_cast<double>(ms_a) * 1e6;
+            moe_ns  += static_cast<double>(ms_m) * 1e6;
+        }
+        const char* moe_mode = (cfg.num_experts == 0) ? "dense"
+            : (B > aux.moe_grouped_max_b ? "lt_serial"
+            : ((B >= 8 && cfg.num_experts <= 128) ? "grouped_zero_sync" : "warp_gemv"));
+        std::fprintf(stderr,
+            "[zako-gemma4][profile_ns] B=%d pos=%d layers=%d attn_ns=%.0f moe_ns=%.0f moe_mode=%s\n",
+            B, pos_offset, cfg.num_hidden_layers, attn_ns, moe_ns, moe_mode);
     }
 
     if (compute_logits) {

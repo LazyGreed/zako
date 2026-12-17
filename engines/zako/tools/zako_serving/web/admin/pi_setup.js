@@ -5,7 +5,17 @@
   Z._loaded.piSetup = true;
   const { state, el, clearNode, fmtInt, normalizeUserId, copyText: copyToClipboard, showToast, apiRequest } = Z;
 
-  const DEFAULT_BASE_URL = "https://dgx.tail00ea52.ts.net/v1";
+  function resolveDefaultBaseUrl() {
+    try {
+      const origin = window.location && window.location.origin;
+      if (origin && origin !== "null" && /^https?:\/\//i.test(origin)) {
+        return origin.replace(/\/+$/, "") + "/v1";
+      }
+    } catch (_) {}
+    return "http://127.0.0.1:8990/v1";
+  }
+
+  const DEFAULT_BASE_URL = resolveDefaultBaseUrl();
   const QUINTET_INSTALL_SH = "https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh";
 
   let draft = {
@@ -14,6 +24,8 @@
     apiKey: "",
     mintUserId: "",
     mintLabel: "pi-setup",
+    agentTab: "claude-code",
+    agentModel: "",
     models: {}, // model_id -> { selected, contextWindow, maxTokens, reasoning, inputText, inputImage, thinkingLevelMapText, maxCtxLimit, maxTokensLimit }
   };
   let bundleState = {
@@ -58,8 +70,22 @@
 
   function collectCatalogModels() {
     const byId = new Map();
+    const stateModels = Array.isArray(state.models) ? state.models : [];
     const configs = (state.summary && Array.isArray(state.summary.models)) ? state.summary.models : [];
     const observed = (state.cluster && Array.isArray(state.cluster.observed_models)) ? state.cluster.observed_models : [];
+
+    stateModels.forEach((m) => {
+      const id = String((m && (m.model_id || m.id)) || "").trim();
+      if (!id) return;
+      byId.set(id, {
+        id,
+        enabled: m.enabled !== false,
+        tier: String(m.tier || ""),
+        quant: String(m.quant || m.kv_mode || ""),
+        maxCtx: num(m.max_ctx || m.context_window || m.max_seq, 131072),
+        maxTokens: num(m.max_tokens || m.max_output_tokens, 32768),
+      });
+    });
 
     configs.forEach((m) => {
       const id = String(m.model_id || "").trim();
@@ -179,11 +205,198 @@
     };
   }
 
+  function getAgentSnippetMeta(agentId) {
+    const baseUrl = String(draft.baseUrl || DEFAULT_BASE_URL).trim() || DEFAULT_BASE_URL;
+    const rawKey = String(draft.apiKey || "").trim();
+    const apiKey = rawKey || "<YOUR_ZAKO_API_KEY>";
+    const providerKey = String(draft.provider || "zako").trim() || "zako";
+    const catalog = collectCatalogModels();
+    const fallbackModel = (catalog[0] && catalog[0].id) || "zako-default";
+    const modelId = String(draft.agentModel || fallbackModel).trim() || fallbackModel;
+    const row = draft.models[modelId];
+    const maxCtx = row ? num(row.contextWindow, 131072) : 131072;
+    const maxTok = row ? num(row.maxTokens, 32768) : 32768;
+
+    switch (agentId) {
+      case "claude-code":
+        return {
+          label: "Claude Code",
+          hint: "Shell environment (OpenAI/Anthropic-compatible gateway endpoint)",
+          snippet: [
+            `export ANTHROPIC_BASE_URL="${baseUrl}"`,
+            `export ANTHROPIC_AUTH_TOKEN="${apiKey}"`,
+            `export ANTHROPIC_MODEL="${modelId}"`,
+            `export OPENAI_BASE_URL="${baseUrl}"`,
+            `export OPENAI_API_KEY="${apiKey}"`,
+            `claude --model "${modelId}"`,
+          ].join("\n"),
+        };
+      case "codex-cli":
+        return {
+          label: "Codex CLI",
+          hint: "~/.codex/config.toml (export ZAKO_API_KEY in shell)",
+          snippet: [
+            `# export ZAKO_API_KEY="${apiKey}"`,
+            `model_provider = "${providerKey}"`,
+            `model = "${modelId}"`,
+            "",
+            `[model_providers.${providerKey}]`,
+            `name = "Zako"`,
+            `base_url = "${baseUrl}"`,
+            `env_key = "ZAKO_API_KEY"`,
+            `wire_api = "chat"`,
+          ].join("\n"),
+        };
+      case "opencode":
+        return {
+          label: "OpenCode",
+          hint: "opencode.json (project root or ~/.config/opencode/opencode.json)",
+          snippet: JSON.stringify(
+            {
+              $schema: "https://opencode.ai/config.json",
+              model: `${providerKey}/${modelId}`,
+              provider: {
+                [providerKey]: {
+                  npm: "@ai-sdk/openai-compatible",
+                  name: "Zako",
+                  options: {
+                    baseURL: baseUrl,
+                    apiKey,
+                  },
+                  models: {
+                    [modelId]: {
+                      name: modelId,
+                      limit: { context: maxCtx, output: maxTok },
+                    },
+                  },
+                },
+              },
+            },
+            null,
+            2
+          ),
+        };
+      case "cline":
+        return {
+          label: "Cline",
+          hint: "Cline VS Code extension — API Provider: OpenAI Compatible",
+          snippet: JSON.stringify(
+            {
+              apiProvider: "openai",
+              openAiBaseUrl: baseUrl,
+              openAiApiKey: apiKey,
+              openAiModelId: modelId,
+              openAiModelInfo: {
+                contextWindow: maxCtx,
+                maxTokens: maxTok,
+                supportsImages: Boolean(row && row.inputImage),
+                supportsPromptCache: true,
+              },
+            },
+            null,
+            2
+          ),
+        };
+      case "kilo-code":
+        return {
+          label: "Kilo Code",
+          hint: "Kilo Code settings — Provider: OpenAI Compatible",
+          snippet: JSON.stringify(
+            {
+              apiProvider: "openai",
+              openAiBaseUrl: baseUrl,
+              openAiApiKey: apiKey,
+              openAiModelId: modelId,
+              openAiCustomModelInfo: {
+                contextWindow: maxCtx,
+                maxTokens: maxTok,
+                supportsImages: Boolean(row && row.inputImage),
+                supportsPromptCache: true,
+              },
+            },
+            null,
+            2
+          ),
+        };
+      case "zed":
+        return {
+          label: "Zed",
+          hint: "~/.config/zed/settings.json (export OPENAI_API_KEY in shell)",
+          snippet: [
+            `// export OPENAI_API_KEY="${apiKey}"`,
+            JSON.stringify(
+              {
+                language_models: {
+                  openai_compatible: {
+                    [providerKey]: {
+                      api_url: baseUrl,
+                      available_models: [
+                        {
+                          name: modelId,
+                          display_name: modelId,
+                          max_tokens: maxCtx,
+                          max_output_tokens: maxTok,
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+              null,
+              2
+            ),
+          ].join("\n"),
+        };
+      default:
+        return getAgentSnippetMeta("claude-code");
+    }
+  }
+
+  function renderAgentModelSelect() {
+    const sel = document.getElementById("pi-agent-model");
+    if (!sel) return;
+    const catalog = collectCatalogModels();
+    const prev = draft.agentModel || sel.value;
+    clearNode(sel);
+    if (catalog.length === 0) {
+      sel.appendChild(el("option", { value: "", textContent: "No models loaded" }));
+      draft.agentModel = "";
+      return;
+    }
+    catalog.forEach((m) => {
+      sel.appendChild(el("option", { value: m.id, textContent: m.id }));
+    });
+    if (prev && catalog.some((m) => m.id === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = catalog[0].id;
+    }
+    draft.agentModel = sel.value;
+  }
+
+  function updateAgentSnippet() {
+    const pre = document.getElementById("pi-agent-snippet");
+    const hint = document.getElementById("pi-agent-hint");
+    const tabs = document.getElementById("pi-agent-tabs");
+    if (tabs) {
+      tabs.querySelectorAll(".pi-agent-tab").forEach((btn) => {
+        const active = btn.getAttribute("data-agent") === draft.agentTab;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    const meta = getAgentSnippetMeta(draft.agentTab);
+    if (hint) hint.textContent = meta.hint;
+    if (pre) pre.textContent = meta.snippet;
+  }
+
   function updatePreview() {
     const pre = document.getElementById("pi-models-preview");
-    if (!pre) return;
-    const obj = buildModelsJsonObject(false);
-    pre.textContent = JSON.stringify(obj, null, 2);
+    if (pre) {
+      const obj = buildModelsJsonObject(false);
+      pre.textContent = JSON.stringify(obj, null, 2);
+    }
+    updateAgentSnippet();
   }
 
   function updateCountdown() {
@@ -405,6 +618,9 @@
     const copyCmdBtn = document.getElementById("pi-copy-cmd-btn");
     const copyJsonBtn = document.getElementById("pi-copy-json-btn");
     const dlJsonBtn = document.getElementById("pi-download-json-btn");
+    const agentTabs = document.getElementById("pi-agent-tabs");
+    const agentModelSel = document.getElementById("pi-agent-model");
+    const agentCopyBtn = document.getElementById("pi-agent-copy-btn");
 
     if (provIn) {
       provIn.value = draft.provider;
@@ -547,12 +763,35 @@
         URL.revokeObjectURL(url);
       });
     }
+    if (agentTabs) {
+      agentTabs.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest(".pi-agent-tab") : null;
+        if (!btn) return;
+        const nextAgent = btn.getAttribute("data-agent");
+        if (!nextAgent) return;
+        draft.agentTab = nextAgent;
+        updateAgentSnippet();
+      });
+    }
+    if (agentModelSel) {
+      agentModelSel.addEventListener("change", () => {
+        draft.agentModel = agentModelSel.value;
+        updateAgentSnippet();
+      });
+    }
+    if (agentCopyBtn) {
+      agentCopyBtn.addEventListener("click", () => {
+        const meta = getAgentSnippetMeta(draft.agentTab);
+        copyText(meta.snippet, `${meta.label} config`);
+      });
+    }
   }
 
   function renderPiSetup() {
     bindControlsOnce();
     renderUsersSelect();
     renderModelCards();
+    renderAgentModelSelect();
     updatePreview();
   }
 

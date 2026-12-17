@@ -103,6 +103,51 @@ inline void Gemma4Engine::release_global_kv_pages(int slot) {
     sync_global_page_table_row(slot);
 }
 
+// Returns number of logical global KV pages currently held by `slot`. O(1).
+inline int32_t slot_global_kv_page_count(const Gemma4Engine& eng, int slot) {
+    if (!eng.use_paged_global_kv) return 0;
+    return eng.global_kv_pool.slot_reserved_pages(slot);
+}
+
+// Reclaims tail logical global KV pages strictly beyond `keep_tokens` for `slot`
+// while preserving [0 .. keep_pages - 1] zero-copy (exact refcount + prefix-hash retention).
+// Complexity: Time O(P), Space O(K), where P = current slot pages, K = ceil(keep_tokens / 512).
+inline int trim_slot_global_kv_pages(Gemma4Engine& eng, int slot, int keep_tokens) {
+    if (!eng.use_paged_global_kv) return 0;
+    const auto& cur_pages = eng.global_kv_pool.slot_pages(slot);
+    const int old_count = static_cast<int>(cur_pages.size());
+    if (old_count <= 0) return 0;
+
+    if (keep_tokens <= 0) {
+        eng.release_global_kv_pages(slot);
+        return old_count;
+    }
+
+    const int keep_pages = (keep_tokens + kGemma4KvPageTokens - 1) >> kGemma4KvPageShift;
+    if (keep_pages >= old_count) {
+        return 0;
+    }
+
+    if (eng.stream) CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+
+    std::vector<int32_t> kept(cur_pages.begin(), cur_pages.begin() + keep_pages);
+    for (int32_t phys : kept) {
+        if (phys >= 0) {
+            eng.global_kv_pool.pin_page(phys);
+        }
+    }
+    eng.global_kv_pool.release_slot(slot);
+    for (int lg = 0; lg < keep_pages; ++lg) {
+        const int32_t phys = kept[static_cast<size_t>(lg)];
+        if (phys >= 0) {
+            eng.global_kv_pool.attach_phys_page(slot, lg, phys);
+            eng.global_kv_pool.unpin_page(phys);
+        }
+    }
+    eng.sync_global_page_table_row(slot);
+    return old_count - keep_pages;
+}
+
 inline void Gemma4Engine::bind_slot_kv(int slot_id) {
     if (total_kv_slots > 1 && slot_id >= 0 && slot_id < total_kv_slots) {
         kv_caches = slot_kv_caches[static_cast<size_t>(slot_id)];

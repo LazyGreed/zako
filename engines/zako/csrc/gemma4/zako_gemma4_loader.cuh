@@ -4,7 +4,100 @@
 
 namespace gemma4 {
 
+namespace detail {
+
+// Per-engine sidecar for load-time pre-swizzled NVFP4 weight scales,
+// grouped MoE threshold, and optional nanosecond prefill profiler.
+struct Nvfp4ScaleCache {
+    // Maps linear weight_scale -> Blackwell swizzled scale pointer.
+    // value == key indicates in-place swizzle (0 extra VRAM);
+    // value != key indicates exact-size buffer owned by Gemma4Engine::gpu_allocs.
+    std::unordered_map<const uint8_t*, const uint8_t*> swizzled_ptr;
+    size_t extra_vram_bytes = 0;
+    int    inplace_count    = 0;
+    int    outofplace_count = 0;
+
+    const uint8_t* lookup(const uint8_t* linear_scale) const {
+        auto it = swizzled_ptr.find(linear_scale);
+        return (it != swizzled_ptr.end()) ? it->second : nullptr;
+    }
+
+    bool is_inplace(const uint8_t* linear_scale) const {
+        auto it = swizzled_ptr.find(linear_scale);
+        return (it != swizzled_ptr.end()) && (it->second == linear_scale);
+    }
+};
+
+struct PrefillNsProfiler {
+    bool enabled     = false;
+    bool initialized = false;
+    int  num_layers  = 0;
+    std::vector<cudaEvent_t> ev_attn_start;
+    std::vector<cudaEvent_t> ev_attn_end;
+    std::vector<cudaEvent_t> ev_moe_start;
+    std::vector<cudaEvent_t> ev_moe_end;
+
+    void ensure_init(int n_layers) {
+        if (initialized && num_layers == n_layers) return;
+        destroy();
+        num_layers = n_layers;
+        ev_attn_start.resize(static_cast<size_t>(n_layers), nullptr);
+        ev_attn_end.resize(static_cast<size_t>(n_layers), nullptr);
+        ev_moe_start.resize(static_cast<size_t>(n_layers), nullptr);
+        ev_moe_end.resize(static_cast<size_t>(n_layers), nullptr);
+        for (int l = 0; l < n_layers; ++l) {
+            CUDA_CHECK(cudaEventCreate(&ev_attn_start[static_cast<size_t>(l)]));
+            CUDA_CHECK(cudaEventCreate(&ev_attn_end[static_cast<size_t>(l)]));
+            CUDA_CHECK(cudaEventCreate(&ev_moe_start[static_cast<size_t>(l)]));
+            CUDA_CHECK(cudaEventCreate(&ev_moe_end[static_cast<size_t>(l)]));
+        }
+        initialized = true;
+    }
+
+    void destroy() {
+        auto free_vec = [](std::vector<cudaEvent_t>& v) {
+            for (cudaEvent_t e : v) {
+                if (e) cudaEventDestroy(e);
+            }
+            v.clear();
+        };
+        free_vec(ev_attn_start);
+        free_vec(ev_attn_end);
+        free_vec(ev_moe_start);
+        free_vec(ev_moe_end);
+        num_layers  = 0;
+        initialized = false;
+    }
+};
+
+struct EngineAuxState {
+    Nvfp4ScaleCache   nvfp4_scales;
+    PrefillNsProfiler profiler;
+    int               moe_grouped_max_b = 512;
+};
+
+inline std::unordered_map<const Gemma4Engine*, EngineAuxState>& engine_aux_registry() {
+    static std::unordered_map<const Gemma4Engine*, EngineAuxState> reg;
+    return reg;
+}
+
+inline EngineAuxState& engine_aux(const Gemma4Engine* eng) {
+    return engine_aux_registry()[eng];
+}
+
+inline void erase_engine_aux(const Gemma4Engine* eng) {
+    auto& reg = engine_aux_registry();
+    auto it = reg.find(eng);
+    if (it != reg.end()) {
+        it->second.profiler.destroy();
+        reg.erase(it);
+    }
+}
+
+} // namespace detail
+
 inline Gemma4Engine::~Gemma4Engine() {
+    detail::erase_engine_aux(this);
     if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
     for (cudaGraphExec_t g : slot_decode_graphs) {
         if (g) cudaGraphExecDestroy(g);
@@ -403,6 +496,20 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         if (use_q4_lmhead) {
             est_scratch_bytes += static_cast<size_t>(cfg.vocab_size) * (D / 2)
                                + static_cast<size_t>(cfg.vocab_size) * (D >> 5) * sizeof(__half);
+        }
+        // Account for any out-of-place pre-swizzled shared/dense MLP NVFP4 scales
+        // (0 bytes when dims align to 128x64 tiles, e.g., dense 12B 15360x3840).
+        if (I > 0 && D > 0) {
+            size_t est_swiz = 0;
+            if (!nvfp4_can_swizzle_inplace(static_cast<int>(I), static_cast<int>(D))) {
+                est_swiz += 2ULL * static_cast<size_t>(cfg.num_hidden_layers)
+                          * nvfp4_swizzled_scale_bytes(static_cast<int>(I), static_cast<int>(D));
+            }
+            if (!nvfp4_can_swizzle_inplace(static_cast<int>(D), static_cast<int>(I))) {
+                est_swiz += static_cast<size_t>(cfg.num_hidden_layers)
+                          * nvfp4_swizzled_scale_bytes(static_cast<int>(D), static_cast<int>(I));
+            }
+            est_scratch_bytes += est_swiz;
         }
     }
 
@@ -929,6 +1036,41 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
                         cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_scale_swiz, sizeof(d_w_scale_swiz));
                         cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_scale_swiz, sizeof(d_x_scale_swiz));
                         apx_nvfp4_prefill = true;
+
+                        // Load-time NVFP4 scale pre-swizzle for static shared/dense MLP weights.
+                        // Aligned tensors (N%128==0 && (K/16)%4==0, e.g., dense 12B & 26B mlp_down)
+                        // swizzle in-place (0 extra VRAM); padded tensors allocate exact-size buffers.
+                        auto& sc = detail::engine_aux(this).nvfp4_scales;
+                        sc = detail::Nvfp4ScaleCache{};
+                        auto pre_swizzle_linear = [&](const DeviceLinearNVFP4& w) {
+                            if (!w.weight_scale || w.N <= 0 || w.K <= 0) return;
+                            if ((w.N & 15) != 0 || (w.K & 63) != 0) return;
+                            if (sc.swizzled_ptr.count(w.weight_scale)) return;
+                            const size_t swiz_bytes = nvfp4_swizzled_scale_bytes(w.N, w.K);
+                            if (nvfp4_can_swizzle_inplace(w.N, w.K)) {
+                                launch_swizzle_nvfp4_scales(w.weight_scale, d_w_scale_swiz, w.N, w.K >> 4, stream);
+                                CUDA_CHECK(cudaMemcpyAsync(w.weight_scale, d_w_scale_swiz, swiz_bytes,
+                                                           cudaMemcpyDeviceToDevice, stream));
+                                sc.swizzled_ptr.emplace(w.weight_scale, w.weight_scale);
+                                sc.inplace_count++;
+                            } else {
+                                uint8_t* dst = alloc_gpu<uint8_t>(swiz_bytes);
+                                launch_swizzle_nvfp4_scales(w.weight_scale, dst, w.N, w.K >> 4, stream);
+                                sc.swizzled_ptr.emplace(w.weight_scale, dst);
+                                sc.extra_vram_bytes += swiz_bytes;
+                                sc.outofplace_count++;
+                            }
+                        };
+                        for (const auto& dl : layers) {
+                            pre_swizzle_linear(dl.mlp_gate);
+                            pre_swizzle_linear(dl.mlp_up);
+                            pre_swizzle_linear(dl.mlp_down);
+                        }
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        std::fprintf(stderr,
+                            "[zako-gemma4] Pre-swizzled static NVFP4 scales: inplace=%d outofplace=%d extra_vram=%.2fMiB\n",
+                            sc.inplace_count, sc.outofplace_count,
+                            static_cast<double>(sc.extra_vram_bytes) / (1024.0 * 1024.0));
                     }
                 }
                 if (env_fp8_on) {
@@ -949,6 +1091,16 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         }
     }
 #endif
+    {
+        auto& aux = detail::engine_aux(this);
+        if (const char* e = std::getenv("ZAKO_GEMMA4_PROFILE_NS")) {
+            aux.profiler.enabled = (std::string(e) == "1");
+        }
+        if (const char* e = std::getenv("ZAKO_GEMMA4_MOE_GROUPED_MAX_B")) {
+            int v = std::atoi(e);
+            if (v >= 0) aux.moe_grouped_max_b = v;
+        }
+    }
     int max_q_heads  = 16;
     for (const auto& dl : layers) {
         max_q_heads = std::max(max_q_heads, dl.q_proj.N / std::max(1, dl.head_dim));

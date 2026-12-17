@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import model_registry as _model_registry
@@ -77,6 +78,173 @@ class ServiceUnavailableError(RuntimeError):
 
 class ModelBusyError(ServiceUnavailableError):
     """Raised when host VRAM budget cannot be freed because loaded models are active or pinned (HTTP 503)."""
+
+
+class ContextOverflowError(ValueError):
+    """Structured OpenAI-compatible context_length_exceeded domain error (HTTP 400)."""
+
+    http_status: int = 400
+    err_type: str = "invalid_request_error"
+    code: str = "context_length_exceeded"
+
+    def __init__(
+        self,
+        prompt_tokens: int,
+        max_context_tokens: int,
+        *,
+        usable_context_tokens: Optional[int] = None,
+        param: str = "messages",
+        message: Optional[str] = None,
+    ) -> None:
+        self.prompt_tokens = int(prompt_tokens)
+        self.max_context_tokens = int(max_context_tokens)
+        self.usable_context_tokens = (
+            int(usable_context_tokens)
+            if usable_context_tokens is not None
+            else self.max_context_tokens
+        )
+        self.param = str(param or "messages")
+        if message is None:
+            if self.usable_context_tokens < self.max_context_tokens:
+                message = (
+                    f"This model's maximum context length is {self.max_context_tokens} tokens "
+                    f"({self.usable_context_tokens} usable), however your messages resulted in "
+                    f"{self.prompt_tokens} tokens."
+                )
+            else:
+                message = (
+                    f"This model's maximum context length is {self.max_context_tokens} tokens, "
+                    f"however your messages resulted in {self.prompt_tokens} tokens."
+                )
+        super().__init__(message)
+
+    def to_openai_error(self, *, param: Optional[str] = None) -> Dict[str, Any]:
+        return {
+            "error": {
+                "message": str(self),
+                "type": self.err_type,
+                "param": param or self.param,
+                "code": self.code,
+                "prompt_tokens": self.prompt_tokens,
+                "max_context_tokens": self.max_context_tokens,
+            }
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ContextBudgetResult:
+    """Immutable O(1) result of evaluating a request against a model context budget."""
+
+    prompt_tokens: int
+    max_context_tokens: Optional[int]
+    usable_context_tokens: Optional[int]
+    available_completion_tokens: int
+    effective_max_tokens: int
+    fits: bool
+
+
+@dataclass(frozen=True, slots=True)
+class VramFitResult:
+    """Immutable O(1) result of fitting a requested context length into available VRAM."""
+
+    requested_max_seq: int
+    fitted_max_seq: int
+    available_vram_mib: float
+    raw_max_tokens: int
+    clamped: bool
+    insufficient_vram: bool
+
+
+class VramContextFitter:
+    """O(1) arithmetic context-length fitter for tight-VRAM GPUs (--fit / fit_vram)."""
+
+    ALIGN_TOKENS: int = 4096
+    MIN_POW2_TOKENS: int = 512
+
+    @classmethod
+    def fit(
+        cls,
+        requested_max_seq: int,
+        free_vram_mib: float,
+        weights_mib: float,
+        kv_bytes_per_token: float,
+        headroom_mib: float = 1024.0,
+    ) -> VramFitResult:
+        req = int(requested_max_seq)
+        avail_mib = float(free_vram_mib) - float(weights_mib) - float(headroom_mib)
+        kv_bpt = float(kv_bytes_per_token)
+        if req <= 0 or avail_mib <= 0.0 or kv_bpt <= 0.0:
+            return VramFitResult(
+                requested_max_seq=max(0, req),
+                fitted_max_seq=0,
+                available_vram_mib=avail_mib,
+                raw_max_tokens=0,
+                clamped=req > 0,
+                insufficient_vram=True,
+            )
+
+        raw_tokens = int((avail_mib * 1048576.0) // kv_bpt)
+        if raw_tokens >= req:
+            return VramFitResult(
+                requested_max_seq=req,
+                fitted_max_seq=req,
+                available_vram_mib=avail_mib,
+                raw_max_tokens=raw_tokens,
+                clamped=False,
+                insufficient_vram=False,
+            )
+
+        if raw_tokens >= cls.ALIGN_TOKENS:
+            fitted = (raw_tokens // cls.ALIGN_TOKENS) * cls.ALIGN_TOKENS
+        elif raw_tokens >= cls.MIN_POW2_TOKENS:
+            fitted = 1 << (raw_tokens.bit_length() - 1)
+        else:
+            return VramFitResult(
+                requested_max_seq=req,
+                fitted_max_seq=0,
+                available_vram_mib=avail_mib,
+                raw_max_tokens=raw_tokens,
+                clamped=True,
+                insufficient_vram=True,
+            )
+
+        return VramFitResult(
+            requested_max_seq=req,
+            fitted_max_seq=fitted,
+            available_vram_mib=avail_mib,
+            raw_max_tokens=raw_tokens,
+            clamped=fitted < req,
+            insufficient_vram=False,
+        )
+
+
+def fit_context_to_vram(
+    requested_max_seq: int,
+    free_vram_mib: float,
+    weights_mib: float,
+    kv_bytes_per_token: float,
+    headroom_mib: float = 1024.0,
+) -> int:
+    """Return the largest safe 4096-aligned / power-of-two context length <= requested_max_seq.
+
+    Runs in strict O(1) arithmetic time. Returns 0 if available VRAM cannot hold
+    weights + headroom + minimum context.
+    """
+    return VramContextFitter.fit(
+        requested_max_seq=requested_max_seq,
+        free_vram_mib=free_vram_mib,
+        weights_mib=weights_mib,
+        kv_bytes_per_token=kv_bytes_per_token,
+        headroom_mib=headroom_mib,
+    ).fitted_max_seq
+
+
+def _has_fit_flag_in_cmd(cmd: Sequence[Any]) -> bool:
+    for tok in (cmd or ()):
+        s = str(tok).strip()
+        if s in ("--fit", "--fit-vram"):
+            return True
+    return False
 
 
 def _extract_vram_target_mib_from_cmd(cmd: Sequence[Any]) -> float:
@@ -198,6 +366,11 @@ class ServerContext:
         max_memory_gib: float = 0.0,
         default_thinking_token_budget: Optional[int] = None,
         vram_target_mib: float = 0.0,
+        fit_vram: bool = False,
+        free_vram_mib: Optional[float] = None,
+        weights_mib: Optional[float] = None,
+        kv_bytes_per_token: Optional[float] = None,
+        vram_headroom_mib: float = 1024.0,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -259,6 +432,23 @@ class ServerContext:
             else _extract_vram_target_mib_from_cmd(getattr(worker, "cmd", ()))
         )
         self.vram_target_mib: float = max(0.0, raw_vram_mib)
+        self.fit_vram: bool = parse_bool_flag(fit_vram, False) or _has_fit_flag_in_cmd(getattr(worker, "cmd", ()))
+        if (
+            self.fit_vram
+            and self.max_seq is not None
+            and free_vram_mib is not None
+            and weights_mib is not None
+            and kv_bytes_per_token is not None
+        ):
+            fitted_seq = fit_context_to_vram(
+                requested_max_seq=self.max_seq,
+                free_vram_mib=float(free_vram_mib),
+                weights_mib=float(weights_mib),
+                kv_bytes_per_token=float(kv_bytes_per_token),
+                headroom_mib=float(vram_headroom_mib),
+            )
+            if fitted_seq > 0:
+                self.max_seq = fitted_seq
         self._router_load_lock: Optional[threading.Lock] = None
         self._before_load_hook: Optional[Callable[["ServerContext"], None]] = None
         self.context_safety_margin = max(0, int(context_safety_margin))
@@ -734,20 +924,57 @@ class ServerContext:
             worker_restarts=restarts,
         )
 
-    def validate_prompt_bounds(self, prompt_len: int, max_tokens: int) -> int:
+    def check_context_budget(self, prompt_len: int, max_tokens: int) -> ContextBudgetResult:
+        """Evaluate prompt + completion token budget in O(1) time without mutating state."""
         if prompt_len <= 0:
             raise ValueError("Prompt encoded to zero tokens")
         if self.max_seq is None:
-            return max_tokens
+            return ContextBudgetResult(
+                prompt_tokens=prompt_len,
+                max_context_tokens=None,
+                usable_context_tokens=None,
+                available_completion_tokens=max_tokens,
+                effective_max_tokens=max_tokens,
+                fits=True,
+            )
         margin = self.context_safety_margin if self.max_seq > self.context_safety_margin else 0
         prompt_limit = self.max_seq - margin
         if prompt_len >= prompt_limit:
-            raise ValueError(
-                f"Prompt length ({prompt_len} tokens) exceeds maximum context length "
-                f"({prompt_limit} usable of max_seq={self.max_seq})"
+            return ContextBudgetResult(
+                prompt_tokens=prompt_len,
+                max_context_tokens=self.max_seq,
+                usable_context_tokens=prompt_limit,
+                available_completion_tokens=0,
+                effective_max_tokens=0,
+                fits=False,
             )
-        avail = max(1, prompt_limit - prompt_len)
-        return min(max_tokens, avail)
+        avail = prompt_limit - prompt_len
+        eff = max_tokens if max_tokens < avail else avail
+        return ContextBudgetResult(
+            prompt_tokens=prompt_len,
+            max_context_tokens=self.max_seq,
+            usable_context_tokens=prompt_limit,
+            available_completion_tokens=avail,
+            effective_max_tokens=eff,
+            fits=True,
+        )
+
+    def validate_prompt_bounds(
+        self,
+        prompt_len: int,
+        max_tokens: int,
+        *,
+        param: str = "messages",
+    ) -> int:
+        budget = self.check_context_budget(prompt_len, max_tokens)
+        if not budget.fits:
+            raise ContextOverflowError(
+                prompt_tokens=budget.prompt_tokens,
+                max_context_tokens=budget.max_context_tokens or 0,
+                usable_context_tokens=budget.usable_context_tokens,
+                param=param,
+            )
+        return budget.effective_max_tokens
 
     @staticmethod
     def _parse_float(val: Any, name: str) -> float:
