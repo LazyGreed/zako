@@ -288,6 +288,105 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
     }
 }
 
+// Split Gate/Up Grouped MoE v2 (B <= 4, G_TYPE != U_TYPE, independent gate_row_bytes / up_row_bytes).
+template<int G_TYPE, int U_TYPE>
+__global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2_split(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ active_exps,
+    const int* __restrict__ n_active_ptr,
+    const int* __restrict__ exp_offsets,
+    const int* __restrict__ sorted_tok,
+    const block_q8_1* __restrict__ x_q8,
+    block_q8_1* __restrict__ inter_q8,
+    size_t gate_row_bytes, size_t up_row_bytes, size_t up_off
+) {
+    int act_idx = blockIdx.x;
+    if (act_idx >= n_active_ptr[0]) return;
+    int exp_id = active_exps[act_idx];
+    int start  = exp_offsets[exp_id];
+    int end    = exp_offsets[exp_id + 1];
+    int cnt    = end - start;
+    if (cnt <= 0) return;
+
+    int blk  = blockIdx.y;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int sub8 = lane & 7;
+    int sb0  = lane >> 3;
+    const uint8_t* base = exp_ptrs[exp_id];
+    if (!base) return;
+
+    __shared__ block_q8_1 s_x[4][64];
+    __shared__ float s_act[4][32];
+
+    for (int chunk = 0; chunk < cnt; chunk += 4) {
+        int m = min(4, cnt - chunk);
+        int pad_m = (m <= 1) ? 1 : (m <= 2) ? 2 : 4;
+        for (int idx = threadIdx.x; idx < pad_m * 64; idx += 256) {
+            int t = idx >> 6, b = idx & 63;
+            int tok = sorted_tok[start + chunk + ((t < m) ? t : 0)];
+            s_x[t][b] = x_q8[(size_t)tok * 64 + b];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int r = wid; r < 32; r += 8) {
+            int row = blk * 32 + r;
+            const uint8_t* gp = base + (size_t)row * gate_row_bytes;
+            const uint8_t* up = base + up_off + (size_t)row * up_row_bytes;
+            if (m == 1) {
+                float ag[1] = {0.0f}, au[1] = {0.0f};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<G_TYPE, 1>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<U_TYPE, 1>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                float g = warp_reduce_sum(ag[0]), u = warp_reduce_sum(au[0]);
+                if (lane == 0) s_act[0][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+            } else if (m == 2) {
+                float ag[2] = {0,0}, au[2] = {0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<G_TYPE, 2>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<U_TYPE, 2>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+                    if (lane == 0) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                }
+            } else {
+                float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<G_TYPE, 4>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<U_TYPE, 4>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                }
+            }
+        }
+        __syncthreads();
+
+        if (wid < m) {
+            float v = s_act[wid][lane];
+            float amax = warp_reduce_max(fabsf(v));
+            float d = amax * (1.0f / 127.0f);
+            int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
+            int sum_q = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            block_q8_1* dst = inter_q8 + (size_t)(start + chunk + wid) * 16 + blk;
+            dst->qs[lane] = (int8_t)q;
+            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+        }
+        if (chunk + 4 < cnt) __syncthreads();
+    }
+}
+
 // SM121 / SM120 / SM86 101 KB SMEM-Safe Expert-Grouped Batched MoE Gate+Up (Chunk-32 Single-Pass via K-Half Staging)
 // Static SMEM = s_x[32][32] (36,864 B) + s_act[32][32] (4,096 B) + s_act_u[32][32] (4,096 B) = 45,056 B (44.0 KB <= 48 KB static cap).
 // 2 concurrent blocks/SM = 90,112 B (88.0 KB) <= 98,304 B (96 KB) <= 101,376 B max SMEM/SM on GB10 (sm_121a) and RTX 5070 Ti (sm_120a).
@@ -419,6 +518,150 @@ __global__ void __launch_bounds__(256, 2) k_moe_gu_silu_q8_grouped_sm121(
                     #pragma unroll 1
                     for (int t_off = 0; t_off < m; t_off += SUB_M) {
                         moe_gu_sm121_half_pair<GU_TYPE, SUB_M>(gp, up, sb0, sub8, lane, r, kb_half, min(SUB_M, m - t_off), t_off, &s_x[0][0], s_act, s_act_u);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        for (int t = wid; t < m; t += 8) {
+            float v = s_act[t][lane];
+            float amax = warp_reduce_max(fabsf(v));
+            float d = amax * (1.0f / 127.0f);
+            int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
+            int sum_q = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            block_q8_1* dst = inter_q8 + (size_t)(start + chunk + t) * 16 + blk;
+            dst->qs[lane] = (int8_t)q;
+            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+        }
+        if (chunk + 32 < cnt) __syncthreads();
+    }
+}
+
+// Split Gate/Up SM121 Chunk-32 Expert-Grouped MoE (G_TYPE != U_TYPE, independent gate/up row strides).
+template<int G_TYPE, int U_TYPE, int M_N>
+__device__ __forceinline__ void moe_gu_sm121_half_pair_split(
+    const uint8_t* __restrict__ gp, const uint8_t* __restrict__ up,
+    int sb0, int sub8, int lane, int r, int kb_half, int m_lim, int t_off,
+    const block_q8_1* __restrict__ s_x,
+    float s_act[32][32], float s_act_u[32][32]
+) {
+    if constexpr (M_N <= 2 || (M_N <= 4 && G_TYPE != 13 && G_TYPE != 14 && U_TYPE != 13 && U_TYPE != 14)) {
+        float ag[M_N], au[M_N];
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+        dot256_sub8_typed<G_TYPE, M_N>(gp, sb0, sub8, s_x + (size_t)t_off * 32, 32, ag);
+        dot256_sub8_typed<U_TYPE, M_N>(up, sb0, sub8, s_x + (size_t)t_off * 32, 32, au);
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) {
+            float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+            if (lane == 0 && t < m_lim) {
+                int tt = t_off + t;
+                if (kb_half == 0) {
+                    s_act[tt][r]   = g;
+                    s_act_u[tt][r] = u;
+                } else {
+                    float gtot = s_act[tt][r]   + g;
+                    float utot = s_act_u[tt][r] + u;
+                    s_act[tt][r] = __bfloat162float(__float2bfloat16(silu_f32(gtot) * utot));
+                }
+            }
+        }
+    } else {
+        float ag[M_N];
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) ag[t] = 0.0f;
+        dot256_sub8_typed<G_TYPE, M_N>(gp, sb0, sub8, s_x + (size_t)t_off * 32, 32, ag);
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) {
+            float g = warp_reduce_sum(ag[t]);
+            if (lane == 0 && t < m_lim) {
+                int tt = t_off + t;
+                s_act[tt][r] = (kb_half == 0) ? g : (s_act[tt][r] + g);
+            }
+        }
+        float au[M_N];
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) au[t] = 0.0f;
+        dot256_sub8_typed<U_TYPE, M_N>(up, sb0, sub8, s_x + (size_t)t_off * 32, 32, au);
+        #pragma unroll
+        for (int t = 0; t < M_N; ++t) {
+            float u = warp_reduce_sum(au[t]);
+            if (lane == 0 && t < m_lim) {
+                int tt = t_off + t;
+                if (kb_half == 0) {
+                    s_act_u[tt][r] = u;
+                } else {
+                    float gtot = s_act[tt][r];
+                    float utot = s_act_u[tt][r] + u;
+                    s_act[tt][r] = __bfloat162float(__float2bfloat16(silu_f32(gtot) * utot));
+                }
+            }
+        }
+    }
+}
+
+template<int G_TYPE, int U_TYPE>
+__global__ void __launch_bounds__(256, 2) k_moe_gu_silu_q8_grouped_sm121_split(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ active_exps,
+    const int* __restrict__ n_active_ptr,
+    const int* __restrict__ exp_offsets,
+    const int* __restrict__ sorted_tok,
+    const block_q8_1* __restrict__ x_q8,
+    block_q8_1* __restrict__ inter_q8,
+    size_t gate_row_bytes, size_t up_row_bytes, size_t up_off
+) {
+    int act_idx = blockIdx.x;
+    if (act_idx >= n_active_ptr[0]) return;
+    int exp_id = active_exps[act_idx];
+    int start  = exp_offsets[exp_id];
+    int end    = exp_offsets[exp_id + 1];
+    int cnt    = end - start;
+    if (cnt <= 0) return;
+
+    int blk  = blockIdx.y;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int sub8 = lane & 7;
+    int sb0  = lane >> 3;
+    const uint8_t* base = exp_ptrs[exp_id];
+    if (!base) return;
+    size_t gate_half_row_bytes = gate_row_bytes >> 1;
+    size_t up_half_row_bytes   = up_row_bytes >> 1;
+
+    __shared__ block_q8_1 s_x[32][32];
+    __shared__ float s_act[32][32];
+    __shared__ float s_act_u[32][32];
+
+    for (int chunk = 0; chunk < cnt; chunk += 32) {
+        int m = min(32, cnt - chunk);
+        constexpr int SUB_M = (G_TYPE == 13 || G_TYPE == 14 || U_TYPE == 13 || U_TYPE == 14) ? 4 : 8;
+        int pad_m = (m <= 1) ? 1 : (m <= 2) ? 2 : (m <= 4) ? 4 : ((m + SUB_M - 1) & ~(SUB_M - 1));
+
+        #pragma unroll 1
+        for (int kb_half = 0; kb_half < 2; ++kb_half) {
+            for (int idx = threadIdx.x; idx < pad_m * 32; idx += 256) {
+                int t = idx >> 5, b = idx & 31;
+                int tok = sorted_tok[start + chunk + ((t < m) ? t : 0)];
+                s_x[t][b] = x_q8[(size_t)tok * 64 + (kb_half * 32 + b)];
+            }
+            __syncthreads();
+
+            #pragma unroll 1
+            for (int r = wid; r < 32; r += 8) {
+                int row = blk * 32 + r;
+                const uint8_t* gp = base + (size_t)row * gate_row_bytes + (size_t)kb_half * gate_half_row_bytes;
+                const uint8_t* up = base + up_off + (size_t)row * up_row_bytes + (size_t)kb_half * up_half_row_bytes;
+                if      (m == 1) moe_gu_sm121_half_pair_split<G_TYPE, U_TYPE, 1>(gp, up, sb0, sub8, lane, r, kb_half, m, 0, &s_x[0][0], s_act, s_act_u);
+                else if (m == 2) moe_gu_sm121_half_pair_split<G_TYPE, U_TYPE, 2>(gp, up, sb0, sub8, lane, r, kb_half, m, 0, &s_x[0][0], s_act, s_act_u);
+                else if (m <= 4) moe_gu_sm121_half_pair_split<G_TYPE, U_TYPE, 4>(gp, up, sb0, sub8, lane, r, kb_half, m, 0, &s_x[0][0], s_act, s_act_u);
+                else {
+                    #pragma unroll 1
+                    for (int t_off = 0; t_off < m; t_off += SUB_M) {
+                        moe_gu_sm121_half_pair_split<G_TYPE, U_TYPE, SUB_M>(gp, up, sb0, sub8, lane, r, kb_half, min(SUB_M, m - t_off), t_off, &s_x[0][0], s_act, s_act_u);
                     }
                 }
             }
@@ -1175,6 +1418,16 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_v2(
         case GGML_TYPE_Q6_K:    MACRO_CALL(GGML_TYPE_Q6_K);    break; \
         default: break; \
     }
+
+#define DISPATCH_SPLIT_GU_TYPE(GTYPE_VAR, UTYPE_VAR, MACRO_CALL) \
+    do { \
+        if      ((GTYPE_VAR) == GGML_TYPE_Q4_K && (UTYPE_VAR) == GGML_TYPE_Q5_K) { MACRO_CALL(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); } \
+        else if ((GTYPE_VAR) == GGML_TYPE_Q5_K && (UTYPE_VAR) == GGML_TYPE_Q4_K) { MACRO_CALL(GGML_TYPE_Q5_K, GGML_TYPE_Q4_K); } \
+        else if ((GTYPE_VAR) == GGML_TYPE_Q4_K && (UTYPE_VAR) == GGML_TYPE_Q6_K) { MACRO_CALL(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K); } \
+        else if ((GTYPE_VAR) == GGML_TYPE_Q6_K && (UTYPE_VAR) == GGML_TYPE_Q4_K) { MACRO_CALL(GGML_TYPE_Q6_K, GGML_TYPE_Q4_K); } \
+        else if ((GTYPE_VAR) == GGML_TYPE_Q5_K && (UTYPE_VAR) == GGML_TYPE_Q6_K) { MACRO_CALL(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K); } \
+        else if ((GTYPE_VAR) == GGML_TYPE_Q6_K && (UTYPE_VAR) == GGML_TYPE_Q5_K) { MACRO_CALL(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K); } \
+    } while (0)
 
 
 } // namespace q4iq

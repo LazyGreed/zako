@@ -19,6 +19,7 @@ document.addEventListener("DOMContentLoaded", () => {
     apiKey: $("api-key"), thread: $("thread"), messages: $("messages"),
     welcome: $("welcome"), contextLine: $("context-line"), contextLabel: $("context-label"),
     contextProgress: $("context-progress"), contextPanel: $("context-panel"), form: $("composer"), prompt: $("prompt"),
+    attachmentStrip: $("attachment-strip"), fileInput: $("file-input"), attachBtn: $("attach-btn"), micBtn: $("mic-btn"),
     send: $("send"), stop: $("stop"), activity: $("activity"),
     confirmOverlay: $("confirm-overlay"), confirmCancel: $("confirm-cancel"), confirmOk: $("confirm-ok"),
   };
@@ -413,7 +414,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (elements.apiKey) elements.apiKey.disabled = active;
     elements.newChat.disabled = active;
     elements.clear.disabled = active;
-    elements.send.disabled = active || loadingModels || !modelInfo() || !elements.prompt.value.trim();
+    if (elements.attachBtn) elements.attachBtn.disabled = active;
+    if (elements.micBtn) elements.micBtn.disabled = active;
+    elements.send.disabled = active || loadingModels || !modelInfo() || (!elements.prompt.value.trim() && pendingAttachments.length === 0);
     elements.stop.hidden = !active;
     elements.stop.disabled = !!busy?.controller.signal.aborted;
     elements.history.querySelectorAll("button").forEach(b => b.disabled = active);
@@ -1004,6 +1007,20 @@ document.addEventListener("DOMContentLoaded", () => {
       reasoningBody = create("pre"); reasoningText = document.createTextNode(message.reasoning || "");
       reasoningBody.append(reasoningText); reasoning.append(reasoningBody); article.append(reasoning);
     }
+    if (message.role === "user" && Array.isArray(message.attachments) && message.attachments.length) {
+      const attWrap = create("div", "message-attachments");
+      for (const att of message.attachments) {
+        if (att.kind === "image" && att.dataUrl) {
+          const img = create("img", "message-thumb");
+          img.src = att.dataUrl;
+          img.alt = att.name || "Attached image";
+          attWrap.append(img);
+        } else if (att.kind === "audio") {
+          attWrap.append(create("span", "message-audio-chip", "Audio · " + (att.name || (att.format || "wav").toUpperCase())));
+        }
+      }
+      article.append(attWrap);
+    }
     const body = create("div", "body" + (message.status === "streaming" ? " streaming" : ""));
     let textNode;
     if (message.role === "user" || message.status === "streaming") {
@@ -1032,7 +1049,12 @@ document.addEventListener("DOMContentLoaded", () => {
             if (busy) return;
             const chat = current();
             if (chat.messages[index] !== message || chat.messages[index - 1]?.role !== "user") return;
-            const original = chat.messages[index - 1].content;
+            const prevUser = chat.messages[index - 1];
+            const original = prevUser.content || "";
+            if (Array.isArray(prevUser.attachments) && prevUser.attachments.length) {
+              pendingAttachments = prevUser.attachments.map(a => ({...a}));
+              renderAttachments();
+            }
             chat.messages.splice(index - 1, 2); elements.prompt.value = original;
             save(); render(); elements.prompt.focus();
           });
@@ -1157,18 +1179,301 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!finished) throw new Error("Response stream ended before completion.");
     } finally { try { await reader.cancel(); } catch (_) {} reader.releaseLock(); }
   }
+  let pendingAttachments = [];
+  let recordingState = null;
+
+  function renderAttachments() {
+    if (!elements.attachmentStrip) return;
+    elements.attachmentStrip.replaceChildren();
+    if (!pendingAttachments.length) {
+      elements.attachmentStrip.hidden = true;
+      updateControls();
+      return;
+    }
+    elements.attachmentStrip.hidden = false;
+    for (const att of pendingAttachments) {
+      const chip = create("div", "attachment-chip");
+      if (att.kind === "image" && att.dataUrl) {
+        const img = create("img", "attachment-thumb");
+        img.src = att.dataUrl;
+        img.alt = att.name || "Image";
+        chip.append(img);
+      } else {
+        chip.append(create("span", "attachment-badge", (att.format || "wav").toUpperCase()));
+      }
+      chip.append(create("span", "attachment-name", att.name || (att.kind === "image" ? "image" : "audio")));
+      const rm = create("button", "attachment-remove", "×");
+      rm.type = "button";
+      rm.setAttribute("aria-label", "Remove " + (att.name || "attachment"));
+      rm.addEventListener("click", () => {
+        pendingAttachments = pendingAttachments.filter(x => x.id !== att.id);
+        renderAttachments();
+      });
+      chip.append(rm);
+      elements.attachmentStrip.append(chip);
+    }
+    updateControls();
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Failed to read file"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function inferAudioFormat(name, mime) {
+    const ext = (name || "").split(".").pop().toLowerCase();
+    if (["wav", "mp3", "ogg", "flac", "m4a", "webm"].includes(ext)) return ext;
+    if ((mime || "").includes("mpeg") || (mime || "").includes("mp3")) return "mp3";
+    if ((mime || "").includes("ogg")) return "ogg";
+    if ((mime || "").includes("webm")) return "webm";
+    return "wav";
+  }
+
+  async function addFiles(fileList) {
+    if (!fileList || !fileList.length) return;
+    for (const file of Array.from(fileList)) {
+      const mime = (file.type || "").toLowerCase();
+      if (mime.startsWith("image/")) {
+        if (file.size > 16 * 1024 * 1024) {
+          setActivity("Image exceeds 16 MB limit.", true);
+          continue;
+        }
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          pendingAttachments.push({
+            id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+            kind: "image",
+            name: file.name || "image.png",
+            mime,
+            dataUrl,
+          });
+        } catch (_) {
+          setActivity("Could not read image file.", true);
+        }
+      } else if (mime.startsWith("audio/")) {
+        if (file.size > 25 * 1024 * 1024) {
+          setActivity("Audio exceeds 25 MB limit.", true);
+          continue;
+        }
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          const comma = dataUrl.indexOf(",");
+          const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+          pendingAttachments.push({
+            id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+            kind: "audio",
+            name: file.name || "audio.wav",
+            mime,
+            base64,
+            format: inferAudioFormat(file.name, mime),
+          });
+        } catch (_) {
+          setActivity("Could not read audio file.", true);
+        }
+      } else {
+        setActivity("Unsupported file type: " + (file.name || mime || "unknown"), true);
+      }
+    }
+    renderAttachments();
+  }
+
+  function encodeWav16kMono(chunks, inputSampleRate) {
+    let totalLen = 0;
+    for (const c of chunks) totalLen += c.length;
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+    const targetRate = 16000;
+    const ratio = inputSampleRate / targetRate;
+    const outLen = Math.max(1, Math.floor(merged.length / ratio));
+    const buffer = new ArrayBuffer(44 + outLen * 2);
+    const view = new DataView(buffer);
+    const writeStr = (pos, s) => { for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i)); };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + outLen * 2, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, targetRate, true);
+    view.setUint32(28, targetRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, outLen * 2, true);
+    for (let i = 0; i < outLen; i++) {
+      const idx = Math.min(merged.length - 1, Math.floor(i * ratio));
+      const s = Math.max(-1, Math.min(1, merged[idx]));
+      view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return new Blob([buffer], {type: "audio/wav"});
+  }
+
+  async function toggleMicRecording() {
+    if (!elements.micBtn) return;
+    if (recordingState) {
+      const rec = recordingState;
+      recordingState = null;
+      elements.micBtn.classList.remove("is-recording");
+      elements.micBtn.setAttribute("aria-pressed", "false");
+      try { rec.processor.disconnect(); rec.source.disconnect(); } catch (_) {}
+      try { rec.stream.getTracks().forEach(t => t.stop()); } catch (_) {}
+      const sr = rec.ctx.sampleRate || 16000;
+      try { await rec.ctx.close(); } catch (_) {}
+      const wavBlob = encodeWav16kMono(rec.chunks, sr);
+      setActivity("Transcribing audio…");
+      try {
+        const fd = new FormData();
+        fd.append("file", wavBlob, "recording.wav");
+        fd.append("model", "whisper-1");
+        fd.append("response_format", "json");
+        const resp = await fetch("/v1/audio/transcriptions", {
+          method: "POST",
+          headers: authHeaders({}),
+          body: fd,
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          const transcript = String(data.text || "").trim();
+          if (transcript) {
+            elements.prompt.value = (elements.prompt.value ? elements.prompt.value.trimEnd() + " " : "") + transcript;
+            elements.prompt.focus();
+            updateControls();
+            setActivity("Audio transcribed");
+            return;
+          }
+        }
+      } catch (_) {}
+      // Fallback: attach as input_audio chip when STT endpoint is unavailable.
+      const dataUrl = await readFileAsDataUrl(wavBlob);
+      const comma = dataUrl.indexOf(",");
+      pendingAttachments.push({
+        id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+        kind: "audio",
+        name: "recording.wav",
+        mime: "audio/wav",
+        base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
+        format: "wav",
+      });
+      renderAttachments();
+      setActivity("Attached recorded WAV clip");
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setActivity("Microphone unavailable in this browser.", true);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const chunks = [];
+      processor.onaudioprocess = ev => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        chunks.push(new Float32Array(ch));
+      };
+      source.connect(processor);
+      processor.connect(ctx.destination);
+      recordingState = {stream, ctx, source, processor, chunks};
+      elements.micBtn.classList.add("is-recording");
+      elements.micBtn.setAttribute("aria-pressed", "true");
+      setActivity("Recording… click mic again to stop");
+    } catch (_) {
+      setActivity("Microphone permission denied.", true);
+    }
+  }
+
+  if (elements.attachBtn && elements.fileInput) {
+    elements.attachBtn.addEventListener("click", () => elements.fileInput.click());
+    elements.fileInput.addEventListener("change", () => {
+      if (elements.fileInput.files?.length) addFiles(elements.fileInput.files);
+      elements.fileInput.value = "";
+    });
+  }
+  if (elements.micBtn) {
+    elements.micBtn.addEventListener("click", toggleMicRecording);
+  }
+  if (elements.form) {
+    elements.form.addEventListener("paste", ev => {
+      const items = ev.clipboardData?.items;
+      if (!items) return;
+      const pasted = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === "file" && (item.type || "").startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) pasted.push(f);
+        }
+      }
+      if (pasted.length) {
+        ev.preventDefault();
+        addFiles(pasted);
+      }
+    });
+    let dragDepth = 0;
+    elements.form.addEventListener("dragenter", ev => {
+      ev.preventDefault();
+      dragDepth += 1;
+      elements.form.classList.add("is-dragover");
+    });
+    elements.form.addEventListener("dragover", ev => {
+      ev.preventDefault();
+    });
+    elements.form.addEventListener("dragleave", ev => {
+      ev.preventDefault();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) elements.form.classList.remove("is-dragover");
+    });
+    elements.form.addEventListener("drop", ev => {
+      ev.preventDefault();
+      dragDepth = 0;
+      elements.form.classList.remove("is-dragover");
+      if (ev.dataTransfer?.files?.length) addFiles(ev.dataTransfer.files);
+    });
+  }
+
+  function serializeMessageContent(m) {
+    if (m.role === "user" && Array.isArray(m.attachments) && m.attachments.length) {
+      const blocks = [];
+      if (m.content) blocks.push({type: "text", text: m.content});
+      for (const att of m.attachments) {
+        if (att.kind === "image" && att.dataUrl) {
+          blocks.push({type: "image_url", image_url: {url: att.dataUrl}});
+        } else if (att.kind === "audio" && att.base64) {
+          blocks.push({type: "input_audio", input_audio: {data: att.base64, format: att.format || "wav"}});
+        }
+      }
+      return blocks;
+    }
+    return m.content;
+  }
+
   function requestHistory(chat) {
     return chat.messages
       .filter(m => m.role === "user" || (m.role === "assistant" && m.content && m.status !== "error" && m.status !== "streaming"))
-      .map(m => ({role: m.role, content: m.content}));
+      .map(m => ({role: m.role, content: serializeMessageContent(m)}));
   }
   async function generate(event) {
     event.preventDefault();
     const chat = current();
     const text = elements.prompt.value.trim();
-    if (busy || !text || !modelInfo(chat)) return;
-    if (!chat.messages.length) chat.title = text.replace(/\s+/g, " ").slice(0, 72);
-    chat.messages.push({role: "user", content: text});
+    const attachments = pendingAttachments.slice();
+    if (busy || (!text && !attachments.length) || !modelInfo(chat)) return;
+    if (!chat.messages.length) {
+      const fallbackTitle = attachments.some(a => a.kind === "image") ? "Image attachment" : "Audio attachment";
+      chat.title = (text || fallbackTitle).replace(/\s+/g, " ").slice(0, 72);
+    }
+    const userMsg = attachments.length ? {role: "user", content: text, attachments} : {role: "user", content: text};
+    chat.messages.push(userMsg);
+    pendingAttachments = [];
+    renderAttachments();
     const payload = {model: chat.model, messages: requestHistory(chat), stream: true,
       stream_options: {include_usage: true, include_zako_metrics: true}};
     if (chat.thinking && chat.thinking !== "auto") {

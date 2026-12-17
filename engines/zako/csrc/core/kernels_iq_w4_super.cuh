@@ -664,6 +664,221 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
     }
 }
 
+template<int W_TYPE>
+__device__ __forceinline__ void moe_s8tc_wl_mma_pass(
+    bool d0_on, bool d1_on,
+    int sk, int r0, int r1, int tb0, int gid, int gth,
+    const int sW[32][65], const float sSc0[32][9], const float sSc1[32][9],
+    const int sXq[32][65], const float sXd[32][9], const float sXs[32][9],
+    float& c00, float& c01, float& c02, float& c03,
+    float& c10, float& c11, float& c12, float& c13
+) {
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        int s8 = sk * 4 + ks, soff = s8 * 8;
+        uint32_t a0 = (uint32_t)sW[r0][soff + gth],     a2 = (uint32_t)sW[r0][soff + gth + 4];
+        uint32_t a1 = (uint32_t)sW[r1][soff + gth],     a3 = (uint32_t)sW[r1][soff + gth + 4];
+        float dw0 = sSc0[r0][s8], dw1 = sSc0[r1][s8];
+        if (d0_on) {
+            int tg = tb0 + gid, t0 = tb0 + 2 * gth, t1 = t0 + 1;
+            uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+            float dx0 = sXd[t0][s8], dx1 = sXd[t1][s8];
+            if constexpr (iq_has_min_offset<W_TYPE>()) {
+                float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
+                float xs0 = sXs[t0][s8], xs1 = sXs[t1][s8];
+                int d0=0,d1=0,d2=0,d3=0;
+                mma_m16n8k32_s8(d0,d1,d2,d3, a0,a1,a2,a3, b0,b1);
+                c00 += dw0*dx0*(float)d0 + dm0*xs0; c01 += dw0*dx1*(float)d1 + dm0*xs1;
+                c02 += dw1*dx0*(float)d2 + dm1*xs0; c03 += dw1*dx1*(float)d3 + dm1*xs1;
+            } else if constexpr (iq_is_dual_scale<W_TYPE>()) {
+                float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
+                int d0=0,d1=0,d2=0,d3=0, h0=0,h1=0,h2=0,h3=0;
+                mma_m16n8k32_s8(d0,d1,d2,d3, a0,a1,0u,0u, b0,0u);
+                mma_m16n8k32_s8(h0,h1,h2,h3, 0u,0u,a2,a3, 0u,b1);
+                c00 += dx0*(dw0*(float)d0 + dm0*(float)h0); c01 += dx1*(dw0*(float)d1 + dm0*(float)h1);
+                c02 += dx0*(dw1*(float)d2 + dm1*(float)h2); c03 += dx1*(dw1*(float)d3 + dm1*(float)h3);
+            } else {
+                int d0=0,d1=0,d2=0,d3=0;
+                mma_m16n8k32_s8(d0,d1,d2,d3, a0,a1,a2,a3, b0,b1);
+                c00 += dw0*dx0*(float)d0; c01 += dw0*dx1*(float)d1;
+                c02 += dw1*dx0*(float)d2; c03 += dw1*dx1*(float)d3;
+            }
+        }
+        if (d1_on) {
+            int tg = tb0 + 8 + gid, t0 = tb0 + 8 + 2 * gth, t1 = t0 + 1;
+            uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+            float dx0 = sXd[t0][s8], dx1 = sXd[t1][s8];
+            if constexpr (iq_has_min_offset<W_TYPE>()) {
+                float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
+                float xs0 = sXs[t0][s8], xs1 = sXs[t1][s8];
+                int d0=0,d1=0,d2=0,d3=0;
+                mma_m16n8k32_s8(d0,d1,d2,d3, a0,a1,a2,a3, b0,b1);
+                c10 += dw0*dx0*(float)d0 + dm0*xs0; c11 += dw0*dx1*(float)d1 + dm0*xs1;
+                c12 += dw1*dx0*(float)d2 + dm1*xs0; c13 += dw1*dx1*(float)d3 + dm1*xs1;
+            } else if constexpr (iq_is_dual_scale<W_TYPE>()) {
+                float dm0 = sSc1[r0][s8], dm1 = sSc1[r1][s8];
+                int d0=0,d1=0,d2=0,d3=0, h0=0,h1=0,h2=0,h3=0;
+                mma_m16n8k32_s8(d0,d1,d2,d3, a0,a1,0u,0u, b0,0u);
+                mma_m16n8k32_s8(h0,h1,h2,h3, 0u,0u,a2,a3, 0u,b1);
+                c10 += dx0*(dw0*(float)d0 + dm0*(float)h0); c11 += dx1*(dw0*(float)d1 + dm0*(float)h1);
+                c12 += dx0*(dw1*(float)d2 + dm1*(float)h2); c13 += dx1*(dw1*(float)d3 + dm1*(float)h3);
+            } else {
+                int d0=0,d1=0,d2=0,d3=0;
+                mma_m16n8k32_s8(d0,d1,d2,d3, a0,a1,a2,a3, b0,b1);
+                c10 += dw0*dx0*(float)d0; c11 += dw0*dx1*(float)d1;
+                c12 += dw1*dx0*(float)d2; c13 += dw1*dx1*(float)d3;
+            }
+        }
+    }
+}
+
+// Split Gate/Up 64-Token Ping-Pong Work-Tile Direct-INT8-TC Prefill MoE (G_TYPE != U_TYPE).
+template<int G_TYPE, int U_TYPE>
+__global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl_split(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ tile_exp,
+    const int* __restrict__ tile_start,
+    const int* __restrict__ tile_cnt,
+    const int* __restrict__ n_tiles_ptr,
+    const int* __restrict__ sorted_tok,
+    const block_q8_1* __restrict__ x_q8,
+    block_q8_1* __restrict__ inter_q8,
+    size_t gate_row_bytes, size_t up_row_bytes, size_t up_off
+) {
+    int tidx = blockIdx.x;
+    if (tidx >= n_tiles_ptr[0]) return;
+    int exp_id = tile_exp[tidx];
+    int start  = tile_start[tidx];
+    int m      = tile_cnt[tidx];
+    if (m <= 0) return;
+
+    int blk  = blockIdx.y;
+    int tid  = threadIdx.x, wid = tid >> 5, lane = tid & 31, gid = lane >> 2, gth = lane & 3;
+    int rt   = wid & 1, bt_w = (wid >> 1) & 1, sk = wid >> 2;
+    const uint8_t* base = exp_ptrs[exp_id];
+    if (!base) return;
+    int u_row = tid >> 3, u_sub8 = tid & 7;
+    const uint8_t* gp = base + (size_t)(blk * 32 + u_row) * gate_row_bytes;
+    const uint8_t* up = base + up_off + (size_t)(blk * 32 + u_row) * up_row_bytes;
+
+    __shared__ int   sW[32][65];
+    __shared__ float sSc0[32][9];
+    __shared__ float sSc1[32][9];
+    __shared__ int   sXq[32][65];
+    __shared__ float sXd[32][9];
+    __shared__ float sXs[32][9];
+
+    int r0 = rt * 16 + gid, r1 = r0 + 8;
+    int tb0 = bt_w * 16;
+    int m0 = min(32, m), m1 = max(0, m - 32);
+    bool do_a0 = (tb0 < m0), do_a1 = (tb0 + 8 < m0);
+    bool do_b0 = (tb0 < m1), do_b1 = (tb0 + 8 < m1);
+    float ag00=0,ag01=0,ag02=0,ag03=0, ag10=0,ag11=0,ag12=0,ag13=0;
+    float au00=0,au01=0,au02=0,au03=0, au10=0,au11=0,au12=0,au13=0;
+    float bg00=0,bg01=0,bg02=0,bg03=0, bg10=0,bg11=0,bg12=0,bg13=0;
+    float bu00=0,bu01=0,bu02=0,bu03=0, bu10=0,bu11=0,bu12=0,bu13=0;
+
+    auto load_xq = [&](int tok_base, int lim, int kbx) {
+        int off = u_sub8 * 8;
+        if (u_row < lim) {
+            int tok = sorted_tok[start + tok_base + u_row];
+            const block_q8_1* bx = x_q8 + (size_t)tok * 64 + kbx * 8 + u_sub8;
+            const int* q = reinterpret_cast<const int*>(bx->qs);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sXq[u_row][off + j] = q[j];
+            float2 ds8 = __half22float2(bx->ds); sXd[u_row][u_sub8] = ds8.x; sXs[u_row][u_sub8] = ds8.y;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sXq[u_row][off + j] = 0;
+            sXd[u_row][u_sub8] = 0.0f; sXs[u_row][u_sub8] = 0.0f;
+        }
+    };
+
+    for (int kbx = 0; kbx < 8; ++kbx) {
+        int off = u_sub8 * 8;
+        load_xq(0, m0, kbx);
+        {
+            int w8[8]; float c0, c1;
+            unpack32_s8_iq<G_TYPE>(gp, kbx, u_sub8, w8, c0, c1);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sW[u_row][off + j] = w8[j];
+            sSc0[u_row][u_sub8] = c0;
+            if constexpr (iq_is_dual_scale<G_TYPE>() || iq_has_min_offset<G_TYPE>()) sSc1[u_row][u_sub8] = c1;
+        }
+        __syncthreads();
+        moe_s8tc_wl_mma_pass<G_TYPE>(do_a0, do_a1, sk, r0, r1, tb0, gid, gth, sW, sSc0, sSc1, sXq, sXd, sXs,
+                                     ag00,ag01,ag02,ag03, ag10,ag11,ag12,ag13);
+        __syncthreads();
+
+        if (m1 > 0) {
+            load_xq(32, m1, kbx);
+            __syncthreads();
+            moe_s8tc_wl_mma_pass<G_TYPE>(do_b0, do_b1, sk, r0, r1, tb0, gid, gth, sW, sSc0, sSc1, sXq, sXd, sXs,
+                                         bg00,bg01,bg02,bg03, bg10,bg11,bg12,bg13);
+            __syncthreads();
+        }
+
+        {
+            int w8[8]; float c0, c1;
+            unpack32_s8_iq<U_TYPE>(up, kbx, u_sub8, w8, c0, c1);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sW[u_row][off + j] = w8[j];
+            sSc0[u_row][u_sub8] = c0;
+            if constexpr (iq_is_dual_scale<U_TYPE>() || iq_has_min_offset<U_TYPE>()) sSc1[u_row][u_sub8] = c1;
+        }
+        __syncthreads();
+
+        if (m1 > 0) {
+            moe_s8tc_wl_mma_pass<U_TYPE>(do_b0, do_b1, sk, r0, r1, tb0, gid, gth, sW, sSc0, sSc1, sXq, sXd, sXs,
+                                         bu00,bu01,bu02,bu03, bu10,bu11,bu12,bu13);
+            __syncthreads();
+            load_xq(0, m0, kbx);
+            __syncthreads();
+        }
+        moe_s8tc_wl_mma_pass<U_TYPE>(do_a0, do_a1, sk, r0, r1, tb0, gid, gth, sW, sSc0, sSc1, sXq, sXd, sXs,
+                                     au00,au01,au02,au03, au10,au11,au12,au13);
+        __syncthreads();
+    }
+
+    auto flush_half = [&](int tok_base, int lim,
+                          float g00, float g01, float g02, float g03, float g10, float g11, float g12, float g13,
+                          float u00, float u01, float u02, float u03, float u10, float u11, float u12, float u13) {
+        float* s_rg = reinterpret_cast<float*>(sW);
+        float* s_ru = reinterpret_cast<float*>(sXq);
+        int t0 = tb0 + 2*gth, t1 = t0 + 1;
+        s_rg[(sk*32 + t0)*32 + r0] = g00; s_rg[(sk*32 + t1)*32 + r0] = g01;
+        s_rg[(sk*32 + t0)*32 + r1] = g02; s_rg[(sk*32 + t1)*32 + r1] = g03;
+        s_ru[(sk*32 + t0)*32 + r0] = u00; s_ru[(sk*32 + t1)*32 + r0] = u01;
+        s_ru[(sk*32 + t0)*32 + r1] = u02; s_ru[(sk*32 + t1)*32 + r1] = u03;
+        s_rg[(sk*32 + t0+8)*32 + r0] = g10; s_rg[(sk*32 + t1+8)*32 + r0] = g11;
+        s_rg[(sk*32 + t0+8)*32 + r1] = g12; s_rg[(sk*32 + t1+8)*32 + r1] = g13;
+        s_ru[(sk*32 + t0+8)*32 + r0] = u10; s_ru[(sk*32 + t1+8)*32 + r0] = u11;
+        s_ru[(sk*32 + t0+8)*32 + r1] = u12; s_ru[(sk*32 + t1+8)*32 + r1] = u13;
+        __syncthreads();
+
+        for (int t = wid; t < lim; t += 8) {
+            float g = s_rg[(0*32+t)*32+lane] + s_rg[(1*32+t)*32+lane];
+            float u = s_ru[(0*32+t)*32+lane] + s_ru[(1*32+t)*32+lane];
+            float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+            float amax = warp_reduce_max(fabsf(v));
+            float d = amax * (1.0f / 127.0f);
+            int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
+            int sq = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+            block_q8_1* dst = inter_q8 + (size_t)(start + tok_base + t) * 16 + blk;
+            dst->qs[lane] = (int8_t)q;
+            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
+        }
+    };
+
+    flush_half(0, m0, ag00,ag01,ag02,ag03,ag10,ag11,ag12,ag13, au00,au01,au02,au03,au10,au11,au12,au13);
+    if (m1 > 0) {
+        __syncthreads();
+        flush_half(32, m1, bg00,bg01,bg02,bg03,bg10,bg11,bg12,bg13, bu00,bu01,bu02,bu03,bu10,bu11,bu12,bu13);
+    }
+}
+
 template<int DN_TYPE, bool BF16_OUT = false>
 __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
     const uint8_t* const* __restrict__ exp_ptrs,

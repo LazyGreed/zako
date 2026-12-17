@@ -1021,7 +1021,7 @@ inline void Qwen4IQEngine::capture_graphs() {
     bool any_cpu_cold_layer = false;
     if (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts) {
         for (int l = 0; l < NUM_LAYERS; ++l) {
-            if (layers[l].gu_type == GGML_TYPE_Q4_K && layers[l].dn_type == GGML_TYPE_Q4_K) {
+            if (layers[l].is_pure_q4k_moe()) {
                 any_cpu_cold_layer = true;
                 break;
             }
@@ -1097,7 +1097,7 @@ inline void Qwen4IQEngine::capture_graphs() {
     if (!use_lamq && use_cpu_cold_moe && vram_experts < total_experts) {
         static constexpr int LG_B[5] = {1, 2, 4, 6, 8};
         for (int l = 0; l < NUM_LAYERS; ++l) {
-            if (layers[l].gu_type != GGML_TYPE_Q4_K || layers[l].dn_type != GGML_TYPE_Q4_K) continue;
+            if (!layers[l].is_pure_q4k_moe()) continue;
             for (int mb = 0; mb < 5; ++mb) {
                 int bsz = LG_B[mb];
                 bool isv = (bsz > 1);

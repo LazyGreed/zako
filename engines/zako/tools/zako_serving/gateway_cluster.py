@@ -345,6 +345,26 @@ class BackendNode:
         used = self.memory_used_gib()
         return used is not None and used > budget
 
+    def is_model_loaded(self, model: str) -> bool:
+        """Return True if the canonical model is currently resident on this node."""
+        target = str(model or "").strip()
+        if not target:
+            return False
+        meta = self.discovered_metadata.get(target)
+        if not isinstance(meta, dict):
+            low = target.lower()
+            for key, val in self.discovered_metadata.items():
+                if str(key).strip().lower() == low and isinstance(val, dict):
+                    meta = val
+                    break
+        if not isinstance(meta, dict):
+            return False
+        raw_loaded = meta.get("engine_loaded")
+        if isinstance(raw_loaded, bool):
+            return raw_loaded
+        engine_state = meta.get("engine_state")
+        return isinstance(engine_state, str) and engine_state.strip().lower() == "loaded"
+
     def concurrency_limit(self, model: str = "") -> int:
         cap = self.effective_concurrency
         target = str(model or "").strip()
@@ -1838,7 +1858,11 @@ class ClusterRouter:
                     last_error = LookupError("No healthy backend supports requested context length")
                 continue
 
-            within_memory = [n for n in ctx_capable if not n.is_memory_over_budget()]
+            within_memory = [
+                n
+                for n in ctx_capable
+                if not n.is_memory_over_budget() or n.is_model_loaded(canonical_model)
+            ]
             if not within_memory:
                 last_error = ClusterSaturatedError(
                     "All eligible backend nodes exceed their configured memory budget"

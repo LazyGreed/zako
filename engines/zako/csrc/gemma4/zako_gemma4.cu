@@ -31,6 +31,7 @@ static void print_usage(const char* prog) {
         "Usage: %s --model <path.g4fp4> [options]\n"
         "  --model <path>       Path to .g4fp4 Gemma-4 checkpoint (required)\n"
         "  --assistant <path>   Optional .g4as speculative assistant checkpoint\n"
+        "  --vision <path>      Optional .g4vis multimodal vision encoder checkpoint\n"
         "  --tokenizer <path>   Optional tokenizer.json path for GPU JSON grammar\n"
         "  --kv <fp8|bf16|turbo4|turbo3> KV cache precision (default: fp8)\n"
         "  --max-seq <int>      Maximum sequence length (default: 8192)\n"
@@ -53,6 +54,7 @@ static void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     std::string model_path;
     std::string assistant_path;
+    std::string vision_path;
     std::string tokenizer_arg;
     std::string kv_mode      = "fp8";
     std::string lm_head_mode = "q4";
@@ -75,6 +77,8 @@ int main(int argc, char** argv) {
             model_path = argv[++i];
         } else if (a == "--assistant" && i + 1 < argc) {
             assistant_path = argv[++i];
+        } else if (a == "--vision" && i + 1 < argc) {
+            vision_path = argv[++i];
         } else if (a == "--kv" && i + 1 < argc) {
             kv_mode = argv[++i];
         } else if (a == "--lm-head" && i + 1 < argc) {
@@ -165,6 +169,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!vision_path.empty()) {
+        auto vis = std::make_unique<gemma4::Gemma4VisionEncoder>();
+        std::string vis_err;
+        if (!vis->load(vision_path, engine.stream, &vis_err)) {
+            std::fprintf(stderr, "[zako-gemma4] Failed to load --vision %s: %s\n",
+                         vision_path.c_str(), vis_err.c_str());
+            return 1;
+        }
+        if (vis->config().proj_out_dim != engine.cfg.hidden_size) {
+            std::fprintf(stderr,
+                         "[zako-gemma4] Vision proj_out_dim (%d) != text hidden_size (%d)\n",
+                         vis->config().proj_out_dim, engine.cfg.hidden_size);
+            return 1;
+        }
+        std::fprintf(stderr,
+                     "[zako-gemma4] Vision encoder loaded: %s (%.2f MiB, layers=%d, proj_out=%d, img_tok=%d)\n",
+                     vision_path.c_str(),
+                     static_cast<double>(vis->gpu_weight_bytes()) / (1024.0 * 1024.0),
+                     vis->config().num_layers,
+                     vis->config().proj_out_dim,
+                     vis->config().image_token_id);
+        engine.vision = std::move(vis);
+    }
+
     if (serve_batch) {
         return engine.run_serve_batch(default_sp);
     }
@@ -198,6 +226,7 @@ int main(int argc, char** argv) {
             }
 
             gemma4::Gemma4Engine::SamplingParams req_sp = default_sp;
+            std::string vis_shm;
             std::string kv_tok;
             while (iss >> kv_tok) {
                 size_t eq = kv_tok.find('=');
@@ -214,13 +243,70 @@ int main(int argc, char** argv) {
                 else if (k == "seed") req_sp.seed = std::strtoull(v.c_str(), nullptr, 10);
                 else if (k == "grammar") req_sp.grammar_mode = gemma4::Gemma4Engine::parse_grammar_mode_str(v);
                 else if (k == "schema_keys") gemma4::Gemma4Engine::parse_csv_strings(v, req_sp.schema_keys);
+                else if (k == "vis_shm") vis_shm = v;
             }
+
+            auto unlink_vis_shm_safe = [](const std::string& raw) {
+                std::string clean = gemma4::vis_detail::sanitize_shm_name(raw);
+                if (!clean.empty()) {
+                    std::string unlink_name = "/" + clean;
+                    ::shm_unlink(unlink_name.c_str());
+                }
+            };
 
             std::vector<int32_t> pids;
             if (!gemma4::parse_i32_csv(ids_csv, pids)) {
+                if (!vis_shm.empty()) unlink_vis_shm_safe(vis_shm);
                 std::printf("ERR invalid_prompt_ids\n");
                 std::fflush(stdout);
                 continue;
+            }
+
+            __nv_bfloat16* d_vis_emb = nullptr;
+            int n_vis = 0;
+            gemma4::VisionShmPacket vis_pkt;
+            const bool has_vision = !vis_shm.empty();
+            if (has_vision) {
+                if (!engine.vision || !engine.vision->is_loaded()) {
+                    unlink_vis_shm_safe(vis_shm);
+                    std::printf("ERR vision_not_loaded\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::string vis_err;
+                if (!engine.vision->read_vis_shm(vis_shm, vis_pkt, &vis_err)) {
+                    std::fprintf(stderr, "[zako-gemma4] read_vis_shm failed: %s\n", vis_err.c_str());
+                    std::printf("ERR vision_shm_error\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int est_vis = vis_pkt.total_soft_tokens(engine.vision->config().pooling_kernel_size);
+                if (est_vis > 0) {
+                    const size_t vis_bytes = static_cast<size_t>(est_vis) *
+                                             static_cast<size_t>(engine.cfg.hidden_size) * sizeof(__nv_bfloat16);
+                    cudaError_t alloc_err = cudaMalloc(&d_vis_emb, vis_bytes);
+                    if (alloc_err != cudaSuccess) {
+                        std::fprintf(stderr, "[zako-gemma4] vision alloc failed: %s\n",
+                                     cudaGetErrorString(alloc_err));
+                        std::printf("ERR vision_oom\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (!engine.vision->encode(vis_pkt, d_vis_emb, n_vis, engine.stream, &vis_err)) {
+                        cudaFree(d_vis_emb);
+                        d_vis_emb = nullptr;
+                        std::fprintf(stderr, "[zako-gemma4] vision encode failed: %s\n", vis_err.c_str());
+                        std::printf("ERR vision_encode_failed\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+                // Bypass prefix-cache reuse for image-bearing prompts
+                engine.prefix_cache.reset();
+                engine.release_global_kv_pages(0);
+                engine.active_vis_emb    = d_vis_emb;
+                engine.active_vis_n      = n_vis;
+                engine.active_vis_offset = 0;
             }
 
             std::unordered_set<int32_t> stops;
@@ -238,6 +324,19 @@ int main(int argc, char** argv) {
                 ? default_mode
                 : req_mode;
             auto st = engine.generate(pids, req_max_new, stops, req_sp, true, active_mode, gamma);
+            if (has_vision) {
+                engine.active_vis_emb    = nullptr;
+                engine.active_vis_n      = 0;
+                engine.active_vis_offset = 0;
+                if (d_vis_emb != nullptr) {
+                    CUDA_CHECK(cudaStreamSynchronize(engine.stream));
+                    cudaFree(d_vis_emb);
+                    d_vis_emb = nullptr;
+                }
+                // Disable prefix-cache retention for image-bearing prompts
+                engine.prefix_cache.reset();
+                engine.release_global_kv_pages(0);
+            }
             std::fprintf(stderr, "[zako-gemma4] GEN mode=%s n=%d cached=%d pf=%.2f dec=%.2f acc=%.3f avg_accept=%.2f\n",
                          active_mode.c_str(), st.generated, st.cached_tokens, st.pf_tps, st.dec_tps, st.acc, st.avg_accept);
             std::printf("DONE %d %.2f %.2f %.3f cached_tokens=%d%s\n",

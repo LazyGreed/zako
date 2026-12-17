@@ -450,3 +450,21 @@ a {color:var(--cobalt-deep);text-underline-offset:3px;}
 @media (max-width: 600px) {
   .user-menu-trigger {max-width:120px;padding:5px 8px;}
 }
+
+/* Multimodal attachments & voice composer controls (Living Notebook) */
+.composer.is-dragover {border-color:var(--cobalt);background:var(--paper-alt);}
+.attachment-strip {display:flex;flex-wrap:wrap;gap:8px;padding:8px 12px;border-bottom:1px solid var(--rules);background:var(--paper-alt);}
+.attachment-strip[hidden] {display:none;}
+.attachment-chip {display:inline-flex;align-items:center;gap:6px;padding:3px 6px;border:1px solid var(--rules);border-radius:0;background:var(--paper);color:var(--ink);font:500 12px/1.2 var(--mono);max-width:220px;}
+.attachment-thumb {width:28px;height:28px;object-fit:cover;border:1px solid var(--rules);border-radius:0;display:block;flex:0 0 auto;}
+.attachment-badge {padding:2px 5px;border:1px solid var(--rules);background:var(--paper-alt);color:var(--ink);font:600 10px/1 var(--mono);text-transform:uppercase;}
+.attachment-name {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
+.attachment-remove {border:0;border-radius:0;background:transparent;color:var(--graphite);padding:0 3px;font:600 14px/1 var(--mono);cursor:pointer;}
+.attachment-remove:hover {color:var(--ink);}
+.composer-tool-btn {display:inline-grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid var(--rules);border-radius:0;background:var(--paper-alt);color:var(--ink);cursor:pointer;flex:0 0 auto;}
+.composer-tool-btn:hover:not(:disabled) {border-color:var(--ink);background:var(--paper);}
+.composer-tool-btn:disabled {opacity:.45;cursor:not-allowed;}
+.composer-tool-btn.is-recording {border-color:#b8292f;color:#b8292f;background:var(--paper);}
+.message-attachments {display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;}
+.message-thumb {max-width:240px;max-height:180px;object-fit:contain;border:1px solid var(--rules);border-radius:0;background:var(--paper-alt);display:block;}
+.message-audio-chip {display:inline-flex;align-items:center;padding:4px 8px;border:1px solid var(--rules);border-radius:0;background:var(--paper-alt);color:var(--ink);font:500 12px/1.2 var(--mono);}

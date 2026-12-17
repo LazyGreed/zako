@@ -6,6 +6,7 @@
 #include "gemma4_prefix_cache.hpp"
 #include "gemma4_flash_decode.cuh"
 #include "gemma4_uva_spill.cuh"
+#include "zako_gemma4_vision.cuh"
 #include "../core/engine_contracts.hpp"
 #include "../include/gpu_grammar_mask.cuh"
 #include "../include/serve_protocol.hpp"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -514,6 +516,13 @@ public:
 
     std::vector<float> h_logits;
 
+    // Optional multimodal vision encoder (nullptr when --vision is omitted: 0 B extra VRAM)
+    std::unique_ptr<Gemma4VisionEncoder> vision;
+    // Active single-stream prefill vision embeddings (--serve-stdin GEN; nullptr for text-only)
+    const __nv_bfloat16* active_vis_emb    = nullptr;
+    int                  active_vis_n      = 0;
+    int                  active_vis_offset = 0;
+
 
     // Sampling & generation result types
     struct SamplingParams {
@@ -614,10 +623,14 @@ public:
         int B, int n_q_heads, int pos_offset);
 
     void forward_device(int B, int pos_offset, const int32_t* pos_ptr,
-                        bool compute_logits, bool all_logits = false);
+                        bool compute_logits, bool all_logits = false,
+                        const __nv_bfloat16* d_vis_emb = nullptr,
+                        int n_vis = 0, int vis_offset = 0);
 
     void forward_chunk(const int32_t* ids, int B, int pos_offset,
-                       bool compute_logits, bool all_logits = false);
+                       bool compute_logits, bool all_logits = false,
+                       const __nv_bfloat16* d_vis_emb = nullptr,
+                       int n_vis = 0, int vis_offset = 0);
 
     void argmax_batch(int B, int32_t* h_out_ids);
     void forward_decode_b1(int32_t tok, int pos);

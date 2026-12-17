@@ -135,6 +135,66 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_t1(
     }
 }
 
+// Split Gate/Up T=1 MoE kernel (G_TYPE != U_TYPE, independent gate_row_bytes / up_row_bytes).
+// Fused k_moe_gu_silu_q8_t1 remains untouched for the 38/40 same-type layers (zero regression).
+template<int G_TYPE, int U_TYPE>
+__global__ void __launch_bounds__(256) k_moe_gu_silu_q8_t1_split(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ topk_ids,
+    const block_q8_1* __restrict__ x_q8,
+    block_q8_1* __restrict__ inter_q8,
+    size_t gate_row_bytes, size_t up_row_bytes, size_t up_off
+) {
+    int k   = blockIdx.x;
+    int blk = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int exp_id = topk_ids[k];
+    const uint8_t* base = exp_ptrs[exp_id];
+    if (!base) return;
+
+    int sub8 = lane & 7;
+    int sb0  = lane >> 3;
+
+    __shared__ block_q8_1 s_x[64];
+    __shared__ float s_act[32];
+    if (threadIdx.x < 64) s_x[threadIdx.x] = x_q8[threadIdx.x];
+    __syncthreads();
+
+    #pragma unroll
+    for (int r = wid; r < 32; r += 8) {
+        int row = blk * 32 + r;
+        const uint8_t* gp = base + (size_t)row * gate_row_bytes;
+        const uint8_t* up = base + up_off + (size_t)row * up_row_bytes;
+        float ag[1] = {0.0f}, au[1] = {0.0f};
+        #pragma unroll
+        for (int kbx = sb0; kbx < 8; kbx += 4) {
+            dot256_sub8_typed<G_TYPE, 1>(gp, kbx, sub8, s_x, 64, ag);
+            dot256_sub8_typed<U_TYPE, 1>(up, kbx, sub8, s_x, 64, au);
+        }
+        float g = warp_reduce_sum(ag[0]);
+        float u = warp_reduce_sum(au[0]);
+        if (lane == 0) {
+            s_act[r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float v = s_act[lane];
+        float amax = warp_reduce_max(fabsf(v));
+        float d = amax * (1.0f / 127.0f);
+        int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
+        q = max(-127, min(127, q));
+        int sum_q = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        block_q8_1* dst = inter_q8 + k * 16 + blk;
+        dst->qs[lane] = (int8_t)q;
+        if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
+}
+
 // Fast T=1 MoE Down: writes deterministically to moe_part8[0, k, row] (ZERO atomics!)
 // K=512 (2 super-blocks) -> 16 lanes per row -> 8 rows per 128-thread block!
 // Grid: (8 /*top_k*/, 256 /*2048/8*/), Block: (128)
@@ -393,6 +453,96 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_pf(
                 for (int kbx = sb0; kbx < 8; kbx += 4) {
                     dot256_sub8_typed<GU_TYPE, 8>(gp, kbx, sub8, &s_x[0][0], 64, ag);
                     dot256_sub8_typed<GU_TYPE, 8>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                }
+            }
+        }
+        __syncthreads();
+
+        if (wid < m) {
+            float v = s_act[wid][lane];
+            float amax = warp_reduce_max(fabsf(v));
+            float d = amax * (1.0f / 127.0f);
+            int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
+            int sum_q = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            block_q8_1* dst = inter_q8 + (size_t)(start + chunk + wid) * 16 + blk;
+            dst->qs[lane] = (int8_t)q;
+            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+        }
+        if (chunk + 8 < cnt) __syncthreads();
+    }
+}
+
+// Split Gate/Up Prefill MoE fallback (G_TYPE != U_TYPE, independent gate_row_bytes / up_row_bytes).
+template<int G_TYPE, int U_TYPE>
+__global__ void __launch_bounds__(256) k_moe_gu_silu_q8_pf_split(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ active_exps,
+    const int* __restrict__ n_active_ptr,
+    const int* __restrict__ exp_offsets,
+    const int* __restrict__ sorted_tok,
+    const block_q8_1* __restrict__ x_q8,
+    block_q8_1* __restrict__ inter_q8,
+    size_t gate_row_bytes, size_t up_row_bytes, size_t up_off
+) {
+    int act_idx = blockIdx.x;
+    if (act_idx >= n_active_ptr[0]) return;
+    int exp_id = active_exps[act_idx];
+    int start  = exp_offsets[exp_id];
+    int end    = exp_offsets[exp_id + 1];
+    int cnt    = end - start;
+    if (cnt <= 0) return;
+
+    int blk  = blockIdx.y;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int sub8 = lane & 7;
+    int sb0  = lane >> 3;
+    const uint8_t* base = exp_ptrs[exp_id];
+    if (!base) return;
+
+    __shared__ block_q8_1 s_x[8][64];
+    __shared__ float s_act[8][32];
+
+    for (int chunk = 0; chunk < cnt; chunk += 8) {
+        int m = min(8, cnt - chunk);
+        for (int idx = threadIdx.x; idx < m * 64; idx += 256) {
+            int t = idx >> 6;
+            int b = idx & 63;
+            int tok = sorted_tok[start + chunk + t];
+            s_x[t][b] = x_q8[(size_t)tok * 64 + b];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int r = wid; r < 32; r += 8) {
+            int row = blk * 32 + r;
+            const uint8_t* gp = base + (size_t)row * gate_row_bytes;
+            const uint8_t* up = base + up_off + (size_t)row * up_row_bytes;
+            if (m <= 4) {
+                float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<G_TYPE, 4>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<U_TYPE, 4>(up, kbx, sub8, &s_x[0][0], 64, au);
+                }
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+                }
+            } else {
+                float ag[8] = {0,0,0,0,0,0,0,0}, au[8] = {0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4) {
+                    dot256_sub8_typed<G_TYPE, 8>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                    dot256_sub8_typed<U_TYPE, 8>(up, kbx, sub8, &s_x[0][0], 64, au);
                 }
                 #pragma unroll
                 for (int t = 0; t < 8; ++t) {

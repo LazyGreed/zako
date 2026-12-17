@@ -292,10 +292,15 @@ def pack_target_gguf(gguf_path: str, out_path: str):
         _, g_t, _, g_nb = r.tensors[b + "ffn_gate_exps.weight"]
         _, u_t, _, u_nb = r.tensors[b + "ffn_up_exps.weight"]
         _, d_t, _, d_nb = r.tensors[b + "ffn_down_exps.weight"]
-        assert g_t == u_t, f"Layer {l} gate/up type mismatch: {g_t} vs {u_t}"
         ge_sz = g_nb // 256
         ue_sz = u_nb // 256
         de_sz = d_nb // 256
+        assert ge_sz % 512 == 0 and ue_sz % 512 == 0 and de_sz % 2048 == 0, (
+            f"Layer {l} non-divisible expert blob sizes: ge={ge_sz}, ue={ue_sz}, de={de_sz}"
+        )
+        g_rb = ge_sz // 512
+        u_rb = ue_sz // 512
+        d_rb = de_sz // 2048
         up_off = align64(ge_sz)
         dn_off = align64(up_off + ue_sz)
         blob_sz = align64(dn_off + de_sz)
@@ -316,7 +321,15 @@ def pack_target_gguf(gguf_path: str, out_path: str):
             chunks.append(d_mv[e * de_sz:(e + 1) * de_sz])
             if pad3: chunks.append(pad3)
 
-        meta = np.array([g_t, d_t, ge_sz // 512, de_sz // 2048, up_off, dn_off, blob_sz], dtype=np.int64)
+        if g_t == u_t:
+            meta = np.array([g_t, d_t, g_rb, d_rb, up_off, dn_off, blob_sz], dtype=np.int64)
+        else:
+            print(
+                f"  Layer {l}: split MoE gate/up ({GGML_INFO[g_t][0]} {g_rb}B/row vs "
+                f"{GGML_INFO[u_t][0]} {u_rb}B/row, dn={GGML_INFO[d_t][0]} {d_rb}B/row)",
+                flush=True,
+            )
+            meta = np.array([g_t, d_t, g_rb, d_rb, up_off, dn_off, blob_sz, u_t, u_rb], dtype=np.int64)
         w.add_numpy(f"L{l}.moe.meta", meta, GGML_I64)
         w.add_raw(f"L{l}.moe.blobs", chunks, g_t, [256, blob_sz])
         g_mv.release(); u_mv.release(); d_mv.release()

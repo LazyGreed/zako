@@ -17,12 +17,19 @@ TOK_THINK_START = 248068        # <think>
 TOK_THINK_END = 248069          # </think>
 
 def normalize_messages_for_qwen4(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Normalize OpenAI messages so Qwen4's chat_template.jinja never trips on JSON-string tool args."""
+    """Normalize OpenAI messages so chat templates never trip on JSON-string tool args.
+
+    Preserves list `content` blocks cleanly for multimodal messages while keeping
+    text-only messages byte-for-byte identical.
+    """
     out: List[Dict[str, Any]] = []
     for raw in messages:
         msg = dict(raw)
-        if msg.get("content") is None:
+        content = msg.get("content")
+        if content is None:
             msg["content"] = ""
+        elif isinstance(content, list):
+            msg["content"] = [dict(b) if isinstance(b, dict) else b for b in content]
         if msg.get("role") == "assistant" and msg.get("tool_calls"):
             fixed_calls = []
             for tc in msg["tool_calls"]:

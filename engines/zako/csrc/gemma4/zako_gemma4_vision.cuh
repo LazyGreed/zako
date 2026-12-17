@@ -1,0 +1,1382 @@
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#ifdef __CUDACC__
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#endif
+
+namespace gemma4 {
+
+static constexpr char     ZKG4VIS_MAGIC[8]   = {'Z', 'K', 'G', '4', 'V', 'I', 'S', '1'};
+static constexpr char     G4VIS_META_MAGIC[4] = {'V', 'C', 'F', 'G'};
+static constexpr char     ZKVI_SHM_MAGIC[4]  = {'Z', 'K', 'V', 'I'};
+static constexpr uint32_t G4VIS_VERSION      = 1;
+static constexpr uint32_t ZKVI_SHM_VERSION   = 1;
+static constexpr uint64_t G4VIS_ALIGN        = 64;
+static constexpr uint32_t G4VIS_DTYPE_F32    = 0;
+static constexpr uint32_t G4VIS_DTYPE_BF16   = 2;
+
+#pragma pack(push, 1)
+struct G4VisFileHeader {
+    char     magic[8];
+    uint32_t version;
+    uint32_t n_tensors;
+    uint64_t data_offset;
+    uint64_t total_size;
+};
+
+struct G4VisTensorEntry {
+    char     name[128];
+    uint64_t offset;
+    uint64_t nbytes;
+    uint32_t dtype;
+    uint32_t ndim;
+    int64_t  shape[4];
+};
+
+struct G4VisMetaBlock {
+    char     meta_magic[4];
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_layers;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t patch_size;
+    uint32_t pooling_kernel_size;
+    uint32_t position_embedding_size;
+    uint32_t proj_out_dim;
+    uint32_t standardize;
+    uint32_t image_token_id;
+    float    rope_theta;
+    float    rms_norm_eps;
+    uint32_t default_output_length;
+    uint32_t reserved;
+};
+
+struct VisionShmHeader {
+    char     magic[4];       // "ZKVI"
+    uint32_t version;        // 1
+    uint32_t num_images;     // number of images in packet
+    uint32_t total_patches;  // sum(grid_h * grid_w)
+    uint32_t patch_dim;      // 768 (= 3 * 16 * 16)
+    uint32_t flags;          // bit 0: 0=FP32 patches, 1=BF16 patches
+};
+
+struct VisionImageEntryWire {
+    uint32_t grid_h;         // patch rows (divisible by pooling_kernel_size)
+    uint32_t grid_w;         // patch cols (divisible by pooling_kernel_size)
+    uint32_t n_patches;      // grid_h * grid_w
+    uint32_t n_soft_tokens;  // (grid_h / K) * (grid_w / K) <= 280
+};
+
+struct VisionPatchCoord {
+    int32_t row;
+    int32_t col;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(G4VisFileHeader) == 32, "G4VisFileHeader must be 32 bytes");
+static_assert(sizeof(G4VisTensorEntry) == 184, "G4VisTensorEntry must be 184 bytes");
+static_assert(sizeof(G4VisMetaBlock) == 64, "G4VisMetaBlock must be 64 bytes");
+static_assert(sizeof(VisionShmHeader) == 24, "VisionShmHeader must be 24 bytes");
+static_assert(sizeof(VisionImageEntryWire) == 16, "VisionImageEntryWire must be 16 bytes");
+static_assert(sizeof(VisionPatchCoord) == 8, "VisionPatchCoord must be 8 bytes");
+
+struct VisionImageGrid {
+    int32_t h_patches    = 0;
+    int32_t w_patches    = 0;
+    int32_t patch_offset = 0;
+    int32_t soft_tokens  = 0;
+};
+
+struct Gemma4VisionConfig {
+    int   hidden_size             = 1152;
+    int   intermediate_size       = 4304;
+    int   num_layers              = 27;
+    int   num_heads               = 16;
+    int   head_dim                = 72;
+    int   patch_size              = 16;
+    int   patch_dim               = 768;
+    int   pooling_kernel_size     = 3;
+    int   position_embedding_size = 10240;
+    int   proj_out_dim            = 2816;
+    int   default_output_length   = 280;
+    int   image_token_id          = 258880;
+    bool  standardize             = true;
+    float rope_theta              = 100.0f;
+    float rms_norm_eps            = 1e-6f;
+
+    void apply_meta(const G4VisMetaBlock& m) {
+        hidden_size             = static_cast<int>(m.hidden_size);
+        intermediate_size       = static_cast<int>(m.intermediate_size);
+        num_layers              = static_cast<int>(m.num_layers);
+        num_heads               = static_cast<int>(m.num_heads);
+        head_dim                = static_cast<int>(m.head_dim);
+        patch_size              = static_cast<int>(m.patch_size);
+        patch_dim               = 3 * patch_size * patch_size;
+        pooling_kernel_size     = static_cast<int>(m.pooling_kernel_size);
+        position_embedding_size = static_cast<int>(m.position_embedding_size);
+        proj_out_dim            = static_cast<int>(m.proj_out_dim);
+        standardize             = (m.standardize != 0);
+        image_token_id          = static_cast<int>(m.image_token_id);
+        rope_theta              = m.rope_theta;
+        rms_norm_eps            = m.rms_norm_eps;
+        default_output_length   = static_cast<int>(m.default_output_length);
+    }
+};
+
+struct VisionShmPacket {
+    uint32_t                     version     = ZKVI_SHM_VERSION;
+    uint32_t                     patch_dim   = 768;
+    uint32_t                     patch_dtype = G4VIS_DTYPE_BF16;
+    std::vector<VisionImageGrid> images;
+    std::vector<int32_t>         pos_row;
+    std::vector<int32_t>         pos_col;
+    std::vector<uint16_t>        patches_bf16; // [total_patches * patch_dim], raw BF16 bits
+
+    int total_patches() const { return static_cast<int>(pos_row.size()); }
+
+    int total_soft_tokens(int pooling_kernel = 3) const {
+        int total = 0;
+        for (const auto& img : images) {
+            int k = pooling_kernel > 0 ? pooling_kernel : 3;
+            int expected = (img.h_patches / k) * (img.w_patches / k);
+            total += (img.soft_tokens > 0) ? img.soft_tokens : expected;
+        }
+        return total;
+    }
+};
+
+namespace vis_detail {
+
+inline uint16_t f32_to_bf16_rne(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
+        return static_cast<uint16_t>((bits >> 16) | 0x0040u); // quiet NaN
+    }
+    uint32_t lsb = (bits >> 16) & 1u;
+    uint32_t rounding_bias = 0x7FFFu + lsb;
+    return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+
+inline std::string sanitize_shm_name(const std::string& raw) {
+    size_t start = 0;
+    while (start < raw.size() && raw[start] == '/') ++start;
+    std::string clean = raw.substr(start);
+    if (clean.empty() || clean.find('/') != std::string::npos ||
+        clean.find("..") != std::string::npos) {
+        return {};
+    }
+    return clean;
+}
+
+inline bool parse_g4vis_file_meta(
+    const uint8_t* base,
+    uint64_t file_size,
+    G4VisFileHeader& hdr_out,
+    Gemma4VisionConfig& cfg_out,
+    std::unordered_map<std::string, G4VisTensorEntry>& index_out,
+    std::string* err_out = nullptr)
+{
+    if (file_size < sizeof(G4VisFileHeader)) {
+        if (err_out) *err_out = "g4vis file smaller than header";
+        return false;
+    }
+    std::memcpy(&hdr_out, base, sizeof(G4VisFileHeader));
+    if (std::memcmp(hdr_out.magic, ZKG4VIS_MAGIC, 8) != 0) {
+        if (err_out) *err_out = "invalid ZKG4VIS1 magic";
+        return false;
+    }
+    if (hdr_out.version != G4VIS_VERSION) {
+        if (err_out) *err_out = "unsupported g4vis version";
+        return false;
+    }
+    if ((hdr_out.data_offset % G4VIS_ALIGN) != 0 || hdr_out.data_offset > file_size) {
+        if (err_out) *err_out = "invalid or unaligned g4vis data_offset";
+        return false;
+    }
+    if (hdr_out.total_size != 0 && hdr_out.total_size > file_size) {
+        if (err_out) *err_out = "truncated g4vis file";
+        return false;
+    }
+    const uint64_t table_end = sizeof(G4VisFileHeader) +
+                               static_cast<uint64_t>(hdr_out.n_tensors) * sizeof(G4VisTensorEntry);
+    if (table_end > hdr_out.data_offset) {
+        if (err_out) *err_out = "g4vis tensor table overlaps payload";
+        return false;
+    }
+
+    // Optional 64B VCFG metadata block immediately after tensor table
+    if (hdr_out.data_offset >= table_end + sizeof(G4VisMetaBlock)) {
+        G4VisMetaBlock meta{};
+        std::memcpy(&meta, base + table_end, sizeof(G4VisMetaBlock));
+        if (std::memcmp(meta.meta_magic, G4VIS_META_MAGIC, 4) == 0) {
+            cfg_out.apply_meta(meta);
+        }
+    }
+
+    index_out.clear();
+    index_out.reserve(hdr_out.n_tensors * 2);
+    const uint8_t* ent_ptr = base + sizeof(G4VisFileHeader);
+    for (uint32_t i = 0; i < hdr_out.n_tensors; ++i) {
+        G4VisTensorEntry e{};
+        std::memcpy(&e, ent_ptr + static_cast<uint64_t>(i) * sizeof(G4VisTensorEntry), sizeof(G4VisTensorEntry));
+        char name_buf[129];
+        std::memcpy(name_buf, e.name, 128);
+        name_buf[128] = '\0';
+        if (e.offset < hdr_out.data_offset || e.offset > file_size || e.nbytes > file_size - e.offset) {
+            if (err_out) *err_out = std::string("g4vis tensor out of bounds: ") + name_buf;
+            return false;
+        }
+        if ((e.offset % G4VIS_ALIGN) != 0) {
+            if (err_out) *err_out = std::string("g4vis tensor not 64B-aligned: ") + name_buf;
+            return false;
+        }
+        index_out[std::string(name_buf)] = e;
+    }
+    return true;
+}
+
+} // namespace vis_detail
+
+// Read a ZKVI vision patch packet from /dev/shm/<shm_name> and unlink it cleanly.
+inline bool read_vis_shm(
+    const std::string& shm_name,
+    VisionShmPacket& out_pkt,
+    std::string* err_out = nullptr)
+{
+    std::string clean = vis_detail::sanitize_shm_name(shm_name);
+    if (clean.empty()) {
+        if (err_out) *err_out = "invalid shm_name: " + shm_name;
+        return false;
+    }
+    const std::string shm_path = "/dev/shm/" + clean;
+    const std::string unlink_name = "/" + clean;
+
+    int fd = ::open(shm_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err_out) *err_out = "failed to open " + shm_path;
+        return false;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(VisionShmHeader))) {
+        ::close(fd);
+        ::shm_unlink(unlink_name.c_str());
+        if (err_out) *err_out = "shm segment too small or fstat failed: " + shm_path;
+        return false;
+    }
+    const uint64_t seg_size = static_cast<uint64_t>(st.st_size);
+    void* mapped = ::mmap(nullptr, seg_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        ::shm_unlink(unlink_name.c_str());
+        if (err_out) *err_out = "mmap failed for " + shm_path;
+        return false;
+    }
+
+    auto cleanup = [&]() {
+        ::munmap(mapped, seg_size);
+        ::shm_unlink(unlink_name.c_str());
+    };
+
+    const uint8_t* ptr = static_cast<const uint8_t*>(mapped);
+    VisionShmHeader hdr{};
+    std::memcpy(&hdr, ptr, sizeof(VisionShmHeader));
+
+    if (std::memcmp(hdr.magic, ZKVI_SHM_MAGIC, 4) != 0) {
+        cleanup();
+        if (err_out) *err_out = "bad ZKVI magic in " + shm_path;
+        return false;
+    }
+    if (hdr.version != ZKVI_SHM_VERSION) {
+        cleanup();
+        if (err_out) *err_out = "unsupported ZKVI version " + std::to_string(hdr.version);
+        return false;
+    }
+    if (hdr.patch_dim != 768u) {
+        cleanup();
+        if (err_out) *err_out = "unexpected patch_dim " + std::to_string(hdr.patch_dim) + " (expected 768)";
+        return false;
+    }
+
+    const bool     is_bf16     = (hdr.flags & 1u) != 0u;
+    const uint64_t elem_bytes  = is_bf16 ? 2ull : 4ull;
+    const uint64_t grids_off   = sizeof(VisionShmHeader);
+    const uint64_t grids_bytes = static_cast<uint64_t>(hdr.num_images) * sizeof(VisionImageEntryWire);
+    const uint64_t coord_off   = grids_off + grids_bytes;
+    const uint64_t coord_bytes = static_cast<uint64_t>(hdr.total_patches) * sizeof(VisionPatchCoord);
+    const uint64_t patch_off   = coord_off + coord_bytes;
+    const uint64_t patch_elems = static_cast<uint64_t>(hdr.total_patches) * static_cast<uint64_t>(hdr.patch_dim);
+    const uint64_t patch_bytes = patch_elems * elem_bytes;
+    if (patch_off > seg_size || patch_bytes > seg_size - patch_off) {
+        cleanup();
+        if (err_out) *err_out = "truncated ZKVI payload in " + shm_path;
+        return false;
+    }
+
+    out_pkt.version     = hdr.version;
+    out_pkt.patch_dim   = hdr.patch_dim;
+    out_pkt.patch_dtype = is_bf16 ? G4VIS_DTYPE_BF16 : G4VIS_DTYPE_F32;
+    out_pkt.images.resize(hdr.num_images);
+    uint64_t running_off = 0;
+    for (uint32_t i = 0; i < hdr.num_images; ++i) {
+        VisionImageEntryWire w{};
+        std::memcpy(&w, ptr + grids_off + static_cast<uint64_t>(i) * sizeof(VisionImageEntryWire),
+                    sizeof(VisionImageEntryWire));
+        if (w.grid_h == 0 || w.grid_w == 0 || w.n_patches != w.grid_h * w.grid_w) {
+            cleanup();
+            if (err_out) *err_out = "invalid image grid dimensions in " + shm_path;
+            return false;
+        }
+        if (running_off + w.n_patches > hdr.total_patches) {
+            cleanup();
+            if (err_out) *err_out = "image grid patch range exceeds total_patches";
+            return false;
+        }
+        out_pkt.images[i] = VisionImageGrid{
+            static_cast<int32_t>(w.grid_h),
+            static_cast<int32_t>(w.grid_w),
+            static_cast<int32_t>(running_off),
+            static_cast<int32_t>(w.n_soft_tokens),
+        };
+        running_off += w.n_patches;
+    }
+
+    out_pkt.pos_row.resize(hdr.total_patches);
+    out_pkt.pos_col.resize(hdr.total_patches);
+    const auto* coords = reinterpret_cast<const VisionPatchCoord*>(ptr + coord_off);
+    for (uint32_t i = 0; i < hdr.total_patches; ++i) {
+        if (coords[i].row < 0 || coords[i].col < 0) {
+            cleanup();
+            if (err_out) *err_out = "negative patch coordinate in " + shm_path;
+            return false;
+        }
+        out_pkt.pos_row[i] = coords[i].row;
+        out_pkt.pos_col[i] = coords[i].col;
+    }
+
+    out_pkt.patches_bf16.resize(patch_elems);
+    if (is_bf16) {
+        if (patch_bytes > 0) {
+            std::memcpy(out_pkt.patches_bf16.data(), ptr + patch_off, patch_bytes);
+        }
+    } else {
+        const float* src_f32 = reinterpret_cast<const float*>(ptr + patch_off);
+        for (uint64_t i = 0; i < patch_elems; ++i) {
+            out_pkt.patches_bf16[i] = vis_detail::f32_to_bf16_rne(src_f32[i]);
+        }
+    }
+
+    cleanup();
+    return true;
+}
+
+#ifdef __CUDACC__
+
+struct Gemma4VisionLayerWeights {
+    const __nv_bfloat16* input_layernorm            = nullptr; // [1152]
+    const __nv_bfloat16* post_attention_layernorm   = nullptr; // [1152]
+    const __nv_bfloat16* pre_feedforward_layernorm  = nullptr; // [1152]
+    const __nv_bfloat16* post_feedforward_layernorm = nullptr; // [1152]
+    const __nv_bfloat16* q_norm                     = nullptr; // [72]
+    const __nv_bfloat16* k_norm                     = nullptr; // [72]
+    const __nv_bfloat16* q_proj                     = nullptr; // [1152, 1152]
+    const __nv_bfloat16* k_proj                     = nullptr; // [1152, 1152]
+    const __nv_bfloat16* v_proj                     = nullptr; // [1152, 1152]
+    const __nv_bfloat16* o_proj                     = nullptr; // [1152, 1152]
+    const __nv_bfloat16* gate_proj                  = nullptr; // [4304, 1152]
+    const __nv_bfloat16* up_proj                    = nullptr; // [4304, 1152]
+    const __nv_bfloat16* down_proj                  = nullptr; // [1152, 4304]
+};
+
+struct Gemma4VisionWeights {
+    uint8_t*                             d_slab          = nullptr;
+    size_t                               slab_bytes      = 0;
+    const __nv_bfloat16*                 patch_input_proj = nullptr; // [1152, 768]
+    const __nv_bfloat16*                 pos_embed_table  = nullptr; // [2, 10240, 1152]
+    const __nv_bfloat16*                 std_bias         = nullptr; // [1152]
+    const __nv_bfloat16*                 std_scale        = nullptr; // [1152]
+    const __nv_bfloat16*                 embed_proj       = nullptr; // [2816, 1152]
+    std::vector<Gemma4VisionLayerWeights> layers;
+
+    void release() {
+        if (d_slab != nullptr) {
+            cudaFree(d_slab);
+            d_slab = nullptr;
+        }
+        slab_bytes       = 0;
+        patch_input_proj = nullptr;
+        pos_embed_table  = nullptr;
+        std_bias         = nullptr;
+        std_scale        = nullptr;
+        embed_proj       = nullptr;
+        layers.clear();
+    }
+};
+
+namespace vis_detail {
+
+inline bool check_cuda(cudaError_t err, const char* file, int line, std::string* err_out = nullptr) {
+    if (err == cudaSuccess) return true;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "[gemma4_vision] CUDA error at %s:%d: %s",
+                  file, line, cudaGetErrorString(err));
+    if (err_out) *err_out = buf;
+    else std::fprintf(stderr, "%s\n", buf);
+    return false;
+}
+
+inline bool check_cublas(cublasStatus_t st, const char* file, int line, std::string* err_out = nullptr) {
+    if (st == CUBLAS_STATUS_SUCCESS) return true;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "[gemma4_vision] cuBLAS error at %s:%d: %d",
+                  file, line, static_cast<int>(st));
+    if (err_out) *err_out = buf;
+    else std::fprintf(stderr, "%s\n", buf);
+    return false;
+}
+
+__device__ __forceinline__ float vis_warp_reduce_sum(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+// Scale pixel patches from [0, 1] to [-1, 1]: y = 2 * (x - 0.5) (HF Gemma4VisionPatchEmbedder)
+__global__ void vis_scale_patches_bf16_kernel(
+    __nv_bfloat16* __restrict__ patches,
+    int64_t numel)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= numel) return;
+    float v = __bfloat162float(patches[i]);
+    patches[i] = __float2bfloat16(2.0f * (v - 0.5f));
+}
+
+// Add 2D learned position embeddings: h[p, d] += table[0, col[p], d] + table[1, row[p], d]
+// HF pixel_position_ids stores (x, y) = (col, row), so table[0] is x (col) and table[1] is y (row).
+__global__ void vis_add_pos_embed_2d_kernel(
+    __nv_bfloat16*       __restrict__ h,          // [N_p, D]
+    const __nv_bfloat16* __restrict__ pos_table,  // [2, pos_size, D]
+    const int32_t*       __restrict__ pos_row,    // [N_p]
+    const int32_t*       __restrict__ pos_col,    // [N_p]
+    int N_p, int D, int pos_size)
+{
+    int p = blockIdx.y;
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= N_p || d >= D) return;
+    int r = pos_row[p];
+    int c = pos_col[p];
+    if (r < 0) r = 0; else if (r >= pos_size) r = pos_size - 1;
+    if (c < 0) c = 0; else if (c >= pos_size) c = pos_size - 1;
+    const int64_t stride_dim = static_cast<int64_t>(pos_size) * D;
+    float v  = __bfloat162float(h[static_cast<int64_t>(p) * D + d]);
+    float pc = __bfloat162float(pos_table[static_cast<int64_t>(c) * D + d]);
+    float pr = __bfloat162float(pos_table[stride_dim + static_cast<int64_t>(r) * D + d]);
+    h[static_cast<int64_t>(p) * D + d] = __float2bfloat16(v + pc + pr);
+}
+
+// Gemma-4 RMSNorm on BF16 rows: y = x * rsqrt(mean(x^2) + eps) * w (or unit weight if w == nullptr)
+__global__ void vis_rmsnorm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,  // [N, D]
+    const __nv_bfloat16* __restrict__ w,  // [D] or nullptr
+    __nv_bfloat16*       __restrict__ y,  // [N, D]
+    int D, float eps)
+{
+    int row = blockIdx.x;
+    const __nv_bfloat16* xrow = x + static_cast<int64_t>(row) * D;
+    __nv_bfloat16*       yrow = y + static_cast<int64_t>(row) * D;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = __bfloat162float(xrow[i]);
+        sum_sq += v * v;
+    }
+    sum_sq = vis_warp_reduce_sum(sum_sq);
+
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int wid  = threadIdx.x >> 5;
+    if (lane == 0) smem[wid] = sum_sq;
+    __syncthreads();
+
+    int nwarps = (blockDim.x + 31) >> 5;
+    float total = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) total = vis_warp_reduce_sum(total);
+    if (threadIdx.x == 0) smem[0] = rsqrtf(total / static_cast<float>(D) + eps);
+    __syncthreads();
+
+    float inv_rms = smem[0];
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = __bfloat162float(xrow[i]) * inv_rms;
+        if (w != nullptr) v *= __bfloat162float(w[i]);
+        yrow[i] = __float2bfloat16(v);
+    }
+}
+
+// Fused post-norm + residual add: residual[r, i] += RMSNorm(x[r], w, eps)[i]
+__global__ void vis_rmsnorm_residual_add_bf16_kernel(
+    __nv_bfloat16*       __restrict__ residual, // [N, D] in/out
+    const __nv_bfloat16* __restrict__ x,        // [N, D]
+    const __nv_bfloat16* __restrict__ w,        // [D]
+    int D, float eps)
+{
+    int row = blockIdx.x;
+    const __nv_bfloat16* xrow = x + static_cast<int64_t>(row) * D;
+    __nv_bfloat16*       rrow = residual + static_cast<int64_t>(row) * D;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = __bfloat162float(xrow[i]);
+        sum_sq += v * v;
+    }
+    sum_sq = vis_warp_reduce_sum(sum_sq);
+
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int wid  = threadIdx.x >> 5;
+    if (lane == 0) smem[wid] = sum_sq;
+    __syncthreads();
+
+    int nwarps = (blockDim.x + 31) >> 5;
+    float total = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) total = vis_warp_reduce_sum(total);
+    if (threadIdx.x == 0) smem[0] = rsqrtf(total / static_cast<float>(D) + eps);
+    __syncthreads();
+
+    float inv_rms = smem[0];
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float nv = __bfloat162float(xrow[i]) * inv_rms * __bfloat162float(w[i]);
+        float rv = __bfloat162float(rrow[i]);
+        rrow[i] = __float2bfloat16(rv + nv);
+    }
+}
+
+// Fused per-head Q/K RMSNorm (weighted) + V RMSNorm (scale-free) + 2D Axial RoPE (theta=100.0)
+// Grid: (N_p, num_heads), Block: 128 threads (supports head_dim <= 128, e.g. 72)
+__global__ void vis_qkv_norm_rope_2d_kernel(
+    __nv_bfloat16*       __restrict__ q,       // [N_p, H * Dh]
+    __nv_bfloat16*       __restrict__ k,       // [N_p, H * Dh]
+    __nv_bfloat16*       __restrict__ v,       // [N_p, H * Dh]
+    const __nv_bfloat16* __restrict__ q_norm,  // [Dh]
+    const __nv_bfloat16* __restrict__ k_norm,  // [Dh]
+    const int32_t*       __restrict__ pos_row, // [N_p]
+    const int32_t*       __restrict__ pos_col, // [N_p]
+    int num_heads, int head_dim, float eps, float rope_theta)
+{
+    const int p = blockIdx.x;
+    const int h = blockIdx.y;
+    const int t = threadIdx.x;
+    const int64_t base = (static_cast<int64_t>(p) * num_heads + h) * head_dim;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_reduce[4];
+
+    float qv = (t < head_dim) ? __bfloat162float(q[base + t]) : 0.0f;
+    float kv = (t < head_dim) ? __bfloat162float(k[base + t]) : 0.0f;
+    float vv = (t < head_dim) ? __bfloat162float(v[base + t]) : 0.0f;
+
+    const int lane = t & 31;
+    const int wid  = t >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+
+    // Q RMSNorm
+    float q_sq = vis_warp_reduce_sum(qv * qv);
+    if (lane == 0) s_reduce[wid] = q_sq;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (t < nwarps) ? s_reduce[t] : 0.0f;
+        tot = vis_warp_reduce_sum(tot);
+        if (t == 0) s_reduce[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    float q_inv = s_reduce[0];
+    __syncthreads();
+
+    // K RMSNorm
+    float k_sq = vis_warp_reduce_sum(kv * kv);
+    if (lane == 0) s_reduce[wid] = k_sq;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (t < nwarps) ? s_reduce[t] : 0.0f;
+        tot = vis_warp_reduce_sum(tot);
+        if (t == 0) s_reduce[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    float k_inv = s_reduce[0];
+    __syncthreads();
+
+    // V scale-free RMSNorm
+    float v_sq = vis_warp_reduce_sum(vv * vv);
+    if (lane == 0) s_reduce[wid] = v_sq;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (t < nwarps) ? s_reduce[t] : 0.0f;
+        tot = vis_warp_reduce_sum(tot);
+        if (t == 0) s_reduce[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    float v_inv = s_reduce[0];
+
+    if (t < head_dim) {
+        s_q[t] = qv * q_inv * __bfloat162float(q_norm[t]);
+        s_k[t] = kv * k_inv * __bfloat162float(k_norm[t]);
+        v[base + t] = __float2bfloat16(vv * v_inv);
+    }
+    __syncthreads();
+
+    // 2D axial RoPE: split head_dim into two equal halves [0..D/2-1] (x=col) and [D/2..D-1] (y=row)
+    // HF pixel_position_ids is (x, y) = (col, row); recomposition_frequencies concatenates [x, x, y, y].
+    const int half_d = head_dim >> 1;      // 36 for Dh=72
+    const int pairs  = half_d >> 1;        // 18 pairs per axis
+    if (t < half_d) {
+        const int axis = (t < pairs) ? 0 : 1;
+        const int j    = (axis == 0) ? t : (t - pairs);
+        const int idx0 = axis * half_d + j;
+        const int idx1 = idx0 + pairs;
+        const float pos = static_cast<float>(axis == 0 ? pos_col[p] : pos_row[p]);
+        const float inv_freq = powf(rope_theta, -2.0f * static_cast<float>(j) / static_cast<float>(half_d));
+        const float angle = pos * inv_freq;
+        float s, c;
+        __sincosf(angle, &s, &c);
+
+        float q0 = s_q[idx0], q1 = s_q[idx1];
+        q[base + idx0] = __float2bfloat16(q0 * c - q1 * s);
+        q[base + idx1] = __float2bfloat16(q1 * c + q0 * s);
+
+        float k0 = s_k[idx0], k1 = s_k[idx1];
+        k[base + idx0] = __float2bfloat16(k0 * c - k1 * s);
+        k[base + idx1] = __float2bfloat16(k1 * c + k0 * s);
+    }
+}
+
+// Tiled online-softmax full bidirectional scaled dot-product attention for one image.
+// Grid: (N_img, num_heads), Block: 128 threads (head_dim <= 128).
+// Zero N_img x N_img global memory allocation; O(N_img^2 * D) compute.
+template <int TILE_KV = 32, int MAX_DH = 72>
+__global__ void vis_bidirectional_attn_kernel(
+    const __nv_bfloat16* __restrict__ q,   // [N_p, H * Dh]
+    const __nv_bfloat16* __restrict__ k,   // [N_p, H * Dh]
+    const __nv_bfloat16* __restrict__ v,   // [N_p, H * Dh]
+    __nv_bfloat16*       __restrict__ out, // [N_p, H * Dh]
+    int patch_offset, int N_img, int num_heads, int head_dim, float attn_scale)
+{
+    const int qi = blockIdx.x;
+    const int h  = blockIdx.y;
+    const int t  = threadIdx.x;
+    const int lane = t & 31;
+    const int wid  = t >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+
+    const int64_t q_base = (static_cast<int64_t>(patch_offset + qi) * num_heads + h) * head_dim;
+    const float q_val = (t < head_dim) ? (__bfloat162float(q[q_base + t]) * attn_scale) : 0.0f;
+
+    __shared__ __nv_bfloat16 s_k[TILE_KV][MAX_DH];
+    __shared__ __nv_bfloat16 s_v[TILE_KV][MAX_DH];
+    __shared__ float s_dot[4];
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float acc = 0.0f;
+
+    for (int tile_start = 0; tile_start < N_img; tile_start += TILE_KV) {
+        const int tile_len = (tile_start + TILE_KV <= N_img) ? TILE_KV : (N_img - tile_start);
+        const int total_elems = tile_len * head_dim;
+        for (int idx = t; idx < total_elems; idx += blockDim.x) {
+            int ki = idx / head_dim;
+            int d  = idx - ki * head_dim;
+            int64_t kv_base = (static_cast<int64_t>(patch_offset + tile_start + ki) * num_heads + h) * head_dim + d;
+            s_k[ki][d] = k[kv_base];
+            s_v[ki][d] = v[kv_base];
+        }
+        __syncthreads();
+
+        for (int ki = 0; ki < tile_len; ++ki) {
+            float prod = (t < head_dim) ? (q_val * __bfloat162float(s_k[ki][t])) : 0.0f;
+            float wsum = vis_warp_reduce_sum(prod);
+            if (lane == 0) s_dot[wid] = wsum;
+            __syncthreads();
+            if (wid == 0) {
+                float tot = (t < nwarps) ? s_dot[t] : 0.0f;
+                tot = vis_warp_reduce_sum(tot);
+                if (t == 0) s_dot[0] = tot;
+            }
+            __syncthreads();
+
+            const float score = s_dot[0];
+            __syncthreads();
+            const float m_new = fmaxf(m_i, score);
+            const float alpha = __expf(m_i - m_new);
+            const float p_val = __expf(score - m_new);
+            l_i = l_i * alpha + p_val;
+            if (t < head_dim) {
+                acc = acc * alpha + p_val * __bfloat162float(s_v[ki][t]);
+            }
+            m_i = m_new;
+        }
+        __syncthreads();
+    }
+
+    if (t < head_dim) {
+        out[q_base + t] = __float2bfloat16(acc / (l_i + 1e-12f));
+    }
+}
+
+// Gated GELU (gelu_pytorch_tanh): gate[i] = gelu_tanh(gate[i]) * up[i]
+__global__ void vis_geglu_pytorch_tanh_bf16_kernel(
+    __nv_bfloat16*       __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    int64_t numel)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= numel) return;
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    float g = __bfloat162float(gate[i]);
+    float u = __bfloat162float(up[i]);
+    float inner = kSqrt2OverPi * (g + 0.044715f * g * g * g);
+    float act = 0.5f * g * (1.0f + tanhf(inner));
+    gate[i] = __float2bfloat16(act * u);
+}
+
+// K x K spatial average pooling + sqrt(hidden_size) scaling + optional FP32 standardization per image
+__global__ void vis_avg_pool_2d_kernel(
+    const __nv_bfloat16* __restrict__ in_h,      // [N_p, D]
+    __nv_bfloat16*       __restrict__ out_h,     // [N_vis, D]
+    const __nv_bfloat16* __restrict__ std_bias,  // [D] or nullptr
+    const __nv_bfloat16* __restrict__ std_scale, // [D] or nullptr
+    int patch_offset, int vis_offset,
+    int H_p, int W_p, int K, int D, float root_hidden_scale)
+{
+    const int H_out = H_p / K;
+    const int W_out = W_p / K;
+    const int out_idx = blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (out_idx >= H_out * W_out || d >= D) return;
+
+    const int oy = out_idx / W_out;
+    const int ox = out_idx - oy * W_out;
+    float sum = 0.0f;
+    for (int ky = 0; ky < K; ++ky) {
+        const int py = oy * K + ky;
+        for (int kx = 0; kx < K; ++kx) {
+            const int px = ox * K + kx;
+            const int p = patch_offset + py * W_p + px;
+            sum += __bfloat162float(in_h[static_cast<int64_t>(p) * D + d]);
+        }
+    }
+    const float inv_area = 1.0f / static_cast<float>(K * K);
+    float val = sum * inv_area * root_hidden_scale;
+    if (std_bias != nullptr && std_scale != nullptr) {
+        val = (val - __bfloat162float(std_bias[d])) * __bfloat162float(std_scale[d]);
+    }
+    out_h[static_cast<int64_t>(vis_offset + out_idx) * D + d] = __float2bfloat16(val);
+}
+
+// Gemma-4 vision standardization in FP32: h = (h - std_bias) * std_scale
+__global__ void vis_standardize_bf16_kernel(
+    __nv_bfloat16*       __restrict__ h,         // [N_vis, D]
+    const __nv_bfloat16* __restrict__ std_bias,  // [D]
+    const __nv_bfloat16* __restrict__ std_scale, // [D]
+    int N_vis, int D)
+{
+    int row = blockIdx.y;
+    int d   = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= N_vis || d >= D) return;
+    int64_t idx = static_cast<int64_t>(row) * D + d;
+    float v = __bfloat162float(h[idx]);
+    float b = __bfloat162float(std_bias[d]);
+    float s = __bfloat162float(std_scale[d]);
+    h[idx] = __float2bfloat16((v - b) * s);
+}
+
+} // namespace vis_detail
+
+// Scatter projected vision embeddings into text hidden states wherever d_tokens[i] == image_token_id (258880).
+// Overload for FP32 text hidden state (zako_gemma4_forward.cuh native hidden dtype).
+__global__ void scatter_vision_embeddings_kernel(
+    float*               __restrict__ d_h,       // [seq_len, D_text]
+    const __nv_bfloat16* __restrict__ d_vis_emb, // [n_vis, D_text]
+    const int32_t*       __restrict__ d_tokens,  // [seq_len]
+    int seq_len, int n_vis, int D_text, int image_token_id = 258880)
+{
+    const int i = blockIdx.x;
+    if (i >= seq_len || d_tokens[i] != image_token_id) return;
+
+    int local_cnt = 0;
+    for (int j = threadIdx.x; j < i; j += blockDim.x) {
+        if (d_tokens[j] == image_token_id) ++local_cnt;
+    }
+    // Warp + block reduction for ordinal vis_idx
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_cnt += __shfl_down_sync(0xffffffffu, local_cnt, offset);
+    }
+    __shared__ int s_cnt[32];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    if (lane == 0) s_cnt[wid] = local_cnt;
+    __syncthreads();
+
+    const int nwarps = (blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        int tot = (threadIdx.x < nwarps) ? s_cnt[threadIdx.x] : 0;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            tot += __shfl_down_sync(0xffffffffu, tot, offset);
+        }
+        if (threadIdx.x == 0) s_cnt[0] = tot;
+    }
+    __syncthreads();
+
+    const int vis_idx = s_cnt[0];
+    if (vis_idx >= n_vis) return;
+
+    const __nv_bfloat16* src = d_vis_emb + static_cast<int64_t>(vis_idx) * D_text;
+    float*               dst = d_h + static_cast<int64_t>(i) * D_text;
+    for (int d = threadIdx.x; d < D_text; d += blockDim.x) {
+        dst[d] = __bfloat162float(src[d]);
+    }
+}
+
+// Overload for BF16 text hidden state.
+__global__ void scatter_vision_embeddings_bf16_kernel(
+    __nv_bfloat16*       __restrict__ d_h,       // [seq_len, D_text]
+    const __nv_bfloat16* __restrict__ d_vis_emb, // [n_vis, D_text]
+    const int32_t*       __restrict__ d_tokens,  // [seq_len]
+    int seq_len, int n_vis, int D_text, int image_token_id = 258880)
+{
+    const int i = blockIdx.x;
+    if (i >= seq_len || d_tokens[i] != image_token_id) return;
+
+    int local_cnt = 0;
+    for (int j = threadIdx.x; j < i; j += blockDim.x) {
+        if (d_tokens[j] == image_token_id) ++local_cnt;
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_cnt += __shfl_down_sync(0xffffffffu, local_cnt, offset);
+    }
+    __shared__ int s_cnt[32];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    if (lane == 0) s_cnt[wid] = local_cnt;
+    __syncthreads();
+
+    const int nwarps = (blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        int tot = (threadIdx.x < nwarps) ? s_cnt[threadIdx.x] : 0;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            tot += __shfl_down_sync(0xffffffffu, tot, offset);
+        }
+        if (threadIdx.x == 0) s_cnt[0] = tot;
+    }
+    __syncthreads();
+
+    const int vis_idx = s_cnt[0];
+    if (vis_idx >= n_vis) return;
+
+    const __nv_bfloat16* src = d_vis_emb + static_cast<int64_t>(vis_idx) * D_text;
+    __nv_bfloat16*       dst = d_h + static_cast<int64_t>(i) * D_text;
+    for (int d = threadIdx.x; d < D_text; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
+class Gemma4VisionEncoder {
+public:
+    Gemma4VisionEncoder() = default;
+    ~Gemma4VisionEncoder() { release(); }
+
+    Gemma4VisionEncoder(const Gemma4VisionEncoder&) = delete;
+    Gemma4VisionEncoder& operator=(const Gemma4VisionEncoder&) = delete;
+
+    const Gemma4VisionConfig& config() const { return cfg_; }
+    const Gemma4VisionWeights& weights() const { return weights_; }
+    bool is_loaded() const { return loaded_; }
+    size_t gpu_weight_bytes() const { return weights_.slab_bytes; }
+
+    void release() {
+        free_scratch();
+        weights_.release();
+        if (cublas_ != nullptr) {
+            cublasDestroy(cublas_);
+            cublas_ = nullptr;
+        }
+        loaded_ = false;
+    }
+
+    bool load(const std::string& g4vis_path, cudaStream_t stream, std::string* err_out = nullptr) {
+        release();
+
+        int fd = ::open(g4vis_path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            if (err_out) *err_out = "failed to open g4vis file: " + g4vis_path;
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(G4VisFileHeader))) {
+            ::close(fd);
+            if (err_out) *err_out = "fstat failed or file too small: " + g4vis_path;
+            return false;
+        }
+        const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+        void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped == MAP_FAILED) {
+            ::close(fd);
+            if (err_out) *err_out = "mmap failed for: " + g4vis_path;
+            return false;
+        }
+        auto unmap_file = [&]() {
+            ::munmap(mapped, file_size);
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        };
+
+        const uint8_t* base = static_cast<const uint8_t*>(mapped);
+        G4VisFileHeader hdr{};
+        std::unordered_map<std::string, G4VisTensorEntry> index;
+        cfg_ = Gemma4VisionConfig{};
+        if (!vis_detail::parse_g4vis_file_meta(base, file_size, hdr, cfg_, index, err_out)) {
+            unmap_file();
+            return false;
+        }
+
+        const uint64_t end_off = (hdr.total_size != 0 && hdr.total_size <= file_size)
+            ? hdr.total_size : file_size;
+        const size_t payload_bytes = static_cast<size_t>(end_off - hdr.data_offset);
+
+        if (!vis_detail::check_cuda(cudaMalloc(&weights_.d_slab, payload_bytes), __FILE__, __LINE__, err_out)) {
+            unmap_file();
+            return false;
+        }
+        weights_.slab_bytes = payload_bytes;
+
+        if (!vis_detail::check_cuda(
+                cudaMemcpyAsync(weights_.d_slab, base + hdr.data_offset, payload_bytes,
+                                cudaMemcpyHostToDevice, stream),
+                __FILE__, __LINE__, err_out) ||
+            !vis_detail::check_cuda(cudaStreamSynchronize(stream), __FILE__, __LINE__, err_out)) {
+            unmap_file();
+            release();
+            return false;
+        }
+        unmap_file();
+
+        auto resolve = [&](const std::string& name, bool required) -> const __nv_bfloat16* {
+            auto it = index.find(name);
+            if (it == index.end()) {
+                if (required && err_out) *err_out = "missing g4vis tensor: " + name;
+                return nullptr;
+            }
+            if (it->second.dtype != G4VIS_DTYPE_BF16) {
+                if (required && err_out) *err_out = "non-BF16 g4vis tensor: " + name;
+                return nullptr;
+            }
+            const uint64_t rel = it->second.offset - hdr.data_offset;
+            return reinterpret_cast<const __nv_bfloat16*>(weights_.d_slab + rel);
+        };
+
+        weights_.patch_input_proj = resolve("patch_embedder.input_proj", true);
+        weights_.pos_embed_table  = resolve("patch_embedder.position_embedding_table", true);
+        weights_.embed_proj       = resolve("embed_vision.embedding_projection", true);
+        weights_.std_bias         = resolve("std_bias", false);
+        weights_.std_scale        = resolve("std_scale", false);
+        if (!weights_.patch_input_proj || !weights_.pos_embed_table || !weights_.embed_proj) {
+            release();
+            return false;
+        }
+        if (cfg_.standardize && (!weights_.std_bias || !weights_.std_scale)) {
+            if (err_out) *err_out = "standardize=true but std_bias/std_scale missing";
+            release();
+            return false;
+        }
+
+        weights_.layers.resize(static_cast<size_t>(cfg_.num_layers));
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const std::string p = "L" + std::to_string(l) + ".";
+            auto& lw = weights_.layers[static_cast<size_t>(l)];
+            lw.input_layernorm            = resolve(p + "input_layernorm", true);
+            lw.post_attention_layernorm   = resolve(p + "post_attention_layernorm", true);
+            lw.pre_feedforward_layernorm  = resolve(p + "pre_feedforward_layernorm", true);
+            lw.post_feedforward_layernorm = resolve(p + "post_feedforward_layernorm", true);
+            lw.q_norm                     = resolve(p + "attn.q_norm", true);
+            lw.k_norm                     = resolve(p + "attn.k_norm", true);
+            lw.q_proj                     = resolve(p + "attn.q_proj", true);
+            lw.k_proj                     = resolve(p + "attn.k_proj", true);
+            lw.v_proj                     = resolve(p + "attn.v_proj", true);
+            lw.o_proj                     = resolve(p + "attn.o_proj", true);
+            lw.gate_proj                  = resolve(p + "mlp.gate_proj", true);
+            lw.up_proj                    = resolve(p + "mlp.up_proj", true);
+            lw.down_proj                  = resolve(p + "mlp.down_proj", true);
+            if (!lw.input_layernorm || !lw.post_attention_layernorm ||
+                !lw.pre_feedforward_layernorm || !lw.post_feedforward_layernorm ||
+                !lw.q_norm || !lw.k_norm || !lw.q_proj || !lw.k_proj ||
+                !lw.v_proj || !lw.o_proj || !lw.gate_proj || !lw.up_proj || !lw.down_proj) {
+                release();
+                return false;
+            }
+        }
+
+        if (!vis_detail::check_cublas(cublasCreate(&cublas_), __FILE__, __LINE__, err_out)) {
+            release();
+            return false;
+        }
+        loaded_ = true;
+        return true;
+    }
+
+    static bool read_vis_shm(
+        const std::string& shm_name,
+        VisionShmPacket& out_pkt,
+        std::string* err_out = nullptr)
+    {
+        return ::gemma4::read_vis_shm(shm_name, out_pkt, err_out);
+    }
+
+    bool encode(
+        const VisionShmPacket& pkt,
+        __nv_bfloat16* d_out_vis_emb,
+        int& out_n_vis,
+        cudaStream_t stream,
+        std::string* err_out = nullptr)
+    {
+        out_n_vis = 0;
+        if (!loaded_) {
+            if (err_out) *err_out = "Gemma4VisionEncoder not loaded";
+            return false;
+        }
+        const int N_p = pkt.total_patches();
+        if (N_p <= 0 || pkt.images.empty()) {
+            return true;
+        }
+        if (static_cast<int>(pkt.patch_dim) != cfg_.patch_dim) {
+            if (err_out) *err_out = "packet patch_dim mismatch";
+            return false;
+        }
+
+        const int D  = cfg_.hidden_size;
+        const int FF = cfg_.intermediate_size;
+        const int H  = cfg_.num_heads;
+        const int Dh = cfg_.head_dim;
+        const int K  = cfg_.pooling_kernel_size;
+        const int D_out = cfg_.proj_out_dim;
+
+        int total_vis = 0;
+        for (const auto& img : pkt.images) {
+            if ((img.h_patches % K) != 0 || (img.w_patches % K) != 0) {
+                if (err_out) *err_out = "image patch grid not divisible by pooling_kernel_size";
+                return false;
+            }
+            const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
+            if (n_vis_img > cfg_.default_output_length) {
+                if (err_out) *err_out = "pooled soft tokens exceed default_output_length (280)";
+                return false;
+            }
+            total_vis += n_vis_img;
+        }
+
+        if (!ensure_scratch(N_p, total_vis, err_out)) return false;
+        if (!vis_detail::check_cublas(cublasSetStream(cublas_, stream), __FILE__, __LINE__, err_out)) {
+            return false;
+        }
+
+        cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+        const bool timing_ok =
+            (cudaEventCreate(&ev_start) == cudaSuccess) &&
+            (cudaEventCreate(&ev_stop) == cudaSuccess);
+        auto cleanup_events = [&]() {
+            if (ev_start) cudaEventDestroy(ev_start);
+            if (ev_stop)  cudaEventDestroy(ev_stop);
+        };
+        if (timing_ok) {
+            cudaEventRecord(ev_start, stream);
+        }
+
+        // Upload patches + 2D coordinates
+        if (!vis_detail::check_cuda(
+                cudaMemcpyAsync(d_patches_, pkt.patches_bf16.data(),
+                                static_cast<size_t>(N_p) * cfg_.patch_dim * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, stream),
+                __FILE__, __LINE__, err_out) ||
+            !vis_detail::check_cuda(
+                cudaMemcpyAsync(d_pos_row_, pkt.pos_row.data(),
+                                static_cast<size_t>(N_p) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream),
+                __FILE__, __LINE__, err_out) ||
+            !vis_detail::check_cuda(
+                cudaMemcpyAsync(d_pos_col_, pkt.pos_col.data(),
+                                static_cast<size_t>(N_p) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream),
+                __FILE__, __LINE__, err_out)) {
+            cleanup_events();
+            return false;
+        }
+
+        // 1. Scale patches [0, 1] -> [-1, 1], project [N_p, 768] @ input_proj[1152, 768]^T, add 2D pos embed
+        {
+            const int64_t patch_numel = static_cast<int64_t>(N_p) * cfg_.patch_dim;
+            const int blocks = static_cast<int>((patch_numel + 255) / 256);
+            vis_detail::vis_scale_patches_bf16_kernel<<<blocks, 256, 0, stream>>>(
+                d_patches_, patch_numel);
+        }
+        if (!gemm_bf16(d_patches_, weights_.patch_input_proj, d_h_, N_p, D, cfg_.patch_dim, err_out)) {
+            cleanup_events();
+            return false;
+        }
+        {
+            dim3 blk(256);
+            dim3 grd((D + 255) / 256, N_p);
+            vis_detail::vis_add_pos_embed_2d_kernel<<<grd, blk, 0, stream>>>(
+                d_h_, weights_.pos_embed_table, d_pos_row_, d_pos_col_,
+                N_p, D, cfg_.position_embedding_size);
+        }
+
+        // 2. 27x ViT encoder layers
+        const int64_t mlp_numel = static_cast<int64_t>(N_p) * FF;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto& lw = weights_.layers[static_cast<size_t>(l)];
+
+            vis_detail::vis_rmsnorm_bf16_kernel<<<N_p, 256, 0, stream>>>(
+                d_h_, lw.input_layernorm, d_norm_, D, cfg_.rms_norm_eps);
+
+            if (!gemm_bf16(d_norm_, lw.q_proj, d_q_, N_p, D, D, err_out) ||
+                !gemm_bf16(d_norm_, lw.k_proj, d_k_, N_p, D, D, err_out) ||
+                !gemm_bf16(d_norm_, lw.v_proj, d_v_, N_p, D, D, err_out)) {
+                return false;
+            }
+
+            {
+                dim3 grd(N_p, H);
+                vis_detail::vis_qkv_norm_rope_2d_kernel<<<grd, 128, 0, stream>>>(
+                    d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm,
+                    d_pos_row_, d_pos_col_, H, Dh, cfg_.rms_norm_eps, cfg_.rope_theta);
+            }
+
+            // Full bidirectional scaled dot-product attention per image (Gemma 4 QK-norm scaling=1.0)
+            for (const auto& img : pkt.images) {
+                const int n_img = img.h_patches * img.w_patches;
+                dim3 grd(n_img, H);
+                vis_detail::vis_bidirectional_attn_kernel<32, 72><<<grd, 128, 0, stream>>>(
+                    d_q_, d_k_, d_v_, d_attn_out_,
+                    img.patch_offset, n_img, H, Dh, 1.0f);
+            }
+
+            if (!gemm_bf16(d_attn_out_, lw.o_proj, d_norm_, N_p, D, D, err_out)) return false;
+
+            vis_detail::vis_rmsnorm_residual_add_bf16_kernel<<<N_p, 256, 0, stream>>>(
+                d_h_, d_norm_, lw.post_attention_layernorm, D, cfg_.rms_norm_eps);
+
+            vis_detail::vis_rmsnorm_bf16_kernel<<<N_p, 256, 0, stream>>>(
+                d_h_, lw.pre_feedforward_layernorm, d_norm_, D, cfg_.rms_norm_eps);
+
+            if (!gemm_bf16(d_norm_, lw.gate_proj, d_mlp_gate_, N_p, FF, D, err_out) ||
+                !gemm_bf16(d_norm_, lw.up_proj, d_mlp_up_, N_p, FF, D, err_out)) {
+                return false;
+            }
+
+            {
+                const int blocks = static_cast<int>((mlp_numel + 255) / 256);
+                vis_detail::vis_geglu_pytorch_tanh_bf16_kernel<<<blocks, 256, 0, stream>>>(
+                    d_mlp_gate_, d_mlp_up_, mlp_numel);
+            }
+
+            if (!gemm_bf16(d_mlp_gate_, lw.down_proj, d_norm_, N_p, D, FF, err_out)) return false;
+
+            vis_detail::vis_rmsnorm_residual_add_bf16_kernel<<<N_p, 256, 0, stream>>>(
+                d_h_, d_norm_, lw.post_feedforward_layernorm, D, cfg_.rms_norm_eps);
+        }
+
+        // 3. 3x3 spatial average pooling + sqrt(hidden_size) scaling + fused FP32 standardization per image
+        const float root_hidden = std::sqrt(static_cast<float>(D));
+        const __nv_bfloat16* std_b = (cfg_.standardize && weights_.std_bias != nullptr && weights_.std_scale != nullptr)
+            ? weights_.std_bias : nullptr;
+        const __nv_bfloat16* std_s = (std_b != nullptr) ? weights_.std_scale : nullptr;
+        int vis_off = 0;
+        for (const auto& img : pkt.images) {
+            const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
+            dim3 blk(256);
+            dim3 grd((D + 255) / 256, n_vis_img);
+            vis_detail::vis_avg_pool_2d_kernel<<<grd, blk, 0, stream>>>(
+                d_h_, d_pooled_, std_b, std_s, img.patch_offset, vis_off,
+                img.h_patches, img.w_patches, K, D, root_hidden);
+            vis_off += n_vis_img;
+        }
+
+        // 4. Gemma4MultimodalEmbedder: scale-free RMSNorm + embedding_projection [2816, 1152]
+        vis_detail::vis_rmsnorm_bf16_kernel<<<total_vis, 256, 0, stream>>>(
+            d_pooled_, nullptr, d_pooled_norm_, D, cfg_.rms_norm_eps);
+
+        if (!gemm_bf16(d_pooled_norm_, weights_.embed_proj, d_out_vis_emb,
+                       total_vis, D_out, D, err_out)) {
+            cleanup_events();
+            return false;
+        }
+
+        if (timing_ok) {
+            cudaEventRecord(ev_stop, stream);
+            if (cudaEventSynchronize(ev_stop) == cudaSuccess) {
+                float vis_ms = 0.0f;
+                if (cudaEventElapsedTime(&vis_ms, ev_start, ev_stop) == cudaSuccess) {
+                    std::fprintf(stderr, "[zako-gemma4] vision encode: %.3f ms (%d patches -> %d soft tokens)\n",
+                                 vis_ms, N_p, total_vis);
+                }
+            }
+        }
+        cleanup_events();
+
+        out_n_vis = total_vis;
+        return vis_detail::check_cuda(cudaGetLastError(), __FILE__, __LINE__, err_out);
+    }
+
+    static void scatter_vision_embeddings(
+        float* d_h,
+        const __nv_bfloat16* d_vis_emb,
+        const int32_t* d_tokens,
+        int seq_len, int n_vis, int D_text,
+        cudaStream_t stream,
+        int image_token_id = 258880)
+    {
+        if (seq_len <= 0 || n_vis <= 0) return;
+        scatter_vision_embeddings_kernel<<<seq_len, 256, 0, stream>>>(
+            d_h, d_vis_emb, d_tokens, seq_len, n_vis, D_text, image_token_id);
+    }
+
+    static void scatter_vision_embeddings_bf16(
+        __nv_bfloat16* d_h,
+        const __nv_bfloat16* d_vis_emb,
+        const int32_t* d_tokens,
+        int seq_len, int n_vis, int D_text,
+        cudaStream_t stream,
+        int image_token_id = 258880)
+    {
+        if (seq_len <= 0 || n_vis <= 0) return;
+        scatter_vision_embeddings_bf16_kernel<<<seq_len, 256, 0, stream>>>(
+            d_h, d_vis_emb, d_tokens, seq_len, n_vis, D_text, image_token_id);
+    }
+
+private:
+    bool gemm_bf16(
+        const __nv_bfloat16* X, // [M, K] row-major
+        const __nv_bfloat16* W, // [N, K] row-major
+        __nv_bfloat16*       Y, // [M, N] row-major
+        int M, int N, int K,
+        std::string* err_out = nullptr)
+    {
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+        return vis_detail::check_cublas(
+            cublasGemmEx(
+                cublas_,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                N, M, K,
+                &alpha,
+                W, CUDA_R_16BF, K,
+                X, CUDA_R_16BF, K,
+                &beta,
+                Y, CUDA_R_16BF, N,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            __FILE__, __LINE__, err_out);
+    }
+
+    bool ensure_scratch(int N_p, int N_vis, std::string* err_out = nullptr) {
+        if (N_p > cap_patches_) {
+            free_patch_scratch();
+            const size_t np  = static_cast<size_t>(N_p);
+            const size_t d   = static_cast<size_t>(cfg_.hidden_size);
+            const size_t ff  = static_cast<size_t>(cfg_.intermediate_size);
+            const size_t pd  = static_cast<size_t>(cfg_.patch_dim);
+            if (!vis_detail::check_cuda(cudaMalloc(&d_patches_,  np * pd * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_pos_row_,  np * sizeof(int32_t)),            __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_pos_col_,  np * sizeof(int32_t)),            __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_h_,        np * d  * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_norm_,     np * d  * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_q_,        np * d  * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_k_,        np * d  * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_v_,        np * d  * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_attn_out_, np * d  * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_mlp_gate_, np * ff * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_mlp_up_,   np * ff * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out)) {
+                free_patch_scratch();
+                return false;
+            }
+            cap_patches_ = N_p;
+        }
+        if (N_vis > cap_vis_) {
+            free_vis_scratch();
+            const size_t nv = static_cast<size_t>(N_vis);
+            const size_t d  = static_cast<size_t>(cfg_.hidden_size);
+            if (!vis_detail::check_cuda(cudaMalloc(&d_pooled_,      nv * d * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out) ||
+                !vis_detail::check_cuda(cudaMalloc(&d_pooled_norm_, nv * d * sizeof(__nv_bfloat16)), __FILE__, __LINE__, err_out)) {
+                free_vis_scratch();
+                return false;
+            }
+            cap_vis_ = N_vis;
+        }
+        return true;
+    }
+
+    void free_patch_scratch() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_patches_); cf(d_pos_row_); cf(d_pos_col_);
+        cf(d_h_); cf(d_norm_); cf(d_q_); cf(d_k_); cf(d_v_); cf(d_attn_out_);
+        cf(d_mlp_gate_); cf(d_mlp_up_);
+        cap_patches_ = 0;
+    }
+
+    void free_vis_scratch() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_pooled_); cf(d_pooled_norm_);
+        cap_vis_ = 0;
+    }
+
+    void free_scratch() {
+        free_patch_scratch();
+        free_vis_scratch();
+    }
+
+    Gemma4VisionConfig  cfg_{};
+    Gemma4VisionWeights weights_{};
+    cublasHandle_t      cublas_ = nullptr;
+    bool                loaded_ = false;
+
+    int            cap_patches_   = 0;
+    int            cap_vis_       = 0;
+    __nv_bfloat16* d_patches_     = nullptr;
+    int32_t*       d_pos_row_     = nullptr;
+    int32_t*       d_pos_col_     = nullptr;
+    __nv_bfloat16* d_h_           = nullptr;
+    __nv_bfloat16* d_norm_        = nullptr;
+    __nv_bfloat16* d_q_           = nullptr;
+    __nv_bfloat16* d_k_           = nullptr;
+    __nv_bfloat16* d_v_           = nullptr;
+    __nv_bfloat16* d_attn_out_    = nullptr;
+    __nv_bfloat16* d_mlp_gate_    = nullptr;
+    __nv_bfloat16* d_mlp_up_      = nullptr;
+    __nv_bfloat16* d_pooled_      = nullptr;
+    __nv_bfloat16* d_pooled_norm_ = nullptr;
+};
+
+#endif // __CUDACC__
+
+} // namespace gemma4

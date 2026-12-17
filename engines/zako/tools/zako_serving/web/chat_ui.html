@@ -112,9 +112,17 @@
             <section id="context-panel" class="context-panel" aria-label="Context usage breakdown" hidden></section>
           </div>
           <form id="composer" class="composer">
+            <div id="attachment-strip" class="attachment-strip" aria-label="Attachments" hidden></div>
+            <input id="file-input" type="file" accept="image/*,audio/*" multiple hidden>
             <label class="sr-only" for="prompt">Message</label>
-            <textarea id="prompt" placeholder="Ask anything…" rows="2" spellcheck="true" required></textarea>
+            <textarea id="prompt" placeholder="Ask anything…" rows="2" spellcheck="true"></textarea>
             <div class="composer-actions">
+              <button id="attach-btn" class="composer-tool-btn" type="button" title="Attach image or audio" aria-label="Attach image or audio">
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M10.8 4.2 5.7 9.3a1.5 1.5 0 1 0 2.1 2.1l5.6-5.6a3 3 0 1 0-4.2-4.2L3.1 7.7a4.5 4.5 0 1 0 6.4 6.4l4.4-4.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/></svg>
+              </button>
+              <button id="mic-btn" class="composer-tool-btn" type="button" title="Record voice message" aria-label="Record voice message" aria-pressed="false">
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="5.75" y="1.75" width="4.5" height="7.5" rx="2.25" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3.25 7.5a4.75 4.75 0 0 0 9.5 0M8 12.25v2.25M5.5 14.5h5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/></svg>
+              </button>
               <div class="picker thinking-picker">
                 <button id="thinking" class="picker-trigger thinking-trigger" type="button" role="combobox" aria-label="Thinking mode" aria-haspopup="listbox" aria-expanded="false" aria-controls="thinking-menu" data-thinking="auto">
                   <span class="thinking-dot" aria-hidden="true"></span>

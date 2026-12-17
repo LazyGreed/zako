@@ -255,7 +255,7 @@
     }
 
     void load(const std::string& model_dir, int max_seq, double vram_target_mib, double gu_ratio = 0.65,
-              const std::string& dflash_path = "", bool enable_spec = false) {
+              const std::string& dflash_path = "", bool enable_spec = false, int kv_mode = 1) {
         loaded_model_dir = model_dir;
         auto t0 = std::chrono::steady_clock::now();
         int dev_cnt = 0;
@@ -408,7 +408,7 @@
         }
 
         // 6. Cache & Scratch buffers (allocate BEFORE MoE slabs so VRAM budget is exact!)
-        cache.init(max_seq);
+        cache.init(max_seq, kv_mode);
         d_h          = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
         d_h_norm     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
         d_x_emb      = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
@@ -622,8 +622,9 @@
                 apx_gpu_topk ? 1 : 0,
                 (apx_force && apx_force[0]) ? " force=" : "",
                 (apx_force && apx_force[0]) ? apx_force : "");
-        fprintf(stderr, "[zako-lamq] Loaded 40L in %.2fs | VRAM=%.1f MiB (dense=%.1f, target=%.1f) | RSS=%.2f GiB | MoE sides: %d VRAM / %d UVA (%.1f%% VRAM)\n",
-                dt, get_vram_used_mib(), vram_after_dense, vram_target_mib, rss_now,
+        fprintf(stderr, "[zako-lamq] Loaded 40L in %.2fs | kv=%s vram_cap=%d | VRAM=%.1f MiB (dense=%.1f, target=%.1f) | RSS=%.2f GiB | MoE sides: %d VRAM / %d UVA (%.1f%% VRAM)\n",
+                dt, (cache.kv_mode == 3 ? "fp4" : "q8_0"), cache.kv_vram_cap,
+                get_vram_used_mib(), vram_after_dense, vram_target_mib, rss_now,
                 total_experts_vram, total_experts_uva,
                 100.0 * total_experts_vram / std::max(1, total_experts_vram + total_experts_uva));
         if (rss_now >= 10.0) {

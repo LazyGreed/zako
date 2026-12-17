@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
     std::string prompt_ids_str = "9707";
     int max_tokens = 32;
     int max_seq = 4096;
+    int kv_mode = 1; // 1=q8_0, 3=fp4
     double vram_target_mib = 12280.0;
     double gu_ratio = 0.60;
     int adapt_min_cnt = 1;
@@ -322,6 +323,17 @@ int main(int argc, char** argv) {
         }
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::stoi(argv[++i]);
+        else if ((a == "--kv" || a == "--kv-mode") && i + 1 < argc) {
+            std::string kv_arg = argv[++i];
+            if (kv_arg == "q8_0" || kv_arg == "int8") {
+                kv_mode = 1;
+            } else if (kv_arg == "fp4" || kv_arg == "nvfp4" || kv_arg == "e2m1") {
+                kv_mode = 3;
+            } else {
+                fprintf(stderr, "[FATAL] Unsupported --kv mode '%s' for zako-lamq14 (supported: q8_0, int8, fp4, nvfp4, e2m1).\n", kv_arg.c_str());
+                return 1;
+            }
+        }
         else if (a == "--vram-target-mib" && i + 1 < argc) vram_target_mib = std::stod(argv[++i]);
         else if (a == "--gu-ratio" && i + 1 < argc) gu_ratio = std::stod(argv[++i]);
         else if (a == "--adapt-min-cnt" && i + 1 < argc) adapt_min_cnt = std::stoi(argv[++i]);
@@ -467,7 +479,7 @@ int main(int argc, char** argv) {
     }
     eng.disable_adapt = (adapt_mode < 0);
     eng.preserve_exp_counts = !dump_cme_trace_path.empty();
-    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback);
+    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || self_test_rollback, kv_mode);
     bw_contract::ExpertResidencyManager residency_mgr;
     {
         bool policy_ok = true;

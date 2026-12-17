@@ -2,6 +2,8 @@
 
 #include "zako_gemma4_types.cuh"
 #include <array>
+#include <cstdint>
+#include <cstdlib>
 
 namespace gemma4 {
 
@@ -311,7 +313,11 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
     }
 }
 
-inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* pos_ptr, bool compute_logits, bool all_logits) {
+inline void Gemma4Engine::forward_device(
+    int B, int pos_offset, const int32_t* pos_ptr,
+    bool compute_logits, bool all_logits,
+    const __nv_bfloat16* d_vis_emb, int n_vis, int vis_offset)
+{
     const int D = cfg.hidden_size;
     const float embed_scale = std::sqrt(static_cast<float>(D));
     const float inv_sqrt_d  = 1.0f / embed_scale;
@@ -327,6 +333,19 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
         dim3 grid((D + 255) / 256, B);
         embed_lookup_bf16_kernel<<<grid, block, 0, stream>>>(
             d_embed_tokens, d_token_ids, d_h, B, D, cfg.vocab_size, embed_scale);
+    }
+
+    if (d_vis_emb != nullptr && n_vis > 0 && vis_offset < n_vis) {
+        const int img_tok = vision ? vision->config().image_token_id : 258880;
+        Gemma4VisionEncoder::scatter_vision_embeddings(
+            d_h,
+            d_vis_emb + static_cast<int64_t>(vis_offset) * D,
+            d_token_ids,
+            B,
+            n_vis - vis_offset,
+            D,
+            stream,
+            img_tok);
     }
 
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -813,9 +832,33 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
     }
 }
 
-inline void Gemma4Engine::forward_chunk(const int32_t* ids, int B, int pos_offset, bool compute_logits, bool all_logits) {
+inline void Gemma4Engine::forward_chunk(
+    const int32_t* ids, int B, int pos_offset,
+    bool compute_logits, bool all_logits,
+    const __nv_bfloat16* d_vis_emb, int n_vis, int vis_offset)
+{
+    const bool using_active_vis =
+        (d_vis_emb == nullptr && !all_logits && active_vis_emb != nullptr && active_vis_n > 0);
+    if (using_active_vis) {
+        d_vis_emb  = active_vis_emb;
+        n_vis      = active_vis_n;
+        vis_offset = active_vis_offset;
+    }
     CUDA_CHECK(cudaMemcpyAsync(d_token_ids, ids, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    forward_device(B, pos_offset, nullptr, compute_logits, all_logits);
+    forward_device(B, pos_offset, nullptr, compute_logits, all_logits, d_vis_emb, n_vis, vis_offset);
+    if (using_active_vis) {
+        const int img_tok = vision ? vision->config().image_token_id : 258880;
+        int chunk_img = 0;
+        for (int i = 0; i < B; ++i) {
+            if (ids[i] == img_tok) ++chunk_img;
+        }
+        active_vis_offset += chunk_img;
+        if (compute_logits) {
+            active_vis_emb    = nullptr;
+            active_vis_n      = 0;
+            active_vis_offset = 0;
+        }
+    }
 }
 
 inline void Gemma4Engine::argmax_batch(int B, int32_t* h_out_ids) {
@@ -903,9 +946,9 @@ inline void Gemma4Engine::forward_verify_batch(const int32_t* ids, int B, int po
 //   True B=N batched decode (forward_decode_batch_slots + sample_batch_slots):
 //     - Weight HBM reads/step : O(W)              (1x read, amortized across B)
 //     - KV HBM reads/step     : O(B * L * S_kv)   (independent per-slot indirection)
-//     - Kernel launches/step  : O(L)              (1x launch per op; 1/B launch overhead)
+//     - Kernel launches/step  : 1 (B=2..4 CUDA Graph) / O(L) (B>4 or graph disabled)
 //     - Host-device syncs/step: 1                 (single sync for all B slots)
-//     - Indirection H2D/step  : O(B * L) bytes    (single upfront upload before layer loop)
+//     - Indirection H2D/step  : O(B * L) bytes    (single upfront upload before graph launch)
 // ============================================================================
 
 struct DecodeBatchPlan {
@@ -933,6 +976,104 @@ struct DecodeBatchPlan {
 };
 
 namespace detail {
+
+inline bool batch_cudagraph_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("ZAKO_GEMMA4_BATCH_CUDAGRAPH");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+struct BatchDecodeGraphKey {
+    int       B             = 0;
+    int       kv_mode       = 0; // (static_cast<int>(kv_format) << 1) | (use_fp8_kv ? 1 : 0)
+    int       use_q4_lmhead = 0;
+    int       num_layers    = 0;
+    int       num_experts   = 0;
+    int       hidden_size   = 0;
+    uintptr_t d_token_ids   = 0;
+    uintptr_t d_h           = 0;
+    uintptr_t d_batch_pos   = 0;
+    uintptr_t d_batch_k     = 0;
+    uintptr_t d_batch_v     = 0;
+    uintptr_t d_batch_pt    = 0;
+    uintptr_t d_out_logits  = 0;
+    uintptr_t d_split_m     = 0;
+
+    bool operator==(const BatchDecodeGraphKey& o) const {
+        return B == o.B
+            && kv_mode == o.kv_mode
+            && use_q4_lmhead == o.use_q4_lmhead
+            && num_layers == o.num_layers
+            && num_experts == o.num_experts
+            && hidden_size == o.hidden_size
+            && d_token_ids == o.d_token_ids
+            && d_h == o.d_h
+            && d_batch_pos == o.d_batch_pos
+            && d_batch_k == o.d_batch_k
+            && d_batch_v == o.d_batch_v
+            && d_batch_pt == o.d_batch_pt
+            && d_out_logits == o.d_out_logits
+            && d_split_m == o.d_split_m;
+    }
+};
+
+struct BatchDecodeGraphKeyHash {
+    size_t operator()(const BatchDecodeGraphKey& k) const noexcept {
+        size_t h = 1469598103934665603ULL;
+        auto mix = [&h](uint64_t v) {
+            h ^= static_cast<size_t>(v);
+            h *= 1099511628211ULL;
+        };
+        mix(static_cast<uint64_t>(k.B));
+        mix(static_cast<uint64_t>(k.kv_mode));
+        mix(static_cast<uint64_t>(k.use_q4_lmhead));
+        mix(static_cast<uint64_t>(k.num_layers));
+        mix(static_cast<uint64_t>(k.num_experts));
+        mix(static_cast<uint64_t>(k.hidden_size));
+        mix(static_cast<uint64_t>(k.d_token_ids));
+        mix(static_cast<uint64_t>(k.d_h));
+        mix(static_cast<uint64_t>(k.d_batch_pos));
+        mix(static_cast<uint64_t>(k.d_batch_k));
+        mix(static_cast<uint64_t>(k.d_batch_v));
+        mix(static_cast<uint64_t>(k.d_batch_pt));
+        mix(static_cast<uint64_t>(k.d_out_logits));
+        mix(static_cast<uint64_t>(k.d_split_m));
+        return h;
+    }
+};
+
+struct BatchDecodeGraphCache {
+    static constexpr int    kMinB       = 2;
+    static constexpr int    kMaxB       = 4;
+    static constexpr size_t kMaxEntries = 16;
+
+    std::unordered_map<BatchDecodeGraphKey, cudaGraphExec_t, BatchDecodeGraphKeyHash> entries;
+
+    ~BatchDecodeGraphCache() { clear(); }
+
+    void clear() {
+        for (auto& kv : entries) {
+            if (kv.second != nullptr) {
+                cudaGraphExecDestroy(kv.second);
+            }
+        }
+        entries.clear();
+    }
+
+    cudaGraphExec_t find(const BatchDecodeGraphKey& key) const {
+        auto it = entries.find(key);
+        return (it != entries.end()) ? it->second : nullptr;
+    }
+
+    void insert(const BatchDecodeGraphKey& key, cudaGraphExec_t exec) {
+        if (entries.size() >= kMaxEntries) {
+            clear();
+        }
+        entries[key] = exec;
+    }
+};
 
 struct MultiSlotKvIndirection {
     int            cap_b          = 0;
@@ -969,6 +1110,9 @@ struct MultiSlotKvIndirection {
     // Per-slot CUDA Graphs for speculative verify [slot_id][B=2..8]
     std::vector<std::array<cudaGraphExec_t, 9>> slot_verify_graphs;
 
+    // Batched decode CUDA Graphs for B=2..4 (O(L) launches -> 1 cudaGraphLaunch)
+    BatchDecodeGraphCache batch_decode_graphs;
+
     // Per-step decode profiler events (ZAKO_GEMMA4_PROFILE_NS=1)
     bool        step_prof_inited = false;
     cudaEvent_t ev_step_start    = nullptr;
@@ -995,6 +1139,7 @@ struct MultiSlotKvIndirection {
             h_pt_ptrs.resize(total);
             cap_b      = new_b;
             cap_layers = L;
+            batch_decode_graphs.clear();
         }
         if (needed_b > 16 && needed_b > cap_split_b) {
             int max_qh = 0;
@@ -1010,6 +1155,7 @@ struct MultiSlotKvIndirection {
             d_split_l_ext   = eng.alloc_gpu<float>(bh_sk);
             d_split_out_ext = eng.alloc_gpu<float>(bh_sk * static_cast<size_t>(max_hd));
             cap_split_b     = needed_b;
+            batch_decode_graphs.clear();
         }
     }
 
@@ -1022,6 +1168,7 @@ struct MultiSlotKvIndirection {
             d_batch_logits = eng.alloc_gpu<float>(
                 static_cast<size_t>(new_b) * static_cast<size_t>(eng.cfg.vocab_size));
             cap_logits_b = new_b;
+            batch_decode_graphs.clear();
         }
         return d_batch_logits;
     }
@@ -1067,89 +1214,16 @@ inline float* batch_logits_ptr(Gemma4Engine& eng, int B) {
     return batch_indirection(&eng).logits_ptr(eng, B);
 }
 
-} // namespace detail
-
-inline void forward_verify_batch_slot(Gemma4Engine& eng, int slot_id, const int32_t* ids, int B, int pos) {
-    if (eng.total_kv_slots <= 1 || slot_id < 0 || slot_id >= eng.total_kv_slots) {
-        eng.forward_verify_batch(ids, B, pos);
-        return;
-    }
-    eng.bind_slot_kv(slot_id);
-    if (B >= 2 && B <= 8) {
-        auto& ind = detail::batch_indirection(&eng);
-        if (static_cast<int>(ind.slot_verify_graphs.size()) < eng.total_kv_slots) {
-            ind.slot_verify_graphs.resize(static_cast<size_t>(eng.total_kv_slots), std::array<cudaGraphExec_t, 9>{});
-        }
-        cudaGraphExec_t& gexec = ind.slot_verify_graphs[static_cast<size_t>(slot_id)][static_cast<size_t>(B)];
-        if (gexec == nullptr) {
-            CUDA_CHECK(cudaStreamSynchronize(eng.stream));
-            cudaGraph_t graph = nullptr;
-            CUDA_CHECK(cudaStreamBeginCapture(eng.stream, cudaStreamCaptureModeGlobal));
-            eng.forward_device(B, 0, eng.d_pos, true, true);
-            CUDA_CHECK(cudaStreamEndCapture(eng.stream, &graph));
-            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
-            CUDA_CHECK(cudaGraphDestroy(graph));
-        }
-        CUDA_CHECK(cudaMemcpyAsync(eng.d_token_ids, ids, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
-        CUDA_CHECK(cudaMemcpyAsync(eng.d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
-        CUDA_CHECK(cudaGraphLaunch(gexec, eng.stream));
-    } else {
-        eng.forward_chunk(ids, B, pos, true, true);
-    }
-}
-
-inline void forward_decode_batch_slots(
+inline void launch_decode_batch_slots_kernels(
     Gemma4Engine& eng,
+    MultiSlotKvIndirection& ind,
     int B,
-    const int* h_slots,
-    const int* h_tokens,
-    const int* h_positions,
-    float* d_out_logits_B)
+    float* out_logits)
 {
-    if (B <= 0) return;
-    if (B == 1) {
-        eng.forward_decode_b1_slot(h_slots[0], h_tokens[0], h_positions[0]);
-        if (d_out_logits_B != nullptr && d_out_logits_B != eng.d_logits) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                d_out_logits_B, eng.d_logits,
-                static_cast<size_t>(eng.cfg.vocab_size) * sizeof(float),
-                cudaMemcpyDeviceToDevice, eng.stream));
-        }
-        return;
-    }
-
     const int D = eng.cfg.hidden_size;
     const int L = eng.cfg.num_hidden_layers;
     const float embed_scale = std::sqrt(static_cast<float>(D));
     const float inv_sqrt_d  = 1.0f / embed_scale;
-
-    auto& aux = detail::engine_aux(&eng);
-    auto& ind = detail::batch_indirection(&eng);
-    ind.ensure_capacity(eng, B);
-    float* out_logits = (d_out_logits_B != nullptr) ? d_out_logits_B : ind.logits_ptr(eng, B);
-
-    const bool do_prof = aux.profiler.enabled;
-    if (do_prof) {
-        ind.ensure_step_prof();
-        CUDA_CHECK(cudaEventRecord(ind.ev_step_start, eng.stream));
-    }
-
-    // Populate per-layer KV indirection tables on host and upload once before layer loop
-    for (int l = 0; l < L; ++l) {
-        for (int b = 0; b < B; ++b) {
-            const LayerKVCache& kv = eng.slot_kv_caches[static_cast<size_t>(h_slots[b])][static_cast<size_t>(l)];
-            const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(B) + static_cast<size_t>(b);
-            ind.h_k_ptrs[idx]  = kv.k_cache;
-            ind.h_v_ptrs[idx]  = kv.v_cache;
-            ind.h_pt_ptrs[idx] = kv.d_page_table;
-        }
-    }
-    const size_t lb_count = static_cast<size_t>(L) * static_cast<size_t>(B);
-    CUDA_CHECK(cudaMemcpyAsync(eng.d_token_ids, h_tokens, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
-    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_pos, h_positions, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
-    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_k_sliding, ind.h_k_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
-    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_v_sliding, ind.h_v_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
-    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_page_tables, ind.h_pt_ptrs.data(), lb_count * sizeof(const int32_t*), cudaMemcpyHostToDevice, eng.stream));
 
     // 0) Batched embedding lookup
     {
@@ -1164,8 +1238,9 @@ inline void forward_decode_batch_slots(
     float* split_out = ind.split_out_ptr(eng, B);
 
     for (int l = 0; l < L; ++l) {
-        const DeviceLayer& dl  = eng.layers[static_cast<size_t>(l)];
-        const LayerKVCache& kv0 = eng.slot_kv_caches[static_cast<size_t>(h_slots[0])][static_cast<size_t>(l)];
+        const DeviceLayer& dl   = eng.layers[static_cast<size_t>(l)];
+        // Layer metadata (cache_cap, is_sliding, d_k_page_ptrs, d_v_page_ptrs) is slot-invariant.
+        const LayerKVCache& kv0 = eng.slot_kv_caches[0][static_cast<size_t>(l)];
         const int n_q_heads = dl.q_proj.N / dl.head_dim;
         const size_t l_off  = static_cast<size_t>(l) * static_cast<size_t>(B);
         void* const* d_k_slots          = ind.d_batch_k_sliding + l_off;
@@ -1456,6 +1531,137 @@ inline void forward_decode_batch_slots(
             }
         }
     }
+}
+
+} // namespace detail
+
+inline void forward_verify_batch_slot(Gemma4Engine& eng, int slot_id, const int32_t* ids, int B, int pos) {
+    if (eng.total_kv_slots <= 1 || slot_id < 0 || slot_id >= eng.total_kv_slots) {
+        eng.forward_verify_batch(ids, B, pos);
+        return;
+    }
+    eng.bind_slot_kv(slot_id);
+    if (B >= 2 && B <= 8) {
+        auto& ind = detail::batch_indirection(&eng);
+        if (static_cast<int>(ind.slot_verify_graphs.size()) < eng.total_kv_slots) {
+            ind.slot_verify_graphs.resize(static_cast<size_t>(eng.total_kv_slots), std::array<cudaGraphExec_t, 9>{});
+        }
+        cudaGraphExec_t& gexec = ind.slot_verify_graphs[static_cast<size_t>(slot_id)][static_cast<size_t>(B)];
+        if (gexec == nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+            cudaGraph_t graph = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(eng.stream, cudaStreamCaptureModeGlobal));
+            eng.forward_device(B, 0, eng.d_pos, true, true);
+            CUDA_CHECK(cudaStreamEndCapture(eng.stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(eng.d_token_ids, ids, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+        CUDA_CHECK(cudaMemcpyAsync(eng.d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+        CUDA_CHECK(cudaGraphLaunch(gexec, eng.stream));
+    } else {
+        eng.forward_chunk(ids, B, pos, true, true);
+    }
+}
+
+inline void forward_decode_batch_slots(
+    Gemma4Engine& eng,
+    int B,
+    const int* h_slots,
+    const int* h_tokens,
+    const int* h_positions,
+    float* d_out_logits_B)
+{
+    if (B <= 0) return;
+    if (B == 1) {
+        eng.forward_decode_b1_slot(h_slots[0], h_tokens[0], h_positions[0]);
+        if (d_out_logits_B != nullptr && d_out_logits_B != eng.d_logits) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_out_logits_B, eng.d_logits,
+                static_cast<size_t>(eng.cfg.vocab_size) * sizeof(float),
+                cudaMemcpyDeviceToDevice, eng.stream));
+        }
+        return;
+    }
+
+    const int L = eng.cfg.num_hidden_layers;
+
+    auto& aux = detail::engine_aux(&eng);
+    auto& ind = detail::batch_indirection(&eng);
+    ind.ensure_capacity(eng, B);
+    float* graph_logits = ind.logits_ptr(eng, B);
+    float* out_logits   = (d_out_logits_B != nullptr) ? d_out_logits_B : graph_logits;
+
+    const bool use_graph =
+        detail::batch_cudagraph_enabled()
+        && B >= detail::BatchDecodeGraphCache::kMinB
+        && B <= detail::BatchDecodeGraphCache::kMaxB;
+
+    cudaGraphExec_t gexec = nullptr;
+    if (use_graph) {
+        detail::BatchDecodeGraphKey key{};
+        key.B             = B;
+        key.kv_mode       = (static_cast<int>(eng.kv_format) << 1) | (eng.use_fp8_kv ? 1 : 0);
+        key.use_q4_lmhead = eng.use_q4_lmhead ? 1 : 0;
+        key.num_layers    = L;
+        key.num_experts   = eng.cfg.num_experts;
+        key.hidden_size   = eng.cfg.hidden_size;
+        key.d_token_ids   = reinterpret_cast<uintptr_t>(eng.d_token_ids);
+        key.d_h           = reinterpret_cast<uintptr_t>(eng.d_h);
+        key.d_batch_pos   = reinterpret_cast<uintptr_t>(ind.d_batch_pos);
+        key.d_batch_k     = reinterpret_cast<uintptr_t>(ind.d_batch_k_sliding);
+        key.d_batch_v     = reinterpret_cast<uintptr_t>(ind.d_batch_v_sliding);
+        key.d_batch_pt    = reinterpret_cast<uintptr_t>(ind.d_batch_page_tables);
+        key.d_out_logits  = reinterpret_cast<uintptr_t>(graph_logits);
+        key.d_split_m     = reinterpret_cast<uintptr_t>(ind.split_m_ptr(eng, B));
+
+        gexec = ind.batch_decode_graphs.find(key);
+        if (gexec == nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+            cudaGraph_t graph = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(eng.stream, cudaStreamCaptureModeThreadLocal));
+            detail::launch_decode_batch_slots_kernels(eng, ind, B, graph_logits);
+            CUDA_CHECK(cudaStreamEndCapture(eng.stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            ind.batch_decode_graphs.insert(key, gexec);
+        }
+    }
+
+    const bool do_prof = aux.profiler.enabled;
+    if (do_prof) {
+        ind.ensure_step_prof();
+        CUDA_CHECK(cudaEventRecord(ind.ev_step_start, eng.stream));
+    }
+
+    // Populate per-layer KV indirection tables on host and upload once before graph/kernel launch
+    for (int l = 0; l < L; ++l) {
+        for (int b = 0; b < B; ++b) {
+            const LayerKVCache& kv = eng.slot_kv_caches[static_cast<size_t>(h_slots[b])][static_cast<size_t>(l)];
+            const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(B) + static_cast<size_t>(b);
+            ind.h_k_ptrs[idx]  = kv.k_cache;
+            ind.h_v_ptrs[idx]  = kv.v_cache;
+            ind.h_pt_ptrs[idx] = kv.d_page_table;
+        }
+    }
+    const size_t lb_count = static_cast<size_t>(L) * static_cast<size_t>(B);
+    CUDA_CHECK(cudaMemcpyAsync(eng.d_token_ids, h_tokens, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_pos, h_positions, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_k_sliding, ind.h_k_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_v_sliding, ind.h_v_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_page_tables, ind.h_pt_ptrs.data(), lb_count * sizeof(const int32_t*), cudaMemcpyHostToDevice, eng.stream));
+
+    if (gexec != nullptr) {
+        CUDA_CHECK(cudaGraphLaunch(gexec, eng.stream));
+        if (out_logits != graph_logits) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                out_logits, graph_logits,
+                static_cast<size_t>(B) * static_cast<size_t>(eng.cfg.vocab_size) * sizeof(float),
+                cudaMemcpyDeviceToDevice, eng.stream));
+        }
+    } else {
+        detail::launch_decode_batch_slots_kernels(eng, ind, B, out_logits);
+    }
 
     if (do_prof) {
         CUDA_CHECK(cudaEventRecord(ind.ev_step_end, eng.stream));
@@ -1464,9 +1670,10 @@ inline void forward_decode_batch_slots(
         CUDA_CHECK(cudaEventElapsedTime(&ms_step, ind.ev_step_start, ind.ev_step_end));
         const double step_ns = static_cast<double>(ms_step) * 1e6;
         std::fprintf(stderr,
-            "[zako-gemma4][decode_profile_ns] B=%d layers=%d step_ns=%.0f ns_per_tok=%.0f moe=%s\n",
+            "[zako-gemma4][decode_profile_ns] B=%d layers=%d step_ns=%.0f ns_per_tok=%.0f moe=%s graph=%d\n",
             B, L, step_ns, step_ns / static_cast<double>(B),
-            (eng.cfg.num_experts == 0) ? "dense" : "grouped_zero_sync");
+            (eng.cfg.num_experts == 0) ? "dense" : "grouped_zero_sync",
+            (gexec != nullptr) ? 1 : 0);
     }
 }
 

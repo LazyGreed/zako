@@ -45,6 +45,87 @@ def _safe_json_dumps(value: Any) -> str:
     return json.dumps(value if value is not None else {}, ensure_ascii=False)
 
 
+def _audio_format_from_mime(mime_type: str) -> str:
+    mt = (mime_type or "").split(";", 1)[0].strip().lower()
+    if mt.startswith("audio/"):
+        sub = mt.split("/", 1)[1]
+        if sub == "mpeg":
+            return "mp3"
+        if sub == "x-wav":
+            return "wav"
+        return sub or "wav"
+    return "wav"
+
+
+def _anthropic_image_block_to_openai(block: dict[str, Any]) -> dict[str, Any] | None:
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return None
+    stype = source.get("type")
+    if stype == "base64":
+        data = source.get("data")
+        if not isinstance(data, str) or not data:
+            return None
+        media_type = str(source.get("media_type") or "image/png").strip() or "image/png"
+        return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
+    if stype == "url":
+        url = source.get("url")
+        if not isinstance(url, str) or not url:
+            return None
+        return {"type": "image_url", "image_url": {"url": url}}
+    return None
+
+
+def _responses_content_to_openai(raw_content: Any) -> str | list[dict[str, Any]]:
+    if isinstance(raw_content, str):
+        return raw_content
+    if not isinstance(raw_content, list):
+        return ""
+    text_parts: list[str] = []
+    blocks: list[dict[str, Any]] = []
+    has_multimodal = False
+    for item in raw_content:
+        if isinstance(item, str):
+            text_parts.append(item)
+            blocks.append({"type": "text", "text": item})
+            continue
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype in ("input_text", "output_text", "text") or (itype is None and "text" in item):
+            text = item.get("text")
+            if isinstance(text, str):
+                text_parts.append(text)
+                blocks.append({"type": "text", "text": text})
+        elif itype in ("input_image", "image_url"):
+            img_field = item.get("image_url")
+            if isinstance(img_field, dict):
+                url = img_field.get("url")
+                detail = img_field.get("detail") or item.get("detail")
+            elif isinstance(img_field, str):
+                url = img_field
+                detail = item.get("detail")
+            else:
+                url = item.get("url")
+                detail = item.get("detail")
+            if isinstance(url, str) and url:
+                has_multimodal = True
+                img_obj: dict[str, Any] = {"url": url}
+                if isinstance(detail, str) and detail:
+                    img_obj["detail"] = detail
+                blocks.append({"type": "image_url", "image_url": img_obj})
+        elif itype == "input_audio":
+            audio_obj = item.get("input_audio") if isinstance(item.get("input_audio"), dict) else item
+            data = audio_obj.get("data")
+            if isinstance(data, str) and data:
+                has_multimodal = True
+                fmt = str(audio_obj.get("format") or "wav").strip().lower() or "wav"
+                blocks.append({"type": "input_audio", "input_audio": {"data": data, "format": fmt}})
+    if has_multimodal:
+        return blocks
+    return "\n".join(text_parts)
+
+
 def _extract_text_blocks(content: Any, text_types: tuple[str, ...] = ("text",)) -> str:
     if isinstance(content, str):
         return content
@@ -153,6 +234,8 @@ def anthropic_to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
         else:
             # User (or other) message: split tool_result blocks into role="tool" messages
             user_text_parts: list[str] = []
+            user_blocks: list[dict[str, Any]] = []
+            has_multimodal = False
             tool_messages: list[dict[str, Any]] = []
 
             for block in content:
@@ -178,9 +261,29 @@ def anthropic_to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                     text = block.get("text")
                     if isinstance(text, str):
                         user_text_parts.append(text)
+                        user_blocks.append({"type": "text", "text": text})
+                elif btype == "image":
+                    converted = _anthropic_image_block_to_openai(block)
+                    if converted is not None:
+                        has_multimodal = True
+                        user_blocks.append(converted)
+                elif btype == "image_url":
+                    img_field = block.get("image_url")
+                    if isinstance(img_field, dict) and isinstance(img_field.get("url"), str):
+                        has_multimodal = True
+                        user_blocks.append({"type": "image_url", "image_url": dict(img_field)})
+                elif btype == "input_audio":
+                    audio_obj = block.get("input_audio") if isinstance(block.get("input_audio"), dict) else block
+                    data = audio_obj.get("data")
+                    if isinstance(data, str) and data:
+                        has_multimodal = True
+                        fmt = str(audio_obj.get("format") or "wav").strip().lower() or "wav"
+                        user_blocks.append({"type": "input_audio", "input_audio": {"data": data, "format": fmt}})
 
             messages.extend(tool_messages)
-            if user_text_parts or not tool_messages:
+            if has_multimodal:
+                messages.append({"role": role, "content": user_blocks})
+            elif user_text_parts or not tool_messages:
                 messages.append({"role": role, "content": "\n".join(user_text_parts)})
 
     openai_req["messages"] = messages
@@ -571,10 +674,8 @@ def responses_to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                 if role == "developer":
                     role = "system"
                 raw_content = item.get("content", "")
-                text = _extract_text_blocks(
-                    raw_content, text_types=("input_text", "output_text", "text")
-                )
-                messages.append({"role": role, "content": text})
+                converted_content = _responses_content_to_openai(raw_content)
+                messages.append({"role": role, "content": converted_content})
 
     openai_req["messages"] = messages
 
@@ -950,6 +1051,8 @@ def gemini_to_openai_request(payload: dict[str, Any], model: str) -> dict[str, A
         parts = content.get("parts") or []
 
         text_parts: list[str] = []
+        content_blocks: list[dict[str, Any]] = []
+        has_multimodal = False
         tool_calls: list[dict[str, Any]] = []
         tool_responses: list[dict[str, Any]] = []
 
@@ -958,6 +1061,32 @@ def gemini_to_openai_request(payload: dict[str, Any], model: str) -> dict[str, A
                 continue
             if isinstance(part.get("text"), str):
                 text_parts.append(part["text"])
+                content_blocks.append({"type": "text", "text": part["text"]})
+            elif isinstance(part.get("inlineData"), dict) or isinstance(part.get("inline_data"), dict):
+                inline = part.get("inlineData") if isinstance(part.get("inlineData"), dict) else part.get("inline_data")
+                assert isinstance(inline, dict)
+                mime = str(inline.get("mimeType") or inline.get("mime_type") or "").strip().lower()
+                data = inline.get("data")
+                if isinstance(data, str) and data:
+                    if mime.startswith("image/"):
+                        has_multimodal = True
+                        content_blocks.append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{mime};base64,{data}"},
+                            }
+                        )
+                    elif mime.startswith("audio/"):
+                        has_multimodal = True
+                        content_blocks.append(
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": data,
+                                    "format": _audio_format_from_mime(mime),
+                                },
+                            }
+                        )
             elif isinstance(part.get("functionCall"), dict):
                 fc = part["functionCall"]
                 tool_calls.append(
@@ -982,7 +1111,9 @@ def gemini_to_openai_request(payload: dict[str, Any], model: str) -> dict[str, A
 
         if tool_responses:
             messages.extend(tool_responses)
-            if text_parts:
+            if has_multimodal:
+                messages.append({"role": role, "content": content_blocks})
+            elif text_parts:
                 messages.append({"role": role, "content": "\n".join(text_parts)})
         elif tool_calls:
             messages.append(
@@ -992,6 +1123,8 @@ def gemini_to_openai_request(payload: dict[str, Any], model: str) -> dict[str, A
                     "tool_calls": tool_calls,
                 }
             )
+        elif has_multimodal:
+            messages.append({"role": role, "content": content_blocks})
         else:
             messages.append({"role": role, "content": "\n".join(text_parts)})
 

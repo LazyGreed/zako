@@ -10,6 +10,13 @@ from .access_control import AccessControlError, AuthContext, RequestLease
 from .http_adapter_common import AdapterRuntime
 from .http_adapter_metrics import _collect_observed_models, _compute_live_load
 from .model_discovery import context_model, public_model
+from .multimodal import MultimodalError, VisionShmHandle
+from .stt import (
+    AudioValidationError,
+    MAX_AUDIO_BYTES,
+    SttUnavailableError,
+    transcribe_audio_request,
+)
 from .operator_api import (
     handle_management_delete,
     handle_management_get,
@@ -164,6 +171,9 @@ def _do_post_inner(handler: Any, rt: AdapterRuntime, request_started: float) -> 
         return
     if path in ("/internal/warm", "/internal/load"):
         _handle_post_internal_warm(handler, rt)
+        return
+    if path in ("/v1/audio/transcriptions", "/audio/transcriptions"):
+        _handle_post_audio_transcriptions(handler, rt)
         return
     if not handler._allow_worker_route(path):
         return
@@ -531,6 +541,59 @@ def _handle_post_internal_warm(handler: Any, rt: AdapterRuntime) -> None:
     )
 
 
+
+def _handle_post_audio_transcriptions(handler: Any, rt: AdapterRuntime) -> None:
+    if not handler._check_worker_secret():
+        return
+    if not rt.is_cluster_worker and rt.access_controller is not None and rt.access_controller.is_auth_enabled():
+        if handler._authenticate_inference() is None:
+            return
+
+    max_multipart_bytes = MAX_AUDIO_BYTES + 1024 * 1024
+    raw_len = handler.headers.get("Content-Length")
+    try:
+        content_len = int(raw_len) if raw_len is not None else -1
+    except (TypeError, ValueError):
+        content_len = -1
+    if content_len <= 0:
+        handler._send_error(400, "Missing or empty multipart body", "invalid_request_error", "invalid_audio")
+        return
+    if content_len > max_multipart_bytes:
+        handler._send_error(
+            413,
+            f"Audio upload exceeds maximum size of {MAX_AUDIO_BYTES} bytes",
+            "invalid_request_error",
+            "audio_too_large",
+        )
+        return
+
+    raw_body = handler.rfile.read(content_len)
+    if hasattr(handler, "_body_consumed"):
+        handler._body_consumed = True
+    content_type = str(handler.headers.get("Content-Type") or "")
+
+    try:
+        response_format, res = transcribe_audio_request(content_type, raw_body)
+    except AudioValidationError as exc:
+        handler._send_error(exc.http_status, str(exc), "invalid_request_error", exc.code)
+        return
+    except SttUnavailableError as exc:
+        handler._send_error(exc.http_status, str(exc), "server_error", exc.code)
+        return
+
+    if response_format == "text":
+        encoded = res.text.encode("utf-8")
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/plain; charset=utf-8")
+        handler.send_header("Content-Length", str(len(encoded)))
+        if hasattr(handler, "_send_cors_headers"):
+            handler._send_cors_headers()
+        handler.end_headers()
+        handler.wfile.write(encoded)
+        return
+
+    handler._send_json(200, {"text": res.text})
+
 def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, request_started: float) -> None:
     is_chat = path in ("/v1/chat/completions", "/chat/completions")
     is_text = path in ("/v1/completions", "/completions")
@@ -697,80 +760,101 @@ def _handle_post_completions(handler: Any, rt: AdapterRuntime, path: str, reques
 
     tools = body.get("tools")
 
+    vis_handle: Optional[VisionShmHandle] = None
     try:
-        prompt_ids, starts_in_think = rctx.encode_chat(messages, tools, body)
+        if hasattr(rctx, "prepare_multimodal_chat"):
+            prompt_ids, starts_in_think, vis_handle = rctx.prepare_multimodal_chat(messages, tools, body)
+        else:
+            prompt_ids, starts_in_think = rctx.encode_chat(messages, tools, body)
+    except MultimodalError as e:
+        handler._send_error(e.http_status, str(e), "invalid_request_error", e.code)
+        return
+    except AudioValidationError as e:
+        handler._send_error(e.http_status, str(e), "invalid_request_error", e.code)
+        return
+    except SttUnavailableError as e:
+        handler._send_error(e.http_status, str(e), "server_error", e.code)
+        return
     except Exception as e:
         handler._send_error(400, f"Chat template encoding failed: {e}", "invalid_request_error", "invalid_messages")
         return
 
     try:
-        req_sampling = rctx.resolve_sampling(body, is_thinking=starts_in_think)
-    except Exception as e:
-        handler._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
-        return
-
-    prompt_tok_count = len(prompt_ids)
-    try:
-        eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens, param="messages")
-    except ContextOverflowError as e:
-        handler._send_json(e.http_status, e.to_openai_error(param="messages"))
-        return
-    except ValueError as e:
-        handler._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
-        return
-
-    lease = None
-    if auth_ctx is not None:
-        assert rt.access_controller is not None
         try:
-            lease = rt.access_controller.check_and_acquire(
-                auth_ctx,
-                model=model_name,
-                prompt_tokens_est=prompt_tok_count,
-                requested_max_tokens=max_tokens,
-            )
-        except AccessControlError as exc:
-            handler._send_access_error(exc)
+            req_sampling = rctx.resolve_sampling(body, is_thinking=starts_in_think)
+        except Exception as e:
+            handler._send_error(400, f"Invalid sampling parameter: {e}", "invalid_request_error", "invalid_sampling")
             return
-        eff_max_tokens = min(eff_max_tokens, lease.clamped_max_tokens)
 
-    reported_prompt_tokens = 0
-    reported_comp_tokens = 0
-    slot_acquired = False
-    try:
+        if vis_handle is not None:
+            req_sampling = dict(req_sampling)
+            req_sampling["vis_shm"] = vis_handle.shm_name
+
+        prompt_tok_count = len(prompt_ids)
         try:
-            rctx.acquire_slot()
-            slot_acquired = True
-        except ServerOverloadedError as e:
-            handler._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
+            eff_max_tokens = rctx.validate_prompt_bounds(prompt_tok_count, max_tokens, param="messages")
+        except ContextOverflowError as e:
+            handler._send_json(e.http_status, e.to_openai_error(param="messages"))
             return
-        except ServiceUnavailableError as e:
-            handler._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
+        except ValueError as e:
+            handler._send_error(400, str(e), "invalid_request_error", "context_length_exceeded")
             return
 
-        req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        reported_prompt_tokens = prompt_tok_count
-        if stream:
-            reported_comp_tokens = handler._handle_stream(
-                req_id, created, model_name, prompt_ids, prompt_tok_count,
-                eff_max_tokens, starts_in_think, tools, stop_strings, include_usage,
-                req_sampling, rctx,
-                include_zako_metrics=include_zako_metrics, request_started=request_started,
-            )
-        else:
-            reported_comp_tokens = handler._handle_non_stream(
-                req_id, created, model_name, prompt_ids, prompt_tok_count,
-                eff_max_tokens, starts_in_think, tools, stop_strings,
-                req_sampling, rctx,
-            )
+        lease = None
+        if auth_ctx is not None:
+            assert rt.access_controller is not None
+            try:
+                lease = rt.access_controller.check_and_acquire(
+                    auth_ctx,
+                    model=model_name,
+                    prompt_tokens_est=prompt_tok_count,
+                    requested_max_tokens=max_tokens,
+                )
+            except AccessControlError as exc:
+                handler._send_access_error(exc)
+                return
+            eff_max_tokens = min(eff_max_tokens, lease.clamped_max_tokens)
+
+        reported_prompt_tokens = 0
+        reported_comp_tokens = 0
+        slot_acquired = False
+        try:
+            try:
+                rctx.acquire_slot()
+                slot_acquired = True
+            except ServerOverloadedError as e:
+                handler._send_error(429, str(e), "rate_limit_error", "server_overloaded", extra_headers={"Retry-After": "1"})
+                return
+            except ServiceUnavailableError as e:
+                handler._send_error(503, str(e), "server_error", "service_unavailable", extra_headers={"Retry-After": "1"})
+                return
+
+            req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+            reported_prompt_tokens = prompt_tok_count
+            if stream:
+                reported_comp_tokens = handler._handle_stream(
+                    req_id, created, model_name, prompt_ids, prompt_tok_count,
+                    eff_max_tokens, starts_in_think, tools, stop_strings, include_usage,
+                    req_sampling, rctx,
+                    include_zako_metrics=include_zako_metrics, request_started=request_started,
+                )
+            else:
+                reported_comp_tokens = handler._handle_non_stream(
+                    req_id, created, model_name, prompt_ids, prompt_tok_count,
+                    eff_max_tokens, starts_in_think, tools, stop_strings,
+                    req_sampling, rctx,
+                )
+        finally:
+            if slot_acquired:
+                rctx.release_slot()
+            if lease is not None:
+                lease.release(
+                    prompt_tokens=reported_prompt_tokens,
+                    completion_tokens=reported_comp_tokens,
+                    latency_ms=(time.time() - created) * 1000.0,
+                    model=model_name,
+                )
     finally:
-        if slot_acquired:
-            rctx.release_slot()
-        if lease is not None:
-            lease.release(
-                prompt_tokens=reported_prompt_tokens,
-                completion_tokens=reported_comp_tokens,
-                latency_ms=(time.time() - created) * 1000.0,
-                model=model_name,
-            )
+        if vis_handle is not None:
+            vis_handle.unlink()
 

@@ -70,7 +70,8 @@ from zako_serving.configuration import (
     AuthConfig, resolve_auth_config, 
     detect_nvidia_gpu, detect_nvidia_compute_cap, detect_gpu_profile,
     track_for_gpu_profile, _exe, _resolve_env_dflash, _synthesize_spec_from_path,
-    _normalize_gemma4_kv, _resolve_gemma4_assistant_path, resolve_model_selection,
+    _normalize_gemma4_kv, _resolve_gemma4_assistant_path, _resolve_gemma4_vision_path,
+    resolve_model_selection,
     build_default_engine_cmd,
 )
 

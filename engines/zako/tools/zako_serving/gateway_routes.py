@@ -1168,6 +1168,17 @@ def dispatch_post(
         return
     if _handle_post_internal_cluster(handler, router, path):
         return
+    if path in ("/v1/audio/transcriptions", "/audio/transcriptions"):
+        _gateway_proxy = importlib.import_module(".gateway_proxy", _SERVING_PKG)
+        _gateway_proxy.handle_audio_transcription_proxy(
+            handler,
+            router,
+            access_controller,
+            query_str=query_str,
+            upstream_timeout_s=float(getattr(handler, "_upstream_timeout_s", 120.0)),
+            worker_secret=str(getattr(handler, "_effective_worker_secret", "") or ""),
+        )
+        return
     if _handle_post_inference(path, query_str, proxy_fn):
         return
 

@@ -445,3 +445,55 @@ def test_prefix_cache_sticky_routing() -> None:
     warm_chosen, reason = router.select_node(model="qwen4-35b-a3b", messages=messages)
     assert warm_chosen.name == other.name
     assert "sticky" in reason
+
+
+def test_over_budget_node_resident_model_exemption() -> None:
+    def _over_budget_node(discovered_metadata: Dict[str, Dict[str, Any]]) -> BackendNode:
+        node = BackendNode(
+            name="dgx-over",
+            url="http://100.64.0.12:8989",
+            tier="capacity",
+            max_concurrent=4,
+            max_memory_gib=80.0,
+            vram_total_mib=128.0 * 1024.0,
+            vram_free_mib=30.0 * 1024.0,  # 98 GiB used > 80 GiB budget
+            discovered_metadata=discovered_metadata,
+        )
+        assert node.is_memory_over_budget() is True
+        return node
+
+    # (a) Over-budget node rejected when requested model is unloaded or absent
+    for meta in (
+        {},
+        {"qwen4-35b-a3b": {"engine_loaded": False}},
+        {"qwen4-35b-a3b": {"engine_state": "unloaded"}},
+    ):
+        node = _over_budget_node(meta)
+        assert node.is_model_loaded("qwen4-35b-a3b") is False
+        router = ClusterRouter([node])
+        with pytest.raises(ClusterSaturatedError, match="memory budget"):
+            router.select_node(model="qwen4-35b-a3b")
+
+    # (b) Over-budget node ALLOWED when requested model is already loaded (engine_loaded=True or engine_state="loaded")
+    for meta in (
+        {"qwen4-35b-a3b": {"engine_loaded": True}},
+        {"qwen4-35b-a3b": {"engine_state": "loaded"}},
+    ):
+        node = _over_budget_node(meta)
+        assert node.is_model_loaded("qwen4-35b-a3b") is True
+        router = ClusterRouter([node])
+        chosen, _ = router.select_node(model="qwen4-35b-a3b")
+        assert chosen.name == "dgx-over"
+
+    # (c) Over-budget node still rejected when a DIFFERENT model is loaded
+    other_loaded = _over_budget_node(
+        {
+            "gemma-4-26b-a4b-it": {"engine_loaded": True, "engine_state": "loaded"},
+            "qwen4-35b-a3b": {"engine_loaded": False, "engine_state": "unloaded"},
+        }
+    )
+    assert other_loaded.is_model_loaded("gemma-4-26b-a4b-it") is True
+    assert other_loaded.is_model_loaded("qwen4-35b-a3b") is False
+    router_other = ClusterRouter([other_loaded])
+    with pytest.raises(ClusterSaturatedError, match="memory budget"):
+        router_other.select_node(model="qwen4-35b-a3b")

@@ -27,7 +27,7 @@ def build_arg_parser(default_models_dir: Path) -> argparse.ArgumentParser:
     ap.add_argument("--model", default=None, help="Registered model ID/alias (lamq14, Cyber-Q4_K_M, LookAtMyQuant-5.3-13.5GB, Swift-Qwen4-35B-A3B*, Gemma-4-26B-A4B-IT*, iq3_xxs, nvfp4) or direct path")
     ap.add_argument("--ple-gguf", dest="ple_gguf", default=None, help="Path to source GGUF for PLE weights")
     ap.add_argument("--dflash", default=None, help="Path to packed DFlash2 drafter .q4iq file")
-    ap.add_argument("--kv", "--kv-mode", dest="kv", choices=["bf16", "fp8", "int8", "int4", "turbo4", "turbo3"], default="int8", help="KV cache precision (default: int8)")
+    ap.add_argument("--kv", "--kv-mode", dest="kv", choices=["bf16", "fp8", "int8", "q8_0", "int4", "fp4", "turbo4", "turbo3"], default="int8", help="KV cache precision (default: int8)")
     ap.add_argument("--expert-profile", default=None, help="Optional expert residency profile (.bin)")
     ap.add_argument("--lamq-experts", default=None, help="Path to packed native LAMQ experts (.bin)")
     ap.add_argument("--lamq-meta", default=None, help="Path to packed native LAMQ metadata (.bin)")

@@ -163,6 +163,7 @@ class EngineWorker:
         self.cmd = cmd
         self.default_mode = default_mode
         self.batch_mode = "--serve-batch" in cmd
+        self.supports_vision = _has_vision_flag_in_cmd(cmd)
         self.startup_timeout_s = startup_timeout_s
         env_req = os.environ.get("ZAKO_REQUEST_TIMEOUT_S", "").strip()
         env_stall = os.environ.get("ZAKO_TOKEN_STALL_TIMEOUT_S", "").strip()
@@ -551,9 +552,17 @@ class EngineWorker:
         timeout_s: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
         sampling: Optional[Dict[str, Any]] = None,
+        vis_shm: Optional[str] = None,
     ) -> Iterable[Tuple[str, Any]]:
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         prompt_csv = ",".join(str(x) for x in prompt_ids)
+        eff_vis_shm: Optional[str] = vis_shm
+        if eff_vis_shm is None and isinstance(sampling, dict):
+            raw_vs = sampling.get("vis_shm")
+            if isinstance(raw_vs, str) and raw_vs.strip():
+                eff_vis_shm = raw_vs.strip()
+        elif isinstance(eff_vis_shm, str):
+            eff_vis_shm = eff_vis_shm.strip() or None
         now = time.monotonic()
         req_timeout = getattr(self, "request_timeout_s", 0.0) or 0.0
         stall_cfg = getattr(self, "token_stall_timeout_s", 300.0) or 0.0
@@ -631,6 +640,8 @@ class EngineWorker:
                         batch_kv.append("think_budget=0")
                 if bool(sampling.get("starts_in_think", False)):
                     batch_kv.append("in_think=1")
+            if eff_vis_shm:
+                batch_kv.append(f"vis_shm={eff_vis_shm}")
             batch_suffix = (" " + " ".join(batch_kv)) if batch_kv else ""
             req_line = f"ADD {rid} {max_new} {stops_csv} {prompt_csv}{batch_suffix}\n"
             try:
@@ -667,6 +678,8 @@ class EngineWorker:
             finally:
                 with self._q_lock:
                     self._queues.pop(rid, None)
+                if eff_vis_shm:
+                    _unlink_vis_shm_if_exists(eff_vis_shm)
 
         use_mode = mode or self.default_mode
         sp_suffix = ""
@@ -718,8 +731,12 @@ class EngineWorker:
                     pass
             if grammar_kv:
                 kv_parts.extend(grammar_kv)
+            if eff_vis_shm:
+                kv_parts.append(f"vis_shm={eff_vis_shm}")
             if kv_parts:
                 sp_suffix = " " + " ".join(kv_parts)
+        elif eff_vis_shm:
+            sp_suffix = f" vis_shm={eff_vis_shm}"
         req_line = f"GEN {use_mode} {max_new} {stops_csv} {prompt_csv}{sp_suffix}\n"
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
@@ -821,6 +838,30 @@ class EngineWorker:
                                     break
                         except Exception:
                             self.stop()
+                if eff_vis_shm:
+                    _unlink_vis_shm_if_exists(eff_vis_shm)
+
+def _has_vision_flag_in_cmd(cmd: Sequence[Any]) -> bool:
+    for tok in (cmd or ()):
+        s = str(tok).strip()
+        if s in ("--vision", "--mmproj", "--vision-weights") or s.startswith(("--vision=", "--mmproj=", "--vision-weights=")):
+            return True
+    return False
+
+
+def _unlink_vis_shm_if_exists(vis_shm: Optional[str]) -> None:
+    if not vis_shm or not isinstance(vis_shm, str):
+        return
+    clean = vis_shm.strip()
+    if not clean.startswith("zako_vis_") or "/" in clean or "\\" in clean or ".." in clean:
+        return
+    try:
+        os.unlink(os.path.join("/dev/shm", clean))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
 
 def _extract_max_seq_from_cmd(cmd: Sequence[str]) -> Optional[int]:
     items = list(cmd or ())
@@ -882,6 +923,7 @@ _WEIGHT_CMD_FLAGS = frozenset({
     "--ple-gguf",
     "--dflash",
     "--assistant",
+    "--vision",
     "--lamq-experts",
     "--lamq-meta",
     "--expert-profile",
@@ -891,6 +933,8 @@ _WEIGHT_FILE_SUFFIXES = frozenset({
     ".gguf",
     ".q4b",
     ".g4fp4",
+    ".g4as",
+    ".g4vis",
     ".safetensors",
     ".bin",
 })

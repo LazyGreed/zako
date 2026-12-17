@@ -26,8 +26,27 @@ from .native import (
     _extract_kv_mode_from_cmd,
     _extract_max_slots_from_cmd,
     _extract_weight_paths_from_cmd,
+    _has_vision_flag_in_cmd,
     evict_page_cache,
 )
+import importlib as _importlib
+
+_SERVING_PKG = __package__ or 'zako_serving'
+_mm = _importlib.import_module('.multimodal', _SERVING_PKG)
+_stt_mod = _importlib.import_module('.stt', _SERVING_PKG)
+GEMMA4_BOI_TOKEN_ID = _mm.GEMMA4_BOI_TOKEN_ID
+GEMMA4_IMAGE_SOFT_TOKEN_ID = _mm.GEMMA4_IMAGE_SOFT_TOKEN_ID
+GEMMA4_EOI_TOKEN_ID = _mm.GEMMA4_EOI_TOKEN_ID
+IMAGE_PLACEHOLDER_STR = _mm.IMAGE_PLACEHOLDER_STR
+VisionShmHandle = _mm.VisionShmHandle
+VisionUnsupportedError = _mm.VisionUnsupportedError
+expand_image_tokens = _mm.expand_image_tokens
+extract_multimodal_from_messages = _mm.extract_multimodal_from_messages
+has_multimodal_blocks = _mm.has_multimodal_blocks
+preprocess_gemma4_image = _mm.preprocess_gemma4_image
+write_vision_shm = _mm.write_vision_shm
+SttBackend = _stt_mod.SttBackend
+get_default_stt_backend = _stt_mod.get_default_stt_backend
 from .telemetry import PrefixCacheTracker
 
 
@@ -371,6 +390,7 @@ class ServerContext:
         weights_mib: Optional[float] = None,
         kv_bytes_per_token: Optional[float] = None,
         vram_headroom_mib: float = 1024.0,
+        supports_vision: Optional[bool] = None,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -433,6 +453,14 @@ class ServerContext:
         )
         self.vram_target_mib: float = max(0.0, raw_vram_mib)
         self.fit_vram: bool = parse_bool_flag(fit_vram, False) or _has_fit_flag_in_cmd(getattr(worker, "cmd", ()))
+        self.supports_vision: bool = (
+            bool(supports_vision)
+            if supports_vision is not None
+            else bool(
+                getattr(worker, "supports_vision", False)
+                or _has_vision_flag_in_cmd(getattr(worker, "cmd", ()))
+            )
+        )
         if (
             self.fit_vram
             and self.max_seq is not None
@@ -885,6 +913,7 @@ class ServerContext:
             "max_memory_gib": self.max_memory_gib,
             "max_output_tokens": min(32768, self.default_max_tokens),
             "default_max_tokens": self.default_max_tokens,
+            "supports_vision": self.supports_vision,
             **({"kv_mode": self.kv_mode} if self.kv_mode else {}),
         }
         radix_snap = self.radix_telemetry_snapshot()
@@ -1181,6 +1210,64 @@ class ServerContext:
         else:
             ids = list(encoded)
         return [int(x) for x in ids], starts_in_think
+
+    def prepare_multimodal_chat(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+        body: Dict[str, Any],
+        *,
+        stt_backend: Optional[SttBackend] = None,
+    ) -> Tuple[List[int], bool, Optional[VisionShmHandle]]:
+        """Encode chat messages with optional vision/audio multimodal blocks.
+
+        Text-only requests bypass all multimodal work and return `(ids, starts_in_think, None)`.
+        """
+        if not has_multimodal_blocks(messages):
+            ids, starts_in_think = self.encode_chat(messages, tools, body)
+            return ids, starts_in_think, None
+
+        backend = stt_backend or get_default_stt_backend()
+
+        def _transcribe_clip(clip: Any) -> str:
+            res = backend.transcribe(clip.data, audio_format=clip.audio_format)
+            return res.text
+
+        norm_messages, images, _audio_clips = extract_multimodal_from_messages(
+            messages,
+            transcribe_fn=_transcribe_clip,
+        )
+
+        if not images:
+            ids, starts_in_think = self.encode_chat(norm_messages, tools, body)
+            return ids, starts_in_think, None
+
+        if not self.supports_vision:
+            raise VisionUnsupportedError("Model does not support vision inputs")
+
+        processed = [preprocess_gemma4_image(img.data) for img in images]
+        vis_handle = write_vision_shm(processed)
+        try:
+            ids, starts_in_think = self.encode_chat(norm_messages, tools, body)
+            placeholder_id = GEMMA4_BOI_TOKEN_ID
+            try:
+                conv_id = self.tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER_STR)
+                if isinstance(conv_id, int) and conv_id >= 0:
+                    placeholder_id = conv_id
+            except Exception:
+                pass
+            expanded_ids = expand_image_tokens(
+                ids,
+                vis_handle.soft_token_counts,
+                placeholder_token_id=placeholder_id,
+                boi_token_id=GEMMA4_BOI_TOKEN_ID,
+                soft_token_id=GEMMA4_IMAGE_SOFT_TOKEN_ID,
+                eoi_token_id=GEMMA4_EOI_TOKEN_ID,
+            )
+            return expanded_ids, starts_in_think, vis_handle
+        except Exception:
+            vis_handle.unlink()
+            raise
 
 
 def _normalize_model_key(name: str) -> str:

@@ -32,12 +32,16 @@ from typing import Dict, Iterable, List, Sequence, Tuple
 
 G4FP4_MAGIC = int.from_bytes(b"ZKG4FP41", "little")  # 0x3134504634474B5A
 G4AS_MAGIC  = int.from_bytes(b"ZKG4AS01", "little")  # 0x3130534134474B5A
+G4VIS_MAGIC = int.from_bytes(b"ZKG4VIS1", "little")  # 0x3153495634474B5A
 FORMAT_VERSION = 1
 
 HEADER_FMT = "<QIIQQ"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)  # 32
 ENTRY_FMT = "<128sQQII4q"
 ENTRY_SIZE = struct.calcsize(ENTRY_FMT)    # 184
+VIS_META_FMT = "<4s11Iff2I"
+VIS_META_SIZE = struct.calcsize(VIS_META_FMT)  # 64
+VIS_META_MAGIC = b"VCFG"
 
 DTYPE_F32     = 0
 DTYPE_F16     = 1
@@ -197,14 +201,48 @@ class SafetensorsReader:
             os.close(fd)
 
 
+def load_gemma4_vision_config(src_path: str | Path) -> dict:
+    """Load vision_config and top-level multimodal fields from sibling config.json."""
+    p = Path(src_path)
+    model_dir = p if p.is_dir() else p.parent
+    cfg_path = model_dir / "config.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    vcfg = raw.get("vision_config") if isinstance(raw.get("vision_config"), dict) else {}
+    tcfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else {}
+    rope_params = vcfg.get("rope_parameters") if isinstance(vcfg.get("rope_parameters"), dict) else {}
+    return {
+        "hidden_size": int(vcfg.get("hidden_size", 1152)),
+        "intermediate_size": int(vcfg.get("intermediate_size", 4304)),
+        "num_layers": int(vcfg.get("num_hidden_layers", 27)),
+        "num_heads": int(vcfg.get("num_attention_heads", 16)),
+        "head_dim": int(vcfg.get("head_dim", 72)),
+        "patch_size": int(vcfg.get("patch_size", 16)),
+        "pooling_kernel_size": int(vcfg.get("pooling_kernel_size", 3)),
+        "position_embedding_size": int(vcfg.get("position_embedding_size", 10240)),
+        "proj_out_dim": int(tcfg.get("hidden_size", 2816)),
+        "standardize": 1 if vcfg.get("standardize", True) else 0,
+        "image_token_id": int(raw.get("image_token_id", 258880)),
+        "rope_theta": float(rope_params.get("rope_theta", vcfg.get("rope_theta", 100.0))),
+        "rms_norm_eps": float(vcfg.get("rms_norm_eps", 1e-6)),
+        "default_output_length": int(vcfg.get("default_output_length", raw.get("vision_soft_tokens_per_image", 280))),
+    }
+
+
 class FlatBinaryWriter:
     """64B-aligned flat binary writer with exact header reservation and periodic page-cache eviction."""
 
-    def __init__(self, out_path: str | Path, magic: int, expected_tensors: int):
+    def __init__(
+        self,
+        out_path: str | Path,
+        magic: int,
+        expected_tensors: int,
+        extra_meta: bytes = b"",
+    ):
         self.out_path = str(out_path)
         self.magic = magic
         self.expected_tensors = expected_tensors
-        self.data_offset = align64(HEADER_SIZE + expected_tensors * ENTRY_SIZE)
+        self.extra_meta = extra_meta
+        self.data_offset = align64(HEADER_SIZE + expected_tensors * ENTRY_SIZE + len(extra_meta))
         self.entries: List[Tuple[str, int, int, int, List[int]]] = []
         self.f_out = open(self.out_path, "wb")
         self.f_out.write(b"\x00" * self.data_offset)
@@ -280,6 +318,8 @@ class FlatBinaryWriter:
             self.f_out.write(
                 struct.pack(ENTRY_FMT, nb_padded, abs_off, nbytes, dtype_id, len(shape), *s4)
             )
+        if self.extra_meta:
+            self.f_out.write(self.extra_meta)
         self.flush_and_evict()
         self.f_out.close()
         return n, total_size
@@ -591,6 +631,126 @@ def pack_gemma4_assistant(src_path: Path, out_path: Path, num_layers: int | None
     }
 
 
+def pack_gemma4_vision(src_path: Path, out_path: Path) -> dict:
+    """Pack all BF16 Gemma-4 vision tower + multimodal projector tensors into a 64B-aligned .g4vis sidecar."""
+    t0 = time.perf_counter()
+    reader = SafetensorsReader(src_path)
+    vcfg = load_gemma4_vision_config(src_path)
+    num_layers = vcfg["num_layers"]
+    consumed: set[str] = set()
+
+    def mark(name: str) -> str:
+        assert name in reader.tensors, f"Missing expected vision tensor: {name}"
+        assert name not in consumed, f"Duplicate vision tensor consumption: {name}"
+        dt_str, _, _, _ = reader.tensors[name]
+        assert dt_str == "BF16", f"Expected BF16 for vision tensor {name}, got {dt_str}"
+        consumed.add(name)
+        return name
+
+    def mark_linear(prefix: str, proj: str) -> str:
+        cand_wrapped = f"{prefix}{proj}.linear.weight"
+        if cand_wrapped in reader.tensors:
+            return mark(cand_wrapped)
+        return mark(f"{prefix}{proj}.weight")
+
+    # 5 global tensors + num_layers * 13 per-layer tensors (= 356 for 27-layer Gemma-4 ViT)
+    has_std = (
+        "model.vision_tower.std_bias" in reader.tensors
+        and "model.vision_tower.std_scale" in reader.tensors
+    )
+    expected_n = (5 if has_std else 3) + num_layers * 13
+
+    meta_bytes = struct.pack(
+        VIS_META_FMT,
+        VIS_META_MAGIC,
+        vcfg["hidden_size"],
+        vcfg["intermediate_size"],
+        vcfg["num_layers"],
+        vcfg["num_heads"],
+        vcfg["head_dim"],
+        vcfg["patch_size"],
+        vcfg["pooling_kernel_size"],
+        vcfg["position_embedding_size"],
+        vcfg["proj_out_dim"],
+        vcfg["standardize"],
+        vcfg["image_token_id"],
+        vcfg["rope_theta"],
+        vcfg["rms_norm_eps"],
+        vcfg["default_output_length"],
+        0,
+    )
+    assert len(meta_bytes) == VIS_META_SIZE
+
+    writer = FlatBinaryWriter(out_path, G4VIS_MAGIC, expected_n, extra_meta=meta_bytes)
+
+    # Global vision tensors (BF16)
+    writer.add_from_reader(
+        "patch_embedder.input_proj",
+        reader,
+        mark("model.vision_tower.patch_embedder.input_proj.weight"),
+    )
+    writer.add_from_reader(
+        "patch_embedder.position_embedding_table",
+        reader,
+        mark("model.vision_tower.patch_embedder.position_embedding_table"),
+    )
+    if has_std:
+        writer.add_from_reader("std_bias", reader, mark("model.vision_tower.std_bias"))
+        writer.add_from_reader("std_scale", reader, mark("model.vision_tower.std_scale"))
+    writer.add_from_reader(
+        "embed_vision.embedding_projection",
+        reader,
+        mark("model.embed_vision.embedding_projection.weight"),
+    )
+
+    for l in range(num_layers):
+        p = f"model.vision_tower.encoder.layers.{l}."
+        writer.add_from_reader(f"L{l}.input_layernorm", reader, mark(p + "input_layernorm.weight"))
+        writer.add_from_reader(f"L{l}.post_attention_layernorm", reader, mark(p + "post_attention_layernorm.weight"))
+        writer.add_from_reader(f"L{l}.pre_feedforward_layernorm", reader, mark(p + "pre_feedforward_layernorm.weight"))
+        writer.add_from_reader(f"L{l}.post_feedforward_layernorm", reader, mark(p + "post_feedforward_layernorm.weight"))
+        writer.add_from_reader(f"L{l}.attn.q_norm", reader, mark(p + "self_attn.q_norm.weight"))
+        writer.add_from_reader(f"L{l}.attn.k_norm", reader, mark(p + "self_attn.k_norm.weight"))
+        writer.add_from_reader(f"L{l}.attn.q_proj", reader, mark_linear(p + "self_attn.", "q_proj"))
+        writer.add_from_reader(f"L{l}.attn.k_proj", reader, mark_linear(p + "self_attn.", "k_proj"))
+        writer.add_from_reader(f"L{l}.attn.v_proj", reader, mark_linear(p + "self_attn.", "v_proj"))
+        writer.add_from_reader(f"L{l}.attn.o_proj", reader, mark_linear(p + "self_attn.", "o_proj"))
+        writer.add_from_reader(f"L{l}.mlp.gate_proj", reader, mark_linear(p + "mlp.", "gate_proj"))
+        writer.add_from_reader(f"L{l}.mlp.up_proj", reader, mark_linear(p + "mlp.", "up_proj"))
+        writer.add_from_reader(f"L{l}.mlp.down_proj", reader, mark_linear(p + "mlp.", "down_proj"))
+
+        if (l + 1) % 9 == 0 or (l + 1) == num_layers:
+            writer.flush_and_evict()
+            reader.advise_dontneed()
+            print(
+                f"  [g4vis] packed vision layers 0..{l} ({time.perf_counter() - t0:.1f}s, "
+                f"{writer.cur_off / 1e6:.1f} MB)",
+                flush=True,
+            )
+
+    all_vision_src = {
+        k for k in reader.tensors
+        if k.startswith(("model.vision_tower.", "model.embed_vision.", "model.vision_embedder."))
+    }
+    unaccounted = all_vision_src - consumed
+    assert not unaccounted, f"Unaccounted vision tensors in {src_path}: {sorted(unaccounted)[:10]}"
+
+    n_tensors, total_size = writer.finalize()
+    reader.close()
+    evict_page_cache(src_path, is_output=False)
+    evict_page_cache(out_path, is_output=True)
+
+    return {
+        "vision_config": vcfg,
+        "src_vision_tensors": len(all_vision_src),
+        "consumed_src_tensors": len(consumed),
+        "out_tensors": n_tensors,
+        "data_offset": writer.data_offset,
+        "total_size": total_size,
+        "elapsed_sec": time.perf_counter() - t0,
+    }
+
+
 def verify_packed_file(
     packed_path: Path,
     expected_magic: int,
@@ -611,8 +771,11 @@ def verify_packed_file(
         assert total_size == actual_size, f"Size mismatch: hdr={total_size} vs file={actual_size}"
         assert total_size % 64 == 0, f"Total size not 64B aligned: {total_size}"
         assert data_offset % 64 == 0, f"data_offset not 64B aligned: {data_offset}"
-        assert data_offset == align64(HEADER_SIZE + n_tensors * ENTRY_SIZE), (
-            f"Unexpected data_offset: {data_offset}"
+        expected_min_offset = align64(
+            HEADER_SIZE + n_tensors * ENTRY_SIZE + (VIS_META_SIZE if expected_magic == G4VIS_MAGIC else 0)
+        )
+        assert data_offset == expected_min_offset, (
+            f"Unexpected data_offset: {data_offset} != {expected_min_offset}"
         )
 
         table_raw = os.pread(fd, n_tensors * ENTRY_SIZE, HEADER_SIZE)
@@ -685,7 +848,7 @@ def main() -> None:
         default=str(Path(__file__).resolve().parents[3]),
         help="Repository root containing models/",
     )
-    ap.add_argument("--only", choices=("all", "nvfp4", "assistant"), default="all")
+    ap.add_argument("--only", choices=("all", "nvfp4", "assistant", "vision"), default="all")
     ap.add_argument(
         "--nvfp4-src",
         default=None,
@@ -706,6 +869,16 @@ def main() -> None:
         default=None,
         help="Output .g4as file path (default: models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as)",
     )
+    ap.add_argument(
+        "--vision-src",
+        default=None,
+        help="Input checkpoint dir or safetensors for vision sidecar (default: --nvfp4-src or models/Gemma-4-26B-A4B-IT-NVFP4/model.safetensors)",
+    )
+    ap.add_argument(
+        "--vision-out",
+        default=None,
+        help="Output .g4vis sidecar path (default: models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b_vision.g4vis)",
+    )
     args = ap.parse_args()
 
     base = Path(args.base_dir)
@@ -713,6 +886,8 @@ def main() -> None:
     nvfp4_out = Path(args.nvfp4_out) if args.nvfp4_out else (base / "models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b.g4fp4")
     as_src    = Path(args.assistant_src) if args.assistant_src else (base / "models/Gemma-4-26B-A4B-IT-Assistant/model.safetensors")
     as_out    = Path(args.assistant_out) if args.assistant_out else (base / "models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as")
+    vis_src   = Path(args.vision_src) if args.vision_src else nvfp4_src
+    vis_out   = Path(args.vision_out) if args.vision_out else (base / "models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b_vision.g4vis")
 
     if args.only in ("all", "nvfp4"):
         print(f"Packing NVFP4: {nvfp4_src} -> {nvfp4_out}", flush=True)
@@ -778,6 +953,45 @@ def main() -> None:
                 (f"L{last_l}.attn.q_proj", f"model.layers.{last_l}.self_attn.q_proj.weight", 0),
                 (f"L{last_l}.mlp.down_proj", f"model.layers.{last_l}.mlp.down_proj.weight", 0),
             ],
+        )
+        print(f"  Verify stats: {json.dumps(ver)}", flush=True)
+
+    if args.only == "vision":
+        print(f"Packing Vision: {vis_src} -> {vis_out}", flush=True)
+        info = pack_gemma4_vision(vis_src, vis_out)
+        print(f"  Pack stats: {json.dumps(info)}", flush=True)
+        last_l = info["vision_config"]["num_layers"] - 1
+        reader_chk = SafetensorsReader(vis_src)
+        try:
+            q0_src = (
+                "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight"
+                if "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight" in reader_chk.tensors
+                else "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight"
+            )
+            dlast_src = (
+                f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.linear.weight"
+                if f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.linear.weight" in reader_chk.tensors
+                else f"model.vision_tower.encoder.layers.{last_l}.mlp.down_proj.weight"
+            )
+            has_std = "model.vision_tower.std_bias" in reader_chk.tensors
+        finally:
+            reader_chk.close()
+        spot_checks = [
+            ("patch_embedder.input_proj", "model.vision_tower.patch_embedder.input_proj.weight", 0),
+            ("patch_embedder.position_embedding_table", "model.vision_tower.patch_embedder.position_embedding_table", 0),
+            ("embed_vision.embedding_projection", "model.embed_vision.embedding_projection.weight", 0),
+            ("L0.input_layernorm", "model.vision_tower.encoder.layers.0.input_layernorm.weight", 0),
+            ("L0.attn.q_proj", q0_src, 0),
+            (f"L{last_l}.mlp.down_proj", dlast_src, 0),
+        ]
+        if has_std:
+            spot_checks.append(("std_bias", "model.vision_tower.std_bias", 0))
+            spot_checks.append(("std_scale", "model.vision_tower.std_scale", 0))
+        ver = verify_packed_file(
+            vis_out,
+            G4VIS_MAGIC,
+            vis_src,
+            spot_checks=spot_checks,
         )
         print(f"  Verify stats: {json.dumps(ver)}", flush=True)
 

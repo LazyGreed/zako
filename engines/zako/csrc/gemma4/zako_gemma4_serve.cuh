@@ -98,6 +98,13 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         int  prefill_pos = 0;
         std::chrono::steady_clock::time_point t_pf0{};
 
+        // Multimodal vision prefill state (nullptr/false for text-only requests)
+        bool            has_vision = false;
+        VisionShmPacket vis_pkt{};
+        __nv_bfloat16*  d_vis_emb  = nullptr;
+        int             n_vis      = 0;
+        int             vis_offset = 0;
+
         // Assistant speculative decoding state (active_decode == 1)
         long   spec_drafted     = 0;
         long   spec_accepted    = 0;
@@ -135,8 +142,37 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         std::vector<int32_t> prompt;
         std::vector<int32_t> stops;
         SamplingParams sp{};
+        bool has_vision = false;
+        VisionShmPacket vis_pkt{};
     };
     std::deque<PendingReq> pending;
+
+    struct VisCleanupGuard {
+        std::vector<SlotRuntime>* rt_vec;
+        cudaStream_t st;
+        ~VisCleanupGuard() {
+            if (!rt_vec) return;
+            bool synced = false;
+            for (auto& r : *rt_vec) {
+                if (r.d_vis_emb != nullptr) {
+                    if (!synced && st) {
+                        cudaStreamSynchronize(st);
+                        synced = true;
+                    }
+                    cudaFree(r.d_vis_emb);
+                    r.d_vis_emb = nullptr;
+                }
+            }
+        }
+    } vis_cleanup_guard{&rt, stream};
+
+    auto unlink_vis_shm_safe = [](const std::string& raw) {
+        std::string clean = vis_detail::sanitize_shm_name(raw);
+        if (!clean.empty()) {
+            std::string unlink_name = "/" + clean;
+            ::shm_unlink(unlink_name.c_str());
+        }
+    };
 
     auto ensure_slot_grammars = [&]() -> bool {
         if (slot_grammars_inited) return true;
@@ -196,6 +232,20 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         s.grammar.reset(zako_grammar::GrammarMode::NONE, {});
         if (last_h_norm_slot == sid) {
             last_h_norm_slot = -1;
+        }
+
+        auto& r = rt[static_cast<size_t>(sid)];
+        if (r.d_vis_emb != nullptr) {
+            if (stream) CUDA_CHECK(cudaStreamSynchronize(stream));
+            cudaFree(r.d_vis_emb);
+            r.d_vis_emb = nullptr;
+        }
+        r.n_vis = 0;
+        r.vis_offset = 0;
+        r.vis_pkt = VisionShmPacket{};
+        if (r.has_vision) {
+            retain_kv = false;
+            r.has_vision = false;
         }
 
         auto& pcache = slot_prefix_caches[static_cast<size_t>(sid)];
@@ -259,8 +309,11 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             }
 
             // O(S * L) LCP scan across IDLE_WARM slots with cold-first / LRU-warm fallback.
+            // Image-bearing prompts bypass prefix reuse (effective_prompt_len = 0) so image spans
+            // are never cross-contaminated across prompts while preserving warm text slots.
             PrefixMatchResult match = PrefixSlotMatcher::select_idle_slot(
-                slot_retention, slot_prefix_caches, front.prompt, prompt_len);
+                slot_retention, slot_prefix_caches, front.prompt,
+                front.has_vision ? 0 : prompt_len);
             if (match.slot_id < 0) break;
 
             if (use_paged_global_kv) {
@@ -364,6 +417,11 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             r.prefill_started = false;
             r.prefill_cached_len = 0;
             r.prefill_pos = 0;
+            r.has_vision = req.has_vision;
+            r.vis_pkt = std::move(req.vis_pkt);
+            r.d_vis_emb = nullptr;
+            r.n_vis = 0;
+            r.vis_offset = 0;
             r.spec_drafted = 0;
             r.spec_accepted = 0;
             r.spec_rounds = 0;
@@ -510,6 +568,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             req.rid = rid;
             req.max_new = std::max(1, req_max_new);
             req.sp = default_sp;
+            std::string vis_shm;
             std::string kv_tok;
             while (iss >> kv_tok) {
                 size_t eq = kv_tok.find('=');
@@ -526,11 +585,30 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 else if (k == "seed") req.sp.seed = std::strtoull(v.c_str(), nullptr, 10);
                 else if (k == "grammar") req.sp.grammar_mode = parse_grammar_mode_str(v);
                 else if (k == "schema_keys") parse_csv_strings(v, req.sp.schema_keys);
+                else if (k == "vis_shm") vis_shm = v;
             }
             if (!parse_i32_csv_local(ids_csv, req.prompt)) {
+                if (!vis_shm.empty()) unlink_vis_shm_safe(vis_shm);
                 std::printf("ERR %s invalid_prompt_ids\n", rid.c_str());
                 std::fflush(stdout);
                 return;
+            }
+            if (!vis_shm.empty()) {
+                if (!vision || !vision->is_loaded()) {
+                    unlink_vis_shm_safe(vis_shm);
+                    std::printf("ERR %s vision_not_loaded\n", rid.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                std::string vis_err;
+                if (!vision->read_vis_shm(vis_shm, req.vis_pkt, &vis_err)) {
+                    std::fprintf(stderr, "[zako-gemma4-batch] read_vis_shm failed rid=%s: %s\n",
+                                 rid.c_str(), vis_err.c_str());
+                    std::printf("ERR %s vision_shm_error\n", rid.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                req.has_vision = true;
             }
             if (stops_csv == "-" || stops_csv == "default") {
                 req.stops = {cfg.eos_token_id, cfg.eot_token_id};
@@ -633,6 +711,31 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 r.prefill_pos        = cached_len;
                 r.t_pf0              = std::chrono::steady_clock::now();
                 r.prefill_started    = true;
+                if (r.has_vision) {
+                    const int est_vis = r.vis_pkt.total_soft_tokens(vision->config().pooling_kernel_size);
+                    if (est_vis > 0) {
+                        const size_t vis_bytes = static_cast<size_t>(est_vis) *
+                                                 static_cast<size_t>(cfg.hidden_size) * sizeof(__nv_bfloat16);
+                        cudaError_t alloc_err = cudaMalloc(&r.d_vis_emb, vis_bytes);
+                        if (alloc_err != cudaSuccess) {
+                            std::fprintf(stderr, "[zako-gemma4-batch] vision alloc failed rid=%s: %s\n",
+                                         s.request_id.c_str(), cudaGetErrorString(alloc_err));
+                            std::printf("ERR %s vision_oom\n", s.request_id.c_str());
+                            std::fflush(stdout);
+                            release_batch_slot(sid, false);
+                            continue;
+                        }
+                        std::string vis_err;
+                        if (!vision->encode(r.vis_pkt, r.d_vis_emb, r.n_vis, stream, &vis_err)) {
+                            std::fprintf(stderr, "[zako-gemma4-batch] vision encode failed rid=%s: %s\n",
+                                         s.request_id.c_str(), vis_err.c_str());
+                            std::printf("ERR %s vision_encode_failed\n", s.request_id.c_str());
+                            std::fflush(stdout);
+                            release_batch_slot(sid, false);
+                            continue;
+                        }
+                    }
+                }
             }
 
             const bool interleaved = (active_decode_count > 0);
@@ -652,11 +755,21 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                     prefill_oom = true;
                     break;
                 }
+                const int32_t* chunk_ptr = s.prompt_tokens.data() + r.prefill_pos;
                 CUDA_CHECK(cudaMemcpyAsync(
-                    d_token_ids, s.prompt_tokens.data() + r.prefill_pos,
+                    d_token_ids, chunk_ptr,
                     static_cast<size_t>(c) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, stream));
-                forward_device(c, r.prefill_pos, nullptr, compute_last);
+                forward_device(c, r.prefill_pos, nullptr, compute_last, false,
+                               r.d_vis_emb, r.n_vis, r.vis_offset);
+                if (r.d_vis_emb != nullptr && r.n_vis > r.vis_offset) {
+                    const int img_tok = vision ? vision->config().image_token_id : 258880;
+                    int chunk_img = 0;
+                    for (int i = 0; i < c; ++i) {
+                        if (chunk_ptr[i] == img_tok) ++chunk_img;
+                    }
+                    r.vis_offset += chunk_img;
+                }
                 r.prefill_pos += c;
                 last_h_norm_slot = -1;
                 if (interleaved) break;
@@ -672,12 +785,23 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
             // Prefill complete for this slot
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (r.d_vis_emb != nullptr) {
+                cudaFree(r.d_vis_emb);
+                r.d_vis_emb = nullptr;
+            }
+            r.n_vis = 0;
+            r.vis_offset = 0;
+            r.vis_pkt = VisionShmPacket{};
             const int compute_tokens = prompt_len - r.prefill_cached_len;
             double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - r.t_pf0).count();
             r.pf_tps = (pf_sec > 1e-9 && compute_tokens > 0)
                 ? (static_cast<double>(compute_tokens) / pf_sec) : 0.0;
-            pcache.commit_prefill(s.prompt_tokens.data(), r.prefill_cached_len, prompt_len);
-            dedup_or_register_cow_prefix_pages(sid, s.prompt_tokens.data(), prompt_len);
+            if (r.has_vision) {
+                pcache.reset();
+            } else {
+                pcache.commit_prefill(s.prompt_tokens.data(), r.prefill_cached_len, prompt_len);
+                dedup_or_register_cow_prefix_pages(sid, s.prompt_tokens.data(), prompt_len);
+            }
             r.pos = prompt_len;
             for (int32_t t : s.prompt_tokens) r.token_counts[t]++;
 
@@ -863,8 +987,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                     }
                 }
 
-                slot_prefix_caches[static_cast<size_t>(sid)].append_verified(
-                    spec_verify_ids.data(), 1 + n_acc, B_ver);
+                if (!r.has_vision) {
+                    slot_prefix_caches[static_cast<size_t>(sid)].append_verified(
+                        spec_verify_ids.data(), 1 + n_acc, B_ver);
+                }
                 r.pos += 1 + n_acc;
                 last_h_norm_slot = sid;
                 r.backbone_h_row = n_acc;
@@ -885,7 +1011,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                     continue;
                 }
                 forward_decode_b1_slot(sid, tok, r.pos);
-                slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
+                if (!r.has_vision) {
+                    slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
+                }
                 r.pos += 1;
                 zako_grammar::JsonGrammarMask* active_g =
                     (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
@@ -957,8 +1085,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 for (int i = 0; i < B; ++i) {
                     const int sid = batch_plan.slots[static_cast<size_t>(i)];
                     auto& r = rt[static_cast<size_t>(sid)];
-                    slot_prefix_caches[static_cast<size_t>(sid)].append_token(
-                        batch_plan.tokens[static_cast<size_t>(i)]);
+                    if (!r.has_vision) {
+                        slot_prefix_caches[static_cast<size_t>(sid)].append_token(
+                            batch_plan.tokens[static_cast<size_t>(i)]);
+                    }
                     r.pos      += 1;
                     r.next_tok  = batch_sampled_toks[static_cast<size_t>(i)];
                 }
@@ -969,7 +1099,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 auto& s = slots[static_cast<size_t>(sid)];
                 auto& r = rt[static_cast<size_t>(sid)];
                 forward_decode_b1_slot(sid, tok, pos);
-                slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
+                if (!r.has_vision) {
+                    slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
+                }
                 r.pos += 1;
                 zako_grammar::JsonGrammarMask* active_g =
                     (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;

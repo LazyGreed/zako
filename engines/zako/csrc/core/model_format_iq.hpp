@@ -108,6 +108,76 @@ struct Q4IQTensorEntry {
 static_assert(sizeof(Q4IQHeader) == 32, "Q4IQHeader size mismatch");
 static_assert(sizeof(Q4IQTensorEntry) == 184, "Q4IQTensorEntry size mismatch");
 
+#ifdef __CUDACC__
+#define ZAKO_HD __host__ __device__
+#else
+#define ZAKO_HD
+#endif
+
+// Domain descriptor for MoE Gate/Up expert projection layout.
+// When gate_type == up_type (38/40 layers), kernels take the zero-overhead fused path;
+// when gate_type != up_type (e.g., Q4_K gate + Q5_K up), gate_ptr / up_ptr use independent row strides.
+struct MoeGateUpLayout {
+    uint32_t gate_type      = 0;
+    uint32_t up_type        = 0;
+    size_t   gate_row_bytes = 0;
+    size_t   up_row_bytes   = 0;
+    size_t   up_off         = 0;
+
+    ZAKO_HD inline bool is_split() const { return gate_type != up_type; }
+
+    ZAKO_HD inline const uint8_t* gate_ptr(const uint8_t* base, int row) const {
+        return base + (size_t)row * gate_row_bytes;
+    }
+
+    ZAKO_HD inline const uint8_t* up_ptr(const uint8_t* base, int row) const {
+        return base + up_off + (size_t)row * up_row_bytes;
+    }
+};
+
+struct MoeGateUpRowPtrs {
+    const uint8_t* gate_ptr = nullptr;
+    const uint8_t* up_ptr   = nullptr;
+};
+
+struct MoeLayerMeta {
+    MoeGateUpLayout gu{};
+    uint32_t dn_type      = 0;
+    size_t   dn_row_bytes = 0;
+    size_t   dn_off       = 0;
+    size_t   blob_bytes   = 0;
+};
+
+inline bool is_supported_split_gu_pair(uint32_t g_type, uint32_t u_type) {
+    auto is_kquant = [](uint32_t t) {
+        return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
+    };
+    return g_type != u_type && is_kquant(g_type) && is_kquant(u_type);
+}
+
+// Parse L{l}.moe.meta (legacy 7-int64 fused format or 9-int64 split gate/up format).
+// Legacy .q4iq files (count == 7) default up_type = gate_type and up_row_bytes = gate_row_bytes.
+inline bool parse_moe_layer_meta(const int64_t* meta, size_t count, MoeLayerMeta& out) {
+    if (!meta || count < 7) return false;
+    out.gu.gate_type      = (uint32_t)meta[0];
+    out.dn_type           = (uint32_t)meta[1];
+    out.gu.gate_row_bytes = (size_t)meta[2];
+    out.dn_row_bytes      = (size_t)meta[3];
+    out.gu.up_off         = (size_t)meta[4];
+    out.dn_off            = (size_t)meta[5];
+    out.blob_bytes        = (size_t)meta[6];
+    if (count >= 9) {
+        out.gu.up_type      = (uint32_t)meta[7];
+        out.gu.up_row_bytes = (size_t)meta[8];
+    } else {
+        out.gu.up_type      = out.gu.gate_type;
+        out.gu.up_row_bytes = out.gu.gate_row_bytes;
+    }
+    return true;
+}
+
+#undef ZAKO_HD
+
 // Qwen4-35B-A3B exact architectural constants
 static constexpr int NUM_LAYERS      = 40;
 static constexpr int HIDDEN_SIZE     = 2048;

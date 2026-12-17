@@ -818,9 +818,15 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                 d_topk_ids, nullptr, dec_ptrs, lw.d_uva_mask, lw.dn_off, (size_t)HIDDEN_SIZE * lw.dn_row_bytes);
             CUDA_CHECK(cudaEventRecord(ev_uva_pf_done, uva_pf_stream));
         }
-        #define CALL_MOE_GU_T1(GT) k_moe_gu_silu_q8_t1<GT><<<dim3(8, 16), 256, 0, stream>>>(dec_ptrs, d_topk_ids, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-        DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_T1);
-        #undef CALL_MOE_GU_T1
+        if (!lw.moe_gu.is_split()) {
+            #define CALL_MOE_GU_T1(GT) k_moe_gu_silu_q8_t1<GT><<<dim3(8, 16), 256, 0, stream>>>(dec_ptrs, d_topk_ids, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+            DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_T1);
+            #undef CALL_MOE_GU_T1
+        } else {
+            #define CALL_MOE_GU_T1_SPLIT(GT, UT) k_moe_gu_silu_q8_t1_split<GT, UT><<<dim3(8, 16), 256, 0, stream>>>(dec_ptrs, d_topk_ids, d_q8_2048, d_moe_inter_q8, lw.moe_gu.gate_row_bytes, lw.moe_gu.up_row_bytes, lw.moe_gu.up_off)
+            DISPATCH_SPLIT_GU_TYPE(lw.moe_gu.gate_type, lw.moe_gu.up_type, CALL_MOE_GU_T1_SPLIT);
+            #undef CALL_MOE_GU_T1_SPLIT
+        }
         #define CALL_MOE_DN_T1(GT) k_moe_down_t1<GT><<<dim3(8, 256), 128, 0, stream>>>(dec_ptrs, d_topk_ids, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
         DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_T1);
         #undef CALL_MOE_DN_T1
@@ -833,8 +839,9 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
             const char* env = std::getenv("ZAKO_VERIFY_S8TC_MIN_B");
             return (env && env[0]) ? std::atoi(env) : 192;
         }();
+        const bool gu_s8tc_ok = gtype_supports_moe_s8tc(lw.moe_gu.gate_type) && gtype_supports_moe_s8tc(lw.moe_gu.up_type);
         const bool verify_s8tc_ok = (exact_path && verify_s8tc_min_b > 0 && B >= verify_s8tc_min_b && !do_cpu_cold &&
-            (gtype_supports_moe_s8tc(lw.gu_type) || gtype_supports_moe_s8tc(lw.dn_type)));
+            (gu_s8tc_ok || gtype_supports_moe_s8tc(lw.dn_type)));
         const bool use_wl = (!exact_path) || verify_s8tc_ok;
         k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
             d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
@@ -848,18 +855,36 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                 exact_ptrs = lw.d_exp_ptrs_staged;
             }
             const int wl_grid = std::min(max_moe_tiles, 256 + (B * 8 + 63) / 64);
-            if (verify_s8tc_ok && gtype_supports_moe_s8tc(lw.gu_type)) {
-                #define CALL_MOE_GU_VWL(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(exact_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_VWL);
-                #undef CALL_MOE_GU_VWL
+            if (verify_s8tc_ok && gu_s8tc_ok) {
+                if (!lw.moe_gu.is_split()) {
+                    #define CALL_MOE_GU_VWL(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(exact_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                    DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_VWL);
+                    #undef CALL_MOE_GU_VWL
+                } else {
+                    #define CALL_MOE_GU_VWL_SPLIT(GT, UT) k_moe_gu_silu_s8tc_pf_wl_split<GT, UT><<<dim3(wl_grid, 16), 256, 0, stream>>>(exact_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.moe_gu.gate_row_bytes, lw.moe_gu.up_row_bytes, lw.moe_gu.up_off)
+                    DISPATCH_SPLIT_GU_TYPE(lw.moe_gu.gate_type, lw.moe_gu.up_type, CALL_MOE_GU_VWL_SPLIT);
+                    #undef CALL_MOE_GU_VWL_SPLIT
+                }
             } else if (B <= 4) {
-                #define CALL_MOE_GU_GRP(GT) k_moe_gu_silu_q8_grouped_v2<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_GRP);
-                #undef CALL_MOE_GU_GRP
+                if (!lw.moe_gu.is_split()) {
+                    #define CALL_MOE_GU_GRP(GT) k_moe_gu_silu_q8_grouped_v2<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                    DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_GRP);
+                    #undef CALL_MOE_GU_GRP
+                } else {
+                    #define CALL_MOE_GU_GRP_SPLIT(GT, UT) k_moe_gu_silu_q8_grouped_v2_split<GT, UT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.moe_gu.gate_row_bytes, lw.moe_gu.up_row_bytes, lw.moe_gu.up_off)
+                    DISPATCH_SPLIT_GU_TYPE(lw.moe_gu.gate_type, lw.moe_gu.up_type, CALL_MOE_GU_GRP_SPLIT);
+                    #undef CALL_MOE_GU_GRP_SPLIT
+                }
             } else {
-                #define CALL_MOE_GU_SM121(GT) k_moe_gu_silu_q8_grouped_sm121<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_SM121);
-                #undef CALL_MOE_GU_SM121
+                if (!lw.moe_gu.is_split()) {
+                    #define CALL_MOE_GU_SM121(GT) k_moe_gu_silu_q8_grouped_sm121<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                    DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_SM121);
+                    #undef CALL_MOE_GU_SM121
+                } else {
+                    #define CALL_MOE_GU_SM121_SPLIT(GT, UT) k_moe_gu_silu_q8_grouped_sm121_split<GT, UT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(exact_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.moe_gu.gate_row_bytes, lw.moe_gu.up_row_bytes, lw.moe_gu.up_off)
+                    DISPATCH_SPLIT_GU_TYPE(lw.moe_gu.gate_type, lw.moe_gu.up_type, CALL_MOE_GU_SM121_SPLIT);
+                    #undef CALL_MOE_GU_SM121_SPLIT
+                }
             }
             if (verify_s8tc_ok && gtype_supports_moe_s8tc(lw.dn_type)) {
                 #define CALL_MOE_DN_VWL(GT) k_moe_down_s8tc_pf_wl<GT, false><<<dim3(wl_grid, 64), 256, 0, stream>>>(exact_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
@@ -884,14 +909,26 @@ inline void Qwen4IQEngine::run_layer_routed_moe_canonical(
                 pf_ptrs = lw.d_exp_ptrs_staged;
             }
             int wl_grid = std::min(max_moe_tiles, 256 + (B * 8 + 63) / 64);
-            if (gtype_supports_moe_s8tc(lw.gu_type)) {
-                #define CALL_MOE_GU_WL(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(pf_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_WL);
-                #undef CALL_MOE_GU_WL
+            if (gu_s8tc_ok) {
+                if (!lw.moe_gu.is_split()) {
+                    #define CALL_MOE_GU_WL(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(pf_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                    DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_WL);
+                    #undef CALL_MOE_GU_WL
+                } else {
+                    #define CALL_MOE_GU_WL_SPLIT(GT, UT) k_moe_gu_silu_s8tc_pf_wl_split<GT, UT><<<dim3(wl_grid, 16), 256, 0, stream>>>(pf_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.moe_gu.gate_row_bytes, lw.moe_gu.up_row_bytes, lw.moe_gu.up_off)
+                    DISPATCH_SPLIT_GU_TYPE(lw.moe_gu.gate_type, lw.moe_gu.up_type, CALL_MOE_GU_WL_SPLIT);
+                    #undef CALL_MOE_GU_WL_SPLIT
+                }
             } else {
-                #define CALL_MOE_GU_PF(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(256, 16), 256, 0, stream>>>(pf_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF);
-                #undef CALL_MOE_GU_PF
+                if (!lw.moe_gu.is_split()) {
+                    #define CALL_MOE_GU_PF(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(256, 16), 256, 0, stream>>>(pf_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                    DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF);
+                    #undef CALL_MOE_GU_PF
+                } else {
+                    #define CALL_MOE_GU_PF_SPLIT(GT, UT) k_moe_gu_silu_q8_pf_split<GT, UT><<<dim3(256, 16), 256, 0, stream>>>(pf_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.moe_gu.gate_row_bytes, lw.moe_gu.up_row_bytes, lw.moe_gu.up_off)
+                    DISPATCH_SPLIT_GU_TYPE(lw.moe_gu.gate_type, lw.moe_gu.up_type, CALL_MOE_GU_PF_SPLIT);
+                    #undef CALL_MOE_GU_PF_SPLIT
+                }
             }
             if (gtype_supports_moe_s8tc(lw.dn_type)) {
                 #define CALL_MOE_DN_WL(GT) k_moe_down_s8tc_pf_wl<GT, true><<<dim3(wl_grid, 64), 256, 0, stream>>>(pf_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
@@ -949,7 +986,7 @@ inline void Qwen4IQEngine::ensure_batch_layer_graphs(int B) {
         return ex;
     };
     for (int l = 0; l < NUM_LAYERS; ++l) {
-        if (layers[l].gu_type != GGML_TYPE_Q4_K || layers[l].dn_type != GGML_TYPE_Q4_K) continue;
+        if (!layers[l].is_pure_q4k_moe()) continue;
         g_mb_pre_cache[B][l] = cap([&, l, B]() {
             double dummy_pt0 = 0.0;
             run_layer_pre_canonical(l, B, false, false, true, true, nullptr, 0, true, true, true, false, dummy_pt0);
@@ -1114,7 +1151,7 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
                            && vram_experts < total_experts);
         bool do_cpu_cold_lg = (layer_graphs_captured && !use_lamq && lg_mb >= 0 && use_cpu_cold_moe && !in_graph_capture && !do_prof && !tree_on
                                && !is_multi_slot && cur_kv_base == 0 && pos_ptr == d_pos
-                               && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
+                               && vram_experts < total_experts && lw.is_pure_q4k_moe());
         bool do_batch_lg = (batch_lg_ready && !tree_on && g_mb_pre_cache[B][l] != nullptr && g_mb_moe_cache[B][l] != nullptr);
         bool do_cpu_cold = false;
         if (do_lamq_lg) {
@@ -1223,7 +1260,7 @@ inline void Qwen4IQEngine::forward_target_body(int B, bool is_verify, bool use_s
         } else {
             bool do_lamq_gpu_nvme = (use_lamq && !in_graph_capture && !stage_this_layer && B <= LAMQ_CHUNK_B && vram_experts < total_experts && exp_direct_fd >= 0);
             do_cpu_cold = (!use_lamq && use_cpu_cold_moe && !in_graph_capture && exact_path && B <= 16
-                           && vram_experts < total_experts && lw.gu_type == GGML_TYPE_Q4_K && lw.dn_type == GGML_TYPE_Q4_K);
+                           && vram_experts < total_experts && lw.is_pure_q4k_moe());
             run_layer_pre_canonical(l, B, is_verify, use_sparse, exact_path, need_dense_q8,
                                     pos_ptr, pos_imm, is_multi_slot, do_cpu_cold || do_lamq_gpu_nvme, false, do_prof, pt0);
             if (do_lamq_gpu_nvme) {

@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <math.h>
+#include <type_traits>
 
 namespace lamq {
 
@@ -1375,7 +1376,31 @@ __global__ void qwen4_q_norm_rope_sm120_kernel(
     }
 }
 
-// K RMSNorm + Partial RoPE + q8_0 quantize K & V into [2, cap, 256] int8 + [2, cap, 8] fp16 scales
+#ifndef ZAKO_E2M1_KV_HELPERS
+#define ZAKO_E2M1_KV_HELPERS
+__device__ __forceinline__ uint8_t f32_to_e2m1(float x) {
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float ax = fabsf(x);
+    uint8_t mag = (ax < 0.25f) ? 0u :
+                  (ax < 0.75f) ? 1u :
+                  (ax < 1.25f) ? 2u :
+                  (ax < 1.75f) ? 3u :
+                  (ax < 2.50f) ? 4u :
+                  (ax < 3.50f) ? 5u :
+                  (ax < 5.00f) ? 6u : 7u;
+    return sign | mag;
+}
+__device__ __forceinline__ float e2m1_to_f32(uint8_t n) {
+    static constexpr float kLut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kLut[n & 0xFu];
+}
+#endif
+
+// K RMSNorm + Partial RoPE + q8_0 / fp4 (e2m1) quantize K & V into [2, cap, 256|128] + [2, cap, 8] fp16 scales
+template <bool FP4_KV = false>
 __global__ void qwen4_kv_write_q8_sm120_kernel(
     const __nv_bfloat16* __restrict__ k_raw, // [T, 2, 256]
     const __nv_bfloat16* __restrict__ v_raw, // [T, 2, 256]
@@ -1442,23 +1467,42 @@ __global__ void qwen4_kv_write_q8_sm120_kernel(
         k_abs = fmaxf(k_abs, __shfl_xor_sync(0xffffffffu, k_abs, s));
         v_abs = fmaxf(v_abs, __shfl_xor_sync(0xffffffffu, v_abs, s));
     }
-    float k_scale = fmaxf(k_abs, 1e-8f) * (1.0f / 127.0f);
-    float v_scale = fmaxf(v_abs, 1e-8f) * (1.0f / 127.0f);
-    // Match exact fp16 scale rounding
-    __half k_sc_h = __float2half(k_scale);
-    __half v_sc_h = __float2half(v_scale);
-
-    int kq = (int)rintf(k_final / k_scale);
-    int vq = (int)rintf(v_final / v_scale);
-    kq = max(-127, min(127, kq));
-    vq = max(-127, min(127, vq));
-
     bool in_v = (pos < vram_cap);
     int lp = in_v ? pos : (pos - vram_cap);
     int stride = in_v ? vram_cap : uva_cap;
-    int64_t base_q = ((int64_t)h * stride + lp) * 256 + d;
-    (in_v ? k_q8 : k_q8_uva)[base_q] = (int8_t)kq;
-    (in_v ? v_q8 : v_q8_uva)[base_q] = (int8_t)vq;
+    __half k_sc_h, v_sc_h;
+    if constexpr (FP4_KV) {
+        float k_scale = fmaxf(k_abs, 1e-8f) * (1.0f / 6.0f);
+        float v_scale = fmaxf(v_abs, 1e-8f) * (1.0f / 6.0f);
+        k_sc_h = __float2half(k_scale);
+        v_sc_h = __float2half(v_scale);
+        uint32_t kq = f32_to_e2m1(k_final / k_scale);
+        uint32_t vq = f32_to_e2m1(v_final / v_scale);
+        uint32_t kq_hi = __shfl_down_sync(0xffffffffu, kq, 1);
+        uint32_t vq_hi = __shfl_down_sync(0xffffffffu, vq, 1);
+        if ((d & 1) == 0) {
+            uint8_t kp = (uint8_t)((kq & 0xFu) | ((kq_hi & 0xFu) << 4));
+            uint8_t vp = (uint8_t)((vq & 0xFu) | ((vq_hi & 0xFu) << 4));
+            int64_t base_q = ((int64_t)h * stride + lp) * 128 + (d >> 1);
+            (in_v ? k_q8 : k_q8_uva)[base_q] = (int8_t)kp;
+            (in_v ? v_q8 : v_q8_uva)[base_q] = (int8_t)vp;
+        }
+    } else {
+        float k_scale = fmaxf(k_abs, 1e-8f) * (1.0f / 127.0f);
+        float v_scale = fmaxf(v_abs, 1e-8f) * (1.0f / 127.0f);
+        // Match exact fp16 scale rounding
+        k_sc_h = __float2half(k_scale);
+        v_sc_h = __float2half(v_scale);
+
+        int kq = (int)rintf(k_final / k_scale);
+        int vq = (int)rintf(v_final / v_scale);
+        kq = max(-127, min(127, kq));
+        vq = max(-127, min(127, vq));
+
+        int64_t base_q = ((int64_t)h * stride + lp) * 256 + d;
+        (in_v ? k_q8 : k_q8_uva)[base_q] = (int8_t)kq;
+        (in_v ? v_q8 : v_q8_uva)[base_q] = (int8_t)vq;
+    }
     if (lane == 0) {
         int64_t base_s = ((int64_t)h * stride + lp) * 8 + warp;
         (in_v ? k_sc : k_sc_uva)[base_s] = k_sc_h;
@@ -2612,6 +2656,7 @@ __global__ void qwen4_moe_reduce_hc_combine_bf16_sm120_kernel(
 // ============================================================================
 static constexpr int QSA_SPLITS = 16;
 
+template <bool FP4_KV = false>
 __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
     const __nv_bfloat16* __restrict__ q,       // [T, 16, 256]
     const int8_t* __restrict__ k_q8,           // [2, vram_cap, 256]
@@ -2682,19 +2727,22 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
-    const int8_t* kh_q8 = k_q8 + (int64_t)kv_h * vram_cap * 256;
+    static constexpr int KV_BPT = FP4_KV ? 128 : 256;
+    using VecT = std::conditional_t<FP4_KV, int2, int4>;
+
+    const int8_t* kh_q8 = k_q8 + (int64_t)kv_h * vram_cap * KV_BPT;
     const __half* kh_sc = k_sc + (int64_t)kv_h * vram_cap * 8;
-    const int8_t* vh_q8 = v_q8 + (int64_t)kv_h * vram_cap * 256;
+    const int8_t* vh_q8 = v_q8 + (int64_t)kv_h * vram_cap * KV_BPT;
     const __half* vh_sc = v_sc + (int64_t)kv_h * vram_cap * 8;
-    const int8_t* kh_q8_u = k_q8_uva ? (k_q8_uva + (int64_t)kv_h * uva_cap * 256) : nullptr;
+    const int8_t* kh_q8_u = k_q8_uva ? (k_q8_uva + (int64_t)kv_h * uva_cap * KV_BPT) : nullptr;
     const __half* kh_sc_u = k_sc_uva ? (k_sc_uva + (int64_t)kv_h * uva_cap * 8) : nullptr;
-    const int8_t* vh_q8_u = v_q8_uva ? (v_q8_uva + (int64_t)kv_h * uva_cap * 256) : nullptr;
+    const int8_t* vh_q8_u = v_q8_uva ? (v_q8_uva + (int64_t)kv_h * uva_cap * KV_BPT) : nullptr;
     const __half* vh_sc_u = v_sc_uva ? (v_sc_uva + (int64_t)kv_h * uva_cap * 8) : nullptr;
     const int* tg = top_groups + (int64_t)t * 512;
 
-    // Stage 4 KV tokens at a time into smem (128 threads = 4 tokens x 2 (K+V) x 16 int4s = EXACTLY 1 int4/thread!)
-    __shared__ int4 s_k[4][16];
-    __shared__ int4 s_v[4][16];
+    // Stage 4 KV tokens at a time into smem (128 threads = 4 tokens x 2 (K+V) x 16 VecT = EXACTLY 1 VecT/thread!)
+    __shared__ VecT s_k[4][16];
+    __shared__ VecT s_v[4][16];
     __shared__ float s_ks[4][8];
     __shared__ float s_vs[4][8];
 
@@ -2702,7 +2750,7 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
 
     for (int base = idx0; base < idx1; base += 4) {
         int nb = min(4, idx1 - base);
-        // hw=0..3 loads K[0..3], hw=4..7 loads V[0..3] (100% coalesced int4 bursts!)
+        // hw=0..3 loads K[0..3], hw=4..7 loads V[0..3] (100% coalesced VecT bursts!)
         int tok_slot = hw & 3;
         if (tok_slot < nb) {
             int idx = base + tok_slot;
@@ -2712,12 +2760,12 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
             if (hw < 4) {
                 const int8_t* kp = in_v ? kh_q8 : kh_q8_u;
                 const __half* ksp = in_v ? kh_sc : kh_sc_u;
-                s_k[tok_slot][l16] = reinterpret_cast<const int4*>(kp + (int64_t)lp * 256)[l16];
+                s_k[tok_slot][l16] = reinterpret_cast<const VecT*>(kp + (int64_t)lp * KV_BPT)[l16];
                 if (l16 < 8) s_ks[tok_slot][l16] = __half2float(ksp[(int64_t)lp * 8 + l16]);
             } else {
                 const int8_t* vp = in_v ? vh_q8 : vh_q8_u;
                 const __half* vsp = in_v ? vh_sc : vh_sc_u;
-                s_v[tok_slot][l16] = reinterpret_cast<const int4*>(vp + (int64_t)lp * 256)[l16];
+                s_v[tok_slot][l16] = reinterpret_cast<const VecT*>(vp + (int64_t)lp * KV_BPT)[l16];
                 if (l16 < 8) s_vs[tok_slot][l16] = __half2float(vsp[(int64_t)lp * 8 + l16]);
             }
         }
@@ -2726,12 +2774,22 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
         float scores[4];
         float tile_m = m_max;
         for (int b = 0; b < nb; ++b) {
-            int4 kv4 = s_k[b][l16];
-            const int8_t* kb = reinterpret_cast<const int8_t*>(&kv4);
+            VecT kv = s_k[b][l16];
             float ks = s_ks[b][blk32];
             float dot = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) dot = fmaf(q_reg[j], (float)kb[j], dot);
+            if constexpr (FP4_KV) {
+                const uint8_t* kb = reinterpret_cast<const uint8_t*>(&kv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t pk = kb[j];
+                    dot = fmaf(q_reg[2 * j],     e2m1_to_f32(pk & 0xFu), dot);
+                    dot = fmaf(q_reg[2 * j + 1], e2m1_to_f32(pk >> 4),   dot);
+                }
+            } else {
+                const int8_t* kb = reinterpret_cast<const int8_t*>(&kv);
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) dot = fmaf(q_reg[j], (float)kb[j], dot);
+            }
             dot *= ks;
             #pragma unroll
             for (int s = 8; s > 0; s >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, s, 16);
@@ -2748,12 +2806,22 @@ __global__ void qwen4_qsa_attend_gqa8_splitk_kernel(
         for (int b = 0; b < nb; ++b) {
             float exp_cur = expf(scores[b] - m_max);
             l_sum += exp_cur;
-            int4 vv4 = s_v[b][l16];
-            const int8_t* vb = reinterpret_cast<const int8_t*>(&vv4);
+            VecT vv = s_v[b][l16];
             float vs_cur = s_vs[b][blk32] * exp_cur;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                o_reg[j] = fmaf((float)vb[j], vs_cur, o_reg[j]);
+            if constexpr (FP4_KV) {
+                const uint8_t* vb = reinterpret_cast<const uint8_t*>(&vv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t pv = vb[j];
+                    o_reg[2 * j]     = fmaf(e2m1_to_f32(pv & 0xFu), vs_cur, o_reg[2 * j]);
+                    o_reg[2 * j + 1] = fmaf(e2m1_to_f32(pv >> 4),   vs_cur, o_reg[2 * j + 1]);
+                }
+            } else {
+                const int8_t* vb = reinterpret_cast<const int8_t*>(&vv);
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    o_reg[j] = fmaf((float)vb[j], vs_cur, o_reg[j]);
+                }
             }
         }
         __syncthreads();
@@ -2861,34 +2929,38 @@ __global__ void qwen4_qsa_collect_uva_groups_kernel(
 
 // Coalesced 128B-burst gather of unique UVA INT8 KV groups into VRAM scratch (d_w_dequant).
 // Grid: (2 kv_heads, min(256, max_stage_g)), Block: 128 threads.
+template <bool FP4_KV = false>
 __global__ void qwen4_qsa_stage_uva_groups_kernel(
-    const int8_t* __restrict__ k_q8_uva, // [2, uva_cap, 256]
+    const int8_t* __restrict__ k_q8_uva, // [2, uva_cap, 256|128]
     const __half* __restrict__ k_sc_uva, // [2, uva_cap, 8]
-    const int8_t* __restrict__ v_q8_uva, // [2, uva_cap, 256]
+    const int8_t* __restrict__ v_q8_uva, // [2, uva_cap, 256|128]
     const __half* __restrict__ v_sc_uva, // [2, uva_cap, 8]
     const int* __restrict__ unique_g,    // [max_stage_g]
     const int* __restrict__ u_cnt_ptr,   // [1]
     int vram_cap,
     int uva_cap,
     int max_stage_g,
-    int8_t* __restrict__ st_k_q8,        // [2, max_stage_g * 4, 256]
+    int8_t* __restrict__ st_k_q8,        // [2, max_stage_g * 4, 256|128]
     __half* __restrict__ st_k_sc,        // [2, max_stage_g * 4, 8]
-    int8_t* __restrict__ st_v_q8,        // [2, max_stage_g * 4, 256]
+    int8_t* __restrict__ st_v_q8,        // [2, max_stage_g * 4, 256|128]
     __half* __restrict__ st_v_sc         // [2, max_stage_g * 4, 8]
 ) {
+    static constexpr int KV_BPT = FP4_KV ? 128 : 256;
+    using VecT = std::conditional_t<FP4_KV, int2, int4>;
+
     int kv_h = blockIdx.x;
     int u_cnt = min(*u_cnt_ptr, max_stage_g);
     if (u_cnt <= 0) return;
 
     int tid = threadIdx.x; // 0..127
     int is_v = tid >> 6;   // 0=K, 1=V
-    int loc  = tid & 63;   // 0..63 int4s (4 tokens * 16 int4s)
+    int loc  = tid & 63;   // 0..63 VecTs (4 tokens * 16 VecTs)
     int tok  = loc >> 4;   // 0..3
     int l16  = loc & 15;   // 0..15
 
     int64_t stage_cap_tok = (int64_t)max_stage_g * 4;
-    const int8_t* src_q8 = (is_v ? v_q8_uva : k_q8_uva) + (int64_t)kv_h * uva_cap * 256;
-    int8_t*       dst_q8 = (is_v ? st_v_q8  : st_k_q8)  + (int64_t)kv_h * stage_cap_tok * 256;
+    const int8_t* src_q8 = (is_v ? v_q8_uva : k_q8_uva) + (int64_t)kv_h * uva_cap * KV_BPT;
+    int8_t*       dst_q8 = (is_v ? st_v_q8  : st_k_q8)  + (int64_t)kv_h * stage_cap_tok * KV_BPT;
     const __half* src_ks = k_sc_uva + (int64_t)kv_h * uva_cap * 8;
     const __half* src_vs = v_sc_uva + (int64_t)kv_h * uva_cap * 8;
     __half*       dst_ks = st_k_sc  + (int64_t)kv_h * stage_cap_tok * 8;
@@ -2899,8 +2971,8 @@ __global__ void qwen4_qsa_stage_uva_groups_kernel(
         int lp0 = (g << 2) - vram_cap;
         int dst0 = slot << 2;
         if (lp0 + tok < uva_cap) {
-            reinterpret_cast<int4*>(dst_q8 + (int64_t)(dst0 + tok) * 256)[l16] =
-                reinterpret_cast<const int4*>(src_q8 + (int64_t)(lp0 + tok) * 256)[l16];
+            reinterpret_cast<VecT*>(dst_q8 + (int64_t)(dst0 + tok) * KV_BPT)[l16] =
+                reinterpret_cast<const VecT*>(src_q8 + (int64_t)(lp0 + tok) * KV_BPT)[l16];
         }
         if (tid < 8) {
             int s_v = tid >> 2;
@@ -2920,6 +2992,7 @@ __global__ void qwen4_qsa_stage_uva_groups_kernel(
 
 // Direct 1-Pass No-SplitK GQA-8 QSA Attention for T >= 32 (Prefill & T=64/128 Verify)
 // Grid: (2 kv_heads, T), Block: 128 threads -> 2*T blocks saturate all 70 SMs with ZERO split-K scratch or reduce!
+template <bool FP4_KV = false>
 __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
     const __nv_bfloat16* __restrict__ q,       // [T, 16, 256]
     const int8_t* __restrict__ k_q8,           // [2, vram_cap, 256]
@@ -2969,24 +3042,27 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
-    const int8_t* kh_q8 = k_q8 + (int64_t)kv_h * vram_cap * 256;
+    static constexpr int KV_BPT = FP4_KV ? 128 : 256;
+    using VecT = std::conditional_t<FP4_KV, int2, int4>;
+
+    const int8_t* kh_q8 = k_q8 + (int64_t)kv_h * vram_cap * KV_BPT;
     const __half* kh_sc = k_sc + (int64_t)kv_h * vram_cap * 8;
-    const int8_t* vh_q8 = v_q8 + (int64_t)kv_h * vram_cap * 256;
+    const int8_t* vh_q8 = v_q8 + (int64_t)kv_h * vram_cap * KV_BPT;
     const __half* vh_sc = v_sc + (int64_t)kv_h * vram_cap * 8;
-    const int8_t* kh_q8_u = k_q8_uva ? (k_q8_uva + (int64_t)kv_h * uva_cap * 256) : nullptr;
+    const int8_t* kh_q8_u = k_q8_uva ? (k_q8_uva + (int64_t)kv_h * uva_cap * KV_BPT) : nullptr;
     const __half* kh_sc_u = k_sc_uva ? (k_sc_uva + (int64_t)kv_h * uva_cap * 8) : nullptr;
-    const int8_t* vh_q8_u = v_q8_uva ? (v_q8_uva + (int64_t)kv_h * uva_cap * 256) : nullptr;
+    const int8_t* vh_q8_u = v_q8_uva ? (v_q8_uva + (int64_t)kv_h * uva_cap * KV_BPT) : nullptr;
     const __half* vh_sc_u = v_sc_uva ? (v_sc_uva + (int64_t)kv_h * uva_cap * 8) : nullptr;
     int64_t stage_cap_tok = (int64_t)max_stage_g * 4;
-    const int8_t* st_kh_q8 = st_k_q8 ? (st_k_q8 + (int64_t)kv_h * stage_cap_tok * 256) : nullptr;
+    const int8_t* st_kh_q8 = st_k_q8 ? (st_k_q8 + (int64_t)kv_h * stage_cap_tok * KV_BPT) : nullptr;
     const __half* st_kh_sc = st_k_sc ? (st_k_sc + (int64_t)kv_h * stage_cap_tok * 8) : nullptr;
-    const int8_t* st_vh_q8 = st_v_q8 ? (st_v_q8 + (int64_t)kv_h * stage_cap_tok * 256) : nullptr;
+    const int8_t* st_vh_q8 = st_v_q8 ? (st_v_q8 + (int64_t)kv_h * stage_cap_tok * KV_BPT) : nullptr;
     const __half* st_vh_sc = st_v_sc ? (st_v_sc + (int64_t)kv_h * stage_cap_tok * 8) : nullptr;
     const int* tg = top_groups + (int64_t)t * 512;
 
-    // Wave 16F: 8-token KV tile (4.5 KB SMEM) -> 2x fewer __syncthreads(), 2x fewer o_reg rescales, 2x MLP!
-    __shared__ int4 s_k[8][16];
-    __shared__ int4 s_v[8][16];
+    // Wave 16F: 8-token KV tile -> 2x fewer __syncthreads(), 2x fewer o_reg rescales, 2x MLP!
+    __shared__ VecT s_k[8][16];
+    __shared__ VecT s_v[8][16];
     __shared__ float s_ks[8][8];
     __shared__ float s_vs[8][8];
 
@@ -3018,10 +3094,10 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
                     }
                 }
                 if (hw < 4) {
-                    s_k[tok_slot][l16] = __ldg(&reinterpret_cast<const int4*>(kp + (int64_t)lp * 256)[l16]);
+                    s_k[tok_slot][l16] = __ldg(&reinterpret_cast<const VecT*>(kp + (int64_t)lp * KV_BPT)[l16]);
                     if (l16 < 8) s_ks[tok_slot][l16] = __half2float(__ldg(&ksp[(int64_t)lp * 8 + l16]));
                 } else {
-                    s_v[tok_slot][l16] = __ldg(&reinterpret_cast<const int4*>(vp + (int64_t)lp * 256)[l16]);
+                    s_v[tok_slot][l16] = __ldg(&reinterpret_cast<const VecT*>(vp + (int64_t)lp * KV_BPT)[l16]);
                     if (l16 < 8) s_vs[tok_slot][l16] = __half2float(__ldg(&vsp[(int64_t)lp * 8 + l16]));
                 }
             }
@@ -3034,12 +3110,22 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
             float scores[4];
             float tile_m = m_max;
             for (int b = 0; b < sub_nb; ++b) {
-                int4 kv4 = s_k[sb + b][l16];
-                const int8_t* kb = reinterpret_cast<const int8_t*>(&kv4);
+                VecT kv = s_k[sb + b][l16];
                 float ks = s_ks[sb + b][blk32];
                 float dot = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 16; ++j) dot = fmaf(q_reg[j], (float)kb[j], dot);
+                if constexpr (FP4_KV) {
+                    const uint8_t* kb = reinterpret_cast<const uint8_t*>(&kv);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        uint8_t pk = kb[j];
+                        dot = fmaf(q_reg[2 * j],     e2m1_to_f32(pk & 0xFu), dot);
+                        dot = fmaf(q_reg[2 * j + 1], e2m1_to_f32(pk >> 4),   dot);
+                    }
+                } else {
+                    const int8_t* kb = reinterpret_cast<const int8_t*>(&kv);
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) dot = fmaf(q_reg[j], (float)kb[j], dot);
+                }
                 dot *= ks;
                 #pragma unroll
                 for (int s = 8; s > 0; s >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, s, 16);
@@ -3056,12 +3142,22 @@ __global__ void qwen4_qsa_attend_gqa8_direct_kernel(
             for (int b = 0; b < sub_nb; ++b) {
                 float exp_cur = expf(scores[b] - m_max);
                 l_sum += exp_cur;
-                int4 vv4 = s_v[sb + b][l16];
-                const int8_t* vb = reinterpret_cast<const int8_t*>(&vv4);
+                VecT vv = s_v[sb + b][l16];
                 float vs_cur = s_vs[sb + b][blk32] * exp_cur;
-                #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    o_reg[j] = fmaf((float)vb[j], vs_cur, o_reg[j]);
+                if constexpr (FP4_KV) {
+                    const uint8_t* vb = reinterpret_cast<const uint8_t*>(&vv);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        uint8_t pv = vb[j];
+                        o_reg[2 * j]     = fmaf(e2m1_to_f32(pv & 0xFu), vs_cur, o_reg[2 * j]);
+                        o_reg[2 * j + 1] = fmaf(e2m1_to_f32(pv >> 4),   vs_cur, o_reg[2 * j + 1]);
+                    }
+                } else {
+                    const int8_t* vb = reinterpret_cast<const int8_t*>(&vv);
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        o_reg[j] = fmaf((float)vb[j], vs_cur, o_reg[j]);
+                    }
                 }
             }
         }

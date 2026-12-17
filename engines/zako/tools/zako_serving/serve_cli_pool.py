@@ -17,6 +17,7 @@ from .configuration import (
     _normalize_gemma4_kv,
     _resolve_env_dflash,
     _resolve_gemma4_assistant_path,
+    _resolve_gemma4_vision_path,
     _synthesize_spec_from_path,
     build_default_engine_cmd,
     detect_gpu_profile,
@@ -59,6 +60,7 @@ def build_pool_from_config(
         max_seq = int(cfg["max_seq"]) if cfg.get("max_seq") is not None else None
         model_arg = cfg.get("model")
         dflash_arg = cfg.get("dflash")
+        vision_arg = cfg.get("vision") or cfg.get("vision_weights")
         engine_arg = cfg.get("engine") or cfg.get("engine_bin")
         engine_cmd_arg = cfg.get("engine_cmd")
 
@@ -104,9 +106,12 @@ def build_pool_from_config(
             cmd = [str(engine_arg), "--model", str(model_arg)]
             if is_gemma4_engine:
                 gemma_assistant = _resolve_gemma4_assistant_path(cfg.get("assistant") or dflash_arg)
+                gemma_vision = _resolve_gemma4_vision_path(vision_arg)
                 gemma_kv = _normalize_gemma4_kv(kv)
                 if gemma_assistant:
                     cmd += ["--assistant", gemma_assistant]
+                if gemma_vision:
+                    cmd += ["--vision", gemma_vision]
                 eff_gemma_seq = max_seq or DEFAULT_GEMMA4_MAX_CTX
                 cmd += ["--max-seq", str(eff_gemma_seq)]
                 if max_slots > 1:
@@ -159,6 +164,7 @@ def build_pool_from_config(
                 router_mode=str(cfg.get("router_mode") or "stock"),
                 max_slots=max_slots,
                 max_tokens=max_tokens,
+                vision_path=vision_arg,
             )
 
         tok_override = cfg.get("tokenizer")

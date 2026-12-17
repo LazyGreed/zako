@@ -865,3 +865,123 @@ def handle_inference_proxy(
                 latency_ms=(time.monotonic() - req_t0) * 1000.0,
                 model=req.model,
             )
+
+
+def handle_audio_transcription_proxy(
+    handler: Any,
+    router: ClusterRouter,
+    access_controller: Optional[AccessController],
+    *,
+    query_str: str = "",
+    upstream_timeout_s: float = 120.0,
+    worker_secret: str = "",
+) -> None:
+    """Handle `POST /v1/audio/transcriptions` locally via STT or by proxying to a worker."""
+    if access_controller is not None and access_controller.is_auth_enabled():
+        if handler._authenticate_inference(query_str=query_str) is None:
+            return
+
+    _stt = importlib.import_module(".stt", _SERVING_PKG)
+    max_multipart_bytes = _stt.MAX_AUDIO_BYTES + 1024 * 1024
+    raw_len = handler.headers.get("Content-Length")
+    try:
+        content_len = int(raw_len) if raw_len is not None else -1
+    except (TypeError, ValueError):
+        content_len = -1
+    if content_len <= 0:
+        handler._send_error(400, "Missing or empty multipart body", "invalid_request_error", "invalid_audio")
+        return
+    if content_len > max_multipart_bytes:
+        handler._send_error(
+            413,
+            f"Audio upload exceeds maximum size of {_stt.MAX_AUDIO_BYTES} bytes",
+            "invalid_request_error",
+            "audio_too_large",
+        )
+        return
+
+    raw_body = handler.rfile.read(content_len)
+    if hasattr(handler, "_body_consumed"):
+        handler._body_consumed = True
+    content_type = str(handler.headers.get("Content-Type") or "")
+
+    backend = _stt.get_default_stt_backend()
+    if backend.is_available():
+        try:
+            response_format, res = _stt.transcribe_audio_request(
+                content_type, raw_body, backend=backend
+            )
+        except _stt.AudioValidationError as exc:
+            handler._send_error(exc.http_status, str(exc), "invalid_request_error", exc.code)
+            return
+        except _stt.SttUnavailableError as exc:
+            handler._send_error(exc.http_status, str(exc), "server_error", exc.code)
+            return
+
+        if response_format == "text":
+            encoded = res.text.encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/plain; charset=utf-8")
+            handler.send_header("Content-Length", str(len(encoded)))
+            if hasattr(handler, "_send_cors_headers"):
+                handler._send_cors_headers()
+            handler.end_headers()
+            handler.wfile.write(encoded)
+            return
+        handler._send_json(200, {"text": res.text})
+        return
+
+    # Local gateway STT unavailable -> try proxying raw multipart body to a healthy worker.
+    nodes = [n for n in router.list_nodes() if getattr(n, "healthy", True)]
+    last_501: Optional[Tuple[int, str, bytes]] = None
+    for node in nodes:
+        conn: Optional[http.client.HTTPConnection] = None
+        resp: Optional[http.client.HTTPResponse] = None
+        try:
+            conn, base_path = _open_http_connection(node.url, timeout=upstream_timeout_s)
+            headers: Dict[str, str] = {
+                "Content-Type": content_type,
+                "Content-Length": str(len(raw_body)),
+            }
+            if node.api_key:
+                headers["Authorization"] = f"Bearer {node.api_key}"
+            if worker_secret:
+                headers["X-Zako-Worker-Secret"] = worker_secret
+            target_path = f"{base_path.rstrip('/')}/v1/audio/transcriptions"
+            conn.request("POST", target_path, body=raw_body, headers=headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            resp_ct = resp.getheader("Content-Type") or "application/json; charset=utf-8"
+            if resp.status == 501:
+                last_501 = (resp.status, resp_ct, resp_body)
+                continue
+            handler.send_response(resp.status)
+            handler.send_header("Content-Type", resp_ct)
+            handler.send_header("Content-Length", str(len(resp_body)))
+            if hasattr(handler, "_send_cors_headers"):
+                handler._send_cors_headers()
+            handler.end_headers()
+            handler.wfile.write(resp_body)
+            return
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            if resp is not None or conn is not None:
+                close_http_connection_immediately(conn, resp)
+
+    if last_501 is not None:
+        st, ct, b = last_501
+        handler.send_response(st)
+        handler.send_header("Content-Type", ct)
+        handler.send_header("Content-Length", str(len(b)))
+        if hasattr(handler, "_send_cors_headers"):
+            handler._send_cors_headers()
+        handler.end_headers()
+        handler.wfile.write(b)
+        return
+
+    err = _stt.SttUnavailableError(
+        "Audio transcription is not configured. Set ZAKO_WHISPER_BIN and "
+        "ZAKO_WHISPER_MODEL (whisper.cpp CLI) or install `faster-whisper`."
+    )
+    handler._send_error(err.http_status, str(err), "server_error", err.code)

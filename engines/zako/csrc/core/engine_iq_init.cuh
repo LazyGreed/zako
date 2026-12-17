@@ -441,15 +441,28 @@ inline void Qwen4IQEngine::init(
         lw.moe_sh_u    = get_mat(lp + "moe.sh_u");
         lw.moe_sh_d    = get_mat(lp + "moe.sh_d");
 
-        int64_t meta[7];
-        mf.read_tensor_host(lp + "moe.meta", meta);
-        lw.gu_type      = (uint32_t)meta[0];
-        lw.dn_type      = (uint32_t)meta[1];
-        lw.gu_row_bytes = (size_t)meta[2];
-        lw.dn_row_bytes = (size_t)meta[3];
-        lw.up_off       = (size_t)meta[4];
-        lw.dn_off       = (size_t)meta[5];
-        lw.blob_bytes   = (size_t)meta[6];
+        const auto& me = mf.entry(lp + "moe.meta");
+        const size_t n_meta = me.nbytes / sizeof(int64_t);
+        std::vector<int64_t> meta(n_meta, 0);
+        mf.read_tensor_host(lp + "moe.meta", meta.data());
+        MoeLayerMeta parsed{};
+        if (!parse_moe_layer_meta(meta.data(), n_meta, parsed)) {
+            fprintf(stderr, "[FATAL] Layer %d invalid moe.meta length=%zu\n", l, n_meta);
+            std::exit(1);
+        }
+        if (parsed.gu.is_split() && !is_supported_split_gu_pair(parsed.gu.gate_type, parsed.gu.up_type)) {
+            fprintf(stderr, "[FATAL] Layer %d unsupported split MoE gate/up types: g_type=%u u_type=%u\n",
+                    l, parsed.gu.gate_type, parsed.gu.up_type);
+            std::exit(1);
+        }
+        lw.moe_gu       = parsed.gu;
+        lw.gu_type      = parsed.gu.gate_type;
+        lw.dn_type      = parsed.dn_type;
+        lw.gu_row_bytes = parsed.gu.gate_row_bytes;
+        lw.dn_row_bytes = parsed.dn_row_bytes;
+        lw.up_off       = parsed.gu.up_off;
+        lw.dn_off       = parsed.dn_off;
+        lw.blob_bytes   = parsed.blob_bytes;
         total_exp_bytes += lw.blob_bytes * NUM_EXPERTS;
     }
     printf("Loaded dense weights (%.2f GiB raw + %.2f GiB s8tc_packed%s) in %.2fs\n",
@@ -913,9 +926,7 @@ inline void Qwen4IQEngine::init(
     // GPU decode, causing silent expert dropout and corrupted token output.
     auto layer_supports_nvme_decode = [&](int l) -> bool {
         if (use_lamq) return true;
-        return use_cpu_cold_moe &&
-               layers[l].gu_type == GGML_TYPE_Q4_K &&
-               layers[l].dn_type == GGML_TYPE_Q4_K;
+        return use_cpu_cold_moe && layers[l].is_pure_q4k_moe();
     };
     int nvme_quota = 0;
     int nvme_blocked_non_q4k = 0;

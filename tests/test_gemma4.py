@@ -102,6 +102,65 @@ def test_gemma4_pool_config_translates_flags_and_rejects_bad_kv(tmp_path: Path, 
         )
 
 
+def test_gemma4_vision_path_validation_and_pool_wiring(tmp_path: Path, monkeypatch):
+    assert serve_zako._resolve_gemma4_vision_path(None) is None
+    assert serve_zako._resolve_gemma4_vision_path("") is None
+
+    vis_file = tmp_path / "gemma4_26b_a4b_vision.g4vis"
+    vis_file.write_bytes(b"G4VS")
+    assert serve_zako._resolve_gemma4_vision_path(str(vis_file)) == str(vis_file)
+    assert serve_zako._resolve_gemma4_vision_path(str(tmp_path)) == str(vis_file)
+
+    with pytest.raises(FileNotFoundError):
+        serve_zako._resolve_gemma4_vision_path(str(tmp_path / "missing.g4vis"))
+
+    bad_file = tmp_path / "vision.safetensors"
+    bad_file.write_bytes(b"nope")
+    with pytest.raises(FileNotFoundError):
+        serve_zako._resolve_gemma4_vision_path(str(bad_file))
+
+    empty_dir = tmp_path / "empty_vis"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        serve_zako._resolve_gemma4_vision_path(str(empty_dir))
+
+    model_file = tmp_path / "gemma4_26b_a4b.g4fp4"
+    model_file.write_bytes(b"G4FP")
+    engine_bin = REPO_ROOT / "engines" / "zako" / "zako-gemma4"
+
+    class _DummyTok:
+        def convert_tokens_to_ids(self, _): return -1
+
+    monkeypatch.setattr(serve_zako, "load_qwen4_tokenizer", lambda _d: _DummyTok())
+
+    for key in ("vision", "vision_weights"):
+        cfg = [
+            {
+                "model_id": "gemma-4-26b-a4b-it",
+                "engine": str(engine_bin),
+                "model": str(model_file),
+                key: str(vis_file),
+                "tokenizer": str(tmp_path),
+                "track": "gemma4",
+                "family": "gemma4-26b-a4b",
+                "kv": "fp8",
+                "max_seq": 65536,
+                "max_slots": 4,
+                "pin": False,
+                "lazy_load": True,
+            }
+        ]
+        router = serve_zako.build_pool_from_config(
+            cfg,
+            repo_root=REPO_ROOT / "engines" / "zako",
+            models_dir=REPO_ROOT / "models",
+        )
+        ctx = router.contexts["gemma-4-26b-a4b-it"]
+        cmd = ctx.worker.cmd
+        assert "--vision" in cmd and cmd[cmd.index("--vision") + 1] == str(vis_file)
+        assert ctx.supports_vision is True
+
+
 def _read_gemma4_tu() -> str:
     g4_dir = REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4"
     parts = [(g4_dir / "zako_gemma4.cu").read_text(encoding="utf-8")]

@@ -111,8 +111,13 @@ struct LayerWeightsIQ {
     const float* moe_sh_gate = nullptr;
 
     // MoE Routed Experts (256 unified VRAM-or-UVA pointers!)
+    MoeGateUpLayout moe_gu{};
     uint32_t gu_type = 0, dn_type = 0;
     size_t gu_row_bytes = 0, dn_row_bytes = 0, up_off = 0, dn_off = 0, blob_bytes = 0;
+
+    inline bool is_pure_q4k_moe() const {
+        return !moe_gu.is_split() && gu_type == GGML_TYPE_Q4_K && dn_type == GGML_TYPE_Q4_K;
+    }
     const uint8_t** d_exp_ptrs = nullptr;        // device array [256] of VRAM/UVA pointers!
     const uint8_t** d_exp_ptrs_staged = nullptr; // device array [256] of VRAM/staged-VRAM pointers (Prefill)!
     size_t cold_uva_off = 0, cold_bytes = 0;     // contiguous cold slab in h_exp_uva for async H2D prefill!

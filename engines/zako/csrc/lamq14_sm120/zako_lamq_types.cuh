@@ -387,6 +387,8 @@ struct EngineCache {
     int seen_tokens = 0;
     int kv_vram_cap = 0;
     int kv_uva_cap = 0;
+    int kv_mode = 1; // 1=q8_0, 3=fp4
+    size_t kv_bpt() const { return kv_mode == 3 ? 128ULL : 256ULL; }
 
     // GDN states (30 layers)
     std::vector<__nv_bfloat16*> gdn_conv; // [3, 8192]
@@ -413,10 +415,11 @@ struct EngineCache {
     std::vector<__nv_bfloat16*> qsa_k_raw; // [16, 128]
     std::vector<__nv_bfloat16*> qsa_k_cmp; // [max_groups, 128]
 
-    void init(int cap) {
+    void init(int cap, int req_kv_mode = 1) {
         max_seq = cap;
         max_groups = (cap + 3) / 4;
         seen_tokens = 0;
+        kv_mode = req_kv_mode;
         gdn_conv.resize(40, nullptr);
         gdn_rec.resize(40, nullptr);
         for (int i = 0; i < 40; ++i) {
@@ -437,12 +440,14 @@ struct EngineCache {
 
         // Two-Tier KV Cache: keep first 65,536 positions in 896 GB/s GDDR7 VRAM (680 MiB), overflow [64K..max_seq) to pinned host UVA!
         // Keeps 0..64K prefill 100% in GDDR7 VRAM while reclaiming 680 MiB (+128 MiB RoPE = 808 MiB) to boost MoE residency 54.2% -> ~61%!
-        int env_kv_cap = std::getenv("ZAKO_KV_VRAM_CAP") ? std::atoi(std::getenv("ZAKO_KV_VRAM_CAP")) : 16384;
+        int default_kv_cap = (kv_mode == 3) ? 32768 : 16384;
+        int env_kv_cap = std::getenv("ZAKO_KV_VRAM_CAP") ? std::atoi(std::getenv("ZAKO_KV_VRAM_CAP")) : default_kv_cap;
         kv_vram_cap = std::min(max_seq, std::max(4096, env_kv_cap)) & ~3;
         kv_uva_cap = std::max(0, max_seq - kv_vram_cap);
-        size_t kv_v_bytes = (size_t)2 * kv_vram_cap * 256;
+        const size_t bpt = kv_bpt();
+        size_t kv_v_bytes = (size_t)2 * kv_vram_cap * bpt;
         size_t sc_v_bytes = (size_t)2 * kv_vram_cap * 8 * 2;
-        size_t kv_u_bytes = (size_t)2 * kv_uva_cap * 256;
+        size_t kv_u_bytes = (size_t)2 * kv_uva_cap * bpt;
         size_t sc_u_bytes = (size_t)2 * kv_uva_cap * 8 * 2;
         for (int fi = 0; fi < 10; ++fi) {
             if (kv_vram_cap > 0) {

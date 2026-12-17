@@ -330,6 +330,15 @@ def _normalize_gemma4_kv(kv_mode: Optional[str]) -> str:
     raise ValueError(f"Unsupported Gemma 4 KV mode: {kv_mode!r} (supported: fp8, bf16, turbo4, turbo3)")
 
 
+def _normalize_lamq14_kv(kv_mode: Optional[str]) -> str:
+    raw = (kv_mode or "").strip().lower()
+    if raw in ("", "auto", "q8_0", "int8"):
+        return "q8_0"
+    if raw in ("fp4", "nvfp4", "e2m1", "int4"):
+        return "fp4"
+    raise ValueError(f"Unsupported LAMQ14 KV mode: {kv_mode!r} (supported: q8_0, int8, fp4, nvfp4, e2m1, int4)")
+
+
 def _resolve_gemma4_assistant_path(raw: Optional[str]) -> Optional[str]:
     if raw is None or not str(raw).strip():
         return None
@@ -352,6 +361,31 @@ def _resolve_gemma4_assistant_path(raw: Optional[str]) -> Optional[str]:
         )
     raise FileNotFoundError(
         f"Gemma 4 assistant path does not exist: {raw!r}"
+    )
+
+
+def _resolve_gemma4_vision_path(raw: Optional[str]) -> Optional[str]:
+    if raw is None or not str(raw).strip():
+        return None
+    p = Path(str(raw).strip())
+    if p.is_file():
+        if p.suffix.lower() == ".g4vis":
+            return str(p)
+        raise FileNotFoundError(
+            f"Invalid Gemma 4 vision file: {raw!r} (expected .g4vis file)"
+        )
+    if p.is_dir():
+        pref = p / "gemma4_vision.g4vis"
+        if pref.is_file():
+            return str(pref)
+        cands = sorted(p.glob("*.g4vis"))
+        if cands:
+            return str(cands[0])
+        raise FileNotFoundError(
+            f"No .g4vis vision file found in directory: {raw!r}"
+        )
+    raise FileNotFoundError(
+        f"Gemma 4 vision path does not exist: {raw!r}"
     )
 
 
@@ -588,6 +622,7 @@ def build_default_engine_cmd(
     max_slots: int = 1,
     env: Optional[Dict[str, str]] = None,
     max_tokens: Optional[int] = None,
+    vision_path: Optional[str] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and hardware-specific backend (core / lamq14 / gb10 / nvfp4 / iq3_xxs)."""
     gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
@@ -663,9 +698,12 @@ def build_default_engine_cmd(
             )
         )
         df = _resolve_gemma4_assistant_path(explicit_or_env_df or resolved_dflash)
+        vis = _resolve_gemma4_vision_path(vision_path)
         cmd = [str(binary), "--model", model_target]
         if df:
             cmd.extend(["--assistant", df])
+        if vis:
+            cmd.extend(["--vision", vis])
         cmd.extend(["--max-seq", str(seq), "--kv", kv])
         if max_slots and max_slots > 1:
             gemma_slots = max(2, min(4, int(max_slots)))
@@ -688,6 +726,7 @@ def build_default_engine_cmd(
         if lamq_dir is None:
             raise FileNotFoundError("LAMQ14 model directory not found (pass --model or --model-dir).")
         seq = max_seq or DEFAULT_QWEN4_MAX_CTX
+        kv = _normalize_lamq14_kv(kv_mode)
         eff_spec = "dflash2" if spec_mode == "dflash" else spec_mode
         if eff_spec == "hybrid-copy":
             eff_spec = "hybrid"
@@ -707,6 +746,7 @@ def build_default_engine_cmd(
             str(binary),
             "--model-dir", str(lamq_dir),
             "--max-seq", str(seq),
+            "--kv", kv,
             "--vram-target-mib", f"{vram_target_mib:g}",
             "--spec-mode", eff_spec,
         ]
@@ -719,7 +759,7 @@ def build_default_engine_cmd(
         arch_label = "sm_121" if effective_track == "gb10" else "sm_120a"
         model_label = f"{resolved_spec.model_id}, " if resolved_spec else ""
         desc = (
-            f"{effective_track} ({model_label}{arch_label}, spec={eff_spec}, max_seq={seq}, "
+            f"{effective_track} ({model_label}{arch_label}, kv={kv}, spec={eff_spec}, max_seq={seq}, "
             f"vram_target={vram_target_mib:g}MiB, gpu={gpu_name or ('GB10' if effective_track == 'gb10' else 'Blackwell')})"
         )
         return cmd, desc

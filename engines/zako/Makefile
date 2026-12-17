@@ -104,7 +104,13 @@ test:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core tests/test_gb10_and_ledger.cpp -o /tmp/zako_test_gb10_and_ledger && /tmp/zako_test_gb10_and_ledger
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_kv_page_pool.cpp -o /tmp/zako_test_kv_page_pool && /tmp/zako_test_kv_page_pool
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_turboquant.cpp -o /tmp/zako_test_turboquant && /tmp/zako_test_turboquant
-	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger /tmp/zako_test_kv_page_pool /tmp/zako_test_turboquant
+	@if command -v $(NVCC) >/dev/null 2>&1 || [ -x "$(NVCC)" ]; then \
+		$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -I csrc/core tests/test_split_moe_gu.cu -o /tmp/zako_test_split_moe_gu && /tmp/zako_test_split_moe_gu; \
+	else \
+		echo "SKIP: test_split_moe_gu (nvcc not available)"; \
+	fi
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_gemma4_vision.cpp -lrt -o /tmp/zako_test_gemma4_vision && /tmp/zako_test_gemma4_vision
+	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger /tmp/zako_test_kv_page_pool /tmp/zako_test_turboquant /tmp/zako_test_split_moe_gu /tmp/zako_test_gemma4_vision
 
 test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh
