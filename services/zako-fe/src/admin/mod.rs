@@ -21,7 +21,7 @@ use crate::auth::session::{
 };
 use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
 use crate::auth::{AuthContext, AuthError, AuthRequirements};
-use crate::cluster::{evaluate_warm_schedules, unix_now_f64};
+use crate::cluster::{evaluate_warm_schedules, unix_now_f64, ClusterNode, ClusterState};
 use crate::protocol::new_id;
 use crate::proxy::authenticate_request;
 use crate::server::{json_response, FeState, RespBody};
@@ -133,6 +133,57 @@ fn build_pi_models_payload(body: &Value) -> Result<Value, String> {
             }
         }
     }))
+}
+
+fn build_system_resources_payload(cluster: &ClusterState) -> Value {
+    let nodes: Vec<Value> = cluster
+        .list_nodes()
+        .into_iter()
+        .map(|n| {
+            json!({
+                "name": n.name,
+                "tier": n.tier,
+                "status": n.status_str(),
+                "url": n.base_url,
+                "healthy": n.healthy,
+                "active_requests": n.active_requests,
+                "models": n.models,
+                "system_resources": n.system_resources,
+            })
+        })
+        .collect();
+    json!({
+        "timestamp": unix_now_f64(),
+        "nodes": nodes,
+    })
+}
+
+fn build_cluster_admin_payload(cluster: &ClusterState) -> Value {
+    let status = cluster.status();
+    let held_nodes = status.nodes.iter().filter(|n| n.hold).count();
+    let nodes_json: Vec<Value> = status
+        .nodes
+        .iter()
+        .map(ClusterNode::to_admin_json)
+        .collect();
+    json!({
+        "healthy_nodes": status.healthy_count,
+        "total_nodes": status.node_count,
+        "eligible_nodes": status.routable_count,
+        "held_nodes": held_nodes,
+        "active_requests": status.total_active_requests,
+        "healthy_count": status.healthy_count,
+        "node_count": status.node_count,
+        "routable_count": status.routable_count,
+        "total_active_requests": status.total_active_requests,
+        "total_free_slots": status.total_free_slots,
+        "routing_groups": status.routing_groups,
+        "nodes": nodes_json,
+        "models": status.models,
+        "observed_models": status.models.iter().map(|m| json!({"model_id": m})).collect::<Vec<_>>(),
+        "config_drift": [],
+        "unplanned_models": [],
+    })
 }
 
 pub fn handle_consume_pi_setup(token: &str) -> Response<RespBody> {
@@ -850,18 +901,7 @@ pub fn handle_admin_route(
 
     // Cluster summary, probe, system-resources, dashboard summary, pi-setup
     if path == "/admin/api/cluster" && *method == Method::GET {
-        let status = state.cluster.status();
-        return Some(ok_json(json!({
-            "healthy_nodes": status.healthy_count,
-            "total_nodes": status.node_count,
-            "healthy_count": status.healthy_count,
-            "node_count": status.node_count,
-            "nodes": status.nodes,
-            "models": status.models,
-            "observed_models": status.models.iter().map(|m| json!({"model_id": m})).collect::<Vec<_>>(),
-            "config_drift": [],
-            "unplanned_models": [],
-        })));
+        return Some(ok_json(build_cluster_admin_payload(&state.cluster)));
     }
     if path == "/admin/api/cluster/probe" && *method == Method::POST {
         let status = state.cluster.status();
@@ -869,23 +909,11 @@ pub fn handle_admin_route(
             "status": "ok",
             "healthy_nodes": status.healthy_count,
             "total_nodes": status.node_count,
-            "cluster": status,
+            "cluster": build_cluster_admin_payload(&state.cluster),
         })));
     }
     if path == "/admin/api/system-resources" && *method == Method::GET {
-        let nodes: Vec<Value> = state
-            .cluster
-            .list_nodes()
-            .into_iter()
-            .map(|n| {
-                json!({
-                    "name": n.name,
-                    "healthy": n.healthy,
-                    "system_resources": n.system_resources,
-                })
-            })
-            .collect();
-        return Some(ok_json(json!({"nodes": nodes})));
+        return Some(ok_json(build_system_resources_payload(&state.cluster)));
     }
     if path == "/admin/api/summary" && *method == Method::GET {
         let settings = store.load_global_settings().unwrap_or_default();
@@ -908,6 +936,7 @@ pub fn handle_admin_route(
             0.0
         };
         let status = state.cluster.status();
+        let cluster_payload = build_cluster_admin_payload(&state.cluster);
         return Some(ok_json(json!({
             "settings": settings,
             "stats": {
@@ -916,7 +945,7 @@ pub fn handle_admin_route(
                 "max_users": settings.max_users,
                 "total_keys": keys.len(),
                 "active_keys": active_keys,
-                "active_requests": 0,
+                "active_requests": status.total_active_requests,
                 "global_max_concurrent": settings.global_max_concurrent,
                 "total_requests": total_reqs,
                 "total_prompt_tokens": users.iter().map(|u| u.total_prompt_tokens).sum::<i64>(),
@@ -939,7 +968,7 @@ pub fn handle_admin_route(
             "observed_models": status.models,
             "unplanned_models": [],
             "config_drift": [],
-            "cluster": status,
+            "cluster": cluster_payload,
         })));
     }
     if path == "/admin/api/pi-setup/bundle" && *method == Method::POST {
@@ -975,8 +1004,12 @@ pub fn handle_admin_route(
 
     // Nodes
     if (path == "/admin/nodes" || path == "/admin/api/cluster/nodes") && *method == Method::GET {
-        let status = state.cluster.status();
-        return Some(ok_json(json!({"nodes": status.nodes, "cluster": status})));
+        let cluster_payload = build_cluster_admin_payload(&state.cluster);
+        let nodes = cluster_payload
+            .get("nodes")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return Some(ok_json(json!({"nodes": nodes, "cluster": cluster_payload})));
     }
 
     if let Some(node_name) = path.strip_prefix("/admin/api/cluster/nodes/") {
@@ -1457,7 +1490,7 @@ pub fn handle_admin_route(
             return match suffix {
                 "overview" => Some(ok_json(json!({
                     "cluster_supported": true,
-                    "cluster": state.cluster.status(),
+                    "cluster": build_cluster_admin_payload(&state.cluster),
                     "policies": store.list_node_policies().unwrap_or_default(),
                     "routing_groups": store.list_routing_groups().unwrap_or_default(),
                     "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
@@ -1477,7 +1510,7 @@ pub fn handle_admin_route(
                     "node_policies": store.list_node_policies().unwrap_or_default(),
                     "routing_groups": store.list_routing_groups().unwrap_or_default(),
                     "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
-                    "cluster": state.cluster.status(),
+                    "cluster": build_cluster_admin_payload(&state.cluster),
                 }))),
                 _ => Some(not_found("unknown operations endpoint")),
             };
@@ -1532,5 +1565,91 @@ mod tests {
         assert_eq!(lookup_ui_asset("/admin/admin_ui.js"), Some(("admin_ui.js", "application/javascript; charset=utf-8")));
         assert_eq!(lookup_ui_asset("/docs/operations"), Some(("docs/operations.html", "text/html; charset=utf-8")));
         assert!(lookup_ui_asset("/nonexistent").is_none());
+    }
+
+    #[test]
+    fn system_resources_and_cluster_payload_report_healthy_status() {
+        let cluster = ClusterState::new(&[], &[]);
+        cluster.apply_heartbeat(
+            "node-a",
+            &json!({
+                "url": "http://127.0.0.1:9001",
+                "ready": true,
+                "max_slots": 4,
+                "free_slots": 4,
+                "models": ["model-a"],
+                "system_resources": {"hostname": "host-a", "timestamp": 100.0},
+            }),
+            100.0,
+        );
+        cluster.apply_heartbeat(
+            "node-b",
+            &json!({
+                "url": "http://127.0.0.1:9002",
+                "ready": false,
+                "models": ["model-b"],
+            }),
+            100.0,
+        );
+        cluster.apply_heartbeat(
+            "node-c",
+            &json!({
+                "url": "http://127.0.0.1:9003",
+                "ready": true,
+            }),
+            100.0,
+        );
+        cluster.update_node_fields("node-c", &json!({"draining": true}));
+        cluster.apply_heartbeat(
+            "node-d",
+            &json!({
+                "url": "http://127.0.0.1:9004",
+                "ready": true,
+            }),
+            100.0,
+        );
+        cluster.update_node_fields("node-d", &json!({"hold": true}));
+
+        let sr = build_system_resources_payload(&cluster);
+        assert!(sr.get("timestamp").and_then(Value::as_f64).is_some());
+        let nodes = sr["nodes"].as_array().expect("nodes array");
+        assert_eq!(nodes.len(), 4);
+
+        let by_name = |name: &str| {
+            nodes
+                .iter()
+                .find(|n| n["name"].as_str() == Some(name))
+                .expect("node present")
+        };
+        assert_eq!(by_name("node-a")["status"], "healthy");
+        assert_ne!(by_name("node-a")["status"], "unknown");
+        assert_eq!(by_name("node-a")["url"], "http://127.0.0.1:9001");
+        assert_eq!(by_name("node-a")["tier"], "auto");
+        assert_eq!(by_name("node-b")["status"], "unhealthy");
+        assert_eq!(by_name("node-c")["status"], "draining");
+        assert_eq!(by_name("node-d")["status"], "degraded");
+
+        let cl = build_cluster_admin_payload(&cluster);
+        assert_eq!(cl["healthy_nodes"], 3);
+        assert_eq!(cl["total_nodes"], 4);
+        assert_eq!(cl["eligible_nodes"], 1);
+        assert_eq!(cl["held_nodes"], 1);
+        let cl_nodes = cl["nodes"].as_array().expect("cluster nodes array");
+        let cl_a = cl_nodes
+            .iter()
+            .find(|n| n["name"].as_str() == Some("node-a"))
+            .unwrap();
+        assert_eq!(cl_a["status"], "healthy");
+        assert_eq!(cl_a["url"], "http://127.0.0.1:9001");
+        assert_eq!(cl_a["enabled"], true);
+        assert_eq!(cl_a["operator_hold"], false);
+        assert_eq!(cl_a["execution_slots"], 4);
+        assert_eq!(cl_a["effective_concurrency"], 4);
+        let cl_d = cl_nodes
+            .iter()
+            .find(|n| n["name"].as_str() == Some("node-d"))
+            .unwrap();
+        assert_eq!(cl_d["operator_hold"], true);
+        assert_eq!(cl_d["status"], "degraded");
     }
 }

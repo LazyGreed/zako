@@ -88,6 +88,60 @@ impl ClusterNode {
         let w = self.weight.max(0.01);
         (self.active_requests as f64) / w
     }
+
+    pub fn status_str(&self) -> &'static str {
+        if self.draining {
+            "draining"
+        } else if self.hold {
+            "degraded"
+        } else if self.healthy {
+            "healthy"
+        } else {
+            "unhealthy"
+        }
+    }
+
+    pub fn effective_concurrency(&self) -> usize {
+        self.max_concurrent
+            .filter(|&c| c > 0)
+            .map(|c| c as usize)
+            .unwrap_or_else(|| self.max_slots.max(1))
+    }
+
+    pub fn to_admin_json(&self) -> Value {
+        let exec_slots = self.max_slots.max(1);
+        serde_json::json!({
+            "name": self.name,
+            "url": self.base_url,
+            "base_url": self.base_url,
+            "role": self.role,
+            "tier": self.tier,
+            "status": self.status_str(),
+            "enabled": true,
+            "weight": self.weight,
+            "effective_weight": self.weight,
+            "hold": self.hold,
+            "operator_hold": self.hold,
+            "draining": self.draining,
+            "healthy": self.healthy,
+            "ready": self.ready,
+            "free_slots": self.free_slots,
+            "max_slots": self.max_slots,
+            "execution_slots": exec_slots,
+            "effective_concurrency": self.effective_concurrency(),
+            "active_requests": self.active_requests,
+            "max_ctx": self.max_ctx,
+            "max_concurrent": self.max_concurrent,
+            "max_memory_gib": self.max_memory_gib,
+            "models": self.models,
+            "last_heartbeat": self.last_heartbeat,
+            "last_heartbeat_at": self.last_heartbeat,
+            "last_probe_at": self.last_probe_at,
+            "last_error": self.last_error,
+            "consecutive_failures": self.consecutive_failures,
+            "system_resources": self.system_resources,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -279,8 +333,15 @@ impl ClusterState {
         if let Some(slots) = payload.get("free_slots").and_then(Value::as_u64) {
             node.free_slots = slots as usize;
         }
-        if let Some(ms) = payload.get("max_slots").and_then(Value::as_u64) {
-            node.max_slots = ms as usize;
+        if let Some(ms) = payload
+            .get("max_slots")
+            .or_else(|| payload.get("execution_slots"))
+            .or_else(|| payload.get("max_concurrent"))
+            .and_then(Value::as_u64)
+        {
+            if ms > 0 {
+                node.max_slots = ms as usize;
+            }
         }
         if let Some(active) = payload.get("active_requests").and_then(Value::as_u64) {
             node.active_requests = active as usize;
@@ -427,6 +488,15 @@ impl ClusterState {
             }
             if let Some(fs) = val.get("free_slots").and_then(Value::as_u64) {
                 node.free_slots = fs as usize;
+            }
+            if let Some(ms) = val
+                .get("max_slots")
+                .or_else(|| val.get("max_concurrent"))
+                .and_then(Value::as_u64)
+            {
+                if ms > 0 {
+                    node.max_slots = ms as usize;
+                }
             }
             if let Some(models) = val.get("models").and_then(Value::as_array) {
                 node.models = models
