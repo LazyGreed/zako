@@ -183,9 +183,9 @@ Do not mirror gateway identity state by blindly copying worker databases. Single
 
 ### Systemd service recovery and host isolation
 
-- **Disable standalone on gateway/worker hosts:** Never run `zako-serve.service` alongside `zako-worker.service` on the same host; both default to port `8989`. Run `systemctl --user disable --now zako-serve.service` before enabling `zako-worker.service` (and `zako-gateway.service` on the gateway host).
+- **Single worker per port:** Ensure only one `zako-worker.service` binds port `8989` per GPU host, alongside `zako-fe.service` on port `8990` on the gateway host.
 - **Enforce `UMask=0077` and file modes:** All `deploy/zako-*.service` units run with `UMask=0077` so new SQLite WAL/SHM files stay `0600`. If a service fails with permission errors after a manual copy or restore, verify `~/.config/zako` is `0700` and `gateway.env`, `worker.env`, `worker-pool.json`, and `access.db*` are `0600` owned by the service user.
-- **Crash-loop and journal recovery:** Units set `StartLimitIntervalSec=120` and `StartLimitBurst=5`. Inspect logs with `journalctl --user -u zako-gateway.service -n 100 --no-pager` or `journalctl --user -u zako-worker.service -n 100 --no-pager`, resolve the underlying error (missing weight path, mismatched `ZAKO_WORKER_SECRET`, port conflict, or malformed `worker-pool.json`), then run `systemctl --user reset-failed <unit>` and `systemctl --user restart <unit>`.
+- **Crash-loop and journal recovery:** Units set `StartLimitIntervalSec=120` and `StartLimitBurst=5`. Inspect logs with `journalctl --user -u zako-fe.service -n 100 --no-pager` or `journalctl --user -u zako-worker.service -n 100 --no-pager`, resolve the underlying error (missing weight path, mismatched `ZAKO_WORKER_SECRET`, port conflict, or malformed `worker-pool.json`), then run `systemctl --user reset-failed <unit>` and `systemctl --user restart <unit>`.
 
 ## Troubleshooting matrix
 

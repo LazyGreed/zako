@@ -914,7 +914,7 @@ def main() -> int:
     sys.path.insert(0, str(SCRIPTS_DIR))
     sys.path.insert(0, str(REPO_ROOT / "engines" / "zako" / "tools"))
     import bench_p2_matrix as bpm
-    import serve_zako as srv
+    from zako_serving import native as srv
 
     max_seq = args.max_seq if args.max_seq is not None else (262144 if args.profile == "256k" else 16384)
     tok = bpm.PureQwen4Tokenizer(Path(args.tokenizer))

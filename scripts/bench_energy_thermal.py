@@ -1608,7 +1608,7 @@ def run_live_benchmark(
     sys.path.insert(0, str(repo_root / "engines" / "zako" / "tools"))
     sys.path.insert(0, str(repo_root / "scripts"))
     import bench_p2_matrix as p2  # type: ignore
-    import serve_zako as srv  # type: ignore
+    from zako_serving import native as srv  # type: ignore
 
     tok_path = repo_root / "models" / "LookAtMyQuant-5.3-13.5GB" / "tokenizer.json"
     tok = p2.PureQwen4Tokenizer(tok_path)

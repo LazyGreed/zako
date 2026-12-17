@@ -453,7 +453,7 @@ def main(argv=None):
         raise FileNotFoundError(f"Baseline results JSON not found: {args.compare_baseline}")
 
     sys.path.insert(0, str(ROOT / "engines/zako/tools"))
-    from serve_zako import load_qwen4_tokenizer
+    from zako_serving.conversation import load_qwen4_tokenizer
 
     tok = load_qwen4_tokenizer(MODEL_DIR)
     workloads = build_workloads(tok)

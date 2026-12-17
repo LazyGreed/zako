@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Production Reliability & Soak Certification Harness for serve_zako.py (GitHub Issue #7).
+Production Reliability & Soak Certification Harness for zako-worker / zako-fe (GitHub Issue #7).
 
-Drives a live serve_zako.py endpoint (or spawns one via --spawn-cmd) with a
+Drives a live zako-worker / zako-fe endpoint (or spawns one via --spawn-cmd) with a
 representative continuous workload mix and resilience/fault-injection suite:
   - Normal non-streaming JSON chat completions (POST /v1/chat/completions)
   - Streaming SSE chat completions (POST /v1/chat/completions, stream=true)
@@ -1840,12 +1840,12 @@ def run_soak(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Prolonged HTTP serving soak & reliability certification runner for serve_zako.py.")
-    ap.add_argument("--url", default="http://127.0.0.1:8989", help="Target serve_zako.py base URL")
+    ap = argparse.ArgumentParser(description="Prolonged HTTP serving soak & reliability certification runner for zako-worker / zako-fe.")
+    ap.add_argument("--url", default="http://127.0.0.1:8989", help="Target zako-worker / zako-fe base URL")
     ap.add_argument(
         "--spawn-cmd",
         default=None,
-        help="Optional command to spawn serve_zako.py (supports {port} placeholder)",
+        help="Optional command to spawn zako-worker / zako-fe (supports {port} placeholder)",
     )
     ap.add_argument("--startup-timeout", type=float, default=30.0, help="Seconds to wait for /health ready")
     ap.add_argument("--requests", type=int, default=40, help="Number of mixed soak requests (0 with --duration-sec = time-bounded)")

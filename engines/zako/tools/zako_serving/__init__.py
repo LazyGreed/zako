@@ -1,1 +1,1 @@
-"""Zako serving domains. The stable CLI and composition root live in serve_zako.py."""
+"""Zako native engine, conversation, multimodal, telemetry, and web UI helpers."""

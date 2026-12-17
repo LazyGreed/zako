@@ -89,7 +89,7 @@ def test_sampled_speculative_not_greedy():
 def test_prefix_cache_hit_parity_and_speedup():
     import json, time
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engines", "zako", "tools"))
-    import serve_zako as srv
+    from zako_serving import native as srv
     # Build a 256-token shared system prefix + two distinct suffixes
     sys_prefix = [248045, 846, 198] + [7734, 264, 12654, 709, 310, 9637, 264, 1103, 13] * 28
     suffix_a = [248046, 198, 248045, 74455, 198, 248068, 198, 198, 248069, 198, 198]

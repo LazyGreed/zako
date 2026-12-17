@@ -62,8 +62,9 @@ The native engine owns inference and hardware constraints; Python owns serving a
 | --- | --- |
 | `engines/zako/csrc/` | Native kernels, model formats, allocation contracts and GPU execution. |
 | `engines/zako/tools/model_registry.py` | Checkpoint identities, formats and hardware-profile selection. |
-| `engines/zako/tools/serve_zako.py` | Stable CLI, process composition, model-pool wiring and compatibility exports. |
-| `engines/zako/tools/zako_serving/` | Serving domains and transport adapters (see below). |
+| `services/zako-fe/` | Rust HTTP/SSE gateway, RBAC, web console, and PD/radix router (`zako-fe`). |
+| `services/zako-worker/` | Rust multi-model inference worker over `ZKIP` UDS (`zako-worker`). |
+| `engines/zako/tools/zako_serving/` | Static web UI assets (`web/`), native engine/conversation/multimodal/telemetry helpers. |
 | `scripts/` and `benchmarks/` | Evaluation, reproduction, tuning and developer commands; not runtime dependencies. |
 | `profiles/` | Explicit hardware budgets and routing data. |
 | `tests/` | Contract, regression and integration tests. |
@@ -131,9 +132,9 @@ Both `zako-core` and `zako-lamq14` run a single verification pipeline merging tw
 
 ## 4. Multi-Session Prefix Cache, Zero-Stall SSE & Production Server (`e7bb2f0`..`961d64e`)
 
-- **Bounded Prefix Cache (`<= 512 MiB` Host RAM, `0` VRAM) + `PrefixCacheTracker` LRU:** Snapshots full GDN/PLE/KV/QSA/DFlash state at `prompt_len - 1` (`64K` prefix-cached prefill reaches `409,453.9 tok/s` / `0.157s` on `sm_120a`). `serve_zako.py` tracks multi-session LRU state (`ZAKO_PREFIX_CACHE_SESSIONS=8`), reports OpenAI-compatible `usage.prompt_tokens_details.cached_tokens` (both sync and SSE `stream_options.include_usage`), and exposes `/health` `prefix_cache` telemetry.
+- **Bounded Prefix Cache (`<= 512 MiB` Host RAM, `0` VRAM) + `PrefixCacheTracker` LRU:** Snapshots full GDN/PLE/KV/QSA/DFlash state at `prompt_len - 1` (`64K` prefix-cached prefill reaches `409,453.9 tok/s` / `0.157s` on `sm_120a`). `zako-worker` tracks multi-session LRU state, reports OpenAI-compatible `usage.prompt_tokens_details.cached_tokens` (both sync and SSE `stream_options.include_usage`), and exposes `/health` `prefix_cache` telemetry.
 - **Incremental `<tool_call>` SSE Streaming (`StreamingToolCallParser`, `d22f090`) & Keepalives:** Streams tool-call parameter deltas incrementally as JSON-escaped chunks with schema-aware coercion for non-string types, and emits periodic `: keepalive` SSE comments every `>= 2.0s` during long prefill or reasoning spans, eliminating multi-second client stalls.
-- **Official Qwen4 Sampling & Cooperative `CANCEL`:** Defaults to Qwen4 Thinking (`1.0 / 0.95 / 20 / pres=0.0`) and Non-Thinking (`0.7 / 0.80 / 20 / pres=1.5`, with explicit `temperature=0` preserving `0-DIFF` greedy). Mid-stream client disconnect sends cooperative `CANCEL` over stdin to both `zako-core` and `zako-lamq14`, preserving warm KV with `engine_restarts=0`. Production deployment uses `deploy/zako-serve.service` (`105+` pytest).
+- **Official Qwen4 Sampling & Cooperative `CANCEL`:** Defaults to Qwen4 Thinking (`1.0 / 0.95 / 20 / pres=0.0`) and Non-Thinking (`0.7 / 0.80 / 20 / pres=1.5`, with explicit `temperature=0` preserving `0-DIFF` greedy). Mid-stream client disconnect sends cooperative `CANCEL` over stdin to both `zako-core` and `zako-lamq14`, preserving warm KV with `engine_restarts=0`. Production deployment uses `deploy/zako-fe.service` and `deploy/zako-worker.service`.
 
 ## 5. Hardware Capability Detection & Verification Status (`v0.1.0`)
 
@@ -211,7 +212,7 @@ Both `zako-core` and `zako-lamq14` run a single verification pipeline merging tw
 
 - **Bounded Multi-Session Prefix Cache (`e7bb2f0`)**: Stores KV/recurrent snapshots in a `<= 512 MiB` host-RAM LRU cache, reporting `prompt_tokens_details.cached_tokens` in OpenAI responses and LRU telemetry on `/health` (`409.5K tok/s` cached 64K prefill on `sm_120a`).
 - **Incremental Tool-Call Streaming & SSE Keepalives (`d22f090`)**: `StreamingToolCallParser` emits `<tool_call>` JSON deltas incrementally as tokens arrive while periodic `: keepalive` SSE comments prevent proxy/client idle timeouts during long prefills or deep thinking.
-- **Cooperative `CANCEL` & Scale-to-Zero (`201e2e8`)**: Propagates client disconnects via `stdin` `CANCEL` directly into the native decode loop for immediate preemption, paired with `--lazy-load`, `--idle-timeout`, per-request `reasoning_effort` (`xhigh`/`high`/`low`/`off`), and a `systemd` user service (`deploy/zako-serve.service`).
+- **Cooperative `CANCEL` & Scale-to-Zero (`201e2e8`)**: Propagates client disconnects via `stdin` `CANCEL` directly into the native decode loop for immediate preemption, paired with `--lazy-load`, `--idle-timeout`, per-request `reasoning_effort` (`xhigh`/`high`/`low`/`off`), and `systemd` user services (`deploy/zako-fe.service`, `deploy/zako-worker.service`).
 
 ### 7. Verification Gates & Negative Findings
 

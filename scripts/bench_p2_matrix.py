@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engines" / "zako" / "tools"))
-import serve_zako as srv
+from zako_serving import native as srv
 
 
 class PureQwen4Tokenizer:

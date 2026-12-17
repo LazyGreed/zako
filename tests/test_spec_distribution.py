@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "engines" / "zako" / "tools"))
-import serve_zako as srv
+from zako_serving import native as srv
 
 
 # Open-ended high-entropy prompt (Qwen4 chat template IDs)

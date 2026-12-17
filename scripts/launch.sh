@@ -162,78 +162,19 @@ print(json.dumps(pool))
 '
   )"
 
-  exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_zako.py" \
-    --pool-config "$POOL_JSON" \
+  POOL_FILE="${TMPDIR:-/dev/shm}/zako-launch-pool-$$.json"
+  printf '%s\n' "$POOL_JSON" > "$POOL_FILE"
+  ZAKO_WORKER_BIN="${ZAKO_WORKER_BIN:-$ROOT/services/target/release/zako-worker}"
+  exec "$ZAKO_WORKER_BIN" \
+    --pool-config "$POOL_FILE" \
     --default-model "$DGX_DUAL_DEFAULT_MODEL" \
     --host "$HOST" --port "$PORT" \
     "$@"
 fi
 
-if [[ "$TRACK" == "gb10" ]]; then
-  export ZAKO_PROFILE="${ZAKO_PROFILE:-gb10}"
-  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
-  GB10_MODEL_DIR="${GB10_MODEL_DIR:-$ROOT/models/Swift-Qwen4-35B-A3B-Q4_K_XL}"
-  GB10_Q4IQ="${GB10_Q4IQ:-$GB10_MODEL_DIR/swift_q4kxl.q4iq}"
-  GB10_PLE="${GB10_PLE:-$GB10_MODEL_DIR/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf}"
-  GB10_DFLASH="${GB10_DFLASH:-$ROOT/models/DFlash2/dflash2_q4.q4iq}"
-  exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_zako.py" \
-    --engine-bin "$ROOT/engines/zako/zako-core" \
-    --model "$GB10_Q4IQ" \
-    --ple-gguf "$GB10_PLE" \
-    --tokenizer "$GB10_MODEL_DIR" \
-    --dflash "$GB10_DFLASH" \
-    --host "$HOST" --port "$PORT" \
-    --kv "$KV_MODE" \
-    --max-seq "${MAX_SEQ_GB10:-131072}" \
-    --max-tokens "${MAX_TOKENS_GB10:-32768}" \
-    --mode "$MODE" \
-    --sampling-preset "$SAMPLING_PRESET" \
-    --reasoning-effort "${REASONING_EFFORT_GB10:-xhigh}" \
-    "$@"
-fi
-
-if [[ "$TRACK" == "lamq14" ]]; then
-  LAMQ14_DIR="${LAMQ14_DIR:-$MODEL_CACHE/Qwen4-35B-A3B-LookAtMyQuant-14.7GB}"
-  exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_lamq14.py" \
-    --model "$LAMQ14_DIR" \
-    --host "$HOST" --port "$PORT" \
-    --max-seq "${MAX_SEQ_LAMQ14:-131072}" \
-    --max-tokens "${MAX_TOKENS_LAMQ14:-$MAX_TOKENS}" \
-    --sampling-preset "$SAMPLING_PRESET" \
-    --reasoning-effort "$REASONING_EFFORT" \
-    "$@"
-fi
-
-CYBER_Q4IQ="${CYBER_Q4IQ:-$MODEL_CACHE/qwen4_cyber_q4km.q4iq}"
-CYBER_GGUF="${CYBER_GGUF:-$MODEL_CACHE/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}"
-DFLASH_DIR="${DFLASH_DIR:-$MODEL_CACHE/dflash2_qwen4}"
-TOKENIZER_DIR="${TOKENIZER_DIR:-$MODEL_CACHE/tokenizer}"
-
-ARGS=(
-  --engine-bin "$ROOT/engines/zako/zako"
-  --model "$CYBER_Q4IQ"
-  --ple-gguf "$CYBER_GGUF"
-  --tokenizer "$TOKENIZER_DIR"
-  --dflash "$DFLASH_DIR"
-  --host "$HOST" --port "$PORT"
-  --kv "$KV_MODE"
-  --max-seq "$MAX_SEQ"
-  --max-tokens "$MAX_TOKENS"
-  --mode "$MODE"
-  --sampling-preset "$SAMPLING_PRESET"
-  --reasoning-effort "$REASONING_EFFORT"
-)
-
-if [[ "$TRACK" == "lamq13" ]]; then
-  LAMQ_EXPERTS="${LAMQ_EXPERTS:-$MODEL_CACHE/lamq_experts.bin}"
-  LAMQ_META="${LAMQ_META:-$MODEL_CACHE/lamq_meta.bin}"
-  ARGS+=(
-    --lamq-experts "$LAMQ_EXPERTS"
-    --lamq-meta "$LAMQ_META"
-    --router-mode "$ROUTER_MODE"
-  )
-else
-  ARGS+=(--expert-profile "$ROOT/engines/zako/profiles/cyber_q4km_q4ep.bin")
-fi
-
-exec "${UV_PY[@]}" "$ROOT/engines/zako/tools/serve_zako.py" "${ARGS[@]}" "$@"
+ZAKO_WORKER_BIN="${ZAKO_WORKER_BIN:-$ROOT/services/target/release/zako-worker}"
+POOL_FILE="${ZAKO_POOL_CONFIG:-$HOME/.config/zako/worker-pool.json}"
+exec "$ZAKO_WORKER_BIN" \
+  --pool-config "$POOL_FILE" \
+  --host "$HOST" --port "$PORT" \
+  "$@"

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "engines" / "zako" / "tools"))
 
-import serve_zako as srv
+from zako_serving import native as srv
 
 
 def main():

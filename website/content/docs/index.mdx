@@ -43,7 +43,7 @@ uv sync --locked --no-dev
 Prepare weights and tokenizer using the [model guide](/docs/models-and-formats). Then run:
 
 ```sh
-uv run --locked --no-dev python engines/zako/tools/serve_zako.py --track auto --lazy-load --idle-timeout 300
+cargo run --manifest-path services/Cargo.toml --release -p zako-worker -- --host 127.0.0.1 --port 8989
 ```
 
 Open http://127.0.0.1:8989 for chat or use http://127.0.0.1:8989/v1 for the API.

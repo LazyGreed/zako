@@ -62,7 +62,7 @@
     "Centralized accounts and API keys; SQLite WAL usage counters flushed every 60 seconds by default. Worker KV and chat state are not persisted by the gateway."
   ],
   "setup": "git clone https://github.com/LazyGreed/zako.git\ncd zako\nuv sync --locked --no-dev",
-  "serve": "uv run --locked --no-dev python engines/zako/tools/serve_zako.py --track auto --lazy-load --idle-timeout 300",
+  "serve": "cargo run --manifest-path services/Cargo.toml --release -p zako-worker -- --host 127.0.0.1 --port 8989",
   "dual": "TRACK=dgx-dual ./scripts/launch.sh",
   "docs": [
     {

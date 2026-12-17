@@ -372,7 +372,7 @@ def run_zako_track(
 
     sys.path.insert(0, str(REPO_ROOT / "engines" / "zako" / "tools"))
     import bench_p2_matrix as bpm
-    import serve_zako as srv
+    from zako_serving import native as srv
 
     tok = bpm.PureQwen4Tokenizer(tok_p)
     cmd = bpm.build_bench_engine_cmd(track, max_seq, cli_dflash=dflash)

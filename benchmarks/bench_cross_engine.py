@@ -1659,7 +1659,7 @@ def query_openai_chat(
     api_key: Optional[str] = None,
     timeout_s: float = 300.0,
 ) -> Dict[str, Any]:
-    """Query an OpenAI-compatible /v1/chat/completions endpoint (serve_zako.py, vLLM, llama-server)."""
+    """Query an OpenAI-compatible /v1/chat/completions endpoint (zako-worker/zako-fe, vLLM, llama-server)."""
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         if not url.endswith("/v1"):
@@ -1873,7 +1873,7 @@ def build_zako_stdin_cmd(
     dflash_path: Optional[str] = None,
     vram_target_mib: Optional[float] = None,
 ) -> List[str]:
-    """Build Zako --serve-stdin command compatible with serve_zako.py & bench_p2_matrix.py."""
+    """Build Zako --serve-stdin command compatible with zako-worker & bench_p2_matrix.py."""
     if track == "lamq14":
         bin_path = zako_bin or str(repo_root / "engines/zako/zako-lamq14")
         mdl = model_path or str(repo_root / "models/Qwen4-35B-A3B-LookAtMyQuant-14.7GB")
@@ -1919,7 +1919,7 @@ def _run_zako_stdin_suite(
             sys.path.insert(0, p)
 
     import bench_p2_matrix as bpm  # type: ignore
-    import serve_zako as srv  # type: ignore
+    from zako_serving import native as srv  # type: ignore
 
     tok = bpm.PureQwen4Tokenizer(tokenizer_path)
     stop_ids = [248046, 248044]
@@ -2235,7 +2235,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--zako-bin", default=None, help="Override path to zako binary")
     ap.add_argument("--zako-model", default=None, help="Override path to Zako model file or directory")
     ap.add_argument("--zako-dflash", default=None, help="Override path to DFlash2 drafter .q4iq")
-    ap.add_argument("--zako-url", default=None, help="Optional running serve_zako.py OpenAI HTTP URL")
+    ap.add_argument("--zako-url", default=None, help="Optional running zako-worker/zako-fe OpenAI HTTP URL")
     ap.add_argument("--zako-tokenizer", default=None, help="Override tokenizer.json path")
     ap.add_argument("--model-identity", default="Qwen4-35B-A3B", help="Canonical model identity")
     ap.add_argument("--quantization", default="Q4_K_M", help="Reference quantization tag for controlled matching")

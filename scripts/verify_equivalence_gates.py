@@ -1509,7 +1509,7 @@ def query_process_vram_mib(pids: Sequence[int]) -> Optional[float]:
 
 
 class LiveZakoEngineRunner(EngineRunner):
-    """Wraps `engines/zako/tools/serve_zako.py:EngineWorker` for live GPU verification."""
+    """Wraps `engines/zako/tools/zako_serving/native.py:EngineWorker` for live GPU verification."""
 
     def __init__(
         self,
@@ -1520,7 +1520,7 @@ class LiveZakoEngineRunner(EngineRunner):
         tools_dir = str(ROOT / "engines" / "zako" / "tools")
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
-        import serve_zako as srv  # type: ignore
+        from zako_serving import native as srv  # type: ignore
 
         self.contract = resolve_hardware_contract(hardware_profile)
         self.worker = srv.EngineWorker(cmd, default_mode="nospec", startup_timeout_s=startup_timeout_s)

@@ -1,17 +1,18 @@
-# Zako Distributed Inference Worker — systemd user service template
+# Zako Distributed Inference Worker (Rust) — systemd user service template
 #
 # Quick setup:
+#   cargo build --manifest-path services/Cargo.toml --release -p zako-worker
 #   mkdir -p ~/.config/systemd/user ~/.config/zako
 #   cp deploy/zako-worker.service ~/.config/systemd/user/zako-worker.service
 #   # Create ~/.config/zako/worker.env with cluster & node overrides:
 #   #   cat <<'EOF' > ~/.config/zako/worker.env
-#   #   ZAKO_UV_BIN=/usr/bin/uv
+#   #   ZAKO_POOL_CONFIG=%h/.config/zako/worker-pool.json
 #   #   ZAKO_GATEWAY_URL=http://127.0.0.1:8990
 #   #   ZAKO_NODE_NAME=gpu-node-01
-#   #   ZAKO_NODE_TIER=auto
+#   #   ZAKO_NODE_TIER=capacity
 #   #   ZAKO_ADVERTISE_URL=http://100.x.x.x:8989
 #   #   ZAKO_WORKER_SECRET=change-me-worker-secret
-#   #   ZAKO_WORKER_EXTRA_ARGS=--mode hybrid --kv int8
+#   #   ZAKO_WORKER_EXTRA_ARGS=
 #   #   EOF
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now zako-worker.service
@@ -20,7 +21,7 @@
 [Unit]
 StartLimitIntervalSec=120
 StartLimitBurst=5
-Description=Zako Distributed Inference Worker (Stateless GPU Node)
+Description=Zako Distributed Inference Worker (Rust GPU Node)
 After=network-online.target
 Wants=network-online.target
 
@@ -30,23 +31,19 @@ Type=simple
 WorkingDirectory=%h/zako
 
 # Default worker & durability parameters (override in ~/.config/zako/worker.env)
-Environment=ZAKO_UV_BIN=/usr/bin/uv
 Environment=ZAKO_HOST=127.0.0.1
 Environment=ZAKO_PORT=8989
 Environment=ZAKO_GATEWAY_URL=http://127.0.0.1:8990
-Environment=ZAKO_NODE_TIER=auto
+Environment=ZAKO_NODE_TIER=capacity
 Environment=ZAKO_HEARTBEAT_INTERVAL=5.0
-Environment=ZAKO_PREFIX_CACHE=1
-Environment=ZAKO_PREFIX_CACHE_SESSIONS=8
 Environment=CUDA_CACHE_DISABLE=1
 Environment=CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache
-Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=ZAKO_NO_NVME_WRITES=1
 Environment=TMPDIR=/dev/shm
 Environment=ZAKO_WORKER_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/worker.env
 
-ExecStart=/bin/sh -c 'exec "${ZAKO_UV_BIN:-/usr/bin/uv}" run --project "$PWD" --locked --no-dev python engines/zako/tools/serve_zako.py --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
+ExecStart=/bin/sh -c 'exec "$PWD/services/target/release/zako-worker" --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
 
 Restart=on-failure
 RestartSec=5

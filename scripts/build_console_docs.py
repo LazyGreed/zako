@@ -113,53 +113,64 @@ def render_markdown(text):
     return "\n".join(out), toc
 
 
-def routes_from(path):
-    tree=ast.parse(path.read_text())
-    result=set()
-    for function in ast.walk(tree):
-        if not isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
-        name=function.name
-        if name.startswith("do_"):method=name[3:]
-        elif name=="_do_post_inner":method="POST"
-        else:continue
-        for node in ast.walk(function):
-            if isinstance(node,ast.Compare) and isinstance(node.left,ast.Name) and node.left.id=="path":
-                for comp in node.comparators:
-                    values=comp.elts if isinstance(comp,(ast.Tuple,ast.List,ast.Set)) else [comp]
-                    for val in values:
-                        if isinstance(val,ast.Constant) and isinstance(val.value,str) and val.value.startswith("/"):
-                            result.add((method,val.value))
-            if isinstance(node,ast.If):
-                calls=[c for c in ast.walk(node.test) if isinstance(c,ast.Call) and isinstance(c.func,ast.Attribute) and isinstance(c.func.value,ast.Name) and c.func.value.id=="path"]
-                prefix=[c.args[0].value for c in calls if c.func.attr=="startswith" and c.args and isinstance(c.args[0],ast.Constant)]
-                suffix=[c.args[0].value for c in calls if c.func.attr=="endswith" and c.args and isinstance(c.args[0],ast.Constant)]
-                for p in prefix:
-                    result.add((method,p+"{id}"+(suffix[0] if suffix else "")))
+def rust_fe_routes():
+    result = set()
+    fe_src = ROOT / "services/zako-fe/src"
+    for rs in sorted(fe_src.rglob("*.rs")):
+        src = rs.read_text(errors="ignore")
+        for m in re.finditer(r'path\s*==\s*"(/[^"]+)"[^\n]{0,80}Method::(GET|POST|PUT|PATCH|DELETE)', src):
+            result.add((m.group(2), m.group(1)))
+        for m in re.finditer(r'Method::(GET|POST|PUT|PATCH|DELETE)[^\n]{0,80}path\s*==\s*"(/[^"]+)"', src):
+            result.add((m.group(1), m.group(2)))
+        for m in re.finditer(r'strip_prefix\("(/[^"]+/)"\)', src):
+            result.add(("GET/POST/DELETE", m.group(1) + "{id}"))
+    for method, route in (
+        ("GET", "/health"),
+        ("GET", "/metrics"),
+        ("GET", "/v1/models"),
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/completions"),
+        ("POST", "/v1/messages"),
+        ("POST", "/v1/audio/transcriptions"),
+        ("GET", "/v1/pi-setup/{id}"),
+        ("POST", "/internal/cluster/register"),
+        ("POST", "/internal/cluster/heartbeat"),
+    ):
+        result.add((method, route))
+    return result
+
+
+def rust_worker_routes():
+    result = set()
+    w_src = ROOT / "services/zako-worker/src/http"
+    for rs in sorted(w_src.rglob("*.rs")):
+        src = rs.read_text(errors="ignore")
+        for m in re.finditer(r'\.route\(\s*"(/[^"]+)"\s*,\s*(get|post|put|patch|delete)\(', src):
+            result.add((m.group(2).upper(), m.group(1)))
     return result
 
 
 def api_reference():
-    gateway=routes_from(SERVING/"gateway.py")
-    standalone=routes_from(SERVING/"http_adapter.py")
-    for suffix in ("overview","sessions","audit","export"):
-        gateway.add(("GET","/admin/api/operations/"+suffix));standalone.add(("GET","/admin/api/operations/"+suffix))
-    for suffix in ("sessions/revoke","sessions/revoke-user"):
-        gateway.add(("POST","/admin/api/operations/"+suffix));standalone.add(("POST","/admin/api/operations/"+suffix))
-    intro="""# HTTP API reference
+    fe = rust_fe_routes()
+    worker = rust_worker_routes()
+    intro = """# HTTP API reference
 
 ## Scope and authentication
 
-This inventory is generated from gateway and standalone HTTP handler branches, plus the shared Operations API. Static assets are omitted. Dynamic identifiers use {id}. Worker mode narrows the standalone surface to its allowlist; do not use standalone columns as a worker exposure list.
+This inventory is generated from the Rust `zako-fe` gateway/frontend and `zako-worker` HTTP router definitions. Static assets are omitted. Dynamic identifiers use {id}.
 
 Protected account/admin calls use the session cookie or authorized bearer key. Cluster internal routes use the worker secret header. See [administrator handbook](/docs/operations) for operator payloads and recovery.
 
 ## Route inventory
 
-| Method | Path | Gateway | Standalone |
+| Method | Path | Frontend (`zako-fe`) | Worker (`zako-worker`) |
 | --- | --- | --- | --- |
 """
-    rows=[f"| {method} | {path} | {'Yes' if (method,path) in gateway else '—'} | {'Yes' if (method,path) in standalone else '—'} |" for method,path in sorted(gateway|standalone)]
-    return (ROOT / "docs/08-api-reference.md").read_text() + "\n\n" + intro+"\n".join(rows)+"""
+    rows = [
+        f"| {method} | {path} | {'Yes' if (method, path) in fe else '—'} | {'Yes' if (method, path) in worker else '—'} |"
+        for method, path in sorted(fe | worker)
+    ]
+    return (ROOT / "docs/08-api-reference.md").read_text() + "\n\n" + intro + "\n".join(rows) + """
 
 ## Response handling
 
@@ -171,29 +182,58 @@ Use model, messages (role/content), max_tokens, stream, temperature, top_p, top_
 
 ## Source references
 
-This is an inventory, not an OpenAPI schema. For exact request fields and validation see [gateway.py](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/zako_serving/gateway.py), [http_adapter.py](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/zako_serving/http_adapter.py), [access_control.py](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/zako_serving/access_control.py) and [operator_api.py](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/zako_serving/operator_api.py).
+This is an inventory, not an OpenAPI schema. For exact request fields and validation see [services/zako-fe/src](https://github.com/LazyGreed/zako/tree/main/services/zako-fe/src) and [services/zako-worker/src](https://github.com/LazyGreed/zako/tree/main/services/zako-worker/src).
 """
 
 
+def _extract_rust_flags(path):
+    src = path.read_text(errors="ignore")
+    flags = []
+    seen = set()
+    for m in re.finditer(r'"(--[a-z0-9-]+)"', src):
+        f = m.group(1)
+        if f not in seen:
+            seen.add(f)
+            flags.append(f)
+    return flags
+
+
 def cli_reference():
-    result=["# CLI and environment reference","", "Defaults below are source expressions, not necessarily live values. Environment, profiles and model resolution may override them. Run the installed entry point with --help before changing production. Never put real secrets in shell history.",""]
-    for filename in ("serve_gateway.py","serve_zako.py"):
-        tree=ast.parse((SERVING.parent/filename).read_text())
-        result += [f"## {filename}","","| Option | Default expression | Help |","| --- | --- | --- |"]
-        for c in sorted((n for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=="add_argument"),key=lambda x:x.lineno):
-            flags=[a.value for a in c.args if isinstance(a,ast.Constant) and isinstance(a.value,str)]
-            if not flags:continue
-            kw={k.arg:k.value for k in c.keywords if k.arg}
-            default=ast.unparse(kw["default"]) if "default" in kw else "argparse default"
-            if any("secret" in f or "password" in f or "admin-key" in f for f in flags):default="Environment / explicit credential"
-            desc=kw.get("help");helptext=desc.value if isinstance(desc,ast.Constant) and isinstance(desc.value,str) else (ast.unparse(desc) if desc is not None else "")
-            clean=lambda x:str(x).replace("|"," / ").replace("\n"," ")
-            result.append("| "+clean(", ".join(flags))+" | "+clean(default)+" | "+clean(helptext)+" |")
+    result = [
+        "# CLI and environment reference",
+        "",
+        "Flags below are extracted from the Rust `zako-fe` and `zako-worker` entry points. Environment variables and `worker-pool.json` may override defaults. Run `--help` on the installed binary before changing production. Never put real secrets in shell history.",
+        "",
+    ]
+    specs = [
+        ("zako-fe", ROOT / "services/zako-fe/src/config.rs"),
+        ("zako-worker", ROOT / "services/zako-worker/src/main.rs"),
+    ]
+    for name, src_path in specs:
+        flags = _extract_rust_flags(src_path)
+        result += [f"## {name}", "", "| Option | Source |", "| --- | --- |"]
+        rel = src_path.relative_to(ROOT).as_posix()
+        for fl in flags:
+            result.append(f"| `{fl}` | `{rel}` |")
         result.append("")
-    result += ["## Deployment units","","Service files define executable, working directory, host/port, environment file and restart behavior. Override with user service drop-ins; keep credentials out of tracked templates.",""]
-    for file in sorted((ROOT/"deploy").glob("*.service")):
-        env=[line[len("Environment="):].split("=",1)[0] for line in file.read_text().splitlines() if line.startswith("Environment=")]
-        result += [f"### {file.name}","","Documented environment names: "+", ".join(env)+". Inspect the actual local environment file without printing credentials.",""]
+    result += [
+        "## Deployment units",
+        "",
+        "Service files define executable, working directory, host/port, environment file and restart behavior. Override with user service drop-ins; keep credentials out of tracked templates.",
+        "",
+    ]
+    for file in sorted((ROOT / "deploy").glob("*.service")):
+        env = [
+            line[len("Environment="):].split("=", 1)[0]
+            for line in file.read_text().splitlines()
+            if line.startswith("Environment=")
+        ]
+        result += [
+            f"### {file.name}",
+            "",
+            "Documented environment names: " + ", ".join(env) + ". Inspect the actual local environment file without printing credentials.",
+            "",
+        ]
     return "\n".join(result)
 
 
@@ -341,7 +381,7 @@ Default model budgets are `131072` ctx / `32768` `max_tokens` for Qwen 4 and `65
 
 ## Systemd checks and client integration triage
 
-- **Systemd logs and standalone conflict:** Inspect failures with `journalctl --user -u zako-gateway.service -n 100 --no-pager` and `journalctl --user -u zako-worker.service -n 100 --no-pager`. On any cluster worker or gateway host, ensure standalone `zako-serve.service` is disabled (`systemctl --user disable --now zako-serve.service`) so it does not collide with `zako-worker.service` on port `8989`.
+- **Systemd logs and standalone conflict:** Inspect failures with `journalctl --user -u zako-fe.service -n 100 --no-pager` and `journalctl --user -u zako-worker.service -n 100 --no-pager`. Ensure only a single `zako-worker.service` binds port `8989` per GPU host.
 - **SDK and Pi triage:** Verify the user's bearer key returns the expected model ID and `context_window` on `GET /v1/models`, confirm `allowed_models` includes the exact served ID, and check whether `prompt_tokens + max_tokens` exceeds `--fast-ctx-threshold` (`32768`) or every healthy worker's `max_ctx`. See [Serving and deployment](/docs/serving), [HTTP API reference](/docs/api), and [CLI and environment](/docs/cli) for full details.
 """,
     ),
@@ -384,9 +424,8 @@ journalctl --user -u zako-worker.service -n 80 --no-pager
 
 ## Systemd recovery, `UMask=0077` and host isolation
 
-- **Disable standalone on gateway hosts:** Run `systemctl --user disable --now zako-serve.service` on every gateway/worker host so port `8989` belongs exclusively to `zako-worker.service`.
-- **Permissions and `UMask=0077`:** All `deploy/zako-*.service` units run with `UMask=0077`. Keep `~/.config/zako` at `0700` and `gateway.env`, `worker.env`, `worker-pool.json`, and `access.db*` at `0600`.
-- **Crash-loop recovery:** After `StartLimitBurst=5` in `120s`, inspect `journalctl --user -u zako-gateway.service -n 100 --no-pager` (or `zako-worker.service`), fix the root cause, then run `systemctl --user reset-failed <unit>` and `systemctl --user restart <unit>`.
+- **Permissions and `UMask=0077`:** All `deploy/zako-*.service` units run with `UMask=0077`. Keep `~/.config/zako` at `0700` and `fe.env`, `worker.env`, `worker-pool.json`, and `access.db*` at `0600`.
+- **Crash-loop recovery:** After `StartLimitBurst=5` in `120s`, inspect `journalctl --user -u zako-fe.service -n 100 --no-pager` (or `zako-worker.service`), fix the root cause, then run `systemctl --user reset-failed <unit>` and `systemctl --user restart <unit>`.
 - **SQLite WAL backups:** Back up `access.db` using SQLite's online backup API or a clean gateway stop so committed WAL pages are included. Never copy only the main DB file while active, and never confuse `/admin/api/operations/export` (sanitized JSON metadata) with a restorable backup.
 
 ## Sessions, audit and lifecycle boundaries
@@ -409,7 +448,7 @@ def build():
         "operations": "Cluster lifecycle, systemd units, rollback, quotas, and audit procedures.",
         "serving": "Gateway + worker topology, client configs (OpenAI SDK, Pi), and sampling defaults.",
         "api": "OpenAI-compatible /v1 inference endpoints, streaming, tool calls, and health probes.",
-        "cli": "Every serve_zako.py flag, worker pool schema, and environment variable.",
+        "cli": "Every zako-fe and zako-worker flag, worker pool schema, and environment variable.",
         "architecture": "Native CUDA MoE kernels, paged INT8/FP8 KV cache, and DFlash2 speculative decoding.",
         "models": "Supported Qwen 4 & Gemma 4 quantizations, context caps, and memory footprints.",
         "benchmarks": "Throughput, TTFT, and 0-DIFF certification results across DGX GB10 and RTX 5070 Ti.",

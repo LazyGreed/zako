@@ -1,7 +1,7 @@
 # Zako Rust HTTP/SSE Frontend Proxy — systemd user service template
 #
 # Quick setup:
-#   cd services/zako-fe && cargo build --release
+#   cargo build --manifest-path services/Cargo.toml --release -p zako-fe
 #   mkdir -p ~/.config/systemd/user ~/.config/zako
 #   cp deploy/zako-fe.service ~/.config/systemd/user/zako-fe.service
 #   # Optional: create ~/.config/zako/fe.env for host/routing overrides:
@@ -22,13 +22,13 @@
 StartLimitIntervalSec=120
 StartLimitBurst=5
 Description=Zako Rust HTTP/SSE Frontend Proxy (Zero-GIL Fan-Out & PD Router)
-After=network-online.target zako-gateway.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 UMask=0077
 Type=simple
-WorkingDirectory=%h/gemini-workspace/zako
+WorkingDirectory=%h/zako
 
 # Default frontend proxy parameters (override in ~/.config/zako/fe.env)
 Environment=ZAKO_NO_NVME_WRITES=1
@@ -39,7 +39,7 @@ Environment=ZAKO_FE_PD_THRESHOLD=16384
 Environment=ZAKO_FE_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/fe.env
 
-ExecStart=/bin/sh -c 'exec "$PWD/services/zako-fe/target/release/zako-fe" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" --pd-threshold-tokens "${ZAKO_FE_PD_THRESHOLD_TOKENS:-${ZAKO_FE_PD_THRESHOLD}}" ${ZAKO_FE_EXTRA_ARGS}'
+ExecStart=/bin/sh -c 'exec "$PWD/services/target/release/zako-fe" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" --pd-threshold-tokens "${ZAKO_FE_PD_THRESHOLD_TOKENS:-${ZAKO_FE_PD_THRESHOLD}}" ${ZAKO_FE_EXTRA_ARGS}'
 
 Restart=on-failure
 RestartSec=5
