@@ -18,19 +18,19 @@ def test_host_telemetry_groups_only_matching_reports():
     checks = """
 const assert = require("node:assert/strict");
 const host = {
-  hostname: "dgx", timestamp: 10000.5, uptime_s: 500.5,
+  hostname: "worker-a", timestamp: 10000.5, uptime_s: 500.5,
   cpu: {cores:20}, memory:{total_gib:121.69},
   gpus:[{index:0,name:"GB10",unified_memory:true}]
 };
 const worker = {...host,timestamp:10002,uptime_s:502};
-const other = {...host,hostname:"ftc",cpu:{cores:28}};
+const other = {...host,hostname:"worker-b",cpu:{cores:28}};
 const groups = groupTelemetryHosts({host,nodes:[
-  {name:"dgx",status:"healthy",system_resources:worker},
-  {name:"ftc",status:"healthy",system_resources:other},
+  {name:"worker-a",status:"healthy",system_resources:worker},
+  {name:"worker-b",status:"healthy",system_resources:other},
   {name:"unknown",status:"unhealthy",system_resources:null}
 ]});
 assert.equal(groups.length,3);
-assert.deepEqual(groups[0].services.map(s=>s.name),["Gateway","dgx"]);
+assert.deepEqual(groups[0].services.map(s=>s.name),["Gateway","worker-a"]);
 assert.equal(groups[0].sample,worker);
 assert.equal(groups[1].sample,other);
 assert.equal(groups[2].sample,null);
@@ -69,7 +69,7 @@ global.document = {
   contains: () => false,
 };
 const worker = {name:"node a", healthy:true, models:["org/m+%"]};
-let result = "ready", fail = false;
+let result = "ready", fail = false, delayRefresh, failRefresh = false;
 const cluster = {nodes:[worker]};
 const Z = {
   _loaded:{}, state:{cluster}, fmtInt:String, fmtCompact:String,
@@ -80,6 +80,8 @@ const Z = {
     requests.push([method, path]);
     if (method === "POST" && fail) throw {status:409, message:"private"};
     if (path === "/admin/api/cluster") {
+      if (delayRefresh) return delayRefresh;
+      if (failRefresh) throw {status:503};
       worker.model_details = [{id:worker.models[0], engine_state:result}];
       return cluster;
     }
@@ -110,7 +112,13 @@ for (const [meta, expected, warm, unload] of [
 }
 (async () => {
   const warm = buttons()[0];
-  await warm.onClick({currentTarget:warm});
+  const pending = warm.onClick({currentTarget:warm});
+  Z.renderClusterPanel();
+  assert.deepEqual(buttons().map(b => b.disabled), [true, true]);
+  assert.equal(buttons()[0].textContent, "Warming…");
+  await buttons()[0].onClick({currentTarget:buttons()[0]});
+  await pending;
+  assert.equal(requests.filter(([method]) => method === "POST").length, 1);
   assert.deepEqual(requests[0], ["POST", "/admin/api/cluster/nodes/node%20a/models/org%2Fm%2B%25/warm"]);
   assert.equal(label(), "Loaded");
   fail = true;
@@ -120,10 +128,120 @@ for (const [meta, expected, warm, unload] of [
   assert.equal(label(), "Loading");
   assert.ok(notifications.some(m => m.includes("pinned or busy")));
   assert.ok(!notifications.some(m => m.includes("private")));
+  let finish;
+  delayRefresh = new Promise(resolve => { finish = resolve; });
+  const old = Z.fetchCluster();
+  delayRefresh = null;
+  assert.equal(await Z.fetchCluster(), true);
+  finish({nodes:[]});
+  assert.equal(await old, false);
+  assert.equal(Z.state.cluster.nodes[0], worker);
+  failRefresh = true;
+  assert.equal(await Z.fetchCluster(undefined, true), false);
+  assert.equal(Z.state.cluster, null);
+  assert.deepEqual(buttons(), []);
 })().catch(err => { console.error(err); process.exitCode = 1; });
 """
     subprocess.run([node, "-e", aliases + resolver + checks, str(WEB / "admin" / "workers.js")],
                    check=True, timeout=10)
+
+
+def test_account_model_badges_and_logout_during_refresh():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    source = (WEB / "account_ui.js").read_text()
+    render = source[source.index("  function renderAvailableModels("):source.index("  function initClientGuide(")]
+    load = source[source.index("  async function loadMe("):source.index('  const keysSearch =')]
+    logout = source[source.index('  $("btn-logout").addEventListener'):source.index('  $("btn-refresh").addEventListener')]
+    setup = """
+const assert = require("node:assert/strict");
+let accountRequest = 0, loggingOut = false, finish, logout, rendered;
+const location = {search:""};
+const passwords = [{value:"secret"}, {value:"password"}];
+const fields = {};
+const $ = id => fields[id] ||= {addEventListener(_, fn) {logout = fn;}, classList:{remove(){}},
+  appendChild(row) {this.row = row;}};
+const document = {
+  querySelectorAll: () => passwords,
+  createElement: () => ({children:[], appendChild(c){this.children.push(c);},
+    append(...c){this.children.push(...c);}, addEventListener(){}}),
+};
+function updatePiQuickstart(models) { rendered = models; }
+function renderPortal() {}
+function setView() {}
+function closeUserMenu() {}
+function api(path) {
+  if (path === "/v1/models") return new Promise(resolve => {finish = resolve;});
+  return Promise.resolve({user:{}});
+}
+"""
+    checks = """
+(async () => {
+  for (const [model, label] of [[{pin:true,engine_loaded:false}, "Unloaded"],
+    [{pin:false,engine_state:"ready"}, "Loaded"], [{pin:true}, "Unknown"],
+    [{engine_state:"loading",engine_loaded:false}, "Loading"]]) {
+    renderAvailableModels([model]);
+    const badge = $("available-models-tbody").row.children[3].children;
+    assert.equal(badge[0].textContent, label);
+    assert.equal(Boolean(badge[1]), Boolean(model.pin));
+  }
+  await loadMe();
+  await logout();
+  finish({data:[{id:"prior-account"}]});
+  await Promise.resolve();
+  assert.deepEqual(rendered, []);
+  assert.ok(passwords.every(p => p.value === ""));
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    subprocess.run([node, "-e", setup + render + load + logout + checks], check=True, timeout=10)
+
+
+def test_escape_closes_worker_modal_and_session_failure_reopens_sign_in():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    core = (WEB / "admin" / "core.js").read_text()
+    escape = core[core.index("    // Escape closes modals"):core.index("    enhanceAllSelects(document);")]
+    setup = """
+const assert = require("node:assert/strict");
+const fields = {};
+let keydown;
+const document = global.document = {
+  readyState:"loading",
+  addEventListener(type, fn) { if (type === "keydown") keydown = fn; },
+  getElementById(id) { return fields[id] ||= {hidden:true, focus(){}}; },
+};
+const Z = { _loaded:{}, state:{refreshTimer:null},
+  closeNodeModal() { fields["node-modal-overlay"].hidden = true; },
+  async apiRequest() { throw {status:401, message:"Sign in again"}; },
+};
+global.window = {ZakoAdmin:Z};
+"""
+    checks = """
+require(process.argv[1]);
+document.getElementById("node-modal-overlay").hidden = false;
+keydown({key:"Escape"});
+assert.equal(fields["node-modal-overlay"].hidden, true);
+Z.verifySessionAndEnter(false).then(ok => {
+  assert.equal(ok, false);
+  assert.equal(fields["auth-gate"].hidden, false);
+  assert.equal(fields["admin-login-error"].hidden, false);
+  assert.equal(fields["admin-login-error"].textContent, "Sign in again");
+}).catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    subprocess.run([node, "-e", setup + escape + checks, str(WEB / "admin_ui.js")],
+                   check=True, timeout=10)
+
+
+def test_password_forms_match_gateway_minimum():
+    for page, count in [("account_ui", 3), ("admin_ui", 2)]:
+        html = (WEB / (page + ".html")).read_text()
+        assert html.count('autocomplete="new-password" minlength="8"') == count
+        assert "min 6 characters" not in html
+        assert "min 8 characters" in html
+        script = (WEB / (page + ".js")).read_text()
+        assert "at least 8 characters" in script
 
 
 def test_worker_registry_precedes_diagnostics_and_registration():

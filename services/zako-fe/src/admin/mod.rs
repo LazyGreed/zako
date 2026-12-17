@@ -2346,7 +2346,7 @@ mod tests {
         let node = state.cluster.get_node("node a").unwrap().to_admin_json();
         assert!(node["model_details"][0].get("engine_state").is_none());
         state.cluster.update_node_fields("node a", &json!({"url":"http://unregistered.invalid"}));
-        state.cluster.record_models_probe("node a", &[json!({"id":"org/m+%"})]);
+        state.cluster.record_models_probe(&state.cluster.get_node("node a").unwrap(), &[json!({"id":"org/m+%"})]);
         assert_eq!(handle_model_control(&state, path, &headers).await.status(), StatusCode::FORBIDDEN);
     }
 

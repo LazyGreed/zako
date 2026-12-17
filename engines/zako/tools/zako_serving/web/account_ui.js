@@ -5,6 +5,8 @@
   const fmt = (n) => Number(n || 0).toLocaleString();
 
   let cachedKeys = [];
+  let accountRequest = 0;
+  let loggingOut = false;
 
   const VIEW_META = {
     overview: "Overview",
@@ -159,10 +161,16 @@
 
       const cRes = document.createElement("td");
       const badge = document.createElement("span");
-      const isHot = Boolean(m.pin);
-      badge.className = "badge " + (isHot ? "badge-ok" : "badge-muted");
-      badge.textContent = isHot ? "Hot" : "On-demand";
+      const engine = String(m.engine_state || "").toLowerCase();
+      const transient = { loading: "Loading", evicting: "Unloading", unloading: "Unloading",
+        failed: "Failed", error: "Failed", parked: "Parked" };
+      const loaded = m.engine_loaded ?? (["ready", "loaded", "warm"].includes(engine) ? true
+        : ["unloaded", "cold"].includes(engine) ? false : null);
+      badge.textContent = Object.hasOwn(transient, engine) ? transient[engine]
+        : loaded === true ? "Loaded" : loaded === false ? "Unloaded" : "Unknown";
+      badge.className = "badge " + (badge.textContent === "Loaded" ? "badge-ok" : "badge-muted");
       cRes.appendChild(badge);
+      if (m.pin === true || m.resident === true) cRes.append(" · Pinned");
 
       const cAct = document.createElement("td");
       const copyBtn = document.createElement("button");
@@ -428,10 +436,14 @@
   }
 
   async function loadMe() {
+    if (loggingOut) return;
+    const request = ++accountRequest;
     let data;
     try {
       data = await api("/api/me");
+      if (request !== accountRequest) return;
     } catch (err) {
+      if (request !== accountRequest) return;
       setView("login");
       if (err.status !== 401 && err.status !== 403) {
         $("login-error").textContent = "Account service unavailable: " + err.message;
@@ -453,9 +465,9 @@
       renderPortal(data);
       setView("portal");
       api("/v1/models").then((mRes) => {
-        renderAvailableModels(Array.isArray(mRes?.data) ? mRes.data : []);
+        if (request === accountRequest) renderAvailableModels(Array.isArray(mRes?.data) ? mRes.data : []);
       }).catch(() => {
-        renderAvailableModels([]);
+        if (request === accountRequest) renderAvailableModels([]);
       });
     } catch (err) {
       setView("login");
@@ -513,6 +525,11 @@
     e.preventDefault();
     $("fpw-error").hidden = true;
     const nw = $("fpw-new").value;
+    if (nw.length < 8) {
+      $("fpw-error").textContent = "New password must be at least 8 characters.";
+      $("fpw-error").hidden = false;
+      return;
+    }
     if (nw !== $("fpw-confirm").value) {
       $("fpw-error").textContent = "Passwords do not match";
       $("fpw-error").hidden = false;
@@ -526,6 +543,8 @@
           new_password: nw,
         }),
       });
+      $("force-pw-form").reset();
+      $("login-pw").value = "";
       showToast("Password updated!");
       await loadMe();
     } catch (err) {
@@ -562,6 +581,11 @@
   $("change-pw-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("cpw-error").hidden = true;
+    if ($("cpw-new").value.length < 8) {
+      $("cpw-error").textContent = "New password must be at least 8 characters.";
+      $("cpw-error").hidden = false;
+      return;
+    }
     try {
       await api("/auth/password", {
         method: "POST",
@@ -653,8 +677,14 @@
   });
 
   $("btn-logout").addEventListener("click", async () => {
+    if (loggingOut) return;
+    loggingOut = true;
     closeUserMenu();
+    ++accountRequest;
+    for (const field of document.querySelectorAll('input[type="password"]')) field.value = "";
+    renderAvailableModels([]);
     await api("/auth/logout", { method: "POST" }).catch(() => {});
+    loggingOut = false;
     $("new-key-banner").hidden = true;
     $("totp-setup-box").hidden = true;
     $("login-totp").value = "";

@@ -177,15 +177,11 @@
       return true;
     } catch (err) {
       if (!silent) {
-        const errEl = document.getElementById("admin-login-error");
         let msg = err.message || "Authentication failed.";
         if (err.status === 403) {
           msg = "403 Forbidden — this account does not have admin privileges.";
         }
-        if (errEl) {
-          errEl.textContent = msg;
-          errEl.hidden = false;
-        }
+        showAuthGate(msg);
       }
       if (silent && err.status !== 401) showAuthGate(err.status === 403
         ? "This account cannot administer the gateway."
@@ -348,8 +344,8 @@
         const cur = document.getElementById("admin-fpw-current").value;
         const nw = document.getElementById("admin-fpw-new").value;
         const cf = document.getElementById("admin-fpw-confirm").value;
-        if (nw.length < 6) {
-          errEl.textContent = "New password must be at least 6 characters.";
+        if (nw.length < 8) {
+          errEl.textContent = "New password must be at least 8 characters.";
           errEl.hidden = false;
           return;
         }
@@ -365,6 +361,7 @@
           document.getElementById("admin-fpw-new").value = "";
           document.getElementById("admin-fpw-confirm").value = "";
           document.getElementById("admin-force-pw").hidden = true;
+          document.getElementById("admin-login-pw").value = "";
           await verifySessionAndEnter(false);
         } catch (err) {
           errEl.textContent = err.message || "Failed to update password.";

@@ -410,28 +410,66 @@ async fn reload_waits_for_socket_shutdown() {
     pool.shutdown_all().await;
 }
 
+struct GatedFactory {
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    engine: MockEngineFactory,
+}
+impl EngineFactory for GatedFactory {
+    fn load<'a>(
+        &'a self,
+        entry: &'a ModelPoolEntry,
+    ) -> Pin<Box<dyn Future<Output = WorkerResult<EngineHandle>> + Send + 'a>> {
+        Box::pin(async move {
+            if entry.model_id == "broken" {
+                return Err(WorkerError::Internal("/private/engine".into()));
+            }
+            self.started.notify_one();
+            self.resume.notified().await;
+            self.engine.load(entry).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelled_cold_acquire_finishes_eviction_and_load_without_a_lease() {
+    let factory = Arc::new(GatedFactory {
+        started: Default::default(),
+        resume: Default::default(),
+        engine: MockEngineFactory::new(vec![1]),
+    });
+    let entries = ["victim", "target"].map(|id| make_entry(id, 6.0, false, 1, false, false));
+    let pool = ModelPool::new(10.0, None, entries.into(), factory.clone());
+    factory.resume.notify_one();
+    pool.acquire("victim", false, false).await.unwrap();
+    factory.started.notified().await;
+    pool.release("victim").await;
+
+    // Drop before the background task can run on this single-thread runtime.
+    {
+        let mut request = std::pin::pin!(pool.acquire("target", false, false));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let models = pool.list_models().await;
+        assert_eq!(models[0].engine_state, SlotState::Loading);
+        assert_eq!(models[1].engine_state, SlotState::Evicting);
+    }
+    tokio::time::timeout(Duration::from_secs(3), factory.started.notified()).await.unwrap();
+    assert_eq!(pool.list_models().await[1].engine_state, SlotState::Unloaded);
+    let mut waiter = std::pin::pin!(pool.acquire("target", false, false));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    factory.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().unwrap();
+    assert_eq!(pool.health_snapshot().await.active_requests, 1);
+    pool.release("target").await;
+    assert_eq!(pool.health_snapshot().await.active_requests, 0);
+    assert_eq!(factory.engine.loads.load(Ordering::Relaxed), 2);
+    pool.unload("target").await.unwrap();
+}
+
 #[tokio::test]
 async fn model_controls_auth_singleflight_and_unload_guards() {
-    struct GatedFactory {
-        started: tokio::sync::Notify,
-        resume: tokio::sync::Notify,
-        engine: MockEngineFactory,
-    }
-    impl EngineFactory for GatedFactory {
-        fn load<'a>(
-            &'a self,
-            entry: &'a ModelPoolEntry,
-        ) -> Pin<Box<dyn Future<Output = WorkerResult<EngineHandle>> + Send + 'a>> {
-            Box::pin(async move {
-                if entry.model_id == "broken" {
-                    return Err(WorkerError::Internal("/private/engine".into()));
-                }
-                self.started.notify_one();
-                self.resume.notified().await;
-                self.engine.load(entry).await
-            })
-        }
-    }
     let factory = Arc::new(GatedFactory {
         started: Default::default(),
         resume: Default::default(),

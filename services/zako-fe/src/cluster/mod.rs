@@ -20,6 +20,9 @@ pub struct ClusterNode {
     // Only startup configuration and authenticated worker heartbeats establish trust.
     #[serde(skip)]
     registered_url: String,
+    // Cloned snapshots share a generation until the next observation or endpoint change.
+    #[serde(skip)]
+    observation: Arc<()>,
     pub role: String,
     pub tier: String,
     pub weight: f64,
@@ -49,6 +52,7 @@ impl ClusterNode {
             name,
             base_url: base_url.trim_end_matches('/').to_string(),
             registered_url: base_url.trim_end_matches('/').to_string(),
+            observation: Arc::new(()),
             role: role.to_string(),
             tier: "auto".to_string(),
             weight: 1.0,
@@ -131,6 +135,7 @@ impl ClusterNode {
     fn set_url(&mut self, url: &str) {
         let url = url.trim_end_matches('/');
         if self.base_url != url {
+            self.observation = Arc::new(());
             self.models.clear();
             self.model_metadata.clear();
             self.base_url = url.to_owned();
@@ -272,6 +277,17 @@ struct ClusterInner {
     routing_groups: BTreeMap<String, RoutingGroupState>,
 }
 
+impl ClusterInner {
+    fn accept_observation(&mut self, target: &ClusterNode) -> Option<&mut ClusterNode> {
+        let node = self.nodes.get_mut(&target.name)?;
+        if node.base_url != target.base_url || !Arc::ptr_eq(&node.observation, &target.observation) {
+            return None;
+        }
+        node.observation = Arc::new(());
+        Some(node)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClusterState {
     inner: Arc<RwLock<ClusterInner>>,
@@ -407,6 +423,7 @@ impl ClusterState {
             )
         });
 
+        node.observation = Arc::new(());
         if let Some(u) = url_from_payload {
             node.set_url(&u);
             node.registered_url = u;
@@ -549,13 +566,9 @@ impl ClusterState {
         }
     }
 
-    pub fn record_probe_ok(&self, node_name: &str, body: Option<&Value>, now_secs: f64) {
-        let Ok(mut inner) = self.inner.write() else {
-            return;
-        };
-        let Some(node) = inner.nodes.get_mut(node_name) else {
-            return;
-        };
+    fn record_probe_ok(&self, target: &ClusterNode, body: Option<&Value>, now_secs: f64) -> Option<ClusterNode> {
+        let mut inner = self.inner.write().ok()?;
+        let node = inner.accept_observation(target)?;
         node.healthy = true;
         node.consecutive_failures = 0;
         node.last_probe_at = Some(now_secs);
@@ -580,33 +593,25 @@ impl ClusterState {
             }
             node.update_models(val);
         }
+        Some(node.clone())
     }
 
     /// Record rich model objects fetched from `GET <worker>/v1/models`.
-    pub fn record_models_probe(&self, node_name: &str, data: &[Value]) {
-        let Ok(mut inner) = self.inner.write() else {
-            return;
-        };
-        let Some(node) = inner.nodes.get_mut(node_name) else {
-            return;
-        };
+    pub fn record_models_probe(&self, target: &ClusterNode, data: &[Value]) {
+        let Ok(mut inner) = self.inner.write() else { return };
+        let Some(node) = inner.accept_observation(target) else { return };
         node.replace_models(Some(data), None);
     }
 
     pub fn refresh_control_models(&self, target: &ClusterNode, models: &[Value]) {
         let Ok(mut inner) = self.inner.write() else { return };
-        let Some(node) = inner.nodes.get_mut(&target.name) else { return };
-        if node.base_url == target.base_url && node.models == target.models {
-            node.replace_models(None, Some(models));
-        }
+        let Some(node) = inner.accept_observation(target) else { return };
+        node.replace_models(None, Some(models));
     }
 
     pub fn invalidate_model_state(&self, target: &ClusterNode) {
         let Ok(mut inner) = self.inner.write() else { return };
-        let Some(node) = inner.nodes.get_mut(&target.name) else { return };
-        if node.base_url != target.base_url || node.model_metadata != target.model_metadata {
-            return;
-        }
+        let Some(node) = inner.accept_observation(target) else { return };
         for meta in node.model_metadata.values_mut().filter_map(Value::as_object_mut) {
             for key in ["engine_state", "state", "engine_loaded", "active_requests", "available_slots"] {
                 meta.remove(key);
@@ -776,13 +781,9 @@ impl ClusterState {
         merged
     }
 
-    pub fn record_probe_err(&self, node_name: &str, err: String, now_secs: f64) {
-        let Ok(mut inner) = self.inner.write() else {
-            return;
-        };
-        let Some(node) = inner.nodes.get_mut(node_name) else {
-            return;
-        };
+    pub fn record_probe_err(&self, target: &ClusterNode, err: String, now_secs: f64) {
+        let Ok(mut inner) = self.inner.write() else { return };
+        let Some(node) = inner.accept_observation(target) else { return };
         node.consecutive_failures += 1;
         node.last_probe_at = Some(now_secs);
         node.last_error = Some(err);
@@ -914,7 +915,9 @@ impl ClusterState {
                             let parsed = body
                                 .as_deref()
                                 .and_then(|b| serde_json::from_slice::<Value>(b).ok());
-                            cluster.record_probe_ok(&node.name, parsed.as_ref(), now);
+                            let Some(node) = cluster.record_probe_ok(&node, parsed.as_ref(), now) else {
+                                continue;
+                            };
 
                             // Also probe GET /v1/models so Python workers (whose /health omits
                             // rich model metadata) populate full capability metadata in ClusterNode.
@@ -941,7 +944,7 @@ impl ClusterState {
                                                     if let Some(arr) =
                                                         mval.get("data").and_then(Value::as_array)
                                                     {
-                                                        cluster.record_models_probe(&node.name, arr);
+                                                        cluster.record_models_probe(&node, arr);
                                                     }
                                                 }
                                             }
@@ -952,16 +955,16 @@ impl ClusterState {
                         }
                         Ok(Ok(resp)) => {
                             cluster.record_probe_err(
-                                &node.name,
+                                &node,
                                 format!("HTTP {}", resp.status().as_u16()),
                                 now,
                             );
                         }
                         Ok(Err(e)) => {
-                            cluster.record_probe_err(&node.name, e.to_string(), now);
+                            cluster.record_probe_err(&node, e.to_string(), now);
                         }
                         Err(_) => {
-                            cluster.record_probe_err(&node.name, "probe timeout".into(), now);
+                            cluster.record_probe_err(&node, "probe timeout".into(), now);
                         }
                     }
                 }
@@ -1110,19 +1113,53 @@ mod tests {
         assert!(!a.to_string().contains("private"));
         assert!(!a.to_string().contains("gone"));
         cluster.apply_heartbeat("b", &json!({"models": ["m"]}), 2.0);
-        cluster.record_probe_ok("b", Some(&json!({"models": [
+        cluster.record_probe_ok(&cluster.get_node("b").unwrap(), Some(&json!({"models": [
             {"id":"m", "engine_state":"loading", "engine_loaded": false}
         ]})), 3.0);
         assert_eq!(admin("b")["model_details"][0]["engine_state"], "loading");
         assert_eq!(admin("a"), a);
         cluster.apply_heartbeat("a", &json!({"models": ["m"]}), 4.0);
         assert_eq!(admin("a")["model_details"], json!([{"id":"m"}]));
-        cluster.record_models_probe("a", &[json!({"id":"m", "engine_state":"/private",
+        cluster.record_models_probe(&cluster.get_node("a").unwrap(), &[json!({"id":"m", "engine_state":"/private",
             "kv_mode":"/private", "pin": {"secret": "private"}, "execution_slots": "private"})]);
         assert_eq!(admin("a")["model_details"], json!([{"id":"m"}]));
-        cluster.record_models_probe("a", &[]);
+        cluster.record_models_probe(&cluster.get_node("a").unwrap(), &[]);
         assert_eq!(admin("a")["model_details"], json!([]));
         assert!(cluster.get_node("a").unwrap().model_metadata.is_empty());
+    }
+
+    #[test]
+    fn reversed_observations_cannot_replace_newer_worker_state() {
+        let cluster = ClusterState::new(&[], &[]);
+        let snapshot = || cluster.get_node("node").unwrap();
+        let payload = json!({"url":"http://worker-a", "models":[{"id":"m", "engine_state":"ready"}]});
+        let older = cluster.apply_heartbeat("node", &payload, 1.0);
+        let latest = cluster.apply_heartbeat("node", &payload, 2.0);
+        let stale = [json!({"id":"m", "engine_state":"failed"})];
+        cluster.refresh_control_models(&older, &stale);
+        cluster.invalidate_model_state(&older);
+        cluster.record_models_probe(&older, &stale);
+        cluster.record_probe_err(&older, "late error".into(), 3.0);
+        assert!(cluster.record_probe_ok(&older, Some(&json!({"models":[]})), 3.0).is_none());
+        assert_eq!(snapshot().to_admin_json(), latest.to_admin_json());
+
+        let health = cluster.record_probe_ok(&latest, Some(&payload), 4.0).unwrap();
+        cluster.record_models_probe(&health, &[json!({"id":"m", "engine_state":"loading"})]);
+        cluster.refresh_control_models(&health, &stale);
+        cluster.record_probe_err(&health, "late error".into(), 5.0);
+        assert_eq!(snapshot().model_metadata["m"]["engine_state"], "loading");
+        assert!(snapshot().last_error.is_none());
+        let control = snapshot();
+        cluster.refresh_control_models(&control, &[json!({"id":"m", "engine_state":"unloaded"})]);
+        cluster.record_models_probe(&control, &stale);
+        assert_eq!(snapshot().model_metadata["m"]["engine_state"], "unloaded");
+
+        let previous = snapshot();
+        cluster.update_node_fields("node", &json!({"url":"http://worker-b"}));
+        cluster.record_models_probe(&previous, &stale);
+        cluster.record_probe_err(&previous, "late error".into(), 6.0);
+        assert!(snapshot().models.is_empty());
+        assert!(snapshot().last_error.is_none());
     }
 
     #[test]

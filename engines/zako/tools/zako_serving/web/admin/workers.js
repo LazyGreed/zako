@@ -5,6 +5,11 @@
   Z._loaded.workers = true;
   const { SYSRES_REFRESH_MS, state, el, clearNode, fmtInt, fmtCompact, showToast, apiRequest, openConfirmModal } = Z;
 
+  let clusterRequest = 0;
+  let policyRequest = 0;
+  let clusterUnavailable = false;
+  const pendingModels = new Map();
+  const modelKey = (name, id) => JSON.stringify([name, id]);
   let wsEditorDirty = false;
   let wsEditingKey = null;
 
@@ -29,18 +34,22 @@
   }
 
   async function fetchCluster(keyOverride, silent) {
+    const request = ++clusterRequest;
     try {
       const data = await apiRequest("GET", "/admin/api/cluster", undefined, keyOverride);
+      if (request !== clusterRequest) return false;
+      if (!Array.isArray(data?.nodes)) throw new Error("Invalid worker snapshot");
+      clusterUnavailable = false;
       state.cluster = data;
       await fetchWarmSchedules(keyOverride, true);
-      return true;
+      return request === clusterRequest;
     } catch (err) {
-      if (err.status === 404) {
-        state.cluster = null;
-        return false;
-      }
-      if (!silent && err.status !== 401 && err.status !== 403) {
-        showToast("Cluster refresh failed: " + err.message, "error");
+      if (request !== clusterRequest) return false;
+      state.cluster = null;
+      clusterUnavailable = err.status !== 404;
+      renderClusterPanel();
+      if (clusterUnavailable && !silent && err.status !== 401 && err.status !== 403) {
+        showToast("Could not refresh worker state.", "error");
       }
       return false;
     }
@@ -340,9 +349,10 @@
     else if (loaded === true && ["cold", "unloaded"].includes(state)) label = "Unknown";
     else if (loaded === true || ["ready", "loaded", "warm"].includes(state)) label = "Loaded";
     else if (loaded === false || ["cold", "unloaded"].includes(state)) label = "Unloaded";
-    const enabled = node.enabled !== false && md.controls_enabled !== false;
+    const pending = pendingModels.get(modelKey(node.name, md.id));
+    const enabled = !pending && node.enabled !== false && md.controls_enabled !== false;
     return {
-      label, pinned, busy,
+      label, pinned, busy, pending,
       canWarm: enabled && ["Unloaded", "Failed"].includes(label),
       canUnload: enabled && !pinned && !busy && ["Loaded", "Parked"].includes(label),
     };
@@ -363,7 +373,8 @@
           el("tr", null, el("td", {
             colspan: "8",
             className: "empty-cell",
-            textContent: "Cluster routing not configured on this server.",
+            textContent: clusterUnavailable ? "Worker state unavailable. Refresh to retry."
+              : "Cluster routing not configured on this server.",
           }))
         );
       }
@@ -676,7 +687,7 @@
             el("span", { className: "worker-model-id", textContent: "*" }),
           ]);
         }
-        const { label: stateLabel, pinned, busy, canWarm, canUnload } = workerModelStatus(node, md);
+        const { label: stateLabel, pinned, busy, pending, canWarm, canUnload } = workerModelStatus(node, md);
         const stateClass = ["Loading", "Unloading", "Failed"].includes(stateLabel)
           ? "badge badge-warn worker-model-state"
           : stateLabel === "Loaded"
@@ -723,6 +734,8 @@
           onClick: (e) => handleWorkerModelLifecycle(node, mid, "unload", e.currentTarget),
         });
 
+        if (pending === "warm") warmBtn.textContent = "Warming…";
+        if (pending === "unload") unloadBtn.textContent = "Unloading…";
         return el("div", { className: "worker-model-pill" }, [
           el("div", { className: "worker-model-head" }, [
             el("span", { className: "worker-model-id", textContent: mid, title: mid }),
@@ -832,8 +845,10 @@
 
   async function handleWorkerModelLifecycle(node, modelId, action, button) {
     if (!node || !node.name || !modelId) return;
+    const key = modelKey(node.name, modelId);
+    if (pendingModels.has(key)) return;
+    pendingModels.set(key, action);
     const isWarm = action === "warm";
-    const origText = button ? button.textContent : isWarm ? "Warm" : "Unload";
     if (button) {
       button.disabled = true;
       button.textContent = isWarm ? "Warming…" : "Unloading…";
@@ -860,17 +875,9 @@
         : "Check the worker connection and configuration.";
       showToast("Failed to " + action + " " + modelId + " on " + node.name + ". " + reason, "error");
     } finally {
-      const refreshed = await fetchCluster(undefined, true);
-      if (!refreshed && state.cluster) {
-        const stale = state.cluster.nodes?.find((n) => n.name === node.name);
-        if (stale) stale.model_details = [];
-        showToast("Could not refresh model state.", "error");
-      }
+      await fetchCluster(undefined, true);
+      pendingModels.delete(key);
       renderClusterPanel();
-      if (button && document.contains(button)) {
-        button.disabled = !refreshed;
-        button.textContent = origText;
-      }
       if (state.activeView === "operations" && typeof Z.refreshOperations === "function") {
         await Z.refreshOperations();
       } else if (state.activeView === "cluster") {
@@ -904,12 +911,7 @@
     btn.disabled = true;
     btn.textContent = "Probing…";
     try {
-      const res = await apiRequest("POST", "/admin/api/cluster/probe");
-      if (state.cluster && res && Array.isArray(res.nodes)) {
-        state.cluster.nodes = res.nodes;
-        state.cluster.total_nodes = res.nodes.length;
-        state.cluster.healthy_nodes = res.nodes.filter((n) => Boolean(n.healthy)).length;
-      }
+      await apiRequest("POST", "/admin/api/cluster/probe");
       await fetchCluster(undefined, true);
       renderClusterPanel();
       await refreshWorkerPolicies(true);
@@ -1172,11 +1174,14 @@
   async function refreshWorkerPolicies(silent) {
     const root = document.getElementById("ops-nodes");
     if (!root || !state.authenticated) return;
+    const request = ++policyRequest;
     try {
       const data = await apiRequest("GET", "/admin/api/operations/overview");
-      renderOperationNodes(data);
-    } catch (err) {
-      if (!silent) opsMessage(err.message || "Failed to load worker policies.");
+      if (request === policyRequest && state.authenticated) renderOperationNodes(data);
+    } catch {
+      if (request !== policyRequest || !state.authenticated) return;
+      root.replaceChildren();
+      if (!silent) opsMessage("Failed to load worker policies.");
     }
   }
 

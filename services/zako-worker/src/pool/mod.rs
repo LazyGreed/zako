@@ -487,8 +487,8 @@ impl ModelPool {
         require_vision: bool,
         require_audio: bool,
     ) -> WorkerResult<(ModelPoolEntry, EngineHandle)> {
-        let (canonical, mut entry, to_evict_handles, factory) = loop {
-            let wait_for_load = {
+        loop {
+            let pending = {
                 let mut guard = self.inner.lock().await;
                 let canonical = guard
                     .resolve_id(model_id)
@@ -529,7 +529,10 @@ impl ModelPool {
                 if matches!(state, SlotState::Loading | SlotState::Evicting) {
                     // Singleflight: register waiter while holding mutex (zero lost-wakeup race)
                     // so concurrent cold requests share one engine load instead of double-counting VRAM.
-                    Some(load_notify.notified_owned())
+                    let wait = load_notify.notified_owned();
+                    drop(guard);
+                    wait.await;
+                    continue;
                 } else {
                     let evict_ids = guard.pick_lru_evictions(&canonical, needed_gib)?;
                     let mut evict_handles = Vec::with_capacity(evict_ids.len());
@@ -547,40 +550,35 @@ impl ModelPool {
                     let factory = Arc::clone(&guard.factory);
                     let mut load_entry = entry;
                     load_entry.max_slots = effective_slots;
-                    break (canonical, load_entry, evict_handles, factory);
+                    // The load owns the transition, never a request lease. If the initiating
+                    // caller disconnects, shutdown and load still finish and wake all waiters.
+                    let pool = self.clone();
+                    tokio::spawn(async move {
+                        pool.finish_evictions(evict_handles).await;
+                        let result = factory.load(&load_entry).await;
+                        let mut guard = pool.inner.lock().await;
+                        let slot = guard.slots.get_mut(&canonical).unwrap();
+                        let status = match result {
+                            Ok(handle) => {
+                                slot.engine = Some(handle);
+                                slot.state = SlotState::Ready;
+                                slot.last_used = Instant::now();
+                                slot.load_count = slot.load_count.saturating_add(1);
+                                Ok(())
+                            }
+                            Err(err) => {
+                                slot.engine = None;
+                                slot.state = SlotState::Failed;
+                                Err(err)
+                            }
+                        };
+                        slot.load_notify.notify_waiters();
+                        status
+                    })
                 }
             };
-
-            if let Some(notified) = wait_for_load {
-                notified.await;
-            }
-        };
-
-        self.finish_evictions(to_evict_handles).await;
-
-        match factory.load(&entry).await {
-            Ok(handle) => {
-                let mut guard = self.inner.lock().await;
-                if let Some(slot) = guard.slots.get_mut(&canonical) {
-                    slot.engine = Some(handle.clone());
-                    slot.state = SlotState::Ready;
-                    slot.last_used = Instant::now();
-                    slot.active_requests += 1;
-                    slot.load_count = slot.load_count.saturating_add(1);
-                    entry = slot.entry.clone();
-                    slot.load_notify.notify_waiters();
-                }
-                Ok((entry, handle))
-            }
-            Err(e) => {
-                let mut guard = self.inner.lock().await;
-                if let Some(slot) = guard.slots.get_mut(&canonical) {
-                    slot.state = SlotState::Failed;
-                    slot.engine = None;
-                    slot.load_notify.notify_waiters();
-                }
-                Err(e)
-            }
+            pending.await.map_err(|_| WorkerError::Internal("engine load task failed".into()))??;
+            // Only a still-live caller can take a lease in the Ready branch above.
         }
     }
 

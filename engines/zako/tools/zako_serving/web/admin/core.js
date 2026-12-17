@@ -735,6 +735,7 @@
 
 
     // Escape closes modals
+    const nodeModalOverlay = document.getElementById("node-modal-overlay");
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         if (!document.getElementById("confirm-overlay").hidden) {
