@@ -227,7 +227,7 @@ def test_chat_ui_sidebar_delete_streaming_and_collapsed_rail_css():
 
     # Collapsed sidebar rail centers .new-chat via inline-grid and 65px rail width
     collapsed_new_chat = re.findall(r"\.app\.chat-sidebar-collapsed\s+\.new-chat\s*\{[^}]*\}", css)
-    assert any("display:inline-grid" in r and "place-items:center" in r for r in collapsed_new_chat)
+    assert any("display:inline-grid" in r and "place-items:center" in r and "place-content:center" in r for r in collapsed_new_chat)
     assert ".app.chat-sidebar-collapsed { grid-template-columns:65px minmax(0,1fr); }" in css
     assert ".app.chat-sidebar-collapsed .sidebar { width:65px;" in css
     assert ".new-chat span:last-child { display:inline-flex; align-items:center; justify-content:center; }" in css
