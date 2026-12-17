@@ -104,6 +104,52 @@ pub fn build_session_cookie_header(token: &str, max_age_s: u64, secure: bool) ->
     parts.join("; ")
 }
 
+pub fn build_clear_session_cookie_header(secure: bool) -> String {
+    let mut parts = vec![
+        format!("{SESSION_COOKIE_NAME}="),
+        "Path=/".to_string(),
+        "Max-Age=0".to_string(),
+        "HttpOnly".to_string(),
+        "SameSite=Strict".to_string(),
+    ];
+    if secure {
+        parts.push("Secure".to_string());
+    }
+    parts.join("; ")
+}
+
+/// Detect whether the client-facing request arrived over HTTPS via reverse-proxy
+/// forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Ssl`, or RFC 7239 `Forwarded`).
+/// Returns `false` for plain HTTP (e.g. direct `http://127.0.0.1:8990` access).
+pub fn request_is_https(headers: &hyper::HeaderMap) -> bool {
+    if let Some(xfp) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = xfp.split(',').next() {
+            return first.trim().eq_ignore_ascii_case("https");
+        }
+    }
+    if let Some(xfs) = headers.get("x-forwarded-ssl").and_then(|v| v.to_str().ok()) {
+        if xfs.trim().eq_ignore_ascii_case("on") {
+            return true;
+        }
+    }
+    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = fwd.split(',').next() {
+            for param in first.split(';') {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("proto") {
+                        let cleaned = v.trim().trim_matches('"');
+                        return cleaned.eq_ignore_ascii_case("https");
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +206,52 @@ mod tests {
             extract_bearer_or_api_key(None, Some("zako_5678")).as_deref(),
             Some("zako_5678")
         );
+    }
+
+    #[test]
+    fn request_is_https_and_cookie_secure_flag() {
+        let mut h = hyper::HeaderMap::new();
+        assert!(!request_is_https(&h));
+
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert!(!request_is_https(&h));
+
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(request_is_https(&h));
+
+        h.insert("x-forwarded-proto", "HTTPS, http".parse().unwrap());
+        assert!(request_is_https(&h));
+
+        h.insert("x-forwarded-proto", "http, https".parse().unwrap());
+        assert!(!request_is_https(&h));
+
+        let mut h_ssl = hyper::HeaderMap::new();
+        h_ssl.insert("x-forwarded-ssl", "on".parse().unwrap());
+        assert!(request_is_https(&h_ssl));
+
+        let mut h_fwd = hyper::HeaderMap::new();
+        h_fwd.insert(
+            "forwarded",
+            "for=192.0.2.60;proto=https;by=203.0.113.43".parse().unwrap(),
+        );
+        assert!(request_is_https(&h_fwd));
+
+        h_fwd.insert("forwarded", "proto=\"https\"".parse().unwrap());
+        assert!(request_is_https(&h_fwd));
+
+        h_fwd.insert("forwarded", "proto=http".parse().unwrap());
+        assert!(!request_is_https(&h_fwd));
+
+        let plain = build_session_cookie_header("tok", 3600, false);
+        assert!(!plain.contains("Secure"));
+        let sec = build_session_cookie_header("tok", 3600, true);
+        assert!(sec.ends_with("; Secure"));
+
+        let clr_plain = build_clear_session_cookie_header(false);
+        assert!(!clr_plain.contains("Secure"));
+        assert!(clr_plain.contains("Max-Age=0"));
+        let clr_sec = build_clear_session_cookie_header(true);
+        assert!(clr_sec.ends_with("; Secure"));
+        assert!(clr_sec.contains("Max-Age=0"));
     }
 }

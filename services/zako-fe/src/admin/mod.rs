@@ -16,8 +16,8 @@ use crate::auth::crypto::{
     generate_raw_api_key, hash_api_key, hash_password, key_prefix, verify_password,
 };
 use crate::auth::session::{
-    build_session_cookie_header, extract_session_cookie, sign_session_token, SessionPayload,
-    DEFAULT_SESSION_TTL_S, SESSION_COOKIE_NAME,
+    build_clear_session_cookie_header, build_session_cookie_header, extract_session_cookie,
+    request_is_https, sign_session_token, SessionPayload, DEFAULT_SESSION_TTL_S,
 };
 use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
 use crate::auth::{AuthContext, AuthError, AuthRequirements};
@@ -786,7 +786,11 @@ pub fn handle_admin_route(
             Ok(t) => t,
             Err(e) => return Some(err_500(e.to_string())),
         };
-        let cookie = build_session_cookie_header(&token, DEFAULT_SESSION_TTL_S, false);
+        let cookie = build_session_cookie_header(
+            &token,
+            DEFAULT_SESSION_TTL_S,
+            request_is_https(headers),
+        );
         return Some(
             Response::builder()
                 .status(StatusCode::OK)
@@ -824,7 +828,7 @@ pub fn handle_admin_route(
                 }
             }
         }
-        let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+        let clear = build_clear_session_cookie_header(request_is_https(headers));
         return Some(
             Response::builder()
                 .status(StatusCode::OK)
@@ -1846,7 +1850,9 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             hyper::header::COOKIE,
-            format!("{SESSION_COOKIE_NAME}={token}").parse().unwrap(),
+            format!("{}={token}", crate::auth::session::SESSION_COOKIE_NAME)
+                .parse()
+                .unwrap(),
         );
         let uri: Uri = "/api/me".parse().unwrap();
         let resp = handle_admin_route(state, &Method::GET, "/api/me", &uri, &headers, &Bytes::new())
@@ -1874,5 +1880,134 @@ mod tests {
         assert_eq!(body["user_id"], "usr_me_test");
         assert_eq!(body["is_admin"], true);
         assert_eq!(body["must_change_password"], true);
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_respect_x_forwarded_proto_for_secure_cookie() {
+        let store = Arc::new(AccessStore::open_in_memory().expect("in-memory store"));
+        let now = unix_now_f64();
+        let pw_hash = hash_password("correct-horse-battery").expect("hash password");
+        let user = UserRecord {
+            id: "usr_https_test".to_string(),
+            username: "https_user".to_string(),
+            role: "user".to_string(),
+            enabled: true,
+            max_ctx: Some(32_768),
+            max_tokens: Some(4_096),
+            max_rpm: Some(60),
+            max_concurrent: Some(4),
+            allowed_models: r#"["*"]"#.to_string(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: now,
+            last_seen_at: None,
+            email: None,
+            password_hash: Some(pw_hash),
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        store.insert_user(&user).expect("insert user");
+
+        let mut fe = FeState::new(crate::config::FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret,
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        let state = Arc::new(fe);
+
+        let login_body = Bytes::from(
+            json!({"username": "https_user", "password": "correct-horse-battery"}).to_string(),
+        );
+        let login_uri: Uri = "/auth/login".parse().unwrap();
+        let logout_uri: Uri = "/auth/logout".parse().unwrap();
+
+        // Plain HTTP: no Secure attribute
+        let plain_headers = HeaderMap::new();
+        let resp_plain = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/auth/login",
+            &login_uri,
+            &plain_headers,
+            &login_body,
+        )
+        .expect("handled plain login");
+        assert_eq!(resp_plain.status(), StatusCode::OK);
+        let sc_plain = resp_plain
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie present");
+        assert!(!sc_plain.contains("Secure"));
+        assert!(sc_plain.contains("HttpOnly"));
+
+        // Behind HTTPS reverse proxy: Secure attribute set on login & logout
+        let mut https_headers = HeaderMap::new();
+        https_headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        let resp_https = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/auth/login",
+            &login_uri,
+            &https_headers,
+            &login_body,
+        )
+        .expect("handled https login");
+        assert_eq!(resp_https.status(), StatusCode::OK);
+        let sc_https = resp_https
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie present");
+        assert!(sc_https.contains("; Secure"));
+        assert!(sc_https.contains("HttpOnly"));
+        assert!(sc_https.contains("SameSite=Strict"));
+
+        let resp_logout_https = handle_admin_route(
+            Arc::clone(&state),
+            &Method::POST,
+            "/auth/logout",
+            &logout_uri,
+            &https_headers,
+            &Bytes::new(),
+        )
+        .expect("handled https logout");
+        assert_eq!(resp_logout_https.status(), StatusCode::OK);
+        let sc_logout_https = resp_logout_https
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie present");
+        assert!(sc_logout_https.contains("; Secure"));
+        assert!(sc_logout_https.contains("Max-Age=0"));
+
+        let resp_logout_plain = handle_admin_route(
+            state,
+            &Method::POST,
+            "/auth/logout",
+            &logout_uri,
+            &plain_headers,
+            &Bytes::new(),
+        )
+        .expect("handled plain logout");
+        assert_eq!(resp_logout_plain.status(), StatusCode::OK);
+        let sc_logout_plain = resp_logout_plain
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie present");
+        assert!(!sc_logout_plain.contains("Secure"));
+        assert!(sc_logout_plain.contains("Max-Age=0"));
     }
 }
