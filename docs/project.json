@@ -96,6 +96,18 @@
       "description": "Recorded measurements, reproduction commands and release gates."
     },
     {
+      "slug": "performance-roadmap",
+      "path": "docs/10-performance-roadmap.md",
+      "title": "Performance roadmap",
+      "description": "Workloads and quality gates for throughput, latency and concurrency experiments."
+    },
+    {
+      "slug": "production-tuning",
+      "path": "docs/11-production-tuning.md",
+      "title": "Production tuning",
+      "description": "Worker profiles, Qwen idle timeout, rolling checks and rollback."
+    },
+    {
       "slug": "architecture",
       "path": "docs/01-architecture.md",
       "title": "Architecture",

@@ -67,6 +67,8 @@ Historical v0.1.1 cross-host matrix: configured 262,144-token context and 32,768
 - [Administrator handbook](docs/07-administrator.md) — Control plane, access, routing, audit, recovery and operating procedures.
 - [HTTP API payloads](docs/08-api-reference.md) — Authentication, administration, cluster and inference request semantics.
 - [Benchmarks](docs/04-benchmarks.md) — Recorded measurements, reproduction commands and release gates.
+- [Performance roadmap](docs/10-performance-roadmap.md) — Workloads and quality gates for throughput, latency and concurrency experiments.
+- [Production tuning](docs/11-production-tuning.md) — Worker profiles, Qwen idle timeout, rolling checks and rollback.
 - [Architecture](docs/01-architecture.md) — Request lifecycle, native kernels, cache and resource contracts.
 - [Inference under constraint](docs/09-inference-under-constraint.md) — Research notebook and methodological context.
 - [Source provenance](docs/provenance_audit.md) — Third-party code audit and source attribution.
