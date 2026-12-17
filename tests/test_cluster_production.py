@@ -1123,8 +1123,17 @@ def test_heterogeneous_20_concurrent_users_and_independent_restart_recovery(
         assert fast_state.max_in_flight <= fast_node.max_concurrent
         assert cap_state.max_in_flight <= cap_node.max_concurrent
 
-        # Verify exact per-user, per-key, and per-model usage accounting before restart
+        # Wait for all 20 server handler threads to finish post-response lease.release()
+        deadline = time.monotonic() + 2.0
         summary_before = ac.get_dashboard_summary()
+        while (
+            summary_before["stats"].get("active_requests", 0) > 0
+            or summary_before["stats"]["total_requests"] < 20
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+            summary_before = ac.get_dashboard_summary()
+
+        # Verify exact per-user, per-key, and per-model usage accounting before restart
         assert summary_before["stats"]["total_requests"] == 20
         assert summary_before["stats"]["total_errors"] == 0
         assert summary_before["stats"]["total_prompt_tokens"] == 10 * 100 + 10 * 24000
