@@ -34,6 +34,7 @@ ZKVI_IMAGE_ENTRY_STRUCT = struct.Struct("<IIII")  # 16 bytes per image
 GEMMA4_PATCH_SIZE: int = 16
 GEMMA4_POOLING_KERNEL: int = 3
 GEMMA4_MAX_SOFT_TOKENS: int = 280
+GEMMA4_MAX_SUPPORTED_SOFT_TOKENS: int = 1120
 GEMMA4_PATCH_DIM: int = GEMMA4_PATCH_SIZE * GEMMA4_PATCH_SIZE * 3  # 768
 
 GEMMA4_BOI_TOKEN_ID: int = 255999
@@ -434,33 +435,35 @@ def compute_gemma4_grid(
     """
     if orig_h <= 0 or orig_w <= 0:
         raise MultimodalError(f"Invalid image dimensions: {orig_w}x{orig_h}", code="invalid_image_data")
-    unit = patch_size * pooling_kernel_size  # 48 px per pooled soft-token cell
+    # Match HF transformers Gemma4 / Gemma4Unified get_aspect_ratio_preserving_size:
+    # always scale (upscale or downscale) to fill the max_soft_tokens patch budget.
+    side_mult = patch_size * pooling_kernel_size  # 48 px per pooled soft-token cell
     max_cells = max(1, int(max_soft_tokens))
+    max_patches = max_cells * (pooling_kernel_size ** 2)
+    target_px = max_patches * (patch_size ** 2)
+    total_px = orig_h * orig_w
+    factor = math.sqrt(float(target_px) / float(total_px))
+    ideal_h = factor * orig_h
+    ideal_w = factor * orig_w
 
-    # Scale original dimensions into cell units (each cell = 48x48 px)
-    raw_ch = max(1.0, orig_h / float(unit))
-    raw_cw = max(1.0, orig_w / float(unit))
-    if raw_ch * raw_cw > float(max_cells):
-        scale = math.sqrt(float(max_cells) / (raw_ch * raw_cw))
-        raw_ch *= scale
-        raw_cw *= scale
+    target_h = int(math.floor(ideal_h / side_mult)) * side_mult
+    target_w = int(math.floor(ideal_w / side_mult)) * side_mult
 
-    ch = max(1, int(round(raw_ch)))
-    cw = max(1, int(round(raw_cw)))
+    max_side_len = max_cells * side_mult
+    if target_h == 0 and target_w == 0:
+        target_h = side_mult
+        target_w = side_mult
+    elif target_h == 0:
+        target_h = side_mult
+        target_w = max(side_mult, min(int(math.floor(orig_w / orig_h)) * side_mult, max_side_len))
+    elif target_w == 0:
+        target_w = side_mult
+        target_h = max(side_mult, min(int(math.floor(orig_h / orig_w)) * side_mult, max_side_len))
 
-    # Enforce strict upper bound ch * cw <= max_cells
-    while ch * cw > max_cells:
-        if ch >= cw and ch > 1:
-            ch -= 1
-        elif cw > 1:
-            cw -= 1
-        else:
-            break
-
-    grid_h = ch * pooling_kernel_size
-    grid_w = cw * pooling_kernel_size
-    target_h = grid_h * patch_size
-    target_w = grid_w * patch_size
+    grid_h = target_h // patch_size
+    grid_w = target_w // patch_size
+    ch = grid_h // pooling_kernel_size
+    cw = grid_w // pooling_kernel_size
     return target_h, target_w, grid_h, grid_w, ch * cw
 
 
@@ -783,7 +786,7 @@ def expand_image_tokens(
     boi_token_id: int = GEMMA4_BOI_TOKEN_ID,
     soft_token_id: int = GEMMA4_IMAGE_SOFT_TOKEN_ID,
     eoi_token_id: int = GEMMA4_EOI_TOKEN_ID,
-    max_soft_tokens: int = GEMMA4_MAX_SOFT_TOKENS,
+    max_soft_tokens: int = GEMMA4_MAX_SUPPORTED_SOFT_TOKENS,
 ) -> List[int]:
     """Expand each `<|image|>` placeholder token into `[255999, 258880 * N_soft, 258882]`."""
     if not soft_token_counts:

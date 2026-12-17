@@ -1,7 +1,11 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use bytes::Bytes;
+use rand::RngCore;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE};
 use hyper::{HeaderMap, Method, Response, StatusCode, Uri};
@@ -25,6 +29,127 @@ use crate::storage::schema::{
     ApiKeyRecord, NodePolicyRecord, RoutingGroupRecord, SessionRecord, UserRecord,
     WarmScheduleRecord,
 };
+
+const PI_SETUP_TTL_SEC: f64 = 900.0;
+const PI_SETUP_MAX_BUNDLES: usize = 256;
+
+static PI_SETUP_BUNDLES: OnceLock<Mutex<HashMap<String, (f64, Value)>>> = OnceLock::new();
+
+fn pi_setup_store() -> &'static Mutex<HashMap<String, (f64, Value)>> {
+    PI_SETUP_BUNDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_pi_models_payload(body: &Value) -> Result<Value, String> {
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("zako")
+        .trim();
+    if provider.is_empty() {
+        return Err("provider is required".to_string());
+    }
+    let base_url = body
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if base_url.is_empty() {
+        return Err("baseUrl is required".to_string());
+    }
+    let api_key = body
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if api_key.is_empty() {
+        return Err("apiKey is required".to_string());
+    }
+    let api = body
+        .get("api")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("openai-completions");
+    let Some(raw_models) = body.get("models").and_then(Value::as_array) else {
+        return Err("models must be a non-empty list".to_string());
+    };
+    if raw_models.is_empty() {
+        return Err("models must be a non-empty list".to_string());
+    }
+    let mut models = Vec::with_capacity(raw_models.len());
+    for item in raw_models {
+        let Some(obj) = item.as_object() else {
+            return Err("each model entry must be an object".to_string());
+        };
+        let mid = obj.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        if mid.is_empty() {
+            return Err("each model entry requires an id".to_string());
+        }
+        let ctx = obj.get("contextWindow").and_then(Value::as_i64).unwrap_or(0);
+        if ctx <= 0 {
+            return Err(format!("model '{mid}' requires positive contextWindow"));
+        }
+        let max_tok = obj.get("maxTokens").and_then(Value::as_i64).unwrap_or(0);
+        if max_tok <= 0 {
+            return Err(format!("model '{mid}' requires positive maxTokens"));
+        }
+        let input: Vec<String> = obj
+            .get("input")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["text".to_string()]);
+        let mut entry = serde_json::Map::new();
+        entry.insert("id".into(), Value::String(mid.to_string()));
+        entry.insert(
+            "reasoning".into(),
+            Value::Bool(obj.get("reasoning").and_then(Value::as_bool).unwrap_or(true)),
+        );
+        if let Some(tmap) = obj.get("thinkingLevelMap").and_then(Value::as_object) {
+            if !tmap.is_empty() {
+                entry.insert("thinkingLevelMap".into(), Value::Object(tmap.clone()));
+            }
+        }
+        entry.insert("input".into(), json!(input));
+        entry.insert("contextWindow".into(), json!(ctx));
+        entry.insert("maxTokens".into(), json!(max_tok.min(ctx)));
+        models.push(Value::Object(entry));
+    }
+    Ok(json!({
+        "$schema": "https://pi.dev/schemas/models.schema.json",
+        "providers": {
+            provider: {
+                "baseUrl": base_url,
+                "apiKey": api_key,
+                "api": api,
+                "models": models,
+            }
+        }
+    }))
+}
+
+pub fn handle_consume_pi_setup(token: &str) -> Response<RespBody> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return not_found("Pi setup bundle not found, expired, or already used");
+    }
+    let now = unix_now_f64();
+    let Ok(mut map) = pi_setup_store().lock() else {
+        return err_500("bundle store lock poisoned");
+    };
+    map.retain(|_, (exp, _)| *exp > now);
+    match map.remove(tok) {
+        Some((exp, payload)) if exp > now => ok_json(payload),
+        _ => not_found("Pi setup bundle not found, expired, or already used"),
+    }
+}
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'";
 
@@ -723,6 +848,131 @@ pub fn handle_admin_route(
         Err(r) => return Some(r),
     };
 
+    // Cluster summary, probe, system-resources, dashboard summary, pi-setup
+    if path == "/admin/api/cluster" && *method == Method::GET {
+        let status = state.cluster.status();
+        return Some(ok_json(json!({
+            "healthy_nodes": status.healthy_count,
+            "total_nodes": status.node_count,
+            "healthy_count": status.healthy_count,
+            "node_count": status.node_count,
+            "nodes": status.nodes,
+            "models": status.models,
+            "observed_models": status.models.iter().map(|m| json!({"model_id": m})).collect::<Vec<_>>(),
+            "config_drift": [],
+            "unplanned_models": [],
+        })));
+    }
+    if path == "/admin/api/cluster/probe" && *method == Method::POST {
+        let status = state.cluster.status();
+        return Some(ok_json(json!({
+            "status": "ok",
+            "healthy_nodes": status.healthy_count,
+            "total_nodes": status.node_count,
+            "cluster": status,
+        })));
+    }
+    if path == "/admin/api/system-resources" && *method == Method::GET {
+        let nodes: Vec<Value> = state
+            .cluster
+            .list_nodes()
+            .into_iter()
+            .map(|n| {
+                json!({
+                    "name": n.name,
+                    "healthy": n.healthy,
+                    "system_resources": n.system_resources,
+                })
+            })
+            .collect();
+        return Some(ok_json(json!({"nodes": nodes})));
+    }
+    if path == "/admin/api/summary" && *method == Method::GET {
+        let settings = store.load_global_settings().unwrap_or_default();
+        let users = store.list_users().unwrap_or_default();
+        let keys = store.list_api_keys().unwrap_or_default();
+        let by_model = store.list_usage_by_model().unwrap_or_default();
+        let model_configs = store.list_model_configs().unwrap_or_default();
+        let now = unix_now_f64();
+        let enabled_users = users.iter().filter(|u| u.enabled).count();
+        let active_keys = keys
+            .iter()
+            .filter(|k| k.enabled && k.expires_at.map(|e| e > now).unwrap_or(true))
+            .count();
+        let total_reqs: i64 = users.iter().map(|u| u.total_requests).sum();
+        let total_lat: f64 = users.iter().map(|u| u.total_latency_ms).sum();
+        let max_lat: f64 = users.iter().map(|u| u.max_latency_ms).fold(0.0, f64::max);
+        let avg_lat = if total_reqs > 0 {
+            ((total_lat / total_reqs as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let status = state.cluster.status();
+        return Some(ok_json(json!({
+            "settings": settings,
+            "stats": {
+                "total_users": users.len(),
+                "enabled_users": enabled_users,
+                "max_users": settings.max_users,
+                "total_keys": keys.len(),
+                "active_keys": active_keys,
+                "active_requests": 0,
+                "global_max_concurrent": settings.global_max_concurrent,
+                "total_requests": total_reqs,
+                "total_prompt_tokens": users.iter().map(|u| u.total_prompt_tokens).sum::<i64>(),
+                "total_completion_tokens": users.iter().map(|u| u.total_completion_tokens).sum::<i64>(),
+                "total_errors": users.iter().map(|u| u.total_errors).sum::<i64>(),
+                "avg_latency_ms": avg_lat,
+                "max_latency_ms": max_lat,
+            },
+            "current_user": {
+                "id": ctx.user_id,
+                "username": ctx.username,
+                "role": ctx.role,
+                "totp_enabled": false,
+            },
+            "users": users,
+            "keys": keys,
+            "usage_by_model": by_model,
+            "models": model_configs,
+            "planned_models": model_configs,
+            "observed_models": status.models,
+            "unplanned_models": [],
+            "config_drift": [],
+            "cluster": status,
+        })));
+    }
+    if path == "/admin/api/pi-setup/bundle" && *method == Method::POST {
+        let payload = match build_pi_models_payload(&body) {
+            Ok(p) => p,
+            Err(msg) => return Some(bad_req(msg)),
+        };
+        let mut raw = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut raw);
+        let token = URL_SAFE_NO_PAD.encode(raw);
+        let now = unix_now_f64();
+        let expires_at = now + PI_SETUP_TTL_SEC;
+        if let Ok(mut map) = pi_setup_store().lock() {
+            map.retain(|_, (exp, _)| *exp > now);
+            if map.len() >= PI_SETUP_MAX_BUNDLES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(token.clone(), (expires_at, payload));
+        }
+        return Some(ok_json(json!({
+            "token": token,
+            "path": format!("/v1/pi-setup/{token}"),
+            "expires_in_sec": PI_SETUP_TTL_SEC as i64,
+            "expires_at": expires_at,
+        })));
+    }
+
     // Nodes
     if (path == "/admin/nodes" || path == "/admin/api/cluster/nodes") && *method == Method::GET {
         let status = state.cluster.status();
@@ -1054,11 +1304,19 @@ pub fn handle_admin_route(
         }
     }
 
-    // Routing groups
-    if path == "/admin/api/routing-groups" && *method == Method::GET {
-        return Some(ok_json(json!({"routing_groups": store.list_routing_groups().unwrap_or_default()})));
+    // Routing groups & decisions
+    if (path == "/admin/api/routing-groups" || path == "/admin/api/routing/groups")
+        && *method == Method::GET
+    {
+        let groups = store.list_routing_groups().unwrap_or_default();
+        return Some(ok_json(json!({"groups": groups, "routing_groups": groups})));
     }
-    if path == "/admin/api/routing-groups" && *method == Method::POST {
+    if path == "/admin/api/routing/decisions" && *method == Method::GET {
+        return Some(ok_json(json!({"decisions": [], "sticky": {}, "cooldowns": {}})));
+    }
+    if (path == "/admin/api/routing-groups" || path == "/admin/api/routing/groups")
+        && *method == Method::POST
+    {
         let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
         if name.is_empty() {
             return Some(bad_req("name required"));
@@ -1088,7 +1346,10 @@ pub fn handle_admin_route(
         }
         return Some(ok_json(json!({"routing_group": rec})));
     }
-    if let Some(name) = path.strip_prefix("/admin/api/routing-groups/") {
+    if let Some(name) = path
+        .strip_prefix("/admin/api/routing-groups/")
+        .or_else(|| path.strip_prefix("/admin/api/routing/groups/"))
+    {
         if *method == Method::DELETE {
             let _ = store.with_conn(|conn| {
                 conn.execute("DELETE FROM routing_groups WHERE name = ?1", params![name])?;
@@ -1102,12 +1363,33 @@ pub fn handle_admin_route(
     }
 
     // Warm schedules
-    if path == "/admin/api/warm-schedules" && *method == Method::GET {
+    if (path == "/admin/api/warm-schedules" || path == "/admin/api/cluster/schedules")
+        && *method == Method::GET
+    {
         let scheds = store.list_warm_schedules().unwrap_or_default();
         let eval = evaluate_warm_schedules(&scheds, unix_now_f64() as i64);
-        return Some(ok_json(json!({"warm_schedules": scheds, "evaluation": eval})));
+        let targets: Vec<Value> = state
+            .cluster
+            .list_nodes()
+            .into_iter()
+            .map(|n| {
+                json!({
+                    "node_name": n.name,
+                    "healthy": n.healthy && !n.draining,
+                    "models": n.models,
+                })
+            })
+            .collect();
+        return Some(ok_json(json!({
+            "schedules": scheds,
+            "warm_schedules": scheds,
+            "evaluation": eval,
+            "available_targets": targets,
+        })));
     }
-    if path == "/admin/api/warm-schedules" && *method == Method::POST {
+    if (path == "/admin/api/warm-schedules" || path == "/admin/api/cluster/schedules")
+        && *method == Method::POST
+    {
         let node_name = body.get("node_name").and_then(Value::as_str).unwrap_or("").trim();
         let model_id = body.get("model_id").and_then(Value::as_str).unwrap_or("").trim();
         if node_name.is_empty() || model_id.is_empty() {
@@ -1145,9 +1427,12 @@ pub fn handle_admin_route(
         });
         return Some(ok_json(json!({"warm_schedule": rec})));
     }
-    if let Some(id) = path.strip_prefix("/admin/api/warm-schedules/") {
+    if let Some(id) = path
+        .strip_prefix("/admin/api/warm-schedules/")
+        .or_else(|| path.strip_prefix("/admin/api/cluster/schedules/"))
+    {
         if *method == Method::DELETE {
-            if let Some((node_name, model_id)) = id.split_once(':') {
+            if let Some((node_name, model_id)) = id.split_once(':').or_else(|| id.split_once('/')) {
                 let _ = store.with_conn(|conn| {
                     conn.execute(
                         "DELETE FROM warm_schedules WHERE node_name = ?1 AND model_id = ?2",

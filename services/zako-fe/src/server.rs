@@ -23,7 +23,8 @@ use crate::auth::Authenticator;
 use crate::cluster::ClusterState;
 use crate::config::FeConfig;
 use crate::proxy::{
-    handle_audio_transcription, handle_cluster_heartbeat, handle_inference, handle_list_models,
+    handle_audio_transcription, handle_cluster_deregister, handle_cluster_drain,
+    handle_cluster_heartbeat, handle_cluster_radix_delta, handle_inference, handle_list_models,
 };
 use crate::router::{estimate_prompt_tokens_from_json, WorkerPool, WorkerSnapshot};
 use crate::sse::SsePassThroughBody;
@@ -86,7 +87,13 @@ impl FeState {
             let usage_buffer = Arc::new(UsageBuffer::new());
             let secret = if config.session_secret.is_some() {
                 state.session_secret.clone()
-            } else if let Ok(Some(saved)) = store.get_setting("session_secret") {
+            } else if let Ok(Some(saved)) = store
+                .get_setting("_session_secret")
+                .ok()
+                .flatten()
+                .map(|s| Ok::<Option<String>, String>(Some(s)))
+                .unwrap_or_else(|| store.get_setting("session_secret").map_err(|e| e.to_string()))
+            {
                 saved.into_bytes()
             } else {
                 state.session_secret.clone()
@@ -233,15 +240,32 @@ async fn handle_request(
                 .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
                 .expect("valid cors response"));
         }
-        if method == Method::GET && path == "/health" {
+        if method == Method::GET && (path == "/health" || path == "/v1/health") {
             let status = state.cluster.status();
+            let healthy_nodes = status.healthy_count;
+            let total_nodes = status.node_count;
+            let is_ok = healthy_nodes >= 1 || total_nodes == 0;
             let body = serde_json::json!({
-                "status": "ok",
+                "status": if is_ok { "ok" } else { "degraded" },
+                "role": "gateway",
                 "mode": "gateway",
+                "healthy_nodes": healthy_nodes,
+                "total_nodes": total_nodes,
                 "cluster": status,
             })
             .to_string();
-            return Ok(json_response(StatusCode::OK, body));
+            return Ok(json_response(
+                if is_ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
+                body,
+            ));
+        }
+
+        if method == Method::GET {
+            if let Some(tok) = path.strip_prefix("/v1/pi-setup/") {
+                if !tok.is_empty() && !tok.contains('/') {
+                    return Ok(crate::admin::handle_consume_pi_setup(tok));
+                }
+            }
         }
 
         let orig_headers = req.headers().clone();
@@ -262,15 +286,28 @@ async fn handle_request(
             ));
         }
 
-        if method == Method::POST && path == "/internal/cluster/heartbeat" {
+        if method == Method::POST
+            && (path == "/internal/cluster/heartbeat" || path == "/internal/cluster/register")
+        {
             return Ok(handle_cluster_heartbeat(state, &orig_headers, &uri, body_bytes).await);
         }
+        if method == Method::POST && path == "/internal/cluster/drain" {
+            return Ok(handle_cluster_drain(state, &orig_headers, body_bytes).await);
+        }
+        if method == Method::POST && path == "/internal/cluster/deregister" {
+            return Ok(handle_cluster_deregister(state, &orig_headers, body_bytes).await);
+        }
+        if method == Method::POST && path == "/internal/cluster/radix_delta" {
+            return Ok(handle_cluster_radix_delta(state, &orig_headers).await);
+        }
 
-        if method == Method::GET && path == "/v1/models" {
+        if method == Method::GET && (path == "/v1/models" || path == "/models") {
             return Ok(handle_list_models(state, &orig_headers));
         }
 
-        if method == Method::POST && path == "/v1/audio/transcriptions" {
+        if method == Method::POST
+            && (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions")
+        {
             return Ok(handle_audio_transcription(state, orig_headers, body_bytes).await);
         }
 

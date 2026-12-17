@@ -545,6 +545,17 @@ class EngineWorker:
             return "ready"
         return "crashed"
 
+    def _send_batch_cancel(self, rid: str) -> None:
+        with self.lock:
+            proc = self.proc
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(f"CANCEL {rid}\n")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
     def stream_tokens(
         self,
         prompt_ids: List[int],
@@ -656,6 +667,8 @@ class EngineWorker:
                 batch_kv.append(f"aud_shm={eff_aud_shm}")
             batch_suffix = (" " + " ".join(batch_kv)) if batch_kv else ""
             req_line = f"ADD {rid} {max_new} {stops_csv} {prompt_csv}{batch_suffix}\n"
+            submitted = False
+            completed = False
             try:
                 with self.lock:
                     if self.proc is None or self.proc.poll() is not None:
@@ -663,6 +676,7 @@ class EngineWorker:
                     assert self.proc is not None and self.proc.stdin is not None
                     self.proc.stdin.write(req_line)
                     self.proc.stdin.flush()
+                    submitted = True
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         return
@@ -683,13 +697,18 @@ class EngineWorker:
                     if ev in ("tokens", "tok") and stall_window is not None and timeout_s is None:
                         stall_deadline = time.monotonic() + stall_window
                     if ev == "err":
+                        completed = True
                         raise ValueError(str(payload))
-                    yield (ev, payload)
                     if ev == "done":
+                        completed = True
+                        yield (ev, payload)
                         return
+                    yield (ev, payload)
             finally:
                 with self._q_lock:
                     self._queues.pop(rid, None)
+                if submitted and not completed:
+                    self._send_batch_cancel(rid)
                 if eff_vis_shm:
                     _unlink_vis_shm_if_exists(eff_vis_shm)
                 if eff_aud_shm:

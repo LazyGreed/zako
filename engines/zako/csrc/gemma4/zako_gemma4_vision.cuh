@@ -1457,8 +1457,9 @@ public:
                 return false;
             }
             const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
-            if (n_vis_img > cfg_.default_output_length) {
-                if (err_out) *err_out = "pooled soft tokens exceed default_output_length (280)";
+            const int max_vis_img = std::max(cfg_.default_output_length, 1120);
+            if (n_vis_img > max_vis_img) {
+                if (err_out) *err_out = "pooled soft tokens exceed max supported budget (1120)";
                 return false;
             }
             total_vis += n_vis_img;
@@ -1814,8 +1815,9 @@ private:
                 return false;
             }
             const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
-            if (n_vis_img > cfg_.default_output_length) {
-                if (err_out) *err_out = "pooled soft tokens exceed default_output_length (280)";
+            const int max_vis_img = std::max(cfg_.default_output_length, 1120);
+            if (n_vis_img > max_vis_img) {
+                if (err_out) *err_out = "pooled soft tokens exceed max supported budget (1120)";
                 return false;
             }
             total_vis += n_vis_img;

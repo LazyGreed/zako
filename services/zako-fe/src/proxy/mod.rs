@@ -139,7 +139,8 @@ pub async fn handle_cluster_heartbeat(
             .map(|(_, v)| v.to_string())
     });
     let node_name = payload
-        .get("node")
+        .get("name")
+        .or_else(|| payload.get("node"))
         .or_else(|| payload.get("node_name"))
         .and_then(Value::as_str)
         .map(ToString::to_string)
@@ -151,8 +152,118 @@ pub async fn handle_cluster_heartbeat(
         .apply_heartbeat(&node_name, &payload, unix_now_f64());
     json_response(
         StatusCode::OK,
-        json!({"status": "ok", "node": node}).to_string(),
+        json!({"status": "ok", "registered": true, "node": node}).to_string(),
     )
+}
+
+/// Handle `POST /internal/cluster/drain`.
+pub async fn handle_cluster_drain(
+    state: Arc<FeState>,
+    headers: &HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    if let Some(auth) = &state.auth {
+        let provided = headers
+            .get("x-zako-worker-secret")
+            .and_then(|v| v.to_str().ok());
+        if !auth.verify_worker_header(provided) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"message": "invalid worker secret"}}).to_string(),
+            );
+        }
+    }
+    let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let Some(name) = payload
+        .get("name")
+        .or_else(|| payload.get("node"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"message": "Field 'name' is required"}}).to_string(),
+        );
+    };
+    let draining = payload
+        .get("draining")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match state
+        .cluster
+        .update_node_fields(name, &json!({"draining": draining}))
+    {
+        Some(node) => json_response(
+            StatusCode::OK,
+            json!({
+                "draining": node.draining,
+                "active_requests": node.active_requests,
+                "node": node,
+            })
+            .to_string(),
+        ),
+        None => json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": {"message": format!("Node '{name}' not found")}}).to_string(),
+        ),
+    }
+}
+
+/// Handle `POST /internal/cluster/deregister`.
+pub async fn handle_cluster_deregister(
+    state: Arc<FeState>,
+    headers: &HeaderMap,
+    body_bytes: Bytes,
+) -> Response<RespBody> {
+    if let Some(auth) = &state.auth {
+        let provided = headers
+            .get("x-zako-worker-secret")
+            .and_then(|v| v.to_str().ok());
+        if !auth.verify_worker_header(provided) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"message": "invalid worker secret"}}).to_string(),
+            );
+        }
+    }
+    let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let Some(name) = payload
+        .get("name")
+        .or_else(|| payload.get("node"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"message": "Field 'name' is required"}}).to_string(),
+        );
+    };
+    let removed = state.cluster.delete_node(name);
+    json_response(
+        StatusCode::OK,
+        json!({"deregistered": removed, "name": name}).to_string(),
+    )
+}
+
+/// Handle `POST /internal/cluster/radix_delta`.
+pub async fn handle_cluster_radix_delta(
+    state: Arc<FeState>,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
+    if let Some(auth) = &state.auth {
+        let provided = headers
+            .get("x-zako-worker-secret")
+            .and_then(|v| v.to_str().ok());
+        if !auth.verify_worker_header(provided) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"message": "invalid worker secret"}}).to_string(),
+            );
+        }
+    }
+    json_response(StatusCode::OK, json!({"status": "ok"}).to_string())
 }
 
 /// Handle `GET /v1/models` using live cluster registry + `model_configs` + role/policy filtering.

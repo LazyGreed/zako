@@ -933,3 +933,61 @@ def test_expand_audio_tokens_default_matches_soft_placeholder():
         multimodal.GEMMA4_EOA_TOKEN_ID,
         200,
     ]
+
+
+def test_gemma4_grid_hf_parity_upscaling_and_budgets():
+    # Small/medium Khmer banner (e.g. 624x336): must upscale to fill ~280 soft tokens (not 91)
+    th, tw, gh, gw, n_soft = multimodal.compute_gemma4_grid(336, 624)
+    assert (th, tw, gh, gw, n_soft) == (576, 1056, 36, 66, 264)
+
+    # 192x96 (2:1): upscales to 253 soft tokens (HF get_aspect_ratio_preserving_size parity)
+    th2, tw2, gh2, gw2, n_soft2 = multimodal.compute_gemma4_grid(192, 96)
+    assert (th2, tw2, gh2, gw2, n_soft2) == (1104, 528, 69, 33, 253)
+
+    # 2048x1536 (4:3): downscales to 266 soft tokens
+    th3, tw3, gh3, gw3, n_soft3 = multimodal.compute_gemma4_grid(2048, 1536)
+    assert (th3, tw3, gh3, gw3, n_soft3) == (912, 672, 57, 42, 266)
+
+    # Extreme aspect ratio clamps to max_soft_tokens=280 without zero dimension
+    th4, tw4, gh4, gw4, n_soft4 = multimodal.compute_gemma4_grid(10000, 10)
+    assert th4 == 280 * 48 and tw4 == 48 and n_soft4 == 280
+
+    # High-detail budgets (560 / 1120) supported in grid + token expansion
+    _, _, _, _, n560 = multimodal.compute_gemma4_grid(336, 624, max_soft_tokens=560)
+    _, _, _, _, n1120 = multimodal.compute_gemma4_grid(336, 624, max_soft_tokens=1120)
+    assert 500 <= n560 <= 560
+    assert 1000 <= n1120 <= 1120
+    exp_hi = multimodal.expand_image_tokens([2, 258880, 106], [n1120])
+    assert len(exp_hi) == 2 + 2 + n1120
+
+
+def test_gemma4_unified_audio_exact_waveform_and_expansion():
+    import io, math, wave
+
+    # 16100 samples @ 16 kHz -> ceil(16100 / 640) = 26 frames, last 540 samples zero-padded
+    n_samples = 16100
+    freq_hz = 440.0
+    pcm_vals = [int(round(16000.0 * math.sin(2.0 * math.pi * freq_hz * i / 16000.0))) for i in range(n_samples)]
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<" + "h" * n_samples, *pcm_vals))
+
+    proc = multimodal.preprocess_gemma4_audio_wav(buf.getvalue())
+    assert proc.n_tokens == 26
+    assert proc.frame_dim == 640
+    assert proc.sample_rate == 16000
+    assert proc.n_samples == n_samples
+    assert len(proc.frames_f32) == 26 * 640 * 4
+
+    floats = struct.unpack("<" + "f" * (26 * 640), proc.frames_f32)
+    assert floats[0] == pytest.approx(pcm_vals[0] / 32768.0, abs=1e-6)
+    assert floats[100] == pytest.approx(pcm_vals[100] / 32768.0, abs=1e-6)
+    assert floats[n_samples - 1] == pytest.approx(pcm_vals[-1] / 32768.0, abs=1e-6)
+    assert all(x == 0.0 for x in floats[n_samples:])
+
+    # Verify exact HF Gemma4Unified audio token expansion: boa=256000, soft=258881*T, eoa=258883
+    exp = multimodal.expand_audio_tokens([2, 105, 258881, 106], [proc.n_tokens])
+    assert exp == [2, 105, 256000] + [258881] * 26 + [258883, 106]

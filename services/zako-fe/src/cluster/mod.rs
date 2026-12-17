@@ -230,9 +230,27 @@ impl ClusterState {
         let url_from_payload = payload
             .get("url")
             .or_else(|| payload.get("base_url"))
+            .or_else(|| payload.get("advertise_url"))
             .and_then(Value::as_str)
             .map(|s| s.trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+
+        // Deduplicate bootstrap synthetic entries (`worker-*` / `prefill-*`) when a real node registers with the same URL.
+        if let Some(ref u) = url_from_payload {
+            let dup_keys: Vec<String> = inner
+                .nodes
+                .iter()
+                .filter(|(k, v)| {
+                    k.as_str() != node_name
+                        && v.base_url == *u
+                        && (k.starts_with("worker-") || k.starts_with("prefill-"))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in dup_keys {
+                inner.nodes.remove(&k);
+            }
+        }
 
         let node = inner.nodes.entry(node_name.to_string()).or_insert_with(|| {
             ClusterNode::from_url(
