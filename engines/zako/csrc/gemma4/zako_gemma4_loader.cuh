@@ -990,6 +990,10 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     d_topk_stage1_idxs = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * kTopKBlocks * kTopKMax);
     d_topk_out_vals    = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * kTopKMax);
     d_topk_out_idxs    = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * kTopKMax);
+    pen_cap            = 32768;
+    d_pen_ids          = alloc_gpu<int32_t>(static_cast<size_t>(pen_cap));
+    d_pen_cnts         = alloc_gpu<int32_t>(static_cast<size_t>(pen_cap));
+    d_draft_ids        = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap));
     if (const char* env_cpu_topk = std::getenv("ZAKO_GEMMA4_TOPK_CPU")) {
         if (std::string(env_cpu_topk) == "1") apx_gpu_topk = false;
     }

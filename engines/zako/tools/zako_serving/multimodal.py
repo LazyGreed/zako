@@ -538,6 +538,50 @@ def _decode_png_stdlib(data: bytes) -> Tuple[int, int, bytes]:
     return width, height, bytes(rgb)
 
 
+def _bicubic_axis_weights(src_len: int, dst_len: int):
+    """Build dense [dst_len, src_len] antialiased Keys bicubic (a=-0.5) weight matrix.
+
+    Matches PIL Image.Resampling.BICUBIC / HF Gemma4ImageProcessor resample=3:
+    support = 2.0 * max(1.0, src_len / dst_len) prevents downscale aliasing on thin strokes.
+    """
+    scale = src_len / float(dst_len)
+    filterscale = max(1.0, scale)
+    support = 2.0 * filterscale
+    centers = (_np.arange(dst_len, dtype=_np.float64) + 0.5) * scale  # [dst_len]
+    coords = _np.arange(src_len, dtype=_np.float64) + 0.5              # [src_len]
+    dist = _np.abs(coords[None, :] - centers[:, None]) / filterscale   # [dst_len, src_len]
+    w = _np.zeros_like(dist)
+    m1 = dist < 1.0
+    x1 = dist[m1]
+    w[m1] = ((1.5 * x1 - 2.5) * x1) * x1 + 1.0
+    m2 = (dist >= 1.0) & (dist < 2.0)
+    x2 = dist[m2]
+    w[m2] = ((-0.5 * x2 + 2.5) * x2 - 4.0) * x2 + 2.0
+    row_sums = w.sum(axis=1, keepdims=True)
+    # Guard against degenerate zero-sum rows (e.g. tiny src)
+    zero_rows = (row_sums[:, 0] == 0.0)
+    if _np.any(zero_rows):
+        nearest = _np.clip(_np.floor(centers[zero_rows]).astype(_np.int64), 0, src_len - 1)
+        w[zero_rows, nearest] = 1.0
+        row_sums = w.sum(axis=1, keepdims=True)
+    return (w / row_sums).astype(_np.float32)
+
+
+def _resize_rgb_numpy_bicubic(rgb: bytes, src_w: int, src_h: int, dst_w: int, dst_h: int) -> bytes:
+    """Separable antialiased Keys bicubic RGB resize using NumPy (PIL-free fallback)."""
+    if src_w == dst_w and src_h == dst_h:
+        return rgb
+    arr = _np.frombuffer(rgb, dtype=_np.uint8).reshape(src_h, src_w, 3).astype(_np.float32)
+    if src_w != dst_w:
+        wx = _bicubic_axis_weights(src_w, dst_w)  # [dst_w, src_w]
+        arr = _np.einsum("hwc,dw->hdc", arr, wx, optimize=True)
+    if src_h != dst_h:
+        wy = _bicubic_axis_weights(src_h, dst_h)  # [dst_h, src_h]
+        arr = _np.einsum("hwc,dh->dwc", arr, wy, optimize=True)
+    out = _np.clip(_np.rint(arr), 0.0, 255.0).astype(_np.uint8)
+    return _np.ascontiguousarray(out).tobytes()
+
+
 def _resize_rgb_stdlib(rgb: bytes, src_w: int, src_h: int, dst_w: int, dst_h: int) -> bytes:
     """Pure-stdlib bilinear RGB resize fallback when PIL is unavailable."""
     if src_w == dst_w and src_h == dst_h:
@@ -609,7 +653,10 @@ def preprocess_gemma4_image(
             pooling_kernel_size=pooling_kernel_size,
             max_soft_tokens=max_soft_tokens,
         )
-        rgb_bytes = _resize_rgb_stdlib(raw_rgb, orig_w, orig_h, target_w, target_h)
+        if _np is not None:
+            rgb_bytes = _resize_rgb_numpy_bicubic(raw_rgb, orig_w, orig_h, target_w, target_h)
+        else:
+            rgb_bytes = _resize_rgb_stdlib(raw_rgb, orig_w, orig_h, target_w, target_h)
 
     n_patches = grid_h * grid_w
     patch_dim = patch_size * patch_size * 3

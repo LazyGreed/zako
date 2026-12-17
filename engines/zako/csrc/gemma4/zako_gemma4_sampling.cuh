@@ -27,6 +27,12 @@ inline void Gemma4Engine::apply_penalties(
     const SamplingParams& sp,
     const std::unordered_map<int32_t, int>& counts)
 {
+    if (kGemma4SuppressTok0 >= 0 && kGemma4SuppressTok0 < vocab_size) {
+        row[kGemma4SuppressTok0] = kNegInfLogit;
+    }
+    if (kGemma4SuppressTok1 >= 0 && kGemma4SuppressTok1 < vocab_size) {
+        row[kGemma4SuppressTok1] = kNegInfLogit;
+    }
     if (!sp.has_penalties() || counts.empty()) return;
     for (const auto& kv : counts) {
         int32_t tid = kv.first;
@@ -164,8 +170,7 @@ inline bool Gemma4Engine::can_use_gpu_topk(const SamplingParams& sp) const {
         && sp.temp > 1e-6f
         && sp.top_k > 0
         && sp.top_k <= kTopKMax
-        && sp.top_k < cfg.vocab_size
-        && !sp.has_penalties();
+        && sp.top_k < cfg.vocab_size;
 }
 
 inline void Gemma4Engine::build_dist_from_sorted_topk(
@@ -226,6 +231,64 @@ inline void Gemma4Engine::build_dist_from_sorted_topk(
     }
 }
 
+inline void Gemma4Engine::apply_gpu_penalties_and_suppress(
+    float* d_logits_ptr,
+    int B,
+    const SamplingParams& sp,
+    const std::unordered_map<int32_t, int>& counts,
+    const int32_t* h_draft_ids)
+{
+    if (B <= 0 || d_logits_ptr == nullptr) return;
+    int n_pen = 0;
+    const bool apply_pen = sp.has_penalties();
+    if (apply_pen && !counts.empty() && pen_cap > 0) {
+        h_pen_ids.clear();
+        h_pen_cnts.clear();
+        h_pen_ids.reserve(std::min<size_t>(counts.size(), static_cast<size_t>(pen_cap)));
+        h_pen_cnts.reserve(std::min<size_t>(counts.size(), static_cast<size_t>(pen_cap)));
+        for (const auto& kv : counts) {
+            if (kv.second <= 0 || kv.first < 0 || kv.first >= cfg.vocab_size) continue;
+            if (static_cast<int>(h_pen_ids.size()) >= pen_cap) break;
+            h_pen_ids.push_back(kv.first);
+            h_pen_cnts.push_back(kv.second);
+        }
+        n_pen = static_cast<int>(h_pen_ids.size());
+        if (n_pen > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_pen_ids, h_pen_ids.data(),
+                static_cast<size_t>(n_pen) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_pen_cnts, h_pen_cnts.data(),
+                static_cast<size_t>(n_pen) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream));
+        }
+    }
+    const int32_t* draft_dev = nullptr;
+    if (apply_pen && h_draft_ids != nullptr && B > 1 && d_draft_ids != nullptr) {
+        const int d_len = std::min(B - 1, logits_batch_cap);
+        CUDA_CHECK(cudaMemcpyAsync(
+            d_draft_ids, h_draft_ids,
+            static_cast<size_t>(d_len) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream));
+        draft_dev = d_draft_ids;
+    }
+    const int grid_x = std::max(1, (n_pen + 255) / 256);
+    dim3 g(static_cast<unsigned>(grid_x), static_cast<unsigned>(B));
+    apply_penalties_and_suppress_kernel<<<g, 256, 0, stream>>>(
+        d_logits_ptr,
+        (n_pen > 0) ? d_pen_ids : nullptr,
+        (n_pen > 0) ? d_pen_cnts : nullptr,
+        n_pen,
+        draft_dev,
+        cfg.vocab_size,
+        apply_pen ? sp.rep : 1.0f,
+        apply_pen ? sp.pres : 0.0f,
+        apply_pen ? sp.freq : 0.0f,
+        kGemma4SuppressTok0,
+        kGemma4SuppressTok1);
+}
+
 inline void Gemma4Engine::run_gpu_topk_batch(int B, int K) {
     dim3 g1(kTopKBlocks, B);
     topk64_stage1_kernel<<<g1, 256, 0, stream>>>(
@@ -251,6 +314,7 @@ inline int32_t Gemma4Engine::sample_token(
     std::vector<ProbCand>& scratch_dist)
 {
     if (sp.is_greedy()) {
+        apply_gpu_penalties_and_suppress(d_logits, 1, sp, counts, nullptr);
         argmax_block_kernel<<<256, 256, 0, stream>>>(d_logits, d_argmax_vals, d_argmax_idxs, cfg.vocab_size);
         argmax_final_kernel<<<1, 256, 0, stream>>>(d_argmax_vals, d_argmax_idxs, d_argmax_out, 256);
         int32_t tok = 0;
@@ -260,6 +324,7 @@ inline int32_t Gemma4Engine::sample_token(
     }
 
     if (can_use_gpu_topk(sp)) {
+        apply_gpu_penalties_and_suppress(d_logits, 1, sp, counts, nullptr);
         run_gpu_topk_batch(1, sp.top_k);
         build_dist_from_sorted_topk(h_topk_vals.data(), h_topk_idxs.data(), sp.top_k, sp, scratch_dist);
         return sample_from_dist(scratch_dist, rng_state);
@@ -674,7 +739,7 @@ struct BatchSampleSlotRef {
 inline void sample_batch_slots(
     Gemma4Engine& eng,
     int B,
-    const float* d_logits_B,
+    float* d_logits_B,
     const BatchSampleSlotRef* slot_refs,
     int32_t* h_out_tokens)
 {
@@ -701,8 +766,10 @@ inline void sample_batch_slots(
         }
     }
 
-    // Fast path: all B slots greedy & unconstrained -> 2 kernel launches + 1 sync total
+    // Fast path: all B slots greedy & unconstrained -> suppress + 2 kernel launches + 1 sync total
     if (all_greedy) {
+        static const std::unordered_map<int32_t, int> kEmptyCounts;
+        eng.apply_gpu_penalties_and_suppress(d_logits_B, B, *slot_refs[0].sp, kEmptyCounts, nullptr);
         dim3 g_blk(256, B);
         argmax_block_batch_kernel<<<g_blk, 256, 0, eng.stream>>>(
             d_logits_B, d_am_vals, d_am_idxs, B, eng.cfg.vocab_size);
@@ -761,9 +828,11 @@ inline void sample_batch_slots(
 
     // Phase A: enqueue all GPU work for non-grammar slots without syncing
     for (int b = 0; b < B; ++b) {
-        const float* d_row = d_logits_B + static_cast<int64_t>(b) * eng.cfg.vocab_size;
+        float* d_row = d_logits_B + static_cast<int64_t>(b) * eng.cfg.vocab_size;
         switch (modes[static_cast<size_t>(b)]) {
             case SlotSampleMode::GREEDY: {
+                eng.apply_gpu_penalties_and_suppress(
+                    d_row, 1, *slot_refs[b].sp, *slot_refs[b].counts, nullptr);
                 argmax_block_kernel<<<256, 256, 0, eng.stream>>>(
                     d_row,
                     d_am_vals + static_cast<int64_t>(b) * 256,
@@ -777,6 +846,8 @@ inline void sample_batch_slots(
                 break;
             }
             case SlotSampleMode::GPU_TOPK: {
+                eng.apply_gpu_penalties_and_suppress(
+                    d_row, 1, *slot_refs[b].sp, *slot_refs[b].counts, nullptr);
                 const int K = slot_refs[b].sp->top_k;
                 const int64_t s1_off  = static_cast<int64_t>(b) * kTopKBlocks * kTopKMax;
                 const int64_t out_off = static_cast<int64_t>(b) * kTopKMax;

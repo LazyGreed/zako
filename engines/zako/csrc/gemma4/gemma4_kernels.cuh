@@ -3245,6 +3245,94 @@ __global__ void fa_finalize_out_kernel(
 static constexpr int kTopKMax    = 64;
 static constexpr int kTopKBlocks = 64;
 
+// Gemma 4 generation_config.json suppress_tokens & channel delimiters
+static constexpr int32_t kGemma4StartChannelTok = 100;    // <|channel>
+static constexpr int32_t kGemma4EndChannelTok   = 101;    // <channel|>
+static constexpr int32_t kGemma4SuppressTok0    = 258882; // <|eoi|>
+static constexpr int32_t kGemma4SuppressTok1    = 258883; // <|eoa|>
+static constexpr float   kNegInfLogit           = -1e30f;
+
+// Sparse GPU repetition/presence/frequency penalty + suppress_tokens kernel.
+// Modifies [B, vocab_size] logits in-place before GPU top-k or argmax so GPU
+// top-k stays active with penalties (avoids B*262K D2H + CPU heap scan).
+// When draft_ids != nullptr (B > 1 speculative verify), row b sees base counts
+// plus draft_ids[0..b-1].
+__global__ void apply_penalties_and_suppress_kernel(
+    float*         __restrict__ logits,
+    const int32_t* __restrict__ pen_ids,
+    const int32_t* __restrict__ pen_cnts,
+    int                         n_pen,
+    const int32_t* __restrict__ draft_ids,
+    int                         vocab_size,
+    float                       rep,
+    float                       pres,
+    float                       freq,
+    int32_t                     suppress0,
+    int32_t                     suppress1)
+{
+    const int b   = blockIdx.y;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    float* row = logits + static_cast<int64_t>(b) * vocab_size;
+
+    const bool has_rep  = (rep != 1.0f && rep > 0.0f);
+    const bool has_pres = (pres != 0.0f);
+    const bool has_freq = (freq != 0.0f);
+
+    if (tid == 0 && suppress0 >= 0 && suppress0 < vocab_size) {
+        row[suppress0] = kNegInfLogit;
+    }
+    if (tid == 1 && suppress1 >= 0 && suppress1 < vocab_size) {
+        row[suppress1] = kNegInfLogit;
+    }
+
+    if (!(has_rep || has_pres || has_freq)) return;
+
+    if (tid < n_pen) {
+        int32_t tok = pen_ids[tid];
+        if (tok >= 0 && tok < vocab_size && tok != suppress0 && tok != suppress1) {
+            int c = pen_cnts[tid];
+            if (draft_ids != nullptr && b > 0) {
+                for (int j = 0; j < b; ++j) {
+                    if (draft_ids[j] == tok) c++;
+                }
+            }
+            if (c > 0) {
+                float l = row[tok];
+                if (has_rep)  l = (l > 0.0f) ? (l / rep) : (l * rep);
+                if (has_pres) l -= pres;
+                if (has_freq) l -= freq * static_cast<float>(c);
+                row[tok] = l;
+            }
+        }
+    }
+
+    if (draft_ids != nullptr && b > 0 && tid == 0) {
+        for (int j = 0; j < b; ++j) {
+            int32_t tok = draft_ids[j];
+            if (tok < 0 || tok >= vocab_size || tok == suppress0 || tok == suppress1) continue;
+            bool seen_prev = false;
+            for (int p = 0; p < j; ++p) {
+                if (draft_ids[p] == tok) { seen_prev = true; break; }
+            }
+            if (seen_prev) continue;
+            bool in_base = false;
+            for (int p = 0; p < n_pen; ++p) {
+                if (pen_ids[p] == tok) { in_base = true; break; }
+            }
+            if (in_base) continue;
+            int c = 1;
+            for (int q = j + 1; q < b; ++q) {
+                if (draft_ids[q] == tok) c++;
+            }
+            float l = row[tok];
+            if (has_rep)  l = (l > 0.0f) ? (l / rep) : (l * rep);
+            if (has_pres) l -= pres;
+            if (has_freq) l -= freq * static_cast<float>(c);
+            row[tok] = l;
+        }
+    }
+}
+
 __device__ __forceinline__ bool topk_better(float v1, int32_t i1, float v2, int32_t i2) {
     return (v1 > v2) || (v1 == v2 && i1 < i2);
 }

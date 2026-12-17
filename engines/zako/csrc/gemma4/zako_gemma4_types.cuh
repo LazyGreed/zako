@@ -495,6 +495,12 @@ public:
     int32_t*       d_topk_out_idxs    = nullptr; // [logits_batch_cap * kTopKMax]
     std::vector<float>   h_topk_vals;
     std::vector<int32_t> h_topk_idxs;
+    int32_t*       d_pen_ids          = nullptr; // [pen_cap]
+    int32_t*       d_pen_cnts         = nullptr; // [pen_cap]
+    int32_t*       d_draft_ids        = nullptr; // [logits_batch_cap]
+    int            pen_cap            = 0;
+    std::vector<int32_t> h_pen_ids;
+    std::vector<int32_t> h_pen_cnts;
     bool           apx_gpu_topk       = true;
     float*         d_attn_split_m   = nullptr; // [16 * 16 * 16]
     float*         d_attn_split_l   = nullptr; // [16 * 16 * 16]
@@ -538,6 +544,9 @@ public:
         float    freq   = 0.0f;
         float    rep    = 1.0f;
         uint64_t seed   = 42ULL;
+        bool     has_seed        = false;
+        int      think_budget    = 0;
+        bool     starts_in_think = false;
         zako_grammar::GrammarMode grammar_mode = zako_grammar::GrammarMode::NONE;
         std::vector<std::string>  schema_keys;
 
@@ -671,6 +680,13 @@ public:
         int K,
         const SamplingParams& sp,
         std::vector<ProbCand>& out);
+
+    void apply_gpu_penalties_and_suppress(
+        float* d_logits_ptr,
+        int B,
+        const SamplingParams& sp,
+        const std::unordered_map<int32_t, int>& counts,
+        const int32_t* h_draft_ids = nullptr);
 
     void run_gpu_topk_batch(int B, int K);
 

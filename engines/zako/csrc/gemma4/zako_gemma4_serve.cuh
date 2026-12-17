@@ -4,6 +4,45 @@
 
 namespace gemma4 {
 
+// Detects degenerate exact-period suffix repetition loops in generated token history:
+// - short period 1..5 tokens repeated >= 8 consecutive times (e.g. "កូនកូនកូន...")
+// - line/phrase period 6..64 tokens repeated >= 4 consecutive times
+inline bool detect_exact_repeat_loop(
+    const std::vector<int32_t>& hist,
+    int max_period = 64)
+{
+    const int n = static_cast<int>(hist.size());
+    if (n < 8) return false;
+    const int p_max = std::min(max_period, n / 4);
+    for (int p = 1; p <= p_max; ++p) {
+        const int need_reps = (p <= 5) ? 8 : 4;
+        if (n < p * need_reps) continue;
+        const int base = n - p * need_reps;
+        bool match = true;
+        for (int r = 1; r < need_reps && match; ++r) {
+            const int off = base + r * p;
+            for (int i = 0; i < p; ++i) {
+                if (hist[static_cast<size_t>(base + i)] != hist[static_cast<size_t>(off + i)]) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+inline uint64_t mix_unseeded_rng(uint64_t seq) {
+    uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    uint64_t z = t ^ (seq * 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    return (z == 0ULL) ? 0x9e3779b97f4a7c15ULL : z;
+}
+
 inline zako_grammar::GrammarMode Gemma4Engine::parse_grammar_mode_str(const std::string& s) {
     if (s == "json_object" || s == "json" || s == "object") {
         return zako_grammar::GrammarMode::JSON_OBJECT;
@@ -110,6 +149,11 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         int             n_aud      = 0;
         int             aud_offset = 0;
 
+        // Thinking-channel budget & exact-period repetition loop guard
+        bool   in_think          = false;
+        int    think_tokens      = 0;
+        bool   force_close_think = false;
+
         // Assistant speculative decoding state (active_decode == 1)
         long   spec_drafted     = 0;
         long   spec_accepted    = 0;
@@ -119,6 +163,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         int    backbone_h_row   = 0;
     };
     std::vector<SlotRuntime> rt(static_cast<size_t>(total_kv_slots));
+    uint64_t unseeded_req_seq = 0;
 
     const char* pf_chunk_env = std::getenv("ZAKO_GEMMA4_PREFILL_CHUNK");
     const int interleave_chunk = std::max(
@@ -267,6 +312,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         r.n_aud = 0;
         r.aud_offset = 0;
         r.aud_pkt = AudioShmPacket{};
+        r.in_think = false;
+        r.think_tokens = 0;
+        r.force_close_think = false;
         if (r.has_vision || r.has_audio) {
             retain_kv = false;
             r.has_vision = false;
@@ -287,6 +335,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
     auto step_slot_token = [&](int sid, int32_t tok) -> bool {
         auto& s = slots[static_cast<size_t>(sid)];
+        auto& r = rt[static_cast<size_t>(sid)];
         s.generated_history.push_back(tok);
         s.generated_tokens += 1;
         s.kv_len += 1;
@@ -299,6 +348,24 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             }
         }
         if (s.is_stop_token(tok)) {
+            s.status = zako_grammar::SlotStatus::FINISHED;
+            s.finish_reason = "stop";
+            return true;
+        }
+        if (tok == kGemma4StartChannelTok) {
+            r.in_think = true;
+            r.think_tokens = 0;
+            r.force_close_think = false;
+        } else if (tok == kGemma4EndChannelTok) {
+            r.in_think = false;
+            r.force_close_think = false;
+        } else if (r.in_think) {
+            r.think_tokens += 1;
+            if ((r.sp.think_budget > 0 && r.think_tokens >= r.sp.think_budget) ||
+                detect_exact_repeat_loop(s.generated_history)) {
+                r.force_close_think = true;
+            }
+        } else if (detect_exact_repeat_loop(s.generated_history)) {
             s.status = zako_grammar::SlotStatus::FINISHED;
             s.finish_reason = "stop";
             return true;
@@ -430,7 +497,12 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             auto& r = rt[static_cast<size_t>(sid)];
             r.sp = req.sp;
             r.sp.grammar_mode = gm;
-            r.rng = (req.sp.seed == 0ULL) ? 0x9e3779b97f4a7c15ULL : req.sp.seed;
+            r.rng = req.sp.has_seed
+                ? ((req.sp.seed == 0ULL) ? 0x9e3779b97f4a7c15ULL : req.sp.seed)
+                : mix_unseeded_rng(++unseeded_req_seq);
+            r.in_think = req.sp.starts_in_think;
+            r.think_tokens = 0;
+            r.force_close_think = false;
             r.token_counts.clear();
             r.scratch_dist.clear();
             r.next_tok = 0;
@@ -613,7 +685,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 else if (k == "pres" || k == "presence_penalty") req.sp.pres = std::strtof(v.c_str(), nullptr);
                 else if (k == "freq" || k == "frequency_penalty") req.sp.freq = std::strtof(v.c_str(), nullptr);
                 else if (k == "rep" || k == "repetition_penalty") req.sp.rep = std::strtof(v.c_str(), nullptr);
-                else if (k == "seed") req.sp.seed = std::strtoull(v.c_str(), nullptr, 10);
+                else if (k == "seed") { req.sp.seed = std::strtoull(v.c_str(), nullptr, 10); req.sp.has_seed = true; }
+                else if (k == "think_budget") req.sp.think_budget = std::atoi(v.c_str());
+                else if (k == "in_think") req.sp.starts_in_think = (std::atoi(v.c_str()) != 0);
                 else if (k == "grammar") req.sp.grammar_mode = parse_grammar_mode_str(v);
                 else if (k == "schema_keys") parse_csv_strings(v, req.sp.schema_keys);
                 else if (k == "vis_shm") vis_shm = v;
@@ -910,7 +984,6 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 dedup_or_register_cow_prefix_pages(sid, s.prompt_tokens.data(), prompt_len);
             }
             r.pos = prompt_len;
-            for (int32_t t : s.prompt_tokens) r.token_counts[t]++;
 
             s.cached_prefix_len = r.prefill_cached_len;
             s.kv_len            = prompt_len;
@@ -961,6 +1034,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             const int  rem_gen     = s.max_new_tokens - s.generated_tokens;
             const int  cur_gamma   = std::min(target_g, std::min(rem_gen, slot_seq_cap - r.pos - 1));
             const bool can_spec    = batch_spec_enabled && has_assistant && !has_grammar &&
+                                     !r.force_close_think &&
                                      (last_h_norm_slot == sid) && (r.spec_skip_rounds <= 0) &&
                                      (cur_gamma > 0) && (r.pos + cur_gamma < slot_seq_cap);
 
@@ -1001,6 +1075,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 int  n_acc    = 0;
                 bool hit_stop = false;
                 if (r.sp.is_greedy()) {
+                    apply_gpu_penalties_and_suppress(d_logits, B_ver, r.sp, r.token_counts, nullptr);
                     argmax_batch(B_ver, spec_target_preds.data());
                     for (int k = 0; k < d_len; ++k) {
                         const int32_t d_tok = drafted[static_cast<size_t>(k)];
@@ -1013,14 +1088,20 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                                 hit_stop = true;
                                 break;
                             }
+                            if (r.force_close_think) {
+                                break;
+                            }
                         } else {
                             break;
                         }
                     }
-                    r.next_tok = spec_target_preds[static_cast<size_t>(n_acc)];
+                    r.next_tok = r.force_close_think
+                        ? kGemma4EndChannelTok
+                        : spec_target_preds[static_cast<size_t>(n_acc)];
                 } else {
                     const bool use_gpu_topk = can_use_gpu_topk(r.sp);
                     if (use_gpu_topk) {
+                        apply_gpu_penalties_and_suppress(d_logits, B_ver, r.sp, r.token_counts, drafted.data());
                         run_gpu_topk_batch(B_ver, r.sp.top_k);
                     } else {
                         const size_t need = static_cast<size_t>(B_ver) * static_cast<size_t>(cfg.vocab_size);
@@ -1065,6 +1146,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                                 hit_stop = true;
                                 break;
                             }
+                            if (r.force_close_think) {
+                                bonus_or_resamp = kGemma4EndChannelTok;
+                                break;
+                            }
                         } else {
                             double rem_sum = 1.0 - p_d;
                             if (d_idx >= 0) r.scratch_dist[static_cast<size_t>(d_idx)].val = 0.0f;
@@ -1082,7 +1167,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                             break;
                         }
                     }
-                    r.next_tok = bonus_or_resamp;
+                    r.next_tok = r.force_close_think ? kGemma4EndChannelTok : bonus_or_resamp;
                 }
 
                 r.spec_accepted += n_acc;
@@ -1124,8 +1209,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 r.pos += 1;
                 zako_grammar::JsonGrammarMask* active_g =
                     (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
-                r.next_tok = sample_token_with_grammar(
-                    r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+                r.next_tok = r.force_close_think
+                    ? kGemma4EndChannelTok
+                    : sample_token_with_grammar(
+                        r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
                 last_h_norm_slot = sid;
                 r.backbone_h_row = 0;
             }
@@ -1197,7 +1284,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                             batch_plan.tokens[static_cast<size_t>(i)]);
                     }
                     r.pos      += 1;
-                    r.next_tok  = batch_sampled_toks[static_cast<size_t>(i)];
+                    r.next_tok  = r.force_close_think
+                        ? kGemma4EndChannelTok
+                        : batch_sampled_toks[static_cast<size_t>(i)];
                 }
             } else if (B == 1) {
                 const int sid     = batch_plan.slots[0];
@@ -1212,8 +1301,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 r.pos += 1;
                 zako_grammar::JsonGrammarMask* active_g =
                     (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
-                r.next_tok = sample_token_with_grammar(
-                    r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+                r.next_tok = r.force_close_think
+                    ? kGemma4EndChannelTok
+                    : sample_token_with_grammar(
+                        r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
                 last_h_norm_slot = sid;
                 r.backbone_h_row = 0;
             }
