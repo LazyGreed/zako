@@ -74,6 +74,23 @@ EFFORT_ALIASES: Dict[str, str] = {
     "xhigh": "xhigh",
     "max": "xhigh",
 }
+GEMMA4_EFFORT_THINK_BUDGETS: Dict[str, int] = {
+    "off": 0,
+    "low": 512,
+    "medium": 2048,
+    "high": 8192,
+    "xhigh": 0,
+}
+
+
+def clamp_think_budget_headroom(budget: int, max_tokens: int) -> int:
+    """Clamp effective think_budget so thinking always leaves answer headroom below max_tokens."""
+    if max_tokens <= 256:
+        return budget
+    headroom_cap = max(1, max_tokens - max(256, max_tokens // 5))
+    if budget == 0:
+        return headroom_cap
+    return min(budget, headroom_cap)
 
 
 CONTEXT_SAFETY_MARGIN = 16
@@ -1039,7 +1056,12 @@ class ServerContext:
             raise ValueError(f"`{name}` must be an integer")
         return int(val)
 
-    def resolve_sampling(self, body: Dict[str, Any], is_thinking: bool = True) -> Dict[str, Any]:
+    def resolve_sampling(
+        self,
+        body: Dict[str, Any],
+        is_thinking: bool = True,
+        max_tokens: Optional[int] = None,
+    ) -> Dict[str, Any]:
         if self.sampling_preset == "qwen4":
             base = dict(QWEN4_THINKING_SAMPLING if is_thinking else QWEN4_NON_THINKING_SAMPLING)
         elif self.sampling_preset == "gemma4":
@@ -1051,6 +1073,25 @@ class ServerContext:
         temp = self._parse_float(body["temperature"], "temperature") if has_temp else float(base["temperature"])
         if temp < 0.0:
             raise ValueError("`temperature` must be >= 0")
+        if self._is_gemma4:
+            effort, enable_thinking, _ = self.resolve_thinking_config(body)
+            if enable_thinking is False or effort == "off":
+                thinking_active = False
+                eff_effort = "off"
+            elif enable_thinking is True:
+                thinking_active = True
+                eff_effort = effort if (effort is not None and effort != "off") else (
+                    self.default_reasoning_effort if self.default_reasoning_effort != "off" else "high"
+                )
+            elif effort is not None:
+                thinking_active = True
+                eff_effort = effort
+            else:
+                eff_effort = self.default_reasoning_effort
+                thinking_active = eff_effort != "off"
+        else:
+            thinking_active = bool(is_thinking)
+            eff_effort = self.default_reasoning_effort
         raw_think_temp = body.get("think_temperature")
         if raw_think_temp is None and "think_temp" in body:
             raw_think_temp = body.get("think_temp")
@@ -1061,18 +1102,31 @@ class ServerContext:
             think_temp = self._parse_float(raw_think_temp, "think_temperature")
             if think_temp < 0.0:
                 raise ValueError("`think_temperature` must be >= 0")
-            if not is_thinking:
+            if not thinking_active:
                 think_temp = None
         raw_think_budget = body.get("thinking_token_budget")
         if raw_think_budget is None and "think_budget" in body:
             raw_think_budget = body.get("think_budget")
         if raw_think_budget is None:
-            raw_think_budget = base.get("thinking_token_budget", self.default_thinking_token_budget)
+            if self._is_gemma4:
+                raw_think_budget = GEMMA4_EFFORT_THINK_BUDGETS.get(eff_effort, 8192) if thinking_active else 0
+            else:
+                raw_think_budget = base.get("thinking_token_budget", self.default_thinking_token_budget)
         thinking_token_budget = self._parse_int(raw_think_budget, "thinking_token_budget")
         if thinking_token_budget < 0:
             raise ValueError("`thinking_token_budget` must be >= 0")
-        if not is_thinking:
+        if not thinking_active:
             thinking_token_budget = 0
+        else:
+            eff_max_tokens = max_tokens
+            if eff_max_tokens is None:
+                raw_mt = body.get("max_tokens")
+                if raw_mt is None:
+                    raw_mt = body.get("max_completion_tokens")
+                if isinstance(raw_mt, int) and not isinstance(raw_mt, bool):
+                    eff_max_tokens = raw_mt
+            if eff_max_tokens is not None and eff_max_tokens > 256:
+                thinking_token_budget = clamp_think_budget_headroom(thinking_token_budget, eff_max_tokens)
         raw_seed = body.get("seed")
         seed = self._parse_int(raw_seed, "seed") if raw_seed is not None else None
         rf_cfg = parse_response_format(body)
@@ -1139,7 +1193,8 @@ class ServerContext:
         )
         effort: Optional[str] = None
         if isinstance(raw_effort, str) and raw_effort.strip():
-            effort = EFFORT_ALIASES.get(raw_effort.strip().lower())
+            norm_eff = raw_effort.strip().lower()
+            effort = "medium" if (self._is_gemma4 and norm_eff == "medium") else EFFORT_ALIASES.get(norm_eff)
 
         enable_thinking = ctk.get("enable_thinking")
         if enable_thinking is None and "enable_thinking" in body:
@@ -1204,20 +1259,24 @@ class ServerContext:
         elif enable_thinking is False or effort == "off":
             kwargs["enable_thinking"] = False
             starts_in_think = False
-        elif effort in ("xhigh", "high", "low"):
-            kwargs["reasoning_effort"] = effort
+        elif effort in ("xhigh", "high", "medium", "low"):
+            kwargs["reasoning_effort"] = "high" if effort == "medium" else effort
             starts_in_think = True
         elif enable_thinking is True:
             kwargs["enable_thinking"] = True
-            if self.default_reasoning_effort in ("xhigh", "high", "low"):
-                kwargs["reasoning_effort"] = self.default_reasoning_effort
+            if self.default_reasoning_effort in ("xhigh", "high", "medium", "low"):
+                kwargs["reasoning_effort"] = (
+                    "high" if self.default_reasoning_effort == "medium" else self.default_reasoning_effort
+                )
             starts_in_think = True
         else:
             if self.default_reasoning_effort == "off":
                 kwargs["enable_thinking"] = False
                 starts_in_think = False
             else:
-                kwargs["reasoning_effort"] = self.default_reasoning_effort
+                kwargs["reasoning_effort"] = (
+                    "high" if self.default_reasoning_effort == "medium" else self.default_reasoning_effort
+                )
                 starts_in_think = True
 
         encoded = self.tokenizer.apply_chat_template(norm_msgs, **kwargs)

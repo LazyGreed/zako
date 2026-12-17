@@ -213,10 +213,14 @@ async fn main() {
 
     let worker_secret = cli.worker_secret.or_else(|| cfg.worker_secret.clone());
 
+    // Preload tokenizers only for eager/resident models; lazy_load models load their
+    // BPE vocab on first request inside AppState::get_tokenizer to avoid holding ~400 MiB
+    // of idle vocab RAM at startup.
     let tokenizer_entries: Vec<(String, PathBuf)> = cfg
         .models
         .iter()
-        .filter_map(|m| m.tokenizer.clone().map(|p| (m.model_id.clone(), p)))
+        .filter(|m| !m.lazy_load || m.resident)
+        .filter_map(|m| m.resolve_tokenizer_path().map(|p| (m.model_id.clone(), p)))
         .collect();
 
     let factory = Arc::new(SubprocessEngineFactory::new(Duration::from_secs(180)));
