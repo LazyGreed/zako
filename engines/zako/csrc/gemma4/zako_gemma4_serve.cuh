@@ -91,8 +91,43 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         double pf_tps = 0.0;
         std::chrono::steady_clock::time_point t_dec0{};
         bool has_next_tok = false;
+
+        // 1-chunk prefill interleaving state
+        bool prefill_started = false;
+        int  prefill_cached_len = 0;
+        int  prefill_pos = 0;
+        std::chrono::steady_clock::time_point t_pf0{};
+
+        // Assistant speculative decoding state (active_decode == 1)
+        long   spec_drafted     = 0;
+        long   spec_accepted    = 0;
+        long   spec_rounds      = 0;
+        double spec_ema_acc     = 0.60;
+        int    spec_skip_rounds = 0;
+        int    backbone_h_row   = 0;
     };
     std::vector<SlotRuntime> rt(static_cast<size_t>(total_kv_slots));
+
+    const char* pf_chunk_env = std::getenv("ZAKO_GEMMA4_PREFILL_CHUNK");
+    const int interleave_chunk = std::max(
+        16, std::min(chunk_cap, (pf_chunk_env && pf_chunk_env[0] != '\0') ? std::atoi(pf_chunk_env) : 512));
+    const char* batch_spec_env = std::getenv("ZAKO_GEMMA4_BATCH_SPEC");
+    const bool batch_spec_enabled = (batch_spec_env == nullptr) || (std::atoi(batch_spec_env) != 0);
+    const char* gamma_env = std::getenv("ZAKO_GEMMA4_GAMMA");
+    const int batch_spec_gamma = std::max(
+        1, (gamma_env && gamma_env[0] != '\0') ? std::atoi(gamma_env) : 4);
+    int last_h_norm_slot = -1;
+
+    DecodeBatchPlan batch_plan;
+    batch_plan.reserve(static_cast<size_t>(total_kv_slots));
+    std::vector<int>                active_decode_slots;
+    std::vector<BatchSampleSlotRef> batch_sample_refs;
+    std::vector<int32_t>            batch_sampled_toks;
+    std::vector<int32_t>            spec_verify_ids;
+    std::vector<int32_t>            spec_target_preds;
+    active_decode_slots.reserve(static_cast<size_t>(total_kv_slots));
+    batch_sample_refs.reserve(static_cast<size_t>(total_kv_slots));
+    batch_sampled_toks.reserve(static_cast<size_t>(total_kv_slots));
 
     struct PendingReq {
         std::string rid;
@@ -159,6 +194,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         s.stop_tokens.clear();
         s.finish_reason.clear();
         s.grammar.reset(zako_grammar::GrammarMode::NONE, {});
+        if (last_h_norm_slot == sid) {
+            last_h_norm_slot = -1;
+        }
 
         auto& pcache = slot_prefix_caches[static_cast<size_t>(sid)];
         if (retain_kv && pcache.enabled && pcache.valid_len > 0) {
@@ -323,7 +361,43 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             r.prefix_hit_ns = match.match_ns;
             r.pf_tps = 0.0;
             r.has_next_tok = false;
+            r.prefill_started = false;
+            r.prefill_cached_len = 0;
+            r.prefill_pos = 0;
+            r.spec_drafted = 0;
+            r.spec_accepted = 0;
+            r.spec_rounds = 0;
+            r.spec_ema_acc = 0.60;
+            r.spec_skip_rounds = 0;
+            r.backbone_h_row = 0;
         }
+    };
+
+    auto emit_done = [&](int sid, bool cancelled) {
+        auto& s = slots[static_cast<size_t>(sid)];
+        auto& r = rt[static_cast<size_t>(sid)];
+        double dec_sec = r.has_next_tok
+            ? std::chrono::duration<double>(std::chrono::steady_clock::now() - r.t_dec0).count()
+            : 0.0;
+        double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
+            ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
+        double acc = (r.spec_rounds > 0)
+            ? (static_cast<double>(r.spec_rounds + r.spec_accepted) / static_cast<double>(r.spec_rounds))
+            : 1.0;
+        if (cancelled) {
+            std::printf("DONE %s %d %.2f %.2f %.3f cached_tokens=%d prefix_hit_ns=%lld cancelled=1\n",
+                        s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps, acc,
+                        s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
+        } else {
+            std::fprintf(stderr,
+                "[zako-gemma4-batch] DONE rid=%s slot=%d n=%d cached=%d prefix_hit_ns=%lld pf=%.2f dec=%.2f acc=%.3f reason=%s\n",
+                s.request_id.c_str(), sid, s.generated_tokens, s.cached_prefix_len,
+                static_cast<long long>(r.prefix_hit_ns), r.pf_tps, dec_tps, acc, s.finish_reason.c_str());
+            std::printf("DONE %s %d %.2f %.2f %.3f cached_tokens=%d prefix_hit_ns=%lld\n",
+                        s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps, acc,
+                        s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
+        }
+        std::fflush(stdout);
     };
 
     std::printf("READY\n");
@@ -412,15 +486,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 auto& s = slots[static_cast<size_t>(sid)];
                 if (s.is_active() && s.request_id == rid) {
                     auto& r = rt[static_cast<size_t>(sid)];
-                    double dec_sec = r.has_next_tok
-                        ? std::chrono::duration<double>(std::chrono::steady_clock::now() - r.t_dec0).count()
-                        : 0.0;
-                    double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
-                        ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
-                    std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d prefix_hit_ns=%lld cancelled=1\n",
-                                rid.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
-                                s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
-                    std::fflush(stdout);
+                    emit_done(sid, true);
                     const bool kv_consistent =
                         (s.status == zako_grammar::SlotStatus::DECODE) &&
                         (r.pos > 0) &&
@@ -523,7 +589,18 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             continue;
         }
 
-        // 1) Prefill any ACTIVE slots in PREFILL state
+        // 1) Prefill ACTIVE slots in PREFILL state:
+        //    - When active_decode_count > 0: interleave at most 1 chunk (interleave_chunk) per loop tick
+        //      so active decode slots never stall behind long prompt prefills.
+        //    - When active_decode_count == 0: drain full prompt at full chunk_cap (zero cold TTFT regression).
+        int active_decode_count = 0;
+        for (int sid = 0; sid < total_kv_slots; ++sid) {
+            if (slot_retention.state(sid) == SlotRetentionState::ACTIVE &&
+                slots[static_cast<size_t>(sid)].status == zako_grammar::SlotStatus::DECODE) {
+                active_decode_count++;
+            }
+        }
+
         for (int sid = 0; sid < total_kv_slots; ++sid) {
             if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
             auto& s = slots[static_cast<size_t>(sid)];
@@ -540,29 +617,35 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             }
 
             auto& pcache = slot_prefix_caches[static_cast<size_t>(sid)];
-            int cached_len = r.prematched_reuse_len;
-            if (cached_len > 0 && cached_len >= prompt_len) {
-                cached_len = prompt_len - 1;
+            if (!r.prefill_started) {
+                int cached_len = r.prematched_reuse_len;
+                if (cached_len > 0 && cached_len >= prompt_len) {
+                    cached_len = prompt_len - 1;
+                }
+                if (cached_len <= 0) {
+                    cached_len = 0;
+                    pcache.reset();
+                    release_global_kv_pages(sid);
+                } else {
+                    trim_slot_global_kv_pages(*this, sid, cached_len);
+                }
+                r.prefill_cached_len = cached_len;
+                r.prefill_pos        = cached_len;
+                r.t_pf0              = std::chrono::steady_clock::now();
+                r.prefill_started    = true;
             }
-            if (cached_len <= 0) {
-                cached_len = 0;
-                pcache.reset();
-                release_global_kv_pages(sid);
-            } else {
-                // Preserve [0 .. cached_len - 1] zero-copy and reclaim tail global pages > cached_len.
-                trim_slot_global_kv_pages(*this, sid, cached_len);
-            }
-            int compute_tokens = prompt_len - cached_len;
-            auto t_pf0 = std::chrono::steady_clock::now();
-            int pos = cached_len;
-            bool prefill_oom = false;
-            while (pos < prompt_len) {
-                int c = std::min(chunk_cap, prompt_len - pos);
-                bool compute_last = (pos + c == prompt_len);
-                if (!prepare_global_write_range(sid, pos, c)) {
+
+            const bool interleaved = (active_decode_count > 0);
+            const int step_cap     = interleaved ? interleave_chunk : chunk_cap;
+            bool prefill_oom       = false;
+
+            while (r.prefill_pos < prompt_len) {
+                int c = std::min(step_cap, prompt_len - r.prefill_pos);
+                bool compute_last = (r.prefill_pos + c == prompt_len);
+                if (!prepare_global_write_range(sid, r.prefill_pos, c)) {
                     std::fprintf(stderr,
                         "[zako-gemma4-batch] KV OOM during prefill rid=%s slot=%d pos=%d c=%d\n",
-                        s.request_id.c_str(), sid, pos, c);
+                        s.request_id.c_str(), sid, r.prefill_pos, c);
                     std::printf("ERR %s kv_oom\n", s.request_id.c_str());
                     std::fflush(stdout);
                     release_batch_slot(sid, false);
@@ -570,41 +653,65 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                     break;
                 }
                 CUDA_CHECK(cudaMemcpyAsync(
-                    d_token_ids, s.prompt_tokens.data() + pos,
+                    d_token_ids, s.prompt_tokens.data() + r.prefill_pos,
                     static_cast<size_t>(c) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, stream));
-                forward_device(c, pos, nullptr, compute_last);
-                pos += c;
+                forward_device(c, r.prefill_pos, nullptr, compute_last);
+                r.prefill_pos += c;
+                last_h_norm_slot = -1;
+                if (interleaved) break;
             }
-            if (prefill_oom) continue;
+            if (prefill_oom) {
+                if (interleaved) break;
+                continue;
+            }
+            if (r.prefill_pos < prompt_len) {
+                // Yield to active decode slots after 1 interleaved prefill chunk
+                break;
+            }
 
+            // Prefill complete for this slot
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+            const int compute_tokens = prompt_len - r.prefill_cached_len;
+            double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - r.t_pf0).count();
             r.pf_tps = (pf_sec > 1e-9 && compute_tokens > 0)
                 ? (static_cast<double>(compute_tokens) / pf_sec) : 0.0;
-            pcache.commit_prefill(s.prompt_tokens.data(), cached_len, prompt_len);
+            pcache.commit_prefill(s.prompt_tokens.data(), r.prefill_cached_len, prompt_len);
             dedup_or_register_cow_prefix_pages(sid, s.prompt_tokens.data(), prompt_len);
             r.pos = prompt_len;
             for (int32_t t : s.prompt_tokens) r.token_counts[t]++;
 
-            s.cached_prefix_len = cached_len;
+            s.cached_prefix_len = r.prefill_cached_len;
             s.kv_len            = prompt_len;
             s.status            = zako_grammar::SlotStatus::DECODE;
             zako_grammar::JsonGrammarMask* active_g =
                 (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
             r.next_tok = sample_token_with_grammar(
                 r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
-            r.has_next_tok = true;
-            r.t_dec0 = std::chrono::steady_clock::now();
+            r.has_next_tok   = true;
+            r.t_dec0         = std::chrono::steady_clock::now();
+            last_h_norm_slot = sid;
+            r.backbone_h_row = 0;
+            active_decode_count++;
+            if (interleaved) break;
         }
 
-        // 2) One round-robin decode step across all ACTIVE DECODE slots
+        // 2) Decode step across ACTIVE DECODE slots:
+        //    - B == 1: Assistant speculative decoding (when enabled, unconstrained, and within seq cap)
+        //    - B >= 2: True B=N batched decode (1x weight reads, 1 cudaStreamSynchronize)
+        active_decode_slots.clear();
         for (int sid = 0; sid < total_kv_slots; ++sid) {
-            if (slot_retention.state(sid) != SlotRetentionState::ACTIVE) continue;
+            if (slot_retention.state(sid) == SlotRetentionState::ACTIVE &&
+                slots[static_cast<size_t>(sid)].status == zako_grammar::SlotStatus::DECODE) {
+                active_decode_slots.push_back(sid);
+            }
+        }
+
+        if (active_decode_slots.size() == 1) {
+            const int sid = active_decode_slots[0];
             auto& s = slots[static_cast<size_t>(sid)];
-            if (s.status != zako_grammar::SlotStatus::DECODE) continue;
             auto& r = rt[static_cast<size_t>(sid)];
-            int32_t tok = r.next_tok;
+            const int32_t tok = r.next_tok;
 
             std::printf("TOK %s %d\n", s.request_id.c_str(), tok);
             std::fflush(stdout);
@@ -612,45 +719,265 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
             bool finished = step_slot_token(sid, tok);
             if (finished || r.pos + 1 >= slot_seq_cap) {
-                double dec_sec = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - r.t_dec0).count();
-                double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
-                    ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
-                std::fprintf(stderr,
-                    "[zako-gemma4-batch] DONE rid=%s slot=%d n=%d cached=%d prefix_hit_ns=%lld pf=%.2f dec=%.2f reason=%s\n",
-                    s.request_id.c_str(), sid, s.generated_tokens, s.cached_prefix_len,
-                    static_cast<long long>(r.prefix_hit_ns), r.pf_tps, dec_tps, s.finish_reason.c_str());
-                std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d prefix_hit_ns=%lld\n",
-                            s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
-                            s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
-                std::fflush(stdout);
+                emit_done(sid, false);
                 release_batch_slot(sid, true);
                 continue;
             }
 
-            if (!prepare_global_write_range(sid, r.pos, 1)) {
-                double dec_sec = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - r.t_dec0).count();
-                double dec_tps = (dec_sec > 1e-9 && s.generated_tokens > 0)
-                    ? (static_cast<double>(s.generated_tokens) / dec_sec) : 0.0;
-                std::fprintf(stderr,
-                    "[zako-gemma4-batch] KV OOM backpressure rid=%s slot=%d pos=%d\n",
-                    s.request_id.c_str(), sid, r.pos);
-                std::printf("DONE %s %d %.2f %.2f 1.000 cached_tokens=%d prefix_hit_ns=%lld\n",
-                            s.request_id.c_str(), s.generated_tokens, r.pf_tps, dec_tps,
-                            s.cached_prefix_len, static_cast<long long>(r.prefix_hit_ns));
+            const bool has_grammar = (s.grammar.mode() != zako_grammar::GrammarMode::NONE);
+            const int  max_g       = has_assistant ? std::min(batch_spec_gamma, logits_batch_cap - 1) : 0;
+            const int  target_g    = (r.spec_rounds >= 3 && r.spec_ema_acc < 0.52) ? std::min(2, max_g) : max_g;
+            const int  rem_gen     = s.max_new_tokens - s.generated_tokens;
+            const int  cur_gamma   = std::min(target_g, std::min(rem_gen, slot_seq_cap - r.pos - 1));
+            const bool can_spec    = batch_spec_enabled && has_assistant && !has_grammar &&
+                                     (last_h_norm_slot == sid) && (r.spec_skip_rounds <= 0) &&
+                                     (cur_gamma > 0) && (r.pos + cur_gamma < slot_seq_cap);
+
+            if (can_spec) {
+                bind_slot_kv(sid);
+                const Gemma4SharedKVView sliding_kv = make_shared_kv_view(assistant.cfg.backbone_sliding_kv_layer);
+                const Gemma4SharedKVView global_kv  = make_shared_kv_view(assistant.cfg.backbone_global_kv_layer);
+                const float* h_backbone_ptr = d_h_norm + static_cast<int64_t>(r.backbone_h_row) * cfg.hidden_size;
+
+                std::vector<int32_t> drafted = assistant.draft_tokens(
+                    tok, h_backbone_ptr, d_embed_tokens,
+                    sliding_kv, global_kv, r.pos, cur_gamma, stream);
+                const int d_len = static_cast<int>(drafted.size());
+                const int B_ver = 1 + d_len;
+
+                if (!prepare_global_write_range(sid, r.pos, B_ver)) {
+                    std::fprintf(stderr,
+                        "[zako-gemma4-batch] KV OOM backpressure (spec) rid=%s slot=%d pos=%d B=%d\n",
+                        s.request_id.c_str(), sid, r.pos, B_ver);
+                    s.finish_reason = "length";
+                    emit_done(sid, false);
+                    release_batch_slot(sid, false);
+                    continue;
+                }
+
+                r.spec_drafted += d_len;
+                r.spec_rounds  += 1;
+
+                spec_verify_ids.resize(static_cast<size_t>(B_ver));
+                spec_target_preds.resize(static_cast<size_t>(B_ver));
+                spec_verify_ids[0] = tok;
+                for (int k = 0; k < d_len; ++k) {
+                    spec_verify_ids[static_cast<size_t>(1 + k)] = drafted[static_cast<size_t>(k)];
+                }
+
+                forward_verify_batch_slot(*this, sid, spec_verify_ids.data(), B_ver, r.pos);
+
+                int  n_acc    = 0;
+                bool hit_stop = false;
+                if (r.sp.is_greedy()) {
+                    argmax_batch(B_ver, spec_target_preds.data());
+                    for (int k = 0; k < d_len; ++k) {
+                        const int32_t d_tok = drafted[static_cast<size_t>(k)];
+                        if (d_tok == spec_target_preds[static_cast<size_t>(k)]) {
+                            n_acc++;
+                            std::printf("TOK %s %d\n", s.request_id.c_str(), d_tok);
+                            std::fflush(stdout);
+                            r.token_counts[d_tok]++;
+                            if (step_slot_token(sid, d_tok)) {
+                                hit_stop = true;
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    r.next_tok = spec_target_preds[static_cast<size_t>(n_acc)];
+                } else {
+                    const bool use_gpu_topk = can_use_gpu_topk(r.sp);
+                    if (use_gpu_topk) {
+                        run_gpu_topk_batch(B_ver, r.sp.top_k);
+                    } else {
+                        const size_t need = static_cast<size_t>(B_ver) * static_cast<size_t>(cfg.vocab_size);
+                        if (h_logits.size() < need) h_logits.resize(need);
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            h_logits.data(), d_logits, need * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                    }
+
+                    int32_t bonus_or_resamp = 0;
+                    for (int k = 0; k <= d_len; ++k) {
+                        if (use_gpu_topk) {
+                            const int64_t off = static_cast<int64_t>(k) * r.sp.top_k;
+                            build_dist_from_sorted_topk(
+                                h_topk_vals.data() + off, h_topk_idxs.data() + off,
+                                r.sp.top_k, r.sp, r.scratch_dist);
+                        } else {
+                            float* row = h_logits.data() + static_cast<int64_t>(k) * cfg.vocab_size;
+                            build_filtered_dist(row, cfg.vocab_size, r.sp, r.token_counts, r.scratch_dist);
+                        }
+                        if (k == d_len) {
+                            bonus_or_resamp = sample_from_dist(r.scratch_dist, r.rng);
+                            break;
+                        }
+                        const int32_t d_tok = drafted[static_cast<size_t>(k)];
+                        double p_d = 0.0;
+                        int d_idx = -1;
+                        for (int ci = 0; ci < static_cast<int>(r.scratch_dist.size()); ++ci) {
+                            if (r.scratch_dist[static_cast<size_t>(ci)].id == d_tok) {
+                                p_d = static_cast<double>(r.scratch_dist[static_cast<size_t>(ci)].val);
+                                d_idx = ci;
+                                break;
+                            }
+                        }
+                        if (p_d > 0.0 && next_rand01(r.rng) < p_d) {
+                            n_acc++;
+                            std::printf("TOK %s %d\n", s.request_id.c_str(), d_tok);
+                            std::fflush(stdout);
+                            r.token_counts[d_tok]++;
+                            if (step_slot_token(sid, d_tok)) {
+                                hit_stop = true;
+                                break;
+                            }
+                        } else {
+                            double rem_sum = 1.0 - p_d;
+                            if (d_idx >= 0) r.scratch_dist[static_cast<size_t>(d_idx)].val = 0.0f;
+                            if (rem_sum <= 1e-9) {
+                                bonus_or_resamp = d_tok;
+                            } else {
+                                double target = next_rand01(r.rng) * rem_sum;
+                                double cdf = 0.0;
+                                bonus_or_resamp = r.scratch_dist.back().id;
+                                for (const auto& c : r.scratch_dist) {
+                                    cdf += static_cast<double>(c.val);
+                                    if (cdf >= target) { bonus_or_resamp = c.id; break; }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    r.next_tok = bonus_or_resamp;
+                }
+
+                r.spec_accepted += n_acc;
+                if (d_len > 0) {
+                    double r_acc = static_cast<double>(n_acc) / static_cast<double>(d_len);
+                    r.spec_ema_acc = 0.65 * r.spec_ema_acc + 0.35 * r_acc;
+                    if (r.spec_rounds >= 3 && r.spec_ema_acc < 0.44) {
+                        r.spec_skip_rounds = 6;
+                    }
+                }
+
+                slot_prefix_caches[static_cast<size_t>(sid)].append_verified(
+                    spec_verify_ids.data(), 1 + n_acc, B_ver);
+                r.pos += 1 + n_acc;
+                last_h_norm_slot = sid;
+                r.backbone_h_row = n_acc;
+
+                if (hit_stop || r.pos >= slot_seq_cap) {
+                    emit_done(sid, false);
+                    release_batch_slot(sid, true);
+                }
+            } else {
+                if (r.spec_skip_rounds > 0) r.spec_skip_rounds--;
+                if (!prepare_global_write_range(sid, r.pos, 1)) {
+                    std::fprintf(stderr,
+                        "[zako-gemma4-batch] KV OOM backpressure rid=%s slot=%d pos=%d\n",
+                        s.request_id.c_str(), sid, r.pos);
+                    s.finish_reason = "length";
+                    emit_done(sid, false);
+                    release_batch_slot(sid, false);
+                    continue;
+                }
+                forward_decode_b1_slot(sid, tok, r.pos);
+                slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
+                r.pos += 1;
+                zako_grammar::JsonGrammarMask* active_g =
+                    (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
+                r.next_tok = sample_token_with_grammar(
+                    r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+                last_h_norm_slot = sid;
+                r.backbone_h_row = 0;
+            }
+        } else if (active_decode_slots.size() >= 2) {
+            batch_plan.clear();
+            for (int sid : active_decode_slots) {
+                auto& s = slots[static_cast<size_t>(sid)];
+                auto& r = rt[static_cast<size_t>(sid)];
+                const int32_t tok = r.next_tok;
+
+                std::printf("TOK %s %d\n", s.request_id.c_str(), tok);
                 std::fflush(stdout);
-                release_batch_slot(sid, false);
-                continue;
+                r.token_counts[tok]++;
+
+                bool finished = step_slot_token(sid, tok);
+                if (finished || r.pos + 1 >= slot_seq_cap) {
+                    emit_done(sid, false);
+                    release_batch_slot(sid, true);
+                    continue;
+                }
+                if (!prepare_global_write_range(sid, r.pos, 1)) {
+                    std::fprintf(stderr,
+                        "[zako-gemma4-batch] KV OOM backpressure rid=%s slot=%d pos=%d\n",
+                        s.request_id.c_str(), sid, r.pos);
+                    s.finish_reason = "length";
+                    emit_done(sid, false);
+                    release_batch_slot(sid, false);
+                    continue;
+                }
+                batch_plan.push(sid, tok, r.pos);
             }
 
-            forward_decode_b1_slot(sid, tok, r.pos);
-            slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
-            r.pos += 1;
-            zako_grammar::JsonGrammarMask* active_g =
-                (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
-            r.next_tok = sample_token_with_grammar(
-                r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+            const int B = batch_plan.size();
+            if (B >= 2) {
+                float* d_logits_B = detail::batch_logits_ptr(*this, B);
+                forward_decode_batch_slots(
+                    *this, B,
+                    batch_plan.slots.data(),
+                    batch_plan.tokens.data(),
+                    batch_plan.positions.data(),
+                    d_logits_B);
+                last_h_norm_slot = -1;
+
+                batch_sample_refs.resize(static_cast<size_t>(B));
+                batch_sampled_toks.resize(static_cast<size_t>(B));
+                for (int i = 0; i < B; ++i) {
+                    const int sid = batch_plan.slots[static_cast<size_t>(i)];
+                    auto& s = slots[static_cast<size_t>(sid)];
+                    auto& r = rt[static_cast<size_t>(sid)];
+                    batch_sample_refs[static_cast<size_t>(i)] = BatchSampleSlotRef{
+                        &r.sp,
+                        &r.rng,
+                        &r.token_counts,
+                        &r.scratch_dist,
+                        (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr,
+                        sid
+                    };
+                }
+                sample_batch_slots(
+                    *this, B, d_logits_B,
+                    batch_sample_refs.data(),
+                    batch_sampled_toks.data());
+
+                for (int i = 0; i < B; ++i) {
+                    const int sid = batch_plan.slots[static_cast<size_t>(i)];
+                    auto& r = rt[static_cast<size_t>(sid)];
+                    slot_prefix_caches[static_cast<size_t>(sid)].append_token(
+                        batch_plan.tokens[static_cast<size_t>(i)]);
+                    r.pos      += 1;
+                    r.next_tok  = batch_sampled_toks[static_cast<size_t>(i)];
+                }
+            } else if (B == 1) {
+                const int sid     = batch_plan.slots[0];
+                const int32_t tok = batch_plan.tokens[0];
+                const int32_t pos = batch_plan.positions[0];
+                auto& s = slots[static_cast<size_t>(sid)];
+                auto& r = rt[static_cast<size_t>(sid)];
+                forward_decode_b1_slot(sid, tok, pos);
+                slot_prefix_caches[static_cast<size_t>(sid)].append_token(tok);
+                r.pos += 1;
+                zako_grammar::JsonGrammarMask* active_g =
+                    (s.grammar.mode() != zako_grammar::GrammarMode::NONE) ? &s.grammar : nullptr;
+                r.next_tok = sample_token_with_grammar(
+                    r.sp, r.rng, r.token_counts, r.scratch_dist, active_g, sid);
+                last_h_norm_slot = sid;
+                r.backbone_h_row = 0;
+            }
         }
     }
     return 0;

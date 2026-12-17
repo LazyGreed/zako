@@ -83,13 +83,35 @@ struct Gemma4AssistantLayer {
     __nv_bfloat16* mlp_down = nullptr; // [1024, 8192]
 };
 
+// Shared target-backbone KV view for Gemma 4 Assistant cross-attention.
+// Domain invariants:
+//   - Linear mode (use_paged_global_kv == false): contiguous k_cache/v_cache indexed by
+//     ring slot (t % cache_cap) for sliding layers or linear t for global layers.
+//   - Paged global mode (use_paged_global_kv == true): d_page_table != nullptr &&
+//     d_k_page_ptrs != nullptr && page_size > 0. Address lookup is O(1) per token:
+//     logical_page = t >> 9 (kGemma4KvPageShift), token_in_page = t & 511 (kGemma4KvPageMask),
+//     phys_page = d_page_table[logical_page], ptr = d_{k,v}_page_ptrs[phys_page].
+//   - FP8 KV scaling: global_k_scale/global_v_scale match linear k_scale/v_scale
+//     (and 1.0f for BF16) so paged and linear paths are numerically bit-identical.
 struct Gemma4SharedKVView {
-    const void* k_cache    = nullptr; // uint8_t* (FP8 E4M3) or __nv_bfloat16*
-    const void* v_cache    = nullptr; // uint8_t* (FP8 E4M3) or __nv_bfloat16*
-    int         cache_cap  = 0;
-    float       k_scale    = 1.0f;
-    float       v_scale    = 1.0f;
-    bool        use_fp8_kv = true;
+    const void*  k_cache             = nullptr; // uint8_t* (FP8 E4M3) or __nv_bfloat16*
+    const void*  v_cache             = nullptr; // uint8_t* (FP8 E4M3) or __nv_bfloat16*
+    int          cache_cap           = 0;
+    float        k_scale             = 1.0f;
+    float        v_scale             = 1.0f;
+    bool         use_fp8_kv          = true;
+    bool         use_paged_global_kv = false;
+    int          page_size           = kGemma4KvPageTokens; // 512
+    const int*   d_page_table        = nullptr; // logical page -> physical page index for bound slot
+    void* const* d_k_page_ptrs       = nullptr; // physical page -> device/UVA K page ptr
+    void* const* d_v_page_ptrs       = nullptr; // physical page -> device/UVA V page ptr
+    float        global_k_scale      = 1.0f;
+    float        global_v_scale      = 1.0f;
+
+    bool has_valid_paged_binding() const {
+        return use_paged_global_kv && page_size > 0
+            && d_page_table != nullptr && d_k_page_ptrs != nullptr;
+    }
 };
 
 // ============================================================================
@@ -183,7 +205,8 @@ __global__ void assistant_concat_embed_hidden_kernel(
 
 // ============================================================================
 // Cross-Attention over Target Backbone's Shared KV Cache (q_len = 1)
-// Attends over [start_pos, kv_len - 1] in target's sliding (ring) or global cache.
+// Attends over [start_pos, kv_len - 1] in target's sliding (ring), linear global,
+// or paged global cache (O(1) per-token lookup: page_table[t >> 9] + (t & 511)).
 // ============================================================================
 template <bool USE_FP8_KV>
 __global__ void gemma4_assistant_cross_attn_kernel(
@@ -193,7 +216,11 @@ __global__ void gemma4_assistant_cross_attn_kernel(
     float*       __restrict__ out,     // [n_q_heads, head_dim]
     int n_q_heads, int n_kv_heads, int head_dim,
     int kv_len, int cache_cap, int sliding_window, bool is_sliding,
-    float attn_scale, float k_scale, float v_scale)
+    float attn_scale, float k_scale, float v_scale,
+    const int*   __restrict__ d_page_table  = nullptr,
+    void* const* __restrict__ d_k_page_ptrs = nullptr,
+    void* const* __restrict__ d_v_page_ptrs = nullptr,
+    int page_size = kGemma4KvPageTokens)
 {
     int qh = blockIdx.x;
     if (qh >= n_q_heads) return;
@@ -223,6 +250,8 @@ __global__ void gemma4_assistant_cross_attn_kernel(
     float l_i = 0.0f;
     const int kv_stride   = n_kv_heads * head_dim;
     const int kv_head_off = kvh * head_dim;
+    const bool use_paged  = (!is_sliding && d_page_table != nullptr
+                             && d_k_page_ptrs != nullptr && page_size > 0);
 
     const uint8_t*       k_u8   = static_cast<const uint8_t*>(k_cache);
     const uint8_t*       v_u8   = static_cast<const uint8_t*>(v_cache);
@@ -234,18 +263,42 @@ __global__ void gemma4_assistant_cross_attn_kernel(
     int nwarps = (blockDim.x + 31) >> 5;
 
     for (int t = start_pos; t <= end_pos; ++t) {
-        int slot = is_sliding ? (t % cache_cap) : t;
-        if (slot < 0 || slot >= cache_cap) continue;
+        const uint8_t*       tk_u8   = k_u8;
+        const uint8_t*       tv_u8   = v_u8;
+        const __nv_bfloat16* tk_bf16 = k_bf16;
+        const __nv_bfloat16* tv_bf16 = v_bf16;
+        int slot = 0;
+
+        if (use_paged) {
+            // O(1) paged KV address lookup per token:
+            // page_size == 512 fast path uses shift/mask (t >> 9, t & 511).
+            const int logical_page = (page_size == kGemma4KvPageTokens)
+                ? (t >> kGemma4KvPageShift) : (t / page_size);
+            const int phys_page = d_page_table[logical_page];
+            if (phys_page < 0) continue;
+            const void* kp = d_k_page_ptrs[phys_page];
+            const void* vp = (d_v_page_ptrs != nullptr) ? d_v_page_ptrs[phys_page] : kp;
+            if (kp == nullptr || vp == nullptr) continue;
+            tk_u8   = static_cast<const uint8_t*>(kp);
+            tv_u8   = static_cast<const uint8_t*>(vp);
+            tk_bf16 = static_cast<const __nv_bfloat16*>(kp);
+            tv_bf16 = static_cast<const __nv_bfloat16*>(vp);
+            slot    = (page_size == kGemma4KvPageTokens)
+                ? (t & kGemma4KvPageMask) : (t % page_size);
+        } else {
+            slot = is_sliding ? (t % cache_cap) : t;
+            if (slot < 0 || slot >= cache_cap) continue;
+        }
         int64_t base = static_cast<int64_t>(slot) * kv_stride + kv_head_off;
 
         float dot = 0.0f;
         if constexpr (USE_FP8_KV) {
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                dot += q_sh[d] * (fp8_e4m3_to_f32(k_u8[base + d]) * k_scale);
+                dot += q_sh[d] * (fp8_e4m3_to_f32(tk_u8[base + d]) * k_scale);
             }
         } else {
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                dot += q_sh[d] * __bfloat162float(k_bf16[base + d]);
+                dot += q_sh[d] * __bfloat162float(tk_bf16[base + d]);
             }
         }
 
@@ -268,11 +321,11 @@ __global__ void gemma4_assistant_cross_attn_kernel(
         if constexpr (USE_FP8_KV) {
             float pv_scale = p * v_scale;
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                acc_sh[d] = acc_sh[d] * alpha + pv_scale * fp8_e4m3_to_f32(v_u8[base + d]);
+                acc_sh[d] = acc_sh[d] * alpha + pv_scale * fp8_e4m3_to_f32(tv_u8[base + d]);
             }
         } else {
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                acc_sh[d] = acc_sh[d] * alpha + p * __bfloat162float(v_bf16[base + d]);
+                acc_sh[d] = acc_sh[d] * alpha + p * __bfloat162float(tv_bf16[base + d]);
             }
         }
         __syncthreads();
@@ -581,9 +634,20 @@ public:
                 d_q, dl.q_norm, 1, cfg.num_attention_heads, dl.head_dim,
                 dl.rotary_dim, q_pos, dl.rope_theta, cfg.rms_norm_eps);
 
-            // Cross-attention over target's shared KV cache (Split-K=16 FlashDecoding)
+            // Cross-attention over target's shared KV cache (Split-K=16 FlashDecoding).
+            // Paged global KV path uses O(1) lookup per token: page_table[t >> 9] + (t & 511).
+            const bool   use_paged       = dl.is_global && kv.has_valid_paged_binding();
+            const int*   page_table      = use_paged ? kv.d_page_table  : nullptr;
+            void* const* k_page_ptrs     = use_paged ? kv.d_k_page_ptrs : nullptr;
+            void* const* v_page_ptrs     = use_paged
+                ? ((kv.d_v_page_ptrs != nullptr) ? kv.d_v_page_ptrs : kv.d_k_page_ptrs)
+                : nullptr;
+            const float  eff_k_scale     = kv.use_fp8_kv ? (use_paged ? kv.global_k_scale : kv.k_scale) : 1.0f;
+            const float  eff_v_scale     = kv.use_fp8_kv ? (use_paged ? kv.global_v_scale : kv.v_scale) : 1.0f;
+            const bool   splitk_paged_ok = !use_paged || (kv.page_size == kGemma4KvPageTokens);
+
             constexpr int kAssistSplitK = 16;
-            if (kv_len > 0 && (dl.head_dim == 256 || dl.head_dim == 512)) {
+            if (kv_len > 0 && splitk_paged_ok && (dl.head_dim == 256 || dl.head_dim == 512)) {
                 dim3 g_p1(cfg.num_attention_heads, kAssistSplitK);
                 if (dl.head_dim == 256) {
                     if (kv.use_fp8_kv) {
@@ -591,13 +655,15 @@ public:
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             1, cfg.num_attention_heads, dl.n_kv_heads,
                             kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                            1.0f, kv.k_scale, kv.v_scale, nullptr);
+                            1.0f, eff_k_scale, eff_v_scale, nullptr,
+                            page_table, k_page_ptrs, v_page_ptrs);
                     } else {
                         gemma4_attn_splitk_phase1_kernel<256, false, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             1, cfg.num_attention_heads, dl.n_kv_heads,
                             kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                            1.0f, 1.0f, 1.0f, nullptr);
+                            1.0f, 1.0f, 1.0f, nullptr,
+                            page_table, k_page_ptrs, v_page_ptrs);
                     }
                     gemma4_attn_splitk_phase2_kernel<256, kAssistSplitK><<<cfg.num_attention_heads, 256, 0, stream>>>(
                         d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, cfg.num_attention_heads);
@@ -607,13 +673,15 @@ public:
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             1, cfg.num_attention_heads, dl.n_kv_heads,
                             kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                            1.0f, kv.k_scale, kv.v_scale, nullptr);
+                            1.0f, eff_k_scale, eff_v_scale, nullptr,
+                            page_table, k_page_ptrs, v_page_ptrs);
                     } else {
                         gemma4_attn_splitk_phase1_kernel<512, false, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
                             1, cfg.num_attention_heads, dl.n_kv_heads,
                             kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                            1.0f, 1.0f, 1.0f, nullptr);
+                            1.0f, 1.0f, 1.0f, nullptr,
+                            page_table, k_page_ptrs, v_page_ptrs);
                     }
                     gemma4_attn_splitk_phase2_kernel<512, kAssistSplitK><<<cfg.num_attention_heads, 256, 0, stream>>>(
                         d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, cfg.num_attention_heads);
@@ -625,13 +693,15 @@ public:
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         cfg.num_attention_heads, dl.n_kv_heads, dl.head_dim,
                         kv_len, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                        1.0f, kv.k_scale, kv.v_scale);
+                        1.0f, eff_k_scale, eff_v_scale,
+                        page_table, k_page_ptrs, v_page_ptrs, kv.page_size);
                 } else {
                     gemma4_assistant_cross_attn_kernel<false><<<cfg.num_attention_heads, 256, smem_bytes, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         cfg.num_attention_heads, dl.n_kv_heads, dl.head_dim,
                         kv_len, kv.cache_cap, cfg.sliding_window, !dl.is_global,
-                        1.0f, 1.0f, 1.0f);
+                        1.0f, 1.0f, 1.0f,
+                        page_table, k_page_ptrs, v_page_ptrs, kv.page_size);
                 }
             }
 

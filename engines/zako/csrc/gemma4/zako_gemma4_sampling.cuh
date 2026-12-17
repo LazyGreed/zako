@@ -658,4 +658,212 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
     return st;
 }
 
+// ============================================================================
+// Wave 2C: Batched Sampling over B Logit Rows (1 cudaStreamSynchronize / step)
+// ============================================================================
+
+struct BatchSampleSlotRef {
+    const Gemma4Engine::SamplingParams*     sp           = nullptr;
+    uint64_t*                               rng          = nullptr;
+    const std::unordered_map<int32_t, int>* counts       = nullptr;
+    std::vector<Gemma4Engine::ProbCand>*    scratch_dist = nullptr;
+    zako_grammar::JsonGrammarMask*          grammar      = nullptr;
+    int                                     mask_slot    = 0;
+};
+
+inline void sample_batch_slots(
+    Gemma4Engine& eng,
+    int B,
+    const float* d_logits_B,
+    const BatchSampleSlotRef* slot_refs,
+    int32_t* h_out_tokens)
+{
+    if (B <= 0) return;
+
+    auto& ind = detail::batch_indirection(&eng);
+    ind.ensure_sampling_buffers(eng, B);
+
+    float*   d_am_vals   = ind.argmax_vals_ptr(eng, B);
+    int32_t* d_am_idxs   = ind.argmax_idxs_ptr(eng, B);
+    int32_t* d_am_out    = ind.argmax_out_ptr(eng, B);
+    float*   d_tk_s1_v   = ind.topk_s1_vals_ptr(eng, B);
+    int32_t* d_tk_s1_i   = ind.topk_s1_idxs_ptr(eng, B);
+    float*   d_tk_out_v  = ind.topk_out_vals_ptr(eng, B);
+    int32_t* d_tk_out_i  = ind.topk_out_idxs_ptr(eng, B);
+
+    bool all_greedy = true;
+    for (int b = 0; b < B; ++b) {
+        const auto& ref = slot_refs[b];
+        const bool has_g = (ref.grammar != nullptr && ref.grammar->mode() != zako_grammar::GrammarMode::NONE);
+        if (has_g || !ref.sp->is_greedy()) {
+            all_greedy = false;
+            break;
+        }
+    }
+
+    // Fast path: all B slots greedy & unconstrained -> 2 kernel launches + 1 sync total
+    if (all_greedy) {
+        dim3 g_blk(256, B);
+        argmax_block_batch_kernel<<<g_blk, 256, 0, eng.stream>>>(
+            d_logits_B, d_am_vals, d_am_idxs, B, eng.cfg.vocab_size);
+        argmax_final_batch_kernel<<<B, 256, 0, eng.stream>>>(
+            d_am_vals, d_am_idxs, d_am_out, B, 256);
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_out_tokens, d_am_out, static_cast<size_t>(B) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, eng.stream));
+        CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+        return;
+    }
+
+    // General path: enqueue all non-grammar slots on GPU, perform 1 sync, finish CPU sampling.
+    // Grammar-constrained slots fall back cleanly to sample_token_with_grammar.
+    enum class SlotSampleMode : uint8_t { GREEDY, GPU_TOPK, FULL_LOGITS, GRAMMAR };
+    std::vector<SlotSampleMode> modes(static_cast<size_t>(B), SlotSampleMode::GREEDY);
+    std::vector<int> full_row_idx(static_cast<size_t>(B), -1);
+
+    bool any_greedy   = false;
+    bool any_gpu_topk = false;
+    int  full_count   = 0;
+
+    for (int b = 0; b < B; ++b) {
+        const auto& ref = slot_refs[b];
+        const bool has_g = (ref.grammar != nullptr && ref.grammar->mode() != zako_grammar::GrammarMode::NONE);
+        if (has_g) {
+            modes[static_cast<size_t>(b)] = SlotSampleMode::GRAMMAR;
+        } else if (ref.sp->is_greedy()) {
+            modes[static_cast<size_t>(b)] = SlotSampleMode::GREEDY;
+            any_greedy = true;
+        } else if (eng.can_use_gpu_topk(*ref.sp)) {
+            modes[static_cast<size_t>(b)] = SlotSampleMode::GPU_TOPK;
+            any_gpu_topk = true;
+        } else {
+            modes[static_cast<size_t>(b)] = SlotSampleMode::FULL_LOGITS;
+            full_row_idx[static_cast<size_t>(b)] = full_count++;
+        }
+    }
+
+    if (full_count > 0) {
+        const size_t need = static_cast<size_t>(full_count) * static_cast<size_t>(eng.cfg.vocab_size);
+        if (eng.h_logits.size() < need) {
+            eng.h_logits.resize(need);
+        }
+    }
+
+    std::vector<int32_t> h_am(static_cast<size_t>(B), 0);
+    const size_t tk_stride = static_cast<size_t>(kTopKMax);
+    if (any_gpu_topk) {
+        const size_t tk_total = static_cast<size_t>(B) * tk_stride;
+        if (eng.h_topk_vals.size() < tk_total) {
+            eng.h_topk_vals.resize(tk_total);
+            eng.h_topk_idxs.resize(tk_total);
+        }
+    }
+
+    // Phase A: enqueue all GPU work for non-grammar slots without syncing
+    for (int b = 0; b < B; ++b) {
+        const float* d_row = d_logits_B + static_cast<int64_t>(b) * eng.cfg.vocab_size;
+        switch (modes[static_cast<size_t>(b)]) {
+            case SlotSampleMode::GREEDY: {
+                argmax_block_kernel<<<256, 256, 0, eng.stream>>>(
+                    d_row,
+                    d_am_vals + static_cast<int64_t>(b) * 256,
+                    d_am_idxs + static_cast<int64_t>(b) * 256,
+                    eng.cfg.vocab_size);
+                argmax_final_kernel<<<1, 256, 0, eng.stream>>>(
+                    d_am_vals + static_cast<int64_t>(b) * 256,
+                    d_am_idxs + static_cast<int64_t>(b) * 256,
+                    d_am_out + b,
+                    256);
+                break;
+            }
+            case SlotSampleMode::GPU_TOPK: {
+                const int K = slot_refs[b].sp->top_k;
+                const int64_t s1_off  = static_cast<int64_t>(b) * kTopKBlocks * kTopKMax;
+                const int64_t out_off = static_cast<int64_t>(b) * kTopKMax;
+                dim3 g1(kTopKBlocks, 1);
+                topk64_stage1_kernel<<<g1, 256, 0, eng.stream>>>(
+                    d_row, d_tk_s1_v + s1_off, d_tk_s1_i + s1_off, eng.cfg.vocab_size, K);
+                topk64_stage2_kernel<<<1, 256, 0, eng.stream>>>(
+                    d_tk_s1_v + s1_off, d_tk_s1_i + s1_off,
+                    d_tk_out_v + out_off, d_tk_out_i + out_off, K);
+                break;
+            }
+            case SlotSampleMode::FULL_LOGITS: {
+                const int r = full_row_idx[static_cast<size_t>(b)];
+                CUDA_CHECK(cudaMemcpyAsync(
+                    eng.h_logits.data() + static_cast<int64_t>(r) * eng.cfg.vocab_size,
+                    d_row,
+                    static_cast<size_t>(eng.cfg.vocab_size) * sizeof(float),
+                    cudaMemcpyDeviceToHost, eng.stream));
+                break;
+            }
+            case SlotSampleMode::GRAMMAR:
+                break;
+        }
+    }
+
+    if (any_greedy) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_am.data(), d_am_out, static_cast<size_t>(B) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, eng.stream));
+    }
+    if (any_gpu_topk) {
+        const size_t tk_total = static_cast<size_t>(B) * tk_stride;
+        CUDA_CHECK(cudaMemcpyAsync(
+            eng.h_topk_vals.data(), d_tk_out_v, tk_total * sizeof(float),
+            cudaMemcpyDeviceToHost, eng.stream));
+        CUDA_CHECK(cudaMemcpyAsync(
+            eng.h_topk_idxs.data(), d_tk_out_i, tk_total * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, eng.stream));
+    }
+
+    // Single host-device sync for all non-grammar slots in this decode step
+    if (any_greedy || any_gpu_topk || full_count > 0) {
+        CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+    }
+
+    // Phase B: CPU filtering & sampling for non-grammar slots
+    for (int b = 0; b < B; ++b) {
+        const auto& ref = slot_refs[b];
+        switch (modes[static_cast<size_t>(b)]) {
+            case SlotSampleMode::GREEDY:
+                h_out_tokens[b] = h_am[static_cast<size_t>(b)];
+                break;
+            case SlotSampleMode::GPU_TOPK: {
+                const int64_t out_off = static_cast<int64_t>(b) * kTopKMax;
+                eng.build_dist_from_sorted_topk(
+                    eng.h_topk_vals.data() + out_off,
+                    eng.h_topk_idxs.data() + out_off,
+                    ref.sp->top_k, *ref.sp, *ref.scratch_dist);
+                h_out_tokens[b] = eng.sample_from_dist(*ref.scratch_dist, *ref.rng);
+                break;
+            }
+            case SlotSampleMode::FULL_LOGITS: {
+                const int r = full_row_idx[static_cast<size_t>(b)];
+                float* row = eng.h_logits.data() + static_cast<int64_t>(r) * eng.cfg.vocab_size;
+                eng.build_filtered_dist(row, eng.cfg.vocab_size, *ref.sp, *ref.counts, *ref.scratch_dist);
+                h_out_tokens[b] = eng.sample_from_dist(*ref.scratch_dist, *ref.rng);
+                break;
+            }
+            case SlotSampleMode::GRAMMAR:
+                break;
+        }
+    }
+
+    // Phase C: Per-slot fallback for active grammar-constrained slots only
+    for (int b = 0; b < B; ++b) {
+        if (modes[static_cast<size_t>(b)] != SlotSampleMode::GRAMMAR) continue;
+        const auto& ref = slot_refs[b];
+        const float* d_row = d_logits_B + static_cast<int64_t>(b) * eng.cfg.vocab_size;
+        if (d_row != eng.d_logits) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                eng.d_logits, d_row,
+                static_cast<size_t>(eng.cfg.vocab_size) * sizeof(float),
+                cudaMemcpyDeviceToDevice, eng.stream));
+        }
+        h_out_tokens[b] = eng.sample_token_with_grammar(
+            *ref.sp, *ref.rng, *ref.counts, *ref.scratch_dist, ref.grammar, ref.mask_slot);
+    }
+}
+
 } // namespace gemma4

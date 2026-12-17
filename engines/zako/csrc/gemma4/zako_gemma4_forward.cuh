@@ -1,6 +1,7 @@
 #pragma once
 
 #include "zako_gemma4_types.cuh"
+#include <array>
 
 namespace gemma4 {
 
@@ -768,6 +769,514 @@ inline void Gemma4Engine::forward_verify_batch(const int32_t* ids, int B, int po
         CUDA_CHECK(cudaGraphLaunch(verify_graph_exec[B], stream));
     } else {
         forward_chunk(ids, B, pos, true, true);
+    }
+}
+
+// ============================================================================
+// Wave 2C: True B=N Batched Decode across Independent KV Slots
+//
+// Exact Complexity (B active decode slots, L layers, W model weight bytes,
+// S_kv mean KV length per slot, V vocab size):
+//   Serial decode loop (B x forward_decode_b1_slot + B x sample):
+//     - Weight HBM reads/step : O(B * W)          (weights streamed B times)
+//     - KV HBM reads/step     : O(B * L * S_kv)
+//     - Kernel launches/step  : O(B * L)
+//     - Host-device syncs/step: B                 (1 cudaStreamSynchronize/slot)
+//   True B=N batched decode (forward_decode_batch_slots + sample_batch_slots):
+//     - Weight HBM reads/step : O(W)              (1x read, amortized across B)
+//     - KV HBM reads/step     : O(B * L * S_kv)   (independent per-slot indirection)
+//     - Kernel launches/step  : O(L)              (1x launch per op; 1/B launch overhead)
+//     - Host-device syncs/step: 1                 (single sync for all B slots)
+//     - Indirection H2D/step  : O(B * L) bytes    (single upfront upload before layer loop)
+// ============================================================================
+
+struct DecodeBatchPlan {
+    std::vector<int>     slots;
+    std::vector<int32_t> tokens;
+    std::vector<int32_t> positions;
+
+    void clear() {
+        slots.clear();
+        tokens.clear();
+        positions.clear();
+    }
+    void reserve(size_t n) {
+        slots.reserve(n);
+        tokens.reserve(n);
+        positions.reserve(n);
+    }
+    void push(int slot_id, int32_t token_id, int32_t pos) {
+        slots.push_back(slot_id);
+        tokens.push_back(token_id);
+        positions.push_back(pos);
+    }
+    int  size()  const { return static_cast<int>(slots.size()); }
+    bool empty() const { return slots.empty(); }
+};
+
+namespace detail {
+
+struct MultiSlotKvIndirection {
+    int            cap_b          = 0;
+    int            cap_layers     = 0;
+    int            cap_logits_b   = 0;
+    int            cap_sampling_b = 0;
+    int            cap_split_b    = 0;
+
+    // Device indirection tables (allocated via eng.alloc_gpu -> freed by ~Gemma4Engine)
+    int32_t*       d_batch_pos         = nullptr; // [cap_b]
+    void**         d_batch_k_sliding   = nullptr; // [cap_layers * cap_b]
+    void**         d_batch_v_sliding   = nullptr; // [cap_layers * cap_b]
+    const int32_t** d_batch_page_tables = nullptr; // [cap_layers * cap_b]
+
+    // Host staging buffers (avoid per-step heap allocations)
+    std::vector<void*>          h_k_ptrs;
+    std::vector<void*>          h_v_ptrs;
+    std::vector<const int32_t*> h_pt_ptrs;
+
+    // Lazy batch logits / sampling / SplitK scratch when B exceeds engine defaults
+    float*   d_batch_logits       = nullptr; // [cap_logits_b * vocab]
+    float*   d_batch_argmax_vals  = nullptr; // [cap_sampling_b * 256]
+    int32_t* d_batch_argmax_idxs  = nullptr; // [cap_sampling_b * 256]
+    int32_t* d_batch_argmax_out   = nullptr; // [cap_sampling_b]
+    float*   d_batch_topk_s1_vals = nullptr; // [cap_sampling_b * kTopKBlocks * kTopKMax]
+    int32_t* d_batch_topk_s1_idxs = nullptr; // [cap_sampling_b * kTopKBlocks * kTopKMax]
+    float*   d_batch_topk_out_vals = nullptr; // [cap_sampling_b * kTopKMax]
+    int32_t* d_batch_topk_out_idxs = nullptr; // [cap_sampling_b * kTopKMax]
+
+    float*   d_split_m_ext   = nullptr;
+    float*   d_split_l_ext   = nullptr;
+    float*   d_split_out_ext = nullptr;
+
+    // Per-slot CUDA Graphs for speculative verify [slot_id][B=2..8]
+    std::vector<std::array<cudaGraphExec_t, 9>> slot_verify_graphs;
+
+    // Per-step decode profiler events (ZAKO_GEMMA4_PROFILE_NS=1)
+    bool        step_prof_inited = false;
+    cudaEvent_t ev_step_start    = nullptr;
+    cudaEvent_t ev_step_end      = nullptr;
+
+    void ensure_step_prof() {
+        if (step_prof_inited) return;
+        CUDA_CHECK(cudaEventCreate(&ev_step_start));
+        CUDA_CHECK(cudaEventCreate(&ev_step_end));
+        step_prof_inited = true;
+    }
+
+    void ensure_capacity(Gemma4Engine& eng, int needed_b) {
+        const int L = eng.cfg.num_hidden_layers;
+        if (needed_b > cap_b || L > cap_layers) {
+            int new_b = std::max(needed_b, std::max(cap_b, std::min(16, std::max(2, eng.total_kv_slots))));
+            size_t total = static_cast<size_t>(L) * static_cast<size_t>(new_b);
+            d_batch_pos         = eng.alloc_gpu<int32_t>(static_cast<size_t>(new_b));
+            d_batch_k_sliding   = eng.alloc_gpu<void*>(total);
+            d_batch_v_sliding   = eng.alloc_gpu<void*>(total);
+            d_batch_page_tables = eng.alloc_gpu<const int32_t*>(total);
+            h_k_ptrs.resize(total);
+            h_v_ptrs.resize(total);
+            h_pt_ptrs.resize(total);
+            cap_b      = new_b;
+            cap_layers = L;
+        }
+        if (needed_b > 16 && needed_b > cap_split_b) {
+            int max_qh = 0;
+            int max_hd = 0;
+            for (const auto& dl : eng.layers) {
+                int qh = (dl.head_dim > 0) ? (dl.q_proj.N / dl.head_dim) : 0;
+                if (qh > max_qh) max_qh = qh;
+                if (dl.head_dim > max_hd) max_hd = dl.head_dim;
+            }
+            constexpr int kSplitK = 16;
+            size_t bh_sk = static_cast<size_t>(needed_b) * static_cast<size_t>(max_qh) * kSplitK;
+            d_split_m_ext   = eng.alloc_gpu<float>(bh_sk);
+            d_split_l_ext   = eng.alloc_gpu<float>(bh_sk);
+            d_split_out_ext = eng.alloc_gpu<float>(bh_sk * static_cast<size_t>(max_hd));
+            cap_split_b     = needed_b;
+        }
+    }
+
+    float* logits_ptr(Gemma4Engine& eng, int B) {
+        if (B <= eng.logits_batch_cap && eng.d_logits != nullptr) {
+            return eng.d_logits;
+        }
+        if (B > cap_logits_b) {
+            int new_b = std::max(B, std::min(16, std::max(2, eng.total_kv_slots)));
+            d_batch_logits = eng.alloc_gpu<float>(
+                static_cast<size_t>(new_b) * static_cast<size_t>(eng.cfg.vocab_size));
+            cap_logits_b = new_b;
+        }
+        return d_batch_logits;
+    }
+
+    void ensure_sampling_buffers(Gemma4Engine& eng, int B) {
+        if (B <= eng.logits_batch_cap) return;
+        if (B > cap_sampling_b) {
+            int new_b = std::max(B, std::min(16, std::max(2, eng.total_kv_slots)));
+            d_batch_argmax_vals   = eng.alloc_gpu<float>(static_cast<size_t>(new_b) * 256);
+            d_batch_argmax_idxs   = eng.alloc_gpu<int32_t>(static_cast<size_t>(new_b) * 256);
+            d_batch_argmax_out    = eng.alloc_gpu<int32_t>(static_cast<size_t>(new_b));
+            d_batch_topk_s1_vals  = eng.alloc_gpu<float>(
+                static_cast<size_t>(new_b) * kTopKBlocks * kTopKMax);
+            d_batch_topk_s1_idxs  = eng.alloc_gpu<int32_t>(
+                static_cast<size_t>(new_b) * kTopKBlocks * kTopKMax);
+            d_batch_topk_out_vals = eng.alloc_gpu<float>(
+                static_cast<size_t>(new_b) * kTopKMax);
+            d_batch_topk_out_idxs = eng.alloc_gpu<int32_t>(
+                static_cast<size_t>(new_b) * kTopKMax);
+            cap_sampling_b = new_b;
+        }
+    }
+
+    float*   argmax_vals_ptr(Gemma4Engine& eng, int B) { return (B <= eng.logits_batch_cap) ? eng.d_argmax_vals : d_batch_argmax_vals; }
+    int32_t* argmax_idxs_ptr(Gemma4Engine& eng, int B) { return (B <= eng.logits_batch_cap) ? eng.d_argmax_idxs : d_batch_argmax_idxs; }
+    int32_t* argmax_out_ptr (Gemma4Engine& eng, int B) { return (B <= eng.logits_batch_cap) ? eng.d_argmax_out  : d_batch_argmax_out;  }
+    float*   topk_s1_vals_ptr(Gemma4Engine& eng, int B) { return (B <= eng.logits_batch_cap) ? eng.d_topk_stage1_vals : d_batch_topk_s1_vals; }
+    int32_t* topk_s1_idxs_ptr(Gemma4Engine& eng, int B) { return (B <= eng.logits_batch_cap) ? eng.d_topk_stage1_idxs : d_batch_topk_s1_idxs; }
+    float*   topk_out_vals_ptr(Gemma4Engine& eng, int B) { return (B <= eng.logits_batch_cap) ? eng.d_topk_out_vals : d_batch_topk_out_vals; }
+    int32_t* topk_out_idxs_ptr(Gemma4Engine& eng, int B) { return (B <= eng.logits_batch_cap) ? eng.d_topk_out_idxs : d_batch_topk_out_idxs; }
+
+    float* split_m_ptr  (Gemma4Engine& eng, int B) { return (B <= 16) ? eng.d_attn_split_m   : d_split_m_ext;   }
+    float* split_l_ptr  (Gemma4Engine& eng, int B) { return (B <= 16) ? eng.d_attn_split_l   : d_split_l_ext;   }
+    float* split_out_ptr(Gemma4Engine& eng, int B) { return (B <= 16) ? eng.d_attn_split_out : d_split_out_ext; }
+};
+
+inline MultiSlotKvIndirection& batch_indirection(const Gemma4Engine* eng) {
+    static std::unordered_map<const Gemma4Engine*, MultiSlotKvIndirection> g_ind;
+    return g_ind[eng];
+}
+
+inline float* batch_logits_ptr(Gemma4Engine& eng, int B) {
+    return batch_indirection(&eng).logits_ptr(eng, B);
+}
+
+} // namespace detail
+
+inline void forward_verify_batch_slot(Gemma4Engine& eng, int slot_id, const int32_t* ids, int B, int pos) {
+    if (eng.total_kv_slots <= 1 || slot_id < 0 || slot_id >= eng.total_kv_slots) {
+        eng.forward_verify_batch(ids, B, pos);
+        return;
+    }
+    eng.bind_slot_kv(slot_id);
+    if (B >= 2 && B <= 8) {
+        auto& ind = detail::batch_indirection(&eng);
+        if (static_cast<int>(ind.slot_verify_graphs.size()) < eng.total_kv_slots) {
+            ind.slot_verify_graphs.resize(static_cast<size_t>(eng.total_kv_slots), std::array<cudaGraphExec_t, 9>{});
+        }
+        cudaGraphExec_t& gexec = ind.slot_verify_graphs[static_cast<size_t>(slot_id)][static_cast<size_t>(B)];
+        if (gexec == nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(eng.stream));
+            cudaGraph_t graph = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(eng.stream, cudaStreamCaptureModeGlobal));
+            eng.forward_device(B, 0, eng.d_pos, true, true);
+            CUDA_CHECK(cudaStreamEndCapture(eng.stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(eng.d_token_ids, ids, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+        CUDA_CHECK(cudaMemcpyAsync(eng.d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+        CUDA_CHECK(cudaGraphLaunch(gexec, eng.stream));
+    } else {
+        eng.forward_chunk(ids, B, pos, true, true);
+    }
+}
+
+inline void forward_decode_batch_slots(
+    Gemma4Engine& eng,
+    int B,
+    const int* h_slots,
+    const int* h_tokens,
+    const int* h_positions,
+    float* d_out_logits_B)
+{
+    if (B <= 0) return;
+    if (B == 1) {
+        eng.forward_decode_b1_slot(h_slots[0], h_tokens[0], h_positions[0]);
+        if (d_out_logits_B != nullptr && d_out_logits_B != eng.d_logits) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_out_logits_B, eng.d_logits,
+                static_cast<size_t>(eng.cfg.vocab_size) * sizeof(float),
+                cudaMemcpyDeviceToDevice, eng.stream));
+        }
+        return;
+    }
+
+    const int D = eng.cfg.hidden_size;
+    const int L = eng.cfg.num_hidden_layers;
+    const float embed_scale = std::sqrt(static_cast<float>(D));
+    const float inv_sqrt_d  = 1.0f / embed_scale;
+
+    auto& aux = detail::engine_aux(&eng);
+    auto& ind = detail::batch_indirection(&eng);
+    ind.ensure_capacity(eng, B);
+    float* out_logits = (d_out_logits_B != nullptr) ? d_out_logits_B : ind.logits_ptr(eng, B);
+
+    const bool do_prof = aux.profiler.enabled;
+    if (do_prof) {
+        ind.ensure_step_prof();
+        CUDA_CHECK(cudaEventRecord(ind.ev_step_start, eng.stream));
+    }
+
+    // Populate per-layer KV indirection tables on host and upload once before layer loop
+    for (int l = 0; l < L; ++l) {
+        for (int b = 0; b < B; ++b) {
+            const LayerKVCache& kv = eng.slot_kv_caches[static_cast<size_t>(h_slots[b])][static_cast<size_t>(l)];
+            const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(B) + static_cast<size_t>(b);
+            ind.h_k_ptrs[idx]  = kv.k_cache;
+            ind.h_v_ptrs[idx]  = kv.v_cache;
+            ind.h_pt_ptrs[idx] = kv.d_page_table;
+        }
+    }
+    const size_t lb_count = static_cast<size_t>(L) * static_cast<size_t>(B);
+    CUDA_CHECK(cudaMemcpyAsync(eng.d_token_ids, h_tokens, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_pos, h_positions, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_k_sliding, ind.h_k_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_v_sliding, ind.h_v_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_page_tables, ind.h_pt_ptrs.data(), lb_count * sizeof(const int32_t*), cudaMemcpyHostToDevice, eng.stream));
+
+    // 0) Batched embedding lookup
+    {
+        dim3 block(256);
+        dim3 grid((D + 255) / 256, B);
+        embed_lookup_bf16_kernel<<<grid, block, 0, eng.stream>>>(
+            eng.d_embed_tokens, eng.d_token_ids, eng.d_h, B, D, eng.cfg.vocab_size, embed_scale);
+    }
+
+    float* split_m   = ind.split_m_ptr(eng, B);
+    float* split_l   = ind.split_l_ptr(eng, B);
+    float* split_out = ind.split_out_ptr(eng, B);
+
+    for (int l = 0; l < L; ++l) {
+        const DeviceLayer& dl  = eng.layers[static_cast<size_t>(l)];
+        const LayerKVCache& kv0 = eng.slot_kv_caches[static_cast<size_t>(h_slots[0])][static_cast<size_t>(l)];
+        const int n_q_heads = dl.q_proj.N / dl.head_dim;
+        const size_t l_off  = static_cast<size_t>(l) * static_cast<size_t>(B);
+        void* const* d_k_slots          = ind.d_batch_k_sliding + l_off;
+        void* const* d_v_slots          = ind.d_batch_v_sliding + l_off;
+        const int32_t* const* d_pt_slots = ind.d_batch_page_tables + l_off;
+
+        // 1) Input RMSNorm
+        launch_rmsnorm(eng.d_h, dl.input_layernorm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+
+        // 2) Q, K, V projections (1x weight read across all B slots via gemm_f8_batch_kernel<8>)
+        eng.gemm_f8_dispatch(eng.d_h_norm, dl.q_proj, eng.d_q, B, false);
+        eng.gemm_f8_dispatch(eng.d_h_norm, dl.k_proj, eng.d_k, B, true);
+        if (dl.v_proj.weight != nullptr) {
+            eng.gemm_f8_dispatch(eng.d_h_norm, dl.v_proj, eng.d_v, B, true);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(
+                eng.d_v, eng.d_k, static_cast<size_t>(B) * dl.k_proj.N * sizeof(float),
+                cudaMemcpyDeviceToDevice, eng.stream));
+        }
+
+        // 3) Batched per-head Q-norm+RoPE, K-norm+RoPE, V-norm (independent pos[b])
+        head_rmsnorm_rope_batched_kernel<<<B * n_q_heads, 256, 0, eng.stream>>>(
+            eng.d_q, dl.q_norm, ind.d_batch_pos, B, n_q_heads, dl.head_dim, dl.rotary_dim,
+            dl.rope_theta, eng.cfg.rms_norm_eps);
+        head_rmsnorm_rope_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
+            eng.d_k, dl.k_norm, ind.d_batch_pos, B, dl.n_kv_heads, dl.head_dim, dl.rotary_dim,
+            dl.rope_theta, eng.cfg.rms_norm_eps);
+        head_rmsnorm_rope_batched_kernel<<<B * dl.n_kv_heads, 256, 0, eng.stream>>>(
+            eng.d_v, nullptr, ind.d_batch_pos, B, dl.n_kv_heads, dl.head_dim, 0,
+            dl.rope_theta, eng.cfg.rms_norm_eps);
+
+        // 4) Batched KV write across B independent (slot_b, pos_b)
+        {
+            int64_t total_kv = static_cast<int64_t>(B) * dl.n_kv_heads * dl.head_dim;
+            int blocks = static_cast<int>((total_kv + 255) / 256);
+            if (eng.use_fp8_kv) {
+                float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
+                float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
+                write_kv_cache_fp8_batched_kernel<<<blocks, 256, 0, eng.stream>>>(
+                    eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                    B, dl.n_kv_heads, dl.head_dim, kv0.cache_cap, kv0.is_sliding,
+                    inv_ks, inv_vs, d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+            } else {
+                write_kv_cache_bf16_batched_kernel<<<blocks, 256, 0, eng.stream>>>(
+                    eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                    B, dl.n_kv_heads, dl.head_dim, kv0.cache_cap, kv0.is_sliding,
+                    d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+            }
+        }
+
+        // 5) Batched SplitK Attention (sliding ring-buffer + paged/contiguous global KV)
+        {
+            constexpr int kSplitK = 16;
+            const int total_bh = B * n_q_heads;
+            dim3 g_p1(total_bh, kSplitK);
+            if (dl.head_dim == 256) {
+                if (eng.use_fp8_kv) {
+                    gemma4_attn_splitk_phase1_batched_kernel<256, true, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                        eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                        split_m, split_l, split_out,
+                        B, n_q_heads, dl.n_kv_heads,
+                        kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                        1.0f, dl.k_scale, dl.v_scale,
+                        d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                } else {
+                    gemma4_attn_splitk_phase1_batched_kernel<256, false, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                        eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                        split_m, split_l, split_out,
+                        B, n_q_heads, dl.n_kv_heads,
+                        kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                        1.0f, 1.0f, 1.0f,
+                        d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                }
+                gemma4_attn_splitk_phase2_batched_kernel<256, kSplitK><<<total_bh, 256, 0, eng.stream>>>(
+                    split_m, split_l, split_out, eng.d_attn_out, total_bh);
+            } else {
+                if (eng.use_fp8_kv) {
+                    gemma4_attn_splitk_phase1_batched_kernel<512, true, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                        eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                        split_m, split_l, split_out,
+                        B, n_q_heads, dl.n_kv_heads,
+                        kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                        1.0f, dl.k_scale, dl.v_scale,
+                        d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                } else {
+                    gemma4_attn_splitk_phase1_batched_kernel<512, false, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                        eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                        split_m, split_l, split_out,
+                        B, n_q_heads, dl.n_kv_heads,
+                        kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                        1.0f, 1.0f, 1.0f,
+                        d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                }
+                gemma4_attn_splitk_phase2_batched_kernel<512, kSplitK><<<total_bh, 256, 0, eng.stream>>>(
+                    split_m, split_l, split_out, eng.d_attn_out, total_bh);
+            }
+        }
+
+        // 6) Output projection + post_attention_layernorm + residual add
+        eng.gemm_f8_dispatch(eng.d_attn_out, dl.o_proj, eng.d_o_out, B);
+        launch_rmsnorm(eng.d_o_out, dl.post_attn_layernorm, eng.d_o_out, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+        {
+            int total = B * D;
+            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, eng.stream>>>(
+                eng.d_h, eng.d_h, eng.d_o_out, total, 1.0f);
+        }
+
+        // 7) Shared / Dense MLP branch (1x weight read via gemm_nvfp4_batch_kernel<8, SwizzledScale>)
+        launch_rmsnorm(eng.d_h, dl.pre_ff_layernorm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+        eng.gemm_nvfp4_dispatch(eng.d_h_norm, dl.mlp_gate, eng.d_mlp_gate, B);
+        eng.gemm_nvfp4_dispatch(eng.d_h_norm, dl.mlp_up, eng.d_mlp_up, B);
+        {
+            int n_act = B * dl.mlp_gate.N;
+            geglu_tanh_kernel<<<(n_act + 255) / 256, 256, 0, eng.stream>>>(
+                eng.d_mlp_gate, eng.d_mlp_up, eng.d_mlp_act, n_act);
+        }
+        eng.gemm_nvfp4_dispatch(eng.d_mlp_act, dl.mlp_down, eng.d_mlp_out, B);
+        if (dl.post_ff_layernorm_1 != nullptr) {
+            launch_rmsnorm(eng.d_mlp_out, dl.post_ff_layernorm_1, eng.d_mlp_out, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+        }
+
+        // 8) MoE branch (26B-A4B grouped zero-sync for B >= 2; skipped cleanly on dense 12B num_experts == 0)
+        if (dl.router_proj != nullptr && !dl.experts.empty()) {
+            launch_rmsnorm(eng.d_h, dl.router_scale, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, inv_sqrt_d, eng.stream);
+            {
+                constexpr int kRouterWarps = 8;
+                dim3 g_r((eng.cfg.num_experts + kRouterWarps - 1) / kRouterWarps, B);
+                moe_router_logits_parallel_kernel<<<g_r, kRouterWarps * 32, 0, eng.stream>>>(
+                    eng.d_h_norm, dl.router_proj, eng.d_router_logits, B, D, eng.cfg.num_experts);
+                moe_router_select_top8_kernel<<<B, 128, 0, eng.stream>>>(
+                    eng.d_router_logits, dl.router_per_expert_scale,
+                    eng.d_topk_ids, eng.d_topk_weights, B, eng.cfg.num_experts, eng.cfg.top_k_experts);
+            }
+
+            launch_rmsnorm(eng.d_h, dl.pre_ff_layernorm_2, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+
+            constexpr int kWarpsPerBlock = 8;
+            if (eng.cfg.num_experts <= 128) {
+                const int total_pairs = B * eng.cfg.top_k_experts;
+                moe_bucket_tokens_kernel<<<1, 256, 0, eng.stream>>>(
+                    eng.d_topk_ids, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots, eng.d_exp_inv_slots,
+                    total_pairs, eng.cfg.num_experts);
+                dim3 g_gu((eng.cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, eng.cfg.num_experts);
+                moe_nvfp4_grouped_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                    eng.d_h_norm, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
+                    dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                    dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                    eng.d_exp_act, eng.cfg.top_k_experts, eng.cfg.moe_intermediate_size, D);
+                dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, eng.cfg.num_experts);
+                moe_nvfp4_grouped_down_kernel<<<g_dn, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                    eng.d_exp_act, eng.d_topk_weights, eng.d_exp_counts, eng.d_exp_offsets, eng.d_exp_slots,
+                    dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                    eng.d_exp_down_out, D, eng.cfg.moe_intermediate_size);
+                moe_reduce_topk_kernel<<<(B * D + 255) / 256, 256, 0, eng.stream>>>(
+                    eng.d_exp_down_out, eng.d_moe_out, B, eng.cfg.top_k_experts, D);
+            } else {
+                dim3 g_gu((eng.cfg.moe_intermediate_size + kWarpsPerBlock - 1) / kWarpsPerBlock, B * eng.cfg.top_k_experts);
+                moe_nvfp4_gate_up_geglu_kernel<<<g_gu, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                    eng.d_h_norm, eng.d_topk_ids,
+                    dl.d_exp_gate_p, dl.d_exp_gate_s, dl.d_exp_gate_igs,
+                    dl.d_exp_up_p, dl.d_exp_up_s, dl.d_exp_up_igs,
+                    eng.d_exp_act, B, eng.cfg.top_k_experts, eng.cfg.num_experts, eng.cfg.moe_intermediate_size, D);
+                dim3 g_dn((D + kWarpsPerBlock - 1) / kWarpsPerBlock, B);
+                moe_nvfp4_down_accum_kernel<<<g_dn, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                    eng.d_exp_act, eng.d_topk_ids, eng.d_topk_weights,
+                    dl.d_exp_down_p, dl.d_exp_down_s, dl.d_exp_down_igs,
+                    eng.d_moe_out, B, eng.cfg.top_k_experts, eng.cfg.num_experts, D, eng.cfg.moe_intermediate_size);
+            }
+
+            if (dl.post_ff_layernorm_2 != nullptr) {
+                launch_rmsnorm(eng.d_moe_out, dl.post_ff_layernorm_2, eng.d_moe_out, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+            }
+            int total = B * D;
+            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, eng.stream>>>(
+                eng.d_mlp_out, eng.d_mlp_out, eng.d_moe_out, total, 1.0f);
+        }
+
+        // 9) post_feedforward_layernorm + residual add + layer_scalar
+        launch_rmsnorm(eng.d_mlp_out, dl.post_ff_layernorm, eng.d_mlp_out, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+        {
+            int total = B * D;
+            residual_add_scale_kernel<<<(total + 255) / 256, 256, 0, eng.stream>>>(
+                eng.d_h, eng.d_h, eng.d_mlp_out, total, dl.layer_scalar);
+        }
+    }
+
+    // 10) Final RMSNorm + Batched LM-head (chunked <= 8; supports hidden=2816 and hidden=3840)
+    launch_rmsnorm(eng.d_h, eng.d_final_norm, eng.d_h_norm, B, D, eng.cfg.rms_norm_eps, 1.0f, eng.stream);
+    {
+        constexpr int kWarpsPerBlock = 8;
+        const int grid = (eng.cfg.vocab_size + kWarpsPerBlock - 1) / kWarpsPerBlock;
+        for (int b0 = 0; b0 < B; b0 += 8) {
+            const int chunk_b = std::min(8, B - b0);
+            const float* h_ptr = eng.d_h_norm + static_cast<int64_t>(b0) * D;
+            float*       l_ptr = out_logits + static_cast<int64_t>(b0) * eng.cfg.vocab_size;
+            if (chunk_b == 1) {
+                if (eng.use_q4_lmhead) {
+                    lm_head_q4_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        h_ptr, eng.d_lm_head_q4, eng.d_lm_head_scale, l_ptr,
+                        eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
+                } else {
+                    lm_head_bf16_softcap_kernel<<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        h_ptr, eng.d_embed_tokens, l_ptr,
+                        eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
+                }
+            } else {
+                if (eng.use_q4_lmhead) {
+                    lm_head_q4_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        h_ptr, eng.d_lm_head_q4, eng.d_lm_head_scale, l_ptr,
+                        chunk_b, eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
+                } else {
+                    lm_head_bf16_softcap_batch_kernel<8><<<grid, kWarpsPerBlock * 32, 0, eng.stream>>>(
+                        h_ptr, eng.d_embed_tokens, l_ptr,
+                        chunk_b, eng.cfg.vocab_size, D, eng.cfg.final_logit_softcapping);
+                }
+            }
+        }
+    }
+
+    if (do_prof) {
+        CUDA_CHECK(cudaEventRecord(ind.ev_step_end, eng.stream));
+        CUDA_CHECK(cudaEventSynchronize(ind.ev_step_end));
+        float ms_step = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms_step, ind.ev_step_start, ind.ev_step_end));
+        const double step_ns = static_cast<double>(ms_step) * 1e6;
+        std::fprintf(stderr,
+            "[zako-gemma4][decode_profile_ns] B=%d layers=%d step_ns=%.0f ns_per_tok=%.0f moe=%s\n",
+            B, L, step_ns, step_ns / static_cast<double>(B),
+            (eng.cfg.num_experts == 0) ? "dense" : "grouped_zero_sync");
     }
 }
 

@@ -4,15 +4,31 @@
 
 namespace gemma4 {
 
+// Builds a shared KV view for `layer_idx` from the currently bound slot (`kv_caches`,
+// bound via `bind_slot_kv(slot_id)` when `total_kv_slots > 1`, or slot 0 when `total_kv_slots == 1`).
+// Populates paged global KV fields when `use_paged_global_kv` is enabled on a global layer
+// (O(1) per-token lookup via `d_page_table[t >> 9]` + `t & 511`); preserves linear KV otherwise.
 inline Gemma4SharedKVView Gemma4Engine::make_shared_kv_view(int layer_idx) const {
     Gemma4SharedKVView v{};
     if (layer_idx >= 0 && layer_idx < static_cast<int>(layers.size())) {
-        v.k_cache    = kv_caches[layer_idx].k_cache;
-        v.v_cache    = kv_caches[layer_idx].v_cache;
-        v.cache_cap  = kv_caches[layer_idx].cache_cap;
+        const LayerKVCache& kv = kv_caches[layer_idx];
+        v.k_cache    = kv.k_cache;
+        v.v_cache    = kv.v_cache;
+        v.cache_cap  = kv.cache_cap;
         v.k_scale    = layers[layer_idx].k_scale;
         v.v_scale    = layers[layer_idx].v_scale;
         v.use_fp8_kv = use_fp8_kv;
+
+        if (!kv.is_sliding && use_paged_global_kv
+            && kv.d_page_table != nullptr && kv.d_k_page_ptrs != nullptr) {
+            v.use_paged_global_kv = true;
+            v.page_size           = kGemma4KvPageTokens;
+            v.d_page_table        = kv.d_page_table;
+            v.d_k_page_ptrs       = kv.d_k_page_ptrs;
+            v.d_v_page_ptrs       = (kv.d_v_page_ptrs != nullptr) ? kv.d_v_page_ptrs : kv.d_k_page_ptrs;
+            v.global_k_scale      = use_fp8_kv ? layers[layer_idx].k_scale : 1.0f;
+            v.global_v_scale      = use_fp8_kv ? layers[layer_idx].v_scale : 1.0f;
+        }
     }
     return v;
 }
