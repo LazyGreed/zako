@@ -779,7 +779,7 @@ def expand_image_tokens(
     token_ids: Sequence[int],
     soft_token_counts: Sequence[int],
     *,
-    placeholder_token_id: int = GEMMA4_BOI_TOKEN_ID,
+    placeholder_token_id: Optional[int] = None,
     boi_token_id: int = GEMMA4_BOI_TOKEN_ID,
     soft_token_id: int = GEMMA4_IMAGE_SOFT_TOKEN_ID,
     eoi_token_id: int = GEMMA4_EOI_TOKEN_ID,
@@ -788,6 +788,9 @@ def expand_image_tokens(
     """Expand each `<|image|>` placeholder token into `[255999, 258880 * N_soft, 258882]`."""
     if not soft_token_counts:
         return list(token_ids)
+
+    if placeholder_token_id is None:
+        placeholder_token_id = int(soft_token_id) if int(soft_token_id) in token_ids else int(boi_token_id)
 
     for idx, n_soft in enumerate(soft_token_counts):
         if n_soft < 1 or n_soft > max_soft_tokens:
@@ -1084,7 +1087,7 @@ def expand_audio_tokens(
     token_ids: Sequence[int],
     audio_token_counts: Sequence[int],
     *,
-    placeholder_token_id: int = GEMMA4_BOA_TOKEN_ID,
+    placeholder_token_id: Optional[int] = None,
     boa_token_id: int = GEMMA4_BOA_TOKEN_ID,
     soft_token_id: int = GEMMA4_AUDIO_SOFT_TOKEN_ID,
     eoa_token_id: int = GEMMA4_EOA_TOKEN_ID,
@@ -1093,6 +1096,9 @@ def expand_audio_tokens(
     """Expand each `<|audio|>` placeholder token into `[256000, 258881 * T, 258883]`."""
     if not audio_token_counts:
         return list(token_ids)
+
+    if placeholder_token_id is None:
+        placeholder_token_id = int(soft_token_id) if int(soft_token_id) in token_ids else int(boa_token_id)
 
     for idx, n_tok in enumerate(audio_token_counts):
         if n_tok < 1 or n_tok > max_audio_tokens:

@@ -211,7 +211,8 @@ inline bool Gemma4Engine::gemm_nvfp4_bf16in_dispatch(const __nv_bfloat16* X_bf16
 
 inline void Gemma4Engine::flash_attention_prefill_cublas(
     const DeviceLayer& dl, const LayerKVCache& kv,
-    int B, int n_q_heads, int pos_offset)
+    int B, int n_q_heads, int pos_offset,
+    const int32_t* bidir_max_pos)
 {
     const int HD  = dl.head_dim;
     const int gqa = n_q_heads / dl.n_kv_heads;
@@ -231,7 +232,8 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
         int q_pos_max = pos_offset + q0 + qb - 1;
         int k_start = (kv.is_sliding && q_pos_min >= cfg.sliding_window)
             ? (q_pos_min - cfg.sliding_window + 1) : 0;
-        int k_end = q_pos_max;
+        int k_end = (kv.is_sliding && bidir_max_pos != nullptr)
+            ? (pos_offset + B - 1) : q_pos_max;
 
         for (int k0 = k_start; k0 <= k_end; k0 += kFaKBlk) {
             int kb = std::min(kFaKBlk, k_end - k0 + 1);
@@ -289,10 +291,11 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
                 dl.n_kv_heads,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-            // Online softmax + causal/sliding mask + O rescale
+            // Online softmax + causal/sliding/vision-bidir mask + O rescale
             fa_online_softmax_kernel<<<total_rows, 256, 0, stream>>>(
                 d_fa_s_f32, d_fa_p_bf16, d_fa_o_f32, d_fa_m_f32, d_fa_l_f32,
-                pos_offset, q0, qb, k0, kb, HD, cfg.sliding_window, kv.is_sliding);
+                pos_offset, q0, qb, k0, kb, HD, cfg.sliding_window, kv.is_sliding,
+                kv.is_sliding ? bidir_max_pos : nullptr);
 
             // O[n_kv_heads, M_q, HD] += P[n_kv_heads, M_q, kb] @ V[n_kv_heads, kb, HD]
             CUBLAS_CHECK(cublasGemmStridedBatchedEx(
@@ -336,6 +339,9 @@ inline void Gemma4Engine::forward_device(
             d_embed_tokens, d_token_ids, d_h, B, D, cfg.vocab_size, embed_scale);
     }
 
+    const bool use_bidir_vision =
+        (d_vis_emb != nullptr && n_vis > 0 && vis_offset < n_vis && pos_ptr == nullptr && B > 1);
+    const int32_t* active_bidir = nullptr;
     if (d_vis_emb != nullptr && n_vis > 0 && vis_offset < n_vis) {
         const int img_tok = vision ? vision->config().image_token_id : 258880;
         Gemma4VisionEncoder::scatter_vision_embeddings(
@@ -347,6 +353,11 @@ inline void Gemma4Engine::forward_device(
             D,
             stream,
             img_tok);
+        if (use_bidir_vision) {
+            build_vision_bidir_max_pos_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+                d_token_ids, d_bidir_max_pos, B, pos_offset, img_tok);
+            active_bidir = d_bidir_max_pos;
+        }
     }
 
     if (d_aud_emb != nullptr && n_aud > 0 && aud_offset < n_aud) {
@@ -460,9 +471,9 @@ inline void Gemma4Engine::forward_device(
                 turbo_fwht_heads_kernel<512, false><<<rot_grid, 256, 0, stream>>>(d_q, total_bh);
             }
 
-            if (B >= 16 && pos_ptr == nullptr) {
+            if ((B >= 16 || use_bidir_vision) && pos_ptr == nullptr) {
                 // Prefill in rotated domain using cuBLAS BF16 Tensor Cores (O' = attn(Q', K', V'))
-                flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset);
+                flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset, active_bidir);
             } else {
                 // Decode (B=1) and Verify (B=2..15) via SplitK in rotated domain
                 constexpr int kSplitK = 16;
@@ -524,8 +535,8 @@ inline void Gemma4Engine::forward_device(
                 1.0f, dl.k_scale, dl.v_scale,
                 pos_ptr, stream, 0, -1,
                 kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs));
-        } else if (B >= 16 && pos_ptr == nullptr && (dl.head_dim == 256 || dl.head_dim == 512)) {
-            flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset);
+        } else if ((B >= 16 || use_bidir_vision) && pos_ptr == nullptr && (dl.head_dim == 256 || dl.head_dim == 512)) {
+            flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset, active_bidir);
         } else if (B >= 16 && (dl.head_dim == 256 || dl.head_dim == 512)) {
             if (dl.head_dim == 256) {
                 int g_tiles = ((B + 7) / 8) * n_q_heads;
@@ -535,14 +546,14 @@ inline void Gemma4Engine::forward_device(
                         B, n_q_heads, dl.n_kv_heads,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                         1.0f, dl.k_scale, dl.v_scale, pos_ptr,
-                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs, active_bidir);
                 } else {
                     gemma4_attention_prefill_tiled_kernel<256, false, 8><<<g_tiles, 256, 0, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                         1.0f, 1.0f, 1.0f, pos_ptr,
-                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs, active_bidir);
                 }
             } else {
                 int g_tiles = ((B + 3) / 4) * n_q_heads;
@@ -552,14 +563,14 @@ inline void Gemma4Engine::forward_device(
                         B, n_q_heads, dl.n_kv_heads,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                         1.0f, dl.k_scale, dl.v_scale, pos_ptr,
-                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs, active_bidir);
                 } else {
                     gemma4_attention_prefill_tiled_kernel<512, false, 4><<<g_tiles, 256, 0, stream>>>(
                         d_q, kv.k_cache, kv.v_cache, d_attn_out,
                         B, n_q_heads, dl.n_kv_heads,
                         pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                         1.0f, 1.0f, 1.0f, pos_ptr,
-                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs, active_bidir);
                 }
             }
         } else if (dl.head_dim == 256 || dl.head_dim == 512) {
@@ -611,14 +622,14 @@ inline void Gemma4Engine::forward_device(
                     B, n_q_heads, dl.n_kv_heads, dl.head_dim,
                     pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                     1.0f, dl.k_scale, dl.v_scale, pos_ptr,
-                    kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs, active_bidir);
             } else {
                 gemma4_attention_kernel<false><<<B * n_q_heads, 256, smem_bytes, stream>>>(
                     d_q, kv.k_cache, kv.v_cache, d_attn_out,
                     B, n_q_heads, dl.n_kv_heads, dl.head_dim,
                     pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
                     1.0f, 1.0f, 1.0f, pos_ptr,
-                    kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs, active_bidir);
             }
         }
         if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_attn_end[static_cast<size_t>(l)], stream));

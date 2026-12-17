@@ -15,6 +15,11 @@
     return "http://127.0.0.1:8990/v1";
   }
 
+  function normalizeBaseUrl(raw) {
+    const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+    return trimmed || DEFAULT_BASE_URL;
+  }
+
   const DEFAULT_BASE_URL = resolveDefaultBaseUrl();
   const QUINTET_INSTALL_SH = "https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh";
 
@@ -26,7 +31,7 @@
     mintLabel: "pi-setup",
     agentTab: "claude-code",
     agentModel: "",
-    models: {}, // model_id -> { selected, contextWindow, maxTokens, reasoning, inputText, inputImage, thinkingLevelMapText, maxCtxLimit, maxTokensLimit }
+    models: {}, // model_id -> { selected, contextWindow, maxTokens, reasoning, inputText, inputImage, inputAudio, thinkingLevelMapText, maxCtxLimit, maxTokensLimit, capsSource, detectedVision, detectedAudio, userEditedImage, userEditedAudio }
   };
   let bundleState = {
     token: "",
@@ -36,79 +41,214 @@
     timerId: null,
   };
   let controlsBound = false;
+  let previewInitialized = false;
+  const openThinkingMaps = new Set();
 
   function num(v, fallback) {
     const n = Number(v);
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
   }
 
-  function defaultProfileForModel(modelId) {
+  function extractBool(obj, keys) {
+    if (!obj || typeof obj !== "object") return null;
+    for (let i = 0; i < keys.length; i += 1) {
+      const val = obj[keys[i]];
+      if (typeof val === "boolean") return val;
+    }
+    return null;
+  }
+
+  function mergeCapability(current, incoming) {
+    if (typeof incoming !== "boolean") return current;
+    if (current === true || incoming === true) return true;
+    return false;
+  }
+
+  function extractCapabilitiesFromEntry(entry) {
+    let supportsVision = null;
+    let supportsAudio = null;
+    if (!entry || typeof entry !== "object") {
+      return { supportsVision, supportsAudio };
+    }
+
+    const directVision = extractBool(entry, [
+      "supports_vision",
+      "supportsVision",
+      "supports_images",
+      "supportsImages",
+      "vision",
+    ]);
+    const directAudio = extractBool(entry, [
+      "supports_audio",
+      "supportsAudio",
+      "audio",
+    ]);
+    supportsVision = mergeCapability(supportsVision, directVision);
+    supportsAudio = mergeCapability(supportsAudio, directAudio);
+
+    if (entry.capabilities && typeof entry.capabilities === "object") {
+      supportsVision = mergeCapability(
+        supportsVision,
+        extractBool(entry.capabilities, ["vision", "image", "supports_vision", "supports_images"])
+      );
+      supportsAudio = mergeCapability(
+        supportsAudio,
+        extractBool(entry.capabilities, ["audio", "supports_audio"])
+      );
+    }
+
+    if (Array.isArray(entry.input) && entry.input.length > 0) {
+      const lowered = entry.input.map((x) => String(x || "").toLowerCase());
+      supportsVision = mergeCapability(supportsVision, lowered.includes("image"));
+      supportsAudio = mergeCapability(supportsAudio, lowered.includes("audio"));
+    }
+
+    if (entry.observed && typeof entry.observed === "object") {
+      const obsCaps = extractCapabilitiesFromEntry(entry.observed);
+      supportsVision = mergeCapability(supportsVision, obsCaps.supportsVision);
+      supportsAudio = mergeCapability(supportsAudio, obsCaps.supportsAudio);
+    }
+
+    if (Array.isArray(entry.nodes) && entry.nodes.length > 0) {
+      const eligible = entry.nodes.filter((n) => n && (n.routing_eligible || n.eligible || n.healthy));
+      const pool = eligible.length > 0 ? eligible : entry.nodes;
+      pool.forEach((n) => {
+        const nc = extractCapabilitiesFromEntry(n);
+        supportsVision = mergeCapability(supportsVision, nc.supportsVision);
+        supportsAudio = mergeCapability(supportsAudio, nc.supportsAudio);
+      });
+    }
+
+    return { supportsVision, supportsAudio };
+  }
+
+  function defaultProfileForModel(modelId, meta) {
     const low = String(modelId || "").toLowerCase();
-    if (low.includes("qwen4") || low.includes("qwen3")) {
-      return {
-        reasoning: true,
-        inputText: true,
-        inputImage: true,
-        thinkingLevelMap: { low: "low", high: "high", xhigh: "xhigh" },
-      };
+    const isQwen = low.includes("qwen4") || low.includes("qwen3");
+    const isGemma4 = low.includes("gemma-4") || low.includes("gemma4");
+    const hasVisionName = /(?:^|[-_])(vl|vision)(?:$|[-_])/.test(low);
+    const hasAudioName = /(?:^|[-_])(audio|omni)(?:$|[-_])/.test(low);
+    const gemma4HasAudio = isGemma4 && /(?:^|[-_])(e2b|e4b|12b)(?:$|[-_])/.test(low);
+
+    const inferredVision = isGemma4 ? true : hasVisionName;
+    const inferredAudio = gemma4HasAudio || hasAudioName;
+
+    const liveVision = meta && typeof meta.supportsVision === "boolean" ? meta.supportsVision : null;
+    const liveAudio = meta && typeof meta.supportsAudio === "boolean" ? meta.supportsAudio : null;
+
+    let thinkingLevelMap = { low: "low", high: "high" };
+    if (isQwen) {
+      thinkingLevelMap = { low: "low", high: "high", xhigh: "xhigh" };
+    } else if (isGemma4) {
+      thinkingLevelMap = { off: "off", low: "low", medium: "medium", high: "high" };
     }
-    if (low.includes("gemma-4") || low.includes("gemma4")) {
-      return {
-        reasoning: true,
-        inputText: true,
-        inputImage: true,
-        thinkingLevelMap: { off: "off", low: "low", medium: "medium", high: "high" },
-      };
-    }
+
     return {
       reasoning: true,
       inputText: true,
-      inputImage: false,
-      thinkingLevelMap: { low: "low", high: "high" },
+      inputImage: liveVision !== null ? liveVision : inferredVision,
+      inputAudio: liveAudio !== null ? liveAudio : inferredAudio,
+      capsSource: liveVision !== null || liveAudio !== null ? "live" : "inferred",
+      thinkingLevelMap,
     };
   }
 
   function collectCatalogModels() {
     const byId = new Map();
     const stateModels = Array.isArray(state.models) ? state.models : [];
-    const configs = (state.summary && Array.isArray(state.summary.models)) ? state.summary.models : [];
-    const observed = (state.cluster && Array.isArray(state.cluster.observed_models)) ? state.cluster.observed_models : [];
+    const configs = state.summary && Array.isArray(state.summary.models) ? state.summary.models : [];
+    const observedSources = [
+      Array.isArray(state.observedModels) ? state.observedModels : [],
+      state.summary && Array.isArray(state.summary.observed_models) ? state.summary.observed_models : [],
+      state.cluster && Array.isArray(state.cluster.observed_models) ? state.cluster.observed_models : [],
+    ];
+    const clusterNodes = state.cluster && Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
 
-    stateModels.forEach((m) => {
-      const id = String((m && (m.model_id || m.id)) || "").trim();
-      if (!id) return;
-      byId.set(id, {
+    function upsertBase(raw) {
+      if (!raw || typeof raw !== "object") return;
+      const id = String(raw.model_id || raw.id || "").trim();
+      if (!id || id === "*") return;
+      const prev = byId.get(id);
+      const caps = extractCapabilitiesFromEntry(raw);
+      const nextCtx = num(raw.max_ctx || raw.context_window || raw.max_seq, 0);
+      const nextTok = num(raw.max_tokens || raw.max_output_tokens || raw.max_output, 0);
+      const nextTier = String(raw.tier || "").trim();
+      const nextQuant = String(raw.quant || raw.kv_mode || raw.kv || "").trim();
+      if (!prev) {
+        byId.set(id, {
+          id,
+          enabled: raw.enabled !== false,
+          tier: nextTier,
+          quant: nextQuant,
+          maxCtx: nextCtx > 0 ? nextCtx : 131072,
+          maxTokens: nextTok > 0 ? nextTok : 32768,
+          supportsVision: caps.supportsVision,
+          supportsAudio: caps.supportsAudio,
+        });
+      } else {
+        if (typeof raw.enabled === "boolean") prev.enabled = raw.enabled;
+        if (nextTier && !prev.tier) prev.tier = nextTier;
+        if (nextQuant && !prev.quant) prev.quant = nextQuant;
+        if (nextCtx > 0) prev.maxCtx = nextCtx;
+        if (nextTok > 0) prev.maxTokens = nextTok;
+        prev.supportsVision = mergeCapability(prev.supportsVision, caps.supportsVision);
+        prev.supportsAudio = mergeCapability(prev.supportsAudio, caps.supportsAudio);
+      }
+    }
+
+    function mergeObserved(o) {
+      if (!o || typeof o !== "object") return;
+      const id = String(o.model_id || o.id || "").trim();
+      if (!id || id === "*") return;
+      const caps = extractCapabilitiesFromEntry(o);
+      const cur = byId.get(id) || {
         id,
-        enabled: m.enabled !== false,
-        tier: String(m.tier || ""),
-        quant: String(m.quant || m.kv_mode || ""),
-        maxCtx: num(m.max_ctx || m.context_window || m.max_seq, 131072),
-        maxTokens: num(m.max_tokens || m.max_output_tokens, 32768),
-      });
-    });
-
-    configs.forEach((m) => {
-      const id = String(m.model_id || "").trim();
-      if (!id) return;
-      byId.set(id, {
-        id,
-        enabled: m.enabled !== false,
-        tier: String(m.tier || ""),
-        quant: String(m.quant || ""),
-        maxCtx: num(m.max_ctx, 131072),
-        maxTokens: num(m.max_tokens, 32768),
-      });
-    });
-
-    observed.forEach((o) => {
-      const id = String(o.model_id || "").trim();
-      if (!id) return;
-      const cur = byId.get(id) || { id, enabled: true, tier: "", quant: String(o.kv_mode || ""), maxCtx: 131072, maxTokens: 32768 };
-      const obsSeq = num(o.max_seq, 0);
-      const obsTok = num(o.max_tokens, 0);
+        enabled: true,
+        tier: String(o.tier || "").trim(),
+        quant: String(o.kv_mode || o.kv || "").trim(),
+        maxCtx: 131072,
+        maxTokens: 32768,
+        supportsVision: null,
+        supportsAudio: null,
+      };
+      const obsSeq = num(o.max_seq || o.context_window, 0);
+      const obsTok = num(o.max_output || o.max_output_tokens || o.max_tokens, 0);
       if (obsSeq > 0) cur.maxCtx = Math.min(cur.maxCtx, obsSeq);
       if (obsTok > 0) cur.maxTokens = Math.min(cur.maxTokens, obsTok);
+      if (!cur.quant) {
+        const q = String(o.kv_mode || o.kv || "").trim();
+        if (q) cur.quant = q;
+      }
+      cur.supportsVision = mergeCapability(cur.supportsVision, caps.supportsVision);
+      cur.supportsAudio = mergeCapability(cur.supportsAudio, caps.supportsAudio);
       byId.set(id, cur);
+    }
+
+    stateModels.forEach(upsertBase);
+    configs.forEach(upsertBase);
+    observedSources.forEach((list) => list.forEach(mergeObserved));
+
+    clusterNodes.forEach((node) => {
+      if (!node || typeof node !== "object") return;
+      const details = Array.isArray(node.model_details) ? node.model_details : [];
+      details.forEach((d) => {
+        if (!d || typeof d !== "object") return;
+        const id = String(d.id || d.model_id || "").trim();
+        if (!id || !byId.has(id)) return;
+        const cur = byId.get(id);
+        const caps = extractCapabilitiesFromEntry(d);
+        cur.supportsVision = mergeCapability(cur.supportsVision, caps.supportsVision);
+        cur.supportsAudio = mergeCapability(cur.supportsAudio, caps.supportsAudio);
+      });
+      if (node.discovered_metadata && typeof node.discovered_metadata === "object") {
+        Object.entries(node.discovered_metadata).forEach(([mid, meta]) => {
+          if (!byId.has(mid) || !meta || typeof meta !== "object") return;
+          const cur = byId.get(mid);
+          const caps = extractCapabilitiesFromEntry(meta);
+          cur.supportsVision = mergeCapability(cur.supportsVision, caps.supportsVision);
+          cur.supportsAudio = mergeCapability(cur.supportsAudio, caps.supportsAudio);
+        });
+      }
     });
 
     return Array.from(byId.values());
@@ -118,7 +258,7 @@
     const catalog = collectCatalogModels();
     catalog.forEach((m) => {
       const existing = draft.models[m.id];
-      const prof = defaultProfileForModel(m.id);
+      const prof = defaultProfileForModel(m.id, m);
       if (!existing) {
         draft.models[m.id] = {
           id: m.id,
@@ -132,6 +272,12 @@
           reasoning: prof.reasoning,
           inputText: prof.inputText,
           inputImage: prof.inputImage,
+          inputAudio: prof.inputAudio,
+          capsSource: prof.capsSource,
+          detectedVision: prof.inputImage,
+          detectedAudio: prof.inputAudio,
+          userEditedImage: false,
+          userEditedAudio: false,
           thinkingLevelMapText: JSON.stringify(prof.thinkingLevelMap),
         };
       } else {
@@ -139,6 +285,15 @@
         existing.quant = m.quant;
         existing.maxCtxLimit = m.maxCtx;
         existing.maxTokensLimit = m.maxTokens;
+        existing.capsSource = prof.capsSource;
+        existing.detectedVision = prof.inputImage;
+        existing.detectedAudio = prof.inputAudio;
+        if (!existing.userEditedImage && typeof m.supportsVision === "boolean") {
+          existing.inputImage = m.supportsVision;
+        }
+        if (!existing.userEditedAudio && typeof m.supportsAudio === "boolean") {
+          existing.inputAudio = m.supportsAudio;
+        }
         if (existing.contextWindow > m.maxCtx) existing.contextWindow = m.maxCtx;
         if (existing.maxTokens > m.maxTokens) existing.maxTokens = m.maxTokens;
         if (existing.maxTokens > existing.contextWindow) existing.maxTokens = existing.contextWindow;
@@ -159,6 +314,28 @@
     return undefined;
   }
 
+  function summarizeThinkingMap(text) {
+    const parsed = parseThinkingMap(text);
+    if (parsed === undefined) {
+      return { text: "Invalid JSON", invalid: true };
+    }
+    if (!parsed) {
+      return { text: "None", invalid: false };
+    }
+    const keys = Object.keys(parsed);
+    if (keys.length === 0) {
+      return { text: "None", invalid: false };
+    }
+    return { text: `${keys.length} levels: ${keys.join(", ")}`, invalid: false };
+  }
+
+  function effectiveLimits(row) {
+    if (!row) return { ctx: 131072, maxTok: 32768 };
+    const ctx = Math.max(1, Math.min(row.maxCtxLimit, num(row.contextWindow, row.maxCtxLimit)));
+    const maxTok = Math.max(1, Math.min(ctx, row.maxTokensLimit, num(row.maxTokens, row.maxTokensLimit)));
+    return { ctx, maxTok };
+  }
+
   function buildModelsJsonObject(maskKey) {
     const catalog = collectCatalogModels();
     const selectedModels = [];
@@ -168,10 +345,10 @@
       const input = [];
       if (row.inputText) input.push("text");
       if (row.inputImage) input.push("image");
+      if (row.inputAudio) input.push("audio");
       if (input.length === 0) input.push("text");
 
-      const ctx = Math.max(1, Math.min(row.maxCtxLimit, num(row.contextWindow, row.maxCtxLimit)));
-      const maxTok = Math.max(1, Math.min(ctx, row.maxTokensLimit, num(row.maxTokens, row.maxTokensLimit)));
+      const { ctx, maxTok } = effectiveLimits(row);
 
       const entry = {
         id: row.id,
@@ -188,7 +365,7 @@
     });
 
     const providerKey = String(draft.provider || "zako").trim() || "zako";
-    const baseUrl = String(draft.baseUrl || DEFAULT_BASE_URL).trim() || DEFAULT_BASE_URL;
+    const baseUrl = normalizeBaseUrl(draft.baseUrl);
     const rawKey = String(draft.apiKey || "").trim();
     const shownKey = rawKey || "<YOUR_ZAKO_API_KEY>";
 
@@ -206,7 +383,7 @@
   }
 
   function getAgentSnippetMeta(agentId) {
-    const baseUrl = String(draft.baseUrl || DEFAULT_BASE_URL).trim() || DEFAULT_BASE_URL;
+    const baseUrl = normalizeBaseUrl(draft.baseUrl);
     const rawKey = String(draft.apiKey || "").trim();
     const apiKey = rawKey || "<YOUR_ZAKO_API_KEY>";
     const providerKey = String(draft.provider || "zako").trim() || "zako";
@@ -214,8 +391,7 @@
     const fallbackModel = (catalog[0] && catalog[0].id) || "zako-default";
     const modelId = String(draft.agentModel || fallbackModel).trim() || fallbackModel;
     const row = draft.models[modelId];
-    const maxCtx = row ? num(row.contextWindow, 131072) : 131072;
-    const maxTok = row ? num(row.maxTokens, 32768) : 32768;
+    const { ctx: maxCtx, maxTok } = effectiveLimits(row);
 
     switch (agentId) {
       case "claude-code":
@@ -374,7 +550,7 @@
     draft.agentModel = sel.value;
   }
 
-  function updateAgentSnippet() {
+  function updateAgentSnippet(opts) {
     const pre = document.getElementById("pi-agent-snippet");
     const hint = document.getElementById("pi-agent-hint");
     const tabs = document.getElementById("pi-agent-tabs");
@@ -387,28 +563,62 @@
     }
     const meta = getAgentSnippetMeta(draft.agentTab);
     if (hint) hint.textContent = meta.hint;
-    if (pre) pre.textContent = meta.snippet;
+    if (pre) {
+      pre.textContent = meta.snippet;
+      if (opts && opts.resetScroll) {
+        pre.scrollTop = 0;
+        pre.scrollLeft = 0;
+      }
+    }
   }
 
-  function updatePreview() {
+  function updateModelsSummary() {
+    const badge = document.getElementById("pi-models-summary");
+    if (!badge) return;
+    const catalog = collectCatalogModels();
+    const selectedCount = catalog.filter((m) => draft.models[m.id] && draft.models[m.id].selected).length;
+    badge.textContent = `${selectedCount} of ${catalog.length} selected`;
+  }
+
+  function updatePreview(opts) {
     const pre = document.getElementById("pi-models-preview");
-    if (pre) {
-      const obj = buildModelsJsonObject(false);
-      pre.textContent = JSON.stringify(obj, null, 2);
+    const metaEl = document.getElementById("pi-preview-meta");
+    const obj = buildModelsJsonObject(false);
+    const provKey = Object.keys(obj.providers)[0];
+    const modelCount = provKey && obj.providers[provKey] && Array.isArray(obj.providers[provKey].models)
+      ? obj.providers[provKey].models.length
+      : 0;
+    const text = JSON.stringify(obj, null, 2);
+    const lines = text.split("\n").length;
+
+    if (metaEl) {
+      metaEl.textContent = `${modelCount} ${modelCount === 1 ? "model" : "models"} · ${lines} lines`;
     }
-    updateAgentSnippet();
+    if (pre) {
+      pre.textContent = text;
+      if (!previewInitialized || (opts && opts.resetScroll)) {
+        pre.scrollTop = 0;
+        pre.scrollLeft = 0;
+        previewInitialized = true;
+      }
+    }
+    updateModelsSummary();
+    updateAgentSnippet(opts);
   }
 
   function updateCountdown() {
     const badge = document.getElementById("pi-cmd-ttl");
+    const copyCmdBtn = document.getElementById("pi-copy-cmd-btn");
     if (!badge) return;
     if (!bundleState.expiresAt) {
       badge.textContent = "Not generated yet";
+      if (copyCmdBtn) copyCmdBtn.disabled = true;
       return;
     }
     const rem = Math.max(0, Math.floor(bundleState.expiresAt - Date.now() / 1000));
     if (rem <= 0) {
       badge.textContent = "Expired — regenerate";
+      if (copyCmdBtn) copyCmdBtn.disabled = true;
       if (bundleState.timerId) {
         clearInterval(bundleState.timerId);
         bundleState.timerId = null;
@@ -423,7 +633,7 @@
   function renderUsersSelect() {
     const sel = document.getElementById("pi-mint-user");
     if (!sel) return;
-    const users = (state.summary && Array.isArray(state.summary.users)) ? state.summary.users : [];
+    const users = state.summary && Array.isArray(state.summary.users) ? state.summary.users : [];
     const prev = draft.mintUserId || sel.value;
     clearNode(sel);
     if (users.length === 0) {
@@ -450,6 +660,21 @@
     draft.mintUserId = sel.value;
   }
 
+  function buildCapabilityBadge(row) {
+    const mods = [];
+    if (row.inputImage) mods.push("vision");
+    if (row.inputAudio) mods.push("audio");
+    const label = mods.length > 0 ? mods.join(" · ") : "text-only";
+    const sourceNote = row.capsSource === "live"
+      ? "Detected from live worker metadata"
+      : "Defaulted from model family";
+    return el("span", {
+      className: "pi-cap-badge" + (mods.length > 0 ? " is-multimodal" : ""),
+      title: sourceNote,
+      textContent: label,
+    });
+  }
+
   function renderModelCards() {
     const host = document.getElementById("pi-models-list");
     if (!host) return;
@@ -458,40 +683,31 @@
 
     if (catalog.length === 0) {
       host.appendChild(el("div", { className: "empty-cell", textContent: "No models configured in cluster." }));
+      updateModelsSummary();
       return;
     }
 
     catalog.forEach((m) => {
       const row = draft.models[m.id];
-      const tmapInvalid = parseThinkingMap(row.thinkingLevelMapText) === undefined;
+      const tmapSummary = summarizeThinkingMap(row.thinkingLevelMapText);
+      let capBadgeEl = buildCapabilityBadge(row);
+      let cardEl = null;
+
+      function refreshCapBadge() {
+        const nextBadge = buildCapabilityBadge(row);
+        if (capBadgeEl && capBadgeEl.parentNode) {
+          capBadgeEl.parentNode.replaceChild(nextBadge, capBadgeEl);
+        }
+        capBadgeEl = nextBadge;
+      }
 
       const chk = el("input", {
         type: "checkbox",
         checked: row.selected,
         onChange: (e) => {
           row.selected = Boolean(e.target.checked);
+          if (cardEl) cardEl.classList.toggle("is-deselected", !row.selected);
           updatePreview();
-        },
-      });
-
-      const ctxInput = el("input", {
-        type: "number",
-        className: "input pi-num-input",
-        min: 1024,
-        max: row.maxCtxLimit,
-        step: 1024,
-        value: String(row.contextWindow),
-        onInput: (e) => {
-          const val = num(e.target.value, row.maxCtxLimit);
-          row.contextWindow = Math.min(val, row.maxCtxLimit);
-          if (row.maxTokens > row.contextWindow) {
-            row.maxTokens = row.contextWindow;
-            maxTokInput.value = String(row.maxTokens);
-          }
-          updatePreview();
-        },
-        onBlur: (e) => {
-          e.target.value = String(row.contextWindow);
         },
       });
 
@@ -509,6 +725,29 @@
         },
         onBlur: (e) => {
           e.target.value = String(row.maxTokens);
+        },
+      });
+
+      const ctxInput = el("input", {
+        type: "number",
+        className: "input pi-num-input",
+        min: 1024,
+        max: row.maxCtxLimit,
+        step: 1024,
+        value: String(row.contextWindow),
+        onInput: (e) => {
+          const val = num(e.target.value, row.maxCtxLimit);
+          row.contextWindow = Math.min(val, row.maxCtxLimit);
+          const nextMaxTokCap = Math.min(row.maxTokensLimit, row.contextWindow);
+          maxTokInput.max = String(nextMaxTokCap);
+          if (row.maxTokens > nextMaxTokCap) {
+            row.maxTokens = nextMaxTokCap;
+            maxTokInput.value = String(row.maxTokens);
+          }
+          updatePreview();
+        },
+        onBlur: (e) => {
+          e.target.value = String(row.contextWindow);
         },
       });
 
@@ -535,62 +774,109 @@
         checked: row.inputImage,
         onChange: (e) => {
           row.inputImage = Boolean(e.target.checked);
+          row.userEditedImage = true;
+          refreshCapBadge();
           updatePreview();
         },
+      });
+
+      const audioChk = el("input", {
+        type: "checkbox",
+        checked: row.inputAudio,
+        onChange: (e) => {
+          row.inputAudio = Boolean(e.target.checked);
+          row.userEditedAudio = true;
+          refreshCapBadge();
+          updatePreview();
+        },
+      });
+
+      const tmapSummaryVal = el("span", {
+        className: "mono-cell pi-tmap-summary-val" + (tmapSummary.invalid ? " is-invalid" : ""),
+        textContent: tmapSummary.text,
       });
 
       const tmapInput = el("input", {
         type: "text",
-        className: "input mono-cell" + (tmapInvalid ? " is-invalid" : ""),
+        className: "input mono-cell" + (tmapSummary.invalid ? " is-invalid" : ""),
         value: row.thinkingLevelMapText,
         placeholder: '{"low":"low","high":"high"}',
         onInput: (e) => {
           row.thinkingLevelMapText = e.target.value;
-          const ok = parseThinkingMap(row.thinkingLevelMapText) !== undefined;
-          e.target.classList.toggle("is-invalid", !ok);
+          const nextSum = summarizeThinkingMap(row.thinkingLevelMapText);
+          e.target.classList.toggle("is-invalid", nextSum.invalid);
+          tmapSummaryVal.textContent = nextSum.text;
+          tmapSummaryVal.classList.toggle("is-invalid", nextSum.invalid);
           updatePreview();
         },
       });
 
-      host.appendChild(
-        el("div", { className: "pi-model-card" }, [
-          el("div", { className: "pi-model-head" }, [
-            el("label", { className: "pi-model-title-label" }, [
-              chk,
-              el("span", { className: "mono-cell pi-model-id", textContent: row.id }),
-              row.tier ? el("span", { className: "badge badge-muted", textContent: row.tier }) : null,
-              row.quant ? el("span", { className: "badge badge-muted", textContent: row.quant }) : null,
+      const tmapDetails = el(
+        "details",
+        {
+          className: "pi-tmap-disclosure",
+          open: openThinkingMaps.has(row.id) || tmapSummary.invalid,
+          onToggle: (e) => {
+            if (e.target.open) openThinkingMaps.add(row.id);
+            else openThinkingMaps.delete(row.id);
+          },
+        },
+        [
+          el("summary", null, [
+            el("span", { className: "pi-tmap-summary-left" }, [
+              el("span", { className: "pi-tmap-caret", "aria-hidden": "true" }),
+              el("span", { className: "pi-field-label", textContent: "Thinking map" }),
             ]),
-            el("span", {
-              className: "muted pi-model-limits mono-cell",
-              textContent: `Limit: ${fmtInt(row.maxCtxLimit)} ctx · ${fmtInt(row.maxTokensLimit)} max_tokens`,
-            }),
+            tmapSummaryVal,
           ]),
-          el("div", { className: "pi-model-fields" }, [
+          el("div", { className: "pi-tmap-body" }, [
             el("label", { className: "pi-field" }, [
-              el("span", { className: "pi-field-label", textContent: "contextWindow" }),
-              ctxInput,
-            ]),
-            el("label", { className: "pi-field" }, [
-              el("span", { className: "pi-field-label", textContent: "maxTokens" }),
-              maxTokInput,
-            ]),
-            el("div", { className: "pi-field pi-field-checks" }, [
-              el("span", { className: "pi-field-label", textContent: "Capabilities" }),
-              el("div", { className: "pi-checks-row" }, [
-                el("label", { className: "pi-inline-chk" }, [reasonChk, el("span", { textContent: "reasoning" })]),
-                el("label", { className: "pi-inline-chk" }, [textChk, el("span", { textContent: "text" })]),
-                el("label", { className: "pi-inline-chk" }, [imgChk, el("span", { textContent: "image" })]),
-              ]),
-            ]),
-            el("label", { className: "pi-field pi-field-wide" }, [
-              el("span", { className: "pi-field-label", textContent: "thinkingLevelMap (JSON)" }),
+              el("span", { className: "sr-only", textContent: "thinkingLevelMap (JSON)" }),
               tmapInput,
             ]),
           ]),
-        ])
+        ]
       );
+
+      cardEl = el("div", { className: "pi-model-card" + (row.selected ? "" : " is-deselected") }, [
+        el("div", { className: "pi-model-head" }, [
+          el("label", { className: "pi-model-title-label" }, [
+            chk,
+            el("span", { className: "mono-cell pi-model-id", textContent: row.id }),
+            row.tier ? el("span", { className: "badge badge-muted", textContent: row.tier }) : null,
+            row.quant ? el("span", { className: "badge badge-muted", textContent: row.quant }) : null,
+            capBadgeEl,
+          ]),
+          el("span", {
+            className: "muted-text pi-model-limits mono-cell",
+            textContent: `Limit: ${fmtInt(row.maxCtxLimit)} ctx · ${fmtInt(row.maxTokensLimit)} max_tokens`,
+          }),
+        ]),
+        el("div", { className: "pi-model-fields" }, [
+          el("label", { className: "pi-field" }, [
+            el("span", { className: "pi-field-label", textContent: "contextWindow" }),
+            ctxInput,
+          ]),
+          el("label", { className: "pi-field" }, [
+            el("span", { className: "pi-field-label", textContent: "maxTokens" }),
+            maxTokInput,
+          ]),
+          el("div", { className: "pi-field pi-field-checks" }, [
+            el("span", { className: "pi-field-label", textContent: "Capabilities" }),
+            el("div", { className: "pi-checks-row" }, [
+              el("label", { className: "pi-inline-chk" }, [reasonChk, el("span", { textContent: "reasoning" })]),
+              el("label", { className: "pi-inline-chk" }, [textChk, el("span", { textContent: "text" })]),
+              el("label", { className: "pi-inline-chk" }, [imgChk, el("span", { textContent: "image" })]),
+              el("label", { className: "pi-inline-chk" }, [audioChk, el("span", { textContent: "audio" })]),
+            ]),
+          ]),
+        ]),
+        tmapDetails,
+      ]);
+
+      host.appendChild(cardEl);
     });
+    updateModelsSummary();
   }
 
   async function copyText(text, label) {
@@ -601,6 +887,24 @@
     } else {
       showToast(`Copy failed — select and copy ${label} manually.`, "error");
     }
+  }
+
+  function copyModelsJson() {
+    const txt = JSON.stringify(buildModelsJsonObject(false), null, 2);
+    copyText(txt, "models.json");
+  }
+
+  function downloadModelsJson() {
+    const txt = JSON.stringify(buildModelsJsonObject(false), null, 2) + "\n";
+    const blob = new Blob([txt], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "models.json";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function bindControlsOnce() {
@@ -618,6 +922,8 @@
     const copyCmdBtn = document.getElementById("pi-copy-cmd-btn");
     const copyJsonBtn = document.getElementById("pi-copy-json-btn");
     const dlJsonBtn = document.getElementById("pi-download-json-btn");
+    const previewCopyBtn = document.getElementById("pi-preview-copy-btn");
+    const previewDlBtn = document.getElementById("pi-preview-download-btn");
     const agentTabs = document.getElementById("pi-agent-tabs");
     const agentModelSel = document.getElementById("pi-agent-model");
     const agentCopyBtn = document.getElementById("pi-agent-copy-btn");
@@ -633,6 +939,8 @@
       urlIn.value = draft.baseUrl;
       urlIn.addEventListener("input", () => {
         draft.baseUrl = urlIn.value;
+        const trimmed = urlIn.value.trim();
+        urlIn.classList.toggle("is-invalid", Boolean(trimmed) && !/^https?:\/\/\S+/i.test(trimmed));
         updatePreview();
       });
     }
@@ -658,6 +966,7 @@
         const isPwd = keyIn.type === "password";
         keyIn.type = isPwd ? "text" : "password";
         toggleKeyBtn.textContent = isPwd ? "Hide" : "Show";
+        toggleKeyBtn.setAttribute("aria-pressed", isPwd ? "true" : "false");
       });
     }
     if (mintBtn) {
@@ -700,10 +1009,24 @@
         const prov = payload.providers[provName];
         if (!draft.apiKey.trim()) {
           showToast("Mint or paste an API key first.", "error");
+          if (keyIn) keyIn.focus();
+          return;
+        }
+        if (!/^https?:\/\/\S+/i.test(prov.baseUrl)) {
+          showToast("Base URL must start with http:// or https://.", "error");
+          if (urlIn) urlIn.focus();
           return;
         }
         if (!prov.models || prov.models.length === 0) {
           showToast("Select at least one model.", "error");
+          return;
+        }
+        const badThinking = prov.models.find((entry) => {
+          const row = draft.models[entry.id];
+          return row && parseThinkingMap(row.thinkingLevelMapText) === undefined;
+        });
+        if (badThinking) {
+          showToast(`Invalid thinkingLevelMap JSON on ${badThinking.id}.`, "error");
           return;
         }
         genBtn.disabled = true;
@@ -745,24 +1068,11 @@
     if (copyCmdBtn) {
       copyCmdBtn.addEventListener("click", () => copyText(bundleState.command, "Install command"));
     }
-    if (copyJsonBtn) {
-      copyJsonBtn.addEventListener("click", () => {
-        const txt = JSON.stringify(buildModelsJsonObject(false), null, 2);
-        copyText(txt, "models.json");
-      });
-    }
-    if (dlJsonBtn) {
-      dlJsonBtn.addEventListener("click", () => {
-        const txt = JSON.stringify(buildModelsJsonObject(false), null, 2) + "\n";
-        const blob = new Blob([txt], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = "models.json";
-        a.click();
-        URL.revokeObjectURL(url);
-      });
-    }
+    if (copyJsonBtn) copyJsonBtn.addEventListener("click", copyModelsJson);
+    if (dlJsonBtn) dlJsonBtn.addEventListener("click", downloadModelsJson);
+    if (previewCopyBtn) previewCopyBtn.addEventListener("click", copyModelsJson);
+    if (previewDlBtn) previewDlBtn.addEventListener("click", downloadModelsJson);
+
     if (agentTabs) {
       agentTabs.addEventListener("click", (e) => {
         const btn = e.target && e.target.closest ? e.target.closest(".pi-agent-tab") : null;
@@ -770,13 +1080,28 @@
         const nextAgent = btn.getAttribute("data-agent");
         if (!nextAgent) return;
         draft.agentTab = nextAgent;
-        updateAgentSnippet();
+        updateAgentSnippet({ resetScroll: true });
+      });
+      agentTabs.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        const btns = Array.from(agentTabs.querySelectorAll(".pi-agent-tab"));
+        const idx = btns.indexOf(document.activeElement);
+        if (idx < 0 || btns.length === 0) return;
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + btns.length) % btns.length;
+        const nextBtn = btns[nextIdx];
+        const nextAgent = nextBtn.getAttribute("data-agent");
+        if (nextAgent) {
+          draft.agentTab = nextAgent;
+          updateAgentSnippet({ resetScroll: true });
+          nextBtn.focus();
+        }
       });
     }
     if (agentModelSel) {
       agentModelSel.addEventListener("change", () => {
         draft.agentModel = agentModelSel.value;
-        updateAgentSnippet();
+        updateAgentSnippet({ resetScroll: true });
       });
     }
     if (agentCopyBtn) {
@@ -792,7 +1117,7 @@
     renderUsersSelect();
     renderModelCards();
     renderAgentModelSelect();
-    updatePreview();
+    updatePreview({ resetScroll: !previewInitialized });
   }
 
   Object.assign(Z, { renderPiSetup });

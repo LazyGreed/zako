@@ -821,6 +821,20 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
 
             while (r.prefill_pos < prompt_len) {
                 int c = std::min(step_cap, prompt_len - r.prefill_pos);
+                if (r.d_vis_emb != nullptr && r.n_vis > r.vis_offset && r.prefill_pos + c < prompt_len) {
+                    const int img_tok = vision ? vision->config().image_token_id : 258880;
+                    if (s.prompt_tokens[static_cast<size_t>(r.prefill_pos + c - 1)] == img_tok &&
+                        s.prompt_tokens[static_cast<size_t>(r.prefill_pos + c)] == img_tok) {
+                        int split = c - 1;
+                        while (split > 0 &&
+                               s.prompt_tokens[static_cast<size_t>(r.prefill_pos + split - 1)] == img_tok) {
+                            --split;
+                        }
+                        if (split > 0) {
+                            c = split;
+                        }
+                    }
+                }
                 bool compute_last = (r.prefill_pos + c == prompt_len);
                 if (!prepare_global_write_range(sid, r.prefill_pos, c)) {
                     std::fprintf(stderr,

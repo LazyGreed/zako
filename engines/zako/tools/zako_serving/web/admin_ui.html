@@ -971,69 +971,70 @@
           <div class="panel-head">
             <div>
               <h2 id="pi-setup-heading" class="panel-title">Pi Setup (Linux &amp; macOS)</h2>
+              <p class="workspace-description">Mint or paste an API key, grab a quick-connect snippet or one-time Pi install command, and tune model capabilities.</p>
             </div>
             <div class="panel-actions">
-              <button type="button" id="pi-generate-cmd-btn" class="btn-primary btn-xs">Generate 15-min install command</button>
+              <button type="button" id="pi-generate-cmd-btn" class="btn-primary btn-sm">Generate 15-min install command</button>
             </div>
           </div>
 
           <div class="pi-setup-grid">
-            <div class="pi-card">
+            <div class="pi-card pi-card-credentials">
               <div class="pi-card-head">
-                <h3 class="sub-title">1. Provider &amp; API Key</h3>
+                <h3 class="sub-title">1. Credentials &amp; Endpoint</h3>
               </div>
               <div class="pi-form-stack">
                 <div class="pi-form-row">
-                  <label class="pi-field">
-                    <span class="pi-field-label">Provider name</span>
-                    <input id="pi-provider-name" type="text" class="input mono-cell" value="zako" placeholder="zako">
-                  </label>
                   <label class="pi-field pi-field-wide">
-                    <span class="pi-field-label">Base URL</span>
-                    <input id="pi-base-url" type="text" class="input mono-cell" value="" placeholder="https://your-zako-host/v1">
-                  </label>
-                </div>
-
-                <div class="pi-form-row">
-                  <label class="pi-field pi-field-wide">
-                    <span class="pi-field-label">API key (raw secret for models.json)</span>
+                    <span class="pi-field-label">API key (raw secret for models.json &amp; snippets)</span>
                     <div class="pi-key-input-wrap">
                       <input id="pi-api-key" type="password" class="input mono-cell pi-key-input" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="Paste raw zako_... key or mint one below">
-                      <button type="button" id="pi-toggle-key-btn" class="btn-outline btn-xs">Show</button>
+                      <button type="button" id="pi-toggle-key-btn" class="btn-outline btn-sm" aria-pressed="false">Show</button>
                     </div>
                   </label>
                 </div>
 
                 <div class="pi-mint-box">
-                  <label class="pi-field">
+                  <label class="pi-field pi-mint-user-field">
                     <span class="pi-field-label">Mint new key for user</span>
                     <select id="pi-mint-user" class="input"></select>
                   </label>
-                  <label class="pi-field">
+                  <label class="pi-field pi-mint-label-field">
                     <span class="pi-field-label">Key label</span>
-                    <input id="pi-mint-label" type="text" class="input" value="pi-setup" placeholder="pi-setup">
+                    <input id="pi-mint-label" type="text" class="input" value="pi-setup" placeholder="pi-setup" autocomplete="off">
                   </label>
                   <div class="pi-mint-action">
-                    <button type="button" id="pi-mint-key-btn" class="btn-outline">Mint key</button>
+                    <button type="button" id="pi-mint-key-btn" class="btn-outline btn-sm">Mint key</button>
                   </div>
+                </div>
+
+                <div class="pi-form-row pi-endpoint-row">
+                  <label class="pi-field pi-provider-field">
+                    <span class="pi-field-label">Provider name</span>
+                    <input id="pi-provider-name" type="text" class="input mono-cell" value="zako" placeholder="zako" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="pi-field pi-field-wide">
+                    <span class="pi-field-label">Base URL</span>
+                    <input id="pi-base-url" type="url" class="input mono-cell" value="" placeholder="https://your-zako-host/v1" autocomplete="off" spellcheck="false">
+                  </label>
                 </div>
               </div>
             </div>
 
-            <div class="pi-card">
+            <div class="pi-card pi-card-install">
               <div class="pi-card-head">
-                <h3 class="sub-title">2. Install Command &amp; models.json</h3>
+                <h3 class="sub-title">2. Install Command</h3>
                 <span id="pi-cmd-ttl" class="badge badge-muted">Not generated yet</span>
               </div>
               <div class="pi-cmd-wrap">
-                <pre id="pi-install-cmd" class="pi-code-box mono-cell">Click "Generate 15-min install command" to mint a single-use setup URL.</pre>
+                <pre id="pi-install-cmd" class="pi-code-box pi-install-cmd-box mono-cell" tabindex="0">Click "Generate 15-min install command" to mint a single-use setup URL.</pre>
+                <p class="pi-install-note muted-text">Single-use 15-minute URL that installs Pi and writes <code>~/.pi/agent/models.json</code> with your selected models.</p>
                 <div class="pi-cmd-actions">
-                  <button type="button" id="pi-copy-cmd-btn" class="btn-outline btn-xs" disabled>Copy command</button>
+                  <button type="button" id="pi-copy-cmd-btn" class="btn-primary btn-xs" disabled>Copy command</button>
                   <button type="button" id="pi-copy-json-btn" class="btn-outline btn-xs">Copy models.json</button>
                   <button type="button" id="pi-download-json-btn" class="btn-outline btn-xs">Download models.json</button>
                 </div>
               </div>
-              <pre id="pi-models-preview" class="pi-code-box pi-json-preview mono-cell"></pre>
             </div>
           </div>
 
@@ -1057,16 +1058,40 @@
               <button type="button" class="pi-agent-tab" role="tab" aria-selected="false" data-agent="zed">Zed</button>
             </div>
             <div class="pi-agent-meta">
-              <span id="pi-agent-hint" class="muted mono-cell"></span>
+              <span id="pi-agent-hint" class="muted-text mono-cell"></span>
             </div>
-            <pre id="pi-agent-snippet" class="pi-code-box pi-json-preview mono-cell"></pre>
+            <pre id="pi-agent-snippet" class="pi-code-box pi-snippet-box mono-cell" tabindex="0"></pre>
           </div>
 
           <div class="pi-card">
             <div class="pi-card-head">
-              <h3 class="sub-title">4. Models &amp; Inference Limits</h3>
+              <div>
+                <h3 class="sub-title">4. Models &amp; Capabilities</h3>
+                <p class="pi-card-sub muted-text">Auto-detected from cluster metadata. Adjust limits or modality flags before generating.</p>
+              </div>
+              <span id="pi-models-summary" class="badge badge-muted">0 selected</span>
             </div>
             <div id="pi-models-list" class="pi-models-list"></div>
+          </div>
+
+          <div class="pi-card pi-preview-card">
+            <div class="pi-card-head">
+              <div>
+                <h3 class="sub-title">5. models.json Preview</h3>
+                <p class="pi-card-sub muted-text">Live output written to <code>~/.pi/agent/models.json</code>.</p>
+              </div>
+              <div class="pi-preview-actions">
+                <button type="button" id="pi-preview-copy-btn" class="btn-outline btn-xs">Copy JSON</button>
+                <button type="button" id="pi-preview-download-btn" class="btn-outline btn-xs">Download</button>
+              </div>
+            </div>
+            <div class="pi-preview-shell">
+              <div class="pi-preview-bar">
+                <span class="mono-cell">models.json</span>
+                <span id="pi-preview-meta" class="mono-cell muted-text">0 models</span>
+              </div>
+              <pre id="pi-models-preview" class="pi-code-box pi-json-preview mono-cell" tabindex="0"></pre>
+            </div>
           </div>
         </section>
 

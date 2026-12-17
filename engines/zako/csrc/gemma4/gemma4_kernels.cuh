@@ -489,7 +489,8 @@ __global__ void gemma4_attention_kernel(
     const int32_t* __restrict__ d_pos = nullptr,
     const int32_t* __restrict__ d_page_table = nullptr,
     void* const*   __restrict__ d_k_page_ptrs = nullptr,
-    void* const*   __restrict__ d_v_page_ptrs = nullptr)
+    void* const*   __restrict__ d_v_page_ptrs = nullptr,
+    const int32_t* __restrict__ d_bidir_max_pos = nullptr)
 {
     int bh = blockIdx.x;
     int b  = bh / n_q_heads;
@@ -505,7 +506,7 @@ __global__ void gemma4_attention_kernel(
     if (is_sliding && q_pos >= sliding_window) {
         start_pos = q_pos - sliding_window + 1;
     }
-    int end_pos = q_pos; // causal inclusive
+    int end_pos = (is_sliding && d_bidir_max_pos != nullptr) ? d_bidir_max_pos[b] : q_pos; // causal + vision bidir
 
     // Load Q head into shared memory (max head_dim = 512 -> 2 KB)
     extern __shared__ float smem[];
@@ -617,7 +618,8 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
     const int32_t* __restrict__ d_pos = nullptr,
     const int32_t* __restrict__ d_page_table = nullptr,
     void* const*   __restrict__ d_k_page_ptrs = nullptr,
-    void* const*   __restrict__ d_v_page_ptrs = nullptr)
+    void* const*   __restrict__ d_v_page_ptrs = nullptr,
+    const int32_t* __restrict__ d_bidir_max_pos = nullptr)
 {
     int tile_b = blockIdx.x / n_q_heads;
     int qh     = blockIdx.x % n_q_heads;
@@ -635,7 +637,7 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
     if (is_sliding && q_pos_min >= sliding_window) {
         start_pos = q_pos_min - sliding_window + 1;
     }
-    int end_pos = q_pos_max;
+    int end_pos = (is_sliding && d_bidir_max_pos != nullptr) ? (p_off + B - 1) : q_pos_max;
 
     constexpr int ELEMS = HEAD_DIM / 32; // 8 for 256, 16 for 512
     int lane = threadIdx.x & 31;
@@ -741,7 +743,8 @@ __global__ void gemma4_attention_prefill_tiled_kernel(
             if (qi >= b_cnt) continue;
             int q_pos = p_off + b_base + qi;
             int q_start = (is_sliding && q_pos >= sliding_window) ? (q_pos - sliding_window + 1) : 0;
-            if (t < q_start || t > q_pos) continue;
+            int q_max = (is_sliding && d_bidir_max_pos != nullptr) ? d_bidir_max_pos[b_base + qi] : q_pos;
+            if (t < q_start || t > q_max) continue;
 
             float dot = 0.0f;
             #pragma unroll
@@ -3106,6 +3109,27 @@ __global__ void fa_gather_kv_bf16_kernel(
     }
 }
 
+// Build per-token inclusive max key position for Gemma 4 use_bidirectional_attention == "vision".
+// Contiguous runs of image_token_id attend bidirectionally within their own image block on
+// sliding_attention layers; all other tokens remain strictly causal (pos_offset + i).
+__global__ void build_vision_bidir_max_pos_kernel(
+    const int32_t* __restrict__ d_tokens,
+    int32_t*       __restrict__ d_bidir_max_pos,
+    int B, int pos_offset, int image_token_id)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B) return;
+    if (d_tokens[i] != image_token_id) {
+        d_bidir_max_pos[i] = pos_offset + i;
+        return;
+    }
+    int end = i;
+    while (end + 1 < B && d_tokens[end + 1] == image_token_id) {
+        ++end;
+    }
+    d_bidir_max_pos[i] = pos_offset + end;
+}
+
 __global__ void fa_online_softmax_kernel(
     const float*   __restrict__ s_in,   // [n_q_heads * qb, kb]
     __nv_bfloat16* __restrict__ p_out,  // [n_q_heads * qb, kb]
@@ -3113,12 +3137,14 @@ __global__ void fa_online_softmax_kernel(
     float*         __restrict__ m_buf,  // [n_q_heads * qb]
     float*         __restrict__ l_buf,  // [n_q_heads * qb]
     int pos_offset, int q0, int qb, int k0, int kb, int HD,
-    int sliding_window, bool is_sliding)
+    int sliding_window, bool is_sliding,
+    const int32_t* __restrict__ d_bidir_max_pos = nullptr)
 {
     int row = blockIdx.x;
     int qi  = row % qb;
     int q_pos = pos_offset + q0 + qi;
     int q_start = (is_sliding && q_pos >= sliding_window) ? (q_pos - sliding_window + 1) : 0;
+    int q_max = (is_sliding && d_bidir_max_pos != nullptr) ? d_bidir_max_pos[q0 + qi] : q_pos;
 
     const float*   s_row = s_in  + static_cast<int64_t>(row) * kb;
     __nv_bfloat16* p_row = p_out + static_cast<int64_t>(row) * kb;
@@ -3127,7 +3153,7 @@ __global__ void fa_online_softmax_kernel(
     float local_max = -1e30f;
     for (int ki = threadIdx.x; ki < kb; ki += blockDim.x) {
         int t = k0 + ki;
-        if (t >= q_start && t <= q_pos) {
+        if (t >= q_start && t <= q_max) {
             local_max = fmaxf(local_max, s_row[ki]);
         }
     }
@@ -3163,7 +3189,7 @@ __global__ void fa_online_softmax_kernel(
     for (int ki = threadIdx.x; ki < kb; ki += blockDim.x) {
         int t = k0 + ki;
         float p = 0.0f;
-        if (t >= q_start && t <= q_pos) {
+        if (t >= q_start && t <= q_max) {
             p = expf(s_row[ki] - m_new);
             local_sum += p;
         }

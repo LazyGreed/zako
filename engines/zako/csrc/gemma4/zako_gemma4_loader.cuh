@@ -939,8 +939,9 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     }
 
     // Scratch allocations
-    d_token_ids    = alloc_gpu<int32_t>(chunk_cap);
-    d_pos          = alloc_gpu<int32_t>(1);
+    d_token_ids     = alloc_gpu<int32_t>(chunk_cap);
+    d_bidir_max_pos = alloc_gpu<int32_t>(chunk_cap);
+    d_pos           = alloc_gpu<int32_t>(1);
     d_h            = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
     d_h_norm       = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
     d_q            = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * max_q_dim);

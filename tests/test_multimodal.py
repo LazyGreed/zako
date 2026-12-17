@@ -902,3 +902,34 @@ def test_native_audio_routing_vs_whisper_fallback():
     assert vis_fb is None
     assert aud_fb is None
     assert ids_fb == [10, 99, 20]
+
+
+def test_expand_image_tokens_default_matches_soft_placeholder():
+    # Tokenizer encodes `<|image|>` as GEMMA4_IMAGE_SOFT_TOKEN_ID (258880).
+    ids = [2, 105, multimodal.GEMMA4_IMAGE_SOFT_TOKEN_ID, 200]
+    out = multimodal.expand_image_tokens(ids, [3])
+    assert out == [
+        2,
+        105,
+        multimodal.GEMMA4_BOI_TOKEN_ID,
+        multimodal.GEMMA4_IMAGE_SOFT_TOKEN_ID,
+        multimodal.GEMMA4_IMAGE_SOFT_TOKEN_ID,
+        multimodal.GEMMA4_IMAGE_SOFT_TOKEN_ID,
+        multimodal.GEMMA4_EOI_TOKEN_ID,
+        200,
+    ]
+
+
+def test_expand_audio_tokens_default_matches_soft_placeholder():
+    # Tokenizer encodes `<|audio|>` as GEMMA4_AUDIO_SOFT_TOKEN_ID (258881).
+    ids = [2, 105, multimodal.GEMMA4_AUDIO_SOFT_TOKEN_ID, 200]
+    out = multimodal.expand_audio_tokens(ids, [2])
+    assert out == [
+        2,
+        105,
+        multimodal.GEMMA4_BOA_TOKEN_ID,
+        multimodal.GEMMA4_AUDIO_SOFT_TOKEN_ID,
+        multimodal.GEMMA4_AUDIO_SOFT_TOKEN_ID,
+        multimodal.GEMMA4_EOA_TOKEN_ID,
+        200,
+    ]

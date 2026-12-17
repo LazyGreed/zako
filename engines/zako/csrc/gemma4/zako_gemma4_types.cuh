@@ -455,8 +455,9 @@ public:
     Gemma4PrefixCache         prefix_cache;
 
     // Scratch buffers
-    int32_t*       d_token_ids    = nullptr; // [chunk_cap]
-    int32_t*       d_pos          = nullptr; // [1]
+    int32_t*       d_token_ids     = nullptr; // [chunk_cap]
+    int32_t*       d_bidir_max_pos = nullptr; // [chunk_cap] vision bidirectional upper-bound key pos
+    int32_t*       d_pos           = nullptr; // [1]
     float*         d_h            = nullptr; // [chunk_cap, hidden]
     float*         d_h_norm       = nullptr; // [chunk_cap, hidden]
     float*         d_q            = nullptr; // [chunk_cap, max_q_dim]
@@ -623,7 +624,8 @@ public:
 
     void flash_attention_prefill_cublas(
         const DeviceLayer& dl, const LayerKVCache& kv,
-        int B, int n_q_heads, int pos_offset);
+        int B, int n_q_heads, int pos_offset,
+        const int32_t* bidir_max_pos = nullptr);
 
     void forward_device(int B, int pos_offset, const int32_t* pos_ptr,
                         bool compute_logits, bool all_logits = false,
