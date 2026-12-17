@@ -15,6 +15,21 @@ Both Qwen entries use `max_tokens=32768`. All four use `lazy_load=true` and `pin
 
 Two rounds of four concurrent Pi requests asked for distinct short replies, two per worker per round. Client elapsed times ranged from 19.832 to 23.968 seconds cold and 1.247 to 3.249 seconds warm. All eight replies were correct with one load per worker. Two requests routed to the single-slot worker do not prove parallel execution. Both Qwen engines were still ready after more than 380 idle seconds with one load and zero unloads each. The run did not observe 1800-second expiration, isolate load time, or repeat the earlier 60-line workload.
 
+## Optional serial scheduling on the Rust gateway
+
+A serial engine runs one request at a time even if its worker advertises multiple slots. To queue requests at the gateway, set these variables in the gateway environment. Use comma-separated canonical model IDs.
+
+```sh
+ZAKO_SERIAL_MODELS=qwen4-35b-a3b
+ZAKO_SERIAL_WAIT_SECS=1200
+```
+
+Serial scheduling is off by default (empty or unset list). Each gateway process dispatches at most one serial request at a time per worker endpoint. Replicas share neither reservations nor queues. All listed models share a queue of 64 waiting requests per process. Requests that need to wait when the queue is full receive HTTP 429. The gateway returns HTTP 503 if no worker qualifies at admission or the wait expires. The wait limit accepts 1–3600 seconds and defaults to 120 if unset or invalid.
+
+After successful responses, the gateway may prefer the same idle worker for five minutes. It keeps up to 256 hints in memory using user- and model-scoped prefix hashes without prompt text. Anonymous requests get no hints.
+
+Stop intake, drain queued and active requests, then restart the gateway. Verify with two overlapping requests through one gateway process and one eligible worker. Check that both succeed and worker `active_requests` stays at or below one. To roll back, remove both variables and repeat the drain and restart.
+
 ## 1. Stage a temporary change on one worker
 
 The observed override used `$XDG_RUNTIME_DIR/zako-qwen1800/` with `pool.json`, `worker.env` and `override.conf`. Both hosts used a hard link at `$XDG_RUNTIME_DIR/systemd/user/zako-worker.service.d/99-qwen1800.conf`, verified by matching inodes. The original `~/.config/zako/worker-pool.json` still specified 300 seconds. The override disappears on reboot. If already active, verify the link with the rollback identity checks and skip directly to the health probes.
