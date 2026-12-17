@@ -123,7 +123,7 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         cur_pos = p + B;
         if (cur_pos == checkpoint) {
             std::vector<int64_t> prefix_slice(ids.begin(), ids.begin() + cur_pos);
-            save_prefix_cache_slot(layout, 0, prefix_slice, 0, false, has_dflash);
+            save_prefix_cache_slot(layout, 0, prefix_slice, 0, false, has_dflash, -1, N);
         }
         p += B;
     }
@@ -146,7 +146,7 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         fflush(df_trace_fp);
     }
     if (cacheable) {
-        save_prefix_cache_slot(layout, 0, ids, next_tok, true, has_dflash);
+        save_prefix_cache_slot(layout, 0, ids, next_tok, true, has_dflash, -1, N);
     }
     populate_stage_decode_cache();
     return next_tok;

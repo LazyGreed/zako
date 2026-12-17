@@ -69,7 +69,8 @@ class CacheReporting(unittest.TestCase):
                     repeat = self.generate(sock, stream, 3, ids, restored, count)
                     if restored == len(ids):
                         self.assertEqual(repeat, cold)
-                    self.generate(sock, stream, 4, ids + [750, 9637], restored)
+                    extended = ids + [750, 9637]
+                    extension = self.generate(sock, stream, 4, extended, 0 if core else restored, count)
                     self.generate(sock, stream, 5, [13, 198], 0)
                     if core:
                         shared = [13, 198] * 128
@@ -77,10 +78,14 @@ class CacheReporting(unittest.TestCase):
                         reference = self.generate(sock, stream, 6, branch, 0, count)
                         # Evict the exact entry, then rebuild the shared checkpoint via a sibling.
                         self.generate(sock, stream, 7, ids, 0)
-                        self.generate(sock, stream, 8, shared + [198], 0)
+                        self.generate(sock, stream, 8, shared + [198, 13], 0)
                         self.generate(sock, stream, 9, [13, 198], 0)
                         hit = self.generate(sock, stream, 10, branch, len(shared), count)
                         self.assertEqual(hit, reference)
+                        # A checkpoint lacks logits, and changing total length invalidates its DFlash split.
+                        self.generate(sock, stream, 11, branch + [13], 0)
+                        self.generate(sock, stream, 12, shared, 0)
+                        self.assertEqual(self.generate(sock, stream, 13, extended, 0, count), extension)
                 sock.close()
                 self.assertEqual(proc.wait(timeout=30), 0)
             finally:

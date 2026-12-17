@@ -1804,12 +1804,17 @@ inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids
     int N = (int)ids.size();
     int best_idx = -1;
     int best_len = 0;
+    const int interval = layout == PrefixLayout::SerialContiguous ? gdn_checkpoint_interval() : 0;
     for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
         const auto& e = prefix_cache_pool[i];
         int P = (int)e.tokens.size();
         if (!e.valid || e.layout != layout || P == 0 || P > N || P <= best_len) continue;
-        // Mid-prefill interval checkpoints lack next_tok, so only use them for strict prefixes (P < N)
         if (P == N && !e.has_next_tok) continue;
+        if (layout == PrefixLayout::SerialContiguous) {
+            // Prompt length sets the DFlash window. Reuse only the same cold prefill split.
+            if (e.source_total != N || e.checkpoint_interval != interval || e.prefill_chunk != pf_chunk) continue;
+            if (P < N && (e.has_next_tok || interval <= 0 || P != ((N - 1) / interval) * interval)) continue;
+        }
         bool match = true;
         for (int j = 0; j < P; ++j) {
             if (e.tokens[j] != ids[j]) { match = false; break; }
@@ -1829,11 +1834,14 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
     int64_t next_tok,
     bool has_next_tok,
     bool save_dflash,
-    int matched_idx
+    int matched_idx,
+    int source_total
 ) {
     const int P = (int)ids.size();
     const bool serial = layout == PrefixLayout::SerialContiguous;
+    const int interval = serial ? gdn_checkpoint_interval() : 0;
     if (serial && (slot != 0 || !serial_prefix_ready() || cur_pos != P ||
+                   (has_next_tok ? source_total != P : source_total <= P) ||
                    (has_dflash && (!save_dflash || df_ctx_len != P)))) return;
     const bool use_paged = !serial && d_kv_page_table != nullptr;
     const bool include_idx = !use_paged && slot == 0;
@@ -1844,10 +1852,12 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
     const size_t max_entries = prefix_cache_max_slots();
     if (P < 64 || need > budget) return;
 
-    // Deduplicate exact token-prefix matches (upgrade in-place if new entry adds next_tok/dflash)
+    // Identical tokens can represent a final prompt or checkpoints from different prefill splits.
     int exact_idx = -1;
     for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
         const auto& e = prefix_cache_pool[i];
+        if (serial && (e.source_total != source_total || e.has_next_tok != has_next_tok ||
+                       e.checkpoint_interval != interval || e.prefill_chunk != pf_chunk)) continue;
         if (e.valid && e.layout == layout && (int)e.tokens.size() == P && e.tokens == ids) {
             exact_idx = i;
             break;
@@ -1919,6 +1929,9 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
 
     PrefixCacheEntry& c = prefix_cache_pool[target_idx];
     c.layout = layout;
+    c.source_total = source_total;
+    c.checkpoint_interval = interval;
+    c.prefill_chunk = pf_chunk;
     c.last_used = ++prefix_cache_lru_clock;
     c.valid = false;
     c.has_next_tok = has_next_tok;

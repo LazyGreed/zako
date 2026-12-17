@@ -746,6 +746,9 @@ struct Qwen4IQEngine {
     enum class PrefixLayout { SerialContiguous, BatchSlot };
     struct PrefixCacheEntry {
         PrefixLayout layout = PrefixLayout::BatchSlot;
+        int source_total = 0;
+        int checkpoint_interval = 0;
+        int prefill_chunk = 0;
         bool valid = false;
         bool is_base = false;
         bool has_dflash_saved = false;
@@ -959,7 +962,7 @@ struct Qwen4IQEngine {
     static void quantize_gdn_f32_to_q8(const float* src, int8_t* dst_q8, float* dst_sc, size_t n_rows);
     static void dequantize_gdn_q8_to_f32(const int8_t* src_q8, const float* src_sc, float* dst, size_t n_rows);
     int find_best_prefix_cache(const std::vector<int64_t>& ids, PrefixLayout layout) const;
-    void save_prefix_cache_slot(PrefixLayout layout, int slot, const std::vector<int64_t>& ids, int64_t next_tok, bool has_next_tok, bool save_dflash, int matched_idx = -1);
+    void save_prefix_cache_slot(PrefixLayout layout, int slot, const std::vector<int64_t>& ids, int64_t next_tok, bool has_next_tok, bool save_dflash, int matched_idx = -1, int source_total = 0);
     bool restore_prefix_cache_slot(PrefixLayout layout, int slot, int idx, bool restore_dflash);
 
     // --- engine_iq_cpu_nvme.cuh: CPU embedding/PLE staging & prefetch, NVMe cold expert cache, and VRAM stage decode cache ---
