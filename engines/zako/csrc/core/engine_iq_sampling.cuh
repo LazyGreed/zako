@@ -5,22 +5,22 @@
 // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
 // ========================================================================
 inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
+    last_cached_tokens = 0;
     if (const char* epc = std::getenv("ZAKO_PREFIX_CACHE")) use_prefix_cache = (atoi(epc) != 0);
     int N = (int)ids.size();
     int start_p = 0;
     int matched_idx = (use_prefix_cache && !df_trace_fp) ? find_best_prefix_cache(ids) : -1;
-    if (matched_idx >= 0) {
-        int P = (int)prefix_cache_pool[matched_idx].tokens.size();
-        int64_t cached_next = prefix_cache_pool[matched_idx].next_tok;
-        restore_prefix_cache(matched_idx);
+    if (matched_idx >= 0 && restore_prefix_cache_slot(0, matched_idx, has_dflash)) {
+        const auto& entry = prefix_cache_pool[matched_idx];
+        start_p = entry.pos;
+        last_cached_tokens = std::min(start_p, N);
         prefix_cache_hits++;
-        if (P == N) {
+        if (start_p == N) {
             populate_stage_decode_cache();
-            return cached_next;
+            return entry.next_tok;
         }
-        start_p = P;
-    }
-    if (start_p == 0) {
+    } else {
+        matched_idx = -1;
         reset_state();
         prefix_cache_misses++;
     }

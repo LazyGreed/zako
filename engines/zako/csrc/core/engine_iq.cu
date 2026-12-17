@@ -654,7 +654,7 @@ int main(int argc, char** argv) {
             const double dec_tps = (out.size() > 1 && dec_s > 0.0) ? (static_cast<double>(out.size() - 1) / dec_s) : 0.0;
             zako_ipc::ZkipDone done{};
             done.completion_tokens = static_cast<uint32_t>(out.size());
-            done.cached_tokens     = 0u;
+            done.cached_tokens     = eng.last_cached_tokens;
             done.prefill_tps       = static_cast<float>(pf_tps);
             done.decode_tps        = static_cast<float>(dec_tps);
             done.avg_accept        = static_cast<float>(avg_acc);
