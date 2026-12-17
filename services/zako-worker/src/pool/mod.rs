@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::domain::{
     ModelCapabilities, ModelInfo, ModelPoolEntry, SlotState, WorkerError, WorkerResult,
@@ -77,6 +77,7 @@ struct PoolSlot {
     active_requests: u64,
     load_count: u64,
     unload_count: u64,
+    load_notify: Arc<Notify>,
 }
 
 impl PoolSlot {
@@ -187,7 +188,18 @@ impl PoolInner {
 
     /// Select LRU non-resident, idle loaded slots to evict until `needed_gib` fits within budget.
     fn pick_lru_evictions(&self, target_id: &str, needed_gib: f64) -> WorkerResult<Vec<String>> {
-        let mut used = self.loaded_memory_gib();
+        let mut used: f64 = self
+            .slots
+            .iter()
+            .filter(|(id, s)| {
+                id.as_str() != target_id
+                    && matches!(s.state, SlotState::Ready | SlotState::Loading | SlotState::Parked)
+            })
+            .map(|(_, s)| s.estimated_memory_gib)
+            .sum();
+        if used <= 0.0 {
+            used = 0.0;
+        }
         if used + needed_gib <= self.memory_budget_gib {
             return Ok(Vec::new());
         }
@@ -266,6 +278,7 @@ impl ModelPool {
                     active_requests: 0,
                     load_count: 0,
                     unload_count: 0,
+                    load_notify: Arc::new(Notify::new()),
                 },
             );
         }
@@ -447,62 +460,75 @@ impl ModelPool {
         require_vision: bool,
         require_audio: bool,
     ) -> WorkerResult<(ModelPoolEntry, EngineHandle)> {
-        let (canonical, mut entry, to_evict_handles, factory) = {
-            let mut guard = self.inner.lock().await;
-            let canonical = guard
-                .resolve_id(model_id)
-                .ok_or_else(|| WorkerError::ModelNotFound(model_id.to_string()))?;
+        let (canonical, mut entry, to_evict_handles, factory) = loop {
+            let wait_for_load = {
+                let mut guard = self.inner.lock().await;
+                let canonical = guard
+                    .resolve_id(model_id)
+                    .ok_or_else(|| WorkerError::ModelNotFound(model_id.to_string()))?;
 
-            let (caps, needed_gib, is_ready, entry, effective_slots) = {
-                let slot = guard.slots.get(&canonical).unwrap();
-                (
-                    slot.capabilities,
-                    slot.estimated_memory_gib,
-                    slot.state == SlotState::Ready
-                        && slot.engine.as_ref().is_some_and(EngineHandle::is_alive),
-                    slot.entry.clone(),
-                    slot.effective_max_slots,
-                )
+                let (caps, needed_gib, state, is_alive, entry, effective_slots, load_notify) = {
+                    let slot = guard.slots.get(&canonical).unwrap();
+                    (
+                        slot.capabilities,
+                        slot.estimated_memory_gib,
+                        slot.state,
+                        slot.engine.as_ref().is_some_and(EngineHandle::is_alive),
+                        slot.entry.clone(),
+                        slot.effective_max_slots,
+                        Arc::clone(&slot.load_notify),
+                    )
+                };
+
+                if require_vision && !caps.supports_vision {
+                    return Err(WorkerError::UnsupportedCapability(format!(
+                        "model '{canonical}' does not support vision"
+                    )));
+                }
+                if require_audio && !caps.supports_audio {
+                    return Err(WorkerError::UnsupportedCapability(format!(
+                        "model '{canonical}' does not support audio"
+                    )));
+                }
+
+                if state == SlotState::Ready && is_alive {
+                    let slot = guard.slots.get_mut(&canonical).unwrap();
+                    slot.last_used = Instant::now();
+                    slot.active_requests += 1;
+                    let handle = slot.engine.clone().unwrap();
+                    return Ok((entry, handle));
+                }
+
+                if state == SlotState::Loading {
+                    // Singleflight: register waiter while holding mutex (zero lost-wakeup race)
+                    // so concurrent cold requests share one engine load instead of double-counting VRAM.
+                    Some(load_notify.notified_owned())
+                } else {
+                    let evict_ids = guard.pick_lru_evictions(&canonical, needed_gib)?;
+                    let mut evict_handles = Vec::with_capacity(evict_ids.len());
+                    for eid in evict_ids {
+                        if let Some(eslot) = guard.slots.get_mut(&eid) {
+                            eslot.state = SlotState::Unloaded;
+                            eslot.unload_count = eslot.unload_count.saturating_add(1);
+                            if let Some(h) = eslot.engine.take() {
+                                evict_handles.push(h);
+                            }
+                            guard.evictions += 1;
+                        }
+                    }
+
+                    let slot = guard.slots.get_mut(&canonical).unwrap();
+                    slot.state = SlotState::Loading;
+                    let factory = Arc::clone(&guard.factory);
+                    let mut load_entry = entry;
+                    load_entry.max_slots = effective_slots;
+                    break (canonical, load_entry, evict_handles, factory);
+                }
             };
 
-            if require_vision && !caps.supports_vision {
-                return Err(WorkerError::UnsupportedCapability(format!(
-                    "model '{canonical}' does not support vision"
-                )));
+            if let Some(notified) = wait_for_load {
+                notified.await;
             }
-            if require_audio && !caps.supports_audio {
-                return Err(WorkerError::UnsupportedCapability(format!(
-                    "model '{canonical}' does not support audio"
-                )));
-            }
-
-            if is_ready {
-                let slot = guard.slots.get_mut(&canonical).unwrap();
-                slot.last_used = Instant::now();
-                slot.active_requests += 1;
-                let handle = slot.engine.clone().unwrap();
-                return Ok((entry, handle));
-            }
-
-            let evict_ids = guard.pick_lru_evictions(&canonical, needed_gib)?;
-            let mut evict_handles = Vec::with_capacity(evict_ids.len());
-            for eid in evict_ids {
-                if let Some(eslot) = guard.slots.get_mut(&eid) {
-                    eslot.state = SlotState::Unloaded;
-                    eslot.unload_count = eslot.unload_count.saturating_add(1);
-                    if let Some(h) = eslot.engine.take() {
-                        evict_handles.push(h);
-                    }
-                    guard.evictions += 1;
-                }
-            }
-
-            let slot = guard.slots.get_mut(&canonical).unwrap();
-            slot.state = SlotState::Loading;
-            let factory = Arc::clone(&guard.factory);
-            let mut load_entry = entry;
-            load_entry.max_slots = effective_slots;
-            (canonical, load_entry, evict_handles, factory)
         };
 
         for handle in to_evict_handles {
@@ -519,6 +545,7 @@ impl ModelPool {
                     slot.active_requests += 1;
                     slot.load_count = slot.load_count.saturating_add(1);
                     entry = slot.entry.clone();
+                    slot.load_notify.notify_waiters();
                 }
                 Ok((entry, handle))
             }
@@ -527,6 +554,7 @@ impl ModelPool {
                 if let Some(slot) = guard.slots.get_mut(&canonical) {
                     slot.state = SlotState::Failed;
                     slot.engine = None;
+                    slot.load_notify.notify_waiters();
                 }
                 Err(e)
             }
