@@ -337,7 +337,7 @@ fn normalize_public_model(
         let efforts = if is_gemma {
             json!(["off", "high"])
         } else {
-            json!(["off", "low", "medium", "high", "xhigh"])
+            json!(["off", "low", "high", "xhigh"])
         };
         obj.insert("reasoning_efforts".into(), efforts);
     }
@@ -1157,7 +1157,7 @@ mod tests {
                         "default_max_tokens": 32768,
                         "default_reasoning_effort": "high",
                         "supports_thinking": true,
-                        "reasoning_efforts": ["off", "low", "medium", "high", "xhigh"],
+                        "reasoning_efforts": ["off", "low", "high", "xhigh"],
                         "supports_vision": false,
                         "supports_audio": false,
                         "family": "qwen4",
@@ -1211,7 +1211,7 @@ mod tests {
         assert_eq!(qwen["default_reasoning_effort"], "high");
         assert_eq!(
             qwen["reasoning_efforts"],
-            json!(["off", "low", "medium", "high", "xhigh"])
+            json!(["off", "low", "high", "xhigh"])
         );
         assert_eq!(qwen["context_window"], 131072);
         assert_eq!(qwen["engine_loaded"], true);

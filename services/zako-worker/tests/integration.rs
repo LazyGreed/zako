@@ -188,6 +188,8 @@ fn make_entry(
         extra_args: Vec::new(),
         supports_vision: Some(supports_vision),
         supports_audio: Some(supports_audio),
+        supports_thinking: None,
+        reasoning_efforts: None,
         weights_gib: Some(weights_gib),
         dflash_gib: Some(0.0),
         runtime_overhead_gib: Some(0.5),
@@ -448,7 +450,7 @@ async fn http_health_models_auth_and_sse_streaming() {
     assert_eq!(m0["default_reasoning_effort"], "high");
     assert_eq!(
         m0["reasoning_efforts"],
-        serde_json::json!(["off", "low", "medium", "high", "xhigh"])
+        serde_json::json!(["off", "low", "high", "xhigh"])
     );
 
     // /v1/chat/completions non-stream with reasoning_effort=off -> direct content
@@ -999,10 +1001,7 @@ fn gemma4_sampling_defaults_and_five_tier_think_budget_headroom() {
     }"#;
     let cfg: WorkerConfig = serde_json::from_str(raw).unwrap();
     let entry = &cfg.models[0];
-    assert_eq!(
-        entry.reasoning_efforts(),
-        vec!["off", "low", "medium", "high", "xhigh"]
-    );
+    assert_eq!(entry.reasoning_efforts(), vec!["off", "high"]);
 
     let req: zako_worker::domain::types::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "model": "gemma-4-26b-a4b-it",

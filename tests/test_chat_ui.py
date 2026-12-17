@@ -159,10 +159,13 @@ def test_chat_ui_thinking_efforts_and_model_capabilities():
     repo_root = Path(__file__).resolve().parents[1]
     js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
 
-    # Supports model-advertised reasoning_efforts including medium + dynamic clamping
+    # Supports model-advertised reasoning_efforts + per-model persistence + payload clamping
     assert 'const THINKING_MODES = ["auto", "off", "low", "medium", "high", "xhigh"];' in js
+    assert 'const THINKING_BY_MODEL_KEY = "zako.chat.thinkingByModel";' in js
     assert "info?.reasoning_efforts" in js
     assert "info?.supports_thinking === false" in js
+    assert "resolvedThinkingMode(chat, info)" in js
+    assert "resolvedThinkingMode(chat, modelInfo(chat))" in js
     assert 'if (model.supports_vision) parts.push("vision");' in js
     assert 'if (model.supports_audio) parts.push("audio");' in js
 

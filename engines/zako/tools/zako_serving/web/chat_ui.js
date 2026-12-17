@@ -25,6 +25,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   const THEME_KEY = "zako.theme";
   const THINKING_KEY = "zako.chat.thinking";
+  const THINKING_BY_MODEL_KEY = "zako.chat.thinkingByModel";
   const API_KEY_STORAGE = "zako.chat.apiKey";
   let CHAT_KEY = "zako.chat.sessions.v2";
   const THINKING_MODES = ["auto", "off", "low", "medium", "high", "xhigh"];
@@ -294,13 +295,20 @@ document.addEventListener("DOMContentLoaded", () => {
     const chat = current();
     if (!chat || busy) return;
     chat.model = value;
+    const savedForModel = getThinkingForModel(value);
+    const nextInfo = models.find(m => m.id === value);
+    chat.thinking = clampThinkingMode(savedForModel || chat.thinking || "auto", nextInfo);
     save(); chooseModel(); updateContext(); updateControls();
   });
   registerPicker("thinking", elements.thinking, elements.thinkingMenu, value => {
     const chat = current();
-    if (!chat || busy || !THINKING_MODES.includes(value)) return;
+    if (!chat || busy) return;
+    const info = modelInfo(chat);
+    const options = thinkingOptionsFor(info);
+    if (!options.some(o => o.value === value)) return;
     chat.thinking = value;
     writeStorage("localStorage", THINKING_KEY, value);
+    saveThinkingForModel(chat.model, value);
     save(); renderThinking();
   });
 
@@ -417,24 +425,54 @@ document.addEventListener("DOMContentLoaded", () => {
       {value: "auto", label: "Auto", meta: autoMeta},
       EFFORT_CATALOG.off,
       EFFORT_CATALOG.low,
-      EFFORT_CATALOG.medium,
       EFFORT_CATALOG.high,
       EFFORT_CATALOG.xhigh,
     ];
+  }
+  function loadThinkingByModel() {
+    try {
+      const raw = readStorage("localStorage", THINKING_BY_MODEL_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+  function getThinkingForModel(modelId) {
+    if (!modelId) return null;
+    const map = loadThinkingByModel();
+    const val = map[modelId];
+    return typeof val === "string" && THINKING_MODES.includes(val) ? val : null;
+  }
+  function saveThinkingForModel(modelId, mode) {
+    if (!modelId || !THINKING_MODES.includes(mode)) return;
+    const map = loadThinkingByModel();
+    map[modelId] = mode;
+    writeStorage("localStorage", THINKING_BY_MODEL_KEY, JSON.stringify(map));
+  }
+  function clampThinkingMode(rawMode, info) {
+    const options = thinkingOptionsFor(info);
+    let mode = rawMode || "auto";
+    if (!options.some(o => o.value === mode)) {
+      mode = (mode !== "off" && options.some(o => o.value === "high")) ? "high" : options[0].value;
+    }
+    return mode;
+  }
+  function resolvedThinkingMode(chat = current(), info = modelInfo(chat)) {
+    return clampThinkingMode(chat?.thinking || "auto", info);
   }
   function renderThinking() {
     const chat = current();
     const info = modelInfo(chat);
     const options = thinkingOptionsFor(info);
-    let mode = chat?.thinking || "auto";
-    if (!options.some(o => o.value === mode)) {
-      mode = (mode !== "off" && options.some(o => o.value === "high")) ? "high" : options[0].value;
-    }
+    const mode = resolvedThinkingMode(chat, info);
+    if (chat && chat.thinking !== mode) chat.thinking = mode;
     const activeOpt = options.find(o => o.value === mode) || options[0];
     const effective = mode === "auto" ? (info?.default_reasoning_effort || "high") : mode;
     elements.thinkingValue.textContent = activeOpt.label;
     elements.thinking.dataset.thinking = mode;
     elements.thinking.dataset.thinkingActive = String(effective !== "off");
+    elements.thinking.disabled = !!busy || options.length <= 1;
     elements.thinking.title = "Thinking mode: " + activeOpt.label + " (" + activeOpt.meta + ")";
 
     elements.thinkingMenu.replaceChildren();
@@ -459,7 +497,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function updateControls() {
     const active = !!busy;
     elements.model.disabled = active || loadingModels || !models.length;
-    elements.thinking.disabled = active;
+    elements.thinking.disabled = active || thinkingOptionsFor(modelInfo()).length <= 1;
     elements.refresh.disabled = active || loadingModels;
     if (elements.apiKey) elements.apiKey.disabled = active;
     elements.newChat.disabled = active;
@@ -1030,9 +1068,10 @@ document.addEventListener("DOMContentLoaded", () => {
         messages: requestHistory(chat),
         draft: elements.prompt.value.trim(),
       };
-      if (chat.thinking && chat.thinking !== "auto") {
-        payload.reasoning_effort = chat.thinking;
-        payload.enable_thinking = chat.thinking !== "off";
+      const effort = resolvedThinkingMode(chat, info);
+      if (effort && effort !== "auto") {
+        payload.reasoning_effort = effort;
+        payload.enable_thinking = effort !== "off";
       }
       const res = await fetch("/v1/context/inspect", {
         method: "POST",
@@ -1597,9 +1636,10 @@ document.addEventListener("DOMContentLoaded", () => {
     renderAttachments();
     const payload = {model: chat.model, messages: requestHistory(chat), stream: true,
       stream_options: {include_usage: true, include_zako_metrics: true}};
-    if (chat.thinking && chat.thinking !== "auto") {
-      payload.reasoning_effort = chat.thinking;
-      payload.enable_thinking = chat.thinking !== "off";
+    const effort = resolvedThinkingMode(chat, modelInfo(chat));
+    if (effort && effort !== "auto") {
+      payload.reasoning_effort = effort;
+      payload.enable_thinking = effort !== "off";
     }
     const reply = {role: "assistant", model: chat.model, content: "", reasoning: "", status: "streaming", metrics: null};
     chat.messages.push(reply);

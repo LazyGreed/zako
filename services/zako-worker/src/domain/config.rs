@@ -159,6 +159,10 @@ pub struct ModelPoolEntry {
     #[serde(default)]
     pub supports_audio: Option<bool>,
     #[serde(default)]
+    pub supports_thinking: Option<bool>,
+    #[serde(default)]
+    pub reasoning_efforts: Option<Vec<String>>,
+    #[serde(default)]
     pub weights_gib: Option<f64>,
     #[serde(default)]
     pub dflash_gib: Option<f64>,
@@ -328,6 +332,9 @@ impl ModelPoolEntry {
     }
 
     pub fn effective_reasoning_effort(&self) -> &str {
+        if !self.supports_thinking() {
+            return "off";
+        }
         self.reasoning_effort
             .as_deref()
             .map(str::trim)
@@ -336,17 +343,36 @@ impl ModelPoolEntry {
     }
 
     pub fn supports_thinking(&self) -> bool {
+        if let Some(flag) = self.supports_thinking {
+            return flag;
+        }
+        if let Some(ref efforts) = self.reasoning_efforts {
+            return efforts.iter().any(|e| !e.eq_ignore_ascii_case("off"));
+        }
         true
     }
 
     pub fn reasoning_efforts(&self) -> Vec<String> {
-        vec![
-            "off".to_string(),
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-            "xhigh".to_string(),
-        ]
+        if !self.supports_thinking() {
+            return Vec::new();
+        }
+        if let Some(ref efforts) = self.reasoning_efforts {
+            if !efforts.is_empty() {
+                return efforts.clone();
+            }
+        }
+        if self.is_gemma4() {
+            // Gemma 4 chat template supports binary thinking (<|think|> on/off).
+            vec!["off".to_string(), "high".to_string()]
+        } else {
+            // Qwen 4 chat_template.jinja natively supports off/low/high/xhigh.
+            vec![
+                "off".to_string(),
+                "low".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+            ]
+        }
     }
 
     pub fn default_max_tokens(&self) -> u32 {
