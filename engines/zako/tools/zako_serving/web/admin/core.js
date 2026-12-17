@@ -68,6 +68,7 @@
     "panel-users": "users",
     cluster: "cluster",
     clusters: "cluster",
+    clusteres: "cluster",
     leaderboard: "leaderboard",
     ranks: "leaderboard",
     top: "leaderboard",

@@ -136,14 +136,61 @@ async fn auth_middleware(
     let provided = headers
         .get(WORKER_SECRET_HEADER)
         .and_then(|v| v.to_str().ok());
-    if !verify_worker_secret(state.worker_secret.as_deref(), provided) {
+    // Standalone inference can run without a secret. Model controls cannot.
+    let secret = state.worker_secret.as_deref();
+    if req.uri().path().starts_with("/internal/models/") && secret.is_none_or(|s| s.trim().is_empty()) {
+        return error_response(WorkerError::Unauthorized);
+    }
+    if !verify_worker_secret(secret, provided) {
         return error_response(WorkerError::Unauthorized);
     }
     next.run(req).await
 }
 
+#[derive(serde::Deserialize)]
+struct ModelControl {
+    model_id: String,
+}
+
+async fn control_model(
+    State(state): State<AppState>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    Json(request): Json<ModelControl>,
+) -> Response {
+    if !matches!(action.as_str(), "warm" | "unload") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let id = request.model_id;
+    if !matches!(state.pool.model_entry(&id).await, Ok(entry) if entry.model_id == id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Finish load/release or shutdown even if the HTTP client disconnects.
+    let pool = state.pool.clone();
+    let result = tokio::spawn(async move {
+        if action == "warm" {
+            let (entry, _) = pool.acquire(&id, false, false).await?;
+            pool.release(&entry.model_id).await;
+            Ok(())
+        } else {
+            pool.unload(&id).await
+        }
+    }).await;
+    let status = match result {
+        Ok(Ok(())) => StatusCode::OK,
+        Ok(Err(WorkerError::ModelConflict)) => StatusCode::CONFLICT,
+        Ok(Err(WorkerError::InsufficientMemory { .. })) => StatusCode::INSUFFICIENT_STORAGE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    // A warm can evict other idle engines, including when the new load fails.
+    (status, Json(ModelsListResponse {
+        object: "list",
+        data: state.pool.list_models().await,
+    })).into_response()
+}
+
 pub fn build_router(state: AppState) -> Router {
     let v1 = Router::new()
+        .route("/internal/models/{action}", post(control_model))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))

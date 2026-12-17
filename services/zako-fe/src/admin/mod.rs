@@ -21,7 +21,7 @@ use crate::auth::session::{
 };
 use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
 use crate::auth::{AuthContext, AuthError, AuthRequirements};
-use crate::cluster::{evaluate_warm_schedules, unix_now_f64, ClusterNode, ClusterState};
+use crate::cluster::{evaluate_warm_schedules, unix_now_f64, ClusterState};
 use crate::protocol::new_id;
 use crate::proxy::authenticate_request;
 use crate::server::{json_response, FeState, RespBody};
@@ -159,13 +159,22 @@ fn build_system_resources_payload(cluster: &ClusterState) -> Value {
     })
 }
 
-fn build_cluster_admin_payload(cluster: &ClusterState) -> Value {
+fn build_cluster_admin_payload(cluster: &ClusterState, can_control: impl Fn(&str) -> bool) -> Value {
     let status = cluster.status();
     let held_nodes = status.nodes.iter().filter(|n| n.hold).count();
     let nodes_json: Vec<Value> = status
         .nodes
         .iter()
-        .map(ClusterNode::to_admin_json)
+        .map(|node| {
+            let mut value = node.to_admin_json();
+            if let Some(details) = value["model_details"].as_array_mut() {
+                let registered = node.worker_origin().is_some();
+                for (detail, id) in details.iter_mut().zip(&node.models) {
+                    detail["controls_enabled"] = Value::Bool(registered && can_control(id));
+                }
+            }
+            value
+        })
         .collect();
     json!({
         "healthy_nodes": status.healthy_count,
@@ -677,6 +686,109 @@ fn err_500(msg: impl Into<String>) -> Response<RespBody> {
     )
 }
 
+fn decode_segment(raw: &str) -> Option<String> {
+    let mut bytes = raw.bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some(b) = bytes.next() {
+        out.push(if b == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            b
+        });
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.trim().is_empty() || decoded.chars().any(char::is_control)
+        || matches!(decoded.as_str(), "." | ".." | "*")
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn control_error(status: StatusCode, message: &str) -> Response<RespBody> {
+    json_response(status, json!({"error": {"message": message}}).to_string())
+}
+
+pub async fn handle_model_control(
+    state: &FeState,
+    path: &str,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
+    let ctx = match require_auth(state, headers, AuthRequirements {
+        require_admin: true,
+        ..Default::default()
+    }) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let Some(rest) = path.strip_prefix("/admin/api/cluster/nodes/") else {
+        return not_found("Unknown control route");
+    };
+    let parts: Vec<_> = rest.split('/').collect();
+    let [name, "models", model, action @ ("warm" | "unload")] = parts.as_slice() else {
+        return not_found("Unknown control route");
+    };
+    let (Some(name), Some(id)) = (decode_segment(name), decode_segment(model)) else {
+        return bad_req("Invalid node or model identifier");
+    };
+    if !crate::proxy::is_model_allowed(&ctx, &id) {
+        return forbidden("Model access denied");
+    }
+    let Some(node) = state.cluster.get_node(&name) else {
+        return not_found("Unknown node");
+    };
+    if !node.models.contains(&id) {
+        return not_found("Unknown model on this node");
+    }
+    let Some(origin) = node.worker_origin() else {
+        return forbidden("Worker endpoint is not registered");
+    };
+    let Some(secret) = state.config.worker_secret.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return control_error(StatusCode::SERVICE_UNAVAILABLE, "Model controls are disabled");
+    };
+    // The model ID stays in JSON. No user-supplied URI, headers or credentials are forwarded.
+    let Ok(request) = hyper::Request::post(format!("{origin}/internal/models/{action}"))
+        .header("x-zako-worker-secret", secret)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(json!({"model_id": id}).to_string())))
+    else {
+        return control_error(StatusCode::SERVICE_UNAVAILABLE, "Invalid worker configuration");
+    };
+    let exchange = async {
+        let response = state.client.request(request).await.ok()?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Some(status);
+        }
+        let bytes = http_body_util::Limited::new(response.into_body(), 4 * 1024 * 1024)
+            .collect().await.ok()?.to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).ok()?;
+        let models = body.get("data")?.as_array()?;
+        if !models.iter().any(|m| m["id"] == id) {
+            return None;
+        }
+        state.cluster.refresh_control_models(&node, models);
+        Some(status)
+    };
+    let result = match tokio::time::timeout(std::time::Duration::from_secs(210), exchange).await {
+        Ok(Some(StatusCode::OK)) => ok_json(json!({"status": "ok"})),
+        Ok(Some(StatusCode::NOT_FOUND)) => not_found("Worker model or control unavailable"),
+        Ok(Some(StatusCode::CONFLICT)) => control_error(StatusCode::CONFLICT, "Model is pinned or busy"),
+        Ok(Some(StatusCode::INSUFFICIENT_STORAGE)) => control_error(
+            StatusCode::INSUFFICIENT_STORAGE, "Insufficient worker memory to warm this model",
+        ),
+        Err(_) => control_error(StatusCode::GATEWAY_TIMEOUT, "Worker control timed out"),
+        _ => control_error(StatusCode::BAD_GATEWAY, "Worker could not complete the action"),
+    };
+    if matches!(result.status(), StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::NOT_FOUND) {
+        state.cluster.invalidate_model_state(&node);
+    }
+    log_operator_event(state, &ctx, "POST", path, result.status().as_u16());
+    result
+}
+
 /// Dispatch all `/auth/*`, `/api/me/*`, `/admin/*`, `/model/*` management routes.
 /// Returns `None` if the path is not an admin/auth route.
 pub fn handle_admin_route(
@@ -724,12 +836,11 @@ pub fn handle_admin_route(
     // /auth/*
     // ------------------------------------------------------------------
     if path == "/auth/login" && *method == Method::POST {
-        let ident = body
-            .get("username")
-            .or_else(|| body.get("email"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let ident = ["identifier", "username", "email"]
+            .iter()
+            .filter_map(|key| body.get(*key)?.as_str().map(str::trim))
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
         let password = body.get("password").and_then(Value::as_str).unwrap_or("");
         if ident.is_empty() || password.is_empty() {
             return Some(bad_req("username and password required"));
@@ -742,7 +853,7 @@ pub fn handle_admin_route(
                     json!({"error": {"message": "invalid credentials"}}).to_string(),
                 ));
             }
-            Err(e) => return Some(err_500(e.to_string())),
+            Err(_) => return Some(err_500("Unable to look up account")),
         };
         if !user.enabled {
             return Some(json_response(
@@ -767,24 +878,28 @@ pub fn handle_admin_route(
             let now = unix_now_f64() as i64;
             match verify_and_consume_totp(store, &user.id, secret, code, now.max(0) as u64) {
                 Ok(_) => {}
-                Err(e) => {
+                Err(AuthError::Unauthorized(_)) => {
                     return Some(json_response(
                         StatusCode::UNAUTHORIZED,
-                        json!({"error": {"message": e.to_string(), "totp_required": true}}).to_string(),
+                        json!({"error": {
+                            "code": "totp_required", "totp_required": true,
+                            "message": "Enter a valid 6-digit authentication code."
+                        }}).to_string(),
                     ));
                 }
+                Err(_) => return Some(err_500("Unable to verify authentication code")),
             }
         }
 
         let sid = new_id("sess");
         let now_i = unix_now_f64() as i64;
         let exp_i = now_i + DEFAULT_SESSION_TTL_S as i64;
-        if let Err(e) = store.insert_session(&SessionRecord {
+        if store.insert_session(&SessionRecord {
             id: sid.clone(),
             user_id: user.id.clone(),
             expires_at: exp_i,
-        }) {
-            return Some(err_500(e.to_string()));
+        }).is_err() {
+            return Some(err_500("Unable to create session"));
         }
         let secret = state.session_secret_bytes();
         let token = match sign_session_token(
@@ -798,7 +913,7 @@ pub fn handle_admin_route(
             },
         ) {
             Ok(t) => t,
-            Err(e) => return Some(err_500(e.to_string())),
+            Err(_) => return Some(err_500("Unable to sign session")),
         };
         let cookie = build_session_cookie_header(
             &token,
@@ -814,6 +929,7 @@ pub fn handle_admin_route(
                     Full::new(Bytes::from(
                         json!({
                             "status": "ok",
+                            "must_change_password": user.must_change_password,
                             "user": {
                                 "id": user.id,
                                 "username": user.username,
@@ -1045,9 +1161,14 @@ pub fn handle_admin_route(
         Err(r) => return Some(r),
     };
 
+    let cluster_admin_payload = || build_cluster_admin_payload(&state.cluster, |id| {
+        state.config.worker_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && crate::proxy::is_model_allowed(&ctx, id)
+    });
+
     // Cluster summary, probe, system-resources, dashboard summary, pi-setup
     if path == "/admin/api/cluster" && *method == Method::GET {
-        return Some(ok_json(build_cluster_admin_payload(&state.cluster)));
+        return Some(ok_json(cluster_admin_payload()));
     }
     if path == "/admin/api/cluster/probe" && *method == Method::POST {
         let status = state.cluster.status();
@@ -1055,7 +1176,7 @@ pub fn handle_admin_route(
             "status": "ok",
             "healthy_nodes": status.healthy_count,
             "total_nodes": status.node_count,
-            "cluster": build_cluster_admin_payload(&state.cluster),
+            "cluster": cluster_admin_payload(),
         })));
     }
     if path == "/admin/api/system-resources" && *method == Method::GET {
@@ -1082,7 +1203,7 @@ pub fn handle_admin_route(
             0.0
         };
         let status = state.cluster.status();
-        let cluster_payload = build_cluster_admin_payload(&state.cluster);
+        let cluster_payload = cluster_admin_payload();
         return Some(ok_json(json!({
             "settings": settings,
             "stats": {
@@ -1150,7 +1271,7 @@ pub fn handle_admin_route(
 
     // Nodes
     if (path == "/admin/nodes" || path == "/admin/api/cluster/nodes") && *method == Method::GET {
-        let cluster_payload = build_cluster_admin_payload(&state.cluster);
+        let cluster_payload = cluster_admin_payload();
         let nodes = cluster_payload
             .get("nodes")
             .cloned()
@@ -1164,7 +1285,7 @@ pub fn handle_admin_route(
                 return Some(not_found("node not found"));
             };
             log_operator_event(&state, &ctx, method.as_str(), path, 200);
-            return Some(ok_json(json!({"node": updated})));
+            return Some(ok_json(json!({"node": updated.to_admin_json()})));
         }
         if *method == Method::DELETE {
             let removed = state.cluster.delete_node(node_name);
@@ -1636,7 +1757,7 @@ pub fn handle_admin_route(
         if *method == Method::GET {
             return match suffix {
                 "overview" => {
-                    let cluster_payload = build_cluster_admin_payload(&state.cluster);
+                    let cluster_payload = cluster_admin_payload();
                     let policies = store.list_node_policies().unwrap_or_default();
                     let mut node_policies_map = serde_json::Map::new();
                     for p in &policies {
@@ -1731,7 +1852,7 @@ pub fn handle_admin_route(
                         "node_policies": store.list_node_policies().unwrap_or_default(),
                         "routing_groups": store.list_routing_groups().unwrap_or_default(),
                         "warm_schedules": store.list_warm_schedules().unwrap_or_default(),
-                        "cluster": build_cluster_admin_payload(&state.cluster),
+                        "cluster": cluster_admin_payload(),
                     })))
                 }
                 _ => Some(not_found("unknown operations endpoint")),
@@ -1983,7 +2104,7 @@ mod tests {
         assert_eq!(by_name("node-c")["status"], "draining");
         assert_eq!(by_name("node-d")["status"], "degraded");
 
-        let cl = build_cluster_admin_payload(&cluster);
+        let cl = build_cluster_admin_payload(&cluster, |_| false);
         assert_eq!(cl["healthy_nodes"], 3);
         assert_eq!(cl["total_nodes"], 4);
         assert_eq!(cl["eligible_nodes"], 1);
@@ -2104,8 +2225,7 @@ mod tests {
         assert_eq!(body["must_change_password"], true);
     }
 
-    #[tokio::test]
-    async fn login_and_logout_respect_x_forwarded_proto_for_secure_cookie() {
+    fn login_fixture() -> Arc<FeState> {
         let store = Arc::new(AccessStore::open_in_memory().expect("in-memory store"));
         let now = unix_now_f64();
         let pw_hash = hash_password("correct-horse-battery").expect("hash password");
@@ -2124,7 +2244,7 @@ mod tests {
             total_completion_tokens: 0,
             created_at: now,
             last_seen_at: None,
-            email: None,
+            email: Some("login@example.test".to_string()),
             password_hash: Some(pw_hash),
             must_change_password: false,
             total_errors: 0,
@@ -2146,8 +2266,137 @@ mod tests {
             None,
         )));
         fe.store = Some(Arc::clone(&store));
-        let state = Arc::new(fe);
+        Arc::new(fe)
+    }
 
+    #[tokio::test]
+    async fn model_controls_require_admin_and_only_send_worker_credentials() {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut state = login_fixture();
+        let path = "/admin/api/cluster/nodes/node%20a/models/org%2Fm%2B%25/warm";
+        state.cluster.apply_heartbeat("node a", &json!({
+            "url": origin, "models": ["org/m+%", "other"],
+        }), 1.0);
+        let mut headers = HeaderMap::new();
+        assert_eq!(handle_model_control(&state, path, &headers).await.status(), StatusCode::UNAUTHORIZED);
+        let login = handle_admin_route(
+            state.clone(), &Method::POST, "/auth/login", &"/auth/login".parse().unwrap(), &headers,
+            &Bytes::from(json!({"identifier":"https_user", "password":"correct-horse-battery"}).to_string()),
+        ).unwrap();
+        let cookie = login.headers()[SET_COOKIE].to_str().unwrap().split(';').next().unwrap();
+        headers.insert(hyper::header::COOKIE, cookie.parse().unwrap());
+        headers.insert("x-zako-worker-secret", "browser-value".parse().unwrap());
+        assert_eq!(handle_model_control(&state, path, &headers).await.status(), StatusCode::FORBIDDEN);
+        state.store.as_ref().unwrap().with_conn(|conn| {
+            conn.execute("UPDATE users SET role='admin', allowed_models=?1", params![r#"["org/*"]"#])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(handle_model_control(&state, path, &headers).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        Arc::get_mut(&mut state).unwrap().config.worker_secret = Some("only-worker".into());
+        for (invalid, expected) in [
+            (path.replace("org%2Fm%2B%25", "other"), StatusCode::FORBIDDEN),
+            (path.replace("node%20a", "missing"), StatusCode::NOT_FOUND),
+            (path.replace("m%2B", "missing"), StatusCode::NOT_FOUND),
+            (path.replace("%25", "%zz"), StatusCode::BAD_REQUEST),
+            (path.replace("warm", "other"), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(handle_model_control(&state, &invalid, &headers).await.status(), expected);
+        }
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            http1::Builder::new().serve_connection(TokioIo::new(socket), service_fn(
+                |request: hyper::Request<hyper::body::Incoming>| async move {
+                    assert_eq!(request.method(), Method::POST);
+                    assert_eq!(request.headers()["x-zako-worker-secret"], "only-worker");
+                    assert!(!request.headers().contains_key("cookie"));
+                    assert!(!request.headers().contains_key("authorization"));
+                    let (status, engine) = match request.uri().path() {
+                        "/internal/models/warm" => (200, "ready"),
+                        "/internal/models/unload" => (409, "loading"),
+                        _ => panic!("unexpected path"),
+                    };
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"model_id":"org/m+%"}));
+                    let body = json!({"error":"/private/only-worker", "data":[
+                        {"id":"org/m+%", "engine_state":engine}, {"id":"other", "engine_state":"unloaded"}
+                    ]});
+                    Ok::<_, std::convert::Infallible>(Response::builder().status(status)
+                        .body(Full::new(Bytes::from(body.to_string()))).unwrap())
+                },
+            )).await.unwrap();
+        });
+        for (action, status, engine) in [("warm", 200, "ready"), ("unload", 409, "loading")] {
+            let response = handle_model_control(&state, &path.replace("warm", action), &headers).await;
+            assert_eq!(response.status(), status);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(!String::from_utf8_lossy(&bytes).contains("only-worker"));
+            let node = state.cluster.get_node("node a").unwrap().to_admin_json();
+            assert_eq!(node["model_details"][0]["engine_state"], engine);
+            assert_eq!(node["model_details"][1]["engine_state"], "unloaded");
+        }
+        server.abort();
+        let _ = server.await;
+        let response = handle_model_control(&state, path, &headers).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let node = state.cluster.get_node("node a").unwrap().to_admin_json();
+        assert!(node["model_details"][0].get("engine_state").is_none());
+        state.cluster.update_node_fields("node a", &json!({"url":"http://unregistered.invalid"}));
+        state.cluster.record_models_probe("node a", &[json!({"id":"org/m+%"})]);
+        assert_eq!(handle_model_control(&state, path, &headers).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn dashboard_login_accepts_identifiers_and_challenges_for_totp() {
+        let state = login_fixture();
+        let login = |body: Value| {
+            handle_admin_route(
+                state.clone(), &Method::POST, "/auth/login", &"/auth/login".parse().unwrap(),
+                &HeaderMap::new(), &Bytes::from(body.to_string()),
+            ).unwrap()
+        };
+        let password = "correct-horse-battery";
+        for (key, value) in [
+            ("identifier", " https_user "), ("identifier", "LOGIN@example.test"),
+            ("username", "https_user"), ("email", "login@example.test"),
+        ] {
+            let response = login(json!({(key): value, "password": password}));
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers().contains_key(SET_COOKIE));
+        }
+        let secret = generate_totp_secret(20).unwrap();
+        state.store.as_ref().unwrap().with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET totp_enabled=1, totp_secret=?1, must_change_password=1",
+                params![secret],
+            )?;
+            Ok(())
+        }).unwrap();
+        for (pw, challenge) in [("wrong", false), (password, true)] {
+            let response = login(json!({"identifier":"https_user", "password":pw}));
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(!response.headers().contains_key(SET_COOKIE));
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"] == "totp_required", challenge);
+            assert_eq!(body["error"]["totp_required"] == true, challenge);
+        }
+        let code = crate::auth::totp::compute_totp_code(&secret, unix_now_f64() as u64, 30, 6).unwrap();
+        let response = login(json!({"identifier":"https_user", "password":password, "totp_code":code}));
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["must_change_password"], true);
+        assert_eq!(body["user"]["must_change_password"], true);
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_respect_x_forwarded_proto_for_secure_cookie() {
+        let state = login_fixture();
         let login_body = Bytes::from(
             json!({"username": "https_user", "password": "correct-horse-battery"}).to_string(),
         );

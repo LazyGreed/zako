@@ -325,6 +325,29 @@
     });
   }
 
+  function workerModelStatus(node, md) {
+    const state = String(md.engine_state || "").toLowerCase();
+    const loaded = md.engine_loaded ?? md.loaded;
+    const pinned = md.pin === true || md.resident === true;
+    const busy = Number(md.active_requests) > 0;
+    let label = "Unknown";
+    if (node.last_error || (node.healthy === false && node.ready !== false)) label = "Unknown";
+    else if (state === "loading") label = "Loading";
+    else if (state === "evicting" || state === "unloading") label = "Unloading";
+    else if (state === "failed" || state === "error") label = "Failed";
+    else if (state === "parked") label = "Parked";
+    else if (loaded === false && ["ready", "loaded", "warm"].includes(state)) label = "Failed";
+    else if (loaded === true && ["cold", "unloaded"].includes(state)) label = "Unknown";
+    else if (loaded === true || ["ready", "loaded", "warm"].includes(state)) label = "Loaded";
+    else if (loaded === false || ["cold", "unloaded"].includes(state)) label = "Unloaded";
+    const enabled = node.enabled !== false && md.controls_enabled !== false;
+    return {
+      label, pinned, busy,
+      canWarm: enabled && ["Unloaded", "Failed"].includes(label),
+      canUnload: enabled && !pinned && !busy && ["Loaded", "Parked"].includes(label),
+    };
+  }
+
   function renderClusterPanel() {
     const panel = document.getElementById("panel-cluster");
     if (!panel) return;
@@ -646,39 +669,17 @@
               });
 
       const modelPills = modelDetails.map((md) => {
-        const mid = String((md && md.id) || "").trim();
-        if (!mid) return null;
+        const mid = String((md && md.id) || "");
+        if (!mid.trim()) return null;
         if (mid === "*") {
           return el("div", { className: "worker-model-pill worker-model-wildcard" }, [
             el("span", { className: "worker-model-id", textContent: "*" }),
           ]);
         }
-        const engState = md.engine_state ? String(md.engine_state).toLowerCase() : "";
-        const isLoading = engState === "loading";
-        const isLoaded =
-          !isLoading &&
-          (md.engine_loaded === true ||
-            md.loaded === true ||
-            engState === "loaded" ||
-            engState === "warm" ||
-            engState === "ready");
-        const isUnloaded =
-          !isLoading &&
-          !isLoaded &&
-          (md.engine_loaded === false ||
-            md.loaded === false ||
-            engState === "unloaded" ||
-            engState === "cold");
-        const stateLabel = isLoading
-          ? "Loading"
-          : isLoaded
-            ? "Loaded"
-            : isUnloaded
-              ? "Unloaded"
-              : "Unknown";
-        const stateClass = isLoading
+        const { label: stateLabel, pinned, busy, canWarm, canUnload } = workerModelStatus(node, md);
+        const stateClass = ["Loading", "Unloading", "Failed"].includes(stateLabel)
           ? "badge badge-warn worker-model-state"
-          : isLoaded
+          : stateLabel === "Loaded"
             ? "badge badge-ok worker-model-state"
             : "badge badge-muted worker-model-state";
 
@@ -700,14 +701,15 @@
             metaParts.push(totalS + " slots");
           }
         }
-        if (md.pin === true) metaParts.push("pinned");
+        if (pinned) metaParts.push("pinned");
+        if (busy) metaParts.push(fmtInt(md.active_requests) + " active");
 
         const warmBtn = el("button", {
           type: "button",
           className: "btn-outline btn-xs worker-model-btn",
           textContent: "Warm",
           title: "Warm / load " + mid + " on " + name,
-          disabled: isLoading || isLoaded,
+          disabled: !canWarm,
           dataset: { workerModelAction: "warm", nodeName: name, modelId: mid },
           onClick: (e) => handleWorkerModelLifecycle(node, mid, "warm", e.currentTarget),
         });
@@ -716,7 +718,7 @@
           className: "btn-outline btn-xs worker-model-btn",
           textContent: "Unload",
           title: "Unload " + mid + " on " + name,
-          disabled: isLoading || isUnloaded,
+          disabled: !canUnload,
           dataset: { workerModelAction: "unload", nodeName: name, modelId: mid },
           onClick: (e) => handleWorkerModelLifecycle(node, mid, "unload", e.currentTarget),
         });
@@ -849,24 +851,30 @@
         (isWarm ? "Warmed " : "Unloaded ") + modelId + " on " + node.name + ".",
         "ok"
       );
-      await fetchCluster(undefined, true);
+    } catch (err) {
+      const reason = err.status === 409 ? "Model is pinned or busy."
+        : err.status === 507 ? "Insufficient worker memory."
+        : err.status === 403 ? "Access denied."
+        : err.status === 404 ? "Worker model or control unavailable."
+        : err.status === 504 ? "Worker timed out. Check its current state."
+        : "Check the worker connection and configuration.";
+      showToast("Failed to " + action + " " + modelId + " on " + node.name + ". " + reason, "error");
+    } finally {
+      const refreshed = await fetchCluster(undefined, true);
+      if (!refreshed && state.cluster) {
+        const stale = state.cluster.nodes?.find((n) => n.name === node.name);
+        if (stale) stale.model_details = [];
+        showToast("Could not refresh model state.", "error");
+      }
       renderClusterPanel();
+      if (button && document.contains(button)) {
+        button.disabled = !refreshed;
+        button.textContent = origText;
+      }
       if (state.activeView === "operations" && typeof Z.refreshOperations === "function") {
         await Z.refreshOperations();
-      }
-    } catch (err) {
-      showToast(
-        "Failed to " + action + " " + modelId + " on " + node.name + ": " + err.message,
-        "error"
-      );
-      try {
-        await fetchCluster(undefined, true);
-        renderClusterPanel();
-      } catch (_ignored) {}
-    } finally {
-      if (button && document.contains(button)) {
-        button.disabled = false;
-        button.textContent = origText;
+      } else if (state.activeView === "cluster") {
+        await refreshWorkerPolicies(true);
       }
     }
   }
@@ -1437,16 +1445,8 @@
       if (Array.isArray(n?.model_details)) {
         for (const md of n.model_details) {
           if (md && md.id) {
-            const st = md.engine_state ? String(md.engine_state).toLowerCase() : "";
-            const lbl =
-              st === "loading"
-                ? "loading"
-                : md.engine_loaded === true || st === "loaded"
-                  ? "loaded"
-                  : md.engine_loaded === false || st === "unloaded"
-                    ? "unloaded"
-                    : null;
-            if (lbl) detailStateMap.set(String(md.id), lbl);
+            const { label } = workerModelStatus(n, md);
+            detailStateMap.set(String(md.id), label.toLowerCase());
           }
         }
       }

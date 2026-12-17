@@ -48,6 +48,84 @@ assert.equal(groupTelemetryHosts({host}).length,1);
     subprocess.run([node, "-e", helpers + checks], check=True, timeout=10)
 
 
+def test_cluster_model_states_actions_and_hash_aliases():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    core = (WEB / "admin" / "core.js").read_text()
+    aliases = core[core.index("  const VIEW_ALIASES ="):core.index("  function readStorage(")]
+    bootstrap = (WEB / "admin_ui.js").read_text()
+    resolver = bootstrap[bootstrap.index("  function resolveViewFromHash("):
+                         bootstrap.index("  function setActiveView(")]
+    checks = """
+const assert = require("node:assert/strict");
+for (const hash of ["#cluster", "#clusters", "#clusteres"]) {
+  assert.equal(resolveViewFromHash(hash), "cluster");
+}
+const rendered = [], requests = [], notifications = [];
+const tbody = {appendChild() {}};
+global.document = {
+  getElementById: id => ["panel-cluster", "cluster-tbody"].includes(id) ? tbody : null,
+  contains: () => false,
+};
+const worker = {name:"node a", healthy:true, models:["org/m+%"]};
+let result = "ready", fail = false;
+const cluster = {nodes:[worker]};
+const Z = {
+  _loaded:{}, state:{cluster}, fmtInt:String, fmtCompact:String,
+  clearNode() { rendered.length = 0; }, renderKeyPolicyModelsPicker() {},
+  el(tag, props) { const item = {tag, ...props}; rendered.push(item); return item; },
+  showToast(message) { notifications.push(message); },
+  async apiRequest(method, path) {
+    requests.push([method, path]);
+    if (method === "POST" && fail) throw {status:409, message:"private"};
+    if (path === "/admin/api/cluster") {
+      worker.model_details = [{id:worker.models[0], engine_state:result}];
+      return cluster;
+    }
+    return {};
+  },
+};
+global.window = {ZakoAdmin:Z};
+require(process.argv[1]);
+const buttons = () => rendered.filter(e => e.dataset?.workerModelAction);
+const label = () => rendered.find(e => e.className?.includes("worker-model-state")).textContent;
+for (const [meta, expected, warm, unload] of [
+  [{engine_state:"ready"}, "Loaded", false, true],
+  [{engine_state:"loaded", pin:true}, "Loaded", false, false],
+  [{engine_state:"ready", active_requests:1}, "Loaded", false, false],
+  [{engine_state:"ready", engine_loaded:false}, "Failed", true, false],
+  [{engine_state:"loading", engine_loaded:false}, "Loading", false, false],
+  [{engine_state:"evicting", engine_loaded:false}, "Unloading", false, false],
+  [{engine_state:"failed", engine_loaded:false}, "Failed", true, false],
+  [{engine_state:"parked", engine_loaded:false}, "Parked", false, true],
+  [{engine_state:"unloaded", controls_enabled:false}, "Unloaded", false, false],
+  [{ready:true}, "Unknown", false, false],
+  [{engine_state:"unloaded", ready:true, lazy_load:true}, "Unloaded", true, false],
+]) {
+  worker.model_details = [{id:worker.models[0], ...meta}];
+  Z.renderClusterPanel();
+  assert.equal(label(), expected);
+  assert.deepEqual(buttons().map(b => !b.disabled), [warm, unload]);
+}
+(async () => {
+  const warm = buttons()[0];
+  await warm.onClick({currentTarget:warm});
+  assert.deepEqual(requests[0], ["POST", "/admin/api/cluster/nodes/node%20a/models/org%2Fm%2B%25/warm"]);
+  assert.equal(label(), "Loaded");
+  fail = true;
+  result = "loading";
+  const unload = buttons()[1];
+  await unload.onClick({currentTarget:unload});
+  assert.equal(label(), "Loading");
+  assert.ok(notifications.some(m => m.includes("pinned or busy")));
+  assert.ok(!notifications.some(m => m.includes("private")));
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    subprocess.run([node, "-e", aliases + resolver + checks, str(WEB / "admin" / "workers.js")],
+                   check=True, timeout=10)
+
+
 def test_worker_registry_precedes_diagnostics_and_registration():
     html = (WEB / "admin_ui.html").read_text()
     assert 'id="overview-sysres-grid"' not in html

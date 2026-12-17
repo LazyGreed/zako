@@ -17,6 +17,9 @@ use crate::storage::schema::{NodePolicyRecord, RoutingGroupRecord, WarmScheduleR
 pub struct ClusterNode {
     pub name: String,
     pub base_url: String,
+    // Only startup configuration and authenticated worker heartbeats establish trust.
+    #[serde(skip)]
+    registered_url: String,
     pub role: String,
     pub tier: String,
     pub weight: f64,
@@ -45,6 +48,7 @@ impl ClusterNode {
         Self {
             name,
             base_url: base_url.trim_end_matches('/').to_string(),
+            registered_url: base_url.trim_end_matches('/').to_string(),
             role: role.to_string(),
             tier: "auto".to_string(),
             weight: 1.0,
@@ -111,6 +115,88 @@ impl ClusterNode {
             .unwrap_or_else(|| self.max_slots.max(1))
     }
 
+    pub fn worker_origin(&self) -> Option<&str> {
+        if self.registered_url != self.base_url {
+            return None;
+        }
+        let uri = self.base_url.parse::<hyper::Uri>().ok()?;
+        if uri.scheme_str() != Some("http") || uri.authority()?.as_str().contains('@')
+            || uri.query().is_some() || uri.path() != "/"
+        {
+            return None;
+        }
+        Some(&self.base_url)
+    }
+
+    fn set_url(&mut self, url: &str) {
+        let url = url.trim_end_matches('/');
+        if self.base_url != url {
+            self.models.clear();
+            self.model_metadata.clear();
+            self.base_url = url.to_owned();
+        }
+    }
+
+    fn update_models(&mut self, payload: &Value) {
+        self.replace_models(
+            payload.get("models").and_then(Value::as_array).map(Vec::as_slice),
+            payload.get("model_metadata").and_then(Value::as_array).map(Vec::as_slice),
+        );
+    }
+
+    fn replace_models(&mut self, models: Option<&[Value]>, metadata: Option<&[Value]>) {
+        if models.is_none() && metadata.is_none() {
+            return;
+        }
+        self.model_metadata.clear();
+        if let Some(models) = models {
+            self.models = models.iter().filter_map(|item| {
+                item.as_str().or_else(|| item.get("id")?.as_str())
+                    .filter(|id| !id.is_empty()).map(str::to_owned)
+            }).collect();
+        }
+        let current: HashSet<_> = self.models.iter().map(String::as_str).collect();
+        for item in models.into_iter().chain(metadata).flatten() {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if current.contains(id) {
+                    self.model_metadata.insert(id.to_owned(), item.clone());
+                }
+            }
+        }
+    }
+
+    fn admin_model_detail(&self, id: &str) -> Value {
+        let mut detail = serde_json::json!({"id": id});
+        let Some(meta) = self.model_metadata.get(id) else {
+            return detail;
+        };
+        if let Some(state) = meta.get("engine_state").or_else(|| meta.get("state"))
+            .and_then(Value::as_str).map(str::to_ascii_lowercase)
+        {
+            if matches!(state.as_str(), "ready" | "loaded" | "warm" | "unloaded" | "cold"
+                | "loading" | "parked" | "evicting" | "unloading" | "failed" | "error") {
+                detail["engine_state"] = Value::String(state);
+            }
+        }
+        if let Some(kv) = meta.get("kv_mode").or_else(|| meta.get("kv")).and_then(Value::as_str) {
+            if matches!(kv, "bf16" | "fp16" | "fp8" | "int8" | "int4" | "fp4" | "nvfp4"
+                | "e2m1" | "turbo4" | "turbo3") {
+                detail["kv_mode"] = Value::String(kv.to_owned());
+            }
+        }
+        for key in ["engine_loaded", "pin", "resident", "lazy_load", "supports_vision", "supports_audio"] {
+            if meta[key].is_boolean() {
+                detail[key] = meta[key].clone();
+            }
+        }
+        for key in ["execution_slots", "available_slots", "active_requests", "load_count", "unload_count"] {
+            if meta[key].is_u64() {
+                detail[key] = meta[key].clone();
+            }
+        }
+        detail
+    }
+
     pub fn to_admin_json(&self) -> Value {
         let exec_slots = self.max_slots.max(1);
         serde_json::json!({
@@ -137,10 +223,11 @@ impl ClusterNode {
             "max_concurrent": self.max_concurrent,
             "max_memory_gib": self.max_memory_gib,
             "models": self.models,
+            "model_details": self.models.iter().map(|id| self.admin_model_detail(id)).collect::<Vec<_>>(),
             "last_heartbeat": self.last_heartbeat,
             "last_heartbeat_at": self.last_heartbeat,
             "last_probe_at": self.last_probe_at,
-            "last_error": self.last_error,
+            "last_error": self.last_error.as_ref().map(|_| "Worker probe failed"),
             "consecutive_failures": self.consecutive_failures,
             "system_resources": self.system_resources,
         })
@@ -222,7 +309,7 @@ impl ClusterState {
             let entry = inner.nodes.entry(pol.node_name.clone()).or_insert_with(|| {
                 ClusterNode::from_url(
                     pol.node_name.clone(),
-                    pol.url.clone().unwrap_or_default(),
+                    String::new(),
                     "decode",
                 )
             });
@@ -239,7 +326,7 @@ impl ClusterState {
             apply_policy_to_node(node, pol);
         } else if let Some(url) = &pol.url {
             if !url.is_empty() {
-                let mut node = ClusterNode::from_url(pol.node_name.clone(), url.clone(), "decode");
+                let mut node = ClusterNode::from_url(pol.node_name.clone(), String::new(), "decode");
                 apply_policy_to_node(&mut node, pol);
                 inner.nodes.insert(pol.node_name.clone(), node);
             }
@@ -321,7 +408,8 @@ impl ClusterState {
         });
 
         if let Some(u) = url_from_payload {
-            node.base_url = u;
+            node.set_url(&u);
+            node.registered_url = u;
         }
         if let Some(r) = payload.get("role").and_then(Value::as_str) {
             node.role = r.to_string();
@@ -349,31 +437,7 @@ impl ClusterState {
         if let Some(active) = payload.get("active_requests").and_then(Value::as_u64) {
             node.active_requests = active as usize;
         }
-        if let Some(models) = payload.get("models").and_then(Value::as_array) {
-            node.models = models
-                .iter()
-                .filter_map(|v| {
-                    if let Some(s) = v.as_str() {
-                        Some(s.to_string())
-                    } else {
-                        let id = v.get("id").and_then(Value::as_str).map(ToString::to_string)?;
-                        if v.is_object() {
-                            node.model_metadata.insert(id.clone(), v.clone());
-                        }
-                        Some(id)
-                    }
-                })
-                .collect();
-        }
-        if let Some(meta_list) = payload.get("model_metadata").and_then(Value::as_array) {
-            for item in meta_list {
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
-                    if !id.is_empty() && item.is_object() {
-                        node.model_metadata.insert(id.to_string(), item.clone());
-                    }
-                }
-            }
-        }
+        node.update_models(payload);
         if let Some(res) = payload.get("system_resources") {
             node.system_resources = Some(res.clone());
         }
@@ -396,7 +460,7 @@ impl ClusterState {
         let mut inner = self.inner.write().ok()?;
         let node = inner.nodes.get_mut(node_name)?;
         if let Some(u) = patch.get("url").or_else(|| patch.get("base_url")).and_then(Value::as_str) {
-            node.base_url = u.trim_end_matches('/').to_string();
+            node.set_url(u);
         }
         if let Some(h) = patch.get("hold").and_then(Value::as_bool) {
             node.hold = h;
@@ -514,22 +578,7 @@ impl ClusterState {
                     node.max_slots = ms as usize;
                 }
             }
-            if let Some(models) = val.get("models").and_then(Value::as_array) {
-                node.models = models
-                    .iter()
-                    .filter_map(|v| {
-                        if let Some(s) = v.as_str() {
-                            Some(s.to_string())
-                        } else {
-                            let id = v.get("id").and_then(Value::as_str).map(ToString::to_string)?;
-                            if v.is_object() {
-                                node.model_metadata.insert(id.clone(), v.clone());
-                            }
-                            Some(id)
-                        }
-                    })
-                    .collect();
-            }
+            node.update_models(val);
         }
     }
 
@@ -541,19 +590,27 @@ impl ClusterState {
         let Some(node) = inner.nodes.get_mut(node_name) else {
             return;
         };
-        let mut ids = Vec::new();
-        for item in data {
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
-                if !id.is_empty() && id != "*" {
-                    ids.push(id.to_string());
-                    if item.is_object() {
-                        node.model_metadata.insert(id.to_string(), item.clone());
-                    }
-                }
-            }
+        node.replace_models(Some(data), None);
+    }
+
+    pub fn refresh_control_models(&self, target: &ClusterNode, models: &[Value]) {
+        let Ok(mut inner) = self.inner.write() else { return };
+        let Some(node) = inner.nodes.get_mut(&target.name) else { return };
+        if node.base_url == target.base_url && node.models == target.models {
+            node.replace_models(None, Some(models));
         }
-        if !ids.is_empty() {
-            node.models = ids;
+    }
+
+    pub fn invalidate_model_state(&self, target: &ClusterNode) {
+        let Ok(mut inner) = self.inner.write() else { return };
+        let Some(node) = inner.nodes.get_mut(&target.name) else { return };
+        if node.base_url != target.base_url || node.model_metadata != target.model_metadata {
+            return;
+        }
+        for meta in node.model_metadata.values_mut().filter_map(Value::as_object_mut) {
+            for key in ["engine_state", "state", "engine_loaded", "active_requests", "available_slots"] {
+                meta.remove(key);
+            }
         }
     }
 
@@ -865,7 +922,7 @@ impl ClusterState {
                             if let Ok(muri) = models_url.parse::<hyper::Uri>() {
                                 let mut mb = Request::builder().method("GET").uri(muri);
                                 if let Some(ref sec) = worker_secret {
-                                    if !sec.is_empty() {
+                                    if !sec.trim().is_empty() && node.worker_origin().is_some() {
                                         mb = mb.header("x-zako-worker-secret", sec.as_str());
                                     }
                                 }
@@ -926,7 +983,7 @@ fn apply_policy_to_node(node: &mut ClusterNode, pol: &NodePolicyRecord) {
     }
     if let Some(ref u) = pol.url {
         if !u.trim().is_empty() {
-            node.base_url = u.trim_end_matches('/').to_string();
+            node.set_url(u);
         }
     }
     node.max_ctx = pol.max_ctx;
@@ -1029,6 +1086,44 @@ pub fn unix_now_f64() -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn admin_model_details_are_per_node_current_and_allowlisted() {
+        let cluster = ClusterState::new(&[], &[]);
+        cluster.apply_heartbeat("a", &json!({
+            "models": ["m", "other"],
+            "model_metadata": [
+                {"id": "other", "engine_state": "unloaded", "engine_loaded": false, "lazy_load": true},
+                {"id": "m", "engine_state": "ready", "engine_loaded": true, "pin": true,
+                 "execution_slots": 2, "available_slots": 1, "active_requests": 1, "kv_mode": "fp8",
+                 "error": "private", "path": "/private", "token": "private"},
+                {"id": "gone", "engine_state": "ready"}
+            ]
+        }), 1.0);
+        let admin = |name: &str| cluster.get_node(name).unwrap().to_admin_json();
+        let a = admin("a");
+        assert_eq!(a["models"], json!(["m", "other"]));
+        assert_eq!(a["model_details"][0]["engine_state"], "ready");
+        assert_eq!(a["model_details"][0]["pin"], true);
+        assert_eq!(a["model_details"][0]["available_slots"], 1);
+        assert_eq!(a["model_details"][1]["engine_loaded"], false);
+        assert!(!a.to_string().contains("private"));
+        assert!(!a.to_string().contains("gone"));
+        cluster.apply_heartbeat("b", &json!({"models": ["m"]}), 2.0);
+        cluster.record_probe_ok("b", Some(&json!({"models": [
+            {"id":"m", "engine_state":"loading", "engine_loaded": false}
+        ]})), 3.0);
+        assert_eq!(admin("b")["model_details"][0]["engine_state"], "loading");
+        assert_eq!(admin("a"), a);
+        cluster.apply_heartbeat("a", &json!({"models": ["m"]}), 4.0);
+        assert_eq!(admin("a")["model_details"], json!([{"id":"m"}]));
+        cluster.record_models_probe("a", &[json!({"id":"m", "engine_state":"/private",
+            "kv_mode":"/private", "pin": {"secret": "private"}, "execution_slots": "private"})]);
+        assert_eq!(admin("a")["model_details"], json!([{"id":"m"}]));
+        cluster.record_models_probe("a", &[]);
+        assert_eq!(admin("a")["model_details"], json!([]));
+        assert!(cluster.get_node("a").unwrap().model_metadata.is_empty());
+    }
 
     #[test]
     fn heartbeat_and_policy_routing() {

@@ -407,6 +407,8 @@ pub enum WorkerError {
     Unauthorized,
     #[error("model not found: {0}")]
     ModelNotFound(String),
+    #[error("model is pinned or busy")]
+    ModelConflict,
     #[error("insufficient memory budget: need {needed_gib:.2} GiB, budget {budget_gib:.2} GiB")]
     InsufficientMemory { needed_gib: f64, budget_gib: f64 },
     #[error("unsupported capability: {0}")]
@@ -432,6 +434,7 @@ impl WorkerError {
         match self {
             Self::Unauthorized => 401,
             Self::ModelNotFound(_) => 404,
+            Self::ModelConflict => 409,
             Self::InsufficientMemory { .. } => 507,
             Self::UnsupportedCapability(_) => 400,
             Self::BadRequest(_) => 400,
@@ -444,6 +447,7 @@ impl WorkerError {
         match self {
             Self::Unauthorized => "unauthorized",
             Self::ModelNotFound(_) => "model_not_found",
+            Self::ModelConflict => "model_conflict",
             Self::InsufficientMemory { .. } => "insufficient_memory",
             Self::UnsupportedCapability(_) => "unsupported_capability",
             Self::BadRequest(_) => "bad_request",

@@ -85,6 +85,16 @@ impl PoolSlot {
         self.state == SlotState::Ready && self.engine.as_ref().is_some_and(EngineHandle::is_alive)
     }
 
+    fn reserves_memory(&self) -> bool {
+        matches!(self.state, SlotState::Ready | SlotState::Loading | SlotState::Parked | SlotState::Evicting)
+    }
+
+    fn begin_eviction(&mut self) -> Option<EngineHandle> {
+        let engine = self.engine.take()?;
+        self.state = SlotState::Evicting;
+        Some(engine)
+    }
+
     fn to_model_info(&self) -> ModelInfo {
         let loaded = self.is_loaded();
         let idle_seconds = if loaded && self.active_requests == 0 {
@@ -173,7 +183,7 @@ impl PoolInner {
         let sum: f64 = self
             .slots
             .values()
-            .filter(|s| matches!(s.state, SlotState::Ready | SlotState::Loading | SlotState::Parked))
+            .filter(|s| s.reserves_memory())
             .map(|s| s.estimated_memory_gib)
             .sum();
         if sum <= 0.0 { 0.0 } else { sum }
@@ -191,10 +201,7 @@ impl PoolInner {
         let mut used: f64 = self
             .slots
             .iter()
-            .filter(|(id, s)| {
-                id.as_str() != target_id
-                    && matches!(s.state, SlotState::Ready | SlotState::Loading | SlotState::Parked)
-            })
+            .filter(|(id, s)| id.as_str() != target_id && s.reserves_memory())
             .map(|(_, s)| s.estimated_memory_gib)
             .sum();
         if used <= 0.0 {
@@ -388,39 +395,59 @@ impl ModelPool {
         }
     }
 
-    /// Reap idle non-resident models whose `idle_timeout_sec > 0` has elapsed.
-    /// Returns the list of unloaded model IDs.
-    pub async fn reap_idle_once(&self) -> Vec<String> {
-        let (reaped_ids, handles): (Vec<String>, Vec<EngineHandle>) = {
+    // A reload reuses the engine's socket path. Keep the slot reserved until shutdown
+    // has removed the old socket, including during idle and LRU eviction.
+    async fn finish_evictions(&self, handles: Vec<(String, EngineHandle)>) {
+        for (id, handle) in handles {
+            handle.shutdown().await;
             let mut guard = self.inner.lock().await;
-            let mut ids = Vec::new();
-            let mut hs = Vec::new();
+            let slot = guard.slots.get_mut(&id).unwrap();
+            slot.state = SlotState::Unloaded;
+            slot.unload_count = slot.unload_count.saturating_add(1);
+            slot.load_notify.notify_waiters();
+        }
+    }
+
+    pub async fn unload(&self, model_id: &str) -> WorkerResult<()> {
+        let (id, handle) = {
+            let mut guard = self.inner.lock().await;
+            let id = guard.resolve_id(model_id)
+                .ok_or_else(|| WorkerError::ModelNotFound(model_id.to_owned()))?;
+            let slot = guard.slots.get_mut(&id).unwrap();
+            if slot.entry.resident || slot.active_requests > 0
+                || matches!(slot.state, SlotState::Loading | SlotState::Evicting)
+            {
+                return Err(WorkerError::ModelConflict);
+            }
+            let Some(handle) = slot.begin_eviction() else {
+                return Ok(());
+            };
+            (id, handle)
+        };
+        self.finish_evictions(vec![(id, handle)]).await;
+        Ok(())
+    }
+
+    /// Reap idle non-resident models whose idle timeout has elapsed.
+    pub async fn reap_idle_once(&self) -> Vec<String> {
+        let mut handles = Vec::new();
+        {
+            let mut guard = self.inner.lock().await;
             for (id, slot) in guard.slots.iter_mut() {
-                if slot.entry.resident || slot.entry.idle_timeout_sec == 0 {
-                    continue;
-                }
-                if slot.active_requests > 0 {
-                    continue;
-                }
-                if !matches!(slot.state, SlotState::Ready | SlotState::Parked) {
-                    continue;
-                }
-                if slot.last_used.elapsed() >= Duration::from_secs(slot.entry.idle_timeout_sec) {
-                    slot.state = SlotState::Unloaded;
-                    slot.unload_count = slot.unload_count.saturating_add(1);
-                    if let Some(h) = slot.engine.take() {
-                        hs.push(h);
+                if !slot.entry.resident && slot.entry.idle_timeout_sec > 0
+                    && slot.active_requests == 0
+                    && matches!(slot.state, SlotState::Ready | SlotState::Parked)
+                    && slot.last_used.elapsed() >= Duration::from_secs(slot.entry.idle_timeout_sec)
+                {
+                    if let Some(handle) = slot.begin_eviction() {
+                        handles.push((id.clone(), handle));
                     }
-                    ids.push(id.clone());
                 }
             }
-            (ids, hs)
-        };
-
-        for h in handles {
-            h.shutdown().await;
         }
-        reaped_ids
+        let ids = handles.iter().map(|(id, _)| id.clone()).collect();
+        self.finish_evictions(handles).await;
+        ids
     }
 
     /// Spawn a background task that periodically unloads idle non-resident models.
@@ -499,7 +526,7 @@ impl ModelPool {
                     return Ok((entry, handle));
                 }
 
-                if state == SlotState::Loading {
+                if matches!(state, SlotState::Loading | SlotState::Evicting) {
                     // Singleflight: register waiter while holding mutex (zero lost-wakeup race)
                     // so concurrent cold requests share one engine load instead of double-counting VRAM.
                     Some(load_notify.notified_owned())
@@ -508,10 +535,8 @@ impl ModelPool {
                     let mut evict_handles = Vec::with_capacity(evict_ids.len());
                     for eid in evict_ids {
                         if let Some(eslot) = guard.slots.get_mut(&eid) {
-                            eslot.state = SlotState::Unloaded;
-                            eslot.unload_count = eslot.unload_count.saturating_add(1);
-                            if let Some(h) = eslot.engine.take() {
-                                evict_handles.push(h);
+                            if let Some(h) = eslot.begin_eviction() {
+                                evict_handles.push((eid, h));
                             }
                             guard.evictions += 1;
                         }
@@ -531,9 +556,7 @@ impl ModelPool {
             }
         };
 
-        for handle in to_evict_handles {
-            handle.shutdown().await;
-        }
+        self.finish_evictions(to_evict_handles).await;
 
         match factory.load(&entry).await {
             Ok(handle) => {
@@ -573,20 +596,12 @@ impl ModelPool {
 
     /// Shutdown all loaded engine subprocesses cleanly.
     pub async fn shutdown_all(&self) {
-        let handles: Vec<EngineHandle> = {
+        let handles = {
             let mut guard = self.inner.lock().await;
-            let mut out = Vec::new();
-            for slot in guard.slots.values_mut() {
-                slot.state = SlotState::Unloaded;
-                if let Some(h) = slot.engine.take() {
-                    slot.unload_count = slot.unload_count.saturating_add(1);
-                    out.push(h);
-                }
-            }
-            out
+            guard.slots.iter_mut().filter_map(|(id, slot)| {
+                slot.begin_eviction().map(|h| (id.clone(), h))
+            }).collect()
         };
-        for h in handles {
-            h.shutdown().await;
-        }
+        self.finish_evictions(handles).await;
     }
 }
