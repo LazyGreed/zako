@@ -94,6 +94,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
     pub stop: Option<serde_json::Value>,
     #[serde(default)]
     pub think_budget: u32,
@@ -154,6 +156,19 @@ pub struct CompletionRequest {
     pub stream: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
+    #[serde(default)]
+    pub include_zako_metrics: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptTokensDetails {
+    pub cached_tokens: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageStats {
     pub prompt_tokens: u32,
@@ -161,6 +176,62 @@ pub struct UsageStats {
     pub total_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+impl UsageStats {
+    pub fn new(prompt_tokens: u32, completion_tokens: u32, cached_tokens: u32) -> Self {
+        let cached = cached_tokens.min(prompt_tokens);
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            cached_tokens: Some(cached),
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: cached,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionTimings {
+    pub prefill_tokens_per_second: f64,
+    pub decode_tokens_per_second: f64,
+    pub spec_avg_accept: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZakoMetrics {
+    pub phase: String,
+    pub prompt_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
+    pub context_used: u32,
+    pub context_window: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_tps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_hit_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_avg_accept: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_mib: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_done: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +249,10 @@ pub struct ChatCompletionResponse {
     pub model: String,
     pub choices: Vec<ChatChoice>,
     pub usage: UsageStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<CompletionTimings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zako_metrics: Option<ZakoMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +282,10 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zako_metrics: Option<ZakoMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

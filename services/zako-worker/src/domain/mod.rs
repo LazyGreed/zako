@@ -10,7 +10,8 @@ pub use config::{
 pub use types::{
     verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChatChunkChoice,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
-    CompletionChoice, CompletionRequest, CompletionResponse, ErrorBody, ErrorResponse,
-    HealthResponse, ModelCapabilities, ModelInfo, ModelsListResponse, SlotState, UsageStats,
-    WorkerError, WorkerResult, WORKER_SECRET_HEADER,
+    CompletionChoice, CompletionRequest, CompletionResponse, CompletionTimings, ErrorBody,
+    ErrorResponse, HealthResponse, ModelCapabilities, ModelInfo, ModelsListResponse,
+    PromptTokensDetails, SlotState, StreamOptions, UsageStats, WorkerError, WorkerResult,
+    ZakoMetrics, WORKER_SECRET_HEADER,
 };

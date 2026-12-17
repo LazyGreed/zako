@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Multipart, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use tokio::sync::{mpsc, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
-use zako_ipc::AddRequest;
+use zako_ipc::{AddRequest, DoneStats};
 use zako_mm::{
     expand_audio_tokens, expand_image_tokens, extract_multimodal_from_messages_with_native_audio,
     has_multimodal_blocks, preprocess_gemma4_audio_wav, preprocess_gemma4_image,
@@ -25,8 +25,9 @@ use zako_mm::{
 use crate::domain::{
     verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChatChunkChoice,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
-    CompletionChoice, CompletionRequest, CompletionResponse, HealthResponse, ModelPoolEntry,
-    ModelsListResponse, UsageStats, WorkerError, WorkerResult, WORKER_SECRET_HEADER,
+    CompletionChoice, CompletionRequest, CompletionResponse, CompletionTimings, HealthResponse,
+    ModelPoolEntry, ModelsListResponse, UsageStats, WorkerError, WorkerResult, ZakoMetrics,
+    WORKER_SECRET_HEADER,
 };
 use crate::engine::EngineEvent;
 use crate::parser::ReasoningToolParser;
@@ -440,10 +441,91 @@ async fn chat_completions(
     }
 }
 
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn finite_non_neg(v: f32) -> Option<f64> {
+    let f = v as f64;
+    if f.is_finite() && f >= 0.0 {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+fn build_timings(stats: Option<DoneStats>) -> CompletionTimings {
+    let s = stats.unwrap_or(DoneStats {
+        completion_tokens: 0,
+        cached_tokens: 0,
+        prefill_tps: 0.0,
+        decode_tps: 0.0,
+        avg_accept: 1.0,
+        prefix_hit_ns: 0,
+        vram_mib: 0.0,
+    });
+    CompletionTimings {
+        prefill_tokens_per_second: finite_non_neg(s.prefill_tps).unwrap_or(0.0),
+        decode_tokens_per_second: finite_non_neg(s.decode_tps).unwrap_or(0.0),
+        spec_avg_accept: finite_non_neg(s.avg_accept).filter(|&v| v > 0.0).unwrap_or(1.0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_complete_metrics(
+    stats: Option<DoneStats>,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    context_window: u32,
+    max_output_tokens: u32,
+    ttft_ms: Option<f64>,
+    elapsed_ms: f64,
+    engine_done: bool,
+) -> ZakoMetrics {
+    let (prefill_tps, decode_tps, spec_avg_accept, vram_mib, cache_read, cache_source) =
+        match stats {
+            Some(s) if engine_done => {
+                let cached = s.cached_tokens.min(prompt_tokens);
+                (
+                    finite_non_neg(s.prefill_tps),
+                    finite_non_neg(s.decode_tps),
+                    finite_non_neg(s.avg_accept).filter(|&v| v > 0.0),
+                    finite_non_neg(s.vram_mib).filter(|&v| v > 0.0),
+                    Some(cached),
+                    Some("engine".to_string()),
+                )
+            }
+            _ => (None, None, None, None, None, Some("unavailable".to_string())),
+        };
+    let cache_hit_rate = match (cache_read, prompt_tokens) {
+        (Some(cr), pt) if pt > 0 => Some(cr as f64 / pt as f64),
+        _ => None,
+    };
+    ZakoMetrics {
+        phase: "complete".to_string(),
+        prompt_tokens,
+        output_tokens: Some(completion_tokens),
+        context_used: prompt_tokens.saturating_add(completion_tokens),
+        context_window,
+        max_output_tokens: Some(max_output_tokens),
+        prefill_tps,
+        decode_tps,
+        ttft_ms: ttft_ms.map(round1),
+        elapsed_ms: Some(round1(elapsed_ms)),
+        cache_read_tokens: cache_read,
+        cache_hit_rate,
+        cache_source,
+        spec_avg_accept,
+        vram_mib,
+        engine_done: Some(engine_done),
+    }
+}
+
 async fn handle_chat_completions(
     state: AppState,
     req: ChatCompletionRequest,
 ) -> WorkerResult<Response> {
+    let request_started = Instant::now();
     let raw_msgs: Vec<serde_json::Value> = req
         .messages
         .iter()
@@ -600,7 +682,19 @@ async fn handle_chat_completions(
     };
 
     let created = unix_now();
+    let context_window = entry.max_seq;
+    let max_output_tokens = sampling.max_new;
     if req.stream {
+        let include_usage = req
+            .stream_options
+            .as_ref()
+            .map(|o| o.include_usage)
+            .unwrap_or(false);
+        let include_zako_metrics = req
+            .stream_options
+            .as_ref()
+            .map(|o| o.include_zako_metrics)
+            .unwrap_or(false);
         let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let state_cl = state.clone();
         let canonical_cl = canonical.clone();
@@ -612,6 +706,19 @@ async fn handle_chat_completions(
             let _vis_guard = vis_guard;
             let _aud_guard = aud_guard;
 
+            let prefill_metrics = if include_zako_metrics {
+                Some(ZakoMetrics {
+                    phase: "prefill".to_string(),
+                    prompt_tokens,
+                    output_tokens: None,
+                    context_used: prompt_tokens,
+                    context_window,
+                    max_output_tokens: Some(max_output_tokens),
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
             let first = ChatCompletionChunk {
                 id: req_id_cl.clone(),
                 object: "chat.completion.chunk",
@@ -621,12 +728,14 @@ async fn handle_chat_completions(
                     index: 0,
                     delta: ChatDelta {
                         role: Some("assistant"),
-                        content: None,
+                        content: Some(String::new()),
                         reasoning_content: None,
                         tool_calls: None,
                     },
                     finish_reason: None,
                 }],
+                usage: None,
+                zako_metrics: prefill_metrics,
             };
             if let Ok(j) = serde_json::to_string(&first) {
                 if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
@@ -642,6 +751,8 @@ async fn handle_chat_completions(
             let mut failed = false;
             let mut aborted = false;
             let mut saw_tool_calls = false;
+            let mut first_token_ms: Option<f64> = None;
+            let mut last_metrics_write: Option<Instant> = None;
 
             loop {
                 tokio::select! {
@@ -657,7 +768,43 @@ async fn handle_chat_completions(
                         };
                         match ev {
                             EngineEvent::Tokens { tokens, .. } => {
+                                if !tokens.is_empty() && first_token_ms.is_none() {
+                                    first_token_ms = Some(request_started.elapsed().as_secs_f64() * 1000.0);
+                                }
                                 comp_count = comp_count.saturating_add(tokens.len() as u32);
+                                if include_zako_metrics && !tokens.is_empty() {
+                                    let now = Instant::now();
+                                    let due = last_metrics_write
+                                        .map(|prev| now.duration_since(prev) >= Duration::from_millis(750))
+                                        .unwrap_or(true);
+                                    if due {
+                                        let gen_chunk = ChatCompletionChunk {
+                                            id: req_id_cl.clone(),
+                                            object: "chat.completion.chunk",
+                                            created,
+                                            model: canonical_cl.clone(),
+                                            choices: Vec::new(),
+                                            usage: None,
+                                            zako_metrics: Some(ZakoMetrics {
+                                                phase: "generating".to_string(),
+                                                prompt_tokens,
+                                                output_tokens: Some(comp_count),
+                                                context_used: prompt_tokens.saturating_add(comp_count),
+                                                context_window,
+                                                ttft_ms: first_token_ms.map(round1),
+                                                ..Default::default()
+                                            }),
+                                        };
+                                        if let Ok(j) = serde_json::to_string(&gen_chunk) {
+                                            if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                                                aborted = true;
+                                                drop(rx);
+                                                break;
+                                            }
+                                        }
+                                        last_metrics_write = Some(now);
+                                    }
+                                }
                                 pending_toks.extend_from_slice(&tokens);
                                 let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
                                 if decoded.ends_with('\u{FFFD}') && pending_toks.len() < 4 {
@@ -686,6 +833,8 @@ async fn handle_chat_completions(
                                         },
                                         finish_reason: None,
                                     }],
+                                    usage: None,
+                                    zako_metrics: None,
                                 };
                                 if let Ok(j) = serde_json::to_string(&chunk) {
                                     if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
@@ -720,6 +869,8 @@ async fn handle_chat_completions(
                                                 },
                                                 finish_reason: None,
                                             }],
+                                            usage: None,
+                                            zako_metrics: None,
                                         };
                                         if let Ok(j) = serde_json::to_string(&chunk) {
                                             let _ = sse_tx.send(Ok(Event::default().data(j))).await;
@@ -746,12 +897,20 @@ async fn handle_chat_completions(
                                             },
                                             finish_reason: None,
                                         }],
+                                        usage: None,
+                                        zako_metrics: None,
                                     };
                                     if let Ok(j) = serde_json::to_string(&chunk) {
                                         let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                                     }
                                 }
-                                let finish_reason = if saw_tool_calls { "tool_calls" } else { "stop" };
+                                let finish_reason = if saw_tool_calls {
+                                    "tool_calls"
+                                } else if max_output_tokens > 0 && comp_count >= max_output_tokens {
+                                    "length"
+                                } else {
+                                    "stop"
+                                };
                                 let stop = ChatCompletionChunk {
                                     id: req_id_cl.clone(),
                                     object: "chat.completion.chunk",
@@ -767,9 +926,43 @@ async fn handle_chat_completions(
                                         },
                                         finish_reason: Some(finish_reason),
                                     }],
+                                    usage: None,
+                                    zako_metrics: None,
                                 };
                                 if let Ok(j) = serde_json::to_string(&stop) {
                                     let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                }
+                                if include_usage || include_zako_metrics {
+                                    let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+                                    let final_metrics = ChatCompletionChunk {
+                                        id: req_id_cl.clone(),
+                                        object: "chat.completion.chunk",
+                                        created,
+                                        model: canonical_cl.clone(),
+                                        choices: Vec::new(),
+                                        usage: if include_usage {
+                                            Some(UsageStats::new(prompt_tokens, comp_count, stats.cached_tokens))
+                                        } else {
+                                            None
+                                        },
+                                        zako_metrics: if include_zako_metrics {
+                                            Some(build_complete_metrics(
+                                                Some(stats),
+                                                prompt_tokens,
+                                                comp_count,
+                                                context_window,
+                                                max_output_tokens,
+                                                first_token_ms,
+                                                elapsed_ms,
+                                                true,
+                                            ))
+                                        } else {
+                                            None
+                                        },
+                                    };
+                                    if let Ok(j) = serde_json::to_string(&final_metrics) {
+                                        let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                    }
                                 }
                                 break;
                             }
@@ -805,15 +998,21 @@ async fn handle_chat_completions(
     let _vis_guard = mm.vis_handle;
     let _aud_guard = mm.aud_handle;
     let mut all_tokens = Vec::new();
-    let mut cached_tokens = None;
+    let mut done_stats: Option<DoneStats> = None;
+    let mut first_token_ms: Option<f64> = None;
     let mut done_comp = 0u32;
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            EngineEvent::Tokens { tokens, .. } => all_tokens.extend(tokens),
+            EngineEvent::Tokens { tokens, .. } => {
+                if !tokens.is_empty() && first_token_ms.is_none() {
+                    first_token_ms = Some(request_started.elapsed().as_secs_f64() * 1000.0);
+                }
+                all_tokens.extend(tokens);
+            }
             EngineEvent::Done(stats) => {
                 done_comp = stats.completion_tokens;
-                cached_tokens = Some(stats.cached_tokens);
+                done_stats = Some(stats);
                 break;
             }
             EngineEvent::Error { code, message } => {
@@ -832,13 +1031,19 @@ async fn handle_chat_completions(
     parsed.content.push_str(&tail.content);
     parsed.tool_calls.extend(tail.tool_calls);
 
+    let completion_tokens = done_comp.max(all_tokens.len() as u32);
     let finish_reason = if !parsed.tool_calls.is_empty() {
         "tool_calls".to_string()
+    } else if max_output_tokens > 0 && completion_tokens >= max_output_tokens {
+        "length".to_string()
     } else {
         "stop".to_string()
     };
 
-    let completion_tokens = done_comp.max(all_tokens.len() as u32);
+    let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+    let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
+    let engine_done = done_stats.is_some();
+
     state
         .total_completion_tokens
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
@@ -868,12 +1073,18 @@ async fn handle_chat_completions(
             },
             finish_reason,
         }],
-        usage: UsageStats {
+        usage: UsageStats::new(prompt_tokens, completion_tokens, cached_tokens),
+        timings: Some(build_timings(done_stats)),
+        zako_metrics: Some(build_complete_metrics(
+            done_stats,
             prompt_tokens,
             completion_tokens,
-            total_tokens: prompt_tokens.saturating_add(completion_tokens),
-            cached_tokens,
-        },
+            context_window,
+            max_output_tokens,
+            first_token_ms,
+            elapsed_ms,
+            engine_done,
+        )),
     };
     Ok((StatusCode::OK, Json(resp)).into_response())
 }
@@ -981,12 +1192,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
             text,
             finish_reason: "stop".to_string(),
         }],
-        usage: UsageStats {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens.saturating_add(completion_tokens),
-            cached_tokens,
-        },
+        usage: UsageStats::new(prompt_tokens, completion_tokens, cached_tokens.unwrap_or(0)),
     };
     Ok((StatusCode::OK, Json(resp)).into_response())
 }

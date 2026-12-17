@@ -863,3 +863,123 @@ async fn zkip_cancel_propagates_immediately_on_stream_drop() {
     assert!(got_cancel.load(Ordering::SeqCst), "expected ZKIP Cancel frame on stream drop");
     let _ = std::fs::remove_file(&sock_path);
 }
+
+#[tokio::test]
+async fn streaming_and_non_streaming_emit_usage_and_zako_metrics() {
+    let factory = Arc::new(MockEngineFactory::new(vec![1, 2, 4]));
+    let pool = ModelPool::new(
+        105.0,
+        Some("qwen4-35b-a3b".to_string()),
+        vec![make_entry("qwen4-35b-a3b", 20.0, false, 24, false, false)],
+        factory,
+    );
+    let state = AppState::new(pool, None, None, None, PathBuf::from("/dev/shm"));
+    let tok = TokenizerWrapper::from_json_str(&test_tokenizer_json()).expect("load tokenizer");
+    state.register_tokenizer("qwen4-35b-a3b", tok).await;
+    let app = build_router(state);
+
+    // 1. Streaming with stream_options { include_usage: true, include_zako_metrics: true }
+    let stream_payload = serde_json::json!({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 32,
+        "reasoning_effort": "off",
+        "stream": true,
+        "stream_options": {"include_usage": true, "include_zako_metrics": true}
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(stream_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let sse_text = String::from_utf8_lossy(&sse_bytes);
+
+    let mut chunks: Vec<serde_json::Value> = Vec::new();
+    let mut saw_done = false;
+    for line in sse_text.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if data == "[DONE]" {
+                saw_done = true;
+            } else {
+                chunks.push(serde_json::from_str(data).expect("valid sse json chunk"));
+            }
+        }
+    }
+    assert!(saw_done, "missing [DONE] sentinel");
+    assert!(chunks.len() >= 3, "expected prefill + delta + stop + metrics chunks");
+
+    // Initial role chunk carries prefill zako_metrics
+    let prefill = chunks[0]["zako_metrics"].as_object().expect("prefill zako_metrics");
+    assert_eq!(prefill["phase"], "prefill");
+    assert_eq!(prefill["context_window"], 16384);
+    assert_eq!(prefill["max_output_tokens"], 32);
+    assert!(prefill["prompt_tokens"].as_u64().unwrap() > 0);
+
+    // Final chunk before [DONE] carries OpenAI usage + complete zako_metrics
+    let last = chunks.last().unwrap();
+    assert_eq!(last["choices"].as_array().unwrap().len(), 0);
+    let usage = last["usage"].as_object().expect("final usage");
+    let pt = usage["prompt_tokens"].as_u64().unwrap();
+    let ct = usage["completion_tokens"].as_u64().unwrap();
+    assert_eq!(ct, 3);
+    assert_eq!(usage["total_tokens"].as_u64().unwrap(), pt + ct);
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap(), 0);
+
+    let zm = last["zako_metrics"].as_object().expect("complete zako_metrics");
+    assert_eq!(zm["phase"], "complete");
+    assert_eq!(zm["prompt_tokens"].as_u64().unwrap(), pt);
+    assert_eq!(zm["output_tokens"].as_u64().unwrap(), 3);
+    assert_eq!(zm["context_used"].as_u64().unwrap(), pt + 3);
+    assert_eq!(zm["context_window"].as_u64().unwrap(), 16384);
+    assert_eq!(zm["max_output_tokens"].as_u64().unwrap(), 32);
+    assert_eq!(zm["prefill_tps"].as_f64().unwrap(), 1000.0);
+    assert_eq!(zm["decode_tps"].as_f64().unwrap(), 100.0);
+    assert!(zm["ttft_ms"].as_f64().unwrap() >= 0.0);
+    assert!(zm["elapsed_ms"].as_f64().unwrap() >= 0.0);
+    assert_eq!(zm["cache_read_tokens"].as_u64().unwrap(), 0);
+    assert_eq!(zm["cache_source"], "engine");
+    assert_eq!(zm["spec_avg_accept"].as_f64().unwrap(), 1.0);
+    assert_eq!(zm["vram_mib"].as_f64().unwrap(), 1024.0);
+    assert_eq!(zm["engine_done"], true);
+
+    // 2. Non-streaming carries usage + prompt_tokens_details + timings + zako_metrics
+    let sync_payload = serde_json::json!({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 32,
+        "reasoning_effort": "off",
+        "stream": false
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(sync_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["usage"]["completion_tokens"], 3);
+    assert_eq!(json["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    assert_eq!(json["timings"]["prefill_tokens_per_second"], 1000.0);
+    assert_eq!(json["timings"]["decode_tokens_per_second"], 100.0);
+    assert_eq!(json["timings"]["spec_avg_accept"], 1.0);
+    assert_eq!(json["zako_metrics"]["phase"], "complete");
+    assert_eq!(json["zako_metrics"]["decode_tps"], 100.0);
+    assert_eq!(json["zako_metrics"]["context_window"], 16384);
+    assert_eq!(json["zako_metrics"]["vram_mib"], 1024.0);
+}
