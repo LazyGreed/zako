@@ -983,3 +983,282 @@ async fn streaming_and_non_streaming_emit_usage_and_zako_metrics() {
     assert_eq!(json["zako_metrics"]["context_window"], 16384);
     assert_eq!(json["zako_metrics"]["vram_mib"], 1024.0);
 }
+
+
+#[test]
+fn gemma4_sampling_defaults_and_five_tier_think_budget_headroom() {
+    let raw = r#"{
+        "models": [{
+            "model_id": "gemma-4-26b-a4b-it",
+            "family": "gemma4-26b-a4b",
+            "sampling_preset": "gemma4",
+            "reasoning_effort": "high",
+            "max_seq": 65536,
+            "max_slots": 2
+        }]
+    }"#;
+    let cfg: WorkerConfig = serde_json::from_str(raw).unwrap();
+    let entry = &cfg.models[0];
+    assert_eq!(
+        entry.reasoning_efforts(),
+        vec!["off", "low", "medium", "high", "xhigh"]
+    );
+
+    let req: zako_worker::domain::types::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "gemma-4-26b-a4b-it",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let sp = zako_worker::resolve_sampling(entry, &req);
+    assert!((sp.temperature - 1.0).abs() < 1e-6);
+    assert!((sp.top_p - 0.95).abs() < 1e-6);
+    assert_eq!(sp.top_k, 64);
+    assert!((sp.min_p - 0.0).abs() < 1e-6);
+    assert!((sp.repetition_penalty - 1.08).abs() < 1e-6);
+    assert!((sp.presence_penalty - 0.0).abs() < 1e-6);
+    assert!((sp.frequency_penalty - 0.0).abs() < 1e-6);
+
+    // 5-tier Gemma 4 mapping under large max_tokens (32768 -> headroom cap 26215)
+    assert_eq!(zako_worker::resolve_think_budget(true, false, Some("off"), None, 32768), 0);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("low"), None, 32768), 512);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("medium"), None, 32768), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), None, 32768), 8192);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("xhigh"), None, 32768), 26215);
+
+    // Headroom clamp under max_tokens=4096 (4096 - max(256, 819) = 3277)
+    assert_eq!(zako_worker::resolve_think_budget(true, false, Some("off"), None, 4096), 0);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("low"), None, 4096), 512);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("medium"), None, 4096), 2048);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), None, 4096), 3277);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("xhigh"), None, 4096), 3277);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(1000), 4096), 1000);
+    assert_eq!(zako_worker::resolve_think_budget(true, true, Some("high"), Some(10000), 4096), 3277);
+}
+
+struct CaptureEngineFactory {
+    captured: Arc<tokio::sync::Mutex<Vec<(String, u32, zako_ipc::AddRequest)>>>,
+    seq: AtomicUsize,
+}
+
+impl EngineFactory for CaptureEngineFactory {
+    fn load<'a>(
+        &'a self,
+        entry: &'a ModelPoolEntry,
+    ) -> Pin<Box<dyn Future<Output = WorkerResult<EngineHandle>> + Send + 'a>> {
+        let model_id = entry.model_id.clone();
+        let captured = Arc::clone(&self.captured);
+        let idx = self.seq.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let sock = std::env::temp_dir().join(format!(
+                "zako_worker_cap_{}_{}.sock",
+                std::process::id(),
+                idx
+            ));
+            let _ = std::fs::remove_file(&sock);
+            let server = ZkipServer::bind_path(&sock).map_err(|e| WorkerError::Engine {
+                code: 500,
+                message: e.to_string(),
+            })?;
+            tokio::spawn(async move {
+                if let Ok(mut conn) = server.accept().await {
+                    let _ = conn
+                        .write_frame(&ZkipFrame::new(
+                            0,
+                            0,
+                            ZkipMessage::Ready(ReadyInfo {
+                                max_slots: 2,
+                                max_ctx: 65536,
+                                caps_flags: 0,
+                            }),
+                        ))
+                        .await;
+                    while let Ok(frame) = conn.read_frame().await {
+                        if let ZkipMessage::Add(req) = frame.message {
+                            captured
+                                .lock()
+                                .await
+                                .push((model_id.clone(), frame.flags, req));
+                            let rid = frame.req_id;
+                            let _ = conn
+                                .write_frame(&ZkipFrame::new(rid, 0, ZkipMessage::Tok(vec![2])))
+                                .await;
+                            let _ = conn
+                                .write_frame(&ZkipFrame::new(
+                                    rid,
+                                    0,
+                                    ZkipMessage::Done(DoneStats {
+                                        completion_tokens: 1,
+                                        cached_tokens: 0,
+                                        prefill_tps: 100.0,
+                                        decode_tps: 50.0,
+                                        avg_accept: 1.0,
+                                        prefix_hit_ns: 0,
+                                        vram_mib: 512.0,
+                                    }),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            });
+            let handle = EngineHandle::connect_uds(&sock, None, Duration::from_secs(3)).await?;
+            let _ = std::fs::remove_file(&sock);
+            Ok(handle)
+        })
+    }
+}
+
+#[tokio::test]
+async fn zkip_v1_forwards_gemma4_sampling_think_budget_in_think_and_seed() {
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let factory = Arc::new(CaptureEngineFactory {
+        captured: Arc::clone(&captured),
+        seq: AtomicUsize::new(0),
+    });
+
+    let mut gemma = make_entry("gemma-4-26b-a4b-it", 16.0, false, 2, false, false);
+    gemma.family = Some("gemma4-26b-a4b".to_string());
+    gemma.sampling_preset = Some("gemma4".to_string());
+    gemma.reasoning_effort = Some("high".to_string());
+    gemma.max_seq = 65536;
+
+    let mut qwen = make_entry("qwen4-35b-a3b", 20.0, false, 2, false, false);
+    qwen.sampling_preset = Some("qwen4".to_string());
+    qwen.reasoning_effort = Some("high".to_string());
+    qwen.max_seq = 65536;
+
+    let pool = ModelPool::new(
+        105.0,
+        Some("gemma-4-26b-a4b-it".to_string()),
+        vec![gemma, qwen],
+        factory,
+    );
+    let state = AppState::new(pool, None, None, None, PathBuf::from("/dev/shm"));
+    let tok1 = TokenizerWrapper::from_json_str(&test_tokenizer_json()).expect("tok1");
+    let tok2 = TokenizerWrapper::from_json_str(&test_tokenizer_json()).expect("tok2");
+    state.register_tokenizer("gemma-4-26b-a4b-it", tok1).await;
+    state.register_tokenizer("qwen4-35b-a3b", tok2).await;
+    let app = build_router(state);
+
+    // 1. Gemma 4 request with max_tokens=4096, reasoning_effort=high, seed=123456
+    let gemma_body = serde_json::json!({
+        "model": "gemma-4-26b-a4b-it",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 4096,
+        "reasoning_effort": "high",
+        "seed": 123456,
+        "stream": false
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(gemma_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 2. Qwen4 thinking request sets FLAG_IN_THINK and clamps think_budget under max_tokens=4096
+    let qwen_body = serde_json::json!({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 4096,
+        "reasoning_effort": "high",
+        "stream": false
+    });
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(qwen_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    let recs = captured.lock().await;
+    assert_eq!(recs.len(), 2);
+
+    let (m1, g_flags, g_req) = &recs[0];
+    assert_eq!(m1, "gemma-4-26b-a4b-it");
+    assert_eq!(g_flags & zako_ipc::FLAG_IN_THINK, 0);
+    assert!((g_req.temperature - 1.0).abs() < 1e-6);
+    assert!((g_req.top_p - 0.95).abs() < 1e-6);
+    assert_eq!(g_req.top_k, 64);
+    assert!((g_req.min_p - 0.0).abs() < 1e-6);
+    assert!((g_req.repetition_penalty - 1.08).abs() < 1e-6);
+    assert!((g_req.presence_penalty - 0.0).abs() < 1e-6);
+    assert!((g_req.frequency_penalty - 0.0).abs() < 1e-6);
+    assert_eq!(g_req.think_budget, 3277);
+    assert_eq!(g_req.seed, 123456);
+
+    let (m2, q_flags, q_req) = &recs[1];
+    assert_eq!(m2, "qwen4-35b-a3b");
+    assert_ne!(q_flags & zako_ipc::FLAG_IN_THINK, 0);
+    assert_eq!(q_req.think_budget, 3277);
+}
+
+#[test]
+fn lamq14_cli_args_and_logical_model_tokenizer_resolution() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "zako-worker-lamq14-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let lamq_dir = tmp_dir.join("Qwen4-35B-A3B-LookAtMyQuant-14.7GB");
+    std::fs::create_dir_all(&lamq_dir).unwrap();
+    std::fs::write(lamq_dir.join("manifest.json"), "{}").unwrap();
+    std::fs::write(lamq_dir.join("embed_packed.safetensors"), b"").unwrap();
+    std::fs::write(lamq_dir.join("tokenizer.json"), "{}").unwrap();
+
+    let raw = r#"{
+        "default_model": "qwen4-35b-a3b",
+        "models": [{
+            "model_id": "qwen4-35b-a3b",
+            "model": "qwen4-35b-a3b-lamq14",
+            "track": "lamq14",
+            "kv": "fp4",
+            "max_seq": 131072,
+            "max_slots": 1,
+            "max_tokens": 32768,
+            "max_memory_gib": 14,
+            "vram_target_mib": 14336,
+            "lazy_load": true,
+            "idle_timeout_sec": 300
+        }]
+    }"#;
+    let cfg: WorkerConfig = serde_json::from_str(raw).unwrap();
+    let entry = &cfg.models[0];
+
+    assert!(entry.is_lamq14());
+    let eng = entry.resolve_engine_binary().expect("engine binary");
+    assert_eq!(eng.file_name().and_then(|s| s.to_str()), Some("zako-lamq14"));
+
+    let resolved_model = entry.resolve_model_path_in(&tmp_dir).expect("model dir");
+    assert_eq!(resolved_model, lamq_dir);
+
+    let resolved_tok = entry.resolve_tokenizer_path_in(&tmp_dir).expect("tokenizer dir");
+    assert_eq!(resolved_tok, lamq_dir);
+
+    let sock = tmp_dir.join("lamq.sock");
+    let args = zako_worker::build_engine_args_in(&eng, entry, &sock, &tmp_dir);
+    assert!(args.contains(&"--model-dir".to_string()));
+    assert!(args.contains(&lamq_dir.to_string_lossy().to_string()));
+    assert!(args.contains(&"--kv".to_string()));
+    assert!(args.contains(&"fp4".to_string()));
+    assert!(args.contains(&"--vram-target-mib".to_string()));
+    assert!(args.contains(&"14336".to_string()));
+    assert!(args.contains(&"--ipc-uds".to_string()));
+    assert!(!args.contains(&"--model".to_string()));
+    assert!(!args.contains(&"--mode".to_string()));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

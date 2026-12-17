@@ -90,13 +90,16 @@ impl AppState {
             return Ok(tok);
         }
         let entry = self.pool.model_entry(model_id).await?;
-        let path = entry.tokenizer.ok_or_else(|| {
+        let path = entry.resolve_tokenizer_path().ok_or_else(|| {
             WorkerError::Tokenizer(format!(
-                "no tokenizer configured for model '{}'",
+                "no tokenizer configured or discoverable for model '{}'",
                 entry.model_id
             ))
         })?;
-        let tok = TokenizerWrapper::from_path(&path)?;
+        let path_cl = path.clone();
+        let tok = tokio::task::spawn_blocking(move || TokenizerWrapper::from_path(&path_cl))
+            .await
+            .map_err(|e| WorkerError::Internal(format!("tokenizer load join error: {e}")))??;
         self.tokenizers
             .write()
             .await
@@ -358,22 +361,23 @@ fn prepare_multimodal(
     })
 }
 
-struct ResolvedSampling {
-    max_new: u32,
-    temperature: f32,
-    think_temperature: f32,
-    top_p: f32,
-    min_p: f32,
-    top_k: u32,
-    presence_penalty: f32,
-    frequency_penalty: f32,
-    repetition_penalty: f32,
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedSampling {
+    pub max_new: u32,
+    pub temperature: f32,
+    pub think_temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: u32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
 }
 
-fn resolve_sampling(entry: &ModelPoolEntry, req: &ChatCompletionRequest) -> ResolvedSampling {
+pub fn resolve_sampling(entry: &ModelPoolEntry, req: &ChatCompletionRequest) -> ResolvedSampling {
     let (def_temp, def_top_p, def_top_k, def_min_p, def_rep) = match entry.effective_sampling_preset()
     {
-        "gemma4" => (1.0f32, 0.95f32, 64u32, 0.0f32, 1.0f32),
+        "gemma4" => (1.0f32, 0.95f32, 64u32, 0.0f32, 1.08f32),
         "qwen4" => (0.6f32, 0.95f32, 20u32, 0.0f32, 1.0f32),
         _ => (0.7f32, 0.95f32, 0u32, 0.0f32, 1.0f32),
     };
@@ -394,6 +398,43 @@ fn resolve_sampling(entry: &ModelPoolEntry, req: &ChatCompletionRequest) -> Reso
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(def_rep),
+    }
+}
+
+/// Resolve effective `think_budget` token cap for Gemma 4 5-tier reasoning effort and
+/// apply answer-headroom clamping when thinking is enabled and `max_tokens > 256`.
+pub fn resolve_think_budget(
+    is_gemma4: bool,
+    thinking_enabled: bool,
+    effort: Option<&str>,
+    explicit_budget: Option<u32>,
+    max_tokens: u32,
+) -> u32 {
+    if !thinking_enabled {
+        return 0;
+    }
+    let base = match explicit_budget {
+        Some(v) => v,
+        None if is_gemma4 => match normalize_reasoning_effort(effort) {
+            Some("off") => 0,
+            Some("low") => 512,
+            Some("medium") => 2048,
+            Some("high") | None => 8192,
+            Some("xhigh") => 0, // unlimited before headroom clamp
+            Some(_) => 8192,
+        },
+        None => 0,
+    };
+    if max_tokens > 256 {
+        let headroom = (max_tokens / 5).max(256);
+        let max_think = max_tokens.saturating_sub(headroom);
+        if base == 0 {
+            max_think
+        } else {
+            base.min(max_think)
+        }
+    } else {
+        base
     }
 }
 
@@ -651,6 +692,18 @@ async fn handle_chat_completions(
     let sampling = resolve_sampling(&entry, &req);
     let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let thinking_enabled = match eff_enable_thinking {
+        Some(flag) => flag,
+        None => eff_reasoning_effort != Some("off"),
+    };
+    let explicit_think_budget = req.thinking_token_budget.or(req.think_budget);
+    let think_budget = resolve_think_budget(
+        entry.is_gemma4(),
+        thinking_enabled,
+        eff_reasoning_effort,
+        explicit_think_budget,
+        sampling.max_new,
+    );
 
     let add_req = AddRequest {
         max_new: sampling.max_new,
@@ -663,7 +716,7 @@ async fn handle_chat_completions(
         frequency_penalty: sampling.frequency_penalty,
         repetition_penalty: sampling.repetition_penalty,
         seed: req.seed,
-        think_budget: req.think_budget,
+        think_budget,
         grammar_mode: 0,
         mode_id: 0,
         stop_ids,
@@ -672,7 +725,12 @@ async fn handle_chat_completions(
         schema_keys: String::new(),
     };
 
-    let (_, mut rx) = match handle.generate_stream(add_req).await {
+    let extra_flags = if starts_in_think {
+        zako_ipc::FLAG_IN_THINK
+    } else {
+        0
+    };
+    let (_, mut rx) = match handle.generate_stream_with_flags(add_req, extra_flags).await {
         Ok(r) => r,
         Err(e) => {
             state.pool.release(&canonical).await;

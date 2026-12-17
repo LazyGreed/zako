@@ -140,13 +140,23 @@ impl EngineHandle {
     }
 
     /// Submit a `ZKIP` `Add` request and stream `Tok` / `Done` / `Err` events.
+    pub async fn generate_stream(
+        &self,
+        req: AddRequest,
+    ) -> WorkerResult<(u64, mpsc::Receiver<EngineEvent>)> {
+        self.generate_stream_with_flags(req, 0).await
+    }
+
+    /// Submit a `ZKIP` `Add` request with explicit header flags (e.g. `FLAG_IN_THINK`)
+    /// and stream `Tok` / `Done` / `Err` events.
     ///
     /// Immediately propagates downstream receiver drop (`tx.closed()`) to a `ZKIP` `Cancel`
     /// frame even while waiting for prefill or the next token, then drains the engine's
     /// terminal `Done`/`Err` frame so the UDS stream remains synchronized for subsequent requests.
-    pub async fn generate_stream(
+    pub async fn generate_stream_with_flags(
         &self,
         req: AddRequest,
+        extra_flags: u32,
     ) -> WorkerResult<(u64, mpsc::Receiver<EngineEvent>)> {
         if !self.is_alive() {
             return Err(WorkerError::Internal(
@@ -154,11 +164,10 @@ impl EngineHandle {
             ));
         }
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let flags = if !req.vis_shm.is_empty() {
-            FLAG_HAS_VIS_SHM
-        } else {
-            0
-        };
+        let mut flags = extra_flags;
+        if !req.vis_shm.is_empty() {
+            flags |= FLAG_HAS_VIS_SHM;
+        }
 
         let (tx, rx) = mpsc::channel(64);
         let inner = Arc::clone(&self.inner);
@@ -331,39 +340,99 @@ impl EngineHandle {
     }
 }
 
+/// Build CLI arguments for spawning an engine subprocess, resolving logical model names
+/// against `models_dir` and using `--model-dir` / `--spec-mode` for `zako-lamq14`.
+pub fn build_engine_args_in(
+    engine_bin: &Path,
+    entry: &ModelPoolEntry,
+    uds_path: &Path,
+    models_dir: &Path,
+) -> Vec<String> {
+    let is_lamq14 = entry.is_lamq14()
+        || engine_bin
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("lamq14"));
+
+    let mut args = vec![
+        "--ipc-uds".to_string(),
+        uds_path.to_string_lossy().into_owned(),
+    ];
+
+    if let Some(model_path) = entry.resolve_model_path_in(models_dir) {
+        if is_lamq14 {
+            args.push("--model-dir".to_string());
+        } else {
+            args.push("--model".to_string());
+        }
+        args.push(model_path.to_string_lossy().into_owned());
+    }
+
+    if let Some(assistant_path) = &entry.assistant {
+        args.push("--assistant".to_string());
+        args.push(assistant_path.to_string_lossy().into_owned());
+    }
+    if let Some(dflash_path) = &entry.dflash {
+        args.push("--dflash".to_string());
+        args.push(dflash_path.to_string_lossy().into_owned());
+    }
+    if let Some(vision_path) = &entry.vision {
+        args.push("--vision".to_string());
+        args.push(vision_path.to_string_lossy().into_owned());
+    }
+
+    args.push("--max-seq".to_string());
+    args.push(entry.max_seq.to_string());
+
+    if !is_lamq14 || entry.max_slots > 1 {
+        args.push("--max-slots".to_string());
+        args.push(entry.max_slots.to_string());
+    }
+
+    args.push("--kv".to_string());
+    args.push(entry.kv.as_str().to_string());
+
+    if let Some(mode) = &entry.mode {
+        if is_lamq14 {
+            args.push("--spec-mode".to_string());
+        } else {
+            args.push("--mode".to_string());
+        }
+        args.push(mode.clone());
+    }
+
+    if let Some(vram_mib) = entry.vram_target_mib {
+        if vram_mib > 0.0 {
+            args.push("--vram-target-mib".to_string());
+            args.push((vram_mib.round() as u64).to_string());
+        }
+    }
+
+    for extra in &entry.extra_args {
+        args.push(extra.clone());
+    }
+
+    args
+}
+
+/// Build CLI arguments using the default `models/` directory relative to the current working dir.
+pub fn build_engine_args(
+    engine_bin: &Path,
+    entry: &ModelPoolEntry,
+    uds_path: &Path,
+) -> Vec<String> {
+    let models_dir = PathBuf::from("models");
+    build_engine_args_in(engine_bin, entry, uds_path, &models_dir)
+}
+
 fn spawn_engine_child(
     engine_bin: &Path,
     entry: &ModelPoolEntry,
     uds_path: &Path,
 ) -> WorkerResult<Child> {
     let mut cmd = Command::new(engine_bin);
-    cmd.arg("--ipc-uds").arg(uds_path);
-    if let Some(model_path) = &entry.model {
-        cmd.arg("--model").arg(model_path);
-    }
-    if let Some(assistant_path) = &entry.assistant {
-        cmd.arg("--assistant").arg(assistant_path);
-    }
-    if let Some(dflash_path) = &entry.dflash {
-        cmd.arg("--dflash").arg(dflash_path);
-    }
-    if let Some(vision_path) = &entry.vision {
-        cmd.arg("--vision").arg(vision_path);
-    }
-    cmd.arg("--max-seq").arg(entry.max_seq.to_string());
-    cmd.arg("--max-slots").arg(entry.max_slots.to_string());
-    cmd.arg("--kv").arg(entry.kv.as_str());
-    if let Some(mode) = &entry.mode {
-        cmd.arg("--mode").arg(mode);
-    }
-    if let Some(vram_mib) = entry.vram_target_mib {
-        if vram_mib > 0.0 {
-            cmd.arg("--vram-target-mib")
-                .arg((vram_mib.round() as u64).to_string());
-        }
-    }
-    for extra in &entry.extra_args {
-        cmd.arg(extra);
+    for arg in build_engine_args(engine_bin, entry, uds_path) {
+        cmd.arg(arg);
     }
     cmd.kill_on_drop(true);
     let child = cmd.spawn().map_err(|e| {

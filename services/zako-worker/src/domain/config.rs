@@ -201,6 +201,27 @@ impl ModelPoolEntry {
             .is_some_and(zako_mm::inspect_g4vis_supports_audio)
     }
 
+    /// Return true when this entry targets `zako-lamq14` (via track, engine binary, or logical model name).
+    pub fn is_lamq14(&self) -> bool {
+        let track = self.track.as_deref().unwrap_or("").to_ascii_lowercase();
+        if track == "lamq14" {
+            return true;
+        }
+        if let Some(ref eng) = self.engine {
+            if eng
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("lamq14"))
+            {
+                return true;
+            }
+        }
+        self.model
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("lamq14"))
+    }
+
     /// Resolve engine binary path: explicit `entry.engine` first, else infer from `track`/`model`.
     pub fn resolve_engine_binary(&self) -> Option<PathBuf> {
         if let Some(ref p) = self.engine {
@@ -209,7 +230,7 @@ impl ModelPoolEntry {
         let track = self.track.as_deref().unwrap_or("").to_ascii_lowercase();
         let bin_name = if track == "gemma4" || self.is_gemma4() {
             "zako-gemma4"
-        } else if track == "lamq14" {
+        } else if self.is_lamq14() {
             "zako-lamq14"
         } else {
             // gb10 / core / auto with .q4iq or .gguf -> zako-core
@@ -226,6 +247,70 @@ impl ModelPoolEntry {
             }
         }
         Some(rel)
+    }
+
+    /// Resolve `entry.model` to a concrete filesystem path using `models_dir` when `entry.model`
+    /// is a logical model name (e.g. `qwen4-35b-a3b-lamq14`) rather than an existing path.
+    pub fn resolve_model_path_in(&self, models_dir: &std::path::Path) -> Option<PathBuf> {
+        if let Some(ref p) = self.model {
+            if p.exists() {
+                return Some(p.clone());
+            }
+            let raw = p.to_string_lossy();
+            let looks_like_path = raw.contains('/') || raw.contains('\\');
+            if !looks_like_path {
+                if self.is_lamq14() {
+                    if let Some(dir) = find_lamq14_dir(models_dir) {
+                        return Some(dir);
+                    }
+                } else if self.is_gemma4() {
+                    if let Some(found) = find_gemma4_model_path(models_dir, self.is_gemma4_hybrid())
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            return Some(p.clone());
+        }
+        if self.is_lamq14() {
+            return find_lamq14_dir(models_dir);
+        }
+        None
+    }
+
+    pub fn resolve_model_path(&self) -> Option<PathBuf> {
+        let models_dir = default_models_dir();
+        self.resolve_model_path_in(&models_dir)
+    }
+
+    /// Resolve tokenizer directory/file: explicit `entry.tokenizer` first, else alongside the
+    /// resolved model path, else family-matched directory inside `models_dir`.
+    pub fn resolve_tokenizer_path_in(&self, models_dir: &std::path::Path) -> Option<PathBuf> {
+        if let Some(ref p) = self.tokenizer {
+            return Some(p.clone());
+        }
+        if let Some(mp) = self.resolve_model_path_in(models_dir) {
+            let base = if mp.is_dir() {
+                Some(mp.as_path())
+            } else {
+                mp.parent()
+            };
+            if let Some(dir) = base {
+                if has_tokenizer_json(dir) {
+                    return Some(dir.to_path_buf());
+                }
+                let sub = dir.join("tokenizer");
+                if has_tokenizer_json(&sub) {
+                    return Some(sub);
+                }
+            }
+        }
+        find_family_tokenizer_dir(models_dir, self.is_gemma4())
+    }
+
+    pub fn resolve_tokenizer_path(&self) -> Option<PathBuf> {
+        let models_dir = default_models_dir();
+        self.resolve_tokenizer_path_in(&models_dir)
     }
 
     pub fn effective_sampling_preset(&self) -> &str {
@@ -255,17 +340,13 @@ impl ModelPoolEntry {
     }
 
     pub fn reasoning_efforts(&self) -> Vec<String> {
-        if self.is_gemma4() {
-            vec!["off".to_string(), "high".to_string()]
-        } else {
-            vec![
-                "off".to_string(),
-                "low".to_string(),
-                "medium".to_string(),
-                "high".to_string(),
-                "xhigh".to_string(),
-            ]
-        }
+        vec![
+            "off".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+        ]
     }
 
     pub fn default_max_tokens(&self) -> u32 {
@@ -499,4 +580,109 @@ pub fn compute_budget_max_slots(
         }
     }
     best.max(1)
+}
+
+fn default_models_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("ZAKO_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let rel = PathBuf::from("models");
+    if rel.is_dir() {
+        return rel;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join("models");
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    rel
+}
+
+fn has_tokenizer_json(dir: &std::path::Path) -> bool {
+    dir.is_dir() && dir.join("tokenizer.json").is_file()
+}
+
+fn is_lamq14_dir(dir: &std::path::Path) -> bool {
+    dir.is_dir()
+        && dir.join("manifest.json").is_file()
+        && dir.join("embed_packed.safetensors").is_file()
+}
+
+fn sorted_dir_entries(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    entries
+}
+
+fn find_lamq14_dir(models_dir: &std::path::Path) -> Option<PathBuf> {
+    for name in [
+        "Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+        "LookAtMyQuant-5.3-13.5GB",
+        "qwen4-35b-a3b-lamq14",
+    ] {
+        let cand = models_dir.join(name);
+        if is_lamq14_dir(&cand) {
+            return Some(cand);
+        }
+    }
+    for cand in sorted_dir_entries(models_dir) {
+        if is_lamq14_dir(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_gemma4_model_path(models_dir: &std::path::Path, is_hybrid: bool) -> Option<PathBuf> {
+    let preferred = if is_hybrid {
+        ["gemma4_12b_it.g4fp4", "gemma4_12b.g4fp4"]
+    } else {
+        ["gemma4_26b_a4b_it.g4fp4", "gemma4_26b.g4fp4"]
+    };
+    for name in preferred {
+        let cand = models_dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    for cand in sorted_dir_entries(models_dir) {
+        if cand.extension().and_then(|s| s.to_str()) == Some("g4fp4") {
+            let fname = cand
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_hybrid == fname.contains("12b") {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_family_tokenizer_dir(models_dir: &std::path::Path, is_gemma4: bool) -> Option<PathBuf> {
+    for cand in sorted_dir_entries(models_dir) {
+        if !has_tokenizer_json(&cand) {
+            continue;
+        }
+        let name = cand
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_gemma4 && name.contains("gemma") {
+            return Some(cand);
+        }
+        if !is_gemma4 && (name.contains("qwen") || name.contains("lookatmyquant")) {
+            return Some(cand);
+        }
+    }
+    None
 }

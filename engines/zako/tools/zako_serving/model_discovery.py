@@ -105,8 +105,7 @@ def context_model(ctx) -> dict:
     max_conc = getattr(ctx, "max_concurrent", slots)
     raw_active = getattr(ctx, "active_requests", 0)
     active = raw_active if type(raw_active) is int and raw_active >= 0 else 0
-    is_gemma4 = "gemma" in str(getattr(ctx, "resolved_family", "") or ctx.model_id).lower()
-    reasoning_efforts = ["off", "high"] if is_gemma4 else ["off", "low", "medium", "high", "xhigh"]
+    reasoning_efforts = ["off", "low", "medium", "high", "xhigh"]
     entry = {"id": ctx.model_id, "object": "model", "owned_by": "zako",
              "created": int(time.time()), "context_window": ctx.max_seq,
              "max_output_tokens": min(32768, ctx.default_max_tokens),

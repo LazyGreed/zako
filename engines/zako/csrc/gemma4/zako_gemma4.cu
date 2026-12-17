@@ -271,8 +271,11 @@ int main(int argc, char** argv) {
             req_sp.min_p = areq.hdr.min_p;
             req_sp.pres  = areq.hdr.presence_penalty;
             req_sp.freq  = areq.hdr.frequency_penalty;
-            req_sp.rep   = areq.hdr.repetition_penalty;
-            req_sp.seed  = areq.hdr.seed;
+            req_sp.rep             = areq.hdr.repetition_penalty;
+            req_sp.seed            = areq.hdr.seed;
+            req_sp.has_seed        = (areq.hdr.seed != 0ULL);
+            req_sp.think_budget    = static_cast<int>(areq.hdr.think_budget);
+            req_sp.starts_in_think = (hdr.flags & zako_ipc::FLAG_IN_THINK) != 0u;
             if (areq.hdr.grammar_mode == 1)      req_sp.grammar_mode = zako_grammar::GrammarMode::JSON_OBJECT;
             else if (areq.hdr.grammar_mode == 2) req_sp.grammar_mode = zako_grammar::GrammarMode::JSON_VALUE;
             if (!areq.schema_keys.empty()) {
@@ -406,34 +409,63 @@ int main(int argc, char** argv) {
                 active_grammar = &engine.single_grammar;
             }
 
-            uint64_t rng = req_sp.seed ? req_sp.seed : 42ULL;
+            uint64_t rng = req_sp.has_seed ? req_sp.seed : gemma4::mix_unseeded_rng(hdr.req_id);
             std::unordered_map<int32_t, int> token_counts;
             std::vector<gemma4::Gemma4Engine::ProbCand> scratch_dist;
             const int req_max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+            bool in_think = req_sp.starts_in_think;
+            int think_tokens = 0;
+            bool force_close_think = false;
+            std::vector<int32_t> generated_history;
+            generated_history.reserve(static_cast<size_t>(std::min(req_max_new, 4096)));
             auto t_dec0 = std::chrono::steady_clock::now();
             int generated = 0;
 
             int32_t next_tok = engine.sample_token_with_grammar(req_sp, rng, token_counts, scratch_dist, active_grammar, 0);
             for (int step = 0; step < req_max_new && pos < engine.max_seq; ++step) {
+                const uint32_t tok_flags =
+                    (in_think || next_tok == gemma4::kGemma4StartChannelTok) ? zako_ipc::FLAG_IN_THINK : 0u;
                 uint32_t tok_u32 = static_cast<uint32_t>(next_tok);
-                if (!client.send_tok(hdr.req_id, 0u, &tok_u32, 1u)) {
+                if (!client.send_tok(hdr.req_id, tok_flags, &tok_u32, 1u)) {
                     quit_during_gen = true;
                     break;
                 }
                 token_counts[next_tok]++;
                 generated++;
+                generated_history.push_back(next_tok);
                 if (active_grammar != nullptr) {
                     active_grammar->advance(next_tok);
                     if (active_grammar->is_done()) break;
                 }
                 if (stops.find(next_tok) != stops.end()) break;
+                if (next_tok == gemma4::kGemma4StartChannelTok) {
+                    in_think = true;
+                    think_tokens = 0;
+                    force_close_think = false;
+                } else if (next_tok == gemma4::kGemma4EndChannelTok) {
+                    in_think = false;
+                    force_close_think = false;
+                } else if (in_think) {
+                    think_tokens += 1;
+                    if ((req_sp.think_budget > 0 && think_tokens >= req_sp.think_budget) ||
+                        gemma4::detect_exact_repeat_loop(generated_history)) {
+                        force_close_think = true;
+                    }
+                } else if (gemma4::detect_exact_repeat_loop(generated_history)) {
+                    break;
+                }
                 if (step + 1 >= req_max_new || pos + 1 >= engine.max_seq) break;
                 if (check_ipc_cancel()) break;
                 if (!engine.prepare_global_write_range(0, pos, 1)) break;
                 engine.forward_decode_b1(next_tok, pos);
                 engine.prefix_cache.append_token(next_tok);
                 pos += 1;
-                next_tok = engine.sample_token_with_grammar(req_sp, rng, token_counts, scratch_dist, active_grammar, 0);
+                if (force_close_think) {
+                    next_tok = gemma4::kGemma4EndChannelTok;
+                    force_close_think = false;
+                } else {
+                    next_tok = engine.sample_token_with_grammar(req_sp, rng, token_counts, scratch_dist, active_grammar, 0);
+                }
             }
             auto t_dec1 = std::chrono::steady_clock::now();
             const double dec_sec = std::chrono::duration<double>(t_dec1 - t_dec0).count();

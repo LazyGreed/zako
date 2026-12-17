@@ -98,7 +98,9 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stop: Option<serde_json::Value>,
     #[serde(default)]
-    pub think_budget: u32,
+    pub think_budget: Option<u32>,
+    #[serde(default)]
+    pub thinking_token_budget: Option<u32>,
     #[serde(default)]
     pub think_temperature: Option<f32>,
     #[serde(default)]

@@ -416,5 +416,42 @@ class TestHardwareSelectionAndCLI(unittest.TestCase):
         self.assertEqual(off, mr.QWEN4_NON_THINKING_SAMPLING)
         self.assertEqual(mr.GREEDY_SAMPLING["temperature"], 0.0)
 
+    def test_gemma4_sampling_defaults_and_five_tier_budget_headroom(self) -> None:
+        from types import SimpleNamespace
+        from zako_serving.model_discovery import context_model
+        from zako_serving.service import (
+            GEMMA4_DEFAULT_SAMPLING,
+            GEMMA4_EFFORT_THINK_BUDGETS,
+            clamp_think_budget_headroom,
+        )
+
+        self.assertEqual(GEMMA4_DEFAULT_SAMPLING["temperature"], 1.0)
+        self.assertEqual(GEMMA4_DEFAULT_SAMPLING["top_p"], 0.95)
+        self.assertEqual(GEMMA4_DEFAULT_SAMPLING["top_k"], 64)
+        self.assertEqual(GEMMA4_DEFAULT_SAMPLING["min_p"], 0.0)
+        self.assertEqual(GEMMA4_DEFAULT_SAMPLING["repetition_penalty"], 1.08)
+
+        self.assertEqual(
+            GEMMA4_EFFORT_THINK_BUDGETS,
+            {"off": 0, "low": 512, "medium": 2048, "high": 8192, "xhigh": 0},
+        )
+        self.assertEqual(clamp_think_budget_headroom(512, 4096), 512)
+        self.assertEqual(clamp_think_budget_headroom(2048, 4096), 2048)
+        self.assertEqual(clamp_think_budget_headroom(8192, 4096), 3277)
+        self.assertEqual(clamp_think_budget_headroom(0, 4096), 3277)
+
+        fake_ctx = SimpleNamespace(
+            model_id="gemma-4-26b-a4b-it",
+            resolved_family="gemma4-26b-a4b",
+            max_seq=65536,
+            default_max_tokens=32768,
+            default_reasoning_effort="high",
+            execution_slots=2,
+            max_concurrent=2,
+            active_requests=0,
+        )
+        card = context_model(fake_ctx)
+        self.assertEqual(card["reasoning_efforts"], ["off", "low", "medium", "high", "xhigh"])
+
 if __name__ == "__main__":
     unittest.main()
