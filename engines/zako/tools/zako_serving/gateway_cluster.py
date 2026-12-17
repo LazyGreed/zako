@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import collections
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
 import importlib
 import json
 import math
+import re
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .model_discovery import (
     positive_int,
@@ -43,6 +45,7 @@ __all__ = [
     "compute_prefix_page_hashes",
     "match_resident_prefix_pages",
     "estimate_prompt_tokens",
+    "evaluate_warm_schedule",
     "ClusterRouter",
     "_VALID_TIERS",
     "_EDITABLE_NODE_FIELDS",
@@ -960,6 +963,139 @@ def _open_http_connection(
     return conn, base_path
 
 
+_SCHEDULE_WEEKDAYS: Tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_SCHEDULE_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_SCHEDULE_OFFSET_RE = re.compile(r"^([+-])(\d{2}):(\d{2})$")
+
+
+def _parse_schedule_tz(tz_raw: Any) -> Any:
+    tz_str = str(tz_raw or "+07:00").strip()
+    if not tz_str or tz_str.upper() in ("UTC", "Z"):
+        return timezone.utc
+    m = _SCHEDULE_OFFSET_RE.match(tz_str)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hh = int(m.group(2))
+        mm = int(m.group(3))
+        if hh <= 23 and mm <= 59:
+            return timezone(timedelta(hours=sign * hh, minutes=sign * mm))
+        raise ValueError(f"Invalid timezone offset: {tz_str!r}")
+    try:
+        return ZoneInfo(tz_str)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValueError(f"Invalid timezone: {tz_str!r}") from exc
+
+
+def _parse_hhmm_parts(raw: Any, default: Tuple[int, int]) -> Tuple[int, int]:
+    if not isinstance(raw, str):
+        return default
+    m = _SCHEDULE_HHMM_RE.match(raw.strip())
+    if not m:
+        raise ValueError(f"Invalid HH:MM time: {raw!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def _is_local_dt_in_warm_window(
+    local_dt: datetime,
+    days_set: Set[str],
+    start_min: int,
+    end_min: int,
+) -> bool:
+    if not days_set:
+        return False
+    today_name = _SCHEDULE_WEEKDAYS[local_dt.weekday()]
+    cur_min = local_dt.hour * 60 + local_dt.minute
+    if start_min == end_min:
+        return today_name in days_set
+    if start_min < end_min:
+        return today_name in days_set and start_min <= cur_min < end_min
+    if cur_min >= start_min:
+        return today_name in days_set
+    if cur_min < end_min:
+        yesterday_name = _SCHEDULE_WEEKDAYS[(local_dt.weekday() - 1) % 7]
+        return yesterday_name in days_set
+    return False
+
+
+def evaluate_warm_schedule(
+    schedule: Dict[str, Any],
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Pure evaluator for a warm/cold schedule at `now_utc`.
+
+    Returns `{"in_warm_window": bool, "phase": "warm"|"cold"|"disabled",
+    "local_time": str, "next_transition": str | None}`.
+    """
+    if now_utc is None:
+        ref_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        ref_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        ref_utc = now_utc.astimezone(timezone.utc)
+
+    tz = _parse_schedule_tz(schedule.get("timezone", "+07:00"))
+    local_dt = ref_utc.astimezone(tz)
+    local_time_str = local_dt.isoformat(timespec="minutes")
+
+    if not bool(schedule.get("enabled", True)):
+        return {
+            "in_warm_window": False,
+            "phase": "disabled",
+            "local_time": local_time_str,
+            "next_transition": None,
+        }
+
+    raw_days = schedule.get("days")
+    if raw_days is None and "days_json" in schedule:
+        try:
+            raw_days = json.loads(str(schedule["days_json"]))
+        except Exception:
+            raw_days = list(_SCHEDULE_WEEKDAYS)
+    if raw_days is None:
+        raw_days = list(_SCHEDULE_WEEKDAYS)
+    days_set = {
+        str(d).strip().lower()
+        for d in raw_days
+        if str(d).strip().lower() in _SCHEDULE_WEEKDAYS
+    }
+
+    sh, sm = _parse_hhmm_parts(schedule.get("warm_start", "08:00"), (8, 0))
+    eh, em = _parse_hhmm_parts(schedule.get("warm_end", "23:00"), (23, 0))
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+
+    in_warm = _is_local_dt_in_warm_window(local_dt, days_set, start_min, end_min)
+    phase = "warm" if in_warm else "cold"
+
+    next_transition: Optional[str] = None
+    if days_set and not (start_min == end_min and len(days_set) == 7):
+        base_date = local_dt.date()
+        candidates: List[datetime] = []
+        boundary_times = [(sh, sm), (eh, em)] if start_min != end_min else [(0, 0)]
+        for day_offset in range(0, 9):
+            d = base_date + timedelta(days=day_offset)
+            for hh, mm in boundary_times:
+                cand = datetime(d.year, d.month, d.day, hh, mm, tzinfo=tz)
+                if cand > local_dt:
+                    candidates.append(cand)
+        candidates.sort()
+        for cand in candidates:
+            state_at = _is_local_dt_in_warm_window(cand, days_set, start_min, end_min)
+            state_before = _is_local_dt_in_warm_window(
+                cand - timedelta(minutes=1), days_set, start_min, end_min
+            )
+            if state_at != in_warm and state_before == in_warm:
+                next_transition = cand.isoformat(timespec="minutes")
+                break
+
+    return {
+        "in_warm_window": in_warm,
+        "phase": phase,
+        "local_time": local_time_str,
+        "next_transition": next_transition,
+    }
+
+
 class ClusterRouter:
     """Thread-safe Tier-A/B cluster router with health probing and HRW stickiness."""
 
@@ -989,6 +1125,7 @@ class ClusterRouter:
         self.cooldowns = NodeCooldownTracker()
         self.sticky_sessions = StickySessionStore()
         self.routing_log = RoutingDecisionLog()
+        self._access_control: Optional[Any] = access_control
         if access_control is not None:
             try:
                 self.routing_groups.load_groups(access_control.list_routing_groups())
@@ -997,6 +1134,12 @@ class ClusterRouter:
 
         self._stop_event = threading.Event()
         self._health_thread: Optional[threading.Thread] = None
+        self._warm_schedule_interval_s: float = 30.0
+        self._warm_schedule_backoff_s: float = 60.0
+        self._warm_schedule_wakeup = threading.Event()
+        self._warm_schedule_thread: Optional[threading.Thread] = None
+        self._warm_schedule_state: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._warm_schedule_enabled_keys: Set[Tuple[str, str]] = set()
         self._tokenizer_fn = tokenizer_fn
 
         if nodes:
@@ -1061,7 +1204,11 @@ class ClusterRouter:
             self._model_policies[mid.lower()] = policy
             targets = [
                 n for n in self._nodes.values()
-                if n.enabled and n.healthy and not n.draining and n.supports_model(mid)
+                if n.enabled
+                and n.healthy
+                and not n.draining
+                and n.supports_model(mid)
+                and (n.name, mid.lower()) not in self._warm_schedule_enabled_keys
             ] if sync else []
         for node in targets:
             self._sync_model_policy_to_node(node, mid, policy)
@@ -1233,7 +1380,9 @@ class ClusterRouter:
                     node.system_resources = dict(existing.system_resources)
             self._apply_node_policy(node)
             self._nodes[node.name] = node
-            return node.to_dict()
+            node_dict = node.to_dict()
+        self.trigger_warm_schedule_reconcile(node_name=node.name, reset_phase=True)
+        return node_dict
 
     def heartbeat_node(
         self,
@@ -1999,6 +2148,7 @@ class ClusterRouter:
         probed_max_memory_gib: Optional[float] = None
         probed_max_queue: Optional[int] = None
         probed_model_slots: Dict[str, int] = {}
+        probed_health_models: Dict[str, Dict[str, Any]] = {}
         probed_radix_kv: Optional[Dict[str, Any]] = None
 
         conn: Optional[http.client.HTTPConnection] = None
@@ -2036,6 +2186,24 @@ class ClusterRouter:
                         rk = parsed_health.get("radix_kv")
                         if isinstance(rk, dict):
                             probed_radix_kv = rk
+                        hm = parsed_health.get("models")
+                        if isinstance(hm, dict):
+                            for mk, mv in hm.items():
+                                mid_k = str(mk).strip()
+                                if not mid_k or not isinstance(mv, dict):
+                                    continue
+                                m_entry = dict(mv)
+                                m_entry.setdefault("id", mid_k)
+                                if "max_seq" in m_entry and "context_window" not in m_entry:
+                                    m_entry["context_window"] = m_entry["max_seq"]
+                                pub = public_model(m_entry)
+                                if pub:
+                                    probed_health_models[mid_k] = pub
+                                ms_v = positive_int(mv.get("execution_slots")) or positive_int(
+                                    mv.get("max_concurrent")
+                                )
+                                if ms_v is not None and mid_k not in probed_model_slots:
+                                    probed_model_slots[mid_k] = ms_v
                 except Exception:
                     pass
             else:
@@ -2097,8 +2265,19 @@ class ClusterRouter:
             node.last_check_ts = now
             node.last_error = last_error
             if discovered is not None:
+                merged_meta: Dict[str, Dict[str, Any]] = {}
+                for mid_k, hmeta in probed_health_models.items():
+                    merged_meta[mid_k] = dict(hmeta)
+                for mid_k, mmeta in (discovered_metadata or {}).items():
+                    base = merged_meta.get(mid_k, {})
+                    combined = dict(base)
+                    combined.update({k: v for k, v in mmeta.items() if v is not None})
+                    merged_meta[mid_k] = combined
                 node.discovered_models = discovered
-                node.discovered_metadata = discovered_metadata or {}
+                node.discovered_metadata = merged_meta
+            elif probed_health_models:
+                node.discovered_models = list(probed_health_models.keys())
+                node.discovered_metadata = dict(probed_health_models)
             if probed_sys_res is not None:
                 node.system_resources = probed_sys_res
             if probed_model_slots:
@@ -2115,6 +2294,8 @@ class ClusterRouter:
             if healthy and discovered_metadata and self._model_policies:
                 for mid_k, meta in discovered_metadata.items():
                     if not isinstance(meta, dict):
+                        continue
+                    if (node.name, mid_k.lower()) in self._warm_schedule_enabled_keys:
                         continue
                     pol = self._lookup_model_policy_locked(mid_k, meta)
                     if pol is None:
@@ -2164,22 +2345,339 @@ class ClusterRouter:
 
     def start_health_loop(self) -> None:
         with self._lock:
-            if self._health_thread is not None and self._health_thread.is_alive():
-                return
-            self._stop_event.clear()
-            self._health_thread = threading.Thread(
-                target=self._health_loop,
-                name="zako-gateway-health",
-                daemon=True,
-            )
-            self._health_thread.start()
+            if self._health_thread is None or not self._health_thread.is_alive():
+                self._stop_event.clear()
+                self._health_thread = threading.Thread(
+                    target=self._health_loop,
+                    name="zako-gateway-health",
+                    daemon=True,
+                )
+                self._health_thread.start()
+        self.start_warm_schedule_loop()
 
     def stop_health_loop(self) -> None:
         self._stop_event.set()
+        self._warm_schedule_wakeup.set()
         thread = self._health_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
         self._health_thread = None
+        self.stop_warm_schedule_loop()
+
+    # ------------------------------------------------------------------
+    # Warm / Cold Schedule Reconciliation
+    # ------------------------------------------------------------------
+
+    def attach_access_control(self, access_control: Optional[Any]) -> None:
+        with self._lock:
+            self._access_control = access_control
+        if access_control is not None:
+            self.trigger_warm_schedule_reconcile()
+
+    def trigger_warm_schedule_reconcile(
+        self,
+        *,
+        node_name: Optional[str] = None,
+        model_id: Optional[str] = None,
+        reset_phase: bool = False,
+    ) -> None:
+        if reset_phase:
+            with self._lock:
+                for key, st in list(self._warm_schedule_state.items()):
+                    if node_name is not None and key[0] != node_name:
+                        continue
+                    if model_id is not None and key[1] != model_id:
+                        continue
+                    st["last_applied_phase"] = None
+                    st["last_warm_attempt_at"] = 0.0
+        self._warm_schedule_wakeup.set()
+
+    def _is_model_unloaded_on_node(self, node: BackendNode, model_id: str) -> Optional[bool]:
+        """Return True if metadata explicitly reports model unloaded, False if loaded, None if unknown."""
+        meta = node.discovered_metadata.get(model_id)
+        if not isinstance(meta, dict):
+            low = model_id.strip().lower()
+            for k, v in node.discovered_metadata.items():
+                if str(k).strip().lower() == low and isinstance(v, dict):
+                    meta = v
+                    break
+        if not isinstance(meta, dict):
+            return None
+        if "engine_loaded" in meta and meta["engine_loaded"] is not None:
+            return not bool(meta["engine_loaded"])
+        state_val = meta.get("engine_state")
+        if isinstance(state_val, str) and state_val.strip():
+            low_state = state_val.strip().lower()
+            if low_state in ("unloaded", "cold", "idle_unloaded"):
+                return True
+            if low_state in ("loaded", "ready", "warm", "hot"):
+                return False
+        return None
+
+    def _execute_warm_worker(self, node_name: str, model_id: str) -> None:
+        key = (node_name, model_id)
+        ok = False
+        err_msg: Optional[str] = None
+        try:
+            ok, status_code, body = self.forward_model_lifecycle_to_node(
+                node_name, model_id, "warm"
+            )
+            if not ok:
+                err_obj = body.get("error") if isinstance(body, dict) else None
+                if isinstance(err_obj, dict):
+                    err_msg = str(err_obj.get("message") or f"HTTP {status_code}")
+                elif isinstance(err_obj, str) and err_obj:
+                    err_msg = err_obj
+                else:
+                    err_msg = f"warm failed (HTTP {status_code})"
+        except Exception as exc:
+            err_msg = str(exc)
+        with self._lock:
+            st = self._warm_schedule_state.setdefault(key, {})
+            st["warm_in_flight"] = False
+            st["last_action_at"] = time.time()
+            if ok:
+                st["last_applied_phase"] = "warm"
+                st["last_action"] = "pin+warm"
+                st["last_error"] = None
+            else:
+                st["last_action"] = "warm_failed"
+                st["last_error"] = err_msg or "warm failed"
+
+    def reconcile_warm_schedules_once(
+        self,
+        *,
+        now_utc: Optional[datetime] = None,
+        blocking_warm: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Evaluate all persisted warm schedules and reconcile worker policies/residency."""
+        ac = self._access_control
+        if ac is None or not hasattr(ac, "list_warm_schedules"):
+            return []
+        try:
+            schedules = ac.list_warm_schedules()
+        except Exception:
+            return []
+
+        enabled_keys: Set[Tuple[str, str]] = {
+            (str(s["node_name"]), str(s["model_id"]).lower())
+            for s in schedules
+            if s.get("enabled")
+        }
+        with self._lock:
+            self._warm_schedule_enabled_keys = enabled_keys
+
+        now_mono = time.monotonic()
+        results: List[Dict[str, Any]] = []
+
+        for sched in schedules:
+            node_name = str(sched["node_name"])
+            model_id = str(sched["model_id"])
+            key = (node_name, model_id)
+            try:
+                ev = evaluate_warm_schedule(sched, now_utc=now_utc)
+            except Exception as exc:
+                with self._lock:
+                    st = self._warm_schedule_state.setdefault(key, {})
+                    st["last_error"] = str(exc)
+                results.append({"node_name": node_name, "model_id": model_id, "error": str(exc)})
+                continue
+
+            if not sched.get("enabled"):
+                results.append({"node_name": node_name, "model_id": model_id, **ev})
+                continue
+
+            with self._lock:
+                node = self._nodes.get(node_name)
+                if (
+                    node is None
+                    or not node.enabled
+                    or not node.healthy
+                    or node.draining
+                    or not node.supports_model(model_id)
+                ):
+                    results.append({"node_name": node_name, "model_id": model_id, **ev, "skipped": "node_unavailable"})
+                    continue
+                st = self._warm_schedule_state.setdefault(key, {})
+                last_phase = st.get("last_applied_phase")
+                warm_in_flight = bool(st.get("warm_in_flight"))
+                last_attempt = float(st.get("last_warm_attempt_at") or 0.0)
+                unloaded_flag = self._is_model_unloaded_on_node(node, model_id)
+                active_reqs = int(node.active_requests)
+
+            cold_timeout = float(sched.get("cold_idle_timeout_sec", 300))
+
+            if ev["in_warm_window"]:
+                need_warm = (last_phase != "warm") or (unloaded_flag is True)
+                if need_warm:
+                    if warm_in_flight:
+                        results.append({"node_name": node_name, "model_id": model_id, **ev, "action": "warm_in_flight"})
+                        continue
+                    if last_attempt > 0.0 and (now_mono - last_attempt) < self._warm_schedule_backoff_s:
+                        results.append({"node_name": node_name, "model_id": model_id, **ev, "action": "backoff"})
+                        continue
+                    policy_ok = self._sync_model_policy_to_node(
+                        node, model_id, {"pin": True, "idle_timeout_sec": cold_timeout}
+                    )
+                    if not policy_ok:
+                        with self._lock:
+                            st = self._warm_schedule_state.setdefault(key, {})
+                            st["last_warm_attempt_at"] = now_mono
+                            st["last_action"] = "policy_failed"
+                            st["last_action_at"] = time.time()
+                            st["last_error"] = "POST /internal/engine/policy failed"
+                        results.append({"node_name": node_name, "model_id": model_id, **ev, "action": "policy_failed"})
+                        continue
+
+                    with self._lock:
+                        st = self._warm_schedule_state.setdefault(key, {})
+                        st["warm_in_flight"] = True
+                        st["last_warm_attempt_at"] = now_mono
+                        st["last_action"] = "warming"
+                        st["last_action_at"] = time.time()
+
+                    if blocking_warm:
+                        self._execute_warm_worker(node_name, model_id)
+                    else:
+                        t = threading.Thread(
+                            target=self._execute_warm_worker,
+                            args=(node_name, model_id),
+                            name=f"zako-warm-{node_name}-{model_id}",
+                            daemon=True,
+                        )
+                        t.start()
+                    results.append({"node_name": node_name, "model_id": model_id, **ev, "action": "pin+warm"})
+                else:
+                    results.append({"node_name": node_name, "model_id": model_id, **ev, "action": "noop"})
+            else:
+                if last_phase != "cold":
+                    policy_ok = self._sync_model_policy_to_node(
+                        node, model_id, {"pin": False, "idle_timeout_sec": cold_timeout}
+                    )
+                    if not policy_ok:
+                        with self._lock:
+                            st = self._warm_schedule_state.setdefault(key, {})
+                            st["last_action"] = "policy_failed"
+                            st["last_action_at"] = time.time()
+                            st["last_error"] = "POST /internal/engine/policy failed"
+                        results.append({"node_name": node_name, "model_id": model_id, **ev, "action": "policy_failed"})
+                        continue
+                    action_str = "unpin"
+                    err_str: Optional[str] = None
+                    if bool(sched.get("unload_on_cold", False)) and active_reqs == 0:
+                        u_ok, u_status, u_body = self.forward_model_lifecycle_to_node(
+                            node_name, model_id, "unload", force=False
+                        )
+                        if u_ok:
+                            action_str = "unpin+unload"
+                        else:
+                            action_str = "unpin+unload_skipped"
+                            err_obj = u_body.get("error") if isinstance(u_body, dict) else None
+                            if isinstance(err_obj, dict):
+                                err_str = str(err_obj.get("message") or f"unload HTTP {u_status}")
+                            elif isinstance(err_obj, str) and err_obj:
+                                err_str = err_obj
+                            else:
+                                err_str = f"unload failed (HTTP {u_status})"
+                    with self._lock:
+                        st = self._warm_schedule_state.setdefault(key, {})
+                        st["last_applied_phase"] = "cold"
+                        st["last_action"] = action_str
+                        st["last_action_at"] = time.time()
+                        st["last_error"] = err_str
+                    results.append({"node_name": node_name, "model_id": model_id, **ev, "action": action_str})
+                else:
+                    results.append({"node_name": node_name, "model_id": model_id, **ev, "action": "noop"})
+
+        return results
+
+    def reset_warm_schedule_policy(self, node_name: str, model_id: str) -> None:
+        """Clear runtime schedule tracking and reset worker pin=False after schedule deletion."""
+        key = (node_name, model_id)
+        with self._lock:
+            self._warm_schedule_state.pop(key, None)
+            self._warm_schedule_enabled_keys.discard((node_name, model_id.lower()))
+            node = self._nodes.get(node_name)
+            static_pol = self._lookup_model_policy_locked(model_id)
+            idle_sec = float(static_pol["idle_timeout_sec"]) if static_pol else 300.0
+        if node is not None and node.enabled and node.healthy and not node.draining:
+            self._sync_model_policy_to_node(
+                node, model_id, {"pin": False, "idle_timeout_sec": idle_sec}
+            )
+
+    def get_warm_schedules_status(
+        self,
+        *,
+        now_utc: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return all persisted warm schedules enriched with live computed phase and status."""
+        ac = self._access_control
+        if ac is None or not hasattr(ac, "list_warm_schedules"):
+            return []
+        try:
+            schedules = ac.list_warm_schedules()
+        except Exception:
+            return []
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            nodes_snap = dict(self._nodes)
+            state_snap = {k: dict(v) for k, v in self._warm_schedule_state.items()}
+        for sched in schedules:
+            node_name = str(sched["node_name"])
+            model_id = str(sched["model_id"])
+            key = (node_name, model_id)
+            try:
+                ev = evaluate_warm_schedule(sched, now_utc=now_utc)
+            except Exception as exc:
+                ev = {
+                    "in_warm_window": False,
+                    "phase": "disabled",
+                    "local_time": "",
+                    "next_transition": None,
+                    "eval_error": str(exc),
+                }
+            st = state_snap.get(key, {})
+            node = nodes_snap.get(node_name)
+            node_online = bool(node is not None and node.enabled and node.healthy and not node.draining)
+            out.append({
+                **sched,
+                **ev,
+                "node_online": node_online,
+                "last_applied_phase": st.get("last_applied_phase"),
+                "last_action": st.get("last_action"),
+                "last_action_at": st.get("last_action_at"),
+                "last_error": st.get("last_error"),
+                "warm_in_flight": bool(st.get("warm_in_flight", False)),
+            })
+        return out
+
+    def _warm_schedule_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._warm_schedule_wakeup.clear()
+            try:
+                self.reconcile_warm_schedules_once()
+            except Exception:
+                pass
+            self._warm_schedule_wakeup.wait(self._warm_schedule_interval_s)
+
+    def start_warm_schedule_loop(self) -> None:
+        with self._lock:
+            if self._warm_schedule_thread is not None and self._warm_schedule_thread.is_alive():
+                return
+            self._warm_schedule_wakeup.clear()
+            self._warm_schedule_thread = threading.Thread(
+                target=self._warm_schedule_loop,
+                name="zako-gateway-warm-scheduler",
+                daemon=True,
+            )
+            self._warm_schedule_thread.start()
+
+    def stop_warm_schedule_loop(self) -> None:
+        self._warm_schedule_wakeup.set()
+        thread = self._warm_schedule_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._warm_schedule_thread = None
 
     def fetch_live_models(self, node: BackendNode) -> List[Dict[str, Any]]:
         """Query GET <url>/v1/models on a node and return model objects."""

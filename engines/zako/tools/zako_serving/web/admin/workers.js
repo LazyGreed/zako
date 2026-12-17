@@ -5,10 +5,34 @@
   Z._loaded.workers = true;
   const { SYSRES_REFRESH_MS, state, el, clearNode, fmtInt, fmtCompact, showToast, apiRequest, openConfirmModal } = Z;
 
+  let wsEditorDirty = false;
+  let wsEditingKey = null;
+
+  async function fetchWarmSchedules(keyOverride, silent) {
+    try {
+      const data = await apiRequest("GET", "/admin/api/cluster/schedules", undefined, keyOverride);
+      state.warmSchedules = Array.isArray(data && data.schedules) ? data.schedules : [];
+      const rawTargets = (data && (data.available_targets || data.targets)) || [];
+      state.warmScheduleTargets = Array.isArray(rawTargets) ? rawTargets : [];
+      return true;
+    } catch (err) {
+      if (err.status === 404) {
+        state.warmSchedules = [];
+        state.warmScheduleTargets = [];
+        return false;
+      }
+      if (!silent && err.status !== 401 && err.status !== 403) {
+        showToast("Warm schedules refresh failed: " + err.message, "error");
+      }
+      return false;
+    }
+  }
+
   async function fetchCluster(keyOverride, silent) {
     try {
       const data = await apiRequest("GET", "/admin/api/cluster", undefined, keyOverride);
       state.cluster = data;
+      await fetchWarmSchedules(keyOverride, true);
       return true;
     } catch (err) {
       if (err.status === 404) {
@@ -314,12 +338,13 @@
         clearNode(tbody);
         tbody.appendChild(
           el("tr", null, el("td", {
-            colspan: "11",
+            colspan: "8",
             className: "empty-cell",
             textContent: "Cluster routing not configured on this server.",
           }))
         );
       }
+      renderWarmSchedules();
       return;
     }
     const nodes = Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
@@ -355,12 +380,13 @@
           "tr",
           null,
           el("td", {
-            colspan: "11",
+            colspan: "8",
             className: "empty-cell",
             textContent: "No cluster nodes configured.",
           })
         )
       );
+      renderWarmSchedules();
       return;
     }
 
@@ -629,8 +655,20 @@
         }
         const engState = md.engine_state ? String(md.engine_state).toLowerCase() : "";
         const isLoading = engState === "loading";
-        const isLoaded = !isLoading && (md.engine_loaded === true || engState === "loaded");
-        const isUnloaded = !isLoading && (md.engine_loaded === false || engState === "unloaded");
+        const isLoaded =
+          !isLoading &&
+          (md.engine_loaded === true ||
+            md.loaded === true ||
+            engState === "loaded" ||
+            engState === "warm" ||
+            engState === "ready");
+        const isUnloaded =
+          !isLoading &&
+          !isLoaded &&
+          (md.engine_loaded === false ||
+            md.loaded === false ||
+            engState === "unloaded" ||
+            engState === "cold");
         const stateLabel = isLoading
           ? "Loading"
           : isLoaded
@@ -733,7 +771,32 @@
         onClick: () => confirmRemoveNode(node),
       });
 
-      nameCell.appendChild(el("div", { className: "user-cell-sub cluster-endpoint", textContent: url, title: url }));
+      const ctxText =
+        node.max_ctx !== undefined && node.max_ctx !== null
+          ? fmtCompact(node.max_ctx) + " ctx"
+          : null;
+      const workerIdentCell = el("td", { className: "worker-ident-cell" }, [
+        el("div", { className: "worker-ident-head" }, [
+          el("span", { className: "user-cell-name", textContent: name }),
+          el("span", { className: "badge " + tierClass, textContent: tier }),
+          statusPill,
+          drainingBadge,
+          cooldownBadge,
+          node.operator_hold
+            ? el("span", { className: "badge badge-expired", textContent: "Operator hold" })
+            : null,
+          node.enabled === false
+            ? el("span", { className: "badge badge-muted", textContent: "Disabled" })
+            : null,
+        ]),
+        el("div", { className: "worker-ident-meta" }, [
+          el("span", { className: "user-cell-sub cluster-endpoint", textContent: url, title: url }),
+          ctxText ? el("span", { className: "worker-ctx-pill", textContent: ctxText, title: "Max context: " + fmtInt(node.max_ctx) }) : null,
+        ]),
+        !healthy && lastErr
+          ? el("div", { className: "node-error-sub", title: lastErr, textContent: lastErr })
+          : null,
+      ]);
       const stackCell = (...pairs) =>
         el(
           "td",
@@ -750,16 +813,19 @@
           )
         );
       const tr = el("tr", null, [
-        nameCell, tierCell, statusCell, maxCtxCell,
+        workerIdentCell,
         stackCell([execSlots !== null ? "Exec" : "Active", concCell], [hasMaxQueue ? "Queue" : "Queued", queueCell]),
-        stackCell(["tok/s",tpsCell],["TTFT ms",ttftCell]),
-        stackCell(["Cache",cacheHitCell],["Slots",utilCell]),
-        memCell, reqsCell, modelsCell,
+        stackCell(["tok/s", tpsCell], ["TTFT ms", ttftCell]),
+        stackCell(["Cache", cacheHitCell], ["Slots", utilCell]),
+        memCell,
+        reqsCell,
+        modelsCell,
         el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [editBtn, drainBtn, resetCooldownBtn, removeBtn])),
       ]);
       tbody.appendChild(tr);
     }
     Z.renderKeyPolicyModelsPicker();
+    renderWarmSchedules();
   }
 
   async function handleWorkerModelLifecycle(node, modelId, action, button) {
@@ -1359,14 +1425,31 @@
         ]);
 
       const metricsStrip = el("div", { className: "ops-node-metrics" }, [
-        makeTile("Active / Slots", slotsMain, slotsSub),
+        makeTile("Active", slotsMain, slotsSub),
         makeTile("Queue", queueMain, queueSub),
-        makeTile("Memory / Budget", memMain, memSub),
+        makeTile("Memory", memMain, memSub),
         makeTile("Perf / Cache", tpsVal, perfSub),
         makeTile("Weight", String(effWeight), weightSub),
       ]);
 
-      // Loaded Models row
+      // Configured Models row (with live loaded/unloaded hint when available)
+      const detailStateMap = new Map();
+      if (Array.isArray(n?.model_details)) {
+        for (const md of n.model_details) {
+          if (md && md.id) {
+            const st = md.engine_state ? String(md.engine_state).toLowerCase() : "";
+            const lbl =
+              st === "loading"
+                ? "loading"
+                : md.engine_loaded === true || st === "loaded"
+                  ? "loaded"
+                  : md.engine_loaded === false || st === "unloaded"
+                    ? "unloaded"
+                    : null;
+            if (lbl) detailStateMap.set(String(md.id), lbl);
+          }
+        }
+      }
       const modelChips = [];
       if (n?.model_slots && typeof n.model_slots === "object" && !Array.isArray(n.model_slots)) {
         for (const [mid, s] of Object.entries(n.model_slots)) {
@@ -1375,10 +1458,12 @@
             val !== undefined && val !== null && Number.isFinite(Number(val))
               ? `${Number(val)} ${Number(val) === 1 ? "slot" : "slots"}`
               : null;
+          const stLbl = detailStateMap.get(mid) || null;
           modelChips.push(
             el("span", { className: "ops-model-chip" }, [
               el("span", { className: "ops-model-chip-id", textContent: mid }),
               slotLabel ? el("span", { className: "ops-model-chip-slots", textContent: slotLabel }) : null,
+              stLbl ? el("span", { className: "ops-model-chip-slots", textContent: stLbl }) : null,
             ])
           );
         }
@@ -1386,16 +1471,18 @@
         for (const mEntry of n.models) {
           const mid = typeof mEntry === "string" ? mEntry : (mEntry && (mEntry.id || mEntry.model_id));
           if (!mid) continue;
+          const stLbl = detailStateMap.get(mid) || null;
           modelChips.push(
             el("span", { className: "ops-model-chip" }, [
               el("span", { className: "ops-model-chip-id", textContent: mid }),
+              stLbl ? el("span", { className: "ops-model-chip-slots", textContent: stLbl }) : null,
             ])
           );
         }
       }
 
       const modelsRow = el("div", { className: "ops-node-models" }, [
-        el("span", { className: "ops-models-label", textContent: "Loaded models" }),
+        el("span", { className: "ops-models-label", textContent: "Models" }),
         el(
           "div",
           { className: "ops-model-chips" },
@@ -1438,10 +1525,383 @@
     }
   }
 
+  const WS_DAY_LABELS = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
+  const WS_ALL_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+  function formatScheduleDays(days) {
+    const arr = Array.isArray(days) ? days.map((d) => String(d).toLowerCase()) : [];
+    const set = new Set(arr);
+    if (WS_ALL_DAYS.every((d) => set.has(d))) return "Daily";
+    if (["mon", "tue", "wed", "thu", "fri"].every((d) => set.has(d)) && !set.has("sat") && !set.has("sun")) {
+      return "Weekdays";
+    }
+    if (set.size === 2 && set.has("sat") && set.has("sun")) return "Weekends";
+    return WS_ALL_DAYS.filter((d) => set.has(d)).map((d) => WS_DAY_LABELS[d]).join(", ") || "—";
+  }
+
+  function formatActionTime(ts) {
+    if (!ts || !Number.isFinite(Number(ts))) return "";
+    const diff = Math.max(0, Math.round(Date.now() / 1000 - Number(ts)));
+    if (diff < 60) return diff + "s ago";
+    if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+    if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+    return new Date(Number(ts) * 1000).toLocaleDateString();
+  }
+
+  function getWarmScheduleTargetsList() {
+    const map = new Map();
+    const targets = Array.isArray(state.warmScheduleTargets) ? state.warmScheduleTargets : [];
+    for (const t of targets) {
+      if (!t || !t.node_name) continue;
+      map.set(String(t.node_name), Array.isArray(t.models) ? t.models.slice() : []);
+    }
+    const nodes = state.cluster && Array.isArray(state.cluster.nodes) ? state.cluster.nodes : [];
+    for (const n of nodes) {
+      if (!n || !n.name) continue;
+      const nm = String(n.name);
+      const raw =
+        Array.isArray(n.discovered_models) && n.discovered_models.length > 0
+          ? n.discovered_models
+          : Array.isArray(n.models)
+            ? n.models
+            : [];
+      const cleaned = raw.filter((m) => typeof m === "string" && m.trim() && m !== "*");
+      if (!map.has(nm) || map.get(nm).length === 0) {
+        map.set(nm, cleaned);
+      }
+    }
+    return map;
+  }
+
+  function populateWarmScheduleModels(nodeName, preferredModel) {
+    const modelSel = document.getElementById("ws-model-select");
+    if (!modelSel) return;
+    const targets = getWarmScheduleTargetsList();
+    const models = targets.get(nodeName) || [];
+    clearNode(modelSel);
+    if (models.length === 0) {
+      modelSel.appendChild(el("option", { value: "", textContent: "(Use custom model ID below)" }));
+    } else {
+      for (const mid of models) {
+        modelSel.appendChild(el("option", { value: mid, textContent: mid }));
+      }
+      modelSel.appendChild(el("option", { value: "", textContent: "Custom model ID…" }));
+    }
+    if (preferredModel && models.includes(preferredModel)) {
+      modelSel.value = preferredModel;
+    } else if (models.length > 0 && !preferredModel) {
+      modelSel.value = models[0];
+    } else {
+      modelSel.value = "";
+    }
+  }
+
+  function populateWarmScheduleTargets(preserveSelection) {
+    const nodeSel = document.getElementById("ws-node-select");
+    if (!nodeSel) return;
+    const prevNode = preserveSelection ? nodeSel.value : "";
+    const modelSel = document.getElementById("ws-model-select");
+    const prevModel = preserveSelection && modelSel ? modelSel.value : "";
+    const targets = getWarmScheduleTargetsList();
+    const nodeNames = Array.from(targets.keys());
+    if (prevNode && !targets.has(prevNode)) {
+      nodeNames.unshift(prevNode);
+    }
+    clearNode(nodeSel);
+    if (nodeNames.length === 0) {
+      nodeSel.appendChild(el("option", { value: "", textContent: "No cluster nodes available" }));
+    } else {
+      for (const nm of nodeNames) {
+        nodeSel.appendChild(el("option", { value: nm, textContent: nm }));
+      }
+    }
+    const chosenNode = prevNode && nodeNames.includes(prevNode) ? prevNode : (nodeNames[0] || "");
+    nodeSel.value = chosenNode;
+    populateWarmScheduleModels(chosenNode, prevModel);
+  }
+
+  function resetWarmScheduleForm(closeEditor) {
+    wsEditorDirty = false;
+    wsEditingKey = null;
+    const titleEl = document.getElementById("warm-schedule-editor-title");
+    if (titleEl) titleEl.textContent = "Add warm / cold schedule";
+    populateWarmScheduleTargets(false);
+    const customInput = document.getElementById("ws-model-custom");
+    if (customInput) customInput.value = "";
+    const startEl = document.getElementById("ws-warm-start");
+    if (startEl) startEl.value = "08:00";
+    const endEl = document.getElementById("ws-warm-end");
+    if (endEl) endEl.value = "23:00";
+    const tzEl = document.getElementById("ws-timezone");
+    if (tzEl) tzEl.value = "+07:00";
+    const idleEl = document.getElementById("ws-cold-idle");
+    if (idleEl) idleEl.value = "300";
+    const enabledEl = document.getElementById("ws-enabled");
+    if (enabledEl) enabledEl.checked = true;
+    const unloadEl = document.getElementById("ws-unload-on-cold");
+    if (unloadEl) unloadEl.checked = false;
+    document.querySelectorAll('#warm-schedule-form input[name="ws-day"]').forEach((cb) => {
+      cb.checked = true;
+    });
+    if (closeEditor) {
+      const details = document.getElementById("warm-schedule-editor");
+      if (details) details.open = false;
+    }
+  }
+
+  function openWarmScheduleEditor(schedule) {
+    const details = document.getElementById("warm-schedule-editor");
+    const titleEl = document.getElementById("warm-schedule-editor-title");
+    populateWarmScheduleTargets(false);
+    if (!schedule) {
+      resetWarmScheduleForm(false);
+      if (details) details.open = true;
+      return;
+    }
+    wsEditingKey = `${schedule.node_name}::${schedule.model_id}`;
+    wsEditorDirty = true;
+    if (titleEl) {
+      titleEl.textContent = `Edit schedule: ${schedule.node_name} / ${schedule.model_id}`;
+    }
+    const nodeSel = document.getElementById("ws-node-select");
+    if (nodeSel) {
+      if (!Array.from(nodeSel.options).some((o) => o.value === schedule.node_name)) {
+        nodeSel.appendChild(el("option", { value: schedule.node_name, textContent: schedule.node_name }));
+      }
+      nodeSel.value = schedule.node_name;
+    }
+    populateWarmScheduleModels(schedule.node_name, schedule.model_id);
+    const modelSel = document.getElementById("ws-model-select");
+    const customInput = document.getElementById("ws-model-custom");
+    if (modelSel && modelSel.value === schedule.model_id) {
+      if (customInput) customInput.value = "";
+    } else if (customInput) {
+      customInput.value = schedule.model_id || "";
+    }
+    const startEl = document.getElementById("ws-warm-start");
+    if (startEl) startEl.value = schedule.warm_start || "08:00";
+    const endEl = document.getElementById("ws-warm-end");
+    if (endEl) endEl.value = schedule.warm_end || "23:00";
+    const tzEl = document.getElementById("ws-timezone");
+    if (tzEl) tzEl.value = schedule.timezone || "+07:00";
+    const idleEl = document.getElementById("ws-cold-idle");
+    if (idleEl) idleEl.value = String(schedule.cold_idle_timeout_sec ?? 300);
+    const enabledEl = document.getElementById("ws-enabled");
+    if (enabledEl) enabledEl.checked = Boolean(schedule.enabled);
+    const unloadEl = document.getElementById("ws-unload-on-cold");
+    if (unloadEl) unloadEl.checked = Boolean(schedule.unload_on_cold);
+    const activeDays = new Set(Array.isArray(schedule.days) ? schedule.days.map((d) => String(d).toLowerCase()) : WS_ALL_DAYS);
+    document.querySelectorAll('#warm-schedule-form input[name="ws-day"]').forEach((cb) => {
+      cb.checked = activeDays.has(cb.value);
+    });
+    if (details) {
+      details.open = true;
+      details.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  function renderWarmSchedules() {
+    const tbody = document.getElementById("warm-schedules-tbody");
+    const countEl = document.getElementById("warm-schedules-count");
+    if (!tbody) return;
+    const schedules = Array.isArray(state.warmSchedules) ? state.warmSchedules : [];
+    if (countEl) {
+      countEl.textContent = fmtInt(schedules.length) + (schedules.length === 1 ? " schedule" : " schedules");
+    }
+
+    const details = document.getElementById("warm-schedule-editor");
+    const editorOpen = Boolean(details && details.open);
+    if (!wsEditorDirty && !editorOpen) {
+      populateWarmScheduleTargets(true);
+    }
+
+    clearNode(tbody);
+    if (schedules.length === 0) {
+      tbody.appendChild(
+        el("tr", null, el("td", {
+          colspan: "8",
+          className: "empty-cell",
+          textContent: "No warm/cold schedules configured.",
+        }))
+      );
+      return;
+    }
+
+    for (const s of schedules) {
+      const phase = String(s.phase || (s.enabled ? "cold" : "disabled")).toLowerCase();
+      const phaseClass =
+        phase === "warm"
+          ? "badge badge-warm"
+          : phase === "cold"
+            ? "badge badge-cold"
+            : "badge badge-disabled";
+      const phaseText = phase.toUpperCase();
+      const windowMain = `${s.warm_start || "08:00"}–${s.warm_end || "23:00"} ${s.timezone || "+07:00"}`;
+      const nextSub = s.next_transition ? `next: ${s.next_transition}` : (s.local_time ? `local: ${s.local_time}` : "");
+      const actionMain = s.last_action || "—";
+      const actionTime = formatActionTime(s.last_action_at);
+      const errText = s.last_error ? String(s.last_error) : "";
+
+      const toggleBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-xs",
+        textContent: s.enabled ? "Disable" : "Enable",
+        onClick: (e) => handleToggleWarmSchedule(s, e.currentTarget),
+      });
+      const editBtn = el("button", {
+        type: "button",
+        className: "btn-outline btn-xs",
+        textContent: "Edit",
+        onClick: () => openWarmScheduleEditor(s),
+      });
+      const deleteBtn = el("button", {
+        type: "button",
+        className: "btn-danger-ghost btn-xs",
+        textContent: "Delete",
+        onClick: () => handleDeleteWarmSchedule(s),
+      });
+
+      const tr = el("tr", null, [
+        el("td", null, el("span", { className: "user-cell-name", textContent: s.node_name || "—" })),
+        el("td", { className: "mono-cell", textContent: s.model_id || "—" }),
+        el("td", null, [
+          el("div", { className: "ws-window-main", textContent: windowMain }),
+          nextSub ? el("div", { className: "ws-sub", textContent: nextSub }) : null,
+        ]),
+        el("td", { className: "mono-cell", textContent: formatScheduleDays(s.days) }),
+        el("td", { className: "num" }, [
+          el("span", { textContent: fmtInt(s.cold_idle_timeout_sec ?? 300) + "s" }),
+          s.unload_on_cold ? el("div", { className: "ws-sub", textContent: "unload on cold" }) : null,
+        ]),
+        el("td", null, [
+          el("span", { className: phaseClass, textContent: phaseText }),
+          s.node_online === false ? el("div", { className: "ws-sub", textContent: "node offline" }) : null,
+        ]),
+        el("td", null, [
+          el("div", { className: "mono-cell", textContent: actionTime ? `${actionMain} (${actionTime})` : actionMain }),
+          errText ? el("div", { className: "ws-sub ws-sub-err", title: errText, textContent: errText }) : null,
+        ]),
+        el("td", { className: "actions-col" }, el("div", { className: "row-actions" }, [editBtn, toggleBtn, deleteBtn])),
+      ]);
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function handleSaveWarmSchedule(e) {
+    e.preventDefault();
+    const nodeName = (document.getElementById("ws-node-select")?.value || "").trim();
+    const customModel = (document.getElementById("ws-model-custom")?.value || "").trim();
+    const selectedModel = (document.getElementById("ws-model-select")?.value || "").trim();
+    const modelId = customModel || selectedModel;
+    const warmStart = (document.getElementById("ws-warm-start")?.value || "").trim();
+    const warmEnd = (document.getElementById("ws-warm-end")?.value || "").trim();
+    const timezone = (document.getElementById("ws-timezone")?.value || "+07:00").trim();
+    const coldIdle = Number(document.getElementById("ws-cold-idle")?.value ?? 300);
+    const enabled = Boolean(document.getElementById("ws-enabled")?.checked);
+    const unloadOnCold = Boolean(document.getElementById("ws-unload-on-cold")?.checked);
+    const days = Array.from(document.querySelectorAll('#warm-schedule-form input[name="ws-day"]:checked')).map((cb) => cb.value);
+
+    if (!nodeName) {
+      showToast("Select a worker node.", "error");
+      return;
+    }
+    if (!modelId) {
+      showToast("Select a model or enter a model ID.", "error");
+      return;
+    }
+    if (days.length === 0) {
+      showToast("Select at least one day of the week.", "error");
+      return;
+    }
+    const btn = document.getElementById("ws-save-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const url = `/admin/api/cluster/schedules/${encodeURIComponent(nodeName)}/${encodeURIComponent(modelId)}`;
+      await apiRequest("PUT", url, {
+        enabled,
+        timezone,
+        days,
+        warm_start: warmStart,
+        warm_end: warmEnd,
+        cold_idle_timeout_sec: coldIdle,
+        unload_on_cold: unloadOnCold,
+      });
+      showToast(`Saved warm/cold schedule for ${nodeName} / ${modelId}.`, "ok");
+      resetWarmScheduleForm(true);
+      await fetchWarmSchedules(undefined, true);
+      renderWarmSchedules();
+    } catch (err) {
+      showToast("Save schedule failed: " + err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleToggleWarmSchedule(schedule, btn) {
+    if (!schedule) return;
+    if (btn) btn.disabled = true;
+    try {
+      const url = `/admin/api/cluster/schedules/${encodeURIComponent(schedule.node_name)}/${encodeURIComponent(schedule.model_id)}`;
+      await apiRequest("PUT", url, {
+        enabled: !schedule.enabled,
+        timezone: schedule.timezone,
+        days: schedule.days,
+        warm_start: schedule.warm_start,
+        warm_end: schedule.warm_end,
+        cold_idle_timeout_sec: schedule.cold_idle_timeout_sec,
+        unload_on_cold: schedule.unload_on_cold,
+      });
+      showToast(`${!schedule.enabled ? "Enabled" : "Disabled"} schedule for ${schedule.node_name} / ${schedule.model_id}.`, "ok");
+      await fetchWarmSchedules(undefined, true);
+      renderWarmSchedules();
+    } catch (err) {
+      showToast("Toggle schedule failed: " + err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function handleDeleteWarmSchedule(schedule) {
+    if (!schedule) return;
+    openConfirmModal({
+      title: "Delete warm / cold schedule",
+      body: `Remove schedule for ${schedule.node_name} / ${schedule.model_id} and unpin the model?`,
+      confirmLabel: "Delete",
+      onConfirm: async () => {
+        const url = `/admin/api/cluster/schedules/${encodeURIComponent(schedule.node_name)}/${encodeURIComponent(schedule.model_id)}`;
+        await apiRequest("DELETE", url);
+        showToast(`Deleted schedule for ${schedule.node_name} / ${schedule.model_id}.`, "ok");
+        await fetchWarmSchedules(undefined, true);
+        renderWarmSchedules();
+      },
+    });
+  }
+
   function initWorkers() {
     // Cluster panel & worker edit modal
     document.getElementById("probe-cluster-btn").addEventListener("click", handleProbeCluster);
     document.getElementById("add-node-form").addEventListener("submit", handleAddNode);
+    const newWsBtn = document.getElementById("new-warm-schedule-btn");
+    const wsForm = document.getElementById("warm-schedule-form");
+    const wsCancelBtn = document.getElementById("ws-cancel-btn");
+    const wsNodeSelect = document.getElementById("ws-node-select");
+    if (newWsBtn) newWsBtn.addEventListener("click", () => openWarmScheduleEditor(null));
+    if (wsCancelBtn) wsCancelBtn.addEventListener("click", () => resetWarmScheduleForm(true));
+    if (wsNodeSelect) {
+      wsNodeSelect.addEventListener("change", () => {
+        wsEditorDirty = true;
+        populateWarmScheduleModels(wsNodeSelect.value, "");
+      });
+    }
+    if (wsForm) {
+      wsForm.addEventListener("input", () => {
+        wsEditorDirty = true;
+      });
+      wsForm.addEventListener("change", () => {
+        wsEditorDirty = true;
+      });
+      wsForm.addEventListener("submit", handleSaveWarmSchedule);
+    }
     const nodeModalClose = document.getElementById("node-modal-close");
     const nodeModalCancel = document.getElementById("node-modal-cancel");
     const nodeModalForm = document.getElementById("node-modal-form");
@@ -1472,5 +1932,5 @@
 
   }
 
-  Object.assign(Z, { fetchCluster, stopSysResPolling, syncSysResPolling, fetchSystemResources, fmtUptime, fmtNum1, barClassForPct, buildMetricRow, buildTelemetryCard, hostReportsMatch, groupTelemetryHosts, renderSystemResources, renderClusterPanel, handleClearNodeCooldown, handleProbeCluster, handleAddNode, handleToggleDrainNode, openNodeModal, closeNodeModal, handleNodeModalSubmit, confirmRemoveNode, opsMessage, refreshWorkerPolicies, opsEmpty, opsMutation, renderOperationNodes, initWorkers });
+  Object.assign(Z, { fetchCluster, fetchWarmSchedules, renderWarmSchedules, openWarmScheduleEditor, resetWarmScheduleForm, stopSysResPolling, syncSysResPolling, fetchSystemResources, fmtUptime, fmtNum1, barClassForPct, buildMetricRow, buildTelemetryCard, hostReportsMatch, groupTelemetryHosts, renderSystemResources, renderClusterPanel, handleClearNodeCooldown, handleProbeCluster, handleAddNode, handleToggleDrainNode, openNodeModal, closeNodeModal, handleNodeModalSubmit, confirmRemoveNode, opsMessage, refreshWorkerPolicies, opsEmpty, opsMutation, renderOperationNodes, initWorkers });
 })();

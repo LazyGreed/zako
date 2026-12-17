@@ -283,6 +283,31 @@ def dispatch_get(
         handler._send_json(200, collect_cluster_system_resources(router))
         return
 
+    if path == "/admin/api/cluster/schedules":
+        if handler._require_admin() is None:
+            return
+        with router._lock:
+            targets = []
+            for node in router._nodes.values():
+                node_models = (
+                    list(node.discovered_models)
+                    if node.discovered_models
+                    else [m for m in node.models if m != "*"]
+                )
+                targets.append({
+                    "node_name": node.name,
+                    "healthy": bool(node.healthy and node.enabled and not node.draining),
+                    "models": node_models,
+                })
+        handler._send_json(
+            200,
+            {
+                "schedules": router.get_warm_schedules_status(),
+                "available_targets": targets,
+            },
+        )
+        return
+
     if path == "/admin/api/cluster":
         if handler._require_admin() is None:
             return
@@ -438,6 +463,49 @@ def _upsert_routing_group(
     handler._send_json(200, {"ok": True, "group": group})
 
 
+def _upsert_warm_schedule(
+    handler: Any,
+    router: ClusterRouter,
+    access_controller: Optional[AccessController],
+    node_name: str,
+    model_id: str,
+    body: Dict[str, Any],
+) -> None:
+    if access_controller is None:
+        handler._send_error(
+            503,
+            "Access controller is not configured",
+            "server_error",
+            "unavailable",
+        )
+        return
+    try:
+        saved = access_controller.upsert_warm_schedule(node_name, model_id, body)
+    except AccessControlError as exc:
+        handler._send_error(
+            exc.http_status,
+            str(exc),
+            "invalid_request_error",
+            exc.error_code,
+        )
+        return
+    router.trigger_warm_schedule_reconcile(
+        node_name=saved["node_name"],
+        model_id=saved["model_id"],
+        reset_phase=True,
+    )
+    enriched = next(
+        (
+            item
+            for item in router.get_warm_schedules_status()
+            if item["node_name"] == saved["node_name"]
+            and item["model_id"] == saved["model_id"]
+        ),
+        saved,
+    )
+    handler._send_json(200, {"ok": True, "schedule": enriched})
+
+
 def dispatch_put(
     handler: Any,
     router: ClusterRouter,
@@ -445,6 +513,26 @@ def dispatch_put(
     path: str,
 ) -> None:
     """Route all gateway `PUT` endpoints."""
+    if path.startswith("/admin/api/cluster/schedules/"):
+        rest = path[len("/admin/api/cluster/schedules/") :]
+        if "/" in rest:
+            raw_node, raw_model = rest.split("/", 1)
+            if raw_node and raw_model:
+                if handler._require_admin() is None:
+                    return
+                body = handler._read_json_object()
+                if body is None:
+                    return
+                _upsert_warm_schedule(
+                    handler,
+                    router,
+                    access_controller,
+                    unquote(raw_node),
+                    unquote(raw_model),
+                    body,
+                )
+                return
+
     if path.startswith("/admin/api/routing/groups/"):
         raw_name = path[len("/admin/api/routing/groups/") :]
         if raw_name and "/" not in raw_name:
@@ -493,6 +581,38 @@ def dispatch_delete(
                 return
             handler._send_json(200, {"ok": True})
             return
+
+    if path.startswith("/admin/api/cluster/schedules/"):
+        rest = path[len("/admin/api/cluster/schedules/") :]
+        if "/" in rest:
+            raw_node, raw_model = rest.split("/", 1)
+            if raw_node and raw_model:
+                if handler._require_admin() is None:
+                    return
+                if access_controller is None:
+                    handler._send_error(
+                        503,
+                        "Access controller is not configured",
+                        "server_error",
+                        "unavailable",
+                    )
+                    return
+                node_name = unquote(raw_node)
+                model_id = unquote(raw_model)
+                if not access_controller.delete_warm_schedule(node_name, model_id):
+                    handler._send_error(
+                        404,
+                        f"Warm schedule '{node_name}/{model_id}' not found",
+                        "invalid_request_error",
+                        "schedule_not_found",
+                    )
+                    return
+                router.reset_warm_schedule_policy(node_name, model_id)
+                handler._send_json(
+                    200,
+                    {"deleted": True, "node_name": node_name, "model_id": model_id},
+                )
+                return
 
     if path.startswith("/admin/api/cluster/nodes/"):
         raw_name = path[len("/admin/api/cluster/nodes/") :]
@@ -582,6 +702,17 @@ def _handle_post_admin_cluster(
         )
         node = router.set_node_policy(name, policy)
         handler._send_json(200, {"node": node, "policy": policy})
+        return True
+
+    if path == "/admin/api/cluster/schedules":
+        if handler._require_admin() is None:
+            return True
+        body = handler._read_json_object()
+        if body is None:
+            return True
+        node_name = str(body.get("node_name") or "").strip()
+        model_id = str(body.get("model_id") or "").strip()
+        _upsert_warm_schedule(handler, router, access_controller, node_name, model_id, body)
         return True
 
     if path == "/admin/api/cluster/nodes":

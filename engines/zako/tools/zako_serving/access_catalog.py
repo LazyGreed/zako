@@ -3,13 +3,137 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import time
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .access_types import AccessControlError, AuthContext, _validate_positive_int
 from .model_configs import KV_BYTES_PER_ELEM, calculate_model_resources
+
+_VALID_SCHEDULE_DAYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_VALID_SCHEDULE_DAYS_SET = frozenset(_VALID_SCHEDULE_DAYS)
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_FIXED_OFFSET_RE = re.compile(r"^([+-])(\d{2}):(\d{2})$")
+
+
+def _validate_schedule_hhmm(field: str, raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise AccessControlError(
+            f"Field '{field}' must be an HH:MM 24-hour string",
+            http_status=400,
+            error_code="invalid_schedule",
+        )
+    s = raw.strip()
+    if not _HHMM_RE.match(s):
+        raise AccessControlError(
+            f"Invalid {field} '{raw}'; expected HH:MM (00:00-23:59)",
+            http_status=400,
+            error_code="invalid_schedule",
+        )
+    return s
+
+
+def _validate_schedule_timezone(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise AccessControlError(
+            "Field 'timezone' must be a non-empty string (e.g. '+07:00', 'UTC', or 'Asia/Phnom_Penh')",
+            http_status=400,
+            error_code="invalid_schedule",
+        )
+    tz_str = raw.strip()
+    if tz_str.upper() in ("UTC", "Z"):
+        return "UTC"
+    m = _FIXED_OFFSET_RE.match(tz_str)
+    if m:
+        hh = int(m.group(2))
+        mm = int(m.group(3))
+        if hh > 23 or mm > 59:
+            raise AccessControlError(
+                f"Invalid timezone offset '{tz_str}'; expected ±HH:MM within ±23:59",
+                http_status=400,
+                error_code="invalid_schedule",
+            )
+        return tz_str
+    try:
+        ZoneInfo(tz_str)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise AccessControlError(
+            f"Invalid timezone '{tz_str}': {exc}",
+            http_status=400,
+            error_code="invalid_schedule",
+        ) from exc
+    return tz_str
+
+
+def _validate_schedule_days(raw: Any) -> list[str]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise AccessControlError(
+            "Field 'days' must be a list of day abbreviations (mon..sun)",
+            http_status=400,
+            error_code="invalid_schedule",
+        )
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise AccessControlError(
+                f"Invalid day '{item}'; expected one of {', '.join(_VALID_SCHEDULE_DAYS)}",
+                http_status=400,
+                error_code="invalid_schedule",
+            )
+        day = item.strip().lower()
+        if day not in _VALID_SCHEDULE_DAYS_SET:
+            raise AccessControlError(
+                f"Invalid day '{item}'; expected one of {', '.join(_VALID_SCHEDULE_DAYS)}",
+                http_status=400,
+                error_code="invalid_schedule",
+            )
+        seen.add(day)
+    return [d for d in _VALID_SCHEDULE_DAYS if d in seen]
+
+
+def _validate_schedule_bool(field: str, raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    raise AccessControlError(
+        f"Field '{field}' must be a boolean",
+        http_status=400,
+        error_code="invalid_schedule",
+    )
+
+
+def _validate_schedule_non_negative_int(field: str, raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise AccessControlError(
+            f"Field '{field}' must be a non-negative integer",
+            http_status=400,
+            error_code="invalid_schedule",
+        )
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise AccessControlError(
+            f"Field '{field}' must be a non-negative integer",
+            http_status=400,
+            error_code="invalid_schedule",
+        ) from exc
+    if val < 0:
+        raise AccessControlError(
+            f"Field '{field}' must be >= 0",
+            http_status=400,
+            error_code="invalid_schedule",
+        )
+    return val
 
 
 class AccessCatalogMixin:
@@ -614,6 +738,263 @@ class AccessCatalogMixin:
                     "routing_group.deleted",
                     target_type="routing_group",
                     target_id=clean_name,
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _warm_schedule_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            days_raw = json.loads(row["days_json"])
+            days = (
+                [
+                    str(d).strip().lower()
+                    for d in days_raw
+                    if isinstance(d, str) and str(d).strip().lower() in _VALID_SCHEDULE_DAYS_SET
+                ]
+                if isinstance(days_raw, list)
+                else list(_VALID_SCHEDULE_DAYS)
+            )
+        except (TypeError, json.JSONDecodeError):
+            days = list(_VALID_SCHEDULE_DAYS)
+        return {
+            "node_name": str(row["node_name"]),
+            "model_id": str(row["model_id"]),
+            "enabled": bool(row["enabled"]),
+            "timezone": str(row["timezone"]),
+            "days": days,
+            "warm_start": str(row["warm_start"]),
+            "warm_end": str(row["warm_end"]),
+            "cold_idle_timeout_sec": int(row["cold_idle_timeout_sec"]),
+            "unload_on_cold": bool(row["unload_on_cold"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def list_warm_schedules(self) -> list[dict[str, Any]]:
+        with self._db.read_conn():
+            rows = self._conn.execute(
+                """
+                SELECT node_name, model_id, enabled, timezone, days_json,
+                       warm_start, warm_end, cold_idle_timeout_sec,
+                       unload_on_cold, updated_at
+                FROM warm_schedules
+                ORDER BY node_name ASC, model_id ASC
+                """
+            ).fetchall()
+            return [self._warm_schedule_row_to_dict(r) for r in rows]
+
+    def get_warm_schedule(self, node_name: str, model_id: str) -> dict[str, Any] | None:
+        if not isinstance(node_name, str) or not node_name.strip():
+            return None
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        with self._db.read_conn():
+            row = self._conn.execute(
+                """
+                SELECT node_name, model_id, enabled, timezone, days_json,
+                       warm_start, warm_end, cold_idle_timeout_sec,
+                       unload_on_cold, updated_at
+                FROM warm_schedules
+                WHERE node_name = ? AND model_id = ?
+                """,
+                (node_name.strip(), model_id.strip()),
+            ).fetchone()
+            return self._warm_schedule_row_to_dict(row) if row is not None else None
+
+    def upsert_warm_schedule(
+        self,
+        node_name: str,
+        model_id: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        enabled: Any = None,
+        timezone: Any = None,
+        days: Any = None,
+        warm_start: Any = None,
+        warm_end: Any = None,
+        cold_idle_timeout_sec: Any = None,
+        unload_on_cold: Any = None,
+    ) -> dict[str, Any]:
+        if not isinstance(node_name, str) or not node_name.strip():
+            raise AccessControlError(
+                "Field 'node_name' must be a non-empty string",
+                http_status=400,
+                error_code="invalid_schedule",
+            )
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise AccessControlError(
+                "Field 'model_id' must be a non-empty string",
+                http_status=400,
+                error_code="invalid_schedule",
+            )
+        clean_node = node_name.strip()
+        clean_model = model_id.strip()
+
+        merged_in: dict[str, Any] = {}
+        if payload is not None:
+            if not isinstance(payload, dict):
+                raise AccessControlError(
+                    "Schedule payload must be a JSON object",
+                    http_status=400,
+                    error_code="invalid_schedule",
+                )
+            merged_in.update(payload)
+        for k, v in (
+            ("enabled", enabled),
+            ("timezone", timezone),
+            ("days", days),
+            ("warm_start", warm_start),
+            ("warm_end", warm_end),
+            ("cold_idle_timeout_sec", cold_idle_timeout_sec),
+            ("unload_on_cold", unload_on_cold),
+        ):
+            if v is not None:
+                merged_in[k] = v
+
+        with self._db.write_conn():
+            existing_row = self._conn.execute(
+                """
+                SELECT node_name, model_id, enabled, timezone, days_json,
+                       warm_start, warm_end, cold_idle_timeout_sec,
+                       unload_on_cold, updated_at
+                FROM warm_schedules
+                WHERE node_name = ? AND model_id = ?
+                """,
+                (clean_node, clean_model),
+            ).fetchone()
+            base: dict[str, Any] = (
+                self._warm_schedule_row_to_dict(existing_row)
+                if existing_row is not None
+                else {
+                    "enabled": True,
+                    "timezone": "+07:00",
+                    "days": list(_VALID_SCHEDULE_DAYS),
+                    "warm_start": "08:00",
+                    "warm_end": "23:00",
+                    "cold_idle_timeout_sec": 300,
+                    "unload_on_cold": False,
+                }
+            )
+            if "days" not in merged_in and "days_json" in merged_in:
+                raw_dj = merged_in["days_json"]
+                if isinstance(raw_dj, str):
+                    try:
+                        merged_in["days"] = json.loads(raw_dj)
+                    except json.JSONDecodeError as exc:
+                        raise AccessControlError(
+                            "Field 'days_json' must be valid JSON array",
+                            http_status=400,
+                            error_code="invalid_schedule",
+                        ) from exc
+                else:
+                    merged_in["days"] = raw_dj
+
+            eff_enabled = _validate_schedule_bool(
+                "enabled", merged_in["enabled"] if "enabled" in merged_in else base["enabled"]
+            )
+            eff_tz = _validate_schedule_timezone(
+                merged_in["timezone"] if "timezone" in merged_in else base["timezone"]
+            )
+            eff_days = _validate_schedule_days(
+                merged_in["days"] if "days" in merged_in else base["days"]
+            )
+            eff_start = _validate_schedule_hhmm(
+                "warm_start",
+                merged_in["warm_start"] if "warm_start" in merged_in else base["warm_start"],
+            )
+            eff_end = _validate_schedule_hhmm(
+                "warm_end",
+                merged_in["warm_end"] if "warm_end" in merged_in else base["warm_end"],
+            )
+            eff_timeout = _validate_schedule_non_negative_int(
+                "cold_idle_timeout_sec",
+                merged_in["cold_idle_timeout_sec"]
+                if "cold_idle_timeout_sec" in merged_in
+                else base["cold_idle_timeout_sec"],
+            )
+            eff_unload = _validate_schedule_bool(
+                "unload_on_cold",
+                merged_in["unload_on_cold"]
+                if "unload_on_cold" in merged_in
+                else base["unload_on_cold"],
+            )
+            now = time.time()
+
+            self._conn.execute(
+                """
+                INSERT INTO warm_schedules (
+                    node_name, model_id, enabled, timezone, days_json,
+                    warm_start, warm_end, cold_idle_timeout_sec,
+                    unload_on_cold, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_name, model_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    timezone = excluded.timezone,
+                    days_json = excluded.days_json,
+                    warm_start = excluded.warm_start,
+                    warm_end = excluded.warm_end,
+                    cold_idle_timeout_sec = excluded.cold_idle_timeout_sec,
+                    unload_on_cold = excluded.unload_on_cold,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_node,
+                    clean_model,
+                    1 if eff_enabled else 0,
+                    eff_tz,
+                    json.dumps(eff_days),
+                    eff_start,
+                    eff_end,
+                    eff_timeout,
+                    1 if eff_unload else 0,
+                    now,
+                ),
+            )
+            self._record_audit_locked(
+                "warm_schedule.upserted",
+                target_type="warm_schedule",
+                target_id=f"{clean_node}/{clean_model}",
+                details={
+                    "enabled": eff_enabled,
+                    "timezone": eff_tz,
+                    "days": eff_days,
+                    "warm_start": eff_start,
+                    "warm_end": eff_end,
+                    "cold_idle_timeout_sec": eff_timeout,
+                    "unload_on_cold": eff_unload,
+                },
+            )
+            self._conn.commit()
+            return {
+                "node_name": clean_node,
+                "model_id": clean_model,
+                "enabled": eff_enabled,
+                "timezone": eff_tz,
+                "days": eff_days,
+                "warm_start": eff_start,
+                "warm_end": eff_end,
+                "cold_idle_timeout_sec": eff_timeout,
+                "unload_on_cold": eff_unload,
+                "updated_at": now,
+            }
+
+    def delete_warm_schedule(self, node_name: str, model_id: str) -> bool:
+        if not isinstance(node_name, str) or not node_name.strip():
+            return False
+        if not isinstance(model_id, str) or not model_id.strip():
+            return False
+        clean_node = node_name.strip()
+        clean_model = model_id.strip()
+        with self._db.write_conn():
+            cur = self._conn.execute(
+                "DELETE FROM warm_schedules WHERE node_name = ? AND model_id = ?",
+                (clean_node, clean_model),
+            )
+            if cur.rowcount > 0:
+                self._record_audit_locked(
+                    "warm_schedule.deleted",
+                    target_type="warm_schedule",
+                    target_id=f"{clean_node}/{clean_model}",
                 )
             self._conn.commit()
             return cur.rowcount > 0

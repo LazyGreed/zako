@@ -67,7 +67,7 @@
           ? u.total_tokens
           : Number(u.total_prompt_tokens || 0) + Number(u.total_completion_tokens || 0));
 
-      const userCell = el("td", null, [
+      const userCell = el("td", { className: "user-account-cell" }, [
         el("div", { className: "user-cell-name", textContent: u.username || String(uid) }),
         modelsStr !== "*"
           ? el("div", { className: "user-cell-sub", textContent: "models: " + modelsStr })
@@ -135,7 +135,9 @@
             ? el("button", {
                 type: "button",
                 className: "btn-outline btn-xs",
-                textContent: "Promote & Link Super Admin",
+                textContent: "Promote",
+                title: "Promote & Link Super Admin",
+                "aria-label": "Promote & Link Super Admin",
                 onClick: () => confirmPromoteSuperAdmin(u),
               })
             : null,

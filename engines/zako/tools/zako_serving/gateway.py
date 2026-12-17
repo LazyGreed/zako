@@ -381,6 +381,7 @@ def make_gateway_handler(
 ) -> type[BaseHTTPRequestHandler]:
     """Construct a BaseHTTPRequestHandler bound to `router` and `access_controller`."""
     if access_controller is not None:
+        router.attach_access_control(access_controller)
         router.load_node_policies(access_controller.list_node_policies())
         router.load_model_policies(access_controller.list_model_configs())
         try:

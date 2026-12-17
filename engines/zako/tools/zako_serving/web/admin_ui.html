@@ -378,12 +378,112 @@
             </div>
             <div class="table-wrap">
               <table id="cluster-table" class="data-table">
-                <thead><tr><th scope="col">Worker / endpoint</th><th scope="col">Tier</th><th scope="col">Status</th><th scope="col">Context</th><th scope="col">Load / queue</th><th scope="col">Performance</th><th scope="col">Cache / utilization</th><th scope="col">Memory available</th><th scope="col">Requests / errors</th><th scope="col">Models</th><th scope="col">Actions</th></tr></thead>
+                <thead><tr><th scope="col">Worker</th><th scope="col">Load / queue</th><th scope="col">Performance</th><th scope="col">Cache / util</th><th scope="col">Memory</th><th scope="col">Requests / errors</th><th scope="col">Models</th><th scope="col">Actions</th></tr></thead>
                 <tbody id="cluster-tbody">
-                  <tr><td colspan="11" class="empty-cell">No worker nodes registered.</td></tr>
+                  <tr><td colspan="8" class="empty-cell">No worker nodes registered.</td></tr>
                 </tbody>
               </table>
             </div>
+          </div>
+
+          <div class="sub-block" id="cluster-warm-schedules-block">
+            <div class="sub-head">
+              <div>
+                <span class="index-label">AUTOMATION</span>
+                <h3 class="sub-title">Warm / Cold Schedules</h3>
+                <p class="sub-desc">Pin and pre-warm models during active hours; relax idle timeout or unload when cold.</p>
+              </div>
+              <div class="panel-actions">
+                <span id="warm-schedules-count" class="count-pill">0 schedules</span>
+                <button id="new-warm-schedule-btn" class="btn-primary btn-xs" type="button">+ Add Schedule</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table id="warm-schedules-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Node</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">Window</th>
+                    <th scope="col">Days</th>
+                    <th scope="col">Cold idle</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Last action</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="warm-schedules-tbody">
+                  <tr><td colspan="8" class="empty-cell">No warm/cold schedules configured.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <details id="warm-schedule-editor" class="editor-disclosure warm-schedule-editor">
+              <summary>
+                <span>
+                  <strong id="warm-schedule-editor-title">Add warm / cold schedule</strong>
+                  <small>Configure active warm window, timezone, days of week, and cold idle behavior.</small>
+                </span>
+                <span class="disclosure-indicator" aria-hidden="true"></span>
+              </summary>
+              <form id="warm-schedule-form" class="ws-form">
+                <div class="ws-form-grid">
+                  <label class="ws-field">
+                    <span>Node</span>
+                    <select id="ws-node-select" required></select>
+                  </label>
+                  <label class="ws-field">
+                    <span>Model</span>
+                    <select id="ws-model-select"></select>
+                  </label>
+                  <label class="ws-field">
+                    <span>Model ID override (optional)</span>
+                    <input id="ws-model-custom" type="text" placeholder="Leave blank to use selected model" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="ws-field">
+                    <span>Warm start (24h)</span>
+                    <input id="ws-warm-start" type="time" value="08:00" required>
+                  </label>
+                  <label class="ws-field">
+                    <span>Warm end (24h)</span>
+                    <input id="ws-warm-end" type="time" value="23:00" required>
+                  </label>
+                  <label class="ws-field">
+                    <span>Timezone</span>
+                    <input id="ws-timezone" type="text" value="+07:00" placeholder="+07:00 or Asia/Phnom_Penh" autocomplete="off" spellcheck="false" required>
+                  </label>
+                  <label class="ws-field">
+                    <span>Cold idle timeout (sec)</span>
+                    <input id="ws-cold-idle" type="number" min="0" step="1" value="300" required>
+                  </label>
+                </div>
+                <div class="ws-days-wrap" role="group" aria-label="Active days of week">
+                  <span class="ws-days-label">Days</span>
+                  <div class="ws-days-row">
+                    <label class="ws-day-chip"><input type="checkbox" name="ws-day" value="mon" checked><span>Mon</span></label>
+                    <label class="ws-day-chip"><input type="checkbox" name="ws-day" value="tue" checked><span>Tue</span></label>
+                    <label class="ws-day-chip"><input type="checkbox" name="ws-day" value="wed" checked><span>Wed</span></label>
+                    <label class="ws-day-chip"><input type="checkbox" name="ws-day" value="thu" checked><span>Thu</span></label>
+                    <label class="ws-day-chip"><input type="checkbox" name="ws-day" value="fri" checked><span>Fri</span></label>
+                    <label class="ws-day-chip"><input type="checkbox" name="ws-day" value="sat" checked><span>Sat</span></label>
+                    <label class="ws-day-chip"><input type="checkbox" name="ws-day" value="sun" checked><span>Sun</span></label>
+                  </div>
+                </div>
+                <div class="ws-toggles-row">
+                  <label class="check-field">
+                    <input id="ws-enabled" type="checkbox" checked>
+                    <span><strong>Enabled</strong> — actively enforce warm/cold policy</span>
+                  </label>
+                  <label class="check-field">
+                    <input id="ws-unload-on-cold" type="checkbox">
+                    <span><strong>Unload immediately on cold</strong> — call unload when idle instead of waiting for timeout</span>
+                  </label>
+                </div>
+                <div class="ws-form-actions">
+                  <button id="ws-save-btn" class="btn-primary btn-xs" type="submit">Save Schedule</button>
+                  <button id="ws-cancel-btn" class="btn-outline btn-xs" type="button">Cancel</button>
+                </div>
+              </form>
+            </details>
           </div>
           <div class="sub-block">
             <div class="sub-head">

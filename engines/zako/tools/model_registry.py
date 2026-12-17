@@ -36,6 +36,10 @@ GEMMA4_DEFAULT_MAX_SLOTS = 1
 GEMMA4_DEFAULT_KV_MODE = "fp8"
 GEMMA4_DEFAULT_QUANT = "G4FP4"
 
+GEMMA4_12B_CANONICAL_ID = "gemma-4-12b-it"
+GEMMA4_12B_DEFAULT_MAX_CTX = 131072
+GEMMA4_12B_DEFAULT_MAX_TOKENS = 32768
+
 REASONING_EFFORT_STOCK = "high"
 REASONING_EFFORT_SWIFT = "xhigh"
 REASONING_EFFORT_GEMMA4 = "off"
@@ -147,6 +151,11 @@ def _is_swift_name(name: str) -> bool:
 def _is_gemma4_name(name: str) -> bool:
     low = name.lower()
     return "gemma-4" in low or "gemma4" in low
+
+
+def _is_gemma4_12b_name(name: str) -> bool:
+    low = name.lower()
+    return _is_gemma4_name(low) and "12b" in low
 
 
 def _is_gemma4_assistant_dir(path: Path) -> bool:
@@ -301,6 +310,8 @@ def _find_tokenizer_dir(
         preferred_names = [
             "Gemma-4-26B-A4B-IT-NVFP4",
             "Gemma-4-26B-A4B-IT",
+            "Gemma-4-12B-IT-NVFP4",
+            "Gemma-4-12B-IT",
             "Gemma-4-26B-A4B-IT-Assistant",
         ]
     elif family == FAMILY_SWIFT:
@@ -689,7 +700,10 @@ def discover_models(
         if entry.is_file():
             ext = entry.suffix.lower()
             if ext == ".g4fp4" and "assistant" not in low:
-                base_id = "gemma-4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma-4-26b-a4b-it"
+                if "12b" in low:
+                    base_id = "gemma-4-12b-it-nvfp4" if "nvfp4" in low else GEMMA4_12B_CANONICAL_ID
+                else:
+                    base_id = "gemma-4-26b-a4b-it-nvfp4" if "nvfp4" in low else GEMMA4_CANONICAL_ID
                 mid = _make_unique_model_id(base_id, used_ids, entry.stem)
                 specs.append(
                     ModelSpec(
@@ -749,7 +763,10 @@ def discover_models(
         if _is_gemma4_name(name):
             g4fp4_files = _find_non_dflash_files(entry, ".g4fp4")
             st_files = _find_non_dflash_files(entry, ".safetensors")
-            base_id = "gemma-4-26b-a4b-it-nvfp4" if "nvfp4" in low else "gemma-4-26b-a4b-it"
+            if "12b" in low:
+                base_id = "gemma-4-12b-it-nvfp4" if "nvfp4" in low else GEMMA4_12B_CANONICAL_ID
+            else:
+                base_id = "gemma-4-26b-a4b-it-nvfp4" if "nvfp4" in low else GEMMA4_CANONICAL_ID
             if g4fp4_files:
                 mid = _make_unique_model_id(base_id, used_ids, name)
                 specs.append(

@@ -318,6 +318,19 @@ class AccessDBMixin:
                 description TEXT NOT NULL DEFAULT '',
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS warm_schedules (
+                node_name TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                timezone TEXT NOT NULL DEFAULT '+07:00',
+                days_json TEXT NOT NULL DEFAULT '["mon","tue","wed","thu","fri","sat","sun"]',
+                warm_start TEXT NOT NULL DEFAULT '08:00',
+                warm_end TEXT NOT NULL DEFAULT '23:00',
+                cold_idle_timeout_sec INTEGER NOT NULL DEFAULT 300,
+                unload_on_cold INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (node_name, model_id)
+            );
         """)
 
         np_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(node_policies)").fetchall()}

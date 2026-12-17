@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Zero-PyTorch safetensors -> 64B-aligned flat binary packer for Gemma-4-26B-A4B-IT-NVFP4 (.g4fp4)
-and Gemma-4-26B-A4B-IT-Assistant (.g4as) on DGX / zako.
+Zero-PyTorch safetensors -> 64B-aligned flat binary packer for Gemma-4 NVFP4 (.g4fp4,
+both MoE e.g. 26B-A4B and dense e.g. 12B) and Gemma-4 Assistant (.g4as) on DGX / zako.
 
 Binary format (little-endian, matches zako Q4IQ flat-binary conventions):
   Header (32 bytes, '<QIIQQ'):
@@ -23,13 +23,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import struct
 import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
-
-import numpy as np
 
 G4FP4_MAGIC = int.from_bytes(b"ZKG4FP41", "little")  # 0x3134504634474B5A
 G4AS_MAGIC  = int.from_bytes(b"ZKG4AS01", "little")  # 0x3130534134474B5A
@@ -85,8 +84,11 @@ def evict_page_cache(path: str | Path, is_output: bool = False) -> None:
     """Evict Linux page cache for a file using posix_fadvise(POSIX_FADV_DONTNEED)."""
     if not hasattr(os, "posix_fadvise"):
         return
+    p = Path(path)
+    if p.is_dir():
+        return
     flags = os.O_RDWR if is_output else os.O_RDONLY
-    fd = os.open(str(path), flags)
+    fd = os.open(str(p), flags)
     try:
         if is_output:
             os.fsync(fd)
@@ -95,40 +97,88 @@ def evict_page_cache(path: str | Path, is_output: bool = False) -> None:
         os.close(fd)
 
 
+def _resolve_safetensors_shards(path: str | Path) -> Tuple[List[Path], Path]:
+    """Resolve a single .safetensors file, .index.json, or model dir into (shard_paths, model_dir)."""
+    p = Path(path)
+    if p.is_dir():
+        single = p / "model.safetensors"
+        index = p / "model.safetensors.index.json"
+        if single.is_file():
+            return [single], p
+        if index.is_file():
+            p = index
+        else:
+            shards = sorted(p.glob("*.safetensors"))
+            if not shards:
+                raise FileNotFoundError(f"No .safetensors files found in {p}")
+            return shards, p
+    if p.name.endswith(".index.json"):
+        idx = json.loads(p.read_text(encoding="utf-8"))
+        weight_map = idx.get("weight_map", {})
+        shard_names = list(dict.fromkeys(weight_map.values()))
+        if not shard_names:
+            raise ValueError(f"Empty weight_map in {p}")
+        return [p.parent / name for name in shard_names], p.parent
+    return [p], p.parent
+
+
+def load_gemma4_config(src_path: str | Path) -> dict:
+    """Load text_config (or top-level config) from sibling config.json if present."""
+    p = Path(src_path)
+    model_dir = p if p.is_dir() else p.parent
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    text_cfg = raw.get("text_config")
+    return text_cfg if isinstance(text_cfg, dict) else raw
+
+
 class SafetensorsReader:
-    """Minimal zero-PyTorch streaming safetensors reader using os.pread (no mmap VMA pinning)."""
+    """Minimal zero-PyTorch streaming safetensors reader using os.pread (single or sharded, no mmap VMA pinning)."""
 
     def __init__(self, path: str | Path):
         self.path = str(path)
-        self.fd = os.open(self.path, os.O_RDONLY)
-        hdr_len_bytes = os.pread(self.fd, 8, 0)
-        if len(hdr_len_bytes) != 8:
-            raise ValueError(f"Truncated safetensors header: {self.path}")
-        hdr_len = struct.unpack("<Q", hdr_len_bytes)[0]
-        hdr_raw = os.pread(self.fd, hdr_len, 8)
-        if len(hdr_raw) != hdr_len:
-            raise ValueError(f"Truncated safetensors JSON header: {self.path}")
-        hdr = json.loads(hdr_raw)
-        self.metadata = hdr.pop("__metadata__", {})
-        self.data_start = 8 + hdr_len
+        self.shard_paths, self.model_dir = _resolve_safetensors_shards(path)
+        self._fds: List[int] = []
+        self._tensor_fds: Dict[str, int] = {}
+        self.metadata: Dict[str, str] = {}
         self.tensors: Dict[str, Tuple[str, List[int], int, int]] = {}
-        for name, info in hdr.items():
-            dt = info["dtype"]
-            shape = [int(d) for d in info["shape"]]
-            s0, s1 = info["data_offsets"]
-            self.tensors[name] = (dt, shape, self.data_start + int(s0), int(s1) - int(s0))
+        for shard in self.shard_paths:
+            fd = os.open(str(shard), os.O_RDONLY)
+            self._fds.append(fd)
+            hdr_len_bytes = os.pread(fd, 8, 0)
+            if len(hdr_len_bytes) != 8:
+                raise ValueError(f"Truncated safetensors header: {shard}")
+            hdr_len = struct.unpack("<Q", hdr_len_bytes)[0]
+            hdr_raw = os.pread(fd, hdr_len, 8)
+            if len(hdr_raw) != hdr_len:
+                raise ValueError(f"Truncated safetensors JSON header: {shard}")
+            hdr = json.loads(hdr_raw)
+            meta = hdr.pop("__metadata__", {})
+            if isinstance(meta, dict):
+                self.metadata.update(meta)
+            data_start = 8 + hdr_len
+            for name, info in hdr.items():
+                dt = info["dtype"]
+                shape = [int(d) for d in info["shape"]]
+                s0, s1 = info["data_offsets"]
+                self.tensors[name] = (dt, shape, data_start + int(s0), int(s1) - int(s0))
+                self._tensor_fds[name] = fd
+        self.fd = self._fds[0]
 
     def read_bytes(self, name: str) -> bytes:
         _, _, abs_off, nbytes = self.tensors[name]
-        return os.pread(self.fd, nbytes, abs_off)
+        return os.pread(self._tensor_fds[name], nbytes, abs_off)
 
     def copy_to(self, name: str, f_out) -> int:
         _, _, abs_off, nbytes = self.tensors[name]
+        fd = self._tensor_fds[name]
         remaining = nbytes
         pos = abs_off
         while remaining > 0:
             step = COPY_CHUNK_BYTES if remaining > COPY_CHUNK_BYTES else remaining
-            buf = os.pread(self.fd, step, pos)
+            buf = os.pread(fd, step, pos)
             if len(buf) != step:
                 raise IOError(f"Short read on {name}: expected {step}, got {len(buf)}")
             f_out.write(buf)
@@ -138,11 +188,13 @@ class SafetensorsReader:
 
     def advise_dontneed(self) -> None:
         if hasattr(os, "posix_fadvise"):
-            os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            for fd in self._fds:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
 
     def close(self) -> None:
         self.advise_dontneed()
-        os.close(self.fd)
+        for fd in self._fds:
+            os.close(fd)
 
 
 class FlatBinaryWriter:
@@ -168,7 +220,7 @@ class FlatBinaryWriter:
     def add_from_reader(self, dst_name: str, reader: SafetensorsReader, src_name: str) -> None:
         dt_str, shape, _, expected_nb = reader.tensors[src_name]
         dtype_id, elem_sz = SAFETENSORS_DTYPE_MAP[dt_str]
-        numel = int(np.prod(shape, dtype=np.int64)) if shape else 1
+        numel = math.prod(shape) if shape else 1
         assert numel * elem_sz == expected_nb, (
             f"Size mismatch for {src_name}: shape={shape}*{elem_sz} != {expected_nb}"
         )
@@ -194,7 +246,7 @@ class FlatBinaryWriter:
             dt_str, _, _, _ = reader.tensors[sname]
             assert dt_str == dt0, f"Dtype mismatch coalescing {dst_name}: {sname} is {dt_str} vs {dt0}"
             total_written += reader.copy_to(sname, self.f_out)
-        numel = int(np.prod(out_shape, dtype=np.int64))
+        numel = math.prod(out_shape)
         assert numel * elem_sz == total_written, (
             f"Coalesced size mismatch for {dst_name}: shape={out_shape}*{elem_sz} != {total_written}"
         )
@@ -233,14 +285,70 @@ class FlatBinaryWriter:
         return n, total_size
 
 
-def pack_gemma4_nvfp4(src_path: Path, out_path: Path, num_layers: int = 30, num_experts: int = 128) -> dict:
+STRIP_MULTIMODAL_PREFIXES = (
+    "model.vision_tower.",
+    "model.embed_vision.",
+    "model.vision_embedder.",
+    "model.audio_tower.",
+    "model.embed_audio.",
+    "model.audio_embedder.",
+)
+
+
+def pack_gemma4_nvfp4(
+    src_path: Path,
+    out_path: Path,
+    num_layers: int | None = None,
+    num_experts: int | None = None,
+) -> dict:
     t0 = time.perf_counter()
     reader = SafetensorsReader(src_path)
+    text_cfg = load_gemma4_config(src_path)
 
-    # Identify vision tensors to strip
-    stripped = [
+    lm_prefix = (
+        "model.language_model."
+        if "model.language_model.embed_tokens.weight" in reader.tensors
+        else "model."
+    )
+
+    if num_layers is None:
+        cfg_layers = text_cfg.get("num_hidden_layers")
+        if cfg_layers is not None:
+            num_layers = int(cfg_layers)
+        else:
+            detected = 0
+            while f"{lm_prefix}layers.{detected}.input_layernorm.weight" in reader.tensors:
+                detected += 1
+            num_layers = detected if detected > 0 else 30
+
+    has_router = f"{lm_prefix}layers.0.router.proj.weight" in reader.tensors
+    cfg_enable_moe = text_cfg.get("enable_moe_block")
+    is_moe = (cfg_enable_moe is not False) and has_router
+
+    if is_moe:
+        if num_experts is None:
+            cfg_experts = text_cfg.get("num_experts")
+            if cfg_experts is not None:
+                num_experts = int(cfg_experts)
+            else:
+                _, r_shape, _, _ = reader.tensors[f"{lm_prefix}layers.0.router.proj.weight"]
+                num_experts = int(r_shape[0])
+    else:
+        num_experts = 0
+
+    layer_types = text_cfg.get("layer_types")
+    if isinstance(layer_types, list) and len(layer_types) == num_layers:
+        global_layer_indices = [i for i, lt in enumerate(layer_types) if lt == "full_attention"]
+    else:
+        global_layer_indices = [
+            l for l in range(num_layers)
+            if f"{lm_prefix}layers.{l}.self_attn.v_proj.weight" not in reader.tensors
+        ]
+
+    # Identify multimodal (vision/audio) tensors to strip
+    stripped: List[str] = [
         k for k in reader.tensors
-        if k.startswith("model.vision_tower.") or k.startswith("model.embed_vision.")
+        if k.startswith(STRIP_MULTIMODAL_PREFIXES)
     ]
     consumed: set[str] = set()
 
@@ -252,79 +360,131 @@ def pack_gemma4_nvfp4(src_path: Path, out_path: Path, num_layers: int = 30, num_
 
     # Pre-count exact number of output tensors
     # Global: 2 (embed_tokens, norm)
-    # Per layer: 8 norms/scalar + 3 router + (12 or 10 attn) + 12 shared MLP + 12 coalesced expert blobs
     expected_n = 2
     for l in range(num_layers):
-        p = f"model.language_model.layers.{l}."
+        p = f"{lm_prefix}layers.{l}."
         has_v = (p + "self_attn.v_proj.weight") in reader.tensors
-        expected_n += 8 + 3 + (12 if has_v else 10) + 12 + 12
+        if is_moe:
+            # 26B-A4B MoE: 8 norms/scalar + 3 router + (12 or 10 attn) + 12 shared MLP + 12 coalesced expert blobs
+            expected_n += 8 + 3 + (12 if has_v else 10) + 12 + 12
+        else:
+            # Dense Gemma 4 (e.g. 12B NVFP4): 4 layernorms + optional layer_scalar + attn + NVFP4 MLP
+            n_norms = 4 + (1 if (p + "layer_scalar") in reader.tensors else 0)
+            n_attn = (
+                2  # q_norm, k_norm
+                + (8 if has_v else 6)  # q, k, [v], o weights + weight_scale
+                + (1 if (p + "self_attn.k_scale") in reader.tensors else 0)
+                + (1 if (p + "self_attn.v_scale") in reader.tensors else 0)
+            )
+            n_mlp = sum(
+                3 + (1 if (p + f"mlp.{proj_src}.input_global_scale") in reader.tensors else 0)
+                for proj_src in ("gate_proj", "up_proj", "down_proj")
+            )
+            expected_n += n_norms + n_attn + n_mlp
 
     writer = FlatBinaryWriter(out_path, G4FP4_MAGIC, expected_n)
 
     # Global tensors
-    writer.add_from_reader("embed_tokens", reader, mark("model.language_model.embed_tokens.weight"))
-    writer.add_from_reader("norm", reader, mark("model.language_model.norm.weight"))
+    writer.add_from_reader("embed_tokens", reader, mark(f"{lm_prefix}embed_tokens.weight"))
+    writer.add_from_reader("norm", reader, mark(f"{lm_prefix}norm.weight"))
 
     for l in range(num_layers):
-        p = f"model.language_model.layers.{l}."
+        p = f"{lm_prefix}layers.{l}."
 
-        # Norms + layer scalar (BF16)
-        for src_suf, dst_suf in (
-            ("input_layernorm.weight", "input_layernorm"),
-            ("post_attention_layernorm.weight", "post_attention_layernorm"),
-            ("pre_feedforward_layernorm.weight", "pre_feedforward_layernorm"),
-            ("post_feedforward_layernorm.weight", "post_feedforward_layernorm"),
-            ("pre_feedforward_layernorm_2.weight", "pre_feedforward_layernorm_2"),
-            ("post_feedforward_layernorm_1.weight", "post_feedforward_layernorm_1"),
-            ("post_feedforward_layernorm_2.weight", "post_feedforward_layernorm_2"),
-            ("layer_scalar", "layer_scalar"),
-        ):
-            writer.add_from_reader(f"L{l}.{dst_suf}", reader, mark(p + src_suf))
-
-        # Router (BF16)
-        writer.add_from_reader(f"L{l}.router.proj", reader, mark(p + "router.proj.weight"))
-        writer.add_from_reader(f"L{l}.router.scale", reader, mark(p + "router.scale"))
-        writer.add_from_reader(f"L{l}.router.per_expert_scale", reader, mark(p + "router.per_expert_scale"))
-
-        # Attention (F8_E4M3 weights + BF16 norms/weight_scale/k_scale/v_scale)
-        writer.add_from_reader(f"L{l}.attn.q_norm", reader, mark(p + "self_attn.q_norm.weight"))
-        writer.add_from_reader(f"L{l}.attn.k_norm", reader, mark(p + "self_attn.k_norm.weight"))
-        writer.add_from_reader(f"L{l}.attn.q_proj", reader, mark(p + "self_attn.q_proj.weight"))
-        writer.add_from_reader(f"L{l}.attn.q_proj.weight_scale", reader, mark(p + "self_attn.q_proj.weight_scale"))
-        writer.add_from_reader(f"L{l}.attn.k_proj", reader, mark(p + "self_attn.k_proj.weight"))
-        writer.add_from_reader(f"L{l}.attn.k_proj.weight_scale", reader, mark(p + "self_attn.k_proj.weight_scale"))
-        if (p + "self_attn.v_proj.weight") in reader.tensors:
-            writer.add_from_reader(f"L{l}.attn.v_proj", reader, mark(p + "self_attn.v_proj.weight"))
-            writer.add_from_reader(f"L{l}.attn.v_proj.weight_scale", reader, mark(p + "self_attn.v_proj.weight_scale"))
-        writer.add_from_reader(f"L{l}.attn.o_proj", reader, mark(p + "self_attn.o_proj.weight"))
-        writer.add_from_reader(f"L{l}.attn.o_proj.weight_scale", reader, mark(p + "self_attn.o_proj.weight_scale"))
-        writer.add_from_reader(f"L{l}.attn.k_scale", reader, mark(p + "self_attn.k_scale"))
-        writer.add_from_reader(f"L{l}.attn.v_scale", reader, mark(p + "self_attn.v_scale"))
-
-        # Shared MLP (NVFP4: weight_packed U8, weight_scale F8_E4M3, weight_global_scale F32, input_global_scale F32)
-        for proj_src, proj_dst in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
-            writer.add_from_reader(f"L{l}.mlp.{proj_dst}_packed", reader, mark(p + f"mlp.{proj_src}.weight_packed"))
-            writer.add_from_reader(f"L{l}.mlp.{proj_dst}_scale",  reader, mark(p + f"mlp.{proj_src}.weight_scale"))
-            writer.add_from_reader(f"L{l}.mlp.{proj_dst}_wgs",    reader, mark(p + f"mlp.{proj_src}.weight_global_scale"))
-            writer.add_from_reader(f"L{l}.mlp.{proj_dst}_igs",    reader, mark(p + f"mlp.{proj_src}.input_global_scale"))
-
-        # Coalesced 128 experts per layer -> 12 contiguous per-layer blobs
-        for proj_src, proj_dst in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
-            for suf_src, suf_dst, collapse_scalar in (
-                ("weight_packed",       "packed", False),
-                ("weight_scale",        "scale",  False),
-                ("weight_global_scale", "wgs",    True),
-                ("input_global_scale",  "igs",    True),
+        if is_moe:
+            # Norms + layer scalar (BF16) — 26B-A4B MoE path unchanged
+            for src_suf, dst_suf in (
+                ("input_layernorm.weight", "input_layernorm"),
+                ("post_attention_layernorm.weight", "post_attention_layernorm"),
+                ("pre_feedforward_layernorm.weight", "pre_feedforward_layernorm"),
+                ("post_feedforward_layernorm.weight", "post_feedforward_layernorm"),
+                ("pre_feedforward_layernorm_2.weight", "pre_feedforward_layernorm_2"),
+                ("post_feedforward_layernorm_1.weight", "post_feedforward_layernorm_1"),
+                ("post_feedforward_layernorm_2.weight", "post_feedforward_layernorm_2"),
+                ("layer_scalar", "layer_scalar"),
             ):
-                src_list = [mark(p + f"experts.{e}.{proj_src}.{suf_src}") for e in range(num_experts)]
-                _, s0, _, _ = reader.tensors[src_list[0]]
-                out_shape = [num_experts] if collapse_scalar else [num_experts, *s0]
-                writer.add_coalesced_from_reader(
-                    f"L{l}.exp.{proj_dst}_{suf_dst}", reader, src_list, out_shape
-                )
+                writer.add_from_reader(f"L{l}.{dst_suf}", reader, mark(p + src_suf))
+
+            # Router (BF16)
+            writer.add_from_reader(f"L{l}.router.proj", reader, mark(p + "router.proj.weight"))
+            writer.add_from_reader(f"L{l}.router.scale", reader, mark(p + "router.scale"))
+            writer.add_from_reader(f"L{l}.router.per_expert_scale", reader, mark(p + "router.per_expert_scale"))
+
+            # Attention (F8_E4M3 weights + BF16 norms/weight_scale/k_scale/v_scale)
+            writer.add_from_reader(f"L{l}.attn.q_norm", reader, mark(p + "self_attn.q_norm.weight"))
+            writer.add_from_reader(f"L{l}.attn.k_norm", reader, mark(p + "self_attn.k_norm.weight"))
+            writer.add_from_reader(f"L{l}.attn.q_proj", reader, mark(p + "self_attn.q_proj.weight"))
+            writer.add_from_reader(f"L{l}.attn.q_proj.weight_scale", reader, mark(p + "self_attn.q_proj.weight_scale"))
+            writer.add_from_reader(f"L{l}.attn.k_proj", reader, mark(p + "self_attn.k_proj.weight"))
+            writer.add_from_reader(f"L{l}.attn.k_proj.weight_scale", reader, mark(p + "self_attn.k_proj.weight_scale"))
+            if (p + "self_attn.v_proj.weight") in reader.tensors:
+                writer.add_from_reader(f"L{l}.attn.v_proj", reader, mark(p + "self_attn.v_proj.weight"))
+                writer.add_from_reader(f"L{l}.attn.v_proj.weight_scale", reader, mark(p + "self_attn.v_proj.weight_scale"))
+            writer.add_from_reader(f"L{l}.attn.o_proj", reader, mark(p + "self_attn.o_proj.weight"))
+            writer.add_from_reader(f"L{l}.attn.o_proj.weight_scale", reader, mark(p + "self_attn.o_proj.weight_scale"))
+            writer.add_from_reader(f"L{l}.attn.k_scale", reader, mark(p + "self_attn.k_scale"))
+            writer.add_from_reader(f"L{l}.attn.v_scale", reader, mark(p + "self_attn.v_scale"))
+
+            # Shared MLP (NVFP4: weight_packed U8, weight_scale F8_E4M3, weight_global_scale F32, input_global_scale F32)
+            for proj_src, proj_dst in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
+                writer.add_from_reader(f"L{l}.mlp.{proj_dst}_packed", reader, mark(p + f"mlp.{proj_src}.weight_packed"))
+                writer.add_from_reader(f"L{l}.mlp.{proj_dst}_scale",  reader, mark(p + f"mlp.{proj_src}.weight_scale"))
+                writer.add_from_reader(f"L{l}.mlp.{proj_dst}_wgs",    reader, mark(p + f"mlp.{proj_src}.weight_global_scale"))
+                writer.add_from_reader(f"L{l}.mlp.{proj_dst}_igs",    reader, mark(p + f"mlp.{proj_src}.input_global_scale"))
+
+            # Coalesced experts per layer -> 12 contiguous per-layer blobs
+            for proj_src, proj_dst in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
+                for suf_src, suf_dst, collapse_scalar in (
+                    ("weight_packed",       "packed", False),
+                    ("weight_scale",        "scale",  False),
+                    ("weight_global_scale", "wgs",    True),
+                    ("input_global_scale",  "igs",    True),
+                ):
+                    src_list = [mark(p + f"experts.{e}.{proj_src}.{suf_src}") for e in range(num_experts)]
+                    _, s0, _, _ = reader.tensors[src_list[0]]
+                    out_shape = [num_experts] if collapse_scalar else [num_experts, *s0]
+                    writer.add_coalesced_from_reader(
+                        f"L{l}.exp.{proj_dst}_{suf_dst}", reader, src_list, out_shape
+                    )
+        else:
+            # Dense Gemma 4 (e.g. 12B NVFP4): 4 standard layernorms + optional layer_scalar
+            for src_suf, dst_suf in (
+                ("input_layernorm.weight", "input_layernorm"),
+                ("post_attention_layernorm.weight", "post_attention_layernorm"),
+                ("pre_feedforward_layernorm.weight", "pre_feedforward_layernorm"),
+                ("post_feedforward_layernorm.weight", "post_feedforward_layernorm"),
+            ):
+                writer.add_from_reader(f"L{l}.{dst_suf}", reader, mark(p + src_suf))
+            if (p + "layer_scalar") in reader.tensors:
+                writer.add_from_reader(f"L{l}.layer_scalar", reader, mark(p + "layer_scalar"))
+
+            # Attention (F8_E4M3 weights + BF16 norms/weight_scale + optional k_scale/v_scale)
+            writer.add_from_reader(f"L{l}.attn.q_norm", reader, mark(p + "self_attn.q_norm.weight"))
+            writer.add_from_reader(f"L{l}.attn.k_norm", reader, mark(p + "self_attn.k_norm.weight"))
+            writer.add_from_reader(f"L{l}.attn.q_proj", reader, mark(p + "self_attn.q_proj.weight"))
+            writer.add_from_reader(f"L{l}.attn.q_proj.weight_scale", reader, mark(p + "self_attn.q_proj.weight_scale"))
+            writer.add_from_reader(f"L{l}.attn.k_proj", reader, mark(p + "self_attn.k_proj.weight"))
+            writer.add_from_reader(f"L{l}.attn.k_proj.weight_scale", reader, mark(p + "self_attn.k_proj.weight_scale"))
+            if (p + "self_attn.v_proj.weight") in reader.tensors:
+                writer.add_from_reader(f"L{l}.attn.v_proj", reader, mark(p + "self_attn.v_proj.weight"))
+                writer.add_from_reader(f"L{l}.attn.v_proj.weight_scale", reader, mark(p + "self_attn.v_proj.weight_scale"))
+            writer.add_from_reader(f"L{l}.attn.o_proj", reader, mark(p + "self_attn.o_proj.weight"))
+            writer.add_from_reader(f"L{l}.attn.o_proj.weight_scale", reader, mark(p + "self_attn.o_proj.weight_scale"))
+            if (p + "self_attn.k_scale") in reader.tensors:
+                writer.add_from_reader(f"L{l}.attn.k_scale", reader, mark(p + "self_attn.k_scale"))
+            if (p + "self_attn.v_scale") in reader.tensors:
+                writer.add_from_reader(f"L{l}.attn.v_scale", reader, mark(p + "self_attn.v_scale"))
+
+            # Dense MLP (NVFP4: weight_packed U8, weight_scale F8_E4M3, weight_global_scale F32, optional input_global_scale F32)
+            for proj_src, proj_dst in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
+                writer.add_from_reader(f"L{l}.mlp.{proj_dst}_packed", reader, mark(p + f"mlp.{proj_src}.weight_packed"))
+                writer.add_from_reader(f"L{l}.mlp.{proj_dst}_scale",  reader, mark(p + f"mlp.{proj_src}.weight_scale"))
+                writer.add_from_reader(f"L{l}.mlp.{proj_dst}_wgs",    reader, mark(p + f"mlp.{proj_src}.weight_global_scale"))
+                if (p + f"mlp.{proj_src}.input_global_scale") in reader.tensors:
+                    writer.add_from_reader(f"L{l}.mlp.{proj_dst}_igs", reader, mark(p + f"mlp.{proj_src}.input_global_scale"))
 
         # Keep unified RAM clean during streaming copy
-        if (l + 1) % 5 == 0:
+        if (l + 1) % 5 == 0 or (l + 1) == num_layers:
             writer.flush_and_evict()
             reader.advise_dontneed()
             print(
@@ -333,7 +493,16 @@ def pack_gemma4_nvfp4(src_path: Path, out_path: Path, num_layers: int = 30, num_
                 flush=True,
             )
 
-    unaccounted = set(reader.tensors.keys()) - consumed - set(stripped)
+    # In dense mode, also strip any unconsumed metadata tensors (*.input_global_scale, *.weight_shape)
+    stripped_set = set(stripped)
+    if not is_moe:
+        for k in reader.tensors:
+            if k not in consumed and k not in stripped_set and (
+                k.endswith(".input_global_scale") or k.endswith(".weight_shape")
+            ):
+                stripped_set.add(k)
+
+    unaccounted = set(reader.tensors.keys()) - consumed - stripped_set
     assert not unaccounted, f"Unaccounted tensors in {src_path}: {sorted(unaccounted)[:10]}"
 
     n_tensors, total_size = writer.finalize()
@@ -343,8 +512,14 @@ def pack_gemma4_nvfp4(src_path: Path, out_path: Path, num_layers: int = 30, num_
     evict_page_cache(out_path, is_output=True)
 
     return {
+        "mode": "moe" if is_moe else "dense",
+        "is_moe": is_moe,
+        "num_layers": num_layers,
+        "num_experts": num_experts,
+        "global_layer_indices": global_layer_indices,
+        "lm_prefix": lm_prefix,
         "src_tensors": src_total,
-        "stripped_tensors": len(stripped),
+        "stripped_tensors": len(stripped_set),
         "consumed_src_tensors": len(consumed),
         "out_tensors": n_tensors,
         "data_offset": writer.data_offset,
@@ -353,9 +528,13 @@ def pack_gemma4_nvfp4(src_path: Path, out_path: Path, num_layers: int = 30, num_
     }
 
 
-def pack_gemma4_assistant(src_path: Path, out_path: Path, num_layers: int = 4) -> dict:
+def pack_gemma4_assistant(src_path: Path, out_path: Path, num_layers: int | None = None) -> dict:
     t0 = time.perf_counter()
     reader = SafetensorsReader(src_path)
+    if num_layers is None:
+        text_cfg = load_gemma4_config(src_path)
+        cfg_layers = text_cfg.get("num_hidden_layers")
+        num_layers = int(cfg_layers) if cfg_layers is not None else 4
     consumed: set[str] = set()
 
     def mark(name: str) -> str:
@@ -364,7 +543,7 @@ def pack_gemma4_assistant(src_path: Path, out_path: Path, num_layers: int = 4) -
         consumed.add(name)
         return name
 
-    # 4 global + 4 * 11 per-layer = 48 tensors
+    # 4 global + num_layers * 11 per-layer tensors
     expected_n = 4 + num_layers * 11
     writer = FlatBinaryWriter(out_path, G4AS_MAGIC, expected_n)
 
@@ -401,6 +580,7 @@ def pack_gemma4_assistant(src_path: Path, out_path: Path, num_layers: int = 4) -
     evict_page_cache(out_path, is_output=True)
 
     return {
+        "num_layers": num_layers,
         "src_tensors": src_total,
         "stripped_tensors": 0,
         "consumed_src_tensors": len(consumed),
@@ -450,7 +630,7 @@ def verify_packed_file(
             assert 1 <= ndim <= 4, f"Bad ndim {ndim} for {name}"
             shape = [s0, s1, s2, s3][:ndim]
             assert dtype_id in DTYPE_SIZES, f"Unknown dtype_id {dtype_id} for {name}"
-            expected_nb = int(np.prod(shape, dtype=np.int64)) * DTYPE_SIZES[dtype_id]
+            expected_nb = math.prod(shape) * DTYPE_SIZES[dtype_id]
             assert nbytes == expected_nb, f"Byte count mismatch for {name}: {nbytes} != {expected_nb}"
             assert off % 64 == 0, f"Tensor {name} not 64B aligned: {off}"
             assert off >= prev_end, f"Overlap at {name}: {off} < {prev_end}"
@@ -497,40 +677,87 @@ def verify_packed_file(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Pack Gemma-4 NVFP4 + Assistant safetensors into 64B-aligned binaries.")
+    ap = argparse.ArgumentParser(
+        description="Pack Gemma-4 NVFP4 (MoE 26B-A4B or dense e.g. 12B) + Assistant safetensors into 64B-aligned binaries."
+    )
     ap.add_argument(
         "--base-dir",
         default=str(Path(__file__).resolve().parents[3]),
         help="Repository root containing models/",
     )
     ap.add_argument("--only", choices=("all", "nvfp4", "assistant"), default="all")
+    ap.add_argument(
+        "--nvfp4-src",
+        default=None,
+        help="Input NVFP4 safetensors file, .index.json, or model dir (default: models/Gemma-4-26B-A4B-IT-NVFP4/model.safetensors)",
+    )
+    ap.add_argument(
+        "--nvfp4-out",
+        default=None,
+        help="Output .g4fp4 file path (default: models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b.g4fp4)",
+    )
+    ap.add_argument(
+        "--assistant-src",
+        default=None,
+        help="Input Assistant safetensors file or model dir (default: models/Gemma-4-26B-A4B-IT-Assistant/model.safetensors)",
+    )
+    ap.add_argument(
+        "--assistant-out",
+        default=None,
+        help="Output .g4as file path (default: models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as)",
+    )
     args = ap.parse_args()
 
     base = Path(args.base_dir)
-    nvfp4_src = base / "models/Gemma-4-26B-A4B-IT-NVFP4/model.safetensors"
-    nvfp4_out = base / "models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b.g4fp4"
-    as_src    = base / "models/Gemma-4-26B-A4B-IT-Assistant/model.safetensors"
-    as_out    = base / "models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as"
+    nvfp4_src = Path(args.nvfp4_src) if args.nvfp4_src else (base / "models/Gemma-4-26B-A4B-IT-NVFP4/model.safetensors")
+    nvfp4_out = Path(args.nvfp4_out) if args.nvfp4_out else (base / "models/Gemma-4-26B-A4B-IT-NVFP4/gemma4_26b_a4b.g4fp4")
+    as_src    = Path(args.assistant_src) if args.assistant_src else (base / "models/Gemma-4-26B-A4B-IT-Assistant/model.safetensors")
+    as_out    = Path(args.assistant_out) if args.assistant_out else (base / "models/Gemma-4-26B-A4B-IT-Assistant/gemma4_assistant.g4as")
 
     if args.only in ("all", "nvfp4"):
         print(f"Packing NVFP4: {nvfp4_src} -> {nvfp4_out}", flush=True)
         info = pack_gemma4_nvfp4(nvfp4_src, nvfp4_out)
         print(f"  Pack stats: {json.dumps(info)}", flush=True)
+        lm_prefix = info["lm_prefix"]
+        last_l = info["num_layers"] - 1
+        first_global = info["global_layer_indices"][0] if info["global_layer_indices"] else min(5, last_l)
+        if info["is_moe"]:
+            last_e = info["num_experts"] - 1
+            mid_e = info["num_experts"] // 2 - 1
+            reader_chk = SafetensorsReader(nvfp4_src)
+            try:
+                _, _, _, gp_nb = reader_chk.tensors[f"{lm_prefix}layers.0.experts.0.gate_proj.weight_packed"]
+                _, _, _, ds_nb = reader_chk.tensors[f"{lm_prefix}layers.{last_l}.experts.0.down_proj.weight_scale"]
+                _, _, _, dw_nb = reader_chk.tensors[f"{lm_prefix}layers.{last_l}.experts.0.down_proj.weight_global_scale"]
+            finally:
+                reader_chk.close()
+            spot_checks = [
+                ("embed_tokens", f"{lm_prefix}embed_tokens.weight", 0),
+                ("norm", f"{lm_prefix}norm.weight", 0),
+                ("L0.attn.q_proj", f"{lm_prefix}layers.0.self_attn.q_proj.weight", 0),
+                (f"L{first_global}.attn.k_proj", f"{lm_prefix}layers.{first_global}.self_attn.k_proj.weight", 0),
+                ("L0.mlp.gate_packed", f"{lm_prefix}layers.0.mlp.gate_proj.weight_packed", 0),
+                ("L0.exp.gate_packed", f"{lm_prefix}layers.0.experts.0.gate_proj.weight_packed", 0),
+                ("L0.exp.gate_packed", f"{lm_prefix}layers.0.experts.{last_e}.gate_proj.weight_packed", last_e * gp_nb),
+                (f"L{last_l}.exp.down_scale", f"{lm_prefix}layers.{last_l}.experts.{last_e}.down_proj.weight_scale", last_e * ds_nb),
+                (f"L{last_l}.exp.down_wgs", f"{lm_prefix}layers.{last_l}.experts.{mid_e}.down_proj.weight_global_scale", mid_e * dw_nb),
+            ]
+        else:
+            spot_checks = [
+                ("embed_tokens", f"{lm_prefix}embed_tokens.weight", 0),
+                ("norm", f"{lm_prefix}norm.weight", 0),
+                ("L0.attn.q_proj", f"{lm_prefix}layers.0.self_attn.q_proj.weight", 0),
+                (f"L{first_global}.attn.k_proj", f"{lm_prefix}layers.{first_global}.self_attn.k_proj.weight", 0),
+                ("L0.mlp.gate_packed", f"{lm_prefix}layers.0.mlp.gate_proj.weight_packed", 0),
+                (f"L{last_l}.mlp.down_packed", f"{lm_prefix}layers.{last_l}.mlp.down_proj.weight_packed", 0),
+                (f"L{last_l}.mlp.down_scale", f"{lm_prefix}layers.{last_l}.mlp.down_proj.weight_scale", 0),
+                (f"L{last_l}.mlp.down_wgs", f"{lm_prefix}layers.{last_l}.mlp.down_proj.weight_global_scale", 0),
+            ]
         ver = verify_packed_file(
             nvfp4_out,
             G4FP4_MAGIC,
             nvfp4_src,
-            spot_checks=[
-                ("embed_tokens", "model.language_model.embed_tokens.weight", 0),
-                ("norm", "model.language_model.norm.weight", 0),
-                ("L0.attn.q_proj", "model.language_model.layers.0.self_attn.q_proj.weight", 0),
-                ("L5.attn.k_proj", "model.language_model.layers.5.self_attn.k_proj.weight", 0),
-                ("L0.mlp.gate_packed", "model.language_model.layers.0.mlp.gate_proj.weight_packed", 0),
-                ("L0.exp.gate_packed", "model.language_model.layers.0.experts.0.gate_proj.weight_packed", 0),
-                ("L0.exp.gate_packed", "model.language_model.layers.0.experts.127.gate_proj.weight_packed", 127 * 704 * 1408),
-                ("L29.exp.down_scale", "model.language_model.layers.29.experts.127.down_proj.weight_scale", 127 * 2816 * 44),
-                ("L29.exp.down_wgs", "model.language_model.layers.29.experts.63.down_proj.weight_global_scale", 63 * 4),
-            ],
+            spot_checks=spot_checks,
         )
         print(f"  Verify stats: {json.dumps(ver)}", flush=True)
 
@@ -538,6 +765,7 @@ def main() -> None:
         print(f"Packing Assistant: {as_src} -> {as_out}", flush=True)
         info = pack_gemma4_assistant(as_src, as_out)
         print(f"  Pack stats: {json.dumps(info)}", flush=True)
+        last_l = info["num_layers"] - 1
         ver = verify_packed_file(
             as_out,
             G4AS_MAGIC,
@@ -547,8 +775,8 @@ def main() -> None:
                 ("pre_projection", "pre_projection.weight", 0),
                 ("post_projection", "post_projection.weight", 0),
                 ("L0.attn.q_proj", "model.layers.0.self_attn.q_proj.weight", 0),
-                ("L3.attn.q_proj", "model.layers.3.self_attn.q_proj.weight", 0),
-                ("L3.mlp.down_proj", "model.layers.3.mlp.down_proj.weight", 0),
+                (f"L{last_l}.attn.q_proj", f"model.layers.{last_l}.self_attn.q_proj.weight", 0),
+                (f"L{last_l}.mlp.down_proj", f"model.layers.{last_l}.mlp.down_proj.weight", 0),
             ],
         )
         print(f"  Verify stats: {json.dumps(ver)}", flush=True)

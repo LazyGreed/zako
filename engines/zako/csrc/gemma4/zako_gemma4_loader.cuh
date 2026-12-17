@@ -28,6 +28,7 @@ inline Gemma4Engine::~Gemma4Engine() {
 
 template <typename T>
 inline T* Gemma4Engine::alloc_gpu(size_t count) {
+    if (count == 0) return nullptr;
     T* ptr = nullptr;
     CUDA_CHECK(cudaMalloc(&ptr, count * sizeof(T)));
     total_gpu_bytes += count * sizeof(T);
@@ -90,7 +91,15 @@ inline void Gemma4Engine::load_weight_slab_streaming(
     const size_t full_vram_needed =
         static_cast<size_t>(payload_sz) + est_kv_bytes + est_scratch_bytes + assistant_bytes;
 
-    if (full_vram_needed <= vram_cap_bytes) {
+    if (full_vram_needed <= vram_cap_bytes || cfg.num_experts == 0) {
+        if (cfg.num_experts == 0 && full_vram_needed > vram_cap_bytes) {
+            std::fprintf(stderr,
+                "[zako-gemma4] WARNING: dense model (num_experts=0) full_vram_needed=%zu bytes (%.2f MiB) "
+                "exceeds vram_cap_bytes=%zu bytes (%.2f MiB); MoE UVA spill disabled for dense models — "
+                "proceeding with standard VRAM allocation (adjust ZAKO_VRAM_CAP_MIB to raise cap)\n",
+                full_vram_needed, static_cast<double>(full_vram_needed) / (1024.0 * 1024.0),
+                vram_cap_bytes, static_cast<double>(vram_cap_bytes) / (1024.0 * 1024.0));
+        }
         // Fast full-VRAM slab path (e.g., DGX GB10 30 GiB cap) — zero overhead
         uva_spill_active = false;
         CUDA_CHECK(cudaMalloc(&d_weight_slab, payload_sz));
@@ -302,13 +311,20 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     // Detect expert dimensions & pre-estimate KV + non-expert weights + scratch VRAM
     if (cfg.num_hidden_layers > 0) {
         G4TensorView r0 = find_any("L0.router.proj", "layers.0.router.proj.weight");
-        if (r0.valid()) cfg.num_experts = static_cast<int>(r0.shape[0]);
-        G4TensorView s_gp0 = model_file.find("L0.exp.gate_packed");
-        if (s_gp0.valid()) {
-            cfg.moe_intermediate_size = static_cast<int>(s_gp0.shape[1]);
+        if (r0.valid()) {
+            cfg.num_experts = static_cast<int>(r0.shape[0]);
+            G4TensorView s_gp0 = model_file.find("L0.exp.gate_packed");
+            if (s_gp0.valid()) {
+                cfg.moe_intermediate_size = static_cast<int>(s_gp0.shape[1]);
+            } else {
+                G4TensorView e0 = find_any("layers.0.experts.0.gate_packed", "layers.0.experts.0.gate_proj.weight_packed");
+                if (e0.valid()) cfg.moe_intermediate_size = static_cast<int>(e0.shape[0]);
+            }
         } else {
-            G4TensorView e0 = find_any("layers.0.experts.0.gate_packed", "layers.0.experts.0.gate_proj.weight_packed");
-            if (e0.valid()) cfg.moe_intermediate_size = static_cast<int>(e0.shape[0]);
+            // Dense Gemma 4 model (no MoE router/experts): zero out MoE dims before scratch allocation
+            cfg.num_experts           = 0;
+            cfg.moe_intermediate_size = 0;
+            cfg.top_k_experts         = 0;
         }
         G4TensorView m0 = find_any("L0.mlp.gate_packed", "layers.0.mlp.gate_proj.weight_packed");
         if (m0.valid()) cfg.intermediate_size = static_cast<int>(m0.shape[0]);
@@ -376,8 +392,11 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
             I * D
         });
         const size_t max_x_dim = std::max({D, static_cast<size_t>(est_max_q_dim), I});
-        est_scratch_bytes += cc * (5 * D + 2 * est_max_q_dim + 2 * est_max_kv_dim + 3 * I) * sizeof(float);
-        est_scratch_bytes += cc * TK * (3 * MI + D) * sizeof(float) + cc * TK * (D + MI) * sizeof(__nv_bfloat16);
+        const size_t n_d_bufs = (cfg.num_experts > 0) ? 5ULL : 4ULL;
+        est_scratch_bytes += cc * (n_d_bufs * D + 2 * est_max_q_dim + 2 * est_max_kv_dim + 3 * I) * sizeof(float);
+        if (cfg.num_experts > 0) {
+            est_scratch_bytes += cc * TK * (3 * MI + D) * sizeof(float) + cc * TK * (D + MI) * sizeof(__nv_bfloat16);
+        }
         est_scratch_bytes += (max_w_elems + cc * max_x_dim) * sizeof(__nv_bfloat16);
         est_scratch_bytes += static_cast<size_t>(has_assistant ? 16 : 1) * cfg.vocab_size * sizeof(float);
         est_scratch_bytes += (64ULL << 20); // cuBLASLt ws + FlashAttn + FlashDecode + topk + ptr tables
@@ -814,17 +833,19 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     d_mlp_up       = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.intermediate_size);
     d_mlp_act      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.intermediate_size);
     d_mlp_out      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
-    d_moe_out      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
-    d_exp_act      = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
-    d_exp_down_out = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.hidden_size);
-    d_exp_counts   = alloc_gpu<int32_t>(cfg.num_experts);
-    d_exp_offsets  = alloc_gpu<int32_t>(cfg.num_experts);
-    d_exp_slots    = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
-    d_exp_inv_slots = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
-    d_exp_x_bf16   = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.hidden_size);
-    d_exp_gate_buf = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
-    d_exp_up_buf   = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
-    d_exp_act_bf16 = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+    if (cfg.num_experts > 0) {
+        d_moe_out       = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.hidden_size);
+        d_exp_act       = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+        d_exp_down_out  = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.hidden_size);
+        d_exp_counts    = alloc_gpu<int32_t>(cfg.num_experts);
+        d_exp_offsets   = alloc_gpu<int32_t>(cfg.num_experts);
+        d_exp_slots     = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        d_exp_inv_slots = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        d_exp_x_bf16    = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.hidden_size);
+        d_exp_gate_buf  = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+        d_exp_up_buf    = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+        d_exp_act_bf16  = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts * cfg.moe_intermediate_size);
+    }
 
     size_t max_w_elems = std::max({
         static_cast<size_t>(max_q_dim) * cfg.hidden_size,
@@ -836,9 +857,11 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     d_x_bf16       = alloc_gpu<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * max_x_dim);
 
     logits_batch_cap = has_assistant ? 16 : 1;
-    d_router_logits  = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.num_experts);
-    d_topk_ids       = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
-    d_topk_weights   = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+    if (cfg.num_experts > 0) {
+        d_router_logits  = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.num_experts);
+        d_topk_ids       = alloc_gpu<int32_t>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+        d_topk_weights   = alloc_gpu<float>(static_cast<size_t>(chunk_cap) * cfg.top_k_experts);
+    }
     d_logits         = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * cfg.vocab_size);
     d_argmax_vals    = alloc_gpu<float>(static_cast<size_t>(logits_batch_cap) * 256);
     d_argmax_idxs    = alloc_gpu<int32_t>(static_cast<size_t>(logits_batch_cap) * 256);
@@ -881,8 +904,10 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
                     size_t max_b_pad = ((chunk_cap + 127) / 128) * 128;
                     d_w_scale_swiz = alloc_gpu<uint8_t>(max_n_pad * max_k_pad);
                     d_x_scale_swiz = alloc_gpu<uint8_t>(max_b_pad * max_k_pad);
-                    size_t exp_y_rows = static_cast<size_t>((chunk_cap + 15) & ~15);
-                    d_exp_y_pad    = alloc_gpu<float>(exp_y_rows * std::max(cfg.hidden_size, cfg.moe_intermediate_size));
+                    if (cfg.num_experts > 0) {
+                        size_t exp_y_rows = static_cast<size_t>((chunk_cap + 15) & ~15);
+                        d_exp_y_pad    = alloc_gpu<float>(exp_y_rows * std::max(cfg.hidden_size, cfg.moe_intermediate_size));
+                    }
                     if (cublasLtMatmulDescCreate(&lt_nvfp4_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
                         cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
                         cublasLtMatmulDescSetAttribute(lt_nvfp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));

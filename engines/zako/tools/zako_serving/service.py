@@ -7,9 +7,10 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import model_registry as _model_registry
+import zako_serving.model_configs as _model_configs
 from .configuration import (
     DEFAULT_THINKING_TOKEN_BUDGET,
     resolve_default_thinking_token_budget,
@@ -72,6 +73,28 @@ class ServerOverloadedError(RuntimeError):
 
 class ServiceUnavailableError(RuntimeError):
     """Raised when the server or engine is shutting down or unavailable (HTTP 503)."""
+
+
+class ModelBusyError(ServiceUnavailableError):
+    """Raised when host VRAM budget cannot be freed because loaded models are active or pinned (HTTP 503)."""
+
+
+def _extract_vram_target_mib_from_cmd(cmd: Sequence[Any]) -> float:
+    tokens = [str(x) for x in (cmd or ())]
+    for idx, tok in enumerate(tokens):
+        if tok == "--vram-target-mib" and idx + 1 < len(tokens):
+            try:
+                val = float(tokens[idx + 1])
+                return val if val > 0.0 else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+        if tok.startswith("--vram-target-mib="):
+            try:
+                val = float(tok.split("=", 1)[1])
+                return val if val > 0.0 else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
 
 
 def parse_response_format(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -174,6 +197,7 @@ class ServerContext:
         evict_paths: Optional[List[str]] = None,
         max_memory_gib: float = 0.0,
         default_thinking_token_budget: Optional[int] = None,
+        vram_target_mib: float = 0.0,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -229,6 +253,14 @@ class ServerContext:
                 else getattr(worker, "max_memory_gib", 0.0) or 0.0
             ),
         )
+        raw_vram_mib = (
+            float(vram_target_mib)
+            if vram_target_mib is not None and float(vram_target_mib) > 0.0
+            else _extract_vram_target_mib_from_cmd(getattr(worker, "cmd", ()))
+        )
+        self.vram_target_mib: float = max(0.0, raw_vram_mib)
+        self._router_load_lock: Optional[threading.Lock] = None
+        self._before_load_hook: Optional[Callable[["ServerContext"], None]] = None
         self.context_safety_margin = max(0, int(context_safety_margin))
         self.pin = parse_bool_flag(pin, False)
         self.idle_timeout_sec = max(0.0, float(idle_timeout_sec or 0.0))
@@ -314,35 +346,72 @@ class ServerContext:
         with self._req_lock:
             return self._active_requests
 
+    @property
+    def engine_loaded(self) -> bool:
+        with self._lifecycle_lock:
+            if self.engine_state != "loaded":
+                return False
+        return bool(self.worker.is_ready()) if hasattr(self.worker, "is_ready") else True
+
+    @property
+    def last_used_time(self) -> float:
+        with self._lifecycle_lock:
+            return self.last_activity_monotonic
+
+    @last_used_time.setter
+    def last_used_time(self, value: float) -> None:
+        with self._lifecycle_lock:
+            self.last_activity_monotonic = float(value)
+
     def ensure_engine_loaded(self) -> None:
         """Single-flight cold-start: spawns engine subprocess if unloaded, or waits if loading."""
+        # Fast path when already loaded and not unloading (no router load lock needed).
         with self._lifecycle_cond:
-            while self.engine_state == "loading" or self._unloading:
-                if self._shutting_down:
-                    raise ServiceUnavailableError("Server is shutting down")
-                self._lifecycle_cond.wait(timeout=0.5)
             if self._shutting_down:
                 raise ServiceUnavailableError("Server is shutting down")
-            worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
-            if self.engine_state == "loaded" and worker_ready:
-                self.last_activity_monotonic = time.monotonic()
-                return
-            self.engine_state = "loading"
-            self._intentionally_unloaded = False
+            if self.engine_state == "loaded" and not self._unloading:
+                worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
+                if worker_ready:
+                    self.last_activity_monotonic = time.monotonic()
+                    return
 
+        router_lock = self._router_load_lock
+        before_load = self._before_load_hook
+        if router_lock is not None:
+            router_lock.acquire()
         try:
-            self.worker.start()
-        except Exception:
             with self._lifecycle_cond:
-                self.engine_state = "unloaded"
-                self._lifecycle_cond.notify_all()
-            raise
+                while self.engine_state == "loading" or self._unloading:
+                    if self._shutting_down:
+                        raise ServiceUnavailableError("Server is shutting down")
+                    self._lifecycle_cond.wait(timeout=0.5)
+                if self._shutting_down:
+                    raise ServiceUnavailableError("Server is shutting down")
+                worker_ready = self.worker.is_ready() if hasattr(self.worker, "is_ready") else True
+                if self.engine_state == "loaded" and worker_ready:
+                    self.last_activity_monotonic = time.monotonic()
+                    return
+                self.engine_state = "loading"
+                self._intentionally_unloaded = False
 
-        with self._lifecycle_cond:
-            self.engine_state = "loaded"
-            self.load_count += 1
-            self.last_activity_monotonic = time.monotonic()
-            self._lifecycle_cond.notify_all()
+            try:
+                if before_load is not None:
+                    before_load(self)
+                self.worker.start()
+            except Exception:
+                with self._lifecycle_cond:
+                    self.engine_state = "unloaded"
+                    self._lifecycle_cond.notify_all()
+                raise
+
+            with self._lifecycle_cond:
+                self.engine_state = "loaded"
+                self.load_count += 1
+                self.last_activity_monotonic = time.monotonic()
+                self._lifecycle_cond.notify_all()
+        finally:
+            if router_lock is not None:
+                router_lock.release()
 
     def unload_engine(self, reason: str = "manual", force: bool = False) -> Tuple[bool, str]:
         """Cleanly unload engine subprocess if idle. Returns (ok, status_or_reason)."""
@@ -898,22 +967,125 @@ class MultiModelRouter:
         self,
         contexts: Sequence[ServerContext],
         default_model_id: Optional[str] = None,
+        max_memory_gib: float = 0.0,
     ) -> None:
         if not contexts:
             raise ValueError("MultiModelRouter requires at least one ServerContext")
         self.contexts: "OrderedDict[str, ServerContext]" = OrderedDict()
         self._alias_map: Dict[str, ServerContext] = {}
+        self._load_lock = threading.Lock()
+        self.vram_evictions: int = 0
         for c in contexts:
             if c.model_id in self.contexts:
                 raise ValueError(f"Duplicate model_id in pool: '{c.model_id}'")
             self.contexts[c.model_id] = c
             self._register_aliases(c)
 
+        explicit_budget = max(0.0, float(max_memory_gib or 0.0))
+        if explicit_budget > 0.0:
+            self.max_memory_gib: float = explicit_budget
+        else:
+            self.max_memory_gib = max(
+                (float(getattr(c, "max_memory_gib", 0.0) or 0.0) for c in self.contexts.values()),
+                default=0.0,
+            )
+
+        for c in self.contexts.values():
+            c._router_load_lock = self._load_lock
+            c._before_load_hook = self._prepare_vram_for_load
+
         if default_model_id:
             self.default_model_id = self.resolve(default_model_id).model_id
         else:
             self.default_model_id = next(iter(self.contexts.keys()))
         self._shutting_down = False
+
+    def _estimate_context_vram_gib(self, ctx: ServerContext) -> float:
+        """Estimate VRAM footprint (GiB) for a pooled ServerContext."""
+        vram_mib = float(getattr(ctx, "vram_target_mib", 0.0) or 0.0)
+        if vram_mib > 0.0:
+            return vram_mib / 1024.0
+        ctx_budget = float(getattr(ctx, "max_memory_gib", 0.0) or 0.0)
+        if ctx_budget > 0.0 and (self.max_memory_gib <= 0.0 or ctx_budget < self.max_memory_gib):
+            return ctx_budget
+        preset = _model_configs._preset_for_model(ctx.model_id, ctx.resolved_family)
+        cfg = dict(preset)
+        if ctx.max_seq and ctx.max_seq > 0:
+            cfg["max_ctx"] = int(ctx.max_seq)
+        if ctx.execution_slots and ctx.execution_slots > 0:
+            cfg["max_slots"] = int(ctx.execution_slots)
+        if ctx.kv_mode and ctx.kv_mode in _model_configs.KV_BYTES_PER_ELEM:
+            cfg["kv_mode"] = ctx.kv_mode
+        res = _model_configs.calculate_model_resources(cfg)
+        return float(res["total_memory_gib"])
+
+    def _prepare_vram_for_load(self, target_ctx: ServerContext) -> None:
+        """Ensure host VRAM budget has room for target_ctx, evicting idle unpinned models (LRU).
+
+        Must be called while holding `self._load_lock`.
+        """
+        host_budget_gib = self.max_memory_gib
+        if host_budget_gib <= 0.0:
+            return
+
+        # Wait briefly if any other context is mid-unload so its VRAM isn't double-counted.
+        for c in self.contexts.values():
+            if c is target_ctx:
+                continue
+            with c._lifecycle_cond:
+                while c._unloading and not c._shutting_down:
+                    c._lifecycle_cond.wait(timeout=0.5)
+
+        needed_gib = self._estimate_context_vram_gib(target_ctx)
+        other_loaded: List[Tuple[ServerContext, float]] = []
+        for c in self.contexts.values():
+            if c is target_ctx:
+                continue
+            if c.engine_loaded:
+                other_loaded.append((c, self._estimate_context_vram_gib(c)))
+
+        used_gib = sum(mem for _, mem in other_loaded)
+        if not other_loaded or (used_gib + needed_gib <= host_budget_gib):
+            return
+
+        evict_candidates: List[Tuple[float, ServerContext, float]] = []
+        for c, mem in other_loaded:
+            if c.pin or c.active_requests > 0:
+                continue
+            evict_candidates.append((c.last_used_time, c, mem))
+        evict_candidates.sort(key=lambda item: item[0])
+
+        remaining_loaded: Dict[str, float] = {c.model_id: mem for c, mem in other_loaded}
+        for _last_used, cand, mem in evict_candidates:
+            if not remaining_loaded or (used_gib + needed_gib <= host_budget_gib):
+                break
+            ok, status = cand.unload_engine(reason="vram_evict")
+            if ok:
+                used_gib = max(0.0, used_gib - mem)
+                remaining_loaded.pop(cand.model_id, None)
+                if status == "unloaded":
+                    self.vram_evictions += 1
+
+        if remaining_loaded and (used_gib + needed_gib > host_budget_gib):
+            busy_models = [
+                mid for mid in remaining_loaded
+                if self.contexts[mid].active_requests > 0
+            ]
+            pinned_models = [
+                mid for mid in remaining_loaded
+                if self.contexts[mid].pin
+            ]
+            detail_parts: List[str] = []
+            if busy_models:
+                detail_parts.append(f"active={','.join(busy_models)}")
+            if pinned_models:
+                detail_parts.append(f"pinned={','.join(pinned_models)}")
+            detail = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+            raise ModelBusyError(
+                f"GPU VRAM budget exceeded loading '{target_ctx.model_id}' "
+                f"({used_gib:.1f} + {needed_gib:.1f} > {host_budget_gib:.1f} GiB){detail}; "
+                f"retry after active requests finish"
+            )
 
     def _register_aliases(self, c: ServerContext) -> None:
         keys = [c.model_id] + list(c.model_aliases or [])
@@ -1025,9 +1197,13 @@ class MultiModelRouter:
             "model_slots": model_slots,
             "execution_slots": peak_slots or 1,
             "max_concurrent": peak_slots or 1,
-            "max_memory_gib": max(
-                (float(snap.get("max_memory_gib", 0.0) or 0.0) for snap in per_model.values()),
-                default=0.0,
+            "max_memory_gib": (
+                self.max_memory_gib
+                if self.max_memory_gib > 0.0
+                else max(
+                    (float(snap.get("max_memory_gib", 0.0) or 0.0) for snap in per_model.values()),
+                    default=0.0,
+                )
             ),
             "max_queue": total_max_queue,
             "active_requests": total_active,

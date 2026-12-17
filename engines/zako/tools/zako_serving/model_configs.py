@@ -63,6 +63,29 @@ DEFAULT_MODEL_PRESETS: list[dict[str, Any]] = [
         "idle_timeout_sec": 300,
         "notes": "Low-latency MoE workhorse (26B total / 4B active) for fast tier.",
     },
+    {
+        "model_id": "gemma-4-12b-it",
+        "display_name": "Gemma 4 12B IT",
+        "track": "gemma4",
+        "quant": "G4FP4",
+        "tier": "fast",
+        "max_ctx": 131072,
+        "max_tokens": 32768,
+        "max_slots": 1,
+        "kv_mode": "fp8",
+        "weights_gib": 8.6,
+        "num_layers": 48,
+        "num_kv_heads": 8,
+        "head_dim": 256,
+        "dflash_gib": 0.0,
+        "runtime_overhead_gib": 1.2,
+        "rpm_limit": 240,
+        "tpm_limit": 480000,
+        "enabled": True,
+        "keep_hot": False,
+        "idle_timeout_sec": 300,
+        "notes": "Dense 12B Gemma 4 instruct model (fits 16 GiB GPUs with FP8 KV).",
+    },
 ]
 
 _GIB = 1024**3
@@ -136,7 +159,11 @@ def _preset_for_model(model_id: str = "", family: str | None = None) -> dict[str
     low_id = (model_id or "").strip().lower()
     low_fam = (family or "").strip().lower()
     is_gemma = "gemma" in low_id or "gemma" in low_fam
-    target_id = "gemma-4-26b-a4b-it" if is_gemma else "qwen4-35b-a3b"
+    if is_gemma:
+        is_12b = "12b" in low_id or "12b" in low_fam
+        target_id = "gemma-4-12b-it" if is_12b else "gemma-4-26b-a4b-it"
+    else:
+        target_id = "qwen4-35b-a3b"
     for preset in DEFAULT_MODEL_PRESETS:
         if preset["model_id"] == target_id:
             return dict(preset)
