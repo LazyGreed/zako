@@ -1072,12 +1072,14 @@ struct Qwen4IQEngine {
     static bool can_use_gpu_top32(bool use_sample, bool lm_is_s8tc, const SamplingParams& sp);
 
     // --- engine_iq_decode.cuh: No-spec and speculative (DFlash2/hybrid) generation loops and rollback verification ---
+    using TokenCallback = std::function<void(const int64_t*, size_t)>;
     std::vector<int64_t> generate_nospec(
         const std::vector<int64_t>& prompt_ids, int max_new,
         const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
         bool stream_tokens = false,
         const SamplingParams& sp = SamplingParams{},
-        const std::function<bool()>& check_cancel = nullptr
+        const std::function<bool()>& check_cancel = nullptr,
+        const TokenCallback& emit_tokens = nullptr
     );
     void commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm, const int32_t* d_acc_nodes = nullptr, int tree_vt = 0);
     std::vector<int64_t> generate_spec(
@@ -1087,7 +1089,8 @@ struct Qwen4IQEngine {
         bool stream_tokens = false, bool strict_hybrid_copy = false,
         const SamplingParams& sp = SamplingParams{},
         bool allow_dflash = true,
-        const std::function<bool()>& check_cancel = nullptr
+        const std::function<bool()>& check_cancel = nullptr,
+        const TokenCallback& emit_tokens = nullptr
     );
     bool verify_state_rollback_integrity(const std::vector<int64_t>& prompt_ids, int gen_tokens);
 };

@@ -12,29 +12,50 @@ import unittest
 
 
 HEADER = struct.Struct("<4sHHQII")
-ADD, READY, TOK, DONE = 0x01, 0x81, 0x82, 0x83
+ADD, CANCEL, READY, TOK, DONE = 0x01, 0x02, 0x81, 0x82, 0x83
+FLAG_CANCELLED = 1
 
 
 class CacheReporting(unittest.TestCase):
-    def receive(self, stream, request_id, opcode):
+    def receive(self, stream, request_id, *opcodes, done_flags=0):
         magic, version, op, rid, size, flags = HEADER.unpack(stream.read(HEADER.size))
-        self.assertEqual((magic, version, rid, flags), (b"ZKIP", 1, request_id, 0))
+        self.assertEqual((magic, version, rid), (b"ZKIP", 1, request_id))
         payload = stream.read(size)
-        self.assertEqual(op, opcode, payload)
-        return payload
+        self.assertEqual(len(payload), size)
+        self.assertIn(op, opcodes, payload)
+        self.assertEqual(flags, done_flags if op == DONE else 0)
+        return op, payload
 
-    def generate(self, sock, stream, request_id, ids, expected_cached, count=1):
-        # ZKIP v1 ADD, nospec sampling with a fixed seed.
+    def generate(self, sock, stream, request_id, ids, expected_cached, count=1, *, mode=1, cancel=False):
+        # ZKIP v1 ADD, fixed seed for token parity across cache hits.
         payload = struct.pack(
             "<I4fI3f4xQIHBBIHH", count, 0.8, 0.8, 0.95, 0, 40,
-            0, 0, 1, 42, 0, 0, 0, 1, len(ids), 0, 0,
+            0, 0, 1, 42, 0, 0, 0, mode, len(ids), 0, 0,
         )
         payload += struct.pack(f"<{len(ids)}I", *ids)
         sock.sendall(HEADER.pack(b"ZKIP", 1, ADD, request_id, len(payload), 0) + payload)
-        token = self.receive(stream, request_id, TOK)
-        done = self.receive(stream, request_id, DONE)
-        self.assertEqual(struct.unpack_from("<II", done), (count, expected_cached))
-        return token
+        tokens = []
+        frames = 0
+        while True:
+            op, payload = self.receive(stream, request_id, TOK, DONE, done_flags=FLAG_CANCELLED if cancel else 0)
+            if op == DONE:
+                self.assertEqual(struct.unpack_from("<II", payload), (len(tokens), expected_cached))
+                break
+            n, reserved = struct.unpack_from("<HH", payload)
+            self.assertEqual(reserved, 0)
+            self.assertGreater(n, 0)
+            if frames == 0:
+                self.assertEqual(n, 1, "expected the prefill token before decode")
+            tokens.extend(struct.unpack(f"<{n}I", payload[4:]))
+            frames += 1
+            if cancel and frames == 2:
+                sock.sendall(HEADER.pack(b"ZKIP", 1, CANCEL, request_id, 0, 0))
+        if cancel:
+            self.assertGreaterEqual(frames, 2)
+            self.assertLess(len(tokens), count)
+        else:
+            self.assertEqual(len(tokens), count)
+        return tokens
 
     def check_engine(self, variable, restored):
         command = os.environ.get(variable)
@@ -86,6 +107,11 @@ class CacheReporting(unittest.TestCase):
                         self.generate(sock, stream, 11, branch + [13], 0)
                         self.generate(sock, stream, 12, shared, 0)
                         self.assertEqual(self.generate(sock, stream, 13, extended, 0, count), extension)
+                        # Cancel after the first decode block in nospec and lookup, then reuse the connection.
+                        for rid, mode in ((14, 1), (16, 3)):
+                            self.generate(sock, stream, rid, extended, len(extended), 128, mode=mode, cancel=True)
+                            after = self.generate(sock, stream, rid + 1, extended, len(extended), count)
+                            self.assertEqual(after, extension)
                 sock.close()
                 self.assertEqual(proc.wait(timeout=30), 0)
             finally:

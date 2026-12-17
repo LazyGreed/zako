@@ -6,7 +6,8 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
     const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
     bool stream_tokens,
     const SamplingParams& sp,
-    const std::function<bool()>& check_cancel
+    const std::function<bool()>& check_cancel,
+    const TokenCallback& emit_tokens
 ) {
     const bool use_sample = !sp.is_greedy();
     const bool use_gpu_top32 = can_use_gpu_top32(use_sample, w_lm_head.is_s8tc, sp);
@@ -45,6 +46,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
     out.push_back(tok);
     if (use_sample) { gen_counts[tok]++; recent_set.insert(tok); }
     if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
+    if (emit_tokens) emit_tokens(&out.back(), 1);
     if (is_stop(tok) || max_new <= 1) { dec_sec = 1e-9; return out; }
 
     int64_t host_ple_prev[2] = {
@@ -94,6 +96,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
         cur_pos += 1;
         out.push_back(tok);
         if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
+        if (emit_tokens) emit_tokens(&out.back(), 1);
         if (is_stop(tok)) break;
         // Wave 12: Zero mid-decode stalls (residency swaps run post-prefill & between turns only)
     }
@@ -161,7 +164,8 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
     bool stream_tokens, bool strict_hybrid_copy,
     const SamplingParams& sp,
     bool allow_dflash,
-    const std::function<bool()>& check_cancel
+    const std::function<bool()>& check_cancel,
+    const TokenCallback& emit_tokens
 ) {
     const bool use_sample = !sp.is_greedy();
     const bool use_gpu_top32 = can_use_gpu_top32(use_sample, w_lm_head.is_s8tc, sp);
@@ -204,6 +208,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
     hist.push_back(anchor);
     if (use_sample) { gen_counts[anchor]++; recent_set.insert(anchor); }
     if (stream_tokens) { printf("T %lld\n", (long long)anchor); fflush(stdout); }
+    if (emit_tokens) emit_tokens(&out.back(), 1);
     if (is_stop(anchor) || max_new <= 1) { dec_sec = 1e-9; avg_accept = 1.0; return out; }
 
     // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
@@ -780,6 +785,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
             printf("\n");
             fflush(stdout);
         }
+        if (emit_tokens && out.size() > prev_sz) emit_tokens(out.data() + prev_sz, out.size() - prev_sz);
         if (stopped) break;
         anchor = verify_ids[n_acc - 1];
     }

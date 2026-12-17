@@ -18,6 +18,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cstdio>
+#include <csignal>
 #include <fcntl.h>
 #include <malloc.h>
 #include <unistd.h>
@@ -524,6 +525,8 @@ int main(int argc, char** argv) {
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
         if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
 
+        // Let writev report a disconnected client through the send result.
+        std::signal(SIGPIPE, SIG_IGN);
         zako_ipc::ZkipUdsServer server;
         if (!server.listen_path(ipc_uds_path)) {
             fprintf(stderr, "[zako-core] Failed to bind --ipc-uds %s\n", ipc_uds_path.c_str());
@@ -600,9 +603,19 @@ int main(int argc, char** argv) {
             else if (areq.hdr.mode_id == 3) eff_mode = "lookup";
             else if (areq.hdr.mode_id == 4) eff_mode = "hybrid";
 
+            bool send_ok = true;
+            std::vector<uint32_t> tok_buf;
+            auto send_tokens = [&](const int64_t* ids, size_t count) {
+                tok_buf.assign(ids, ids + count);
+                for (size_t off = 0; off < count && send_ok; off += 65535u) {
+                    const uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(65535u, count - off));
+                    send_ok = client.send_tok(hdr.req_id, 0u, tok_buf.data() + off, cnt);
+                }
+            };
             bool cancelled = false;
             bool quit_during_gen = false;
             auto check_ipc_cancel = [&]() -> bool {
+                if (!send_ok) return true;
                 while (zako_ipc::poll_readable(client.fd(), 0)) {
                     zako_ipc::ZkipHeader chdr{};
                     std::vector<uint8_t> cpay;
@@ -613,7 +626,8 @@ int main(int argc, char** argv) {
                     }
                     const auto cop = static_cast<zako_ipc::Opcode>(chdr.msg_type);
                     if (cop == zako_ipc::Opcode::PING) {
-                        client.send_pong(chdr.req_id, cpay.data(), static_cast<uint32_t>(cpay.size()));
+                        send_ok = client.send_pong(chdr.req_id, cpay.data(), static_cast<uint32_t>(cpay.size()));
+                        if (!send_ok) return true;
                     } else if (cop == zako_ipc::Opcode::CANCEL && (chdr.req_id == hdr.req_id || chdr.req_id == 0)) {
                         cancelled = true;
                         return true;
@@ -629,25 +643,15 @@ int main(int argc, char** argv) {
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
             if (eff_mode == "nospec" || (eff_mode != "lookup" && !eng.has_dflash)) {
-                out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, false, sp, check_ipc_cancel);
+                out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, false, sp, check_ipc_cancel, send_tokens);
             } else if (eff_mode == "lookup") {
-                out = eng.generate_spec(req_prompt, req_max_new, req_stops, true, pf_s, dec_s, avg_acc, false, false, sp, false, check_ipc_cancel);
+                out = eng.generate_spec(req_prompt, req_max_new, req_stops, true, pf_s, dec_s, avg_acc, false, false, sp, false, check_ipc_cancel, send_tokens);
             } else {
                 const bool use_pl = (eff_mode == "hybrid");
                 const bool strict_hc = (eff_mode == "hybrid-copy") || (std::getenv("QWEN4_HYBRID_COPY") != nullptr);
-                out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, false, strict_hc, sp, true, check_ipc_cancel);
+                out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, false, strict_hc, sp, true, check_ipc_cancel, send_tokens);
             }
 
-            bool send_ok = true;
-            if (!out.empty()) {
-                std::vector<uint32_t> tok_buf;
-                tok_buf.reserve(out.size());
-                for (int64_t t : out) tok_buf.push_back(static_cast<uint32_t>(t));
-                for (size_t off = 0; off < tok_buf.size() && send_ok; off += 65535u) {
-                    const uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(65535u, tok_buf.size() - off));
-                    send_ok = client.send_tok(hdr.req_id, 0u, tok_buf.data() + off, cnt);
-                }
-            }
             if (!send_ok) break;
 
             const double pf_tps = (pf_s > 0.0) ? (static_cast<double>(req_prompt.size()) / pf_s) : 0.0;
