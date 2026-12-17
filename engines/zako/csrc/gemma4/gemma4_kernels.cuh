@@ -7,6 +7,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "gemma4_turboquant.cuh"
+
 namespace gemma4 {
 
 #ifndef GEMMA4_KV_PAGE_TOKENS_DEFINED

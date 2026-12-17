@@ -234,7 +234,34 @@ inline void Gemma4Engine::flash_attention_prefill_cublas(
         for (int k0 = k_start; k0 <= k_end; k0 += kFaKBlk) {
             int kb = std::min(kFaKBlk, k_end - k0 + 1);
 
-            if (use_fp8_kv) {
+            if (is_turbo_kv(kv_format)) {
+                const int g_grid = (dl.n_kv_heads * kb + 7) / 8;
+                if (HD == 256) {
+                    if (kv_format == KvFormat::TURBO4) {
+                        fa_gather_kv_bf16_turbo_kernel<256, 4><<<g_grid, 256, 0, stream>>>(
+                            kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
+                            k0, kb, dl.n_kv_heads, kv.cache_cap, kv.is_sliding,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    } else {
+                        fa_gather_kv_bf16_turbo_kernel<256, 3><<<g_grid, 256, 0, stream>>>(
+                            kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
+                            k0, kb, dl.n_kv_heads, kv.cache_cap, kv.is_sliding,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    }
+                } else {
+                    if (kv_format == KvFormat::TURBO4) {
+                        fa_gather_kv_bf16_turbo_kernel<512, 4><<<g_grid, 256, 0, stream>>>(
+                            kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
+                            k0, kb, dl.n_kv_heads, kv.cache_cap, kv.is_sliding,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    } else {
+                        fa_gather_kv_bf16_turbo_kernel<512, 3><<<g_grid, 256, 0, stream>>>(
+                            kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
+                            k0, kb, dl.n_kv_heads, kv.cache_cap, kv.is_sliding,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    }
+                }
+            } else if (use_fp8_kv) {
                 fa_gather_kv_bf16_kernel<true><<<dl.n_kv_heads * kb, 256, 0, stream>>>(
                     kv.k_cache, kv.v_cache, d_fa_k_bf16, d_fa_v_bf16,
                     k0, kb, dl.n_kv_heads, HD, kv.cache_cap, kv.is_sliding,
@@ -333,35 +360,126 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
             d_v, nullptr, B, dl.n_kv_heads, dl.head_dim, 0,
             pos_offset, dl.rope_theta, cfg.rms_norm_eps, pos_ptr);
 
-        // 4) Write K, V to cache (calibrated FP8 E4M3 or BF16)
+        // 4) Write K, V to cache (TurboQuant 3/4-bit, calibrated FP8 E4M3, or BF16)
         {
-            int64_t total_kv = static_cast<int64_t>(B) * dl.n_kv_heads * dl.head_dim;
-            int blocks = static_cast<int>((total_kv + 255) / 256);
-            if (use_fp8_kv) {
-                float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
-                float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
-                write_kv_cache_fp8_kernel<<<blocks, 256, 0, stream>>>(
-                    d_k, d_v,
-                    static_cast<uint8_t*>(kv.k_cache),
-                    static_cast<uint8_t*>(kv.v_cache),
-                    B, dl.n_kv_heads, dl.head_dim,
-                    pos_offset, kv.cache_cap, kv.is_sliding,
-                    inv_ks, inv_vs, pos_ptr,
-                    kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+            if (is_turbo_kv(kv_format)) {
+                const int w_grid = (B * dl.n_kv_heads + 7) / 8;
+                if (dl.head_dim == 256) {
+                    if (kv_format == KvFormat::TURBO4) {
+                        write_kv_cache_turbo_kernel<256, 4><<<w_grid, 256, 0, stream>>>(
+                            d_k, d_v, kv.k_cache, kv.v_cache,
+                            B, dl.n_kv_heads, pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    } else {
+                        write_kv_cache_turbo_kernel<256, 3><<<w_grid, 256, 0, stream>>>(
+                            d_k, d_v, kv.k_cache, kv.v_cache,
+                            B, dl.n_kv_heads, pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    }
+                } else {
+                    if (kv_format == KvFormat::TURBO4) {
+                        write_kv_cache_turbo_kernel<512, 4><<<w_grid, 256, 0, stream>>>(
+                            d_k, d_v, kv.k_cache, kv.v_cache,
+                            B, dl.n_kv_heads, pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    } else {
+                        write_kv_cache_turbo_kernel<512, 3><<<w_grid, 256, 0, stream>>>(
+                            d_k, d_v, kv.k_cache, kv.v_cache,
+                            B, dl.n_kv_heads, pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    }
+                }
             } else {
-                write_kv_cache_bf16_kernel<<<blocks, 256, 0, stream>>>(
-                    d_k, d_v,
-                    static_cast<__nv_bfloat16*>(kv.k_cache),
-                    static_cast<__nv_bfloat16*>(kv.v_cache),
-                    B, dl.n_kv_heads, dl.head_dim,
-                    pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
-                    kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                int64_t total_kv = static_cast<int64_t>(B) * dl.n_kv_heads * dl.head_dim;
+                int blocks = static_cast<int>((total_kv + 255) / 256);
+                if (use_fp8_kv) {
+                    float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
+                    float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
+                    write_kv_cache_fp8_kernel<<<blocks, 256, 0, stream>>>(
+                        d_k, d_v,
+                        static_cast<uint8_t*>(kv.k_cache),
+                        static_cast<uint8_t*>(kv.v_cache),
+                        B, dl.n_kv_heads, dl.head_dim,
+                        pos_offset, kv.cache_cap, kv.is_sliding,
+                        inv_ks, inv_vs, pos_ptr,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                } else {
+                    write_kv_cache_bf16_kernel<<<blocks, 256, 0, stream>>>(
+                        d_k, d_v,
+                        static_cast<__nv_bfloat16*>(kv.k_cache),
+                        static_cast<__nv_bfloat16*>(kv.v_cache),
+                        B, dl.n_kv_heads, dl.head_dim,
+                        pos_offset, kv.cache_cap, kv.is_sliding, pos_ptr,
+                        kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                }
             }
         }
 
         // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
         if (do_prof) CUDA_CHECK(cudaEventRecord(aux.profiler.ev_attn_start[static_cast<size_t>(l)], stream));
-        if (B == 1 && !kv.is_sliding && dl.head_dim == 512 &&
+        if (is_turbo_kv(kv_format) && (dl.head_dim == 256 || dl.head_dim == 512)) {
+            const int total_bh = B * n_q_heads;
+            const int rot_grid = (total_bh + 7) / 8;
+            // Rotate Q once: Q' = R Q = H D Q
+            if (dl.head_dim == 256) {
+                turbo_fwht_heads_kernel<256, false><<<rot_grid, 256, 0, stream>>>(d_q, total_bh);
+            } else {
+                turbo_fwht_heads_kernel<512, false><<<rot_grid, 256, 0, stream>>>(d_q, total_bh);
+            }
+
+            if (B >= 16 && pos_ptr == nullptr) {
+                // Prefill in rotated domain using cuBLAS BF16 Tensor Cores (O' = attn(Q', K', V'))
+                flash_attention_prefill_cublas(dl, kv, B, n_q_heads, pos_offset);
+            } else {
+                // Decode (B=1) and Verify (B=2..15) via SplitK in rotated domain
+                constexpr int kSplitK = 16;
+                dim3 g_p1(total_bh, kSplitK);
+                if (dl.head_dim == 256) {
+                    if (kv_format == KvFormat::TURBO4) {
+                        gemma4_attn_splitk_phase1_turbo_kernel<256, 4, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    } else {
+                        gemma4_attn_splitk_phase1_turbo_kernel<256, 3, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    }
+                    gemma4_attn_splitk_phase2_kernel<256, kSplitK><<<total_bh, 256, 0, stream>>>(
+                        d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
+                } else {
+                    if (kv_format == KvFormat::TURBO4) {
+                        gemma4_attn_splitk_phase1_turbo_kernel<512, 4, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    } else {
+                        gemma4_attn_splitk_phase1_turbo_kernel<512, 3, kSplitK><<<g_p1, 256, 0, stream>>>(
+                            d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            pos_offset, kv.cache_cap, cfg.sliding_window, kv.is_sliding,
+                            1.0f, pos_ptr,
+                            kv.d_page_table, kv.d_k_page_ptrs, kv.d_v_page_ptrs);
+                    }
+                    gemma4_attn_splitk_phase2_kernel<512, kSplitK><<<total_bh, 256, 0, stream>>>(
+                        d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, total_bh);
+                }
+            }
+
+            // Inverse-rotate O once: O = R^T O' = D H O'
+            if (dl.head_dim == 256) {
+                turbo_fwht_heads_kernel<256, true><<<rot_grid, 256, 0, stream>>>(d_attn_out, total_bh);
+            } else {
+                turbo_fwht_heads_kernel<512, true><<<rot_grid, 256, 0, stream>>>(d_attn_out, total_bh);
+            }
+        } else if (B == 1 && !kv.is_sliding && dl.head_dim == 512 &&
             dl.n_kv_heads > 0 && (n_q_heads % dl.n_kv_heads) == 0 && (n_q_heads / dl.n_kv_heads) <= 8 &&
             use_flash_decode && flash_decode_scratch.valid()) {
             CUDA_CHECK(launch_gemma4_flash_decode(
@@ -1081,20 +1199,49 @@ inline void forward_decode_batch_slots(
 
         // 4) Batched KV write across B independent (slot_b, pos_b)
         {
-            int64_t total_kv = static_cast<int64_t>(B) * dl.n_kv_heads * dl.head_dim;
-            int blocks = static_cast<int>((total_kv + 255) / 256);
-            if (eng.use_fp8_kv) {
-                float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
-                float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
-                write_kv_cache_fp8_batched_kernel<<<blocks, 256, 0, eng.stream>>>(
-                    eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
-                    B, dl.n_kv_heads, dl.head_dim, kv0.cache_cap, kv0.is_sliding,
-                    inv_ks, inv_vs, d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+            if (is_turbo_kv(eng.kv_format)) {
+                const int w_grid = (B * dl.n_kv_heads + 7) / 8;
+                if (dl.head_dim == 256) {
+                    if (eng.kv_format == KvFormat::TURBO4) {
+                        write_kv_cache_turbo_batched_kernel<256, 4><<<w_grid, 256, 0, eng.stream>>>(
+                            eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            B, dl.n_kv_heads, kv0.cache_cap, kv0.is_sliding,
+                            d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    } else {
+                        write_kv_cache_turbo_batched_kernel<256, 3><<<w_grid, 256, 0, eng.stream>>>(
+                            eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            B, dl.n_kv_heads, kv0.cache_cap, kv0.is_sliding,
+                            d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    }
+                } else {
+                    if (eng.kv_format == KvFormat::TURBO4) {
+                        write_kv_cache_turbo_batched_kernel<512, 4><<<w_grid, 256, 0, eng.stream>>>(
+                            eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            B, dl.n_kv_heads, kv0.cache_cap, kv0.is_sliding,
+                            d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    } else {
+                        write_kv_cache_turbo_batched_kernel<512, 3><<<w_grid, 256, 0, eng.stream>>>(
+                            eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            B, dl.n_kv_heads, kv0.cache_cap, kv0.is_sliding,
+                            d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    }
+                }
             } else {
-                write_kv_cache_bf16_batched_kernel<<<blocks, 256, 0, eng.stream>>>(
-                    eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
-                    B, dl.n_kv_heads, dl.head_dim, kv0.cache_cap, kv0.is_sliding,
-                    d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                int64_t total_kv = static_cast<int64_t>(B) * dl.n_kv_heads * dl.head_dim;
+                int blocks = static_cast<int>((total_kv + 255) / 256);
+                if (eng.use_fp8_kv) {
+                    float inv_ks = (dl.k_scale > 0.0f) ? (1.0f / dl.k_scale) : 1.0f;
+                    float inv_vs = (dl.v_scale > 0.0f) ? (1.0f / dl.v_scale) : 1.0f;
+                    write_kv_cache_fp8_batched_kernel<<<blocks, 256, 0, eng.stream>>>(
+                        eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                        B, dl.n_kv_heads, dl.head_dim, kv0.cache_cap, kv0.is_sliding,
+                        inv_ks, inv_vs, d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                } else {
+                    write_kv_cache_bf16_batched_kernel<<<blocks, 256, 0, eng.stream>>>(
+                        eng.d_k, eng.d_v, d_k_slots, d_v_slots, ind.d_batch_pos,
+                        B, dl.n_kv_heads, dl.head_dim, kv0.cache_cap, kv0.is_sliding,
+                        d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                }
             }
         }
 
@@ -1103,7 +1250,50 @@ inline void forward_decode_batch_slots(
             constexpr int kSplitK = 16;
             const int total_bh = B * n_q_heads;
             dim3 g_p1(total_bh, kSplitK);
-            if (dl.head_dim == 256) {
+            if (is_turbo_kv(eng.kv_format)) {
+                const int rot_grid = (total_bh + 7) / 8;
+                if (dl.head_dim == 256) {
+                    turbo_fwht_heads_kernel<256, false><<<rot_grid, 256, 0, eng.stream>>>(eng.d_q, total_bh);
+                    if (eng.kv_format == KvFormat::TURBO4) {
+                        gemma4_attn_splitk_phase1_batched_turbo_kernel<256, 4, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                            eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            split_m, split_l, split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                            1.0f, d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    } else {
+                        gemma4_attn_splitk_phase1_batched_turbo_kernel<256, 3, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                            eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            split_m, split_l, split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                            1.0f, d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    }
+                    gemma4_attn_splitk_phase2_batched_kernel<256, kSplitK><<<total_bh, 256, 0, eng.stream>>>(
+                        split_m, split_l, split_out, eng.d_attn_out, total_bh);
+                    turbo_fwht_heads_kernel<256, true><<<rot_grid, 256, 0, eng.stream>>>(eng.d_attn_out, total_bh);
+                } else {
+                    turbo_fwht_heads_kernel<512, false><<<rot_grid, 256, 0, eng.stream>>>(eng.d_q, total_bh);
+                    if (eng.kv_format == KvFormat::TURBO4) {
+                        gemma4_attn_splitk_phase1_batched_turbo_kernel<512, 4, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                            eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            split_m, split_l, split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                            1.0f, d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    } else {
+                        gemma4_attn_splitk_phase1_batched_turbo_kernel<512, 3, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
+                            eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,
+                            split_m, split_l, split_out,
+                            B, n_q_heads, dl.n_kv_heads,
+                            kv0.cache_cap, eng.cfg.sliding_window, kv0.is_sliding,
+                            1.0f, d_pt_slots, kv0.d_k_page_ptrs, kv0.d_v_page_ptrs);
+                    }
+                    gemma4_attn_splitk_phase2_batched_kernel<512, kSplitK><<<total_bh, 256, 0, eng.stream>>>(
+                        split_m, split_l, split_out, eng.d_attn_out, total_bh);
+                    turbo_fwht_heads_kernel<512, true><<<rot_grid, 256, 0, eng.stream>>>(eng.d_attn_out, total_bh);
+                }
+            } else if (dl.head_dim == 256) {
                 if (eng.use_fp8_kv) {
                     gemma4_attn_splitk_phase1_batched_kernel<256, true, kSplitK><<<g_p1, 256, 0, eng.stream>>>(
                         eng.d_q, d_k_slots, d_v_slots, ind.d_batch_pos,

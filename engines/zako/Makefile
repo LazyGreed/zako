@@ -55,6 +55,7 @@ LAMQ14_DEPS := csrc/lamq14_sm120/zako_lamq.cu $(wildcard csrc/lamq14_sm120/zako_
 GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu $(wildcard csrc/gemma4/zako_gemma4_*.cuh) \
                csrc/gemma4/gemma4_format.hpp \
                csrc/gemma4/gemma4_kernels.cuh \
+               csrc/gemma4/gemma4_turboquant.cuh \
                csrc/gemma4/gemma4_assistant.cuh \
                csrc/gemma4/gemma4_prefix_cache.hpp \
                csrc/gemma4/gemma4_flash_decode.cuh \
@@ -102,7 +103,8 @@ test:
 	$(CXX) $(CXXFLAGS_CORE) -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core tests/test_gb10_and_ledger.cpp -o /tmp/zako_test_gb10_and_ledger && /tmp/zako_test_gb10_and_ledger
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_kv_page_pool.cpp -o /tmp/zako_test_kv_page_pool && /tmp/zako_test_kv_page_pool
-	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger /tmp/zako_test_kv_page_pool
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_turboquant.cpp -o /tmp/zako_test_turboquant && /tmp/zako_test_turboquant
+	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger /tmp/zako_test_kv_page_pool /tmp/zako_test_turboquant
 
 test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh

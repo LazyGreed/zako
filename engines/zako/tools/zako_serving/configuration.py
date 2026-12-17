@@ -325,7 +325,9 @@ def _normalize_gemma4_kv(kv_mode: Optional[str]) -> str:
         return "fp8"
     if raw in ("bf16", "fp16"):
         return "bf16"
-    raise ValueError(f"Unsupported Gemma 4 KV mode: {kv_mode!r} (supported: fp8, bf16)")
+    if raw in ("turbo4", "turbo3"):
+        return raw
+    raise ValueError(f"Unsupported Gemma 4 KV mode: {kv_mode!r} (supported: fp8, bf16, turbo4, turbo3)")
 
 
 def _resolve_gemma4_assistant_path(raw: Optional[str]) -> Optional[str]:

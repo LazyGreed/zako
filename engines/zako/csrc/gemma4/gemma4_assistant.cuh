@@ -99,6 +99,7 @@ struct Gemma4SharedKVView {
     int          cache_cap           = 0;
     float        k_scale             = 1.0f;
     float        v_scale             = 1.0f;
+    KvFormat     kv_format           = KvFormat::FP8;
     bool         use_fp8_kv          = true;
     bool         use_paged_global_kv = false;
     int          page_size           = kGemma4KvPageTokens; // 512
@@ -649,7 +650,46 @@ public:
             constexpr int kAssistSplitK = 16;
             if (kv_len > 0 && splitk_paged_ok && (dl.head_dim == 256 || dl.head_dim == 512)) {
                 dim3 g_p1(cfg.num_attention_heads, kAssistSplitK);
-                if (dl.head_dim == 256) {
+                if (is_turbo_kv(kv.kv_format)) {
+                    const int rot_blocks = (cfg.num_attention_heads + 7) / 8;
+                    if (dl.head_dim == 256) {
+                        turbo_fwht_heads_kernel<256, false><<<rot_blocks, 256, 0, stream>>>(d_q, cfg.num_attention_heads);
+                        if (kv.kv_format == KvFormat::TURBO4) {
+                            gemma4_attn_splitk_phase1_turbo_kernel<256, 4, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                                d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                                1, cfg.num_attention_heads, dl.n_kv_heads,
+                                kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                                1.0f, nullptr, page_table, k_page_ptrs, v_page_ptrs);
+                        } else {
+                            gemma4_attn_splitk_phase1_turbo_kernel<256, 3, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                                d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                                1, cfg.num_attention_heads, dl.n_kv_heads,
+                                kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                                1.0f, nullptr, page_table, k_page_ptrs, v_page_ptrs);
+                        }
+                        gemma4_attn_splitk_phase2_kernel<256, kAssistSplitK><<<cfg.num_attention_heads, 256, 0, stream>>>(
+                            d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, cfg.num_attention_heads);
+                        turbo_fwht_heads_kernel<256, true><<<rot_blocks, 256, 0, stream>>>(d_attn_out, cfg.num_attention_heads);
+                    } else {
+                        turbo_fwht_heads_kernel<512, false><<<rot_blocks, 256, 0, stream>>>(d_q, cfg.num_attention_heads);
+                        if (kv.kv_format == KvFormat::TURBO4) {
+                            gemma4_attn_splitk_phase1_turbo_kernel<512, 4, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                                d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                                1, cfg.num_attention_heads, dl.n_kv_heads,
+                                kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                                1.0f, nullptr, page_table, k_page_ptrs, v_page_ptrs);
+                        } else {
+                            gemma4_attn_splitk_phase1_turbo_kernel<512, 3, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
+                                d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,
+                                1, cfg.num_attention_heads, dl.n_kv_heads,
+                                kv_len - 1, kv.cache_cap, cfg.sliding_window, !dl.is_global,
+                                1.0f, nullptr, page_table, k_page_ptrs, v_page_ptrs);
+                        }
+                        gemma4_attn_splitk_phase2_kernel<512, kAssistSplitK><<<cfg.num_attention_heads, 256, 0, stream>>>(
+                            d_attn_split_m, d_attn_split_l, d_attn_split_out, d_attn_out, cfg.num_attention_heads);
+                        turbo_fwht_heads_kernel<512, true><<<rot_blocks, 256, 0, stream>>>(d_attn_out, cfg.num_attention_heads);
+                    }
+                } else if (dl.head_dim == 256) {
                     if (kv.use_fp8_kv) {
                         gemma4_attn_splitk_phase1_kernel<256, true, kAssistSplitK><<<g_p1, 256, 0, stream>>>(
                             d_q, kv.k_cache, kv.v_cache, d_attn_split_m, d_attn_split_l, d_attn_split_out,

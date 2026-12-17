@@ -32,7 +32,7 @@ static void print_usage(const char* prog) {
         "  --model <path>       Path to .g4fp4 Gemma-4 checkpoint (required)\n"
         "  --assistant <path>   Optional .g4as speculative assistant checkpoint\n"
         "  --tokenizer <path>   Optional tokenizer.json path for GPU JSON grammar\n"
-        "  --kv <fp8|bf16>      KV cache precision (default: fp8)\n"
+        "  --kv <fp8|bf16|turbo4|turbo3> KV cache precision (default: fp8)\n"
         "  --max-seq <int>      Maximum sequence length (default: 8192)\n"
         "  --mode <str>         Decode mode: nospec|spec|auto (default: auto)\n"
         "  --gamma <int>        Speculative draft length (default: 4)\n"
@@ -136,15 +136,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (kv_mode != "fp8" && kv_mode != "bf16" && kv_mode != "fp16") {
-        std::fprintf(stderr, "[zako-gemma4] Unsupported --kv mode: %s (expected fp8 or bf16)\n", kv_mode.c_str());
+    gemma4::KvFormat kv_fmt = gemma4::KvFormat::FP8;
+    if (!gemma4::parse_kv_format(kv_mode, kv_fmt)) {
+        std::fprintf(stderr, "[zako-gemma4] Unsupported --kv mode: %s (expected fp8, bf16, turbo4, or turbo3)\n", kv_mode.c_str());
         return 1;
     }
     if (lm_head_mode != "q4" && lm_head_mode != "bf16") {
         std::fprintf(stderr, "[zako-gemma4] Unsupported --lm-head mode: %s (expected q4 or bf16)\n", lm_head_mode.c_str());
         return 1;
     }
-    bool use_fp8_kv = (kv_mode == "fp8");
     bool use_q4_lmhead = (lm_head_mode == "q4");
     if (serve_batch && !max_slots_set) {
         max_slots = 2;
@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
     if (!tokenizer_arg.empty()) {
         engine.tokenizer_path = tokenizer_arg;
     }
-    if (!engine.load(model_path, assistant_path, max_seq, use_fp8_kv, use_q4_lmhead, max_slots, max_parked_slots)) {
+    if (!engine.load(model_path, assistant_path, max_seq, kv_fmt, use_q4_lmhead, max_slots, max_parked_slots)) {
         return 1;
     }
 

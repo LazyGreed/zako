@@ -17,6 +17,7 @@ inline Gemma4SharedKVView Gemma4Engine::make_shared_kv_view(int layer_idx) const
         v.cache_cap  = kv.cache_cap;
         v.k_scale    = layers[layer_idx].k_scale;
         v.v_scale    = layers[layer_idx].v_scale;
+        v.kv_format  = kv_format;
         v.use_fp8_kv = use_fp8_kv;
 
         if (!kv.is_sliding && use_paged_global_kv

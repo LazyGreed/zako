@@ -333,10 +333,11 @@ inline DeviceLinearNVFP4 Gemma4Engine::load_linear_nvfp4(const std::string& hf_p
 }
 
 inline bool Gemma4Engine::load(const std::string& model_path, const std::string& assistant_path,
-                               int max_seq_in, bool fp8_kv, bool q4_lmhead,
+                               int max_seq_in, KvFormat kv_fmt, bool q4_lmhead,
                                int max_slots_in, int max_parked_slots_in) {
     max_seq          = std::max(64, max_seq_in);
-    use_fp8_kv       = fp8_kv;
+    kv_format        = kv_fmt;
+    use_fp8_kv       = (kv_fmt == KvFormat::FP8);
     use_q4_lmhead    = q4_lmhead;
     max_batch_slots  = std::max(1, std::min(max_slots_in, zako_kv::ParkedSlotScheduler::kMaxActiveSlots));
     max_parked_slots = std::max(0, std::min(max_parked_slots_in, zako_kv::ParkedSlotScheduler::kMaxParkedSlots));
@@ -441,7 +442,6 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
 
     size_t est_kv_bytes = 0;
     int est_max_q_dim = 0, est_max_kv_dim = 0, est_max_q_heads = 16, est_max_kv_heads = 8;
-    const size_t kv_elem_sz = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         std::string lp = "layers." + std::to_string(l);
         std::string sp = "L" + std::to_string(l);
@@ -457,18 +457,19 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         est_max_kv_dim   = std::max(est_max_kv_dim, kn);
         est_max_q_heads  = std::max(est_max_q_heads, qn / std::max(1, hd));
         est_max_kv_heads = std::max(est_max_kv_heads, nkvh);
+        const size_t tok_kv_bytes = TurboQuantConfig::token_layer_kv_bytes(kv_format, nkvh, hd);
         if (is_glob && use_paged_global_kv) {
             const size_t vram_toks = static_cast<size_t>((max_seq + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens)
                                    * static_cast<size_t>(kGemma4KvPageTokens);
-            est_kv_bytes += 2ULL * vram_toks * nkvh * hd * kv_elem_sz;
+            est_kv_bytes += vram_toks * tok_kv_bytes;
         } else if (!is_glob) {
             int cap = std::min(max_seq, cfg.sliding_window + chunk_cap);
             const char* zev = std::getenv("ZAKO_ZERO_EXTRA_VRAM");
             bool use_uva_extra = (zev == nullptr || std::string(zev) != "0");
             size_t vram_slots = (total_kv_slots > 1 && use_uva_extra) ? 1ULL : static_cast<size_t>(total_kv_slots);
-            est_kv_bytes += vram_slots * 2ULL * static_cast<size_t>(cap) * nkvh * hd * kv_elem_sz;
+            est_kv_bytes += vram_slots * static_cast<size_t>(cap) * tok_kv_bytes;
         } else {
-            est_kv_bytes += 2ULL * static_cast<size_t>(max_seq) * nkvh * hd * kv_elem_sz;
+            est_kv_bytes += static_cast<size_t>(max_seq) * tok_kv_bytes;
         }
     }
 
@@ -739,11 +740,10 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         kv.d_page_table  = nullptr;
         kv.d_k_page_ptrs = nullptr;
         kv.d_v_page_ptrs = nullptr;
-        size_t elem_sz = use_fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16);
+        const size_t tok_tensor_bytes = TurboQuantConfig::token_tensor_bytes(kv_format, dl.n_kv_heads, dl.head_dim);
         if (!kv.is_sliding && use_paged_global_kv) {
             kv.cache_cap = max_seq;
-            const size_t page_elems = static_cast<size_t>(kGemma4KvPageTokens) * dl.n_kv_heads * dl.head_dim;
-            const size_t page_bytes = page_elems * elem_sz;
+            const size_t page_bytes = static_cast<size_t>(kGemma4KvPageTokens) * tok_tensor_bytes;
             const size_t pool_bytes = static_cast<size_t>(global_vram_pages) * page_bytes;
             void* k_base = nullptr;
             void* v_base = nullptr;
@@ -799,13 +799,13 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         } else if (!kv.is_sliding && total_kv_slots > 1) {
             const int slot_global_cap = std::max(64, (max_seq / total_kv_slots) & ~15);
             kv.cache_cap = slot_global_cap;
-            size_t slot_elems  = static_cast<size_t>(slot_global_cap) * dl.n_kv_heads * dl.head_dim;
-            size_t total_elems = slot_elems * static_cast<size_t>(total_kv_slots);
+            const size_t slot_bytes  = static_cast<size_t>(slot_global_cap) * tok_tensor_bytes;
+            const size_t total_bytes = slot_bytes * static_cast<size_t>(total_kv_slots);
             void* k_base = nullptr;
             void* v_base = nullptr;
-            CUDA_CHECK(cudaMalloc(&k_base, total_elems * elem_sz));
-            CUDA_CHECK(cudaMalloc(&v_base, total_elems * elem_sz));
-            total_gpu_bytes += 2ULL * total_elems * elem_sz;
+            CUDA_CHECK(cudaMalloc(&k_base, total_bytes));
+            CUDA_CHECK(cudaMalloc(&v_base, total_bytes));
+            total_gpu_bytes += 2ULL * total_bytes;
             gpu_allocs.push_back(k_base);
             gpu_allocs.push_back(v_base);
             kv.k_cache = k_base;
@@ -814,18 +814,18 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
                 LayerKVCache& skv = slot_kv_caches[static_cast<size_t>(s)][l];
                 skv.is_sliding    = false;
                 skv.cache_cap     = slot_global_cap;
-                skv.k_cache       = static_cast<uint8_t*>(k_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
-                skv.v_cache       = static_cast<uint8_t*>(v_base) + static_cast<size_t>(s) * slot_elems * elem_sz;
+                skv.k_cache       = static_cast<uint8_t*>(k_base) + static_cast<size_t>(s) * slot_bytes;
+                skv.v_cache       = static_cast<uint8_t*>(v_base) + static_cast<size_t>(s) * slot_bytes;
                 skv.d_page_table  = nullptr;
                 skv.d_k_page_ptrs = nullptr;
                 skv.d_v_page_ptrs = nullptr;
             }
         } else {
             kv.cache_cap = kv.is_sliding ? std::min(max_seq, cfg.sliding_window + chunk_cap) : max_seq;
-            size_t kv_elems = static_cast<size_t>(kv.cache_cap) * dl.n_kv_heads * dl.head_dim;
-            CUDA_CHECK(cudaMalloc(&kv.k_cache, kv_elems * elem_sz));
-            CUDA_CHECK(cudaMalloc(&kv.v_cache, kv_elems * elem_sz));
-            total_gpu_bytes += 2ULL * kv_elems * elem_sz;
+            const size_t kv_bytes = static_cast<size_t>(kv.cache_cap) * tok_tensor_bytes;
+            CUDA_CHECK(cudaMalloc(&kv.k_cache, kv_bytes));
+            CUDA_CHECK(cudaMalloc(&kv.v_cache, kv_bytes));
+            total_gpu_bytes += 2ULL * kv_bytes;
             gpu_allocs.push_back(kv.k_cache);
             gpu_allocs.push_back(kv.v_cache);
             if (total_kv_slots > 1) {
@@ -842,16 +842,16 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
                     if (use_uva_extra) {
                         void* hk = nullptr;
                         void* hv = nullptr;
-                        CUDA_CHECK(cudaHostAlloc(&hk, kv_elems * elem_sz, cudaHostAllocMapped));
-                        CUDA_CHECK(cudaHostAlloc(&hv, kv_elems * elem_sz, cudaHostAllocMapped));
+                        CUDA_CHECK(cudaHostAlloc(&hk, kv_bytes, cudaHostAllocMapped));
+                        CUDA_CHECK(cudaHostAlloc(&hv, kv_bytes, cudaHostAllocMapped));
                         CUDA_CHECK(cudaHostGetDevicePointer(&skv.k_cache, hk, 0));
                         CUDA_CHECK(cudaHostGetDevicePointer(&skv.v_cache, hv, 0));
                         host_pinned_allocs.push_back(hk);
                         host_pinned_allocs.push_back(hv);
                     } else {
-                        CUDA_CHECK(cudaMalloc(&skv.k_cache, kv_elems * elem_sz));
-                        CUDA_CHECK(cudaMalloc(&skv.v_cache, kv_elems * elem_sz));
-                        total_gpu_bytes += 2ULL * kv_elems * elem_sz;
+                        CUDA_CHECK(cudaMalloc(&skv.k_cache, kv_bytes));
+                        CUDA_CHECK(cudaMalloc(&skv.v_cache, kv_bytes));
+                        total_gpu_bytes += 2ULL * kv_bytes;
                         gpu_allocs.push_back(skv.k_cache);
                         gpu_allocs.push_back(skv.v_cache);
                     }
@@ -1154,7 +1154,7 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
     std::fprintf(stderr,
         "[zako-gemma4] Loaded %s: layers=%d hidden=%d vocab=%d experts=%d(top-%d) kv=%s max_seq=%d slots=%d parked=%d paged_kv=%d host_kv_cap_mib=%zu flash_decode=%d uva_spill=%d engine_vram=%.2fMiB(%.2fGiB) uva_host=%.2fMiB cap=%.2fMiB cuda_used=%.2f/%.2fGiB\n",
         model_path.c_str(), cfg.num_hidden_layers, cfg.hidden_size, cfg.vocab_size,
-        cfg.num_experts, cfg.top_k_experts, use_fp8_kv ? "fp8" : "bf16", max_seq,
+        cfg.num_experts, cfg.top_k_experts, kv_format_name(kv_format), max_seq,
         max_batch_slots, max_parked_slots, use_paged_global_kv ? 1 : 0, host_kv_cap_mib,
         use_flash_decode ? 1 : 0, uva_spill_active ? 1 : 0,
         engine_mib, engine_gib,

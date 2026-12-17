@@ -373,7 +373,8 @@ class Gemma4Engine {
 public:
     Gemma4Config cfg;
     int          max_seq     = 8192;
-    bool         use_fp8_kv    = true;
+    KvFormat     kv_format   = KvFormat::FP8;
+    bool         use_fp8_kv  = true;
     bool         use_q4_lmhead = true;
     int          chunk_cap     = 4096;
 
@@ -578,7 +579,7 @@ public:
         const std::string& hf_prefix, const std::string& short_base, bool required);
 
     bool load(const std::string& model_path, const std::string& assistant_path,
-              int max_seq_in, bool fp8_kv, bool q4_lmhead = true,
+              int max_seq_in, KvFormat kv_fmt, bool q4_lmhead = true,
               int max_slots_in = 1, int max_parked_slots_in = 0);
 
     // KV cache, paged global KV, COW prefix dedup & slot helpers (zako_gemma4_kv.cuh)

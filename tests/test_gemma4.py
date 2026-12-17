@@ -20,6 +20,8 @@ def test_gemma4_kv_validation_rejects_unsupported():
     assert serve_zako._normalize_gemma4_kv("fp8") == "fp8"
     assert serve_zako._normalize_gemma4_kv("bf16") == "bf16"
     assert serve_zako._normalize_gemma4_kv("fp16") == "bf16"
+    assert serve_zako._normalize_gemma4_kv("turbo4") == "turbo4"
+    assert serve_zako._normalize_gemma4_kv("turbo3") == "turbo3"
     for bad in ("int8", "q4", "fp4", "bogus"):
         with pytest.raises(ValueError, match="Unsupported Gemma 4 KV mode"):
             serve_zako._normalize_gemma4_kv(bad)
