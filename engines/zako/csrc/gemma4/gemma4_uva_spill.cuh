@@ -131,7 +131,7 @@ struct Gemma4UvaSpillPlan {
     std::vector<int32_t> slab_slot;             // [num_layers * num_experts_per_layer]
 
     // Auto-detect VRAM cap from ZAKO_VRAM_CAP_MIB override or HardwareProfile::detect().
-    // On FTC RTX 5070 Ti 16 GB, HardwareProfile::rtx5070ti_16gb().max_vram_cap_mb == 11412 MiB.
+    // On RTX 5070 Ti 16 GB, HardwareProfile::rtx5070ti_16gb().max_vram_cap_mb == 11412 MiB.
     static size_t detect_vram_cap_bytes(
         int device_id = 0,
         const char* profile_env = nullptr,

@@ -2,7 +2,7 @@
   "schema_version": "zako_eval_v010_summary_v1",
   "generated_at_utc": "2026-12-12T13:16:25Z",
   "base_git_sha": "e48e95ef388dd4a7a825ebc5a5db402009d9244a",
-  "host": "ftc",
+  "host": "[redacted]",
   "gpu": "NVIDIA GeForce RTX 5070 Ti (16303 MiB, sm_120a)",
   "track": "lamq14",
   "dflash": "models/DFlash2/dflash2_m4_coding_v4.q4iq",

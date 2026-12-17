@@ -5,10 +5,10 @@
 <main id="main"><div class="doc-kicker">ZAKO / DOCUMENTATION</div><h1>Super-admin guide</h1><h2 id="persistent-routing-holds-and-node-caps">Persistent routing holds and node caps <a class="heading-link" href="#persistent-routing-holds-and-node-caps" aria-label="Link to section">#</a></h2>
 <p>Use Operations in <a href="/admin">Admin</a> or <code>POST /admin/api/operations/node-policy</code> to control durable routing state per node name. Policies persist in SQLite across gateway restarts and worker re-registrations.</p>
 <div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-code">Copy</button></div><pre><code># Hold a node before maintenance or rollback
-curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy   -H &quot;Authorization: Bearer $ADMIN_KEY&quot; -H &quot;Content-Type: application/json&quot;   -d &#x27;{&quot;node&quot;:&quot;dgx-worker&quot;,&quot;hold&quot;:true}&#x27;
+curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy   -H &quot;Authorization: Bearer $ADMIN_KEY&quot; -H &quot;Content-Type: application/json&quot;   -d &#x27;{&quot;node&quot;:&quot;worker-a&quot;,&quot;hold&quot;:true}&#x27;
 
 # Set explicit weight/slot cap, or pass null to inherit worker values
-curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy   -H &quot;Authorization: Bearer $ADMIN_KEY&quot; -H &quot;Content-Type: application/json&quot;   -d &#x27;{&quot;node&quot;:&quot;dgx-worker&quot;,&quot;weight&quot;:2,&quot;concurrency_cap&quot;:2}&#x27;</code></pre></div>
+curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy   -H &quot;Authorization: Bearer $ADMIN_KEY&quot; -H &quot;Content-Type: application/json&quot;   -d &#x27;{&quot;node&quot;:&quot;worker-a&quot;,&quot;weight&quot;:2,&quot;concurrency_cap&quot;:2}&#x27;</code></pre></div>
 <p>Remember <code>effective_concurrency = min(concurrency_cap, physical max_concurrent)</code> — raising <code>concurrency_cap</code> cannot allocate additional GPU slots. Reusing an old node name inherits its saved policy.</p>
 <h2 id="worker-pool-rollback-worker-env-pre-pool">Worker pool rollback (<code>worker.env.pre-pool-*</code>) <a class="heading-link" href="#worker-pool-rollback-worker-env-pre-pool" aria-label="Link to section">#</a></h2>
 <p>If a <code>worker-pool.json</code> rollout fails cold start, triggers OOM, or shows config drift:</p>

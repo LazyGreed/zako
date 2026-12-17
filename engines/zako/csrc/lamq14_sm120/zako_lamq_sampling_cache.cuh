@@ -851,6 +851,7 @@
     }
 
     int prefill(const std::vector<int64_t>& prompt_ids, const SamplingParams& sp, const std::unordered_map<int, int>& token_counts, std::mt19937_64& rng, zako_grammar::JsonGrammarMask* grammar = nullptr) {
+        last_cached_tokens = 0;
         static constexpr int CONTEXT_SAFETY_MARGIN = 16;
         int max_prompt_len = std::max(1, cache.max_seq - CONTEXT_SAFETY_MARGIN);
         if (prompt_ids.empty() || (int)prompt_ids.size() >= max_prompt_len) {
@@ -864,7 +865,8 @@
         int matched_idx = prefix_cache_enabled ? find_best_prefix_slot(prompt_ids) : -1;
         if (matched_idx >= 0) {
             restore_prefix_snapshot(matched_idx);
-            start_off = prefix_cache_pool[matched_idx].prefix_len;
+            start_off = cache.seen_tokens;
+            last_cached_tokens = std::min(start_off, total);
             cache_hit = true;
         } else {
             cache.reset();

@@ -773,6 +773,7 @@ struct Qwen4IQEngine {
     bool use_prefix_cache = true;
     uint64_t prefix_cache_hits = 0;
     uint64_t prefix_cache_misses = 0;
+    uint32_t last_cached_tokens = 0;
 
 
     struct SamplingParams {
