@@ -7,7 +7,7 @@ description: "Control plane, access, routing, audit, recovery and operating proc
 
 ## Control plane and deployment modes
 
-The gateway owns accounts, API keys, browser sessions, policy, aggregated usage and routing. Workers own actual model files, model process lifecycle, physical GPU and RAM allocation, context length, native slots, KV precision and runtime flags. The model catalog is a planner, not a deployment controller. Updating an entry does not start or download a model or modify worker arguments.
+The gateway owns accounts, API keys, browser sessions, model policy, aggregated usage and routing. Workers own actual model files, model process lifecycle, physical GPU and RAM allocation, quantization, context length, native slots, KV precision and runtime flags (`worker-pool.json` / `worker.env`). Saving `keep_hot` or `idle_timeout_sec` in `/admin` -> **Models** syncs residency settings live to registered workers on save and probe, while updating a catalog entry does not download weights or modify worker quantization, KV cache mode, or slot flags.
 
 | Surface | Purpose |
 | --- | --- |
@@ -18,7 +18,7 @@ The gateway owns accounts, API keys, browser sessions, policy, aggregated usage 
 | Gateway | Default port 8990 |
 | Standalone / worker | Default port 8989 |
 
-Only expose the gateway to inference clients in a cluster. Direct workers belong on a private network. Administrative routes on cluster workers return 404 by design. The shared machine credential is not a user API key. Use TLS for browser credentials; do not trust arbitrary client-provided proxy headers.
+Only expose the gateway to inference clients in a cluster. For public inference via Tailscale Funnel, bind the gateway on port `8990` with `ZAKO_GATEWAY_HOST=0.0.0.0` (and `ZAKO_FAST_CTX_THRESHOLD=131072` in `~/.config/zako/gateway.env`) and publish only `/v1` (`tailscale funnel --bg --set-path=/v1 http://127.0.0.1:8990/v1`) so `/admin` and `/account` remain private to the tailnet. Direct workers belong on a private network. Administrative routes on cluster workers return 404 by design. The shared machine credential is not a user API key. Use TLS for browser credentials; do not trust arbitrary client-provided proxy headers.
 
 ## Identity and credentials
 
@@ -46,7 +46,7 @@ To enable TOTP, generate the secret, scan its QR code and submit the current six
 
 Create one key per client/service; choose descriptive names and appropriate expiry. Plaintext is revealed once. Persist only in a secret store; the server stores hashes. Rotate by creating a replacement, switching clients, testing, then revoking the old key. API keys and browser sessions are revoked independently. The playground stores its entered API key for the tab session, not permanent localStorage. The browser clipboard may be restricted on HTTP; use fallback or select/copy manually.
 
-Use your reachable gateway origin plus /v1 as the OpenAI SDK base URL, the key as an Authorization bearer header and an exact model ID from the authorized model list. Never share machine secrets with user clients. API key metadata does not expose the raw key.
+Use your reachable gateway origin plus /v1 as the OpenAI SDK base URL, the key as an Authorization bearer header and an exact model ID from the authorized model list. In `/account`, users can view their **Available models** table (`Model ID`, `Context`, `Max output`, `Residency`) with one-click copyable IDs, and copy an auto-filled **Pi setup** quickstart JSON under **API keys** populated directly from their allowed models (no manual `REPLACE_WITH_MODEL_ID` placeholder). Never share machine secrets with user clients. API key metadata does not expose the raw key.
 
 ### Admin-controlled TOTP, key rotation and auth recovery
 
@@ -59,7 +59,7 @@ Use your reachable gateway origin plus /v1 as the OpenAI SDK base URL, the key a
 
 ## Limits and usage
 
-Global defaults plus user-specific overrides determine effective context, generated-token, request-rate and concurrency limits. Allowed models restrict access. Global concurrency, selected worker capacity and physical hardware further constrain requests. The gateway estimates input tokens for routing; actual native tokenization is authoritative. Context includes input plus generated tokens. Catalog RPM/TPM, residency and resource fields are planning metadata unless independently enforced by runtime configuration.
+Global defaults plus user-specific overrides determine effective context, generated-token, request-rate and concurrency limits. Allowed models restrict access. Global concurrency, selected worker capacity and physical hardware further constrain requests. The gateway estimates input tokens for routing; actual native tokenization is authoritative. Context includes input plus generated tokens. Gateway model policy (`Max Context`, `Max Output Tokens`, `RPM Limit`, `TPM Limit`, `Enabled`) is enforced at the gateway and `keep_hot` / `idle_timeout_sec` sync live to workers on save and probe; per-worker quantization, KV cache mode and slot counts remain worker-configured (`worker-pool.json` / `worker.env`).
 
 - Use exact served model IDs; aliases depend on the registered model metadata.
 - A configured context limit is not a promise that every worker supports it.
@@ -74,7 +74,7 @@ Global defaults plus user-specific overrides determine effective context, genera
 The overview and Workers page distinguish logical inference workers from reported physical hosts. A gateway and workers on the same host share one resource card; individual worker health, routing, capacity and controls remain separate in the worker registry. Reports are correlated by matching hostname, boot time (within two seconds), CPU cores, total memory and GPU inventory; a common hostname alone is insufficient. The newest matching sample is displayed, with each service's status and sample age. Missing or conflicting reports remain separate; this is conservative telemetry correlation, not a hardware identity guarantee. Never sum per-service resource readings as if they were independent machines.
 
 
-Infrastructure displays registered URL, tier, model discovery, context, capacity, health, active/queued work, sampled system resources, throughput, TTFT and prefix-cache metrics where available. Telemetry is sampled and may be missing or stale; unified-memory systems can report N/A instead of dedicated VRAM. Runtime counters are not historical time series.
+Infrastructure displays registered URL, tier, model discovery, per-worker model status (`Loaded` / `Unloaded`) with one-click **Warm** and **Unload** controls, context, capacity, health, active/queued work, sampled system resources, throughput, TTFT and prefix-cache metrics where available. Telemetry is sampled and may be missing or stale; unified-memory systems can report N/A instead of dedicated VRAM. Runtime counters are not historical time series.
 
 A model can be installed on disk, catalogued, discovered, unloaded, loaded, pinned, held, saturated or eligible. These are different states. Health HTTP 200 alone does not guarantee that any specific model can be routed. An unloaded lazy model may be healthy and cold-start on first request.
 
@@ -133,13 +133,13 @@ Zako enforces capacity across three distinct layers; diagnose `429` and `503` er
 
 Standard model defaults are `131072` context / `32768` `max_tokens` for Qwen 4 (`32768` context on 16 GB FTC `lamq14` with `1` slot default) and `65536` context / `8192` `max_tokens` for Gemma 4. On DGX unified-memory hosts, size concurrent slots against `max_memory_gib` so active KV allocations stay inside the host memory budget.
 
-Configuration drift occurs when `/admin/api/models` (planner estimates) diverges from live worker runtime flags, when `worker.env` / `worker-pool.json` is edited without restarting `zako-worker.service`, or when a reused node name inherits an old persistent `concurrency_cap` or `hold` from SQLite. Always compare live worker `GET /health` and gateway `GET /v1/models` against `/admin/api/operations/overview` and `worker-pool.json` to locate the mismatch.
+Configuration drift occurs when `/admin/api/models` gateway policy diverges from live worker runtime flags, when `worker.env` / `worker-pool.json` is edited without restarting `zako-worker.service`, or when a reused node name inherits an old persistent `concurrency_cap` or `hold` from SQLite. Always compare live worker `GET /health` and gateway `GET /v1/models` against `/admin/api/operations/overview` and `worker-pool.json` to locate the mismatch.
 
 ### Model catalog and lifecycle
 
-Record model identity, quantization, tier, maximum context/output, slots, KV mode, weights size, layers, KV heads, head dimension, drafter allocation, overhead, host capacity, residency assumptions and idle timeout. The planner estimates memory; it does not measure live CUDA allocations. GGUF file size alone is not peak memory. Compare plan with live worker fields. GPU and RAM limits, packing, draft models and allocator behavior matter.
+`/admin` -> **Models** is the streamlined gateway policy panel with fields for `Model ID`, `Display name`, `Max Context`, `Max Output Tokens`, `RPM Limit`, `TPM Limit`, `Idle Timeout (s)`, `Keep hot`, and `Enabled`. Per-worker quantization, KV cache mode, and slot counts are configured on each worker (`worker-pool.json` / `worker.env`) rather than in the gateway Models UI. Saving `Keep hot` (`keep_hot`) or `Idle Timeout (s)` (`idle_timeout_sec`) in `/admin` -> **Models** syncs live to registered workers on save and on cluster probe.
 
-Native load/unload are worker/standalone lifecycle operations; the cluster gateway does not currently proxy remote model lifecycle administration. Hold a node and use its approved host service or standalone procedure. Do not weaken worker isolation. Busy or pinned engines may reject unload with 409. Cold-start failure can return 503. Pin/lazy/idle behavior is actual worker configuration, not the catalog. Inspect mapped weights, page cache and process state separately if memory stays resident.
+`/admin` -> **Workers** shows per-worker model residency (`Loaded` / `Unloaded`) and provides one-click **Warm** and **Unload** controls backed by `POST /admin/api/cluster/nodes/<name>/models/<model>/warm` and `POST /admin/api/cluster/nodes/<name>/models/<model>/unload` (authenticated to workers via `X-Zako-Worker-Secret`). Busy or pinned engines may reject unload with `409`; cold-start failures return `503`. For host-level config or binary changes, still hold the node first and use its approved host service procedure. Inspect mapped weights, page cache and process state separately if memory stays resident.
 
 For lazy-loaded pool models (such as Gemma 4 configured with `pin: false`, `lazy_load: true`, `idle_timeout_sec: 300`), verify transitions with non-waking `GET /health`: expect `engine_state: "unloaded"` at idle (still HTTP `200`), `"loading"` during single-flight cold start, `"loaded"` while serving, and automatic return to `"unloaded"` with incremented `unload_count` and `page_cache_evictions` once `idle_seconds >= idle_timeout_sec`.
 
@@ -162,6 +162,8 @@ Admin requests use an authenticated session or admin bearer. Super-admin is requ
 | POST | /admin/api/operations/node-policy | &#123;"node":"worker-name","weight":2,"concurrency_cap":1&#125; |
 | POST | /admin/api/operations/node-policy | &#123;"node":"worker-name","weight":null,"concurrency_cap":null&#125; |
 | POST | /admin/api/operations/node-policy | &#123;"node":"worker-name","hold":false&#125; |
+| POST | /admin/api/cluster/nodes/&lt;name>/models/&lt;model>/warm | Warm/load a model on a specific worker |
+| POST | /admin/api/cluster/nodes/&lt;name>/models/&lt;model>/unload | Unload an idle model on a specific worker (`409` if busy/pinned) |
 | GET | /admin/api/operations/sessions | Active session metadata |
 | POST | /admin/api/operations/sessions/revoke | &#123;"id":"session-id-from-list"&#125; |
 | POST | /admin/api/operations/sessions/revoke-user | &#123;"user_id":"account-id-from-users"&#125; |
@@ -201,7 +203,7 @@ Do not mirror gateway identity state by blindly copying worker databases. Single
 | 503 | No eligible capacity, startup, hold or config; inspect gateway and worker health |
 | 502 / timeout | Inspect journals/network and engine; outcome can be uncertain |
 | Healthy but inference fails | Check model, context, slots, hold, tier and native state |
-| Catalog/runtime drift | Update planner or deliberately change deployment |
+| Catalog/runtime drift | Update gateway model policy or worker config (`worker-pool.json` / `worker.env`) |
 | Stale UI after pull | Restart running service, verify assets |
 | GPU N/A | Check driver, permissions, unified-memory behavior and sampling |
 | OOM | Reduce context/slots or model/draft residency, test actual workload |

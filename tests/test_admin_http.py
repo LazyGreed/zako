@@ -95,7 +95,13 @@ class _StubServiceContext:
     def resolve_sampling(self, body: Dict[str, Any], *, is_thinking: bool = False) -> Dict[str, Any]:
         return {"temperature": 0.0}
 
-    def validate_prompt_bounds(self, prompt_len: int, max_tokens: int) -> int:
+    def validate_prompt_bounds(
+        self,
+        prompt_len: int,
+        max_tokens: int,
+        *,
+        param: str = "messages",
+    ) -> int:
         if prompt_len >= self.max_seq:
             raise ValueError("Prompt exceeds max_seq")
         return min(max_tokens, self.max_seq - prompt_len)
@@ -233,21 +239,20 @@ def test_admin_static_assets_and_public_routes(admin_server):
     assert 'href="/account#security"' not in html_text
     assert "Account security" not in html_text
 
-    # Header User Menu dropdown (My Account + icon-only Appearance + Sign Out) and sidebar footer link
+    # Header User Menu dropdown (My Account + Playground + icon-only Appearance + Sign Out); sidebar footer removed
     assert 'id="theme-preference"' not in html_text
     assert 'id="user-menu-trigger"' in html_text
     assert 'id="user-menu-dropdown"' in html_text
     assert 'id="topbar-admin-badge"' in html_text
     assert 'id="user-menu-account-link"' in html_text
+    assert 'id="user-menu-playground"' in html_text
     assert 'href="/account"' in html_text
+    assert 'href="/chat"' in html_text
     assert 'data-theme-value="system"' in html_text
     assert 'data-theme-value="light"' in html_text
     assert 'data-theme-value="dark"' in html_text
     assert 'id="sign-out-btn"' in html_text
-    assert (
-        '<a id="sidebar-admin-user" class="sidebar-user-val sidebar-user-link" href="/account" title="Manage account &amp; security">'
-        in html_text
-    )
+    assert 'id="sidebar-admin-user"' not in html_text
 
     # Overview drops duplicated Host resources; Workers owns Worker routing policies (#ops-nodes)
     assert 'id="overview-sysres-grid"' not in html_text

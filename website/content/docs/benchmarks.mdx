@@ -290,7 +290,7 @@ HOST=0.0.0.0 PORT=8989 TRACK=dgx-dual ./scripts/launch.sh
 
 - **Theoretical Ceilings / Aspirational Targets:** `200 tok/s` practical non-repetitive decode target (currently `136–155.9 tok/s` on `sm_120a` held-out/quality and `153.5–337.1 tok/s` Wave 18 `HYBRID` `T=0`; `98.1–160.4 tok/s` on GB10 `sm_121a`; `40.0–57.1 tok/s` on `sm_86`), PCIe UVA / NVMe expert fetch bandwidth ceiling, and synthetic lookup ceiling (`81.4–234.8 tok/s` in matrix, up to `998.84 tok/s` on periodic `DEF32768`).
 - **Out-of-Scope for `v0.1.0`:**
-  - Independent third-party LLM engine baseline on identical hardware (`ollama` on FTC only has `embeddinggemma-2:270m-q8_0-text`).
+  - Independent third-party LLM engine baseline on identical hardware (no equivalent third-party LLM model preloaded on the test host).
 
 ## Historical hardware investigations
 

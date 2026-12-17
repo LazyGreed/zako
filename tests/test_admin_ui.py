@@ -59,7 +59,7 @@ def test_worker_registry_precedes_diagnostics_and_registration():
 def test_operator_table_header_counts():
     import re
     text=(WEB/"admin_ui.html").read_text()
-    for ident,count in (("cluster-table",11),("users-table",10),("keys-table",8)):
+    for ident,count in (("cluster-table",8),("users-table",10),("keys-table",8)):
         header=text.split('id="'+ident+'"',1)[1].split("</thead>",1)[0]
         assert len(re.findall(r"<th(?:\s|>)",header))==count
     account=(WEB/"account_ui.html").read_text()

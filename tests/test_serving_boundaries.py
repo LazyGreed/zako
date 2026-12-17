@@ -19,7 +19,7 @@ def test_serving_dependency_direction():
         "conversation": set(),
         "telemetry": set(),
         "native": {"telemetry"},
-        "service": {"conversation", "native", "telemetry"},
+        "service": {"configuration", "conversation", "model_configs", "native", "telemetry"},
         "operator_api": {"access_control", "model_configs", "model_discovery", "web_access"},
         "http_adapter": {"web_access", "model_discovery", "operator_api", "access_control", "conversation", "http_transport", "service", "telemetry"},
         "gateway": {"web_access", "model_discovery", "operator_api", "access_control", "configuration", "http_transport", "telemetry", "gateway_cluster", "gateway_proxy", "gateway_routes", "routing_policy", "protocol_translation", "key_policies"},

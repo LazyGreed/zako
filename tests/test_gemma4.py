@@ -102,8 +102,16 @@ def test_gemma4_pool_config_translates_flags_and_rejects_bad_kv(tmp_path: Path, 
         )
 
 
+def _read_gemma4_tu() -> str:
+    g4_dir = REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4"
+    parts = [(g4_dir / "zako_gemma4.cu").read_text(encoding="utf-8")]
+    for hdr in sorted(g4_dir.glob("zako_gemma4_*.cuh")):
+        parts.append(hdr.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
 def test_gemma4_csrc_contracts():
-    cu = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "zako_gemma4.cu").read_text(encoding="utf-8")
+    cu = _read_gemma4_tu()
     kernels = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "gemma4_kernels.cuh").read_text(encoding="utf-8")
     assert "Unsupported --kv mode" in cu
     assert "check_stdin_cancel" in cu
@@ -139,7 +147,7 @@ def test_gemma4_default_context_256k_and_max_tokens_32k(tmp_path: Path, monkeypa
 
 
 def test_gemma4_sampling_and_bos_contracts():
-    cu = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "zako_gemma4.cu").read_text(encoding="utf-8")
+    cu = _read_gemma4_tu()
     assert "build_filtered_dist" in cu
     kernels = (REPO_ROOT / "engines" / "zako" / "csrc" / "gemma4" / "gemma4_kernels.cuh").read_text(encoding="utf-8")
     assert "int half_head = head_dim >> 1;" in kernels
