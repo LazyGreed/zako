@@ -87,7 +87,7 @@ impl ClusterClient {
     async fn current_payload(&self) -> Value {
         let snap = self.pool.health_snapshot().await;
         let sys = self.telemetry.snapshot();
-        build_heartbeat_payload(
+        let mut payload = build_heartbeat_payload(
             &self.cfg.node_name,
             &self.cfg.advertise_url,
             &self.cfg.node_tier,
@@ -98,7 +98,11 @@ impl ClusterClient {
             &snap.model_ids,
             &snap.model_slots,
             &sys,
-        )
+        );
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("model_metadata".to_string(), json!(snap.models));
+        }
+        payload
     }
 
     async fn post_json(&self, path: &str, payload: &Value) -> Result<(), String> {

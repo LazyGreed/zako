@@ -91,14 +91,22 @@ impl PoolSlot {
         } else {
             0.0
         };
+        let default_max_tokens = self.entry.default_max_tokens();
+        let max_output_tokens = default_max_tokens.min(32768);
+        let available_slots = self
+            .effective_max_slots
+            .saturating_sub(self.active_requests as u32);
+        let kv_str = self.entry.kv.as_str().to_string();
         ModelInfo {
             id: self.entry.model_id.clone(),
             object: "model",
             owned_by: "zako",
             state: self.state,
+            engine_state: self.state,
             ready: loaded || self.entry.lazy_load,
             engine_loaded: loaded,
             resident: self.entry.resident,
+            pin: self.entry.resident,
             lazy_load: self.entry.lazy_load,
             idle_timeout_sec: self.entry.idle_timeout_sec,
             idle_seconds,
@@ -106,11 +114,27 @@ impl PoolSlot {
             unload_count: self.unload_count,
             active_requests: self.active_requests,
             max_seq: self.entry.max_seq,
+            context_window: self.entry.max_seq,
+            max_output_tokens,
+            default_max_tokens,
             max_slots: self.effective_max_slots,
+            execution_slots: self.effective_max_slots,
+            max_concurrent: self.effective_max_slots,
+            available_slots,
             estimated_memory_gib: self.estimated_memory_gib,
+            max_memory_gib: self.entry.max_memory_gib,
             supports_vision: self.capabilities.supports_vision,
             supports_audio: self.capabilities.supports_audio,
-            kv: self.entry.kv.as_str().to_string(),
+            supports_thinking: self.entry.supports_thinking(),
+            default_reasoning_effort: self.entry.effective_reasoning_effort().to_string(),
+            reasoning_efforts: self.entry.reasoning_efforts(),
+            kv: kv_str.clone(),
+            kv_mode: kv_str,
+            family: Some(self.entry.effective_family()),
+            track: self.entry.track.clone(),
+            weight_format: self.entry.weight_format.clone(),
+            aliases: self.entry.aliases.clone(),
+            metadata_source: "worker",
         }
     }
 }

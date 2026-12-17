@@ -431,3 +431,51 @@ def test_chat_ui_me_shape_normalization_and_no_redirect_loop():
     assert "if (response.status === 401 || response.status === 403) {\n          location.replace" not in js
     assert "const hadModels = models.length > 0;" in js
     assert "if (!hadModels) {\n      elements.connection.textContent = \"Connecting\";" in js
+
+
+def test_chat_ui_thinking_efforts_and_model_capabilities():
+    from pathlib import Path
+    from types import SimpleNamespace
+    from zako_serving.model_discovery import context_model, public_model
+
+    repo_root = Path(__file__).resolve().parents[1]
+    js = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.js").read_text(encoding="utf-8")
+
+    # Supports model-advertised reasoning_efforts including medium + dynamic clamping
+    assert 'const THINKING_MODES = ["auto", "off", "low", "medium", "high", "xhigh"];' in js
+    assert "info?.reasoning_efforts" in js
+    assert "info?.supports_thinking === false" in js
+    assert 'if (model.supports_vision) parts.push("vision");' in js
+    assert 'if (model.supports_audio) parts.push("audio");' in js
+
+    # model_discovery publishes full capability metadata
+    qwen_ctx = SimpleNamespace(
+        model_id="qwen4-35b-a3b",
+        max_seq=131072,
+        default_max_tokens=32768,
+        default_reasoning_effort="high",
+        supports_vision=False,
+        supports_audio=False,
+        resolved_family="qwen4",
+    )
+    qm = public_model(context_model(qwen_ctx))
+    assert qm["supports_thinking"] is True
+    assert qm["reasoning_efforts"] == ["off", "low", "medium", "high", "xhigh"]
+    assert qm["supports_vision"] is False
+    assert qm["supports_audio"] is False
+
+    gemma_ctx = SimpleNamespace(
+        model_id="gemma-4-26b-a4b-it",
+        max_seq=65536,
+        default_max_tokens=32768,
+        default_reasoning_effort="high",
+        supports_vision=True,
+        supports_audio=False,
+        resolved_family="gemma4-26b-a4b",
+    )
+    gm = public_model(context_model(gemma_ctx))
+    assert gm["supports_thinking"] is True
+    assert gm["reasoning_efforts"] == ["off", "high"]
+    assert gm["supports_vision"] is True
+    assert gm["supports_audio"] is False
+

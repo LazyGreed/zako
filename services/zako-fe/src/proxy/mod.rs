@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -266,6 +265,133 @@ pub async fn handle_cluster_radix_delta(
     json_response(StatusCode::OK, json!({"status": "ok"}).to_string())
 }
 
+/// Normalize a model metadata object so `/v1/models` always exposes complete,
+/// consistent capability fields matching Python `model_discovery.public_model` + `chat_ui.js`.
+fn normalize_public_model(
+    id: &str,
+    mut obj: serde_json::Map<String, Value>,
+    ctx: Option<&crate::auth::AuthContext>,
+) -> Value {
+    let id_lower = id.to_ascii_lowercase();
+    let family_lower = obj
+        .get("family")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_gemma = family_lower.contains("gemma") || id_lower.contains("gemma");
+
+    obj.insert("id".into(), Value::String(id.to_string()));
+    obj.insert("object".into(), Value::String("model".into()));
+    obj.entry("owned_by".to_string())
+        .or_insert_with(|| Value::String("zako".into()));
+
+    // Normalize context_window from max_seq if absent.
+    if obj.get("context_window").and_then(Value::as_u64).is_none() {
+        if let Some(ms) = obj.get("max_seq").and_then(Value::as_u64) {
+            if ms > 0 {
+                obj.insert("context_window".into(), json!(ms));
+            }
+        }
+    }
+    let ctx_win = obj.get("context_window").and_then(Value::as_u64);
+    let def_out = obj
+        .get("default_max_tokens")
+        .or_else(|| obj.get("max_output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(32768);
+    let max_out = ctx_win.map(|c| def_out.min(c)).unwrap_or(def_out).min(32768);
+    obj.entry("default_max_tokens".to_string())
+        .or_insert_with(|| json!(def_out));
+    obj.entry("max_output_tokens".to_string())
+        .or_insert_with(|| json!(max_out));
+
+    // Normalize kv_mode from kv if absent.
+    if !obj.contains_key("kv_mode") {
+        if let Some(kv) = obj.get("kv").and_then(Value::as_str) {
+            obj.insert("kv_mode".into(), Value::String(kv.to_string()));
+        }
+    }
+    if !obj.contains_key("engine_state") {
+        if let Some(st) = obj.get("state").and_then(Value::as_str) {
+            obj.insert("engine_state".into(), Value::String(st.to_string()));
+        }
+    }
+    if !obj.contains_key("family") {
+        obj.insert(
+            "family".into(),
+            Value::String(if is_gemma { "gemma4" } else { "qwen4" }.into()),
+        );
+    }
+
+    // Capabilities: thinking, reasoning efforts, vision, audio.
+    obj.entry("supports_thinking".to_string())
+        .or_insert_with(|| Value::Bool(true));
+    obj.entry("default_reasoning_effort".to_string())
+        .or_insert_with(|| Value::String("high".into()));
+    let needs_efforts = obj
+        .get("reasoning_efforts")
+        .and_then(Value::as_array)
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if needs_efforts {
+        let efforts = if is_gemma {
+            json!(["off", "high"])
+        } else {
+            json!(["off", "low", "medium", "high", "xhigh"])
+        };
+        obj.insert("reasoning_efforts".into(), efforts);
+    }
+    obj.entry("supports_vision".to_string())
+        .or_insert_with(|| Value::Bool(false));
+    obj.entry("supports_audio".to_string())
+        .or_insert_with(|| Value::Bool(false));
+
+    // Apply tenant-scoped limits when authenticated.
+    if let Some(c) = ctx {
+        let model_ctx = obj.get("context_window").and_then(Value::as_i64);
+        let eff_ctx = if c.eff_max_ctx > 0 {
+            Some(model_ctx.map(|mc| mc.min(c.eff_max_ctx)).unwrap_or(c.eff_max_ctx))
+        } else {
+            model_ctx
+        };
+        let model_out = obj.get("max_output_tokens").and_then(Value::as_i64);
+        let mut eff_out = if c.eff_max_tokens > 0 {
+            Some(model_out.map(|mo| mo.min(c.eff_max_tokens)).unwrap_or(c.eff_max_tokens))
+        } else {
+            model_out
+        };
+        if let (Some(ec), Some(eo)) = (eff_ctx, eff_out) {
+            eff_out = Some(ec.min(eo));
+        }
+        if let Some(ec) = eff_ctx {
+            obj.insert("context_window".into(), json!(ec));
+        }
+        if let Some(eo) = eff_out {
+            obj.insert("max_output_tokens".into(), json!(eo));
+        }
+        let conc_cap = obj
+            .get("max_concurrent")
+            .or_else(|| obj.get("execution_slots"))
+            .and_then(Value::as_i64);
+        let eff_conc = if c.eff_max_concurrent > 0 {
+            Some(conc_cap.map(|mc| mc.min(c.eff_max_concurrent)).unwrap_or(c.eff_max_concurrent))
+        } else {
+            conc_cap
+        };
+        obj.insert(
+            "limits".into(),
+            json!({
+                "max_context_tokens": eff_ctx,
+                "max_output_tokens": eff_out,
+                "max_requests_per_minute": c.eff_max_rpm,
+                "max_concurrent_requests": eff_conc,
+            }),
+        );
+    }
+
+    Value::Object(obj)
+}
+
 /// Handle `GET /v1/models` using live cluster registry + `model_configs` + role/policy filtering.
 pub fn handle_list_models(
     state: Arc<FeState>,
@@ -280,26 +406,55 @@ pub fn handle_list_models(
         None
     };
 
-    let mut model_ids: BTreeSet<String> = state.cluster.known_models().into_iter().collect();
+    let mut aggregated = state.cluster.aggregated_models();
     if let Some(store) = &state.store {
         if let Ok(cfgs) = store.list_model_configs() {
             for cfg in cfgs {
-                if cfg.enabled {
-                    model_ids.insert(cfg.model_id);
+                if !cfg.enabled {
+                    continue;
+                }
+                let entry = aggregated.entry(cfg.model_id.clone()).or_insert_with(|| {
+                    json!({
+                        "id": cfg.model_id,
+                        "object": "model",
+                        "owned_by": "zako",
+                        "metadata_source": "model_config",
+                    })
+                });
+                if let Some(obj) = entry.as_object_mut() {
+                    if !obj.contains_key("context_window") && cfg.max_ctx > 0 {
+                        obj.insert("context_window".into(), json!(cfg.max_ctx));
+                    }
+                    if !obj.contains_key("max_output_tokens") && cfg.max_tokens > 0 {
+                        obj.insert("max_output_tokens".into(), json!(cfg.max_tokens));
+                    }
+                    if !obj.contains_key("default_max_tokens") && cfg.max_tokens > 0 {
+                        obj.insert("default_max_tokens".into(), json!(cfg.max_tokens));
+                    }
+                    if !obj.contains_key("kv_mode") && !cfg.kv_mode.is_empty() {
+                        obj.insert("kv_mode".into(), json!(cfg.kv_mode));
+                    }
+                    if !obj.contains_key("track") && !cfg.track.is_empty() && cfg.track != "auto" {
+                        obj.insert("track".into(), json!(cfg.track));
+                    }
+                    if !obj.contains_key("weight_format") && !cfg.quant.is_empty() {
+                        obj.insert("weight_format".into(), json!(cfg.quant));
+                    }
+                    if !obj.contains_key("execution_slots") && cfg.max_slots > 0 {
+                        obj.insert("execution_slots".into(), json!(cfg.max_slots));
+                        obj.insert("max_concurrent".into(), json!(cfg.max_slots));
+                    }
                 }
             }
         }
     }
 
-    let data: Vec<Value> = model_ids
+    let data: Vec<Value> = aggregated
         .into_iter()
-        .filter(|m| ctx.as_ref().map(|c| is_model_allowed(c, m)).unwrap_or(true))
-        .map(|id| {
-            json!({
-                "id": id,
-                "object": "model",
-                "owned_by": "zako",
-            })
+        .filter(|(m, _)| ctx.as_ref().map(|c| is_model_allowed(c, m)).unwrap_or(true))
+        .map(|(id, val)| {
+            let obj = val.as_object().cloned().unwrap_or_default();
+            normalize_public_model(&id, obj, ctx.as_ref())
         })
         .collect();
 
@@ -975,5 +1130,90 @@ impl Body for TranslatedSseBody {
 impl Drop for TranslatedSseBody {
     fn drop(&mut self) {
         self.flush_usage();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FeConfig;
+
+    #[tokio::test]
+    async fn list_models_propagates_worker_capability_metadata() {
+        let state = Arc::new(FeState::new(FeConfig::default()));
+        state.cluster.apply_heartbeat(
+            "worker-1",
+            &json!({
+                "url": "http://127.0.0.1:8989",
+                "ready": true,
+                "free_slots": 24,
+                "max_slots": 24,
+                "models": ["qwen4-35b-a3b", "gemma-4-26b-a4b-it"],
+                "model_metadata": [
+                    {
+                        "id": "qwen4-35b-a3b",
+                        "context_window": 131072,
+                        "max_output_tokens": 32768,
+                        "default_max_tokens": 32768,
+                        "default_reasoning_effort": "high",
+                        "supports_thinking": true,
+                        "reasoning_efforts": ["off", "low", "medium", "high", "xhigh"],
+                        "supports_vision": false,
+                        "supports_audio": false,
+                        "family": "qwen4",
+                        "kv_mode": "fp4",
+                        "execution_slots": 24,
+                        "available_slots": 24,
+                        "engine_state": "ready",
+                        "engine_loaded": true
+                    },
+                    {
+                        "id": "gemma-4-26b-a4b-it",
+                        "context_window": 65536,
+                        "max_output_tokens": 32768,
+                        "default_max_tokens": 32768,
+                        "default_reasoning_effort": "high",
+                        "supports_thinking": true,
+                        "reasoning_efforts": ["off", "high"],
+                        "supports_vision": true,
+                        "supports_audio": false,
+                        "family": "gemma4-26b-a4b",
+                        "weight_format": "g4fp4",
+                        "kv_mode": "fp8",
+                        "execution_slots": 4,
+                        "available_slots": 4,
+                        "engine_state": "unloaded",
+                        "engine_loaded": false
+                    }
+                ]
+            }),
+            100.0,
+        );
+
+        let resp = handle_list_models(state, &HeaderMap::new());
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2);
+
+        let gemma = data.iter().find(|m| m["id"] == "gemma-4-26b-a4b-it").unwrap();
+        assert_eq!(gemma["supports_vision"], true);
+        assert_eq!(gemma["supports_audio"], false);
+        assert_eq!(gemma["supports_thinking"], true);
+        assert_eq!(gemma["default_reasoning_effort"], "high");
+        assert_eq!(gemma["reasoning_efforts"], json!(["off", "high"]));
+        assert_eq!(gemma["context_window"], 65536);
+
+        let qwen = data.iter().find(|m| m["id"] == "qwen4-35b-a3b").unwrap();
+        assert_eq!(qwen["supports_vision"], false);
+        assert_eq!(qwen["supports_thinking"], true);
+        assert_eq!(qwen["default_reasoning_effort"], "high");
+        assert_eq!(
+            qwen["reasoning_efforts"],
+            json!(["off", "low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(qwen["context_window"], 131072);
+        assert_eq!(qwen["engine_loaded"], true);
     }
 }

@@ -31,6 +31,8 @@ pub struct ClusterNode {
     pub max_concurrent: Option<i64>,
     pub max_memory_gib: Option<f64>,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_metadata: BTreeMap<String, Value>,
     pub last_heartbeat: Option<f64>,
     pub last_probe_at: Option<f64>,
     pub last_error: Option<String>,
@@ -57,6 +59,7 @@ impl ClusterNode {
             max_concurrent: None,
             max_memory_gib: None,
             models: Vec::new(),
+            model_metadata: BTreeMap::new(),
             last_heartbeat: None,
             last_probe_at: None,
             last_error: None,
@@ -353,10 +356,23 @@ impl ClusterState {
                     if let Some(s) = v.as_str() {
                         Some(s.to_string())
                     } else {
-                        v.get("id").and_then(Value::as_str).map(ToString::to_string)
+                        let id = v.get("id").and_then(Value::as_str).map(ToString::to_string)?;
+                        if v.is_object() {
+                            node.model_metadata.insert(id.clone(), v.clone());
+                        }
+                        Some(id)
                     }
                 })
                 .collect();
+        }
+        if let Some(meta_list) = payload.get("model_metadata").and_then(Value::as_array) {
+            for item in meta_list {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() && item.is_object() {
+                        node.model_metadata.insert(id.to_string(), item.clone());
+                    }
+                }
+            }
         }
         if let Some(res) = payload.get("system_resources") {
             node.system_resources = Some(res.clone());
@@ -502,13 +518,205 @@ impl ClusterState {
                 node.models = models
                     .iter()
                     .filter_map(|v| {
-                        v.as_str()
-                            .map(ToString::to_string)
-                            .or_else(|| v.get("id").and_then(Value::as_str).map(ToString::to_string))
+                        if let Some(s) = v.as_str() {
+                            Some(s.to_string())
+                        } else {
+                            let id = v.get("id").and_then(Value::as_str).map(ToString::to_string)?;
+                            if v.is_object() {
+                                node.model_metadata.insert(id.clone(), v.clone());
+                            }
+                            Some(id)
+                        }
                     })
                     .collect();
             }
         }
+    }
+
+    /// Record rich model objects fetched from `GET <worker>/v1/models`.
+    pub fn record_models_probe(&self, node_name: &str, data: &[Value]) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        let Some(node) = inner.nodes.get_mut(node_name) else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for item in data {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if !id.is_empty() && id != "*" {
+                    ids.push(id.to_string());
+                    if item.is_object() {
+                        node.model_metadata.insert(id.to_string(), item.clone());
+                    }
+                }
+            }
+        }
+        if !ids.is_empty() {
+            node.models = ids;
+        }
+    }
+
+    /// Aggregate and reconcile per-model capability metadata across cluster nodes.
+    pub fn aggregated_models(&self) -> BTreeMap<String, Value> {
+        let Ok(inner) = self.inner.read() else {
+            return BTreeMap::new();
+        };
+        let mut per_model: BTreeMap<String, Vec<(Value, &ClusterNode)>> = BTreeMap::new();
+        let active_nodes: Vec<&ClusterNode> = inner
+            .nodes
+            .values()
+            .filter(|n| n.healthy && !n.draining && !n.hold)
+            .collect();
+        let source_nodes: Vec<&ClusterNode> = if !active_nodes.is_empty() {
+            active_nodes
+        } else {
+            inner.nodes.values().collect()
+        };
+
+        for node in source_nodes {
+            let mut seen = HashSet::new();
+            for (mid, meta) in &node.model_metadata {
+                if mid.is_empty() || mid == "*" {
+                    continue;
+                }
+                if !node.models.is_empty() && !node.models.iter().any(|m| m == mid) {
+                    continue;
+                }
+                seen.insert(mid.clone());
+                per_model
+                    .entry(mid.clone())
+                    .or_default()
+                    .push((meta.clone(), node));
+            }
+            for mid in &node.models {
+                if mid.is_empty() || mid == "*" || seen.contains(mid) {
+                    continue;
+                }
+                per_model.entry(mid.clone()).or_default().push((
+                    serde_json::json!({
+                        "id": mid,
+                        "metadata_source": "node_advertisement",
+                    }),
+                    node,
+                ));
+            }
+        }
+
+        let mut merged = BTreeMap::new();
+        for (mid, entries) in per_model {
+            let worker_count = entries.len();
+            // Pick richest entry: prefer highest context_window, then worker metadata, then max_output_tokens.
+            let best_idx = entries
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (v, _))| {
+                    let ctx = v
+                        .get("context_window")
+                        .or_else(|| v.get("max_seq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let has_eff = u64::from(v.get("reasoning_efforts").is_some());
+                    let has_def = u64::from(v.get("default_reasoning_effort").is_some());
+                    let out = v
+                        .get("max_output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    (ctx, has_eff, has_def, out)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+
+            let mut obj = entries[best_idx]
+                .0
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+
+            // Merge capability flags and slots across all workers serving this model.
+            let mut supports_vision = false;
+            let mut supports_audio = false;
+            let mut supports_thinking = false;
+            let mut saw_thinking_flag = false;
+            let mut total_slots: u64 = 0;
+            let mut avail_slots: u64 = 0;
+            let mut any_loaded = false;
+
+            for (v, node) in &entries {
+                if v.get("supports_vision").and_then(Value::as_bool) == Some(true) {
+                    supports_vision = true;
+                }
+                if v.get("supports_audio").and_then(Value::as_bool) == Some(true) {
+                    supports_audio = true;
+                }
+                if let Some(st) = v.get("supports_thinking").and_then(Value::as_bool) {
+                    saw_thinking_flag = true;
+                    if st {
+                        supports_thinking = true;
+                    }
+                }
+                if v.get("engine_loaded").and_then(Value::as_bool) == Some(true) {
+                    any_loaded = true;
+                }
+                let slots = v
+                    .get("execution_slots")
+                    .or_else(|| v.get("max_concurrent"))
+                    .or_else(|| v.get("max_slots"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(node.effective_concurrency() as u64);
+                let avail = v
+                    .get("available_slots")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| slots.saturating_sub(node.active_requests as u64));
+                total_slots = total_slots.saturating_add(slots);
+                avail_slots = avail_slots.saturating_add(avail);
+
+                // Backfill missing fields from secondary workers if primary lacked them.
+                for key in [
+                    "default_reasoning_effort",
+                    "reasoning_efforts",
+                    "family",
+                    "track",
+                    "weight_format",
+                    "kv_mode",
+                    "aliases",
+                ] {
+                    if !obj.contains_key(key) {
+                        if let Some(val) = v.get(key) {
+                            obj.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+            }
+
+            if !saw_thinking_flag {
+                supports_thinking = true;
+            }
+
+            obj.insert("id".into(), Value::String(mid.clone()));
+            obj.insert("object".into(), Value::String("model".into()));
+            obj.entry("owned_by".to_string())
+                .or_insert_with(|| Value::String("zako".into()));
+            obj.insert("supports_vision".into(), Value::Bool(supports_vision));
+            obj.insert("supports_audio".into(), Value::Bool(supports_audio));
+            obj.insert("supports_thinking".into(), Value::Bool(supports_thinking));
+            obj.insert("worker_count".into(), serde_json::json!(worker_count));
+            obj.insert("routing_eligible".into(), Value::Bool(true));
+            if total_slots > 0 {
+                obj.insert("execution_slots".into(), serde_json::json!(total_slots));
+                obj.insert("max_concurrent".into(), serde_json::json!(total_slots));
+                obj.insert(
+                    "available_slots".into(),
+                    serde_json::json!(avail_slots.min(total_slots)),
+                );
+            }
+            if any_loaded {
+                obj.insert("engine_loaded".into(), Value::Bool(true));
+                obj.insert("engine_state".into(), Value::String("ready".into()));
+            }
+            merged.insert(mid, Value::Object(obj));
+        }
+        merged
     }
 
     pub fn record_probe_err(&self, node_name: &str, err: String, now_secs: f64) {
@@ -613,6 +821,7 @@ impl ClusterState {
         &self,
         client: Client<HttpConnector, Full<Bytes>>,
         interval: Duration,
+        worker_secret: Option<String>,
     ) -> tokio::task::JoinHandle<()> {
         let cluster = self.clone();
         tokio::spawn(async move {
@@ -649,6 +858,40 @@ impl ClusterState {
                                 .as_deref()
                                 .and_then(|b| serde_json::from_slice::<Value>(b).ok());
                             cluster.record_probe_ok(&node.name, parsed.as_ref(), now);
+
+                            // Also probe GET /v1/models so Python workers (whose /health omits
+                            // rich model metadata) populate full capability metadata in ClusterNode.
+                            let models_url = format!("{}/v1/models", node.base_url);
+                            if let Ok(muri) = models_url.parse::<hyper::Uri>() {
+                                let mut mb = Request::builder().method("GET").uri(muri);
+                                if let Some(ref sec) = worker_secret {
+                                    if !sec.is_empty() {
+                                        mb = mb.header("x-zako-worker-secret", sec.as_str());
+                                    }
+                                }
+                                if let Ok(mreq) = mb.body(Full::new(Bytes::new())) {
+                                    if let Ok(Ok(mresp)) = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        client.request(mreq),
+                                    )
+                                    .await
+                                    {
+                                        if mresp.status().is_success() {
+                                            if let Ok(mbytes) = mresp.into_body().collect().await {
+                                                if let Ok(mval) = serde_json::from_slice::<Value>(
+                                                    &mbytes.to_bytes(),
+                                                ) {
+                                                    if let Some(arr) =
+                                                        mval.get("data").and_then(Value::as_array)
+                                                    {
+                                                        cluster.record_models_probe(&node.name, arr);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Ok(Ok(resp)) => {
                             cluster.record_probe_err(

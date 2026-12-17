@@ -487,18 +487,34 @@ async fn handle_chat_completions(
         .as_ref()
         .and_then(|v| v.get("reasoning_effort"))
         .and_then(|v| v.as_str());
-    let eff_reasoning_effort = normalize_reasoning_effort(
-        req.reasoning_effort
-            .as_deref()
-            .or(kwargs_effort)
-            .or(Some(entry.effective_reasoning_effort())),
-    );
+    let reasoning_obj_effort = req
+        .reasoning
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str());
+    let eff_reasoning_effort = normalize_reasoning_effort(req.reasoning_effort.as_deref())
+        .or_else(|| normalize_reasoning_effort(reasoning_obj_effort))
+        .or_else(|| normalize_reasoning_effort(kwargs_effort))
+        .or_else(|| normalize_reasoning_effort(Some(entry.effective_reasoning_effort())));
     let kwargs_thinking = req
         .chat_template_kwargs
         .as_ref()
         .and_then(|v| v.get("enable_thinking"))
         .and_then(|v| v.as_bool());
-    let eff_enable_thinking = req.enable_thinking.or(kwargs_thinking);
+    let thinking_obj_flag = req
+        .thinking
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(|v| v.as_str())
+        .and_then(|t| match t.trim().to_ascii_lowercase().as_str() {
+            "disabled" => Some(false),
+            "enabled" | "adaptive" => Some(true),
+            _ => None,
+        });
+    let eff_enable_thinking = req
+        .enable_thinking
+        .or(kwargs_thinking)
+        .or(thinking_obj_flag);
 
     let (prompt_text, starts_in_think) = apply_chat_template_with_options(
         &canonical,

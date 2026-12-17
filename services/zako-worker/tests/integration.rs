@@ -270,7 +270,8 @@ fn chat_templates_gemma_and_qwen() {
     assert!(g_hi.contains("<|think|>"));
     assert!(!g_starts);
     let q = apply_chat_template("qwen4-35b-a3b", &msgs, true);
-    assert!(q.contains("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"));
+    assert!(q.contains("Reasoning effort is set to off."));
+    assert!(q.contains("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"));
     let (q_hi, q_starts) = apply_chat_template_with_options(
         "qwen4-35b-a3b",
         &msgs,
@@ -279,9 +280,40 @@ fn chat_templates_gemma_and_qwen() {
         None,
         true,
     );
-    assert!(q_hi.ends_with("<|im_start|>assistant\n"));
-    assert!(!q_starts);
-    let (q_off, _) = apply_chat_template_with_options(
+    assert!(q_hi.contains("Reasoning effort is set to high."));
+    assert!(q_hi.ends_with("<|im_start|>assistant\n<think>"));
+    assert!(q_starts);
+    let (q_low, q_low_starts) = apply_chat_template_with_options(
+        "qwen4-35b-a3b",
+        &msgs,
+        None,
+        Some("low"),
+        None,
+        true,
+    );
+    assert!(q_low.contains("Reasoning effort is set to low."));
+    assert!(q_low_starts);
+    let (q_med, q_med_starts) = apply_chat_template_with_options(
+        "qwen4-35b-a3b",
+        &msgs,
+        None,
+        Some("medium"),
+        None,
+        true,
+    );
+    assert!(q_med.contains("Reasoning effort is set to high."));
+    assert!(q_med_starts);
+    let (q_xhigh, q_xhigh_starts) = apply_chat_template_with_options(
+        "qwen4-35b-a3b",
+        &msgs,
+        None,
+        Some("xhigh"),
+        None,
+        true,
+    );
+    assert!(q_xhigh.contains("Reasoning effort is set to xhigh."));
+    assert!(q_xhigh_starts);
+    let (q_off, q_off_starts) = apply_chat_template_with_options(
         "qwen4-35b-a3b",
         &msgs,
         None,
@@ -289,7 +321,9 @@ fn chat_templates_gemma_and_qwen() {
         None,
         true,
     );
-    assert!(q_off.contains("<think>\n\n</think>"));
+    assert!(q_off.contains("Reasoning effort is set to off."));
+    assert!(q_off.ends_with("<|im_start|>assistant\n<think></think>"));
+    assert!(!q_off_starts);
 }
 
 #[tokio::test]
@@ -406,12 +440,23 @@ async fn http_health_models_auth_and_sse_streaming() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    let models_body = resp.into_body().collect().await.unwrap().to_bytes();
+    let models_json: serde_json::Value = serde_json::from_slice(&models_body).unwrap();
+    let m0 = &models_json["data"][0];
+    assert_eq!(m0["id"], "qwen4-35b-a3b");
+    assert_eq!(m0["supports_thinking"], true);
+    assert_eq!(m0["default_reasoning_effort"], "high");
+    assert_eq!(
+        m0["reasoning_efforts"],
+        serde_json::json!(["off", "low", "medium", "high", "xhigh"])
+    );
 
-    // /v1/chat/completions non-stream
+    // /v1/chat/completions non-stream with reasoning_effort=off -> direct content
     let payload = serde_json::json!({
         "model": "qwen4-35b-a3b",
         "messages": [{"role": "user", "content": "hello world"}],
         "max_tokens": 16,
+        "reasoning_effort": "off",
         "stream": false
     });
     let resp = app
@@ -431,13 +476,45 @@ async fn http_health_models_auth_and_sse_streaming() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["choices"][0]["message"]["content"], "hello world zako");
+    assert!(json["choices"][0]["message"]["reasoning_content"].is_null());
     assert_eq!(json["usage"]["completion_tokens"], 3);
+
+    // /v1/chat/completions non-stream with reasoning_effort=high -> starts in <think>
+    let think_payload = serde_json::json!({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 16,
+        "reasoning_effort": "high",
+        "stream": false
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(WORKER_SECRET_HEADER, "secret123")
+                .body(Body::from(think_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["choices"][0]["message"]["reasoning_content"],
+        "hello world zako"
+    );
+    assert_eq!(json["choices"][0]["message"]["content"], "");
 
     // /v1/chat/completions SSE stream
     let stream_payload = serde_json::json!({
         "model": "qwen4-35b-a3b",
         "messages": [{"role": "user", "content": "hello"}],
         "max_tokens": 16,
+        "reasoning_effort": "off",
         "stream": true
     });
     let resp = app

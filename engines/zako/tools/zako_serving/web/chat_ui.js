@@ -27,7 +27,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const THINKING_KEY = "zako.chat.thinking";
   const API_KEY_STORAGE = "zako.chat.apiKey";
   let CHAT_KEY = "zako.chat.sessions.v2";
-  const THINKING_MODES = ["auto", "off", "low", "high", "xhigh"];
+  const THINKING_MODES = ["auto", "off", "low", "medium", "high", "xhigh"];
   const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
   const finite = n => typeof n === "number" && Number.isFinite(n);
   const fmt = n => finite(n) ? number.format(n) : "—";
@@ -370,9 +370,42 @@ document.addEventListener("DOMContentLoaded", () => {
   function isGemma4(info) {
     return info?.family === "gemma4" || (typeof info?.id === "string" && /gemma[-_]?4/i.test(info.id));
   }
+  const EFFORT_CATALOG = {
+    off: {value: "off", label: "Off", meta: "Direct answer, no thinking"},
+    low: {value: "low", label: "Low", meta: "Brief reasoning pass"},
+    medium: {value: "medium", label: "Medium", meta: "Balanced reasoning pass"},
+    high: {value: "high", label: "High", meta: "Thorough reasoning pass"},
+    xhigh: {value: "xhigh", label: "Max", meta: "Deepest reasoning (xhigh)"},
+  };
   function thinkingOptionsFor(info) {
     const srvDefault = info?.default_reasoning_effort;
     const autoMeta = srvDefault ? ("Server default · " + srvDefault) : "Use server default";
+    if (info?.supports_thinking === false) {
+      return [{value: "off", label: "Off", meta: "Thinking not supported by model"}];
+    }
+    const rawEfforts = Array.isArray(info?.reasoning_efforts)
+      ? info.reasoning_efforts
+      : (Array.isArray(info?.thinking_efforts) ? info.thinking_efforts : null);
+    if (rawEfforts && rawEfforts.length > 0) {
+      const normalized = [];
+      for (const raw of rawEfforts) {
+        const key = String(raw || "").trim().toLowerCase();
+        if (EFFORT_CATALOG[key] && !normalized.includes(key)) normalized.push(key);
+      }
+      if (normalized.length === 2 && normalized.includes("off") && normalized.includes("high")) {
+        return [
+          {value: "auto", label: "Auto", meta: autoMeta},
+          {value: "off", label: "Off", meta: "Direct answer, no thought block"},
+          {value: "high", label: "On", meta: "Enable thinking channel"},
+        ];
+      }
+      if (normalized.length > 0) {
+        return [
+          {value: "auto", label: "Auto", meta: autoMeta},
+          ...normalized.map(k => EFFORT_CATALOG[k]),
+        ];
+      }
+    }
     if (isGemma4(info)) {
       return [
         {value: "auto", label: "Auto", meta: autoMeta},
@@ -382,10 +415,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     return [
       {value: "auto", label: "Auto", meta: autoMeta},
-      {value: "off", label: "Off", meta: "Direct answer, no thinking"},
-      {value: "low", label: "Low", meta: "Brief reasoning pass"},
-      {value: "high", label: "High", meta: "Thorough reasoning pass"},
-      {value: "xhigh", label: "Max", meta: "Deepest reasoning (xhigh)"},
+      EFFORT_CATALOG.off,
+      EFFORT_CATALOG.low,
+      EFFORT_CATALOG.medium,
+      EFFORT_CATALOG.high,
+      EFFORT_CATALOG.xhigh,
     ];
   }
   function renderThinking() {
@@ -393,7 +427,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const info = modelInfo(chat);
     const options = thinkingOptionsFor(info);
     let mode = chat?.thinking || "auto";
-    if (isGemma4(info) && (mode === "low" || mode === "xhigh")) mode = "high";
+    if (!options.some(o => o.value === mode)) {
+      mode = (mode !== "off" && options.some(o => o.value === "high")) ? "high" : options[0].value;
+    }
     const activeOpt = options.find(o => o.value === mode) || options[0];
     const effective = mode === "auto" ? (info?.default_reasoning_effort || "high") : mode;
     elements.thinkingValue.textContent = activeOpt.label;
@@ -475,6 +511,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const parts = [];
     const ctx = compactCtx(model.context_window);
     if (ctx) parts.push(ctx);
+    if (model.supports_vision) parts.push("vision");
+    if (model.supports_audio) parts.push("audio");
     if (model.weight_format) parts.push(model.weight_format);
     else if (model.family) parts.push(model.family);
     if (model.engine_state) parts.push(model.engine_state);

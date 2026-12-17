@@ -102,6 +102,10 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
+    pub reasoning: Option<serde_json::Value>,
+    #[serde(default)]
+    pub thinking: Option<serde_json::Value>,
+    #[serde(default)]
     pub enable_thinking: Option<bool>,
     #[serde(default)]
     pub chat_template_kwargs: Option<serde_json::Value>,
@@ -237,9 +241,11 @@ pub struct ModelInfo {
     pub object: &'static str,
     pub owned_by: &'static str,
     pub state: SlotState,
+    pub engine_state: SlotState,
     pub ready: bool,
     pub engine_loaded: bool,
     pub resident: bool,
+    pub pin: bool,
     pub lazy_load: bool,
     pub idle_timeout_sec: u64,
     pub idle_seconds: f64,
@@ -247,11 +253,32 @@ pub struct ModelInfo {
     pub unload_count: u64,
     pub active_requests: u64,
     pub max_seq: u32,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
+    pub default_max_tokens: u32,
     pub max_slots: u32,
+    pub execution_slots: u32,
+    pub max_concurrent: u32,
+    pub available_slots: u32,
     pub estimated_memory_gib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_memory_gib: Option<f64>,
     pub supports_vision: bool,
     pub supports_audio: bool,
+    pub supports_thinking: bool,
+    pub default_reasoning_effort: String,
+    pub reasoning_efforts: Vec<String>,
     pub kv: String,
+    pub kv_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_format: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub aliases: Vec<String>,
+    pub metadata_source: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

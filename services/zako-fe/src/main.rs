@@ -35,6 +35,7 @@ async fn main() {
         Some(state.cluster.spawn_health_probe_loop(
             state.client.clone(),
             Duration::from_secs(cfg.health_probe_interval_secs),
+            cfg.worker_secret.clone(),
         ))
     } else {
         None

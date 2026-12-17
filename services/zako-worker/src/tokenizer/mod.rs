@@ -147,65 +147,64 @@ pub fn apply_chat_template_with_options(
         return (out, false);
     }
 
-    // Qwen 4 / ChatML template
-    let mut has_sys = false;
+    // Qwen 4 / ChatML template (matches official Qwen4 chat_template.jinja)
+    let qwen_effort = if !thinking_on {
+        "off"
+    } else {
+        match norm_effort {
+            Some("low") => "low",
+            Some("xhigh") => "xhigh",
+            Some("off") => "off",
+            // Qwen4 Jinja supports ('xhigh', 'high', 'low', 'off'); map 'medium' -> 'high' like Python EFFORT_ALIASES.
+            Some("medium") | Some("high") | None => "high",
+            Some(_) => "high",
+        }
+    };
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(qwen_effort);
+    out.push('.');
+    if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+        out.push_str("\n\n# Tools\nYou may call one or more functions by outputting <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>.\n<tools>\n");
+        for t in tool_list {
+            if let Ok(j) = serde_json::to_string(t) {
+                out.push_str(&j);
+                out.push('\n');
+            }
+        }
+        out.push_str("</tools>");
+    }
+    out.push_str("<|im_end|>\n");
+
     for msg in messages {
         let role = if msg.role == "developer" {
             "system"
         } else {
             msg.role.as_str()
         };
-        if role == "system" {
-            has_sys = true;
-            out.push_str("<|im_start|>system\n");
-            out.push_str(&msg.content_text());
-            if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
-                out.push_str("\n\n# Tools\nYou may call one or more functions by outputting <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>.\n<tools>\n");
-                for t in tool_list {
-                    if let Ok(j) = serde_json::to_string(t) {
-                        out.push_str(&j);
-                        out.push('\n');
-                    }
-                }
-                out.push_str("</tools>");
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        if role == "assistant" {
+            if let Some(ref r) = msg.reasoning_content {
+                out.push_str("<think>");
+                out.push_str(r);
+                out.push_str("</think>");
+            } else if qwen_effort == "off" {
+                out.push_str("<think></think>");
             }
-            out.push_str("<|im_end|>\n");
-        } else {
-            if !has_sys {
-                if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
-                    has_sys = true;
-                    out.push_str("<|im_start|>system\n# Tools\nYou may call one or more functions by outputting <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>.\n<tools>\n");
-                    for t in tool_list {
-                        if let Ok(j) = serde_json::to_string(t) {
-                            out.push_str(&j);
-                            out.push('\n');
-                        }
-                    }
-                    out.push_str("</tools><|im_end|>\n");
-                }
-            }
-            out.push_str("<|im_start|>");
-            out.push_str(role);
-            out.push('\n');
-            if role == "assistant" {
-                if let Some(ref r) = msg.reasoning_content {
-                    out.push_str("<think>");
-                    out.push_str(r);
-                    out.push_str("</think>");
-                }
-            }
-            out.push_str(&msg.content_text());
-            out.push_str("<|im_end|>\n");
         }
+        out.push_str(&msg.content_text());
+        out.push_str("<|im_end|>\n");
     }
 
     let starts_in_think = if add_generation_prompt {
         if !thinking_on {
-            out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+            out.push_str("<|im_start|>assistant\n<think></think>");
+            false
         } else {
-            out.push_str("<|im_start|>assistant\n");
+            out.push_str("<|im_start|>assistant\n<think>");
+            true
         }
-        false
     } else {
         false
     };

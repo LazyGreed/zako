@@ -250,6 +250,43 @@ impl ModelPoolEntry {
             .unwrap_or("high")
     }
 
+    pub fn supports_thinking(&self) -> bool {
+        true
+    }
+
+    pub fn reasoning_efforts(&self) -> Vec<String> {
+        if self.is_gemma4() {
+            vec!["off".to_string(), "high".to_string()]
+        } else {
+            vec![
+                "off".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+            ]
+        }
+    }
+
+    pub fn default_max_tokens(&self) -> u32 {
+        self.max_tokens.unwrap_or(32768).min(self.max_seq.max(1))
+    }
+
+    pub fn effective_family(&self) -> String {
+        self.family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if self.is_gemma4() {
+                    "gemma4".to_string()
+                } else {
+                    "qwen4".to_string()
+                }
+            })
+    }
+
     /// Build the resource calculation config matching Python `model_configs.py`
     /// and `serve_cli_pool.py` (including Gemma 4 5:1 hybrid geometry).
     pub fn resource_config(&self, slots_override: Option<u32>) -> ModelResourceConfig {
