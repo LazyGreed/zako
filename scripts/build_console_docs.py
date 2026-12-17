@@ -317,7 +317,7 @@ For `pi` (`~/.pi/agent/models.json`), set `thinkingLevelMap` explicitly so `xhig
 
 Query `GET /v1/models` with your bearer key before hardcoding limits. The call is non-waking (it does not load idle models) and returns only models allowed for your account, along with effective `context_window`, `max_output_tokens`, `max_concurrent`, `available_slots`, `engine_state`, and your account's `limits` object.
 
-- **Context-aware routing:** Short-context requests (`prompt_tokens + max_tokens` within the gateway's fast threshold, `32768` by default) route to fast-tier workers (FTC default `1` slot) when available and automatically spill to high-capacity DGX workers (Qwen 4 default `131072` ctx / `32768` `max_tokens`, Gemma 4 default `65536` ctx / `8192` `max_tokens`) on larger prompts or fast-tier saturation.
+- **Context-aware routing:** Short-context requests (`prompt_tokens + max_tokens` within the gateway's fast threshold, `32768` by default) route to fast-tier workers (`1` slot by default on RTX 5070 Ti) when available and automatically spill to high-capacity DGX workers (Qwen 4 default `131072` ctx / `32768` `max_tokens`, Gemma 4 default `65536` ctx / `8192` `max_tokens`) on larger prompts or fast-tier saturation.
 - **Avoid unnecessary 503s:** Because `required_ctx` includes `max_tokens`, passing an oversized `max_tokens` can push a short prompt past a worker's `context_window`. Set `max_tokens` to what the turn actually needs.
 
 ## Stateless inference and lazy cold starts
@@ -347,7 +347,7 @@ Every active execution slot allocates its own full **128K (`131,072` token)** pa
 | Parameter | Behavior |
 | --- | --- |
 | **Per-slot context** | Full `131,072` tokens for `qwen4-35b-a3b` (`65,536` for `gemma-4-26b-a4b-it`) |
-| **Parallel execution** | Scales automatically with `--max-memory-gib` (`8` slots on DGX @ `80 GiB` + `1` slot on FTC @ `14 GiB` VRAM) |
+| **Parallel execution** | Scales automatically with `--max-memory-gib` (`8` slots on DGX GB10 @ `80 GiB` + `1` slot on RTX 5070 Ti @ `14 GiB` VRAM) |
 | **Subagent bursts (>10)** | Excess turns queue cleanly (`max_queue=16` per worker) while tool-calling agents interleave across active slots |
 """,
     ),
@@ -373,11 +373,11 @@ Multi-model workers load `~/.config/zako/worker-pool.json` via `--pool-config` i
 
 | Layer | Where configured | Live check | Overload behavior |
 | --- | --- | --- | --- |
-| Physical slots | `--max-slots` / `worker-pool.json` `max_slots` (FTC default `1` slot; DGX scales within `max_memory_gib`) | Worker `/health` (`active_requests` / `max_concurrent`) | Extra requests queue on worker |
+| Physical slots | `--max-slots` / `worker-pool.json` `max_slots` (RTX 5070 Ti defaults to `1` slot; DGX GB10 scales within `max_memory_gib`) | Worker `/health` (`active_requests` / `max_concurrent`) | Extra requests queue on worker |
 | Worker queue | `--max-queue` / `worker-pool.json` `max_queue` (default `16`) | Worker `/health` (`queued_requests` / `max_queue`) | Worker returns `429` (`Server overloaded`) |
 | Gateway ceilings | Global `global_max_concurrent`, user `max_concurrent`, node `concurrency_cap` | `/admin` Overview, `GET /v1/models` (`available_slots`) | Spills to another node or returns `429` / `503` |
 
-Default model budgets are `131072` ctx / `32768` `max_tokens` for Qwen 4 and `65536` ctx / `8192` `max_tokens` for Gemma 4, with DGX concurrency scaled to `max_memory_gib` and FTC defaulting to `1` slot. Model catalog entries (`/admin/api/models`) are planning estimates, not deployment controllers. If live worker `GET /health` or gateway `GET /v1/models` disagrees with the catalog or `worker-pool.json`, check whether `zako-worker.service` was restarted after editing `worker.env` or whether a saved node policy cap is active.
+Default model budgets are `131072` ctx / `32768` `max_tokens` for Qwen 4 and `65536` ctx / `8192` `max_tokens` for Gemma 4, with DGX GB10 concurrency scaled to `max_memory_gib` and RTX 5070 Ti defaulting to `1` slot. Model catalog entries (`/admin/api/models`) are planning estimates, not deployment controllers. If live worker `GET /health` or gateway `GET /v1/models` disagrees with the catalog or `worker-pool.json`, check whether `zako-worker.service` was restarted after editing `worker.env` or whether a saved node policy cap is active.
 
 ## Systemd checks and client integration triage
 
@@ -397,12 +397,12 @@ Use Operations in [Admin](/admin) or `POST /admin/api/operations/node-policy` to
 # Hold a node before maintenance or rollback
 curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy \
   -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
-  -d '{"node":"dgx-worker","hold":true}'
+  -d '{"node":"worker-a","hold":true}'
 
 # Set explicit weight/slot cap, or pass null to inherit worker values
 curl -X POST http://127.0.0.1:8990/admin/api/operations/node-policy \
   -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
-  -d '{"node":"dgx-worker","weight":2,"concurrency_cap":2}'
+  -d '{"node":"worker-a","weight":2,"concurrency_cap":2}'
 ```
 
 Remember `effective_concurrency = min(concurrency_cap, physical max_concurrent)` — raising `concurrency_cap` cannot allocate additional GPU slots. Reusing an old node name inherits its saved policy.

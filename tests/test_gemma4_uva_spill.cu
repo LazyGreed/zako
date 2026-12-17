@@ -105,11 +105,11 @@ static void test_budget_math() {
         CHECK_TRUE(plan.total_vram_experts > 2000 && plan.total_uva_experts > 1000, "Sane full-runtime hot/cold split");
     }
 
-    // 1c: Auto-detection on live FTC RTX 5070 Ti + ZAKO_VRAM_CAP_MIB override
+    // 1c: Auto-detection on live RTX 5070 Ti + ZAKO_VRAM_CAP_MIB override
     {
         const size_t detected = Gemma4UvaSpillPlan::detect_vram_cap_bytes(0, nullptr, "");
         std::printf("[Test 1c] Auto-detected GPU VRAM cap: %.1f MiB\n", detected / 1048576.0);
-        CHECK_TRUE(detected == (11412ULL << 20), "FTC RTX 5070 Ti auto-detects 11412 MiB cap");
+        CHECK_TRUE(detected == (11412ULL << 20), "RTX 5070 Ti auto-detects 11412 MiB cap");
 
         const size_t overridden = Gemma4UvaSpillPlan::detect_vram_cap_bytes(0, nullptr, "8192");
         CHECK_TRUE(overridden == (8192ULL << 20), "ZAKO_VRAM_CAP_MIB override == 8192 MiB");
@@ -145,7 +145,7 @@ static void test_budget_math() {
 }
 
 // ============================================================================
-// Test 2: Real GPU Execution on FTC RTX 5070 Ti sm_120a (0-DIFF + PCIe BW)
+// Test 2: Real GPU Execution on RTX 5070 Ti sm_120a (0-DIFF + PCIe BW)
 // ============================================================================
 static void run_gpu_benchmark_with_flags(unsigned int host_alloc_flags, const char* label) {
     constexpr int kHidden   = 2816;

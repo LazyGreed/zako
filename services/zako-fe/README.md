@@ -36,7 +36,7 @@ CLI flags override environment variables.
 mkdir -p ~/.config/systemd/user ~/.config/zako
 cp deploy/zako-fe.service ~/.config/systemd/user/zako-fe.service
 # If your checkout is not at ~/zako, update WorkingDirectory in ~/.config/systemd/user/zako-fe.service
-# (e.g., WorkingDirectory=%h/gemini-workspace/zako).
+# (e.g., WorkingDirectory=%h/src/zako).
 
 cat <<'EOF' > ~/.config/zako/fe.env
 ZAKO_FE_LISTEN=127.0.0.1:8991

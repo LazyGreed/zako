@@ -296,7 +296,7 @@ For managed `systemd --user` workers serving multiple models on one host, define
 ]
 ```
 
-- **Default budgets & concurrency scaling:** Qwen 4 defaults to `131072` context / `32768` `max_tokens` (`32768` context on 16 GB `lamq14`), while Gemma 4 defaults to `65536` context / `8192` `max_tokens`. On DGX unified-memory hosts, concurrency scales against the configured memory budget (`max_memory_gib`); on 16 GB FTC (`RTX 5070 Ti`) workers, concurrency defaults to **`1` slot** (`max_slots: 1`).
+- **Default budgets & concurrency scaling:** Qwen 4 defaults to `131072` context / `32768` `max_tokens` (`32768` context on 16 GB `lamq14`), while Gemma 4 defaults to `65536` context / `8192` `max_tokens`. On DGX unified-memory hosts, concurrency scales against the configured memory budget (`max_memory_gib`); on 16 GB RTX 5070 Ti workers, concurrency defaults to **`1` slot** (`max_slots: 1`).
 
 Point `~/.config/zako/worker.env` at the pool file (always snapshot the previous `worker.env` first so rollback is one command):
 
@@ -338,7 +338,7 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
 
 - **Stateless inference:** Neither the gateway nor workers persist chat transcripts. Always send the complete `messages[]` history and preserve `tool_call_id` plus `tool` role outputs across turns. After a worker restart or pre-stream failover, the surviving worker reconstructs KV state from `messages[]` transparently. Never blindly retry a partially delivered SSE stream.
 - **Effective quotas via `/v1/models`:** Inspect `GET /v1/models` with your bearer key to see exact served model IDs, `context_window`, `max_output_tokens`, `max_concurrent`, `available_slots`, and your account's effective `limits` object. Do not rely on static catalog estimates.
-- **Context-aware routing:** The gateway routes requests whose estimated `required_ctx` (prompt tokens + `max_tokens`) fits within `--fast-ctx-threshold` (`ZAKO_FAST_CTX_THRESHOLD`, default `32768`; set `ZAKO_FAST_CTX_THRESHOLD=131072` in `gateway.env` when routing up to 128K on fast-tier hosts) to `fast`-tier workers (e.g. FTC RTX 5070 Ti, `1` slot default), spilling automatically to `capacity`/`auto`-tier workers (e.g. DGX GB10 `128K` Qwen 4 / `64K` Gemma 4 default, `max_memory_gib`-scaled concurrency) on context overflow or fast-tier saturation. If a request fails with `503` even though workers are healthy, lower `max_tokens` so `prompt_tokens + max_tokens` fits within the model's `context_window`.
+- **Context-aware routing:** The gateway routes requests whose estimated `required_ctx` (prompt tokens + `max_tokens`) fits within `--fast-ctx-threshold` (`ZAKO_FAST_CTX_THRESHOLD`, default `32768`; set `ZAKO_FAST_CTX_THRESHOLD=131072` in `gateway.env` when routing up to 128K on fast-tier hosts) to `fast`-tier workers (e.g. RTX 5070 Ti, `1` slot default), spilling automatically to `capacity`/`auto`-tier workers (e.g. DGX GB10 `128K` Qwen 4 / `64K` Gemma 4 default, `max_memory_gib`-scaled concurrency) on context overflow or fast-tier saturation. If a request fails with `503` even though workers are healthy, lower `max_tokens` so `prompt_tokens + max_tokens` fits within the model's `context_window`.
 - **Common client errors:** `401` means missing/invalid API key; `403` means account disabled, `password_change_required`, or model excluded from `allowed_models`; `429` means RPM, account concurrency, or worker queue saturation (honor `Retry-After` and reduce parallel agent calls); `503` means no eligible un-held worker satisfies the model and context window.
 
 ## Cluster operations and storage
@@ -400,7 +400,7 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
 | Gateway 60s (1-minute) batched WAL flush (`100` requests in 1 txn; per batched flush window) | **`28,672 B`** (`28 KiB`) `write_bytes`, `20,632 B` WAL delta, **`3.26 ms`** |
 | Idle gateway (no requests in 60s window) | **`0 B`** (flusher skips empty deltas) |
 | DGX GB10 (`sm_121a`) memory ceiling | `124,610 MiB` unified RAM (`105,091 MiB` available at idle); `zako-core` 4x256K paged KV = `26,034.8 MiB`, `zako-gemma4` = `17,589.88 MiB` |
-| FTC RTX 5070 Ti (`sm_120a`) memory ceiling | `16,303 MiB` VRAM + `47 GiB` host RAM |
+| RTX 5070 Ti (`sm_120a`) memory ceiling | `16,303 MiB` VRAM + `47 GiB` host RAM |
 
 ## 5. Durability Guarantees & Recovery Limitations
 
@@ -433,12 +433,12 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
   - Because conversation history is held client-side (`messages[]`), any node failure or restart is followed by transparent KV cache reconstruction on the surviving worker from client-provided history.
 - **Per-Node Observability Metrics**:
   - Workers report live per-node metrics surfaced in cluster status and admin telemetry: `avg_tps`, `avg_ttft_ms`, `utilization`, `cache_hit_rate`, `queue_depth`, `vram_free_mib`, `ram_available_mib`, and `draining`.
-- **Heterogeneous Production Topology (Tailscale IPv4 Mesh)**:
+- **Example Tailscale topology**. Replace the RFC 5737 addresses below with your nodes’ Tailscale IPv4 addresses.
 
-| Node | Tailscale IPv4 | Role & Tier | Context / Hardware Profile |
+| Node | Example IPv4 | Role & Tier | Context / Hardware Profile |
 | --- | --- | --- | --- |
-| **DGX** | `100.64.0.10` | Main `zako-gateway` (RBAC + SQLite WAL) + `capacity` worker | `131072` Qwen 4 / `65536` Gemma 4 default ctx, `max_memory_gib`-scaled concurrency (`sm_121a` GB10 unified RAM) |
-| **FTC** | `100.64.0.11` | Extended `fast` worker | `32768` max context, `1` slot default (`sm_120a` RTX 5070 Ti) |
+| `worker-a` | `192.0.2.10` | Main `zako-gateway` (RBAC + SQLite WAL) + `capacity` worker | `131072` Qwen 4 / `65536` Gemma 4 default ctx, `max_memory_gib`-scaled concurrency (`sm_121a` GB10 unified RAM) |
+| `worker-b` | `192.0.2.11` | Extended `fast` worker | `32768` max context, `1` slot default (`sm_120a` RTX 5070 Ti) |
 
 ## 7. Production `systemd` User Unit Templates
 
@@ -446,8 +446,8 @@ Production `systemd --user` unit templates live under `deploy/` and load per-hos
 
 | Unit Template | Entrypoint & Role | Target Host(s) | Environment File |
 | --- | --- | --- | --- |
-| `deploy/zako-fe.service` | Rust `zako-fe` centralized RBAC, web console, PD/radix router & SQLite WAL | **DGX** | `~/.config/zako/fe.env` |
-| `deploy/zako-worker.service` | Rust `zako-worker --gateway-url ...` stateless inference worker (`CUDA_CACHE_DISABLE=1`, `/dev/shm/zako-cuda-cache`) | **DGX**, **FTC** | `~/.config/zako/worker.env` |
+| `deploy/zako-fe.service` | Rust `zako-fe` centralized RBAC, web console, PD/radix router & SQLite WAL | `worker-a` | `~/.config/zako/fe.env` |
+| `deploy/zako-worker.service` | Rust `zako-worker --gateway-url ...` stateless inference worker (`CUDA_CACHE_DISABLE=1`, `/dev/shm/zako-cuda-cache`) | `worker-a`, `worker-b` | `~/.config/zako/worker.env` |
 
 Install and activate a unit on a target host:
 

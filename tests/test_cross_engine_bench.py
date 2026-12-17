@@ -360,7 +360,7 @@ def test_cli_dry_run_end_to_end_json_output(tmp_path):
 
 def test_vram_telemetry_separation_and_gb10_na_handling(monkeypatch):
     """Verify per-process VRAM vs whole-GPU observed_gpu_vram_mib separation and GB10 [N/A] fallback."""
-    # FTC WSL2 RTX 5070 Ti: whole-GPU 13,120 MiB vs Zako PID 10,980 MiB
+    # WSL2 RTX 5070 Ti: whole-GPU 13,120 MiB vs Zako PID 10,980 MiB
     def _fake_run_wsl2(cmd, **kw):
         if "--query-gpu=memory.used" in cmd:
             return "13120"
