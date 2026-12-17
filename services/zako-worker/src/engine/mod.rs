@@ -401,10 +401,12 @@ pub fn build_engine_args_in(
         args.push(mode.clone());
     }
 
-    if let Some(vram_mib) = entry.vram_target_mib {
-        if vram_mib > 0.0 {
-            args.push("--vram-target-mib".to_string());
-            args.push((vram_mib.round() as u64).to_string());
+    if is_lamq14 {
+        if let Some(vram_mib) = entry.vram_target_mib {
+            if vram_mib > 0.0 {
+                args.push("--vram-target-mib".to_string());
+                args.push((vram_mib.round() as u64).to_string());
+            }
         }
     }
 
