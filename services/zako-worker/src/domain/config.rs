@@ -447,7 +447,17 @@ impl ModelPoolEntry {
 
     pub fn estimated_memory_gib(&self, slots: u32) -> f64 {
         let cfg = self.resource_config(Some(slots));
-        calculate_model_resources(&cfg, None).total_memory_gib
+        let est = calculate_model_resources(&cfg, None).total_memory_gib;
+        if self.is_lamq14() {
+            if let Some(cap) = self.max_memory_gib {
+                return est.min(cap);
+            }
+            if let Some(vram_mib) = self.vram_target_mib {
+                return est.min(vram_mib as f64 / 1024.0);
+            }
+            return est.min(14.0);
+        }
+        est
     }
 }
 

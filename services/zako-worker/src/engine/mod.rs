@@ -425,6 +425,50 @@ pub fn build_engine_args(
     build_engine_args_in(engine_bin, entry, uds_path, &models_dir)
 }
 
+fn build_cuda_ld_library_path() -> String {
+    let mut dirs: Vec<String> = std::env::var("LD_LIBRARY_PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let mut push_if_dir = |p: &Path| {
+        if p.is_dir() {
+            if let Some(s) = p.to_str() {
+                if !dirs.iter().any(|existing| existing == s) {
+                    dirs.push(s.to_string());
+                }
+            }
+        }
+    };
+    for fixed in [
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda/targets/x86_64-linux/lib",
+        "/usr/local/cuda/targets/sbsa-linux/lib",
+    ] {
+        push_if_dir(Path::new(fixed));
+    }
+    if let Ok(rd) = std::fs::read_dir("/usr/local") {
+        let mut cuda_dirs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cuda-"))
+            })
+            .collect();
+        cuda_dirs.sort();
+        cuda_dirs.reverse();
+        for base in cuda_dirs {
+            push_if_dir(&base.join("lib64"));
+            push_if_dir(&base.join("targets/x86_64-linux/lib"));
+            push_if_dir(&base.join("targets/sbsa-linux/lib"));
+        }
+    }
+    dirs.join(":")
+}
+
 fn spawn_engine_child(
     engine_bin: &Path,
     entry: &ModelPoolEntry,
@@ -433,6 +477,10 @@ fn spawn_engine_child(
     let mut cmd = Command::new(engine_bin);
     for arg in build_engine_args(engine_bin, entry, uds_path) {
         cmd.arg(arg);
+    }
+    let ld_path = build_cuda_ld_library_path();
+    if !ld_path.is_empty() {
+        cmd.env("LD_LIBRARY_PATH", ld_path);
     }
     cmd.kill_on_drop(true);
     let child = cmd.spawn().map_err(|e| {
