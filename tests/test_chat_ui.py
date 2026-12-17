@@ -475,7 +475,7 @@ def test_chat_ui_thinking_efforts_and_model_capabilities():
     )
     gm = public_model(context_model(gemma_ctx))
     assert gm["supports_thinking"] is True
-    assert gm["reasoning_efforts"] == ["off", "high"]
+    assert gm["reasoning_efforts"] == ["off", "low", "medium", "high", "xhigh"]
     assert gm["supports_vision"] is True
     assert gm["supports_audio"] is False
 
