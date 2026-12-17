@@ -37,7 +37,8 @@ def test_chat_ui_sidebar_collapse_toggle_in_sidebar():
     assert 'id="menu"' in topbar_html
 
     assert ".desktop-sidebar-toggle" in css
-    assert ".app.chat-sidebar-collapsed { grid-template-columns:64px minmax(0,1fr); }" in css
+    assert ".app.chat-sidebar-collapsed { grid-template-columns:65px minmax(0,1fr); }" in css
+    assert ".app.chat-sidebar-collapsed .sidebar { width:65px;" in css
     assert ".app.chat-sidebar-collapsed .sidebar { display:none; }" not in css
 
     assert 'sidebarToggle: $("desktop-sidebar-toggle")' in js
@@ -224,9 +225,23 @@ def test_chat_ui_sidebar_delete_streaming_and_collapsed_rail_css():
     assert ".history-item.is-streaming::before {" in css
     assert "@keyframes history-stream-pulse" in css
 
-    # Collapsed sidebar rail centers .new-chat via inline-grid
+    # Collapsed sidebar rail centers .new-chat via inline-grid and 65px rail width
     collapsed_new_chat = re.findall(r"\.app\.chat-sidebar-collapsed\s+\.new-chat\s*\{[^}]*\}", css)
     assert any("display:inline-grid" in r and "place-items:center" in r for r in collapsed_new_chat)
+    assert ".app.chat-sidebar-collapsed { grid-template-columns:65px minmax(0,1fr); }" in css
+    assert ".app.chat-sidebar-collapsed .sidebar { width:65px;" in css
+    assert ".new-chat span:last-child { display:inline-flex; align-items:center; justify-content:center; }" in css
+    assert ".app.chat-sidebar-collapsed .new-chat span:last-child { display:inline-flex; align-items:center; justify-content:center; }" in css
+    assert ".new-chat svg, .icon-btn svg { display:block; }" in css
+
+    # #new-chat uses inline 16x16 SVG plus icon instead of U+FF0B fullwidth plus
+    html = (repo_root / "engines" / "zako" / "tools" / "zako_serving" / "web" / "chat_ui.html").read_text(encoding="utf-8")
+    new_chat_match = re.search(r'<button[^>]*id="new-chat"[^>]*>(.*?)</button>', html, re.DOTALL)
+    assert new_chat_match is not None
+    new_chat_inner = new_chat_match.group(1)
+    assert "<span>New chat</span>" in new_chat_inner
+    assert "<svg " in new_chat_inner and '<path d="M8 3v10M3 8h10"/>' in new_chat_inner
+    assert "\uff0b" not in new_chat_inner
 
 
 def test_chat_ui_per_chat_background_streaming():
