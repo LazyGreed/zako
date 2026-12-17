@@ -2319,46 +2319,57 @@ __global__ void lm_head_q4_softcap_kernel(
     float*         __restrict__ logits,    // [vocab_size]
     int vocab_size, int hidden, float softcap)
 {
-    __shared__ float s_h[3072];
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        s_h[i] = h[i];
-    }
-    __syncthreads();
+    constexpr int kTileElems = 4096;
+    constexpr int kTileGroups = kTileElems >> 5; // 128 groups of 32
+    __shared__ float s_h[kTileElems];
 
     int warps_per_block = blockDim.x >> 5;
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int v    = blockIdx.x * warps_per_block + wid;
-    if (v >= vocab_size) return;
 
     int n_groups = hidden >> 5;
     int64_t row_g0 = static_cast<int64_t>(v) * n_groups;
-    const uint4*  qv = reinterpret_cast<const uint4*>(q4_data) + row_g0;
-    const __half* sv = q4_scale + row_g0;
+    const uint4*  qv = (v < vocab_size) ? (reinterpret_cast<const uint4*>(q4_data) + row_g0) : nullptr;
+    const __half* sv = (v < vocab_size) ? (q4_scale + row_g0) : nullptr;
 
     float acc = 0.0f;
-    for (int g = lane; g < n_groups; g += 32) {
-        uint4 p = qv[g];
-        float sc = __half2float(sv[g]);
-        const float* hp = s_h + (g << 5);
-        uint32_t ws[4] = {p.x, p.y, p.z, p.w};
-        float gdot = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            uint32_t word = ws[w];
-            const float* hw = hp + (w << 3);
-            gdot += static_cast<float>(static_cast<int>((word >>  0) & 0xFu) - 8) * hw[0]
-                  + static_cast<float>(static_cast<int>((word >>  4) & 0xFu) - 8) * hw[1]
-                  + static_cast<float>(static_cast<int>((word >>  8) & 0xFu) - 8) * hw[2]
-                  + static_cast<float>(static_cast<int>((word >> 12) & 0xFu) - 8) * hw[3]
-                  + static_cast<float>(static_cast<int>((word >> 16) & 0xFu) - 8) * hw[4]
-                  + static_cast<float>(static_cast<int>((word >> 20) & 0xFu) - 8) * hw[5]
-                  + static_cast<float>(static_cast<int>((word >> 24) & 0xFu) - 8) * hw[6]
-                  + static_cast<float>(static_cast<int>((word >> 28) & 0xFu) - 8) * hw[7];
+    for (int g_base = 0; g_base < n_groups; g_base += kTileGroups) {
+        int h_base = g_base << 5;
+        int tile_elems = min(kTileElems, hidden - h_base);
+        int tile_groups = tile_elems >> 5;
+        for (int i = threadIdx.x; i < tile_elems; i += blockDim.x) {
+            s_h[i] = h[h_base + i];
         }
-        acc += gdot * sc;
+        __syncthreads();
+
+        if (v < vocab_size) {
+            for (int g = lane; g < tile_groups; g += 32) {
+                uint4 p = qv[g_base + g];
+                float sc = __half2float(sv[g_base + g]);
+                const float* hp = s_h + (g << 5);
+                uint32_t ws[4] = {p.x, p.y, p.z, p.w};
+                float gdot = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    uint32_t word = ws[w];
+                    const float* hw = hp + (w << 3);
+                    gdot += static_cast<float>(static_cast<int>((word >>  0) & 0xFu) - 8) * hw[0]
+                          + static_cast<float>(static_cast<int>((word >>  4) & 0xFu) - 8) * hw[1]
+                          + static_cast<float>(static_cast<int>((word >>  8) & 0xFu) - 8) * hw[2]
+                          + static_cast<float>(static_cast<int>((word >> 12) & 0xFu) - 8) * hw[3]
+                          + static_cast<float>(static_cast<int>((word >> 16) & 0xFu) - 8) * hw[4]
+                          + static_cast<float>(static_cast<int>((word >> 20) & 0xFu) - 8) * hw[5]
+                          + static_cast<float>(static_cast<int>((word >> 24) & 0xFu) - 8) * hw[6]
+                          + static_cast<float>(static_cast<int>((word >> 28) & 0xFu) - 8) * hw[7];
+                }
+                acc += gdot * sc;
+            }
+        }
+        __syncthreads();
     }
 
+    if (v >= vocab_size) return;
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
         if (softcap > 0.0f) {

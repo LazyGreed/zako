@@ -347,6 +347,7 @@ inline void Gemma4Engine::forward_device(int B, int pos_offset, const int32_t* p
 
         // 5) Attention (sliding W=1024 or global K==V, attn_scale = 1.0f for Gemma 4)
         if (B == 1 && !kv.is_sliding && dl.head_dim == 512 &&
+            dl.n_kv_heads > 0 && (n_q_heads % dl.n_kv_heads) == 0 && (n_q_heads / dl.n_kv_heads) <= 8 &&
             use_flash_decode && flash_decode_scratch.valid()) {
             CUDA_CHECK(launch_gemma4_flash_decode(
                 d_q, kv.k_cache, kv.v_cache, d_attn_out,

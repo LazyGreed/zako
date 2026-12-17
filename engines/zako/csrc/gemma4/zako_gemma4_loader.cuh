@@ -753,6 +753,18 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         }
     }
 
+    if (has_assistant) {
+        int last_sliding = -1;
+        int last_global  = -1;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (layers[l].is_global) last_global = l;
+            else last_sliding = l;
+        }
+        int sl_kvh = (last_sliding >= 0) ? layers[last_sliding].n_kv_heads : cfg.num_key_value_heads;
+        int gl_kvh = (last_global  >= 0) ? layers[last_global].n_kv_heads  : cfg.num_global_kv_heads;
+        assistant.bind_backbone_kv_layout(last_sliding, last_global, sl_kvh, gl_kvh);
+    }
+
     if (use_paged_global_kv && !global_layer_indices.empty()) {
         size_t bytes_per_page_all_layers = 0;
         for (size_t pb : global_layer_page_bytes) {

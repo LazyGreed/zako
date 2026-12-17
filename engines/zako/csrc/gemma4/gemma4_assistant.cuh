@@ -424,7 +424,27 @@ public:
         }
         GEMMA4_ASST_CUDA_CHECK(cudaFreeHost(h_stage));
 
-        // Bind global tensors
+        // Bind global tensors & infer dynamic dims (supports both 26B-A4B D_bb=2816 and dense 12B D_bb=3840)
+        {
+            G4TensorView emb_tv  = find_either("embed_tokens", "model.embed_tokens.weight");
+            G4TensorView pre_tv  = find_either("pre_projection", "pre_projection.weight");
+            G4TensorView post_tv = find_either("post_projection", "post_projection.weight");
+            G4TensorView g0_tv   = find_either("L0.mlp.gate_proj", "model.layers.0.mlp.gate_proj.weight");
+            if (emb_tv.valid() && emb_tv.ndim >= 2) {
+                cfg.vocab_size  = static_cast<int>(emb_tv.shape[0]);
+                cfg.hidden_size = static_cast<int>(emb_tv.shape[1]);
+            }
+            if (pre_tv.valid() && pre_tv.ndim >= 2) {
+                cfg.hidden_size          = static_cast<int>(pre_tv.shape[0]);
+                cfg.backbone_hidden_size = static_cast<int>(pre_tv.shape[1]) / 2;
+            }
+            if (post_tv.valid() && post_tv.ndim >= 2) {
+                cfg.backbone_hidden_size = static_cast<int>(post_tv.shape[0]);
+            }
+            if (g0_tv.valid() && g0_tv.ndim >= 2) {
+                cfg.intermediate_size = static_cast<int>(g0_tv.shape[0]);
+            }
+        }
         d_embed_tokens    = bind_bf16("embed_tokens", "model.embed_tokens.weight", err_out);
         d_norm            = bind_bf16("norm", "model.norm.weight", err_out);
         d_pre_projection  = bind_bf16("pre_projection", "pre_projection.weight", err_out);
@@ -507,6 +527,17 @@ public:
 
         loaded = true;
         return true;
+    }
+
+    // Bind target backbone KV cache layer indices and KV head counts (e.g., 26B: 28/29 & 8/2; 12B: 46/47 & 8/1)
+    void bind_backbone_kv_layout(int sliding_layer, int global_layer, int sliding_kv_heads, int global_kv_heads) {
+        if (sliding_layer >= 0) cfg.backbone_sliding_kv_layer = sliding_layer;
+        if (global_layer  >= 0) cfg.backbone_global_kv_layer  = global_layer;
+        if (sliding_kv_heads > 0) cfg.num_key_value_heads     = sliding_kv_heads;
+        if (global_kv_heads  > 0) cfg.num_global_kv_heads     = global_kv_heads;
+        for (auto& dl : layers) {
+            dl.n_kv_heads = dl.is_global ? cfg.num_global_kv_heads : cfg.num_key_value_heads;
+        }
     }
 
     // Core 1-step forward pass given [e(x) || h] in d_concat_in [5632]:
