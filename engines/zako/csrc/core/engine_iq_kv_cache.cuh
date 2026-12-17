@@ -30,6 +30,7 @@ inline void Qwen4IQEngine::reset_state() {
     cur_pos = 0;
     df_ctx_len = 0;
     spec_guard.reset(0);
+    CUDA_CHECK(replayssm_ring.reset_slot(cur_bound_lane, stream));
     int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
     CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
@@ -578,7 +579,7 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
                 insert_slot_radix_prefix(slot, prompt_ids, new_pos, /*save_gdn_ckpt=*/true);
             } else if (hit_iv_ckpt) {
                 std::vector<int64_t> prefix_slice(prompt_ids.begin(), prompt_ids.begin() + new_pos);
-                save_prefix_cache_slot(slot, prefix_slice, 0, false, populate_dflash && has_dflash && df_win_start == 0, -1);
+                save_prefix_cache_slot(PrefixLayout::BatchSlot, slot, prefix_slice, 0, false, populate_dflash && has_dflash && df_win_start == 0, -1);
             }
             bind_slot(slot);
             if (d_kv_page_table != nullptr) cur_paged_slot = slot;
@@ -605,7 +606,7 @@ inline bool Qwen4IQEngine::prefill_slot_chunk(
                     insert_slot_radix_prefix(slot, prompt_ids, n, /*save_gdn_ckpt=*/true, /*has_next_tok=*/true, first_tok);
                 }
             } else {
-                save_prefix_cache_slot(slot, prompt_ids, first_tok, true, populate_dflash && has_dflash, matched_idx);
+                save_prefix_cache_slot(PrefixLayout::BatchSlot, slot, prompt_ids, first_tok, true, populate_dflash && has_dflash, matched_idx);
             }
         }
         register_slot_prefix_pages(slot, prompt_ids);
@@ -1698,12 +1699,21 @@ inline size_t Qwen4IQEngine::kv_token_bytes_per_layer() const {
     return 2ULL * 128ULL * sizeof(uint8_t);
 }
 
-inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len, bool include_idx) const {
-    size_t b = 0;
+inline bool Qwen4IQEngine::serial_prefix_ready() const {
+    // The batch page pool can exist while forward_target_body uses lane zero's contiguous KV.
+    return cur_paged_slot == -1 && cur_kv_base == 0 && cur_bound_lane == 0 &&
+           (!use_gdn_state_bf16 || (d_gdn_state_bf16_ptrs && d_gdn_commit_desc));
+}
+
+inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len, bool include_idx, PrefixLayout layout) const {
+    size_t b = sizeof(PrefixCacheEntry) + (size_t)pos * sizeof(int64_t);
     b += 9ULL * HC_DIM * sizeof(uint16_t);
-    // Quantized idle GDN checkpoint: INT8 [30 * 32 * 128 * 128] + FP32 per-row absmax scale [30 * 32 * 128] (~15.47 MiB vs 60 MiB FP32)
-    b += 30ULL * 32ULL * 128ULL * 128ULL * sizeof(int8_t);
-    b += 30ULL * 32ULL * 128ULL * sizeof(float);
+    constexpr size_t rows = 30ULL * 32ULL * 128ULL;
+    if (layout == PrefixLayout::SerialContiguous) {
+        b += rows * 128ULL * sizeof(float);
+    } else {
+        b += rows * (128ULL * sizeof(int8_t) + sizeof(float));
+    }
     b += 30ULL * 3ULL * GDN_QKV_DIM * sizeof(float);
     size_t kv_b = (size_t)pos * kv_token_bytes_per_layer();
     b += (size_t)NUM_QSA_LAYERS * 2ULL * kv_b;
@@ -1790,14 +1800,14 @@ inline void Qwen4IQEngine::dequantize_gdn_q8_to_f32(const int8_t* src_q8, const 
     }
 }
 
-inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids) const {
+inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids, PrefixLayout layout) const {
     int N = (int)ids.size();
     int best_idx = -1;
     int best_len = 0;
     for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
         const auto& e = prefix_cache_pool[i];
         int P = (int)e.tokens.size();
-        if (!e.valid || P == 0 || P > N || P <= best_len) continue;
+        if (!e.valid || e.layout != layout || P == 0 || P > N || P <= best_len) continue;
         // Mid-prefill interval checkpoints lack next_tok, so only use them for strict prefixes (P < N)
         if (P == N && !e.has_next_tok) continue;
         bool match = true;
@@ -1813,6 +1823,7 @@ inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids
 }
 
 inline void Qwen4IQEngine::save_prefix_cache_slot(
+    PrefixLayout layout,
     int slot,
     const std::vector<int64_t>& ids,
     int64_t next_tok,
@@ -1821,11 +1832,14 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
     int matched_idx
 ) {
     const int P = (int)ids.size();
-    const bool use_paged = (d_kv_page_table != nullptr);
-    const bool include_idx = (!use_paged && slot == 0);
+    const bool serial = layout == PrefixLayout::SerialContiguous;
+    if (serial && (slot != 0 || !serial_prefix_ready() || cur_pos != P ||
+                   (has_dflash && (!save_dflash || df_ctx_len != P)))) return;
+    const bool use_paged = !serial && d_kv_page_table != nullptr;
+    const bool include_idx = !use_paged && slot == 0;
     const bool do_df = (save_dflash && has_dflash);
     const int saved_df_len = do_df ? df_ctx_len : 0;
-    const size_t need = prefix_snapshot_bytes(P, saved_df_len, include_idx);
+    const size_t need = prefix_snapshot_bytes(P, saved_df_len, include_idx, layout);
     const size_t budget = prefix_cache_max_bytes();
     const size_t max_entries = prefix_cache_max_slots();
     if (P < 64 || need > budget) return;
@@ -1834,7 +1848,7 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
     int exact_idx = -1;
     for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
         const auto& e = prefix_cache_pool[i];
-        if (e.valid && (int)e.tokens.size() == P && e.tokens == ids) {
+        if (e.valid && e.layout == layout && (int)e.tokens.size() == P && e.tokens == ids) {
             exact_idx = i;
             break;
         }
@@ -1880,7 +1894,8 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
         }
     } else {
         bool in_place = (has_next_tok && matched_idx >= 0 && matched_idx < (int)prefix_cache_pool.size() &&
-                         prefix_cache_pool[matched_idx].valid && !prefix_cache_pool[matched_idx].is_base);
+                         prefix_cache_pool[matched_idx].valid && prefix_cache_pool[matched_idx].layout == layout &&
+                         !prefix_cache_pool[matched_idx].is_base);
         if (in_place) {
             size_t delta = need > prefix_cache_pool[matched_idx].bytes ? (need - prefix_cache_pool[matched_idx].bytes) : 0;
             uint64_t stamp = prefix_cache_pool[matched_idx].last_used;
@@ -1900,9 +1915,10 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
 
     const int saved_kv_base = cur_kv_base;
     const int saved_paged_slot = cur_paged_slot;
-    bind_slot(slot);
+    if (!serial) bind_slot(slot);
 
     PrefixCacheEntry& c = prefix_cache_pool[target_idx];
+    c.layout = layout;
     c.last_used = ++prefix_cache_lru_clock;
     c.valid = false;
     c.has_next_tok = has_next_tok;
@@ -1920,12 +1936,20 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
     constexpr size_t gdn_rows_l = 32ULL * 128ULL;
     constexpr size_t gdn_l = gdn_rows_l * 128ULL;
     constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
-    c.gdn_state_q8.resize(30ULL * gdn_l);
-    c.gdn_state_sc.resize(30ULL * gdn_rows_l);
+    if (serial) {
+        c.gdn_state_fp32.resize(30ULL * gdn_l);
+    } else {
+        c.gdn_state_q8.resize(30ULL * gdn_l);
+        c.gdn_state_sc.resize(30ULL * gdn_rows_l);
+    }
     c.gdn_conv.resize(30ULL * conv_l);
-    std::vector<float> gdn_layer_tmp(gdn_l);
+    std::vector<float> gdn_layer_tmp(serial ? 0 : gdn_l);
     for (int i = 0; i < 30; ++i) {
         CUDA_CHECK(cudaMemcpyAsync(c.gdn_conv.data() + i * conv_l, d_gdn_conv_state[i], conv_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        if (serial) {
+            CUDA_CHECK(cudaMemcpyAsync(c.gdn_state_fp32.data() + i * gdn_l, d_gdn_state[i], gdn_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            continue;
+        }
         CUDA_CHECK(cudaMemcpyAsync(gdn_layer_tmp.data(), d_gdn_state[i], gdn_l * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         quantize_gdn_f32_to_q8(
@@ -2035,12 +2059,33 @@ inline void Qwen4IQEngine::save_prefix_cache_slot(
     cur_paged_slot = saved_paged_slot;
 }
 
-inline bool Qwen4IQEngine::restore_prefix_cache_slot(int slot, int idx, bool restore_dflash) {
-    if (idx < 0 || idx >= (int)prefix_cache_pool.size() || !prefix_cache_pool[idx].valid) return false;
+inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int slot, int idx, bool restore_dflash) {
+    if (idx < 0 || idx >= (int)prefix_cache_pool.size()) return false;
     PrefixCacheEntry& c = prefix_cache_pool[idx];
-    c.last_used = ++prefix_cache_lru_clock;
+    if (!c.valid || c.layout != layout) return false;
     const int P = c.pos;
-    const bool use_paged = (d_kv_page_table != nullptr);
+    const bool serial = layout == PrefixLayout::SerialContiguous;
+    const bool use_paged = !serial && d_kv_page_table != nullptr;
+    constexpr size_t gdn_rows_l = 32ULL * 128ULL;
+    constexpr size_t gdn_l = gdn_rows_l * 128ULL;
+    constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
+    const size_t tok_bytes = kv_token_bytes_per_layer();
+    const size_t kv_b = (size_t)P * tok_bytes;
+    const size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
+    if (serial) {
+        if (slot != 0 || !serial_prefix_ready() || P < 64 || P > max_seq || P != (int)c.tokens.size()) return false;
+        const size_t groups = (size_t)NUM_QSA_LAYERS * ((P + 3) / 4);
+        if (c.gdn_state_fp32.size() != 30ULL * gdn_l || c.gdn_conv.size() != 30ULL * conv_l ||
+            c.ple_conv.size() != 9ULL * HC_DIM || c.idx_tail.size() != NUM_QSA_LAYERS * 3ULL * 128ULL ||
+            c.idx_k_grp.size() != groups * 128ULL || c.idx_k_sc.size() != groups ||
+            c.k_cache.size() != NUM_QSA_LAYERS * kv_b || c.v_cache.size() != NUM_QSA_LAYERS * kv_b ||
+            c.k_scales.size() != NUM_QSA_LAYERS * sc_elems || c.v_scales.size() != NUM_QSA_LAYERS * sc_elems) return false;
+        if (c.has_next_tok && (c.last_mixed.size() != HIDDEN_SIZE || c.last_q8_2048.size() != HIDDEN_SIZE / 32)) return false;
+        const size_t df_e = (size_t)DF_NUM_LAYERS * std::min(P, DF_SLIDING_WIN) * 2ULL * 128ULL;
+        if (has_dflash && (!restore_dflash || !c.has_dflash_saved || c.df_ctx_len_saved != P ||
+                           c.df_k.size() != df_e || c.df_v.size() != df_e)) return false;
+    }
+    c.last_used = ++prefix_cache_lru_clock;
 
     if (use_paged) {
         release_slot_kv_pages(slot);
@@ -2051,7 +2096,8 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(int slot, int idx, bool res
 
     const int saved_kv_base = cur_kv_base;
     const int saved_paged_slot = cur_paged_slot;
-    bind_slot(slot);
+    if (!serial) bind_slot(slot);
+    if (serial) CUDA_CHECK(replayssm_ring.reset_slot(cur_bound_lane, stream));
     if (!use_paged && slot == 0) {
         cur_pos = P;
         spec_guard.reset(P);
@@ -2060,12 +2106,13 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(int slot, int idx, bool res
     CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, c.ple_prev, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, c.ple_conv.data(), c.ple_conv.size() * 2, cudaMemcpyHostToDevice, stream));
 
-    constexpr size_t gdn_rows_l = 32ULL * 128ULL;
-    constexpr size_t gdn_l = gdn_rows_l * 128ULL;
-    constexpr size_t conv_l = 3ULL * GDN_QKV_DIM;
-    std::vector<float> gdn_layer_tmp(gdn_l);
+    std::vector<float> gdn_layer_tmp(serial ? 0 : gdn_l);
     for (int i = 0; i < 30; ++i) {
         CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], c.gdn_conv.data() + i * conv_l, conv_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+        if (serial) {
+            CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], c.gdn_state_fp32.data() + i * gdn_l, gdn_l * sizeof(float), cudaMemcpyHostToDevice, stream));
+            continue;
+        }
         dequantize_gdn_q8_to_f32(
             c.gdn_state_q8.data() + i * gdn_l,
             c.gdn_state_sc.data() + i * gdn_rows_l,
@@ -2081,10 +2128,6 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(int slot, int idx, bool res
         slot_gdn_bf16_dirty[cur_bound_lane] = false;
         slot_gdn_fp32_dirty[cur_bound_lane] = false;
     }
-
-    const size_t tok_bytes = kv_token_bytes_per_layer();
-    const size_t kv_b = (size_t)P * tok_bytes;
-    const size_t sc_elems = (kv_mode != 0) ? ((size_t)P * 2ULL * 8ULL) : 0ULL;
 
     if (use_paged) {
         const int32_t* pt_row = kv_pool.slot_page_table_row(slot);
@@ -2145,11 +2188,16 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(int slot, int idx, bool res
             }
         }
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+    } else if (serial) {
+        df_ctx_len = 0;
+        CUDA_CHECK(cudaMemsetAsync(d_df_ctx_len, 0, sizeof(int), stream));
+    }
+    if (!serial) {
         int lane = (slot >= 0 && slot < max_slots) ? slot : slot_scheduler.compute_lane(slot);
-        if (lane >= 0 && lane < MAX_BATCH_SLOTS) { slot_df_ctx_len[lane] = df_ctx_len; slot_df_valid[lane] = true; }
-    } else {
-        int lane = (slot >= 0 && slot < max_slots) ? slot : slot_scheduler.compute_lane(slot);
-        if (lane >= 0 && lane < MAX_BATCH_SLOTS) { slot_df_ctx_len[lane] = 0; slot_df_valid[lane] = false; }
+        if (lane >= 0 && lane < MAX_BATCH_SLOTS) {
+            slot_df_valid[lane] = restore_dflash && has_dflash && c.has_dflash_saved;
+            slot_df_ctx_len[lane] = slot_df_valid[lane] ? df_ctx_len : 0;
+        }
     }
 
     if (c.last_mixed.size() == HIDDEN_SIZE) {
@@ -2167,12 +2215,4 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(int slot, int idx, bool res
     cur_kv_base = saved_kv_base;
     cur_paged_slot = saved_paged_slot;
     return true;
-}
-
-inline void Qwen4IQEngine::save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok, int matched_idx) {
-    save_prefix_cache_slot(0, ids, next_tok, true, has_dflash, matched_idx);
-}
-
-inline void Qwen4IQEngine::restore_prefix_cache(int idx) {
-    (void)restore_prefix_cache_slot(0, idx, has_dflash);
 }

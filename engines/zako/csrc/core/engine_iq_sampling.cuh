@@ -9,8 +9,10 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
     if (const char* epc = std::getenv("ZAKO_PREFIX_CACHE")) use_prefix_cache = (atoi(epc) != 0);
     int N = (int)ids.size();
     int start_p = 0;
-    int matched_idx = (use_prefix_cache && !df_trace_fp) ? find_best_prefix_cache(ids) : -1;
-    if (matched_idx >= 0 && restore_prefix_cache_slot(0, matched_idx, has_dflash)) {
+    constexpr auto layout = PrefixLayout::SerialContiguous;
+    const bool cacheable = use_prefix_cache && !df_trace_fp && N >= 64 && serial_prefix_ready();
+    const int matched_idx = cacheable ? find_best_prefix_cache(ids, layout) : -1;
+    if (matched_idx >= 0 && restore_prefix_cache_slot(layout, 0, matched_idx, has_dflash)) {
         const auto& entry = prefix_cache_pool[matched_idx];
         start_p = entry.pos;
         last_cached_tokens = std::min(start_p, N);
@@ -20,11 +22,19 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
             return entry.next_tok;
         }
     } else {
-        matched_idx = -1;
         reset_state();
         prefix_cache_misses++;
     }
-    int df_win_start = std::max(0, N - DF_SLIDING_WIN);
+    const int ckpt_iv = cacheable ? gdn_checkpoint_interval() : 0;
+    // Keep the existing prefill boundaries, but copy at most one strict prefix plus the final state.
+    int checkpoint = ckpt_iv > 0 ? ((N - 1) / ckpt_iv) * ckpt_iv : 0;
+    if (checkpoint <= start_p || prefix_cache_max_slots() < 2 ||
+        prefix_snapshot_bytes(checkpoint, checkpoint, true, layout) +
+        prefix_snapshot_bytes(N, N, true, layout) > prefix_cache_max_bytes()) {
+        checkpoint = 0;
+    }
+    const int df_win_start = std::max(0, N - DF_SLIDING_WIN);
+    const int checkpoint_win_start = std::max(0, checkpoint - DF_SLIDING_WIN);
     std::vector<uint16_t> df_taps_host, df_final_h_host;
     if (df_trace_fp && has_dflash) {
         df_taps_host.resize((size_t)N * 10240);
@@ -48,10 +58,9 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
             cpu_ple_compute_range(ids.data() + p_off, B_len, prev0, prev1, ple_bufs[slot]);
         }
     };
-    const int ckpt_iv = gdn_checkpoint_interval();
     auto chunk_len_at = [&](int pos) {
         int b = std::min(pf_chunk, N - pos);
-        if (use_prefix_cache && !df_trace_fp && ckpt_iv > 0) {
+        if (ckpt_iv > 0) {
             int next_ckpt = ((pos / ckpt_iv) + 1) * ckpt_iv;
             if (pos + b > next_ckpt && next_ckpt < N) b = next_ckpt - pos;
         }
@@ -70,7 +79,7 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
             next_pf_fut.get();
         }
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-        if (do_pf_pipe && !is_last && B > 64) {
+        if (do_pf_pipe && !is_last) {
             // Launch chunk c+1 embed+PLE on CPU while GPU executes chunk c!
             int next_p = p + B;
             int next_B = chunk_len_at(next_p);
@@ -94,6 +103,13 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
                                        (size_t)B * HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
+        // Fill only the checkpoint's earlier rows separately. Keep the final window's
+        // commit sizes unchanged because DFlash selects its projection path by row count.
+        if (has_dflash && p < checkpoint && p < df_win_start) {
+            const int begin = std::max(p, checkpoint_win_start);
+            const int end = std::min(p + B, df_win_start);
+            if (begin < end) dflash2_commit_ctx(end - begin, nullptr, begin, begin - p);
+        }
         if (has_dflash && p + B > df_win_start) {
             int skip = std::max(0, df_win_start - p);
             if (skip == 0) {
@@ -105,11 +121,16 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
             df_ctx_len = p + B;
         }
         cur_pos = p + B;
-        if (use_prefix_cache && !df_trace_fp && ckpt_iv > 0 && !is_last && cur_pos < N && (cur_pos % ckpt_iv) == 0) {
+        if (cur_pos == checkpoint) {
             std::vector<int64_t> prefix_slice(ids.begin(), ids.begin() + cur_pos);
-            save_prefix_cache_slot(0, prefix_slice, 0, false, has_dflash && df_win_start == 0, -1);
+            save_prefix_cache_slot(layout, 0, prefix_slice, 0, false, has_dflash);
         }
         p += B;
+    }
+    if (cacheable && use_gdn_state_bf16) {
+        // A suffix advances FP32 past the restored BF16 mirror.
+        slot_gdn_fp32_dirty[0] = true;
+        ensure_slot_gdn_bf16(0);
     }
     int64_t next_tok = 0;
     CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
@@ -124,8 +145,8 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         fwrite(df_final_h_host.data(), sizeof(uint16_t), (size_t)N * HIDDEN_SIZE, df_trace_fp);
         fflush(df_trace_fp);
     }
-    if (use_prefix_cache && !df_trace_fp && N >= 64) {
-        save_prefix_cache(ids, next_tok, matched_idx);
+    if (cacheable) {
+        save_prefix_cache_slot(layout, 0, ids, next_tok, true, has_dflash);
     }
     populate_stage_decode_cache();
     return next_tok;

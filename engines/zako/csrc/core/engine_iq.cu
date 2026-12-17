@@ -987,7 +987,7 @@ int main(int argc, char** argv) {
                                 auto pk = eng.radix_kv.peek_prefix(c.prompt);
                                 cache_score = (double)pk.ckpt_tokens + 0.25 * (double)std::max(0, pk.matched_tokens - pk.ckpt_tokens);
                             } else {
-                                int mi = eng.find_best_prefix_cache(c.prompt);
+                                int mi = eng.find_best_prefix_cache(c.prompt, Qwen4IQEngine::PrefixLayout::BatchSlot);
                                 if (mi >= 0) cache_score = (double)eng.prefix_cache_pool[mi].tokens.size();
                             }
                             const double score = cache_score + (wait_ms * 1e-3) * prefix_sched_age_tps;
@@ -1072,7 +1072,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 int matched_idx = (!radix_restored && eng.use_prefix_cache && eng.d_kv_page_table == nullptr)
-                    ? eng.find_best_prefix_cache(next_r.prompt) : -1;
+                    ? eng.find_best_prefix_cache(next_r.prompt, Qwen4IQEngine::PrefixLayout::BatchSlot) : -1;
                 if (radix_restored) {
                     // Zero-copy Radix KV pages + boundary GDN checkpoint already attached!
                 } else if (matched_idx >= 0) {
@@ -1084,7 +1084,7 @@ int main(int argc, char** argv) {
                     if (next_r.pop_df && !pe.has_dflash_saved && (N - P) < DF_SLIDING_WIN) {
                         next_r.pop_df = false;
                     }
-                    if (eng.restore_prefix_cache_slot(free_sl, matched_idx, next_r.pop_df)) {
+                    if (eng.restore_prefix_cache_slot(Qwen4IQEngine::PrefixLayout::BatchSlot, free_sl, matched_idx, next_r.pop_df)) {
                         eng.prefix_cache_hits++;
                         next_r.pf_off = P;
                         next_r.cached_tokens = P;

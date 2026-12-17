@@ -23,17 +23,17 @@ class CacheReporting(unittest.TestCase):
         self.assertEqual(op, opcode, payload)
         return payload
 
-    def generate(self, sock, stream, request_id, ids, expected_cached):
-        # ZKIP v1 ADD, one sampled token in nospec mode with a fixed seed.
+    def generate(self, sock, stream, request_id, ids, expected_cached, count=1):
+        # ZKIP v1 ADD, nospec sampling with a fixed seed.
         payload = struct.pack(
-            "<I4fI3f4xQIHBBIHH", 1, 0.8, 0.8, 0.95, 0, 40,
+            "<I4fI3f4xQIHBBIHH", count, 0.8, 0.8, 0.95, 0, 40,
             0, 0, 1, 42, 0, 0, 0, 1, len(ids), 0, 0,
         )
         payload += struct.pack(f"<{len(ids)}I", *ids)
         sock.sendall(HEADER.pack(b"ZKIP", 1, ADD, request_id, len(payload), 0) + payload)
         token = self.receive(stream, request_id, TOK)
         done = self.receive(stream, request_id, DONE)
-        self.assertEqual(struct.unpack_from("<II", done), (1, expected_cached))
+        self.assertEqual(struct.unpack_from("<II", done), (count, expected_cached))
         return token
 
     def check_engine(self, variable, restored):
@@ -44,6 +44,10 @@ class CacheReporting(unittest.TestCase):
             path = os.path.join(directory, "engine.sock")
             args = shlex.split(command) + ["--ipc-uds", path]
             env = dict(os.environ, ZAKO_PREFIX_CACHE="1")
+            core = variable == "ZAKO_TEST_CORE_CMD"
+            if core:
+                env.update(ZAKO_GDN_CHECKPOINT_INTERVAL="256", ZAKO_PREFIX_CACHE_SESSIONS="2",
+                           ZAKO_PREFIX_CACHE_MB="256")
             proc = subprocess.Popen(args, env=env)
             try:
                 sock.settimeout(180)
@@ -59,13 +63,24 @@ class CacheReporting(unittest.TestCase):
                 with sock.makefile("rb") as stream:
                     self.receive(stream, 0, READY)
                     ids = [9707, 1879] * 32 + [198]
-                    cold = self.generate(sock, stream, 1, ids, 0)
+                    count = 8 if core else 1
+                    cold = self.generate(sock, stream, 1, ids, 0, count)
                     self.generate(sock, stream, 2, [13, 198], 0)
-                    repeat = self.generate(sock, stream, 3, ids, restored)
+                    repeat = self.generate(sock, stream, 3, ids, restored, count)
                     if restored == len(ids):
                         self.assertEqual(repeat, cold)
                     self.generate(sock, stream, 4, ids + [750, 9637], restored)
                     self.generate(sock, stream, 5, [13, 198], 0)
+                    if core:
+                        shared = [13, 198] * 128
+                        branch = shared + [750, 9637]
+                        reference = self.generate(sock, stream, 6, branch, 0, count)
+                        # Evict the exact entry, then rebuild the shared checkpoint via a sibling.
+                        self.generate(sock, stream, 7, ids, 0)
+                        self.generate(sock, stream, 8, shared + [198], 0)
+                        self.generate(sock, stream, 9, [13, 198], 0)
+                        hit = self.generate(sock, stream, 10, branch, len(shared), count)
+                        self.assertEqual(hit, reference)
                 sock.close()
                 self.assertEqual(proc.wait(timeout=30), 0)
             finally:

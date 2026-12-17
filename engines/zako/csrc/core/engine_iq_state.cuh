@@ -740,10 +740,12 @@ struct Qwen4IQEngine {
     struct NvmeMissJob { int e; uint8_t* dst; };
 
     // ========================================================================
-    // P1: Bounded Cross-Request Prefix Cache (<= 128 MiB host RAM, 0 extra VRAM)
+    // Bounded cross-request host prefix cache
     // ========================================================================
     static constexpr size_t PREFIX_CACHE_MAX_BYTES = 4096ULL << 20;
+    enum class PrefixLayout { SerialContiguous, BatchSlot };
     struct PrefixCacheEntry {
+        PrefixLayout layout = PrefixLayout::BatchSlot;
         bool valid = false;
         bool is_base = false;
         bool has_dflash_saved = false;
@@ -756,6 +758,7 @@ struct Qwen4IQEngine {
         size_t bytes = 0;
         int64_t ple_prev[2] = {PLE_EOS_ID, PLE_EOS_ID};
         std::vector<uint16_t> ple_conv;
+        std::vector<float> gdn_state_fp32; // Serial prefill and decode use FP32 even with a BF16 batch mirror.
         std::vector<int8_t> gdn_state_q8;  // Quantized idle GDN state [30 * 32 * 128 * 128] (~15 MiB)
         std::vector<float> gdn_state_sc;   // Per-row FP32 absmax scale [30 * 32 * 128] (~0.47 MiB)
         std::vector<float> gdn_conv;
@@ -948,17 +951,16 @@ struct Qwen4IQEngine {
         uint64_t* const* h_tree_rngs = nullptr
     );
     size_t kv_token_bytes_per_layer() const;
-    size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx = true) const;
+    size_t prefix_snapshot_bytes(int pos, int df_len, bool include_idx, PrefixLayout layout) const;
+    bool serial_prefix_ready() const;
     static size_t prefix_cache_max_bytes();
     static size_t prefix_cache_max_slots();
     static int gdn_checkpoint_interval();
     static void quantize_gdn_f32_to_q8(const float* src, int8_t* dst_q8, float* dst_sc, size_t n_rows);
     static void dequantize_gdn_q8_to_f32(const int8_t* src_q8, const float* src_sc, float* dst, size_t n_rows);
-    int find_best_prefix_cache(const std::vector<int64_t>& ids) const;
-    void save_prefix_cache_slot(int slot, const std::vector<int64_t>& ids, int64_t next_tok, bool has_next_tok, bool save_dflash, int matched_idx = -1);
-    bool restore_prefix_cache_slot(int slot, int idx, bool restore_dflash);
-    void save_prefix_cache(const std::vector<int64_t>& ids, int64_t next_tok, int matched_idx = -1);
-    void restore_prefix_cache(int idx);
+    int find_best_prefix_cache(const std::vector<int64_t>& ids, PrefixLayout layout) const;
+    void save_prefix_cache_slot(PrefixLayout layout, int slot, const std::vector<int64_t>& ids, int64_t next_tok, bool has_next_tok, bool save_dflash, int matched_idx = -1);
+    bool restore_prefix_cache_slot(PrefixLayout layout, int slot, int idx, bool restore_dflash);
 
     // --- engine_iq_cpu_nvme.cuh: CPU embedding/PLE staging & prefetch, NVMe cold expert cache, and VRAM stage decode cache ---
     static void dequant_embed_row_to_bf16(const uint8_t* raw, uint32_t gtype, int n_elems, __nv_bfloat16* dst);
