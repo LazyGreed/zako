@@ -5,6 +5,7 @@
 //! OpenAI multimodal content block parsing with SSRF protection, Gemma 4 token expansion,
 //! and zero-dependency RIFF/WAVE PCM validation + async `whisper-cli` STT.
 
+pub mod audio;
 pub mod error;
 pub mod payload;
 pub mod shm;
@@ -12,11 +13,21 @@ pub mod stt;
 pub mod tokens;
 pub mod vision;
 
+pub use audio::{
+    expand_audio_tokens, expand_audio_tokens_with, inspect_g4vis_supports_audio,
+    is_safe_audio_shm_name, parse_zkau_bytes, preprocess_gemma4_audio_wav,
+    preprocess_gemma4_audio_wav_with, read_audio_shm, serialize_zkau_bytes, unlink_audio_shm,
+    write_audio_shm, write_audio_shm_with, AudioShmHandle, ParsedAudioShm, ProcessedAudio,
+    AUDIO_PLACEHOLDER_STR, AUDIO_SHM_PREFIX, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_AUDIO_SAMPLE_RATE,
+    GEMMA4_AUDIO_SOFT_TOKEN_ID, GEMMA4_BOA_TOKEN_ID, GEMMA4_EOA_TOKEN_ID, GEMMA4_MAX_AUDIO_TOKENS,
+    ZKAU_HEADER_SIZE, ZKAU_MAGIC, ZKAU_VERSION,
+};
 pub use error::{MmError, Result};
 pub use payload::{
     allow_remote_image_urls, decode_image_url, decode_input_audio,
-    extract_multimodal_from_messages, has_multimodal_blocks, AudioPayload, ExtractedMultimodal,
-    ImagePayload, MAX_IMAGES_PER_REQUEST, MAX_IMAGE_BYTES,
+    extract_multimodal_from_messages, extract_multimodal_from_messages_with_native_audio,
+    has_multimodal_blocks, AudioPayload, ExtractedMultimodal, ImagePayload,
+    MAX_IMAGES_PER_REQUEST, MAX_IMAGE_BYTES,
 };
 pub use shm::{
     is_safe_shm_name, parse_zkvi_bytes, read_vision_shm, serialize_zkvi_bytes, unlink_vision_shm,

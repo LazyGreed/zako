@@ -14,10 +14,15 @@ pub const IMAGE_PLACEHOLDER_STR: &str = "<|image|>";
 
 /// Expand each placeholder token into `[BOI, SOFT * N_soft, EOI]` using Gemma 4 defaults.
 pub fn expand_image_tokens(token_ids: &[u32], soft_token_counts: &[u32]) -> Result<Vec<u32>> {
+    let placeholder = if token_ids.contains(&GEMMA4_IMAGE_SOFT_TOKEN_ID) {
+        GEMMA4_IMAGE_SOFT_TOKEN_ID
+    } else {
+        GEMMA4_BOI_TOKEN_ID
+    };
     expand_image_tokens_with(
         token_ids,
         soft_token_counts,
-        GEMMA4_BOI_TOKEN_ID,
+        placeholder,
         GEMMA4_BOI_TOKEN_ID,
         GEMMA4_IMAGE_SOFT_TOKEN_ID,
         GEMMA4_EOI_TOKEN_ID,

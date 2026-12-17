@@ -1,16 +1,25 @@
+pub mod cluster;
 pub mod domain;
 pub mod engine;
 pub mod http;
+pub mod parser;
 pub mod pool;
+pub mod telemetry;
 pub mod tokenizer;
 
+pub use cluster::{build_heartbeat_payload, ClusterClient, ClusterConfig};
 pub use domain::{
     calculate_model_resources, compute_budget_max_slots, gemma4_hybrid_config,
-    qwen4_preset_config, verify_worker_secret, KvMode, ChatMessage, ModelCapabilities, ModelInfo,
+    qwen4_preset_config, verify_worker_secret, ChatMessage, KvMode, ModelCapabilities, ModelInfo,
     ModelPoolEntry, ModelResourceConfig, ModelResources, SlotState, WorkerConfig, WorkerError,
     WorkerResult, WORKER_SECRET_HEADER,
 };
 pub use engine::{ensure_engine_alive, EngineEvent, EngineHandle};
 pub use http::{build_router, AppState};
-pub use pool::{EngineFactory, ModelPool, SubprocessEngineFactory};
-pub use tokenizer::{apply_chat_template, TokenizerWrapper};
+pub use parser::{ParsedDelta, ReasoningToolParser};
+pub use pool::{EngineFactory, ModelPool, PoolHealthSnapshot, SubprocessEngineFactory};
+pub use telemetry::{process_rss_mib, SystemResources, TelemetryCollector};
+pub use tokenizer::{
+    apply_chat_template, apply_chat_template_with_options, normalize_reasoning_effort,
+    TokenizerWrapper,
+};

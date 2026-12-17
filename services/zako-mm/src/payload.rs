@@ -4,6 +4,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde_json::{Map, Value};
 
+use crate::audio::AUDIO_PLACEHOLDER_STR;
 use crate::error::{MmError, Result};
 use crate::tokens::IMAGE_PLACEHOLDER_STR;
 
@@ -256,6 +257,22 @@ pub fn extract_multimodal_from_messages(
     transcribe_fn: Option<&dyn Fn(&AudioPayload) -> Result<String>>,
     remote_fetcher: Option<&dyn Fn(&str) -> Result<(Vec<u8>, String)>>,
 ) -> Result<ExtractedMultimodal> {
+    extract_multimodal_from_messages_with_native_audio(
+        messages,
+        allow_remote_urls,
+        false,
+        transcribe_fn,
+        remote_fetcher,
+    )
+}
+
+pub fn extract_multimodal_from_messages_with_native_audio(
+    messages: &[Value],
+    allow_remote_urls: Option<bool>,
+    native_audio: bool,
+    transcribe_fn: Option<&dyn Fn(&AudioPayload) -> Result<String>>,
+    remote_fetcher: Option<&dyn Fn(&str) -> Result<(Vec<u8>, String)>>,
+) -> Result<ExtractedMultimodal> {
     let allow_remote = allow_remote_urls.unwrap_or_else(allow_remote_image_urls);
     let mut out_messages = Vec::with_capacity(messages.len());
     let mut images = Vec::new();
@@ -322,13 +339,18 @@ pub fn extract_multimodal_from_messages(
                     _ => block,
                 };
                 let clip = decode_input_audio(audio_val)?;
-                let transcript = if let Some(tfn) = transcribe_fn {
-                    tfn(&clip)?.trim().to_string()
+                if native_audio {
+                    audio_clips.push(clip);
+                    parts.push(AUDIO_PLACEHOLDER_STR.to_string());
                 } else {
-                    String::new()
-                };
-                audio_clips.push(clip);
-                parts.push(format!("[Audio transcript]: {transcript}"));
+                    let transcript = if let Some(tfn) = transcribe_fn {
+                        tfn(&clip)?.trim().to_string()
+                    } else {
+                        String::new()
+                    };
+                    audio_clips.push(clip);
+                    parts.push(format!("[Audio transcript]: {transcript}"));
+                }
             }
         }
 

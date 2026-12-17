@@ -11,9 +11,10 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 use zako_ipc::{DoneStats, ReadyInfo, ZkipFrame, ZkipMessage, ZkipServer};
 use zako_worker::{
-    apply_chat_template, build_router, calculate_model_resources, compute_budget_max_slots,
-    gemma4_hybrid_config, qwen4_preset_config, verify_worker_secret, AppState, ChatMessage,
-    EngineFactory, EngineHandle, KvMode, ModelPool, ModelPoolEntry, SlotState, TokenizerWrapper,
+    apply_chat_template, apply_chat_template_with_options, build_heartbeat_payload, build_router,
+    calculate_model_resources, compute_budget_max_slots, gemma4_hybrid_config, qwen4_preset_config,
+    verify_worker_secret, AppState, ChatMessage, EngineFactory, EngineHandle, KvMode, ModelPool,
+    ModelPoolEntry, ReasoningToolParser, SlotState, TelemetryCollector, TokenizerWrapper,
     WorkerConfig, WorkerError, WorkerResult, WORKER_SECRET_HEADER,
 };
 
@@ -180,6 +181,11 @@ fn make_entry(
         max_tokens: Some(4096),
         max_memory_gib: None,
         idle_timeout_sec: 300,
+        sampling_preset: None,
+        reasoning_effort: None,
+        vram_target_mib: None,
+        dflash: None,
+        extra_args: Vec::new(),
         supports_vision: Some(supports_vision),
         supports_audio: Some(supports_audio),
         weights_gib: Some(weights_gib),
@@ -248,11 +254,42 @@ fn chat_templates_gemma_and_qwen() {
     let msgs = vec![ChatMessage {
         role: "user".to_string(),
         content: serde_json::Value::String("hi".to_string()),
+        reasoning_content: None,
+        tool_calls: None,
     }];
     let g = apply_chat_template("gemma-4-26b-a4b-it", &msgs, true);
-    assert!(g.contains("<start_of_turn>user\nhi<end_of_turn>\n<start_of_turn>model\n"));
+    assert!(g.contains("<|turn>user\nhi<turn|>\n<|turn>model\n"));
+    let (g_hi, g_starts) = apply_chat_template_with_options(
+        "gemma-4-26b-a4b-it",
+        &msgs,
+        None,
+        Some("high"),
+        None,
+        true,
+    );
+    assert!(g_hi.contains("<|think|>"));
+    assert!(!g_starts);
     let q = apply_chat_template("qwen4-35b-a3b", &msgs, true);
     assert!(q.contains("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"));
+    let (q_hi, q_starts) = apply_chat_template_with_options(
+        "qwen4-35b-a3b",
+        &msgs,
+        None,
+        Some("high"),
+        None,
+        true,
+    );
+    assert!(q_hi.ends_with("<|im_start|>assistant\n"));
+    assert!(!q_starts);
+    let (q_off, _) = apply_chat_template_with_options(
+        "qwen4-35b-a3b",
+        &msgs,
+        None,
+        Some("off"),
+        None,
+        true,
+    );
+    assert!(q_off.contains("<think>\n\n</think>"));
 }
 
 #[tokio::test]
@@ -448,4 +485,304 @@ fn parses_worker_config_json() {
     assert_eq!(cfg.models.len(), 1);
     assert!(cfg.models[0].resident);
     assert_eq!(cfg.models[0].kv, KvMode::Fp4);
+}
+
+#[test]
+fn reasoning_parser_splits_qwen_think_and_gemma_thought_and_channel() {
+    // Qwen <think>...</think> streamed char-by-char
+    let mut p = ReasoningToolParser::new(false, false);
+    let mut r = String::new();
+    let mut c = String::new();
+    for ch in "<think>step 1 + 1 = 2</think>Answer is 2.<|im_end|>".chars() {
+        let d = p.push(&ch.to_string());
+        r.push_str(&d.reasoning);
+        c.push_str(&d.content);
+    }
+    let tail = p.finish();
+    r.push_str(&tail.reasoning);
+    c.push_str(&tail.content);
+    assert_eq!(r, "step 1 + 1 = 2");
+    assert_eq!(c, "Answer is 2.");
+
+    // Gemma 4 <|thought|>...<|thought|>
+    let mut p2 = ReasoningToolParser::new(false, false);
+    let mut r2 = String::new();
+    let mut c2 = String::new();
+    for ch in "<|thought|>checking color<|thought|>Red circle.<turn|>".chars() {
+        let d = p2.push(&ch.to_string());
+        r2.push_str(&d.reasoning);
+        c2.push_str(&d.content);
+    }
+    let t2 = p2.finish();
+    r2.push_str(&t2.reasoning);
+    c2.push_str(&t2.content);
+    assert_eq!(r2, "checking color");
+    assert_eq!(c2, "Red circle.");
+
+    // Gemma 4 <|channel>thought\n...<channel|>
+    let mut p3 = ReasoningToolParser::new(false, false);
+    let d3 = p3.push("<|channel>thought\nreasoning here<channel|>Final answer.");
+    let t3 = p3.finish();
+    assert_eq!(format!("{}{}", d3.reasoning, t3.reasoning), "reasoning here");
+    assert_eq!(format!("{}{}", d3.content, t3.content), "Final answer.");
+}
+
+#[test]
+fn reasoning_parser_extracts_tool_calls_json_and_xml() {
+    let mut p = ReasoningToolParser::new(false, true);
+    let d = p.push(
+        "<think>need weather</think><tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Phnom Penh\"}}</tool_call>",
+    );
+    let t = p.finish();
+    let mut calls = d.tool_calls;
+    calls.extend(t.tool_calls);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "function");
+    assert_eq!(calls[0]["function"]["name"], "get_weather");
+    let args: serde_json::Value =
+        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["city"], "Phnom Penh");
+
+    // Qwen4 XML tool call format
+    let mut p2 = ReasoningToolParser::new(false, true);
+    let d2 = p2.push(
+        "<tool_call><function=add><parameter=a>3</parameter><parameter=b>4</parameter></function></tool_call>",
+    );
+    let mut calls2 = d2.tool_calls;
+    calls2.extend(p2.finish().tool_calls);
+    assert_eq!(calls2.len(), 1);
+    assert_eq!(calls2[0]["function"]["name"], "add");
+    let args2: serde_json::Value =
+        serde_json::from_str(calls2[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args2["a"], 3);
+    assert_eq!(args2["b"], 4);
+}
+
+#[test]
+fn zkau_audio_shm_and_token_expansion() {
+    use zako_mm::{
+        expand_audio_tokens, preprocess_gemma4_audio_wav, read_audio_shm, write_audio_shm_with,
+        GEMMA4_AUDIO_FRAME_DIM, GEMMA4_AUDIO_SOFT_TOKEN_ID, GEMMA4_BOA_TOKEN_ID,
+        GEMMA4_EOA_TOKEN_ID,
+    };
+
+    // Synthesize 16 kHz mono 16-bit PCM WAV of 1000 samples (0.0625s -> padded to 1280 = 2 tokens)
+    let sample_rate: u32 = 16_000;
+    let num_samples: u32 = 1000;
+    let data_bytes = num_samples * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..num_samples {
+        let s: i16 = if i % 2 == 0 { 1000 } else { -1000 };
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+
+    let proc_audio = preprocess_gemma4_audio_wav(&wav).expect("preprocess wav");
+    assert_eq!(proc_audio.n_tokens, 2);
+    assert_eq!(proc_audio.frames_f32.len(), 2 * GEMMA4_AUDIO_FRAME_DIM as usize * 4);
+
+    let shm_dir = std::env::temp_dir();
+    let handle = write_audio_shm_with(
+        &[proc_audio],
+        Some("test_aud_unit"),
+        &shm_dir,
+        GEMMA4_AUDIO_FRAME_DIM as u32,
+    )
+    .expect("write zkau shm");
+    assert_eq!(handle.n_clips, 1);
+    assert_eq!(handle.token_counts, vec![2]);
+
+    let decoded = read_audio_shm(&handle.shm_name, &shm_dir).expect("read zkau shm");
+    assert_eq!(decoded.num_clips, 1);
+    assert_eq!(decoded.total_tokens, 2);
+    assert_eq!(decoded.frames_f32.len(), 2 * GEMMA4_AUDIO_FRAME_DIM as usize * 4);
+
+    let expanded = expand_audio_tokens(&[10, GEMMA4_AUDIO_SOFT_TOKEN_ID, 20], &handle.token_counts)
+        .expect("expand audio tokens");
+    assert_eq!(
+        expanded,
+        vec![
+            10,
+            GEMMA4_BOA_TOKEN_ID,
+            GEMMA4_AUDIO_SOFT_TOKEN_ID,
+            GEMMA4_AUDIO_SOFT_TOKEN_ID,
+            GEMMA4_EOA_TOKEN_ID,
+            20
+        ]
+    );
+}
+
+#[tokio::test]
+async fn health_schema_parity_and_cluster_heartbeat_payload() {
+    let factory = Arc::new(MockEngineFactory::new(vec![1]));
+    let pool = ModelPool::new(
+        105.0,
+        Some("qwen4-35b-a3b".to_string()),
+        vec![
+            make_entry("qwen4-35b-a3b", 20.0, false, 24, false, false),
+            make_entry("gemma-4-26b-a4b-it", 15.0, false, 4, true, false),
+        ],
+        factory,
+    );
+    let telemetry = TelemetryCollector::new();
+    let state = AppState::new(pool.clone(), None, None, None, PathBuf::from("/dev/shm"))
+        .with_telemetry(telemetry.clone());
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["ready"], true);
+    assert_eq!(json["default_model"], "qwen4-35b-a3b");
+    assert_eq!(json["max_slots"], 28);
+    assert_eq!(json["free_slots"], 28);
+    assert_eq!(json["active_requests"], 0);
+    assert_eq!(json["queued_requests"], 0);
+    assert!(json["system_resources"]["cpu"]["cores"].as_u64().unwrap() >= 1);
+    assert!(json["system_resources"]["memory"]["total_gib"].as_f64().unwrap() > 0.0);
+    assert_eq!(json["model_slots"]["qwen4-35b-a3b"], 24);
+    assert_eq!(json["model_slots"]["gemma-4-26b-a4b-it"], 4);
+
+    let snap = pool.health_snapshot().await;
+    let hb = build_heartbeat_payload(
+        "dgx",
+        "http://127.0.0.1:8989",
+        "capacity",
+        snap.ready,
+        snap.free_slots,
+        snap.max_slots,
+        snap.active_requests,
+        &snap.model_ids,
+        &snap.model_slots,
+        &telemetry.snapshot(),
+    );
+    assert_eq!(hb["name"], "dgx");
+    assert_eq!(hb["ready"], true);
+    assert_eq!(hb["free_slots"], 28);
+    assert_eq!(hb["max_slots"], 28);
+    assert_eq!(hb["models"].as_array().unwrap().len(), 2);
+    assert!(hb["system_resources"]["cpu"]["cores"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn idle_reaper_unloads_expired_non_resident_models() {
+    let factory = Arc::new(MockEngineFactory::new(vec![1]));
+    let mut entry = make_entry("idle-test-model", 10.0, false, 2, false, false);
+    entry.idle_timeout_sec = 1;
+    let pool = ModelPool::new(40.0, None, vec![entry], factory);
+
+    let (_, _) = pool.acquire("idle-test-model", false, false).await.unwrap();
+    pool.release("idle-test-model").await;
+    assert_eq!(pool.memory_stats().await.0, 1);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let reaped = pool.reap_idle_once().await;
+    assert_eq!(reaped, vec!["idle-test-model".to_string()]);
+    assert_eq!(pool.memory_stats().await.0, 0);
+}
+
+#[tokio::test]
+async fn zkip_cancel_propagates_immediately_on_stream_drop() {
+    let sock_path = std::env::temp_dir().join(format!(
+        "zako_worker_cancel_test_{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let server = ZkipServer::bind_path(&sock_path).expect("bind cancel mock uds");
+    let got_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let got_cancel_srv = Arc::clone(&got_cancel);
+
+    let _srv_jh = tokio::spawn(async move {
+        if let Ok(mut conn) = server.accept().await {
+            let _ = conn
+                .write_frame(&ZkipFrame::new(
+                    0,
+                    0,
+                    ZkipMessage::Ready(ReadyInfo {
+                        max_slots: 1,
+                        max_ctx: 4096,
+                        caps_flags: 0,
+                    }),
+                ))
+                .await;
+            if let Ok(frame) = conn.read_frame().await {
+                let rid = frame.req_id;
+                let _ = conn.write_frame(&ZkipFrame::new(rid, 0, ZkipMessage::Tok(vec![1]))).await;
+                // Wait for Cancel from client before sending Done.
+                if let Ok(next) = tokio::time::timeout(Duration::from_secs(3), conn.read_frame()).await {
+                    if let Ok(f) = next {
+                        if matches!(f.message, ZkipMessage::Cancel) {
+                            got_cancel_srv.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let _ = conn
+                    .write_frame(&ZkipFrame::new(
+                        rid,
+                        zako_ipc::FLAG_CANCELLED,
+                        ZkipMessage::Done(DoneStats {
+                            completion_tokens: 1,
+                            cached_tokens: 0,
+                            prefill_tps: 100.0,
+                            decode_tps: 50.0,
+                            avg_accept: 1.0,
+                            prefix_hit_ns: 0,
+                            vram_mib: 0.0,
+                        }),
+                    ))
+                    .await;
+            }
+        }
+    });
+
+    let handle = EngineHandle::connect_uds(&sock_path, None, Duration::from_secs(3))
+        .await
+        .expect("connect cancel mock");
+    let (_, mut rx) = handle
+        .generate_stream(zako_ipc::AddRequest {
+            max_new: 100,
+            temperature: 0.7,
+            think_temperature: 0.7,
+            top_p: 0.95,
+            min_p: 0.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: 0,
+            think_budget: 0,
+            grammar_mode: 0,
+            mode_id: 0,
+            stop_ids: Vec::new(),
+            prompt_ids: vec![1],
+            vis_shm: String::new(),
+            schema_keys: String::new(),
+        })
+        .await
+        .expect("start stream");
+
+    // Read first token then drop receiver immediately (simulating SSE client disconnect)
+    let first = rx.recv().await;
+    assert!(first.is_some());
+    drop(rx);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(got_cancel.load(Ordering::SeqCst), "expected ZKIP Cancel frame on stream drop");
+    let _ = std::fs::remove_file(&sock_path);
 }

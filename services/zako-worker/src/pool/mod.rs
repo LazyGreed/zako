@@ -33,7 +33,7 @@ impl SubprocessEngineFactory {
 impl EngineFactory for SubprocessEngineFactory {
     fn load<'a>(&'a self, entry: &'a ModelPoolEntry) -> BoxFuture<'a, WorkerResult<EngineHandle>> {
         let timeout = if self.ready_timeout.is_zero() {
-            Duration::from_secs(120)
+            Duration::from_secs(180)
         } else {
             self.ready_timeout
         };
@@ -48,6 +48,24 @@ impl EngineFactory for SubprocessEngineFactory {
     }
 }
 
+/// Aggregated pool snapshot used by `/health` and cluster heartbeats.
+#[derive(Debug, Clone)]
+pub struct PoolHealthSnapshot {
+    pub ready: bool,
+    pub default_model: Option<String>,
+    pub loaded_models: usize,
+    pub free_slots: usize,
+    pub max_slots: usize,
+    pub active_requests: usize,
+    pub queued_requests: usize,
+    pub memory_used_gib: f64,
+    pub memory_budget_gib: f64,
+    pub evictions: u64,
+    pub model_ids: Vec<String>,
+    pub model_slots: HashMap<String, u32>,
+    pub models: Vec<ModelInfo>,
+}
+
 struct PoolSlot {
     entry: ModelPoolEntry,
     effective_max_slots: u32,
@@ -57,16 +75,36 @@ struct PoolSlot {
     engine: Option<EngineHandle>,
     last_used: Instant,
     active_requests: u64,
+    load_count: u64,
+    unload_count: u64,
 }
 
 impl PoolSlot {
+    fn is_loaded(&self) -> bool {
+        self.state == SlotState::Ready && self.engine.as_ref().is_some_and(EngineHandle::is_alive)
+    }
+
     fn to_model_info(&self) -> ModelInfo {
+        let loaded = self.is_loaded();
+        let idle_seconds = if loaded && self.active_requests == 0 {
+            (self.last_used.elapsed().as_secs_f64() * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
         ModelInfo {
             id: self.entry.model_id.clone(),
             object: "model",
             owned_by: "zako",
             state: self.state,
+            ready: loaded || self.entry.lazy_load,
+            engine_loaded: loaded,
             resident: self.entry.resident,
+            lazy_load: self.entry.lazy_load,
+            idle_timeout_sec: self.entry.idle_timeout_sec,
+            idle_seconds,
+            load_count: self.load_count,
+            unload_count: self.unload_count,
+            active_requests: self.active_requests,
             max_seq: self.entry.max_seq,
             max_slots: self.effective_max_slots,
             estimated_memory_gib: self.estimated_memory_gib,
@@ -164,7 +202,7 @@ impl PoolInner {
     }
 }
 
-/// Multi-model LRU VRAM eviction pool.
+/// Multi-model LRU VRAM eviction pool with idle-timeout reaping.
 #[derive(Clone)]
 pub struct ModelPool {
     inner: Arc<Mutex<PoolInner>>,
@@ -202,6 +240,8 @@ impl ModelPool {
                     engine: None,
                     last_used: now,
                     active_requests: 0,
+                    load_count: 0,
+                    unload_count: 0,
                 },
             );
         }
@@ -237,6 +277,49 @@ impl ModelPool {
         )
     }
 
+    pub async fn health_snapshot(&self) -> PoolHealthSnapshot {
+        let guard = self.inner.lock().await;
+        let mut models: Vec<ModelInfo> = guard.slots.values().map(PoolSlot::to_model_info).collect();
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let loaded_models = guard.loaded_count();
+        let used_gib = (guard.loaded_memory_gib() * 10_000.0).round() / 10_000.0;
+        let memory_used_gib = if used_gib <= 0.0 { 0.0 } else { used_gib };
+
+        let mut max_slots_total: usize = 0;
+        let mut active_total: usize = 0;
+        let mut model_ids = Vec::with_capacity(models.len());
+        let mut model_slots = HashMap::with_capacity(models.len());
+
+        for m in &models {
+            model_ids.push(m.id.clone());
+            model_slots.insert(m.id.clone(), m.max_slots);
+            max_slots_total = max_slots_total.saturating_add(m.max_slots as usize);
+            active_total = active_total.saturating_add(m.active_requests as usize);
+        }
+
+        // Worker is ready if at least one model is configured (lazy_load models load on demand)
+        // and either a model is loaded or lazy_load is enabled on at least one model.
+        let ready = !models.is_empty() && (loaded_models > 0 || models.iter().any(|m| m.lazy_load));
+        let free_slots = max_slots_total.saturating_sub(active_total);
+
+        PoolHealthSnapshot {
+            ready,
+            default_model: guard.default_model.clone(),
+            loaded_models,
+            free_slots,
+            max_slots: max_slots_total,
+            active_requests: active_total,
+            queued_requests: 0,
+            memory_used_gib,
+            memory_budget_gib: guard.memory_budget_gib,
+            evictions: guard.evictions,
+            model_ids,
+            model_slots,
+            models,
+        }
+    }
+
     pub async fn default_model_id(&self) -> Option<String> {
         self.inner.lock().await.default_model.clone()
     }
@@ -249,6 +332,90 @@ impl ModelPool {
         Ok(guard.slots[&canonical].entry.clone())
     }
 
+    /// Eagerly load any configured models with `lazy_load == false` or `resident == true`.
+    pub async fn preload_eager_models(&self) {
+        let eager_ids: Vec<String> = {
+            let guard = self.inner.lock().await;
+            guard
+                .slots
+                .values()
+                .filter(|s| !s.entry.lazy_load || s.entry.resident)
+                .map(|s| s.entry.model_id.clone())
+                .collect()
+        };
+        for id in eager_ids {
+            match self.acquire(&id, false, false).await {
+                Ok(_) => self.release(&id).await,
+                Err(e) => eprintln!("[pool] eager load failed for '{id}': {e}"),
+            }
+        }
+    }
+
+    /// Reap idle non-resident models whose `idle_timeout_sec > 0` has elapsed.
+    /// Returns the list of unloaded model IDs.
+    pub async fn reap_idle_once(&self) -> Vec<String> {
+        let (reaped_ids, handles): (Vec<String>, Vec<EngineHandle>) = {
+            let mut guard = self.inner.lock().await;
+            let mut ids = Vec::new();
+            let mut hs = Vec::new();
+            for (id, slot) in guard.slots.iter_mut() {
+                if slot.entry.resident || slot.entry.idle_timeout_sec == 0 {
+                    continue;
+                }
+                if slot.active_requests > 0 {
+                    continue;
+                }
+                if !matches!(slot.state, SlotState::Ready | SlotState::Parked) {
+                    continue;
+                }
+                if slot.last_used.elapsed() >= Duration::from_secs(slot.entry.idle_timeout_sec) {
+                    slot.state = SlotState::Unloaded;
+                    slot.unload_count = slot.unload_count.saturating_add(1);
+                    if let Some(h) = slot.engine.take() {
+                        hs.push(h);
+                    }
+                    ids.push(id.clone());
+                }
+            }
+            (ids, hs)
+        };
+
+        for h in handles {
+            h.shutdown().await;
+        }
+        reaped_ids
+    }
+
+    /// Spawn a background task that periodically unloads idle non-resident models.
+    pub fn spawn_idle_reaper(
+        &self,
+        check_interval: Duration,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let pool = self.clone();
+        let interval = check_interval.max(Duration::from_secs(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let reaped = pool.reap_idle_once().await;
+                        for id in reaped {
+                            eprintln!("[pool] idle-unloaded model '{id}'");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     /// Acquire a loaded `EngineHandle`, evicting LRU non-resident models if needed to stay within `memory_budget_gib`.
     pub async fn acquire(
         &self,
@@ -256,19 +423,21 @@ impl ModelPool {
         require_vision: bool,
         require_audio: bool,
     ) -> WorkerResult<(ModelPoolEntry, EngineHandle)> {
-        let (canonical, entry, already_loaded, to_evict_handles, factory) = {
+        let (canonical, mut entry, to_evict_handles, factory) = {
             let mut guard = self.inner.lock().await;
             let canonical = guard
                 .resolve_id(model_id)
                 .ok_or_else(|| WorkerError::ModelNotFound(model_id.to_string()))?;
 
-            let (caps, needed_gib, is_ready, entry) = {
+            let (caps, needed_gib, is_ready, entry, effective_slots) = {
                 let slot = guard.slots.get(&canonical).unwrap();
                 (
                     slot.capabilities,
                     slot.estimated_memory_gib,
-                    slot.state == SlotState::Ready && slot.engine.as_ref().is_some_and(EngineHandle::is_alive),
+                    slot.state == SlotState::Ready
+                        && slot.engine.as_ref().is_some_and(EngineHandle::is_alive),
                     slot.entry.clone(),
+                    slot.effective_max_slots,
                 )
             };
 
@@ -296,6 +465,7 @@ impl ModelPool {
             for eid in evict_ids {
                 if let Some(eslot) = guard.slots.get_mut(&eid) {
                     eslot.state = SlotState::Unloaded;
+                    eslot.unload_count = eslot.unload_count.saturating_add(1);
                     if let Some(h) = eslot.engine.take() {
                         evict_handles.push(h);
                     }
@@ -306,10 +476,11 @@ impl ModelPool {
             let slot = guard.slots.get_mut(&canonical).unwrap();
             slot.state = SlotState::Loading;
             let factory = Arc::clone(&guard.factory);
-            (canonical, entry, false, evict_handles, factory)
+            let mut load_entry = entry;
+            load_entry.max_slots = effective_slots;
+            (canonical, load_entry, evict_handles, factory)
         };
 
-        let _ = already_loaded;
         for handle in to_evict_handles {
             handle.shutdown().await;
         }
@@ -322,6 +493,8 @@ impl ModelPool {
                     slot.state = SlotState::Ready;
                     slot.last_used = Instant::now();
                     slot.active_requests += 1;
+                    slot.load_count = slot.load_count.saturating_add(1);
+                    entry = slot.entry.clone();
                 }
                 Ok((entry, handle))
             }
@@ -354,6 +527,7 @@ impl ModelPool {
             for slot in guard.slots.values_mut() {
                 slot.state = SlotState::Unloaded;
                 if let Some(h) = slot.engine.take() {
+                    slot.unload_count = slot.unload_count.saturating_add(1);
                     out.push(h);
                 }
             }

@@ -1,6 +1,10 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+
+use crate::telemetry::SystemResources;
 
 pub const WORKER_SECRET_HEADER: &str = "x-zako-worker-secret";
 
@@ -38,6 +42,10 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 impl ChatMessage {
@@ -63,22 +71,24 @@ impl ChatMessage {
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: u32,
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default = "default_top_p")]
-    pub top_p: f32,
     #[serde(default)]
-    pub min_p: f32,
+    pub max_tokens: Option<u32>,
     #[serde(default)]
-    pub top_k: u32,
+    pub max_completion_tokens: Option<u32>,
     #[serde(default)]
-    pub presence_penalty: f32,
+    pub temperature: Option<f32>,
     #[serde(default)]
-    pub frequency_penalty: f32,
-    #[serde(default = "default_repetition_penalty")]
-    pub repetition_penalty: f32,
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
     #[serde(default)]
     pub seed: u64,
     #[serde(default)]
@@ -89,6 +99,16 @@ pub struct ChatCompletionRequest {
     pub think_budget: u32,
     #[serde(default)]
     pub think_temperature: Option<f32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 fn default_max_tokens() -> u32 {
@@ -162,6 +182,10 @@ pub struct ChatDelta {
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,7 +237,15 @@ pub struct ModelInfo {
     pub object: &'static str,
     pub owned_by: &'static str,
     pub state: SlotState,
+    pub ready: bool,
+    pub engine_loaded: bool,
     pub resident: bool,
+    pub lazy_load: bool,
+    pub idle_timeout_sec: u64,
+    pub idle_seconds: f64,
+    pub load_count: u64,
+    pub unload_count: u64,
+    pub active_requests: u64,
     pub max_seq: u32,
     pub max_slots: u32,
     pub estimated_memory_gib: f64,
@@ -231,11 +263,21 @@ pub struct ModelsListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: &'static str,
+    pub ready: bool,
     pub service: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     pub loaded_models: usize,
+    pub free_slots: usize,
+    pub max_slots: usize,
+    pub active_requests: usize,
+    pub queued_requests: usize,
     pub memory_used_gib: f64,
     pub memory_budget_gib: f64,
+    pub rss_mib: f64,
+    pub model_slots: HashMap<String, u32>,
     pub models: Vec<ModelInfo>,
+    pub system_resources: SystemResources,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -145,6 +145,16 @@ pub struct ModelPoolEntry {
     #[serde(default = "default_idle_timeout_sec")]
     pub idle_timeout_sec: u64,
     #[serde(default)]
+    pub sampling_preset: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub vram_target_mib: Option<f64>,
+    #[serde(default)]
+    pub dflash: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
     pub supports_vision: Option<bool>,
     #[serde(default)]
     pub supports_audio: Option<bool>,
@@ -183,7 +193,61 @@ impl ModelPoolEntry {
     }
 
     pub fn supports_audio(&self) -> bool {
-        self.supports_audio.unwrap_or(false)
+        if let Some(flag) = self.supports_audio {
+            return flag;
+        }
+        self.vision
+            .as_deref()
+            .is_some_and(zako_mm::inspect_g4vis_supports_audio)
+    }
+
+    /// Resolve engine binary path: explicit `entry.engine` first, else infer from `track`/`model`.
+    pub fn resolve_engine_binary(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.engine {
+            return Some(p.clone());
+        }
+        let track = self.track.as_deref().unwrap_or("").to_ascii_lowercase();
+        let bin_name = if track == "gemma4" || self.is_gemma4() {
+            "zako-gemma4"
+        } else if track == "lamq14" {
+            "zako-lamq14"
+        } else {
+            // gb10 / core / auto with .q4iq or .gguf -> zako-core
+            "zako-core"
+        };
+        let rel = PathBuf::from("engines/zako").join(bin_name);
+        if rel.exists() {
+            return Some(rel);
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let cand = cwd.join("engines/zako").join(bin_name);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+        Some(rel)
+    }
+
+    pub fn effective_sampling_preset(&self) -> &str {
+        if let Some(ref p) = self.sampling_preset {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        if self.is_gemma4() {
+            "gemma4"
+        } else {
+            "qwen4"
+        }
+    }
+
+    pub fn effective_reasoning_effort(&self) -> &str {
+        self.reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("high")
     }
 
     /// Build the resource calculation config matching Python `model_configs.py`

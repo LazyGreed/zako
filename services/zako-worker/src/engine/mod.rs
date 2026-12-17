@@ -51,7 +51,7 @@ impl EngineHandle {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(WorkerError::Ipc(e));
                     }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
         };
@@ -95,11 +95,15 @@ impl EngineHandle {
         uds_path: impl Into<PathBuf>,
         ready_timeout: Duration,
     ) -> WorkerResult<Self> {
-        let engine_bin = entry.engine.as_deref().ok_or_else(|| {
-            WorkerError::BadRequest(format!("model '{}' has no engine binary path", entry.model_id))
+        let engine_bin = entry.resolve_engine_binary().ok_or_else(|| {
+            WorkerError::BadRequest(format!(
+                "model '{}' has no resolvable engine binary path",
+                entry.model_id
+            ))
         })?;
         let uds_path = uds_path.into();
-        let child = spawn_engine_child(engine_bin, entry, &uds_path)?;
+        let _ = std::fs::remove_file(&uds_path);
+        let child = spawn_engine_child(&engine_bin, entry, &uds_path)?;
         Self::connect_uds(uds_path, Some(child), ready_timeout).await
     }
 
@@ -136,12 +140,18 @@ impl EngineHandle {
     }
 
     /// Submit a `ZKIP` `Add` request and stream `Tok` / `Done` / `Err` events.
+    ///
+    /// Immediately propagates downstream receiver drop (`tx.closed()`) to a `ZKIP` `Cancel`
+    /// frame even while waiting for prefill or the next token, then drains the engine's
+    /// terminal `Done`/`Err` frame so the UDS stream remains synchronized for subsequent requests.
     pub async fn generate_stream(
         &self,
         req: AddRequest,
     ) -> WorkerResult<(u64, mpsc::Receiver<EngineEvent>)> {
         if !self.is_alive() {
-            return Err(WorkerError::Internal("engine process is not alive".to_string()));
+            return Err(WorkerError::Internal(
+                "engine process is not alive".to_string(),
+            ));
         }
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
         let flags = if !req.vis_shm.is_empty() {
@@ -155,6 +165,9 @@ impl EngineHandle {
 
         tokio::spawn(async move {
             let mut client = inner.client.lock().await;
+            if tx.is_closed() {
+                return;
+            }
             if let Err(e) = client.send_add(req_id, flags, req).await {
                 inner.alive.store(false, Ordering::Release);
                 let _ = tx
@@ -167,42 +180,85 @@ impl EngineHandle {
             }
 
             loop {
-                match client.read_frame().await {
-                    Ok(frame) => {
-                        let in_think = (frame.flags & zako_ipc::FLAG_IN_THINK) != 0;
-                        match frame.message {
-                            ZkipMessage::Tok(tokens) => {
-                                if tx
-                                    .send(EngineEvent::Tokens { tokens, in_think })
-                                    .await
-                                    .is_err()
-                                {
-                                    // Downstream cancelled/dropped; notify engine.
-                                    let _ = client.send_cancel(req_id).await;
-                                    break;
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        if client.send_cancel(req_id).await.is_err() {
+                            inner.alive.store(false, Ordering::Release);
+                            break;
+                        }
+                        // Drain remaining frames until engine acknowledges terminal Done/Err.
+                        let drain_res = tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                match client.read_frame().await {
+                                    Ok(f) => match f.message {
+                                        ZkipMessage::Done(_) | ZkipMessage::Err { .. } => return Ok(()),
+                                        _ => continue,
+                                    },
+                                    Err(e) => return Err(e),
                                 }
                             }
-                            ZkipMessage::Done(stats) => {
-                                let _ = tx.send(EngineEvent::Done(stats)).await;
-                                break;
-                            }
-                            ZkipMessage::Err { code, message } => {
-                                let _ = tx.send(EngineEvent::Error { code, message }).await;
-                                break;
-                            }
-                            ZkipMessage::KvDelta(_) | ZkipMessage::Pong(_) => continue,
-                            _ => continue,
+                        }).await;
+                        if !matches!(drain_res, Ok(Ok(()))) {
+                            inner.alive.store(false, Ordering::Release);
                         }
-                    }
-                    Err(e) => {
-                        inner.alive.store(false, Ordering::Release);
-                        let _ = tx
-                            .send(EngineEvent::Error {
-                                code: 500,
-                                message: e.to_string(),
-                            })
-                            .await;
                         break;
+                    }
+                    frame_res = client.read_frame() => {
+                        match frame_res {
+                            Ok(frame) => {
+                                let in_think = (frame.flags & zako_ipc::FLAG_IN_THINK) != 0;
+                                match frame.message {
+                                    ZkipMessage::Tok(tokens) => {
+                                        if tx
+                                            .send(EngineEvent::Tokens { tokens, in_think })
+                                            .await
+                                            .is_err()
+                                        {
+                                            if client.send_cancel(req_id).await.is_err() {
+                                                inner.alive.store(false, Ordering::Release);
+                                                break;
+                                            }
+                                            let drain_res = tokio::time::timeout(Duration::from_secs(5), async {
+                                                loop {
+                                                    match client.read_frame().await {
+                                                        Ok(f) => match f.message {
+                                                            ZkipMessage::Done(_) | ZkipMessage::Err { .. } => return Ok(()),
+                                                            _ => continue,
+                                                        },
+                                                        Err(e) => return Err(e),
+                                                    }
+                                                }
+                                            }).await;
+                                            if !matches!(drain_res, Ok(Ok(()))) {
+                                                inner.alive.store(false, Ordering::Release);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    ZkipMessage::Done(stats) => {
+                                        let _ = tx.send(EngineEvent::Done(stats)).await;
+                                        break;
+                                    }
+                                    ZkipMessage::Err { code, message } => {
+                                        let _ = tx.send(EngineEvent::Error { code, message }).await;
+                                        break;
+                                    }
+                                    ZkipMessage::KvDelta(_) | ZkipMessage::Pong(_) => continue,
+                                    _ => continue,
+                                }
+                            }
+                            Err(e) => {
+                                inner.alive.store(false, Ordering::Release);
+                                let _ = tx
+                                    .send(EngineEvent::Error {
+                                        code: 500,
+                                        message: e.to_string(),
+                                    })
+                                    .await;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -259,6 +315,7 @@ impl EngineHandle {
                 }
             }
         }
+        let _ = std::fs::remove_file(&self.inner.uds_path);
     }
 
     /// Mark engine crashed (used by supervisor/tests).
@@ -287,6 +344,9 @@ fn spawn_engine_child(
     if let Some(assistant_path) = &entry.assistant {
         cmd.arg("--assistant").arg(assistant_path);
     }
+    if let Some(dflash_path) = &entry.dflash {
+        cmd.arg("--dflash").arg(dflash_path);
+    }
     if let Some(vision_path) = &entry.vision {
         cmd.arg("--vision").arg(vision_path);
     }
@@ -295,6 +355,15 @@ fn spawn_engine_child(
     cmd.arg("--kv").arg(entry.kv.as_str());
     if let Some(mode) = &entry.mode {
         cmd.arg("--mode").arg(mode);
+    }
+    if let Some(vram_mib) = entry.vram_target_mib {
+        if vram_mib > 0.0 {
+            cmd.arg("--vram-target-mib")
+                .arg((vram_mib.round() as u64).to_string());
+        }
+    }
+    for extra in &entry.extra_args {
+        cmd.arg(extra);
     }
     cmd.kill_on_drop(true);
     let child = cmd.spawn().map_err(|e| {

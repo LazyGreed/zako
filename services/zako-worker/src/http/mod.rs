@@ -16,20 +16,25 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use zako_ipc::AddRequest;
 use zako_mm::{
-    expand_image_tokens, extract_multimodal_from_messages, has_multimodal_blocks,
-    preprocess_gemma4_image, validate_wav_bytes, write_vision_shm_with, SttBackend, VisionShmHandle,
-    GEMMA4_PATCH_DIM, ZKVI_FLAG_BF16,
+    expand_audio_tokens, expand_image_tokens, extract_multimodal_from_messages_with_native_audio,
+    has_multimodal_blocks, preprocess_gemma4_audio_wav, preprocess_gemma4_image,
+    validate_wav_bytes, write_audio_shm_with, write_vision_shm_with, AudioShmHandle, SttBackend,
+    VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, ZKVI_FLAG_BF16,
 };
 
 use crate::domain::{
     verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChatChunkChoice,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
-    CompletionChoice, CompletionRequest, CompletionResponse, HealthResponse, ModelsListResponse,
-    UsageStats, WorkerError, WorkerResult, WORKER_SECRET_HEADER,
+    CompletionChoice, CompletionRequest, CompletionResponse, HealthResponse, ModelPoolEntry,
+    ModelsListResponse, UsageStats, WorkerError, WorkerResult, WORKER_SECRET_HEADER,
 };
 use crate::engine::EngineEvent;
+use crate::parser::ReasoningToolParser;
 use crate::pool::ModelPool;
-use crate::tokenizer::{apply_chat_template, TokenizerWrapper};
+use crate::telemetry::{process_rss_mib, TelemetryCollector};
+use crate::tokenizer::{
+    apply_chat_template_with_options, normalize_reasoning_effort, TokenizerWrapper,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,6 +42,7 @@ pub struct AppState {
     pub worker_secret: Option<String>,
     pub stt: Arc<SttBackend>,
     pub shm_dir: PathBuf,
+    pub telemetry: TelemetryCollector,
     pub tokenizers: Arc<RwLock<HashMap<String, TokenizerWrapper>>>,
     pub req_counter: Arc<AtomicU64>,
     pub completed_requests: Arc<AtomicU64>,
@@ -59,6 +65,7 @@ impl AppState {
             worker_secret,
             stt,
             shm_dir,
+            telemetry: TelemetryCollector::new(),
             tokenizers: Arc::new(RwLock::new(HashMap::new())),
             req_counter: Arc::new(AtomicU64::new(1)),
             completed_requests: Arc::new(AtomicU64::new(0)),
@@ -66,6 +73,11 @@ impl AppState {
             total_prompt_tokens: Arc::new(AtomicU64::new(0)),
             total_completion_tokens: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: TelemetryCollector) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     pub async fn register_tokenizer(&self, model_id: impl Into<String>, tok: TokenizerWrapper) {
@@ -78,7 +90,10 @@ impl AppState {
         }
         let entry = self.pool.model_entry(model_id).await?;
         let path = entry.tokenizer.ok_or_else(|| {
-            WorkerError::Tokenizer(format!("no tokenizer configured for model '{}'", entry.model_id))
+            WorkerError::Tokenizer(format!(
+                "no tokenizer configured for model '{}'",
+                entry.model_id
+            ))
         })?;
         let tok = TokenizerWrapper::from_path(&path)?;
         self.tokenizers
@@ -102,7 +117,8 @@ fn unix_now() -> u64 {
 }
 
 fn error_response(err: WorkerError) -> Response {
-    let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status =
+        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(err.to_error_response())).into_response()
 }
 
@@ -137,39 +153,57 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
-    let (loaded_models, memory_used_gib, memory_budget_gib, _) = state.pool.memory_stats().await;
-    let models = state.pool.list_models().await;
+    let snap = state.pool.health_snapshot().await;
+    let system_resources = state.telemetry.snapshot();
     Json(HealthResponse {
         status: "ok",
+        ready: snap.ready,
         service: "zako-worker",
-        loaded_models,
-        memory_used_gib,
-        memory_budget_gib,
-        models,
+        default_model: snap.default_model,
+        loaded_models: snap.loaded_models,
+        free_slots: snap.free_slots,
+        max_slots: snap.max_slots,
+        active_requests: snap.active_requests,
+        queued_requests: snap.queued_requests,
+        memory_used_gib: snap.memory_used_gib,
+        memory_budget_gib: snap.memory_budget_gib,
+        rss_mib: process_rss_mib(),
+        model_slots: snap.model_slots,
+        models: snap.models,
+        system_resources,
     })
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
-    let (loaded_models, memory_used_gib, memory_budget_gib, evictions) =
-        state.pool.memory_stats().await;
+    let snap = state.pool.health_snapshot().await;
     let completed = state.completed_requests.load(Ordering::Relaxed);
     let failed = state.failed_requests.load(Ordering::Relaxed);
     let prompt_toks = state.total_prompt_tokens.load(Ordering::Relaxed);
     let comp_toks = state.total_completion_tokens.load(Ordering::Relaxed);
+    let rss_mib = process_rss_mib();
 
     let body = format!(
         "# HELP zako_worker_loaded_models Number of loaded ready models in pool.\n\
          # TYPE zako_worker_loaded_models gauge\n\
-         zako_worker_loaded_models {loaded_models}\n\
+         zako_worker_loaded_models {}\n\
+         # HELP zako_worker_active_requests Currently active in-flight requests.\n\
+         # TYPE zako_worker_active_requests gauge\n\
+         zako_worker_active_requests {}\n\
+         # HELP zako_worker_free_slots Available generation slots across configured models.\n\
+         # TYPE zako_worker_free_slots gauge\n\
+         zako_worker_free_slots {}\n\
+         # HELP zako_worker_rss_mib Resident set size of zako-worker process in MiB.\n\
+         # TYPE zako_worker_rss_mib gauge\n\
+         zako_worker_rss_mib {rss_mib:.2}\n\
          # HELP zako_worker_memory_used_gib Estimated VRAM used by loaded models (GiB).\n\
          # TYPE zako_worker_memory_used_gib gauge\n\
-         zako_worker_memory_used_gib {memory_used_gib:.4}\n\
+         zako_worker_memory_used_gib {:.4}\n\
          # HELP zako_worker_memory_budget_gib Configured VRAM budget (GiB).\n\
          # TYPE zako_worker_memory_budget_gib gauge\n\
-         zako_worker_memory_budget_gib {memory_budget_gib:.4}\n\
+         zako_worker_memory_budget_gib {:.4}\n\
          # HELP zako_worker_pool_evictions_total Total LRU model evictions.\n\
          # TYPE zako_worker_pool_evictions_total counter\n\
-         zako_worker_pool_evictions_total {evictions}\n\
+         zako_worker_pool_evictions_total {}\n\
          # HELP zako_worker_requests_completed_total Total completed generation requests.\n\
          # TYPE zako_worker_requests_completed_total counter\n\
          zako_worker_requests_completed_total {completed}\n\
@@ -181,7 +215,13 @@ async fn metrics(State(state): State<AppState>) -> Response {
          zako_worker_prompt_tokens_total {prompt_toks}\n\
          # HELP zako_worker_completion_tokens_total Total completion tokens generated.\n\
          # TYPE zako_worker_completion_tokens_total counter\n\
-         zako_worker_completion_tokens_total {comp_toks}\n"
+         zako_worker_completion_tokens_total {comp_toks}\n",
+        snap.loaded_models,
+        snap.active_requests,
+        snap.free_slots,
+        snap.memory_used_gib,
+        snap.memory_budget_gib,
+        snap.evictions,
     );
 
     (
@@ -199,32 +239,195 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelsListResponse> 
     })
 }
 
-async fn prepare_vision_shm(
+fn detect_multimodal_needs(raw_msgs: &[serde_json::Value]) -> (bool, bool) {
+    let mut needs_vision = false;
+    let mut needs_audio = false;
+    for msg in raw_msgs {
+        if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
+            for part in parts {
+                if let Some(btype) = part.get("type").and_then(|v| v.as_str()) {
+                    match btype {
+                        "image_url" | "image" => needs_vision = true,
+                        "input_audio" => needs_audio = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    (needs_vision, needs_audio)
+}
+
+struct PreparedMultimodal {
+    messages: Vec<ChatMessage>,
+    vis_handle: Option<VisionShmHandle>,
+    vis_soft_counts: Vec<u32>,
+    aud_handle: Option<AudioShmHandle>,
+    aud_token_counts: Vec<u32>,
+}
+
+fn prepare_multimodal(
     messages: &[ChatMessage],
+    raw_msgs: &[serde_json::Value],
     shm_dir: &PathBuf,
     req_id: &str,
-) -> WorkerResult<(Option<VisionShmHandle>, Vec<u32>)> {
-    let raw_msgs: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+    native_audio: bool,
+) -> WorkerResult<PreparedMultimodal> {
+    if !has_multimodal_blocks(raw_msgs) {
+        return Ok(PreparedMultimodal {
+            messages: messages.to_vec(),
+            vis_handle: None,
+            vis_soft_counts: Vec::new(),
+            aud_handle: None,
+            aud_token_counts: Vec::new(),
+        });
+    }
+
+    let extracted = extract_multimodal_from_messages_with_native_audio(
+        raw_msgs,
+        Some(false),
+        native_audio,
+        None,
+        None,
+    )?;
+
+    let cleaned_messages: Vec<ChatMessage> = extracted
+        .messages
+        .into_iter()
+        .map(|v| {
+            let role = v
+                .get("role")
+                .and_then(|r| r.as_str())
+                .unwrap_or("user")
+                .to_string();
+            let content = v
+                .get("content")
+                .cloned()
+                .unwrap_or(serde_json::Value::String(String::new()));
+            ChatMessage {
+                role,
+                content,
+                reasoning_content: None,
+                tool_calls: None,
+            }
+        })
         .collect();
 
-    if !has_multimodal_blocks(&raw_msgs) {
-        return Ok((None, Vec::new()));
-    }
+    let (vis_handle, vis_soft_counts) = if !extracted.images.is_empty() {
+        let mut processed = Vec::with_capacity(extracted.images.len());
+        for img in &extracted.images {
+            processed.push(preprocess_gemma4_image(&img.data)?);
+        }
+        let handle = write_vision_shm_with(
+            &processed,
+            Some(req_id),
+            shm_dir,
+            GEMMA4_PATCH_DIM as u32,
+            ZKVI_FLAG_BF16,
+        )?;
+        let counts = handle.soft_token_counts.clone();
+        (Some(handle), counts)
+    } else {
+        (None, Vec::new())
+    };
 
-    let extracted = extract_multimodal_from_messages(&raw_msgs, Some(false), None, None)?;
-    if extracted.images.is_empty() {
-        return Ok((None, Vec::new()));
-    }
+    let (aud_handle, aud_token_counts) = if native_audio && !extracted.audio_clips.is_empty() {
+        let mut processed = Vec::with_capacity(extracted.audio_clips.len());
+        for clip in &extracted.audio_clips {
+            processed.push(preprocess_gemma4_audio_wav(&clip.data)?);
+        }
+        let handle = write_audio_shm_with(
+            &processed,
+            Some(req_id),
+            shm_dir,
+            GEMMA4_AUDIO_FRAME_DIM as u32,
+        )?;
+        let counts = handle.token_counts.clone();
+        (Some(handle), counts)
+    } else {
+        (None, Vec::new())
+    };
 
-    let mut processed = Vec::with_capacity(extracted.images.len());
-    for img in &extracted.images {
-        processed.push(preprocess_gemma4_image(&img.data)?);
+    Ok(PreparedMultimodal {
+        messages: cleaned_messages,
+        vis_handle,
+        vis_soft_counts,
+        aud_handle,
+        aud_token_counts,
+    })
+}
+
+struct ResolvedSampling {
+    max_new: u32,
+    temperature: f32,
+    think_temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    top_k: u32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    repetition_penalty: f32,
+}
+
+fn resolve_sampling(entry: &ModelPoolEntry, req: &ChatCompletionRequest) -> ResolvedSampling {
+    let (def_temp, def_top_p, def_top_k, def_min_p, def_rep) = match entry.effective_sampling_preset()
+    {
+        "gemma4" => (1.0f32, 0.95f32, 64u32, 0.0f32, 1.0f32),
+        "qwen4" => (0.6f32, 0.95f32, 20u32, 0.0f32, 1.0f32),
+        _ => (0.7f32, 0.95f32, 0u32, 0.0f32, 1.0f32),
+    };
+    let temperature = req.temperature.unwrap_or(def_temp);
+    let max_new = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .or(entry.max_tokens)
+        .unwrap_or(4096)
+        .max(1);
+    ResolvedSampling {
+        max_new,
+        temperature,
+        think_temperature: req.think_temperature.unwrap_or(temperature),
+        top_p: req.top_p.unwrap_or(def_top_p),
+        min_p: req.min_p.unwrap_or(def_min_p),
+        top_k: req.top_k.unwrap_or(def_top_k),
+        presence_penalty: req.presence_penalty.unwrap_or(0.0),
+        frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(def_rep),
     }
-    let handle = write_vision_shm_with(&processed, Some(req_id), shm_dir, GEMMA4_PATCH_DIM as u32, ZKVI_FLAG_BF16)?;
-    let soft_counts = handle.soft_token_counts.clone();
-    Ok((Some(handle), soft_counts))
+}
+
+fn resolve_stop_ids(tok: &TokenizerWrapper, stop: Option<&serde_json::Value>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for default_stop in [
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<turn|>",
+        "<end_of_turn>",
+        "<eos>",
+        "<|eot_id|>",
+    ] {
+        if let Some(id) = tok.token_to_id(default_stop) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    let Some(val) = stop else {
+        return out;
+    };
+    let strings: Vec<&str> = match val {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    for s in strings {
+        if let Some(id) = tok.token_to_id(s) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
 }
 
 async fn chat_completions(
@@ -246,13 +449,15 @@ async fn handle_chat_completions(
         .iter()
         .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
         .collect();
-    let needs_vision = has_multimodal_blocks(&raw_msgs);
+    let (needs_vision, needs_audio) = detect_multimodal_needs(&raw_msgs);
 
-    let (entry, handle) = state.pool.acquire(&req.model, needs_vision, false).await?;
+    let (entry, handle) = state
+        .pool
+        .acquire(&req.model, needs_vision, needs_audio)
+        .await?;
     let canonical = entry.model_id.clone();
 
-    let tok_res = state.get_tokenizer(&canonical).await;
-    let tok = match tok_res {
+    let tok = match state.get_tokenizer(&canonical).await {
         Ok(t) => t,
         Err(e) => {
             state.pool.release(&canonical).await;
@@ -262,8 +467,14 @@ async fn handle_chat_completions(
     };
 
     let req_id_str = state.next_id("chatcmpl");
-    let (vis_handle, soft_counts) = match prepare_vision_shm(&req.messages, &state.shm_dir, &req_id_str).await {
-        Ok(v) => v,
+    let mm = match prepare_multimodal(
+        &req.messages,
+        &raw_msgs,
+        &state.shm_dir,
+        &req_id_str,
+        entry.supports_audio(),
+    ) {
+        Ok(m) => m,
         Err(e) => {
             state.pool.release(&canonical).await;
             state.failed_requests.fetch_add(1, Ordering::Relaxed);
@@ -271,7 +482,33 @@ async fn handle_chat_completions(
         }
     };
 
-    let prompt_text = apply_chat_template(&canonical, &req.messages, true);
+    let kwargs_effort = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("reasoning_effort"))
+        .and_then(|v| v.as_str());
+    let eff_reasoning_effort = normalize_reasoning_effort(
+        req.reasoning_effort
+            .as_deref()
+            .or(kwargs_effort)
+            .or(Some(entry.effective_reasoning_effort())),
+    );
+    let kwargs_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|v| v.as_bool());
+    let eff_enable_thinking = req.enable_thinking.or(kwargs_thinking);
+
+    let (prompt_text, starts_in_think) = apply_chat_template_with_options(
+        &canonical,
+        &mm.messages,
+        req.tools.as_deref(),
+        eff_reasoning_effort,
+        eff_enable_thinking,
+        true,
+    );
+
     let mut prompt_ids = match tok.encode(&prompt_text, false) {
         Ok(ids) => ids,
         Err(e) => {
@@ -280,8 +517,25 @@ async fn handle_chat_completions(
             return Err(e);
         }
     };
-    if !soft_counts.is_empty() {
-        prompt_ids = expand_image_tokens(&prompt_ids, &soft_counts)?;
+    if !mm.vis_soft_counts.is_empty() {
+        prompt_ids = match expand_image_tokens(&prompt_ids, &mm.vis_soft_counts) {
+            Ok(ids) => ids,
+            Err(e) => {
+                state.pool.release(&canonical).await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(e.into());
+            }
+        };
+    }
+    if !mm.aud_token_counts.is_empty() {
+        prompt_ids = match expand_audio_tokens(&prompt_ids, &mm.aud_token_counts) {
+            Ok(ids) => ids,
+            Err(e) => {
+                state.pool.release(&canonical).await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(e.into());
+            }
+        };
     }
 
     let prompt_tokens = prompt_ids.len() as u32;
@@ -289,26 +543,32 @@ async fn handle_chat_completions(
         .total_prompt_tokens
         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
 
-    let vis_shm_name = vis_handle
+    let vis_shm_name = mm
+        .vis_handle
         .as_ref()
         .map(|h| h.shm_name.clone())
+        .or_else(|| mm.aud_handle.as_ref().map(|h| h.shm_name.clone()))
         .unwrap_or_default();
 
+    let sampling = resolve_sampling(&entry, &req);
+    let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+
     let add_req = AddRequest {
-        max_new: req.max_tokens,
-        temperature: req.temperature,
-        think_temperature: req.think_temperature.unwrap_or(req.temperature),
-        top_p: req.top_p,
-        min_p: req.min_p,
-        top_k: req.top_k,
-        presence_penalty: req.presence_penalty,
-        frequency_penalty: req.frequency_penalty,
-        repetition_penalty: req.repetition_penalty,
+        max_new: sampling.max_new,
+        temperature: sampling.temperature,
+        think_temperature: sampling.think_temperature,
+        top_p: sampling.top_p,
+        min_p: sampling.min_p,
+        top_k: sampling.top_k,
+        presence_penalty: sampling.presence_penalty,
+        frequency_penalty: sampling.frequency_penalty,
+        repetition_penalty: sampling.repetition_penalty,
         seed: req.seed,
         think_budget: req.think_budget,
         grammar_mode: 0,
         mode_id: 0,
-        stop_ids: Vec::new(),
+        stop_ids,
         prompt_ids,
         vis_shm: vis_shm_name,
         schema_keys: String::new(),
@@ -329,9 +589,13 @@ async fn handle_chat_completions(
         let state_cl = state.clone();
         let canonical_cl = canonical.clone();
         let req_id_cl = req_id_str.clone();
+        let vis_guard = mm.vis_handle;
+        let aud_guard = mm.aud_handle;
 
         tokio::spawn(async move {
-            let _vis_guard = vis_handle;
+            let _vis_guard = vis_guard;
+            let _aud_guard = aud_guard;
+
             let first = ChatCompletionChunk {
                 id: req_id_cl.clone(),
                 object: "chat.completion.chunk",
@@ -342,70 +606,169 @@ async fn handle_chat_completions(
                     delta: ChatDelta {
                         role: Some("assistant"),
                         content: None,
+                        reasoning_content: None,
+                        tool_calls: None,
                     },
                     finish_reason: None,
                 }],
             };
             if let Ok(j) = serde_json::to_string(&first) {
-                let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                    drop(rx);
+                    state_cl.pool.release(&canonical_cl).await;
+                    return;
+                }
             }
 
+            let mut parser = ReasoningToolParser::new(starts_in_think, has_tools);
+            let mut pending_toks: Vec<u32> = Vec::new();
             let mut comp_count = 0u32;
             let mut failed = false;
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    EngineEvent::Tokens { tokens, .. } => {
-                        comp_count = comp_count.saturating_add(tokens.len() as u32);
-                        let text = tok.decode(&tokens, true).unwrap_or_default();
-                        let chunk = ChatCompletionChunk {
-                            id: req_id_cl.clone(),
-                            object: "chat.completion.chunk",
-                            created,
-                            model: canonical_cl.clone(),
-                            choices: vec![ChatChunkChoice {
-                                index: 0,
-                                delta: ChatDelta {
-                                    role: None,
-                                    content: Some(text),
-                                },
-                                finish_reason: None,
-                            }],
+            let mut aborted = false;
+            let mut saw_tool_calls = false;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => {
+                        aborted = true;
+                        drop(rx);
+                        break;
+                    }
+                    maybe_ev = rx.recv() => {
+                        let Some(ev) = maybe_ev else {
+                            break;
                         };
-                        if let Ok(j) = serde_json::to_string(&chunk) {
-                            if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                        match ev {
+                            EngineEvent::Tokens { tokens, .. } => {
+                                comp_count = comp_count.saturating_add(tokens.len() as u32);
+                                pending_toks.extend_from_slice(&tokens);
+                                let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
+                                if decoded.ends_with('\u{FFFD}') && pending_toks.len() < 4 {
+                                    continue;
+                                }
+                                pending_toks.clear();
+                                let delta = parser.push(&decoded);
+                                if delta.is_empty() {
+                                    continue;
+                                }
+                                if !delta.tool_calls.is_empty() {
+                                    saw_tool_calls = true;
+                                }
+                                let chunk = ChatCompletionChunk {
+                                    id: req_id_cl.clone(),
+                                    object: "chat.completion.chunk",
+                                    created,
+                                    model: canonical_cl.clone(),
+                                    choices: vec![ChatChunkChoice {
+                                        index: 0,
+                                        delta: ChatDelta {
+                                            role: None,
+                                            content: if delta.content.is_empty() { None } else { Some(delta.content) },
+                                            reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
+                                            tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
+                                        },
+                                        finish_reason: None,
+                                    }],
+                                };
+                                if let Ok(j) = serde_json::to_string(&chunk) {
+                                    if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                                        aborted = true;
+                                        drop(rx);
+                                        break;
+                                    }
+                                }
+                            }
+                            EngineEvent::Done(stats) => {
+                                comp_count = stats.completion_tokens.max(comp_count);
+                                if !pending_toks.is_empty() {
+                                    let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
+                                    pending_toks.clear();
+                                    let delta = parser.push(&decoded);
+                                    if !delta.is_empty() {
+                                        if !delta.tool_calls.is_empty() {
+                                            saw_tool_calls = true;
+                                        }
+                                        let chunk = ChatCompletionChunk {
+                                            id: req_id_cl.clone(),
+                                            object: "chat.completion.chunk",
+                                            created,
+                                            model: canonical_cl.clone(),
+                                            choices: vec![ChatChunkChoice {
+                                                index: 0,
+                                                delta: ChatDelta {
+                                                    role: None,
+                                                    content: if delta.content.is_empty() { None } else { Some(delta.content) },
+                                                    reasoning_content: if delta.reasoning.is_empty() { None } else { Some(delta.reasoning) },
+                                                    tool_calls: if delta.tool_calls.is_empty() { None } else { Some(delta.tool_calls) },
+                                                },
+                                                finish_reason: None,
+                                            }],
+                                        };
+                                        if let Ok(j) = serde_json::to_string(&chunk) {
+                                            let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                        }
+                                    }
+                                }
+                                let tail = parser.finish();
+                                if !tail.is_empty() {
+                                    if !tail.tool_calls.is_empty() {
+                                        saw_tool_calls = true;
+                                    }
+                                    let chunk = ChatCompletionChunk {
+                                        id: req_id_cl.clone(),
+                                        object: "chat.completion.chunk",
+                                        created,
+                                        model: canonical_cl.clone(),
+                                        choices: vec![ChatChunkChoice {
+                                            index: 0,
+                                            delta: ChatDelta {
+                                                role: None,
+                                                content: if tail.content.is_empty() { None } else { Some(tail.content) },
+                                                reasoning_content: if tail.reasoning.is_empty() { None } else { Some(tail.reasoning) },
+                                                tool_calls: if tail.tool_calls.is_empty() { None } else { Some(tail.tool_calls) },
+                                            },
+                                            finish_reason: None,
+                                        }],
+                                    };
+                                    if let Ok(j) = serde_json::to_string(&chunk) {
+                                        let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                    }
+                                }
+                                let finish_reason = if saw_tool_calls { "tool_calls" } else { "stop" };
+                                let stop = ChatCompletionChunk {
+                                    id: req_id_cl.clone(),
+                                    object: "chat.completion.chunk",
+                                    created,
+                                    model: canonical_cl.clone(),
+                                    choices: vec![ChatChunkChoice {
+                                        index: 0,
+                                        delta: ChatDelta {
+                                            role: None,
+                                            content: None,
+                                            reasoning_content: None,
+                                            tool_calls: None,
+                                        },
+                                        finish_reason: Some(finish_reason),
+                                    }],
+                                };
+                                if let Ok(j) = serde_json::to_string(&stop) {
+                                    let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                }
+                                break;
+                            }
+                            EngineEvent::Error { .. } => {
+                                failed = true;
                                 break;
                             }
                         }
                     }
-                    EngineEvent::Done(stats) => {
-                        comp_count = stats.completion_tokens.max(comp_count);
-                        let stop = ChatCompletionChunk {
-                            id: req_id_cl.clone(),
-                            object: "chat.completion.chunk",
-                            created,
-                            model: canonical_cl.clone(),
-                            choices: vec![ChatChunkChoice {
-                                index: 0,
-                                delta: ChatDelta {
-                                    role: None,
-                                    content: None,
-                                },
-                                finish_reason: Some("stop"),
-                            }],
-                        };
-                        if let Ok(j) = serde_json::to_string(&stop) {
-                            let _ = sse_tx.send(Ok(Event::default().data(j))).await;
-                        }
-                        break;
-                    }
-                    EngineEvent::Error { .. } => {
-                        failed = true;
-                        break;
-                    }
                 }
             }
 
-            let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+            if !aborted {
+                let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+            }
             state_cl
                 .total_completion_tokens
                 .fetch_add(comp_count as u64, Ordering::Relaxed);
@@ -423,7 +786,8 @@ async fn handle_chat_completions(
             .into_response());
     }
 
-    let _vis_guard = vis_handle;
+    let _vis_guard = mm.vis_handle;
+    let _aud_guard = mm.aud_handle;
     let mut all_tokens = Vec::new();
     let mut cached_tokens = None;
     let mut done_comp = 0u32;
@@ -444,7 +808,20 @@ async fn handle_chat_completions(
         }
     }
 
-    let text = tok.decode(&all_tokens, true).unwrap_or_default();
+    let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
+    let mut parser = ReasoningToolParser::new(starts_in_think, has_tools);
+    let mut parsed = parser.push(&raw_text);
+    let tail = parser.finish();
+    parsed.reasoning.push_str(&tail.reasoning);
+    parsed.content.push_str(&tail.content);
+    parsed.tool_calls.extend(tail.tool_calls);
+
+    let finish_reason = if !parsed.tool_calls.is_empty() {
+        "tool_calls".to_string()
+    } else {
+        "stop".to_string()
+    };
+
     let completion_tokens = done_comp.max(all_tokens.len() as u32);
     state
         .total_completion_tokens
@@ -461,9 +838,19 @@ async fn handle_chat_completions(
             index: 0,
             message: ChatMessage {
                 role: "assistant".to_string(),
-                content: serde_json::Value::String(text),
+                content: serde_json::Value::String(parsed.content),
+                reasoning_content: if parsed.reasoning.is_empty() {
+                    None
+                } else {
+                    Some(parsed.reasoning)
+                },
+                tool_calls: if parsed.tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(parsed.tool_calls)
+                },
             },
-            finish_reason: "stop".to_string(),
+            finish_reason,
         }],
         usage: UsageStats {
             prompt_tokens,
@@ -630,8 +1017,9 @@ async fn handle_audio_transcriptions(
         }
     }
 
-    let bytes = audio_bytes
-        .ok_or_else(|| WorkerError::BadRequest("missing 'file' field in multipart request".to_string()))?;
+    let bytes = audio_bytes.ok_or_else(|| {
+        WorkerError::BadRequest("missing 'file' field in multipart request".to_string())
+    })?;
     let meta = validate_wav_bytes(&bytes)?;
     let res = state
         .stt
