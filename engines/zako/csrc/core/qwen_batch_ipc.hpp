@@ -58,11 +58,13 @@ class BatchBridge {
                     lock.unlock();
                     cancel(id);
                 }
+            } else if (!p.active.empty() && p.wire_id == h.req_id) {
+                // An ERR for this ID would also terminate the active generation.
+                break;
             } else if (op != Opcode::ADD) {
                 if (!client.send_err(h.req_id, 1, "unsupported_opcode")) break;
             } else if (!p.active.empty()) {
-                // Duplicate IDs cannot be rejected with an unambiguous terminal frame.
-                if (p.wire_id == h.req_id || !client.send_err(h.req_id, 5, "busy")) break;
+                if (!client.send_err(h.req_id, 5, "busy")) break;
             } else {
                 ZkipAddReq req;
                 if (!decode_add_payload(payload.data(), payload.size(), req) || req.prompt_ids.empty()) {

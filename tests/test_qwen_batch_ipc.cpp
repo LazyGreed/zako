@@ -16,7 +16,8 @@ static std::vector<uint8_t> receive(ZkipUdsClient& client, Opcode op, uint64_t i
 int main() {
     alarm(10);
     const std::string path = "/tmp/qwen_batch_" + std::to_string(getpid()) + ".sock";
-    for (bool eof : {false, true}) {
+    enum class Exit { Quit, Eof, ParkConflict };
+    for (auto exit : {Exit::Quit, Exit::Eof, Exit::ParkConflict}) {
         std::promise<std::string> added[3], cancelled;
         std::atomic<int> quits{0};
         BatchBridge bridge;
@@ -54,6 +55,15 @@ int main() {
         auto first = added[0].get_future().get();
         auto second = added[1].get_future().get();
         assert(first != second);
+        if (exit == Exit::ParkConflict) {
+            assert(a.send_park(6));
+            receive(a, Opcode::ERR, 6);
+            assert(a.send_park(5));
+            char byte;
+            assert(::recv(a.fd(), &byte, 1, 0) == 0);
+            assert(::recv(b.fd(), &byte, 1, 0) == 0);
+            continue;
+        }
         assert(a.send_cancel(6) && a.send_cancel(5));
         assert(cancelled.get_future().get() == first);
         bridge.token(second, 987, true);
@@ -75,7 +85,7 @@ int main() {
         assert(decode_done_payload(payload.data(), payload.size(), done));
         assert(done.completion_tokens == 1 && done.cached_tokens == 128 && done.prefill_tps == 250.5 &&
                done.decode_tps == 12.5 && done.avg_accept == 2.5);
-        if (eof) a.close();
+        if (exit == Exit::Eof) a.close();
         else assert(a.send_quit(7));
         ZkipHeader h{};
         assert(!b.recv_frame(h, payload));
