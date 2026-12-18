@@ -92,16 +92,20 @@ impl ClusterNode {
         self.active_requests = self.active_requests.saturating_sub(1).max(self.gateway_active);
     }
 
-    fn allows_dispatch(&self) -> bool {
+    fn allows_dispatch(&self, leases: usize) -> bool {
         // A heartbeat can lag a gateway lease, or already include it.
-        let active = self.active_requests.max(self.gateway_active);
+        let active = self.active_requests.max(self.gateway_active).max(leases);
         !self.hold
             && !self.draining
             && self.max_concurrent.is_none_or(|cap| cap <= 0 || active < cap as usize)
     }
 
     pub fn is_routable(&self) -> bool {
-        self.healthy && self.ready && self.allows_dispatch()
+        self.routable_with_leases(0)
+    }
+
+    fn routable_with_leases(&self, leases: usize) -> bool {
+        self.healthy && self.ready && self.allows_dispatch(leases)
     }
 
     pub fn supports_model(&self, model: &str) -> bool {
@@ -455,7 +459,7 @@ impl ClusterState {
             }
         }
 
-        let ClusterInner { nodes, serial, .. } = &mut *inner;
+        let ClusterInner { nodes, serial, policies, .. } = &mut *inner;
         let node = nodes.entry(node_name.to_string()).or_insert_with(|| {
             ClusterNode::from_url(
                 node_name.to_string(),
@@ -471,6 +475,10 @@ impl ClusterState {
         if let Some(u) = url_from_payload {
             node.set_url(&u);
             node.registered_url = u;
+        }
+        // Reconcile observations and leases against the final routing endpoint.
+        if let Some(policy) = policies.get(node_name) {
+            apply_policy_to_node(node, policy);
         }
         if let Some(r) = payload.get("role").and_then(Value::as_str) {
             node.role = r.to_string();
@@ -510,15 +518,7 @@ impl ClusterState {
         node.last_error = None;
         node.consecutive_failures = 0;
 
-        let cloned = node.clone();
-        let _ = node;
-        if let Some(pol) = inner.policies.get(node_name).cloned() {
-            if let Some(n) = inner.nodes.get_mut(node_name) {
-                apply_policy_to_node(n, &pol);
-                return n.clone();
-            }
-        }
-        cloned
+        node.clone()
     }
 
     pub fn update_node_fields(&self, node_name: &str, patch: &Value) -> Option<ClusterNode> {
@@ -934,7 +934,7 @@ impl ClusterState {
             .filter_map(|name| inner.nodes.get(name))
             .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
             .filter(|n| !exclude.iter().any(|e| e == &n.name))
-            .filter(|n| n.is_routable())
+            .filter(|n| n.routable_with_leases(inner.serial.count(&n.base_url)))
             .filter(|n| model_str.is_empty() || n.supports_model(model_str))
             .filter(|n| if serial {
                 !n.models.is_empty() && inner.serial.available(n, model_str) && n.advertises(model_str, requested)
@@ -951,7 +951,8 @@ impl ClusterState {
             let fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
-                .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && n.allows_dispatch())
+                .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
+                .filter(|n| n.allows_dispatch(inner.serial.count(&n.base_url)))
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| ordinary_target(n))
                 .collect();
@@ -1271,6 +1272,57 @@ mod tests {
         cluster.record_probe_err(&previous, "late error".into(), 6.0);
         assert!(snapshot().models.is_empty());
         assert!(snapshot().last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn policy_url_keeps_endpoint_leases_across_heartbeats_and_aliases() {
+        let mut policy = NodePolicyRecord {
+            node_name: "worker".into(),
+            hold: false,
+            weight: None,
+            concurrency_cap: None,
+            max_memory_gib: None,
+            url: Some("http://b".into()),
+            tier: None,
+            max_ctx: None,
+            max_concurrent: Some(1),
+            draining: None,
+            updated_at: 1.0,
+        };
+        let cluster = ClusterState::with_serial_models("");
+        cluster.upsert_policy(&policy);
+        let report = json!({"url":"http://a", "active_requests":0, "models":["ordinary"]});
+        cluster.apply_heartbeat("worker", &report, 1.0);
+        let reserve = || cluster.reserve("ordinary", None, &[], None, &[]);
+        let first = reserve().await.unwrap();
+        assert_eq!(first.0.base_url, "http://b");
+        let node = cluster.apply_heartbeat("worker", &report, 2.0);
+        assert_eq!(node.gateway_active, 1);
+        assert!(node.worker_origin().is_none());
+        assert!(matches!(reserve().await, Err(serial::DispatchError::Unavailable)));
+        policy.node_name = "alias".into();
+        cluster.upsert_policy(&policy);
+        assert!(matches!(reserve().await, Err(serial::DispatchError::Unavailable)));
+        drop(first);
+        drop(reserve().await.unwrap());
+
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::with_serial_models(model);
+        policy.max_concurrent = Some(2);
+        cluster.upsert_policy(&policy);
+        let report = json!({"url":"http://a", "active_requests":0, "free_slots":2,
+                            "models":[{"id":model, "dispatch_concurrency":2}]});
+        let heartbeat = |now| cluster.apply_heartbeat("alias", &report, now);
+        heartbeat(1.0);
+        let reserve = || cluster.reserve(model, None, &[], None, &[]);
+        let first = reserve().await.unwrap();
+        assert_eq!(heartbeat(2.0).active_requests, 1);
+        assert!(cluster.select_node(Some(model), None, &[]).is_some());
+        let second = reserve().await.unwrap();
+        assert_eq!(heartbeat(3.0).active_requests, 2);
+        assert!(cluster.select_node(Some(model), None, &[]).is_none());
+        drop((first, second));
+        assert_eq!(cluster.status().total_active_requests, 0);
     }
 
     #[tokio::test]

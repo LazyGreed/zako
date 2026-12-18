@@ -163,7 +163,8 @@ impl ClusterInner {
 
     fn available<'a>(&'a self, w: &'a Waiter) -> impl Iterator<Item = &'a ClusterNode> {
         self.candidates(w)
-            .filter(|n| self.serial.available(n, &w.model) && n.is_routable())
+            .filter(|n| self.serial.available(n, &w.model))
+            .filter(|n| n.routable_with_leases(self.serial.count(&n.base_url)))
     }
 
     fn next(&self) -> Option<&Arc<Waiter>> {
