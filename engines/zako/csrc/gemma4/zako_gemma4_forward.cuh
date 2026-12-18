@@ -965,6 +965,17 @@ inline void Gemma4Engine::forward_decode_b1_slot(int slot_id, int32_t tok, int p
 inline void Gemma4Engine::forward_verify_batch(const int32_t* ids, int B, int pos) {
     if (B >= 2 && B <= 8) {
         if (verify_graph_exec[B] == nullptr) {
+            // Deferral is opt-in: only ZAKO_GEMMA4_VERIFY_GRAPH_DEFER=1 makes a
+            // rare shape stay eager on first sighting.
+            static const bool defer_capture = []() {
+                const char* v = std::getenv("ZAKO_GEMMA4_VERIFY_GRAPH_DEFER");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
+            verify_graph_shapes.defer_capture = defer_capture;
+            if (!verify_graph_shapes.should_capture(B)) {
+                forward_chunk(ids, B, pos, true, true);
+                return;
+            }
             CUDA_CHECK(cudaStreamSynchronize(stream));
             cudaGraph_t graph = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -1589,6 +1600,9 @@ inline void forward_verify_batch_slot(Gemma4Engine& eng, int slot_id, const int3
         return;
     }
     eng.bind_slot_kv(slot_id);
+    // Multi-slot serving deliberately keeps one graph per (slot, B) and captures
+    // each on first sighting: the deferral policy is single-slot only, and each
+    // slot's shapes are independent, so deferring here would need per-slot stats.
     if (B >= 2 && B <= 8) {
         auto& ind = detail::batch_indirection(&eng);
         if (static_cast<int>(ind.slot_verify_graphs.size()) < eng.total_kv_slots) {
