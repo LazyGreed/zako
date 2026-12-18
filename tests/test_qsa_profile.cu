@@ -4,7 +4,8 @@
 //   nvcc -O2 -std=c++17 -arch=sm_121a tests/test_qsa_profile.cu -o /tmp/test_qsa_profile && /tmp/test_qsa_profile
 //
 // Covers: overlapped streams preserve per-phase IDs with finite non-negative times;
-// missing phases and stale step bindings (drift) are rejected; disabled is inert.
+// missing phases and stale step bindings (drift) are rejected; overflow is distinguished
+// from event errors; expected-phase masks name a silently skipped phase; disabled is inert.
 
 #define ZAKO_QSA_PROFILE_STANDALONE 1
 #include "../engines/zako/csrc/core/engine_iq_forward.cuh"
@@ -136,6 +137,55 @@ static void test_disabled() {
     CHECK(r.n_samples == 0);
 }
 
+// Negative control: a full sample buffer must report OVERFLOW even when the overflow also
+// leaves a later stop unmatched (which would otherwise surface as EVENT_ERROR).
+static void test_overflow_precedes_event_error() {
+    QsaPhaseProfiler prof;
+    prof.begin_step(11, true);
+    for (int i = 0; i < QSA_PHASE_MAX_SAMPLES + 4; ++i) {
+        prof.begin(QSA_PHASE_SCORE, nullptr);
+        prof.end(QSA_PHASE_SCORE, nullptr);
+    }
+    prof.end(QSA_PHASE_TOPK, nullptr);  // unmatched stop sets the event-error flag
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    QsaProfileReport r = prof.collect(11);
+    CHECK(r.status == QSA_PROFILE_OVERFLOW);
+}
+
+// Negative control: an unmatched stop without any matching begin is an event error.
+static void test_unmatched_stop() {
+    QsaPhaseProfiler prof;
+    prof.begin_step(12, true);
+    prof.end(QSA_PHASE_ATTN, nullptr);
+    QsaProfileReport r = prof.collect(12);
+    CHECK(r.status == QSA_PROFILE_EVENT_ERROR);
+}
+
+// Negative control: expected phases are tracked by mask, so the missing one is named even
+// when another expected phase was recorded.
+static void test_expected_mask_names_missing() {
+    QsaPhaseProfiler prof;
+    prof.begin_step(13, true);
+    prof.expect(QSA_PHASE_STAGE);
+    prof.expect(QSA_PHASE_ATTN);
+    prof.begin(QSA_PHASE_STAGE, nullptr);
+    prof.end(QSA_PHASE_STAGE, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    QsaProfileReport r = prof.collect(13);
+    CHECK(r.status == QSA_PROFILE_MISSING_PHASE);
+    CHECK(r.phase != nullptr && std::strcmp(r.phase, "attention") == 0);
+}
+
+// Negative control: expect() is inert while the profiler is disabled.
+static void test_expect_disabled() {
+    QsaPhaseProfiler prof;
+    prof.begin_step(14, false);
+    prof.expect(QSA_PHASE_SCORE);
+    CHECK(!prof.enabled());
+    QsaProfileReport r = prof.collect(14);
+    CHECK(r.status == QSA_PROFILE_DISABLED);
+}
+
 int main() {
     if (!has_cuda_device()) {
         std::printf("SKIP: no CUDA device\n");
@@ -145,7 +195,11 @@ int main() {
     test_missing_phase();
     test_expected_phase_missing();
     test_drift();
+    test_overflow_precedes_event_error();
+    test_unmatched_stop();
+    test_expected_mask_names_missing();
+    test_expect_disabled();
     test_disabled();
-    std::printf("PASS: qsa phase profile (overlap ids/times, missing phase, drift, disabled)\n");
+    std::printf("PASS: qsa phase profile (overlap ids/times, missing phase, drift, overflow, disabled)\n");
     return 0;
 }
