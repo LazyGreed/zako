@@ -446,16 +446,17 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
     const SamplingParams& sp,
     bool stream_protocol,
     const std::string& mode,
-    int gamma)
+    int gamma,
+    const VisionPrefillPlan& plan)
 {
     GenStats st{};
     if (prompt_ids.empty() || max_new <= 0) return st;
 
-    prefix_cache.load_env_override();
+    auto* cache = prefix_cache.begin_request(active_vis_emb || active_aud_emb);
     int n_prompt = static_cast<int>(prompt_ids.size());
     if (n_prompt >= max_seq) n_prompt = max_seq - 1;
 
-    int reuse_len = prefix_cache.compute_reuse_len(prompt_ids, n_prompt);
+    int reuse_len = cache ? cache->compute_reuse_len(prompt_ids, n_prompt) : 0;
     if (reuse_len == 0) {
         release_global_kv_pages(0);
     }
@@ -471,7 +472,7 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
             CUDA_CHECK(cudaStreamSynchronize(stream));
             return st;
         }
-        int step = std::min(chunk_cap, n_prompt - pos);
+        const int step = plan.step(pos, n_prompt, chunk_cap);
         bool is_last = (pos + step == n_prompt);
         if (!prepare_global_write_range(0, pos, step)) {
             std::fprintf(stderr, "[zako-gemma4] OOM allocating global KV pages (pos=%d step=%d)\n", pos, step);
@@ -483,8 +484,10 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
         pos += step;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    prefix_cache.commit_prefill(prompt_ids.data(), reuse_len, n_prompt);
-    dedup_or_register_cow_prefix_pages(0, prompt_ids.data(), n_prompt);
+    if (cache) {
+        cache->commit_prefill(prompt_ids.data(), reuse_len, n_prompt);
+        dedup_or_register_cow_prefix_pages(0, prompt_ids.data(), n_prompt);
+    }
     auto t_pf1 = std::chrono::steady_clock::now();
     double pf_sec = std::chrono::duration<double>(t_pf1 - t_pf0).count();
     st.pf_tps = (pf_sec > 1e-9) ? (static_cast<double>(n_prompt) / pf_sec) : 0.0;
@@ -539,7 +542,7 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
                 break;
             }
             forward_decode_b1(next_tok, pos);
-            prefix_cache.append_token(next_tok);
+            if (cache) cache->append_token(next_tok);
             pos += 1;
             next_tok = sample_token_with_grammar(sp, rng, token_counts, scratch_dist, active_grammar, 0);
         }
@@ -580,7 +583,7 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
                     break;
                 }
                 forward_decode_b1(next_tok, pos);
-                prefix_cache.append_token(next_tok);
+                if (cache) cache->append_token(next_tok);
                 pos += 1;
                 next_tok = sample_token(sp, rng, token_counts, scratch_dist);
                 h_backbone_ptr = d_h_norm;
@@ -703,7 +706,7 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
                     skip_rounds = 6;
                 }
             }
-            prefix_cache.append_verified(verify_ids.data(), 1 + n_acc, B);
+            if (cache) cache->append_verified(verify_ids.data(), 1 + n_acc, B);
             pos += 1 + n_acc;
 
             if (hit_stop || pos >= max_seq) break;

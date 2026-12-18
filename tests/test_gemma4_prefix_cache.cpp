@@ -191,13 +191,34 @@ static void test_speculative_verify_and_env_toggle() {
     unsetenv("ZAKO_GEMMA4_PREFIX_CACHE");
 }
 
+static void test_multimodal_cache_isolation() {
+    Gemma4PrefixCache cache(1024, 2144);
+    auto ids = make_seq(16);
+    ids.insert(ids.end(), 560, 258880);
+    ids.insert(ids.end(), {258881, 5, 6});
+    cache.commit_prefill(ids.data(), 0, 100);
+    assert(cache.compute_reuse_len(ids) == 100); // Would resume inside the image.
+    auto* request = cache.begin_request(true);
+    assert(!request);
+    assert(cache.cached_tokens.empty() && cache.valid_len == 0 && cache.written_len == 0);
+    auto* text = cache.begin_request(false);
+    assert(text && text->compute_reuse_len(ids) == 0);
+    text->commit_prefill(ids.data(), 0, 16);
+    text->append_token(ids[16]);
+    text->append_verified(ids.data() + 17, 2, 4);
+    assert(text->compute_reuse_len(ids) == 19);
+    assert(!cache.begin_request(true));
+    assert(cache.begin_request(false)->compute_reuse_len(ids) == 0);
+}
+
 int main() {
+    test_multimodal_cache_isolation();
     test_empty_and_reset();
     test_exact_multiturn_continuation();
     test_prompt_equals_lcp_reevaluates_last_token();
     test_single_token_divergence();
     test_sliding_window_overwrite_safety();
     test_speculative_verify_and_env_toggle();
-    std::printf("[PASS] test_gemma4_prefix_cache: all 6 test suites passed\n");
+    std::printf("[PASS] test_gemma4_prefix_cache: all 7 test suites passed\n");
     return 0;
 }

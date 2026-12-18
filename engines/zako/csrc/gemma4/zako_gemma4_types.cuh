@@ -602,7 +602,7 @@ public:
 
     bool load(const std::string& model_path, const std::string& assistant_path,
               int max_seq_in, KvFormat kv_fmt, bool q4_lmhead = true,
-              int max_slots_in = 1, int max_parked_slots_in = 0);
+              int max_slots_in = 1, int max_parked_slots_in = 0, bool with_vision = false);
 
     // KV cache, paged global KV, COW prefix dedup & slot helpers (zako_gemma4_kv.cuh)
     Gemma4SharedKVView make_shared_kv_view(int layer_idx) const;
@@ -713,7 +713,8 @@ public:
         const SamplingParams& sp,
         bool stream_protocol,
         const std::string& mode = "auto",
-        int gamma = 4);
+        int gamma = 4,
+        const VisionPrefillPlan& plan = {});
 
     // Serve-batch protocol & helpers (zako_gemma4_serve.cuh)
     static zako_grammar::GrammarMode parse_grammar_mode_str(const std::string& s);

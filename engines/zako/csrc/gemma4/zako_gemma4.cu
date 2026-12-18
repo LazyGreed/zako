@@ -170,7 +170,8 @@ int main(int argc, char** argv) {
     if (!tokenizer_arg.empty()) {
         engine.tokenizer_path = tokenizer_arg;
     }
-    if (!engine.load(model_path, assistant_path, max_seq, kv_fmt, use_q4_lmhead, max_slots, max_parked_slots)) {
+    if (!engine.load(model_path, assistant_path, max_seq, kv_fmt, use_q4_lmhead,
+                     max_slots, max_parked_slots, !vision_path.empty())) {
         return 1;
     }
 
@@ -306,6 +307,7 @@ int main(int argc, char** argv) {
 
             __nv_bfloat16* d_vis_emb = nullptr;
             int n_vis = 0;
+            gemma4::VisionPrefillPlan plan;
             const bool has_vision = !ipc_vis_shm.empty();
             if (has_vision) {
                 if (!engine.vision || !engine.vision->is_loaded()) {
@@ -320,6 +322,11 @@ int main(int argc, char** argv) {
                     if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
                     std::fprintf(stderr, "[zako-gemma4] read_vis_shm failed: %s\n", vis_err.c_str());
                     if (!client.send_err(hdr.req_id, 5u, "vision_shm_error")) break;
+                    continue;
+                }
+                if (!plan.prepare(pids, vis_pkt, engine.vision->config(), engine.max_seq, engine.chunk_cap)) {
+                    if (!ipc_aud_shm.empty()) unlink_vis_shm_safe(ipc_aud_shm);
+                    if (!client.send_err(hdr.req_id, 5u, "invalid_vision_span")) break;
                     continue;
                 }
                 const int est_vis = vis_pkt.total_soft_tokens(engine.vision->config().pooling_kernel_size);
@@ -396,11 +403,6 @@ int main(int argc, char** argv) {
                 engine.active_aud_offset = 0;
             }
 
-            if (has_vision || has_audio) {
-                engine.prefix_cache.reset();
-                engine.release_global_kv_pages(0);
-            }
-
             auto cleanup_vision = [&]() {
                 if (has_vision || has_audio) {
                     engine.active_vis_emb    = nullptr;
@@ -451,17 +453,17 @@ int main(int argc, char** argv) {
                 return false;
             };
 
-            engine.prefix_cache.load_env_override();
+            auto* cache = engine.prefix_cache.begin_request(has_vision || has_audio);
             int n_prompt = static_cast<int>(pids.size());
             if (n_prompt >= engine.max_seq) n_prompt = engine.max_seq - 1;
-            const int reuse_len = engine.prefix_cache.compute_reuse_len(pids, n_prompt);
+            const int reuse_len = cache ? cache->compute_reuse_len(pids, n_prompt) : 0;
             if (reuse_len == 0) engine.release_global_kv_pages(0);
             int pos = reuse_len;
             auto t_pf0 = std::chrono::steady_clock::now();
             bool kv_oom = false;
             while (pos < n_prompt) {
                 if (check_ipc_cancel()) break;
-                const int step = std::min(engine.chunk_cap, n_prompt - pos);
+                const int step = plan.step(pos, n_prompt, engine.chunk_cap);
                 const bool is_last = (pos + step == n_prompt);
                 if (!engine.prepare_global_write_range(0, pos, step)) {
                     kv_oom = true;
@@ -488,8 +490,10 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            engine.prefix_cache.commit_prefill(pids.data(), reuse_len, n_prompt);
-            engine.dedup_or_register_cow_prefix_pages(0, pids.data(), n_prompt);
+            if (cache) {
+                cache->commit_prefill(pids.data(), reuse_len, n_prompt);
+                engine.dedup_or_register_cow_prefix_pages(0, pids.data(), n_prompt);
+            }
             auto t_pf1 = std::chrono::steady_clock::now();
             const double pf_sec = std::chrono::duration<double>(t_pf1 - t_pf0).count();
             const double pf_tps = (pf_sec > 1e-9) ? (static_cast<double>(n_prompt) / pf_sec) : 0.0;
@@ -549,7 +553,7 @@ int main(int argc, char** argv) {
                 if (check_ipc_cancel()) break;
                 if (!engine.prepare_global_write_range(0, pos, 1)) break;
                 engine.forward_decode_b1(next_tok, pos);
-                engine.prefix_cache.append_token(next_tok);
+                if (cache) cache->append_token(next_tok);
                 pos += 1;
                 if (force_close_think) {
                     next_tok = gemma4::kGemma4EndChannelTok;
@@ -654,6 +658,7 @@ int main(int argc, char** argv) {
             __nv_bfloat16* d_vis_emb = nullptr;
             int n_vis = 0;
             gemma4::VisionShmPacket vis_pkt;
+            gemma4::VisionPrefillPlan plan;
             const bool has_vision = !vis_shm.empty();
             if (has_vision) {
                 if (!engine.vision || !engine.vision->is_loaded()) {
@@ -668,6 +673,12 @@ int main(int argc, char** argv) {
                     if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                     std::fprintf(stderr, "[zako-gemma4] read_vis_shm failed: %s\n", vis_err.c_str());
                     std::printf("ERR vision_shm_error\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (!plan.prepare(pids, vis_pkt, engine.vision->config(), engine.max_seq, engine.chunk_cap)) {
+                    if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
+                    std::printf("ERR invalid_vision_span\n");
                     std::fflush(stdout);
                     continue;
                 }
@@ -774,11 +785,6 @@ int main(int argc, char** argv) {
                 engine.active_aud_n      = n_aud;
                 engine.active_aud_offset = 0;
             }
-            if (has_vision || has_audio) {
-                // Bypass prefix-cache reuse for image/audio-bearing prompts
-                engine.prefix_cache.reset();
-                engine.release_global_kv_pages(0);
-            }
 
             std::unordered_set<int32_t> stops;
             if (stops_csv == "-" || stops_csv == "default") {
@@ -794,7 +800,7 @@ int main(int argc, char** argv) {
             std::string active_mode = (req_mode == "auto" || req_mode == "-" || req_mode.empty())
                 ? default_mode
                 : req_mode;
-            auto st = engine.generate(pids, req_max_new, stops, req_sp, true, active_mode, gamma);
+            auto st = engine.generate(pids, req_max_new, stops, req_sp, true, active_mode, gamma, plan);
             if (has_vision || has_audio) {
                 engine.active_vis_emb    = nullptr;
                 engine.active_vis_n      = 0;

@@ -334,7 +334,7 @@ inline DeviceLinearNVFP4 Gemma4Engine::load_linear_nvfp4(const std::string& hf_p
 
 inline bool Gemma4Engine::load(const std::string& model_path, const std::string& assistant_path,
                                int max_seq_in, KvFormat kv_fmt, bool q4_lmhead,
-                               int max_slots_in, int max_parked_slots_in) {
+                               int max_slots_in, int max_parked_slots_in, bool with_vision) {
     max_seq          = std::max(64, max_seq_in);
     kv_format        = kv_fmt;
     use_fp8_kv       = (kv_fmt == KvFormat::FP8);
@@ -434,10 +434,10 @@ inline bool Gemma4Engine::load(const std::string& model_path, const std::string&
         }
     }
 
-    // Under tight VRAM caps (<= 12 GiB), cap prefill chunk_cap to 1024 to save ~830 MiB scratch for hot experts
+    // Budget scratch and sliding KV for one full image only when --vision is enabled.
     const size_t probe_cap = Gemma4UvaSpillPlan::detect_vram_cap_bytes(0);
     if (probe_cap <= (12ULL << 30)) {
-        chunk_cap = std::min(chunk_cap, 1024);
+        chunk_cap = std::min(chunk_cap, with_vision ? kMaxImageTokens : 1024);
     }
 
     size_t est_kv_bytes = 0;

@@ -131,6 +131,25 @@ static void test_shm_roundtrip_bf16_and_validation() {
     assert(pkt.total_soft_tokens(3) == 2);
     assert(pkt.patches_bf16[0] == 0x3F80u);
 
+    // Legacy packets may omit the count. A nonzero count must match each grid.
+    grids[0].n_soft_tokens = 0;
+    std::memcpy(raw.data() + sizeof(hdr), grids, sizeof(grids));
+    assert(write_shm_bytes(shm_name, raw));
+    assert(read_vis_shm(shm_name, pkt, &err) && pkt.total_soft_tokens() == 2);
+    grids[1].n_soft_tokens = 2;
+    std::memcpy(raw.data() + sizeof(hdr), grids, sizeof(grids));
+    assert(write_shm_bytes(shm_name, raw));
+    assert(!read_vis_shm(shm_name, pkt, &err));
+    assert(!shm_exists(shm_name));
+
+    grids[0] = {3, 6, 18, 1}; // Under-reporting would allocate one row for two outputs.
+    hdr.num_images = 1;
+    std::memcpy(raw.data(), &hdr, sizeof(hdr));
+    std::memcpy(raw.data() + sizeof(hdr), grids, sizeof(grids[0]));
+    assert(write_shm_bytes(shm_name, raw));
+    assert(!read_vis_shm(shm_name, pkt, &err));
+    assert(!shm_exists(shm_name));
+
     // Reject path traversal
     assert(!read_vis_shm("../etc/passwd", pkt, &err));
 
@@ -191,7 +210,78 @@ static void test_g4vis_sidecar_header(const std::string& g4vis_path) {
                 hdr.n_tensors, static_cast<unsigned long long>(fsz));
 }
 
+static void test_prefill_boundaries() {
+    VisionPrefillPlan text;
+    assert(text.step(0, 1500, 1024) == 1024);
+    assert(text.step(1024, 1500, 512) == 476);
+    for (bool unified : {false, true}) {
+        Gemma4VisionConfig cfg;
+        cfg.is_unified = unified;
+        cfg.image_token_id = unified ? 12345 : 258880;
+        const int32_t image = cfg.image_token_id;
+        for (int length : {512, 560, 1024, 1120}) {
+            VisionShmPacket pkt;
+            pkt.images = {{48, 3 * (length / 16), 0, length}};
+            for (int prefix : {0, 1, 511, 512, 1023, 1024}) {
+                std::vector<int32_t> ids(prefix, 9);
+                ids.insert(ids.end(), length, image);
+                ids.push_back(7);
+                VisionPrefillPlan plan;
+                assert(plan.prepare(ids, pkt, cfg, 4096, 1120));
+                for (int target : {16, 512, 560, 1024, 1120, 4096}) {
+                    int n = static_cast<int>(ids.size());
+                    for (int pos = 0; pos < n;) {
+                        int c = plan.step(pos, n, target);
+                        assert(c > 0 && c <= 1120 && pos + c <= n);
+                        if (c > target) assert(pos == prefix && c == length);
+                        pos += c;
+                        assert(pos <= prefix || pos >= prefix + length);
+                    }
+                }
+            }
+        }
+
+        VisionShmPacket pkt;
+        pkt.images = {{60, 84, 0, 560}, {84, 120, 5040, 1120}};
+        std::vector<int32_t> ids(560, image);
+        ids.push_back(cfg.audio_token_id);
+        ids.insert(ids.end(), 1120, image);
+        ids.push_back(17);
+        VisionPrefillPlan plan;
+        const int n = static_cast<int>(ids.size());
+        assert(plan.prepare(ids, pkt, cfg, 4096, 1120));
+        assert(plan.step(0, n, 0) == 560);
+        assert(plan.step(0, n, 512) == 560);
+        assert(plan.step(560, n, 1120) == 1);
+        assert(plan.step(561, n, 512) == 1120);
+        assert(plan.step(1681, n, 1120) == 1);
+        auto long_prompt = ids;
+        long_prompt.insert(long_prompt.begin(), 4095, 1);
+        const int long_n = static_cast<int>(long_prompt.size());
+        assert(plan.prepare(long_prompt, pkt, cfg, 8192, 4096));
+        assert(plan.step(0, long_n, 4096) == 4095);
+        assert(plan.step(4095, long_n, 4096) == n);
+        assert(!plan.prepare(ids, pkt, cfg, 4096, 1024));
+        assert(!plan.prepare(ids, pkt, cfg, n - 1, 1120));
+        std::swap(pkt.images[0], pkt.images[1]);
+        assert(!plan.prepare(ids, pkt, cfg, 4096, 1120));
+        std::swap(pkt.images[0], pkt.images[1]);
+        ids.push_back(image);
+        assert(!plan.prepare(ids, pkt, cfg, 4096, 1120));
+        ids.resize(n - 2);
+        assert(!plan.prepare(ids, pkt, cfg, 4096, 1120));
+        pkt.images[0].soft_tokens = 559;
+        assert(pkt.total_soft_tokens() < 0);
+        pkt.images[0] = {61, 84, 0, 0};
+        assert(pkt.total_soft_tokens() < 0);
+        pkt.images[0] = {3, 3363, 0, 0};
+        assert(pkt.total_soft_tokens() < 0);
+    }
+    std::printf("[PASS] test_prefill_boundaries\n");
+}
+
 int main(int argc, char** argv) {
+    test_prefill_boundaries();
     test_shm_roundtrip_f32();
     test_shm_roundtrip_bf16_and_validation();
     const std::string default_path =
