@@ -58,7 +58,8 @@ constexpr int N_ITER = 40;
 constexpr uint32_t DEFAULT_SEED = 0xC0FFEE15u;
 constexpr int SKEW_HOT_EXPERTS = 2;      // skewed: experts taking most assignments
 constexpr int SKEW_HOT_PCT = 75;         // skewed: share of assignments to hot experts
-constexpr int SPARSE_ACTIVE_EXPERTS = 4; // sparse: experts with any assignment
+constexpr int SPARSE_ACTIVE_EXPERTS = TOP_K; // sparse: experts with any assignment
+static_assert(SPARSE_ACTIVE_EXPERTS >= TOP_K, "sparse routing must allow TOP_K distinct experts");
 
 static inline uint32_t xorshift32(uint32_t& state) {
     state ^= state << 13;
@@ -84,24 +85,46 @@ static bool parse_workload(const char* s, Workload& out) {
     return false;
 }
 
+// xorshift32 has an absorbing state at zero, so mix the seed instead of
+// substituting the default: --seed=0 stays a valid, distinct seed.
+static inline uint32_t seed_state(uint32_t seed) {
+    return seed * 2654435761u + 0x9E3779B9u;
+}
+
 // Routing for one workload. Default reproduces the original round-robin exactly;
-// skewed and sparse are deterministic in `seed`.
+// skewed and sparse are deterministic in `seed`. Each token gets distinct expert
+// ids: real top-k routing selects without replacement, and a repeated id would
+// double-count one expert in the grouping.
 static void fill_topk_ids(Workload w, uint32_t seed, int n_tokens, int topk, int n_exp,
                           std::vector<int>& ids) {
-    ids.resize((size_t)n_tokens * topk);
+    ids.assign((size_t)n_tokens * topk, 0);
     if (w == Workload::Default) {
         for (int t = 0; t < n_tokens; ++t)
             for (int k = 0; k < topk; ++k) ids[(size_t)t * topk + k] = (k * 3 + t * 5) % n_exp;
         return;
     }
-    uint32_t rng = seed != 0 ? seed : DEFAULT_SEED;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (w == Workload::Skewed && (xorshift32(rng) % 100u) < (uint32_t)SKEW_HOT_PCT)
-            ids[i] = (int)(xorshift32(rng) % (uint32_t)SKEW_HOT_EXPERTS);
-        else if (w == Workload::Sparse)
-            ids[i] = (int)(xorshift32(rng) % (uint32_t)SPARSE_ACTIVE_EXPERTS);
-        else
-            ids[i] = (int)(xorshift32(rng) % (uint32_t)n_exp);
+    const int sparse_n = std::min(SPARSE_ACTIVE_EXPERTS, n_exp);
+    uint32_t rng = seed_state(seed);
+    for (int t = 0; t < n_tokens; ++t) {
+        int* row = ids.data() + (size_t)t * topk;
+        for (int k = 0; k < topk; ++k) {
+            int id = -1;
+            for (int attempt = 0; attempt < 64 && id < 0; ++attempt) {
+                int cand;
+                if (w == Workload::Skewed && (xorshift32(rng) % 100u) < (uint32_t)SKEW_HOT_PCT)
+                    cand = (int)(xorshift32(rng) % (uint32_t)SKEW_HOT_EXPERTS);
+                else if (w == Workload::Sparse)
+                    cand = (int)(xorshift32(rng) % (uint32_t)sparse_n);
+                else
+                    cand = (int)(xorshift32(rng) % (uint32_t)n_exp);
+                if (std::find(row, row + k, cand) == row + k) id = cand;
+            }
+            if (id < 0) { // deterministic fallback; only reachable if topk > n_exp
+                for (int e = 0; e < n_exp && id < 0; ++e)
+                    if (std::find(row, row + k, e) == row + k) id = e;
+            }
+            row[k] = id;
+        }
     }
 }
 
@@ -111,11 +134,17 @@ struct RoutingStats {
     int max_count = 0;
 };
 
-static bool routing_stats(const std::vector<int>& ids, int n_exp, RoutingStats& s) {
+static bool routing_stats(const std::vector<int>& ids, int n_exp, int topk, RoutingStats& s) {
+    if (topk <= 0 || ids.empty() || ids.size() % (size_t)topk != 0) return false;
     std::vector<int> cnt((size_t)n_exp, 0);
-    for (int id : ids) {
-        if (id < 0 || id >= n_exp) return false;
-        ++cnt[id];
+    for (size_t base = 0; base < ids.size(); base += (size_t)topk) {
+        for (int k = 0; k < topk; ++k) {
+            int id = ids[base + (size_t)k];
+            if (id < 0 || id >= n_exp) return false;
+            for (int j = 0; j < k; ++j)
+                if (ids[base + (size_t)j] == id) return false; // duplicate expert for one token
+            ++cnt[id];
+        }
     }
     s = {};
     s.total = (int)ids.size();
@@ -131,7 +160,7 @@ static bool workload_shape_ok(Workload w, const RoutingStats& s, int n_exp) {
     if (s.total <= 0 || s.active <= 0 || s.active > n_exp) return false;
     switch (w) {
         case Workload::Sparse: return s.active <= SPARSE_ACTIVE_EXPERTS;
-        case Workload::Skewed: return s.active >= 8 && s.max_count * 4 >= s.total;
+        case Workload::Skewed: return s.active >= 8 && s.max_count * n_exp >= s.total * 2; // >=2x uniform
         default: return s.active == n_exp && s.max_count * n_exp == s.total;
     }
 }
@@ -292,26 +321,37 @@ static int run_self_test() {
         for (int k = 0; k < K; ++k) same = same && a[(size_t)t * K + k] == (k * 3 + t * 5) % E;
     expect(same, "default workload changed");
 
-    // Opt-in workloads are reproducible and keep their promised shape.
-    for (Workload w : {Workload::Skewed, Workload::Sparse}) {
-        fill_topk_ids(w, 1234u, B, K, E, a);
-        fill_topk_ids(w, 1234u, B, K, E, b);
-        expect(a == b, "workload not reproducible for a fixed seed");
-        RoutingStats s;
-        expect(routing_stats(a, E, s), "workload produced an out-of-range expert id");
-        expect(workload_shape_ok(w, s, E), "workload shape not honored");
+    // Every workload, including seed 0, is reproducible, duplicate-free per
+    // token, and keeps its promised shape.
+    for (Workload w : {Workload::Default, Workload::Skewed, Workload::Sparse}) {
+        for (uint32_t seed : {0u, 1234u}) {
+            fill_topk_ids(w, seed, B, K, E, a);
+            fill_topk_ids(w, seed, B, K, E, b);
+            expect(a == b, "workload not reproducible for a fixed seed");
+            RoutingStats s;
+            expect(routing_stats(a, E, K, s), "workload has an out-of-range or duplicate expert id");
+            expect(workload_shape_ok(w, s, E), "workload shape not honored");
+        }
     }
+    // Seed 0 must not silently alias the default seed.
+    fill_topk_ids(Workload::Skewed, 0u, B, K, E, a);
+    fill_topk_ids(Workload::Skewed, DEFAULT_SEED, B, K, E, b);
+    expect(a != b, "seed 0 silently mapped to the default seed");
 
-    // Negative: a routing that breaks the sparse shape or range is rejected.
+    // Negative: a routing that breaks the sparse shape, range or per-token
+    // uniqueness is rejected.
     fill_topk_ids(Workload::Sparse, 1234u, B, K, E, a);
     RoutingStats s;
     b = a;
-    for (size_t i = 0; i < b.size(); ++i) b[i] = (int)(i % 8);
-    expect(routing_stats(b, E, s) && !workload_shape_ok(Workload::Sparse, s, E),
+    for (size_t i = 0; i < b.size(); ++i) b[i] = (int)(i % (size_t)(SPARSE_ACTIVE_EXPERTS + 1));
+    expect(routing_stats(b, E, K, s) && !workload_shape_ok(Workload::Sparse, s, E),
            "negative: non-sparse routing accepted");
     b = a;
     b[0] = E;
-    expect(!routing_stats(b, E, s), "negative: out-of-range expert accepted");
+    expect(!routing_stats(b, E, K, s), "negative: out-of-range expert accepted");
+    b = a;
+    b[1] = b[0];
+    expect(!routing_stats(b, E, K, s), "negative: duplicate expert id per token accepted");
 
     // Negative: changed expert ids must change the grouping fingerprint.
     std::vector<int> off = {0, 3, 6}, act = {1, 4}, tok = {0, 1, 2}, slot = {0, 0, 1};
@@ -357,7 +397,8 @@ void run_bench(Workload workload, uint32_t seed) {
     std::vector<int> h_topk_ids;
     fill_topk_ids(workload, seed, B, TOP_K, N_ACT_EXP, h_topk_ids);
     RoutingStats route_stats;
-    CHECK_TRUE(routing_stats(h_topk_ids, N_ACT_EXP, route_stats), "routing expert id out of range");
+    CHECK_TRUE(routing_stats(h_topk_ids, N_ACT_EXP, TOP_K, route_stats),
+               "routing expert id out of range or duplicated per token");
     CHECK_TRUE(workload_shape_ok(workload, route_stats, N_ACT_EXP), "routing workload shape mismatch");
     printf("ROUTING: %s seed=0x%08x active=%d max=%d assignments=%d\n", workload_name(workload), seed,
            route_stats.active, route_stats.max_count, route_stats.total);
