@@ -1085,7 +1085,7 @@
             return;
         }
 
-        if (is_verify) {
+        if (is_verify || is_batch_decode) {
             ps_cur = prof_begin(PC_LM);
             run_hc(final_mixer, d_h, d_h_in, nullptr, T);
             static int lm_tc_min_t = std::getenv("ZAKO_TC_LM") ? std::atoi(std::getenv("ZAKO_TC_LM")) : 32;
@@ -1096,6 +1096,10 @@
                 run_lm_head_topk32_tc(d_h_in, d_scand_v, d_scand_i, T);
             } else if (!apx_force_w4 && need_logits != 0 && T >= lm_tc_samp_min_t) {
                 run_lm_head_scatter_tc(d_h_in, d_logits, nullptr, T);
+                if (is_batch_decode) {
+                    qwen4_argmax_stage1_batched_kernel<<<dim3(256, T), 256, 0, stream>>>(d_logits, d_arg_v, d_arg_i, VOCAB);
+                    qwen4_argmax_stage2_batched_kernel<<<T, 256, 0, stream>>>(d_arg_v, d_arg_i, d_out_tok, 256);
+                }
             } else {
                 run_lm_head_batched(d_h_in, d_logits, T);
                 qwen4_argmax_stage1_batched_kernel<<<dim3(256, T), 256, 0, stream>>>(d_logits, d_arg_v, d_arg_i, VOCAB);
