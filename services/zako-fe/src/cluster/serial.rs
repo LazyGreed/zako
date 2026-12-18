@@ -466,6 +466,18 @@ impl ClusterState {
             let changed = self.changed.notified();
             {
                 let mut inner = self.inner.write().map_err(|_| DispatchError::Unavailable)?;
+                // The lock wait can outlast the deadline: recheck while holding the
+                // write guard so an expired waiter never takes a lease.
+                if tokio::time::Instant::now() >= deadline {
+                    if ticket.queued {
+                        inner
+                            .serial
+                            .pending
+                            .retain(|w| !Arc::ptr_eq(w, &ticket.waiter));
+                        ticket.queued = false;
+                    }
+                    return Err(DispatchError::Timeout);
+                }
                 if !ticket.queued {
                     if inner.candidates(&ticket.waiter).next().is_none() {
                         return Err(DispatchError::Unavailable);
@@ -504,7 +516,10 @@ impl ClusterState {
                 }
                 // Full queues may still admit immediately serviceable work for an idle group.
                 if inner.serial.pending.len() > MAX_PENDING {
-                    inner.serial.pending.pop();
+                    inner
+                        .serial
+                        .pending
+                        .retain(|w| !Arc::ptr_eq(w, &ticket.waiter));
                     ticket.queued = false;
                     return Err(DispatchError::Full);
                 }
@@ -724,6 +739,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timely_waiter_acquires_exactly_once() {
+        let c = pool(1);
+        let first = request(&c, "a", 0).await;
+        let mut waiter = Box::pin(request(&c, "b", 0));
+        pending(waiter.as_mut());
+        assert_eq!(c.inner.read().unwrap().serial.pending.len(), 1);
+        drop(first);
+        let (_node, lease) = waiter.await;
+        assert_eq!(c.status().total_active_requests, 1);
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        drop(lease);
+        assert_eq!(c.status().total_active_requests, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn expired_waiter_is_rechecked_under_the_lock_and_removed() {
+        let mut c = pool(1);
+        let held = request(&c, "a", 0).await;
+        c.serial_wait = Duration::from_millis(30);
+        let mut waiter = Box::pin(c.reserve("q", None, &[], Some(("b", 0)), PROMPT));
+        pending(waiter.as_mut());
+        // Block the waiter on the write guard past its deadline. It must not
+        // take the lease that frees up while the guard is held.
+        let guard = c.inner.write().unwrap();
+        c.changed.notify_waiters();
+        std::thread::sleep(Duration::from_millis(80));
+        drop(guard);
+        assert!(matches!(waiter.await, Err(DispatchError::Timeout)));
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        assert_eq!(c.status().total_active_requests, 1);
+        drop(held);
+        assert_eq!(c.status().total_active_requests, 0);
+    }
+
+    #[tokio::test]
     async fn timeout_and_full_queue_do_not_leak() {
         let mut c = pool(1);
         let first = request(&c, "a", 0).await;
@@ -743,6 +793,8 @@ mod tests {
             c.reserve("q", None, &[], None, &[]).await,
             Err(DispatchError::Full)
         ));
+        // The rejected request is removed; queued waiters keep their places.
+        assert_eq!(c.inner.read().unwrap().serial.pending.len(), MAX_PENDING);
         drop(queue);
         drop(first);
         assert!(c.inner.read().unwrap().serial.pending.is_empty());
