@@ -1,0 +1,92 @@
+name: Worker Release
+
+# Stages a revision-bound, digest-checked zako-worker binary and simulates the
+# service restart with fake systemd/health controls. Never deploys to a live
+# host and never publishes a release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Revision name for the staged release (e.g. git SHA)
+        required: true
+        type: string
+      sha256:
+        description: Expected SHA-256 of the built zako-worker binary
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stage-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build worker
+        run: cargo build --manifest-path services/Cargo.toml --release -p zako-worker -j1
+
+      - name: Verify candidate digest
+        env:
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          actual="$(sha256sum services/target/release/zako-worker | cut -d' ' -f1)"
+          if [ "$actual" != "$EXPECTED_SHA256" ]; then
+            echo "digest mismatch: expected $EXPECTED_SHA256, got $actual" >&2
+            exit 1
+          fi
+
+      - name: Run deploy flow tests
+        run: python -m pytest -q tests/test_worker_deploy.py
+
+      - name: Simulate staging and restart
+        env:
+          REVISION: ${{ inputs.revision }}
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/zako-worker-deploy"
+          controls="$RUNNER_TEMP/zako-worker-controls"
+          rm -rf "$root" "$controls"
+          mkdir -p "$root/releases/previous" "$controls"
+
+          printf '#!/bin/sh\necho previous\n' > "$root/releases/previous/zako-worker"
+          chmod 0755 "$root/releases/previous/zako-worker"
+          sha256sum "$root/releases/previous/zako-worker" | cut -d' ' -f1 \
+            > "$root/releases/previous/SHA256"
+          echo previous > "$root/releases/previous/REVISION"
+          ln -s "$root/releases/previous" "$root/current"
+          echo previous > "$root/revision"
+
+          cat > "$controls/systemctl" <<'SH'
+          #!/bin/sh
+          echo "$@" >> "$SYSTEMCTL_LOG"
+          SH
+          cat > "$controls/health" <<'SH'
+          #!/bin/sh
+          echo "$ZAKO_PROBE_REVISION $ZAKO_PROBE_BINARY" >> "$PROBE_LOG"
+          SH
+          chmod 0755 "$controls/systemctl" "$controls/health"
+
+          export ZAKO_DEPLOY_ROOT="$root"
+          export SYSTEMCTL="$controls/systemctl"
+          export SYSTEMCTL_LOG="$controls/systemctl.log"
+          export ZAKO_HEALTH_PROBE="$controls/health"
+          export ZAKO_HEALTH_ATTEMPTS=2
+          export ZAKO_HEALTH_INTERVAL=0
+          export PROBE_LOG="$controls/probe.log"
+
+          deploy/deploy-worker.sh \
+            --revision "$REVISION" \
+            --binary services/target/release/zako-worker \
+            --sha256 "$EXPECTED_SHA256"
+
+          test "$(readlink "$root/current")" = "$root/releases/$REVISION"
+          test "$(cat "$root/revision")" = "$REVISION"
+          grep -q "restart zako-worker.service" "$SYSTEMCTL_LOG"
+          grep -q "$REVISION" "$PROBE_LOG"

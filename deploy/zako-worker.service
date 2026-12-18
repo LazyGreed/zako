@@ -4,6 +4,10 @@
 #   cargo build --manifest-path services/Cargo.toml --release -p zako-worker
 #   mkdir -p ~/.config/systemd/user ~/.config/zako
 #   cp deploy/zako-worker.service ~/.config/systemd/user/zako-worker.service
+#   # Stage the binary (revision-bound, digest-checked) instead of copying it:
+#   #   deploy/deploy-worker.sh --revision <rev> --binary services/target/release/zako-worker \
+#   #       --sha256 "$(sha256sum services/target/release/zako-worker | cut -d' ' -f1)"
+#   # Roll back with deploy/rollback-worker.sh if the candidate is unhealthy.
 #   # Create ~/.config/zako/worker.env with cluster & node overrides:
 #   #   cat <<'EOF' > ~/.config/zako/worker.env
 #   #   ZAKO_POOL_CONFIG=%h/.config/zako/worker-pool.json
@@ -31,6 +35,7 @@ Type=simple
 WorkingDirectory=%h/zako
 
 # Default worker & durability parameters (override in ~/.config/zako/worker.env)
+Environment=ZAKO_DEPLOY_ROOT=%h/.local/share/zako-worker
 Environment=ZAKO_HOST=127.0.0.1
 Environment=ZAKO_PORT=8989
 Environment=ZAKO_GATEWAY_URL=http://127.0.0.1:8990
@@ -43,7 +48,7 @@ Environment=TMPDIR=/dev/shm
 Environment=ZAKO_WORKER_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/zako/worker.env
 
-ExecStart=/bin/sh -c 'exec "$PWD/services/target/release/zako-worker" --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
+ExecStart=/bin/sh -c 'exec "${ZAKO_DEPLOY_ROOT}/current/zako-worker" --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
 
 Restart=on-failure
 RestartSec=5
