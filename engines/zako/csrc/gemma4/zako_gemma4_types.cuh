@@ -376,23 +376,34 @@ struct LayerKVCache {
 // until a shape recurs avoids paying graph instantiation for shapes that never
 // do. Deferral is opt-in (ZAKO_GEMMA4_VERIFY_GRAPH_DEFER=1); the default keeps
 // capturing on first sighting.
+//
+// Every instantiated graph holds device memory, so capture is also bounded by
+// capture_cap (default: one per in-range shape, i.e. unchanged behavior).
+// Shapes beyond the cap execute eagerly instead of capturing.
 struct VerifyGraphShapeStats {
     static constexpr int kMinB              = 2;
     static constexpr int kMaxB              = 8;
     static constexpr int kCaptureOnSighting = 2;
+    static constexpr int kMaxCaptures       = kMaxB - kMinB + 1;
 
     int  sightings[kMaxB + 1]         = {};
     bool capture_requested[kMaxB + 1] = {};
+    int  captures                    = 0;
+    int  capture_cap                 = kMaxCaptures;
     bool defer_capture               = false;
 
-    // True exactly once per in-range shape: on first sighting by default, or on
-    // the kCaptureOnSighting-th call when deferral is enabled.
+    // True exactly once per in-range shape that earns a graph: on first
+    // sighting by default, or on the kCaptureOnSighting-th call when deferral
+    // is enabled. False once capture_cap graphs have been requested, leaving
+    // the caller on its eager path.
     bool should_capture(int B) {
         if (B < kMinB || B > kMaxB) return false;
         if (capture_requested[B]) return false;
+        if (captures >= capture_cap) return false;
         ++sightings[B];
         if (defer_capture && sightings[B] < kCaptureOnSighting) return false;
         capture_requested[B] = true;
+        ++captures;
         return true;
     }
 };

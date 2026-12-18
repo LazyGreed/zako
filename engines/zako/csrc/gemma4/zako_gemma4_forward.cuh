@@ -971,7 +971,18 @@ inline void Gemma4Engine::forward_verify_batch(const int32_t* ids, int B, int po
                 const char* v = std::getenv("ZAKO_GEMMA4_VERIFY_GRAPH_DEFER");
                 return v != nullptr && v[0] == '1' && v[1] == '\0';
             }();
+            // Explicit memory cap: an operator can bound how many verify graphs
+            // may be instantiated. Unset or invalid keeps one per in-range shape.
+            static const int capture_cap = []() {
+                const char* v = std::getenv("ZAKO_GEMMA4_VERIFY_GRAPH_MAX_CAPTURES");
+                if (v == nullptr || v[0] == '\0') return VerifyGraphShapeStats::kMaxCaptures;
+                char* end = nullptr;
+                const long n = std::strtol(v, &end, 10);
+                if (end == v || *end != '\0' || n < 0) return VerifyGraphShapeStats::kMaxCaptures;
+                return static_cast<int>(std::min<long>(n, VerifyGraphShapeStats::kMaxCaptures));
+            }();
             verify_graph_shapes.defer_capture = defer_capture;
+            verify_graph_shapes.capture_cap   = capture_cap;
             if (!verify_graph_shapes.should_capture(B)) {
                 forward_chunk(ids, B, pos, true, true);
                 return;
