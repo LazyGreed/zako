@@ -376,7 +376,10 @@ input:focus, select:focus {
 .dash-sidebar {
   position: sticky;
   top: 0;
+  align-self: start;
+  flex-shrink: 0;
   height: 100vh;
+  height: 100dvh;
   width: var(--sidebar-w);
   background: var(--paper-alt);
   border-right: 1px solid var(--rules);
@@ -507,6 +510,7 @@ input:focus, select:focus {
 /* Main Body Column */
 .dash-body {
   min-width: 0;
+  min-height: 100vh;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -518,6 +522,7 @@ input:focus, select:focus {
   position: sticky;
   top: 0;
   z-index: 30;
+  flex-shrink: 0;
   min-height: var(--topbar-h);
   padding: 8px 36px;
   background: var(--paper);
@@ -1200,17 +1205,32 @@ input:focus, select:focus {
 }
 
 /* Policy Form */
+#panel-settings .panel-head,
+.policy-panel-head {
+  align-items: center;
+}
 .settings-form {
   border: 1px solid var(--rules);
-  background: var(--paper);
-  padding: 20px;
+  border-radius: 0;
+  background: var(--surface, var(--paper));
+  padding: 20px 22px;
   display: flex;
   flex-direction: column;
   gap: 18px;
 }
 .policy-toggle-row {
-  padding-bottom: 14px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0 0 16px;
   border-bottom: 1px solid var(--rules);
+}
+#settings-form .field input,
+.settings-form .field input {
+  height: 37px;
+  border-radius: 0;
+  padding: 0 11px;
 }
 
 /* Security 2-Column Grid */
@@ -1430,6 +1450,28 @@ body { font-size: 14px; line-height: 1.5; }
 }
 .recent-audit-section .table-wrap {
   border-radius: 0;
+}
+.ops-table-scroll {
+  max-height: 420px;
+  overflow-y: auto;
+  overflow-x: auto;
+}
+.ops-table-scroll .data-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.ops-table-scroll .data-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--paper-alt);
+  border-bottom: 1px solid var(--rules);
+}
+.ops-table-scroll .data-table tbody td {
+  border-bottom: 1px solid var(--rules);
+}
+.ops-table-scroll .data-table tbody tr:last-child td {
+  border-bottom: 0;
 }
 .audit-table th,
 .audit-table td {
@@ -2928,6 +2970,53 @@ body .switch input:focus-visible + .switch-track {
   color: var(--ink-muted, var(--graphite));
 }
 
+/* Overview Workers Active slot meter */
+.worker-active-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.worker-count {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.worker-load-meter {
+  position: relative;
+  display: inline-block;
+  width: 64px;
+  height: 6px;
+  background: var(--paper-alt);
+  border: 1px solid var(--rules);
+  border-radius: 999px;
+  overflow: hidden;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+:root[data-theme="dark"] .worker-load-meter {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .worker-load-meter {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+}
+.worker-load-meter-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--cobalt);
+  transition: width 0.2s ease;
+}
+.worker-load-meter[data-load-state="high"] .worker-load-meter-fill {
+  background: var(--warn);
+}
+.worker-load-meter[data-load-state="full"] .worker-load-meter-fill {
+  background: var(--danger);
+}
+
 /* Pi Setup view */
 .pi-setup-panel {
   position: relative;
@@ -2951,10 +3040,11 @@ body .switch input:focus-visible + .switch-track {
 }
 .pi-card-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
+  min-height: 28px;
   margin-bottom: 14px;
 }
 .pi-card-sub {
@@ -2985,6 +3075,7 @@ body .switch input:focus-visible + .switch-track {
   display: grid;
   grid-template-columns: minmax(120px, 160px) minmax(0, 1fr);
   gap: 12px;
+  margin-top: auto;
 }
 .pi-field {
   display: flex;
@@ -3024,12 +3115,16 @@ body .switch input:focus-visible + .switch-track {
 }
 .pi-mint-box {
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(96px, 1fr) auto;
   gap: 10px;
   align-items: end;
   padding: 12px;
   border: 1px dashed var(--rules);
   background: var(--paper-alt);
+}
+.pi-mint-user-field select,
+.pi-mint-user-field .ln-select {
+  min-width: 180px;
 }
 .pi-mint-action {
   display: flex;
@@ -3052,7 +3147,9 @@ body .switch input:focus-visible + .switch-track {
 .pi-cmd-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+  min-height: 37px;
   margin-top: auto;
   padding-top: 4px;
 }
@@ -3296,6 +3393,10 @@ body .switch input:focus-visible + .switch-track {
   .pi-endpoint-row,
   .pi-model-fields {
     grid-template-columns: 1fr;
+  }
+  .pi-mint-user-field select,
+  .pi-mint-user-field .ln-select {
+    min-width: 0;
   }
   .pi-agent-model-select {
     min-width: 0;

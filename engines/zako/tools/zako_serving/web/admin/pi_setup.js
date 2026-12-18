@@ -854,11 +854,11 @@
         ]),
         el("div", { className: "pi-model-fields" }, [
           el("label", { className: "pi-field" }, [
-            el("span", { className: "pi-field-label", textContent: "contextWindow" }),
+            el("span", { className: "pi-field-label", textContent: "Context window" }),
             ctxInput,
           ]),
           el("label", { className: "pi-field" }, [
-            el("span", { className: "pi-field-label", textContent: "maxTokens" }),
+            el("span", { className: "pi-field-label", textContent: "Max tokens" }),
             maxTokInput,
           ]),
           el("div", { className: "pi-field pi-field-checks" }, [

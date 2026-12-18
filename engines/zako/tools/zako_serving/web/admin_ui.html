@@ -745,14 +745,14 @@
 
         <!-- 05 / GLOBAL POLICY -->
         <section class="panel view-panel" id="panel-settings" data-view="policy" aria-labelledby="settings-heading" hidden>
-          <div class="panel-head">
+          <div class="panel-head policy-panel-head">
             <div>
               <h2 id="settings-heading" class="panel-title">Access policy</h2>
             </div>
             <div class="panel-actions">
               <span id="settings-dirty-pill" class="badge badge-warn" hidden>Unsaved changes</span>
-              <button id="reset-settings-btn" class="btn-outline btn-xs" type="button" hidden>Reset</button>
-              <button id="save-settings-btn" class="btn-primary btn-xs" type="submit" form="settings-form">Save Policy</button>
+              <button id="reset-settings-btn" class="btn-outline btn-sm" type="button" hidden>Reset</button>
+              <button id="save-settings-btn" class="btn-primary btn-sm" type="submit" form="settings-form">Save Policy</button>
             </div>
           </div>
 
@@ -855,7 +855,7 @@
               </div>
               <button id="ops-decisions-refresh" class="btn-outline btn-sm" type="button">Refresh</button>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap ops-table-scroll">
               <table id="routing-decisions-table" class="data-table audit-table">
                 <thead>
                   <tr>
@@ -874,11 +874,11 @@
           </div>
           <div class="ops-section">
             <div class="ops-section-head"><div><h3>Active sessions</h3><p>Revocation takes effect on the next authenticated request. API keys are managed separately.</p></div><button id="ops-export" class="btn-outline btn-sm" type="button">Export snapshot</button></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Account</th><th>Role</th><th>Expires</th><th>Action</th></tr></thead><tbody id="ops-sessions"></tbody></table></div>
+            <div class="table-wrap ops-table-scroll"><table class="data-table"><thead><tr><th>Account</th><th>Role</th><th>Expires</th><th>Action</th></tr></thead><tbody id="ops-sessions"></tbody></table></div>
           </div>
           <div class="ops-section">
             <div class="ops-section-head"><div><h3>Operator audit trail</h3><p>Authenticated administration mutations, retained locally. No request bodies or credentials.</p></div><button id="ops-older" class="btn-outline btn-sm" type="button">Older events</button></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Actor</th><th>Operation</th><th>HTTP</th></tr></thead><tbody id="ops-audit"></tbody></table></div>
+            <div class="table-wrap ops-table-scroll"><table class="data-table"><thead><tr><th>Time</th><th>Actor</th><th>Operation</th><th>HTTP</th></tr></thead><tbody id="ops-audit"></tbody></table></div>
           </div>
           <div id="recent-audit-section" class="ops-section recent-audit-section">
             <div class="ops-section-head">
@@ -888,7 +888,7 @@
               </div>
               <button id="recent-audit-refresh" class="btn-outline btn-sm" type="button">Refresh log</button>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap ops-table-scroll">
               <table id="recent-audit-table" class="data-table audit-table">
                 <thead>
                   <tr>

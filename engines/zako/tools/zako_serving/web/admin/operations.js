@@ -77,7 +77,7 @@
       showToast("Failed to save settings: " + err.message, "error");
     } finally {
       saveBtn.disabled = false;
-      saveBtn.textContent = "Save settings";
+      saveBtn.textContent = "Save Policy";
     }
   }
 

@@ -25,15 +25,22 @@
     const cap = Number(capacity);
     if (capacity === null || capacity === undefined || !Number.isFinite(cap) || cap <= 0) return null;
     const used = Math.max(0, Number(active) || 0);
+    const clamped = Math.min(used, cap);
+    const pct = Math.min(100, Math.round((clamped / cap) * 100));
+    const loadState = clamped <= 0 ? "idle" : pct >= 100 ? "full" : pct >= 80 ? "high" : "normal";
     const who = name ? `${name}: ` : "";
-    return el("meter", {
+    const fill = el("span", { className: "worker-load-meter-fill" });
+    fill.style.width = `${pct}%`;
+    return el("span", {
       className: "worker-load-meter",
-      min: "0",
-      max: String(cap),
-      value: String(Math.min(used, cap)),
+      role: "meter",
+      "aria-valuemin": "0",
+      "aria-valuemax": String(cap),
+      "aria-valuenow": String(clamped),
       "aria-label": `${who}${used} of ${cap} concurrency in use`,
       title: `${used} / ${cap}`,
-    });
+      dataset: { loadState },
+    }, [fill]);
   }
 
   function renderOverviewQuickTables() {
@@ -91,8 +98,10 @@
               el("td", { className: "mono-cell", textContent: n.name || "—" }),
               el("td", { className: "mono-cell", textContent: n.tier || "auto" }),
               el("td", { className: "num" }, [
-                el("span", { className: "worker-count", title: countTitle, textContent: `${fmtInt(active)} / ${hasCapacity ? fmtInt(cap) : "?"}` }),
-                meter,
+                el("span", { className: "worker-active-cell" }, [
+                  el("span", { className: "worker-count", title: countTitle, textContent: `${fmtInt(active)} / ${hasCapacity ? fmtInt(cap) : "?"}` }),
+                  meter,
+                ]),
               ]),
               el("td", {}, [el("span", { className: "badge " + stCls, textContent: st })]),
             ])
