@@ -1201,6 +1201,57 @@ mod tests {
         assert_eq!(send(headers).await.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(send(HeaderMap::new()).await.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(state.cluster.status().total_active_requests, 0);
+
+        // A pre-stream transport failure retries on the next eligible peer. The
+        // unsupported scheme fails in the client without opening a connection.
+        let mut state = FeState::new(FeConfig::default());
+        state.cluster = crate::cluster::ClusterState::with_serial_models("q");
+        for name in ["retry-a", "retry-b"] {
+            state.cluster.apply_heartbeat(
+                name, &json!({"url": format!("ftp://{name}"), "models": ["q"]}), 1.0,
+            );
+        }
+        // Draining targets must receive zero new requests, so this one never
+        // records the transport failure its URL would produce.
+        state.cluster.apply_heartbeat(
+            "drained", &json!({"url": "ftp://drained", "models": ["q"]}), 1.0,
+        );
+        state.cluster.update_node_fields("drained", &json!({"draining": true}));
+        let state = Arc::new(state);
+        let resp = handle_inference(
+            state.clone(), Method::POST, "/v1/completions", "/v1/completions",
+            HeaderMap::new(), Bytes::from_static(br#"{"model":"q","prompt":"test"}"#),
+        ).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let nodes = state.cluster.list_nodes();
+        let attempted: Vec<_> = nodes.iter().filter(|n| n.last_error.is_some()).collect();
+        assert_eq!(attempted.len(), 2, "both eligible peers must be retried");
+        assert!(nodes.iter().find(|n| n.name == "drained").unwrap().last_error.is_none());
+        assert_eq!(state.cluster.status().total_active_requests, 0);
+    }
+
+    /// Emits one SSE chunk, then fails the upstream stream.
+    struct ChunkThenError {
+        sent: bool,
+    }
+
+    impl Body for ChunkThenError {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            if self.sent {
+                Poll::Ready(Some(Err(std::io::Error::other("upstream reset"))))
+            } else {
+                self.sent = true;
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
+                    b"data: {\"id\":\"1\"}\n\n",
+                )))))
+            }
+        }
     }
 
     #[tokio::test]
@@ -1230,6 +1281,25 @@ mod tests {
             let (second, _lease) = reserve().await.unwrap();
             assert_eq!(first.name == second.name, success);
         }
+
+        // Once a chunk reached the client the stream is committed: a later
+        // upstream failure terminates it without replay and releases the lease.
+        let c = crate::cluster::ClusterState::with_serial_models("q");
+        for name in ["a", "b"] {
+            c.apply_heartbeat(name, &json!({"url": format!("http://{name}"), "models": ["q"]}), 1.0);
+        }
+        let (_, lease) = c.reserve("q", None, &[], Some(("user", 1)), b"{}").await.unwrap();
+        let mut body = TranslatedSseBody::passthrough(
+            ChunkThenError { sent: false }, lease, None, None, "q".into(),
+        );
+        let first = body.frame().await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), Bytes::from_static(b"data: {\"id\":\"1\"}\n\n"));
+        assert_eq!(c.status().total_active_requests, 1);
+        assert!(body.frame().await.unwrap().is_err());
+        assert_eq!(c.status().total_active_requests, 0);
+        assert!(body.frame().await.is_none(), "committed stream must not replay");
+        drop(body);
+        assert_eq!(c.status().total_active_requests, 0);
     }
 
     #[tokio::test]
