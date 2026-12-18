@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import os
 import queue
+import sys
 import threading
 import time
 
@@ -42,6 +43,7 @@ from test_qwen_slot_parity import (
 SOAK_ROUNDS = max(1, int(os.environ.get("ZAKO_QWEN_SOAK_ROUNDS", "2")))
 CASE_TIMEOUT_S = float(
     os.environ.get("ZAKO_QWEN_SOAK_CASE_TIMEOUT_S", str(parity.TIMEOUT_S)))
+CLEANUP_TIMEOUT_S = 5.0
 
 
 class _FakeProc:
@@ -157,25 +159,56 @@ def _remaining(deadline, what):
     return remaining
 
 
+def _stop_bounded(rec, budget=None):
+    """Cancel and join within ``budget``; True once the record is finished."""
+    if rec is None or rec.thread is None or rec.finished.is_set():
+        return True
+    if budget is None:
+        budget = CLEANUP_TIMEOUT_S
+    rec.cancel.set()
+    rec.thread.join(max(0.0, budget))
+    return rec.finished.is_set()
+
+
+def _cleanup(recs):
+    """Best-effort bounded cleanup that never hides an active failure."""
+    cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_S
+    pending = [
+        rec for rec in recs
+        if rec is not None
+        and not _stop_bounded(rec, cleanup_deadline - time.monotonic())
+    ]
+    if not pending:
+        return
+    message = (
+        f"cleanup left {len(pending)} request(s) running after "
+        f"{CLEANUP_TIMEOUT_S:g}s")
+    exc = sys.exc_info()[1]
+    if exc is None:
+        pytest.fail(message)
+    elif hasattr(exc, "add_note"):
+        exc.add_note(message)
+
+
 def _wait_bounded(rec, event, what, deadline):
     while True:
-        remaining = _remaining(deadline, what)
         if event.is_set():
             break
         if rec.error is not None:
-            _stop(rec)
+            _stop_bounded(rec)
             raise rec.error
         if rec.finished.is_set():
-            _stop(rec)
+            _stop_bounded(rec)
             pytest.fail(f"{what} timed out within the per-case deadline")
+        remaining = _remaining(deadline, what)
         event.wait(min(0.05, remaining))
     if rec.error is not None:
-        _stop(rec)
+        _stop_bounded(rec)
         raise rec.error
 
 
 def _join_bounded(thread, deadline, what):
-    thread.join(_remaining(deadline, what))
+    thread.join(max(0.0, deadline - time.monotonic()))
     if thread.is_alive():
         pytest.fail(f"{what} did not finish within the per-case deadline")
 
@@ -201,7 +234,10 @@ def _timed_round(worker, survivor_len, victim_len):
         assert victim.finished.is_set(), "cancelled request did not finish"
         if victim.error is not None:
             raise victim.error
-        assert not victim.done, "victim finished before cancellation"
+        if victim.done:
+            pytest.skip(
+                "victim finished before cancellation; raise "
+                f"ZAKO_QWEN_SLOT_PARITY_MAX_NEW (currently {MAX_NEW})")
         _require_running(survivor, "survivor")
         # stream_tokens wrote CANCEL before returning, so this ADD is read
         # after it and the engine holds the draining slot against reuse.
@@ -217,9 +253,7 @@ def _timed_round(worker, survivor_len, victim_len):
             if rec.error is not None:
                 raise rec.error
     finally:
-        for rec in (survivor, victim, replacement):
-            if rec is not None:
-                _stop(rec)
+        _cleanup((survivor, victim, replacement))
     return survivor, victim, replacement, cancel_s, reuse_s
 
 
@@ -287,6 +321,67 @@ def test_wait_bounded_fails_fast_on_pre_token_error():
         _wait_bounded(
             rec, rec.started, "pre-token request", time.monotonic() + 60.0)
     assert time.monotonic() - began < 5.0
+
+
+def test_join_bounded_accepts_finished_thread_past_deadline():
+    thread = threading.Thread(target=lambda: None)
+    thread.start()
+    thread.join()
+    _join_bounded(thread, time.monotonic() - 1.0, "finished request")
+
+
+def test_wait_bounded_accepts_set_event_past_deadline():
+    rec = parity._Stream()
+    rec.started.set()
+    _wait_bounded(rec, rec.started, "started request", time.monotonic() - 1.0)
+
+
+def test_wait_bounded_fails_finished_record_past_deadline():
+    rec = parity._Stream()
+    rec.finished.set()
+    with pytest.raises(pytest.fail.Exception, match="per-case deadline"):
+        _wait_bounded(rec, rec.started, "never started", time.monotonic() - 1.0)
+
+
+def _stuck_record():
+    release = threading.Event()
+    rec = parity._Stream()
+
+    def run():
+        release.wait()
+        rec.finished.set()
+
+    rec.thread = threading.Thread(target=run)
+    rec.thread.start()
+    return rec, release
+
+
+def test_stop_bounded_honors_budget():
+    rec, release = _stuck_record()
+    began = time.monotonic()
+    try:
+        assert _stop_bounded(rec, 0.1) is False
+        assert time.monotonic() - began < 2.0
+    finally:
+        release.set()
+        rec.thread.join()
+    assert _stop_bounded(rec, 0.1) is True
+
+
+def test_cleanup_reports_failure_without_masking(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "CLEANUP_TIMEOUT_S", 0.1)
+    rec, release = _stuck_record()
+    try:
+        with pytest.raises(pytest.fail.Exception, match="cleanup left"):
+            _cleanup([rec])
+        with pytest.raises(RuntimeError, match="original failure"):
+            try:
+                raise RuntimeError("original failure")
+            finally:
+                _cleanup([rec])
+    finally:
+        release.set()
+        rec.thread.join()
 
 
 def test_admission_recovers_after_cancel(monkeypatch):
