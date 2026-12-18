@@ -12,7 +12,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{MmError, Result};
 use crate::shm::SHM_DIR;
@@ -45,6 +46,13 @@ pub const AUDIO_PLACEHOLDER_STR: &str = "<|audio|>";
 
 static AUDIO_SHM_SEQ: AtomicU64 = AtomicU64::new(1);
 static FFMPEG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Wall-clock timeout for `ffmpeg` audio transcoding subprocesses.
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum decoded f32le PCM bytes accepted from `ffmpeg` stdout (64 MiB).
+const MAX_FFMPEG_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum stderr bytes captured from `ffmpeg` for error diagnostics.
+const MAX_FFMPEG_STDERR_BYTES: u64 = 64 * 1024;
 
 /// Preprocessed Gemma 4 unified audio frames ready for ZKAU SHM serialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +328,131 @@ fn needs_seekable_input(data: &[u8]) -> bool {
     false
 }
 
+fn run_ffmpeg_child(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    mode_label: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
+
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let child = Arc::new(Mutex::new(child));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let overflowed = Arc::new(AtomicBool::new(false));
+
+    let (out_res, err_res, wait_res) = std::thread::scope(|s| {
+        let child_wd = Arc::clone(&child);
+        let done_wd = Arc::clone(&done);
+        let timed_out_wd = Arc::clone(&timed_out);
+        let watchdog = s.spawn(move || {
+            let (lock, cvar) = &*done_wd;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, timeout, |finished| !*finished)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*guard {
+                timed_out_wd.store(true, Ordering::SeqCst);
+                if let Ok(mut c) = child_wd.lock() {
+                    let _ = c.kill();
+                }
+            }
+        });
+
+        let writer = s.spawn(move || {
+            if let (Some(bytes), Some(mut si)) = (stdin_bytes, stdin.take()) {
+                let _ = si.write_all(bytes);
+                drop(si);
+            }
+        });
+
+        let err_reader = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(se) = stderr.take() {
+                let _ = se.take(MAX_FFMPEG_STDERR_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let mut out_buf = Vec::new();
+        if let Some(mut so) = stdout.take() {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match so.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out_buf.len().saturating_add(n) > max_stdout_bytes {
+                            overflowed.store(true, Ordering::SeqCst);
+                            drop(so);
+                            if let Ok(mut c) = child.lock() {
+                                let _ = c.kill();
+                            }
+                            break;
+                        }
+                        out_buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let wait_res = child
+            .lock()
+            .map_err(|_| std::io::Error::other("ffmpeg child mutex poisoned"))
+            .and_then(|mut c| c.wait());
+
+        {
+            let (lock, cvar) = &*done;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            cvar.notify_all();
+        }
+
+        let _ = writer.join();
+        let err_buf = err_reader.join().unwrap_or_default();
+        let _ = watchdog.join();
+        (out_buf, err_buf, wait_res)
+    });
+
+    if timed_out.load(Ordering::SeqCst) {
+        return Err(format!(
+            "ffmpeg {mode_label} timed out after {}s",
+            timeout.as_secs()
+        ));
+    }
+    if overflowed.load(Ordering::SeqCst) {
+        return Err(format!(
+            "ffmpeg {mode_label} stdout exceeded {max_stdout_bytes} byte limit"
+        ));
+    }
+
+    let status = wait_res.map_err(|e| format!("Failed waiting on ffmpeg: {e}"))?;
+    if !status.success() || out_res.len() < 4 {
+        let err_msg = String::from_utf8_lossy(&err_res).trim().to_string();
+        return Err(if err_msg.is_empty() {
+            format!("ffmpeg {mode_label} decode failed (rc={:?})", status.code())
+        } else {
+            err_msg
+        });
+    }
+    Ok(out_res)
+}
+
 fn run_ffmpeg_pipe(
     ffmpeg: &Path,
     audio_bytes: &[u8],
@@ -347,54 +480,15 @@ fn run_ffmpeg_pipe(
         cmd.arg("-t").arg(format!("{dur:.3}"));
     }
     cmd.args(["-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"])
-        .env("TMPDIR", SHM_DIR)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("TMPDIR", SHM_DIR);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
-
-    let mut stdin = child.stdin.take();
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-
-    let (out_res, err_res) = std::thread::scope(|s| {
-        let writer = s.spawn(move || {
-            if let Some(mut si) = stdin.take() {
-                let _ = si.write_all(audio_bytes);
-                drop(si);
-            }
-        });
-        let err_reader = s.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut se) = stderr.take() {
-                let _ = se.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let mut out_buf = Vec::new();
-        if let Some(mut so) = stdout.take() {
-            let _ = so.read_to_end(&mut out_buf);
-        }
-        let _ = writer.join();
-        let err_buf = err_reader.join().unwrap_or_default();
-        (out_buf, err_buf)
-    });
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("Failed waiting on ffmpeg: {e}"))?;
-    if !status.success() || out_res.len() < 4 {
-        let err_msg = String::from_utf8_lossy(&err_res).trim().to_string();
-        return Err(if err_msg.is_empty() {
-            format!("ffmpeg pipe decode failed (rc={:?})", status.code())
-        } else {
-            err_msg
-        });
-    }
-    Ok(out_res)
+    run_ffmpeg_child(
+        cmd,
+        Some(audio_bytes),
+        FFMPEG_TIMEOUT,
+        MAX_FFMPEG_STDOUT_BYTES,
+        "pipe",
+    )
 }
 
 fn run_ffmpeg_shm_file(
@@ -423,20 +517,16 @@ fn run_ffmpeg_shm_file(
     cmd.args(["-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"])
         .env("TMPDIR", SHM_DIR);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
+    let res = run_ffmpeg_child(
+        cmd,
+        None,
+        FFMPEG_TIMEOUT,
+        MAX_FFMPEG_STDOUT_BYTES,
+        "file",
+    );
     // Explicitly drop tmp immediately after ffmpeg finishes
     drop(tmp);
-    if !output.status.success() || output.stdout.len() < 4 {
-        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err_msg.is_empty() {
-            format!("ffmpeg file decode failed (rc={:?})", output.status.code())
-        } else {
-            err_msg
-        });
-    }
-    Ok(output.stdout)
+    res
 }
 
 /// Transcode arbitrary audio container/codec bytes to mono f32 samples at `target_sr` via `ffmpeg`.
@@ -468,6 +558,7 @@ pub fn transcode_audio_to_f32le_mono(
     } else {
         match run_ffmpeg_pipe(&ffmpeg, audio_bytes, target_sr, max_duration_sec) {
             Ok(bytes) => Ok(bytes),
+            Err(err) if err.contains("timed out") || err.contains("exceeded") => Err(err),
             Err(_) => run_ffmpeg_shm_file(&ffmpeg, audio_bytes, target_sr, max_duration_sec),
         }
     }
@@ -1131,5 +1222,34 @@ mod tests {
         fs::write(&path, &buf).unwrap();
         assert!(!inspect_g4vis_supports_audio(&path));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn run_ffmpeg_child_kills_on_timeout_and_stdout_overflow() {
+        let mut sleep_cmd = Command::new("/bin/sh");
+        sleep_cmd.args(["-c", "exec sleep 5"]);
+        let started = std::time::Instant::now();
+        let err = run_ffmpeg_child(
+            sleep_cmd,
+            None,
+            Duration::from_millis(80),
+            MAX_FFMPEG_STDOUT_BYTES,
+            "test-timeout",
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut flood_cmd = Command::new("/bin/sh");
+        flood_cmd.args(["-c", "dd if=/dev/zero bs=4096 count=16 2>/dev/null"]);
+        let err2 = run_ffmpeg_child(
+            flood_cmd,
+            None,
+            Duration::from_secs(5),
+            4096,
+            "test-cap",
+        )
+        .unwrap_err();
+        assert!(err2.contains("exceeded"), "unexpected error: {err2}");
     }
 }

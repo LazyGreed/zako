@@ -156,6 +156,8 @@ pub struct CompletionRequest {
     pub seed: u64,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default)]
+    pub stop: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -308,6 +310,22 @@ pub struct CompletionResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChunkChoice {
+    pub index: u32,
+    pub text: String,
+    pub finish_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChunk {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChunkChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioTranscriptionResponse {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -419,6 +437,8 @@ pub enum WorkerError {
     BadRequest(String),
     #[error("engine error ({code}): {message}")]
     Engine { code: u16, message: String },
+    #[error("bad gateway: {0}")]
+    BadGateway(String),
     #[error("ipc error: {0}")]
     Ipc(#[from] zako_ipc::ZkipError),
     #[error("multimodal error: {0}")]
@@ -441,6 +461,7 @@ impl WorkerError {
             Self::UnsupportedCapability(_) => 400,
             Self::BadRequest(_) => 400,
             Self::Multimodal(e) => e.http_status(),
+            Self::BadGateway(_) => 502,
             Self::Engine { .. } | Self::Ipc(_) | Self::Tokenizer(_) | Self::Io(_) | Self::Internal(_) => 500,
         }
     }
@@ -454,6 +475,7 @@ impl WorkerError {
             Self::UnsupportedCapability(_) => "unsupported_capability",
             Self::BadRequest(_) => "bad_request",
             Self::Multimodal(e) => e.code(),
+            Self::BadGateway(_) => "bad_gateway",
             Self::Engine { .. } => "engine_error",
             Self::Ipc(_) => "ipc_error",
             Self::Tokenizer(_) => "tokenizer_error",

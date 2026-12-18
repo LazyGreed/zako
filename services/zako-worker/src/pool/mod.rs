@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::domain::{
     ModelCapabilities, ModelInfo, ModelPoolEntry, SlotState, WorkerError, WorkerResult,
@@ -109,6 +109,7 @@ struct PoolSlot {
     load_count: u64,
     unload_count: u64,
     load_notify: Arc<Notify>,
+    load_result_rx: Option<watch::Receiver<Option<Result<(), String>>>>,
 }
 
 impl PoolSlot {
@@ -233,7 +234,7 @@ impl PoolInner {
     fn loaded_count(&self) -> usize {
         self.slots
             .values()
-            .filter(|s| matches!(s.state, SlotState::Ready))
+            .filter(|s| s.is_loaded())
             .count()
     }
 
@@ -338,6 +339,7 @@ impl ModelPool {
                     load_count: 0,
                     unload_count: 0,
                     load_notify: Arc::new(Notify::new()),
+                    load_result_rx: None,
                 },
             );
         }
@@ -559,7 +561,7 @@ impl ModelPool {
                     .resolve_id(model_id)
                     .ok_or_else(|| WorkerError::ModelNotFound(model_id.to_string()))?;
 
-                let (caps, needed_gib, state, is_alive, entry, effective_slots, load_notify) = {
+                let (caps, needed_gib, state, is_alive, entry, effective_slots, load_notify, load_result_rx) = {
                     let slot = guard.slots.get(&canonical).unwrap();
                     (
                         slot.capabilities,
@@ -569,6 +571,7 @@ impl ModelPool {
                         slot.entry.clone(),
                         slot.effective_max_slots,
                         Arc::clone(&slot.load_notify),
+                        slot.load_result_rx.clone(),
                     )
                 };
 
@@ -591,9 +594,31 @@ impl ModelPool {
                     return Ok((entry, handle));
                 }
 
-                if matches!(state, SlotState::Loading | SlotState::Evicting) {
-                    // Singleflight: register waiter while holding mutex (zero lost-wakeup race)
-                    // so concurrent cold requests share one engine load instead of double-counting VRAM.
+                if state == SlotState::Loading {
+                    // Singleflight: await the broadcast outcome of the in-flight load so
+                    // concurrent waiters receive errors immediately instead of retrying back-to-back.
+                    if let Some(mut rx) = load_result_rx {
+                        drop(guard);
+                        let outcome = loop {
+                            if let Some(res) = rx.borrow().clone() {
+                                break Some(res);
+                            }
+                            if rx.changed().await.is_err() {
+                                break None;
+                            }
+                        };
+                        match outcome {
+                            Some(Ok(())) => continue,
+                            Some(Err(msg)) => return Err(WorkerError::Internal(msg)),
+                            None => return Err(WorkerError::Internal("engine load task failed".into())),
+                        }
+                    }
+                    let wait = load_notify.notified_owned();
+                    drop(guard);
+                    wait.await;
+                    continue;
+                } else if state == SlotState::Evicting {
+                    // Wait for eviction to complete before starting a fresh load.
                     let wait = load_notify.notified_owned();
                     drop(guard);
                     wait.await;
@@ -637,10 +662,12 @@ impl ModelPool {
                         }
                     }
 
+                    let (load_tx, load_rx) = watch::channel::<Option<Result<(), String>>>(None);
                     let slot = guard.slots.get_mut(&canonical).unwrap();
                     let dead = slot.engine.take();
                     slot.estimated_memory_gib = if launch_pair { pair } else { single };
                     slot.state = SlotState::Loading;
+                    slot.load_result_rx = Some(load_rx);
                     let factory = Arc::clone(&guard.factory);
                     let mut load_entry = entry;
                     load_entry.max_slots = effective_slots;
@@ -678,20 +705,23 @@ impl ModelPool {
                         let mut guard = pool.inner.lock().await;
                         let slot = guard.slots.get_mut(&canonical).unwrap();
                         slot.estimated_memory_gib = reserved;
-                        let status = match result {
+                        slot.load_result_rx = None;
+                        let (broadcast, status) = match result {
                             Ok(handle) => {
                                 slot.engine = Some(handle);
                                 slot.state = SlotState::Ready;
                                 slot.last_used = Instant::now();
                                 slot.load_count = slot.load_count.saturating_add(1);
-                                Ok(())
+                                (Ok(()), Ok(()))
                             }
                             Err(err) => {
                                 slot.engine = None;
                                 slot.state = SlotState::Failed;
-                                Err(err)
+                                let msg = err.to_string();
+                                (Err(msg), Err(err))
                             }
                         };
+                        let _ = load_tx.send(Some(broadcast));
                         slot.load_notify.notify_waiters();
                         status
                     })

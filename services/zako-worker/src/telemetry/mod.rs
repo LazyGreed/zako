@@ -103,7 +103,7 @@ impl TelemetryCollector {
         let collector = self.clone();
         tokio::spawn(async move {
             let mut prev_cpu = read_proc_stat_totals();
-            let mut last_gpu_at = Instant::now() - Duration::from_secs(60);
+            let mut last_gpu_at: Option<Instant> = None;
             let mut last_gpus: Vec<GpuResources> = Vec::new();
             let mut last_disk: DiskResources = default_disk_resources();
             let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(2)));
@@ -118,9 +118,9 @@ impl TelemetryCollector {
                 let queried = query_nvidia_smi().await;
                 if !queried.is_empty() {
                     last_gpus = queried;
-                    last_gpu_at = Instant::now();
-                } else {
-                    let age = last_gpu_at.elapsed().as_secs_f64();
+                    last_gpu_at = Some(Instant::now());
+                } else if let Some(prev) = last_gpu_at {
+                    let age = prev.elapsed().as_secs_f64();
                     for g in &mut last_gpus {
                         g.sample_age_s = round2(age);
                         g.sample_stale = age > 15.0;
@@ -335,6 +335,7 @@ async fn query_root_disk() -> DiskResources {
             .args(["-B1", "/"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await;
@@ -441,6 +442,7 @@ async fn query_nvidia_smi() -> Vec<GpuResources> {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await;

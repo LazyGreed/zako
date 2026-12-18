@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Multipart, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use zako_ipc::{AddRequest, DoneStats};
 use zako_mm::{
@@ -26,9 +26,9 @@ use zako_mm::{
 use crate::domain::{
     verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChatChunkChoice,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
-    CompletionChoice, CompletionRequest, CompletionResponse, CompletionTimings, HealthResponse,
-    ModelPoolEntry, ModelsListResponse, UsageStats, WorkerError, WorkerResult, ZakoMetrics,
-    WORKER_SECRET_HEADER,
+    CompletionChoice, CompletionChunk, CompletionChunkChoice, CompletionRequest,
+    CompletionResponse, CompletionTimings, HealthResponse, ModelPoolEntry, ModelsListResponse,
+    UsageStats, WorkerError, WorkerResult, ZakoMetrics, WORKER_SECRET_HEADER,
 };
 use crate::engine::EngineEvent;
 use crate::parser::ReasoningToolParser;
@@ -37,6 +37,9 @@ use crate::telemetry::{process_rss_mib, TelemetryCollector};
 use crate::tokenizer::{
     apply_chat_template_with_options, normalize_reasoning_effort, TokenizerWrapper,
 };
+
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_MM_PREPROCESS: usize = 4;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -51,6 +54,7 @@ pub struct AppState {
     pub failed_requests: Arc<AtomicU64>,
     pub total_prompt_tokens: Arc<AtomicU64>,
     pub total_completion_tokens: Arc<AtomicU64>,
+    pub mm_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -74,6 +78,7 @@ impl AppState {
             failed_requests: Arc::new(AtomicU64::new(0)),
             total_prompt_tokens: Arc::new(AtomicU64::new(0)),
             total_completion_tokens: Arc::new(AtomicU64::new(0)),
+            mm_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MM_PREPROCESS)),
         }
     }
 
@@ -201,6 +206,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .merge(v1)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
 
@@ -346,21 +352,30 @@ fn prepare_multimodal(
     let cleaned_messages: Vec<ChatMessage> = extracted
         .messages
         .into_iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(idx, v)| {
+            let content = v
+                .get("content")
+                .cloned()
+                .unwrap_or(serde_json::Value::String(String::new()));
+            if let Some(serde_json::Value::Object(mut obj)) = raw_msgs.get(idx).cloned() {
+                obj.insert("content".to_string(), content.clone());
+                if let Ok(msg) =
+                    serde_json::from_value::<ChatMessage>(serde_json::Value::Object(obj))
+                {
+                    return msg;
+                }
+            }
             let role = v
                 .get("role")
                 .and_then(|r| r.as_str())
                 .unwrap_or("user")
                 .to_string();
-            let content = v
-                .get("content")
-                .cloned()
-                .unwrap_or(serde_json::Value::String(String::new()));
             ChatMessage {
                 role,
                 content,
-                reasoning_content: None,
-                tool_calls: None,
+                reasoning_content: messages.get(idx).and_then(|m| m.reasoning_content.clone()),
+                tool_calls: messages.get(idx).and_then(|m| m.tool_calls.clone()),
             }
         })
         .collect();
@@ -414,6 +429,88 @@ fn prepare_multimodal(
         aud_handle,
         aud_token_counts,
     })
+}
+
+/// Decode complete UTF-8 prefix from `pending`, retaining any trailing incomplete multi-byte
+/// UTF-8 token sequence (up to 3 tokens) so multi-token batches (e.g. DFlash2) never emit
+/// spurious `\u{FFFD}` mid-scalar.
+fn flush_utf8_tokens(
+    tok: &TokenizerWrapper,
+    pending: &mut Vec<u32>,
+    skip_special_tokens: bool,
+) -> String {
+    if pending.is_empty() {
+        return String::new();
+    }
+    let decoded = tok.decode(pending, skip_special_tokens).unwrap_or_default();
+    if !decoded.ends_with('\u{FFFD}') {
+        pending.clear();
+        return decoded;
+    }
+    // A valid UTF-8 scalar is at most 4 bytes, so at most 3 trailing byte tokens can be
+    // incomplete. Search backwards for the longest prefix that decodes cleanly.
+    let min_split = pending.len().saturating_sub(3);
+    for split in (min_split..pending.len()).rev() {
+        if split == 0 {
+            break;
+        }
+        let prefix = tok
+            .decode(&pending[..split], skip_special_tokens)
+            .unwrap_or_default();
+        if !prefix.ends_with('\u{FFFD}') {
+            pending.drain(..split);
+            return prefix;
+        }
+    }
+    if pending.len() <= 3 {
+        return String::new();
+    }
+    // Bound buffer to at most 3 trailing tokens if the model emitted genuinely invalid bytes.
+    let drain_len = pending.len() - 3;
+    let prefix = tok
+        .decode(&pending[..drain_len], skip_special_tokens)
+        .unwrap_or_default();
+    pending.drain(..drain_len);
+    prefix
+}
+
+async fn collect_non_streaming_events(
+    rx: &mut mpsc::Receiver<EngineEvent>,
+    request_started: Instant,
+) -> WorkerResult<(Vec<u32>, Option<DoneStats>, Option<f64>, u32)> {
+    let mut all_tokens = Vec::new();
+    let mut done_stats: Option<DoneStats> = None;
+    let mut first_token_ms: Option<f64> = None;
+    let mut done_comp = 0u32;
+    let mut saw_terminal = false;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            EngineEvent::Tokens { tokens, .. } => {
+                if !tokens.is_empty() && first_token_ms.is_none() {
+                    first_token_ms = Some(request_started.elapsed().as_secs_f64() * 1000.0);
+                }
+                all_tokens.extend(tokens);
+            }
+            EngineEvent::Done(stats) => {
+                done_comp = stats.completion_tokens;
+                done_stats = Some(stats);
+                saw_terminal = true;
+                break;
+            }
+            EngineEvent::Error { code, message } => {
+                return Err(WorkerError::Engine { code, message });
+            }
+        }
+    }
+
+    if !saw_terminal {
+        return Err(WorkerError::BadGateway(
+            "engine stream terminated prematurely before completion".to_string(),
+        ));
+    }
+
+    Ok((all_tokens, done_stats, first_token_ms, done_comp))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -653,7 +750,10 @@ async fn handle_chat_completions(
     let raw_msgs: Vec<serde_json::Value> = req
         .messages
         .iter()
-        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+        .map(|m| {
+            serde_json::to_value(m)
+                .unwrap_or_else(|_| serde_json::json!({ "role": m.role, "content": m.content }))
+        })
         .collect();
     let (needs_vision, needs_audio) = detect_multimodal_needs(&raw_msgs);
 
@@ -674,18 +774,55 @@ async fn handle_chat_completions(
     };
 
     let req_id_str = state.next_id("chatcmpl");
-    let mm = match prepare_multimodal(
-        &req.messages,
-        &raw_msgs,
-        &state.shm_dir,
-        &req_id_str,
-        entry.supports_audio(),
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            lease.release().await;
-            state.failed_requests.fetch_add(1, Ordering::Relaxed);
-            return Err(e);
+    let mm = if !has_multimodal_blocks(&raw_msgs) {
+        PreparedMultimodal {
+            messages: req.messages.clone(),
+            vis_handle: None,
+            vis_soft_counts: Vec::new(),
+            aud_handle: None,
+            aud_token_counts: Vec::new(),
+        }
+    } else {
+        let permit = match state.mm_semaphore.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                lease.release().await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(WorkerError::Internal(
+                    "multimodal semaphore closed".to_string(),
+                ));
+            }
+        };
+        let msgs_owned = req.messages.clone();
+        let raw_owned = raw_msgs.clone();
+        let shm_dir = state.shm_dir.clone();
+        let req_id_owned = req_id_str.clone();
+        let native_audio = entry.supports_audio();
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            prepare_multimodal(
+                &msgs_owned,
+                &raw_owned,
+                &shm_dir,
+                &req_id_owned,
+                native_audio,
+            )
+        })
+        .await;
+        match res {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => {
+                lease.release().await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+            Err(e) => {
+                lease.release().await;
+                state.failed_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(WorkerError::Internal(format!(
+                    "multimodal preprocessing join error: {e}"
+                )));
+            }
         }
     };
 
@@ -892,6 +1029,7 @@ async fn handle_chat_completions(
             let mut comp_count = 0u32;
             let mut failed = false;
             let mut aborted = false;
+            let mut saw_terminal = false;
             let mut saw_tool_calls = false;
             let mut first_token_ms: Option<f64> = None;
             let mut last_metrics_write: Option<Instant> = None;
@@ -906,6 +1044,19 @@ async fn handle_chat_completions(
                     }
                     maybe_ev = rx.recv() => {
                         let Some(ev) = maybe_ev else {
+                            if !saw_terminal {
+                                let err_payload = serde_json::json!({
+                                    "error": {
+                                        "message": "engine stream terminated prematurely before completion",
+                                        "type": "server_error",
+                                        "code": 502,
+                                    }
+                                });
+                                if let Ok(j) = serde_json::to_string(&err_payload) {
+                                    let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                }
+                                failed = true;
+                            }
                             break;
                         };
                         match ev {
@@ -948,11 +1099,10 @@ async fn handle_chat_completions(
                                     }
                                 }
                                 pending_toks.extend_from_slice(&tokens);
-                                let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
-                                if decoded.ends_with('\u{FFFD}') && pending_toks.len() < 4 {
+                                let decoded = flush_utf8_tokens(&tok, &mut pending_toks, false);
+                                if decoded.is_empty() {
                                     continue;
                                 }
-                                pending_toks.clear();
                                 let delta = parser.push(&decoded);
                                 if delta.is_empty() {
                                     continue;
@@ -987,6 +1137,7 @@ async fn handle_chat_completions(
                                 }
                             }
                             EngineEvent::Done(stats) => {
+                                saw_terminal = true;
                                 comp_count = stats.completion_tokens.max(comp_count);
                                 if !pending_toks.is_empty() {
                                     let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
@@ -1119,6 +1270,7 @@ async fn handle_chat_completions(
                                 if let Ok(j) = serde_json::to_string(&err_payload) {
                                     let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                                 }
+                                saw_terminal = true;
                                 failed = true;
                                 break;
                             }
@@ -1127,7 +1279,7 @@ async fn handle_chat_completions(
                 }
             }
 
-            if !aborted && !failed {
+            if !aborted && !failed && saw_terminal {
                 let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
             }
             state_cl
@@ -1135,7 +1287,7 @@ async fn handle_chat_completions(
                 .fetch_add(comp_count as u64, Ordering::Relaxed);
             if failed {
                 state_cl.failed_requests.fetch_add(1, Ordering::Relaxed);
-            } else {
+            } else if saw_terminal {
                 state_cl.completed_requests.fetch_add(1, Ordering::Relaxed);
             }
             lease.release().await;
@@ -1149,31 +1301,15 @@ async fn handle_chat_completions(
 
     let _vis_guard = mm.vis_handle;
     let _aud_guard = mm.aud_handle;
-    let mut all_tokens = Vec::new();
-    let mut done_stats: Option<DoneStats> = None;
-    let mut first_token_ms: Option<f64> = None;
-    let mut done_comp = 0u32;
-
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            EngineEvent::Tokens { tokens, .. } => {
-                if !tokens.is_empty() && first_token_ms.is_none() {
-                    first_token_ms = Some(request_started.elapsed().as_secs_f64() * 1000.0);
-                }
-                all_tokens.extend(tokens);
-            }
-            EngineEvent::Done(stats) => {
-                done_comp = stats.completion_tokens;
-                done_stats = Some(stats);
-                break;
-            }
-            EngineEvent::Error { code, message } => {
+    let (all_tokens, done_stats, first_token_ms, done_comp) =
+        match collect_non_streaming_events(&mut rx, request_started).await {
+            Ok(res) => res,
+            Err(e) => {
                 lease.release().await;
                 state.failed_requests.fetch_add(1, Ordering::Relaxed);
-                return Err(WorkerError::Engine { code, message });
+                return Err(e);
             }
-        }
-    }
+        };
 
     let raw_text = tok.decode(&all_tokens, false).unwrap_or_default();
     let mut parser = ReasoningToolParser::new(starts_in_think, has_tools);
@@ -1251,7 +1387,154 @@ async fn completions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn drive_completion_stream(
+    mut rx: mpsc::Receiver<EngineEvent>,
+    sse_tx: mpsc::Sender<Result<Event, Infallible>>,
+    tok: TokenizerWrapper,
+    req_id: String,
+    created: u64,
+    model: String,
+    max_tokens: u32,
+    completed_requests: Arc<AtomicU64>,
+    failed_requests: Arc<AtomicU64>,
+    total_completion_tokens: Arc<AtomicU64>,
+) {
+    let mut pending_toks: Vec<u32> = Vec::new();
+    let mut comp_count = 0u32;
+    let mut failed = false;
+    let mut aborted = false;
+    let mut saw_terminal = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = sse_tx.closed() => {
+                aborted = true;
+                drop(rx);
+                break;
+            }
+            maybe_ev = rx.recv() => {
+                let Some(ev) = maybe_ev else {
+                    if !saw_terminal {
+                        let err_payload = serde_json::json!({
+                            "error": {
+                                "message": "engine stream terminated prematurely before completion",
+                                "type": "server_error",
+                                "code": 502,
+                            }
+                        });
+                        if let Ok(j) = serde_json::to_string(&err_payload) {
+                            let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                        }
+                        failed = true;
+                    }
+                    break;
+                };
+                match ev {
+                    EngineEvent::Tokens { tokens, .. } => {
+                        comp_count = comp_count.saturating_add(tokens.len() as u32);
+                        pending_toks.extend_from_slice(&tokens);
+                        let decoded = flush_utf8_tokens(&tok, &mut pending_toks, true);
+                        if decoded.is_empty() {
+                            continue;
+                        }
+                        let chunk = CompletionChunk {
+                            id: req_id.clone(),
+                            object: "text_completion",
+                            created,
+                            model: model.clone(),
+                            choices: vec![CompletionChunkChoice {
+                                index: 0,
+                                text: decoded,
+                                finish_reason: None,
+                            }],
+                        };
+                        if let Ok(j) = serde_json::to_string(&chunk) {
+                            if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                                aborted = true;
+                                drop(rx);
+                                break;
+                            }
+                        }
+                    }
+                    EngineEvent::Done(stats) => {
+                        saw_terminal = true;
+                        comp_count = stats.completion_tokens.max(comp_count);
+                        if !pending_toks.is_empty() {
+                            let decoded = tok.decode(&pending_toks, true).unwrap_or_default();
+                            pending_toks.clear();
+                            if !decoded.is_empty() {
+                                let chunk = CompletionChunk {
+                                    id: req_id.clone(),
+                                    object: "text_completion",
+                                    created,
+                                    model: model.clone(),
+                                    choices: vec![CompletionChunkChoice {
+                                        index: 0,
+                                        text: decoded,
+                                        finish_reason: None,
+                                    }],
+                                };
+                                if let Ok(j) = serde_json::to_string(&chunk) {
+                                    let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                                }
+                            }
+                        }
+                        let finish_reason = if max_tokens > 0 && comp_count >= max_tokens {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        let stop = CompletionChunk {
+                            id: req_id.clone(),
+                            object: "text_completion",
+                            created,
+                            model: model.clone(),
+                            choices: vec![CompletionChunkChoice {
+                                index: 0,
+                                text: String::new(),
+                                finish_reason: Some(finish_reason),
+                            }],
+                        };
+                        if let Ok(j) = serde_json::to_string(&stop) {
+                            let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                        }
+                        break;
+                    }
+                    EngineEvent::Error { code, message } => {
+                        let err_payload = serde_json::json!({
+                            "error": {
+                                "message": message,
+                                "type": "server_error",
+                                "code": code,
+                            }
+                        });
+                        if let Ok(j) = serde_json::to_string(&err_payload) {
+                            let _ = sse_tx.send(Ok(Event::default().data(j))).await;
+                        }
+                        saw_terminal = true;
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !aborted && !failed && saw_terminal {
+        let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+    }
+    total_completion_tokens.fetch_add(comp_count as u64, Ordering::Relaxed);
+    if failed {
+        failed_requests.fetch_add(1, Ordering::Relaxed);
+    } else if saw_terminal {
+        completed_requests.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerResult<Response> {
+    let request_started = Instant::now();
     let (entry, handle) = state.pool.acquire(&req.model, false, false).await?;
     let canonical = entry.model_id.clone();
     let lease = InferenceLease::new(&state.pool, &canonical);
@@ -1278,6 +1561,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
         .total_prompt_tokens
         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
 
+    let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
     let add_req = AddRequest {
         max_new: req.max_tokens,
         temperature: req.temperature,
@@ -1292,7 +1576,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
         think_budget: 0,
         grammar_mode: 0,
         mode_id: 0,
-        stop_ids: Vec::new(),
+        stop_ids,
         prompt_ids,
         vis_shm: String::new(),
         schema_keys: String::new(),
@@ -1307,28 +1591,53 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
         }
     };
 
-    let mut all_tokens = Vec::new();
-    let mut cached_tokens = None;
-    let mut done_comp = 0u32;
+    let req_id_str = state.next_id("cmpl");
+    let created = unix_now();
 
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            EngineEvent::Tokens { tokens, .. } => all_tokens.extend(tokens),
-            EngineEvent::Done(stats) => {
-                done_comp = stats.completion_tokens;
-                cached_tokens = Some(stats.cached_tokens);
-                break;
-            }
-            EngineEvent::Error { code, message } => {
+    if req.stream {
+        let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let state_cl = state.clone();
+        let max_tokens = req.max_tokens;
+        tokio::spawn(async move {
+            drive_completion_stream(
+                rx,
+                sse_tx,
+                tok,
+                req_id_str,
+                created,
+                canonical,
+                max_tokens,
+                state_cl.completed_requests.clone(),
+                state_cl.failed_requests.clone(),
+                state_cl.total_completion_tokens.clone(),
+            )
+            .await;
+            lease.release().await;
+        });
+        let stream = ReceiverStream::new(sse_rx);
+        return Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+
+    let (all_tokens, done_stats, _, done_comp) =
+        match collect_non_streaming_events(&mut rx, request_started).await {
+            Ok(res) => res,
+            Err(e) => {
                 lease.release().await;
                 state.failed_requests.fetch_add(1, Ordering::Relaxed);
-                return Err(WorkerError::Engine { code, message });
+                return Err(e);
             }
-        }
-    }
+        };
 
     let text = tok.decode(&all_tokens, true).unwrap_or_default();
     let completion_tokens = done_comp.max(all_tokens.len() as u32);
+    let finish_reason = if req.max_tokens > 0 && completion_tokens >= req.max_tokens {
+        "length".to_string()
+    } else {
+        "stop".to_string()
+    };
+    let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
     state
         .total_completion_tokens
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
@@ -1336,16 +1645,16 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
     lease.release().await;
 
     let resp = CompletionResponse {
-        id: state.next_id("cmpl"),
+        id: req_id_str,
         object: "text_completion",
-        created: unix_now(),
+        created,
         model: canonical,
         choices: vec![CompletionChoice {
             index: 0,
             text,
-            finish_reason: "stop".to_string(),
+            finish_reason,
         }],
-        usage: UsageStats::new(prompt_tokens, completion_tokens, cached_tokens.unwrap_or(0)),
+        usage: UsageStats::new(prompt_tokens, completion_tokens, cached_tokens),
     };
     Ok((StatusCode::OK, Json(resp)).into_response())
 }
@@ -1406,4 +1715,199 @@ async fn handle_audio_transcriptions(
         language: res.language,
         duration: res.duration_sec.or(Some(meta.duration_sec)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_bytelevel_tokenizer() -> TokenizerWrapper {
+        // Minimal GPT-2 ByteLevel BPE tokenizer with ASCII tokens plus the 4 raw UTF-8 byte
+        // tokens for '🚀' (U+1F680 = [0xF0, 0x9F, 0x9A, 0x80] -> ð, Ł, ļ, Ģ in ByteLevel).
+        let json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "vocab": {
+                    "H": 0,
+                    "e": 1,
+                    "l": 2,
+                    "o": 3,
+                    "!": 4,
+                    "\u00f0": 5,
+                    "\u0141": 6,
+                    "\u013c": 7,
+                    "\u0122": 8
+                },
+                "merges": []
+            }
+        }"#;
+        TokenizerWrapper::from_json_str(json).expect("valid test bytelevel tokenizer")
+    }
+
+    #[test]
+    fn flush_utf8_tokens_buffers_multitoken_dflash_frame_ending_mid_scalar() {
+        let tok = test_bytelevel_tokenizer();
+        let mut pending = Vec::new();
+
+        // 6-token batch (>= 4 tokens, as emitted by DFlash2) ending with 1st byte of '🚀'.
+        pending.extend_from_slice(&[0, 1, 2, 2, 3, 5]);
+        let first = flush_utf8_tokens(&tok, &mut pending, false);
+        assert_eq!(first, "Hello");
+        assert!(!first.contains('\u{FFFD}'));
+        assert_eq!(pending, vec![5]);
+
+        // Second byte arrives alone: still incomplete, nothing emitted.
+        pending.push(6);
+        let second = flush_utf8_tokens(&tok, &mut pending, false);
+        assert!(second.is_empty());
+        assert_eq!(pending, vec![5, 6]);
+
+        // Remaining 2 bytes plus '!' arrive: complete emoji + '!' emitted cleanly.
+        pending.extend_from_slice(&[7, 8, 4]);
+        let third = flush_utf8_tokens(&tok, &mut pending, false);
+        assert_eq!(third, "🚀!");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn premature_engine_drop_non_streaming_returns_502() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.send(EngineEvent::Tokens {
+            tokens: vec![0, 1],
+            in_think: false,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+
+        let err = collect_non_streaming_events(&mut rx, Instant::now())
+            .await
+            .expect_err("premature drop must error");
+        assert_eq!(err.http_status(), 502);
+        assert!(matches!(err, WorkerError::BadGateway(_)));
+    }
+
+    #[tokio::test]
+    async fn premature_engine_drop_streaming_emits_sse_error_without_done() {
+        let tok = test_bytelevel_tokenizer();
+        let (tx, rx) = mpsc::channel(4);
+        let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+        let completed = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        let total_comp = Arc::new(AtomicU64::new(0));
+
+        tx.send(EngineEvent::Tokens {
+            tokens: vec![0, 1],
+            in_think: false,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+
+        drive_completion_stream(
+            rx,
+            sse_tx,
+            tok,
+            "cmpl-test".to_string(),
+            1,
+            "test-model".to_string(),
+            64,
+            completed.clone(),
+            failed.clone(),
+            total_comp.clone(),
+        )
+        .await;
+
+        let resp = Sse::new(ReceiverStream::new(sse_rx)).into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read sse body");
+        let body = String::from_utf8(bytes.to_vec()).expect("utf8 sse body");
+
+        assert!(
+            body.contains("\"code\":502"),
+            "expected 502 SSE error frame, got: {body}"
+        );
+        assert!(
+            !body.contains("[DONE]"),
+            "premature drop must not emit [DONE], got: {body}"
+        );
+        assert_eq!(completed.load(Ordering::Relaxed), 0);
+        assert_eq!(failed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prepare_multimodal_preserves_tool_calls_and_reasoning_content() {
+        let tool_calls = vec![serde_json::json!({
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" }
+        })];
+        let png_1x1_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+        let messages = vec![
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: serde_json::Value::String(String::new()),
+                reasoning_content: Some("inspecting tool output".to_string()),
+                tool_calls: Some(tool_calls.clone()),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([
+                    { "type": "text", "text": "describe image" },
+                    { "type": "image_url", "image_url": { "url": png_1x1_data_url } }
+                ]),
+                reasoning_content: None,
+                tool_calls: None,
+            },
+        ];
+        let raw_msgs: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| serde_json::to_value(m).expect("serialize message"))
+            .collect();
+
+        let shm_dir = std::env::temp_dir().join(format!(
+            "zako-worker-mm-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&shm_dir).expect("create temp shm dir");
+
+        let prepared = prepare_multimodal(&messages, &raw_msgs, &shm_dir, "req-mm-1", false)
+            .expect("prepare_multimodal should succeed");
+        assert_eq!(prepared.messages.len(), 2);
+        assert_eq!(
+            prepared.messages[0].reasoning_content.as_deref(),
+            Some("inspecting tool output")
+        );
+        assert_eq!(prepared.messages[0].tool_calls, Some(tool_calls));
+        assert!(prepared.vis_handle.is_some());
+
+        drop(prepared);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
 }

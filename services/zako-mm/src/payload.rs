@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::audio::AUDIO_PLACEHOLDER_STR;
 use crate::error::{MmError, Result};
+use crate::stt::MAX_AUDIO_BYTES;
 use crate::tokens::IMAGE_PLACEHOLDER_STR;
 
 /// Maximum decoded image byte size (20 MiB).
@@ -237,6 +238,13 @@ pub fn decode_input_audio(audio_obj: &Value) -> Result<AudioPayload> {
     }
 
     let cleaned = strip_ascii_whitespace(raw_b64);
+    let max_encoded_len = MAX_AUDIO_BYTES * 4 / 3 + 4;
+    if cleaned.len() > max_encoded_len {
+        return Err(MmError::invalid_audio(format!(
+            "`input_audio.data` exceeds {} MiB limit",
+            MAX_AUDIO_BYTES / (1024 * 1024)
+        )));
+    }
     let data = BASE64_STANDARD
         .decode(cleaned.as_bytes())
         .map_err(|e| MmError::invalid_audio(format!("Invalid base64 audio payload: {e}")))?;
@@ -244,6 +252,12 @@ pub fn decode_input_audio(audio_obj: &Value) -> Result<AudioPayload> {
         return Err(MmError::invalid_audio(
             "`input_audio.data` decoded to empty bytes",
         ));
+    }
+    if data.len() > MAX_AUDIO_BYTES {
+        return Err(MmError::invalid_audio(format!(
+            "`input_audio.data` exceeds {} MiB limit",
+            MAX_AUDIO_BYTES / (1024 * 1024)
+        )));
     }
     let mime_type = format!("audio/{fmt}");
     Ok(AudioPayload {
@@ -446,5 +460,23 @@ mod tests {
         let msgs = vec![json!({"role": "user", "content": blocks})];
         let err2 = extract_multimodal_from_messages(&msgs, Some(false), None, None).unwrap_err();
         assert_eq!(err2.code(), "too_many_images");
+    }
+
+    #[test]
+    fn rejects_oversized_base64_audio_before_decode() {
+        // Invalid base64 characters ('!') beyond the encoded size cap must fail on length
+        // before attempting base64 decoding.
+        let oversized = "!".repeat(MAX_AUDIO_BYTES * 4 / 3 + 5);
+        let msgs = vec![json!({
+            "role": "user",
+            "content": [{"type": "input_audio", "input_audio": {"data": oversized, "format": "wav"}}]
+        })];
+        let err = extract_multimodal_from_messages(&msgs, Some(false), None, None).unwrap_err();
+        assert_eq!(err.http_status(), 400);
+        assert_eq!(err.code(), "invalid_audio");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected pre-decode size rejection, got: {err}"
+        );
     }
 }

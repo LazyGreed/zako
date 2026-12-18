@@ -16,7 +16,8 @@ pub use gpu_profile::{
 pub use types::{
     verify_worker_secret, AudioTranscriptionResponse, ChatChoice, ChatChunkChoice,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage,
-    CompletionChoice, CompletionRequest, CompletionResponse, CompletionTimings, ErrorBody,
+    CompletionChoice, CompletionChunk, CompletionChunkChoice, CompletionRequest,
+    CompletionResponse, CompletionTimings, ErrorBody,
     ErrorResponse, HealthResponse, ModelCapabilities, ModelInfo, ModelsListResponse,
     PromptTokensDetails, SlotState, StreamOptions, UsageStats, WorkerError, WorkerResult,
     ZakoMetrics, WORKER_SECRET_HEADER,

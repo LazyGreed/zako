@@ -190,6 +190,16 @@ async fn read_response(client: &mut ZkipClient, req_id: u64) -> WorkerResult<Zki
     }
 }
 
+async fn read_control_frame(client: &mut ZkipClient) -> WorkerResult<ZkipFrame> {
+    loop {
+        let frame = client.read_frame().await?;
+        if matches!(frame.message, ZkipMessage::KvDelta(_)) {
+            continue;
+        }
+        return Ok(frame);
+    }
+}
+
 impl EngineHandle {
     /// Connect to an already-running `ZKIP` v1 UDS engine server and wait for `Ready`.
     pub async fn connect_uds(
@@ -411,7 +421,7 @@ impl EngineHandle {
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
         let mut client = self.inner.client.lock().await;
         client.send_ping(req_id, payload).await?;
-        let frame = client.read_frame().await?;
+        let frame = read_control_frame(&mut client).await?;
         match frame.message {
             ZkipMessage::Pong(data) => Ok(data),
             ZkipMessage::Err { code, message } => Err(WorkerError::Engine { code, message }),
@@ -573,7 +583,7 @@ impl EngineHandle {
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
         let mut client = self.inner.client.lock().await;
         client.send_park(req_id).await?;
-        let frame = client.read_frame().await?;
+        let frame = read_control_frame(&mut client).await?;
         match frame.message {
             ZkipMessage::Parked => Ok(()),
             ZkipMessage::Err { code, message } => Err(WorkerError::Engine { code, message }),
@@ -588,7 +598,7 @@ impl EngineHandle {
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
         let mut client = self.inner.client.lock().await;
         client.send_resume(req_id).await?;
-        let frame = client.read_frame().await?;
+        let frame = read_control_frame(&mut client).await?;
         match frame.message {
             ZkipMessage::Resumed => Ok(()),
             ZkipMessage::Err { code, message } => Err(WorkerError::Engine { code, message }),
