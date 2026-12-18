@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <random>
 
+#include "../engines/zako/csrc/core/engine_contracts.hpp"
 #include "../engines/zako/csrc/core/kernels_iq_sm86.cuh"
 #include "../engines/zako/csrc/core/kernels_iq_replayssm.cuh"
 
@@ -937,9 +938,47 @@ static void run_30layer_bench_for_B(int B, cudaStream_t stream) {
     cudaFree(d_n_acc_steps);
 }
 
-int main() {
+static bool ring_ledger_check(void* ctx, size_t bytes, const char* tag, char* err, size_t err_cap) {
+    return static_cast<bw_contract::AllocationLedger*>(ctx)->check_before_alloc(bytes, true, tag, err, err_cap);
+}
+static void ring_ledger_record(void* ctx, void* ptr, size_t bytes, const char* tag) {
+    static_cast<bw_contract::AllocationLedger*>(ctx)->record_alloc(ptr, bytes, true, tag);
+}
+static void ring_ledger_release(void* ctx, void* ptr) {
+    static_cast<bw_contract::AllocationLedger*>(ctx)->record_free(ptr, true);
+}
+
+static void test_replayssm_ring_ledger() {
+    bw_contract::AllocationLedger ledger;
+    ledger.configure_caps(64, 64, false);
+    const size_t charge = ReplaySsmRingState<RING_L>::total_bytes(2, 1);
+    ReplaySsmLedgerSink sink{&ledger, ring_ledger_check, ring_ledger_record, ring_ledger_release};
+    ReplaySsmRingState<RING_L> ring;
+
+    // Cap one byte short: the lazy allocation is rejected before any cudaMalloc.
+    ledger.vram_cap_bytes = charge - 1;
+    assert(ring.allocate(2, 1, sink) != cudaSuccess);
+    assert(ledger.vram_bytes == 0 && ledger.active.empty());
+    assert(ring.d_ring_k == nullptr && ring.d_ring_len == nullptr);
+
+    // Exact cap: only the successful allocation is charged, destroy releases it.
+    ledger.vram_cap_bytes = charge;
+    CUDA_OK(ring.allocate(2, 1, sink));
+    assert(ledger.vram_bytes == charge);
+    assert(ledger.active.size() == 1);
+    ring.destroy();
+    assert(ledger.vram_bytes == 0 && ledger.active.empty());
+}
+
+int main(int argc, char** argv) {
+    const bool ledger_only = argc > 1 && std::strcmp(argv[1], "--ledger-only") == 0;
     cudaDeviceProp prop{};
     CUDA_OK(cudaGetDeviceProperties(&prop, 0));
+    if (ledger_only) {
+        test_replayssm_ring_ledger();
+        printf("JOINT ADMISSION & RING LEDGER REGRESSION PASSED!\n");
+        return 0;
+    }
     printf("GPU: %s (SM %d.%d), ReplaySSM L=%d, ring_step_30L=%.2f MiB/slot\n",
            prop.name, prop.major, prop.minor, RING_L,
            (double)ReplaySsmRingState<RING_L>::bytes_per_step_all_layers(FULL_GDN_LAYERS) / (1024.0 * 1024.0));

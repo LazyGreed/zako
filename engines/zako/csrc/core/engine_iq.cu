@@ -1139,12 +1139,24 @@ int main(int argc, char** argv) {
                         int res_pg = eng.kv_pages_needed_for(peak_toks);
                         int prompt_pg = eng.kv_pages_needed_for((int)cand.prompt.size() + 2);
                         int total_cap_pg = eng.kv_total_capacity_pages();
-                        if (res_pg > eng.kv_num_pages || (active.empty() && prefilling.empty() && res_pg > total_cap_pg)) {
+                        bw_contract::AllocationLedger::JointAdmissionInputs jai{};
+                        jai.kv_reserve_pages             = res_pg;
+                        jai.kv_prompt_pages              = prompt_pg;
+                        jai.kv_slot_page_limit           = eng.kv_num_pages;
+                        jai.kv_total_capacity_pages      = total_cap_pg;
+                        jai.kv_unreserved_pages          = eng.kv_unreserved_pages();
+                        jai.kv_free_and_expandable_pages = eng.kv_total_free_and_expandable_pages();
+                        jai.occupied_state_slots        = (int)(active.size() + prefilling.size());
+                        int state_cap = eng.max_slots;
+                        if (eng.replayssm_ready()) state_cap = std::min(state_cap, eng.replayssm_ring.max_slots);
+                        jai.allocated_state_slots       = state_cap;
+                        const auto decision = bw_contract::AllocationLedger::check_joint_admission(jai);
+                        if (decision == bw_contract::AllocationLedger::JointAdmission::IMPOSSIBLE) {
                             next_r = std::move(pending[chosen_idx]);
                             pending.erase(pending.begin() + (ptrdiff_t)chosen_idx);
                             pending_count.fetch_sub(1, std::memory_order_release);
                             kv_impossible = true;
-                        } else if (eng.kv_unreserved_pages() < res_pg || eng.kv_total_free_and_expandable_pages() < prompt_pg) {
+                        } else if (decision == bw_contract::AllocationLedger::JointAdmission::WAIT) {
                             kv_wait = true;
                         }
                     }

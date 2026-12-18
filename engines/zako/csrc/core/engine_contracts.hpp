@@ -280,6 +280,43 @@ struct AllocationLedger {
 
     size_t combined_bytes() const { return vram_bytes + pinned_bytes; }
 
+    // Joint KV-page and state-slot admission decision. Pure: reads counters only,
+    // never mutates the ledger or the existing per-slot KV reservations.
+    enum class JointAdmission : uint8_t { ADMIT = 0, WAIT, IMPOSSIBLE };
+
+    struct JointAdmissionInputs {
+        int kv_reserve_pages            = 0; // pages the candidate reserves at peak
+        int kv_prompt_pages             = 0; // pages needed before the first decode step
+        int kv_slot_page_limit          = 0; // per-slot logical page-table limit
+        int kv_total_capacity_pages     = 0; // physical + expandable pages
+        int kv_unreserved_pages         = 0; // capacity minus live slot reservations
+        int kv_free_and_expandable_pages = 0; // free physical + expandable pages
+        int occupied_state_slots       = 0; // active + prefilling requests
+        int allocated_state_slots      = 0; // allocated ReplaySSM/GDN lanes; 0 = unavailable
+    };
+
+    static JointAdmission check_joint_admission(const JointAdmissionInputs& in) {
+        const int need_pages = std::max(in.kv_reserve_pages, in.kv_prompt_pages);
+        // A single request can never exceed its logical page table, and an empty
+        // engine cannot fit it even after growing to the physical page cap.
+        if (in.kv_slot_page_limit > 0 && need_pages > in.kv_slot_page_limit) {
+            return JointAdmission::IMPOSSIBLE;
+        }
+        if (in.occupied_state_slots <= 0 && need_pages > in.kv_total_capacity_pages) {
+            return JointAdmission::IMPOSSIBLE;
+        }
+        // No lane means wait: state slots are never evicted live, and a
+        // nonpositive capacity must not silently disable the bound.
+        if (in.allocated_state_slots <= 0 || in.occupied_state_slots >= in.allocated_state_slots) {
+            return JointAdmission::WAIT;
+        }
+        if (in.kv_unreserved_pages < in.kv_reserve_pages ||
+            in.kv_free_and_expandable_pages < in.kv_prompt_pages) {
+            return JointAdmission::WAIT;
+        }
+        return JointAdmission::ADMIT;
+    }
+
     bool check_before_alloc(size_t bytes, bool is_vram, const char* tag,
                             char* err_buf = nullptr, size_t err_cap = 0) const {
         if (unified_memory && unified_cap_bytes > 0) {

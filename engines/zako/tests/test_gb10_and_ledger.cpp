@@ -7,7 +7,12 @@
 #include <thread>
 #include <vector>
 
-#include "alloc_ledger.hpp"
+// alloc_ledger.hpp and engine_contracts.hpp both declare bw_contract::AllocationLedger
+// (host vs engine implementations). Rename the engine one in this host-only TU so the
+// shared joint-admission helper can be tested without a GPU.
+#define AllocationLedger AllocationLedgerEngineContract
+#include "engine_contracts.hpp"
+#undef AllocationLedger
 #include "gb10_backend.hpp"
 #include "serve_protocol.hpp"
 
@@ -425,9 +430,78 @@ static void test_serve_protocol_think_temperature_phase_split() {
     assert(parse_serve_stdin_line("GEN nospec 16 - 1,2 in_think=2", req) == ServeParseError::INVALID_KV_PARAM);
 }
 
+static void test_joint_kv_state_admission() {
+    using A = bw_contract::AllocationLedgerEngineContract;
+    A::JointAdmissionInputs in{};
+    in.kv_slot_page_limit           = 1024;
+    in.kv_total_capacity_pages      = 256;
+    in.kv_unreserved_pages          = 256;
+    in.kv_free_and_expandable_pages = 256;
+    in.allocated_state_slots        = 8;
+    in.kv_reserve_pages             = 4;
+    in.kv_prompt_pages              = 1;
+
+    // Burst admission: KV plentiful, state lanes fill up -> wait, never impossible.
+    for (int occupied = 0; occupied <= 8; ++occupied) {
+        in.occupied_state_slots = occupied;
+        const auto d = A::check_joint_admission(in);
+        assert(d == (occupied < 8 ? A::JointAdmission::ADMIT : A::JointAdmission::WAIT));
+    }
+
+    // Exhaustion: full state with plentiful KV.
+    in.occupied_state_slots = 8;
+    in.kv_reserve_pages = 1;
+    assert(A::check_joint_admission(in) == A::JointAdmission::WAIT);
+
+    // Nonpositive lane capacity waits instead of disabling the bound.
+    in.allocated_state_slots = 0;
+    in.occupied_state_slots = 0;
+    assert(A::check_joint_admission(in) == A::JointAdmission::WAIT);
+    in.allocated_state_slots = -1;
+    assert(A::check_joint_admission(in) == A::JointAdmission::WAIT);
+
+    // Over-occupancy is a wait, not a lane shrink.
+    in.allocated_state_slots = 8;
+    in.occupied_state_slots = 9;
+    assert(A::check_joint_admission(in) == A::JointAdmission::WAIT);
+
+    // Reverse: state plentiful, KV reservation exceeds unreserved capacity.
+    in.occupied_state_slots = 0;
+    in.kv_unreserved_pages = 100;
+    in.kv_reserve_pages = 200;
+    assert(A::check_joint_admission(in) == A::JointAdmission::WAIT);
+    // Released reservation capacity -> admit.
+    in.kv_unreserved_pages = 200;
+    assert(A::check_joint_admission(in) == A::JointAdmission::ADMIT);
+
+    // Idle prompt larger than the logical or physical capacity can never fit.
+    in.kv_reserve_pages = 1;
+    in.kv_prompt_pages = 1025;
+    assert(A::check_joint_admission(in) == A::JointAdmission::IMPOSSIBLE);
+    in.kv_slot_page_limit = 4096;
+    in.kv_prompt_pages = 257;
+    in.kv_unreserved_pages = 300;
+    in.kv_free_and_expandable_pages = 300;
+    assert(A::check_joint_admission(in) == A::JointAdmission::IMPOSSIBLE);
+
+    // With an occupant the same shortage waits for release instead of spinning idle.
+    in.occupied_state_slots = 1;
+    in.kv_unreserved_pages = 100;
+    in.kv_free_and_expandable_pages = 100;
+    assert(A::check_joint_admission(in) == A::JointAdmission::WAIT);
+
+    // Invalid negative counts cannot manufacture an impossible verdict.
+    in.kv_reserve_pages = -1;
+    in.kv_prompt_pages = -1;
+    in.occupied_state_slots = -1;
+    in.allocated_state_slots = 8;
+    assert(A::check_joint_admission(in) == A::JointAdmission::ADMIT);
+}
+
 int main() {
     test_alloc_ledger_caps_and_watermarks();
     test_alloc_ledger_tier_bounds_check();
+    test_joint_kv_state_admission();
     test_gb10_vs_discrete_placement();
     test_int4_uva_overflow_kv_placement();
     test_unified_memory_allocator_host_mock();
