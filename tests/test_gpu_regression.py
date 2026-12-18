@@ -150,7 +150,8 @@ def test_batch_interactive_prefill():
 
 def _run_batch_prefill(interactive):
     """Set ZAKO_BATCH_TEST_CMD to the binary and model arguments, without serving flags."""
-    args = shlex.split(os.environ.get("ZAKO_BATCH_TEST_CMD", "")) or BASE_ARGS
+    cmd = shlex.split(os.environ.get("ZAKO_BATCH_TEST_CMD", ""))
+    args = cmd or list(BASE_ARGS)
     mode = os.environ.get("ZAKO_BATCH_TEST_MODE", "nospec")
     env = dict(os.environ, ZAKO_BATCH_FAIR_PREFILL="1", ZAKO_CHUNKED_PREFILL_TOKENS="64",
                ZAKO_PREFIX_CACHE="0",
@@ -158,6 +159,11 @@ def _run_batch_prefill(interactive):
     if interactive:
         env["ZAKO_BATCH_INTERACTIVE_PREFILL"] = "1"
         env.pop("ZAKO_CHUNKED_PREFILL_TOKENS")
+        if not cmd:
+            # 256-token KV pages: interactive long prompt (3607+5 = 15 pages) plus short
+            # peer (255+5 = 2 pages) needs 17, so --max-seq 4096 (16 pages) can never
+            # schedule both. 4608 gives 18 pages; explicit ZAKO_BATCH_TEST_CMD still wins.
+            args[args.index("--max-seq") + 1] = "4608"
     proc = subprocess.Popen(args + ["--serve-batch", "--max-slots", "2", "--mode", mode],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
     lines = queue.Queue()
