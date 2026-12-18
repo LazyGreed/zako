@@ -63,6 +63,8 @@ impl GpuProfile {
         if name.contains("gb10")
             || name.contains("dgx spark")
             || name.contains("dgxspark")
+            || name.contains("sm 121")
+            || name.contains("sm121")
             || name == "spark"
         {
             return Some(Self::Gb10);
@@ -79,6 +81,7 @@ impl GpuProfile {
             || name.contains("sm 86")
             || name.contains("sm86")
             || name.contains("ampere")
+            || name.contains("centurion")
         {
             return Some(Self::Sm86);
         }
@@ -89,9 +92,13 @@ impl GpuProfile {
     /// `model_registry.py`. Generic tracks such as `core` are accepted everywhere.
     pub fn compatible_tracks(self) -> &'static [&'static str] {
         match self {
-            Self::Sm86 => &["core", "gguf", "lamq14", "auto"],
-            Self::Sm120a => &["core", "lamq14", "gemma4", "nvfp4", "gguf", "auto"],
-            Self::Gb10 => &["core", "lamq14", "gemma4", "gb10", "nvfp4", "g4fp4", "auto"],
+            Self::Sm86 => &["core", "gguf", "lamq14", "iq3 xxs", "nvfp4", "auto"],
+            Self::Sm120a => &[
+                "core", "lamq14", "gemma4", "nvfp4", "gguf", "iq3 xxs", "auto",
+            ],
+            Self::Gb10 => &[
+                "core", "lamq14", "gemma4", "gb10", "nvfp4", "g4fp4", "gguf", "iq3 xxs", "auto",
+            ],
         }
     }
 
@@ -323,11 +330,26 @@ mod tests {
             GpuProfile::from_identity("sm_120a"),
             Some(GpuProfile::Sm120a)
         );
+        assert_eq!(GpuProfile::from_identity("sm_121"), Some(GpuProfile::Gb10));
+        assert_eq!(
+            GpuProfile::from_identity("centurion"),
+            Some(GpuProfile::Sm86)
+        );
         assert_eq!(
             GpuProfile::from_identity("RTX_3050"),
             Some(GpuProfile::Sm86)
         );
         assert_eq!(GpuProfile::from_identity("  "), None);
+    }
+
+    #[test]
+    fn iq3_xxs_track_is_supported_everywhere() {
+        for profile in [GpuProfile::Sm86, GpuProfile::Sm120a, GpuProfile::Gb10] {
+            assert!(profile.supports_track("iq3_xxs"), "{profile:?}");
+            assert!(profile.supports_track("IQ3-XXS"), "{profile:?}");
+        }
+        assert!(GpuProfile::Sm86.supports_track("nvfp4"));
+        assert!(!GpuProfile::Sm86.supports_track("gb10"));
     }
 
     #[test]
