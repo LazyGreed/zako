@@ -543,3 +543,29 @@ def test_greedy_reference_stability():
         "case=code_generation" in f and "first_diff_idx=3" in f
         for f in res_missing["failures"]
     )
+
+    # An absent repeat entry must fail even when the baseline is empty: two empty
+    # token lists are not a stable reference, they are missing stop metadata.
+    empty_ref = copy.deepcopy(ref)
+    empty_ref["short_prompt"] = []
+    empty_repeat = copy.deepcopy(repeat)
+    empty_repeat["short_prompt"] = []
+    res_empty = veg.evaluate_greedy_parity_gate(
+        empty_ref, {"lookup": copy.deepcopy(empty_ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=empty_repeat,
+    )
+    assert res_empty["passed"] is False
+    assert "short_prompt" in res_empty["unstable_reference_cases"]
+    assert any(
+        "case=short_prompt" in f and "stop metadata unavailable" in f
+        for f in res_empty["failures"]
+    )
+
+    absent_repeat = copy.deepcopy(repeat)
+    del absent_repeat["short_prompt"]
+    res_absent = veg.evaluate_greedy_parity_gate(
+        empty_ref, {"lookup": copy.deepcopy(empty_ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=absent_repeat,
+    )
+    assert res_absent["passed"] is False
+    assert "short_prompt" in res_absent["unstable_reference_cases"]

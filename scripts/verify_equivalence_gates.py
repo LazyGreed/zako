@@ -990,7 +990,16 @@ def evaluate_greedy_parity_gate(
                     f"Unstable NOSPEC reference: case={cid} missing baseline output (first_diff_idx=None)"
                 )
                 continue
-            cmp = compare_token_sequences(ref_outputs[cid], ref_outputs_repeat.get(cid, []))
+            # A missing or empty repeat must never pass, even when the baseline is
+            # empty too: token lists carry no stop reason, so absence is not evidence.
+            if cid not in ref_outputs_repeat or not ref_outputs_repeat[cid]:
+                unstable_reference_cases.add(cid)
+                failures.append(
+                    f"Unstable NOSPEC reference: case={cid} missing/empty repeat output "
+                    f"(baseline_len={len(ref_outputs[cid])}, stop metadata unavailable)"
+                )
+                continue
+            cmp = compare_token_sequences(ref_outputs[cid], ref_outputs_repeat[cid])
             reference_stability[cid] = cmp
             if not cmp["exact_match"]:
                 unstable_reference_cases.add(cid)
