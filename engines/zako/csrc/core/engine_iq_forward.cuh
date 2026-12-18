@@ -220,6 +220,44 @@ inline bool qsa_phase_prof_enabled() {
     return enabled;
 }
 
+// FP4 Tensor Core GQA split count: small batches split the KV scan more ways.
+// Batch 8 -> 4, 16 -> 2, 32+ -> 1.
+inline int qsa_fp4_splits(int B) {
+    return (B >= 32) ? 1 : ((B >= 16) ? 2 : 4);
+}
+
+// Prepared QSA sparse dispatch. The indexer writes per-request/per-layer slot
+// windows (QsaSlotView), while d_qsa_scores keeps its legacy [idx_batch, max_groups]
+// row stride. Sparse staging consumes top-k groups only for contiguous KV without a
+// page table: a page table, an out-of-range slot bound, or a top-k buffer aliased
+// with the score/staging buffers would reinterpret slot-local groups as absolute
+// positions, so those inputs are rejected instead of silently dispatched.
+struct QsaSparsePlan {
+    bool       sparse       = false;
+    const int* topk         = nullptr;
+    int        group_bound  = 0; // slot-local grouped keys for union mark/remap
+    int        score_stride = 0; // legacy groups per query row for d_qsa_scores
+};
+
+inline QsaSparsePlan qsa_sparse_plan(bool indexer_active, bool use_sparse, bool paged,
+                                     int slot_groups, int max_groups,
+                                     const int* topk, const void* scores,
+                                     const void* gmap, const void* glist) {
+    QsaSparsePlan plan;
+    plan.score_stride = max_groups; // scores are never re-strided to the slot window
+    if (!indexer_active || !use_sparse || paged || topk == nullptr || scores == nullptr ||
+        slot_groups <= 0 || slot_groups > max_groups ||
+        static_cast<const void*>(topk) == scores ||
+        static_cast<const void*>(topk) == gmap ||
+        static_cast<const void*>(topk) == glist) {
+        return plan;
+    }
+    plan.sparse      = true;
+    plan.topk        = topk;
+    plan.group_bound = slot_groups;
+    return plan;
+}
+
 } // namespace q4iq
 
 #if !defined(ZAKO_QSA_PROFILE_STANDALONE)
@@ -610,7 +648,16 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         } else if (need_qsa_idx) {
             launch_qsa_indexer_post();
         }
-        const int* topk_arg = (need_qsa_idx && use_sparse) ? d_qsa_topk : nullptr;
+        // Request 0 keeps the legacy full window; the slot-local bound is used by
+        // sparse staging when the plan accepts it. Nonzero request slots stay opt-in.
+        QsaSlotView qsa_slot;
+        const bool qsa_slot_ok = idx_slot_view(qi, 0, &qsa_slot);
+        const QsaSparsePlan qsa_plan = qsa_sparse_plan(
+            need_qsa_idx, use_sparse, kv_pt_arg != nullptr,
+            qsa_slot_ok ? (int)qsa_slot.groups : 0, max_groups,
+            d_qsa_topk, d_qsa_scores, d_kv_stage_gmap, d_kv_stage_glist);
+        const int* topk_arg = qsa_plan.topk;
+        const int sparse_groups = qsa_plan.sparse ? qsa_plan.group_bound : max_groups;
         double tqsa_mid = 0.0;
         if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); tqsa_mid = now_sec(); prof_qsa_idx_ms += (tqsa_mid - pt0) * 1e3; }
 
@@ -629,7 +676,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         const int ms_qt_grid_x = use_ms_verify_qt ? ((B / batch_verify_vt) * ms_qt_tiles_per_slot) : B;
         const int est_ctx = is_multi_slot ? slot_max_seq : ((pos_ptr == nullptr) ? (pos_imm + B) : max_seq);
         const int ar_splits = (est_ctx >= 1024) ? std::max(1, std::min(16, 40 / (B * 2))) : 1;
-        int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4))
+        int n_splits = use_f16tc_gqa ? qsa_fp4_splits(B)
                      : (use_ms_verify_qt ? ((ms_qt_grid_x <= 4) ? 16 : ((ms_qt_grid_x <= 8) ? 8 : ((ms_qt_grid_x <= 16) ? 4 : ((ms_qt_grid_x <= 32) ? 2 : 1))))
                      : ((is_multi_slot && is_verify) ? ((B <= 16) ? 8 : ((B <= 32) ? 4 : ((B <= 64) ? 2 : 1)))
                      : ((is_verify || B == 1) ? 16 : ar_splits)));
@@ -697,10 +744,10 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     qsa_stage_prof_begin(QSA_PHASE_STAGE);
                     k_qsa_union_mark_iq<<<qb, 256, 0, stream>>>(
                         d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u,
-                        tile_pos_ptr, pos_imm + q0, max_groups);
+                        tile_pos_ptr, pos_imm + q0, sparse_groups);
                     k_qsa_union_remap_iq<<<qb, 256, 0, stream>>>(
                         d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_topk,
-                        tile_pos_ptr, pos_imm + q0, max_groups);
+                        tile_pos_ptr, pos_imm + q0, sparse_groups);
                     k_qsa_gather_kv_int4_iq<<<80, 256, 0, stream>>>(
                         src_k, src_v, d_k_scales[qi], d_v_scales[qi],
                         d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs,
