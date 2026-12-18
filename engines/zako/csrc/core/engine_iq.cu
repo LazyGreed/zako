@@ -1321,7 +1321,7 @@ int main(int argc, char** argv) {
             }
 
             // 2a. DFlash2 Speculative Decode fast path: Single-slot (B=1) AND Batched Multi-Slot (B=2..max_slots)!
-            if (allow_batch_dflash && active.size() == 1 && prefilling.empty()) {
+            if (allow_batch_dflash && active.size() == 1 && (prefilling.empty() || fair_prefill)) {
                 auto& r0 = active[0];
                 bool pending_empty = true;
                 if (r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot]) {
@@ -1342,7 +1342,11 @@ int main(int argc, char** argv) {
                     (r0.in_think
                         ? (r0.think_tokens_generated + eng.df_verify_T > r0.think_budget)
                         : (r0.think_budget < eng.df_verify_T)));
-                if (hs_allow_df && r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot] && pending_empty &&
+                // A full verify window can extend beyond max_new into pages reserved for prefill.
+                const bool df_pages_safe = prefilling.empty() || !eng.d_kv_page_table ||
+                    (r0.slot >= 0 && r0.slot < (int)eng.slot_kv_reserved_pages.size() &&
+                     eng.kv_pages_needed_for(r0.pos + eng.df_verify_T) <= eng.slot_kv_reserved_pages[r0.slot]);
+                if (hs_allow_df && df_pages_safe && r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot] && pending_empty &&
                     df_budget_safe && r0.pos + eng.df_verify_T < max_ctx_limit - 2 && r0.gen_cnt < r0.max_new) {
                     int64_t df_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     int max_acc = std::min(r0.max_new - r0.gen_cnt, max_ctx_limit - 2 - r0.pos);
@@ -1396,9 +1400,9 @@ int main(int argc, char** argv) {
                             eng.slot_scheduler.release_slot(r0.slot);
                             eng.slot_df_valid[r0.slot] = false;
                             active.clear();
-                            eng.rebalance_experts(6);
+                            if (prefilling.empty()) eng.rebalance_experts(6);
                         }
-                            continue;
+                        continue;
                     }
                 }
             } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= (size_t)eng.max_slots) {
