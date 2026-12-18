@@ -190,6 +190,8 @@ impl EngineHandle {
             let second = self.replica.as_deref().filter(|r| r.live());
             let (engine, client) = match (first.live(), second) {
                 (true, Some(other)) => tokio::select! {
+                    // Keep serial traffic on the primary for prefix cache reuse.
+                    biased;
                     lock = first.client.lock() => (first, lock),
                     lock = other.client.lock() => (other, lock),
                 },

@@ -571,6 +571,12 @@ impl ModelPool {
                     } else {
                         needed_gib
                     };
+                    if let Some(cap) = entry.max_memory_gib.filter(|&cap| replicate && single > cap) {
+                        return Err(WorkerError::InsufficientMemory {
+                            needed_gib: single,
+                            budget_gib: cap,
+                        });
+                    }
                     let pair = single * 2.0;
                     let pair_evictions =
                         if replicate && entry.max_memory_gib.is_none_or(|cap| pair <= cap) {

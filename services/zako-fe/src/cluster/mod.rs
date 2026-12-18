@@ -92,16 +92,16 @@ impl ClusterNode {
         self.active_requests = self.active_requests.saturating_sub(1).max(self.gateway_active);
     }
 
+    fn allows_dispatch(&self) -> bool {
+        // A heartbeat can lag a gateway lease, or already include it.
+        let active = self.active_requests.max(self.gateway_active);
+        !self.hold
+            && !self.draining
+            && self.max_concurrent.is_none_or(|cap| cap <= 0 || active < cap as usize)
+    }
+
     pub fn is_routable(&self) -> bool {
-        if self.hold || self.draining || !self.healthy || !self.ready {
-            return false;
-        }
-        if let Some(cap) = self.max_concurrent {
-            if cap > 0 && self.active_requests >= cap as usize {
-                return false;
-            }
-        }
-        true
+        self.healthy && self.ready && self.allows_dispatch()
     }
 
     pub fn supports_model(&self, model: &str) -> bool {
@@ -951,7 +951,7 @@ impl ClusterState {
             let fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
-                .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && !n.hold && !n.draining)
+                .filter(|n| !n.base_url.is_empty() && n.role != "prefill" && n.allows_dispatch())
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| ordinary_target(n))
                 .collect();
@@ -1271,6 +1271,28 @@ mod tests {
         cluster.record_probe_err(&previous, "late error".into(), 6.0);
         assert!(snapshot().models.is_empty());
         assert!(snapshot().last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn ordinary_fallback_respects_positive_concurrency_cap() {
+        let cluster = ClusterState::with_serial_models("");
+        cluster.apply_heartbeat("a", &json!({
+            "url": "http://worker.invalid", "ready": false, "models": []
+        }), 1.0);
+        cluster.update_node_fields("a", &json!({"max_concurrent": 1})).unwrap();
+        let reserve = || cluster.reserve("ordinary", None, &[], None, &[]);
+        let first = reserve().await.unwrap();
+        assert!(matches!(reserve().await, Err(serial::DispatchError::Unavailable)));
+        cluster.apply_heartbeat("a", &json!({"active_requests": 0}), 2.0);
+        assert_eq!(cluster.status().total_active_requests, 0);
+        assert!(!cluster.get_node("a").unwrap().is_routable());
+        assert!(matches!(reserve().await, Err(serial::DispatchError::Unavailable)));
+        drop(first);
+        let next = reserve().await.unwrap();
+        cluster.update_node_fields("a", &json!({"max_concurrent": 0})).unwrap();
+        drop(reserve().await.unwrap());
+        drop(next);
+        assert_eq!(cluster.status().total_active_requests, 0);
     }
 
     #[test]

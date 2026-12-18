@@ -1106,6 +1106,22 @@ async fn qwen_replica_dispatch() {
         let id = "qwen4-35b-a3b";
         let entry = make_entry(id, 10.0, true, 24, false, false);
         let one = entry.estimated_memory_gib(1);
+        let mut capped = entry.clone();
+        capped.max_memory_gib = Some(one / 2.0);
+        let idle = make_entry("idle", 15.0, false, 1, false, false);
+        let factory = Arc::new(MockEngineFactory::new(vec![]));
+        let pool = ModelPool::new(one * 2.0, None, vec![idle, capped], factory.clone());
+        pool.acquire("idle", false, false).await.unwrap();
+        pool.release("idle").await;
+        assert!(matches!(
+            pool.acquire(id, false, false).await,
+            Err(WorkerError::InsufficientMemory { needed_gib, budget_gib })
+                if needed_gib == one && budget_gib == one / 2.0
+        ));
+        assert_eq!(factory.loads.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.health_snapshot().await.evictions, 0);
+        pool.shutdown_all().await;
+
         for (budget, cap, fail, attempts) in [
             (one, None, false, 1),
             (one * 2.0, Some(one), false, 1),
@@ -1139,7 +1155,7 @@ async fn qwen_replica_dispatch() {
             assert_eq!(handle.ready_info().max_ctx, 16384);
             let (a, first) = handle.generate_stream(stream_request()).await.unwrap();
             let (child, request, event) = rx.recv().await.unwrap();
-            assert_eq!((request, event), (a, "add"));
+            assert_eq!((child, request, event), (0, a, "add"));
             if pair {
                 let (b, second) = handle.generate_stream(stream_request()).await.unwrap();
                 assert_eq!(rx.recv().await.unwrap(), (1 - child, b, "add"));
