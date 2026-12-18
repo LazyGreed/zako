@@ -52,14 +52,7 @@
                 qwen4_rms_norm_sm120_kernel<<<T * C, 256, 0, stream>>>(d_h, L.d_ple_norm_query, d_h_norm, T * C, H, C, EPS);
                 // gv -> d_bf16_a [T, 8192]
                 qwen4_ple_gate_val_sm120_kernel<<<T * C, 256, 0, stream>>>(d_bf16_b, d_h_norm, d_bf16_c, d_bf16_a, T, H);
-                if (is_batch_decode) {
-            run_hc(final_mixer, d_h, d_h_in, nullptr, T);
-            run_lm_head_batched(d_h_in, d_logits, T);
-            qwen4_argmax_stage1_batched_kernel<<<dim3(256, T), 256, 0, stream>>>(d_logits, d_arg_v, d_arg_i, VOCAB);
-            qwen4_argmax_stage2_batched_kernel<<<T, 256, 0, stream>>>(d_arg_v, d_arg_i, d_out_tok, 256);
-            return;
-        }
-        if (is_verify) {
+                if (is_verify) {
                     qwen4_rms_norm_sm120_kernel<<<T * C, 256, 0, stream>>>(d_bf16_a, L.d_ple_norm_conv, d_ver_ple_gv_norm, T * C, H, C, EPS);
                     qwen4_ple_conv_add_verify_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
                         d_h, d_bf16_a, d_ver_ple_gv_norm, cache.ple_conv, L.d_ple_conv_w, T, CH);
