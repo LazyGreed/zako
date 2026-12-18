@@ -152,6 +152,68 @@ def test_corpus_and_mode_identity_scope_pairs_only_matching_samples():
     assert scoped["metrics"]["output_tps"]["n_pairs"] == 1
 
 
+def test_empty_corpus_is_wildcard_for_legacy_and_corpus_receipts():
+    legacy = [receipt("w1", 0, corpus=None)]
+    legacy_treat = [receipt("w1", 0, mode="hybrid", corpus=None)]
+    assert pair(legacy, legacy_treat, corpus_sha256="")["status"] == "ok"
+
+    modern = pair([receipt("w1", 0)], [receipt("w1", 0, mode="hybrid")], corpus_sha256="")
+    assert modern["status"] == "ok"
+
+    with pytest.raises(ValueError, match="mixed corpora"):
+        pair(
+            [receipt("w1", 0, corpus="a" * 64)],
+            [receipt("w1", 0, mode="hybrid", corpus="b" * 64)],
+            corpus_sha256="",
+        )
+
+
+def test_invalid_trial_in_unrelated_mode_does_not_poison_pairing():
+    baseline = [receipt("w1", 0), receipt("w1", "bad", mode="hybrid")]
+    treatment = [receipt("w1", 0, mode="hybrid")]
+
+    assert pair(baseline, treatment)["status"] == "ok"
+    with pytest.raises(ValueError, match="invalid trial index"):
+        pair([receipt("w1", "bad")], treatment)
+
+
+def test_failed_retry_duplicate_does_not_abort_report():
+    baseline = [receipt("w1", 0, status="error"), receipt("w1", 0)]
+    treatment = [receipt("w1", 0, mode="hybrid")]
+
+    result = pair(baseline, treatment)
+
+    assert result["status"] == "ok"
+    assert result["metrics"]["output_tps"]["baseline"] == [10.0]
+    with pytest.raises(ValueError, match="duplicate trial key"):
+        pair([receipt("w1", 0), receipt("w1", 0, output_tps=99.0)], treatment)
+
+
+def test_generated_receipts_carry_corpus_identity_into_pairing():
+    workload = bce.WorkloadSpec(
+        workload_id=bce.PRACTICAL_WORKLOAD_IDS[0],
+        category="practical",
+        regime="greedy",
+        prompt="p",
+        max_new=8,
+        validator_id="",
+    )
+    receipts, _ = bce._build_dry_run_receipts(
+        engine="zako",
+        spec_mode="nospec",
+        serving_mode="single_stream",
+        workloads=[workload],
+        trials=1,
+        contract=bce.HARDWARE_CONTRACTS["rtx3050-6gb"],
+        corpus_sha256=CORPUS,
+    )
+
+    assert receipts and all(r["corpus_sha256"] == CORPUS for r in receipts)
+    treatment = [dict(r, spec_mode="hybrid") for r in receipts]
+    assert bce.pair_validated_trials(receipts, treatment, corpus_sha256=CORPUS)["status"] == "ok"
+    assert pair(receipts, treatment, corpus_sha256="b" * 64)["status"] == "N/A"
+
+
 def test_bench_workload_summary_ignores_failed_and_nonfinite_trials():
     runs = [
         {"ok": True, "tps": 10.0, "e2e_tps": 10.0, "ttft_s": 1.0, "prefill_ssd_mb": 2.0, "decode_ssd_mb": 1.0},
