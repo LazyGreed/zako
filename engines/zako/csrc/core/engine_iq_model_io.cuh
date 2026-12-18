@@ -64,6 +64,7 @@ struct Q4IQFile {
 
     bool readahead_enabled() const { return readahead_cap != 0; }
     size_t readahead_staging_bytes() const { return readahead_staging.size(); }
+    size_t readahead_staging_capacity() const { return readahead_staging.capacity(); }
 
     void release_readahead_staging() { std::vector<uint8_t>().swap(readahead_staging); }
 
@@ -99,11 +100,15 @@ struct Q4IQFile {
         if (nbytes == 0) return 0;
         fseeko(fp, (int64_t)file_off, SEEK_SET);
         if (!readahead_enabled()) { read_slice_sync(dst, nbytes); return nbytes; }
-        if (cancelled()) return 0; // no staging for an already-cancelled read
+        if (cancelled()) { release_readahead_staging(); return 0; } // pre-cancel frees staging
         const size_t chunk_cap = std::min(readahead_cap, nbytes);
         // High-water sizing: never shrink, so a small tensor between large ones
-        // does not re-zero the buffer on the next resize.
-        if (readahead_staging.size() < chunk_cap) readahead_staging.resize(chunk_cap);
+        // does not re-zero the buffer on the next resize. Reserve first: resize
+        // alone may grow geometrically past chunk_cap and break the strict cap.
+        if (readahead_staging.size() < chunk_cap) {
+            readahead_staging.reserve(chunk_cap);
+            readahead_staging.resize(chunk_cap);
+        }
         uint8_t* p = reinterpret_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < nbytes) {

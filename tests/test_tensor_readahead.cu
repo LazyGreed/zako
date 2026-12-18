@@ -4,10 +4,11 @@
 //
 // Covers M6c: the default synchronous reader is unchanged; an opted-in capped
 // read delivers exactly the synchronous bytes while the staging buffer stays
-// within the cap; a caller cancellation between chunks stops further reads and
-// releases staging; an already-cancelled read delivers nothing; a zero-length
-// read stages nothing; a truncated data section still terminates through the
-// short-read path in both modes.
+// within the cap (capacity included, even when the cap is raised); a caller
+// cancellation between chunks stops further reads and releases staging; an
+// already-cancelled read delivers nothing and frees primed staging; a
+// zero-length read stages nothing; a truncated data section still terminates
+// through the short-read path in both modes.
 
 #include <algorithm>
 #include <atomic>
@@ -179,16 +180,38 @@ int main() {
         f.close();
     }
 
-    // Already-cancelled read delivers nothing; disabled opt-in is synchronous.
+    // Strict cap: capacity never exceeds the configured cap, even when the
+    // high-water size grows past the previous allocation.
     {
         Q4IQFile f;
         f.open(path);
         f.enable_readahead(cap);
         std::vector<uint8_t> out(payload_bytes, 0);
+        f.read_tensor_host("blob", out.data());
+        expect(f.readahead_staging_capacity() <= cap, "staging capacity bounded by cap");
+        const size_t raised = cap + 1904; // a plain resize from 4096 would grow to 8192
+        f.enable_readahead(raised);
+        out.assign(payload_bytes, 0);
+        f.read_tensor_host("blob", out.data());
+        expect(out == payload, "raised-cap read is exact");
+        expect(f.readahead_staging_bytes() == raised, "staging size follows the raised cap");
+        expect(f.readahead_staging_capacity() <= raised, "raised cap strictly bounds capacity");
+        f.close();
+    }
+
+    // Already-cancelled read delivers nothing and frees primed staging;
+    // disabled opt-in is synchronous.
+    {
+        Q4IQFile f;
+        f.open(path);
+        f.enable_readahead(cap);
+        std::vector<uint8_t> out(payload_bytes, 0);
+        f.read_tensor_host("blob", out.data()); // prime staging
+        expect(f.readahead_staging_bytes() == cap, "staging primed before pre-cancel");
         std::atomic<bool> cancel{true};
         const size_t got = f.read_slice_buffered(f.entry("blob").offset, out.data(), payload_bytes, &cancel);
         expect(got == 0, "pre-cancelled read delivers nothing");
-        expect(f.readahead_staging_bytes() == 0, "pre-cancel leaves no staging");
+        expect(f.readahead_staging_bytes() == 0, "pre-cancel frees primed staging");
         f.enable_readahead(0);
         f.read_tensor_host("blob", out.data());
         expect(out == payload, "disabling restores the synchronous reader");
