@@ -120,6 +120,106 @@ impl ClusterNode {
         (self.active_requests as f64) / w
     }
 
+    pub(super) fn canonical_model_id<'a>(&'a self, requested: &'a str) -> Option<&'a str> {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return None;
+        }
+        if self.model_metadata.contains_key(requested) {
+            return Some(requested);
+        }
+        self.models
+            .iter()
+            .find(|id| self.advertises(id, requested))
+            .map(String::as_str)
+            .or_else(|| {
+                self.model_metadata
+                    .keys()
+                    .find(|id| self.advertises(id, requested))
+                    .map(String::as_str)
+            })
+            .or(Some(requested))
+    }
+
+    pub(super) fn normalized_model_key(&self, requested: &str) -> Option<String> {
+        self.canonical_model_id(requested)
+            .map(str::to_ascii_lowercase)
+    }
+
+    pub fn model_max_slots(&self, model: &str) -> usize {
+        let model_slots = self
+            .canonical_model_id(model)
+            .and_then(|id| self.model_metadata.get(id))
+            .and_then(|meta| {
+                meta.get("execution_slots")
+                    .or_else(|| meta.get("max_slots"))
+                    .or_else(|| meta.get("max_concurrent"))
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as usize)
+            });
+        match model_slots {
+            Some(slots) => self
+                .max_concurrent
+                .filter(|&c| c > 0)
+                .map_or(slots, |c| slots.min(c as usize)),
+            None => self.effective_concurrency(),
+        }
+    }
+
+    fn model_reported_in_flight(&self, model: &str, model_max_slots: usize) -> usize {
+        let Some(meta) = self
+            .canonical_model_id(model)
+            .and_then(|id| self.model_metadata.get(id))
+        else {
+            return 0;
+        };
+        let from_active = meta
+            .get("active_requests")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        let from_avail = meta
+            .get("available_slots")
+            .and_then(Value::as_u64)
+            .map(|avail| model_max_slots.saturating_sub(avail as usize));
+        match (from_active, from_avail) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0,
+        }
+    }
+
+    fn model_in_flight(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> usize {
+        let Some(canonical) = self.canonical_model_id(model) else {
+            return self
+                .active_requests
+                .max(self.gateway_active)
+                .max(total_leases);
+        };
+        let max_slots = self.model_max_slots(canonical);
+        if self.model_metadata.contains_key(canonical) {
+            gw_model_in_flight.max(self.model_reported_in_flight(canonical, max_slots))
+        } else {
+            gw_model_in_flight
+                .max(self.active_requests)
+                .max(self.gateway_active)
+                .max(total_leases)
+        }
+    }
+
+    fn model_free_slots(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> usize {
+        let max_slots = self.model_max_slots(model);
+        let in_flight = self.model_in_flight(model, gw_model_in_flight, total_leases);
+        max_slots.saturating_sub(in_flight)
+    }
+
+    fn model_load_score(&self, model: &str, gw_model_in_flight: usize, total_leases: usize) -> f64 {
+        let max_slots = self.model_max_slots(model).max(1) as f64;
+        let in_flight = self.model_in_flight(model, gw_model_in_flight, total_leases) as f64;
+        let w = self.weight.max(0.01);
+        in_flight / (max_slots * w)
+    }
+
     pub fn status_str(&self) -> &'static str {
         if self.draining {
             "draining"
@@ -948,12 +1048,22 @@ impl ClusterState {
             })
             .collect();
 
+        let gw_in_flight = |n: &ClusterNode| -> usize {
+            n.normalized_model_key(model_str)
+                .map_or(0, |key| inner.serial.model_in_flight(&n.base_url, &key))
+        };
+        let total_leases = |n: &ClusterNode| -> usize { inner.serial.count(&n.base_url) };
+        let free_slots =
+            |n: &ClusterNode| -> usize { n.model_free_slots(model_str, gw_in_flight(n), total_leases(n)) };
+        let util_score =
+            |n: &ClusterNode| -> f64 { n.model_load_score(model_str, gw_in_flight(n), total_leases(n)) };
+
         if candidates.is_empty() {
             if serial {
                 return None;
             }
             // Fallback can relax health and model checks, but must respect operator controls.
-            let fallback: Vec<&ClusterNode> = inner
+            let mut fallback: Vec<&ClusterNode> = inner
                 .nodes
                 .values()
                 .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
@@ -961,14 +1071,24 @@ impl ClusterState {
                 .filter(|n| !exclude.iter().any(|e| e == &n.name))
                 .filter(|n| ordinary_target(n))
                 .collect();
+            if fallback.iter().any(|n| free_slots(n) > 0) {
+                fallback.retain(|n| free_slots(n) > 0);
+            }
             return fallback
                 .into_iter()
-                .min_by(|a, b| a.load_score().total_cmp(&b.load_score()))
+                .min_by(|a, b| {
+                    util_score(a)
+                        .total_cmp(&util_score(b))
+                        .then_with(|| free_slots(b).cmp(&free_slots(a)))
+                })
                 .cloned();
         }
 
         if serial && strategy != "priority" && candidates.iter().any(|n| n.active_requests == 0) {
             candidates.retain(|n| n.active_requests == 0);
+        }
+        if !serial && candidates.iter().any(|n| free_slots(n) > 0) {
+            candidates.retain(|n| free_slots(n) > 0);
         }
         match strategy.as_str() {
             "priority" => candidates.first().cloned().cloned(),
@@ -978,16 +1098,22 @@ impl ClusterState {
             }
             _ => {
                 let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
-                let mut best: Option<&ClusterNode> = None;
+                let mut best: Option<(&ClusterNode, f64, usize)> = None;
                 for offset in 0..candidates.len() {
                     let cand = candidates[(start + offset) % candidates.len()];
+                    let score = util_score(cand);
+                    let free = free_slots(cand);
                     match best {
-                        None => best = Some(cand),
-                        Some(b) if cand.load_score() < b.load_score() => best = Some(cand),
+                        None => best = Some((cand, score, free)),
+                        Some((_, b_score, b_free))
+                            if score < b_score || (score == b_score && free > b_free) =>
+                        {
+                            best = Some((cand, score, free));
+                        }
                         _ => {}
                     }
                 }
-                best.cloned()
+                best.map(|(n, _, _)| n.clone())
             }
         }
     }
@@ -1498,5 +1624,155 @@ mod tests {
         let cold = evaluate_warm_schedules(&[sched], 15 * 3600);
         assert!(!cold[0].is_warm);
         assert_eq!(cold[0].local_hhmm, "22:00");
+    }
+
+    #[tokio::test]
+    async fn per_model_capacity_prevents_small_node_oversubscription_on_burst_and_reclaims_on_release() {
+        let model = "qwen4-35b-a3b";
+        let cluster = ClusterState::with_serial_models("");
+        let big_hb = json!({
+            "url": "http://node-big.local:9001",
+            "ready": true,
+            "max_slots": 28,
+            "free_slots": 28,
+            "active_requests": 0,
+            "models": [model, "embed"],
+            "model_metadata": [
+                {"id": model, "execution_slots": 24, "available_slots": 24, "active_requests": 0},
+                {"id": "embed", "execution_slots": 4, "available_slots": 4, "active_requests": 0}
+            ]
+        });
+        let small_hb = json!({
+            "url": "http://node-small.local:9001",
+            "ready": true,
+            "max_slots": 3,
+            "free_slots": 3,
+            "active_requests": 0,
+            "models": [model, "embed"],
+            "model_metadata": [
+                {"id": model, "execution_slots": 1, "available_slots": 1, "active_requests": 0},
+                {"id": "embed", "execution_slots": 2, "available_slots": 2, "active_requests": 0}
+            ]
+        });
+        cluster.apply_heartbeat("node-big", &big_hb, 1.0);
+        cluster.apply_heartbeat("node-small", &small_hb, 1.0);
+
+        // 4 simultaneous qwen4 reservations must never over-subscribe node-small (max_slots=1).
+        let mut leases = Vec::new();
+        for i in 0..4 {
+            let (node, lease) = cluster
+                .reserve(model, None, &[], None, &[])
+                .await
+                .unwrap();
+            // Even a stale heartbeat claiming 0 active / 1 available must not clear gateway reservations.
+            if i == 1 {
+                cluster.apply_heartbeat("node-small", &small_hb, 2.0);
+            }
+            leases.push((node.name, lease));
+        }
+
+        let small_count = leases.iter().filter(|(n, _)| n == "node-small").count();
+        let big_count = leases.iter().filter(|(n, _)| n == "node-big").count();
+        assert!(small_count <= 1, "node-small over-subscribed: {small_count}");
+        assert!(big_count >= 3, "node-big under-utilized: {big_count}");
+        assert_eq!(small_count + big_count, 4);
+
+        // With node-small saturated for qwen4 (1/1) and node-big at 3/24, next qwen4 must still route to node-big.
+        let (fifth_node, fifth_lease) = cluster
+            .reserve(model, None, &[], None, &[])
+            .await
+            .unwrap();
+        assert_eq!(fifth_node.name, "node-big");
+
+        // Release node-small's qwen4 lease -> node-small becomes eligible again (0/1 < 4/24).
+        let small_pos = leases.iter().position(|(n, _)| n == "node-small").unwrap();
+        leases.remove(small_pos);
+        let (reclaimed_node, reclaimed_lease) = cluster
+            .reserve(model, None, &[], None, &[])
+            .await
+            .unwrap();
+        assert_eq!(reclaimed_node.name, "node-small");
+
+        drop(reclaimed_lease);
+        drop(fifth_lease);
+        drop(leases);
+        assert_eq!(cluster.status().total_active_requests, 0);
+        assert_eq!(
+            cluster
+                .inner
+                .read()
+                .unwrap()
+                .serial
+                .model_in_flight("http://node-small.local:9001", model),
+            0
+        );
+        assert_eq!(
+            cluster
+                .inner
+                .read()
+                .unwrap()
+                .serial
+                .model_in_flight("http://node-big.local:9001", model),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn per_model_in_flight_is_isolated_across_models_on_same_node() {
+        let cluster = ClusterState::with_serial_models("");
+        cluster.apply_heartbeat(
+            "node-small",
+            &json!({
+                "url": "http://node-small.local:9001",
+                "ready": true,
+                "max_slots": 3,
+                "free_slots": 3,
+                "active_requests": 0,
+                "models": ["qwen4-35b-a3b", "embed"],
+                "model_metadata": [
+                    {"id": "qwen4-35b-a3b", "max_slots": 1},
+                    {"id": "embed", "max_slots": 2}
+                ]
+            }),
+            1.0,
+        );
+        cluster.apply_heartbeat(
+            "node-big",
+            &json!({
+                "url": "http://node-big.local:9001",
+                "ready": true,
+                "max_slots": 28,
+                "free_slots": 28,
+                "active_requests": 0,
+                "models": ["qwen4-35b-a3b", "embed"],
+                "model_metadata": [
+                    {"id": "qwen4-35b-a3b", "max_slots": 24},
+                    {"id": "embed", "max_slots": 4}
+                ]
+            }),
+            1.0,
+        );
+
+        // Hold 1 embed lease on node-big and 1 qwen4 lease on node-big; node-small still has 1 free qwen4 slot
+        // even if node-small is busy with embed.
+        let (_n1, l1) = cluster.reserve("embed", None, &[], None, &[]).await.unwrap();
+        let (_n2, l2) = cluster.reserve("embed", None, &[], None, &[]).await.unwrap();
+        let (q1, ql1) = cluster
+            .reserve("qwen4-35b-a3b", None, &[], None, &[])
+            .await
+            .unwrap();
+        let (q2, ql2) = cluster
+            .reserve("qwen4-35b-a3b", None, &[], None, &[])
+            .await
+            .unwrap();
+        assert_eq!(q1.name, "node-big");
+        assert_eq!(q2.name, "node-small");
+        // Now node-small qwen4 is 1/1; 3rd qwen4 must go to node-big.
+        let (q3, ql3) = cluster
+            .reserve("qwen4-35b-a3b", None, &[], None, &[])
+            .await
+            .unwrap();
+        assert_eq!(q3.name, "node-big");
+        drop((l1, l2, ql1, ql2, ql3));
     }
 }

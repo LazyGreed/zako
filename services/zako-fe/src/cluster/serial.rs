@@ -118,6 +118,7 @@ pub(super) struct Dispatcher {
     // Endpoint identity survives a bootstrap node being renamed by its first heartbeat.
     active: HashMap<String, Vec<Arc<Waiter>>>,
     ordinary: HashMap<String, usize>,
+    ordinary_models: HashMap<String, HashMap<String, usize>>,
     pending: Vec<Arc<Waiter>>,
     served: VecDeque<String>,
     turn: u64,
@@ -166,6 +167,22 @@ impl Dispatcher {
 
     pub(super) fn count(&self, url: &str) -> usize {
         self.active.get(url).map_or(0, Vec::len) + self.ordinary.get(url).copied().unwrap_or(0)
+    }
+
+    pub(super) fn model_in_flight(&self, url: &str, model_key: &str) -> usize {
+        let serial = self.active.get(url).map_or(0, |leases| {
+            leases
+                .iter()
+                .filter(|w| w.model.eq_ignore_ascii_case(model_key))
+                .count()
+        });
+        let ordinary = self
+            .ordinary_models
+            .get(url)
+            .and_then(|models| models.get(model_key))
+            .copied()
+            .unwrap_or(0);
+        serial + ordinary
     }
 
     pub(super) fn holds_qwen(&self, url: &str) -> bool {
@@ -480,17 +497,28 @@ impl ClusterState {
             let node = self
                 .select_snapshot(&inner, Some(model), group, exclude, true)
                 .ok_or(DispatchError::Unavailable)?;
+            let model_key = node.normalized_model_key(model);
             *inner
                 .serial
                 .ordinary
                 .entry(node.base_url.clone())
                 .or_default() += 1;
+            if let Some(ref key) = model_key {
+                *inner
+                    .serial
+                    .ordinary_models
+                    .entry(node.base_url.clone())
+                    .or_default()
+                    .entry(key.clone())
+                    .or_default() += 1;
+            }
             inner.nodes.get_mut(&node.name).unwrap().acquire();
             let lease = NodeLease {
                 cluster: self.clone(),
                 url: node.base_url.clone(),
                 reservation: None,
                 serial_model: None,
+                ordinary_model: model_key,
                 hint: None,
                 started_at: Instant::now(),
             };
@@ -571,6 +599,7 @@ impl ClusterState {
                         url: node.base_url.clone(),
                         reservation: Some(ticket.waiter.clone()),
                         serial_model: Some(ticket.waiter.model.clone()),
+                        ordinary_model: None,
                         hint,
                         started_at: Instant::now(),
                     };
@@ -610,6 +639,7 @@ pub(crate) struct NodeLease {
     url: String,
     reservation: Option<Arc<Waiter>>,
     pub(crate) serial_model: Option<String>,
+    ordinary_model: Option<String>,
     hint: Option<u64>,
     started_at: Instant,
 }
@@ -649,10 +679,25 @@ impl Drop for NodeLease {
                         inner.serial.active.remove(&self.url);
                     }
                 }
-            } else if let Some(count) = inner.serial.ordinary.get_mut(&self.url) {
-                *count -= 1;
-                if *count == 0 {
-                    inner.serial.ordinary.remove(&self.url);
+            } else {
+                if let Some(count) = inner.serial.ordinary.get_mut(&self.url) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        inner.serial.ordinary.remove(&self.url);
+                    }
+                }
+                if let Some(ref model_key) = self.ordinary_model {
+                    if let Some(models) = inner.serial.ordinary_models.get_mut(&self.url) {
+                        if let Some(count) = models.get_mut(model_key) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                models.remove(model_key);
+                            }
+                        }
+                        if models.is_empty() {
+                            inner.serial.ordinary_models.remove(&self.url);
+                        }
+                    }
                 }
             }
             for node in inner
