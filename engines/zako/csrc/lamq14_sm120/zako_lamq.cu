@@ -97,6 +97,24 @@ public:
     float* d_sin_tbl = nullptr; // [max_seq + 16, 64]
 
     EngineCache cache;
+    std::vector<EngineCache> slot_caches;
+    int max_slots = 1;
+    int bound_slot = 0;
+
+    void bind_slot(int s) {
+        if (s < 0 || s >= (int)slot_caches.size()) return;
+        if (bound_slot >= 0 && bound_slot < (int)slot_caches.size()) {
+            slot_caches[bound_slot].seen_tokens = cache.seen_tokens;
+        }
+        cache = slot_caches[s];
+        bound_slot = s;
+    }
+
+    void sync_bound_slot() {
+        if (bound_slot >= 0 && bound_slot < (int)slot_caches.size()) {
+            slot_caches[bound_slot].seen_tokens = cache.seen_tokens;
+        }
+    }
 
     // Reusable scratch buffers (sized for MAX_CHUNK = 256)
     __nv_bfloat16* d_h = nullptr;          // [MAX_CHUNK, 8192]
@@ -306,6 +324,8 @@ int main(int argc, char** argv) {
     std::string save_routing_profile_path;
     std::string dump_cme_trace_path;
     bool no_prefix_cache = false;
+    int max_slots = 1;
+    int host_kv_cap_mib = 0;
     bool structured_flag = false;
     std::string residency_policy_arg = "";
     bool residency_policy_explicit = false;
@@ -370,6 +390,8 @@ int main(int argc, char** argv) {
         else if (a == "--save-routing-profile" && i + 1 < argc) save_routing_profile_path = argv[++i];
         else if (a == "--dump-cme-trace" && i + 1 < argc) dump_cme_trace_path = argv[++i];
         else if (a == "--no-prefix-cache") no_prefix_cache = true;
+        else if (a == "--max-slots" && i + 1 < argc) max_slots = std::stoi(argv[++i]);
+        else if (a == "--host-kv-cap-mib" && i + 1 < argc) host_kv_cap_mib = std::stoi(argv[++i]);
         else if (a == "--structured") structured_flag = true;
         else if (a == "--residency-policy" && i + 1 < argc) { residency_policy_arg = argv[++i]; residency_policy_explicit = true; }
     }
@@ -483,7 +505,9 @@ int main(int argc, char** argv) {
     }
     eng.disable_adapt = (adapt_mode < 0);
     eng.preserve_exp_counts = !dump_cme_trace_path.empty();
-    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path, (spec_mode != "nospec") || serve_stdin || !ipc_uds_path.empty() || self_test_rollback, kv_mode);
+    eng.load(model_dir, max_seq, vram_target_mib, gu_ratio, dflash_path,
+             (max_slots == 1) && ((spec_mode != "nospec") || serve_stdin || !ipc_uds_path.empty() || self_test_rollback),
+             kv_mode, max_slots, host_kv_cap_mib);
     bw_contract::ExpertResidencyManager residency_mgr;
     {
         bool policy_ok = true;
@@ -550,8 +574,241 @@ int main(int argc, char** argv) {
             return 1;
         }
         const uint32_t caps = eng.dflash.enabled ? 1u : 0u;
-        if (!client.send_ready(0, 1u, static_cast<uint32_t>(eng.cache.max_seq), caps)) {
+        if (!client.send_ready(0, static_cast<uint32_t>(eng.max_slots), static_cast<uint32_t>(eng.cache.max_seq), caps)) {
             return 1;
+        }
+
+        if (eng.max_slots > 1) {
+            struct IpcSlot {
+                bool active = false;
+                uint64_t req_id = 0;
+                int n_gen = 0;
+                int emitted = 0;
+                int last_tok = -1;
+                uint32_t cached_tokens = 0;
+                double pf_tps = 0.0;
+                std::chrono::steady_clock::time_point t_dec0;
+                BlackwellLAMQEngine::SamplingParams sp;
+                std::unordered_map<int, int> token_counts;
+                std::mt19937_64 rng;
+                std::vector<int> stop_ids;
+                bool in_think = false;
+                bool has_grammar = false;
+                zako_grammar::JsonGrammarMask grammar;
+            };
+            std::vector<IpcSlot> slots(eng.max_slots);
+            auto finish_slot = [&](int si, bool cancelled) -> bool {
+                IpcSlot& st = slots[si];
+                const auto td1 = std::chrono::steady_clock::now();
+                const double dec_s = std::chrono::duration<double>(td1 - st.t_dec0).count();
+                const int dec_cnt = std::max(0, st.emitted - 1);
+                const double dec_tps = (dec_cnt > 0) ? (static_cast<double>(dec_cnt) / std::max(1e-6, dec_s)) : 0.0;
+                zako_ipc::ZkipDone done{};
+                done.completion_tokens = static_cast<uint32_t>(st.emitted);
+                done.cached_tokens     = st.cached_tokens;
+                done.prefill_tps       = static_cast<float>(st.pf_tps);
+                done.decode_tps        = static_cast<float>(dec_tps);
+                done.avg_accept        = 1.0f;
+                done.prefix_hit_ns     = 0u;
+                done.vram_mib          = static_cast<float>(static_cast<double>(lamq_alloc_ledger().vram_peak_bytes) / (1024.0 * 1024.0));
+                const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
+                const bool ok = client.send_done(st.req_id, done_flags, done);
+                st.active = false;
+                st.req_id = 0;
+                st.token_counts.clear();
+                st.stop_ids.clear();
+                st.has_grammar = false;
+                return ok;
+            };
+
+            zako_ipc::ZkipHeader hdr{};
+            std::vector<uint8_t> payload;
+            bool running = true;
+            while (running) {
+                int active_cnt = 0;
+                for (const auto& st : slots) if (st.active) ++active_cnt;
+
+                // Drain all pending IPC frames (blocking if idle, non-blocking if decoding)
+                while (running) {
+                    const int wait_ms = (active_cnt == 0) ? -1 : 0;
+                    if (!zako_ipc::poll_readable(client.fd(), wait_ms)) break;
+                    if (!client.recv_frame(hdr, payload)) { running = false; break; }
+                    const auto op = static_cast<zako_ipc::Opcode>(hdr.msg_type);
+                    if (op == zako_ipc::Opcode::QUIT) { running = false; break; }
+                    if (op == zako_ipc::Opcode::PING) {
+                        if (!client.send_pong(hdr.req_id, payload.data(), static_cast<uint32_t>(payload.size()))) { running = false; break; }
+                        continue;
+                    }
+                    if (op == zako_ipc::Opcode::CANCEL) {
+                        for (int si = 0; si < eng.max_slots; ++si) {
+                            if (slots[si].active && slots[si].req_id == hdr.req_id) {
+                                if (!finish_slot(si, true)) running = false;
+                                --active_cnt;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if (op != zako_ipc::Opcode::ADD) {
+                        if (!client.send_err(hdr.req_id, 1u, "unsupported_opcode")) running = false;
+                        continue;
+                    }
+
+                    int free_si = -1;
+                    for (int si = 0; si < eng.max_slots; ++si) {
+                        if (!slots[si].active) { free_si = si; break; }
+                    }
+                    if (free_si < 0) {
+                        if (!client.send_err(hdr.req_id, 7u, "no_free_slot")) running = false;
+                        continue;
+                    }
+
+                    zako_ipc::ZkipAddReq areq;
+                    if (!zako_ipc::decode_add_payload(payload.data(), payload.size(), areq)) {
+                        if (!client.send_err(hdr.req_id, 2u, "bad_add_payload")) running = false;
+                        continue;
+                    }
+                    static constexpr int CONTEXT_SAFETY_MARGIN = 16;
+                    const int max_prompt_len = std::max(1, eng.slot_caches[free_si].max_seq - CONTEXT_SAFETY_MARGIN);
+                    if (areq.prompt_ids.empty() || static_cast<int>(areq.prompt_ids.size()) >= max_prompt_len) {
+                        if (!client.send_err(hdr.req_id, 3u, "context_length_exceeded")) running = false;
+                        continue;
+                    }
+                    if (std::any_of(areq.prompt_ids.begin(), areq.prompt_ids.end(),
+                                    [](uint32_t id) { return id >= static_cast<uint32_t>(BlackwellLAMQEngine::VOCAB); })) {
+                        if (!client.send_err(hdr.req_id, 3u, "invalid_prompt_token")) running = false;
+                        continue;
+                    }
+
+                    std::vector<int64_t> pids;
+                    pids.reserve(areq.prompt_ids.size());
+                    for (uint32_t id : areq.prompt_ids) pids.push_back(static_cast<int64_t>(id));
+
+                    IpcSlot& st = slots[free_si];
+                    st.req_id = hdr.req_id;
+                    st.stop_ids.clear();
+                    for (uint32_t id : areq.stop_ids) st.stop_ids.push_back(static_cast<int>(id));
+                    st.sp = default_sp;
+                    st.sp.temperature        = areq.hdr.temperature;
+                    st.sp.think_temperature  = areq.hdr.think_temperature;
+                    st.sp.top_p              = areq.hdr.top_p;
+                    st.sp.top_k              = static_cast<int>(areq.hdr.top_k);
+                    st.sp.min_p              = areq.hdr.min_p;
+                    st.sp.presence_penalty   = areq.hdr.presence_penalty;
+                    st.sp.frequency_penalty  = areq.hdr.frequency_penalty;
+                    st.sp.repetition_penalty = areq.hdr.repetition_penalty;
+                    st.sp.seed               = areq.hdr.seed;
+                    st.sp.start_in_think     = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
+                    st.sp.stop_on_eos        = !st.stop_ids.empty();
+                    st.token_counts.clear();
+                    st.rng.seed(st.sp.seed);
+                    st.has_grammar = false;
+                    zako_grammar::JsonGrammarMask* active_grammar = nullptr;
+                    if (areq.hdr.grammar_mode != 0) {
+                        if (!eng.ensure_grammar_ready()) {
+                            if (!client.send_err(hdr.req_id, 5u, "grammar_vocab_load_failed")) running = false;
+                            continue;
+                        }
+                        const auto gmode = (areq.hdr.grammar_mode == 2)
+                            ? zako_grammar::GrammarMode::JSON_VALUE
+                            : zako_grammar::GrammarMode::JSON_OBJECT;
+                        std::vector<std::string> schema_keys_vec;
+                        if (!areq.schema_keys.empty()) {
+                            size_t pos = 0;
+                            while (pos < areq.schema_keys.size()) {
+                                size_t c = areq.schema_keys.find(',', pos);
+                                if (c == std::string::npos) c = areq.schema_keys.size();
+                                if (c > pos) schema_keys_vec.push_back(areq.schema_keys.substr(pos, c - pos));
+                                if (c == areq.schema_keys.size()) break;
+                                pos = c + 1;
+                            }
+                        }
+                        st.grammar = eng.grammar_mask;
+                        st.grammar.reset(gmode, schema_keys_vec);
+                        st.has_grammar = true;
+                        active_grammar = &st.grammar;
+                    }
+
+                    const int req_max_new = std::max(1, static_cast<int>(areq.hdr.max_new));
+                    st.n_gen = std::max(1, std::min(req_max_new, eng.slot_caches[free_si].max_seq - static_cast<int>(pids.size())));
+
+                    eng.bind_slot(free_si);
+                    const auto tp0 = std::chrono::steady_clock::now();
+                    int tok = eng.prefill(pids, st.sp, st.token_counts, st.rng, active_grammar);
+                    eng.sync_bound_slot();
+                    const auto tp1 = std::chrono::steady_clock::now();
+                    if (tok < 0) {
+                        if (!client.send_err(hdr.req_id, 6u, "prefill_failed")) running = false;
+                        continue;
+                    }
+                    if (active_grammar) active_grammar->advance(tok);
+                    const double pf_s = std::chrono::duration<double>(tp1 - tp0).count();
+                    st.pf_tps = static_cast<double>(pids.size()) / std::max(1e-6, pf_s);
+                    st.cached_tokens = eng.last_cached_tokens;
+                    st.emitted = 1;
+                    st.last_tok = tok;
+                    st.token_counts[tok]++;
+                    st.in_think = st.sp.detect_in_think_from_prompt(pids);
+                    st.sp.update_think_state(st.in_think, tok);
+                    st.t_dec0 = std::chrono::steady_clock::now();
+                    st.active = true;
+
+                    uint32_t tok_u32 = static_cast<uint32_t>(tok);
+                    if (!client.send_tok(st.req_id, 0u, &tok_u32, 1u)) { running = false; break; }
+                    bool hit_stop = false;
+                    for (int sid : st.stop_ids) if (tok == sid) { hit_stop = true; break; }
+                    if (hit_stop || st.emitted >= st.n_gen || (st.has_grammar && st.grammar.is_done())) {
+                        if (!finish_slot(free_si, false)) { running = false; break; }
+                    } else {
+                        ++active_cnt;
+                    }
+                }
+                if (!running) break;
+
+                // Gather all active decoding slots and step in one batched forward pass
+                std::vector<int> b_slots;
+                std::vector<int64_t> b_toks;
+                std::vector<const BlackwellLAMQEngine::SamplingParams*> b_sps;
+                std::vector<const std::unordered_map<int, int>*> b_counts;
+                std::vector<std::mt19937_64*> b_rngs;
+                std::vector<bool> b_thinks;
+                std::vector<zako_grammar::JsonGrammarMask*> b_grammars;
+                for (int si = 0; si < eng.max_slots; ++si) {
+                    if (!slots[si].active) continue;
+                    b_slots.push_back(si);
+                    b_toks.push_back(slots[si].last_tok);
+                    b_sps.push_back(&slots[si].sp);
+                    b_counts.push_back(&slots[si].token_counts);
+                    b_rngs.push_back(&slots[si].rng);
+                    b_thinks.push_back(slots[si].in_think);
+                    b_grammars.push_back(slots[si].has_grammar ? &slots[si].grammar : nullptr);
+                }
+                if (b_slots.empty()) continue;
+
+                auto next_toks = eng.decode_batch_step(b_slots, b_toks, b_sps, b_counts, b_rngs, b_thinks, b_grammars);
+                for (size_t bi = 0; bi < b_slots.size(); ++bi) {
+                    const int si = b_slots[bi];
+                    IpcSlot& st = slots[si];
+                    const int tok = next_toks[bi];
+                    if (tok < 0) {
+                        if (!finish_slot(si, false)) { running = false; break; }
+                        continue;
+                    }
+                    if (st.has_grammar) st.grammar.advance(tok);
+                    st.sp.update_think_state(st.in_think, tok);
+                    st.last_tok = tok;
+                    st.emitted++;
+                    st.token_counts[tok]++;
+                    uint32_t tok_u32 = static_cast<uint32_t>(tok);
+                    if (!client.send_tok(st.req_id, 0u, &tok_u32, 1u)) { running = false; break; }
+                    bool hit_stop = false;
+                    for (int sid : st.stop_ids) if (tok == sid) { hit_stop = true; break; }
+                    if (hit_stop || st.emitted >= st.n_gen || (st.has_grammar && st.grammar.is_done())) {
+                        if (!finish_slot(si, false)) { running = false; break; }
+                    }
+                }
+            }
+            return 0;
         }
 
         zako_ipc::ZkipHeader hdr{};

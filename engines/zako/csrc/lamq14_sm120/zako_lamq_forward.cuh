@@ -1,7 +1,8 @@
 #pragma once
 // BlackwellLAMQEngine member module: Qwen4 40-layer forward pass (MoE/GDN/attention), profiling, and hot-expert residency.
 
-    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false, int need_logits = 0, int df_tap_skip = -1, int df_tap_n = 0) {
+    void run_body(int T, int start_pos, const int* pos_dev, bool compute_logits, bool is_verify = false, bool prof_ver = false, int need_logits = 0, int df_tap_skip = -1, int df_tap_n = 0, const int* batch_slots = nullptr, const int* batch_pos = nullptr) {
+        const bool is_batch_decode = (batch_slots != nullptr && batch_pos != nullptr && T >= 2);
         enum ProfCat { PC_HC=0, PC_GDN, PC_FA, PC_SH, PC_RTR, PC_MSORT, PC_MGU, PC_MMID, PC_MDN, PC_MPOST, PC_LM, PC_N };
         struct ProfSpan { int cat; cudaEvent_t e0, e1; };
         std::vector<ProfSpan> prof_spans;
@@ -51,7 +52,14 @@
                 qwen4_rms_norm_sm120_kernel<<<T * C, 256, 0, stream>>>(d_h, L.d_ple_norm_query, d_h_norm, T * C, H, C, EPS);
                 // gv -> d_bf16_a [T, 8192]
                 qwen4_ple_gate_val_sm120_kernel<<<T * C, 256, 0, stream>>>(d_bf16_b, d_h_norm, d_bf16_c, d_bf16_a, T, H);
-                if (is_verify) {
+                if (is_batch_decode) {
+            run_hc(final_mixer, d_h, d_h_in, nullptr, T);
+            run_lm_head_batched(d_h_in, d_logits, T);
+            qwen4_argmax_stage1_batched_kernel<<<dim3(256, T), 256, 0, stream>>>(d_logits, d_arg_v, d_arg_i, VOCAB);
+            qwen4_argmax_stage2_batched_kernel<<<T, 256, 0, stream>>>(d_arg_v, d_arg_i, d_out_tok, 256);
+            return;
+        }
+        if (is_verify) {
                     qwen4_rms_norm_sm120_kernel<<<T * C, 256, 0, stream>>>(d_bf16_a, L.d_ple_norm_conv, d_ver_ple_gv_norm, T * C, H, C, EPS);
                     qwen4_ple_conv_add_verify_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
                         d_h, d_bf16_a, d_ver_ple_gv_norm, cache.ple_conv, L.d_ple_conv_w, T, CH);
@@ -59,8 +67,16 @@
                     // gv_norm -> d_bf16_b [T, 8192]
                     qwen4_rms_norm_sm120_kernel<<<T * C, 256, 0, stream>>>(d_bf16_a, L.d_ple_norm_conv, d_bf16_b, T * C, H, C, EPS);
                     // dilated conv1d (dilation=3, st_len=9) + SiLU + gv + d_h
-                    qwen4_ple_conv_add_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
-                        d_h, d_bf16_a, d_bf16_b, cache.ple_conv, L.d_ple_conv_w, T, CH, 3, 9);
+                    if (is_batch_decode) {
+                        for (int b = 0; b < T; ++b) {
+                            qwen4_ple_conv_add_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                                d_h + (size_t)b * CH, d_bf16_a + (size_t)b * CH, d_bf16_b + (size_t)b * CH,
+                                slot_caches[batch_slots[b]].ple_conv, L.d_ple_conv_w, 1, CH, 3, 9);
+                        }
+                    } else {
+                        qwen4_ple_conv_add_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                            d_h, d_bf16_a, d_bf16_b, cache.ple_conv, L.d_ple_conv_w, T, CH, 3, 9);
+                    }
                 }
             }
 
@@ -197,11 +213,23 @@
                         }
                     }
                     else {
-                        qwen4_gdn_conv1d_prefill_2d_sm120_kernel<<<dim3((CH + 255) / 256, (T + 15) / 16), 256, 0, stream>>>(
-                            cache.gdn_conv[li], d_bf16_b, L.d_conv_w, d_bf16_a, T, CH);
-                        qwen4_gdn_recurrence_reg_prefill_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
-                            d_bf16_a, d_b_p, d_a_p, L.d_A_exp_neg, L.d_dt_bias,
-                            cache.gdn_rec[li], d_bf16_b, T);
+                        if (is_batch_decode) {
+                            for (int b = 0; b < T; ++b) {
+                                EngineCache& sc = slot_caches[batch_slots[b]];
+                                qwen4_gdn_conv1d_t1_sm120_kernel<<<(CH + 255) / 256, 256, 0, stream>>>(
+                                    sc.gdn_conv[li], d_bf16_b + (size_t)b * CH, L.d_conv_w, d_bf16_a + (size_t)b * CH, CH);
+                                qwen4_gdn_recurrence_reg_t1_4split_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
+                                    d_bf16_a + (size_t)b * CH, d_b_p + (size_t)b * 32, d_a_p + (size_t)b * 32,
+                                    L.d_A_exp_neg, L.d_dt_bias,
+                                    sc.gdn_rec[li], d_bf16_b + (size_t)b * 4096);
+                            }
+                        } else {
+                            qwen4_gdn_conv1d_prefill_2d_sm120_kernel<<<dim3((CH + 255) / 256, (T + 15) / 16), 256, 0, stream>>>(
+                                cache.gdn_conv[li], d_bf16_b, L.d_conv_w, d_bf16_a, T, CH);
+                            qwen4_gdn_recurrence_reg_prefill_sm120_kernel<<<dim3(4, 32), 128, 0, stream>>>(
+                                d_bf16_a, d_b_p, d_a_p, L.d_A_exp_neg, L.d_dt_bias,
+                                cache.gdn_rec[li], d_bf16_b, T);
+                        }
                         if (L.gdn_out.fmt != FMT_NVFP4R) {
                             if (T <= 8) {
                                 qwen4_gdn_norm_gate_fwht4096_sm120_kernel<float><<<T, 512, 0, stream>>>(
@@ -232,7 +260,72 @@
                 int8_t* k_q8_u = cache.k_q8_uva_dev[fi]; __half* k_sc_u = cache.k_sc_uva_dev[fi];
                 int8_t* v_q8_u = cache.v_q8_uva_dev[fi]; __half* v_sc_u = cache.v_sc_uva_dev[fi];
 
-                if (T == 1 && can_run_t1_on_stream2(L.k_proj) && can_run_t1_on_stream2(L.v_proj)) {
+                if (is_batch_decode) {
+                    ps_cur = prof_begin(PC_FA);
+                    // Batched projections across all B slots (amortizes dense weight reads Bx!)
+                    run_dense_bf16out(L.q_proj, d_h_in, d_bf16_b, T);
+                    run_dense_bf16out(L.k_proj, d_h_in, d_k_raw, T);
+                    run_dense_bf16out(L.v_proj, d_h_in, d_v_raw, T);
+                    run_bf16_linear(L.d_idx_qk_w, d_h_in, d_bf16_d2, 640, H, T);
+
+                    // Pass 1: Q norm+RoPE and KV write for all B slots (consumes d_k_raw/d_v_raw before d_bf16_c is reused)
+                    for (int b = 0; b < T; ++b) {
+                        EngineCache& sc = slot_caches[batch_slots[b]];
+                        int sp_b = batch_pos[b];
+                        qwen4_q_norm_rope_sm120_kernel<<<16, 256, 0, stream>>>(
+                            d_bf16_b + (size_t)b * 8192, L.d_q_norm, d_cos_tbl, d_sin_tbl, nullptr, sp_b,
+                            d_q + (size_t)b * 4096, d_gate + (size_t)b * 4096, 1, EPS);
+                        if (sc.kv_mode == 3) {
+                            qwen4_kv_write_q8_sm120_kernel<true><<<2, 256, 0, stream>>>(
+                                d_k_raw + (size_t)b * 512, d_v_raw + (size_t)b * 512, L.d_k_norm, d_cos_tbl, d_sin_tbl, nullptr, sp_b,
+                                sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
+                                sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
+                                1, sc.kv_vram_cap, sc.kv_uva_cap, EPS);
+                        } else {
+                            qwen4_kv_write_q8_sm120_kernel<false><<<2, 256, 0, stream>>>(
+                                d_k_raw + (size_t)b * 512, d_v_raw + (size_t)b * 512, L.d_k_norm, d_cos_tbl, d_sin_tbl, nullptr, sp_b,
+                                sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
+                                sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
+                                1, sc.kv_vram_cap, sc.kv_uva_cap, EPS);
+                        }
+                    }
+
+                    // Pass 2: Per-slot QSA indexer + top-512 + split-K attend
+                    for (int b = 0; b < T; ++b) {
+                        EngineCache& sc = slot_caches[batch_slots[b]];
+                        int sp_b = batch_pos[b];
+                        qwen4_indexer_prep_sm120_kernel<<<4, 128, 0, stream>>>(
+                            d_bf16_d2 + (size_t)b * 640, L.d_idx_q_norm, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, nullptr, sp_b,
+                            d_bf16_c, sc.qsa_k_raw[fi], sc.qsa_k_cmp[fi], 1, 128, EPS);
+                        qwen4_indexer_compress_sm120_kernel<<<1, 128, 0, stream>>>(
+                            d_bf16_d2 + (size_t)b * 640, L.d_idx_k_norm, d_cos_tbl, d_sin_tbl, nullptr, sp_b,
+                            sc.qsa_k_raw[fi], sc.qsa_k_cmp[fi], 1, 128, EPS);
+                        int active_groups = std::min(sc.max_groups, (sp_b + 1 + 3) / 4);
+                        if (active_groups > 512) {
+                            int gx = std::min((active_groups + 3) / 4, 256);
+                            dim3 sg(std::max(1, gx), 1);
+                            qwen4_qsa_score_groups_sm120_kernel<<<sg, 128, 0, stream>>>(
+                                d_bf16_c, sc.qsa_k_cmp[fi], nullptr, sp_b, d_qsa_scores, 1, sc.max_groups);
+                        }
+                        qwen4_qsa_topk512_sm120_kernel<<<1, 256, 0, stream>>>(
+                            d_qsa_scores, nullptr, sp_b, d_qsa_top_g, d_qsa_top_c, 1, sc.max_groups);
+                        if (sc.kv_mode == 3) {
+                            qwen4_qsa_attend_gqa8_splitk_kernel<true><<<dim3(2, QSA_SPLITS, 1), 128, 0, stream>>>(
+                                d_q + (size_t)b * 4096, sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
+                                sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
+                                d_qsa_top_g, d_qsa_top_c, nullptr, sp_b,
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap);
+                        } else {
+                            qwen4_qsa_attend_gqa8_splitk_kernel<false><<<dim3(2, QSA_SPLITS, 1), 128, 0, stream>>>(
+                                d_q + (size_t)b * 4096, sc.k_q8[fi], sc.k_sc[fi], sc.v_q8[fi], sc.v_sc[fi],
+                                sc.k_q8_uva_dev[fi], sc.k_sc_uva_dev[fi], sc.v_q8_uva_dev[fi], sc.v_sc_uva_dev[fi],
+                                d_qsa_top_g, d_qsa_top_c, nullptr, sp_b,
+                                d_qsa_pm, d_qsa_pl, d_qsa_po, 1, sc.kv_vram_cap, sc.kv_uva_cap);
+                        }
+                        qwen4_qsa_splitk_reduce_kernel<<<dim3(16, 1), 256, 0, stream>>>(
+                            d_qsa_pm, d_qsa_pl, d_qsa_po, d_gate + (size_t)b * 4096, d_bf16_d + (size_t)b * 4096, 1);
+                    }
+                } else if (T == 1 && can_run_t1_on_stream2(L.k_proj) && can_run_t1_on_stream2(L.v_proj)) {
                     // Dual-stream FA: overlap k_proj + v_proj + idx_qk on stream2 behind q_proj + q_norm_rope on stream!
                     CUDA_CHECK(cudaEventRecord(ev1, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(stream2, ev1, 0));
@@ -330,7 +423,7 @@
                 }
 
                 // QSA score + top-512 + attend (tiled by 128 so d_qsa_scores stays 16 MiB even at pf_chunk=512!)
-                for (int qt0 = 0; qt0 < T; qt0 += MAX_CHUNK) {
+                if (!is_batch_decode) for (int qt0 = 0; qt0 < T; qt0 += MAX_CHUNK) {
                     int nt = std::min(MAX_CHUNK, T - qt0);
                     const int* p_tile = pos_dev ? (pos_dev + qt0) : nullptr;
                     int sp_tile = start_pos + qt0;

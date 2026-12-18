@@ -255,7 +255,8 @@
     }
 
     void load(const std::string& model_dir, int max_seq, double vram_target_mib, double gu_ratio = 0.65,
-              const std::string& dflash_path = "", bool enable_spec = false, int kv_mode = 1) {
+              const std::string& dflash_path = "", bool enable_spec = false, int kv_mode = 1,
+              int max_slots_in = 1, int host_kv_cap_mib_in = 0) {
         loaded_model_dir = model_dir;
         auto t0 = std::chrono::steady_clock::now();
         int dev_cnt = 0;
@@ -408,7 +409,39 @@
         }
 
         // 6. Cache & Scratch buffers (allocate BEFORE MoE slabs so VRAM budget is exact!)
-        cache.init(max_seq, kv_mode);
+        max_slots = std::max(1, std::min(max_slots_in, 16));
+        slot_caches.clear();
+        slot_caches.resize(max_slots);
+        if (max_slots == 1) {
+            slot_caches[0].init(max_seq, kv_mode);
+        } else {
+            int default_kv_cap = (kv_mode == 3) ? 32768 : 16384;
+            int env_kv_cap = std::getenv("ZAKO_KV_VRAM_CAP") ? std::atoi(std::getenv("ZAKO_KV_VRAM_CAP")) : default_kv_cap;
+            int total_vram_tok = std::max(4096, env_kv_cap);
+            int slot_vram_tok = std::min(max_seq, std::max(1024, (total_vram_tok / max_slots) & ~3)) & ~3;
+
+            int host_kv_cap_mib = host_kv_cap_mib_in;
+            if (host_kv_cap_mib <= 0) {
+                if (const char* env_h = std::getenv("ZAKO_HOST_KV_CAP_MIB")) {
+                    host_kv_cap_mib = std::atoi(env_h);
+                } else {
+                    host_kv_cap_mib = 2560; // Safe default: 2.5 GiB pinned host KV across all slots
+                }
+            }
+            const size_t bpt = (kv_mode == 3) ? 128ULL : 256ULL;
+            // 10 FullAttn layers * 2 (K+V) * 2 KV heads * (bpt + 8*2 bytes scales)
+            const size_t bytes_per_tok = 10ULL * 2ULL * (2ULL * bpt + 2ULL * 8ULL * 2ULL);
+            const size_t per_slot_host_bytes = ((size_t)std::max(0, host_kv_cap_mib) * 1024ULL * 1024ULL) / (size_t)max_slots;
+            const int max_uva_tok = (bytes_per_tok > 0) ? (int)std::min<size_t>((size_t)max_seq, per_slot_host_bytes / bytes_per_tok) : 0;
+            const int slot_uva_tok = std::min(std::max(0, max_seq - slot_vram_tok), max_uva_tok) & ~3;
+            for (int si = 0; si < max_slots; ++si) {
+                slot_caches[si].init(slot_vram_tok + slot_uva_tok, kv_mode, slot_vram_tok, slot_uva_tok);
+            }
+            fprintf(stderr, "[zako-lamq] multi-slot: max_slots=%d slot_max_seq=%d (vram=%d uva=%d) host_kv_cap_mib=%d\n",
+                    max_slots, slot_caches[0].max_seq, slot_vram_tok, slot_uva_tok, host_kv_cap_mib);
+        }
+        cache = slot_caches[0];
+        bound_slot = 0;
         d_h          = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
         d_h_norm     = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * CH * 2);
         d_x_emb      = (__nv_bfloat16*)gpu_alloc_zero((size_t)pf_chunk * H * 2);
@@ -442,7 +475,7 @@
         d_qsa_pl     = (float*)gpu_alloc_zero((size_t)16 * 16 * QSA_SPLITS * sizeof(float));
         d_qsa_po     = (float*)gpu_alloc_zero((size_t)16 * 16 * QSA_SPLITS * 256 * sizeof(float));
 
-        int logits_rows = spec_enabled ? 16 : 1;
+        int logits_rows = std::max(spec_enabled ? 16 : 1, max_slots);
         d_logits     = (float*)gpu_alloc_zero((size_t)logits_rows * VOCAB * 4);
         d_lm_tmp     = (float*)gpu_alloc_zero((size_t)120000 * 4);
         d_arg_v      = (float*)gpu_alloc_zero((size_t)MAX_VERIFY_T * 256 * 4);

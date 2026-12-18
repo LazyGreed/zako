@@ -1072,3 +1072,82 @@
         cache.seen_tokens += 1;
         return out_tok;
     }
+
+    int sample_batch_row(
+        int row,
+        const SamplingParams& sp,
+        const std::unordered_map<int, int>& token_counts,
+        std::mt19937_64& rng,
+        bool in_think = false,
+        zako_grammar::JsonGrammarMask* grammar = nullptr
+    ) {
+        const float eff_temp = sp.effective_temperature(in_think);
+        const bool use_grammar = (grammar != nullptr && grammar->mode() != zako_grammar::GrammarMode::NONE);
+        if (!use_grammar && eff_temp <= 1e-6f && !sp.has_penalties()) {
+            return h_out_tok_pin[row];
+        }
+        CUDA_CHECK(cudaMemcpy(h_logits_pin, d_logits + (size_t)row * VOCAB, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
+        if (use_grammar) {
+            if (grammar_mask_buf.vocab_size() != VOCAB) {
+                CUDA_CHECK(grammar_mask_buf.allocate(VOCAB, 1));
+            }
+            const int n_allowed = grammar->build_bitmask(grammar_mask_buf.host_ptr(0));
+            if (n_allowed > 0) {
+                const uint32_t* mask = grammar_mask_buf.host_ptr(0);
+                for (int i = 0; i < VOCAB; ++i) {
+                    if (((mask[i >> 5] >> (i & 31)) & 1u) == 0u) h_logits_pin[i] = -1e30f;
+                }
+            }
+        }
+        if (eff_temp <= 1e-6f && !sp.has_penalties()) {
+            int best = 0;
+            float bv = h_logits_pin[0];
+            for (int i = 1; i < VOCAB; ++i) {
+                if (h_logits_pin[i] > bv) { bv = h_logits_pin[i]; best = i; }
+            }
+            return best;
+        }
+        std::vector<CandProb> dist;
+        build_target_dist(h_logits_pin, sp, token_counts, dist, in_think);
+        return sample_from_dist(dist, rng);
+    }
+
+    std::vector<int> decode_batch_step(
+        const std::vector<int>& slots,
+        const std::vector<int64_t>& tok_ids,
+        const std::vector<const SamplingParams*>& sps,
+        const std::vector<const std::unordered_map<int, int>*>& counts,
+        const std::vector<std::mt19937_64*>& rngs,
+        const std::vector<bool>& in_thinks,
+        const std::vector<zako_grammar::JsonGrammarMask*>& grammars
+    ) {
+        const int B = static_cast<int>(slots.size());
+        std::vector<int> out(B, -1);
+        if (B <= 0) return out;
+        if (B == 1) {
+            bind_slot(slots[0]);
+            out[0] = decode_step(tok_ids[0], *sps[0], *counts[0], *rngs[0], false, in_thinks[0], grammars[0]);
+            sync_bound_slot();
+            return out;
+        }
+        ple_cpu.lookup_bf16_overlapped(tok_ids.data(), B, h_ple_emb_pin, [&]() {
+            embed_cpu.lookup_bf16(tok_ids.data(), B, h_x_emb_pin);
+        });
+        std::vector<int> batch_pos(B);
+        for (int b = 0; b < B; ++b) {
+            batch_pos[b] = slot_caches[slots[b]].seen_tokens;
+            if (batch_pos[b] >= slot_caches[slots[b]].max_seq) return out;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_x_emb, h_x_emb_pin, (size_t)B * H * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_emb, h_ple_emb_pin, (size_t)B * H * 2, cudaMemcpyHostToDevice, stream));
+        run_body(B, 0, nullptr, true, false, false, 1, -1, 0, slots.data(), batch_pos.data());
+        CUDA_CHECK(cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int b = 0; b < B; ++b) {
+            out[b] = sample_batch_row(b, *sps[b], *counts[b], *rngs[b], in_thinks[b], grammars[b]);
+            slot_caches[slots[b]].seen_tokens += 1;
+        }
+        cache.seen_tokens = slot_caches[bound_slot].seen_tokens;
+        acc_steps += B;
+        return out;
+    }
