@@ -369,6 +369,17 @@ inline size_t prefix_gdn_state_shape_bytes(bool exact) {
     return prefix_gdn_state_bytes(exact, 30, 32ULL * 128ULL * 128ULL, 32ULL * 128ULL);
 }
 
+// Dense contiguous batch FP4 KV snapshots are only resumable at a boundary a
+// cold prefill of the full prompt would also hit: a full pf_chunk or, when GDN
+// checkpointing is enabled, an interval split (interval splits are absolute).
+// A checkpoint-relative boundary (resume offset + k * pf_chunk) is not assumed.
+inline bool prefix_partial_batch_reuse_safe(int P, int N, int prefill_chunk, int checkpoint_interval) {
+    if (P >= N) return P == N; // exact prompt reuse is preserved
+    if (P <= 0) return false;
+    if (prefill_chunk > 0 && P % prefill_chunk == 0) return true;
+    return checkpoint_interval > 0 && P % checkpoint_interval == 0;
+}
+
 inline void gdn_quantize_row_f32_to_q8(const float* row, int8_t* qrow, float* scale) {
     float amax = 0.0f;
     for (int k = 0; k < 128; ++k) {

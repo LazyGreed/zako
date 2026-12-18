@@ -1800,12 +1800,18 @@ inline int Qwen4IQEngine::find_best_prefix_cache(const std::vector<int64_t>& ids
     int N = (int)ids.size();
     int best_idx = -1;
     int best_len = 0;
-    const int interval = layout == PrefixLayout::SerialContiguous ? gdn_checkpoint_interval() : 0;
+    const int ckpt_iv = gdn_checkpoint_interval();
+    const int interval = layout == PrefixLayout::SerialContiguous ? ckpt_iv : 0;
+    // Dense contiguous batch FP4 KV: a partial snapshot is resumable only at a
+    // cold-prefill chunk boundary (see prefix_partial_batch_reuse_safe).
+    const bool dense_batch_fp4 = layout == PrefixLayout::BatchSlot && d_kv_page_table == nullptr &&
+                                 kv_mode == 3 && !qsa_slot_prefill_opt_in();
     for (int i = 0; i < (int)prefix_cache_pool.size(); ++i) {
         const auto& e = prefix_cache_pool[i];
         int P = (int)e.tokens.size();
         if (!e.valid || e.layout != layout || P == 0 || P > N || P <= best_len) continue;
         if (P == N && !e.has_next_tok) continue;
+        if (dense_batch_fp4 && !prefix_partial_batch_reuse_safe(P, N, pf_chunk, ckpt_iv)) continue;
         if (layout == PrefixLayout::SerialContiguous) {
             // Prompt length sets the DFlash window. Reuse only the same cold prefill split.
             if (e.source_total != N || e.checkpoint_interval != interval || e.prefill_chunk != pf_chunk) continue;

@@ -205,6 +205,25 @@ int main() {
     std::memcpy(back, row, sizeof(row));
     expect(std::memcmp(back, row, sizeof(row)) == 0, "FP32 representation is exact");
 
+    // Dense contiguous batch FP4 partial reuse: only cold-prefill chunk
+    // boundaries resume safely. 4095/4099 sit mid-chunk; 4096 does not.
+    constexpr int pf_chunk = 1024;
+    expect(!prefix_partial_batch_reuse_safe(4095, 4105, pf_chunk, 0), "4095 mid-chunk rejected");
+    expect(prefix_partial_batch_reuse_safe(4096, 4105, pf_chunk, 0), "4096 chunk boundary accepted");
+    expect(!prefix_partial_batch_reuse_safe(4099, 4105, pf_chunk, 0), "4099 mid-chunk rejected");
+    expect(prefix_partial_batch_reuse_safe(4105, 4105, pf_chunk, 0), "exact prompt accepted");
+    expect(!prefix_partial_batch_reuse_safe(4095, 4105, pf_chunk, 4096), "4095 rejected with interval");
+    expect(prefix_partial_batch_reuse_safe(4096, 4105, pf_chunk, 4096), "interval checkpoint boundary accepted");
+    expect(!prefix_partial_batch_reuse_safe(4099, 4105, pf_chunk, 4096), "4099 rejected with interval");
+    expect(prefix_partial_batch_reuse_safe(2048, 4105, 4096, 2048), "interval split beats pf_chunk alignment");
+    auto pick = [&](std::vector<int> Ps, int N, int iv) {
+        int best = -1;
+        for (int P : Ps) if (P > best && prefix_partial_batch_reuse_safe(P, N, pf_chunk, iv)) best = P;
+        return best;
+    };
+    expect(pick({4099, 4096}, 4105, 0) == 4096, "fallback to longest earlier aligned entry");
+    expect(pick({4099, 4095}, 4105, 0) == -1, "miss when no aligned entry");
+
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
