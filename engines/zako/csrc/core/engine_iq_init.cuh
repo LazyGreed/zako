@@ -1435,6 +1435,18 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             vram_alloc(d_ptr, bytes, "d_ptr");
         }
     };
+    // Wave 723: one checked arena for the QSA indexer scratch; slot q = QSA layer q.
+    QsaSlotLayout idx_slot_layout;
+    if (!qsa_slot_layout((size_t)max_groups, &idx_slot_layout)) {
+        fprintf(stderr, "[QSA] invalid indexer slot layout (max_groups=%d)\n", max_groups);
+        std::exit(1);
+    }
+    const size_t idx_slot_arena_bytes = idx_slot_layout.slots_bytes((size_t)NUM_QSA_LAYERS);
+    vram_alloc(&d_idx_slot_arena, idx_slot_arena_bytes, "d_idx_slot_arena");
+    if (!qsa_slot_verify(d_idx_slot_arena, idx_slot_arena_bytes, (size_t)max_groups, NUM_QSA_LAYERS)) {
+        fprintf(stderr, "[QSA] indexer slot scratch verification failed\n");
+        std::exit(1);
+    }
     for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
         if (kv_mode == 0) {
             size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
@@ -1459,9 +1471,14 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             d_k_scales[q] = reinterpret_cast<half*>(ks);
             d_v_scales[q] = reinterpret_cast<half*>(vs);
         }
-        vram_alloc(&d_idx_k_grp[q], (size_t)max_groups * 128 * sizeof(int8_t), "d_idx_k_grp[q]");
-        vram_alloc(&d_idx_k_sc[q], (size_t)max_groups * sizeof(float), "d_idx_k_sc[q]");
-        vram_alloc(&d_idx_tail[q], 3 * 128 * sizeof(__nv_bfloat16), "d_idx_tail[q]");
+        QsaSlotView idx_slot;
+        if (!qsa_slot_view(d_idx_slot_arena, idx_slot_arena_bytes, (size_t)max_groups, q, &idx_slot)) {
+            fprintf(stderr, "[QSA] rejected indexer slot %d\n", q);
+            std::exit(1);
+        }
+        d_idx_k_grp[q] = idx_slot.k_grp;
+        d_idx_k_sc[q]  = idx_slot.k_sc;
+        d_idx_tail[q]  = idx_slot.tail;
         vram_alloc(&d_idx_raw_save[q], (size_t)max_verify_T * 128 * sizeof(__nv_bfloat16), "d_idx_raw_save[q]");
     }
 

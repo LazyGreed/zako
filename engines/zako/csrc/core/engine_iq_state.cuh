@@ -1,9 +1,77 @@
 #pragma once
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
-#include "fp8_weight_cache.hpp"
-#include "kernels_iq_replayssm.cuh"
-#include "kernels_iq_dflash_tree.cuh"
+#include <cstddef>
+#include <cstdint>
+#include <cuda_bf16.h>
+
+// Checked slot views for the QSA indexer scratch. One slot holds grouped INT8
+// keys [groups][128], FP32 group scales [groups] and the three-token BF16 tail
+// [3][128]. Slots are packed into one arena; slot 0 keeps the historical
+// [keys][scales][tail] layout. Every section starts 256-byte aligned.
+struct QsaSlotView {
+    int8_t*        k_grp = nullptr;
+    float*         k_sc  = nullptr;
+    __nv_bfloat16* tail  = nullptr;
+};
+
+struct QsaSlotLayout {
+    size_t k_grp_off = 0;
+    size_t k_sc_off  = 0;
+    size_t tail_off  = 0;
+    size_t stride    = 0;
+    size_t slots_bytes(size_t slots) const { return slots * stride; }
+};
+
+constexpr int QSA_SLOT_KEY_DIM    = 128;
+constexpr int QSA_SLOT_TAIL_TOKENS = 3;
+
+inline size_t qsa_slot_align_up(size_t v) { return (v + 255) & ~size_t(255); }
+
+inline bool qsa_slot_layout(size_t groups, QsaSlotLayout* out) {
+    if (!out || groups == 0 || groups > (SIZE_MAX >> 8)) return false;
+    QsaSlotLayout l;
+    l.k_grp_off = 0;
+    l.k_sc_off  = qsa_slot_align_up(groups * QSA_SLOT_KEY_DIM);
+    l.tail_off  = l.k_sc_off + qsa_slot_align_up(groups * sizeof(float));
+    l.stride    = l.tail_off + qsa_slot_align_up(
+        (size_t)QSA_SLOT_TAIL_TOKENS * QSA_SLOT_KEY_DIM * sizeof(__nv_bfloat16));
+    if (l.stride < l.tail_off) return false;
+    *out = l;
+    return true;
+}
+
+inline bool qsa_slot_view(uint8_t* arena, size_t arena_bytes, size_t groups, int slot, QsaSlotView* out) {
+    if (!arena || !out || slot < 0) return false;
+    QsaSlotLayout l;
+    if (!qsa_slot_layout(groups, &l)) return false;
+    const size_t off = (size_t)slot * l.stride;
+    if (l.stride == 0 || off / l.stride != (size_t)slot) return false; // slot * stride overflow
+    if (off > arena_bytes || l.stride > arena_bytes - off) return false;
+    uint8_t* base = arena + off;
+    out->k_grp = reinterpret_cast<int8_t*>(base + l.k_grp_off);
+    out->k_sc  = reinterpret_cast<float*>(base + l.k_sc_off);
+    out->tail  = reinterpret_cast<__nv_bfloat16*>(base + l.tail_off);
+    return true;
+}
+
+// Verify a packed arena: every slot resolves to its own non-overlapping window
+// and the whole scratch fits in arena_bytes.
+inline bool qsa_slot_verify(uint8_t* arena, size_t arena_bytes, size_t groups, int slots) {
+    if (!arena || slots < 0) return false;
+    QsaSlotLayout l;
+    if (!qsa_slot_layout(groups, &l)) return false;
+    if (l.slots_bytes((size_t)slots) > arena_bytes) return false;
+    for (int s = 0; s < slots; ++s) {
+        QsaSlotView v;
+        if (!qsa_slot_view(arena, arena_bytes, groups, s, &v)) return false;
+        uint8_t* base = arena + (size_t)s * l.stride;
+        if (v.k_grp != reinterpret_cast<int8_t*>(base + l.k_grp_off) ||
+            v.k_sc  != reinterpret_cast<float*>(base + l.k_sc_off) ||
+            v.tail  != reinterpret_cast<__nv_bfloat16*>(base + l.tail_off)) return false;
+    }
+    return true;
+}
 
 // Tiny i64->i32 argmax narrowing helper for T=0 tree verify fast-path (100% CUDA-Graph-safe)
 __global__ void __launch_bounds__(256) k_i64_to_i32_iq(
@@ -14,6 +82,14 @@ __global__ void __launch_bounds__(256) k_i64_to_i32_iq(
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) dst[i] = static_cast<int32_t>(src[i]);
 }
+
+// The engine state below needs the full CUDA/cuBLAS build context. The slot-view
+// helpers above are host-only and are compiled alone by tests/test_qsa_slots.cu.
+#ifndef ZAKO_QSA_SLOT_VIEWS_ONLY
+
+#include "fp8_weight_cache.hpp"
+#include "kernels_iq_replayssm.cuh"
+#include "kernels_iq_dflash_tree.cuh"
 
 struct Qwen4IQEngine {
     cudaStream_t stream = nullptr;
@@ -453,6 +529,7 @@ struct Qwen4IQEngine {
     float*  d_idx_k_sc[NUM_QSA_LAYERS]{};
     __nv_bfloat16* d_idx_tail[NUM_QSA_LAYERS]{};      // [3, 128]
     __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // [8, 128]
+    uint8_t* d_idx_slot_arena = nullptr;              // [NUM_QSA_LAYERS] checked slot views
 
     // DFlash2 KV Cache (per-slot circular window 2048: 10 MiB/slot!)
     __nv_bfloat16* d_df_k_cache_all[DF_NUM_LAYERS]{};
@@ -1108,3 +1185,5 @@ struct Qwen4IQEngine {
 // Route batched GDN verify-commit calls in engine_iq_kv_cache.cuh (eager + CUDA Graph)
 // through ReplaySSM when active, falling back to launch_gdn_batch_commit_fused otherwise.
 #define launch_gdn_batch_commit_fused launch_gdn_batch_commit_or_replayssm
+
+#endif // ZAKO_QSA_SLOT_VIEWS_ONLY
