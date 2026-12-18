@@ -343,7 +343,9 @@ impl ClusterState {
             inner: Arc::new(RwLock::new(ClusterInner {
                 nodes,
                 policies: HashMap::new(),
-                serial: serial::Dispatcher::default(),
+                serial: serial::Dispatcher::with_shadow(serial::parse_shadow(
+                    &std::env::var("ZAKO_SERIAL_SHADOW_ESTIMATES").unwrap_or_default(),
+                )),
                 routing_groups: BTreeMap::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
@@ -493,9 +495,11 @@ impl ClusterState {
         if let Some(slots) = payload.get("free_slots").and_then(Value::as_u64) {
             node.free_slots = slots as usize;
         }
+        // Execution capacity wins over the legacy max_slots/max_concurrent aliases so a
+        // one-slot report with two dispatch connections is not inflated to two slots.
         if let Some(ms) = payload
-            .get("max_slots")
-            .or_else(|| payload.get("execution_slots"))
+            .get("execution_slots")
+            .or_else(|| payload.get("max_slots"))
             .or_else(|| payload.get("max_concurrent"))
             .and_then(Value::as_u64)
         {
@@ -636,7 +640,8 @@ impl ClusterState {
                 node.free_slots = fs as usize;
             }
             if let Some(ms) = val
-                .get("max_slots")
+                .get("execution_slots")
+                .or_else(|| val.get("max_slots"))
                 .or_else(|| val.get("max_concurrent"))
                 .and_then(Value::as_u64)
             {
@@ -1238,6 +1243,36 @@ mod tests {
         cluster.record_models_probe(&cluster.get_node("a").unwrap(), &[]);
         assert_eq!(admin("a")["model_details"], json!([]));
         assert!(cluster.get_node("a").unwrap().model_metadata.is_empty());
+    }
+
+    #[test]
+    fn execution_slots_stay_distinct_from_dispatch_and_legacy_clears_dispatch() {
+        let cluster = ClusterState::new(&[], &[]);
+        cluster.apply_heartbeat(
+            "worker",
+            &json!({
+                "url": "http://worker.invalid",
+                "max_slots": 2,
+                "execution_slots": 1,
+                "free_slots": 2,
+                "models": [{"id": "m", "execution_slots": 1, "dispatch_concurrency": 2}]
+            }),
+            1.0,
+        );
+        let node = cluster.get_node("worker").unwrap();
+        assert_eq!(node.max_slots, 1);
+        assert_eq!(node.model_metadata["m"]["dispatch_concurrency"], 2);
+        assert_eq!(node.to_admin_json()["execution_slots"], 1);
+
+        // A legacy update carries no dispatch metadata: keep capacity, drop stale dispatch.
+        let legacy = cluster.apply_heartbeat("worker", &json!({"models": ["m"]}), 2.0);
+        assert_eq!(legacy.max_slots, 1);
+        assert_eq!(legacy.free_slots, 2);
+        assert_eq!(legacy.models, vec!["m".to_string()]);
+        assert!(legacy
+            .model_metadata
+            .values()
+            .all(|meta| meta.get("dispatch_concurrency").is_none()));
     }
 
     #[test]

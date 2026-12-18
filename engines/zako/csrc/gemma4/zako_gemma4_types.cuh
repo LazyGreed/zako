@@ -371,6 +371,32 @@ struct LayerKVCache {
     void* const*   d_v_page_ptrs = nullptr;
 };
 
+// Speculative verification usually revisits one batch shape, but the set of
+// shapes a request hits is small and often each is used once. Deferring capture
+// until a shape recurs avoids paying graph instantiation for shapes that never
+// do. Deferral is opt-in (ZAKO_GEMMA4_VERIFY_GRAPH_DEFER=1); the default keeps
+// capturing on first sighting.
+struct VerifyGraphShapeStats {
+    static constexpr int kMinB              = 2;
+    static constexpr int kMaxB              = 8;
+    static constexpr int kCaptureOnSighting = 2;
+
+    int  sightings[kMaxB + 1]         = {};
+    bool capture_requested[kMaxB + 1] = {};
+    bool defer_capture               = false;
+
+    // True exactly once per in-range shape: on first sighting by default, or on
+    // the kCaptureOnSighting-th call when deferral is enabled.
+    bool should_capture(int B) {
+        if (B < kMinB || B > kMaxB) return false;
+        if (capture_requested[B]) return false;
+        ++sightings[B];
+        if (defer_capture && sightings[B] < kCaptureOnSighting) return false;
+        capture_requested[B] = true;
+        return true;
+    }
+};
+
 class Gemma4Engine {
 public:
     Gemma4Config cfg;
@@ -506,6 +532,7 @@ public:
     float*         d_attn_split_l   = nullptr; // [16 * 16 * 16]
     float*         d_attn_split_out = nullptr; // [16 * 16 * 16 * max_head_dim]
     cudaGraphExec_t verify_graph_exec[9] = {};   // CUDA graphs for B=2..8 spec verify
+    VerifyGraphShapeStats verify_graph_shapes;  // capture-after-recurrence policy for B=2..8
     // Q4_0 quantized main lm_head (415 MB vs 1,476 MB BF16)
     uint8_t*       d_lm_head_q4    = nullptr;
     __half*        d_lm_head_scale = nullptr;

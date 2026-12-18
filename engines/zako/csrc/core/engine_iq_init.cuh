@@ -179,6 +179,7 @@ inline void Qwen4IQEngine::init(
 
     Q4IQFile mf;
     mf.open(model_path);
+    mf.configure_readahead_from_env();
 
     // Decide VRAM tier: 24GB+ gets full s8tc_packed + T=64 hybrid + pf_chunk=1024 + Q4_0 DF2 LM-head;
     // 16GB gets s8tc_packed + T=16 + pf_chunk=512; 12GB keeps exact 11.63 GiB footprint!
@@ -473,6 +474,7 @@ inline void Qwen4IQEngine::init(
     if (!dflash_path.empty()) {
         Q4IQFile df;
         df.open(dflash_path);
+        df.configure_readahead_from_env();
         size_t df_gpu_bytes = 0, df_max_raw = 0;
         std::vector<std::string> df_gpu_names;
         for (const auto& kv : df.map) {
@@ -567,6 +569,7 @@ inline void Qwen4IQEngine::init(
     if (!cvec_path.empty()) {
         Q4IQFile cf;
         cf.open(cvec_path);
+        cf.configure_readahead_from_env();
         std::vector<float> dirs(NUM_LAYERS * HIDDEN_SIZE);
         cf.read_tensor_host("cvec.dirs", dirs.data());
         cf.read_tensor_host("cvec.scales", h_cvec_scales);
@@ -1435,6 +1438,22 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             vram_alloc(d_ptr, bytes, "d_ptr");
         }
     };
+    // One checked arena for every QSA layer and request slot.
+    idx_slot_cfg.groups        = (size_t)max_groups;
+    idx_slot_cfg.slots         = max_slots;
+    idx_slot_cfg.verify_tokens = max_verify_T;
+    idx_slot_cfg.layers        = NUM_QSA_LAYERS;
+    if (!qsa_slot_layout(idx_slot_cfg, &idx_slot_layout)) {
+        fprintf(stderr, "[QSA] invalid indexer slot layout (max_groups=%d, max_slots=%d)\n",
+                max_groups, max_slots);
+        std::exit(1);
+    }
+    idx_slot_arena_bytes = idx_slot_layout.total_bytes;
+    vram_alloc(&d_idx_slot_arena, idx_slot_arena_bytes, "d_idx_slot_arena");
+    if (!qsa_slot_verify(d_idx_slot_arena, idx_slot_arena_bytes, idx_slot_cfg)) {
+        fprintf(stderr, "[QSA] indexer slot scratch verification failed\n");
+        std::exit(1);
+    }
     for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
         if (kv_mode == 0) {
             size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
@@ -1459,10 +1478,15 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             d_k_scales[q] = reinterpret_cast<half*>(ks);
             d_v_scales[q] = reinterpret_cast<half*>(vs);
         }
-        vram_alloc(&d_idx_k_grp[q], (size_t)max_groups * 128 * sizeof(int8_t), "d_idx_k_grp[q]");
-        vram_alloc(&d_idx_k_sc[q], (size_t)max_groups * sizeof(float), "d_idx_k_sc[q]");
-        vram_alloc(&d_idx_tail[q], 3 * 128 * sizeof(__nv_bfloat16), "d_idx_tail[q]");
-        vram_alloc(&d_idx_raw_save[q], (size_t)max_verify_T * 128 * sizeof(__nv_bfloat16), "d_idx_raw_save[q]");
+        QsaSlotView idx_slot;
+        if (!idx_slot_view(q, 0, &idx_slot)) {
+            fprintf(stderr, "[QSA] rejected indexer slot 0 of layer %d\n", q);
+            std::exit(1);
+        }
+        d_idx_k_grp[q]    = idx_slot.k_grp;
+        d_idx_k_sc[q]     = idx_slot.k_sc;
+        d_idx_tail[q]     = idx_slot.tail;
+        d_idx_raw_save[q] = idx_slot.raw_save;
     }
 
     if (total_slots > 1 && use_paged_kv && kv_num_pages > 0) {

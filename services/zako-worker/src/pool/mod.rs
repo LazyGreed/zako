@@ -145,6 +145,8 @@ impl PoolSlot {
         };
         let available_slots = slots
             .saturating_sub(self.active_requests as u32);
+        // A live pair shares one batch scheduler across two dispatch connections.
+        let execution_slots = if paired { 1 } else { slots };
         let kv_str = self.entry.kv.as_str().to_string();
         ModelInfo {
             id: self.entry.model_id.clone(),
@@ -167,7 +169,7 @@ impl PoolSlot {
             max_output_tokens,
             default_max_tokens,
             max_slots: slots,
-            execution_slots: slots,
+            execution_slots,
             dispatch_concurrency: paired.then_some(2),
             max_concurrent: slots,
             available_slots,
@@ -446,7 +448,21 @@ impl ModelPool {
     }
 
     // Keep memory reserved until all child processes and sockets are gone.
+    //
+    // The completion runs in its own task: if the caller is aborted (dropped
+    // future) the child shutdown still finishes and the slot still leaves
+    // `Evicting`, so the reservation is never leaked and waiters wake.
     async fn finish_evictions(&self, handles: Vec<(String, EngineHandle)>) {
+        if handles.is_empty() {
+            return;
+        }
+        let pool = self.clone();
+        let completion = tokio::spawn(async move { pool.complete_evictions(handles).await });
+        let _ = completion.await;
+    }
+
+    // Already owned by a detached task; callers await it only for ordering.
+    async fn complete_evictions(&self, handles: Vec<(String, EngineHandle)>) {
         for (id, handle) in handles {
             handle.shutdown().await;
             let mut guard = self.inner.lock().await;
@@ -632,7 +648,7 @@ impl ModelPool {
                     // caller disconnects, shutdown and load still finish and wake all waiters.
                     let pool = self.clone();
                     tokio::spawn(async move {
-                        pool.finish_evictions(evict_handles).await;
+                        pool.complete_evictions(evict_handles).await;
                         if let Some(dead) = dead {
                             dead.shutdown().await;
                         }
@@ -705,5 +721,338 @@ impl ModelPool {
             }).collect()
         };
         self.finish_evictions(handles).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    use tokio::sync::watch;
+    use zako_ipc::{AddRequest, DoneStats, ReadyInfo, ZkipFrame, ZkipMessage, ZkipServer};
+
+    use crate::engine::EngineEvent;
+
+    fn entry(id: &str) -> ModelPoolEntry {
+        serde_json::from_value(serde_json::json!({
+            "model_id": id,
+            "max_seq": 4096,
+            "max_slots": 4,
+            "lazy_load": false,
+            "weights_gib": 1.0,
+            "num_layers": 8,
+            "num_kv_heads": 4,
+            "head_dim": 512,
+        }))
+        .unwrap()
+    }
+
+    fn request() -> AddRequest {
+        AddRequest {
+            max_new: 8,
+            temperature: 0.0,
+            think_temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: 0,
+            think_budget: 0,
+            grammar_mode: 0,
+            mode_id: 0,
+            stop_ids: Vec::new(),
+            prompt_ids: vec![1],
+            vis_shm: String::new(),
+            schema_keys: String::new(),
+        }
+    }
+
+    fn done_stats() -> DoneStats {
+        DoneStats {
+            completion_tokens: 1,
+            cached_tokens: 0,
+            prefill_tps: 1000.0,
+            decode_tps: 100.0,
+            avg_accept: 1.0,
+            prefix_hit_ns: 0,
+            vram_mib: 1024.0,
+        }
+    }
+
+    async fn until_killed(mut rx: watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                // The test still owns the server through other clones; wait forever.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Minimal ZKIP engine. Add replies with one token, then either Done or a hold
+    /// until `kill()` drops the connection, simulating a process exit.
+    struct MockEngine {
+        path: PathBuf,
+        kill_tx: watch::Sender<bool>,
+    }
+
+    impl MockEngine {
+        fn kill(&self) {
+            let _ = self.kill_tx.send(true);
+        }
+    }
+
+    fn spawn_mock(tag: &str, hold: bool) -> (MockEngine, Arc<AtomicUsize>) {
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let path = PathBuf::from(format!(
+            "/dev/shm/zako_pool_test_{}_{}_{}.sock",
+            std::process::id(),
+            tag,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let server = ZkipServer::bind_path(&path).expect("bind mock zkip uds");
+        let (kill_tx, kill_rx) = watch::channel(false);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        tokio::spawn(async move {
+            loop {
+                let conn = tokio::select! {
+                    _ = until_killed(kill_rx.clone()) => break,
+                    accepted = server.accept() => match accepted {
+                        Ok(conn) => conn,
+                        Err(_) => break,
+                    },
+                };
+                accepted.fetch_add(1, Ordering::Relaxed);
+                let kill_rx = kill_rx.clone();
+                tokio::spawn(async move {
+                    let mut conn = conn;
+                    let ready = ZkipFrame::new(
+                        0,
+                        0,
+                        ZkipMessage::Ready(ReadyInfo { max_slots: 4, max_ctx: 4096, caps_flags: 0 }),
+                    );
+                    if conn.write_frame(&ready).await.is_err() {
+                        return;
+                    }
+                    loop {
+                        let frame = tokio::select! {
+                            _ = until_killed(kill_rx.clone()) => return,
+                            frame = conn.read_frame() => match frame {
+                                Ok(frame) => frame,
+                                Err(_) => return,
+                            },
+                        };
+                        match frame.message {
+                            ZkipMessage::Add(_) => {
+                                let tok = ZkipFrame::new(frame.req_id, 0, ZkipMessage::Tok(vec![7]));
+                                if conn.write_frame(&tok).await.is_err() {
+                                    return;
+                                }
+                                if hold {
+                                    until_killed(kill_rx.clone()).await;
+                                    return;
+                                }
+                                let done = ZkipFrame::new(frame.req_id, 0, ZkipMessage::Done(done_stats()));
+                                let _ = conn.write_frame(&done).await;
+                            }
+                            ZkipMessage::Ping(payload) => {
+                                let pong = ZkipFrame::new(frame.req_id, 0, ZkipMessage::Pong(payload));
+                                let _ = conn.write_frame(&pong).await;
+                            }
+                            ZkipMessage::Cancel => {
+                                let err = ZkipMessage::Err { code: 499, message: "cancelled".into() };
+                                let _ = conn.write_frame(&ZkipFrame::new(frame.req_id, 0, err)).await;
+                            }
+                            ZkipMessage::Quit => return,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (MockEngine { path, kill_tx }, connections)
+    }
+
+    async fn wait_for_connections(connections: &AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while connections.load(Ordering::Relaxed) < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("mock engine connections");
+    }
+
+    async fn next_event(rx: &mut tokio::sync::mpsc::Receiver<EngineEvent>) -> EngineEvent {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("engine event")
+            .expect("engine stream closed")
+    }
+
+    /// Fails the first load, then serves fresh mock engines.
+    struct FlakyFactory {
+        loads: AtomicUsize,
+    }
+
+    impl EngineFactory for FlakyFactory {
+        fn load<'a>(&'a self, entry: &'a ModelPoolEntry) -> BoxFuture<'a, WorkerResult<EngineHandle>> {
+            let index = self.loads.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                if index == 0 {
+                    return Err(WorkerError::Internal("injected startup failure".into()));
+                }
+                let (mock, _) = spawn_mock(&entry.model_id, false);
+                EngineHandle::connect_uds(mock.path.clone(), None, Duration::from_secs(2)).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_failure_marks_slot_failed_then_reloads() {
+        let factory = Arc::new(FlakyFactory { loads: AtomicUsize::new(0) });
+        let pool = ModelPool::new(64.0, None, vec![entry("flaky")], factory.clone());
+
+        assert!(matches!(
+            pool.acquire("flaky", false, false).await,
+            Err(WorkerError::Internal(message)) if message.contains("startup failure")
+        ));
+        let snapshot = pool.health_snapshot().await;
+        assert_eq!(snapshot.models[0].state, SlotState::Failed);
+        assert_eq!(snapshot.active_requests, 0);
+        assert_eq!(pool.memory_stats().await.0, 0, "failed load must not reserve memory");
+
+        let (_, handle) = pool.acquire("flaky", false, false).await.unwrap();
+        assert_eq!(factory.loads.load(Ordering::Relaxed), 2);
+        let (_, mut stream) = handle.generate_stream(request()).await.unwrap();
+        assert!(matches!(next_event(&mut stream).await, EngineEvent::Tokens { .. }));
+        assert!(matches!(next_event(&mut stream).await, EngineEvent::Done(_)));
+        pool.release("flaky").await;
+        assert_eq!(pool.health_snapshot().await.active_requests, 0);
+    }
+
+    /// Hands out one prebuilt handle, so a paired handle can be installed in a slot.
+    struct OnceFactory {
+        handle: StdMutex<Option<EngineHandle>>,
+    }
+
+    impl EngineFactory for OnceFactory {
+        fn load<'a>(&'a self, _entry: &'a ModelPoolEntry) -> BoxFuture<'a, WorkerResult<EngineHandle>> {
+            Box::pin(async move {
+                self.handle
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| WorkerError::Internal("already loaded".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_process_exit_fails_both_streams_and_releases_each_lease_once() {
+        let (mock, connections) = spawn_mock("shared", true);
+        let mut primary = EngineHandle::connect_uds(mock.path.clone(), None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let replica = EngineHandle::connect_uds(mock.path.clone(), None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        primary.pair(replica);
+        wait_for_connections(&connections, 2).await;
+
+        let factory = Arc::new(OnceFactory { handle: StdMutex::new(Some(primary)) });
+        let pool = ModelPool::new(64.0, None, vec![entry("shared")], factory);
+        let (_, first) = pool.acquire("shared", false, false).await.unwrap();
+        let (_, second) = pool.acquire("shared", false, false).await.unwrap();
+        assert_eq!(pool.health_snapshot().await.active_requests, 2);
+
+        let (_, mut a) = first.generate_stream(request()).await.unwrap();
+        let (_, mut b) = second.generate_stream(request()).await.unwrap();
+        assert!(matches!(next_event(&mut a).await, EngineEvent::Tokens { .. }));
+        assert!(matches!(next_event(&mut b).await, EngineEvent::Tokens { .. }));
+
+        mock.kill();
+        assert!(matches!(next_event(&mut a).await, EngineEvent::Error { .. }));
+        assert!(matches!(next_event(&mut b).await, EngineEvent::Error { .. }));
+        assert!(!first.is_alive(), "shared process exit must fail both streams");
+
+        pool.release("shared").await;
+        assert_eq!(pool.health_snapshot().await.active_requests, 1);
+        pool.release("shared").await;
+        assert_eq!(pool.health_snapshot().await.active_requests, 0, "each lease released once");
+    }
+
+    /// Spawns a mock engine per load and records them for per-model failure injection.
+    struct MockFactory {
+        hold_models: Vec<String>,
+        mocks: StdMutex<Vec<(String, MockEngine)>>,
+    }
+
+    impl EngineFactory for MockFactory {
+        fn load<'a>(&'a self, entry: &'a ModelPoolEntry) -> BoxFuture<'a, WorkerResult<EngineHandle>> {
+            let hold = self.hold_models.iter().any(|id| id == &entry.model_id);
+            let (mock, _) = spawn_mock(&entry.model_id, hold);
+            let path = mock.path.clone();
+            self.mocks.lock().unwrap().push((entry.model_id.clone(), mock));
+            Box::pin(async move {
+                EngineHandle::connect_uds(path, None, Duration::from_secs(2)).await
+            })
+        }
+    }
+
+    impl MockFactory {
+        fn kill(&self, model_id: &str) {
+            let mocks = self.mocks.lock().unwrap();
+            let (_, mock) = mocks
+                .iter()
+                .rev()
+                .find(|(id, _)| id == model_id)
+                .expect("mock for model");
+            mock.kill();
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_replica_loss_leaves_sibling_finishing() {
+        let factory = Arc::new(MockFactory {
+            hold_models: vec!["lossy".to_string()],
+            mocks: StdMutex::new(Vec::new()),
+        });
+        let pool = ModelPool::new(
+            64.0,
+            None,
+            vec![entry("lossy"), entry("sibling")],
+            factory.clone(),
+        );
+
+        let (_, lossy) = pool.acquire("lossy", false, false).await.unwrap();
+        let (_, sibling) = pool.acquire("sibling", false, false).await.unwrap();
+        let (_, mut lossy_stream) = lossy.generate_stream(request()).await.unwrap();
+        let (_, mut sibling_stream) = sibling.generate_stream(request()).await.unwrap();
+        assert!(matches!(next_event(&mut lossy_stream).await, EngineEvent::Tokens { .. }));
+        assert!(matches!(next_event(&mut sibling_stream).await, EngineEvent::Tokens { .. }));
+
+        factory.kill("lossy");
+        assert!(matches!(next_event(&mut lossy_stream).await, EngineEvent::Error { .. }));
+        assert!(matches!(next_event(&mut sibling_stream).await, EngineEvent::Done(_)));
+
+        pool.release("lossy").await;
+        pool.release("sibling").await;
+        assert_eq!(pool.health_snapshot().await.active_requests, 0);
+
+        // A dead engine is never dispatched again: acquire reloads a fresh process.
+        let (_, reloaded) = pool.acquire("lossy", false, false).await.unwrap();
+        assert!(reloaded.is_alive());
+        let (_, mut stream) = reloaded.generate_stream(request()).await.unwrap();
+        assert!(matches!(next_event(&mut stream).await, EngineEvent::Tokens { .. }));
+        pool.release("lossy").await;
     }
 }

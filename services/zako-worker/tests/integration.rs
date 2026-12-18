@@ -423,6 +423,78 @@ async fn reload_waits_for_socket_shutdown() {
     pool.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn aborted_unload_keeps_reservation_until_shutdown_completes() {
+    let factory = Arc::new(MockEngineFactory::new(vec![1]));
+    // Each model reserves the whole budget, so only one can be loaded at a time.
+    let qwen = make_entry("qwen4-35b-a3b", 6.0, false, 1, false, false);
+    let gemma = make_entry("gemma4-hybrid", 6.0, false, 1, false, false);
+    let budget = qwen.estimated_memory_gib(1);
+    let pool = ModelPool::new(budget, None, vec![qwen, gemma], factory.clone());
+
+    let (_, engine) = pool.acquire("qwen4-35b-a3b", false, false).await.unwrap();
+    let socket = engine.uds_path().to_path_buf();
+    pool.release("qwen4-35b-a3b").await;
+
+    // Hold the engine IPC lock so unload blocks inside shutdown.
+    let mut ping = std::pin::pin!(engine.ping(vec![1]));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(ping.as_mut().poll(&mut cx).is_pending());
+
+    // First poll starts the unload, then the caller is aborted.
+    let mut unload = std::pin::pin!(pool.unload("qwen4-35b-a3b"));
+    assert!(unload.as_mut().poll(&mut cx).is_pending());
+    drop(unload);
+
+    let state_of = |models: &[zako_worker::ModelInfo], id: &str| {
+        models.iter().find(|m| m.id == id).unwrap().engine_state
+    };
+    assert_eq!(
+        state_of(&pool.list_models().await, "qwen4-35b-a3b"),
+        SlotState::Evicting,
+        "aborted unload must keep the reservation while the child shuts down"
+    );
+
+    // A budget competitor must stay out until the child is actually stopped.
+    assert!(matches!(
+        pool.acquire("gemma4-hybrid", false, false).await,
+        Err(WorkerError::InsufficientMemory { .. })
+    ));
+    assert_eq!(
+        factory.loads.load(Ordering::Relaxed),
+        1,
+        "gemma entered early"
+    );
+
+    // Let shutdown proceed; the aborted caller no longer owns it.
+    ping.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_of(&pool.list_models().await, "qwen4-35b-a3b") == SlotState::Unloaded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("shutdown never completed after the caller was aborted");
+    assert!(!socket.exists(), "child socket survived shutdown");
+    let qwen_info = &pool.list_models().await[1];
+    assert_eq!(qwen_info.unload_count, 1, "completion ran exactly once");
+
+    let (_, gemma_engine) = tokio::time::timeout(
+        Duration::from_secs(3),
+        pool.acquire("gemma4-hybrid", false, false),
+    )
+    .await
+    .expect("gemma never entered after shutdown")
+    .unwrap();
+    assert_eq!(factory.loads.load(Ordering::Relaxed), 2);
+    pool.release("gemma4-hybrid").await;
+    drop(gemma_engine);
+    pool.shutdown_all().await;
+}
+
 struct GatedFactory {
     started: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -1090,6 +1162,334 @@ impl EngineFactory for ReplicaFactory {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueMode {
+    Native,
+    Replica,
+}
+
+enum QueueEvent {
+    Add {
+        child: usize,
+        conn: usize,
+        req: u64,
+    },
+    Cancel {
+        child: usize,
+        conn: usize,
+        req: u64,
+        ack: tokio::sync::oneshot::Sender<()>,
+    },
+    Drained {
+        child: usize,
+        conn: usize,
+        req: u64,
+    },
+}
+
+struct QueueFactory {
+    mode: QueueMode,
+    events: tokio::sync::mpsc::UnboundedSender<QueueEvent>,
+    loads: AtomicUsize,
+}
+
+impl EngineFactory for QueueFactory {
+    fn load<'a>(
+        &'a self,
+        _entry: &'a ModelPoolEntry,
+    ) -> Pin<Box<dyn Future<Output = WorkerResult<EngineHandle>> + Send + 'a>> {
+        let index = self.loads.fetch_add(1, Ordering::Relaxed);
+        let mode = self.mode;
+        let events = self.events.clone();
+        Box::pin(async move {
+            let tag = match mode {
+                QueueMode::Native => "native",
+                QueueMode::Replica => "replica",
+            };
+            let path = std::env::temp_dir().join(format!(
+                "m2b_{}_{}_{}.sock",
+                std::process::id(),
+                tag,
+                index
+            ));
+            let server = ZkipServer::bind_path(&path).unwrap();
+            // A native pair is two dispatch connections into one process; replicas are separate.
+            let connections = if mode == QueueMode::Native { 2 } else { 1 };
+            tokio::spawn(async move {
+                for conn_idx in 0..connections {
+                    let conn = server.accept().await.unwrap();
+                    let events = events.clone();
+                    tokio::spawn(serve_queue_conn(conn, index, conn_idx, connections, events));
+                }
+            });
+            EngineHandle::connect_uds(path, None, Duration::from_secs(3)).await
+        })
+    }
+}
+
+async fn serve_queue_conn(
+    mut conn: zako_ipc::ZkipConn,
+    child: usize,
+    conn_idx: usize,
+    connections: usize,
+    events: tokio::sync::mpsc::UnboundedSender<QueueEvent>,
+) {
+    let paired = connections == 2;
+    let ready = ReadyInfo {
+        max_slots: if paired { 2 } else { 1 },
+        max_ctx: 16384,
+        caps_flags: if paired { 256 } else { 0 },
+    };
+    conn.write_frame(&ZkipFrame::new(0, 0, ZkipMessage::Ready(ready)))
+        .await
+        .unwrap();
+    let mut active: Option<u64> = None;
+    loop {
+        let frame = match conn.read_frame().await {
+            Ok(frame) => frame,
+            Err(_) => break,
+        };
+        match frame.message {
+            ZkipMessage::Add(_) => {
+                assert!(
+                    active.is_none(),
+                    "overlapping Add on one dispatch connection"
+                );
+                active = Some(frame.req_id);
+                events
+                    .send(QueueEvent::Add {
+                        child,
+                        conn: conn_idx,
+                        req: frame.req_id,
+                    })
+                    .unwrap();
+                conn.write_frame(&ZkipFrame::new(frame.req_id, 0, ZkipMessage::Tok(vec![7])))
+                    .await
+                    .unwrap();
+            }
+            ZkipMessage::Cancel => {
+                assert_eq!(
+                    active.take(),
+                    Some(frame.req_id),
+                    "cancel for a non-active request"
+                );
+                let (ack, drained) = tokio::sync::oneshot::channel();
+                events
+                    .send(QueueEvent::Cancel {
+                        child,
+                        conn: conn_idx,
+                        req: frame.req_id,
+                        ack,
+                    })
+                    .unwrap();
+                drained.await.unwrap();
+                conn.write_frame(&ZkipFrame::new(
+                    frame.req_id,
+                    0,
+                    ZkipMessage::Err {
+                        code: 499,
+                        message: "cancelled".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+                events
+                    .send(QueueEvent::Drained {
+                        child,
+                        conn: conn_idx,
+                        req: frame.req_id,
+                    })
+                    .unwrap();
+            }
+            ZkipMessage::Quit => break,
+            other => panic!("unexpected frame: {:?}", other.opcode()),
+        }
+    }
+}
+
+async fn next_queue_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<QueueEvent>,
+) -> QueueEvent {
+    tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("timed out waiting for engine event")
+        .expect("engine event channel closed")
+}
+
+async fn wait_add(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<QueueEvent>,
+    req: u64,
+) -> (usize, usize) {
+    loop {
+        if let QueueEvent::Add {
+            child,
+            conn,
+            req: seen,
+        } = next_queue_event(events).await
+        {
+            assert_eq!(seen, req, "unexpected request admitted before {req}");
+            return (child, conn);
+        }
+    }
+}
+
+async fn wait_cancel(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<QueueEvent>,
+    req: u64,
+) -> (usize, usize, tokio::sync::oneshot::Sender<()>) {
+    loop {
+        if let QueueEvent::Cancel {
+            child,
+            conn,
+            req: seen,
+            ack,
+        } = next_queue_event(events).await
+        {
+            assert_eq!(seen, req, "unexpected request cancelled before {req}");
+            return (child, conn, ack);
+        }
+    }
+}
+
+async fn wait_drained(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<QueueEvent>,
+    req: u64,
+) -> (usize, usize) {
+    loop {
+        if let QueueEvent::Drained {
+            child,
+            conn,
+            req: seen,
+        } = next_queue_event(events).await
+        {
+            assert_eq!(seen, req);
+            return (child, conn);
+        }
+    }
+}
+
+async fn run_m2b_mode(mode: QueueMode) {
+    match mode {
+        QueueMode::Native => {
+            std::env::set_var("ZAKO_QWEN4_NATIVE_BATCH", "1");
+            std::env::remove_var("ZAKO_QWEN4_REPLICAS");
+        }
+        QueueMode::Replica => {
+            std::env::remove_var("ZAKO_QWEN4_NATIVE_BATCH");
+            std::env::set_var("ZAKO_QWEN4_REPLICAS", "2");
+        }
+    }
+    let id = "qwen4-35b-a3b";
+    let mut entry = make_entry(id, 10.0, true, 24, false, false);
+    entry.engine = Some(PathBuf::from(format!(
+        "{}/zako-core",
+        std::env::temp_dir().display()
+    )));
+    entry.max_seq = 16384;
+    entry.extra_args.clear();
+    let per_slot = entry.estimated_memory_gib(1);
+    let (events, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let factory = Arc::new(QueueFactory {
+        mode,
+        events,
+        loads: AtomicUsize::new(0),
+    });
+    let pool = ModelPool::new(per_slot * 3.0, None, vec![entry], factory);
+    let (_, handle) = pool.acquire(id, false, false).await.unwrap();
+
+    let (a_req, mut a_rx) = handle.generate_stream(stream_request()).await.unwrap();
+    let (b_req, mut b_rx) = handle.generate_stream(stream_request()).await.unwrap();
+    let a_endpoint = wait_add(&mut events_rx, a_req).await;
+    let b_endpoint = wait_add(&mut events_rx, b_req).await;
+    assert_ne!(
+        a_endpoint, b_endpoint,
+        "A and B must use different dispatch connections"
+    );
+    assert!(matches!(
+        a_rx.recv().await,
+        Some(zako_worker::EngineEvent::Tokens { .. })
+    ));
+
+    let (c_req, mut c_rx) = handle.generate_stream(stream_request()).await.unwrap();
+    tokio::task::yield_now().await;
+    let (d_req, d_rx) = handle.generate_stream(stream_request()).await.unwrap();
+    tokio::task::yield_now().await;
+    let (e_req, mut e_rx) = handle.generate_stream(stream_request()).await.unwrap();
+    tokio::task::yield_now().await;
+    drop(d_rx);
+
+    drop(a_rx);
+    let a_ack = wait_cancel(&mut events_rx, a_req).await;
+    assert_eq!((a_ack.0, a_ack.1), a_endpoint);
+    assert!(matches!(
+        b_rx.recv().await,
+        Some(zako_worker::EngineEvent::Tokens { .. })
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), events_rx.recv())
+            .await
+            .is_err(),
+        "queued request admitted before A's matching drain"
+    );
+    a_ack.2.send(()).unwrap();
+    assert_eq!(wait_drained(&mut events_rx, a_req).await, a_endpoint);
+    assert_eq!(wait_add(&mut events_rx, c_req).await, a_endpoint);
+    assert!(matches!(
+        c_rx.recv().await,
+        Some(zako_worker::EngineEvent::Tokens { .. })
+    ));
+
+    drop(b_rx);
+    let b_ack = wait_cancel(&mut events_rx, b_req).await;
+    assert_eq!((b_ack.0, b_ack.1), b_endpoint);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), events_rx.recv())
+            .await
+            .is_err(),
+        "E admitted before B's matching drain"
+    );
+    b_ack.2.send(()).unwrap();
+    assert_eq!(wait_drained(&mut events_rx, b_req).await, b_endpoint);
+    assert_eq!(wait_add(&mut events_rx, e_req).await, b_endpoint);
+    assert!(matches!(
+        e_rx.recv().await,
+        Some(zako_worker::EngineEvent::Tokens { .. })
+    ));
+    assert_ne!(d_req, e_req);
+
+    drop(c_rx);
+    let c_ack = wait_cancel(&mut events_rx, c_req).await;
+    assert_eq!((c_ack.0, c_ack.1), a_endpoint);
+    c_ack.2.send(()).unwrap();
+    wait_drained(&mut events_rx, c_req).await;
+    drop(e_rx);
+    let e_ack = wait_cancel(&mut events_rx, e_req).await;
+    assert_eq!((e_ack.0, e_ack.1), b_endpoint);
+    e_ack.2.send(()).unwrap();
+    wait_drained(&mut events_rx, e_req).await;
+    pool.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paired_slots_queue_disconnect_and_cancel() {
+    if let Ok(mode) = std::env::var("TEST_M2B_MODE") {
+        match mode.as_str() {
+            "native" => run_m2b_mode(QueueMode::Native).await,
+            "replica" => run_m2b_mode(QueueMode::Replica).await,
+            other => panic!("unknown mode {other}"),
+        }
+        return;
+    }
+    for mode in ["native", "replica"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "paired_slots_queue_disconnect_and_cancel"])
+            .env("TEST_M2B_MODE", mode)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mode {mode} failed");
+    }
+}
+
 #[tokio::test]
 async fn qwen_native_dispatch() {
     use std::os::unix::fs::PermissionsExt;
@@ -1556,6 +1956,85 @@ async fn zkip_cancel_propagates_immediately_on_stream_drop() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(got_cancel.load(Ordering::SeqCst), "expected ZKIP Cancel frame on stream drop");
     let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn zkip_stream_timings_emit_ordered_spans_once() {
+    use zako_worker::engine::StreamPhase;
+    use zako_worker::EngineEvent;
+
+    let (path, _jh) = spawn_mock_zkip_server("timings", vec![1, 2], None);
+    let handle = EngineHandle::connect_uds(path, None, Duration::from_secs(3))
+        .await
+        .expect("connect timings mock");
+    let (req_id, mut rx) = handle
+        .generate_stream(stream_request())
+        .await
+        .expect("start stream");
+    let mut last = None;
+    while let Some(event) = rx.recv().await {
+        last = Some(event);
+    }
+    assert!(matches!(last, Some(EngineEvent::Done(_))));
+
+    let spans = handle
+        .take_stream_timings(req_id, Duration::from_secs(2))
+        .await
+        .expect("timings recorded");
+    let phases: Vec<StreamPhase> = spans.iter().map(|span| span.phase).collect();
+    assert_eq!(
+        phases,
+        vec![
+            StreamPhase::IdleWait,
+            StreamPhase::Add,
+            StreamPhase::FirstToken,
+            StreamPhase::Done
+        ]
+    );
+    let mut previous_end = Duration::ZERO;
+    for span in &spans {
+        assert!(span.start <= span.end, "span runs backwards: {span:?}");
+        assert!(
+            span.start >= previous_end,
+            "spans overlap or reorder: {spans:?}"
+        );
+        previous_end = span.end;
+    }
+    assert!(
+        handle
+            .take_stream_timings(req_id, Duration::from_millis(50))
+            .await
+            .is_none(),
+        "timings must be readable exactly once"
+    );
+}
+
+#[tokio::test]
+async fn zkip_cancel_records_no_completion_span() {
+    use zako_worker::engine::StreamPhase;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (path, _jh) = spawn_mock_zkip_server("cancel_timings", vec![1], Some(started.clone()));
+    let handle = EngineHandle::connect_uds(path, None, Duration::from_secs(3))
+        .await
+        .expect("connect cancel timings mock");
+    let (req_id, rx) = handle
+        .generate_stream(stream_request())
+        .await
+        .expect("start stream");
+    started.notified().await;
+    drop(rx);
+
+    let spans = handle
+        .take_stream_timings(req_id, Duration::from_secs(3))
+        .await
+        .expect("timings recorded after cancel");
+    let phases: Vec<StreamPhase> = spans.iter().map(|span| span.phase).collect();
+    assert_eq!(phases, vec![StreamPhase::IdleWait, StreamPhase::Add]);
+    assert!(
+        !phases.contains(&StreamPhase::Done),
+        "cancel must not report completion: {spans:?}"
+    );
 }
 
 #[tokio::test]

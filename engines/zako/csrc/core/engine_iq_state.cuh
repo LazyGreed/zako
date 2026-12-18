@@ -1,9 +1,398 @@
 #pragma once
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
-#include "fp8_weight_cache.hpp"
-#include "kernels_iq_replayssm.cuh"
-#include "kernels_iq_dflash_tree.cuh"
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include <cuda_bf16.h>
+
+// Checked per-request slot views for the QSA indexer scratch. One layer owns
+// `slots` request windows. Request 0 keeps the historical full-capacity layout
+// because existing indexer consumers index `groups` (max_groups) through the
+// slot-0 pointers. Requests 1..slots-1 append separate checked windows of
+// ceil(groups/slots) grouped keys, so the arena grows linearly with the request
+// count. Every request keeps its own three-token BF16 tail [3][128] and verify
+// scratch [verify_tokens][128]. Sections are 256-byte aligned.
+constexpr int QSA_SLOT_KEY_DIM     = 128;
+constexpr int QSA_SLOT_TAIL_TOKENS = 3;
+
+struct QsaSlotConfig {
+    size_t groups        = 0;  // grouped-key capacity for one layer (max_groups)
+    int    slots         = 0;  // concurrent request slots (max_slots)
+    int    verify_tokens = 0;  // verify scratch rows per request (max_verify_T)
+    int    layers        = 0;  // QSA layers
+};
+
+struct QsaSlotView {
+    int8_t*        k_grp    = nullptr;
+    float*         k_sc     = nullptr;
+    __nv_bfloat16* tail     = nullptr;
+    __nv_bfloat16* raw_save = nullptr;
+    size_t groups = 0;         // grouped keys available to this request
+    int    layer  = -1;
+    int    slot   = -1;
+};
+
+struct QsaSlotLayout {
+    size_t groups_slot0   = 0; // request 0 grouped keys (full max_groups)
+    size_t groups_per_slot = 0; // requests 1..slots-1 grouped keys (ceil)
+    size_t k_grp_off = 0;      // offsets inside request 0's window
+    size_t k_sc_off  = 0;
+    size_t tail_off  = 0;
+    size_t raw_off   = 0;
+    size_t slot_stride       = 0; // request 0 span
+    size_t extra_slot_stride = 0; // span of each appended request
+    size_t layer_stride = 0;
+    size_t total_bytes  = 0;
+};
+
+inline bool qsa_slot_add(size_t a, size_t b, size_t* out) {
+    if (a > SIZE_MAX - b) return false;
+    *out = a + b;
+    return true;
+}
+
+inline bool qsa_slot_mul(size_t a, size_t b, size_t* out) {
+    if (a != 0 && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+inline bool qsa_slot_align_up(size_t v, size_t* out) {
+    if (v > SIZE_MAX - 255) return false;
+    *out = (v + 255) & ~size_t(255);
+    return true;
+}
+
+inline bool qsa_slot_config_valid(const QsaSlotConfig& c) {
+    if (c.groups == 0 || c.slots <= 0 || c.verify_tokens <= 0 || c.layers <= 0) return false;
+    return (size_t)c.slots <= c.groups;
+}
+
+// One request window: keys at 0, then aligned scales, tail, verify scratch.
+inline bool qsa_slot_section(size_t groups, int verify_tokens, size_t* k_sc_off,
+                             size_t* tail_off, size_t* raw_off, size_t* stride) {
+    if (!k_sc_off || !tail_off || !raw_off || !stride) return false;
+    size_t key_bytes, scale_bytes, tail_bytes, raw_bytes;
+    if (!qsa_slot_mul(groups, QSA_SLOT_KEY_DIM, &key_bytes) ||
+        !qsa_slot_mul(groups, sizeof(float), &scale_bytes) ||
+        !qsa_slot_mul((size_t)QSA_SLOT_TAIL_TOKENS * QSA_SLOT_KEY_DIM,
+                      sizeof(__nv_bfloat16), &tail_bytes) ||
+        !qsa_slot_mul((size_t)verify_tokens * QSA_SLOT_KEY_DIM,
+                      sizeof(__nv_bfloat16), &raw_bytes)) return false;
+    size_t key_span, scale_span, tail_span, raw_span;
+    if (!qsa_slot_align_up(key_bytes, &key_span) ||
+        !qsa_slot_align_up(scale_bytes, &scale_span) ||
+        !qsa_slot_align_up(tail_bytes, &tail_span) ||
+        !qsa_slot_align_up(raw_bytes, &raw_span)) return false;
+    size_t sc, tail, raw;
+    if (!qsa_slot_add(key_span, scale_span, &sc) ||
+        !qsa_slot_add(sc, tail_span, &tail) ||
+        !qsa_slot_add(tail, raw_span, &raw)) return false;
+    *k_sc_off = key_span;
+    *tail_off = sc;
+    *raw_off  = tail;
+    *stride   = raw;
+    return true;
+}
+
+inline bool qsa_slot_layout(const QsaSlotConfig& cfg, QsaSlotLayout* out) {
+    if (!out || !qsa_slot_config_valid(cfg)) return false;
+    QsaSlotLayout l;
+    l.groups_slot0    = cfg.groups;
+    l.groups_per_slot = cfg.groups / (size_t)cfg.slots;
+    if (cfg.groups % (size_t)cfg.slots != 0) ++l.groups_per_slot; // ceil
+    if (l.groups_per_slot == 0) return false;
+    size_t extra_sc, extra_tail, extra_raw;
+    if (!qsa_slot_section(l.groups_slot0, cfg.verify_tokens,
+                         &l.k_sc_off, &l.tail_off, &l.raw_off, &l.slot_stride) ||
+        !qsa_slot_section(l.groups_per_slot, cfg.verify_tokens,
+                         &extra_sc, &extra_tail, &extra_raw, &l.extra_slot_stride)) return false;
+    size_t extra_bytes;
+    if (!qsa_slot_mul(l.extra_slot_stride, (size_t)cfg.slots - 1, &extra_bytes) ||
+        !qsa_slot_add(l.slot_stride, extra_bytes, &l.layer_stride) ||
+        !qsa_slot_mul(l.layer_stride, (size_t)cfg.layers, &l.total_bytes)) return false;
+    *out = l;
+    return true;
+}
+
+inline bool qsa_slot_view(uint8_t* arena, size_t arena_bytes, const QsaSlotConfig& cfg,
+                          int layer, int slot, QsaSlotView* out) {
+    if (!arena || !out || layer < 0 || slot < 0) return false;
+    if ((size_t)layer >= (size_t)cfg.layers || (size_t)slot >= (size_t)cfg.slots) return false;
+    QsaSlotLayout l;
+    if (!qsa_slot_layout(cfg, &l)) return false;
+    const bool first = (slot == 0);
+    const size_t groups = first ? l.groups_slot0 : l.groups_per_slot;
+    const size_t span   = first ? l.slot_stride   : l.extra_slot_stride;
+    size_t layer_off, slot_off, base_off;
+    if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off)) return false;
+    if (first) {
+        slot_off = 0;
+    } else if (!qsa_slot_mul((size_t)(slot - 1), l.extra_slot_stride, &slot_off) ||
+               !qsa_slot_add(l.slot_stride, slot_off, &slot_off)) return false;
+    if (!qsa_slot_add(layer_off, slot_off, &base_off)) return false;
+    if (base_off > arena_bytes || span > arena_bytes - base_off) return false;
+    size_t sc_off, tail_off, raw_off, stride;
+    if (!qsa_slot_section(groups, cfg.verify_tokens, &sc_off, &tail_off, &raw_off, &stride) ||
+        stride != span) return false;
+    uint8_t* base = arena + base_off;
+    QsaSlotView v;
+    v.k_grp    = reinterpret_cast<int8_t*>(base);
+    v.k_sc     = reinterpret_cast<float*>(base + sc_off);
+    v.tail     = reinterpret_cast<__nv_bfloat16*>(base + tail_off);
+    v.raw_save = reinterpret_cast<__nv_bfloat16*>(base + raw_off);
+    v.groups   = groups;
+    v.layer    = layer;
+    v.slot     = slot;
+    *out = v;
+    return true;
+}
+
+// Verify a packed arena: every layer/request window resolves to its exact
+// non-overlapping span and the whole scratch fits in arena_bytes.
+inline bool qsa_slot_verify(uint8_t* arena, size_t arena_bytes, const QsaSlotConfig& cfg) {
+    if (!arena) return false;
+    QsaSlotLayout l;
+    if (!qsa_slot_layout(cfg, &l)) return false;
+    if (l.total_bytes > arena_bytes) return false;
+    for (int layer = 0; layer < cfg.layers; ++layer) {
+        for (int slot = 0; slot < cfg.slots; ++slot) {
+            QsaSlotView v;
+            if (!qsa_slot_view(arena, arena_bytes, cfg, layer, slot, &v)) return false;
+            const size_t groups = (slot == 0) ? l.groups_slot0 : l.groups_per_slot;
+            size_t layer_off, slot_off, base_off;
+            if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off)) return false;
+            if (slot == 0) {
+                slot_off = 0;
+            } else if (!qsa_slot_mul((size_t)(slot - 1), l.extra_slot_stride, &slot_off) ||
+                       !qsa_slot_add(l.slot_stride, slot_off, &slot_off)) return false;
+            if (!qsa_slot_add(layer_off, slot_off, &base_off)) return false;
+            size_t sc_off, tail_off, raw_off, stride;
+            if (!qsa_slot_section(groups, cfg.verify_tokens, &sc_off, &tail_off, &raw_off, &stride)) return false;
+            uint8_t* base = arena + base_off;
+            if (v.k_grp != reinterpret_cast<int8_t*>(base) ||
+                v.k_sc != reinterpret_cast<float*>(base + sc_off) ||
+                v.tail != reinterpret_cast<__nv_bfloat16*>(base + tail_off) ||
+                v.raw_save != reinterpret_cast<__nv_bfloat16*>(base + raw_off) ||
+                v.groups != groups || v.layer != layer || v.slot != slot) return false;
+        }
+    }
+    return true;
+}
+
+// --- Per-request QSA index snapshots for prefix reuse -----------------------
+// The indexer keeps three buffers per layer for the bound request: grouped
+// keys (int8), grouped-key scales (float) and the three-token BF16 tail.
+// Requests 1..slots-1 own smaller slot-local windows, so a snapshot records the
+// group count it covers and restores only into a window with that capacity.
+// A checksum plus an ownership epoch reject truncated, poisoned or stale
+// snapshots before any destination byte is written.
+constexpr int QSA_INDEX_TAIL_TOKENS = QSA_SLOT_TAIL_TOKENS;
+constexpr int QSA_INDEX_KEY_DIM     = QSA_SLOT_KEY_DIM;
+constexpr int QSA_PREFILL_SPARSE_MIN_TOKENS = 2048;
+
+struct QsaIndexRef {
+    int8_t*        k_grp  = nullptr;
+    float*         k_sc   = nullptr;
+    __nv_bfloat16* tail   = nullptr;
+    size_t         groups = 0;  // capacity of this request window
+};
+
+struct QsaIndexSnapshot {
+    int      layers   = 0;
+    int      groups   = 0;   // grouped keys captured per layer
+    int      slot     = -1;  // request window the payload came from
+    uint64_t epoch    = 0;   // ownership generation (0 = unchecked)
+    uint64_t checksum = 0;
+    size_t   bytes    = 0;
+    bool     valid    = false;
+    std::vector<__nv_bfloat16> idx_tail;  // layers * 3 * 128
+    std::vector<int8_t>       idx_k_grp;  // layers * groups * 128
+    std::vector<float>        idx_k_sc;   // layers * groups
+};
+
+inline uint64_t qsa_index_hash_bytes(uint64_t h, const void* data, size_t bytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+inline bool qsa_index_snapshot_bytes(int layers, int groups, size_t* out) {
+    if (!out || layers <= 0 || groups < 0) return false;
+    size_t grp, sc, tail, total;
+    if (!qsa_slot_mul((size_t)layers, (size_t)groups, &grp) ||
+        !qsa_slot_mul(grp, (size_t)QSA_INDEX_KEY_DIM, &grp) ||
+        !qsa_slot_mul((size_t)layers, (size_t)groups, &sc) ||
+        !qsa_slot_mul(sc, sizeof(float), &sc) ||
+        !qsa_slot_mul((size_t)layers, (size_t)QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM, &tail) ||
+        !qsa_slot_mul(tail, sizeof(__nv_bfloat16), &tail) ||
+        !qsa_slot_add(grp, sc, &total) || !qsa_slot_add(total, tail, &total)) return false;
+    *out = total;
+    return true;
+}
+
+inline void qsa_index_snapshot_clear(QsaIndexSnapshot* s) {
+    if (!s) return;
+    s->layers = 0; s->groups = 0; s->slot = -1; s->epoch = 0;
+    s->checksum = 0; s->bytes = 0; s->valid = false;
+    s->idx_tail.clear(); s->idx_k_grp.clear(); s->idx_k_sc.clear();
+}
+
+inline uint64_t qsa_index_snapshot_checksum(const QsaIndexSnapshot& s) {
+    uint64_t h = 1469598103934665603ULL;
+    h = qsa_index_hash_bytes(h, &s.layers, sizeof(s.layers));
+    h = qsa_index_hash_bytes(h, &s.groups, sizeof(s.groups));
+    h = qsa_index_hash_bytes(h, &s.slot, sizeof(s.slot));
+    h = qsa_index_hash_bytes(h, &s.epoch, sizeof(s.epoch));
+    if (!s.idx_tail.empty()) h = qsa_index_hash_bytes(h, s.idx_tail.data(), s.idx_tail.size() * sizeof(__nv_bfloat16));
+    if (!s.idx_k_grp.empty()) h = qsa_index_hash_bytes(h, s.idx_k_grp.data(), s.idx_k_grp.size());
+    if (!s.idx_k_sc.empty()) h = qsa_index_hash_bytes(h, s.idx_k_sc.data(), s.idx_k_sc.size() * sizeof(float));
+    return h;
+}
+
+// Resize and tag a snapshot before payload capture. It stays invalid until
+// qsa_index_snapshot_seal() runs, so a failed capture cannot be restored.
+inline bool qsa_index_snapshot_prepare(QsaIndexSnapshot* s, int layers, int groups, int slot, uint64_t epoch) {
+    if (!s) return false;
+    qsa_index_snapshot_clear(s);
+    size_t bytes = 0;
+    if (!qsa_index_snapshot_bytes(layers, groups, &bytes)) return false;
+    s->layers = layers; s->groups = groups; s->slot = slot; s->epoch = epoch; s->bytes = bytes;
+    s->idx_tail.resize((size_t)layers * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM);
+    s->idx_k_grp.resize((size_t)layers * (size_t)groups * QSA_INDEX_KEY_DIM);
+    s->idx_k_sc.resize((size_t)layers * (size_t)groups);
+    return true;
+}
+
+inline bool qsa_index_snapshot_seal(QsaIndexSnapshot* s) {
+    if (!s) return false;
+    size_t bytes = 0;
+    if (!qsa_index_snapshot_bytes(s->layers, s->groups, &bytes) || bytes != s->bytes) return false;
+    s->checksum = qsa_index_snapshot_checksum(*s);
+    s->valid = true;
+    return true;
+}
+
+// Validate a snapshot against destination windows without touching them.
+inline bool qsa_index_snapshot_validate(const QsaIndexSnapshot& s, const QsaIndexRef* dsts,
+                                        int layers, int groups, uint64_t epoch) {
+    if (!dsts || !s.valid || layers <= 0 || layers != s.layers || groups != s.groups) return false;
+    if (epoch != 0 && (s.epoch == 0 || s.epoch != epoch)) return false;
+    size_t bytes = 0;
+    if (!qsa_index_snapshot_bytes(s.layers, s.groups, &bytes) || bytes != s.bytes) return false;
+    const size_t tail_n = (size_t)s.layers * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM;
+    const size_t grp_n  = (size_t)s.layers * (size_t)s.groups * QSA_INDEX_KEY_DIM;
+    const size_t sc_n   = (size_t)s.layers * (size_t)s.groups;
+    if (s.idx_tail.size() != tail_n || s.idx_k_grp.size() != grp_n || s.idx_k_sc.size() != sc_n) return false;
+    if (qsa_index_snapshot_checksum(s) != s.checksum) return false;
+    for (int i = 0; i < layers; ++i) {
+        if (!dsts[i].k_grp || !dsts[i].k_sc || !dsts[i].tail) return false;
+        if (dsts[i].groups < (size_t)s.groups) return false;
+    }
+    return true;
+}
+
+// Host-side capture/restore, also used for host mirrors in tests.
+inline bool qsa_index_snapshot_save(QsaIndexSnapshot* out, const QsaIndexRef* refs,
+                                    int layers, int groups, int slot, uint64_t epoch) {
+    if (!out || !refs || groups < 0) return false;
+    if (!qsa_index_snapshot_prepare(out, layers, groups, slot, epoch)) return false;
+    for (int i = 0; i < layers; ++i) {
+        if (!refs[i].k_grp || !refs[i].k_sc || !refs[i].tail || refs[i].groups < (size_t)groups) {
+            qsa_index_snapshot_clear(out);
+            return false;
+        }
+    }
+    for (int i = 0; i < layers; ++i) {
+        std::memcpy(out->idx_tail.data() + (size_t)i * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM,
+                    refs[i].tail, (size_t)QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM * sizeof(__nv_bfloat16));
+        if (groups > 0) {
+            std::memcpy(out->idx_k_grp.data() + (size_t)i * (size_t)groups * QSA_INDEX_KEY_DIM,
+                        refs[i].k_grp, (size_t)groups * QSA_INDEX_KEY_DIM);
+            std::memcpy(out->idx_k_sc.data() + (size_t)i * (size_t)groups,
+                        refs[i].k_sc, (size_t)groups * sizeof(float));
+        }
+    }
+    if (!qsa_index_snapshot_seal(out)) { qsa_index_snapshot_clear(out); return false; }
+    return true;
+}
+
+inline bool qsa_index_snapshot_restore(const QsaIndexSnapshot& s, QsaIndexRef* dsts,
+                                       int layers, int groups, uint64_t epoch) {
+    if (!qsa_index_snapshot_validate(s, dsts, layers, groups, epoch)) return false;
+    for (int i = 0; i < layers; ++i) {
+        std::memcpy(dsts[i].tail, s.idx_tail.data() + (size_t)i * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM,
+                    (size_t)QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM * sizeof(__nv_bfloat16));
+        if (groups > 0) {
+            std::memcpy(dsts[i].k_grp, s.idx_k_grp.data() + (size_t)i * (size_t)groups * QSA_INDEX_KEY_DIM,
+                        (size_t)groups * QSA_INDEX_KEY_DIM);
+            std::memcpy(dsts[i].k_sc, s.idx_k_sc.data() + (size_t)i * (size_t)groups,
+                        (size_t)groups * sizeof(float));
+        }
+    }
+    return true;
+}
+
+// Long-context prefill only: sparse indexer work is opt-in, contiguous, and
+// pointless below the dense threshold.
+inline bool qsa_prefill_sparse_active(bool opt_in, bool contiguous, int tokens) {
+    return opt_in && contiguous && tokens > QSA_PREFILL_SPARSE_MIN_TOKENS;
+}
+
+// --- GDN prefix snapshot representation -------------------------------------
+// Serial prefill always keeps exact FP32 GDN state. Contiguous batch slots can
+// opt into the same representation with ZAKO_PREFIX_GDN_FP32=1; the default and
+// every paged slot keep the compact Q8 form.
+inline bool prefix_gdn_fp32_opt_in() {
+    const char* value = std::getenv("ZAKO_PREFIX_GDN_FP32");
+    return value != nullptr && std::atoi(value) != 0;
+}
+
+inline bool prefix_gdn_exact_fp32(bool serial, bool paged) {
+    return serial || (!paged && prefix_gdn_fp32_opt_in());
+}
+
+// Host bytes for one entry's GDN state, shared by snapshot accounting and the
+// restore-side size check.
+inline size_t prefix_gdn_state_bytes(bool exact, int layers, size_t gdn_l, size_t gdn_rows_l) {
+    if (layers <= 0) return 0;
+    if (exact) return (size_t)layers * gdn_l * sizeof(float);
+    return (size_t)layers * (gdn_l * sizeof(int8_t) + gdn_rows_l * sizeof(float));
+}
+
+// Production GDN snapshot shape (30 layers, 32x128 rows, 128-wide keys).
+inline size_t prefix_gdn_state_shape_bytes(bool exact) {
+    return prefix_gdn_state_bytes(exact, 30, 32ULL * 128ULL * 128ULL, 32ULL * 128ULL);
+}
+
+inline void gdn_quantize_row_f32_to_q8(const float* row, int8_t* qrow, float* scale) {
+    float amax = 0.0f;
+    for (int k = 0; k < 128; ++k) {
+        const float a = std::fabs(row[k]);
+        if (a > amax) amax = a;
+    }
+    const float sc = amax / 127.0f;
+    *scale = sc;
+    if (sc > 0.0f) {
+        const float inv = 127.0f / amax;
+        for (int k = 0; k < 128; ++k) {
+            int v = (int)std::lrintf(row[k] * inv);
+            if (v > 127) v = 127;
+            else if (v < -127) v = -127;
+            qrow[k] = static_cast<int8_t>(v);
+        }
+    } else {
+        std::memset(qrow, 0, 128);
+    }
+}
+
+inline void gdn_dequantize_row_q8_to_f32(const int8_t* qrow, float scale, float* row) {
+    for (int k = 0; k < 128; ++k) row[k] = static_cast<float>(qrow[k]) * scale;
+}
 
 // Tiny i64->i32 argmax narrowing helper for T=0 tree verify fast-path (100% CUDA-Graph-safe)
 __global__ void __launch_bounds__(256) k_i64_to_i32_iq(
@@ -14,6 +403,14 @@ __global__ void __launch_bounds__(256) k_i64_to_i32_iq(
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) dst[i] = static_cast<int32_t>(src[i]);
 }
+
+// The engine state below needs the full CUDA/cuBLAS build context. The slot-view
+// helpers above are host-only and are compiled alone by tests/test_qsa_slots.cu.
+#ifndef ZAKO_QSA_SLOT_VIEWS_ONLY
+
+#include "fp8_weight_cache.hpp"
+#include "kernels_iq_replayssm.cuh"
+#include "kernels_iq_dflash_tree.cuh"
 
 struct Qwen4IQEngine {
     cudaStream_t stream = nullptr;
@@ -298,6 +695,7 @@ struct Qwen4IQEngine {
         if (d_qsa_v_page_ptrs_all)  { cudaFree(d_qsa_v_page_ptrs_all);  d_qsa_v_page_ptrs_all = nullptr; }
         if (d_qsa_ks_page_ptrs_all) { cudaFree(d_qsa_ks_page_ptrs_all); d_qsa_ks_page_ptrs_all = nullptr; }
         if (d_qsa_vs_page_ptrs_all) { cudaFree(d_qsa_vs_page_ptrs_all); d_qsa_vs_page_ptrs_all = nullptr; }
+        if (d_idx_slot_arena) { vram_free(d_idx_slot_arena); d_idx_slot_arena = nullptr; }
     }
     int64_t*       d_ple_prev_all = nullptr;
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
@@ -452,7 +850,16 @@ struct Qwen4IQEngine {
     int8_t* d_idx_k_grp[NUM_QSA_LAYERS]{};
     float*  d_idx_k_sc[NUM_QSA_LAYERS]{};
     __nv_bfloat16* d_idx_tail[NUM_QSA_LAYERS]{};      // [3, 128]
-    __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // [8, 128]
+    __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // slot 0 verify scratch
+    uint8_t* d_idx_slot_arena = nullptr;              // layers * request slots
+    QsaSlotConfig idx_slot_cfg{};                     // arena geometry
+    QsaSlotLayout idx_slot_layout{};
+    size_t idx_slot_arena_bytes = 0;
+
+    bool idx_slot_view(int layer, int slot, QsaSlotView* out) const {
+        return qsa_slot_view(d_idx_slot_arena, idx_slot_arena_bytes, idx_slot_cfg,
+                             layer, slot, out);
+    }
 
     // DFlash2 KV Cache (per-slot circular window 2048: 10 MiB/slot!)
     __nv_bfloat16* d_df_k_cache_all[DF_NUM_LAYERS]{};
@@ -775,17 +1182,17 @@ struct Qwen4IQEngine {
         std::vector<int8_t> gdn_state_q8;  // Quantized idle GDN state [30 * 32 * 128 * 128] (~15 MiB)
         std::vector<float> gdn_state_sc;   // Per-row FP32 absmax scale [30 * 32 * 128] (~0.47 MiB)
         std::vector<float> gdn_conv;
-        std::vector<uint16_t> idx_tail;
+        QsaIndexSnapshot idx;
+        uint64_t idx_generation = 0; // entry-local ownership generation for idx
         std::vector<uint8_t> k_cache, v_cache;
         std::vector<uint16_t> k_scales, v_scales;
-        std::vector<int8_t> idx_k_grp;
-        std::vector<float> idx_k_sc;
         std::vector<uint16_t> df_k, df_v;
         std::vector<uint16_t> last_mixed;
         std::vector<block_q8_1> last_q8_2048;
     };
     std::vector<PrefixCacheEntry> prefix_cache_pool;
     uint64_t prefix_cache_lru_clock = 0;
+    uint64_t prefix_cache_generation_clock = 0; // allocates entry-local idx generations
     bool use_prefix_cache = true;
     uint64_t prefix_cache_hits = 0;
     uint64_t prefix_cache_misses = 0;
@@ -916,6 +1323,7 @@ struct Qwen4IQEngine {
     std::string drain_radix_telemetry_line();
     template <typename EmitFn>
     void flush_radix_telemetry_stdout(EmitFn&& emit);
+    bool qsa_prefill_sparse(int tokens) const;
     bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1);
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     bool can_use_batch_cudagraph(int B, bool topk32) const;
@@ -1108,3 +1516,5 @@ struct Qwen4IQEngine {
 // Route batched GDN verify-commit calls in engine_iq_kv_cache.cuh (eager + CUDA Graph)
 // through ReplaySSM when active, falling back to launch_gdn_batch_commit_fused otherwise.
 #define launch_gdn_batch_commit_fused launch_gdn_batch_commit_or_replayssm
+
+#endif // ZAKO_QSA_SLOT_VIEWS_ONLY

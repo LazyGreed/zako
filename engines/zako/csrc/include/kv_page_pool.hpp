@@ -437,9 +437,22 @@ public:
         }
 
         auto& pages = slot_pages_[static_cast<size_t>(slot)];
+        const size_t pages_before_growth = pages.size();
         while (static_cast<int32_t>(pages.size()) < needed_pages) {
             const int32_t phys = allocate_page();
             if (phys < 0) {
+                // Atomic growth: unwind only the pages appended by this request.
+                while (pages.size() > pages_before_growth) {
+                    const auto logical_pg = static_cast<int>(pages.size()) - 1;
+                    const int32_t appended = pages.back();
+                    pages.pop_back();
+                    page_table_at(slot, logical_pg) = -1;
+                    if (appended >= 0) {
+                        decrement_ref_and_recycle(appended);
+                    }
+                }
+                slot_reserved_pages_[static_cast<size_t>(slot)] =
+                    static_cast<int32_t>(pages.size());
                 return false;
             }
             const int32_t logical_pg = static_cast<int32_t>(pages.size());

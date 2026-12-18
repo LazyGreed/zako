@@ -2,7 +2,7 @@ use super::{ClusterInner, ClusterNode, ClusterState, RoutingGroupState};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
-use std::sync::{atomic::Ordering, Arc, LockResult, OnceLock, RwLockWriteGuard};
+use std::sync::{atomic::Ordering, Arc, LockResult, Mutex, OnceLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 const QWEN4: &str = "qwen4-35b-a3b";
@@ -10,6 +10,11 @@ const MAX_PENDING: usize = 64;
 const FIFO_AFTER: u64 = 16;
 const MAX_HINTS: usize = 256;
 const HINT_TTL: Duration = Duration::from_secs(300);
+// Shadow scoring only ranks available peers. It never changes the live pick.
+const DEFAULT_SERVICE_MS: f64 = 1_000.0;
+const SERVICE_EWMA_ALPHA: f64 = 0.3;
+const BATCH_STEP_COST: f64 = 0.05;
+const WARM_SERVICE_FACTOR: f64 = 0.6;
 
 pub(super) fn parse_wait(raw: &str) -> Duration {
     let secs = raw
@@ -18,6 +23,13 @@ pub(super) fn parse_wait(raw: &str) -> Duration {
         .ok()
         .filter(|v| (1..=3600).contains(v));
     Duration::from_secs(secs.unwrap_or(120))
+}
+
+pub(super) fn parse_shadow(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 pub(super) fn parse_models(value: &str) -> HashSet<String> {
@@ -74,6 +86,20 @@ struct Waiter {
     arrival: u64,
 }
 
+// Locally observed service time per endpoint. No prompt or user data is retained.
+#[derive(Debug, Clone, Copy, Default)]
+struct ServiceSample {
+    mean_ms: f64,
+    samples: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ShadowScore {
+    pub(super) node: String,
+    pub(super) predicted_finish_ms: f64,
+    pub(super) warm: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Dispatcher {
     // Endpoint identity survives a bootstrap node being renamed by its first heartbeat.
@@ -83,9 +109,47 @@ pub(super) struct Dispatcher {
     served: VecDeque<String>,
     turn: u64,
     hints: VecDeque<(u64, String, Instant)>,
+    shadow: bool,
+    observed: HashMap<String, ServiceSample>,
+    shadow_last: Mutex<Option<Vec<ShadowScore>>>,
 }
 
 impl Dispatcher {
+    pub(super) fn with_shadow(shadow: bool) -> Self {
+        Self {
+            shadow,
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, url: &str, elapsed_ms: f64) {
+        if !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return;
+        }
+        let sample = self.observed.entry(url.to_owned()).or_default();
+        sample.mean_ms = if sample.samples == 0 {
+            elapsed_ms
+        } else {
+            sample.mean_ms + SERVICE_EWMA_ALPHA * (elapsed_ms - sample.mean_ms)
+        };
+        sample.samples = sample.samples.saturating_add(1);
+    }
+
+    // Expected milliseconds until this request finishes on `node`, from the
+    // observed queue, load penalty, batch cost and prefix warmth.
+    fn predict_finish_ms(&self, node: &ClusterNode, leases: usize, warm: bool) -> f64 {
+        let service_ms = self
+            .observed
+            .get(&node.base_url)
+            .filter(|s| s.samples > 0)
+            .map_or(DEFAULT_SERVICE_MS, |s| s.mean_ms.max(1.0));
+        let concurrency = node.effective_concurrency().max(1) as f64;
+        let queue = node.active_requests.max(leases) as f64;
+        let step_ms = service_ms * (1.0 + queue * BATCH_STEP_COST);
+        let own = if warm { WARM_SERVICE_FACTOR } else { 1.0 };
+        ((queue + own) / concurrency) * step_ms * (1.0 + node.load_score())
+    }
+
     pub(super) fn count(&self, url: &str) -> usize {
         self.active.get(url).map_or(0, Vec::len) + self.ordinary.get(url).copied().unwrap_or(0)
     }
@@ -202,14 +266,53 @@ impl ClusterInner {
             .map(|(_, w)| w)
     }
 
+    // Record, never route: the estimate is only kept for inspection while the
+    // opt-in shadow flag is set. Priority order is left exactly as configured.
+    fn record_shadow(&self, w: &Waiter, hint: Option<u64>, nodes: &[&ClusterNode]) {
+        let scores = self.serial.shadow.then(|| {
+            let group = self.group(w);
+            let hints_apply = !group
+                .is_some_and(|g| matches!(g.strategy.as_str(), "priority" | "round_robin"));
+            let warm_url = if hints_apply {
+                hint.and_then(|key| {
+                    self.serial
+                        .hints
+                        .iter()
+                        .rev()
+                        .find(|(k, _, at)| *k == key && at.elapsed() < HINT_TTL)
+                        .map(|(_, url, _)| url.as_str())
+                })
+            } else {
+                None
+            };
+            nodes
+                .iter()
+                .map(|n| {
+                    let warm = warm_url == Some(n.base_url.as_str());
+                    ShadowScore {
+                        node: n.name.clone(),
+                        predicted_finish_ms: self.serial.predict_finish_ms(
+                            n,
+                            self.serial.count(&n.base_url),
+                            warm,
+                        ),
+                        warm,
+                    }
+                })
+                .collect()
+        });
+        *self.serial.shadow_last.lock().unwrap() = scores;
+    }
+
     fn choose(&self, w: &Waiter, hint: Option<u64>, cluster: &ClusterState) -> ClusterNode {
         let mut nodes: Vec<_> = self.available(w).collect();
         let group = self.group(w);
         if let Some(g) = group {
             nodes.sort_by_key(|n| g.members.iter().position(|name| name == &n.name));
-            if g.strategy == "priority" {
-                return nodes[0].clone();
-            }
+        }
+        self.record_shadow(w, hint, &nodes);
+        if group.is_some_and(|g| g.strategy == "priority") {
+            return nodes[0].clone();
         }
         if nodes.iter().any(|n| n.active_requests == 0) {
             nodes.retain(|n| n.active_requests == 0);
@@ -363,6 +466,18 @@ impl ClusterState {
             let changed = self.changed.notified();
             {
                 let mut inner = self.inner.write().map_err(|_| DispatchError::Unavailable)?;
+                // The lock wait can outlast the deadline: recheck while holding the
+                // write guard so an expired waiter never takes a lease.
+                if tokio::time::Instant::now() >= deadline {
+                    if ticket.queued {
+                        inner
+                            .serial
+                            .pending
+                            .retain(|w| !Arc::ptr_eq(w, &ticket.waiter));
+                        ticket.queued = false;
+                    }
+                    return Err(DispatchError::Timeout);
+                }
                 if !ticket.queued {
                     if inner.candidates(&ticket.waiter).next().is_none() {
                         return Err(DispatchError::Unavailable);
@@ -401,7 +516,10 @@ impl ClusterState {
                 }
                 // Full queues may still admit immediately serviceable work for an idle group.
                 if inner.serial.pending.len() > MAX_PENDING {
-                    inner.serial.pending.pop();
+                    inner
+                        .serial
+                        .pending
+                        .retain(|w| !Arc::ptr_eq(w, &ticket.waiter));
                     ticket.queued = false;
                     return Err(DispatchError::Full);
                 }
@@ -418,6 +536,8 @@ impl ClusterState {
     pub(crate) fn with_serial_models(models: &str) -> Self {
         let mut cluster = Self::new(&[], &[]);
         cluster.serial_models = Arc::new(parse_models(models));
+        // Keep ambient opt-in out of tests; each test enables the shadow explicitly.
+        cluster.inner.write().unwrap().serial.shadow = false;
         cluster
     }
 }
@@ -456,6 +576,9 @@ impl NodeLease {
 impl Drop for NodeLease {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.cluster.update() {
+            if inner.serial.shadow {
+                inner.serial.observe(&self.url, self.elapsed_ms());
+            }
             if let Some(lease) = &self.reservation {
                 if let Some(leases) = inner.serial.active.get_mut(&self.url) {
                     leases.retain(|other| !Arc::ptr_eq(other, lease));
@@ -616,6 +739,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timely_waiter_acquires_exactly_once() {
+        let c = pool(1);
+        let first = request(&c, "a", 0).await;
+        let mut waiter = Box::pin(request(&c, "b", 0));
+        pending(waiter.as_mut());
+        assert_eq!(c.inner.read().unwrap().serial.pending.len(), 1);
+        drop(first);
+        let (_node, lease) = waiter.await;
+        assert_eq!(c.status().total_active_requests, 1);
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        drop(lease);
+        assert_eq!(c.status().total_active_requests, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn expired_waiter_is_rechecked_under_the_lock_and_removed() {
+        let mut c = pool(1);
+        let held = request(&c, "a", 0).await;
+        c.serial_wait = Duration::from_millis(30);
+        let mut waiter = Box::pin(c.reserve("q", None, &[], Some(("b", 0)), PROMPT));
+        pending(waiter.as_mut());
+        // Block the waiter on the write guard past its deadline. It must not
+        // take the lease that frees up while the guard is held.
+        let guard = c.inner.write().unwrap();
+        c.changed.notify_waiters();
+        std::thread::sleep(Duration::from_millis(80));
+        drop(guard);
+        assert!(matches!(waiter.await, Err(DispatchError::Timeout)));
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        assert_eq!(c.status().total_active_requests, 1);
+        drop(held);
+        assert_eq!(c.status().total_active_requests, 0);
+    }
+
+    #[tokio::test]
     async fn timeout_and_full_queue_do_not_leak() {
         let mut c = pool(1);
         let first = request(&c, "a", 0).await;
@@ -635,6 +793,8 @@ mod tests {
             c.reserve("q", None, &[], None, &[]).await,
             Err(DispatchError::Full)
         ));
+        // The rejected request is removed; queued waiters keep their places.
+        assert_eq!(c.inner.read().unwrap().serial.pending.len(), MAX_PENDING);
         drop(queue);
         drop(first);
         assert!(c.inner.read().unwrap().serial.pending.is_empty());
@@ -839,6 +999,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evicted_prefix_uses_eligible_cursor() {
+        let c = pool(2);
+        let mut oldest = String::new();
+        for i in 0..=MAX_HINTS {
+            let (node, mut lease) = request(&c, &format!("user-{i}"), 0).await;
+            if i == 0 {
+                oldest = node.base_url.clone();
+            }
+            lease.success();
+            drop(lease);
+        }
+        let evicted = prefix("user-0", "q", PROMPT).unwrap();
+        {
+            let inner = c.inner.read().unwrap();
+            assert_eq!(inner.serial.hints.len(), MAX_HINTS);
+            assert_eq!(
+                inner.serial.hints.front().map(|(k, _, _)| *k),
+                prefix("user-1", "q", PROMPT)
+            );
+            assert!(!inner.serial.hints.iter().any(|(k, _, _)| *k == evicted));
+        }
+        // Force the round-robin cursor onto the worker opposite the evicted hint.
+        let (index, expected) = {
+            let inner = c.inner.read().unwrap();
+            let order: Vec<String> = inner.nodes.values().map(|n| n.base_url.clone()).collect();
+            let index = order.iter().position(|url| *url != oldest).unwrap();
+            (index, order[index].clone())
+        };
+        c.rr_cursor.store(index, Ordering::Relaxed);
+        let (node, lease) = request(&c, "user-0", 0).await;
+        assert_eq!(node.base_url, expected);
+        assert_ne!(node.base_url, oldest);
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        drop(lease);
+    }
+
+    #[tokio::test]
     async fn routing_groups_retries_and_operator_controls_are_strict() {
         let c = pool(2);
         let group = |strategy: &str, members: &str| {
@@ -889,5 +1086,131 @@ mod tests {
         assert!(c.select_node(Some("q"), None, &[]).is_none());
         assert!(c.select_node(Some("other"), None, &[]).is_some());
         assert!(parse_models(" , ").is_empty());
+    }
+
+    fn enable_shadow(c: &ClusterState) {
+        c.inner.write().unwrap().serial.shadow = true;
+    }
+
+    fn shadow_scores(c: &ClusterState) -> Option<Vec<ShadowScore>> {
+        let inner = c.inner.read().unwrap();
+        let scores = inner.serial.shadow_last.lock().unwrap().clone();
+        scores
+    }
+
+    #[test]
+    fn shadow_opt_in_parsing_is_strict() {
+        for raw in ["1", "true", "YES", " on "] {
+            assert!(parse_shadow(raw));
+        }
+        for raw in ["", "0", "false", "off", "2"] {
+            assert!(!parse_shadow(raw));
+        }
+    }
+
+    #[test]
+    fn observed_service_samples_feed_the_shadow_estimate() {
+        let node = ClusterNode::from_url("a".into(), "http://a".into(), "decode");
+        let mut d = Dispatcher::default();
+        let cold = d.predict_finish_ms(&node, 0, false);
+        assert_eq!(cold, DEFAULT_SERVICE_MS);
+        d.observe("http://a", 100.0);
+        d.observe("http://a", 300.0);
+        let observed = d.predict_finish_ms(&node, 0, false);
+        assert!(observed < cold && observed > 100.0);
+        assert!(d.predict_finish_ms(&node, 0, true) < observed);
+        assert_eq!(d.observed["http://a"].samples, 2);
+    }
+
+    #[tokio::test]
+    async fn shadow_prefers_a_warm_available_peer() {
+        let c = pool(2);
+        enable_shadow(&c);
+        let key = prefix("a", "q", PROMPT).unwrap();
+        c.inner
+            .write()
+            .unwrap()
+            .serial
+            .hints
+            .push_back((key, "http://a".into(), Instant::now()));
+        let (_node, lease) = request(&c, "a", 0).await;
+        let scores = shadow_scores(&c).unwrap();
+        assert_eq!(scores.len(), 2);
+        let warm = scores.iter().find(|s| s.node == "a").unwrap();
+        let cold = scores.iter().find(|s| s.node == "b").unwrap();
+        assert!(warm.warm && !cold.warm);
+        assert!(warm.predicted_finish_ms < cold.predicted_finish_ms);
+        assert_eq!(c.status().total_active_requests, 1);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn shadow_rejects_stale_hints_and_held_nodes() {
+        let c = pool(2);
+        enable_shadow(&c);
+        let key = prefix("a", "q", PROMPT).unwrap();
+        c.inner.write().unwrap().serial.hints.push_back((
+            key,
+            "http://a".into(),
+            Instant::now() - HINT_TTL - Duration::from_secs(1),
+        ));
+        let (_node, lease) = request(&c, "a", 0).await;
+        assert!(shadow_scores(&c).unwrap().iter().all(|s| !s.warm));
+        drop(lease);
+
+        c.update_node_fields("a", &json!({"hold": true}));
+        c.inner
+            .write()
+            .unwrap()
+            .serial
+            .hints
+            .push_back((key, "http://a".into(), Instant::now()));
+        let (_node, lease) = request(&c, "a", 0).await;
+        let scores = shadow_scores(&c).unwrap();
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].node, "b");
+        assert!(!scores[0].warm);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn shadow_never_changes_live_order_or_leases_and_keeps_priority() {
+        let c = pool(2);
+        let mut before = Vec::new();
+        for _ in 0..2 {
+            let (node, lease) = request(&c, "a", 0).await;
+            before.push(node.name);
+            drop(lease);
+        }
+        enable_shadow(&c);
+        let mut after = Vec::new();
+        for _ in 0..2 {
+            let (node, lease) = request(&c, "a", 0).await;
+            after.push(node.name);
+            assert_eq!(c.status().total_active_requests, 1);
+            drop(lease);
+            assert_eq!(c.status().total_active_requests, 0);
+        }
+        assert_eq!(before, after);
+
+        c.apply_routing_groups(&[RoutingGroupRecord {
+            name: "q".into(),
+            members_json: r#"["b","a"]"#.into(),
+            strategy: "priority".into(),
+            description: String::new(),
+            updated_at: 1.0,
+        }]);
+        let (node, lease) = request(&c, "a", 0).await;
+        assert_eq!(node.name, "b");
+        assert_eq!(shadow_scores(&c).unwrap()[0].node, "b");
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn shadow_is_off_by_default() {
+        let c = pool(1);
+        let (_node, lease) = request(&c, "a", 0).await;
+        assert!(shadow_scores(&c).is_none());
+        drop(lease);
     }
 }

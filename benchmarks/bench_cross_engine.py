@@ -47,6 +47,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 SCHEMA_VERSION = "cross_engine_benchmark_v1"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+# Canonical metric identities. A trial value only pairs when its declared unit
+# matches the unit of the metric it is filed under.
+METRIC_UNITS: Dict[str, str] = {
+    "fresh_prefill_tps": "tokens/s",
+    "cached_prefill_tps": "tokens/s",
+    "ttft_ms": "ms",
+    "output_tps": "tokens/s",
+    "e2e_latency_ms": "ms",
+}
+
 SUPPORTED_ENGINES: Tuple[str, ...] = (
     "zako",
     "llama.cpp",
@@ -815,6 +825,144 @@ def compute_dispersion_stats(values: Sequence[Optional[float]]) -> Dict[str, Opt
     }
 
 
+def _trial_identity(
+    receipt: Dict[str, Any], corpus_sha256: str, mode: str
+) -> Optional[Tuple[str, int]]:
+    """Identity (workload, trial) for a receipt in this corpus/mode, else None."""
+    workload_id = receipt.get("workload_id")
+    trial = receipt.get("trial")
+    if workload_id is None or trial is None:
+        return None
+    rec_corpus = receipt.get("corpus_sha256") or receipt.get("workload_corpus_sha256")
+    # An empty requested corpus is a wildcard: legacy receipts carry no corpus at all.
+    if corpus_sha256 and rec_corpus is not None and rec_corpus != corpus_sha256:
+        return None
+    rec_mode = receipt.get("spec_mode", receipt.get("mode"))
+    if rec_mode is not None and rec_mode != mode:
+        return None
+    # Convert only after scoping so a malformed trial cannot poison unrelated modes.
+    try:
+        trial = int(trial)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid trial index: {trial!r}") from exc
+    return (str(workload_id), trial)
+
+
+def _validated_trial_metrics(
+    receipts: Sequence[Dict[str, Any]],
+    *,
+    corpus_sha256: str,
+    mode: str,
+    metric_units: Dict[str, str],
+) -> Dict[Tuple[str, int], Dict[str, float]]:
+    """Index validated finite metrics per (workload, trial); reject duplicate identities."""
+    index: Dict[Tuple[str, int], Dict[str, float]] = {}
+    validated_keys: set = set()
+    for receipt in receipts:
+        key = _trial_identity(receipt, corpus_sha256, mode)
+        if key is None:
+            continue
+        validator = receipt.get("validator")
+        validated = (
+            receipt.get("status") == "ok"
+            and receipt.get("task_passed") is True
+            and not (isinstance(validator, dict) and validator.get("passed") is False)
+        )
+        declared_units = receipt.get("metric_units") or {}
+        values: Dict[str, float] = {}
+        if validated:
+            for metric, unit in metric_units.items():
+                declared_unit = declared_units.get(metric)
+                if declared_unit is not None and declared_unit != unit:
+                    continue
+                raw = receipt.get(metric)
+                if raw is None:
+                    continue
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value):
+                    values[metric] = value
+        if key in index:
+            # A failed retry of the same identity is not a duplicate: keep the valid one.
+            if not validated:
+                continue
+            if key in validated_keys:
+                raise ValueError(
+                    f"duplicate trial key for corpus={(corpus_sha256 or 'any')[:12]} mode={mode}: {key[0]}[{key[1]}]"
+                )
+        index[key] = values
+        if validated:
+            validated_keys.add(key)
+    return index
+
+
+def pair_validated_trials(
+    baseline: Sequence[Dict[str, Any]],
+    treatment: Sequence[Dict[str, Any]],
+    *,
+    corpus_sha256: str,
+    baseline_mode: str = "nospec",
+    treatment_mode: str = "hybrid",
+    metric_units: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Pair validated finite trials across two modes, per metric unit.
+
+    Samples must share corpus version, workload and trial; each mode is checked
+    separately. Duplicate identities are rejected instead of silently overwritten.
+    Metric values are only paired when both sides carry the metric's canonical
+    unit. Per-metric counts are independent of input ordering.
+    """
+    units = dict(METRIC_UNITS if metric_units is None else metric_units)
+    if not corpus_sha256:
+        corpora = {
+            r.get("corpus_sha256") or r.get("workload_corpus_sha256")
+            for r in [*baseline, *treatment]
+        } - {None}
+        if len(corpora) > 1:
+            raise ValueError(f"mixed corpora in receipts: {sorted(corpora)}")
+    base = _validated_trial_metrics(
+        baseline, corpus_sha256=corpus_sha256, mode=baseline_mode, metric_units=units
+    )
+    treat = _validated_trial_metrics(
+        treatment, corpus_sha256=corpus_sha256, mode=treatment_mode, metric_units=units
+    )
+    shared_keys = sorted(set(base) & set(treat))
+
+    metrics: Dict[str, Any] = {}
+    paired_keys: set = set()
+    for metric, unit in units.items():
+        b_vals: List[float] = []
+        t_vals: List[float] = []
+        for key in shared_keys:
+            if metric in base[key] and metric in treat[key]:
+                b_vals.append(base[key][metric])
+                t_vals.append(treat[key][metric])
+                paired_keys.add(key)
+        metrics[metric] = {
+            "unit": unit,
+            "n_pairs": len(b_vals),
+            "baseline": b_vals,
+            "treatment": t_vals,
+        }
+
+    if not paired_keys:
+        return {
+            "status": "N/A",
+            "na_reason": "no_valid_paired_trials",
+            "n_pairs": 0,
+            "paired_workloads": [],
+            "metrics": metrics,
+        }
+    return {
+        "status": "ok",
+        "n_pairs": len(paired_keys),
+        "paired_workloads": sorted({key[0] for key in paired_keys}),
+        "metrics": metrics,
+    }
+
+
 def paired_bootstrap_ci(
     baseline: Sequence[float],
     treatment: Sequence[float],
@@ -958,46 +1106,42 @@ def compare_nospec_vs_hybrid(
     hybrid_receipts: Sequence[Dict[str, Any]],
     n_resamples: int = 2000,
     seed: int = 42,
+    corpus_sha256: str = "",
 ) -> Dict[str, Any]:
     """Paired bootstrap CI + Wilcoxon signed-rank comparison between NOSPEC and HYBRID."""
-    ns_map = {
-        (r["workload_id"], int(r["trial"])): r
-        for r in nospec_receipts
-        if r.get("status") == "ok" and r.get("category") != "synthetic_lookup"
-    }
-    hy_map = {
-        (r["workload_id"], int(r["trial"])): r
-        for r in hybrid_receipts
-        if r.get("status") == "ok" and r.get("category") != "synthetic_lookup"
-    }
-    keys = sorted(set(ns_map.keys()) & set(hy_map.keys()))
-    if not keys:
-        return {
-            "status": "N/A",
-            "na_reason": "insufficient_paired_trials",
-            "n_pairs": 0,
-            "metrics": {},
-        }
+    def _comparable(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [r for r in rows if r.get("category") != "synthetic_lookup"]
+
+    paired = pair_validated_trials(
+        _comparable(nospec_receipts),
+        _comparable(hybrid_receipts),
+        corpus_sha256=corpus_sha256,
+        baseline_mode="nospec",
+        treatment_mode="hybrid",
+        metric_units={
+            "output_tps": METRIC_UNITS["output_tps"],
+            "ttft_ms": METRIC_UNITS["ttft_ms"],
+            "e2e_latency_ms": METRIC_UNITS["e2e_latency_ms"],
+        },
+    )
+    if paired["status"] == "N/A":
+        return paired
 
     out_metrics: Dict[str, Any] = {}
-    for metric in ("output_tps", "ttft_ms", "e2e_latency_ms"):
-        b_vals: List[float] = []
-        t_vals: List[float] = []
-        for k in keys:
-            bv = ns_map[k].get(metric)
-            tv = hy_map[k].get(metric)
-            if bv is not None and tv is not None:
-                b_vals.append(float(bv))
-                t_vals.append(float(tv))
+    for metric, record in paired["metrics"].items():
+        b_vals = record["baseline"]
+        t_vals = record["treatment"]
         out_metrics[metric] = {
+            "unit": record["unit"],
+            "n_pairs": record["n_pairs"],
             "bootstrap": paired_bootstrap_ci(b_vals, t_vals, n_resamples=n_resamples, seed=seed),
             "wilcoxon": wilcoxon_signed_rank(b_vals, t_vals),
         }
 
     return {
         "status": "ok",
-        "n_pairs": len(keys),
-        "paired_workloads": sorted({k[0] for k in keys}),
+        "n_pairs": paired["n_pairs"],
+        "paired_workloads": paired["paired_workloads"],
         "metrics": out_metrics,
     }
 
@@ -1910,6 +2054,7 @@ def _run_zako_stdin_suite(
     warmup_trials: int,
     max_new_cap: int,
     tokenizer_path: Path,
+    corpus_sha256: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Run workloads through Zako's persistent --serve-stdin EngineWorker protocol."""
     tools_dir = str(repo_root / "engines/zako/tools")
@@ -1978,6 +2123,7 @@ def _run_zako_stdin_suite(
                             "regime": w.regime,
                             "trial": trial_idx,
                             "timestamp_utc": ts,
+                            "corpus_sha256": corpus_sha256,
                             "status": "ok",
                             "command": cmd_str,
                             "fresh_prefill_tps": round(float(st1.get("prefill_tps", 0.0)), 2),
@@ -2016,6 +2162,7 @@ def _run_zako_stdin_suite(
                             "regime": w.regime,
                             "trial": trial_idx,
                             "timestamp_utc": ts,
+                            "corpus_sha256": corpus_sha256,
                             "status": "ok",
                             "command": cmd_str,
                             "fresh_prefill_tps": round(float(stats.get("prefill_tps", 0.0)), 2),
@@ -2038,6 +2185,7 @@ def _run_zako_stdin_suite(
                         "regime": w.regime,
                         "trial": trial_idx,
                         "timestamp_utc": ts,
+                        "corpus_sha256": corpus_sha256,
                         "status": "error",
                         "error": f"{type(exc).__name__}: {exc}",
                         "command": cmd_str,
@@ -2060,6 +2208,7 @@ def _build_dry_run_receipts(
     workloads: Sequence[WorkloadSpec],
     trials: int,
     contract: HardwareContract,
+    corpus_sha256: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Deterministic zero-GPU dry-run receipts for schema/validator/statistics verification."""
     mode_mult = {"nospec": 1.0, "lookup": 1.12, "dflash2": 1.25, "hybrid": 1.38}.get(spec_mode, 1.0)
@@ -2086,6 +2235,7 @@ def _build_dry_run_receipts(
                 "regime": w.regime,
                 "trial": t,
                 "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "corpus_sha256": corpus_sha256,
                 "status": "ok",
                 "dry_run": True,
                 "command": cmd_str,
@@ -2151,6 +2301,7 @@ def build_benchmark_report(
     nospec_vs_hybrid = compare_nospec_vs_hybrid(
         spec_runs.get("nospec", []),
         spec_runs.get("hybrid", []),
+        corpus_sha256=provenance["workload_corpus_sha256"],
     )
 
     single_stream_runs = [r for r in engine_runs if r.get("serving_mode") == "single_stream" and r.get("status") != "N/A"]
@@ -2390,6 +2541,7 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
                 workloads=selected_workloads,
                 trials=args.trials,
                 contract=contract,
+                corpus_sha256=corpus_sha,
             )
             zako_spec_runs[sm] = receipts
             agg = aggregate_receipts(receipts, contract=contract, vram_total_mib=gpu_info.get("vram_total_mib"))
@@ -2417,6 +2569,7 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
                 workloads=selected_workloads,
                 trials=args.trials,
                 contract=contract,
+                corpus_sha256=corpus_sha,
             )
             agg_c = aggregate_receipts(conc_receipts, contract=contract, vram_total_mib=gpu_info.get("vram_total_mib"))
             comp_c = classify_comparison(ref_spec, ref_spec)
@@ -2565,6 +2718,7 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
                         warmup_trials=args.warmup_trials,
                         max_new_cap=args.max_new,
                         tokenizer_path=tok_path,
+                        corpus_sha256=corpus_sha,
                     )
                     zako_spec_runs[sm] = receipts
                     agg = aggregate_receipts(receipts, contract=contract, vram_total_mib=gpu_info.get("vram_total_mib"))

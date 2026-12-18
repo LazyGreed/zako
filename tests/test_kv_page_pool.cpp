@@ -275,6 +275,45 @@ static void test_cow_prefix_sharing_and_release() {
     assert(!pool.attach_prefix_page(3, 1, h1));
 }
 
+static void test_slot_growth_rollback_on_exhaustion() {
+    PagedKvPool pool;
+    // Two VRAM pages, host overflow disabled (slab_pages = 0) -> growth can exhaust.
+    pool.init(/*page_tokens=*/256,
+              /*max_slots=*/4,
+              /*max_logical_pages_per_slot=*/8,
+              /*vram_pages=*/2,
+              /*slab_pages=*/0,
+              /*bytes_per_page_all_layers=*/1024);
+
+    // One page reserved.
+    assert(pool.ensure_slot_pages(0, 256));
+    assert(pool.slot_reserved_pages(0) == 1);
+    assert(pool.slot_page_table_row(0)[0] == 0);
+    assert(pool.vram_free_count() == 1);
+    assert(pool.host_free_count() == 0);
+
+    // Growth 1 -> 3 cannot complete: only one free page. Must fail intact.
+    assert(!pool.ensure_slot_pages(0, 768));
+    assert(pool.slot_reserved_pages(0) == 1);
+    assert(pool.slot_pages(0).size() == 1);
+    assert(pool.slot_page_table_row(0)[0] == 0);
+    assert(pool.slot_page_table_row(0)[1] == -1);
+    assert(pool.page_refcount(0) == 1);
+    assert(pool.page_refcount(1) == 0);
+    assert(pool.vram_free_count() == 1);
+    assert(pool.host_free_count() == 0);
+
+    // Retry 1 -> 2 succeeds using the reclaimed page.
+    assert(pool.ensure_slot_pages(0, 512));
+    assert(pool.slot_reserved_pages(0) == 2);
+    assert(pool.slot_page_table_row(0)[1] == 1);
+    assert(pool.vram_free_count() == 0);
+
+    pool.release_slot(0);
+    assert(pool.slot_reserved_pages(0) == 0);
+    assert(pool.vram_free_count() == 2);
+}
+
 static void test_parked_slot_scheduler() {
     ParkedSlotScheduler sched;
     sched.init(16, 48);
@@ -438,6 +477,7 @@ int main() {
     test_mem_available_guard();
     test_vram_first_and_lazy_host_overflow();
     test_cow_prefix_sharing_and_release();
+    test_slot_growth_rollback_on_exhaustion();
     test_parked_slot_scheduler();
     test_zero_nvme_telemetry_and_pool_writes();
     std::printf("test_kv_page_pool: ALL TESTS PASSED\n");

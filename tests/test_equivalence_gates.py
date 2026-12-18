@@ -48,8 +48,8 @@ def _draw_categorical_seqs(
 
 def test_statistical_equivalence_passes_for_same_distribution():
     weights = [0.25, 0.20, 0.15, 0.12, 0.10, 0.08, 0.06, 0.04]
-    ref = _draw_categorical_seqs(weights, n_draws=120, seq_len=16, seed=1001)
-    cand = _draw_categorical_seqs(weights, n_draws=120, seq_len=16, seed=2002)
+    ref = _draw_categorical_seqs(weights, n_draws=1000, seq_len=16, seed=1001)
+    cand = _draw_categorical_seqs(weights, n_draws=1000, seq_len=16, seed=2002)
     cfg = veg.StatisticalEquivalenceConfig(
         delta_tvd=0.10,
         delta_entropy=0.25,
@@ -330,7 +330,7 @@ def test_dry_run_cli_json_output_and_exit_code(tmp_path: Path):
             "--dry-run",
             "--profile", "sm_120a",
             "--mode", "all",
-            "--draws", "128",
+            "--draws", "1000",
             "--max-new", "16",
             "--n-boot", "150",
             "--out", str(out_file),
@@ -389,7 +389,7 @@ def test_top_k_binned_multinomial_eliminates_sparse_vocab_bias_and_keeps_shift_d
     total_w = sum(weights)
     probs = [w / total_w for w in weights]
 
-    def _draw_seqs(p_vec, seed_base, n_draws=64, seq_len=32):
+    def _draw_seqs(p_vec, seed_base, n_draws=1200, seq_len=32):
         r = random.Random(seed_base)
         return [r.choices(vocab, weights=p_vec, k=seq_len) for _ in range(n_draws)]
 
@@ -485,3 +485,143 @@ def test_resource_gate_gb10_unified_memory_na_and_process_vs_whole_gpu_vram(monk
     used, tot, is_na = veg.query_whole_gpu_vram_mib()
     assert used is None and tot is None and is_na is True
     assert veg.query_process_vram_mib([4242]) == 10950.0
+
+
+# ---------------------------------------------------------------------------
+# Wave 723 M0b: repeated greedy NOSPEC reference stability gate
+# ---------------------------------------------------------------------------
+
+def test_greedy_reference_stability():
+    """Identical NOSPEC repeats pass; drift or missing tokens fail with case and first index."""
+    corpus = veg.build_deterministic_corpus()
+    stop = veg.DEFAULT_STOP_IDS[0]
+    ref = {c["id"]: [10, 20, 30, stop] for c in corpus}
+    repeat = copy.deepcopy(ref)
+    cand = {"lookup": copy.deepcopy(ref)}
+    exc = [{
+        "case_id": "short_prompt",
+        "mode": "lookup",
+        "hardware_profile": "sm_86",
+        "max_allowed_diffs": 1,
+        "justification": "scoped rounding exception",
+    }]
+
+    res_ok = veg.evaluate_greedy_parity_gate(
+        ref, cand, corpus, hardware_profile="sm_86",
+        scoped_exceptions=exc, ref_outputs_repeat=repeat,
+    )
+    assert res_ok["passed"] is True, res_ok["failures"]
+    assert res_ok["unstable_reference_cases"] == []
+    assert all(c["exact_match"] for c in res_ok["reference_stability"].values())
+
+    # One changed NOSPEC token on repeat must fail even when an exception covers the candidate.
+    repeat_changed = copy.deepcopy(repeat)
+    repeat_changed["short_prompt"][2] = 999
+    cand_bad = copy.deepcopy(cand)
+    cand_bad["lookup"]["short_prompt"][2] = 123
+    res_changed = veg.evaluate_greedy_parity_gate(
+        ref, cand_bad, corpus, hardware_profile="sm_86",
+        scoped_exceptions=exc, ref_outputs_repeat=repeat_changed,
+    )
+    assert res_changed["passed"] is False
+    assert res_changed["documented_exceptions"] == []
+    assert "short_prompt" in res_changed["unstable_reference_cases"]
+    assert any(
+        "case=short_prompt" in f and "first_diff_idx=2" in f for f in res_changed["failures"]
+    )
+
+    # A missing reference token (truncated repeat) must report the case and first index too.
+    repeat_missing = copy.deepcopy(repeat)
+    repeat_missing["code_generation"] = repeat_missing["code_generation"][:-1]
+    res_missing = veg.evaluate_greedy_parity_gate(
+        ref, {"lookup": copy.deepcopy(ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=repeat_missing,
+    )
+    assert res_missing["passed"] is False
+    assert "code_generation" in res_missing["unstable_reference_cases"]
+    assert any(
+        "case=code_generation" in f and "first_diff_idx=3" in f
+        for f in res_missing["failures"]
+    )
+
+    # An absent repeat entry must fail even when the baseline is empty: two empty
+    # token lists are not a stable reference, they are missing stop metadata.
+    empty_ref = copy.deepcopy(ref)
+    empty_ref["short_prompt"] = []
+    empty_repeat = copy.deepcopy(repeat)
+    empty_repeat["short_prompt"] = []
+    res_empty = veg.evaluate_greedy_parity_gate(
+        empty_ref, {"lookup": copy.deepcopy(empty_ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=empty_repeat,
+    )
+    assert res_empty["passed"] is False
+    assert "short_prompt" in res_empty["unstable_reference_cases"]
+    assert any(
+        "case=short_prompt" in f and "stop metadata unavailable" in f
+        for f in res_empty["failures"]
+    )
+
+    absent_repeat = copy.deepcopy(repeat)
+    del absent_repeat["short_prompt"]
+    res_absent = veg.evaluate_greedy_parity_gate(
+        empty_ref, {"lookup": copy.deepcopy(empty_ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=absent_repeat,
+    )
+    assert res_absent["passed"] is False
+    assert "short_prompt" in res_absent["unstable_reference_cases"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 M0f: Step-1 (first speculative verify token, s[1]) power uses draw counts
+# ---------------------------------------------------------------------------
+
+def _alternating_binary_seqs(n_draws: int, seq_len: int = 100) -> list[list[int]]:
+    """Balanced first speculative draws (s[1] alternates) inside long binary sequences."""
+    return [[(i % 2 + j) % 2 for j in range(seq_len)] for i in range(n_draws)]
+
+
+def test_step1_power_uses_draw_boundaries_not_pooled_tokens():
+    """32 long balanced draws: pooled power ~0.947 but step-1 power ~0.049 -> INSUFFICIENT_POWER."""
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.05, n_boot=100)
+    res = veg.evaluate_statistical_equivalence_pair(
+        _alternating_binary_seqs(32), _alternating_binary_seqs(32), config=cfg
+    )
+    assert res["status"] == "INSUFFICIENT_POWER", res["reasons"]
+    assert res["equivalent"] is False
+    # Pooled token power stays high; the step-1 check is what catches the shortfall.
+    assert res["tvd_power"]["achieved_power"] == pytest.approx(0.947352, abs=1e-5)
+    assert res["tvd_power_step1"]["achieved_power"] == pytest.approx(0.049438, abs=1e-5)
+    # Step 1 is s[1], not s[0]: the power is computed on one draw per sequence.
+    assert res["tvd_power_step1"]["noncentrality"] == pytest.approx(64 * 0.05 ** 2, rel=1e-6)
+
+
+def test_step1_power_passes_at_2000_balanced_draws():
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.05, n_boot=50)
+    res = veg.evaluate_statistical_equivalence_pair(
+        _alternating_binary_seqs(2000, seq_len=2),
+        _alternating_binary_seqs(2000, seq_len=2),
+        config=cfg,
+    )
+    assert res["tvd_power_step1"]["achieved_power"] == pytest.approx(0.865331, abs=1e-5)
+    assert res["status"] == "EQUIVALENT", res["reasons"]
+
+
+def test_missing_step1_stays_inconclusive():
+    """Sequences with only s[0] cannot establish step-1 equivalence."""
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.20, n_boot=50)
+    ref = [[i % 2] for i in range(64)]
+    cand = [[i % 2] for i in range(64)]
+    res = veg.evaluate_statistical_equivalence_pair(ref, cand, config=cfg)
+    assert res["tvd_power_step1"] is None
+    assert res["status"] == "INSUFFICIENT_POWER", res["reasons"]
+    assert res["equivalent"] is False
+    assert any("step-1" in r for r in res["reasons"])
+
+
+def test_shifted_step1_draws_are_not_declared_equivalent():
+    ref = _alternating_binary_seqs(32)
+    cand = [[s[0], 0] + s[2:] for s in _alternating_binary_seqs(32)]
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.05, n_boot=100)
+    res = veg.evaluate_statistical_equivalence_pair(ref, cand, config=cfg)
+    assert res["tvd_step1"] == pytest.approx(0.5, abs=1e-6)
+    assert res["equivalent"] is False
