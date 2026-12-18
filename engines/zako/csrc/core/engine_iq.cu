@@ -992,8 +992,10 @@ int main(int argc, char** argv) {
         const bool interactive_prefill = zako_prefill::enabled(
             std::getenv("ZAKO_BATCH_INTERACTIVE_PREFILL"), fair_prefill, pf_interleave_user_set, eng.max_slots);
         // Time bounds for one interactive prefill round (0 disables a bound).
-        double pf_slice_ms = 8.0;
-        double pf_decode_ms = 8.0;
+        // Default to disabled so enabling interactive prefill never silently
+        // caps prefill throughput; latency bounds are opt-in via env.
+        double pf_slice_ms = 0.0;
+        double pf_decode_ms = 0.0;
         if (const char* e = std::getenv("ZAKO_BATCH_INTERACTIVE_PREFILL_SLICE_MS")) {
             double v = std::atof(e);
             if (v >= 0.0 && v <= 600000.0) pf_slice_ms = v;
@@ -1599,6 +1601,7 @@ int main(int argc, char** argv) {
                 pos[b]   = active[b].pos;
                 toks[b]  = active[b].cur_tok;
             }
+            const bool harvested_decode = inflight_batch;
             if (inflight_batch) {
                 eng.forward_batch_decode_sync();
                 if (inflight_topk32) {
@@ -1678,7 +1681,10 @@ int main(int argc, char** argv) {
                     eng.forward_batch_decode(B, slots, toks, pos, out_toks);
                 }
             }
-            last_decode_tp = std::chrono::steady_clock::now();
+            // Refresh the decode origin only when this iteration retired a decode
+            // step (harvested in-flight work or ran one synchronously); a launch
+            // with no completed decode must not restart the decode bound.
+            if (harvested_decode || B > 0) last_decode_tp = std::chrono::steady_clock::now();
             if (allow_batch_dflash) {
                 eng.commit_batch_decode_dflash_taps(B, slots, pos);
             }
