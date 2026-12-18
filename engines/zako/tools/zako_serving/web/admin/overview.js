@@ -21,6 +21,20 @@
     setTxt("nav-count-users", users.length);
   }
 
+  function workerLoadMeter(active, capacity) {
+    const cap = Number(capacity);
+    if (capacity === null || capacity === undefined || !Number.isFinite(cap) || cap <= 0) return null;
+    const used = Math.max(0, Number(active) || 0);
+    return el("meter", {
+      className: "worker-load-meter",
+      min: "0",
+      max: String(cap),
+      value: String(Math.min(used, cap)),
+      "aria-label": `${used} of ${cap} worker slots in use`,
+      title: `${used} / ${cap}`,
+    });
+  }
+
   function renderOverviewQuickTables() {
     const modelsTbody = document.getElementById("overview-models-tbody");
     if (modelsTbody) {
@@ -65,11 +79,17 @@
             n.healthy === false ? "Offline" : "Unknown";
           const stCls = st === "Healthy" ? "badge-online" :
             ["Held", "Draining"].includes(st) ? "badge-degraded" : "badge-offline";
+          const active = Number(n.active_requests || 0);
+          const capacity = n.effective_concurrency ?? n.max_concurrent;
+          const meter = workerLoadMeter(active, capacity);
           nodesTbody.appendChild(
             el("tr", {}, [
               el("td", { className: "mono-cell", textContent: n.name || "—" }),
               el("td", { className: "mono-cell", textContent: n.tier || "auto" }),
-              el("td", { className: "num", textContent: `${fmtInt(n.active_requests || 0)} / ${fmtInt(n.effective_concurrency ?? n.max_concurrent ?? 0)}` }),
+              el("td", { className: "num" }, [
+                el("span", { className: "worker-count", textContent: `${fmtInt(active)} / ${fmtInt(capacity ?? 0)}` }),
+                meter,
+              ]),
               el("td", {}, [el("span", { className: "badge " + stCls, textContent: st })]),
             ])
           );
