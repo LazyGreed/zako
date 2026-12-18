@@ -35,6 +35,32 @@ struct EngineInner {
     restart_count: AtomicU64,
 }
 
+// A slow prefill has no deadline. Once a foreign response arrives, bound the
+// wait for a matching frame even if the engine keeps sending stale responses.
+async fn read_response(client: &mut ZkipClient, req_id: u64) -> WorkerResult<ZkipFrame> {
+    let mut deadline = None;
+    loop {
+        let frame = match deadline {
+            None => client.read_frame().await?,
+            Some(at) => tokio::time::timeout_at(at, client.read_frame())
+                .await
+                .map_err(|_| {
+                    WorkerError::Internal(format!("timed out resynchronizing request {req_id}"))
+                })??,
+        };
+        if !matches!(
+            frame.message,
+            ZkipMessage::Tok(_) | ZkipMessage::Done(_) | ZkipMessage::Err { .. }
+        ) {
+            continue;
+        }
+        if frame.req_id == req_id {
+            return Ok(frame);
+        }
+        deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
+    }
+}
+
 impl EngineHandle {
     /// Connect to an already-running `ZKIP` v1 UDS engine server and wait for `Ready`.
     pub async fn connect_uds(
@@ -177,6 +203,16 @@ impl EngineHandle {
             if tx.is_closed() {
                 return;
             }
+            // A previous request may have lost synchronization while we waited for the lock.
+            if !inner.alive.load(Ordering::Acquire) {
+                let _ = tx
+                    .send(EngineEvent::Error {
+                        code: 500,
+                        message: "engine process is not alive".into(),
+                    })
+                    .await;
+                return;
+            }
             if let Err(e) = client.send_add(req_id, flags, req).await {
                 inner.alive.store(false, Ordering::Release);
                 let _ = tx
@@ -189,87 +225,63 @@ impl EngineHandle {
             }
 
             loop {
-                tokio::select! {
+                let response = tokio::select! {
                     biased;
-                    _ = tx.closed() => {
-                        if client.send_cancel(req_id).await.is_err() {
-                            inner.alive.store(false, Ordering::Release);
+                    _ = tx.closed() => break,
+                    response = read_response(&mut client, req_id) => response,
+                };
+                let frame = match response {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        inner.alive.store(false, Ordering::Release);
+                        let _ = tx
+                            .send(EngineEvent::Error {
+                                code: 500,
+                                message: e.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                match frame.message {
+                    ZkipMessage::Tok(tokens) => {
+                        let in_think = (frame.flags & zako_ipc::FLAG_IN_THINK) != 0;
+                        if tx
+                            .send(EngineEvent::Tokens { tokens, in_think })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
-                        // Drain remaining frames until engine acknowledges terminal Done/Err.
-                        let drain_res = tokio::time::timeout(Duration::from_secs(5), async {
-                            loop {
-                                match client.read_frame().await {
-                                    Ok(f) => match f.message {
-                                        ZkipMessage::Done(_) | ZkipMessage::Err { .. } => return Ok(()),
-                                        _ => continue,
-                                    },
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }).await;
-                        if !matches!(drain_res, Ok(Ok(()))) {
-                            inner.alive.store(false, Ordering::Release);
-                        }
-                        break;
                     }
-                    frame_res = client.read_frame() => {
-                        match frame_res {
-                            Ok(frame) => {
-                                let in_think = (frame.flags & zako_ipc::FLAG_IN_THINK) != 0;
-                                match frame.message {
-                                    ZkipMessage::Tok(tokens) => {
-                                        if tx
-                                            .send(EngineEvent::Tokens { tokens, in_think })
-                                            .await
-                                            .is_err()
-                                        {
-                                            if client.send_cancel(req_id).await.is_err() {
-                                                inner.alive.store(false, Ordering::Release);
-                                                break;
-                                            }
-                                            let drain_res = tokio::time::timeout(Duration::from_secs(5), async {
-                                                loop {
-                                                    match client.read_frame().await {
-                                                        Ok(f) => match f.message {
-                                                            ZkipMessage::Done(_) | ZkipMessage::Err { .. } => return Ok(()),
-                                                            _ => continue,
-                                                        },
-                                                        Err(e) => return Err(e),
-                                                    }
-                                                }
-                                            }).await;
-                                            if !matches!(drain_res, Ok(Ok(()))) {
-                                                inner.alive.store(false, Ordering::Release);
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    ZkipMessage::Done(stats) => {
-                                        let _ = tx.send(EngineEvent::Done(stats)).await;
-                                        break;
-                                    }
-                                    ZkipMessage::Err { code, message } => {
-                                        let _ = tx.send(EngineEvent::Error { code, message }).await;
-                                        break;
-                                    }
-                                    ZkipMessage::KvDelta(_) | ZkipMessage::Pong(_) => continue,
-                                    _ => continue,
-                                }
-                            }
-                            Err(e) => {
-                                inner.alive.store(false, Ordering::Release);
-                                let _ = tx
-                                    .send(EngineEvent::Error {
-                                        code: 500,
-                                        message: e.to_string(),
-                                    })
-                                    .await;
-                                break;
-                            }
-                        }
+                    ZkipMessage::Done(stats) => {
+                        let _ = tx.send(EngineEvent::Done(stats)).await;
+                        return;
+                    }
+                    ZkipMessage::Err { code, message } => {
+                        let _ = tx.send(EngineEvent::Error { code, message }).await;
+                        return;
+                    }
+                    _ => continue,
+                }
+            }
+
+            // Both receiver-drop paths keep the lock through the matching terminal frame.
+            let drain = tokio::time::timeout(Duration::from_secs(5), async {
+                client.send_cancel(req_id).await?;
+                loop {
+                    let frame = read_response(&mut client, req_id).await?;
+                    if matches!(
+                        frame.message,
+                        ZkipMessage::Done(_) | ZkipMessage::Err { .. }
+                    ) {
+                        return Ok::<_, WorkerError>(());
                     }
                 }
+            })
+            .await;
+            if !matches!(drain, Ok(Ok(()))) {
+                inner.alive.store(false, Ordering::Release);
             }
         });
 

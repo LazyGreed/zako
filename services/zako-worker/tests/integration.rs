@@ -1007,6 +1007,128 @@ async fn idle_reaper_unloads_expired_non_resident_models() {
     assert_eq!(pool.memory_stats().await.0, 0);
 }
 
+fn stream_request() -> zako_ipc::AddRequest {
+    zako_ipc::AddRequest {
+        max_new: 100,
+        temperature: 0.7,
+        think_temperature: 0.7,
+        top_p: 0.95,
+        min_p: 0.0,
+        top_k: 0,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        seed: 0,
+        think_budget: 0,
+        grammar_mode: 0,
+        mode_id: 0,
+        stop_ids: Vec::new(),
+        prompt_ids: vec![1],
+        vis_shm: String::new(),
+        schema_keys: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn zkip_foreign_frames_cannot_finish_generation_or_cancel_drain() {
+    use zako_worker::EngineEvent;
+
+    let path = std::env::temp_dir().join(format!("zako_isolation_{}.sock", std::process::id()));
+    let server = ZkipServer::bind_path(&path).unwrap();
+    let mock = async {
+        let mut conn = server.accept().await.unwrap();
+        let ready = ReadyInfo {
+            max_slots: 1,
+            max_ctx: 4096,
+            caps_flags: 0,
+        };
+        conn.write_frame(&ZkipFrame::new(0, 0, ZkipMessage::Ready(ready)))
+            .await
+            .unwrap();
+        let done = ZkipMessage::Done(DoneStats {
+            completion_tokens: 1,
+            cached_tokens: 0,
+            prefill_tps: 100.0,
+            decode_tps: 50.0,
+            avg_accept: 1.0,
+            prefix_hit_ns: 0,
+            vram_mib: 0.0,
+        });
+        let err = ZkipMessage::Err {
+            code: 409,
+            message: "stale".into(),
+        };
+        let first = conn.read_frame().await.unwrap();
+        assert!(matches!(first.message, ZkipMessage::Add(_)));
+        for message in [ZkipMessage::Tok(vec![99]), done.clone(), err.clone()] {
+            conn.write_frame(&ZkipFrame::new(999, 0, message))
+                .await
+                .unwrap();
+        }
+        // Leave a foreign header half-read when the worker switches to draining.
+        use tokio::io::AsyncWriteExt;
+        let mut bytes = bytes::BytesMut::new();
+        zako_ipc::encode_frame(&ZkipFrame::new(999, 0, err.clone()), &mut bytes).unwrap();
+        let split = zako_ipc::ZKIP_HEADER_LEN / 2;
+        conn.write_frame(&ZkipFrame::new(first.req_id, 0, ZkipMessage::Tok(vec![1])))
+            .await
+            .unwrap();
+        let mut socket = conn.into_inner();
+        socket.write_all(&bytes[..split]).await.unwrap();
+        let mut conn = zako_ipc::ZkipConn::new(socket);
+        let cancel = conn.read_frame().await.unwrap();
+        assert_eq!(cancel.req_id, first.req_id);
+        assert!(matches!(cancel.message, ZkipMessage::Cancel));
+        let mut socket = conn.into_inner();
+        socket.write_all(&bytes[split..]).await.unwrap();
+        let mut conn = zako_ipc::ZkipConn::new(socket);
+        conn.write_frame(&ZkipFrame::new(999, 0, done.clone()))
+            .await
+            .unwrap();
+        conn.write_frame(&ZkipFrame::new(first.req_id, 0, done.clone()))
+            .await
+            .unwrap();
+        // A premature drain leaves a terminal frame ahead of the Pong.
+        let ping = conn.read_frame().await.unwrap();
+        assert!(matches!(ping.message, ZkipMessage::Ping(_)));
+        conn.write_frame(&ZkipFrame::new(ping.req_id, 0, ZkipMessage::Pong(vec![7])))
+            .await
+            .unwrap();
+        let second = conn.read_frame().await.unwrap();
+        assert!(matches!(second.message, ZkipMessage::Add(_)));
+        assert_ne!(first.req_id, second.req_id);
+        conn.write_frame(&ZkipFrame::new(first.req_id, 0, err))
+            .await
+            .unwrap();
+        conn.write_frame(&ZkipFrame::new(second.req_id, 0, ZkipMessage::Tok(vec![2])))
+            .await
+            .unwrap();
+        conn.write_frame(&ZkipFrame::new(second.req_id, 0, done))
+            .await
+            .unwrap();
+    };
+    let worker = async {
+        let handle = EngineHandle::connect_uds(&path, None, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let (_, mut rx) = handle.generate_stream(stream_request()).await.unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(EngineEvent::Tokens { tokens, .. }) if tokens == [1])
+        );
+        drop(rx);
+        assert_eq!(handle.ping(vec![7]).await.unwrap(), [7]);
+        let (_, mut rx) = handle.generate_stream(stream_request()).await.unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(EngineEvent::Tokens { tokens, .. }) if tokens == [2])
+        );
+        assert!(matches!(rx.recv().await, Some(EngineEvent::Done(_))));
+        assert!(rx.recv().await.is_none());
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(mock, worker) })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn zkip_cancel_propagates_immediately_on_stream_drop() {
     let sock_path = std::env::temp_dir().join(format!(
@@ -1065,25 +1187,7 @@ async fn zkip_cancel_propagates_immediately_on_stream_drop() {
         .await
         .expect("connect cancel mock");
     let (_, mut rx) = handle
-        .generate_stream(zako_ipc::AddRequest {
-            max_new: 100,
-            temperature: 0.7,
-            think_temperature: 0.7,
-            top_p: 0.95,
-            min_p: 0.0,
-            top_k: 0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            repetition_penalty: 1.0,
-            seed: 0,
-            think_budget: 0,
-            grammar_mode: 0,
-            mode_id: 0,
-            stop_ids: Vec::new(),
-            prompt_ids: vec![1],
-            vis_shm: String::new(),
-            schema_keys: String::new(),
-        })
+        .generate_stream(stream_request())
         .await
         .expect("start stream");
 
