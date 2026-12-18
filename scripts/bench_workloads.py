@@ -274,12 +274,24 @@ def chat_req(url, messages, max_tokens, thinking=False, tools=None, pid=None):
     chunks, rchunks = [], []
     tool_calls = {}
     usage = {}
-    with urllib.request.urlopen(req, timeout=1800) as resp:
+    def sse_events(resp):
+        # One SSE event may span several data: lines; join them per the spec.
+        data = []
         for raw in resp:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data: "):
-                continue
-            data = line[6:]
+            line = raw.decode("utf-8").rstrip("\r\n")
+            if line.startswith("data:"):
+                value = line[5:]
+                # SSE: the single space after the colon is optional.
+                data.append(value[1:] if value.startswith(" ") else value)
+            elif not line and data:
+                yield "\n".join(data)
+                data = []
+        if data:
+            # Truncated final event: surface it rather than dropping it.
+            yield "\n".join(data)
+
+    with urllib.request.urlopen(req, timeout=1800) as resp:
+        for data in sse_events(resp):
             if data == "[DONE]":
                 break
             obj = json.loads(data)
