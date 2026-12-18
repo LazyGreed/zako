@@ -11,7 +11,7 @@ pub use frame::{
     FLAG_HAS_GRAMMAR, FLAG_HAS_VIS_SHM, FLAG_IN_THINK, KV_DELTA_HEADER_LEN, READY_PAYLOAD_LEN,
     ZKIP_HEADER_LEN, ZKIP_MAGIC, ZKIP_MAGIC_LE, ZKIP_MAX_PAYLOAD, ZKIP_VERSION,
 };
-pub use transport::{ZkipClient, ZkipConn, ZkipServer};
+pub use transport::{ZkipClient, ZkipConn, ZkipReader, ZkipServer, ZkipWriter};
 
 #[cfg(test)]
 mod tests {

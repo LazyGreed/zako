@@ -1,9 +1,9 @@
 [package]
 name = "zako-worker"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "Pure-Rust distributed inference worker for Zako (Phase R2)"
-license = "Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }

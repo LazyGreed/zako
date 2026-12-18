@@ -1,15 +1,14 @@
 # zako-fe
 
-Zero-GIL async Rust HTTP/SSE frontend proxy and worker fan-out router for Zako (`hyper` 1 + `tokio`). Sits in front of `zako-gateway` (or directly in front of workers) to stream SSE chunks with `TCP_NODELAY`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`, least-in-flight worker selection, and prefill/decode (PD) disaggregation routing headers.
+Zero-GIL async Rust HTTP/SSE gateway, RBAC control plane, and worker fan-out router for Zako (`hyper` 1 + `tokio`). Runs in **gateway mode** when `--access-db` (`ZAKO_ACCESS_DB`) is configured (SQLite WAL RBAC, `/admin`, `/account`, `/chat`, `/docs`, worker health probing, and 5-second batched usage flushing), or in **proxy mode** directly in front of `zako-worker` instances with `TCP_NODELAY`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`, least-in-flight worker selection, and prefill/decode (PD) disaggregation routing headers.
 
 ## Build
 
 ```bash
-cd services/zako-fe
-cargo build --release
+cargo build --manifest-path services/Cargo.toml --release -p zako-fe
 ```
 
-Binary output: `services/zako-fe/target/release/zako-fe`.
+Binary output: `services/target/release/zako-fe`.
 
 ## CLI Flags & Environment Variables
 
@@ -17,56 +16,59 @@ CLI flags override environment variables.
 
 | CLI Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--listen HOST:PORT` | `ZAKO_FE_LISTEN` | `127.0.0.1:8080` | Bind address (`deploy/zako-fe.service` sets `127.0.0.1:8991`). |
-| `--workers URL1,URL2` | `ZAKO_FE_WORKERS` | `http://127.0.0.1:8001` | Comma-separated upstream decode/gateway URLs (`deploy/zako-fe.service` sets `http://127.0.0.1:8990`). |
+| `--listen HOST:PORT` | `ZAKO_FE_LISTEN` | `127.0.0.1:8080` | Bind address (`deploy/zako-fe.service` sets `0.0.0.0:8990`). |
+| `--workers URL1,URL2` | `ZAKO_FE_WORKERS` | `http://127.0.0.1:8001` | Comma-separated upstream worker URLs (`deploy/zako-fe.service` sets `http://127.0.0.1:18990`). |
 | `--prefill-workers URL1,...` | `ZAKO_FE_PREFILL_WORKERS` | *(empty)* | Optional comma-separated prefill worker URLs for PD disaggregation. |
 | `--pd-threshold-tokens N` | `ZAKO_FE_PD_THRESHOLD_TOKENS` | `8192` | Estimated prompt token threshold to tag `x-zako-pd-route: prefill-disagg` (`deploy/zako-fe.service` sets `ZAKO_FE_PD_THRESHOLD=16384`). |
-| `--api-key KEY` | `ZAKO_FE_API_KEY` | *(none)* | Optional edge Bearer token check. Leave unset when delegating RBAC to `zako-gateway`. |
+| `--api-key KEY` | `ZAKO_FE_API_KEY` | *(none)* | Optional edge Bearer token check in proxy mode. Leave unset when using `--access-db` RBAC. |
+| `--access-db PATH` | `ZAKO_ACCESS_DB` | *(none)* | SQLite WAL path for centralized RBAC, API keys, and usage accounting (enables gateway mode). |
+| `--session-secret SEC` | `ZAKO_SESSION_SECRET` | *(none)* | HMAC secret for signed browser session cookies in gateway mode. |
+| `--worker-secret SEC` | `ZAKO_WORKER_SECRET` | *(none)* | Shared secret for `X-Zako-Worker-Secret` gateway-to-worker auth. |
+| `--web-dir DIR` | `ZAKO_WEB_DIR` | *(none)* | Directory containing static web UI assets (`/chat`, `/admin`, `/account`, `/docs`). |
+| `--probe-interval-secs N` | `ZAKO_PROBE_INTERVAL_SECS` | `15` | Cluster worker health probe cadence in seconds (`0` disables). |
 
 ## Routes
 
 - `GET /healthz` — JSON status, `pd_threshold_tokens`, and per-worker pool snapshots (unauthenticated).
 - `GET /metrics` — Prometheus text metrics (`zako_fe_worker_in_flight`, `zako_fe_worker_requests_total`, `zako_fe_sse_chunks_total`, `zako_fe_bytes_streamed_total`).
-- `GET /v1/models` — Proxied to upstream.
+- `GET /v1/models` — Lists available models (account-filtered in gateway mode, proxied in proxy mode).
 - `POST /v1/chat/completions`, `POST /v1/completions` — Proxied with zero-copy SSE pass-through and `x-zako-worker` / `x-zako-pd-route` response headers.
+- `GET /chat`, `GET /admin`, `GET /account`, `GET /docs` — Browser chat UI, admin console, self-service account portal, and built-in documentation (gateway mode).
 
 ## systemd User Service Setup
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.config/zako
+chmod 0700 ~/.config/zako
 cp deploy/zako-fe.service ~/.config/systemd/user/zako-fe.service
 # If your checkout is not at ~/zako, update WorkingDirectory in ~/.config/systemd/user/zako-fe.service
 # (e.g., WorkingDirectory=%h/src/zako).
 
 cat <<'EOF' > ~/.config/zako/fe.env
-ZAKO_FE_LISTEN=127.0.0.1:8991
-ZAKO_FE_WORKERS=http://127.0.0.1:8990
+ZAKO_FE_LISTEN=0.0.0.0:8990
+ZAKO_FE_WORKERS=http://127.0.0.1:8989
 ZAKO_FE_PD_THRESHOLD=16384
+ZAKO_ACCESS_DB=/path/to/access.db
 EOF
+chmod 0600 ~/.config/zako/fe.env
 
 systemctl --user daemon-reload
 systemctl --user enable --now zako-fe.service
 journalctl --user -u zako-fe.service -f
 ```
 
-Verify locally before cutover:
+Verify locally:
 
 ```bash
-curl -s http://127.0.0.1:8991/healthz
-curl -s http://127.0.0.1:8991/metrics
+curl -s http://127.0.0.1:8990/healthz
+curl -s http://127.0.0.1:8990/metrics
 ```
 
-## Tailscale Funnel Cutover
+## Tailscale Funnel Exposure
 
-Switch `/v1` on Tailscale Funnel from `zako-gateway` (`:8990`) to `zako-fe` (`:8991`):
-
-```bash
-tailscale funnel --bg --set-path=/v1 http://127.0.0.1:8991/v1
-tailscale funnel status
-```
-
-Rollback to `zako-gateway` directly:
+Expose only the OpenAI-compatible `/v1` API publicly via Tailscale Funnel while keeping `/admin` and `/account` restricted to your private tailnet:
 
 ```bash
 tailscale funnel --bg --set-path=/v1 http://127.0.0.1:8990/v1
+tailscale funnel status
 ```

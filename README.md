@@ -19,7 +19,7 @@ Version 0.1.2 · Linux · NVIDIA CUDA · GPLv3 + CUDA linking exception
 ## Quickstart
 
 - Linux (x86_64 or aarch64); NVIDIA GPU with a compatible driver and CUDA Toolkit (nvcc, cuBLAS). Blackwell requires a toolkit supporting sm_120a / sm_121a.
-- C++17 compiler (g++), GNU Make, Git and uv. Python 3.11–3.14 is managed through uv.
+- C++17 compiler (g++), GNU Make, Rust toolchain (rustc, cargo), Git and uv. Python 3.11–3.14 is managed through uv.
 - Local model weights, tokenizer files and optional drafter matching the chosen backend. No model weights are bundled.
 
 Install uv, then:

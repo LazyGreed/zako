@@ -1,13 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use zako_ipc::{
-    AddRequest, DoneStats, ReadyInfo, ZkipClient, ZkipFrame, ZkipMessage, FLAG_HAS_VIS_SHM,
+    AddRequest, DoneStats, ReadyInfo, ZkipClient, ZkipFrame, ZkipMessage, ZkipReader, ZkipWriter,
+    FLAG_HAS_VIS_SHM,
 };
 
 use crate::domain::{ModelPoolEntry, WorkerError, WorkerResult};
@@ -139,15 +140,38 @@ pub struct EngineHandle {
     timings: Arc<StreamTimings>,
 }
 
+const CAP_NATIVE_BATCH: u32 = 1 << 8;
+
+enum PendingReq {
+    Stream(mpsc::UnboundedSender<Result<ZkipFrame, String>>),
+    Control(oneshot::Sender<WorkerResult<ZkipFrame>>),
+}
+
+struct PendingTable {
+    map: HashMap<u64, PendingReq>,
+    closed_error: Option<String>,
+}
+
 struct EngineInner {
     uds_path: PathBuf,
     ready_info: ReadyInfo,
-    client: Mutex<ZkipClient>,
+    writer: Mutex<ZkipWriter>,
+    pending: Arc<std::sync::Mutex<PendingTable>>,
+    slots: Arc<Semaphore>,
+    conn_slots: usize,
+    control_inflight: RwLock<()>,
     next_req_id: AtomicU64,
     alive: Arc<AtomicBool>,
     ready_deadline: tokio::time::Instant,
     child: Mutex<Option<Child>>,
     restart_count: AtomicU64,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 impl EngineInner {
@@ -157,47 +181,141 @@ impl EngineInner {
                 .as_mut()
                 .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
             {
-                self.alive.store(false, Ordering::Release);
+                self.mark_dead_with_error("engine process exited".to_string());
             }
         }
         self.alive.load(Ordering::Acquire)
     }
-}
 
-// A slow prefill has no deadline. Once a foreign response arrives, bound the
-// wait for a matching frame even if the engine keeps sending stale responses.
-async fn read_response(client: &mut ZkipClient, req_id: u64) -> WorkerResult<ZkipFrame> {
-    let mut deadline = None;
-    loop {
-        let frame = match deadline {
-            None => client.read_frame().await?,
-            Some(at) => tokio::time::timeout_at(at, client.read_frame())
-                .await
-                .map_err(|_| {
-                    WorkerError::Internal(format!("timed out resynchronizing request {req_id}"))
-                })??,
+    fn mark_dead_with_error(&self, err_msg: String) {
+        self.alive.store(false, Ordering::Release);
+        self.slots.close();
+        let drained = {
+            if let Ok(mut table) = self.pending.lock() {
+                table.closed_error.get_or_insert(err_msg.clone());
+                std::mem::take(&mut table.map)
+            } else {
+                HashMap::new()
+            }
         };
-        if !matches!(
-            frame.message,
-            ZkipMessage::Tok(_) | ZkipMessage::Done(_) | ZkipMessage::Err { .. }
-        ) {
-            continue;
+        fail_pending_waiters(drained, &err_msg);
+    }
+
+    fn register_stream(
+        &self,
+        req_id: u64,
+        tx: mpsc::UnboundedSender<Result<ZkipFrame, String>>,
+    ) -> Result<(), String> {
+        let mut table = self
+            .pending
+            .lock()
+            .map_err(|_| "pending table lock poisoned".to_string())?;
+        if let Some(err) = &table.closed_error {
+            return Err(err.clone());
         }
-        if frame.req_id == req_id {
-            return Ok(frame);
+        table.map.insert(req_id, PendingReq::Stream(tx));
+        Ok(())
+    }
+
+    fn register_control(
+        &self,
+        req_id: u64,
+        tx: oneshot::Sender<WorkerResult<ZkipFrame>>,
+    ) -> WorkerResult<()> {
+        let mut table = self
+            .pending
+            .lock()
+            .map_err(|_| WorkerError::Internal("pending table lock poisoned".to_string()))?;
+        if let Some(err) = &table.closed_error {
+            return Err(WorkerError::Internal(err.clone()));
         }
-        deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
+        table.map.insert(req_id, PendingReq::Control(tx));
+        Ok(())
+    }
+
+    fn remove_pending(&self, req_id: u64) {
+        if let Ok(mut table) = self.pending.lock() {
+            table.map.remove(&req_id);
+        }
     }
 }
 
-async fn read_control_frame(client: &mut ZkipClient) -> WorkerResult<ZkipFrame> {
-    loop {
-        let frame = client.read_frame().await?;
-        if matches!(frame.message, ZkipMessage::KvDelta(_)) {
-            continue;
+fn fail_pending_waiters(drained: HashMap<u64, PendingReq>, err_msg: &str) {
+    for (_, waiter) in drained {
+        match waiter {
+            PendingReq::Stream(tx) => {
+                let _ = tx.send(Err(err_msg.to_string()));
+            }
+            PendingReq::Control(tx) => {
+                let _ = tx.send(Err(WorkerError::Internal(err_msg.to_string())));
+            }
         }
-        return Ok(frame);
     }
+}
+
+fn spawn_reader_task(
+    mut reader: ZkipReader,
+    pending: Arc<std::sync::Mutex<PendingTable>>,
+    alive: Arc<AtomicBool>,
+    slots: Arc<Semaphore>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match reader.read_frame().await {
+                Ok(frame) => {
+                    if matches!(frame.message, ZkipMessage::KvDelta(_)) {
+                        continue;
+                    }
+                    let req_id = frame.req_id;
+                    let is_terminal = matches!(
+                        frame.message,
+                        ZkipMessage::Done(_)
+                            | ZkipMessage::Err { .. }
+                            | ZkipMessage::Pong(_)
+                            | ZkipMessage::Parked
+                            | ZkipMessage::Resumed
+                    );
+                    let target = {
+                        let Ok(mut table) = pending.lock() else {
+                            break;
+                        };
+                        if is_terminal {
+                            table.map.remove(&req_id)
+                        } else {
+                            match table.map.get(&req_id) {
+                                Some(PendingReq::Stream(tx)) => Some(PendingReq::Stream(tx.clone())),
+                                _ => None,
+                            }
+                        }
+                    };
+                    match target {
+                        Some(PendingReq::Stream(tx)) => {
+                            let _ = tx.send(Ok(frame));
+                        }
+                        Some(PendingReq::Control(tx)) => {
+                            let _ = tx.send(Ok(frame));
+                        }
+                        None => {}
+                    }
+                }
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    alive.store(false, Ordering::Release);
+                    slots.close();
+                    let drained = {
+                        if let Ok(mut table) = pending.lock() {
+                            table.closed_error.get_or_insert(err_msg.clone());
+                            std::mem::take(&mut table.map)
+                        } else {
+                            HashMap::new()
+                        }
+                    };
+                    fail_pending_waiters(drained, &err_msg);
+                    break;
+                }
+            }
+        }
+    })
 }
 
 impl EngineHandle {
@@ -267,18 +385,41 @@ impl EngineHandle {
             }
         };
 
+        let (reader, writer) = client.into_split();
+        let conn_slots = if ready_info.caps_flags & CAP_NATIVE_BATCH != 0 {
+            1
+        } else {
+            ready_info.max_slots.max(1) as usize
+        };
+        let slots = Arc::new(Semaphore::new(conn_slots));
+        let pending = Arc::new(std::sync::Mutex::new(PendingTable {
+            map: HashMap::new(),
+            closed_error: None,
+        }));
+        let reader_task = spawn_reader_task(
+            reader,
+            Arc::clone(&pending),
+            Arc::clone(&alive),
+            Arc::clone(&slots),
+        );
+
         Ok(Self {
             replica: None,
             timings: Arc::new(StreamTimings::new()),
             inner: Arc::new(EngineInner {
                 uds_path,
                 ready_info,
-                client: Mutex::new(client),
+                writer: Mutex::new(writer),
+                pending,
+                slots,
+                conn_slots,
+                control_inflight: RwLock::new(()),
                 next_req_id: AtomicU64::new(1),
                 alive,
                 ready_deadline: deadline,
                 child: Mutex::new(child),
                 restart_count: AtomicU64::new(0),
+                reader_task,
             }),
         })
     }
@@ -347,7 +488,6 @@ impl EngineHandle {
     }
 
     pub(crate) async fn connect_batch_peer(&mut self, ctx: u32) -> WorkerResult<()> {
-        const CAP_NATIVE_BATCH: u32 = 1 << 8;
         let validate = |info: ReadyInfo| {
             if info.caps_flags & CAP_NATIVE_BATCH == 0 || info.max_slots != 2 || info.max_ctx != ctx
             {
@@ -389,25 +529,66 @@ impl EngineHandle {
             .is_some_and(|r| r.live() && self.inner.live())
     }
 
-    // The client lock is the one generation permit for each socket. Race both
-    // locks so a queued request can use whichever child drains first.
-    async fn idle_client(&self) -> Option<(&EngineInner, tokio::sync::MutexGuard<'_, ZkipClient>)> {
+    // Acquire one generation slot permit on a live connection, preferring the primary
+    // for prefix cache reuse and spilling to the replica when paired.
+    async fn acquire_slot(&self) -> Option<(Arc<EngineInner>, OwnedSemaphorePermit)> {
         loop {
-            let first = &*self.inner;
-            let second = self.replica.as_deref().filter(|r| r.live());
-            let (engine, client) = match (first.live(), second) {
-                (true, Some(other)) => tokio::select! {
-                    // Keep serial traffic on the primary for prefix cache reuse.
-                    biased;
-                    lock = first.client.lock() => (first, lock),
-                    lock = other.client.lock() => (other, lock),
-                },
-                (true, None) => (first, first.client.lock().await),
-                (false, Some(other)) => (other, other.client.lock().await),
-                (false, None) => return None,
+            let first = self.inner.live().then(|| Arc::clone(&self.inner));
+            let second = self.replica.as_ref().filter(|r| r.live()).cloned();
+            let acquired = match (first, second) {
+                (Some(first), Some(other)) => {
+                    // Prefer the connection with fewer in-flight requests, breaking ties
+                    // toward primary for serial prefix cache reuse.
+                    let first_busy = first
+                        .conn_slots
+                        .saturating_sub(first.slots.available_permits());
+                    let other_busy = other
+                        .conn_slots
+                        .saturating_sub(other.slots.available_permits());
+                    let fast = if other_busy < first_busy {
+                        Arc::clone(&other.slots)
+                            .try_acquire_owned()
+                            .ok()
+                            .map(|p| (Arc::clone(&other), p))
+                    } else {
+                        Arc::clone(&first.slots)
+                            .try_acquire_owned()
+                            .ok()
+                            .map(|p| (Arc::clone(&first), p))
+                    };
+                    if fast.is_some() {
+                        fast
+                    } else {
+                        tokio::select! {
+                            biased;
+                            permit = Arc::clone(&first.slots).acquire_owned() => {
+                                permit.ok().map(|p| (first, p))
+                            }
+                            permit = Arc::clone(&other.slots).acquire_owned() => {
+                                permit.ok().map(|p| (other, p))
+                            }
+                        }
+                    }
+                }
+                (Some(first), None) => Arc::clone(&first.slots)
+                    .acquire_owned()
+                    .await
+                    .ok()
+                    .map(|p| (first, p)),
+                (None, Some(other)) => Arc::clone(&other.slots)
+                    .acquire_owned()
+                    .await
+                    .ok()
+                    .map(|p| (other, p)),
+                (None, None) => return None,
             };
-            if engine.live() {
-                return Some((engine, client));
+            if let Some((engine, permit)) = acquired {
+                if engine.live() {
+                    return Some((engine, permit));
+                }
+            }
+            if !self.is_alive() {
+                return None;
             }
         }
     }
@@ -416,12 +597,43 @@ impl EngineHandle {
         self.inner.restart_count.load(Ordering::Acquire)
     }
 
+    async fn send_control_frame(&self, frame: ZkipFrame) -> WorkerResult<ZkipFrame> {
+        let _control_guard = self.inner.control_inflight.read().await;
+        // On single-slot connections, serialize control frames behind any active
+        // generation or cancel-drain so Cancel reaches the engine before Ping.
+        let _slot_permit = if self.inner.conn_slots == 1 {
+            Some(
+                Arc::clone(&self.inner.slots)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| WorkerError::Internal("engine process is not alive".to_string()))?,
+            )
+        } else {
+            None
+        };
+        let req_id = frame.req_id;
+        let (tx, rx) = oneshot::channel();
+        self.inner.register_control(req_id, tx)?;
+        let write_res = {
+            let mut writer = self.inner.writer.lock().await;
+            writer.write_frame(&frame).await
+        };
+        if let Err(e) = write_res {
+            self.inner.remove_pending(req_id);
+            self.inner.mark_dead_with_error(e.to_string());
+            return Err(WorkerError::Ipc(e));
+        }
+        rx.await.map_err(|_| {
+            WorkerError::Internal("engine UDS stream closed before control reply".to_string())
+        })?
+    }
+
     /// Send `Ping` and verify matching `Pong`.
     pub async fn ping(&self, payload: Vec<u8>) -> WorkerResult<Vec<u8>> {
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let mut client = self.inner.client.lock().await;
-        client.send_ping(req_id, payload).await?;
-        let frame = read_control_frame(&mut client).await?;
+        let frame = self
+            .send_control_frame(ZkipFrame::new(req_id, 0, ZkipMessage::Ping(payload)))
+            .await?;
         match frame.message {
             ZkipMessage::Pong(data) => Ok(data),
             ZkipMessage::Err { code, message } => Err(WorkerError::Engine { code, message }),
@@ -443,9 +655,9 @@ impl EngineHandle {
     /// Submit a `ZKIP` `Add` request with explicit header flags (e.g. `FLAG_IN_THINK`)
     /// and stream `Tok` / `Done` / `Err` events.
     ///
-    /// Immediately propagates downstream receiver drop (`tx.closed()`) to a `ZKIP` `Cancel`
-    /// frame even while waiting for prefill or the next token, then drains the engine's
-    /// terminal `Done`/`Err` frame so the UDS stream remains synchronized for subsequent requests.
+    /// Multiplexes up to `max_slots` concurrent in-flight requests on a single UDS socket,
+    /// immediately propagates downstream receiver drop (`tx.closed()`) to a `ZKIP` `Cancel`
+    /// frame, and holds the slot permit until the engine's terminal `Done`/`Err` frame arrives.
     pub async fn generate_stream_with_flags(
         &self,
         req: AddRequest,
@@ -467,13 +679,13 @@ impl EngineHandle {
 
         tokio::spawn(async move {
             let mut recorder = SpanRecorder::new(handle.timings.clone(), req_id);
-            let idle = tokio::select! {
+            let slot = tokio::select! {
                 biased;
                 _ = tx.closed() => None,
-                idle = handle.idle_client() => Some(idle),
+                slot = handle.acquire_slot() => Some(slot),
             };
             recorder.mark(StreamPhase::IdleWait);
-            let Some(Some((inner, mut client))) = idle else {
+            let Some(Some((inner, _permit))) = slot else {
                 if !tx.is_closed() {
                     let _ = tx
                         .send(EngineEvent::Error {
@@ -487,10 +699,26 @@ impl EngineHandle {
             if tx.is_closed() {
                 return;
             }
-            let add = client.send_add(req_id, flags, req).await;
+
+            let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
+            if let Err(msg) = inner.register_stream(req_id, frame_tx) {
+                let _ = tx
+                    .send(EngineEvent::Error {
+                        code: 500,
+                        message: msg,
+                    })
+                    .await;
+                return;
+            }
+
+            let add = {
+                let mut writer = inner.writer.lock().await;
+                writer.send_add(req_id, flags, req).await
+            };
             recorder.mark(StreamPhase::Add);
             if let Err(e) = add {
-                inner.alive.store(false, Ordering::Release);
+                inner.remove_pending(req_id);
+                inner.mark_dead_with_error(e.to_string());
                 let _ = tx
                     .send(EngineEvent::Error {
                         code: 500,
@@ -505,16 +733,27 @@ impl EngineHandle {
                 let response = tokio::select! {
                     biased;
                     _ = tx.closed() => break,
-                    response = read_response(&mut client, req_id) => response,
+                    response = frame_rx.recv() => response,
                 };
                 let frame = match response {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        inner.alive.store(false, Ordering::Release);
+                    Some(Ok(frame)) => frame,
+                    Some(Err(msg)) => {
+                        inner.mark_dead_with_error(msg.clone());
                         let _ = tx
                             .send(EngineEvent::Error {
                                 code: 500,
-                                message: e.to_string(),
+                                message: msg,
+                            })
+                            .await;
+                        return;
+                    }
+                    None => {
+                        let msg = "engine UDS stream closed".to_string();
+                        inner.mark_dead_with_error(msg.clone());
+                        let _ = tx
+                            .send(EngineEvent::Error {
+                                code: 500,
+                                message: msg,
                             })
                             .await;
                         return;
@@ -550,17 +789,29 @@ impl EngineHandle {
                 }
             }
 
-            // Both receiver-drop paths keep the lock through the matching terminal frame.
+            // Receiver dropped: keep the slot permit through the matching terminal frame.
             let cancel_at = Instant::now();
             let drain = tokio::time::timeout(Duration::from_secs(5), async {
-                client.send_cancel(req_id).await?;
+                {
+                    let mut writer = inner.writer.lock().await;
+                    writer.send_cancel(req_id).await?;
+                }
                 loop {
-                    let frame = read_response(&mut client, req_id).await?;
-                    if matches!(
-                        frame.message,
-                        ZkipMessage::Done(_) | ZkipMessage::Err { .. }
-                    ) {
-                        return Ok::<_, WorkerError>(());
+                    match frame_rx.recv().await {
+                        Some(Ok(frame)) => {
+                            if matches!(
+                                frame.message,
+                                ZkipMessage::Done(_) | ZkipMessage::Err { .. }
+                            ) {
+                                return Ok::<_, WorkerError>(());
+                            }
+                        }
+                        Some(Err(msg)) => return Err(WorkerError::Internal(msg)),
+                        None => {
+                            return Err(WorkerError::Internal(
+                                "engine UDS stream closed during cancel drain".into(),
+                            ));
+                        }
                     }
                 }
             })
@@ -572,7 +823,8 @@ impl EngineHandle {
             if !matches!(drain, Ok(Ok(()))) {
                 // Without a terminal frame the connection may still carry the old
                 // request; never hand it to the next request.
-                inner.alive.store(false, Ordering::Release);
+                inner.remove_pending(req_id);
+                inner.mark_dead_with_error("cancel drain failed".to_string());
             }
         });
 
@@ -581,9 +833,9 @@ impl EngineHandle {
 
     pub async fn park(&self) -> WorkerResult<()> {
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let mut client = self.inner.client.lock().await;
-        client.send_park(req_id).await?;
-        let frame = read_control_frame(&mut client).await?;
+        let frame = self
+            .send_control_frame(ZkipFrame::new(req_id, 0, ZkipMessage::Park))
+            .await?;
         match frame.message {
             ZkipMessage::Parked => Ok(()),
             ZkipMessage::Err { code, message } => Err(WorkerError::Engine { code, message }),
@@ -596,9 +848,9 @@ impl EngineHandle {
 
     pub async fn resume(&self) -> WorkerResult<()> {
         let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let mut client = self.inner.client.lock().await;
-        client.send_resume(req_id).await?;
-        let frame = read_control_frame(&mut client).await?;
+        let frame = self
+            .send_control_frame(ZkipFrame::new(req_id, 0, ZkipMessage::Resume))
+            .await?;
         match frame.message {
             ZkipMessage::Resumed => Ok(()),
             ZkipMessage::Err { code, message } => Err(WorkerError::Engine { code, message }),
@@ -621,11 +873,14 @@ impl EngineHandle {
 
     async fn stop(inner: &EngineInner) {
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut client = inner.client.lock().await;
+            let _control_drain = inner.control_inflight.write().await;
+            let mut writer = inner.writer.lock().await;
             let req_id = inner.next_req_id.fetch_add(1, Ordering::Relaxed);
-            client.send_quit(req_id).await
+            writer.send_quit(req_id).await
         })
         .await;
+        inner.reader_task.abort();
+        inner.mark_dead_with_error("engine shut down".to_string());
         let mut child_guard = inner.child.lock().await;
         if let Some(mut child) = child_guard.take() {
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -642,15 +897,17 @@ impl EngineHandle {
     /// Mark engine crashed (used by supervisor/tests).
     pub fn mark_dead(&self) {
         self.inner.alive.store(false, Ordering::Release);
+        self.inner.slots.close();
         if let Some(other) = &self.replica {
             other.alive.store(false, Ordering::Release);
+            other.slots.close();
         }
     }
 
     /// Send a raw frame directly (helper for advanced control/tests).
     pub async fn write_raw_frame(&self, frame: &ZkipFrame) -> WorkerResult<()> {
-        let mut client = self.inner.client.lock().await;
-        client.write_frame(frame).await?;
+        let mut writer = self.inner.writer.lock().await;
+        writer.write_frame(frame).await?;
         Ok(())
     }
 }
@@ -871,4 +1128,212 @@ pub async fn ensure_engine_alive(
         entry.model_id.replace('/', "_")
     );
     EngineHandle::spawn_subprocess(entry, uds_path, ready_timeout).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zako_ipc::ZkipServer;
+
+    fn sample_add() -> AddRequest {
+        AddRequest {
+            max_new: 16,
+            temperature: 0.0,
+            think_temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: 42,
+            think_budget: 0,
+            grammar_mode: 0,
+            mode_id: 0,
+            stop_ids: vec![],
+            prompt_ids: vec![1, 2, 3],
+            vis_shm: String::new(),
+            schema_keys: String::new(),
+        }
+    }
+
+    fn sample_done(completion_tokens: u32) -> DoneStats {
+        DoneStats {
+            completion_tokens,
+            cached_tokens: 0,
+            prefill_tps: 1000.0,
+            decode_tps: 100.0,
+            avg_accept: 1.0,
+            prefix_hit_ns: 0,
+            vram_mib: 0.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn multiplexed_single_uds_interleaves_concurrent_requests_and_ping() {
+        let sock_path = format!("/dev/shm/zako_mux_test_{}.sock", std::process::id());
+        let server = ZkipServer::bind_path(&sock_path).expect("bind mock mux UDS");
+
+        let srv = tokio::spawn(async move {
+            let mut conn = server.accept().await.expect("accept client");
+            conn.write_frame(&ZkipFrame::new(
+                0,
+                0,
+                ZkipMessage::Ready(ReadyInfo {
+                    max_slots: 2,
+                    max_ctx: 8192,
+                    caps_flags: 0,
+                }),
+            ))
+            .await
+            .unwrap();
+
+            // Must receive BOTH Add frames before sending any Tok frames (proves no serialization).
+            let f1 = tokio::time::timeout(Duration::from_secs(2), conn.read_frame())
+                .await
+                .expect("first Add arrived")
+                .expect("read first Add");
+            let f2 = tokio::time::timeout(Duration::from_secs(2), conn.read_frame())
+                .await
+                .expect("second Add arrived while first still in flight")
+                .expect("read second Add");
+            assert!(matches!(f1.message, ZkipMessage::Add(_)));
+            assert!(matches!(f2.message, ZkipMessage::Add(_)));
+            let id1 = f1.req_id;
+            let id2 = f2.req_id;
+            assert_ne!(id1, id2);
+
+            // Interleave Tok frames across both req_ids.
+            conn.write_frame(&ZkipFrame::new(id1, 0, ZkipMessage::Tok(vec![101])))
+                .await
+                .unwrap();
+            conn.write_frame(&ZkipFrame::new(id2, 0, ZkipMessage::Tok(vec![201])))
+                .await
+                .unwrap();
+
+            // Handle a Ping while both streams remain open.
+            let ping = tokio::time::timeout(Duration::from_secs(2), conn.read_frame())
+                .await
+                .expect("ping arrived during active streams")
+                .expect("read ping");
+            let ZkipMessage::Ping(payload) = ping.message else {
+                panic!("expected Ping, got {:?}", ping.message.opcode());
+            };
+            conn.write_frame(&ZkipFrame::new(ping.req_id, 0, ZkipMessage::Pong(payload)))
+                .await
+                .unwrap();
+
+            // Second interleaved Tok pair, then out-of-order Done (id2 before id1).
+            conn.write_frame(&ZkipFrame::new(id1, 0, ZkipMessage::Tok(vec![102])))
+                .await
+                .unwrap();
+            conn.write_frame(&ZkipFrame::new(id2, 0, ZkipMessage::Tok(vec![202])))
+                .await
+                .unwrap();
+            conn.write_frame(&ZkipFrame::new(id2, 0, ZkipMessage::Done(sample_done(2))))
+                .await
+                .unwrap();
+            conn.write_frame(&ZkipFrame::new(id1, 0, ZkipMessage::Done(sample_done(2))))
+                .await
+                .unwrap();
+        });
+
+        let handle = EngineHandle::connect_uds(&sock_path, None, Duration::from_secs(2))
+            .await
+            .expect("connect mux handle");
+
+        let (id1, mut rx1) = handle.generate_stream(sample_add()).await.unwrap();
+        let (id2, mut rx2) = handle.generate_stream(sample_add()).await.unwrap();
+
+        // Both receive their first interleaved token before either finishes.
+        let t1a = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .expect("req1 first tok")
+            .unwrap();
+        let t2a = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+            .await
+            .expect("req2 first tok")
+            .unwrap();
+        assert!(matches!(t1a, EngineEvent::Tokens { tokens, .. } if tokens == [101]));
+        assert!(matches!(t2a, EngineEvent::Tokens { tokens, .. } if tokens == [201]));
+
+        // Ping succeeds concurrently while both streams are in flight.
+        let pong = tokio::time::timeout(Duration::from_secs(2), handle.ping(b"mux-ok".to_vec()))
+            .await
+            .expect("pong timeout")
+            .expect("pong ok");
+        assert_eq!(pong, b"mux-ok");
+
+        let t1b = rx1.recv().await.unwrap();
+        let t2b = rx2.recv().await.unwrap();
+        assert!(matches!(t1b, EngineEvent::Tokens { tokens, .. } if tokens == [102]));
+        assert!(matches!(t2b, EngineEvent::Tokens { tokens, .. } if tokens == [202]));
+
+        assert!(matches!(rx2.recv().await, Some(EngineEvent::Done(s)) if s.completion_tokens == 2));
+        assert!(matches!(rx1.recv().await, Some(EngineEvent::Done(s)) if s.completion_tokens == 2));
+
+        for req_id in [id1, id2] {
+            let spans = handle
+                .take_stream_timings(req_id, Duration::from_secs(2))
+                .await
+                .expect("spans recorded");
+            let phases: Vec<StreamPhase> = spans.iter().map(|s| s.phase).collect();
+            assert_eq!(
+                phases,
+                vec![
+                    StreamPhase::IdleWait,
+                    StreamPhase::Add,
+                    StreamPhase::FirstToken,
+                    StreamPhase::Done
+                ]
+            );
+        }
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn uds_eof_fails_all_concurrent_waiters_and_marks_dead() {
+        let sock_path = format!("/dev/shm/zako_mux_eof_{}.sock", std::process::id());
+        let server = ZkipServer::bind_path(&sock_path).expect("bind mock eof UDS");
+
+        let srv = tokio::spawn(async move {
+            let mut conn = server.accept().await.expect("accept client");
+            conn.write_frame(&ZkipFrame::new(
+                0,
+                0,
+                ZkipMessage::Ready(ReadyInfo {
+                    max_slots: 2,
+                    max_ctx: 8192,
+                    caps_flags: 0,
+                }),
+            ))
+            .await
+            .unwrap();
+            let _ = conn.read_frame().await.unwrap();
+            let _ = conn.read_frame().await.unwrap();
+            // Drop socket abruptly while both requests are in flight.
+            drop(conn);
+        });
+
+        let handle = EngineHandle::connect_uds(&sock_path, None, Duration::from_secs(2))
+            .await
+            .expect("connect eof handle");
+        let (_, mut rx1) = handle.generate_stream(sample_add()).await.unwrap();
+        let (_, mut rx2) = handle.generate_stream(sample_add()).await.unwrap();
+
+        let e1 = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .expect("rx1 wakes on EOF");
+        let e2 = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+            .await
+            .expect("rx2 wakes on EOF");
+        assert!(matches!(e1, Some(EngineEvent::Error { .. })));
+        assert!(matches!(e2, Some(EngineEvent::Error { .. })));
+        assert!(!handle.is_alive());
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }

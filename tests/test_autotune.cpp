@@ -234,7 +234,7 @@ static void test_json_cache_roundtrip_invalidation_and_overrides() {
     entry.baseline_metrics = {40.0, 25.0, true, 4700, 7000, 8};
     entry.tuned_metrics    = {46.0, 22.5, true, 4950, 7100, 8};
 
-    const std::string cache_path = "/tmp/test_zako_autotune_cache.json";
+    const std::string cache_path = "/dev/shm/test_zako_autotune_cache.json";
     assert(save_cache_file(cache_path, entry));
 
     // Exact match -> HIT

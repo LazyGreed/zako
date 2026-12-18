@@ -3,7 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::codec::{decode_frame, encode_payload, AddRequest, ZkipFrame, ZkipMessage};
@@ -11,8 +12,8 @@ use crate::frame::{ZkipError, ZkipHeader, ZKIP_HEADER_LEN};
 
 /// Write header + payload in O(1) syscalls via `writev` (`write_vectored`),
 /// handling partial writes cleanly.
-async fn write_vectored_all(
-    stream: &mut UnixStream,
+async fn write_vectored_all<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     header: &[u8; ZKIP_HEADER_LEN],
     payload: &[u8],
 ) -> io::Result<()> {
@@ -51,6 +52,99 @@ async fn write_vectored_all(
     Ok(())
 }
 
+// read_buf is cancellation safe. Keep the bytes on the connection so the
+// cancellation drain can resume even halfway through a header or payload.
+async fn fill_to<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    read_buf: &mut Vec<u8>,
+    len: usize,
+) -> io::Result<()> {
+    while read_buf.len() < len {
+        let remaining = len - read_buf.len();
+        read_buf.reserve(remaining);
+        let mut reader = (&mut *stream).take(remaining as u64);
+        if reader.read_buf(read_buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+
+async fn read_frame_from<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    read_buf: &mut Vec<u8>,
+) -> Result<ZkipFrame, ZkipError> {
+    fill_to(stream, read_buf, ZKIP_HEADER_LEN).await?;
+    let header = ZkipHeader::from_bytes(read_buf[..ZKIP_HEADER_LEN].try_into().unwrap())?;
+    fill_to(stream, read_buf, ZKIP_HEADER_LEN + header.payload_len as usize).await?;
+    let frame = decode_frame(&header, &read_buf[ZKIP_HEADER_LEN..]);
+    read_buf.clear();
+    frame
+}
+
+/// Owned read half of a framed `ZKIP` Unix Domain Socket connection.
+pub struct ZkipReader {
+    stream: OwnedReadHalf,
+    read_buf: Vec<u8>,
+}
+
+impl ZkipReader {
+    pub async fn read_frame(&mut self) -> Result<ZkipFrame, ZkipError> {
+        read_frame_from(&mut self.stream, &mut self.read_buf).await
+    }
+}
+
+/// Owned write half of a framed `ZKIP` Unix Domain Socket connection.
+pub struct ZkipWriter {
+    stream: OwnedWriteHalf,
+    write_buf: BytesMut,
+}
+
+impl ZkipWriter {
+    pub async fn write_frame(&mut self, frame: &ZkipFrame) -> Result<(), ZkipError> {
+        let header =
+            encode_payload(frame.req_id, frame.flags, &frame.message, &mut self.write_buf)?;
+        let hdr_bytes = header.to_bytes();
+        write_vectored_all(&mut self.stream, &hdr_bytes, &self.write_buf).await?;
+        Ok(())
+    }
+
+    pub async fn send_add(
+        &mut self,
+        req_id: u64,
+        flags: u32,
+        req: AddRequest,
+    ) -> Result<(), ZkipError> {
+        self.write_frame(&ZkipFrame::new(req_id, flags, ZkipMessage::Add(req)))
+            .await
+    }
+
+    pub async fn send_cancel(&mut self, req_id: u64) -> Result<(), ZkipError> {
+        self.write_frame(&ZkipFrame::new(req_id, 0, ZkipMessage::Cancel))
+            .await
+    }
+
+    pub async fn send_ping(&mut self, req_id: u64, payload: Vec<u8>) -> Result<(), ZkipError> {
+        self.write_frame(&ZkipFrame::new(req_id, 0, ZkipMessage::Ping(payload)))
+            .await
+    }
+
+    pub async fn send_quit(&mut self, req_id: u64) -> Result<(), ZkipError> {
+        self.write_frame(&ZkipFrame::new(req_id, 0, ZkipMessage::Quit))
+            .await
+    }
+
+    pub async fn send_park(&mut self, req_id: u64) -> Result<(), ZkipError> {
+        self.write_frame(&ZkipFrame::new(req_id, 0, ZkipMessage::Park))
+            .await
+    }
+
+    pub async fn send_resume(&mut self, req_id: u64) -> Result<(), ZkipError> {
+        self.write_frame(&ZkipFrame::new(req_id, 0, ZkipMessage::Resume))
+            .await
+    }
+}
+
 /// Framed async Unix Domain Socket connection with reusable I/O buffers.
 pub struct ZkipConn {
     stream: UnixStream,
@@ -67,27 +161,8 @@ impl ZkipConn {
         }
     }
 
-    // read_buf is cancellation safe. Keep the bytes on the connection so the
-    // cancellation drain can resume even halfway through a header or payload.
-    async fn fill_to(&mut self, len: usize) -> io::Result<()> {
-        while self.read_buf.len() < len {
-            let remaining = len - self.read_buf.len();
-            self.read_buf.reserve(remaining);
-            let mut reader = (&mut self.stream).take(remaining as u64);
-            if reader.read_buf(&mut self.read_buf).await? == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-        }
-        Ok(())
-    }
-
     pub async fn read_frame(&mut self) -> Result<ZkipFrame, ZkipError> {
-        self.fill_to(ZKIP_HEADER_LEN).await?;
-        let header = ZkipHeader::from_bytes(self.read_buf[..ZKIP_HEADER_LEN].try_into().unwrap())?;
-        self.fill_to(ZKIP_HEADER_LEN + header.payload_len as usize).await?;
-        let frame = decode_frame(&header, &self.read_buf[ZKIP_HEADER_LEN..]);
-        self.read_buf.clear();
-        frame
+        read_frame_from(&mut self.stream, &mut self.read_buf).await
     }
 
     /// O(1) framing write: encode payload into reusable buffer, then single `writev`
@@ -97,6 +172,21 @@ impl ZkipConn {
         let hdr_bytes = header.to_bytes();
         write_vectored_all(&mut self.stream, &hdr_bytes, &self.write_buf).await?;
         Ok(())
+    }
+
+    /// Split into owned reader and writer halves for full-duplex multiplexed I/O.
+    pub fn into_split(self) -> (ZkipReader, ZkipWriter) {
+        let (read_half, write_half) = self.stream.into_split();
+        (
+            ZkipReader {
+                stream: read_half,
+                read_buf: self.read_buf,
+            },
+            ZkipWriter {
+                stream: write_half,
+                write_buf: self.write_buf,
+            },
+        )
     }
 
     pub fn into_inner(self) -> UnixStream {
@@ -200,6 +290,11 @@ impl ZkipClient {
     pub async fn send_resume(&mut self, req_id: u64) -> Result<(), ZkipError> {
         self.write_frame(&ZkipFrame::new(req_id, 0, ZkipMessage::Resume))
             .await
+    }
+
+    /// Split into owned reader and writer halves for full-duplex multiplexed I/O.
+    pub fn into_split(self) -> (ZkipReader, ZkipWriter) {
+        self.conn.into_split()
     }
 }
 

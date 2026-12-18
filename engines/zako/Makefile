@@ -122,7 +122,11 @@ test:
 		echo "SKIP: test_split_moe_gu (nvcc not available)"; \
 	fi
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_gemma4_vision.cpp -lrt -o $(TEST_TMP)/zako_test_gemma4_vision && $(TEST_TMP)/zako_test_gemma4_vision
-	@rm -f $(TEST_TMP)/zako_test_contracts $(TEST_TMP)/zako_test_hw_detect $(TEST_TMP)/zako_test_cold_moe $(TEST_TMP)/zako_test_gb10_and_ledger $(TEST_TMP)/zako_test_kv_page_pool $(TEST_TMP)/zako_test_turboquant $(TEST_TMP)/zako_test_qwen_batch_ipc $(TEST_TMP)/zako_test_fp8_weight_cache $(TEST_TMP)/zako_test_interactive_prefill $(TEST_TMP)/zako_test_gemma4_prefix_cache $(TEST_TMP)/zako_test_radix_kv_tree $(TEST_TMP)/zako_test_expert_residency $(TEST_TMP)/zako_test_ipc_uds $(TEST_TMP)/zako_test_adaptive_spec $(TEST_TMP)/zako_test_split_moe_gu $(TEST_TMP)/zako_test_gemma4_vision
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include tests/test_verify_override.cpp -o $(TEST_TMP)/zako_test_verify_override && $(TEST_TMP)/zako_test_verify_override
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/core tests/interactive_prefill_deadline.cpp -o $(TEST_TMP)/zako_test_interactive_prefill_deadline && $(TEST_TMP)/zako_test_interactive_prefill_deadline
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_pd_wire_format.cpp -o $(TEST_TMP)/zako_test_pd_wire_format && $(TEST_TMP)/zako_test_pd_wire_format $(TEST_TMP)/zako_test_autotune /dev/shm/test_zako_autotune_cache.json
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_autotune.cpp -o $(TEST_TMP)/zako_test_autotune && $(TEST_TMP)/zako_test_autotune
+	@rm -f $(TEST_TMP)/zako_test_contracts $(TEST_TMP)/zako_test_hw_detect $(TEST_TMP)/zako_test_cold_moe $(TEST_TMP)/zako_test_gb10_and_ledger $(TEST_TMP)/zako_test_kv_page_pool $(TEST_TMP)/zako_test_turboquant $(TEST_TMP)/zako_test_qwen_batch_ipc $(TEST_TMP)/zako_test_fp8_weight_cache $(TEST_TMP)/zako_test_interactive_prefill $(TEST_TMP)/zako_test_gemma4_prefix_cache $(TEST_TMP)/zako_test_radix_kv_tree $(TEST_TMP)/zako_test_expert_residency $(TEST_TMP)/zako_test_ipc_uds $(TEST_TMP)/zako_test_adaptive_spec $(TEST_TMP)/zako_test_split_moe_gu $(TEST_TMP)/zako_test_gemma4_vision $(TEST_TMP)/zako_test_verify_override $(TEST_TMP)/zako_test_interactive_prefill_deadline $(TEST_TMP)/zako_test_pd_wire_format
 
 test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh

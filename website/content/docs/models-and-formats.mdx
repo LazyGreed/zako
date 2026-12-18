@@ -34,15 +34,35 @@ Move the resulting pack and required source files into the matching model direct
 
 ## Weight Conversion Tools
 
-### 1. GGUF -> `.q4iq` (`pack_q4km.py`)
+### 1. Pure-Rust Offline Weight Packer (`zako-pack`, recommended)
 
-Zero-PyTorch converter in [`engines/zako/tools/pack_q4km.py`](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/pack_q4km.py) for Qwen4-35B-A3B GGUFs (`Q5_K_M`, `Q4_K_M`, `GSQ-RCO-IQ3_XXS`, `IQ3_S`, `UD-IQ4_XS`, `UD-Q4_K_XL`) and DFlash2 drafters:
+[`services/zako-pack`](https://github.com/LazyGreed/zako/blob/main/services/zako-pack/src/main.rs) packs all native Zako binary formats (`.g4fp4`, `.g4as`, `.g4vis`, `.q4iq`) without PyTorch or Python runtime overhead and includes built-in verification:
+
+```bash
+cargo build --manifest-path services/Cargo.toml --release -p zako-pack
+./services/target/release/zako-pack --help
+
+# Qwen4 GGUF (including AD-Q4-NoMTP split gate/up MoE) -> .q4iq
+./services/target/release/zako-pack q4iq-target --gguf /path/to/model.gguf --out /path/to/ad_q4_nomtp.q4iq
+
+# Gemma 4 NVFP4 target, assistant, and multimodal vision tower -> .g4fp4 / .g4as / .g4vis
+./services/target/release/zako-pack gemma4-nvfp4 --src /path/to/Gemma-4-26B-A4B-IT-NVFP4 --out /path/to/gemma4_26b_a4b.g4fp4
+./services/target/release/zako-pack gemma4-assistant --src /path/to/Gemma-4-26B-A4B-IT-Assistant --out /path/to/gemma4_assistant.g4as
+./services/target/release/zako-pack gemma4-vision --src /path/to/Gemma-4-26B-A4B-IT-NVFP4 --out /path/to/gemma4_vision.g4vis
+
+# Verify any packed file
+./services/target/release/zako-pack verify --packed /path/to/model.q4iq
+```
+
+### 2. Legacy Python GGUF -> `.q4iq` (`pack_q4km.py`)
+
+Zero-PyTorch Python converter in [`engines/zako/tools/pack_q4km.py`](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/pack_q4km.py) for Qwen4-35B-A3B GGUFs (`AD-Q4-NoMTP`, `Q5_K_M`, `Q4_K_M`, `GSQ-RCO-IQ3_XXS`, `IQ3_S`, `UD-IQ4_XS`, `UD-Q4_K_XL`) and DFlash2 drafters:
 
 ```bash
 uv run python engines/zako/tools/pack_q4km.py --help
 ```
 
-### 2. LAMQ-5.3 Hot Experts (`pack_lamq_experts.py`)
+### 3. LAMQ-5.3 Hot Experts (`pack_lamq_experts.py`)
 
 Packs `LookAtMyQuant-5.3-13.5GB` native `rtr3`/`rtr4` experts and switchable routers (`stock`, `balanced`, `sweetspot`, `turbo`) into `lamq_experts.bin` + `lamq_meta.bin` for `zako-core`:
 
@@ -50,7 +70,7 @@ Packs `LookAtMyQuant-5.3-13.5GB` native `rtr3`/`rtr4` experts and switchable rou
 uv run --locked --extra pack python engines/zako/tools/pack_lamq_experts.py --help
 ```
 
-### 3. `LAMQ-14.7GB` (`zako-lamq14`)
+### 4. `LAMQ-14.7GB` (`zako-lamq14`)
 
 `zako-lamq14` mmaps `Qwen4-35B-A3B-LookAtMyQuant-14.7GB` safetensors/manifest directories directly (`manifest.json`, `embed_packed.safetensors`, `head_packed.safetensors`, `config.json`) without converting to `.q4iq`.
 
@@ -70,7 +90,8 @@ For the GB10 host (NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `zako-core` runs
 | `lamq14` / `Qwen4-35B-A3B-LookAtMyQuant-14.7GB` | Safetensors mmap | `lamq14` (`sm_120a`) | `high` | Primary RTX 5070 Ti 16 GB track (Wave 18 verified) |
 | `Cyber-Q4_K_M` (`cyber_q4km.q4iq`) | `.q4iq` + `IQ4_NL` PLE GGUF | `core` (`sm_86`, `sm_120a`) | `high` | Primary RTX 3050 6 GB track (`40.5` `dflash` / `40.0` `hybrid` inside `4.60 GiB` ledger) |
 | `LookAtMyQuant-5.3-13.5GB` | `lamq_experts.bin` + `lamq_meta.bin` | `core` (`sm_86`, `sm_120a`) | `high` | Hot-expert overlay for `zako-core` |
-| `Swift-Qwen4-35B-A3B-Q4_K_XL` (`swift_q4kxl.q4iq`, **DGX default**) | `.q4iq` (`22.46 GiB`) + `IQ4_NL` PLE GGUF (`10.73 GiB`) | `gb10` / `core` (`auto`) | **`xhigh`** | DGX Spark `gb10-30gb` default (`27,837 MiB` unified, `100%` VRAM experts, `3,597 tok/s` 256K prefill, `129.4 tok/s` 32K decode) |
+| `Atomic-Qwen4-35B-A3B-AD-Q4-NoMTP` (`ad_q4_nomtp.q4iq`, **DGX default**) | `.q4iq` (split `gate`/`up` `Q4_K`/`Q5_K` MoE) + PLE GGUF | `gb10` / `core` (`auto`) | **`high`** | Active DGX Spark `gb10` production default (`dflash2_q4.q4iq` hybrid, `FP4` KV, `131072` ctx) |
+| `Swift-Qwen4-35B-A3B-Q4_K_XL` (`swift_q4kxl.q4iq`) | `.q4iq` (`22.46 GiB`) + `IQ4_NL` PLE GGUF (`10.73 GiB`) | `gb10` / `core` (`auto`) | **`xhigh`** | Optional / historical DGX Spark `gb10-30gb` profile (`27,837 MiB` unified, `100%` VRAM experts, `3,597 tok/s` 256K prefill, `129.4 tok/s` 32K decode) |
 | `Swift-Qwen4-35B-A3B-Q5_K_M` (`swift_q5km.q4iq`) | `.q4iq` (`~24.2 GiB`) + `Q5_1` PLE GGUF (`14.31 GiB`) | `gb10` / `core` (`auto`) | **`xhigh`** | DGX Spark `gb10-30gb` live-verified (`0.0347` KLD, `92.31%` same top-p); `io_uring` `O_DIRECT` `Q5_1` PLE |
 | `Swift-Qwen4-35B-A3B*` (other formats) | `.q4iq` / LAMQ14 / GGUF | Auto by GPU | **`xhigh`** | Auto-defaults to `xhigh` reasoning (`off`/`low`/`high`/`xhigh` supported) |
 | `iq3_xxs` | `.q4iq` | `iq3_xxs` | `high` | Ultra-compact quant track |
@@ -92,9 +113,10 @@ models/
 ├── Cyber-Q4_K_M/                         # cyber_q4km.q4iq, Qwen4-35B-A3B-Cyber-Q4_K_M.gguf
 ├── LookAtMyQuant-5.3-13.5GB/             # lamq_experts.bin, lamq_meta.bin
 ├── DFlash2/                              # dflash2_q4.q4iq, dflash2_m4_coding_v4.q4iq
-├── Swift-Qwen4-35B-A3B-Q4_K_XL/          # swift_q4kxl.q4iq, matching GGUF PLE, tokenizer (DGX default)
-├── Swift-Qwen4-35B-A3B-Q5_K_M/           # optional historical profile
-├── Gemma-4-26B-A4B-IT-NVFP4/             # gemma4_26b_a4b.g4fp4, tokenizer
+├── Atomic-Qwen4-35B-A3B-AD-Q4-NoMTP/       # ad_q4_nomtp.q4iq, matching GGUF PLE, tokenizer (DGX default)
+├── Swift-Qwen4-35B-A3B-Q4_K_XL/            # optional / historical profile
+├── Swift-Qwen4-35B-A3B-Q5_K_M/             # optional historical profile
+├── Gemma-4-26B-A4B-IT-NVFP4/               # gemma4_26b_a4b.g4fp4, gemma4_vision.g4vis, tokenizer
 ├── Gemma-4-26B-A4B-IT-Assistant/         # gemma4_assistant.g4as
 └── tokenizer-compat/                     # fallback tokenizer.json / tokenizer_config.json
 ```
@@ -111,7 +133,7 @@ uv run python engines/zako/tools/model_registry.py --models-dir models
 
 Model weights, tokenizers, quantized packs (`.q4iq`, GGUF, LAMQ safetensors), and DFlash2 drafter checkpoints are separate artifacts that retain their respective upstream licenses (e.g., Apache-2.0 for Qwen4-35B-A3B and `ukisai/Swift-Qwen4-35B-A3B`) and are not covered by `zako`'s GPL-3.0 code license.
 
-## `Gemma-4-26B-A4B-IT-NVFP4` (`.g4fp4`, Native `zako-gemma4`)
+## `Gemma-4-26B-A4B-IT-NVFP4` (`.g4fp4` / `.g4as` / `.g4vis`, Native `zako-gemma4`)
 
-- **Packer:** [`engines/zako/tools/pack_gemma4.py`](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/pack_gemma4.py) packs `models/Gemma-4-26B-A4B-IT-NVFP4/model.safetensors` → `gemma4_26b_a4b.g4fp4` (`14.68 GiB` / `1,402` tensors; strips 356 vision tensors, coalesces 128 experts/layer) and `Gemma-4-26B-A4B-IT-Assistant` → `gemma4_assistant.g4as` (`800.54 MiB` / `48` BF16 tensors).
-- **Engine:** `engines/zako/zako-gemma4` (`engines/zako/csrc/gemma4/`): `BF16` tied embeddings, `F8_E4M3` attention + calibrated `k_scale`/`v_scale` FP8 KV cache (25 sliding `W=1024` + 5 global `K==V` proportional RoPE `0.25`), `NVFP4` (`E2M1` + `F8_E4M3` blk-16) top-8 of 128 MoE + shared GeGLU MLP, and `30.0` logit softcap.
+- **Packer:** [`services/zako-pack`](https://github.com/LazyGreed/zako/blob/main/services/zako-pack/src/main.rs) (or legacy [`engines/zako/tools/pack_gemma4.py`](https://github.com/LazyGreed/zako/blob/main/engines/zako/tools/pack_gemma4.py)) packs `models/Gemma-4-26B-A4B-IT-NVFP4/model.safetensors` → `gemma4_26b_a4b.g4fp4` (`14.68 GiB` / `1,402` tensors; strips 356 vision tensors, coalesces 128 experts/layer), `Gemma-4-26B-A4B-IT-Assistant` → `gemma4_assistant.g4as` (`800.54 MiB` / `48` BF16 tensors), and the vision tower + multimodal projector → `gemma4_vision.g4vis` (`ZKG4VIS1` 64-byte-aligned binary format loaded via `zako-gemma4 --vision <path>`).
+- **Engine:** `engines/zako/zako-gemma4` (`engines/zako/csrc/gemma4/`): `BF16` tied embeddings, `F8_E4M3` attention + calibrated `k_scale`/`v_scale` FP8 KV cache (25 sliding `W=1024` + 5 global `K==V` proportional RoPE `0.25`), `NVFP4` (`E2M1` + `F8_E4M3` blk-16) top-8 of 128 MoE + shared GeGLU MLP, optional `.g4vis` multimodal vision encoder, and `30.0` logit softcap.

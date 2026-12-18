@@ -64,6 +64,7 @@ The native engine owns inference and hardware constraints; Rust (`zako-fe` and `
 | `engines/zako/tools/model_registry.py` | Checkpoint identities, formats and hardware-profile selection. |
 | `services/zako-fe/` | Rust HTTP/SSE gateway, RBAC, web console, and PD/radix router (`zako-fe`). |
 | `services/zako-worker/` | Rust multi-model inference worker over `ZKIP` UDS (`zako-worker`). |
+| `services/zako-pack/` | Pure-Rust offline weight packer CLI for `.g4fp4`, `.g4as`, `.g4vis`, and `.q4iq` (`zako-pack`). |
 | `engines/zako/tools/zako_serving/` | Static web UI assets (`web/`), native engine/conversation/multimodal/telemetry helpers. |
 | `scripts/` and `benchmarks/` | Evaluation, reproduction, tuning and developer commands; not runtime dependencies. |
 | `profiles/` | Explicit hardware budgets and routing data. |
@@ -78,7 +79,8 @@ The native engine owns inference and hardware constraints; Rust (`zako-fe` and `
 | `services/zako-fe/` | Rust HTTP/SSE gateway, RBAC, session/API-key auth, web console (`/admin`, `/account`, `/chat`, `/docs`), protocol translation, PD/radix routing, and batched SQLite WAL usage accounting. |
 | `services/zako-worker/` | Rust multi-model inference worker, `ModelPool` lifecycle (`pin`, `lazy_load`, `idle_timeout_sec`), tokenizer/chat-template handling, prefix-cache tracking, and streaming SSE. |
 | `services/zako-ipc/` | Binary `ZKIP` Unix domain socket (`--ipc-uds`) framing between `zako-worker` and native C++/CUDA engine subprocesses (`ADD`, `CANCEL`, token/metric frames). |
-| `services/zako-mm/` | Rust multimodal preprocessing (vision/audio shared-memory payloads and STT). |
+| `services/zako-mm/` | Rust multimodal preprocessing (Gemma 4 vision patchify, `ZKVI` SHM payloads, token expansion, and WAV/STT). |
+| `services/zako-pack/` | Pure-Rust offline weight packer CLI (`gemma4-nvfp4`, `gemma4-assistant`, `gemma4-vision`, `q4iq-*`, `verify`). |
 | `engines/zako/tools/zako_serving/web/` | Static web console and chat UI assets served by `zako-fe`. |
 
 Dependency direction: the CLI assembles components; HTTP calls the serving service; the service uses conversation, telemetry and native transport. Native transport uses telemetry. Configuration, conversation and telemetry never import HTTP or the composition root. Concrete components are injected at construction; no container, service locator or speculative abstraction is required.
@@ -168,7 +170,8 @@ Both `zako-core` and `zako-lamq14` run a single verification pipeline merging tw
 
 ### 1. Quantization, Weight Packing & Zero-Spill Dequantization
 
-- **Flat `.q4iq` Binary Format (`pack_q4km.py`, `pack_lamq_experts.py`)**: Packs GGUF `Q4_K_M`, `Q5_K_M`, and `Q5_1` PLE tensors into page-aligned flat layouts consumable directly by CUDA kernels and `O_DIRECT` readers without runtime parsing overhead.
+- **Flat `.q4iq` Binary Format (`zako-pack`, `pack_q4km.py`, `pack_lamq_experts.py`)**: Packs GGUF `Q4_K_M`, `Q5_K_M`, split `gate`/`up` `AD-Q4-NoMTP` (`Q4_K`/`Q5_K`), and `Q5_1` PLE tensors into 64-byte page-aligned flat layouts consumable directly by CUDA kernels and `O_DIRECT` readers without runtime parsing overhead.
+- **Gemma 4 Multimodal Vision Pack (`.g4vis`, `ZKG4VIS1`)**: `zako-pack gemma4-vision` extracts the Gemma 4 vision tower and multimodal projector into a 64-byte-aligned `.g4vis` checkpoint loaded by `zako-gemma4 --vision <path>`, paired with `zako-mm` patchify and `ZKVI` shared-memory transport.
 - **`LAMQ-14.7GB` (`NVFP4R` + `FMT_LM5` + FWHT, `zako-lamq14`)**: Uses Fast Walsh-Hadamard Transform rotations (`FWHT512`, `FWHT2048`, `FWHT4096`) with `NVFP4R` vectorized dequantization (Wave 16C) and `FMT_LM5` fused HC-tail kernels to fit 35B-A3B inside `11.08 GiB` VRAM on RTX 5070 Ti (`sm_120a`).
 - **Zero-Stack Register Discipline (`STACK:0 LOCAL:0`)**: Eliminates local/stack spills in `Q4_K`/`Q5_K` (`ba3db2d`), TF32 Trellis MoE (`c95756d`), and every `zako-lamq14` kernel (Waves 16B–16C), keeping hot inner loops strictly in registers.
 - **`need_hi` Conditional Bit Decode (`cf144dd`, `e8284f1`)**: Skips high-bit unpack work in `T=1` MoE gate/up/down and dense GEMV paths when scales/blocks do not require it, paired with `2-row-parallel` `N_DIM=512` batch dequantization (Wave 16G).
