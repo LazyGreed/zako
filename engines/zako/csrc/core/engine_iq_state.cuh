@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 #include <cuda_bf16.h>
 
 // Checked per-request slot views for the QSA indexer scratch. One layer owns
@@ -178,6 +180,165 @@ inline bool qsa_slot_verify(uint8_t* arena, size_t arena_bytes, const QsaSlotCon
         }
     }
     return true;
+}
+
+// --- Per-request QSA index snapshots for prefix reuse -----------------------
+// The indexer keeps three buffers per layer for the bound request: grouped
+// keys (int8), grouped-key scales (float) and the three-token BF16 tail.
+// Requests 1..slots-1 own smaller slot-local windows, so a snapshot records the
+// group count it covers and restores only into a window with that capacity.
+// A checksum plus an ownership epoch reject truncated, poisoned or stale
+// snapshots before any destination byte is written.
+constexpr int QSA_INDEX_TAIL_TOKENS = QSA_SLOT_TAIL_TOKENS;
+constexpr int QSA_INDEX_KEY_DIM     = QSA_SLOT_KEY_DIM;
+constexpr int QSA_PREFILL_SPARSE_MIN_TOKENS = 2048;
+
+struct QsaIndexRef {
+    int8_t*        k_grp  = nullptr;
+    float*         k_sc   = nullptr;
+    __nv_bfloat16* tail   = nullptr;
+    size_t         groups = 0;  // capacity of this request window
+};
+
+struct QsaIndexSnapshot {
+    int      layers   = 0;
+    int      groups   = 0;   // grouped keys captured per layer
+    int      slot     = -1;  // request window the payload came from
+    uint64_t epoch    = 0;   // ownership generation (0 = unchecked)
+    uint64_t checksum = 0;
+    size_t   bytes    = 0;
+    bool     valid    = false;
+    std::vector<__nv_bfloat16> idx_tail;  // layers * 3 * 128
+    std::vector<int8_t>       idx_k_grp;  // layers * groups * 128
+    std::vector<float>        idx_k_sc;   // layers * groups
+};
+
+inline uint64_t qsa_index_hash_bytes(uint64_t h, const void* data, size_t bytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+inline bool qsa_index_snapshot_bytes(int layers, int groups, size_t* out) {
+    if (!out || layers <= 0 || groups < 0) return false;
+    size_t grp, sc, tail, total;
+    if (!qsa_slot_mul((size_t)layers, (size_t)groups, &grp) ||
+        !qsa_slot_mul(grp, (size_t)QSA_INDEX_KEY_DIM, &grp) ||
+        !qsa_slot_mul((size_t)layers, (size_t)groups, &sc) ||
+        !qsa_slot_mul(sc, sizeof(float), &sc) ||
+        !qsa_slot_mul((size_t)layers, (size_t)QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM, &tail) ||
+        !qsa_slot_mul(tail, sizeof(__nv_bfloat16), &tail) ||
+        !qsa_slot_add(grp, sc, &total) || !qsa_slot_add(total, tail, &total)) return false;
+    *out = total;
+    return true;
+}
+
+inline void qsa_index_snapshot_clear(QsaIndexSnapshot* s) {
+    if (!s) return;
+    s->layers = 0; s->groups = 0; s->slot = -1; s->epoch = 0;
+    s->checksum = 0; s->bytes = 0; s->valid = false;
+    s->idx_tail.clear(); s->idx_k_grp.clear(); s->idx_k_sc.clear();
+}
+
+inline uint64_t qsa_index_snapshot_checksum(const QsaIndexSnapshot& s) {
+    uint64_t h = 1469598103934665603ULL;
+    h = qsa_index_hash_bytes(h, &s.layers, sizeof(s.layers));
+    h = qsa_index_hash_bytes(h, &s.groups, sizeof(s.groups));
+    h = qsa_index_hash_bytes(h, &s.slot, sizeof(s.slot));
+    h = qsa_index_hash_bytes(h, &s.epoch, sizeof(s.epoch));
+    if (!s.idx_tail.empty()) h = qsa_index_hash_bytes(h, s.idx_tail.data(), s.idx_tail.size() * sizeof(__nv_bfloat16));
+    if (!s.idx_k_grp.empty()) h = qsa_index_hash_bytes(h, s.idx_k_grp.data(), s.idx_k_grp.size());
+    if (!s.idx_k_sc.empty()) h = qsa_index_hash_bytes(h, s.idx_k_sc.data(), s.idx_k_sc.size() * sizeof(float));
+    return h;
+}
+
+// Resize and tag a snapshot before payload capture. It stays invalid until
+// qsa_index_snapshot_seal() runs, so a failed capture cannot be restored.
+inline bool qsa_index_snapshot_prepare(QsaIndexSnapshot* s, int layers, int groups, int slot, uint64_t epoch) {
+    if (!s) return false;
+    qsa_index_snapshot_clear(s);
+    size_t bytes = 0;
+    if (!qsa_index_snapshot_bytes(layers, groups, &bytes)) return false;
+    s->layers = layers; s->groups = groups; s->slot = slot; s->epoch = epoch; s->bytes = bytes;
+    s->idx_tail.resize((size_t)layers * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM);
+    s->idx_k_grp.resize((size_t)layers * (size_t)groups * QSA_INDEX_KEY_DIM);
+    s->idx_k_sc.resize((size_t)layers * (size_t)groups);
+    return true;
+}
+
+inline bool qsa_index_snapshot_seal(QsaIndexSnapshot* s) {
+    if (!s) return false;
+    size_t bytes = 0;
+    if (!qsa_index_snapshot_bytes(s->layers, s->groups, &bytes) || bytes != s->bytes) return false;
+    s->checksum = qsa_index_snapshot_checksum(*s);
+    s->valid = true;
+    return true;
+}
+
+// Validate a snapshot against destination windows without touching them.
+inline bool qsa_index_snapshot_validate(const QsaIndexSnapshot& s, const QsaIndexRef* dsts,
+                                        int layers, int groups, uint64_t epoch) {
+    if (!dsts || !s.valid || layers <= 0 || layers != s.layers || groups != s.groups) return false;
+    if (epoch != 0 && s.epoch != 0 && s.epoch != epoch) return false;
+    size_t bytes = 0;
+    if (!qsa_index_snapshot_bytes(s.layers, s.groups, &bytes) || bytes != s.bytes) return false;
+    const size_t tail_n = (size_t)s.layers * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM;
+    const size_t grp_n  = (size_t)s.layers * (size_t)s.groups * QSA_INDEX_KEY_DIM;
+    const size_t sc_n   = (size_t)s.layers * (size_t)s.groups;
+    if (s.idx_tail.size() != tail_n || s.idx_k_grp.size() != grp_n || s.idx_k_sc.size() != sc_n) return false;
+    if (qsa_index_snapshot_checksum(s) != s.checksum) return false;
+    for (int i = 0; i < layers; ++i) {
+        if (!dsts[i].k_grp || !dsts[i].k_sc || !dsts[i].tail) return false;
+        if (dsts[i].groups < (size_t)s.groups) return false;
+    }
+    return true;
+}
+
+// Host-side capture/restore, also used for host mirrors in tests.
+inline bool qsa_index_snapshot_save(QsaIndexSnapshot* out, const QsaIndexRef* refs,
+                                    int layers, int groups, int slot, uint64_t epoch) {
+    if (!out || !refs || groups < 0) return false;
+    if (!qsa_index_snapshot_prepare(out, layers, groups, slot, epoch)) return false;
+    for (int i = 0; i < layers; ++i) {
+        if (!refs[i].k_grp || !refs[i].k_sc || !refs[i].tail || refs[i].groups < (size_t)groups) {
+            qsa_index_snapshot_clear(out);
+            return false;
+        }
+    }
+    for (int i = 0; i < layers; ++i) {
+        std::memcpy(out->idx_tail.data() + (size_t)i * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM,
+                    refs[i].tail, (size_t)QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM * sizeof(__nv_bfloat16));
+        if (groups > 0) {
+            std::memcpy(out->idx_k_grp.data() + (size_t)i * (size_t)groups * QSA_INDEX_KEY_DIM,
+                        refs[i].k_grp, (size_t)groups * QSA_INDEX_KEY_DIM);
+            std::memcpy(out->idx_k_sc.data() + (size_t)i * (size_t)groups,
+                        refs[i].k_sc, (size_t)groups * sizeof(float));
+        }
+    }
+    if (!qsa_index_snapshot_seal(out)) { qsa_index_snapshot_clear(out); return false; }
+    return true;
+}
+
+inline bool qsa_index_snapshot_restore(const QsaIndexSnapshot& s, QsaIndexRef* dsts,
+                                       int layers, int groups, uint64_t epoch) {
+    if (!qsa_index_snapshot_validate(s, dsts, layers, groups, epoch)) return false;
+    for (int i = 0; i < layers; ++i) {
+        std::memcpy(dsts[i].tail, s.idx_tail.data() + (size_t)i * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM,
+                    (size_t)QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM * sizeof(__nv_bfloat16));
+        if (groups > 0) {
+            std::memcpy(dsts[i].k_grp, s.idx_k_grp.data() + (size_t)i * (size_t)groups * QSA_INDEX_KEY_DIM,
+                        (size_t)groups * QSA_INDEX_KEY_DIM);
+            std::memcpy(dsts[i].k_sc, s.idx_k_sc.data() + (size_t)i * (size_t)groups,
+                        (size_t)groups * sizeof(float));
+        }
+    }
+    return true;
+}
+
+// Long-context prefill only: sparse indexer work is opt-in, contiguous, and
+// pointless below the dense threshold.
+inline bool qsa_prefill_sparse_active(bool opt_in, bool contiguous, int tokens) {
+    return opt_in && contiguous && tokens > QSA_PREFILL_SPARSE_MIN_TOKENS;
 }
 
 // Tiny i64->i32 argmax narrowing helper for T=0 tree verify fast-path (100% CUDA-Graph-safe)
@@ -968,17 +1129,16 @@ struct Qwen4IQEngine {
         std::vector<int8_t> gdn_state_q8;  // Quantized idle GDN state [30 * 32 * 128 * 128] (~15 MiB)
         std::vector<float> gdn_state_sc;   // Per-row FP32 absmax scale [30 * 32 * 128] (~0.47 MiB)
         std::vector<float> gdn_conv;
-        std::vector<uint16_t> idx_tail;
+        QsaIndexSnapshot idx;
         std::vector<uint8_t> k_cache, v_cache;
         std::vector<uint16_t> k_scales, v_scales;
-        std::vector<int8_t> idx_k_grp;
-        std::vector<float> idx_k_sc;
         std::vector<uint16_t> df_k, df_v;
         std::vector<uint16_t> last_mixed;
         std::vector<block_q8_1> last_q8_2048;
     };
     std::vector<PrefixCacheEntry> prefix_cache_pool;
     uint64_t prefix_cache_lru_clock = 0;
+    uint64_t qsa_index_epoch = 1;  // bumped when index owners are invalidated
     bool use_prefix_cache = true;
     uint64_t prefix_cache_hits = 0;
     uint64_t prefix_cache_misses = 0;
@@ -1109,6 +1269,7 @@ struct Qwen4IQEngine {
     std::string drain_radix_telemetry_line();
     template <typename EmitFn>
     void flush_radix_telemetry_stdout(EmitFn&& emit);
+    bool qsa_prefill_sparse(int tokens) const;
     bool prefill_slot_chunk(int slot, const std::vector<int64_t>& prompt_ids, int off, int B, bool is_last, bool populate_dflash, int64_t* out_first_tok, int matched_idx = -1);
     int64_t prefill_slot(int slot, const std::vector<int64_t>& prompt_ids, int& out_pos, double& pf_sec, bool populate_dflash = false);
     bool can_use_batch_cudagraph(int B, bool topk32) const;
