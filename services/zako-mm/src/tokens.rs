@@ -32,9 +32,7 @@ pub fn expand_image_tokens(token_ids: &[u32], soft_token_counts: &[u32]) -> Resu
 
 /// Expand each `placeholder_token_id` into `[boi_token_id, soft_token_id * N_soft, eoi_token_id]`.
 ///
-/// If the tokenizer split `<|image|>` into subwords so fewer placeholder tokens appear than
-/// `soft_token_counts.len()`, remaining image spans are prepended in order (matching
-/// `multimodal.py:754-758`).
+/// Prepend missing placeholders so spans consume counts in embedding payload order.
 pub fn expand_image_tokens_with(
     token_ids: &[u32],
     soft_token_counts: &[u32],
@@ -62,7 +60,13 @@ pub fn expand_image_tokens_with(
     let mut img_idx: usize = 0;
     let n_imgs = soft_token_counts.len();
 
-    for &tid in token_ids {
+    let matched = token_ids
+        .iter()
+        .filter(|&&tid| tid == placeholder_token_id)
+        .take(n_imgs)
+        .count();
+    let prefix = std::iter::repeat_n(placeholder_token_id, n_imgs - matched);
+    for tid in prefix.chain(token_ids.iter().copied()) {
         if tid == placeholder_token_id && img_idx < n_imgs {
             let n_soft = soft_token_counts[img_idx] as usize;
             expanded.push(boi_token_id);
@@ -72,20 +76,6 @@ pub fn expand_image_tokens_with(
         } else {
             expanded.push(tid);
         }
-    }
-
-    // Split-placeholder prepend fallback: matches Python `expanded = prefix + expanded` per remaining image.
-    if img_idx < n_imgs {
-        let mut final_buf = Vec::with_capacity(expanded.len() + total_vision_tokens);
-        // Each subsequent remaining image was prepended in front of the previous one in Python,
-        // so iterating remaining images in reverse yields the exact same prefix sequence in O(N).
-        for &n_soft in soft_token_counts[img_idx..].iter().rev() {
-            final_buf.push(boi_token_id);
-            final_buf.resize(final_buf.len() + (n_soft as usize), soft_token_id);
-            final_buf.push(eoi_token_id);
-        }
-        final_buf.extend_from_slice(&expanded);
-        return Ok(final_buf);
     }
 
     Ok(expanded)
@@ -124,24 +114,36 @@ mod tests {
     }
 
     #[test]
-    fn expand_split_placeholder_prepends_remaining() {
-        let ids = [10, 20];
-        let expanded = expand_image_tokens(&ids, &[2, 1]).unwrap();
-        // Python loop: first prepends [BOI, S, S, EOI], then prepends [BOI, S, EOI] in front.
-        let expected = vec![
-            255_999, 258_880, 258_882, 255_999, 258_880, 258_880, 258_882, 10, 20,
-        ];
-        assert_eq!(expanded, expected);
+    fn expand_preserves_payload_order_with_missing_placeholders() {
+        let ph = GEMMA4_IMAGE_SOFT_TOKEN_ID;
+        let first = [255_999, ph, ph, 258_882];
+        let second = [255_999, ph, 258_882];
+        let third = [255_999, ph, ph, ph, 258_882];
+        let counts = [2, 1, 3];
+        assert_eq!(
+            expand_image_tokens(&[10, 20], &counts).unwrap(),
+            [&first[..], &second, &third, &[10, 20]].concat()
+        );
+        assert_eq!(
+            expand_image_tokens(&[10, ph, 20], &counts).unwrap(),
+            [&first[..], &second, &[10], &third, &[20]].concat()
+        );
+        let ids = [10, ph, 20, ph, 30, ph];
+        assert_eq!(
+            expand_image_tokens(&ids, &counts).unwrap(),
+            [&[10][..], &first, &[20], &second, &[30], &third].concat()
+        );
+        assert_eq!(expand_image_tokens(&ids, &[]).unwrap(), ids);
     }
 
     #[test]
     fn expand_rejects_out_of_bounds_soft_count() {
-        let err = expand_image_tokens(&[1, 2], &[0]).unwrap_err();
+        let err = expand_image_tokens(&[10, GEMMA4_IMAGE_SOFT_TOKEN_ID], &[0, 1]).unwrap_err();
         assert_eq!(err.code(), "invalid_image_tokens");
         // High-detail budget up to 1120 is supported
         let ok_hi = expand_image_tokens(&[1, GEMMA4_IMAGE_SOFT_TOKEN_ID, 2], &[1120]).unwrap();
         assert_eq!(ok_hi.len(), 2 + 2 + 1120);
-        let err2 = expand_image_tokens(&[1, 2], &[1121]).unwrap_err();
+        let err2 = expand_image_tokens(&[10, GEMMA4_IMAGE_SOFT_TOKEN_ID], &[1, 1121]).unwrap_err();
         assert_eq!(err2.code(), "invalid_image_tokens");
     }
 }

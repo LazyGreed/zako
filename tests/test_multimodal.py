@@ -131,6 +131,27 @@ def test_token_expansion_and_context_budget():
     assert multimodal.estimate_vision_token_budget([4, 2]) == (4 + 2) + (2 + 2)
 
 
+def test_expand_image_tokens_preserves_payload_order_with_missing_placeholders():
+    ph = multimodal.GEMMA4_IMAGE_SOFT_TOKEN_ID
+    first = [255999, ph, ph, 258882]
+    second = [255999, ph, 258882]
+    third = [255999, ph, ph, ph, 258882]
+    counts = [2, 1, 3]
+    expand = multimodal.expand_image_tokens
+    assert expand([10, 20], counts) == first + second + third + [10, 20]
+    assert expand([10, ph, 20], counts) == first + second + [10] + third + [20]
+    ids = [10, ph, 20, ph, 30, ph]
+    assert expand(ids, counts) == [10] + first + [20] + second + [30] + third
+    assert expand(ids, []) == ids
+
+
+@pytest.mark.parametrize("counts", [[0, 1], [1, 1121]])
+def test_expand_image_tokens_rejects_invalid_prefix_or_matched_count(counts):
+    with pytest.raises(multimodal.MultimodalError) as exc_info:
+        multimodal.expand_image_tokens([10, 258880], counts)
+    assert exc_info.value.code == "invalid_image_tokens"
+
+
 def test_conversation_preserves_multimodal_list_content():
     msgs = [
         {"role": "user", "content": "hello"},

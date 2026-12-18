@@ -16,6 +16,7 @@ import uuid
 import wave
 import zlib
 from dataclasses import dataclass
+from itertools import chain, repeat
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -862,7 +863,9 @@ def expand_image_tokens(
     expanded: List[int] = []
     img_idx = 0
     n_imgs = len(soft_token_counts)
-    for tid in token_ids:
+    # Prepend missing placeholders so spans consume counts in embedding payload order.
+    missing = max(0, n_imgs - token_ids.count(placeholder_token_id))
+    for tid in chain(repeat(placeholder_token_id, missing), token_ids):
         if tid == placeholder_token_id and img_idx < n_imgs:
             n_soft = int(soft_token_counts[img_idx])
             expanded.append(int(boi_token_id))
@@ -871,14 +874,6 @@ def expand_image_tokens(
             img_idx += 1
         else:
             expanded.append(int(tid))
-
-    # If tokenizer split `<|image|>` into subwords instead of a single placeholder token,
-    # ensure all remaining images are still accounted for at the start of the sequence.
-    while img_idx < n_imgs:
-        n_soft = int(soft_token_counts[img_idx])
-        prefix = [int(boi_token_id)] + [int(soft_token_id)] * n_soft + [int(eoi_token_id)]
-        expanded = prefix + expanded
-        img_idx += 1
 
     return expanded
 
