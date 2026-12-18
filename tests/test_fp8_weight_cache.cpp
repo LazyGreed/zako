@@ -16,6 +16,8 @@ int main() {
     assert(budget(0, gb, 0, gb, gb) == 0);
     assert(budget(mib, gb, 0, gb, gb) == mib);
     assert(budget(gb, gb, 512 * mib, gb, gb) == 512 * mib);
+    assert(budget(gb, 4 * gb, 512 * mib, 384 * mib, gb) == 0);
+    assert(budget(gb, 4 * gb, 512 * mib, gb, 576 * mib) == 64 * mib);
     assert(budget(gb, gb, 0, 300 * mib, gb) == 44 * mib);
     assert(budget(gb, gb, 0, gb, 257 * mib) == mib);
     assert(budget(gb, 256 * mib, 0, gb, gb) == 0);

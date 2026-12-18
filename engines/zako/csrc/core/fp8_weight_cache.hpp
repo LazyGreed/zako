@@ -24,8 +24,9 @@ inline size_t remaining(size_t cap, size_t used) {
 inline size_t budget(size_t requested, size_t free_bytes, size_t reserve,
                      size_t cap_available, size_t ledger_available) {
     constexpr size_t graph_pad = 256 * mib;
-    return std::min({requested, remaining(free_bytes, std::max(reserve, graph_pad)),
-                     remaining(cap_available, graph_pad), remaining(ledger_available, graph_pad)});
+    const size_t headroom = std::max(reserve, graph_pad);
+    return std::min({requested, remaining(free_bytes, headroom),
+                     remaining(cap_available, headroom), remaining(ledger_available, headroom)});
 }
 
 // Only called for registered dense matrices. A scale follows the packed weight region per entry.
