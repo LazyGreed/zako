@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
@@ -19,11 +20,116 @@ pub enum EngineEvent {
     Error { code: u16, message: String },
 }
 
+/// Phases of one engine request, measured on that request's single monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StreamPhase {
+    /// Waiting for an idle `ZKIP` connection.
+    IdleWait,
+    /// Writing the `Add` frame.
+    Add,
+    /// Waiting for the first `Tok` frame after `Add`.
+    FirstToken,
+    /// Waiting for the terminal `Done` frame.
+    Done,
+}
+
+/// One timed phase. `start`/`end` are offsets from the request's monotonic origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSpan {
+    pub phase: StreamPhase,
+    pub start: Duration,
+    pub end: Duration,
+}
+
+const MAX_STREAM_TIMINGS: usize = 64;
+
+/// Bounded per-handle record of finished request timings, readable exactly once.
+struct StreamTimings {
+    records: std::sync::Mutex<VecDeque<(u64, Vec<StreamSpan>)>>,
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl StreamTimings {
+    fn new() -> Self {
+        let (changed, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            records: std::sync::Mutex::new(VecDeque::new()),
+            changed,
+        }
+    }
+
+    fn publish(&self, req_id: u64, spans: Vec<StreamSpan>) {
+        if let Ok(mut records) = self.records.lock() {
+            records.push_back((req_id, spans));
+            while records.len() > MAX_STREAM_TIMINGS {
+                records.pop_front();
+            }
+        }
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    fn take(&self, req_id: u64) -> Option<Vec<StreamSpan>> {
+        let mut records = self.records.lock().ok()?;
+        let index = records.iter().position(|(id, _)| *id == req_id)?;
+        records.remove(index).map(|(_, spans)| spans)
+    }
+}
+
+/// Closes one phase at a time against a single monotonic origin and publishes once.
+struct SpanRecorder {
+    origin: Instant,
+    phase_start: Instant,
+    spans: Vec<StreamSpan>,
+    timings: Arc<StreamTimings>,
+    req_id: u64,
+    published: bool,
+}
+
+impl SpanRecorder {
+    fn new(timings: Arc<StreamTimings>, req_id: u64) -> Self {
+        let origin = Instant::now();
+        Self {
+            origin,
+            phase_start: origin,
+            spans: Vec::with_capacity(4),
+            timings,
+            req_id,
+            published: false,
+        }
+    }
+
+    fn mark(&mut self, phase: StreamPhase) {
+        let now = Instant::now();
+        self.spans.push(StreamSpan {
+            phase,
+            start: self.phase_start.duration_since(self.origin),
+            end: now.duration_since(self.origin),
+        });
+        self.phase_start = now;
+    }
+
+    fn publish(&mut self) {
+        if !self.published {
+            self.published = true;
+            self.timings
+                .publish(self.req_id, std::mem::take(&mut self.spans));
+        }
+    }
+}
+
+impl Drop for SpanRecorder {
+    fn drop(&mut self) {
+        self.publish();
+    }
+}
+
 /// Abstract engine client so tests can inject mock/UDS engines without spawning a GPU process.
 #[derive(Clone)]
 pub struct EngineHandle {
     inner: Arc<EngineInner>,
     replica: Option<Arc<EngineInner>>,
+    timings: Arc<StreamTimings>,
 }
 
 struct EngineInner {
@@ -146,6 +252,7 @@ impl EngineHandle {
 
         Ok(Self {
             replica: None,
+            timings: Arc::new(StreamTimings::new()),
             inner: Arc::new(EngineInner {
                 uds_path,
                 ready_info,
@@ -198,6 +305,28 @@ impl EngineHandle {
 
     pub fn is_alive(&self) -> bool {
         self.inner.live() || self.replica.as_ref().is_some_and(|r| r.live())
+    }
+
+    /// Wait for request `req_id` to finish, then take its ordered timing spans once.
+    ///
+    /// Returns `None` on timeout, or when the record was already taken or evicted by
+    /// newer requests.
+    pub async fn take_stream_timings(
+        &self,
+        req_id: u64,
+        timeout: Duration,
+    ) -> Option<Vec<StreamSpan>> {
+        let mut changed = self.timings.changed.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(spans) = self.timings.take(req_id) {
+                return Some(spans);
+            }
+            match tokio::time::timeout_at(deadline, changed.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return None,
+            }
+        }
     }
 
     pub(crate) async fn connect_batch_peer(&mut self, ctx: u32) -> WorkerResult<()> {
@@ -320,24 +449,30 @@ impl EngineHandle {
         let handle = self.clone();
 
         tokio::spawn(async move {
-            let selected = tokio::select! {
+            let mut recorder = SpanRecorder::new(handle.timings.clone(), req_id);
+            let idle = tokio::select! {
                 biased;
-                _ = tx.closed() => return,
-                selected = handle.idle_client() => selected,
+                _ = tx.closed() => None,
+                idle = handle.idle_client() => Some(idle),
             };
-            let Some((inner, mut client)) = selected else {
-                let _ = tx
-                    .send(EngineEvent::Error {
-                        code: 500,
-                        message: "engine process is not alive".into(),
-                    })
-                    .await;
+            recorder.mark(StreamPhase::IdleWait);
+            let Some(Some((inner, mut client))) = idle else {
+                if !tx.is_closed() {
+                    let _ = tx
+                        .send(EngineEvent::Error {
+                            code: 500,
+                            message: "engine process is not alive".into(),
+                        })
+                        .await;
+                }
                 return;
             };
             if tx.is_closed() {
                 return;
             }
-            if let Err(e) = client.send_add(req_id, flags, req).await {
+            let add = client.send_add(req_id, flags, req).await;
+            recorder.mark(StreamPhase::Add);
+            if let Err(e) = add {
                 inner.alive.store(false, Ordering::Release);
                 let _ = tx
                     .send(EngineEvent::Error {
@@ -348,6 +483,7 @@ impl EngineHandle {
                 return;
             }
 
+            let mut first_token = true;
             loop {
                 let response = tokio::select! {
                     biased;
@@ -369,6 +505,10 @@ impl EngineHandle {
                 };
                 match frame.message {
                     ZkipMessage::Tok(tokens) => {
+                        if first_token {
+                            first_token = false;
+                            recorder.mark(StreamPhase::FirstToken);
+                        }
                         let in_think = (frame.flags & zako_ipc::FLAG_IN_THINK) != 0;
                         if tx
                             .send(EngineEvent::Tokens { tokens, in_think })
@@ -379,10 +519,13 @@ impl EngineHandle {
                         }
                     }
                     ZkipMessage::Done(stats) => {
+                        recorder.mark(StreamPhase::Done);
+                        recorder.publish();
                         let _ = tx.send(EngineEvent::Done(stats)).await;
                         return;
                     }
                     ZkipMessage::Err { code, message } => {
+                        recorder.publish();
                         let _ = tx.send(EngineEvent::Error { code, message }).await;
                         return;
                     }
@@ -390,6 +533,7 @@ impl EngineHandle {
                 }
             }
 
+            recorder.publish();
             // Both receiver-drop paths keep the lock through the matching terminal frame.
             let drain = tokio::time::timeout(Duration::from_secs(5), async {
                 client.send_cancel(req_id).await?;
