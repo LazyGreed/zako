@@ -21,6 +21,21 @@
     setTxt("nav-count-users", users.length);
   }
 
+  function workerLoadMeter(name, active, capacity) {
+    const cap = Number(capacity);
+    if (capacity === null || capacity === undefined || !Number.isFinite(cap) || cap <= 0) return null;
+    const used = Math.max(0, Number(active) || 0);
+    const who = name ? `${name}: ` : "";
+    return el("meter", {
+      className: "worker-load-meter",
+      min: "0",
+      max: String(cap),
+      value: String(Math.min(used, cap)),
+      "aria-label": `${who}${used} of ${cap} concurrency in use`,
+      title: `${used} / ${cap}`,
+    });
+  }
+
   function renderOverviewQuickTables() {
     const modelsTbody = document.getElementById("overview-models-tbody");
     if (modelsTbody) {
@@ -65,11 +80,20 @@
             n.healthy === false ? "Offline" : "Unknown";
           const stCls = st === "Healthy" ? "badge-online" :
             ["Held", "Draining"].includes(st) ? "badge-degraded" : "badge-offline";
+          const active = Number(n.active_requests || 0);
+          const capacity = n.effective_concurrency ?? n.max_concurrent;
+          const cap = Number(capacity);
+          const hasCapacity = capacity !== null && capacity !== undefined && Number.isFinite(cap) && cap > 0;
+          const meter = workerLoadMeter(n.name, active, capacity);
+          const countTitle = hasCapacity ? undefined : "Concurrency capacity unknown";
           nodesTbody.appendChild(
             el("tr", {}, [
               el("td", { className: "mono-cell", textContent: n.name || "—" }),
               el("td", { className: "mono-cell", textContent: n.tier || "auto" }),
-              el("td", { className: "num", textContent: `${fmtInt(n.active_requests || 0)} / ${fmtInt(n.effective_concurrency ?? n.max_concurrent ?? 0)}` }),
+              el("td", { className: "num" }, [
+                el("span", { className: "worker-count", title: countTitle, textContent: `${fmtInt(active)} / ${hasCapacity ? fmtInt(cap) : "?"}` }),
+                meter,
+              ]),
               el("td", {}, [el("span", { className: "badge " + stCls, textContent: st })]),
             ])
           );
