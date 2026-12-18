@@ -372,9 +372,10 @@ struct LayerKVCache {
 };
 
 // Speculative verification usually revisits one batch shape, but the set of
-// shapes a request hits is small and often each is used once. Capturing on the
-// first sighting pays graph instantiation for shapes that never recur, so
-// capture is deferred until a shape is seen again.
+// shapes a request hits is small and often each is used once. Deferring capture
+// until a shape recurs avoids paying graph instantiation for shapes that never
+// do. Deferral is opt-in (ZAKO_GEMMA4_VERIFY_GRAPH_DEFER=1); the default keeps
+// capturing on first sighting.
 struct VerifyGraphShapeStats {
     static constexpr int kMinB              = 2;
     static constexpr int kMaxB              = 8;
@@ -382,12 +383,15 @@ struct VerifyGraphShapeStats {
 
     int  sightings[kMaxB + 1]         = {};
     bool capture_requested[kMaxB + 1] = {};
+    bool defer_capture               = false;
 
-    // True exactly once per in-range shape, on its kCaptureOnSighting-th call.
+    // True exactly once per in-range shape: on first sighting by default, or on
+    // the kCaptureOnSighting-th call when deferral is enabled.
     bool should_capture(int B) {
         if (B < kMinB || B > kMaxB) return false;
         if (capture_requested[B]) return false;
-        if (++sightings[B] < kCaptureOnSighting) return false;
+        ++sightings[B];
+        if (defer_capture && sightings[B] < kCaptureOnSighting) return false;
         capture_requested[B] = true;
         return true;
     }

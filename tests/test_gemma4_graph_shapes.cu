@@ -76,16 +76,23 @@ struct ShapeGraphHarness {
 static void test_capture_policy() {
     std::printf("=== Test 1: deferred capture policy ===\n");
     VerifyGraphShapeStats stats;
-    for (int B = 2; B <= 8; ++B) {
-        CHECK_TRUE(!stats.should_capture(B), "first sighting of every shape stays eager");
-    }
-    CHECK_TRUE(stats.should_capture(4), "second sighting of common B=4 captures");
-    for (int i = 0; i < 8; ++i) {
-        CHECK_TRUE(!stats.should_capture(4), "B=4 never requests a second capture");
-    }
+    CHECK_TRUE(stats.should_capture(4), "default policy captures on first sighting");
+    CHECK_TRUE(!stats.should_capture(4), "B=4 never requests a second capture");
     CHECK_TRUE(!stats.should_capture(1), "B=1 is not a graph shape");
     CHECK_TRUE(!stats.should_capture(9), "B=9 is not a graph shape");
-    CHECK_TRUE(stats.sightings[4] == 2, "B=4 sightings stop after capture request");
+
+    VerifyGraphShapeStats deferred;
+    deferred.defer_capture = true;
+    for (int B = 2; B <= 8; ++B) {
+        CHECK_TRUE(!deferred.should_capture(B), "first sighting of every shape stays eager");
+    }
+    CHECK_TRUE(deferred.should_capture(4), "second sighting of common B=4 captures");
+    for (int i = 0; i < 8; ++i) {
+        CHECK_TRUE(!deferred.should_capture(4), "B=4 never requests a second capture");
+    }
+    CHECK_TRUE(!deferred.should_capture(1), "B=1 is not a graph shape");
+    CHECK_TRUE(!deferred.should_capture(9), "B=9 is not a graph shape");
+    CHECK_TRUE(deferred.sightings[4] == 2, "B=4 sightings stop after capture request");
 }
 
 static void fill_host(std::vector<float>& v, unsigned seed) {
@@ -107,6 +114,7 @@ static void test_common_shape_captures_once_and_replays(float* d_in, float* d_ou
     CUDA_CHECK(cudaMemcpy(d_in, h_in.data(), kElems * sizeof(float), cudaMemcpyHostToDevice));
 
     ShapeGraphHarness h;
+    h.stats.defer_capture = true;
     CUDA_CHECK(cudaStreamCreate(&h.stream));
     launch_probe(d_in, d_ref, 4, h.stream);
     CUDA_CHECK(cudaStreamSynchronize(h.stream));
@@ -129,6 +137,7 @@ static void test_rare_shape_stays_eager(float* d_in, float* d_out, float* d_ref)
     std::printf("=== Test 3: first rare B=7 stays eager ===\n");
     std::vector<float> h_out(kElems), h_ref(kElems);
     ShapeGraphHarness h;
+    h.stats.defer_capture = true;
     CUDA_CHECK(cudaStreamCreate(&h.stream));
     launch_probe(d_in, d_ref, 7, h.stream);
     CUDA_CHECK(cudaStreamSynchronize(h.stream));
@@ -151,14 +160,15 @@ static void test_rare_shape_stays_eager(float* d_in, float* d_out, float* d_ref)
 }
 
 int main() {
+    // Host-only policy assertions must run on GPU-less hosts too.
+    test_capture_policy();
+
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("[SKIP] no CUDA device available\n");
         return 0;
     }
     CUDA_CHECK(cudaSetDevice(0));
-
-    test_capture_policy();
 
     float* d_in  = nullptr;
     float* d_out = nullptr;
