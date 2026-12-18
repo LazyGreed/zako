@@ -158,16 +158,25 @@ def _remaining(deadline, what):
 
 
 def _wait_bounded(rec, event, what, deadline):
-    if not event.wait(_remaining(deadline, what)):
-        _stop(rec)
-        pytest.fail(f"{what} timed out within the per-case deadline")
+    while True:
+        remaining = _remaining(deadline, what)
+        if event.is_set():
+            break
+        if rec.error is not None:
+            _stop(rec)
+            raise rec.error
+        if rec.finished.is_set():
+            _stop(rec)
+            pytest.fail(f"{what} timed out within the per-case deadline")
+        event.wait(min(0.05, remaining))
     if rec.error is not None:
         _stop(rec)
         raise rec.error
 
 
 def _join_bounded(thread, deadline, what):
-    if not thread.join(_remaining(deadline, what)):
+    thread.join(_remaining(deadline, what))
+    if thread.is_alive():
         pytest.fail(f"{what} did not finish within the per-case deadline")
 
 
@@ -244,6 +253,40 @@ def test_case_deadline_bounds_each_round():
     with pytest.raises(pytest.fail.Exception, match="per-case deadline"):
         _remaining(time.monotonic() - 1.0, "expired case")
     assert _remaining(time.monotonic() + 60.0, "live case") > 0
+
+
+def test_join_bounded_accepts_finished_thread():
+    thread = threading.Thread(target=lambda: None)
+    thread.start()
+    thread.join()
+    _join_bounded(thread, time.monotonic() + 60.0, "finished request")
+
+
+def test_join_bounded_fails_when_thread_outlives_deadline():
+    release = threading.Event()
+    thread = threading.Thread(target=release.wait)
+    thread.start()
+    began = time.monotonic()
+    try:
+        with pytest.raises(
+                pytest.fail.Exception,
+                match="did not finish within the per-case deadline"):
+            _join_bounded(thread, time.monotonic() + 0.1, "stuck request")
+        assert time.monotonic() - began < 5.0
+    finally:
+        release.set()
+        thread.join()
+
+
+def test_wait_bounded_fails_fast_on_pre_token_error():
+    rec = parity._Stream()
+    rec.error = RuntimeError("synthetic pre-token failure")
+    rec.finished.set()
+    began = time.monotonic()
+    with pytest.raises(RuntimeError, match="synthetic pre-token failure"):
+        _wait_bounded(
+            rec, rec.started, "pre-token request", time.monotonic() + 60.0)
+    assert time.monotonic() - began < 5.0
 
 
 def test_admission_recovers_after_cancel(monkeypatch):
