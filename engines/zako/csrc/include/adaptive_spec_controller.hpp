@@ -99,6 +99,7 @@ public:
             bk.pending_streak   = 0;
             bk.bypass_ar_streak = 0;
             bk.steps            = 0;
+            bk.measured_steps   = 0;
             bk.rho              = expected_gain(bk.cur_k <= 0 ? 1 : bk.cur_k + 1, bk.p_ema) /
                                   std::max(1.0f, estimate_latency_ms(kRepBatch[i], bk.cur_k));
         }
@@ -226,9 +227,13 @@ public:
             bk.bypass_ar_streak = 0;
         }
 
+        // Clamp a malformed draft length to this bucket's ladder before deriving
+        // acceptance/throughput samples, so invalid samples stay bounded.
+        const int sample_k = std::clamp(draft_k, 1, std::max(1, cap));
+
         // Update acceptance probability EMA strictly inside this batch bucket.
-        const int clamped_acc = std::clamp(n_accepted_total, 1, draft_k + 1);
-        const int tested = std::min(clamped_acc, draft_k);
+        const int clamped_acc = std::clamp(n_accepted_total, 1, sample_k + 1);
+        const int tested = std::min(clamped_acc, sample_k);
         if (tested > 0) {
             const float obs_p = static_cast<float>(clamped_acc - 1) / static_cast<float>(tested);
             const float a = std::clamp(cfg_.ema_alpha, 0.01f, 0.9f);
@@ -241,14 +246,21 @@ public:
         if (step_ms > 0.5 && step_ms < 5000.0) {
             const float al = std::clamp(cfg_.lat_ema_alpha, 0.01f, 0.5f);
             if (b == 1 && ar_base_observed_) {
-                const float pred = estimate_latency_ms(b, draft_k);
+                const float pred = estimate_latency_ms(b, sample_k);
                 const float err  = static_cast<float>(step_ms) - pred;
                 verify_slope_b1_ = std::clamp(
-                    verify_slope_b1_ + al * err / static_cast<float>(std::max(1, draft_k)),
+                    verify_slope_b1_ + al * err / static_cast<float>(std::max(1, sample_k)),
                     0.2f, 25.0f);
             }
             const float obs_rho = static_cast<float>(clamped_acc) / static_cast<float>(step_ms);
-            bk.rho = (bk.rho <= 0.0f) ? obs_rho : ((1.0f - al) * bk.rho + al * obs_rho);
+            // A measured >= 2x throughput move is a regime shift: re-anchor instead of
+            // crawling there with a fixed EMA. Small deviations keep smoothing.
+            if (bk.rho <= 0.0f || obs_rho < 0.5f * bk.rho || obs_rho > 2.0f * bk.rho) {
+                bk.rho = obs_rho;
+            } else {
+                bk.rho = (1.0f - al) * bk.rho + al * obs_rho;
+            }
+            bk.measured_steps++;
         } else {
             const float model_rho = expected_gain(draft_k + 1, bk.p_ema) /
                                     std::max(1.0f, estimate_latency_ms(b, draft_k));
@@ -319,9 +331,12 @@ public:
 
         if (bk.pending_streak >= std::max(1, cfg_.hysteresis_streak)) {
             set_bucket_k(bk, best_k);
-            // Refresh Dinkelbach operating throughput rho at newly chosen operating point.
-            bk.rho = expected_gain(bk.cur_k <= 0 ? 1 : bk.cur_k + 1, bk.p_ema) /
-                     std::max(1.0f, estimate_latency_ms(b, bk.cur_k));
+            // Refresh the Dinkelbach operating throughput only when no measured
+            // throughput exists; a measured rho reflects the real regime.
+            if (bk.measured_steps == 0) {
+                bk.rho = expected_gain(bk.cur_k <= 0 ? 1 : bk.cur_k + 1, bk.p_ema) /
+                         std::max(1.0f, estimate_latency_ms(b, bk.cur_k));
+            }
         }
         return bk.cur_k;
     }
@@ -362,6 +377,7 @@ private:
         int      pending_streak   = 0;
         int      bypass_ar_streak = 0;
         uint64_t steps            = 0;
+        uint64_t measured_steps   = 0;
     };
 
     void restore_single_slot_bucket() {
@@ -370,8 +386,10 @@ private:
         b0.p_ema = std::max(b0.p_ema, std::clamp(cfg_.init_p_ema, 0.05f, 0.99f));
         set_bucket_k(b0, full_k);
         b0.bypass_ar_streak = 0;
-        b0.rho = expected_gain(full_k + 1, b0.p_ema) /
-                 std::max(1.0f, estimate_latency_ms(1, full_k));
+        if (b0.measured_steps == 0) {
+            b0.rho = expected_gain(full_k + 1, b0.p_ema) /
+                     std::max(1.0f, estimate_latency_ms(1, full_k));
+        }
     }
 
     int observe_ar_internal(int b, int prev_b, double step_ms, bool batch_changed) {
