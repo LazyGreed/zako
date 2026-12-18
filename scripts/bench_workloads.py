@@ -12,6 +12,7 @@ Strict Section-6 validity:
 import argparse
 import ast
 import json
+import math
 import os
 import pathlib
 import re
@@ -459,6 +460,39 @@ ALL_WORKLOADS = [
     "AGENTIC_REAL", "REASONING_4K", "TOOL_CALLING",
 ]
 
+# metric -> (summary key, rounding digits)
+SUMMARY_METRICS = {
+    "tps": ("tps_median", 2),
+    "e2e_tps": ("e2e_tps_median", 2),
+    "ttft_s": ("ttft_median_s", 3),
+    "prefill_ssd_mb": ("prefill_ssd_median_mb", 2),
+    "decode_ssd_mb": ("decode_ssd_median_mb", 2),
+}
+
+
+def summarize_valid_trials(runs):
+    """Median each metric over validated finite trials only, with per-metric counts."""
+    ok_runs = [r for r in runs if r.get("ok")]
+    summary = {}
+    metric_counts = {}
+    for metric, (key, digits) in SUMMARY_METRICS.items():
+        values = []
+        for r in ok_runs:
+            raw = r.get(metric)
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                values.append(value)
+        metric_counts[metric] = len(values)
+        summary[key] = round(statistics.median(values), digits) if values else None
+    summary["metric_counts"] = metric_counts
+    summary["pass_rate"] = f"{len(ok_runs)}/{len(runs)}"
+    return summary
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -496,14 +530,7 @@ def main():
                 flush=True,
             )
         traces[w] = runs
-        summary[w] = {
-            "tps_median": round(statistics.median([x["tps"] for x in runs]), 2),
-            "e2e_tps_median": round(statistics.median([x["e2e_tps"] for x in runs]), 2),
-            "ttft_median_s": round(statistics.median([x["ttft_s"] for x in runs]), 3),
-            "prefill_ssd_median_mb": round(statistics.median([x["prefill_ssd_mb"] for x in runs if x["prefill_ssd_mb"] is not None]), 2) if any(x["prefill_ssd_mb"] is not None for x in runs) else None,
-            "decode_ssd_median_mb": round(statistics.median([x["decode_ssd_mb"] for x in runs if x["decode_ssd_mb"] is not None]), 2) if any(x["decode_ssd_mb"] is not None for x in runs) else None,
-            "pass_rate": f"{sum(1 for x in runs if x['ok'])}/{len(runs)}",
-        }
+        summary[w] = summarize_valid_trials(runs)
 
     out = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
