@@ -1,6 +1,8 @@
 #pragma once
 // No-spec and speculative (DFlash2/hybrid) generation loops and rollback verification.
 
+#include "../include/verify_override.hpp"
+
 inline std::vector<int64_t> Qwen4IQEngine::generate_nospec(
     const std::vector<int64_t>& prompt_ids, int max_new,
     const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
@@ -252,6 +254,9 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
     float lat_base = 88.0f;
     float lat_slope = 1.2f;
     int cur_df_T = cold_adaptive ? 8 : df_verify_T;
+    // Explicit CLI/env verify-T wins over every adaptive path (hybridspec, cold, zero-draft).
+    const std::optional<int> verify_T_override =
+        zako::explicit_verify_T(df_verify_T_explicit, df_verify_T);
     bw_contract::ConfidenceVerifyPolicy conf_policy;
     conf_policy.init_for_profile(hw_profile, use_lamq);
     bw_contract::AdaptiveSpecCostModel cost_model;
@@ -487,17 +492,18 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
                 }
             }
         } else if (has_dflash && allow_dflash && !force_ar_step &&
-                   !(use_hybridspec_adaptive && !cold_adaptive && adaptive_spec_ctrl.recommended_draft_k(1) == 0)) {
+                   !(use_hybridspec_adaptive && !cold_adaptive &&
+                     zako::adaptive_zero_draft(verify_T_override, adaptive_spec_ctrl.recommended_draft_k(1)))) {
             T = 8;
             h_io->in.pos = cur_pos;
             h_io->in.df_ctx_len = df_ctx_len;
             h_io->in.anchor = anchor;
             CUDA_CHECK(cudaMemcpyAsync(d_step_in, &h_io->in, sizeof(StepIn), cudaMemcpyHostToDevice, stream));
             int vt = cold_adaptive
-                ? cur_df_T
+                ? (verify_T_override ? *verify_T_override : cur_df_T)
                 : (use_hybridspec_adaptive
-                    ? std::clamp(adaptive_spec_ctrl.recommended_verify_T(1), 2, std::min(8, max_verify_T))
-                    : (use_lamq && !df_verify_T_explicit && !std::getenv("ZAKO_DF_VERIFY_T") && !std::getenv("BW_VERIFY_T") ? 8 : df_verify_T));
+                    ? zako::adaptive_verify_T(verify_T_override, adaptive_spec_ctrl.recommended_verify_T(1), max_verify_T)
+                    : (use_lamq && !verify_T_override ? 8 : df_verify_T));
             const float draft_temp = sp.effective_temperature(in_think);
             const bool df_stochastic = use_sample && (draft_temp > 0.0f);
             if (use_sample || ple_on_demand || (use_cpu_cold_moe && vram_experts < total_experts) || (vt != df_verify_graph_T)) {
@@ -515,10 +521,10 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
                     int max_copy_vt = (cold_adaptive && use_conf_spec) ? 8 : vt;
                     CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, (size_t)max_copy_vt * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
-                    if (cold_adaptive && use_conf_spec) {
+                    if (cold_adaptive && use_conf_spec && !verify_T_override) {
                         vt = conf_policy.select_verify_width(h_io->df_probs);
                     }
-                } else if (cold_adaptive && use_conf_spec) {
+                } else if (cold_adaptive && use_conf_spec && !verify_T_override) {
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     vt = conf_policy.select_verify_width(h_io->df_probs);
                 }
@@ -712,7 +718,7 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
             }
             int next_k = adaptive_spec_ctrl.recommended_draft_k(1);
             if (next_k > 0) {
-                df_verify_T = std::clamp(next_k + 1, 2, std::min(8, max_verify_T));
+                df_verify_T = zako::adaptive_verify_T(verify_T_override, next_k + 1, max_verify_T);
             }
         }
         if (cold_adaptive && step_t0 > 0.0) {

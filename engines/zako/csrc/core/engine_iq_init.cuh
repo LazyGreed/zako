@@ -1,6 +1,8 @@
 #pragma once
 // Model/GGUF initialization, hot/cold expert placement, and state/scratch allocation.
 
+#include "../include/verify_override.hpp"
+
 // ========================================================================
 // Init: Load Dense + Auto-Budget KV + Hot/Cold Expert Placement!
 // ========================================================================
@@ -35,9 +37,8 @@ inline void Qwen4IQEngine::init(
     // Wave 117: keep use_async_pf_stage enabled for max_slots > 1 (+2.19x multi-slot prefill + idle-slab decode cache!)
     if (const char* e = std::getenv("BW_ASYNC_PF_STAGE")) use_async_pf_stage = (atoi(e) != 0);
     if (const char* e = std::getenv("BW_DYNAMIC_RESIDENCY")) use_dynamic_residency = (atoi(e) != 0);
-    if (!df_verify_T_explicit) {
-        if (const char* e = std::getenv("ZAKO_DF_VERIFY_T")) { int v = atoi(e); if (v >= 2 && v <= 8) df_verify_T = v; }
-        else if (const char* e = std::getenv("BW_VERIFY_T")) { int v = atoi(e); if (v >= 2 && v <= 8) df_verify_T = v; }
+    if (const auto verify_T_override = zako::explicit_verify_T(df_verify_T_explicit, df_verify_T)) {
+        df_verify_T = *verify_T_override;
     }
     if (const char* e = std::getenv("ZAKO_ADAPTIVE_SPEC")) use_hybridspec_adaptive = (atoi(e) != 0);
     if (const char* e = std::getenv("ZAKO_FUSED_GDN_COMMIT")) use_fused_gdn_commit = (atoi(e) != 0);
@@ -1424,8 +1425,10 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
         CUDA_CHECK(cudaMemcpy(d_gdn_commit_desc, h_gdn_desc, 30 * sizeof(GdnCommitLayerDesc), cudaMemcpyHostToDevice));
     }
     adaptive_spec_ctrl.set_max_verify_T(std::min(8, max_verify_T));
-    if (use_hybridspec_adaptive && !std::getenv("BW_VERIFY_T")) {
-        df_verify_T = std::clamp(adaptive_spec_ctrl.recommended_verify_T(1), 2, std::min(8, max_verify_T));
+    if (use_hybridspec_adaptive) {
+        df_verify_T = zako::adaptive_verify_T(
+            zako::explicit_verify_T(df_verify_T_explicit, df_verify_T),
+            adaptive_spec_ctrl.recommended_verify_T(1), max_verify_T);
     }
 
     // KV Cache (10 QSA layers; optionally zero-copy pinned UVA RAM on <=8 GiB GPUs for 256K context!)
