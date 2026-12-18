@@ -1559,6 +1559,85 @@ async fn zkip_cancel_propagates_immediately_on_stream_drop() {
 }
 
 #[tokio::test]
+async fn zkip_stream_timings_emit_ordered_spans_once() {
+    use zako_worker::engine::StreamPhase;
+    use zako_worker::EngineEvent;
+
+    let (path, _jh) = spawn_mock_zkip_server("timings", vec![1, 2], None);
+    let handle = EngineHandle::connect_uds(path, None, Duration::from_secs(3))
+        .await
+        .expect("connect timings mock");
+    let (req_id, mut rx) = handle
+        .generate_stream(stream_request())
+        .await
+        .expect("start stream");
+    let mut last = None;
+    while let Some(event) = rx.recv().await {
+        last = Some(event);
+    }
+    assert!(matches!(last, Some(EngineEvent::Done(_))));
+
+    let spans = handle
+        .take_stream_timings(req_id, Duration::from_secs(2))
+        .await
+        .expect("timings recorded");
+    let phases: Vec<StreamPhase> = spans.iter().map(|span| span.phase).collect();
+    assert_eq!(
+        phases,
+        vec![
+            StreamPhase::IdleWait,
+            StreamPhase::Add,
+            StreamPhase::FirstToken,
+            StreamPhase::Done
+        ]
+    );
+    let mut previous_end = Duration::ZERO;
+    for span in &spans {
+        assert!(span.start <= span.end, "span runs backwards: {span:?}");
+        assert!(
+            span.start >= previous_end,
+            "spans overlap or reorder: {spans:?}"
+        );
+        previous_end = span.end;
+    }
+    assert!(
+        handle
+            .take_stream_timings(req_id, Duration::from_millis(50))
+            .await
+            .is_none(),
+        "timings must be readable exactly once"
+    );
+}
+
+#[tokio::test]
+async fn zkip_cancel_records_no_completion_span() {
+    use zako_worker::engine::StreamPhase;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (path, _jh) = spawn_mock_zkip_server("cancel_timings", vec![1], Some(started.clone()));
+    let handle = EngineHandle::connect_uds(path, None, Duration::from_secs(3))
+        .await
+        .expect("connect cancel timings mock");
+    let (req_id, rx) = handle
+        .generate_stream(stream_request())
+        .await
+        .expect("start stream");
+    started.notified().await;
+    drop(rx);
+
+    let spans = handle
+        .take_stream_timings(req_id, Duration::from_secs(3))
+        .await
+        .expect("timings recorded after cancel");
+    let phases: Vec<StreamPhase> = spans.iter().map(|span| span.phase).collect();
+    assert_eq!(phases, vec![StreamPhase::IdleWait, StreamPhase::Add]);
+    assert!(
+        !phases.contains(&StreamPhase::Done),
+        "cancel must not report completion: {spans:?}"
+    );
+}
+
+#[tokio::test]
 async fn streaming_and_non_streaming_emit_usage_and_zako_metrics() {
     let factory = Arc::new(MockEngineFactory::new(vec![1, 2, 4]));
     let pool = ModelPool::new(
