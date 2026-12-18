@@ -70,6 +70,7 @@ static inline int zako_io_uring_enter(int fd, unsigned to_submit, unsigned min_c
 #include "../include/kv_page_pool.hpp"
 #include "../include/radix_kv_tree.hpp"
 #include "../include/adaptive_spec_controller.hpp"
+#include "../include/verify_override.hpp"
 #include "lamq_rtr_common.hpp"
 #include "cpu_cold_lamq.hpp"
 #include "kernels_lamq_sm86.cuh"
@@ -1445,10 +1446,12 @@ int main(int argc, char** argv) {
                 bool hs_allow_df = true;
                 if (eng.use_hybridspec_adaptive) {
                     int ak = eng.adaptive_spec_ctrl.recommended_draft_k(1);
-                    if (ak <= 0) {
+                    const auto verify_T_override =
+                        zako::explicit_verify_T(eng.df_verify_T_explicit, eng.df_verify_T);
+                    if (zako::adaptive_zero_draft(verify_T_override, ak)) {
                         hs_allow_df = false;
-                    } else {
-                        eng.df_verify_T = std::clamp(ak + 1, 2, std::min(8, eng.max_verify_T));
+                    } else if (ak > 0) {
+                        eng.df_verify_T = zako::adaptive_verify_T(verify_T_override, ak + 1, eng.max_verify_T);
                     }
                 }
                 const bool df_use_sample = r0.sp.needs_sampling(r0.in_think);
