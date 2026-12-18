@@ -189,6 +189,16 @@ Both tracks are tested at `temperature=0.9, top_p=0.95, top_k=40` (`48` independ
 | 20-problem Python quality (`pass@1`) | **19/20 (`95.0%`, `0.0` delta)** · **144.51** vs `78.41 tok/s` | **18/20 (`90.0%`)** · **57.08 tok/s** (`HYBRID`) |
 | HTTP soak + cancel | **PASS** (`36` reqs, `27` OK, `9/9` cancels, `+0.28 MiB` RSS drift, `0` restarts) | **PASS** (`28` reqs, `16` OK, `12/12` cancels, `+0.31 MiB` RSS drift, `0` restarts) |
 
+### Offline release-gate replay (`tests/test_release_gate.py`)
+
+Stored GPU receipts are replayed offline against the release-gate contract. Every required profile must carry a complete passing certificate; a missing profile, missing gate or failed gate rejects. Replay reads checked-in JSON only, never samples a GPU, and stamps its result `gpu_run: false` / `evidence_kind: offline_replay`: a passing replay is validator evidence, not a GPU run. The stored `sm_120a` raw full-256K block keeps an empty `needle_250k`, so raw-input replay is exercised on the complete `sm_86` receipt.
+
+| Replayed input | Re-checked by the gate | Result |
+| :--- | :--- | :--- |
+| `release_cert_256k_sm120.json` (`rtx5070ti`) | 6/6 required gates, passing certificate, manifest `git_sha` | **PASS** (offline; not a GPU run) |
+| `release_cert_256k_sm86.json` (`rtx3050`) | 6/6 required gates, passing certificate, manifest `git_sha` | **PASS** (offline; not a GPU run) |
+| `eval_v010_sm86.json` raw inputs | `full_256k`, `heldout`, `quality`, `soak` through the gate checkers | **PASS** (offline; not a GPU run) |
+
 ## 4. Verified Model & Profile SHA-256 Hashes
 
 - `models/DFlash2/dflash2_m4_coding_v3.q4iq`: `cf1938ccf5beae0afb35ef5c05c67d1e2a80383951cbce53234c9d551727bbc0`
