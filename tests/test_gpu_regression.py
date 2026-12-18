@@ -143,9 +143,9 @@ def test_prefix_cache_hit_parity_and_speedup():
 def test_batch_cancel_and_fair_prefill():
     """Set ZAKO_BATCH_TEST_CMD to the binary and model arguments, without serving flags."""
     args = shlex.split(os.environ.get("ZAKO_BATCH_TEST_CMD", "")) or BASE_ARGS
-    mode = os.environ.get("ZAKO_BATCH_TEST_MODE", "hybrid")
+    mode = os.environ.get("ZAKO_BATCH_TEST_MODE", "nospec")
     env = dict(os.environ, ZAKO_BATCH_FAIR_PREFILL="1", ZAKO_CHUNKED_PREFILL_TOKENS="64",
-               ZAKO_PREFIX_CACHE="0", ZAKO_ADAPTIVE_SPEC="0",
+               ZAKO_PREFIX_CACHE="0",
                ZAKO_RADIX_TELEMETRY="0", ZAKO_PREFIX_SCHED="0")
     proc = subprocess.Popen(args + ["--serve-batch", "--max-slots", "2", "--mode", mode],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
@@ -164,7 +164,6 @@ def test_batch_cancel_and_fair_prefill():
         return f"ADD {rid} {count} - {ids} temp=0 think_temp=0 seed=123"
 
     tokens = {}
-    avg_accept = {}
     finished = set()
 
     def receive():
@@ -180,8 +179,6 @@ def test_batch_cancel_and_fair_prefill():
             finished.add(rid)
             if "cancelled=1" in parts:
                 tag = "CANCELLED"
-            elif rid in ("short_baseline", "short"):
-                avg_accept[rid] = float(parts[5])
         return tag, rid
 
     def wait_for(*expected):
@@ -200,7 +197,7 @@ def test_batch_cancel_and_fair_prefill():
         short_ids = ",".join(["9707"] * 64)
         send(add("baseline", 4, long_ids))
         wait_for(("DONE", "baseline"))
-        # The first verify window crosses a KV page while the long slot still has chunks left.
+        # The last 63-token chunk leaves one token that must not split the long peer's next chunk.
         page_ids = ",".join(["9707"] * 255)
         send(add("short_baseline", 4, page_ids))
         wait_for(("DONE", "short_baseline"))
@@ -209,7 +206,6 @@ def test_batch_cancel_and_fair_prefill():
         wait_for(("DONE", "short"))
         assert not tokens.get("long")
         assert len(tokens["short"]) == 4 and tokens["short"] == tokens["short_baseline"]
-        assert avg_accept["short"] == avg_accept["short_baseline"], avg_accept
         wait_for(("DONE", "long"))
         assert len(tokens["long"]) == 4 and tokens["long"] == tokens["baseline"]
 

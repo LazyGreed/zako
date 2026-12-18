@@ -1214,13 +1214,16 @@ int main(int argc, char** argv) {
                 while (!prefilling.empty() && pf_budget > 0 && !cancel_pending.load()) {
                     auto& pr = prefilling.front();
                     const int n = (int)pr.prompt.size();
-                    int B = std::min(pf_budget, n - pr.pf_off);
+                    // Size a fair chunk as if the peer started with a fresh round budget.
+                    const int cap = fair_prefill ? std::min(eng.pf_chunk, prefill_cap()) : pf_budget;
+                    int B = std::min(cap, n - pr.pf_off);
                     if (ckpt_iv > 0) {
                         int next_ckpt = ((pr.pf_off / ckpt_iv) + 1) * ckpt_iv;
                         if (pr.pf_off + B > next_ckpt && next_ckpt < n) {
                             B = next_ckpt - pr.pf_off;
                         }
                     }
+                    if (B > pf_budget) break;
                     const bool is_last = (pr.pf_off + B == n);
                     const bool do_df = pr.pop_df;
                     int64_t first_tok = 0;
@@ -1321,7 +1324,7 @@ int main(int argc, char** argv) {
             }
 
             // 2a. DFlash2 Speculative Decode fast path: Single-slot (B=1) AND Batched Multi-Slot (B=2..max_slots)!
-            if (allow_batch_dflash && active.size() == 1 && (prefilling.empty() || fair_prefill)) {
+            if (allow_batch_dflash && active.size() == 1 && prefilling.empty()) {
                 auto& r0 = active[0];
                 bool pending_empty = true;
                 if (r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot]) {
@@ -1342,11 +1345,7 @@ int main(int argc, char** argv) {
                     (r0.in_think
                         ? (r0.think_tokens_generated + eng.df_verify_T > r0.think_budget)
                         : (r0.think_budget < eng.df_verify_T)));
-                // A full verify window can extend beyond max_new into pages reserved for prefill.
-                const bool df_pages_safe = prefilling.empty() || !eng.d_kv_page_table ||
-                    (r0.slot >= 0 && r0.slot < (int)eng.slot_kv_reserved_pages.size() &&
-                     eng.kv_pages_needed_for(r0.pos + eng.df_verify_T) <= eng.slot_kv_reserved_pages[r0.slot]);
-                if (hs_allow_df && df_pages_safe && r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot] && pending_empty &&
+                if (hs_allow_df && r0.slot >= 0 && r0.slot < Qwen4IQEngine::MAX_BATCH_SLOTS && eng.slot_df_valid[r0.slot] && pending_empty &&
                     df_budget_safe && r0.pos + eng.df_verify_T < max_ctx_limit - 2 && r0.gen_cnt < r0.max_new) {
                     int64_t df_toks[Qwen4IQEngine::MAX_BATCH_SLOTS];
                     int max_acc = std::min(r0.max_new - r0.gen_cnt, max_ctx_limit - 2 - r0.pos);
@@ -1400,9 +1399,9 @@ int main(int argc, char** argv) {
                             eng.slot_scheduler.release_slot(r0.slot);
                             eng.slot_df_valid[r0.slot] = false;
                             active.clear();
-                            if (prefilling.empty()) eng.rebalance_experts(6);
+                            eng.rebalance_experts(6);
                         }
-                        continue;
+                            continue;
                     }
                 }
             } else if (allow_batch_dflash && active.size() >= 2 && active.size() <= (size_t)eng.max_slots) {
