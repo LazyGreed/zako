@@ -281,17 +281,21 @@ class EngineWorker:
                 return stream.readline()
 
     def _enqueue_bounded(self, q: "queue.Queue[Tuple[str, Any]]", item: Tuple[str, Any]) -> None:
+        # Never block the shared reader thread on one slow or abandoned consumer:
+        # a full queue drops its oldest event and keeps the newest.
         try:
-            q.put(item, timeout=1.0)
+            q.put_nowait(item)
+            return
         except queue.Full:
-            try:
-                q.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                q.put_nowait(item)
-            except queue.Full:
-                pass
+            pass
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
 
     def _fail_all_queues(self, reason: str) -> None:
         with self._q_lock:

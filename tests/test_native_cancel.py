@@ -152,3 +152,108 @@ def test_batch_timeout_writes_cancel_rid_and_ignores_broken_pipe():
     assert len(proc.writes) == 2
     rid = proc.writes[0].split()[1]
     assert proc.writes[1] == f"CANCEL {rid}\n"
+
+
+def _wait_registered(worker, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with worker._q_lock:
+            if worker._queues:
+                return next(iter(worker._queues.values()))
+        time.sleep(0.005)
+    raise AssertionError("request never registered")
+
+
+def test_enqueue_bounded_on_full_queue_is_non_blocking_and_keeps_newest():
+    worker = _make_batch_worker()
+    q = queue.Queue(maxsize=1)
+    q.put(("tokens", [1]))
+    start = time.monotonic()
+    worker._enqueue_bounded(q, ("tokens", [2]))
+    assert time.monotonic() - start < 0.2
+    assert q.qsize() == 1
+    assert q.get_nowait() == ("tokens", [2])
+
+
+def test_batch_reader_full_abandoned_queue_does_not_block_survivor():
+    worker = _make_batch_worker()
+    proc = _FakeProc()
+    worker.proc = proc
+    abandoned = queue.Queue(maxsize=1)
+    abandoned.put(("tokens", [0]))
+    survivor = queue.Queue()
+    worker._queues = {"abandoned": abandoned, "survivor": survivor}
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as proc.stdout, os.fdopen(write_fd, "w") as writer:
+        reader = threading.Thread(target=worker._batch_reader_loop, daemon=True)
+        reader.start()
+        writer.write("TOK abandoned 1\nTOK survivor 9\n")
+        writer.flush()
+        start = time.monotonic()
+        assert survivor.get(timeout=2) == ("tokens", [9])
+        assert time.monotonic() - start < 0.5
+        assert abandoned.qsize() <= 1
+        worker._stop_ev.set()
+        reader.join(timeout=2)
+        assert not reader.is_alive()
+
+
+def test_batch_disconnect_with_full_queue_releases_slot_for_next_request():
+    worker = _make_batch_worker(max_queue_size=1, max_inflight=1)
+    proc = _FakeProc()
+    worker.proc = proc
+    gen = worker.stream_tokens([1], max_new=5, stop_ids=[])
+    got = {}
+
+    def _consume():
+        got["event"] = next(gen)
+
+    consumer = threading.Thread(target=_consume)
+    consumer.start()
+    q = _wait_registered(worker)
+    q.put(("tokens", [1]))
+    consumer.join(timeout=2)
+    assert got["event"] == ("tokens", [1])
+    q.put(("tokens", [2]))  # queue is full when the consumer disconnects
+    gen.close()
+    with worker._q_lock:
+        assert not worker._queues
+    assert proc.writes[-1].startswith("CANCEL ")
+
+    gen2 = worker.stream_tokens([2], max_new=5, stop_ids=[])
+    got2 = {}
+
+    def _consume2():
+        got2["event"] = next(gen2)
+
+    consumer2 = threading.Thread(target=_consume2)
+    consumer2.start()
+    q2 = _wait_registered(worker)
+    q2.put(("tokens", [7]))
+    consumer2.join(timeout=2)
+    assert got2["event"] == ("tokens", [7])
+    gen2.close()
+
+
+def test_batch_cancel_is_idempotent_when_cancelled_and_closed():
+    worker = _make_batch_worker()
+    proc = _FakeProc()
+    worker.proc = proc
+    cancel_ev = threading.Event()
+    gen = worker.stream_tokens([1], max_new=5, stop_ids=[], cancel_event=cancel_ev)
+
+    def _consume():
+        try:
+            next(gen)
+        except StopIteration:
+            pass
+
+    consumer = threading.Thread(target=_consume)
+    consumer.start()
+    _wait_registered(worker)
+    cancel_ev.set()
+    consumer.join(timeout=2)
+    gen.close()
+    gen.close()
+    rid = proc.writes[0].split()[1]
+    assert [w for w in proc.writes if w.startswith("CANCEL ")] == [f"CANCEL {rid}\n"]
