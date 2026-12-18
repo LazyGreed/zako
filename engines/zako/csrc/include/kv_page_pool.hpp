@@ -431,35 +431,46 @@ public:
         if (needed_tokens <= 0) {
             return true;
         }
-        const int32_t needed_pages = (needed_tokens + page_tokens_ - 1) / page_tokens_;
+        // Overflow-safe ceiling division for any positive needed_tokens.
+        const int32_t needed_pages = (needed_tokens - 1) / page_tokens_ + 1;
         if (needed_pages > max_logical_pages_per_slot_) {
             return false;
         }
 
         auto& pages = slot_pages_[static_cast<size_t>(slot)];
         const size_t pages_before_growth = pages.size();
-        while (static_cast<int32_t>(pages.size()) < needed_pages) {
+        std::vector<int32_t> filled; // logical pages allocated by this request
+        for (int32_t logical_pg = 0; logical_pg < needed_pages; ++logical_pg) {
+            const size_t idx = static_cast<size_t>(logical_pg);
+            if (logical_pg < static_cast<int32_t>(pages.size()) && pages[idx] >= 0) {
+                continue;
+            }
             const int32_t phys = allocate_page();
             if (phys < 0) {
-                // Atomic growth: unwind only the pages appended by this request.
-                while (pages.size() > pages_before_growth) {
-                    const auto logical_pg = static_cast<int>(pages.size()) - 1;
-                    const int32_t appended = pages.back();
-                    pages.pop_back();
-                    page_table_at(slot, logical_pg) = -1;
-                    if (appended >= 0) {
-                        decrement_ref_and_recycle(appended);
+                // Atomic growth: unwind only the pages filled by this request.
+                for (auto it = filled.rbegin(); it != filled.rend(); ++it) {
+                    const size_t filled_idx = static_cast<size_t>(*it);
+                    const int32_t allocated = pages[filled_idx];
+                    pages[filled_idx] = -1;
+                    page_table_at(slot, *it) = -1;
+                    if (allocated >= 0) {
+                        decrement_ref_and_recycle(allocated);
                     }
                 }
+                pages.resize(pages_before_growth);
                 slot_reserved_pages_[static_cast<size_t>(slot)] =
                     static_cast<int32_t>(pages.size());
                 return false;
             }
-            const int32_t logical_pg = static_cast<int32_t>(pages.size());
-            pages.push_back(phys);
+            if (logical_pg < static_cast<int32_t>(pages.size())) {
+                pages[idx] = phys;
+            } else {
+                pages.push_back(phys);
+            }
             page_table_at(slot, logical_pg) = phys;
-            slot_reserved_pages_[static_cast<size_t>(slot)] = static_cast<int32_t>(pages.size());
+            filled.push_back(logical_pg);
         }
+        slot_reserved_pages_[static_cast<size_t>(slot)] = static_cast<int32_t>(pages.size());
         return true;
     }
 
