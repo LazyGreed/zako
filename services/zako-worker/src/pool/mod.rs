@@ -1020,6 +1020,104 @@ mod tests {
         }
     }
 
+    /// Holds every load open until the gate opens, so callers can be cancelled mid-load.
+    struct GatedFactory {
+        loads: AtomicUsize,
+        gate: watch::Receiver<bool>,
+        mocks: StdMutex<Vec<MockEngine>>,
+    }
+
+    impl EngineFactory for GatedFactory {
+        fn load<'a>(&'a self, entry: &'a ModelPoolEntry) -> BoxFuture<'a, WorkerResult<EngineHandle>> {
+            self.loads.fetch_add(1, Ordering::Relaxed);
+            let (mock, _) = spawn_mock(&entry.model_id, false);
+            let path = mock.path.clone();
+            self.mocks.lock().unwrap().push(mock);
+            let mut gate = self.gate.clone();
+            Box::pin(async move {
+                while !*gate.borrow_and_update() {
+                    gate.changed()
+                        .await
+                        .map_err(|_| WorkerError::Internal("load gate closed".into()))?;
+                }
+                EngineHandle::connect_uds(path, None, Duration::from_secs(2)).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_leave_one_bounded_reservation_and_reusable_engine() {
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let factory = Arc::new(GatedFactory {
+            loads: AtomicUsize::new(0),
+            gate: gate_rx,
+            mocks: StdMutex::new(Vec::new()),
+        });
+        let pool = ModelPool::new(64.0, None, vec![entry("gated")], factory.clone());
+
+        let callers: Vec<_> = (0..4)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { pool.acquire("gated", false, false).await })
+            })
+            .collect();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while factory.loads.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("shared load started");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let loading = pool.health_snapshot().await;
+        assert_eq!(loading.models[0].state, SlotState::Loading);
+        assert_eq!(loading.active_requests, 0, "waiters hold no lease while loading");
+        let reserved = loading.models[0].estimated_memory_gib;
+        assert!(reserved > 0.0);
+        let used = pool.memory_stats().await.1;
+        assert!((used - reserved).abs() < 1e-3, "one reservation while loading: {used}");
+
+        for caller in &callers {
+            caller.abort();
+        }
+        for caller in callers {
+            assert!(caller.await.is_err_and(|err| err.is_cancelled()));
+        }
+
+        // The detached load owns the transition: opening the gate must still finish it.
+        gate_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if pool.health_snapshot().await.models[0].state == SlotState::Ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("load completes after all callers were dropped");
+
+        let ready = pool.health_snapshot().await;
+        assert_eq!(ready.models[0].load_count, 1);
+        assert_eq!(ready.active_requests, 0, "cancelled waiters mint no lease");
+        assert_eq!(factory.loads.load(Ordering::Relaxed), 1, "no duplicate load");
+        let used = pool.memory_stats().await.1;
+        assert!((used - reserved).abs() < 1e-3, "reservation stays bounded: {used}");
+
+        // The engine loaded for nobody is reused instead of loaded again.
+        let (_, handle) = pool.acquire("gated", false, false).await.unwrap();
+        assert_eq!(factory.loads.load(Ordering::Relaxed), 1, "cached engine reused");
+        let (_, mut stream) = handle.generate_stream(request()).await.unwrap();
+        assert!(matches!(next_event(&mut stream).await, EngineEvent::Tokens { .. }));
+        assert!(matches!(next_event(&mut stream).await, EngineEvent::Done(_)));
+        pool.release("gated").await;
+        let after = pool.health_snapshot().await;
+        assert_eq!(after.active_requests, 0);
+        assert_eq!(after.models[0].load_count, 1);
+    }
+
     #[tokio::test]
     async fn independent_replica_loss_leaves_sibling_finishing() {
         let factory = Arc::new(MockFactory {
