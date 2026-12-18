@@ -27,6 +27,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 
@@ -69,6 +70,15 @@ struct ReplaySsmRingView {
     uint64_t*      d_ring_conv_hash = nullptr; // [max_slots] conv1d state fingerprint for stale-ring guard
 };
 
+// Type-erased ledger hook so the ring can enforce caps and return its bytes on
+// destroy without pulling the engine's ledger header into this kernel header.
+struct ReplaySsmLedgerSink {
+    void* ctx = nullptr;
+    bool (*check)(void* ctx, size_t bytes, const char* tag, char* err, size_t err_cap) = nullptr;
+    void (*record)(void* ctx, void* ptr, size_t bytes, const char* tag) = nullptr;
+    void (*release)(void* ctx, void* ptr) = nullptr;
+};
+
 // Owning host container for the ReplaySSM ring buffer across all GDN layers.
 template <int L = REPLAYSSM_DEFAULT_L>
 struct ReplaySsmRingState {
@@ -86,6 +96,8 @@ struct ReplaySsmRingState {
     uint64_t*      d_ring_conv_hash = nullptr;
     int            max_slots        = 0;
     int            num_layers       = NUM_LAYERS;
+    ReplaySsmLedgerSink ledger{};
+    bool           ledger_recorded = false;
 
     static constexpr size_t bytes_per_step_per_layer() {
         return (size_t)K_DIM * sizeof(__nv_bfloat16)
@@ -103,11 +115,25 @@ struct ReplaySsmRingState {
              + (size_t)max_slots_ * (sizeof(int) + sizeof(uint64_t));
     }
 
-    cudaError_t allocate(int max_slots_, int num_layers_ = NUM_LAYERS) {
+    cudaError_t allocate(int max_slots_, int num_layers_ = NUM_LAYERS,
+                         ReplaySsmLedgerSink ledger_ = {}) {
         destroy();
         max_slots  = max_slots_;
         num_layers = num_layers_;
+        ledger     = ledger_;
         const size_t total_steps = (size_t)num_layers * (size_t)max_slots * (size_t)L;
+        const size_t charge_bytes = total_bytes(max_slots_, num_layers_);
+
+        if (ledger.check) {
+            char err[256] = {};
+            if (!ledger.check(ledger.ctx, charge_bytes, "replayssm_ring", err, sizeof(err))) {
+                fprintf(stderr, "%s\n", err[0] ? err : "[ReplaySSM] ring allocation rejected by ledger cap");
+                max_slots  = 0;
+                num_layers = 0;
+                ledger     = {};
+                return cudaErrorMemoryAllocation;
+            }
+        }
 
         cudaError_t err = cudaSuccess;
         if ((err = cudaMalloc(&d_ring_k,         total_steps * K_DIM * sizeof(__nv_bfloat16))) != cudaSuccess) { destroy(); return err; }
@@ -119,10 +145,19 @@ struct ReplaySsmRingState {
         if ((err = cudaMalloc(&d_ring_conv_hash, (size_t)max_slots * sizeof(uint64_t))) != cudaSuccess) { destroy(); return err; }
         if ((err = cudaMemset(d_ring_len,       0, (size_t)max_slots * sizeof(int))) != cudaSuccess) { destroy(); return err; }
         if ((err = cudaMemset(d_ring_conv_hash, 0, (size_t)max_slots * sizeof(uint64_t))) != cudaSuccess) { destroy(); return err; }
+
+        if (ledger.record) {
+            ledger.record(ledger.ctx, d_ring_k, charge_bytes, "replayssm_ring");
+            ledger_recorded = true;
+        }
         return cudaSuccess;
     }
 
     void destroy() {
+        if (ledger_recorded && ledger.release && d_ring_k) {
+            ledger.release(ledger.ctx, d_ring_k);
+        }
+        ledger_recorded = false;
         if (d_ring_k)         { cudaFree(d_ring_k);         d_ring_k         = nullptr; }
         if (d_ring_v)         { cudaFree(d_ring_v);         d_ring_v         = nullptr; }
         if (d_ring_k_inv)     { cudaFree(d_ring_k_inv);     d_ring_k_inv     = nullptr; }
@@ -132,6 +167,7 @@ struct ReplaySsmRingState {
         if (d_ring_conv_hash) { cudaFree(d_ring_conv_hash); d_ring_conv_hash = nullptr; }
         max_slots  = 0;
         num_layers = 0;
+        ledger     = {};
     }
 
     cudaError_t reset_all(cudaStream_t stream = nullptr) {

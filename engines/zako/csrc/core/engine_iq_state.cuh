@@ -465,6 +465,15 @@ struct Qwen4IQEngine {
     bool           slot_gdn_fp32_dirty[MAX_BATCH_SLOTS]{};
     inline void ensure_slot_gdn_bf16(int lane);
     inline void ensure_slot_gdn_fp32(int lane);
+    static bool replayssm_ledger_check(void* ctx, size_t bytes, const char* tag, char* err, size_t err_cap) {
+        return static_cast<bw_contract::AllocationLedger*>(ctx)->check_before_alloc(bytes, true, tag, err, err_cap);
+    }
+    static void replayssm_ledger_record(void* ctx, void* ptr, size_t bytes, const char* tag) {
+        static_cast<bw_contract::AllocationLedger*>(ctx)->record_alloc(ptr, bytes, true, tag);
+    }
+    static void replayssm_ledger_release(void* ctx, void* ptr) {
+        static_cast<bw_contract::AllocationLedger*>(ctx)->record_free(ptr, true);
+    }
     inline bool replayssm_ready() const {
         return use_replayssm_gdn && !replayssm_alloc_failed &&
                replayssm_ring.d_ring_len != nullptr &&
@@ -475,9 +484,15 @@ struct Qwen4IQEngine {
     inline bool ensure_replayssm_ring() {
         if (!use_replayssm_gdn || replayssm_alloc_failed) return false;
         if (max_slots <= 1 || !d_gdn_commit_desc || !d_gdn_conv_state_all[0]) return false;
-        if (replayssm_ring.d_ring_len != nullptr && replayssm_ring.max_slots == max_slots) return true;
+        if (replayssm_ring.d_ring_len != nullptr) {
+            if (replayssm_ring.max_slots == max_slots) return true;
+            // Never shrink the ring below live lanes; a grow is only safe while idle.
+            if (max_slots < replayssm_ring.max_slots || slot_scheduler.active_count() > 0) return false;
+        }
         if (in_graph_capture) return false;
-        cudaError_t err = replayssm_ring.allocate(max_slots, 30);
+        q4iq::ReplaySsmLedgerSink ring_ledger{
+            &alloc_ledger, replayssm_ledger_check, replayssm_ledger_record, replayssm_ledger_release};
+        cudaError_t err = replayssm_ring.allocate(max_slots, 30, ring_ledger);
         if (err != cudaSuccess) {
             replayssm_alloc_failed = true;
             fprintf(stderr, "[ReplaySSM] Lazy ring allocation failed (%s); falling back to fused GDN commit\n",
