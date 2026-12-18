@@ -10,6 +10,7 @@ const MAX_PENDING: usize = 64;
 const FIFO_AFTER: u64 = 16;
 const MAX_HINTS: usize = 256;
 const HINT_TTL: Duration = Duration::from_secs(300);
+const MAX_SHADOW_TRACE: usize = 32;
 // Shadow scoring only ranks available peers. It never changes the live pick.
 const DEFAULT_SERVICE_MS: f64 = 1_000.0;
 const SERVICE_EWMA_ALPHA: f64 = 0.3;
@@ -100,6 +101,18 @@ pub(super) struct ShadowScore {
     pub(super) warm: bool,
 }
 
+// Bounded decision trace: node names and estimates only. Prompt text, affinity
+// keys and user identities are never retained.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ShadowTrace {
+    pub(super) actual: String,
+    pub(super) fastest: Option<String>,
+    pub(super) actual_ms: f64,
+    pub(super) fastest_ms: Option<f64>,
+    pub(super) tied: bool,
+    pub(super) eligible: usize,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Dispatcher {
     // Endpoint identity survives a bootstrap node being renamed by its first heartbeat.
@@ -112,6 +125,7 @@ pub(super) struct Dispatcher {
     shadow: bool,
     observed: HashMap<String, ServiceSample>,
     shadow_last: Mutex<Option<Vec<ShadowScore>>>,
+    shadow_trace: Mutex<VecDeque<ShadowTrace>>,
 }
 
 impl Dispatcher {
@@ -268,40 +282,87 @@ impl ClusterInner {
 
     // Record, never route: the estimate is only kept for inspection while the
     // opt-in shadow flag is set. Priority order is left exactly as configured.
-    fn record_shadow(&self, w: &Waiter, hint: Option<u64>, nodes: &[&ClusterNode]) {
-        let scores = self.serial.shadow.then(|| {
-            let group = self.group(w);
-            let hints_apply = !group
-                .is_some_and(|g| matches!(g.strategy.as_str(), "priority" | "round_robin"));
-            let warm_url = if hints_apply {
-                hint.and_then(|key| {
-                    self.serial
-                        .hints
-                        .iter()
-                        .rev()
-                        .find(|(k, _, at)| *k == key && at.elapsed() < HINT_TTL)
-                        .map(|(_, url, _)| url.as_str())
-                })
-            } else {
-                None
-            };
-            nodes
-                .iter()
-                .map(|n| {
-                    let warm = warm_url == Some(n.base_url.as_str());
-                    ShadowScore {
-                        node: n.name.clone(),
-                        predicted_finish_ms: self.serial.predict_finish_ms(
-                            n,
-                            self.serial.count(&n.base_url),
-                            warm,
-                        ),
+    fn record_shadow(
+        &self,
+        w: &Waiter,
+        hint: Option<u64>,
+        nodes: &[&ClusterNode],
+        actual: &ClusterNode,
+    ) {
+        if !self.serial.shadow {
+            *self.serial.shadow_last.lock().unwrap() = None;
+            return;
+        }
+        let group = self.group(w);
+        let hints_apply =
+            !group.is_some_and(|g| matches!(g.strategy.as_str(), "priority" | "round_robin"));
+        let warm_url = if hints_apply {
+            hint.and_then(|key| {
+                self.serial
+                    .hints
+                    .iter()
+                    .rev()
+                    .find(|(k, _, at)| *k == key && at.elapsed() < HINT_TTL)
+                    .map(|(_, url, _)| url.as_str())
+            })
+        } else {
+            None
+        };
+        let scores: Vec<ShadowScore> = nodes
+            .iter()
+            .map(|n| {
+                let warm = warm_url == Some(n.base_url.as_str());
+                ShadowScore {
+                    node: n.name.clone(),
+                    predicted_finish_ms: self.serial.predict_finish_ms(
+                        n,
+                        self.serial.count(&n.base_url),
                         warm,
-                    }
-                })
-                .collect()
-        });
-        *self.serial.shadow_last.lock().unwrap() = scores;
+                    ),
+                    warm,
+                }
+            })
+            .collect();
+        // Priority tiers stay authoritative: compare only inside the tier the
+        // live choice came from. Otherwise every eligible peer competes.
+        let tier = group
+            .filter(|g| g.strategy == "priority")
+            .and_then(|g| g.members.iter().position(|name| name == &actual.name));
+        let in_tier = |name: &str| match tier {
+            Some(t) => group.is_some_and(|g| g.members.iter().position(|n| n == name) == Some(t)),
+            None => true,
+        };
+        // min_by keeps the first of equal minima, so ties follow live order.
+        let fastest = scores
+            .iter()
+            .filter(|s| in_tier(&s.node))
+            .min_by(|x, y| x.predicted_finish_ms.total_cmp(&y.predicted_finish_ms));
+        let fastest_ms = fastest.map(|s| s.predicted_finish_ms);
+        let entry = ShadowTrace {
+            actual: actual.name.clone(),
+            fastest: fastest.map(|s| s.node.clone()),
+            actual_ms: scores
+                .iter()
+                .find(|s| s.node == actual.name)
+                .map_or(f64::INFINITY, |s| s.predicted_finish_ms),
+            fastest_ms,
+            tied: fastest_ms.is_some_and(|min| {
+                scores
+                    .iter()
+                    .filter(|s| in_tier(&s.node) && s.predicted_finish_ms == min)
+                    .count()
+                    > 1
+            }),
+            eligible: scores.iter().filter(|s| in_tier(&s.node)).count(),
+        };
+        {
+            let mut trace = self.serial.shadow_trace.lock().unwrap();
+            if trace.len() == MAX_SHADOW_TRACE {
+                trace.pop_front();
+            }
+            trace.push_back(entry);
+        }
+        *self.serial.shadow_last.lock().unwrap() = Some(scores);
     }
 
     fn choose(&self, w: &Waiter, hint: Option<u64>, cluster: &ClusterState) -> ClusterNode {
@@ -310,30 +371,32 @@ impl ClusterInner {
         if let Some(g) = group {
             nodes.sort_by_key(|n| g.members.iter().position(|name| name == &n.name));
         }
-        self.record_shadow(w, hint, &nodes);
-        if group.is_some_and(|g| g.strategy == "priority") {
-            return nodes[0].clone();
-        }
-        if nodes.iter().any(|n| n.active_requests == 0) {
-            nodes.retain(|n| n.active_requests == 0);
-        }
-        let cursor = cluster.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        if !group.is_some_and(|g| g.strategy == "round_robin") {
-            if let Some(key) = hint {
-                if let Some((_, url, _)) = self
-                    .serial
-                    .hints
-                    .iter()
-                    .rev()
-                    .find(|(k, _, at)| *k == key && at.elapsed() < HINT_TTL)
-                {
-                    if let Some(node) = nodes.iter().find(|n| n.base_url == *url) {
-                        return (*node).clone();
-                    }
-                }
+        let actual = if group.is_some_and(|g| g.strategy == "priority") {
+            nodes[0].clone()
+        } else {
+            if nodes.iter().any(|n| n.active_requests == 0) {
+                nodes.retain(|n| n.active_requests == 0);
             }
-        }
-        nodes[cursor % nodes.len()].clone()
+            let cursor = cluster.rr_cursor.fetch_add(1, Ordering::Relaxed);
+            let hinted = if group.is_some_and(|g| g.strategy == "round_robin") {
+                None
+            } else {
+                hint.and_then(|key| {
+                    self.serial
+                        .hints
+                        .iter()
+                        .rev()
+                        .find(|(k, _, at)| *k == key && at.elapsed() < HINT_TTL)
+                        .and_then(|(_, url, _)| nodes.iter().find(|n| n.base_url == *url))
+                        .copied()
+                })
+            };
+            hinted
+                .cloned()
+                .unwrap_or_else(|| nodes[cursor % nodes.len()].clone())
+        };
+        self.record_shadow(w, hint, &nodes, &actual);
+        actual
     }
 }
 
@@ -1098,6 +1161,19 @@ mod tests {
         scores
     }
 
+    fn shadow_trace(c: &ClusterState) -> Vec<ShadowTrace> {
+        c.inner
+            .read()
+            .unwrap()
+            .serial
+            .shadow_trace
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     #[test]
     fn shadow_opt_in_parsing_is_strict() {
         for raw in ["1", "true", "YES", " on "] {
@@ -1207,10 +1283,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shadow_trace_is_bounded_and_carries_no_private_inputs() {
+        let c = pool(1);
+        enable_shadow(&c);
+        for _ in 0..MAX_SHADOW_TRACE + 2 {
+            drop(request(&c, "private-user", 0).await);
+        }
+        let trace = shadow_trace(&c);
+        assert_eq!(trace.len(), MAX_SHADOW_TRACE);
+        assert!(trace
+            .iter()
+            .all(|t| t.eligible == 1 && t.actual == "a" && t.fastest.as_deref() == Some("a")));
+        let debug = format!("{trace:?}");
+        assert!(!debug.contains("private-user"));
+        assert!(!debug.contains("remember this"));
+    }
+
+    #[tokio::test]
+    async fn shadow_trace_breaks_ties_by_live_order_without_rerouting() {
+        let c = pool(2);
+        enable_shadow(&c);
+        let (_node, lease) = request(&c, "a", 0).await;
+        let order: Vec<String> = shadow_scores(&c)
+            .unwrap()
+            .iter()
+            .map(|s| s.node.clone())
+            .collect();
+        drop(lease);
+        c.inner.write().unwrap().serial.observed.clear();
+        let (_node, lease) = request(&c, "a", 0).await;
+        let scores = shadow_scores(&c).unwrap();
+        let trace = shadow_trace(&c);
+        let last = trace.last().unwrap();
+        assert_eq!(last.fastest.as_deref(), Some(scores[0].node.as_str()));
+        assert!(last.tied);
+        assert_eq!(last.actual, order[1]);
+        assert_eq!(last.actual_ms, scores[1].predicted_finish_ms);
+        assert_ne!(Some(last.actual.as_str()), last.fastest.as_deref());
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn shadow_trace_ignores_stale_hints_and_held_peers() {
+        let c = pool(2);
+        enable_shadow(&c);
+        let (_node, lease) = request(&c, "a", 0).await;
+        let order: Vec<String> = shadow_scores(&c)
+            .unwrap()
+            .iter()
+            .map(|s| s.node.clone())
+            .collect();
+        drop(lease);
+        let key = prefix("a", "q", PROMPT).unwrap();
+        {
+            let mut inner = c.inner.write().unwrap();
+            inner.serial.observed.clear();
+            inner.serial.hints.push_back((
+                key,
+                format!("http://{}", order[1]),
+                Instant::now() - HINT_TTL - Duration::from_secs(1),
+            ));
+        }
+        let (_node, lease) = request(&c, "a", 0).await;
+        let scores = shadow_scores(&c).unwrap();
+        assert!(scores.iter().all(|s| !s.warm));
+        assert_eq!(
+            shadow_trace(&c).last().unwrap().fastest.as_deref(),
+            Some(scores[0].node.as_str())
+        );
+        drop(lease);
+
+        c.update_node_fields(&order[1], &json!({"hold": true}));
+        c.inner.write().unwrap().serial.observed.clear();
+        let (_node, lease) = request(&c, "a", 0).await;
+        let scores = shadow_scores(&c).unwrap();
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].node, order[0]);
+        let mut trace = shadow_trace(&c);
+        let last = trace.pop().unwrap();
+        assert_eq!(last.eligible, 1);
+        assert_eq!(last.fastest.as_deref(), Some(order[0].as_str()));
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn shadow_trace_stays_in_the_priority_tier_and_live_order() {
+        let c = pool(2);
+        enable_shadow(&c);
+        c.apply_routing_groups(&[RoutingGroupRecord {
+            name: "q".into(),
+            members_json: r#"["b","a"]"#.into(),
+            strategy: "priority".into(),
+            description: String::new(),
+            updated_at: 1.0,
+        }]);
+        c.inner.write().unwrap().serial.observed.insert(
+            "http://a".into(),
+            ServiceSample {
+                mean_ms: 1.0,
+                samples: 1,
+            },
+        );
+        let (node, lease) = request(&c, "a", 0).await;
+        assert_eq!(node.name, "b");
+        let scores = shadow_scores(&c).unwrap();
+        assert_eq!(
+            scores.iter().map(|s| s.node.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a"]
+        );
+        assert!(scores[1].predicted_finish_ms < scores[0].predicted_finish_ms);
+        let trace = shadow_trace(&c);
+        let last = trace.last().unwrap();
+        assert_eq!(last.eligible, 1);
+        assert_eq!(last.actual, "b");
+        assert_eq!(last.fastest.as_deref(), Some("b"));
+        drop(lease);
+    }
+
+    #[tokio::test]
     async fn shadow_is_off_by_default() {
         let c = pool(1);
         let (_node, lease) = request(&c, "a", 0).await;
         assert!(shadow_scores(&c).is_none());
+        assert!(shadow_trace(&c).is_empty());
         drop(lease);
     }
 }
