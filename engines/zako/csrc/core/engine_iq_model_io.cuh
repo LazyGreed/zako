@@ -57,8 +57,8 @@ struct Q4IQFile {
     // Opt-in bounded single-buffer read-ahead. Disabled by default, so
     // read_slice keeps the synchronous 64 MiB loop. When enabled, one staging
     // buffer bounded by `readahead_cap` is reused: the next chunk is hinted to
-    // the page cache while the current chunk is copied out. Cancellation is
-    // polled between chunks and releases the staging buffer.
+    // the page cache before the current chunk is read. Cancellation is polled
+    // between chunks and releases the staging buffer.
     size_t readahead_cap = 0;
     std::vector<uint8_t> readahead_staging;
 
@@ -96,28 +96,30 @@ struct Q4IQFile {
     // released and the file positioned after the last staged chunk.
     template <class Cancelled>
     size_t read_slice_buffered_until(uint64_t file_off, void* dst, size_t nbytes, Cancelled&& cancelled) {
-        fseeko(fp, (int64_t)file_off, SEEK_SET);
         if (nbytes == 0) return 0;
+        fseeko(fp, (int64_t)file_off, SEEK_SET);
         if (!readahead_enabled()) { read_slice_sync(dst, nbytes); return nbytes; }
-        const size_t chunk_cap = std::min<size_t>(readahead_cap, nbytes ? nbytes : 1);
-        if (readahead_staging.capacity() < chunk_cap) readahead_staging.reserve(chunk_cap);
-        readahead_staging.resize(chunk_cap);
+        if (cancelled()) return 0; // no staging for an already-cancelled read
+        const size_t chunk_cap = std::min(readahead_cap, nbytes);
+        // High-water sizing: never shrink, so a small tensor between large ones
+        // does not re-zero the buffer on the next resize.
+        if (readahead_staging.size() < chunk_cap) readahead_staging.resize(chunk_cap);
         uint8_t* p = reinterpret_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < nbytes) {
-            if (cancelled()) { release_readahead_staging(); break; }
-            const size_t chunk = std::min<size_t>(nbytes - done, chunk_cap);
+            const size_t chunk = std::min(nbytes - done, chunk_cap);
+#if defined(__linux__)
+            // Hint the next chunk before blocking on this one, so the kernel
+            // fills the page cache during the read, not just the copy-out.
+            if (done + chunk < nbytes)
+                ::readahead(fileno(fp), (off_t)(file_off + done + chunk),
+                            std::min(nbytes - done - chunk, chunk_cap));
+#endif
             const size_t got = fread(readahead_staging.data(), 1, chunk, fp);
             if (got == 0) { fprintf(stderr, "Short read in %s\n", path.c_str()); std::exit(1); }
-#if defined(__linux__)
-            // Hint the next chunk while this one is copied out; the single
-            // staging buffer never grows past chunk_cap.
-            if (done + got < nbytes)
-                ::readahead(fileno(fp), (off_t)(file_off + done + got),
-                            std::min<size_t>(nbytes - done - got, chunk_cap));
-#endif
             memcpy(p + done, readahead_staging.data(), got);
             done += got;
+            if (done < nbytes && cancelled()) { release_readahead_staging(); break; }
         }
         return done;
     }
