@@ -288,9 +288,19 @@ inline QsaSparsePlan qsa_sparse_plan(bool indexer_active, bool use_sparse, bool 
 
 #if !defined(ZAKO_QSA_PROFILE_STANDALONE)
 
+#include "kernels_iq_hc_cluster.cuh"
+
 // Wave 99: Per-layer CUDA Graph body helpers (100% identical kernels to eager decode/verify!)
 // Canonical single-source-of-truth layer execution helpers (called by BOTH eager path and CUDA Graph capture).
 inline void Qwen4IQEngine::run_layer_hc_down_inj(const GMat& W, int B, bool exact_path, bool need_dense_q8) {
+    if (exact_path &&
+        q4iq::can_use_hc_down_inj_cluster2(gpu_sm_major, B, W.N, W.K, W.is_s8tc, d_q8_8192 != nullptr)) {
+        #define CALL_HC_CLU2(GT) CUDA_CHECK(q4iq::launch_hc_down_inj_cluster2<GT>( \
+            W.ptr, d_q8_8192, d_hc_down, need_dense_q8 ? d_q8_256 : nullptr, d_inj_w, W.N, W.K, B, stream))
+        DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_CLU2);
+        #undef CALL_HC_CLU2
+        return;
+    }
     if (exact_path && B <= std::max(max_verify_T, 64) && W.is_s8tc && (W.K & 127) == 0 && d_hc_part4 != nullptr) {
         int n_tiles = (W.N + 15) >> 4;
         if (B == 1) {

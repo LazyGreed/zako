@@ -140,9 +140,33 @@ int main() {
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
     printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
-    if (prop.major < 9) {
-        fprintf(stderr, "SKIP: 2-CTA cluster DSMEM requires sm_90+ (found sm_%d%d)\n", prop.major, prop.minor);
+    if (prop.major < 12) {
+        fprintf(stderr, "SKIP: 2-CTA cluster DSMEM production path targets sm_120+ (found sm_%d%d)\n", prop.major, prop.minor);
         return 0;
+    }
+
+    // 1. Unit-test production dispatch gate boundaries
+    {
+        auto check_gate = [](bool cond, const char* msg) {
+            if (!cond) {
+                fprintf(stderr, "FAIL gate test: %s\n", msg);
+                std::exit(1);
+            }
+        };
+        check_gate(hc_cluster2_compiled_sm120(), "compiled_sm120 must be true on sm_120+ build");
+        check_gate( can_use_hc_down_inj_cluster2(12, 16, 260, 8192, true,  true),  "B=16 sm_120 valid");
+        check_gate( can_use_hc_down_inj_cluster2(12, 32, 260, 8192, true,  true),  "B=32 sm_120 valid");
+        check_gate( can_use_hc_down_inj_cluster2(12, 64, 260, 8192, true,  true),  "B=64 sm_120 valid");
+        check_gate(!can_use_hc_down_inj_cluster2(12,  1, 260, 8192, true,  true),  "B=1 rejected");
+        check_gate(!can_use_hc_down_inj_cluster2(12, 15, 260, 8192, true,  true),  "B=15 rejected");
+        check_gate(!can_use_hc_down_inj_cluster2(12, 65, 260, 8192, true,  true),  "B=65 rejected");
+        check_gate(!can_use_hc_down_inj_cluster2( 8, 32, 260, 8192, true,  true),  "sm_8x rejected");
+        check_gate(!can_use_hc_down_inj_cluster2( 9, 32, 260, 8192, true,  true),  "sm_9x rejected");
+        check_gate(!can_use_hc_down_inj_cluster2(12, 32, 256, 8192, true,  true),  "N!=260 rejected");
+        check_gate(!can_use_hc_down_inj_cluster2(12, 32, 260, 8160, true,  true),  "K%64!=0 rejected");
+        check_gate(!can_use_hc_down_inj_cluster2(12, 32, 260, 8192, false, true),  "non-s8tc rejected");
+        check_gate(!can_use_hc_down_inj_cluster2(12, 32, 260, 8192, true,  false), "null X_q8 rejected");
+        printf("Gate checks: PASS (13/13)\n");
     }
 
     constexpr int N = HC_LOW_RANK + HC_COUNT; // 260
@@ -187,6 +211,12 @@ int main() {
     k_repack_to_s8tc<GTYPE><<<(total_w + 3) / 4, 128>>>(d_W_raw, d_W_tiles, N, K, row_bytes);
     CHECK_CUDA(cudaDeviceSynchronize());
 
+    // Warm up GPU boost clock before timing loop so all B sizes run at steady clock.
+    for (int i = 0; i < 60; ++i) {
+        run_ref_sk4<GTYPE>(d_W_tiles, d_X_q8, d_hc_part4, d_down_ref, d_q8_ref, d_inj_ref, N, K, 64, 0);
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+
     const int Bs[] = {1, 4, 16, 32, 64};
     bool all_ok = true;
 
@@ -204,7 +234,7 @@ int main() {
         CHECK_CUDA(cudaMemset(d_inj_clu,  0, (size_t)B * HC_COUNT * sizeof(float)));
 
         run_ref_sk4<GTYPE>(d_W_tiles, d_X_q8, d_hc_part4, d_down_ref, d_q8_ref, d_inj_ref, N, K, B, 0);
-        launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, d_q8_clu, d_inj_clu, N, K, B, 0);
+        CHECK_CUDA(launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, d_q8_clu, d_inj_clu, N, K, B, 0));
         CHECK_CUDA(cudaDeviceSynchronize());
 
         std::vector<__nv_bfloat16> h_down_ref((size_t)B * HC_LOW_RANK), h_down_clu((size_t)B * HC_LOW_RANK);
@@ -258,7 +288,7 @@ int main() {
         // Verify BF16-only 16-row cluster kernel parity as well
         CHECK_CUDA(cudaMemset(d_down_clu, 0, (size_t)B * HC_LOW_RANK * sizeof(__nv_bfloat16)));
         CHECK_CUDA(cudaMemset(d_inj_clu,  0, (size_t)B * HC_COUNT * sizeof(float)));
-        launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, nullptr, d_inj_clu, N, K, B, 0);
+        CHECK_CUDA(launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, nullptr, d_inj_clu, N, K, B, 0));
         CHECK_CUDA(cudaDeviceSynchronize());
         CHECK_CUDA(cudaMemcpy(h_down_clu.data(), d_down_clu, h_down_clu.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
         CHECK_CUDA(cudaMemcpy(h_inj_clu.data(),  d_inj_clu,  h_inj_clu.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -284,10 +314,10 @@ int main() {
             run_ref_sk4<GTYPE>(d_W_tiles, d_X_q8, d_hc_part4, d_down_ref, d_q8_ref, d_inj_ref, N, K, B, 0);
         }, warmup, iters, 0);
         float t_clu_q8 = measure_us([&]() {
-            launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, d_q8_clu, d_inj_clu, N, K, B, 0);
+            CHECK_CUDA(launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, d_q8_clu, d_inj_clu, N, K, B, 0));
         }, warmup, iters, 0);
         float t_clu_only = measure_us([&]() {
-            launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, nullptr, d_inj_clu, N, K, B, 0);
+            CHECK_CUDA(launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, nullptr, d_inj_clu, N, K, B, 0));
         }, warmup, iters, 0);
 
         printf("| %2d | %12.2f | %16.2f | %18.2f | %12.2fx | %14.2fx | %12.3e (%d ULP) | %11.3e | %10.3e | %7d |\n",
@@ -302,6 +332,71 @@ int main() {
             all_ok = false;
         }
     }
+
+    // 2. Verify CUDA Graph capture + replay parity on production B=16, 32, 64
+    cudaStream_t cg_stream = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&cg_stream));
+    for (int B : {16, 32, 64}) {
+        CHECK_CUDA(cudaMemset(d_down_ref, 0, (size_t)B * HC_LOW_RANK * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemset(d_down_clu, 0, (size_t)B * HC_LOW_RANK * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemset(d_q8_ref,   0, (size_t)B * 8 * sizeof(block_q8_1)));
+        CHECK_CUDA(cudaMemset(d_q8_clu,   0, (size_t)B * 8 * sizeof(block_q8_1)));
+        CHECK_CUDA(cudaMemset(d_inj_ref,  0, (size_t)B * HC_COUNT * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_inj_clu,  0, (size_t)B * HC_COUNT * sizeof(float)));
+
+        run_ref_sk4<GTYPE>(d_W_tiles, d_X_q8, d_hc_part4, d_down_ref, d_q8_ref, d_inj_ref, N, K, B, cg_stream);
+        CHECK_CUDA(cudaStreamSynchronize(cg_stream));
+
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(cg_stream, cudaStreamCaptureModeGlobal));
+        CHECK_CUDA(launch_hc_down_inj_cluster2<GTYPE>(d_W_tiles, d_X_q8, d_down_clu, d_q8_clu, d_inj_clu, N, K, B, cg_stream));
+        CHECK_CUDA(cudaStreamEndCapture(cg_stream, &g));
+        CHECK_CUDA(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+        CHECK_CUDA(cudaGraphDestroy(g));
+        CHECK_CUDA(cudaGraphLaunch(ge, cg_stream));
+        CHECK_CUDA(cudaStreamSynchronize(cg_stream));
+        CHECK_CUDA(cudaGraphExecDestroy(ge));
+
+        std::vector<__nv_bfloat16> h_dr((size_t)B * HC_LOW_RANK), h_dc((size_t)B * HC_LOW_RANK);
+        std::vector<float> h_ir((size_t)B * HC_COUNT), h_ic((size_t)B * HC_COUNT);
+        std::vector<block_q8_1> h_qr((size_t)B * 8), h_qc((size_t)B * 8);
+        CHECK_CUDA(cudaMemcpy(h_dr.data(), d_down_ref, h_dr.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_dc.data(), d_down_clu, h_dc.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_ir.data(), d_inj_ref,  h_ir.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_ic.data(), d_inj_clu,  h_ic.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_qr.data(), d_q8_ref,   h_qr.size() * sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_qc.data(), d_q8_clu,   h_qc.size() * sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+
+        int cg_ulp = 0, cg_nan = 0;
+        float cg_inj_err = 0.0f, cg_q8_err = 0.0f;
+        for (size_t i = 0; i < h_dr.size(); ++i) {
+            float a = __bfloat162float(h_dr[i]), b = __bfloat162float(h_dc[i]);
+            if (!std::isfinite(a) || !std::isfinite(b)) { ++cg_nan; }
+            else {
+                uint16_t ua = 0, ub = 0;
+                std::memcpy(&ua, &h_dr[i], sizeof(uint16_t));
+                std::memcpy(&ub, &h_dc[i], sizeof(uint16_t));
+                cg_ulp = std::max(cg_ulp, (ua == ub) ? 0 : std::abs((int)ua - (int)ub));
+            }
+        }
+        for (size_t i = 0; i < h_ir.size(); ++i) {
+            if (!std::isfinite(h_ic[i])) ++cg_nan;
+            else cg_inj_err = std::max(cg_inj_err, fabsf(h_ir[i] - h_ic[i]));
+        }
+        for (size_t blk = 0; blk < h_qr.size(); ++blk) {
+            float dr = __half2float(h_qr[blk].ds.x), dc = __half2float(h_qc[blk].ds.x);
+            if (!std::isfinite(dr) || !std::isfinite(dc)) { ++cg_nan; continue; }
+            for (int j = 0; j < 32; ++j) {
+                cg_q8_err = std::max(cg_q8_err, fabsf(dr * (float)h_qr[blk].qs[j] - dc * (float)h_qc[blk].qs[j]));
+            }
+        }
+        printf("CUDA Graph B=%2d: max_ulp=%d inj_err=%.3e q8_err=%.3e nan_inf=%d -> %s\n",
+               B, cg_ulp, cg_inj_err, cg_q8_err, cg_nan,
+               (cg_nan == 0 && cg_ulp <= 1 && cg_inj_err <= 1e-4f && cg_q8_err <= 5e-2f) ? "PASS" : "FAIL");
+        if (cg_nan != 0 || cg_ulp > 1 || cg_inj_err > 1e-4f || cg_q8_err > 5e-2f) all_ok = false;
+    }
+    CHECK_CUDA(cudaStreamDestroy(cg_stream));
 
     CHECK_CUDA(cudaFree(d_W_raw));
     CHECK_CUDA(cudaFree(d_W_tiles));

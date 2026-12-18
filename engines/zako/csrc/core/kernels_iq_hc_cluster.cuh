@@ -13,8 +13,40 @@
 
 namespace q4iq {
 
+// Compile-time check: true iff NVCC targets at least one Blackwell (sm_120+) architecture.
+constexpr bool hc_cluster2_compiled_sm120() {
+#if defined(__CUDA_ARCH_LIST__)
+    constexpr int arches[] = { __CUDA_ARCH_LIST__ };
+    for (int a : arches) {
+        if (a >= 1200) return true;
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
+// Production dispatch gate for 2-CTA Cluster Split-K HC DSMEM kernel (eliminates d_hc_part4 traffic).
+// Requires sm_120a/sm_121a (__CUDA_ARCH__ >= 1200 + runtime CC >= 12.0), B in [16, 64]
+// (prefill / spec-verify sweet spot), s8tc_packed weight, valid Q8_1 input, exact HC shape
+// (N = HC_LOW_RANK + HC_COUNT = 260), and K divisible by 64 (even Q8_1 blocks across 2 cluster CTAs).
+inline bool can_use_hc_down_inj_cluster2(
+    int gpu_sm_major, int B, int N, int K, bool is_s8tc, bool has_x_q8
+) {
+    if constexpr (!hc_cluster2_compiled_sm120()) {
+        (void)gpu_sm_major; (void)B; (void)N; (void)K; (void)is_s8tc; (void)has_x_q8;
+        return false;
+    } else {
+        return gpu_sm_major >= 12 &&
+               B >= 16 && B <= 64 &&
+               is_s8tc && has_x_q8 &&
+               N == (HC_LOW_RANK + HC_COUNT) &&
+               K > 0 && (K & 63) == 0;
+    }
+}
+
 __device__ __forceinline__ float dsmem_load_f32(const float* local_smem_ptr, uint32_t peer_rank) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     uint32_t local_addr = static_cast<uint32_t>(__cvta_generic_to_shared(local_smem_ptr));
     float val;
     asm volatile(
@@ -42,7 +74,7 @@ __device__ __forceinline__ float dsmem_load_f32(const float* local_smem_ptr, uin
 // ============================================================================
 
 template<int GTYPE>
-__global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256)
+__global__ void __launch_bounds__(256)
 k_hc_down_inj_q8_cluster2_b1(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -53,6 +85,7 @@ k_hc_down_inj_q8_cluster2_b1(
     int down_dim = HC_LOW_RANK,
     float inv_n_streams = 1.0f / (float)HC_COUNT
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
     const uint32_t rank = cluster.block_rank(); // 0 or 1
@@ -131,10 +164,14 @@ k_hc_down_inj_q8_cluster2_b1(
         }
     }
     cluster.sync();
+#else
+    (void)W_tiles; (void)X_q8; (void)down_bf; (void)down_q8; (void)inj_out;
+    (void)N; (void)K; (void)down_dim; (void)inv_n_streams;
+#endif
 }
 
 template<int GTYPE, int BT>
-__global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256)
+__global__ void __launch_bounds__(256)
 k_hc_down_inj_q8_cluster2(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -145,6 +182,7 @@ k_hc_down_inj_q8_cluster2(
     int down_dim = HC_LOW_RANK,
     float inv_n_streams = 1.0f / (float)HC_COUNT
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
     const uint32_t rank = cluster.block_rank(); // 0 or 1
@@ -247,6 +285,10 @@ k_hc_down_inj_q8_cluster2(
         }
         cluster.sync();
     }
+#else
+    (void)W_tiles; (void)X_q8; (void)down_bf; (void)down_q8; (void)inj_out;
+    (void)N; (void)K; (void)active_B; (void)down_dim; (void)inv_n_streams;
+#endif
 }
 
 // ============================================================================
@@ -255,7 +297,7 @@ k_hc_down_inj_q8_cluster2(
 // ============================================================================
 
 template<int GTYPE>
-__global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256)
+__global__ void __launch_bounds__(256)
 k_hc_down_inj_bf16_cluster2_b1(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -265,6 +307,7 @@ k_hc_down_inj_bf16_cluster2_b1(
     int down_dim = HC_LOW_RANK,
     float inv_n_streams = 1.0f / (float)HC_COUNT
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
     const uint32_t rank = cluster.block_rank();
@@ -321,10 +364,14 @@ k_hc_down_inj_bf16_cluster2_b1(
         }
     }
     cluster.sync();
+#else
+    (void)W_tiles; (void)X_q8; (void)down_bf; (void)inj_out;
+    (void)N; (void)K; (void)down_dim; (void)inv_n_streams;
+#endif
 }
 
 template<int GTYPE, int BT>
-__global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256)
+__global__ void __launch_bounds__(256)
 k_hc_down_inj_bf16_cluster2(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -334,6 +381,7 @@ k_hc_down_inj_bf16_cluster2(
     int down_dim = HC_LOW_RANK,
     float inv_n_streams = 1.0f / (float)HC_COUNT
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
     const uint32_t rank = cluster.block_rank();
@@ -409,11 +457,34 @@ k_hc_down_inj_bf16_cluster2(
         }
         cluster.sync();
     }
+#else
+    (void)W_tiles; (void)X_q8; (void)down_bf; (void)inj_out;
+    (void)N; (void)K; (void)active_B; (void)down_dim; (void)inv_n_streams;
+#endif
+}
+
+template<typename KernelT, typename... Args>
+inline cudaError_t launch_cluster2_ex(
+    KernelT kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args
+) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = 2;
+    attr[0].val.clusterDim.y = 1;
+    attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 
 // Unified launcher matching run_layer_hc_down_inj semantics (1 single kernel launch!).
 template<int GTYPE>
-inline void launch_hc_down_inj_cluster2(
+inline cudaError_t launch_hc_down_inj_cluster2(
     const uint8_t* W_tiles,
     const block_q8_1* X_q8,
     __nv_bfloat16* down_bf,
@@ -425,29 +496,44 @@ inline void launch_hc_down_inj_cluster2(
     if (down_q8 != nullptr) {
         const int n_pairs = (N + 31) >> 5;
         if (B == 1) {
-            k_hc_down_inj_q8_cluster2_b1<GTYPE><<<dim3(2 * n_pairs, 1, 1), 256, 0, stream>>>(
-                W_tiles, X_q8, down_bf, down_q8, inj_out, N, K);
+            return launch_cluster2_ex(
+                k_hc_down_inj_q8_cluster2_b1<GTYPE>,
+                dim3(2 * n_pairs, 1, 1), dim3(256, 1, 1), stream,
+                W_tiles, X_q8, down_bf, down_q8, inj_out, N, K,
+                HC_LOW_RANK, 1.0f / (float)HC_COUNT);
         } else {
             constexpr int BT = 1;
             int gz = (B + BT * 8 - 1) / (BT * 8);
-            k_hc_down_inj_q8_cluster2<GTYPE, BT><<<dim3(2 * n_pairs, 1, gz), 256, 0, stream>>>(
-                W_tiles, X_q8, down_bf, down_q8, inj_out, N, K, B);
+            return launch_cluster2_ex(
+                k_hc_down_inj_q8_cluster2<GTYPE, BT>,
+                dim3(2 * n_pairs, 1, gz), dim3(256, 1, 1), stream,
+                W_tiles, X_q8, down_bf, down_q8, inj_out, N, K, B,
+                HC_LOW_RANK, 1.0f / (float)HC_COUNT);
         }
     } else {
         const int n_tiles = (N + 15) >> 4;
         if (B == 1) {
-            k_hc_down_inj_bf16_cluster2_b1<GTYPE><<<dim3(2 * n_tiles, 1, 1), 256, 0, stream>>>(
-                W_tiles, X_q8, down_bf, inj_out, N, K);
+            return launch_cluster2_ex(
+                k_hc_down_inj_bf16_cluster2_b1<GTYPE>,
+                dim3(2 * n_tiles, 1, 1), dim3(256, 1, 1), stream,
+                W_tiles, X_q8, down_bf, inj_out, N, K,
+                HC_LOW_RANK, 1.0f / (float)HC_COUNT);
         } else if (B <= 32) {
             constexpr int BT = 1;
             int gz = (B + BT * 8 - 1) / (BT * 8);
-            k_hc_down_inj_bf16_cluster2<GTYPE, BT><<<dim3(2 * n_tiles, 1, gz), 256, 0, stream>>>(
-                W_tiles, X_q8, down_bf, inj_out, N, K, B);
+            return launch_cluster2_ex(
+                k_hc_down_inj_bf16_cluster2<GTYPE, BT>,
+                dim3(2 * n_tiles, 1, gz), dim3(256, 1, 1), stream,
+                W_tiles, X_q8, down_bf, inj_out, N, K, B,
+                HC_LOW_RANK, 1.0f / (float)HC_COUNT);
         } else {
             constexpr int BT = 2;
             int gz = (B + BT * 8 - 1) / (BT * 8);
-            k_hc_down_inj_bf16_cluster2<GTYPE, BT><<<dim3(2 * n_tiles, 1, gz), 256, 0, stream>>>(
-                W_tiles, X_q8, down_bf, inj_out, N, K, B);
+            return launch_cluster2_ex(
+                k_hc_down_inj_bf16_cluster2<GTYPE, BT>,
+                dim3(2 * n_tiles, 1, gz), dim3(256, 1, 1), stream,
+                W_tiles, X_q8, down_bf, inj_out, N, K, B,
+                HC_LOW_RANK, 1.0f / (float)HC_COUNT);
         }
     }
 }
