@@ -485,3 +485,87 @@ def test_resource_gate_gb10_unified_memory_na_and_process_vs_whole_gpu_vram(monk
     used, tot, is_na = veg.query_whole_gpu_vram_mib()
     assert used is None and tot is None and is_na is True
     assert veg.query_process_vram_mib([4242]) == 10950.0
+
+
+# ---------------------------------------------------------------------------
+# Wave 723 M0b: repeated greedy NOSPEC reference stability gate
+# ---------------------------------------------------------------------------
+
+def test_greedy_reference_stability():
+    """Identical NOSPEC repeats pass; drift or missing tokens fail with case and first index."""
+    corpus = veg.build_deterministic_corpus()
+    stop = veg.DEFAULT_STOP_IDS[0]
+    ref = {c["id"]: [10, 20, 30, stop] for c in corpus}
+    repeat = copy.deepcopy(ref)
+    cand = {"lookup": copy.deepcopy(ref)}
+    exc = [{
+        "case_id": "short_prompt",
+        "mode": "lookup",
+        "hardware_profile": "sm_86",
+        "max_allowed_diffs": 1,
+        "justification": "scoped rounding exception",
+    }]
+
+    res_ok = veg.evaluate_greedy_parity_gate(
+        ref, cand, corpus, hardware_profile="sm_86",
+        scoped_exceptions=exc, ref_outputs_repeat=repeat,
+    )
+    assert res_ok["passed"] is True, res_ok["failures"]
+    assert res_ok["unstable_reference_cases"] == []
+    assert all(c["exact_match"] for c in res_ok["reference_stability"].values())
+
+    # One changed NOSPEC token on repeat must fail even when an exception covers the candidate.
+    repeat_changed = copy.deepcopy(repeat)
+    repeat_changed["short_prompt"][2] = 999
+    cand_bad = copy.deepcopy(cand)
+    cand_bad["lookup"]["short_prompt"][2] = 123
+    res_changed = veg.evaluate_greedy_parity_gate(
+        ref, cand_bad, corpus, hardware_profile="sm_86",
+        scoped_exceptions=exc, ref_outputs_repeat=repeat_changed,
+    )
+    assert res_changed["passed"] is False
+    assert res_changed["documented_exceptions"] == []
+    assert "short_prompt" in res_changed["unstable_reference_cases"]
+    assert any(
+        "case=short_prompt" in f and "first_diff_idx=2" in f for f in res_changed["failures"]
+    )
+
+    # A missing reference token (truncated repeat) must report the case and first index too.
+    repeat_missing = copy.deepcopy(repeat)
+    repeat_missing["code_generation"] = repeat_missing["code_generation"][:-1]
+    res_missing = veg.evaluate_greedy_parity_gate(
+        ref, {"lookup": copy.deepcopy(ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=repeat_missing,
+    )
+    assert res_missing["passed"] is False
+    assert "code_generation" in res_missing["unstable_reference_cases"]
+    assert any(
+        "case=code_generation" in f and "first_diff_idx=3" in f
+        for f in res_missing["failures"]
+    )
+
+    # An absent repeat entry must fail even when the baseline is empty: two empty
+    # token lists are not a stable reference, they are missing stop metadata.
+    empty_ref = copy.deepcopy(ref)
+    empty_ref["short_prompt"] = []
+    empty_repeat = copy.deepcopy(repeat)
+    empty_repeat["short_prompt"] = []
+    res_empty = veg.evaluate_greedy_parity_gate(
+        empty_ref, {"lookup": copy.deepcopy(empty_ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=empty_repeat,
+    )
+    assert res_empty["passed"] is False
+    assert "short_prompt" in res_empty["unstable_reference_cases"]
+    assert any(
+        "case=short_prompt" in f and "stop metadata unavailable" in f
+        for f in res_empty["failures"]
+    )
+
+    absent_repeat = copy.deepcopy(repeat)
+    del absent_repeat["short_prompt"]
+    res_absent = veg.evaluate_greedy_parity_gate(
+        empty_ref, {"lookup": copy.deepcopy(empty_ref)}, corpus, hardware_profile="sm_86",
+        ref_outputs_repeat=absent_repeat,
+    )
+    assert res_absent["passed"] is False
+    assert "short_prompt" in res_absent["unstable_reference_cases"]

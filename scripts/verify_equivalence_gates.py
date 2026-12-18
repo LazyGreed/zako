@@ -955,8 +955,14 @@ def evaluate_greedy_parity_gate(
     hardware_profile: str = "sm_86",
     scoped_exceptions: Optional[Sequence[Dict[str, Any]]] = None,
     expected_corpus_sha256: Optional[str] = PINNED_CORPUS_SHA256,
+    ref_outputs_repeat: Optional[Dict[str, List[int]]] = None,
 ) -> Dict[str, Any]:
-    """Evaluate 0-DIFF greedy parity across all corpus cases and speculative modes."""
+    """Evaluate 0-DIFF greedy parity across all corpus cases and speculative modes.
+
+    When `ref_outputs_repeat` is supplied, the greedy NOSPEC reference is compared
+    against a repeated run first. An unstable reference bypasses scoped exceptions
+    and fails the aggregate gate, reporting the case ID and first differing index.
+    """
     integrity = verify_corpus_integrity(
         corpus,
         expected_sha256=expected_corpus_sha256 or compute_corpus_sha256(corpus),
@@ -970,6 +976,38 @@ def evaluate_greedy_parity_gate(
         failures.append(
             f"Corpus SHA-256 mismatch: expected {integrity['expected_sha256']}, got {integrity['actual_sha256']}"
         )
+
+    # Repeat greedy NOSPEC before honoring any candidate exception. A drifting
+    # reference makes scoped exceptions meaningless, so it always fails the gate.
+    reference_stability: Dict[str, Any] = {}
+    unstable_reference_cases: set[str] = set()
+    if ref_outputs_repeat is not None:
+        for case in corpus:
+            cid = case["id"]
+            if cid not in ref_outputs:
+                unstable_reference_cases.add(cid)
+                failures.append(
+                    f"Unstable NOSPEC reference: case={cid} missing baseline output (first_diff_idx=None)"
+                )
+                continue
+            # A missing or empty repeat must never pass, even when the baseline is
+            # empty too: token lists carry no stop reason, so absence is not evidence.
+            if cid not in ref_outputs_repeat or not ref_outputs_repeat[cid]:
+                unstable_reference_cases.add(cid)
+                failures.append(
+                    f"Unstable NOSPEC reference: case={cid} missing/empty repeat output "
+                    f"(baseline_len={len(ref_outputs[cid])}, stop metadata unavailable)"
+                )
+                continue
+            cmp = compare_token_sequences(ref_outputs[cid], ref_outputs_repeat[cid])
+            reference_stability[cid] = cmp
+            if not cmp["exact_match"]:
+                unstable_reference_cases.add(cid)
+                failures.append(
+                    f"Unstable NOSPEC reference: case={cid} diffs={cmp['diffs']} "
+                    f"first_diff_idx={cmp['first_diff_idx']} "
+                    f"(baseline_len={cmp['ref_len']}, repeat_len={cmp['cand_len']})"
+                )
 
     for mode, case_map in cand_outputs_by_mode.items():
         if mode == "nospec":
@@ -993,6 +1031,7 @@ def evaluate_greedy_parity_gate(
                         exc.get("case_id") == cid
                         and normalize_spec_mode(exc.get("mode", "")) == normalize_spec_mode(mode)
                         and exc.get("hardware_profile") in (hardware_profile, "*")
+                        and cid not in unstable_reference_cases
                         and cmp["diffs"] <= int(exc.get("max_allowed_diffs", 0))
                         and str(exc.get("justification", "")).strip()
                     ):
@@ -1023,6 +1062,8 @@ def evaluate_greedy_parity_gate(
         "gate": "greedy_parity",
         "corpus": integrity,
         "modes": per_mode,
+        "reference_stability": reference_stability,
+        "unstable_reference_cases": sorted(unstable_reference_cases),
         "documented_exceptions": documented_exceptions,
         "passed": len(failures) == 0,
         "failures": failures,
@@ -2267,10 +2308,15 @@ def run_verification_suite(
 
     if "greedy" in selected_gates:
         ref_outputs: Dict[str, List[int]] = {}
+        ref_outputs_repeat: Dict[str, List[int]] = {}
         cand_outputs: Dict[str, Dict[str, List[int]]] = {m: {} for m in cand_modes}
         for case in corpus:
             cid = case["id"]
             ref_outputs[cid] = runner.generate(
+                case["prompt_ids"], max_new=case["max_new"], mode="nospec",
+                sampling=SAMPLING_PRESETS["greedy"],
+            )["tokens"]
+            ref_outputs_repeat[cid] = runner.generate(
                 case["prompt_ids"], max_new=case["max_new"], mode="nospec",
                 sampling=SAMPLING_PRESETS["greedy"],
             )["tokens"]
@@ -2286,6 +2332,7 @@ def run_verification_suite(
             hardware_profile=contract.profile,
             scoped_exceptions=scoped_exceptions,
             expected_corpus_sha256=expected_sha,
+            ref_outputs_repeat=ref_outputs_repeat,
         )
         gates_out["greedy_parity"] = g_res
         all_failures.extend(g_res["failures"])
