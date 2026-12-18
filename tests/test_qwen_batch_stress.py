@@ -6,15 +6,20 @@ Reuses the helpers and opt-in fixture from ``test_qwen_slot_parity.py``::
         --serve-batch --max-slots 2 --max-seq 4096' \
         pytest tests/test_qwen_batch_stress.py
 
-The real-engine test is skipped without that command. The offline tests drive
-``EngineWorker`` admission bookkeeping with a fake batch stdin, so they run
-without weights, GPU, or a provider.
+The real-engine soak is skipped without that command. ``ZAKO_QWEN_SOAK_ROUNDS``
+sets its alternating-slot rounds (default 2) and
+``ZAKO_QWEN_SOAK_CASE_TIMEOUT_S`` bounds each round (default the fixture
+timeout). The offline tests drive ``EngineWorker`` admission bookkeeping with a
+fake batch stdin and exercise the soak telemetry, so they run without weights,
+GPU, or a provider.
 """
 from __future__ import annotations
 
+import math
 import os
 import queue
 import threading
+import time
 
 import pytest
 
@@ -28,13 +33,15 @@ from test_qwen_slot_parity import (
     _engine_worker_class,
     _isolated,
     _prompt,
-    _round,
+    _require_running,
     _start,
     _stop,
     _wait,
 )
 
-STRESS_ROUNDS = max(1, int(os.environ.get("ZAKO_QWEN_STRESS_ROUNDS", "2")))
+SOAK_ROUNDS = max(1, int(os.environ.get("ZAKO_QWEN_SOAK_ROUNDS", "2")))
+CASE_TIMEOUT_S = float(
+    os.environ.get("ZAKO_QWEN_SOAK_CASE_TIMEOUT_S", str(parity.TIMEOUT_S)))
 
 
 class _FakeProc:
@@ -94,6 +101,149 @@ def _fake_worker(**kwargs):
 
 def _short_timeouts(monkeypatch, timeout_s=2.0):
     monkeypatch.setattr(parity, "TIMEOUT_S", timeout_s)
+
+
+def _quantile(samples, q):
+    """Nearest-rank quantile; ``None`` for no samples."""
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    rank = max(1, math.ceil(q * len(ordered)))
+    return ordered[min(rank, len(ordered)) - 1]
+
+
+def _latency_summary(samples):
+    return {
+        "count": len(samples),
+        "p50": _quantile(samples, 0.5),
+        "p90": _quantile(samples, 0.9),
+        "max": max(samples) if samples else None,
+    }
+
+
+class _SoakTelemetry:
+    """Per-round cancellation/reuse latency samples and exact stream IDs."""
+
+    def __init__(self):
+        self.cancel_latencies = []
+        self.reuse_latencies = []
+        self.survivor_ids = []
+        self.replacement_ids = []
+
+    def record(self, cancel_s, reuse_s, survivor_tokens, replacement_tokens):
+        self.cancel_latencies.append(cancel_s)
+        self.reuse_latencies.append(reuse_s)
+        self.survivor_ids.append(tuple(survivor_tokens))
+        self.replacement_ids.append(tuple(replacement_tokens))
+
+    def summary(self):
+        rounds = len(self.cancel_latencies)
+        return {
+            "rounds": rounds,
+            "cancels": rounds,
+            "reuses": len(self.reuse_latencies),
+            "survivors": len(self.survivor_ids),
+            "cancel_s": _latency_summary(self.cancel_latencies),
+            "reuse_s": _latency_summary(self.reuse_latencies),
+            "survivor_ids": self.survivor_ids,
+            "replacement_ids": self.replacement_ids,
+        }
+
+
+def _remaining(deadline, what):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        pytest.fail(f"{what} exceeded per-case deadline {CASE_TIMEOUT_S:g}s")
+    return remaining
+
+
+def _wait_bounded(rec, event, what, deadline):
+    if not event.wait(_remaining(deadline, what)):
+        _stop(rec)
+        pytest.fail(f"{what} timed out within the per-case deadline")
+    if rec.error is not None:
+        _stop(rec)
+        raise rec.error
+
+
+def _join_bounded(thread, deadline, what):
+    if not thread.join(_remaining(deadline, what)):
+        pytest.fail(f"{what} did not finish within the per-case deadline")
+
+
+def _timed_round(worker, survivor_len, victim_len):
+    """One cancel-and-reuse round; returns streams plus latency samples."""
+    deadline = time.monotonic() + CASE_TIMEOUT_S
+    replacement_prompt = _prompt(victim_len, REPLACEMENT_TOKEN_ID)
+    survivor = _start(worker, _prompt(survivor_len), MAX_NEW)
+    victim = _start(worker, _prompt(victim_len), MAX_NEW)
+    replacement = None
+    try:
+        _wait_bounded(
+            survivor, survivor.started, f"survivor prefill {survivor_len}", deadline)
+        _wait_bounded(
+            victim, victim.started, f"victim prefill {victim_len}", deadline)
+        _require_running(victim, "victim")
+        _require_running(survivor, "survivor")
+        cancelled_at = time.monotonic()
+        victim.cancel.set()
+        _join_bounded(victim.thread, deadline, "cancelled request")
+        cancel_s = time.monotonic() - cancelled_at
+        assert victim.finished.is_set(), "cancelled request did not finish"
+        if victim.error is not None:
+            raise victim.error
+        assert not victim.done, "victim finished before cancellation"
+        _require_running(survivor, "survivor")
+        # stream_tokens wrote CANCEL before returning, so this ADD is read
+        # after it and the engine holds the draining slot against reuse.
+        replacement = _start(worker, replacement_prompt, MAX_NEW)
+        _wait_bounded(
+            replacement, replacement.started,
+            f"replacement prefill {victim_len}", deadline)
+        reuse_s = time.monotonic() - cancelled_at
+        _require_running(survivor, "survivor")
+        for rec in (survivor, replacement):
+            _join_bounded(rec.thread, deadline, "request")
+            assert rec.finished.is_set(), "request did not finish"
+            if rec.error is not None:
+                raise rec.error
+    finally:
+        for rec in (survivor, victim, replacement):
+            if rec is not None:
+                _stop(rec)
+    return survivor, victim, replacement, cancel_s, reuse_s
+
+
+def test_soak_telemetry_records_counts_quantiles_and_exact_ids():
+    telemetry = _SoakTelemetry()
+    telemetry.record(0.1, 0.2, [11, 12], [21, 22])
+    telemetry.record(0.3, 0.4, [13], [23])
+    summary = telemetry.summary()
+    assert summary["rounds"] == 2
+    assert summary["cancels"] == 2
+    assert summary["reuses"] == 2
+    assert summary["survivors"] == 2
+    assert summary["cancel_s"] == {
+        "count": 2, "p50": 0.1, "p90": 0.3, "max": 0.3}
+    assert summary["reuse_s"] == {
+        "count": 2, "p50": 0.2, "p90": 0.4, "max": 0.4}
+    assert summary["survivor_ids"] == [(11, 12), (13,)]
+    assert summary["replacement_ids"] == [(21, 22), (23,)]
+    assert _latency_summary([]) == {
+        "count": 0, "p50": None, "p90": None, "max": None}
+
+
+def test_soak_exact_id_check_rejects_mismatch():
+    reference = [31, 32, 33]
+    _assert_token_parity("exact", list(reference), reference)
+    with pytest.raises(AssertionError, match="mismatch at index 1"):
+        _assert_token_parity("negative", [31, 99, 33], reference)
+
+
+def test_case_deadline_bounds_each_round():
+    with pytest.raises(pytest.fail.Exception, match="per-case deadline"):
+        _remaining(time.monotonic() - 1.0, "expired case")
+    assert _remaining(time.monotonic() + 60.0, "live case") > 0
 
 
 def test_admission_recovers_after_cancel(monkeypatch):
@@ -179,7 +329,7 @@ def test_sustained_cancel_and_reuse_keeps_admission(monkeypatch):
         assert not worker._queues, f"round {round_index} leaked admission slots"
 
 
-def test_qwen_qsa_sustained_cancel_reuse_and_admission():
+def test_qwen_qsa_alternating_slot_soak():
     cmd = _engine_cmd()
     engine_worker = _engine_worker_class()
     worker = engine_worker(
@@ -188,16 +338,18 @@ def test_qwen_qsa_sustained_cancel_reuse_and_admission():
         token_stall_timeout_s=parity.TIMEOUT_S,
         extra_env={"ZAKO_PREFIX_CACHE": "0"},
     )
+    telemetry = _SoakTelemetry()
     try:
         reference = {}
         for length in PREFILL_LENS:
             for token_id in (None, REPLACEMENT_TOKEN_ID):
                 prompt = _prompt(length, token_id)
                 reference[tuple(prompt)] = _isolated(worker, prompt)
-        for round_index in range(STRESS_ROUNDS):
+        for round_index in range(SOAK_ROUNDS):
             survivor_len = PREFILL_LENS[round_index % 2]
             victim_len = PREFILL_LENS[(round_index + 1) % 2]
-            survivor, _, replacement = _round(worker, survivor_len, victim_len)
+            survivor, _, replacement, cancel_s, reuse_s = _timed_round(
+                worker, survivor_len, victim_len)
             _assert_token_parity(
                 f"round {round_index} survivor {survivor_len}",
                 survivor.tokens, reference[tuple(_prompt(survivor_len))])
@@ -205,8 +357,17 @@ def test_qwen_qsa_sustained_cancel_reuse_and_admission():
                 f"round {round_index} replacement {victim_len}",
                 replacement.tokens,
                 reference[tuple(_prompt(victim_len, REPLACEMENT_TOKEN_ID))])
+            telemetry.record(
+                cancel_s, reuse_s, survivor.tokens, replacement.tokens)
             assert not worker._queues, (
                 f"round {round_index} leaked admission slots: "
                 f"{sorted(worker._queues)}")
     finally:
         worker.stop()
+    summary = telemetry.summary()
+    assert summary["rounds"] == SOAK_ROUNDS
+    assert summary["cancels"] == summary["reuses"] == SOAK_ROUNDS
+    assert summary["survivors"] == SOAK_ROUNDS
+    print(
+        f"Qwen slot soak: rounds={summary['rounds']} "
+        f"cancel_s={summary['cancel_s']} reuse_s={summary['reuse_s']}")
