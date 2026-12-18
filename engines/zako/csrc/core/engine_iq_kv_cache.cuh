@@ -303,6 +303,7 @@ inline void Qwen4IQEngine::release_slot_kv_pages(int slot) {
 inline void Qwen4IQEngine::reset_slot(int slot) {
     release_slot_kv_pages(slot);
     bind_slot(slot);
+    CUDA_CHECK(replayssm_ring.reset_slot(cur_bound_lane, stream));
     int lane = (slot >= 0 && slot < max_slots) ? slot : slot_scheduler.compute_lane(slot);
     if (lane >= 0 && lane < MAX_BATCH_SLOTS) { slot_df_ctx_len[lane] = 0; slot_df_valid[lane] = false; }
     if (has_dflash) {
@@ -2110,7 +2111,7 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int sl
     const int saved_kv_base = cur_kv_base;
     const int saved_paged_slot = cur_paged_slot;
     if (!serial) bind_slot(slot);
-    if (serial) CUDA_CHECK(replayssm_ring.reset_slot(cur_bound_lane, stream));
+    CUDA_CHECK(replayssm_ring.reset_slot(cur_bound_lane, stream));
     if (!use_paged && slot == 0) {
         cur_pos = P;
         spec_guard.reset(P);

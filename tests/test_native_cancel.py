@@ -1,4 +1,6 @@
 """Tests for batch-mode CANCEL {rid} propagation in EngineWorker."""
+import os
+import queue
 import sys
 import threading
 import time
@@ -39,6 +41,24 @@ def _make_batch_worker(**kwargs) -> EngineWorker:
         auto_start=False,
         **kwargs,
     )
+
+
+def test_batch_reader_ignores_cancelled_request_after_detach():
+    worker = _make_batch_worker()
+    proc = _FakeProc()
+    worker.proc = proc
+    peer = queue.Queue()
+    worker._queues["peer"] = peer
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as proc.stdout, os.fdopen(write_fd, "w") as writer:
+        writer.write("DONE gone 0 0.0 0.0 1.0 cached_tokens=0 cancelled=1\n"
+                     "TOK peer 42\nDONE peer 1 1.0 0.0 cached_tokens=0\n")
+        writer.close()
+        worker._batch_reader_loop()
+    assert peer.get_nowait() == ("tokens", [42])
+    event, stats = peer.get_nowait()
+    assert event == "done" and stats["completion_tokens"] == 1
+    assert peer.empty() and not worker._queues
 
 
 def test_batch_cancel_event_writes_cancel_rid():

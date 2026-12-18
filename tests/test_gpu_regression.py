@@ -7,10 +7,13 @@
 5. Hardware budget ceilings (VRAM <= 5050 MiB, Peak RSS <= 10000 MiB on RTX 3050)
 """
 import os
+import queue
 import re
 import resource
+import shlex
 import subprocess
 import sys
+import threading
 
 BIN = "./engines/zako/zako-core"
 BASE_ARGS = [
@@ -137,12 +140,105 @@ def test_prefix_cache_hit_parity_and_speedup():
     print(f"[PASS] 5. Bounded prefix cache 0-DIFF verified (exact_repeat greedy={len(c_rep_g)}/32 & sampled={len(c_rep_s)}/32, p2={len(c_out2)}/8, cached_rep={c_t_rep:.2f}s vs cold={n_t_rep:.2f}s)")
 
 
+def test_batch_cancel_and_fair_prefill():
+    """Set ZAKO_BATCH_TEST_CMD to the binary and model arguments, without serving flags."""
+    args = shlex.split(os.environ.get("ZAKO_BATCH_TEST_CMD", "")) or BASE_ARGS
+    mode = os.environ.get("ZAKO_BATCH_TEST_MODE", "nospec")
+    env = dict(os.environ, ZAKO_CHUNKED_PREFILL_TOKENS="64", ZAKO_PREFIX_CACHE="0",
+               ZAKO_RADIX_TELEMETRY="0", ZAKO_PREFIX_SCHED="0")
+    proc = subprocess.Popen(args + ["--serve-batch", "--max-slots", "2", "--mode", mode],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+    lines = queue.Queue()
+
+    def read_lines():
+        for line in proc.stdout:
+            lines.put(line.split())
+        lines.put(None)
+
+    def send(*commands):
+        proc.stdin.write("\n".join(commands) + "\n")
+        proc.stdin.flush()
+
+    def add(rid, count, ids=PROMPT_IDS):
+        return f"ADD {rid} {count} - {ids} temp=0 think_temp=0 seed=123"
+
+    tokens = {}
+    finished = set()
+
+    def receive():
+        parts = lines.get(timeout=180)
+        assert parts and parts[0] in ("TOK", "DONE"), parts
+        tag, rid, value = parts[:3]
+        assert rid not in finished, parts
+        emitted = tokens.setdefault(rid, [])
+        if tag == "TOK":
+            emitted.append(int(value))
+        else:
+            assert int(value) == len(emitted), parts
+            finished.add(rid)
+            if "cancelled=1" in parts:
+                tag = "CANCELLED"
+        return tag, rid
+
+    def wait_for(*expected):
+        remaining = set(expected)
+        while remaining:
+            event = receive()
+            if event[0] != "TOK":
+                assert event in remaining, event
+                remaining.remove(event)
+
+    threading.Thread(target=read_lines, daemon=True).start()
+    try:
+        ready = lines.get(timeout=180)
+        assert ready and ready[:2] == ["READY", "2"], ready
+        long_ids = "7734,264,12654,709," * 128 + PROMPT_IDS
+        short_ids = ",".join(["9707"] * 64)
+        send(add("baseline", 4, long_ids))
+        wait_for(("DONE", "baseline"))
+        send(add("long", 4, long_ids), add("short", 3, short_ids))
+        assert receive() == ("TOK", "short")
+        wait_for(("DONE", "short"), ("DONE", "long"))
+        assert len(tokens["short"]) == 3
+        assert len(tokens["long"]) == 4 and tokens["long"] == tokens["baseline"]
+
+        # The short peer reaches decode while the first request still has prefill chunks left.
+        send(add("prefill", 16, long_ids), add("peer", 32, short_ids))
+        assert receive() == ("TOK", "peer")
+        send(add("queued", 16), "CANCEL queued", "CANCEL queued", "CANCEL prefill",
+             "CANCEL unknown", add("unknown", 2))
+        wait_for(("CANCELLED", "prefill"), ("CANCELLED", "queued"), ("DONE", "unknown"),
+                 ("DONE", "peer"))
+        assert not tokens["prefill"] and not tokens["queued"]
+        assert len(tokens["peer"]) == 32 and len(tokens["unknown"]) == 2
+
+        send(add("active", 256), add("survivor", 32))
+        while not tokens.get("active") or not tokens.get("survivor"):
+            assert receive()[0] == "TOK"
+        send("CANCEL active", "CANCEL active", add("active", 3))
+        wait_for(("CANCELLED", "active"))
+        assert 0 < len(tokens.pop("active")) < 256
+        finished.remove("active")
+        wait_for(("DONE", "active"), ("DONE", "survivor"))
+        assert len(tokens["active"]) == 3 and len(tokens["survivor"]) == 32
+        send("QUIT")
+        assert proc.wait(timeout=60) == 0
+        assert lines.get(timeout=5) is None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
+
+
 def main():
     test_unsupported_profile_rejected()
     test_context_overflow_rejected()
     test_gpu_state_rollback_integrity()
     test_sampled_speculative_not_greedy()
     test_prefix_cache_hit_parity_and_speedup()
+    test_batch_cancel_and_fair_prefill()
     peak_rss_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
     assert peak_rss_mib <= 10000.0, f"Peak child RSS {peak_rss_mib:.1f} MiB > 10000 MiB cap!"
     print(f"[PASS] 6. Peak child RSS verified: {peak_rss_mib:.1f} MiB <= 10000 MiB")
