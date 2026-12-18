@@ -202,6 +202,48 @@ def collect_gpu_provenance(
     )
 
 
+class GpuIdentityError(RuntimeError):
+    """The pinned GPU UUID does not map to exactly one visible device."""
+
+
+def resolve_gpu_index(
+    pinned_uuid: str,
+    runner: Optional[Callable[[Sequence[str]], str]] = None,
+) -> int:
+    """Map a pinned GPU UUID to the physical index used by the telemetry reader.
+
+    The index is validated against the UUID table in the same query, so a
+    changed enumeration order cannot point clocks/throttle reads at a different
+    device than the one whose identity was recorded.
+    """
+    run = runner or _default_smi_runner
+    smi = _find_nvidia_smi() or "nvidia-smi"
+    out = run([smi, "--query-gpu=index,uuid", "--format=csv,noheader,nounits"])
+    matches: List[int] = []
+    for line in out.strip().splitlines():
+        if not line.strip():
+            continue
+        parts = [p.strip() for p in line.split(",", 1)]
+        if len(parts) != 2:
+            raise GpuIdentityError(f"malformed nvidia-smi index/uuid row: {line!r}")
+        index_raw, uuid_raw = parts
+        if uuid_raw != pinned_uuid:
+            continue
+        try:
+            matches.append(int(index_raw))
+        except ValueError as exc:
+            raise GpuIdentityError(
+                f"malformed GPU index {index_raw!r} for {pinned_uuid}"
+            ) from exc
+    if not matches:
+        raise GpuIdentityError(f"pinned GPU UUID {pinned_uuid} is not visible")
+    if len(matches) > 1:
+        raise GpuIdentityError(
+            f"pinned GPU UUID {pinned_uuid} maps to multiple indices {matches}"
+        )
+    return matches[0]
+
+
 # ---------------------------------------------------------------------------
 # Sampling
 # ---------------------------------------------------------------------------
@@ -445,15 +487,30 @@ def run_preflight(
     reader: Any = None,
     provenance: Optional[GpuProvenance] = None,
     pinned_uuid: Optional[str] = None,
+    runner: Optional[Callable[[Sequence[str]], str]] = None,
     **eval_kwargs: Any,
 ) -> GpuControlPreflight:
     """Collect live provenance/telemetry and evaluate it."""
     prov = provenance or collect_gpu_provenance(
-        gpu_index=gpu_index, requested_backend=requested_backend, pinned_uuid=pinned_uuid
+        gpu_index=gpu_index,
+        requested_backend=requested_backend,
+        pinned_uuid=pinned_uuid,
+        runner=runner,
     )
     sensor = reader
     if sensor is None:
-        sensor = _GpuSensorReader(gpu_index=gpu_index)
+        telemetry_index = gpu_index
+        pin = pinned_uuid or prov.pinned_uuid
+        if pin:
+            try:
+                telemetry_index = resolve_gpu_index(pin, runner=runner)
+            except (GpuIdentityError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                return GpuControlPreflight(
+                    accepted=False,
+                    reasons=[f"pinned_uuid_unresolved:{pin}:{exc}"],
+                    provenance=prov,
+                )
+        sensor = _GpuSensorReader(gpu_index=telemetry_index)
         try:
             observed = collect_samples(sensor, count=samples, interval_s=interval_s)
         finally:

@@ -366,6 +366,78 @@ def test_pinned_uuid_with_no_device_reports_missing_only():
     assert not any(r.startswith("uuid_mismatch") for r in result.reasons)
 
 
+PINNED_UUID = "GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+OTHER_UUID = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+
+def _index_uuid_runner(rows, gpu_row):
+    def runner(cmd):
+        query = next(c for c in cmd if c.startswith("--query-gpu="))
+        return rows if query == "--query-gpu=index,uuid" else gpu_row
+
+    return runner
+
+
+def test_resolve_gpu_index_uses_uuid_not_default_index():
+    rows = f"0, {OTHER_UUID}\n1, {PINNED_UUID}\n"
+    assert bgc.resolve_gpu_index(PINNED_UUID, runner=lambda cmd: rows) == 1
+
+
+def test_resolve_gpu_index_rejects_mismatched_index_uuid_table():
+    rows = f"0, {OTHER_UUID}\n"
+    with pytest.raises(bgc.GpuIdentityError, match="not visible"):
+        bgc.resolve_gpu_index(PINNED_UUID, runner=lambda cmd: rows)
+
+
+def test_run_preflight_drives_reader_with_uuid_resolved_index(monkeypatch):
+    rows = f"0, {OTHER_UUID}\n1, {PINNED_UUID}\n"
+    gpu_row = SMI_ROW.replace(SMI_UUID, PINNED_UUID)
+    constructed = []
+
+    class RecordingSensor:
+        def __init__(self, gpu_index=0):
+            constructed.append(gpu_index)
+            self._readings = [_reading() for _ in range(3)]
+
+        def read(self):
+            return self._readings.pop(0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bgc, "_GpuSensorReader", RecordingSensor)
+    result = bgc.run_preflight(
+        gpu_index=0,
+        pinned_uuid=PINNED_UUID,
+        samples=3,
+        interval_s=0.0,
+        runner=_index_uuid_runner(rows, gpu_row),
+    )
+    assert constructed == [1]
+    assert result.accepted, result.reasons
+
+
+def test_run_preflight_fails_closed_when_pinned_uuid_absent(monkeypatch):
+    rows = f"0, {OTHER_UUID}\n"
+    constructed = []
+
+    class BoomSensor:
+        def __init__(self, gpu_index=0):
+            constructed.append(gpu_index)
+            raise AssertionError("reader must not be built without a validated index")
+
+    monkeypatch.setattr(bgc, "_GpuSensorReader", BoomSensor)
+    result = bgc.run_preflight(
+        pinned_uuid=PINNED_UUID,
+        samples=3,
+        interval_s=0.0,
+        runner=_index_uuid_runner(rows, SMI_ROW),
+    )
+    assert not result.accepted
+    assert result.reasons[0].startswith(f"pinned_uuid_unresolved:{PINNED_UUID}")
+    assert constructed == []
+
+
 # ---------------------------------------------------------------------------
 # Paired-run identity
 # ---------------------------------------------------------------------------
