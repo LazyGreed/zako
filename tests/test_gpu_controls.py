@@ -2,6 +2,7 @@
 """Unit tests for the GPU controls preflight harness."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -301,3 +302,137 @@ def test_report_dict_round_trips_provenance():
 def test_cli_preflight_is_opt_in(capsys):
     assert bgc.main([]) == 0
     assert "disabled" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Recorded nvidia-smi format
+# ---------------------------------------------------------------------------
+
+SMI_UUID = "GPU-12345678-1234-1234-1234-123456789abc"
+
+
+def test_parse_recorded_na_strings_become_none():
+    row = "NVIDIA GeForce RTX 5070 Ti, [N/A], 617.42, [Not Supported], [N/A], N/A, 41\n"
+    parsed = bgc.parse_smi_gpu_row(row)
+    assert parsed["gpu_uuid"] is None
+    assert parsed["gpu_revision"] is None
+    assert parsed["sm_clock_mhz"] is None
+    assert parsed["mem_clock_mhz"] is None
+    assert parsed["temperature_c"] == 41.0
+
+
+def test_parse_empty_smi_row_raises_value_error():
+    with pytest.raises(ValueError):
+        bgc.parse_smi_gpu_row("  \n")
+
+
+# ---------------------------------------------------------------------------
+# Physical UUID pinning
+# ---------------------------------------------------------------------------
+
+
+def test_collect_provenance_pins_uuid_and_uses_recorded_query():
+    calls = []
+
+    def runner(cmd):
+        calls.append(list(cmd))
+        return SMI_ROW
+
+    prov = bgc.collect_gpu_provenance(
+        gpu_index=7, pinned_uuid=SMI_UUID, runner=runner, amd_probe=lambda: False
+    )
+    assert calls[0][1] == f"--id={SMI_UUID}"
+    assert calls[0][2] == "--query-gpu=" + ",".join(bgc.SMI_QUERY_FIELDS)
+    assert calls[0][3] == "--format=csv,noheader,nounits"
+    assert prov.pinned_uuid == SMI_UUID
+    assert prov.gpu_uuid == SMI_UUID
+
+
+def test_reject_pinned_uuid_mismatch():
+    result = bgc.evaluate_gpu_controls(
+        _provenance(pinned_uuid="GPU-ffffffff-ffff-ffff-ffff-ffffffffffff"), _samples()
+    )
+    assert not result.accepted
+    assert any(r.startswith("uuid_mismatch:pinned=GPU-ffff") for r in result.reasons)
+
+
+def test_pinned_uuid_with_no_device_reports_missing_only():
+    result = bgc.evaluate_gpu_controls(
+        _provenance(gpu_uuid=None, pinned_uuid="GPU-ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        _samples(),
+    )
+    assert not result.accepted
+    assert "missing_provenance:gpu_uuid" in result.reasons
+    assert not any(r.startswith("uuid_mismatch") for r in result.reasons)
+
+
+# ---------------------------------------------------------------------------
+# Paired-run identity
+# ---------------------------------------------------------------------------
+
+
+def _preflight(**overrides):
+    return bgc.evaluate_gpu_controls(_provenance(**overrides), _samples())
+
+
+def test_paired_runs_accept_matching_device_and_clocks():
+    pair = bgc.compare_paired_runs(_preflight(), _preflight())
+    assert pair.accepted, pair.reasons
+    assert pair.sm_clock_delta_pct == 0.0
+    assert pair.mem_clock_delta_pct == 0.0
+    assert "paired gpu" in pair.summary()
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({"gpu_uuid": "GPU-ffffffff-ffff-ffff-ffff-ffffffffffff"}, "uuid_mismatch"),
+        ({"driver_version": "999.99"}, "driver_mismatch"),
+        ({"actual_backend": "rocm"}, "backend_mismatch"),
+        ({"sm_clock_mhz": 1200.0}, "sm_clock_delta"),
+        ({"mem_clock_mhz": 6000.0}, "mem_clock_delta"),
+    ],
+)
+def test_paired_runs_reject_identity_or_clock_divergence(overrides, expected):
+    pair = bgc.compare_paired_runs(_preflight(), _preflight(**overrides))
+    assert not pair.accepted
+    assert any(expected in r for r in pair.reasons)
+
+
+def test_paired_runs_reject_throttled_member():
+    hot = bgc.evaluate_gpu_controls(
+        _provenance(temperature_c=90.0), _samples(temps=(90.0, 90.0, 90.0))
+    )
+    pair = bgc.compare_paired_runs(_preflight(), hot)
+    assert not pair.accepted
+    assert any(r.startswith("candidate_rejected:") and "throttled:" in r for r in pair.reasons)
+
+
+def test_paired_runs_missing_clock_is_not_rechecked():
+    missing = bgc.evaluate_gpu_controls(
+        _provenance(sm_clock_mhz=None), _samples(clocks=(None, None, None))
+    )
+    pair = bgc.compare_paired_runs(_preflight(), missing)
+    assert not pair.accepted
+    assert any("missing_sm_clock" in r for r in pair.reasons)
+    assert not any("missing_pair_sm_clock" in r for r in pair.reasons)
+
+
+def test_cli_compare_json_round_trips_reports(tmp_path, capsys):
+    paths = []
+    for name, run in (("baseline", _preflight()), ("candidate", _preflight())):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(run.to_dict()), encoding="utf-8")
+        paths.append(str(path))
+    assert bgc.main(["--compare-json", *paths]) == 0
+    assert "paired gpu" in capsys.readouterr().out
+
+
+def test_cli_compare_json_rejects_mismatch(tmp_path, capsys):
+    paths = []
+    for name, run in (("baseline", _preflight()), ("candidate", _preflight(driver_version="999.99"))):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(run.to_dict()), encoding="utf-8")
+        paths.append(str(path))
+    assert bgc.main(["--compare-json", *paths]) == 1
+    assert "driver_mismatch" in capsys.readouterr().err

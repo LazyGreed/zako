@@ -15,7 +15,8 @@ does not grow a second NVML/nvidia-smi implementation.
 Usage::
 
     python scripts/bench_gpu_controls.py --preflight
-    python scripts/bench_gpu_controls.py --preflight --samples 8 --json out.json
+    python scripts/bench_gpu_controls.py --preflight --gpu-uuid GPU-... --json out.json
+    python scripts/bench_gpu_controls.py --compare-json baseline.json candidate.json
 """
 from __future__ import annotations
 
@@ -69,6 +70,7 @@ class GpuProvenance:
     sm_clock_mhz: Optional[float] = None
     mem_clock_mhz: Optional[float] = None
     temperature_c: Optional[float] = None
+    pinned_uuid: Optional[str] = None
 
     def missing_fields(self) -> List[str]:
         required = {
@@ -94,9 +96,17 @@ def classify_backend(nvidia_visible: bool, amd_visible: bool, apple_visible: boo
     return "none"
 
 
+_NA_TOKENS = frozenset({"", "N/A", "[N/A]", "[NOT SUPPORTED]", "NOT SUPPORTED", "NONE"})
+
+
+def _parse_optional_str(raw: str) -> Optional[str]:
+    s = raw.strip()
+    return None if s.upper() in _NA_TOKENS else s
+
+
 def _parse_optional_float(raw: str) -> Optional[float]:
     s = raw.strip()
-    if not s or s.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NOT SUPPORTED", "NONE"):
+    if s.upper() in _NA_TOKENS:
         return None
     try:
         return float(s)
@@ -106,14 +116,17 @@ def _parse_optional_float(raw: str) -> Optional[float]:
 
 def parse_smi_gpu_row(row: str) -> Dict[str, Any]:
     """Parse one ``nvidia-smi --format=csv,noheader,nounits`` row for SMI_QUERY_FIELDS."""
-    parts = [p.strip() for p in row.strip().splitlines()[0].split(",")]
+    lines = row.strip().splitlines()
+    if not lines or not lines[0].strip():
+        raise ValueError("empty nvidia-smi row")
+    parts = [p.strip() for p in lines[0].split(",")]
     if len(parts) < len(SMI_QUERY_FIELDS):
         raise ValueError(f"nvidia-smi row has {len(parts)} fields, expected {len(SMI_QUERY_FIELDS)}")
     return {
-        "gpu_name": parts[0] or None,
-        "gpu_uuid": parts[1] or None,
-        "driver_version": parts[2] or None,
-        "gpu_revision": parts[3] or None,
+        "gpu_name": _parse_optional_str(parts[0]),
+        "gpu_uuid": _parse_optional_str(parts[1]),
+        "driver_version": _parse_optional_str(parts[2]),
+        "gpu_revision": _parse_optional_str(parts[3]),
         "sm_clock_mhz": _parse_optional_float(parts[4]),
         "mem_clock_mhz": _parse_optional_float(parts[5]),
         "temperature_c": _parse_optional_float(parts[6]),
@@ -149,15 +162,22 @@ def collect_gpu_provenance(
     requested_backend: str = "cuda",
     runner: Optional[Callable[[Sequence[str]], str]] = None,
     amd_probe: Optional[Callable[[], bool]] = None,
+    pinned_uuid: Optional[str] = None,
 ) -> GpuProvenance:
-    """Read device identity; falls back to backend=none when no SMI answers."""
+    """Read device identity; falls back to backend=none when no SMI answers.
+
+    ``pinned_uuid`` targets the physical device by UUID instead of by index, so
+    a paired run cannot silently move to a different GPU when enumeration
+    order changes.
+    """
     run = runner or _default_smi_runner
     smi = _find_nvidia_smi() or "nvidia-smi"
     query = ",".join(SMI_QUERY_FIELDS)
+    target = pinned_uuid or str(gpu_index)
     nvidia_visible = False
     fields: Dict[str, Any] = {}
     try:
-        out = run([smi, f"--id={gpu_index}", f"--query-gpu={query}", "--format=csv,noheader,nounits"])
+        out = run([smi, f"--id={target}", f"--query-gpu={query}", "--format=csv,noheader,nounits"])
         if out.strip():
             fields = parse_smi_gpu_row(out)
             nvidia_visible = True
@@ -178,6 +198,7 @@ def collect_gpu_provenance(
         sm_clock_mhz=fields.get("sm_clock_mhz"),
         mem_clock_mhz=fields.get("mem_clock_mhz"),
         temperature_c=fields.get("temperature_c"),
+        pinned_uuid=pinned_uuid,
     )
 
 
@@ -236,9 +257,10 @@ class GpuControlPreflight:
 
     def summary(self) -> str:
         p = self.provenance
+        pin = f" pinned={p.pinned_uuid}" if p.pinned_uuid else ""
         return (
             f"backend requested={p.requested_backend} actual={p.actual_backend} "
-            f"gpu={p.gpu_name} uuid={p.gpu_uuid} driver={p.driver_version} "
+            f"gpu={p.gpu_name} uuid={p.gpu_uuid}{pin} driver={p.driver_version} "
             f"revision={p.gpu_revision} sm_clock={p.sm_clock_mhz}MHz "
             f"mem_clock={p.mem_clock_mhz}MHz temp={p.temperature_c}C "
             f"accepted={self.accepted}"
@@ -263,6 +285,14 @@ def evaluate_gpu_controls(
     missing = provenance.missing_fields()
     if missing:
         reasons.append("missing_provenance:" + ",".join(missing))
+    if (
+        provenance.pinned_uuid
+        and provenance.gpu_uuid
+        and provenance.pinned_uuid != provenance.gpu_uuid
+    ):
+        reasons.append(
+            f"uuid_mismatch:pinned={provenance.pinned_uuid},actual={provenance.gpu_uuid}"
+        )
 
     if len(samples) < min_samples:
         reasons.append(f"insufficient_samples:{len(samples)}<{min_samples}")
@@ -309,6 +339,104 @@ def evaluate_gpu_controls(
     )
 
 
+# ---------------------------------------------------------------------------
+# Paired runs
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GpuPairReport:
+    """Whether two preflights describe the same device under the same conditions."""
+
+    accepted: bool
+    reasons: List[str]
+    baseline_uuid: Optional[str]
+    candidate_uuid: Optional[str]
+    sm_clock_delta_pct: Optional[float] = None
+    mem_clock_delta_pct: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def summary(self) -> str:
+        return (
+            f"paired gpu baseline={self.baseline_uuid} candidate={self.candidate_uuid} "
+            f"sm_clock_delta={self.sm_clock_delta_pct}% "
+            f"mem_clock_delta={self.mem_clock_delta_pct}% accepted={self.accepted}"
+        )
+
+
+def _clock_delta_pct(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    if a is None or b is None:
+        return None
+    hi = max(abs(a), abs(b))
+    if hi <= 0:
+        return 0.0
+    return round(abs(a - b) / hi * 100.0, 2)
+
+
+def compare_paired_runs(
+    baseline: GpuControlPreflight,
+    candidate: GpuControlPreflight,
+    max_clock_delta_pct: float = 5.0,
+) -> GpuPairReport:
+    """Reject a baseline/candidate pair that ran on a different device or condition.
+
+    Per-run rejections (throttling, missing telemetry, backend mismatch) are
+    propagated rather than re-detected here. Identity and clock comparisons run
+    only on fields both runs reported, avoiding duplicate reasons.
+    """
+    reasons: List[str] = []
+    if not baseline.accepted:
+        reasons.append("baseline_rejected:" + ";".join(baseline.reasons))
+    if not candidate.accepted:
+        reasons.append("candidate_rejected:" + ";".join(candidate.reasons))
+
+    b, c = baseline.provenance, candidate.provenance
+    for label, bv, cv in (
+        ("uuid", b.gpu_uuid, c.gpu_uuid),
+        ("driver", b.driver_version, c.driver_version),
+        ("backend", b.actual_backend, c.actual_backend),
+    ):
+        if bv is None or cv is None:
+            if baseline.accepted and candidate.accepted:
+                reasons.append(f"missing_pair_{label}")
+        elif bv != cv:
+            reasons.append(f"{label}_mismatch:baseline={bv},candidate={cv}")
+
+    sm_delta = _clock_delta_pct(b.sm_clock_mhz, c.sm_clock_mhz)
+    mem_delta = _clock_delta_pct(b.mem_clock_mhz, c.mem_clock_mhz)
+    for label, delta in (("sm", sm_delta), ("mem", mem_delta)):
+        if delta is None:
+            if baseline.accepted and candidate.accepted:
+                reasons.append(f"missing_pair_{label}_clock")
+        elif delta > max_clock_delta_pct:
+            reasons.append(f"{label}_clock_delta:{delta}%>{max_clock_delta_pct}%")
+
+    return GpuPairReport(
+        accepted=not reasons,
+        reasons=reasons,
+        baseline_uuid=b.gpu_uuid,
+        candidate_uuid=c.gpu_uuid,
+        sm_clock_delta_pct=sm_delta,
+        mem_clock_delta_pct=mem_delta,
+    )
+
+
+def load_preflight_report(path: str) -> GpuControlPreflight:
+    """Load a preflight JSON report written by ``--json``."""
+    with open(path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    return GpuControlPreflight(
+        accepted=bool(payload["accepted"]),
+        reasons=list(payload.get("reasons") or []),
+        provenance=GpuProvenance(**payload["provenance"]),
+        throttle_reasons=list(payload.get("throttle_reasons") or []),
+        sm_clock_spread_pct=payload.get("sm_clock_spread_pct"),
+        temp_drift_c=payload.get("temp_drift_c"),
+    )
+
+
 def run_preflight(
     gpu_index: int = 0,
     requested_backend: str = "cuda",
@@ -316,11 +444,12 @@ def run_preflight(
     interval_s: float = 0.05,
     reader: Any = None,
     provenance: Optional[GpuProvenance] = None,
+    pinned_uuid: Optional[str] = None,
     **eval_kwargs: Any,
 ) -> GpuControlPreflight:
     """Collect live provenance/telemetry and evaluate it."""
     prov = provenance or collect_gpu_provenance(
-        gpu_index=gpu_index, requested_backend=requested_backend
+        gpu_index=gpu_index, requested_backend=requested_backend, pinned_uuid=pinned_uuid
     )
     sensor = reader
     if sensor is None:
@@ -345,18 +474,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--preflight", action="store_true", help="run the preflight (opt-in)")
     ap.add_argument("--gpu-index", type=int, default=0)
+    ap.add_argument("--gpu-uuid", default=None, help="pin the physical GPU UUID for enumeration")
     ap.add_argument("--requested-backend", default="cuda", choices=list(KNOWN_BACKENDS))
     ap.add_argument("--samples", type=int, default=5)
     ap.add_argument("--interval-ms", type=float, default=50.0)
     ap.add_argument("--max-start-temp-c", type=float, default=82.0)
     ap.add_argument("--max-temp-drift-c", type=float, default=2.0)
     ap.add_argument("--max-clock-spread-pct", type=float, default=5.0)
+    ap.add_argument("--max-clock-delta-pct", type=float, default=5.0)
+    ap.add_argument(
+        "--compare-json",
+        nargs=2,
+        metavar=("BASELINE", "CANDIDATE"),
+        default=None,
+        help="compare two saved preflight reports for a paired run",
+    )
     ap.add_argument("--json", dest="json_path", default=None, help="write the report JSON here")
     return ap
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.compare_json:
+        baseline = load_preflight_report(args.compare_json[0])
+        candidate = load_preflight_report(args.compare_json[1])
+        pair = compare_paired_runs(
+            baseline, candidate, max_clock_delta_pct=args.max_clock_delta_pct
+        )
+        print(pair.summary())
+        for reason in pair.reasons:
+            print(f"  reject: {reason}", file=sys.stderr)
+        serialized = json.dumps(pair.to_dict(), indent=2)
+        if args.json_path:
+            with open(args.json_path, "w", encoding="utf-8") as fh:
+                fh.write(serialized + "\n")
+        else:
+            print(serialized)
+        return 0 if pair.accepted else 1
+
     if not args.preflight:
         print("gpu controls preflight disabled (pass --preflight to run)", file=sys.stderr)
         return 0
@@ -366,6 +521,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         requested_backend=args.requested_backend,
         samples=args.samples,
         interval_s=args.interval_ms / 1000.0,
+        pinned_uuid=args.gpu_uuid,
         max_start_temp_c=args.max_start_temp_c,
         max_temp_drift_c=args.max_temp_drift_c,
         max_clock_spread_pct=args.max_clock_spread_pct,
