@@ -145,6 +145,8 @@ impl PoolSlot {
         };
         let available_slots = slots
             .saturating_sub(self.active_requests as u32);
+        // A live pair shares one batch scheduler across two dispatch connections.
+        let execution_slots = if paired { 1 } else { slots };
         let kv_str = self.entry.kv.as_str().to_string();
         ModelInfo {
             id: self.entry.model_id.clone(),
@@ -167,7 +169,7 @@ impl PoolSlot {
             max_output_tokens,
             default_max_tokens,
             max_slots: slots,
-            execution_slots: slots,
+            execution_slots,
             dispatch_concurrency: paired.then_some(2),
             max_concurrent: slots,
             available_slots,

@@ -100,6 +100,12 @@ impl ClusterClient {
             &sys,
         );
         if let Some(obj) = payload.as_object_mut() {
+            let execution_slots: u64 = snap
+                .models
+                .iter()
+                .map(|m| u64::from(m.execution_slots))
+                .sum();
+            obj.insert("execution_slots".to_string(), json!(execution_slots));
             obj.insert("model_metadata".to_string(), json!(snap.models));
         }
         payload
