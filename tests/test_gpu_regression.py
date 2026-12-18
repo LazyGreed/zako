@@ -141,12 +141,23 @@ def test_prefix_cache_hit_parity_and_speedup():
 
 
 def test_batch_cancel_and_fair_prefill():
+    _run_batch_prefill(interactive=False)
+
+
+def test_batch_interactive_prefill():
+    _run_batch_prefill(interactive=True)
+
+
+def _run_batch_prefill(interactive):
     """Set ZAKO_BATCH_TEST_CMD to the binary and model arguments, without serving flags."""
     args = shlex.split(os.environ.get("ZAKO_BATCH_TEST_CMD", "")) or BASE_ARGS
     mode = os.environ.get("ZAKO_BATCH_TEST_MODE", "nospec")
     env = dict(os.environ, ZAKO_BATCH_FAIR_PREFILL="1", ZAKO_CHUNKED_PREFILL_TOKENS="64",
                ZAKO_PREFIX_CACHE="0",
                ZAKO_RADIX_TELEMETRY="0", ZAKO_PREFIX_SCHED="0")
+    if interactive:
+        env["ZAKO_BATCH_INTERACTIVE_PREFILL"] = "1"
+        env.pop("ZAKO_CHUNKED_PREFILL_TOKENS")
     proc = subprocess.Popen(args + ["--serve-batch", "--max-slots", "2", "--mode", mode],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
     lines = queue.Queue()
@@ -193,11 +204,11 @@ def test_batch_cancel_and_fair_prefill():
     try:
         ready = lines.get(timeout=180)
         assert ready and ready[:2] == ["READY", "2"], ready
-        long_ids = "7734,264,12654,709," * 128 + PROMPT_IDS
+        long_ids = "7734,264,12654,709," * (896 if interactive else 128) + PROMPT_IDS
         short_ids = ",".join(["9707"] * 64)
         send(add("baseline", 4, long_ids))
         wait_for(("DONE", "baseline"))
-        # The last 63-token chunk leaves one token that must not split the long peer's next chunk.
+        # Neither the 64-row nor the interactive budget may split the long peer with leftover rows.
         page_ids = ",".join(["9707"] * 255)
         send(add("short_baseline", 4, page_ids))
         wait_for(("DONE", "short_baseline"))
@@ -246,6 +257,7 @@ def main():
     test_sampled_speculative_not_greedy()
     test_prefix_cache_hit_parity_and_speedup()
     test_batch_cancel_and_fair_prefill()
+    test_batch_interactive_prefill()
     peak_rss_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
     assert peak_rss_mib <= 10000.0, f"Peak child RSS {peak_rss_mib:.1f} MiB > 10000 MiB cap!"
     print(f"[PASS] 6. Peak child RSS verified: {peak_rss_mib:.1f} MiB <= 10000 MiB")

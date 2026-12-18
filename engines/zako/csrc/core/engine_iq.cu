@@ -74,6 +74,7 @@ static inline int zako_io_uring_enter(int fd, unsigned to_submit, unsigned min_c
 #include "kernels_lamq_sm86.cuh"
 
 #include "engine_contracts.hpp"
+#include "interactive_prefill.hpp"
 #include "../include/expert_residency.hpp"
 
 using namespace q4iq;
@@ -679,6 +680,7 @@ int main(int argc, char** argv) {
             int gen_cnt = 0;
             int pos = 0;
             int pf_off = 0;
+            zako_prefill::Progress pf_progress;
             int cached_tokens = 0;
             int matched_prefix_idx = -1;
             bool pop_df = false;
@@ -935,6 +937,8 @@ int main(int argc, char** argv) {
                 pf_interleave_user_set = true;
             }
         }
+        const bool interactive_prefill = zako_prefill::enabled(
+            std::getenv("ZAKO_BATCH_INTERACTIVE_PREFILL"), fair_prefill, pf_interleave_user_set, eng.max_slots);
         if (const char* epc = std::getenv("ZAKO_PREFIX_CACHE")) {
             eng.use_prefix_cache = (std::atoi(epc) != 0);
         }
@@ -1211,11 +1215,13 @@ int main(int argc, char** argv) {
                     return 1024;
                 };
                 int pf_budget = std::min(eng.pf_chunk, prefill_cap());
+                if (interactive_prefill) pf_budget = zako_prefill::begin_round(prefilling, pf_budget);
                 while (!prefilling.empty() && pf_budget > 0 && !cancel_pending.load()) {
                     auto& pr = prefilling.front();
                     const int n = (int)pr.prompt.size();
                     // Size a fair chunk as if the peer started with a fresh round budget.
-                    const int cap = fair_prefill ? std::min(eng.pf_chunk, prefill_cap()) : pf_budget;
+                    int cap = fair_prefill ? std::min(eng.pf_chunk, prefill_cap()) : pf_budget;
+                    if (interactive_prefill) cap = zako_prefill::quantum(pr.pf_progress, cap);
                     int B = std::min(cap, n - pr.pf_off);
                     if (ckpt_iv > 0) {
                         int next_ckpt = ((pr.pf_off / ckpt_iv) + 1) * ckpt_iv;
@@ -1224,6 +1230,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (B > pf_budget) break;
+                    if (interactive_prefill) pr.pf_progress = {cap, false};
                     const bool is_last = (pr.pf_off + B == n);
                     const bool do_df = pr.pop_df;
                     int64_t first_tok = 0;
