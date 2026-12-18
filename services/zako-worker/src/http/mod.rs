@@ -628,13 +628,16 @@ fn resolve_stop_ids(tok: &TokenizerWrapper, stop: Option<&serde_json::Value>) ->
 struct RequestLatencyMetrics {
     ttft_ms: Option<f64>,
     total_ms: f64,
+    prefill_tok_s: Option<f64>,
     decode_tok_s: Option<f64>,
 }
 
 fn compute_request_latency(
     ttft_ms: Option<f64>,
     total_ms: f64,
+    prompt_tokens: u32,
     completion_tokens: u32,
+    done_stats: Option<DoneStats>,
 ) -> RequestLatencyMetrics {
     let clean_total = if total_ms.is_finite() && total_ms >= 0.0 {
         total_ms
@@ -642,7 +645,30 @@ fn compute_request_latency(
         0.0
     };
     let clean_ttft = ttft_ms.filter(|v| v.is_finite() && *v >= 0.0);
-    let decode_tok_s = match clean_ttft {
+    let cached_tokens = done_stats
+        .map(|s| s.cached_tokens.min(prompt_tokens))
+        .unwrap_or(0);
+    let uncached_prompt = prompt_tokens.saturating_sub(cached_tokens);
+    let engine_prefill = done_stats
+        .and_then(|s| finite_non_neg(s.prefill_tps))
+        .filter(|&v| v > 0.0)
+        .map(round1);
+    let prefill_tok_s = engine_prefill.or_else(|| match clean_ttft {
+        Some(ttft) if ttft > 0.0 && uncached_prompt > 0 => {
+            let tps = uncached_prompt as f64 / (ttft / 1000.0);
+            if tps.is_finite() && tps >= 0.0 {
+                Some(round1(tps))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    });
+    let engine_decode = done_stats
+        .and_then(|s| finite_non_neg(s.decode_tps))
+        .filter(|&v| v > 0.0)
+        .map(round1);
+    let decode_tok_s = engine_decode.or_else(|| match clean_ttft {
         Some(ttft) if completion_tokens > 1 && clean_total > ttft => {
             let decode_secs = (clean_total - ttft) / 1000.0;
             let tps = (completion_tokens - 1) as f64 / decode_secs;
@@ -653,12 +679,38 @@ fn compute_request_latency(
             }
         }
         _ => None,
-    };
+    });
     RequestLatencyMetrics {
         ttft_ms: clean_ttft.map(round1),
         total_ms: round1(clean_total),
+        prefill_tok_s,
         decode_tok_s,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_request_log_line(
+    endpoint: &'static str,
+    model: &str,
+    stream: bool,
+    status: u16,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    completion_tokens: u32,
+    latency: RequestLatencyMetrics,
+    spec_avg_accept: Option<f64>,
+    finish_reason: &str,
+) -> String {
+    let fmt1 = |v: Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".to_string());
+    let fmt2 = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "-".to_string());
+    format!(
+        "[zako-worker] req endpoint={endpoint} model={model} stream={stream} status={status} prompt={prompt_tokens} cached={cached_tokens} comp={completion_tokens} ttft_ms={} total_ms={:.1} prefill_tok_s={} decode_tok_s={} spec_accept={} finish={finish_reason}",
+        fmt1(latency.ttft_ms),
+        latency.total_ms,
+        fmt1(latency.prefill_tok_s),
+        fmt1(latency.decode_tok_s),
+        fmt2(spec_avg_accept),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -672,8 +724,37 @@ fn log_request_completion(
     prompt_tokens: u32,
     completion_tokens: u32,
     finish_reason: &str,
+    done_stats: Option<DoneStats>,
 ) {
-    let latency = compute_request_latency(ttft_ms, total_ms, completion_tokens);
+    let latency = compute_request_latency(
+        ttft_ms,
+        total_ms,
+        prompt_tokens,
+        completion_tokens,
+        done_stats,
+    );
+    let cached_tokens = done_stats
+        .map(|s| s.cached_tokens.min(prompt_tokens))
+        .unwrap_or(0);
+    let spec_avg_accept = done_stats
+        .and_then(|s| finite_non_neg(s.avg_accept))
+        .filter(|&v| v > 0.0)
+        .map(|v| (v * 100.0).round() / 100.0);
+    eprintln!(
+        "{}",
+        format_request_log_line(
+            endpoint,
+            model,
+            stream,
+            status,
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            latency,
+            spec_avg_accept,
+            finish_reason,
+        )
+    );
     tracing::info!(
         endpoint = endpoint,
         model = model,
@@ -682,8 +763,11 @@ fn log_request_completion(
         ttft_ms = latency.ttft_ms,
         total_ms = latency.total_ms,
         prompt_tokens = prompt_tokens,
+        cached_tokens = cached_tokens,
         completion_tokens = completion_tokens,
+        prefill_tok_s = latency.prefill_tok_s,
         decode_tok_s = latency.decode_tok_s,
+        spec_avg_accept = spec_avg_accept,
         finish_reason = finish_reason,
         "request completed"
     );
@@ -711,6 +795,7 @@ async fn chat_completions(
                 0,
                 0,
                 "error",
+                None,
             );
             error_response(e)
         }
@@ -1112,6 +1197,7 @@ async fn handle_chat_completions(
                         prompt_tokens,
                         0,
                         "aborted",
+                        None,
                     );
                     drop(rx);
                     lease.release().await;
@@ -1127,6 +1213,7 @@ async fn handle_chat_completions(
             let mut saw_terminal = false;
             let mut saw_tool_calls = false;
             let mut first_token_ms: Option<f64> = None;
+            let mut done_stats: Option<DoneStats> = None;
             let mut last_metrics_write: Option<Instant> = None;
             let mut finish_reason_log: &'static str = "aborted";
             let mut stream_status: u16 = StatusCode::OK.as_u16();
@@ -1243,6 +1330,7 @@ async fn handle_chat_completions(
                             }
                             EngineEvent::Done(stats) => {
                                 saw_terminal = true;
+                                done_stats = Some(stats);
                                 comp_count = stats.completion_tokens.max(comp_count);
                                 if !pending_toks.is_empty() {
                                     let decoded = tok.decode(&pending_toks, false).unwrap_or_default();
@@ -1402,6 +1490,7 @@ async fn handle_chat_completions(
                 prompt_tokens,
                 comp_count,
                 finish_reason_log,
+                done_stats,
             );
             state_cl
                 .total_completion_tokens
@@ -1463,6 +1552,7 @@ async fn handle_chat_completions(
         prompt_tokens,
         completion_tokens,
         &finish_reason,
+        done_stats,
     );
 
     state
@@ -1532,6 +1622,7 @@ async fn completions(
                 0,
                 0,
                 "error",
+                None,
             );
             error_response(e)
         }
@@ -1559,6 +1650,7 @@ async fn drive_completion_stream(
     let mut aborted = false;
     let mut saw_terminal = false;
     let mut first_token_ms: Option<f64> = None;
+    let mut done_stats: Option<DoneStats> = None;
     let mut finish_reason_log: &'static str = "aborted";
     let mut stream_status: u16 = StatusCode::OK.as_u16();
 
@@ -1625,6 +1717,7 @@ async fn drive_completion_stream(
                     }
                     EngineEvent::Done(stats) => {
                         saw_terminal = true;
+                        done_stats = Some(stats);
                         comp_count = stats.completion_tokens.max(comp_count);
                         if !pending_toks.is_empty() {
                             let decoded = tok.decode(&pending_toks, true).unwrap_or_default();
@@ -1705,6 +1798,7 @@ async fn drive_completion_stream(
         prompt_tokens,
         comp_count,
         finish_reason_log,
+        done_stats,
     );
     total_completion_tokens.fetch_add(comp_count as u64, Ordering::Relaxed);
     if failed {
@@ -1835,6 +1929,7 @@ async fn handle_completions(
         prompt_tokens,
         completion_tokens,
         &finish_reason,
+        done_stats,
     );
     state
         .total_completion_tokens
@@ -2112,45 +2207,130 @@ mod tests {
     }
 
     #[test]
-    fn compute_request_latency_calculates_decode_tok_s_after_first_token() {
-        let m = compute_request_latency(Some(120.34), 1120.34, 51);
+    fn compute_request_latency_calculates_prefill_and_decode_tok_s_fallback() {
+        let m = compute_request_latency(Some(120.34), 1120.34, 240, 51, None);
         assert_eq!(m.ttft_ms, Some(120.3));
         assert_eq!(m.total_ms, 1120.3);
+        // 240 uncached prompt tokens over 0.12034s = 1994.3 tok/s
+        assert_eq!(m.prefill_tok_s, Some(1994.3));
         // 50 tokens over 1.000s = 50.0 tok/s
         assert_eq!(m.decode_tok_s, Some(50.0));
     }
 
     #[test]
+    fn compute_request_latency_prefers_engine_tps_and_respects_cached_tokens() {
+        let stats = DoneStats {
+            completion_tokens: 51,
+            cached_tokens: 200,
+            prefill_tps: 1234.56,
+            decode_tps: 98.76,
+            avg_accept: 3.456,
+            vram_mib: 0.0,
+            prefix_hit_ns: 0,
+        };
+        let m = compute_request_latency(Some(500.0), 2500.0, 240, 51, Some(stats));
+        assert_eq!(m.prefill_tok_s, Some(1234.6));
+        assert_eq!(m.decode_tok_s, Some(98.8));
+
+        // When engine reports 0.0 prefill_tps, fallback subtracts cached_tokens.
+        let stats_cached = DoneStats {
+            completion_tokens: 51,
+            cached_tokens: 200,
+            prefill_tps: 0.0,
+            decode_tps: 0.0,
+            avg_accept: 1.0,
+            vram_mib: 0.0,
+            prefix_hit_ns: 0,
+        };
+        let m2 = compute_request_latency(Some(100.0), 1100.0, 240, 51, Some(stats_cached));
+        // (240 - 200) / 0.100s = 400.0 tok/s
+        assert_eq!(m2.prefill_tok_s, Some(400.0));
+        assert_eq!(m2.decode_tok_s, Some(50.0));
+    }
+
+    #[test]
     fn compute_request_latency_omits_decode_tok_s_for_single_or_zero_tokens() {
-        let single = compute_request_latency(Some(50.0), 100.0, 1);
+        let single = compute_request_latency(Some(50.0), 100.0, 100, 1, None);
         assert_eq!(single.ttft_ms, Some(50.0));
         assert_eq!(single.total_ms, 100.0);
+        assert_eq!(single.prefill_tok_s, Some(2000.0));
         assert_eq!(single.decode_tok_s, None);
 
-        let zero = compute_request_latency(None, 25.46, 0);
+        let zero = compute_request_latency(None, 25.46, 0, 0, None);
         assert_eq!(zero.ttft_ms, None);
         assert_eq!(zero.total_ms, 25.5);
+        assert_eq!(zero.prefill_tok_s, None);
         assert_eq!(zero.decode_tok_s, None);
     }
 
     #[test]
     fn compute_request_latency_handles_degenerate_and_non_finite_timings() {
         // total_ms <= ttft_ms must not divide by zero or yield negative tok/s
-        let zero_span = compute_request_latency(Some(100.0), 100.0, 10);
+        let zero_span = compute_request_latency(Some(100.0), 100.0, 0, 10, None);
+        assert_eq!(zero_span.prefill_tok_s, None);
         assert_eq!(zero_span.decode_tok_s, None);
 
-        let inverted = compute_request_latency(Some(150.0), 100.0, 10);
+        let inverted = compute_request_latency(Some(150.0), 100.0, 0, 10, None);
         assert_eq!(inverted.decode_tok_s, None);
 
         // Non-finite or negative values are sanitized
-        let nan_case = compute_request_latency(Some(f64::NAN), f64::INFINITY, 10);
+        let nan_case = compute_request_latency(Some(f64::NAN), f64::INFINITY, 10, 10, None);
         assert_eq!(nan_case.ttft_ms, None);
         assert_eq!(nan_case.total_ms, 0.0);
+        assert_eq!(nan_case.prefill_tok_s, None);
         assert_eq!(nan_case.decode_tok_s, None);
 
-        let neg_case = compute_request_latency(Some(-5.0), -1.0, 10);
+        let neg_case = compute_request_latency(Some(-5.0), -1.0, 10, 10, None);
         assert_eq!(neg_case.ttft_ms, None);
         assert_eq!(neg_case.total_ms, 0.0);
+        assert_eq!(neg_case.prefill_tok_s, None);
         assert_eq!(neg_case.decode_tok_s, None);
+    }
+
+    #[test]
+    fn format_request_log_line_formats_present_and_missing_fields() {
+        let line = format_request_log_line(
+            "/v1/chat/completions",
+            "qwen4-35b-a3b",
+            true,
+            200,
+            1000,
+            800,
+            120,
+            RequestLatencyMetrics {
+                ttft_ms: Some(150.5),
+                total_ms: 1350.5,
+                prefill_tok_s: Some(1328.9),
+                decode_tok_s: Some(99.2),
+            },
+            Some(3.45),
+            "stop",
+        );
+        assert_eq!(
+            line,
+            "[zako-worker] req endpoint=/v1/chat/completions model=qwen4-35b-a3b stream=true status=200 prompt=1000 cached=800 comp=120 ttft_ms=150.5 total_ms=1350.5 prefill_tok_s=1328.9 decode_tok_s=99.2 spec_accept=3.45 finish=stop"
+        );
+
+        let err_line = format_request_log_line(
+            "/v1/chat/completions",
+            "qwen4-35b-a3b",
+            false,
+            500,
+            0,
+            0,
+            0,
+            RequestLatencyMetrics {
+                ttft_ms: None,
+                total_ms: 12.3,
+                prefill_tok_s: None,
+                decode_tok_s: None,
+            },
+            None,
+            "error",
+        );
+        assert_eq!(
+            err_line,
+            "[zako-worker] req endpoint=/v1/chat/completions model=qwen4-35b-a3b stream=false status=500 prompt=0 cached=0 comp=0 ttft_ms=- total_ms=12.3 prefill_tok_s=- decode_tok_s=- spec_accept=- finish=error"
+        );
     }
 }
