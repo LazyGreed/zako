@@ -605,3 +605,24 @@ def test_sticky_shell_and_scrollable_operations_tables():
     assert "top: 0;" in thead
     assert "background: var(--paper-alt);" in thead
     assert html.count('class="table-wrap ops-table-scroll"') == 4
+
+def test_allowed_models_json_string_parses_without_bogus_wildcard_entry():
+    """JSON-encoded allowed_models from /admin/api/users must not render ["*"] as a model checkbox."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    core_js = (WEB / "admin" / "core.js").read_text(encoding="utf-8")
+    helpers = core_js[
+        core_js.index("  function parseAllowedModelsInput(") :
+        core_js.index("  function parseOptionalPositiveInt(")
+    ]
+    checks = """
+const assert = require("node:assert/strict");
+assert.deepEqual(parseAllowedModelsInput('["*"]'), ["*"]);
+assert.equal(normalizeAllowedModels('["*"]'), "*");
+assert.deepEqual(parseAllowedModelsInput('["gemma-4-12b-it","qwen4-35b-a3b"]'), ["gemma-4-12b-it", "qwen4-35b-a3b"]);
+assert.equal(normalizeAllowedModels('["gemma-4-12b-it","qwen4-35b-a3b"]'), "gemma-4-12b-it, qwen4-35b-a3b");
+assert.deepEqual(parseAllowedModelsInput("gemma-4-12b-it, qwen4-35b-a3b"), ["gemma-4-12b-it", "qwen4-35b-a3b"]);
+assert.deepEqual(parseAllowedModelsInput(["*"]), ["*"]);
+"""
+    subprocess.run([node, "-e", helpers + checks], check=True)

@@ -251,12 +251,10 @@
       });
     }
 
-    const parsed = Array.isArray(rawAllowed)
-      ? rawAllowed.map((s) => String(s || "").trim()).filter(Boolean)
-      : parseAllowedModelsInput(rawAllowed);
+    const parsed = parseAllowedModelsInput(rawAllowed);
     const useAll = !parsed.length || parsed.includes("*");
     const selectedSet = new Set(useAll ? [] : parsed);
-    const modelIds = collectUserSelectableModelIds(parsed);
+    const modelIds = collectUserSelectableModelIds(useAll ? [] : parsed);
 
     clearNode(listEl);
     if (allCb) allCb.checked = useAll || !modelIds.length;

@@ -511,23 +511,35 @@
     return k.id !== undefined ? k.id : k.key_id;
   }
 
-  function normalizeAllowedModels(val) {
-    if (Array.isArray(val)) {
-      if (val.length === 0) return "*";
-      return val.join(", ");
-    }
-    if (typeof val === "string" && val.trim() !== "") return val.trim();
-    return "*";
-  }
-
   function parseAllowedModelsInput(raw) {
+    if (Array.isArray(raw)) {
+      const cleaned = raw.map((s) => String(s || "").trim()).filter(Boolean);
+      return cleaned.length ? cleaned : ["*"];
+    }
     const trimmed = String(raw || "").trim();
     if (!trimmed || trimmed === "*") return ["*"];
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed.map((s) => String(s || "").trim()).filter(Boolean);
+          return cleaned.length ? cleaned : ["*"];
+        }
+      } catch {
+        // Fall through to comma-separated parsing.
+      }
+    }
     const parts = trimmed
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
     return parts.length ? parts : ["*"];
+  }
+
+  function normalizeAllowedModels(val) {
+    const parsed = parseAllowedModelsInput(val);
+    if (!parsed.length || parsed.includes("*")) return "*";
+    return parsed.join(", ");
   }
 
   function parseOptionalPositiveInt(raw) {
