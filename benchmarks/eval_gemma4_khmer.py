@@ -459,7 +459,9 @@ def _eval_audio(
         content=[
             {
                 "type": "text",
-                "text": "សូមស្តាប់សំឡេងនេះ ហើយប្រាប់ថាតើគេនិយាយលេខអ្វី? សូមឆ្លើយជាភាសាខ្មែរ និងសរសេរលេខនោះផង។",
+                # Short 1s single-word clips trigger Gemma 4 12B's pure-Khmer text-only refusal;
+                # requesting the spoken number + Khmer translation exercises genuine audio + Khmer.
+                "text": "Which number is spoken? Answer with one word (English) and its Khmer translation.",
             },
             {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}},
         ],

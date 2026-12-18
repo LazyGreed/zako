@@ -688,29 +688,81 @@ fn decode_native_wav_mono(wav_bytes: &[u8], target_sr: u32) -> Result<Vec<f32>> 
         mono.push(acc * inv_ch);
     }
 
-    // Linear resample to target_sr if needed
+    // Band-limited windowed-sinc resample to target_sr if needed (prevents high-frequency
+    // aliasing such as 8-11 kHz fricatives folding into the 16 kHz speech band).
     if sample_rate != target_sr && mono.len() > 1 {
-        let in_len = mono.len();
-        let out_len = ((in_len as f64) * (target_sr as f64) / (sample_rate as f64))
-            .round()
-            .max(1.0) as usize;
-        let mut resampled = Vec::with_capacity(out_len);
-        let scale = if out_len > 1 {
-            (in_len - 1) as f64 / (out_len - 1) as f64
-        } else {
-            0.0
-        };
-        for i in 0..out_len {
-            let pos = (i as f64) * scale;
-            let lo = pos as usize;
-            let hi = (lo + 1).min(in_len - 1);
-            let frac = (pos - (lo as f64)) as f32;
-            resampled.push(mono[lo] * (1.0 - frac) + mono[hi] * frac);
-        }
-        mono = resampled;
+        mono = resample_mono_sinc(&mono, sample_rate, target_sr);
     }
 
     Ok(mono)
+}
+
+/// Zeroth-order modified Bessel function of the first kind I0(x) for Kaiser windowing.
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let y = (x * x) * 0.25;
+    for k in 1..=24 {
+        let kf = k as f64;
+        term *= y / (kf * kf);
+        sum += term;
+        if term < 1e-15 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// Band-limited Kaiser-windowed sinc resampler for mono PCM f32 audio (beta=9, ~90 dB stopband).
+/// Applies a low-pass cutoff at `0.96 * min(1.0, dst_sr / src_sr)` to prevent aliasing when downsampling.
+fn resample_mono_sinc(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    if src_sr == dst_sr || samples.len() <= 1 || src_sr == 0 || dst_sr == 0 {
+        return samples.to_vec();
+    }
+    let in_len = samples.len();
+    let ratio = (dst_sr as f64) / (src_sr as f64);
+    let out_len = ((in_len as f64) * ratio).round().max(1.0) as usize;
+    let step = (src_sr as f64) / (dst_sr as f64);
+    const CUTOFF_SCALE: f64 = 0.96;
+    const HALF_WIDTH: f64 = 24.0;
+    const KAISER_BETA: f64 = 9.0;
+    let cutoff = ratio.min(1.0) * CUTOFF_SCALE;
+    let radius_f = (HALF_WIDTH / cutoff).ceil();
+    let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
+
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let center = (i as f64) * step;
+        let lo = ((center - radius_f).floor() as isize).max(0);
+        let hi = ((center + radius_f).ceil() as isize).min((in_len as isize) - 1);
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for j in lo..=hi {
+            let d = center - (j as f64);
+            let u = d / radius_f;
+            if u.abs() >= 1.0 {
+                continue;
+            }
+            let x = d * cutoff;
+            let sinc = if x.abs() < 1e-12 {
+                1.0
+            } else {
+                let px = std::f64::consts::PI * x;
+                px.sin() / px
+            };
+            let win = bessel_i0(KAISER_BETA * (1.0 - u * u).sqrt()) * inv_i0;
+            let k = sinc * win;
+            acc += (samples[j as usize] as f64) * k;
+            wsum += k;
+        }
+        let val = if wsum.abs() > 1e-12 {
+            (acc / wsum) as f32
+        } else {
+            0.0
+        };
+        out.push(val);
+    }
+    out
 }
 
 fn finalize_mono_f32(
@@ -1251,5 +1303,49 @@ mod tests {
         )
         .unwrap_err();
         assert!(err2.contains("exceeded"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn sinc_resampler_attenuates_above_nyquist_aliasing() {
+        // 9.5 kHz sine at 22050 Hz is above 16 kHz Nyquist (8 kHz) and must be suppressed.
+        let src_sr = 22_050u32;
+        let dst_sr = 16_000u32;
+        let n = 2205usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 9500.0 * (i as f32) / (src_sr as f32)).sin())
+            .collect();
+        let out = resample_mono_sinc(&samples, src_sr, dst_sr);
+        assert_eq!(out.len(), ((n as f64) * (dst_sr as f64) / (src_sr as f64)).round() as usize);
+        // Trim filter edge transients and measure passband leakage RMS
+        let inner = &out[64..out.len() - 64];
+        let rms = (inner.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+            / (inner.len() as f64))
+            .sqrt();
+        assert!(rms < 0.002, "expected >54 dB stopband attenuation, got rms={rms}");
+    }
+
+    #[test]
+    fn sinc_resampler_preserves_inband_signal_and_dc() {
+        let src_sr = 22_050u32;
+        let dst_sr = 16_000u32;
+        let n = 2205usize;
+        let dc_in = vec![0.42f32; n];
+        let dc_out = resample_mono_sinc(&dc_in, src_sr, dst_sr);
+        for &v in &dc_out[32..dc_out.len() - 32] {
+            assert!((v - 0.42).abs() < 1e-4, "DC drift: {v}");
+        }
+        let sine_in: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / (src_sr as f32)).sin())
+            .collect();
+        let sine_out = resample_mono_sinc(&sine_in, src_sr, dst_sr);
+        let inner = &sine_out[64..sine_out.len() - 64];
+        let rms = (inner.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+            / (inner.len() as f64))
+            .sqrt();
+        let expected_rms = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (rms - expected_rms).abs() < 0.015,
+            "in-band 1 kHz RMS mismatch: got {rms}, expected {expected_rms}"
+        );
     }
 }
