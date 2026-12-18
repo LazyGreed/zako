@@ -315,13 +315,16 @@ pub struct UserRecord {
     pub created_at: f64,
     pub last_seen_at: Option<f64>,
     pub email: Option<String>,
+    #[serde(skip_serializing)]
     pub password_hash: Option<String>,
     pub must_change_password: bool,
     pub total_errors: i64,
     pub total_latency_ms: f64,
     pub max_latency_ms: f64,
+    #[serde(skip_serializing)]
     pub totp_secret: Option<String>,
     pub totp_enabled: bool,
+    #[serde(skip_serializing)]
     pub totp_pending_secret: Option<String>,
     pub totp_last_step: i64,
 }
@@ -331,6 +334,7 @@ pub struct ApiKeyRecord {
     pub id: String,
     pub user_id: String,
     pub name: String,
+    #[serde(skip_serializing)]
     pub key_hash: String,
     pub key_prefix: String,
     pub enabled: bool,
@@ -457,4 +461,66 @@ pub struct OperatorEventRecord {
     pub method: String,
     pub route: String,
     pub status: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_record_fields_are_omitted_from_serialization() {
+        let user = UserRecord {
+            id: "usr_1".into(),
+            username: "alice".into(),
+            role: "user".into(),
+            enabled: true,
+            max_ctx: None,
+            max_tokens: None,
+            max_rpm: None,
+            max_concurrent: None,
+            allowed_models: r#"["*"]"#.into(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: 1.0,
+            last_seen_at: None,
+            email: Some("alice@example.com".into()),
+            password_hash: Some("scrypt$secret".into()),
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: Some("BASE32SECRET".into()),
+            totp_enabled: true,
+            totp_pending_secret: Some("PENDINGSECRET".into()),
+            totp_last_step: -1,
+        };
+        let uval = serde_json::to_value(&user).expect("serialize user");
+        assert!(uval.get("password_hash").is_none());
+        assert!(uval.get("totp_secret").is_none());
+        assert!(uval.get("totp_pending_secret").is_none());
+        assert_eq!(uval["username"], "alice");
+
+        let key = ApiKeyRecord {
+            id: "key_1".into(),
+            user_id: "usr_1".into(),
+            name: "default".into(),
+            key_hash: "deadbeefhash".into(),
+            key_prefix: "sk-zako-1234".into(),
+            enabled: true,
+            created_at: 1.0,
+            expires_at: None,
+            last_used_at: None,
+            total_requests: 0,
+            policy_json: None,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+        };
+        let kval = serde_json::to_value(&key).expect("serialize key");
+        assert!(kval.get("key_hash").is_none());
+        assert_eq!(kval["key_prefix"], "sk-zako-1234");
+    }
 }

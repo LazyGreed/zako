@@ -243,7 +243,9 @@ impl UsageBuffer {
                          user_id, model, total_requests, total_prompt_tokens,
                          total_completion_tokens, total_errors, total_latency_ms,
                          max_latency_ms, last_used_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     )
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+                     WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)
                      ON CONFLICT(user_id, model) DO UPDATE SET
                          total_requests = total_requests + excluded.total_requests,
                          total_prompt_tokens = total_prompt_tokens + excluded.total_prompt_tokens,
@@ -322,5 +324,100 @@ impl UsageBuffer {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::schema::UserRecord;
+
+    fn make_user(id: &str, username: &str) -> UserRecord {
+        UserRecord {
+            id: id.into(),
+            username: username.into(),
+            role: "user".into(),
+            enabled: true,
+            max_ctx: None,
+            max_tokens: None,
+            max_rpm: None,
+            max_concurrent: None,
+            allowed_models: r#"["*"]"#.into(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: 1.0,
+            last_seen_at: None,
+            email: None,
+            password_hash: None,
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        }
+    }
+
+    #[test]
+    fn flush_now_skips_deleted_user_without_poisoning_batch() {
+        let store = AccessStore::open_in_memory().expect("in-memory store");
+        store.insert_user(&make_user("usr_keep", "keep")).unwrap();
+        store.insert_user(&make_user("usr_gone", "gone")).unwrap();
+
+        let buf = UsageBuffer::new();
+        buf.record(UsageEvent {
+            user_id: "usr_keep".into(),
+            key_id: None,
+            model: "qwen".into(),
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            error: false,
+            latency_ms: 50.0,
+            timestamp: 100.0,
+        });
+        buf.record(UsageEvent {
+            user_id: "usr_gone".into(),
+            key_id: None,
+            model: "qwen".into(),
+            prompt_tokens: 5,
+            completion_tokens: 5,
+            error: false,
+            latency_ms: 10.0,
+            timestamp: 101.0,
+        });
+
+        // Simulate user deletion before the 5s usage flush runs.
+        store
+            .with_conn(|conn| conn.execute("DELETE FROM users WHERE id = ?1", params!["usr_gone"]))
+            .unwrap();
+
+        let stats = buf.flush_now(&store).expect("flush must not fail on deleted user FK");
+        assert_eq!(stats.users_flushed, 2);
+        assert!(buf.is_empty());
+
+        let kept_reqs: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT total_requests FROM usage_by_model WHERE user_id = ?1 AND model = ?2",
+                    params!["usr_keep", "qwen"],
+                    |r| r.get(0),
+                )
+            })
+            .expect("surviving user usage_by_model row present");
+        assert_eq!(kept_reqs, 1);
+
+        let gone_rows: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM usage_by_model WHERE user_id = ?1",
+                    params!["usr_gone"],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(gone_rows, 0);
     }
 }

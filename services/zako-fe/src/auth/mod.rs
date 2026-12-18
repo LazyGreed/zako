@@ -131,7 +131,10 @@ impl Authenticator {
         )?;
 
         let policy = match key_rec.policy_json.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => KeyPolicy::from_json_str(Some(raw)).ok(),
+            Some(raw) if !raw.trim().is_empty() => Some(
+                KeyPolicy::from_json_str(Some(raw))
+                    .map_err(|e| AuthError::Forbidden(format!("Malformed API key policy: {e}")))?,
+            ),
             _ => None,
         };
         let mut total_tokens_used =
@@ -260,7 +263,7 @@ fn build_auth_context(
     total_tokens_used: u64,
 ) -> AuthContext {
     let allowed_models: Vec<String> =
-        serde_json::from_str(&user.allowed_models).unwrap_or_else(|_| vec!["*".to_string()]);
+        serde_json::from_str(&user.allowed_models).unwrap_or_default();
     AuthContext {
         user_id: user.id.clone(),
         username: user.username.clone(),

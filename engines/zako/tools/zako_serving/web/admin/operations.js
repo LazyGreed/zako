@@ -48,10 +48,28 @@
     saveBtn.textContent = "Saving…";
     try {
       const updated = await apiRequest("PATCH", "/admin/api/settings", payload);
-      if (state.summary) {
-        state.summary.settings = updated || payload;
+      let normalizedSettings = payload;
+      if (updated && Array.isArray(updated.settings)) {
+        const map = { ...payload };
+        for (const row of updated.settings) {
+          if (!row || typeof row.key !== "string") continue;
+          if (row.key === "auth_enabled") {
+            map[row.key] = row.value === true || row.value === "true" || row.value === "1";
+          } else if (Object.prototype.hasOwnProperty.call(payload, row.key)) {
+            const num = Number(row.value);
+            if (Number.isFinite(num)) map[row.key] = num;
+          }
+        }
+        normalizedSettings = map;
+      } else if (updated && updated.settings && typeof updated.settings === "object") {
+        normalizedSettings = updated.settings;
+      } else if (updated && typeof updated === "object" && !Array.isArray(updated)) {
+        normalizedSettings = updated;
       }
-      renderSettingsForm(state.summary.settings);
+      if (state.summary) {
+        state.summary.settings = normalizedSettings;
+      }
+      renderSettingsForm(normalizedSettings);
       Z.renderHeaderStatus();
       showToast("Settings saved.", "ok");
       await Z.refreshSummary(true);
@@ -118,9 +136,20 @@
     try {
       const data = await apiRequest("GET", "/admin/api/audit?limit=25");
       section.hidden = false;
-      const rows = Array.isArray(data)
-        ? data
-        : (data && (data.events || data.items || data.audit || [])) || [];
+      let rows = [];
+      if (Array.isArray(data)) {
+        rows = data;
+      } else if (data && typeof data === "object") {
+        if (Array.isArray(data.events) || Array.isArray(data.items) || Array.isArray(data.audit)) {
+          rows = data.events || data.items || data.audit || [];
+        } else if (Array.isArray(data.audit_events) || Array.isArray(data.operator_events)) {
+          const auditRows = Array.isArray(data.audit_events) ? data.audit_events : [];
+          const opRows = Array.isArray(data.operator_events) ? data.operator_events : [];
+          rows = [...auditRows, ...opRows]
+            .sort((a, b) => Number(b.timestamp ?? b.ts ?? 0) - Number(a.timestamp ?? a.ts ?? 0))
+            .slice(0, 25);
+        }
+      }
       if (!rows.length) {
         Z.opsEmpty(tbody, 5, "No recent audit events.");
         return;
@@ -131,17 +160,19 @@
         const tsText = formatAuditTimestamp(tsRaw);
         const tsDate = parseTimestamp(tsRaw);
         const actor = ev.actor ?? ev.actor_name ?? ev.user ?? ev.username ?? "—";
-        const action = ev.action ?? (ev.method && ev.route ? `${ev.method} ${ev.route}` : ev.event ?? "—");
-        const target = ev.target ?? ev.resource ?? ev.node ?? ev.route ?? "—";
+        const action = ev.action ?? ev.event_type ?? (ev.method && ev.route ? `${ev.method} ${ev.route}` : ev.event ?? "—");
+        const target = ev.target ?? (ev.target_type && ev.target_id ? `${ev.target_type}:${ev.target_id}` : ev.target_id ?? ev.resource ?? ev.node ?? ev.route ?? "—");
         const detail = ev.detail !== undefined
           ? formatAuditDetail(ev.detail)
-          : ev.message !== undefined
-            ? formatAuditDetail(ev.message)
-            : ev.summary !== undefined
-              ? formatAuditDetail(ev.summary)
-              : ev.status !== undefined
-                ? `HTTP ${ev.status}`
-                : "—";
+          : ev.details !== undefined
+            ? formatAuditDetail(ev.details)
+            : ev.message !== undefined
+              ? formatAuditDetail(ev.message)
+              : ev.summary !== undefined
+                ? formatAuditDetail(ev.summary)
+                : ev.status !== undefined
+                  ? `HTTP ${ev.status}`
+                  : "—";
         tbody.append(el("tr", null, [
           el("td", { className: "audit-ts", textContent: tsText, title: tsDate ? tsDate.toLocaleString() : "" }),
           el("td", { textContent: String(actor) }),
@@ -174,10 +205,29 @@
     try {
       const data = await apiRequest("GET", "/admin/api/routing/groups");
       section.hidden = false;
-      const rawGroups = data && typeof data === "object" ? data.groups : null;
-      const entries = rawGroups && typeof rawGroups === "object" && !Array.isArray(rawGroups)
-        ? Object.entries(rawGroups)
-        : [];
+      const rawGroups = data && typeof data === "object" ? (data.groups ?? data.routing_groups) : null;
+      let entries = [];
+      if (Array.isArray(rawGroups)) {
+        for (const item of rawGroups) {
+          if (!item || typeof item.name !== "string" || !item.name) continue;
+          let members = [];
+          if (Array.isArray(item.members)) {
+            members = item.members;
+          } else if (typeof item.members_json === "string") {
+            try {
+              const parsed = JSON.parse(item.members_json);
+              if (Array.isArray(parsed)) members = parsed;
+            } catch {}
+          }
+          entries.push([item.name, {
+            members,
+            strategy: item.strategy || "priority",
+            description: item.description || "",
+          }]);
+        }
+      } else if (rawGroups && typeof rawGroups === "object") {
+        entries = Object.entries(rawGroups);
+      }
       state.routingGroupNames = entries.map(([name]) => name);
       Z.renderKeyPolicyModelsPicker();
       if (!entries.length) {

@@ -421,6 +421,22 @@ impl GeminiStreamTranslator {
         if self.finished {
             return Vec::new();
         }
+        if let Some(err) = chunk.get("error").filter(|v| !v.is_null()) {
+            self.finished = true;
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| err.as_str())
+                .unwrap_or("upstream error");
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(500);
+            return vec![SseEvent::data_only(json!({
+                "error": {
+                    "code": code,
+                    "message": msg,
+                    "status": "INTERNAL"
+                }
+            }))];
+        }
         match openai_chunk_to_gemini_chunk(chunk) {
             Some(payload) => vec![SseEvent::data_only(payload)],
             None => Vec::new(),

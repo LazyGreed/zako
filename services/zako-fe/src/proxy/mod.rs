@@ -70,7 +70,8 @@ fn is_forwardable_header(name: &hyper::header::HeaderName) -> bool {
         || *name == AUTHORIZATION
         || name.as_str().eq_ignore_ascii_case("cookie")
         || name.as_str().eq_ignore_ascii_case("x-api-key")
-        || name.as_str().eq_ignore_ascii_case("x-goog-api-key"))
+        || name.as_str().eq_ignore_ascii_case("x-goog-api-key")
+        || name.as_str().eq_ignore_ascii_case("x-zako-worker-secret"))
 }
 
 fn auth_err_response(err: AuthError) -> Response<RespBody> {
@@ -644,7 +645,9 @@ pub async fn handle_inference(
         }
         builder = builder.header(CONTENT_TYPE, "application/json");
         if let Some(wk) = &state.config.worker_secret {
-            builder = builder.header("x-zako-worker-secret", wk.as_str());
+            if !wk.trim().is_empty() && node.worker_origin().is_some() {
+                builder = builder.header("x-zako-worker-secret", wk.as_str());
+            }
         }
 
         let upstream_req = match builder.body(Full::new(forward_bytes.clone())) {
@@ -845,6 +848,35 @@ pub async fn handle_audio_transcription(
         }
     };
 
+    let model_ref = parsed.model.as_str();
+    if let (Some(auth), Some(c)) = (&state.auth, &ctx) {
+        if !model_ref.is_empty() && !is_model_allowed(c, model_ref) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error": {"message": format!("model '{model_ref}' not allowed for this key")}})
+                    .to_string(),
+            );
+        }
+        let canonical = state.cluster.serial_model(model_ref);
+        if let Err(e) = check_serial_model(Some(c), model_ref, canonical.as_deref()) {
+            return auth_err_response(e);
+        }
+        let decision = auth.enforce_key_policy(
+            c,
+            if model_ref.is_empty() { None } else { Some(model_ref) },
+            0,
+            None,
+        );
+        if !decision.allowed {
+            let status = StatusCode::from_u16(decision.status_code)
+                .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+            return json_response(
+                status,
+                json!({"error": {"message": decision.message, "type": "policy_error"}}).to_string(),
+            );
+        }
+    }
+
     let group = headers.get("x-zako-routing-group").and_then(|v| v.to_str().ok())
         .filter(|_| state.cluster.is_serial(&parsed.model));
     let (node, lease) = match state.cluster.reserve(
@@ -877,7 +909,9 @@ pub async fn handle_audio_transcription(
         .uri(uri)
         .header(CONTENT_TYPE, content_type);
     if let Some(wk) = &state.config.worker_secret {
-        builder = builder.header("x-zako-worker-secret", wk.as_str());
+        if !wk.trim().is_empty() && node.worker_origin().is_some() {
+            builder = builder.header("x-zako-worker-secret", wk.as_str());
+        }
     }
     let Ok(req) = builder.body(Full::new(body_bytes)) else {
         return json_response(
@@ -1089,7 +1123,7 @@ impl<B> TranslatedSseBody<B> {
                 model: self.model.clone(),
                 prompt_tokens: self.prompt_tokens,
                 completion_tokens: self.completion_tokens,
-                error: false,
+                error: self.saw_error,
                 latency_ms: lease.elapsed_ms(),
                 timestamp: now,
             });
@@ -1171,6 +1205,7 @@ impl<B: Body<Data = Bytes> + Unpin> Body for TranslatedSseBody<B> {
                     return Poll::Ready(Some(Ok(frame)));
                 }
                 Poll::Ready(Some(Err(e))) => {
+                    self.saw_error = true;
                     self.finished = true;
                     self.flush_usage();
                     return Poll::Ready(Some(Err(e)));
@@ -1542,5 +1577,106 @@ mod tests {
         .with_quota(Some(quota));
         while body.frame().await.is_some() {}
         assert_eq!(enforcer.get_window_usage("k", 3.0).tpm_used, 15);
+    }
+
+    #[tokio::test]
+    async fn audio_transcription_enforces_model_and_key_policy() {
+        use crate::auth::crypto::hash_api_key;
+        use crate::storage::schema::{ApiKeyRecord, UserRecord};
+        use crate::storage::AccessStore;
+
+        let store = Arc::new(AccessStore::open_in_memory().expect("in-memory store"));
+        store.set_setting("auth_enabled", "true").unwrap();
+        let user = UserRecord {
+            id: "usr_stt".into(),
+            username: "stt_user".into(),
+            role: "user".into(),
+            enabled: true,
+            max_ctx: Some(32_768),
+            max_tokens: Some(4_096),
+            max_rpm: Some(60),
+            max_concurrent: Some(4),
+            allowed_models: r#"["whisper-allowed"]"#.into(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: 1.0,
+            last_seen_at: None,
+            email: None,
+            password_hash: None,
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        store.insert_user(&user).unwrap();
+        let raw_key = "sk-zako-stt-policy-test-key";
+        store
+            .insert_api_key(&ApiKeyRecord {
+                id: "key_stt".into(),
+                user_id: "usr_stt".into(),
+                name: "stt".into(),
+                key_hash: hash_api_key(raw_key),
+                key_prefix: "sk-zako-stt".into(),
+                enabled: true,
+                created_at: 1.0,
+                expires_at: None,
+                last_used_at: None,
+                total_requests: 0,
+                policy_json: Some(r#"{"allowed_models":["whisper-allowed"],"rpm_limit":1}"#.into()),
+                total_prompt_tokens: 0,
+                total_completion_tokens: 0,
+                total_errors: 0,
+                total_latency_ms: 0.0,
+                max_latency_ms: 0.0,
+            })
+            .unwrap();
+
+        let mut fe = FeState::new(FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret,
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        let state = Arc::new(fe);
+
+        let build_req = |model: &str| {
+            let boundary = "----zakoSttBoundary";
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\nFAKEAUDIO\r\n--{boundary}--\r\n"
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}").parse().unwrap(),
+            );
+            headers.insert(
+                hyper::header::AUTHORIZATION,
+                format!("Bearer {raw_key}").parse().unwrap(),
+            );
+            (headers, Bytes::from(body))
+        };
+
+        // 1. Disallowed model is rejected with 403 before cluster routing.
+        let (h1, b1) = build_req("whisper-forbidden");
+        let resp1 = handle_audio_transcription(Arc::clone(&state), h1, b1).await;
+        assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
+
+        // 2. Allowed model passes policy on first call (reaches cluster -> 502 with no nodes),
+        //    then second call is rejected by enforce_key_policy rpm_limit=1 (429).
+        let (h2, b2) = build_req("whisper-allowed");
+        let resp2 = handle_audio_transcription(Arc::clone(&state), h2, b2).await;
+        assert_eq!(resp2.status(), StatusCode::BAD_GATEWAY);
+
+        let (h3, b3) = build_req("whisper-allowed");
+        let resp3 = handle_audio_transcription(Arc::clone(&state), h3, b3).await;
+        assert_eq!(resp3.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

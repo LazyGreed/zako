@@ -15,9 +15,10 @@ use serde_json::{json, Value};
 use crate::auth::crypto::{
     generate_raw_api_key, hash_api_key, hash_password, key_prefix, verify_password,
 };
+use crate::auth::policy::KeyPolicy;
 use crate::auth::session::{
     build_clear_session_cookie_header, build_session_cookie_header, extract_session_cookie,
-    request_is_https, sign_session_token, SessionPayload, DEFAULT_SESSION_TTL_S,
+    request_is_https, sign_session_token, verify_session_token, SessionPayload, DEFAULT_SESSION_TTL_S,
 };
 use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
 use crate::auth::{AuthContext, AuthError, AuthRequirements};
@@ -689,6 +690,26 @@ fn err_500(msg: impl Into<String>) -> Response<RespBody> {
     )
 }
 
+fn parse_and_validate_key_policy(body: &Value) -> Result<Option<String>, String> {
+    let Some(val) = body.get("policy") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = match val {
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                return Ok(None);
+            }
+            s.clone()
+        }
+        other => other.to_string(),
+    };
+    KeyPolicy::from_json_str(Some(&raw)).map_err(|e| e.to_string())?;
+    Ok(Some(raw))
+}
+
 fn decode_segment(raw: &str) -> Option<String> {
     let mut bytes = raw.bytes();
     let mut out = Vec::with_capacity(raw.len());
@@ -988,6 +1009,27 @@ pub fn handle_admin_route(
             Ok(c) => c,
             Err(r) => return Some(r),
         };
+        let current_pw = body
+            .get("current_password")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if current_pw.is_empty() {
+            return Some(bad_req("current_password is required"));
+        }
+        let Ok(Some(user)) = store.get_user_by_id(&ctx.user_id) else {
+            return Some(not_found("user not found"));
+        };
+        let pw_ok = user
+            .password_hash
+            .as_deref()
+            .map(|h| verify_password(current_pw, h))
+            .unwrap_or(false);
+        if !pw_ok {
+            return Some(json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"message": "current password is incorrect"}}).to_string(),
+            ));
+        }
         let new_pw = body.get("new_password").and_then(Value::as_str).unwrap_or("");
         if new_pw.len() < 8 {
             return Some(bad_req("new_password must be at least 8 characters"));
@@ -996,11 +1038,28 @@ pub fn handle_admin_route(
             Ok(h) => h,
             Err(e) => return Some(err_500(e.to_string())),
         };
+        let current_sid = headers
+            .get("cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(extract_session_cookie)
+            .and_then(|tok| {
+                verify_session_token(&state.session_secret_bytes(), &tok, unix_now_f64() as i64)
+            })
+            .filter(|p| p.uid == ctx.user_id)
+            .map(|p| p.sid);
         if let Err(e) = store.with_conn(|conn| {
             conn.execute(
                 "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE id = ?2",
                 params![hashed, ctx.user_id],
             )?;
+            if let Some(ref sid) = current_sid {
+                conn.execute(
+                    "DELETE FROM sessions WHERE user_id = ?1 AND id != ?2",
+                    params![ctx.user_id, sid],
+                )?;
+            } else {
+                conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![ctx.user_id])?;
+            }
             Ok(())
         }) {
             return Some(err_500(e.to_string()));
@@ -1042,6 +1101,10 @@ pub fn handle_admin_route(
             Ok(c) => c,
             Err(r) => return Some(r),
         };
+        let policy_json = match parse_and_validate_key_policy(&body) {
+            Ok(p) => p,
+            Err(msg) => return Some(bad_req(msg)),
+        };
         let name = body.get("name").and_then(Value::as_str).unwrap_or("default");
         let raw_key = generate_raw_api_key();
         let rec = ApiKeyRecord {
@@ -1055,7 +1118,7 @@ pub fn handle_admin_route(
             expires_at: body.get("expires_at").and_then(Value::as_f64),
             last_used_at: None,
             total_requests: 0,
-            policy_json: body.get("policy").map(|v| v.to_string()),
+            policy_json,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             total_errors: 0,
@@ -1068,11 +1131,14 @@ pub fn handle_admin_route(
         return Some(ok_json(json!({"api_key": raw_key, "record": rec})));
     }
 
-    if let Some(key_id) = path.strip_prefix("/api/me/keys/") {
+    if let Some(raw_key_id) = path.strip_prefix("/api/me/keys/") {
         if *method == Method::DELETE {
             let ctx = match require_auth(&state, headers, AuthRequirements::default()) {
                 Ok(c) => c,
                 Err(r) => return Some(r),
+            };
+            let Some(key_id) = decode_segment(raw_key_id) else {
+                return Some(bad_req("Invalid API key identifier"));
             };
             let deleted = store
                 .with_conn(|conn| {
@@ -1142,6 +1208,55 @@ pub fn handle_admin_route(
             Ok(c) => c,
             Err(r) => return Some(r),
         };
+        if ctx.auth_method != "session" {
+            return Some(forbidden("Cookie session required to disable 2FA"));
+        }
+        let Ok(Some(user)) = store.get_user_by_id(&ctx.user_id) else {
+            return Some(not_found("user not found"));
+        };
+        let password = body
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let code = body
+            .get("code")
+            .or_else(|| body.get("totp_code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if password.is_none() && code.is_none() {
+            return Some(bad_req("password or TOTP code required to disable 2FA"));
+        }
+        let verified = if let Some(pw) = password {
+            user.password_hash
+                .as_deref()
+                .map(|h| verify_password(pw, h))
+                .unwrap_or(false)
+        } else if let Some(c) = code {
+            user.totp_enabled
+                && user
+                    .totp_secret
+                    .as_deref()
+                    .map(|secret| {
+                        verify_and_consume_totp(
+                            store,
+                            &ctx.user_id,
+                            secret,
+                            c,
+                            unix_now_f64().max(0.0) as u64,
+                        )
+                        .is_ok()
+                    })
+                    .unwrap_or(false)
+        } else {
+            false
+        };
+        if !verified {
+            return Some(json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"message": "invalid password or TOTP code"}}).to_string(),
+            ));
+        }
         let _ = store.with_conn(|conn| {
             conn.execute(
                 "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0, totp_last_step = -1 WHERE id = ?1",
@@ -1237,7 +1352,7 @@ pub fn handle_admin_route(
                 "id": ctx.user_id,
                 "username": ctx.username,
                 "role": ctx.role,
-                "totp_enabled": false,
+                "totp_enabled": users.iter().find(|u| u.id == ctx.user_id).map(|u| u.totp_enabled).unwrap_or(false),
             },
             "users": users,
             "keys": keys,
@@ -1326,6 +1441,10 @@ pub fn handle_admin_route(
         if username.is_empty() {
             return Some(bad_req("username required"));
         }
+        let requested_role = body.get("role").and_then(Value::as_str).unwrap_or("user");
+        if ctx.role != "super_admin" && requested_role == "super_admin" {
+            return Some(forbidden("Super-admin access required."));
+        }
         let pw_hash = body
             .get("password")
             .and_then(Value::as_str)
@@ -1334,7 +1453,7 @@ pub fn handle_admin_route(
         let user = UserRecord {
             id: new_id("usr"),
             username: username.to_string(),
-            role: body.get("role").and_then(Value::as_str).unwrap_or("user").to_string(),
+            role: requested_role.to_string(),
             enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             max_ctx: body.get("max_ctx").and_then(Value::as_i64),
             max_tokens: body.get("max_tokens").and_then(Value::as_i64),
@@ -1367,8 +1486,18 @@ pub fn handle_admin_route(
         return Some(ok_json(json!({"user": user})));
     }
     if let Some(rest) = path.strip_prefix("/admin/api/users/") {
-        if let Some(uid) = rest.strip_suffix("/reset-password") {
+        if let Some(raw_uid) = rest.strip_suffix("/reset-password") {
             if *method == Method::POST {
+                let Some(uid) = decode_segment(raw_uid) else {
+                    return Some(bad_req("Invalid user identifier"));
+                };
+                if ctx.role != "super_admin" {
+                    if let Ok(Some(target)) = store.get_user_by_id(&uid) {
+                        if target.role == "super_admin" {
+                            return Some(forbidden("Super-admin access required."));
+                        }
+                    }
+                }
                 let new_pw = body.get("password").and_then(Value::as_str).unwrap_or("");
                 if new_pw.len() < 8 {
                     return Some(bad_req("password must be at least 8 characters"));
@@ -1382,45 +1511,69 @@ pub fn handle_admin_route(
                         "UPDATE users SET password_hash = ?1, must_change_password = 1 WHERE id = ?2",
                         params![hashed, uid],
                     )?;
+                    conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![uid])?;
                     Ok(())
                 });
-                log_audit_event(&state, "password_reset", &ctx, "user", uid, json!({}));
+                log_audit_event(&state, "password_reset", &ctx, "user", &uid, json!({}));
                 return Some(ok_json(json!({"status": "ok", "id": uid})));
             }
         } else if *method == Method::PATCH {
+            let Some(uid) = decode_segment(rest) else {
+                return Some(bad_req("Invalid user identifier"));
+            };
+            if ctx.role != "super_admin" {
+                if body.get("role").and_then(Value::as_str) == Some("super_admin") {
+                    return Some(forbidden("Super-admin access required."));
+                }
+                if let Ok(Some(target)) = store.get_user_by_id(&uid) {
+                    if target.role == "super_admin" {
+                        return Some(forbidden("Super-admin access required."));
+                    }
+                }
+            }
             let _ = store.with_conn(|conn| {
                 if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
-                    conn.execute("UPDATE users SET enabled = ?1 WHERE id = ?2", params![enabled as i64, rest])?;
+                    conn.execute("UPDATE users SET enabled = ?1 WHERE id = ?2", params![enabled as i64, uid])?;
                 }
                 if let Some(role) = body.get("role").and_then(Value::as_str) {
-                    conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![role, rest])?;
+                    conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![role, uid])?;
                 }
                 if let Some(am) = body.get("allowed_models") {
-                    conn.execute("UPDATE users SET allowed_models = ?1 WHERE id = ?2", params![am.to_string(), rest])?;
+                    conn.execute("UPDATE users SET allowed_models = ?1 WHERE id = ?2", params![am.to_string(), uid])?;
                 }
                 if let Some(v) = body.get("max_ctx").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_ctx = ?1 WHERE id = ?2", params![v, rest])?;
+                    conn.execute("UPDATE users SET max_ctx = ?1 WHERE id = ?2", params![v, uid])?;
                 }
                 if let Some(v) = body.get("max_tokens").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_tokens = ?1 WHERE id = ?2", params![v, rest])?;
+                    conn.execute("UPDATE users SET max_tokens = ?1 WHERE id = ?2", params![v, uid])?;
                 }
                 if let Some(v) = body.get("max_rpm").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_rpm = ?1 WHERE id = ?2", params![v, rest])?;
+                    conn.execute("UPDATE users SET max_rpm = ?1 WHERE id = ?2", params![v, uid])?;
                 }
                 if let Some(v) = body.get("max_concurrent").and_then(Value::as_i64) {
-                    conn.execute("UPDATE users SET max_concurrent = ?1 WHERE id = ?2", params![v, rest])?;
+                    conn.execute("UPDATE users SET max_concurrent = ?1 WHERE id = ?2", params![v, uid])?;
                 }
                 Ok(())
             });
-            log_audit_event(&state, "user_updated", &ctx, "user", rest, body);
-            return Some(ok_json(json!({"status": "updated", "id": rest})));
+            log_audit_event(&state, "user_updated", &ctx, "user", &uid, body);
+            return Some(ok_json(json!({"status": "updated", "id": uid})));
         } else if *method == Method::DELETE {
+            let Some(uid) = decode_segment(rest) else {
+                return Some(bad_req("Invalid user identifier"));
+            };
+            if ctx.role != "super_admin" {
+                if let Ok(Some(target)) = store.get_user_by_id(&uid) {
+                    if target.role == "super_admin" {
+                        return Some(forbidden("Super-admin access required."));
+                    }
+                }
+            }
             let deleted = store
-                .with_conn(|conn| Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![rest])? > 0))
+                .with_conn(|conn| Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![uid])? > 0))
                 .unwrap_or(false);
-            log_audit_event(&state, "user_deleted", &ctx, "user", rest, json!({}));
+            log_audit_event(&state, "user_deleted", &ctx, "user", &uid, json!({}));
             return if deleted {
-                Some(ok_json(json!({"status": "deleted", "id": rest})))
+                Some(ok_json(json!({"status": "deleted", "id": uid})))
             } else {
                 Some(not_found("user not found"))
             };
@@ -1437,6 +1590,17 @@ pub fn handle_admin_route(
             .and_then(Value::as_str)
             .unwrap_or(&ctx.user_id)
             .to_string();
+        if ctx.role != "super_admin" {
+            if let Ok(Some(target)) = store.get_user_by_id(&user_id) {
+                if target.role == "super_admin" {
+                    return Some(forbidden("Super-admin access required."));
+                }
+            }
+        }
+        let policy_json = match parse_and_validate_key_policy(&body) {
+            Ok(p) => p,
+            Err(msg) => return Some(bad_req(msg)),
+        };
         let name = body.get("name").and_then(Value::as_str).unwrap_or("default");
         let raw_key = generate_raw_api_key();
         let rec = ApiKeyRecord {
@@ -1450,7 +1614,7 @@ pub fn handle_admin_route(
             expires_at: body.get("expires_at").and_then(Value::as_f64),
             last_used_at: None,
             total_requests: 0,
-            policy_json: body.get("policy").map(|v| v.to_string()),
+            policy_json,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             total_errors: 0,
@@ -1463,12 +1627,15 @@ pub fn handle_admin_route(
         log_audit_event(&state, "key_created", &ctx, "api_key", &rec.id, json!({"name": rec.name}));
         return Some(ok_json(json!({"api_key": raw_key, "record": rec})));
     }
-    if let Some(kid) = path.strip_prefix("/admin/api/keys/") {
+    if let Some(raw_kid) = path.strip_prefix("/admin/api/keys/") {
         if *method == Method::DELETE {
+            let Some(kid) = decode_segment(raw_kid) else {
+                return Some(bad_req("Invalid API key identifier"));
+            };
             let deleted = store
                 .with_conn(|conn| Ok(conn.execute("DELETE FROM api_keys WHERE id = ?1", params![kid])? > 0))
                 .unwrap_or(false);
-            log_audit_event(&state, "key_deleted", &ctx, "api_key", kid, json!({}));
+            log_audit_event(&state, "key_deleted", &ctx, "api_key", &kid, json!({}));
             return if deleted {
                 Some(ok_json(json!({"status": "deleted", "id": kid})))
             } else {
@@ -1560,19 +1727,22 @@ pub fn handle_admin_route(
     }
     if let Some(mid) = path.strip_prefix("/admin/api/models/") {
         if *method == Method::PATCH {
+            let Some(id) = decode_segment(mid) else {
+                return Some(bad_req("Invalid model identifier"));
+            };
             let _ = store.with_conn(|conn| {
                 if let Some(en) = body.get("enabled").and_then(Value::as_bool) {
-                    conn.execute("UPDATE model_configs SET enabled = ?1, updated_at = ?2 WHERE model_id = ?3", params![en as i64, unix_now_f64(), mid])?;
+                    conn.execute("UPDATE model_configs SET enabled = ?1, updated_at = ?2 WHERE model_id = ?3", params![en as i64, unix_now_f64(), id])?;
                 }
                 if let Some(dn) = body.get("display_name").and_then(Value::as_str) {
-                    conn.execute("UPDATE model_configs SET display_name = ?1, updated_at = ?2 WHERE model_id = ?3", params![dn, unix_now_f64(), mid])?;
+                    conn.execute("UPDATE model_configs SET display_name = ?1, updated_at = ?2 WHERE model_id = ?3", params![dn, unix_now_f64(), id])?;
                 }
                 if let Some(mc) = body.get("max_ctx").and_then(Value::as_i64) {
-                    conn.execute("UPDATE model_configs SET max_ctx = ?1, updated_at = ?2 WHERE model_id = ?3", params![mc, unix_now_f64(), mid])?;
+                    conn.execute("UPDATE model_configs SET max_ctx = ?1, updated_at = ?2 WHERE model_id = ?3", params![mc, unix_now_f64(), id])?;
                 }
                 Ok(())
             });
-            return Some(ok_json(json!({"status": "updated", "model_id": mid})));
+            return Some(ok_json(json!({"status": "updated", "model_id": id})));
         }
         if *method == Method::DELETE {
             let Some(id) = decode_segment(mid) else {
@@ -1595,19 +1765,69 @@ pub fn handle_admin_route(
     if path == "/admin/api/policies" && *method == Method::GET {
         return Some(ok_json(json!({"policies": store.list_node_policies().unwrap_or_default()})));
     }
-    if let Some(node_name) = path.strip_prefix("/admin/api/policies/") {
+    if let Some(raw_node_name) = path.strip_prefix("/admin/api/policies/") {
+        let Some(node_name) = decode_segment(raw_node_name) else {
+            return Some(bad_req("Invalid node identifier"));
+        };
         if *method == Method::PUT || *method == Method::PATCH {
+            if ctx.role != "super_admin" {
+                return Some(forbidden("Super-admin access required."));
+            }
+            let existing = if *method == Method::PATCH {
+                store
+                    .list_node_policies()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.node_name == node_name)
+            } else {
+                None
+            };
             let pol = NodePolicyRecord {
-                node_name: node_name.to_string(),
-                hold: body.get("hold").and_then(Value::as_bool).unwrap_or(false),
-                weight: body.get("weight").and_then(Value::as_f64),
-                concurrency_cap: body.get("concurrency_cap").and_then(Value::as_i64),
-                max_memory_gib: body.get("max_memory_gib").and_then(Value::as_f64),
-                url: body.get("url").and_then(Value::as_str).map(ToString::to_string),
-                tier: body.get("tier").and_then(Value::as_str).map(ToString::to_string),
-                max_ctx: body.get("max_ctx").and_then(Value::as_i64),
-                max_concurrent: body.get("max_concurrent").and_then(Value::as_i64),
-                draining: body.get("draining").and_then(Value::as_bool).map(|b| b as i64),
+                node_name: node_name.clone(),
+                hold: body
+                    .get("hold")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| existing.as_ref().map(|p| p.hold).unwrap_or(false)),
+                weight: if body.get("weight").is_some() {
+                    body.get("weight").and_then(Value::as_f64)
+                } else {
+                    existing.as_ref().and_then(|p| p.weight)
+                },
+                concurrency_cap: if body.get("concurrency_cap").is_some() {
+                    body.get("concurrency_cap").and_then(Value::as_i64)
+                } else {
+                    existing.as_ref().and_then(|p| p.concurrency_cap)
+                },
+                max_memory_gib: if body.get("max_memory_gib").is_some() {
+                    body.get("max_memory_gib").and_then(Value::as_f64)
+                } else {
+                    existing.as_ref().and_then(|p| p.max_memory_gib)
+                },
+                url: if body.get("url").is_some() {
+                    body.get("url").and_then(Value::as_str).map(ToString::to_string)
+                } else {
+                    existing.as_ref().and_then(|p| p.url.clone())
+                },
+                tier: if body.get("tier").is_some() {
+                    body.get("tier").and_then(Value::as_str).map(ToString::to_string)
+                } else {
+                    existing.as_ref().and_then(|p| p.tier.clone())
+                },
+                max_ctx: if body.get("max_ctx").is_some() {
+                    body.get("max_ctx").and_then(Value::as_i64)
+                } else {
+                    existing.as_ref().and_then(|p| p.max_ctx)
+                },
+                max_concurrent: if body.get("max_concurrent").is_some() {
+                    body.get("max_concurrent").and_then(Value::as_i64)
+                } else {
+                    existing.as_ref().and_then(|p| p.max_concurrent)
+                },
+                draining: if body.get("draining").is_some() {
+                    body.get("draining").and_then(Value::as_bool).map(|b| b as i64)
+                } else {
+                    existing.as_ref().and_then(|p| p.draining)
+                },
                 updated_at: unix_now_f64(),
             };
             let _ = store.with_conn(|conn| {
@@ -1619,21 +1839,24 @@ pub fn handle_admin_route(
                      max_concurrent=excluded.max_concurrent, draining=excluded.draining, updated_at=excluded.updated_at",
                     params![
                         pol.node_name, pol.hold as i64, pol.weight, pol.concurrency_cap, pol.max_memory_gib,
-                        pol.url, pol.tier, pol.max_ctx, pol.max_concurrent, pol.draining.map(|b| b as i64), pol.updated_at
+                        pol.url, pol.tier, pol.max_ctx, pol.max_concurrent, pol.draining, pol.updated_at
                     ],
                 )?;
                 Ok(())
             });
             state.cluster.upsert_policy(&pol);
-            log_audit_event(&state, "policy_updated", &ctx, "node", node_name, body);
+            log_audit_event(&state, "policy_updated", &ctx, "node", &node_name, body);
             return Some(ok_json(json!({"policy": pol})));
         }
         if *method == Method::DELETE {
+            if ctx.role != "super_admin" {
+                return Some(forbidden("Super-admin access required."));
+            }
             let _ = store.with_conn(|conn| {
                 conn.execute("DELETE FROM node_policies WHERE node_name = ?1", params![node_name])?;
                 Ok(())
             });
-            state.cluster.remove_policy(node_name);
+            state.cluster.remove_policy(&node_name);
             return Some(ok_json(json!({"status": "deleted", "node_name": node_name})));
         }
     }
@@ -1680,11 +1903,14 @@ pub fn handle_admin_route(
         }
         return Some(ok_json(json!({"routing_group": rec})));
     }
-    if let Some(name) = path
+    if let Some(raw_name) = path
         .strip_prefix("/admin/api/routing-groups/")
         .or_else(|| path.strip_prefix("/admin/api/routing/groups/"))
     {
         if *method == Method::DELETE {
+            let Some(name) = decode_segment(raw_name) else {
+                return Some(bad_req("Invalid routing group identifier"));
+            };
             let _ = store.with_conn(|conn| {
                 conn.execute("DELETE FROM routing_groups WHERE name = ?1", params![name])?;
                 Ok(())
@@ -1761,12 +1987,26 @@ pub fn handle_admin_route(
         });
         return Some(ok_json(json!({"warm_schedule": rec})));
     }
-    if let Some(id) = path
+    if let Some(raw_id) = path
         .strip_prefix("/admin/api/warm-schedules/")
         .or_else(|| path.strip_prefix("/admin/api/cluster/schedules/"))
     {
         if *method == Method::DELETE {
-            if let Some((node_name, model_id)) = id.split_once(':').or_else(|| id.split_once('/')) {
+            let pair = if let Some((n, m)) = raw_id.split_once(':').or_else(|| raw_id.split_once('/')) {
+                match (decode_segment(n), decode_segment(m)) {
+                    (Some(dn), Some(dm)) => Some((dn, dm)),
+                    _ => return Some(bad_req("Invalid warm schedule identifier")),
+                }
+            } else {
+                let Some(decoded) = decode_segment(raw_id) else {
+                    return Some(bad_req("Invalid warm schedule identifier"));
+                };
+                decoded
+                    .split_once(':')
+                    .or_else(|| decoded.split_once('/'))
+                    .map(|(n, m)| (n.to_string(), m.to_string()))
+            };
+            if let Some((node_name, model_id)) = pair {
                 let _ = store.with_conn(|conn| {
                     conn.execute(
                         "DELETE FROM warm_schedules WHERE node_name = ?1 AND model_id = ?2",
@@ -1775,12 +2015,15 @@ pub fn handle_admin_route(
                     Ok(())
                 });
             }
-            return Some(ok_json(json!({"status": "deleted", "id": id})));
+            return Some(ok_json(json!({"status": "deleted", "id": raw_id})));
         }
     }
 
     // Audit & Operations
     if path == "/admin/api/audit" && *method == Method::GET {
+        if ctx.role != "super_admin" {
+            return Some(forbidden("Super-admin access required."));
+        }
         return Some(ok_json(json!({
             "audit_events": store.list_audit_events().unwrap_or_default(),
             "operator_events": store.list_operator_events().unwrap_or_default(),
@@ -2856,5 +3099,141 @@ mod tests {
         .expect("handled sa revoke");
         assert_eq!(sa_rev.status(), StatusCode::OK);
         assert_eq!(store.list_sessions().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rbac_blocks_admin_escalation_and_policy_patch_preserves_fields() {
+        let store = Arc::new(AccessStore::open_in_memory().expect("in-memory store"));
+        let now = unix_now_f64();
+        let make_user = |id: &str, username: &str, role: &str| UserRecord {
+            id: id.to_string(),
+            username: username.to_string(),
+            role: role.to_string(),
+            enabled: true,
+            max_ctx: Some(32_768),
+            max_tokens: Some(4_096),
+            max_rpm: Some(60),
+            max_concurrent: Some(4),
+            allowed_models: r#"["*"]"#.to_string(),
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            created_at: now,
+            last_seen_at: None,
+            email: None,
+            password_hash: None,
+            must_change_password: false,
+            total_errors: 0,
+            total_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            totp_secret: None,
+            totp_enabled: false,
+            totp_pending_secret: None,
+            totp_last_step: -1,
+        };
+        store.insert_user(&make_user("usr_sa", "root_sa", "super_admin")).unwrap();
+        store.insert_user(&make_user("usr_adm", "mod_adm", "admin")).unwrap();
+
+        let mut fe = FeState::new(crate::config::FeConfig::default());
+        let secret = fe.session_secret_bytes();
+        fe.auth = Some(Arc::new(crate::auth::Authenticator::new(
+            Arc::clone(&store),
+            secret.clone(),
+            None,
+            None,
+        )));
+        fe.store = Some(Arc::clone(&store));
+        let state = Arc::new(fe);
+
+        let exp = now as i64 + 3600;
+        store
+            .insert_session(&SessionRecord {
+                id: "sess_sa".into(),
+                user_id: "usr_sa".into(),
+                expires_at: exp,
+            })
+            .unwrap();
+        store
+            .insert_session(&SessionRecord {
+                id: "sess_adm".into(),
+                user_id: "usr_adm".into(),
+                expires_at: exp,
+            })
+            .unwrap();
+
+        let cookie_for = |sid: &str, uid: &str, role: &str| {
+            let tok = sign_session_token(
+                &secret,
+                &SessionPayload {
+                    uid: uid.into(),
+                    role: role.into(),
+                    sid: sid.into(),
+                    iat: now as i64,
+                    exp,
+                },
+            )
+            .unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(
+                hyper::header::COOKIE,
+                format!("{}={tok}", crate::auth::session::SESSION_COOKIE_NAME)
+                    .parse()
+                    .unwrap(),
+            );
+            h
+        };
+        let sa_headers = cookie_for("sess_sa", "usr_sa", "super_admin");
+        let adm_headers = cookie_for("sess_adm", "usr_adm", "admin");
+
+        let call = |method: Method, path: &str, headers: &HeaderMap, body: Value| {
+            let uri: Uri = path.parse().unwrap();
+            let bytes = if body.is_null() {
+                Bytes::new()
+            } else {
+                Bytes::from(body.to_string())
+            };
+            handle_admin_route(Arc::clone(&state), &method, uri.path(), &uri, headers, &bytes)
+                .expect("route handled")
+        };
+
+        // Regular admin is blocked (403) from policies mutations, audit, and super_admin escalation.
+        assert_eq!(call(Method::PUT, "/admin/api/policies/node-a", &adm_headers, json!({"hold": true})).status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::PATCH, "/admin/api/policies/node-a", &adm_headers, json!({"hold": true})).status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::DELETE, "/admin/api/policies/node-a", &adm_headers, Value::Null).status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::GET, "/admin/api/audit", &adm_headers, Value::Null).status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(Method::POST, "/admin/api/users", &adm_headers, json!({"username": "evil_sa", "role": "super_admin"})).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(Method::PATCH, "/admin/api/users/usr_sa", &adm_headers, json!({"enabled": false})).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(Method::PATCH, "/admin/api/users/usr_adm", &adm_headers, json!({"role": "super_admin"})).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(call(Method::DELETE, "/admin/api/users/usr_sa", &adm_headers, Value::Null).status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(Method::POST, "/admin/api/users/usr_sa/reset-password", &adm_headers, json!({"password": "newpassword123"})).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(Method::POST, "/admin/api/keys", &adm_headers, json!({"user_id": "usr_sa", "name": "escalated"})).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Super-admin succeeds on audit and policy PUT + PATCH (PATCH preserves untouched fields).
+        assert_eq!(call(Method::GET, "/admin/api/audit", &sa_headers, Value::Null).status(), StatusCode::OK);
+        assert_eq!(
+            call(Method::PUT, "/admin/api/policies/node-a", &sa_headers, json!({"hold": false, "weight": 2.5, "tier": "primary"})).status(),
+            StatusCode::OK
+        );
+        let patch_resp = call(Method::PATCH, "/admin/api/policies/node-a", &sa_headers, json!({"hold": true}));
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_body: Value = serde_json::from_slice(&patch_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(patch_body["policy"]["hold"], true);
+        assert_eq!(patch_body["policy"]["weight"], 2.5);
+        assert_eq!(patch_body["policy"]["tier"], "primary");
     }
 }

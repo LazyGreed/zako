@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::Request;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -1028,7 +1028,15 @@ impl ClusterState {
                     .await;
                     match res {
                         Ok(Ok(resp)) if resp.status().is_success() => {
-                            let body = resp.into_body().collect().await.ok().map(|b| b.to_bytes());
+                            const HEALTH_PROBE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+                            let body = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                Limited::new(resp.into_body(), HEALTH_PROBE_MAX_BODY_BYTES).collect(),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .map(|b| b.to_bytes());
                             let parsed = body
                                 .as_deref()
                                 .and_then(|b| serde_json::from_slice::<Value>(b).ok());
@@ -1054,7 +1062,12 @@ impl ClusterState {
                                     .await
                                     {
                                         if mresp.status().is_success() {
-                                            if let Ok(mbytes) = mresp.into_body().collect().await {
+                                            if let Ok(Ok(mbytes)) = tokio::time::timeout(
+                                                Duration::from_secs(3),
+                                                Limited::new(mresp.into_body(), HEALTH_PROBE_MAX_BODY_BYTES).collect(),
+                                            )
+                                            .await
+                                            {
                                                 if let Ok(mval) = serde_json::from_slice::<Value>(
                                                     &mbytes.to_bytes(),
                                                 ) {

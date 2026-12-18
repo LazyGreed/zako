@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::header::{
     HeaderName, HeaderValue, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH,
@@ -181,6 +181,34 @@ fn check_auth(req: &Request<Incoming>, expected: &Option<String>) -> bool {
         .unwrap_or(false)
 }
 
+async fn read_limited_body<B>(
+    body: B,
+    max_body_bytes: usize,
+) -> Result<Result<Bytes, Response<RespBody>>, hyper::Error>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match Limited::new(body, max_body_bytes).collect().await {
+        Ok(collected) => Ok(Ok(collected.to_bytes())),
+        Err(err) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                return Ok(Err(json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "{\"error\":{\"message\":\"request body exceeds max_body_bytes\"}}".into(),
+                )));
+            }
+            match err.downcast::<hyper::Error>() {
+                Ok(hyper_err) => Err(*hyper_err),
+                Err(_) => Ok(Err(json_response(
+                    StatusCode::BAD_REQUEST,
+                    "{\"error\":{\"message\":\"failed to read request body\"}}".into(),
+                ))),
+            }
+        }
+    }
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<FeState>,
@@ -278,13 +306,11 @@ async fn handle_request(
             }
         }
 
-        let body_bytes = req.into_body().collect().await?.to_bytes();
-        if body_bytes.len() > state.config.max_body_bytes {
-            return Ok(json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "{\"error\":{\"message\":\"request body exceeds max_body_bytes\"}}".into(),
-            ));
-        }
+        let body_bytes = match read_limited_body(req.into_body(), state.config.max_body_bytes).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(resp)) => return Ok(resp),
+            Err(err) => return Err(err),
+        };
 
         if method == Method::POST
             && (path == "/internal/cluster/heartbeat" || path == "/internal/cluster/register")
@@ -356,14 +382,11 @@ async fn handle_request(
         );
 
     let orig_headers = req.headers().clone();
-    let collected = req.into_body().collect().await?;
-    let body_bytes = collected.to_bytes();
-    if body_bytes.len() > state.config.max_body_bytes {
-        return Ok(json_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "{\"error\":{\"message\":\"request body exceeds max_body_bytes\"}}".into(),
-        ));
-    }
+    let body_bytes = match read_limited_body(req.into_body(), state.config.max_body_bytes).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(resp)) => return Ok(resp),
+        Err(err) => return Err(err),
+    };
 
     let est_prompt_tokens = if is_inference {
         estimate_prompt_tokens_from_json(&body_bytes)
@@ -501,4 +524,24 @@ pub async fn spawn_server(
     });
 
     Ok((local_addr, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_limited_body_enforces_max_body_bytes_with_413() {
+        let ok_res = read_limited_body(Full::new(Bytes::from_static(b"hello")), 16)
+            .await
+            .expect("no hyper error")
+            .expect("within limit");
+        assert_eq!(ok_res, Bytes::from_static(b"hello"));
+
+        let err_resp = read_limited_body(Full::new(Bytes::from(vec![b'x'; 64])), 16)
+            .await
+            .expect("no hyper error")
+            .expect_err("over limit must return 413 response");
+        assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

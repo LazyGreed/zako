@@ -541,6 +541,28 @@ impl AnthropicStreamTranslator {
         if self.finished || !chunk.is_object() {
             return Vec::new();
         }
+        if let Some(err) = chunk.get("error").filter(|v| !v.is_null()) {
+            self.finished = true;
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| err.as_str())
+                .unwrap_or("upstream error");
+            let err_type = err
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("api_error");
+            return vec![SseEvent::named(
+                "error",
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": err_type,
+                        "message": msg
+                    }
+                }),
+            )];
+        }
         let mut events = Vec::new();
 
         if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
