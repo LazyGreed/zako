@@ -727,30 +727,38 @@ static void test_greedy_argmax_fast_path() {
         plan.ancestor_mask[i] = (i == 0) ? 1u : (uint8_t)(plan.ancestor_mask[parents[i]] | (1u << i));
     }
 
-    const int B = 4;
+    const int B = 7;                    // not a multiple of warps_per_block -> partial final block
     const int max_n = 8;
+    const int out_stride = max_n + 3;    // padded output stride
+    const int warps_per_block = 4;
+    const int blocks = (B + warps_per_block - 1) / warps_per_block;
+    const int rows = B + 1;              // extra row catches writes from the out-of-range warp
+    const int32_t SENT32 = 0x7F7F7F7F;
+    const int64_t SENT64 = 0x7F7F7F7F7F7F7F7FLL;
+
+    // Intended greedy paths: full accept, partial rejection and immediate root rejection.
+    struct SlotCase {
+        int n;
+        int32_t nodes[8];
+        int64_t toks[8];
+    };
+    const SlotCase cases[B] = {
+        {5, {0, 1, 3, 5, 7}, {10, 30, 50, 70, 777}},
+        {4, {0, 2, 4, 6},    {20, 40, 60, 666}},
+        {1, {0},             {888}},
+        {2, {0, 2},          {20, 222}},
+        {2, {0, 1},          {10, 111}},
+        {3, {0, 1, 3},       {10, 30, 333}},
+        {4, {0, 2, 4, 6},    {20, 40, 60, 999}}
+    };
+
     std::vector<DFlashTreePlan> h_plans(B, plan);
     std::vector<int32_t> h_argmax(B * max_n, 999);
-
-    // Slot 0: 0->1->3->5->7, bonus=777 (n_acc=5)
-    h_argmax[0 * max_n + 0] = 10;
-    h_argmax[0 * max_n + 1] = 30;
-    h_argmax[0 * max_n + 3] = 50;
-    h_argmax[0 * max_n + 5] = 70;
-    h_argmax[0 * max_n + 7] = 777;
-
-    // Slot 1: 0->2->4->6, bonus=666 (n_acc=4)
-    h_argmax[1 * max_n + 0] = 20;
-    h_argmax[1 * max_n + 2] = 40;
-    h_argmax[1 * max_n + 4] = 60;
-    h_argmax[1 * max_n + 6] = 666;
-
-    // Slot 2: immediate divergence at root -> bonus=888 (n_acc=1)
-    h_argmax[2 * max_n + 0] = 888;
-
-    // Slot 3: 0->2, diverge at 2 -> bonus=222 (n_acc=2)
-    h_argmax[3 * max_n + 0] = 20;
-    h_argmax[3 * max_n + 2] = 222;
+    for (int s = 0; s < B; ++s) {
+        for (int k = 0; k < cases[s].n; ++k) {
+            h_argmax[s * max_n + cases[s].nodes[k]] = (int32_t)cases[s].toks[k];
+        }
+    }
 
     DFlashTreePlan *d_plans = nullptr;
     int32_t *d_argmax = nullptr, *d_acc_nodes = nullptr, *d_n_acc = nullptr, *d_next_anchor = nullptr;
@@ -758,10 +766,15 @@ static void test_greedy_argmax_fast_path() {
 
     CUDA_CHECK(cudaMalloc(&d_plans,       B * sizeof(DFlashTreePlan)));
     CUDA_CHECK(cudaMalloc(&d_argmax,      B * max_n * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_acc_nodes,   B * max_n * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_acc_toks,    B * max_n * sizeof(int64_t)));
-    CUDA_CHECK(cudaMalloc(&d_n_acc,       B * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_next_anchor, B * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_acc_nodes,   rows * out_stride * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_acc_toks,    rows * out_stride * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&d_n_acc,       rows * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_next_anchor, rows * sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemset(d_acc_nodes,   0x7F, rows * out_stride * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_acc_toks,    0x7F, rows * out_stride * sizeof(int64_t)));
+    CUDA_CHECK(cudaMemset(d_n_acc,       0x7F, rows * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_next_anchor, 0x7F, rows * sizeof(int32_t)));
 
     CUDA_CHECK(cudaMemcpy(d_plans,  h_plans.data(),  B * sizeof(DFlashTreePlan), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_argmax, h_argmax.data(), B * max_n * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -770,46 +783,84 @@ static void test_greedy_argmax_fast_path() {
     sp_greedy.temp = 0.0f;
 
     // Pass nullptr for target_topk_v and target_topk_i to prove zero top-32 LM-head dependency at T=0!
-    k_df_tree_verify_lossless_batch_iq<<<B, 32>>>(
+    k_df_tree_verify_lossless_batch_iq<<<blocks, warps_per_block * 32>>>(
         d_plans, nullptr, nullptr, nullptr, sp_greedy, nullptr,
-        d_acc_nodes, d_acc_toks, d_n_acc, B, max_n, 32, max_n,
+        d_acc_nodes, d_acc_toks, d_n_acc, B, max_n, 32, out_stride,
         d_argmax, d_next_anchor);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<int32_t> h_nodes(B * max_n), h_nacc(B), h_next_anc(B);
-    std::vector<int64_t> h_toks(B * max_n);
-    CUDA_CHECK(cudaMemcpy(h_nodes.data(),    d_acc_nodes,   B * max_n * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_toks.data(),     d_acc_toks,    B * max_n * sizeof(int64_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_nacc.data(),     d_n_acc,       B * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_next_anc.data(), d_next_anchor, B * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    std::vector<int32_t> h_nodes(rows * out_stride), h_nacc(rows), h_next_anc(rows);
+    std::vector<int64_t> h_toks(rows * out_stride);
+    CUDA_CHECK(cudaMemcpy(h_nodes.data(),    d_acc_nodes,   rows * out_stride * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_toks.data(),     d_acc_toks,    rows * out_stride * sizeof(int64_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_nacc.data(),     d_n_acc,       rows * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_next_anc.data(), d_next_anchor, rows * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
-    const int exp_nacc[4] = {5, 4, 1, 2};
-    const int32_t exp_next[4] = {777, 666, 888, 222};
-    const int exp_n0[5] = {0, 1, 3, 5, 7};
-    const int64_t exp_t0[5] = {10, 30, 50, 70, 777};
-    const int exp_n1[4] = {0, 2, 4, 6};
-    const int64_t exp_t1[4] = {20, 40, 60, 666};
-
-    for (int b = 0; b < B; ++b) {
-        assert(h_nacc[b] == exp_nacc[b]);
-        assert(h_next_anc[b] == exp_next[b]);
-        assert(h_next_anc[b] == (int32_t)h_toks[b * max_n + h_nacc[b] - 1]);
-        assert(h_nodes[b * max_n + 0] == 0);
-        for (int k = 1; k < h_nacc[b]; ++k) {
-            assert(h_nodes[b * max_n + k] > h_nodes[b * max_n + k - 1]);
-            assert(h_nodes[b * max_n + k] < max_n);
+    for (int s = 0; s < B; ++s) {
+        const SlotCase& c = cases[s];
+        assert(h_nacc[s] == c.n);
+        assert(h_next_anc[s] == (int32_t)c.toks[c.n - 1]);
+        assert(h_next_anc[s] == (int32_t)h_toks[s * out_stride + c.n - 1]);
+        assert(h_nodes[s * out_stride + 0] == 0);
+        for (int k = 0; k < c.n; ++k) {
+            assert(h_nodes[s * out_stride + k] == c.nodes[k]);
+            assert(h_toks[s * out_stride + k] == c.toks[k]);
+            if (k > 0) assert(h_nodes[s * out_stride + k] > h_nodes[s * out_stride + k - 1]);
+        }
+        for (int k = c.n; k < out_stride; ++k) {
+            assert(h_nodes[s * out_stride + k] == SENT32);
+            assert(h_toks[s * out_stride + k] == SENT64);
         }
     }
-    for (int i = 0; i < 5; ++i) { assert(h_nodes[i] == exp_n0[i] && h_toks[i] == exp_t0[i]); }
-    for (int i = 0; i < 4; ++i) { assert(h_nodes[8 + i] == exp_n1[i] && h_toks[8 + i] == exp_t1[i]); }
-    assert(h_nodes[16] == 0 && h_toks[16] == 888);
-    assert(h_nodes[24] == 0 && h_nodes[25] == 2 && h_toks[24] == 20 && h_toks[25] == 222);
+    // The warp whose slot is past B_slots in the partial final block must not write.
+    for (int k = 0; k < out_stride; ++k) {
+        assert(h_nodes[B * out_stride + k] == SENT32);
+        assert(h_toks[B * out_stride + k] == SENT64);
+    }
+    assert(h_nacc[B] == SENT32);
+    assert(h_next_anc[B] == SENT32);
 
-    printf("[PASS] Test 6: T=0 argmax fast-path (nullptr top-K) & out_next_anchor\n");
+    // Re-run each slot in isolation and require bit-identical batched results.
+    int32_t *d_iso_nodes = nullptr, *d_iso_nacc = nullptr, *d_iso_anchor = nullptr;
+    int64_t *d_iso_toks = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_iso_nodes,  out_stride * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_iso_toks,   out_stride * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&d_iso_nacc,   sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_iso_anchor, sizeof(int32_t)));
+
+    std::vector<int32_t> i_nodes(out_stride), i_nacc(1), i_anchor(1);
+    std::vector<int64_t> i_toks(out_stride);
+    for (int s = 0; s < B; ++s) {
+        CUDA_CHECK(cudaMemset(d_iso_nodes,  0x7F, out_stride * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(d_iso_toks,   0x7F, out_stride * sizeof(int64_t)));
+        CUDA_CHECK(cudaMemset(d_iso_nacc,   0x7F, sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(d_iso_anchor, 0x7F, sizeof(int32_t)));
+        k_df_tree_verify_lossless_batch_iq<<<1, 32>>>(
+            d_plans + s, nullptr, nullptr, nullptr, sp_greedy, nullptr,
+            d_iso_nodes, d_iso_toks, d_iso_nacc, 1, max_n, 32, out_stride,
+            d_argmax + s * max_n, d_iso_anchor);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(i_nodes.data(),  d_iso_nodes,  out_stride * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(i_toks.data(),   d_iso_toks,   out_stride * sizeof(int64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(i_nacc.data(),   d_iso_nacc,   sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(i_anchor.data(), d_iso_anchor, sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+        assert(i_nacc[0] == h_nacc[s]);
+        assert(i_anchor[0] == h_next_anc[s]);
+        for (int k = 0; k < out_stride; ++k) {
+            assert(i_nodes[k] == h_nodes[s * out_stride + k]);
+            assert(i_toks[k] == h_toks[s * out_stride + k]);
+        }
+    }
+
+    printf("[PASS] Test 6: T=0 argmax fast-path (nullptr top-K), batched warp isolation,\n"
+           "       partial final block, padded strides & correction-inclusive anchors\n");
 
     cudaFree(d_plans); cudaFree(d_argmax); cudaFree(d_acc_nodes);
     cudaFree(d_acc_toks); cudaFree(d_n_acc); cudaFree(d_next_anchor);
+    cudaFree(d_iso_nodes); cudaFree(d_iso_toks); cudaFree(d_iso_nacc); cudaFree(d_iso_anchor);
 }
 
 int main() {
