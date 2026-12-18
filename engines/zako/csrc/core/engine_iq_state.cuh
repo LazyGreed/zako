@@ -6,10 +6,12 @@
 #include <cuda_bf16.h>
 
 // Checked per-request slot views for the QSA indexer scratch. One layer owns
-// `slots` request windows. Each request gets an equal partition of the layer's
-// grouped INT8 keys [groups][128] and FP32 scales [groups], plus its own
-// three-token BF16 tail [3][128] and verify scratch [verify_tokens][128].
-// Sections are 256-byte aligned; slot 0 keeps the historical base layout.
+// `slots` request windows. Request 0 keeps the historical full-capacity layout
+// because existing indexer consumers index `groups` (max_groups) through the
+// slot-0 pointers. Requests 1..slots-1 append separate checked windows of
+// ceil(groups/slots) grouped keys, so the arena grows linearly with the request
+// count. Every request keeps its own three-token BF16 tail [3][128] and verify
+// scratch [verify_tokens][128]. Sections are 256-byte aligned.
 constexpr int QSA_SLOT_KEY_DIM     = 128;
 constexpr int QSA_SLOT_TAIL_TOKENS = 3;
 
@@ -31,12 +33,14 @@ struct QsaSlotView {
 };
 
 struct QsaSlotLayout {
-    size_t groups_per_slot = 0;
-    size_t k_grp_off = 0;
+    size_t groups_slot0   = 0; // request 0 grouped keys (full max_groups)
+    size_t groups_per_slot = 0; // requests 1..slots-1 grouped keys (ceil)
+    size_t k_grp_off = 0;      // offsets inside request 0's window
     size_t k_sc_off  = 0;
     size_t tail_off  = 0;
     size_t raw_off   = 0;
-    size_t slot_stride  = 0;
+    size_t slot_stride       = 0; // request 0 span
+    size_t extra_slot_stride = 0; // span of each appended request
     size_t layer_stride = 0;
     size_t total_bytes  = 0;
 };
@@ -64,29 +68,48 @@ inline bool qsa_slot_config_valid(const QsaSlotConfig& c) {
     return (size_t)c.slots <= c.groups;
 }
 
-inline bool qsa_slot_layout(const QsaSlotConfig& cfg, QsaSlotLayout* out) {
-    if (!out || !qsa_slot_config_valid(cfg)) return false;
-    QsaSlotLayout l;
-    l.groups_per_slot = cfg.groups / (size_t)cfg.slots;
-    if (l.groups_per_slot == 0) return false;
+// One request window: keys at 0, then aligned scales, tail, verify scratch.
+inline bool qsa_slot_section(size_t groups, int verify_tokens, size_t* k_sc_off,
+                             size_t* tail_off, size_t* raw_off, size_t* stride) {
+    if (!k_sc_off || !tail_off || !raw_off || !stride) return false;
     size_t key_bytes, scale_bytes, tail_bytes, raw_bytes;
-    if (!qsa_slot_mul(l.groups_per_slot, QSA_SLOT_KEY_DIM, &key_bytes) ||
-        !qsa_slot_mul(l.groups_per_slot, sizeof(float), &scale_bytes) ||
+    if (!qsa_slot_mul(groups, QSA_SLOT_KEY_DIM, &key_bytes) ||
+        !qsa_slot_mul(groups, sizeof(float), &scale_bytes) ||
         !qsa_slot_mul((size_t)QSA_SLOT_TAIL_TOKENS * QSA_SLOT_KEY_DIM,
                       sizeof(__nv_bfloat16), &tail_bytes) ||
-        !qsa_slot_mul((size_t)cfg.verify_tokens * QSA_SLOT_KEY_DIM,
+        !qsa_slot_mul((size_t)verify_tokens * QSA_SLOT_KEY_DIM,
                       sizeof(__nv_bfloat16), &raw_bytes)) return false;
     size_t key_span, scale_span, tail_span, raw_span;
     if (!qsa_slot_align_up(key_bytes, &key_span) ||
         !qsa_slot_align_up(scale_bytes, &scale_span) ||
         !qsa_slot_align_up(tail_bytes, &tail_span) ||
         !qsa_slot_align_up(raw_bytes, &raw_span)) return false;
-    l.k_grp_off = 0;
-    if (!qsa_slot_add(l.k_grp_off, key_span, &l.k_sc_off) ||
-        !qsa_slot_add(l.k_sc_off, scale_span, &l.tail_off) ||
-        !qsa_slot_add(l.tail_off, tail_span, &l.raw_off) ||
-        !qsa_slot_add(l.raw_off, raw_span, &l.slot_stride) ||
-        !qsa_slot_mul(l.slot_stride, (size_t)cfg.slots, &l.layer_stride) ||
+    size_t sc, tail, raw;
+    if (!qsa_slot_add(key_span, scale_span, &sc) ||
+        !qsa_slot_add(sc, tail_span, &tail) ||
+        !qsa_slot_add(tail, raw_span, &raw)) return false;
+    *k_sc_off = key_span;
+    *tail_off = sc;
+    *raw_off  = tail;
+    *stride   = raw;
+    return true;
+}
+
+inline bool qsa_slot_layout(const QsaSlotConfig& cfg, QsaSlotLayout* out) {
+    if (!out || !qsa_slot_config_valid(cfg)) return false;
+    QsaSlotLayout l;
+    l.groups_slot0    = cfg.groups;
+    l.groups_per_slot = cfg.groups / (size_t)cfg.slots;
+    if (cfg.groups % (size_t)cfg.slots != 0) ++l.groups_per_slot; // ceil
+    if (l.groups_per_slot == 0) return false;
+    size_t extra_sc, extra_tail, extra_raw;
+    if (!qsa_slot_section(l.groups_slot0, cfg.verify_tokens,
+                         &l.k_sc_off, &l.tail_off, &l.raw_off, &l.slot_stride) ||
+        !qsa_slot_section(l.groups_per_slot, cfg.verify_tokens,
+                         &extra_sc, &extra_tail, &extra_raw, &l.extra_slot_stride)) return false;
+    size_t extra_bytes;
+    if (!qsa_slot_mul(l.extra_slot_stride, (size_t)cfg.slots - 1, &extra_bytes) ||
+        !qsa_slot_add(l.slot_stride, extra_bytes, &l.layer_stride) ||
         !qsa_slot_mul(l.layer_stride, (size_t)cfg.layers, &l.total_bytes)) return false;
     *out = l;
     return true;
@@ -98,18 +121,27 @@ inline bool qsa_slot_view(uint8_t* arena, size_t arena_bytes, const QsaSlotConfi
     if ((size_t)layer >= (size_t)cfg.layers || (size_t)slot >= (size_t)cfg.slots) return false;
     QsaSlotLayout l;
     if (!qsa_slot_layout(cfg, &l)) return false;
+    const bool first = (slot == 0);
+    const size_t groups = first ? l.groups_slot0 : l.groups_per_slot;
+    const size_t span   = first ? l.slot_stride   : l.extra_slot_stride;
     size_t layer_off, slot_off, base_off;
-    if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off) ||
-        !qsa_slot_mul((size_t)slot, l.slot_stride, &slot_off) ||
-        !qsa_slot_add(layer_off, slot_off, &base_off)) return false;
-    if (base_off > arena_bytes || l.slot_stride > arena_bytes - base_off) return false;
+    if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off)) return false;
+    if (first) {
+        slot_off = 0;
+    } else if (!qsa_slot_mul((size_t)(slot - 1), l.extra_slot_stride, &slot_off) ||
+               !qsa_slot_add(l.slot_stride, slot_off, &slot_off)) return false;
+    if (!qsa_slot_add(layer_off, slot_off, &base_off)) return false;
+    if (base_off > arena_bytes || span > arena_bytes - base_off) return false;
+    size_t sc_off, tail_off, raw_off, stride;
+    if (!qsa_slot_section(groups, cfg.verify_tokens, &sc_off, &tail_off, &raw_off, &stride) ||
+        stride != span) return false;
     uint8_t* base = arena + base_off;
     QsaSlotView v;
-    v.k_grp    = reinterpret_cast<int8_t*>(base + l.k_grp_off);
-    v.k_sc     = reinterpret_cast<float*>(base + l.k_sc_off);
-    v.tail     = reinterpret_cast<__nv_bfloat16*>(base + l.tail_off);
-    v.raw_save = reinterpret_cast<__nv_bfloat16*>(base + l.raw_off);
-    v.groups   = l.groups_per_slot;
+    v.k_grp    = reinterpret_cast<int8_t*>(base);
+    v.k_sc     = reinterpret_cast<float*>(base + sc_off);
+    v.tail     = reinterpret_cast<__nv_bfloat16*>(base + tail_off);
+    v.raw_save = reinterpret_cast<__nv_bfloat16*>(base + raw_off);
+    v.groups   = groups;
     v.layer    = layer;
     v.slot     = slot;
     *out = v;
@@ -127,16 +159,22 @@ inline bool qsa_slot_verify(uint8_t* arena, size_t arena_bytes, const QsaSlotCon
         for (int slot = 0; slot < cfg.slots; ++slot) {
             QsaSlotView v;
             if (!qsa_slot_view(arena, arena_bytes, cfg, layer, slot, &v)) return false;
+            const size_t groups = (slot == 0) ? l.groups_slot0 : l.groups_per_slot;
             size_t layer_off, slot_off, base_off;
-            if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off) ||
-                !qsa_slot_mul((size_t)slot, l.slot_stride, &slot_off) ||
-                !qsa_slot_add(layer_off, slot_off, &base_off)) return false;
+            if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off)) return false;
+            if (slot == 0) {
+                slot_off = 0;
+            } else if (!qsa_slot_mul((size_t)(slot - 1), l.extra_slot_stride, &slot_off) ||
+                       !qsa_slot_add(l.slot_stride, slot_off, &slot_off)) return false;
+            if (!qsa_slot_add(layer_off, slot_off, &base_off)) return false;
+            size_t sc_off, tail_off, raw_off, stride;
+            if (!qsa_slot_section(groups, cfg.verify_tokens, &sc_off, &tail_off, &raw_off, &stride)) return false;
             uint8_t* base = arena + base_off;
-            if (v.k_grp != reinterpret_cast<int8_t*>(base + l.k_grp_off) ||
-                v.k_sc != reinterpret_cast<float*>(base + l.k_sc_off) ||
-                v.tail != reinterpret_cast<__nv_bfloat16*>(base + l.tail_off) ||
-                v.raw_save != reinterpret_cast<__nv_bfloat16*>(base + l.raw_off) ||
-                v.groups != l.groups_per_slot || v.layer != layer || v.slot != slot) return false;
+            if (v.k_grp != reinterpret_cast<int8_t*>(base) ||
+                v.k_sc != reinterpret_cast<float*>(base + sc_off) ||
+                v.tail != reinterpret_cast<__nv_bfloat16*>(base + tail_off) ||
+                v.raw_save != reinterpret_cast<__nv_bfloat16*>(base + raw_off) ||
+                v.groups != groups || v.layer != layer || v.slot != slot) return false;
         }
     }
     return true;
@@ -443,6 +481,7 @@ struct Qwen4IQEngine {
         if (d_qsa_v_page_ptrs_all)  { cudaFree(d_qsa_v_page_ptrs_all);  d_qsa_v_page_ptrs_all = nullptr; }
         if (d_qsa_ks_page_ptrs_all) { cudaFree(d_qsa_ks_page_ptrs_all); d_qsa_ks_page_ptrs_all = nullptr; }
         if (d_qsa_vs_page_ptrs_all) { cudaFree(d_qsa_vs_page_ptrs_all); d_qsa_vs_page_ptrs_all = nullptr; }
+        if (d_idx_slot_arena) { vram_free(d_idx_slot_arena); d_idx_slot_arena = nullptr; }
     }
     int64_t*       d_ple_prev_all = nullptr;
     __nv_bfloat16* d_ple_conv_state_all = nullptr;
