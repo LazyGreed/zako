@@ -34,10 +34,22 @@ def _evidence() -> dict:
         "passed": True,
         "modes": {"hybrid": {"exact_match": True, "diffs": 0}},
     }
+    rollback_checks["prefix_cache_multi_turn_reuse"] = {
+        "passed": True,
+        "cases": {
+            "nospec_repeat": {
+                "exact_match": True,
+                "diffs": 0,
+                "prompt_len": 128,
+                "warm_cached_tokens": 128,
+                "cache_hit_observed": True,
+            }
+        },
+    }
     return {
         "schema": cr.EVIDENCE_SCHEMA,
         "schema_version": 1,
-        "dry_run": True,
+        "dry_run": False,
         "hardware_profile": "sm_86",
         "corpus_sha256": "a" * 64,
         "spec_modes": ["nospec", "hybrid"],
@@ -256,3 +268,36 @@ def test_cli_exit_codes_and_json_output(tmp_path, capsys):
         "--quiet",
     ]) == 1
     assert cr.main(["--baseline", str(tmp_path / "nope.json"), "--candidate", str(candidate)]) == 2
+
+
+def test_rejects_dry_run_or_unclear_run_mode(tmp_path):
+    release, _ = _release(tmp_path)
+    for field in ("baseline", "candidate"):
+        for value in (True, "false", None):
+            docs = {"baseline": _evidence(), "candidate": _evidence()}
+            docs[field]["dry_run"] = value
+            report = cr.check_rollout(docs["baseline"], docs["candidate"], rollback_ref=str(release))
+            assert report["passed"] is False
+            assert any(f"{field}.dry_run" in f for f in report["failures"])
+        docs = {"baseline": _evidence(), "candidate": _evidence()}
+        del docs[field]["dry_run"]
+        report = cr.check_rollout(docs["baseline"], docs["candidate"], rollback_ref=str(release))
+        assert report["passed"] is False
+        assert any(f"{field}.dry_run" in f for f in report["failures"])
+
+
+def test_rejects_missing_or_insane_prefix_cache_hit(tmp_path):
+    release, _ = _release(tmp_path)
+    mutations = (
+        lambda case: case.update(warm_cached_tokens=0),
+        lambda case: case.update(warm_cached_tokens=129),
+        lambda case: case.update(cache_hit_observed=False),
+        lambda case: case.pop("warm_cached_tokens"),
+    )
+    for mutate in mutations:
+        candidate = _evidence()
+        case = candidate["gates"]["rollback_edge_cases"]["checks"]["prefix_cache_multi_turn_reuse"]["cases"]["nospec_repeat"]
+        mutate(case)
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+        assert any("candidate.prefix_cache.hit" in f for f in report["failures"])

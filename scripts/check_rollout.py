@@ -141,6 +141,13 @@ def _check_evidence_header(pf: Preflight, label: str, doc: Any) -> None:
         isinstance(failures, list) and not failures,
         f"failures={failures!r}",
     )
+    dry_run = _get(doc, "dry_run")
+    detail = (
+        f"dry_run={dry_run!r}; promotion requires a live (non-dry-run) run"
+        if dry_run is not _MISSING
+        else "missing dry_run flag; promotion requires a live (non-dry-run) run"
+    )
+    pf.check(f"{label}.dry_run", isinstance(dry_run, bool) and dry_run is False, detail)
 
 
 def _check_gate_headers(pf: Preflight, baseline: Any, candidate: Any) -> None:
@@ -317,6 +324,21 @@ def _check_rollback(pf: Preflight, baseline: Any, candidate: Any) -> None:
     if isinstance(rollback_modes, dict):
         bad = sorted(k for k, v in rollback_modes.items() if not (isinstance(v, dict) and v.get("exact_match") is True))
         pf.check("candidate.rollback.modes.exact", not bad, f"non-exact modes={bad}" if bad else "all modes exact")
+    repeat = _get(candidate, "gates.rollback_edge_cases.checks.prefix_cache_multi_turn_reuse.cases.nospec_repeat")
+    cached = _get(repeat, "warm_cached_tokens") if isinstance(repeat, dict) else _MISSING
+    prompt_len = _get(repeat, "prompt_len") if isinstance(repeat, dict) else _MISSING
+    observed = _get(repeat, "cache_hit_observed") if isinstance(repeat, dict) else _MISSING
+    sane_hit = (
+        observed is True
+        and isinstance(cached, int) and not isinstance(cached, bool)
+        and isinstance(prompt_len, int) and not isinstance(prompt_len, bool)
+        and 0 < cached <= prompt_len
+    )
+    pf.check(
+        "candidate.prefix_cache.hit",
+        sane_hit,
+        f"cache_hit_observed={observed!r} warm_cached_tokens={cached!r} prompt_len={prompt_len!r}",
+    )
 
 
 def _check_quality(pf: Preflight, baseline: Any, candidate: Any) -> None:

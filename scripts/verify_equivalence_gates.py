@@ -1762,6 +1762,7 @@ def evaluate_rollback_edge_case_matrix(
     spec_modes: Sequence[str] = ("lookup", "dflash2", "hybrid"),
     prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
     max_seq: int = 4096,
+    require_prefix_cache_hit: bool = True,
 ) -> Dict[str, Any]:
     """Run automated stateful rollback and edge-case matrix checks."""
     checks: Dict[str, Any] = {}
@@ -1795,17 +1796,36 @@ def evaluate_rollback_edge_case_matrix(
             failures.append(f"State rollback corruption after {m}: {cmp['diffs']} diffs on follow-up")
     checks["gdn_ple_kv_qsa_rollback"] = {"passed": rollback_ok, "modes": rollback_details}
 
-    # 2. Multi-turn prefix cache reuse
-    t1_prompt = _make_deterministic_token_span(48, seed_offset=303)
+    # 2. Multi-turn prefix cache reuse (repeat prompt >= 128 tokens so the cache can engage)
+    t1_prompt = _make_deterministic_token_span(128, seed_offset=303)
     t2_prompt = list(t1_prompt) + [4012, 4013, 4014, 4015, 4016, 4017]
     t1_cold = runner.generate(t1_prompt, max_new=20, mode="nospec", sampling=SAMPLING_PRESETS["greedy"])["tokens"]
-    t1_warm = runner.generate(t1_prompt, max_new=20, mode="nospec", sampling=SAMPLING_PRESETS["greedy"])["tokens"]
+    t1_warm_res = runner.generate(t1_prompt, max_new=20, mode="nospec", sampling=SAMPLING_PRESETS["greedy"])
+    t1_warm = t1_warm_res["tokens"]
     t2_ref = runner.generate(t2_prompt, max_new=20, mode="nospec", sampling=SAMPLING_PRESETS["greedy"])["tokens"]
     t1_cmp = compare_token_sequences(t1_cold, t1_warm)
-    prefix_modes: Dict[str, Any] = {"nospec_repeat": t1_cmp}
+    warm_cached = (t1_warm_res.get("stats") or {}).get("cached_tokens")
+    cache_hit_ok = (
+        isinstance(warm_cached, int)
+        and not isinstance(warm_cached, bool)
+        and 0 < warm_cached <= len(t1_prompt)
+    )
+    prefix_modes: Dict[str, Any] = {
+        "nospec_repeat": {
+            **t1_cmp,
+            "prompt_len": len(t1_prompt),
+            "warm_cached_tokens": warm_cached,
+            "cache_hit_observed": cache_hit_ok,
+        }
+    }
     prefix_ok = t1_cmp["exact_match"]
     if not prefix_ok:
         failures.append(f"Prefix cache exact-repeat divergence in nospec: {t1_cmp['diffs']} diffs")
+    if require_prefix_cache_hit and not cache_hit_ok:
+        prefix_ok = False
+        failures.append(
+            f"Prefix cache hit not observed on live runner: cached_tokens={warm_cached!r} prompt_len={len(t1_prompt)}"
+        )
     for m in spec_modes:
         if m == "nospec":
             continue
@@ -2396,6 +2416,7 @@ def run_verification_suite(
             spec_modes=cand_modes,
             prefill_chunk=prefill_chunk,
             max_seq=max_seq,
+            require_prefix_cache_hit=not dry_run,
         )
         gates_out["rollback_edge_cases"] = r_res
         all_failures.extend(r_res["failures"])

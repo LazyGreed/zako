@@ -215,9 +215,13 @@ def test_greedy_parity_0_diff_and_scoped_exception():
 def test_rollback_edge_case_matrix_clean_passes():
     runner = veg.DryRunEngineRunner(hardware_profile="sm_86", max_seq=4096)
     res = veg.evaluate_rollback_edge_case_matrix(
-        runner, spec_modes=("lookup", "dflash2", "hybrid"), prefill_chunk=128, max_seq=4096
+        runner, spec_modes=("lookup", "dflash2", "hybrid"), prefill_chunk=128, max_seq=4096,
+        require_prefix_cache_hit=False,
     )
     assert res["passed"] is True, res["failures"]
+    repeat = res["checks"]["prefix_cache_multi_turn_reuse"]["cases"]["nospec_repeat"]
+    assert repeat["prompt_len"] >= 128
+    assert repeat["warm_cached_tokens"] is None
     for key in (
         "gdn_ple_kv_qsa_rollback",
         "prefix_cache_multi_turn_reuse",
@@ -234,11 +238,52 @@ def test_rollback_edge_case_matrix_catches_state_corruption():
         hardware_profile="sm_86", max_seq=4096, inject_rollback_corruption=True
     )
     res = veg.evaluate_rollback_edge_case_matrix(
-        runner, spec_modes=("dflash2", "hybrid"), prefill_chunk=128, max_seq=4096
+        runner, spec_modes=("dflash2", "hybrid"), prefill_chunk=128, max_seq=4096,
+        require_prefix_cache_hit=False,
     )
     assert res["passed"] is False
     assert res["checks"]["gdn_ple_kv_qsa_rollback"]["passed"] is False
     assert any("State rollback corruption" in f for f in res["failures"])
+
+
+class _CacheReportingRunner(veg.DryRunEngineRunner):
+    """Mock runner that reports engine prefix-cache stats like a live worker."""
+
+    def __init__(self, cached_tokens):
+        super().__init__(hardware_profile="sm_86", max_seq=4096)
+        self.cached_tokens = cached_tokens
+        self._seen = set()
+
+    def generate(self, prompt_ids, max_new, mode="nospec", sampling=None, **kwargs):
+        res = super().generate(prompt_ids, max_new, mode=mode, sampling=sampling, **kwargs)
+        key = tuple(prompt_ids)
+        if key in self._seen and self.cached_tokens is not None:
+            res["stats"]["cached_tokens"] = self.cached_tokens
+        self._seen.add(key)
+        return res
+
+
+@pytest.mark.parametrize("cached_tokens", [0, 129, None])
+def test_prefix_cache_reuse_fails_without_sane_observed_hit(cached_tokens):
+    runner = _CacheReportingRunner(cached_tokens)
+    res = veg.evaluate_rollback_edge_case_matrix(
+        runner, spec_modes=("hybrid",), prefill_chunk=128, max_seq=4096
+    )
+    assert res["checks"]["prefix_cache_multi_turn_reuse"]["passed"] is False
+    assert any("Prefix cache hit not observed" in f for f in res["failures"])
+
+
+def test_prefix_cache_reuse_records_warm_hit_when_observed():
+    runner = _CacheReportingRunner(128)
+    res = veg.evaluate_rollback_edge_case_matrix(
+        runner, spec_modes=("hybrid",), prefill_chunk=128, max_seq=4096
+    )
+    prefix = res["checks"]["prefix_cache_multi_turn_reuse"]
+    assert prefix["passed"] is True, res["failures"]
+    repeat = prefix["cases"]["nospec_repeat"]
+    assert repeat["prompt_len"] == 128
+    assert repeat["warm_cached_tokens"] == 128
+    assert repeat["cache_hit_observed"] is True
 
 
 # ---------------------------------------------------------------------------
