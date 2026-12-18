@@ -268,6 +268,8 @@ static std::vector<int64_t> parse_i64_csv(const std::string& s) {
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
     std::string model_path   = "models/qwen4_iq.q4iq";
     std::string ple_path     = "models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
     std::string dflash_path  = "";

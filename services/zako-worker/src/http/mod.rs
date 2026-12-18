@@ -624,13 +624,96 @@ fn resolve_stop_ids(tok: &TokenizerWrapper, stop: Option<&serde_json::Value>) ->
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RequestLatencyMetrics {
+    ttft_ms: Option<f64>,
+    total_ms: f64,
+    decode_tok_s: Option<f64>,
+}
+
+fn compute_request_latency(
+    ttft_ms: Option<f64>,
+    total_ms: f64,
+    completion_tokens: u32,
+) -> RequestLatencyMetrics {
+    let clean_total = if total_ms.is_finite() && total_ms >= 0.0 {
+        total_ms
+    } else {
+        0.0
+    };
+    let clean_ttft = ttft_ms.filter(|v| v.is_finite() && *v >= 0.0);
+    let decode_tok_s = match clean_ttft {
+        Some(ttft) if completion_tokens > 1 && clean_total > ttft => {
+            let decode_secs = (clean_total - ttft) / 1000.0;
+            let tps = (completion_tokens - 1) as f64 / decode_secs;
+            if tps.is_finite() && tps >= 0.0 {
+                Some(round1(tps))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    RequestLatencyMetrics {
+        ttft_ms: clean_ttft.map(round1),
+        total_ms: round1(clean_total),
+        decode_tok_s,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_request_completion(
+    endpoint: &'static str,
+    model: &str,
+    stream: bool,
+    status: u16,
+    ttft_ms: Option<f64>,
+    total_ms: f64,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    finish_reason: &str,
+) {
+    let latency = compute_request_latency(ttft_ms, total_ms, completion_tokens);
+    tracing::info!(
+        endpoint = endpoint,
+        model = model,
+        stream = stream,
+        status = status,
+        ttft_ms = latency.ttft_ms,
+        total_ms = latency.total_ms,
+        prompt_tokens = prompt_tokens,
+        completion_tokens = completion_tokens,
+        decode_tok_s = latency.decode_tok_s,
+        finish_reason = finish_reason,
+        "request completed"
+    );
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    match handle_chat_completions(state, req).await {
+    let request_started = Instant::now();
+    let req_model = req.model.clone();
+    let is_stream = req.stream;
+    match handle_chat_completions(state, req, request_started).await {
         Ok(resp) => resp,
-        Err(e) => error_response(e),
+        Err(e) => {
+            let status = e.http_status();
+            let total_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+            log_request_completion(
+                "/v1/chat/completions",
+                &req_model,
+                is_stream,
+                status,
+                None,
+                total_ms,
+                0,
+                0,
+                "error",
+            );
+            error_response(e)
+        }
     }
 }
 
@@ -745,8 +828,8 @@ impl Drop for InferenceLease {
 async fn handle_chat_completions(
     state: AppState,
     req: ChatCompletionRequest,
+    request_started: Instant,
 ) -> WorkerResult<Response> {
-    let request_started = Instant::now();
     let raw_msgs: Vec<serde_json::Value> = req
         .messages
         .iter()
@@ -1018,6 +1101,18 @@ async fn handle_chat_completions(
             };
             if let Ok(j) = serde_json::to_string(&first) {
                 if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
+                    let total_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+                    log_request_completion(
+                        "/v1/chat/completions",
+                        &canonical_cl,
+                        true,
+                        499,
+                        None,
+                        total_ms,
+                        prompt_tokens,
+                        0,
+                        "aborted",
+                    );
                     drop(rx);
                     lease.release().await;
                     return;
@@ -1033,12 +1128,16 @@ async fn handle_chat_completions(
             let mut saw_tool_calls = false;
             let mut first_token_ms: Option<f64> = None;
             let mut last_metrics_write: Option<Instant> = None;
+            let mut finish_reason_log: &'static str = "aborted";
+            let mut stream_status: u16 = StatusCode::OK.as_u16();
 
             loop {
                 tokio::select! {
                     biased;
                     _ = sse_tx.closed() => {
                         aborted = true;
+                        finish_reason_log = "aborted";
+                        stream_status = 499;
                         drop(rx);
                         break;
                     }
@@ -1056,6 +1155,8 @@ async fn handle_chat_completions(
                                     let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                                 }
                                 failed = true;
+                                finish_reason_log = "error";
+                                stream_status = StatusCode::BAD_GATEWAY.as_u16();
                             }
                             break;
                         };
@@ -1091,6 +1192,8 @@ async fn handle_chat_completions(
                                         if let Ok(j) = serde_json::to_string(&gen_chunk) {
                                             if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
                                                 aborted = true;
+                                                finish_reason_log = "aborted";
+                                                stream_status = 499;
                                                 drop(rx);
                                                 break;
                                             }
@@ -1131,6 +1234,8 @@ async fn handle_chat_completions(
                                 if let Ok(j) = serde_json::to_string(&chunk) {
                                     if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
                                         aborted = true;
+                                        finish_reason_log = "aborted";
+                                        stream_status = 499;
                                         drop(rx);
                                         break;
                                     }
@@ -1204,6 +1309,8 @@ async fn handle_chat_completions(
                                 } else {
                                     "stop"
                                 };
+                                finish_reason_log = finish_reason;
+                                stream_status = StatusCode::OK.as_u16();
                                 let stop = ChatCompletionChunk {
                                     id: req_id_cl.clone(),
                                     object: "chat.completion.chunk",
@@ -1272,6 +1379,8 @@ async fn handle_chat_completions(
                                 }
                                 saw_terminal = true;
                                 failed = true;
+                                finish_reason_log = "error";
+                                stream_status = if code >= 100 { code } else { 500 };
                                 break;
                             }
                         }
@@ -1282,6 +1391,18 @@ async fn handle_chat_completions(
             if !aborted && !failed && saw_terminal {
                 let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
             }
+            let total_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+            log_request_completion(
+                "/v1/chat/completions",
+                &canonical_cl,
+                true,
+                stream_status,
+                first_token_ms,
+                total_ms,
+                prompt_tokens,
+                comp_count,
+                finish_reason_log,
+            );
             state_cl
                 .total_completion_tokens
                 .fetch_add(comp_count as u64, Ordering::Relaxed);
@@ -1332,6 +1453,18 @@ async fn handle_chat_completions(
     let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
     let engine_done = done_stats.is_some();
 
+    log_request_completion(
+        "/v1/chat/completions",
+        &canonical,
+        false,
+        StatusCode::OK.as_u16(),
+        first_token_ms,
+        elapsed_ms,
+        prompt_tokens,
+        completion_tokens,
+        &finish_reason,
+    );
+
     state
         .total_completion_tokens
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
@@ -1381,9 +1514,27 @@ async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
-    match handle_completions(state, req).await {
+    let request_started = Instant::now();
+    let req_model = req.model.clone();
+    let is_stream = req.stream;
+    match handle_completions(state, req, request_started).await {
         Ok(resp) => resp,
-        Err(e) => error_response(e),
+        Err(e) => {
+            let status = e.http_status();
+            let total_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+            log_request_completion(
+                "/v1/completions",
+                &req_model,
+                is_stream,
+                status,
+                None,
+                total_ms,
+                0,
+                0,
+                "error",
+            );
+            error_response(e)
+        }
     }
 }
 
@@ -1395,7 +1546,9 @@ async fn drive_completion_stream(
     req_id: String,
     created: u64,
     model: String,
+    prompt_tokens: u32,
     max_tokens: u32,
+    request_started: Instant,
     completed_requests: Arc<AtomicU64>,
     failed_requests: Arc<AtomicU64>,
     total_completion_tokens: Arc<AtomicU64>,
@@ -1405,12 +1558,17 @@ async fn drive_completion_stream(
     let mut failed = false;
     let mut aborted = false;
     let mut saw_terminal = false;
+    let mut first_token_ms: Option<f64> = None;
+    let mut finish_reason_log: &'static str = "aborted";
+    let mut stream_status: u16 = StatusCode::OK.as_u16();
 
     loop {
         tokio::select! {
             biased;
             _ = sse_tx.closed() => {
                 aborted = true;
+                finish_reason_log = "aborted";
+                stream_status = 499;
                 drop(rx);
                 break;
             }
@@ -1428,11 +1586,16 @@ async fn drive_completion_stream(
                             let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                         }
                         failed = true;
+                        finish_reason_log = "error";
+                        stream_status = StatusCode::BAD_GATEWAY.as_u16();
                     }
                     break;
                 };
                 match ev {
                     EngineEvent::Tokens { tokens, .. } => {
+                        if !tokens.is_empty() && first_token_ms.is_none() {
+                            first_token_ms = Some(request_started.elapsed().as_secs_f64() * 1000.0);
+                        }
                         comp_count = comp_count.saturating_add(tokens.len() as u32);
                         pending_toks.extend_from_slice(&tokens);
                         let decoded = flush_utf8_tokens(&tok, &mut pending_toks, true);
@@ -1453,6 +1616,8 @@ async fn drive_completion_stream(
                         if let Ok(j) = serde_json::to_string(&chunk) {
                             if sse_tx.send(Ok(Event::default().data(j))).await.is_err() {
                                 aborted = true;
+                                finish_reason_log = "aborted";
+                                stream_status = 499;
                                 drop(rx);
                                 break;
                             }
@@ -1486,6 +1651,8 @@ async fn drive_completion_stream(
                         } else {
                             "stop"
                         };
+                        finish_reason_log = finish_reason;
+                        stream_status = StatusCode::OK.as_u16();
                         let stop = CompletionChunk {
                             id: req_id.clone(),
                             object: "text_completion",
@@ -1515,6 +1682,8 @@ async fn drive_completion_stream(
                         }
                         saw_terminal = true;
                         failed = true;
+                        finish_reason_log = "error";
+                        stream_status = if code >= 100 { code } else { 500 };
                         break;
                     }
                 }
@@ -1525,6 +1694,18 @@ async fn drive_completion_stream(
     if !aborted && !failed && saw_terminal {
         let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
     }
+    let total_ms = request_started.elapsed().as_secs_f64() * 1000.0;
+    log_request_completion(
+        "/v1/completions",
+        &model,
+        true,
+        stream_status,
+        first_token_ms,
+        total_ms,
+        prompt_tokens,
+        comp_count,
+        finish_reason_log,
+    );
     total_completion_tokens.fetch_add(comp_count as u64, Ordering::Relaxed);
     if failed {
         failed_requests.fetch_add(1, Ordering::Relaxed);
@@ -1533,8 +1714,11 @@ async fn drive_completion_stream(
     }
 }
 
-async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerResult<Response> {
-    let request_started = Instant::now();
+async fn handle_completions(
+    state: AppState,
+    req: CompletionRequest,
+    request_started: Instant,
+) -> WorkerResult<Response> {
     let (entry, handle) = state.pool.acquire(&req.model, false, false).await?;
     let canonical = entry.model_id.clone();
     let lease = InferenceLease::new(&state.pool, &canonical);
@@ -1606,7 +1790,9 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
                 req_id_str,
                 created,
                 canonical,
+                prompt_tokens,
                 max_tokens,
+                request_started,
                 state_cl.completed_requests.clone(),
                 state_cl.failed_requests.clone(),
                 state_cl.total_completion_tokens.clone(),
@@ -1620,7 +1806,7 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
             .into_response());
     }
 
-    let (all_tokens, done_stats, _, done_comp) =
+    let (all_tokens, done_stats, first_token_ms, done_comp) =
         match collect_non_streaming_events(&mut rx, request_started).await {
             Ok(res) => res,
             Err(e) => {
@@ -1637,7 +1823,19 @@ async fn handle_completions(state: AppState, req: CompletionRequest) -> WorkerRe
     } else {
         "stop".to_string()
     };
+    let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
     let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
+    log_request_completion(
+        "/v1/completions",
+        &canonical,
+        false,
+        StatusCode::OK.as_u16(),
+        first_token_ms,
+        elapsed_ms,
+        prompt_tokens,
+        completion_tokens,
+        &finish_reason,
+    );
     state
         .total_completion_tokens
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
@@ -1835,7 +2033,9 @@ mod tests {
             "cmpl-test".to_string(),
             1,
             "test-model".to_string(),
+            8,
             64,
+            Instant::now(),
             completed.clone(),
             failed.clone(),
             total_comp.clone(),
@@ -1909,5 +2109,48 @@ mod tests {
 
         drop(prepared);
         let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[test]
+    fn compute_request_latency_calculates_decode_tok_s_after_first_token() {
+        let m = compute_request_latency(Some(120.34), 1120.34, 51);
+        assert_eq!(m.ttft_ms, Some(120.3));
+        assert_eq!(m.total_ms, 1120.3);
+        // 50 tokens over 1.000s = 50.0 tok/s
+        assert_eq!(m.decode_tok_s, Some(50.0));
+    }
+
+    #[test]
+    fn compute_request_latency_omits_decode_tok_s_for_single_or_zero_tokens() {
+        let single = compute_request_latency(Some(50.0), 100.0, 1);
+        assert_eq!(single.ttft_ms, Some(50.0));
+        assert_eq!(single.total_ms, 100.0);
+        assert_eq!(single.decode_tok_s, None);
+
+        let zero = compute_request_latency(None, 25.46, 0);
+        assert_eq!(zero.ttft_ms, None);
+        assert_eq!(zero.total_ms, 25.5);
+        assert_eq!(zero.decode_tok_s, None);
+    }
+
+    #[test]
+    fn compute_request_latency_handles_degenerate_and_non_finite_timings() {
+        // total_ms <= ttft_ms must not divide by zero or yield negative tok/s
+        let zero_span = compute_request_latency(Some(100.0), 100.0, 10);
+        assert_eq!(zero_span.decode_tok_s, None);
+
+        let inverted = compute_request_latency(Some(150.0), 100.0, 10);
+        assert_eq!(inverted.decode_tok_s, None);
+
+        // Non-finite or negative values are sanitized
+        let nan_case = compute_request_latency(Some(f64::NAN), f64::INFINITY, 10);
+        assert_eq!(nan_case.ttft_ms, None);
+        assert_eq!(nan_case.total_ms, 0.0);
+        assert_eq!(nan_case.decode_tok_s, None);
+
+        let neg_case = compute_request_latency(Some(-5.0), -1.0, 10);
+        assert_eq!(neg_case.ttft_ms, None);
+        assert_eq!(neg_case.total_ms, 0.0);
+        assert_eq!(neg_case.decode_tok_s, None);
     }
 }
