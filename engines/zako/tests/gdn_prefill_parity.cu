@@ -8,6 +8,10 @@
 // chunks), and requires finite matching final states within the declared
 // tolerance. A negative control perturbs one element of the WY input state by
 // 1.0 and requires the same comparison to fail.
+//
+// With --bench, additionally reports median CUDA-event latency (after warmup)
+// for the WY chunked path and the token recurrence, resetting the nonzero
+// initial state before every timed launch.
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -17,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "model_format_iq.hpp"
@@ -46,6 +51,9 @@ namespace {
 // bf16, so agreement is bounded by bf16 rounding, not fp32).
 constexpr float kAtol = 1e-2f;
 constexpr float kRtol = 1e-2f;
+
+constexpr int kWarmup = 10;
+constexpr int kIters  = 100;
 
 constexpr int kHeads  = 32;
 constexpr int kHeadDim = 128;
@@ -88,7 +96,35 @@ Diff compare_states(const std::vector<float>& wy, const std::vector<float>& rec,
     return d;
 }
 
-void run_case(int C, bool verbose) {
+struct Timer {
+    cudaEvent_t start{}, stop{};
+    Timer() { CHECK_CUDA(cudaEventCreate(&start)); CHECK_CUDA(cudaEventCreate(&stop)); }
+    ~Timer() { cudaEventDestroy(start); cudaEventDestroy(stop); }
+};
+
+// Median GPU time in microseconds. `reset` runs on the stream before the start
+// event, so re-initializing the state is not charged to the measured launch.
+template <class Reset, class F>
+float median_us(Timer& t, Reset reset, F launch, int warmup, int iters) {
+    for (int i = 0; i < warmup; ++i) { reset(); launch(); }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<float> us;
+    us.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        reset();
+        CHECK_CUDA(cudaEventRecord(t.start));
+        launch();
+        CHECK_CUDA(cudaEventRecord(t.stop));
+        CHECK_CUDA(cudaEventSynchronize(t.stop));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, t.start, t.stop));
+        us.push_back(ms * 1000.0f);
+    }
+    std::sort(us.begin(), us.end());
+    return us[us.size() / 2];
+}
+
+void run_case(int C, bool verbose, bool bench) {
     const int n_chunks = (C + 63) / 64;
     const int C_pad = n_chunks * 64;
     Rng rng;
@@ -127,6 +163,7 @@ void run_case(int C, bool verbose) {
     float* d_wy_out = dalloc<float>(kStateElems);
     float* d_rec_in = dalloc<float>(kStateElems);
     float* d_rec_out = dalloc<float>(kStateElems);
+    float* d_state0 = dalloc<float>(kStateElems);
 
     CHECK_CUDA(cudaMemcpy(d_qkvz, h_qkvz.data(), h_qkvz.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_ba, h_ba.data(), h_ba.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -134,22 +171,31 @@ void run_case(int C, bool verbose) {
     CHECK_CUDA(cudaMemcpy(d_dt_bias, h_dt_bias.data(), kHeads * sizeof(float), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_wy_in, h_state.data(), kStateElems * sizeof(float), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_rec_in, h_state.data(), kStateElems * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_state0, h_state.data(), kStateElems * sizeof(float), cudaMemcpyHostToDevice));
+
+    const size_t state_bytes = kStateElems * sizeof(float);
+    auto launch_wy = [&] {
+        k_pf_gdn_wy_state_and_out_iq<<<dim3(kHeads, 4), 256>>>(
+            d_W, d_U, d_Q, d_K, d_M, d_Glast, d_wy_in, d_wy_out, nullptr,
+            C, C_pad, n_chunks);
+        CHECK_CUDA(cudaGetLastError());
+    };
+    auto launch_rec = [&] {
+        k_gdn_recurrence_iq<<<dim3(kHeads, 16), 128>>>(
+            d_qkvz, d_ba, d_neg_A, d_dt_bias, d_rec_in, d_rec_out,
+            nullptr, nullptr, C);
+        CHECK_CUDA(cudaGetLastError());
+    };
 
     k_pf_gdn_wy_prep_iq<<<dim3(kHeads, n_chunks), 128>>>(
         d_qkvz, d_ba, d_neg_A, d_dt_bias, d_W, d_U, d_Q, d_K, d_M, d_Glast,
         C, C_pad, n_chunks);
     CHECK_CUDA(cudaGetLastError());
     CHECK_CUDA(cudaMemset(d_wy_out, 0, kStateElems * sizeof(float)));
-    k_pf_gdn_wy_state_and_out_iq<<<dim3(kHeads, 4), 256>>>(
-        d_W, d_U, d_Q, d_K, d_M, d_Glast, d_wy_in, d_wy_out, nullptr,
-        C, C_pad, n_chunks);
-    CHECK_CUDA(cudaGetLastError());
+    launch_wy();
 
     CHECK_CUDA(cudaMemset(d_rec_out, 0, kStateElems * sizeof(float)));
-    k_gdn_recurrence_iq<<<dim3(kHeads, 16), 128>>>(
-        d_qkvz, d_ba, d_neg_A, d_dt_bias, d_rec_in, d_rec_out,
-        nullptr, nullptr, C);
-    CHECK_CUDA(cudaGetLastError());
+    launch_rec();
     CHECK_CUDA(cudaDeviceSynchronize());
 
     std::vector<float> h_wy(kStateElems), h_rec(kStateElems);
@@ -170,10 +216,7 @@ void run_case(int C, bool verbose) {
     h_perturbed[0] += 1.0f;
     CHECK_CUDA(cudaMemcpy(d_wy_in, h_perturbed.data(), kStateElems * sizeof(float), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(d_wy_out, 0, kStateElems * sizeof(float)));
-    k_pf_gdn_wy_state_and_out_iq<<<dim3(kHeads, 4), 256>>>(
-        d_W, d_U, d_Q, d_K, d_M, d_Glast, d_wy_in, d_wy_out, nullptr,
-        C, C_pad, n_chunks);
-    CHECK_CUDA(cudaGetLastError());
+    launch_wy();
     CHECK_CUDA(cudaMemcpy(h_wy.data(), d_wy_out, kStateElems * sizeof(float), cudaMemcpyDeviceToHost));
     const Diff dn = compare_states(h_wy, h_rec, kAtol, kRtol);
     double perturb_delta = 0.0;
@@ -186,14 +229,39 @@ void run_case(int C, bool verbose) {
     }
     CHECK_TRUE(dn.violations > 0, "single-element state perturbation must fail the parity check");
 
+    if (bench) {
+        Timer timer;
+        auto bench_path = [&](const char* label, auto reset, auto launch) {
+            const float us = median_us(timer, reset, launch, kWarmup, kIters);
+            printf("  bench T=%3d %-3s median=%.3f us (warmup=%d iters=%d)\n",
+                   C, label, us, kWarmup, kIters);
+        };
+        bench_path("wy", [&] {
+            CHECK_CUDA(cudaMemcpyAsync(d_wy_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
+        }, launch_wy);
+        bench_path("rec", [&] {
+            CHECK_CUDA(cudaMemcpyAsync(d_rec_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
+        }, launch_rec);
+    }
+
     cudaFree(d_qkvz); cudaFree(d_ba); cudaFree(d_neg_A); cudaFree(d_dt_bias);
     cudaFree(d_W); cudaFree(d_U); cudaFree(d_Q); cudaFree(d_K); cudaFree(d_M); cudaFree(d_Glast);
     cudaFree(d_wy_in); cudaFree(d_wy_out); cudaFree(d_rec_in); cudaFree(d_rec_out);
+    cudaFree(d_state0);
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            bench = true;
+        } else {
+            fprintf(stderr, "usage: %s [--bench]\n", argv[0]);
+            return 2;
+        }
+    }
     int dev = 0;
     CHECK_CUDA(cudaGetDeviceCount(&dev));
     if (dev == 0) {
@@ -201,10 +269,10 @@ int main() {
         return 0;
     }
     CHECK_CUDA(cudaSetDevice(0));
-    printf("gdn_prefill_parity: atol=%g rtol=%g\n", kAtol, kRtol);
-    run_case(64, true);
-    run_case(65, true);
-    run_case(128, true);
+    printf("gdn_prefill_parity: atol=%g rtol=%g bench=%s\n", kAtol, kRtol, bench ? "on" : "off");
+    run_case(64, true, bench);
+    run_case(65, true, bench);
+    run_case(128, true, bench);
     printf("PASS: gdn_prefill_parity\n");
     return 0;
 }
