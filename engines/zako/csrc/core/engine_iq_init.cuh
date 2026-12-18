@@ -701,6 +701,7 @@ inline void Qwen4IQEngine::init(
     if (force_vram_mb > 0) {
         size_t used_now = hw_profile.unified_memory ? alloc_ledger.combined_bytes() : (total_b - eff_free_b);
         size_t cap_b = (size_t)force_vram_mb << 20;
+        dense_cache_cap = std::min(dense_cache_cap, cap_b);
         avail_for_exp = (cap_b > used_now + res_b) ? (cap_b - used_now - res_b) : 0;
     } else {
         avail_for_exp = (eff_free_b > res_b) ? (eff_free_b - res_b) : 0;
@@ -753,10 +754,17 @@ inline void Qwen4IQEngine::init(
         h_lamq_gu_s_in.resize((size_t)NUM_LAYERS * HIDDEN_SIZE);
         h_lamq_ram_mask.resize((size_t)NUM_LAYERS * NUM_EXPERTS);
         h_lamq_entries.resize((size_t)NUM_LAYERS * NUM_EXPERTS);
-        fread(h_lamq_lut3.data(), sizeof(float), lamq::LUT_SIZE, fm);
-        fread(h_lamq_lut4.data(), sizeof(float), lamq::LUT_SIZE, fm);
-        fread(h_lamq_gu_s_in.data(), sizeof(float), h_lamq_gu_s_in.size(), fm);
-        fread(h_lamq_ram_mask.data(), 1, h_lamq_ram_mask.size(), fm);
+        auto must_fread = [&](void* dst, size_t elem_sz, size_t count, const char* what) {
+            if (fread(dst, elem_sz, count, fm) != count) {
+                fprintf(stderr, "[FATAL] Truncated LAMQ meta (%s) in %s\n", what, lamq_meta_path.c_str());
+                fclose(fm);
+                exit(1);
+            }
+        };
+        must_fread(h_lamq_lut3.data(), sizeof(float), lamq::LUT_SIZE, "lut3");
+        must_fread(h_lamq_lut4.data(), sizeof(float), lamq::LUT_SIZE, "lut4");
+        must_fread(h_lamq_gu_s_in.data(), sizeof(float), h_lamq_gu_s_in.size(), "gu_s_in");
+        must_fread(h_lamq_ram_mask.data(), 1, h_lamq_ram_mask.size(), "ram_mask");
 
         int mode_idx = 2; // default sweetspot
         if      (lamq_router_mode == "stock")     mode_idx = 0;
@@ -770,7 +778,7 @@ inline void Qwen4IQEngine::init(
         long router_start = ftell(fm);
         fseek(fm, router_start + (long)(mode_idx * router_mode_bytes), SEEK_SET);
         for (int l = 0; l < NUM_LAYERS; ++l) {
-            fread(sel_router.data(), sizeof(float), sel_router.size(), fm);
+            must_fread(sel_router.data(), sizeof(float), sel_router.size(), "router");
             auto& rw = layers[l].moe_router;
             if (rw.gtype == GGML_TYPE_F32) {
                 CUDA_CHECK(cudaMemcpy((void*)rw.ptr, sel_router.data(), sel_router.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -784,7 +792,7 @@ inline void Qwen4IQEngine::init(
             }
         }
         fseek(fm, router_start + (long)(4 * router_mode_bytes), SEEK_SET);
-        fread(h_lamq_entries.data(), sizeof(lamq::LamqExpEntry), h_lamq_entries.size(), fm);
+        must_fread(h_lamq_entries.data(), sizeof(lamq::LamqExpEntry), h_lamq_entries.size(), "entries");
         fclose(fm);
 
         lamq_max_blob_bytes = 0;

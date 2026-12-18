@@ -268,8 +268,8 @@ static std::vector<int64_t> parse_i64_csv(const std::string& s) {
 }
 
 int main(int argc, char** argv) {
-    std::string model_path   = "/root/models/qwen4_iq.q4iq";
-    std::string ple_path     = "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
+    std::string model_path   = "models/qwen4_iq.q4iq";
+    std::string ple_path     = "models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
     std::string dflash_path  = "";
     std::string cvec_path    = "";
     std::string exp_prof     = "";
@@ -590,6 +590,11 @@ int main(int argc, char** argv) {
             const int avail = eng.max_seq - static_cast<int>(areq.prompt_ids.size()) - 16;
             if (req_max_new > avail) req_max_new = std::max(1, avail);
 
+            if (std::any_of(areq.prompt_ids.begin(), areq.prompt_ids.end(),
+                            [](uint32_t id) { return id >= static_cast<uint32_t>(VOCAB_SIZE); })) {
+                if (!client.send_err(hdr.req_id, 3u, "invalid_prompt_token")) break;
+                continue;
+            }
             std::vector<int64_t> req_prompt;
             req_prompt.reserve(areq.prompt_ids.size());
             for (uint32_t id : areq.prompt_ids) req_prompt.push_back(static_cast<int64_t>(id));
@@ -599,7 +604,7 @@ int main(int argc, char** argv) {
 
             Qwen4IQEngine::SamplingParams sp = cli_sp;
             sp.temperature           = std::max(0.0f, areq.hdr.temperature);
-            sp.think_temperature     = std::max(0.0f, areq.hdr.think_temperature);
+            sp.think_temperature     = std::isnan(areq.hdr.think_temperature) ? -1.0f : areq.hdr.think_temperature;
             sp.top_p                 = areq.hdr.top_p;
             sp.top_k                 = static_cast<int>(areq.hdr.top_k);
             sp.min_p                 = std::max(0.0f, std::min(1.0f, areq.hdr.min_p));
@@ -1885,7 +1890,7 @@ int main(int argc, char** argv) {
                 std::string v = kv_tok.substr(eq + 1);
                 try {
                     if      (k == "temp")       sp.temperature        = std::max(0.0f, std::stof(v));
-                    else if (k == "think_temp")   sp.think_temperature     = std::max(0.0f, std::stof(v));
+                    else if (k == "think_temp")   { float tv = std::stof(v); sp.think_temperature = std::isnan(tv) ? -1.0f : tv; }
                     else if (k == "in_think")     sp.start_in_think        = (v == "1" || v == "true") ? 1 : 0;
                     else if (k == "think_budget") sp.thinking_token_budget = std::max(0, std::stoi(v));
                     else if (k == "top_p")      sp.top_p              = std::stof(v);

@@ -99,20 +99,30 @@ core-sm120a:
 	$(MAKE) ARCH=sm_120a zako zako-core
 lamq14: zako zako-lamq14
 
+TEST_TMP := $(or $(TMPDIR),/dev/shm)
+
 test:
-	$(CXX) -O2 -std=c++17 -I csrc/core ../../tests/test_contracts.cpp -o /tmp/zako_test_contracts && /tmp/zako_test_contracts
-	$(CXX) -O2 -std=c++17 -I csrc/include -I csrc/core ../../tests/test_hw_detect.cpp -o /tmp/zako_test_hw_detect && /tmp/zako_test_hw_detect
-	$(CXX) $(CXXFLAGS_CORE) -I csrc/core ../../tests/test_cold_moe.cpp -o /tmp/zako_test_cold_moe && /tmp/zako_test_cold_moe
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core tests/test_gb10_and_ledger.cpp -o /tmp/zako_test_gb10_and_ledger && /tmp/zako_test_gb10_and_ledger
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_kv_page_pool.cpp -o /tmp/zako_test_kv_page_pool && /tmp/zako_test_kv_page_pool
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_turboquant.cpp -o /tmp/zako_test_turboquant && /tmp/zako_test_turboquant
+	$(CXX) -O2 -std=c++17 -I csrc/core ../../tests/test_contracts.cpp -o $(TEST_TMP)/zako_test_contracts && $(TEST_TMP)/zako_test_contracts
+	$(CXX) -O2 -std=c++17 -I csrc/include -I csrc/core ../../tests/test_hw_detect.cpp -o $(TEST_TMP)/zako_test_hw_detect && $(TEST_TMP)/zako_test_hw_detect
+	$(CXX) $(CXXFLAGS_CORE) -I csrc/core ../../tests/test_cold_moe.cpp -o $(TEST_TMP)/zako_test_cold_moe && $(TEST_TMP)/zako_test_cold_moe
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core tests/test_gb10_and_ledger.cpp -o $(TEST_TMP)/zako_test_gb10_and_ledger && $(TEST_TMP)/zako_test_gb10_and_ledger
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_kv_page_pool.cpp -o $(TEST_TMP)/zako_test_kv_page_pool && $(TEST_TMP)/zako_test_kv_page_pool
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_turboquant.cpp -o $(TEST_TMP)/zako_test_turboquant && $(TEST_TMP)/zako_test_turboquant
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I csrc/core -I csrc/include ../../tests/test_qwen_batch_ipc.cpp -o $(TEST_TMP)/zako_test_qwen_batch_ipc && $(TEST_TMP)/zako_test_qwen_batch_ipc
+	$(CXX) -O2 -std=c++17 -Wall -Wextra ../../tests/test_fp8_weight_cache.cpp -o $(TEST_TMP)/zako_test_fp8_weight_cache && $(TEST_TMP)/zako_test_fp8_weight_cache
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/core ../../tests/test_interactive_prefill.cpp -o $(TEST_TMP)/zako_test_interactive_prefill && $(TEST_TMP)/zako_test_interactive_prefill
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 ../../tests/test_gemma4_prefix_cache.cpp -o $(TEST_TMP)/zako_test_gemma4_prefix_cache && $(TEST_TMP)/zako_test_gemma4_prefix_cache
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include ../../tests/test_radix_kv_tree.cpp -o $(TEST_TMP)/zako_test_radix_kv_tree && $(TEST_TMP)/zako_test_radix_kv_tree
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_expert_residency.cpp -o $(TEST_TMP)/zako_test_expert_residency && $(TEST_TMP)/zako_test_expert_residency
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I csrc/include tests/test_ipc_uds.cpp -o $(TEST_TMP)/zako_test_ipc_uds && $(TEST_TMP)/zako_test_ipc_uds
+	$(CXX) -O2 -std=c++17 -Wall -Wextra tests/test_adaptive_spec.cpp -o $(TEST_TMP)/zako_test_adaptive_spec && $(TEST_TMP)/zako_test_adaptive_spec
 	@if command -v $(NVCC) >/dev/null 2>&1 || [ -x "$(NVCC)" ]; then \
-		$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -I csrc/core tests/test_split_moe_gu.cu -o /tmp/zako_test_split_moe_gu && /tmp/zako_test_split_moe_gu; \
+		$(NVCC) -O3 -std=c++17 -arch=$(ARCH) --use_fast_math -diag-suppress 177 -I csrc/core tests/test_split_moe_gu.cu -o $(TEST_TMP)/zako_test_split_moe_gu && $(TEST_TMP)/zako_test_split_moe_gu; \
 	else \
 		echo "SKIP: test_split_moe_gu (nvcc not available)"; \
 	fi
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_gemma4_vision.cpp -lrt -o /tmp/zako_test_gemma4_vision && /tmp/zako_test_gemma4_vision
-	@rm -f /tmp/zako_test_contracts /tmp/zako_test_hw_detect /tmp/zako_test_cold_moe /tmp/zako_test_gb10_and_ledger /tmp/zako_test_kv_page_pool /tmp/zako_test_turboquant /tmp/zako_test_split_moe_gu /tmp/zako_test_gemma4_vision
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/gemma4 tests/test_gemma4_vision.cpp -lrt -o $(TEST_TMP)/zako_test_gemma4_vision && $(TEST_TMP)/zako_test_gemma4_vision
+	@rm -f $(TEST_TMP)/zako_test_contracts $(TEST_TMP)/zako_test_hw_detect $(TEST_TMP)/zako_test_cold_moe $(TEST_TMP)/zako_test_gb10_and_ledger $(TEST_TMP)/zako_test_kv_page_pool $(TEST_TMP)/zako_test_turboquant $(TEST_TMP)/zako_test_qwen_batch_ipc $(TEST_TMP)/zako_test_fp8_weight_cache $(TEST_TMP)/zako_test_interactive_prefill $(TEST_TMP)/zako_test_gemma4_prefix_cache $(TEST_TMP)/zako_test_radix_kv_tree $(TEST_TMP)/zako_test_expert_residency $(TEST_TMP)/zako_test_ipc_uds $(TEST_TMP)/zako_test_adaptive_spec $(TEST_TMP)/zako_test_split_moe_gu $(TEST_TMP)/zako_test_gemma4_vision
 
 test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh
@@ -122,5 +132,5 @@ clean:
 
 test_expert_residency:
 	@echo "=== Running expert residency unit tests ==="
-	g++ -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_expert_residency.cpp -o /tmp/zako_test_expert_residency && /tmp/zako_test_expert_residency
-	rm -f /tmp/zako_test_expert_residency
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I csrc/include -I csrc/core ../../tests/test_expert_residency.cpp -o $(TEST_TMP)/zako_test_expert_residency && $(TEST_TMP)/zako_test_expert_residency
+	rm -f $(TEST_TMP)/zako_test_expert_residency

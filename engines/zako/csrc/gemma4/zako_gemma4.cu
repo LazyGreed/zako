@@ -108,6 +108,7 @@ int main(int argc, char** argv) {
             default_sp.rep = std::strtof(argv[++i], nullptr);
         } else if (a == "--seed" && i + 1 < argc) {
             default_sp.seed = std::strtoull(argv[++i], nullptr, 10);
+            default_sp.has_seed = true;
         } else if (a == "--tokenizer" && i + 1 < argc) {
             tokenizer_arg = argv[++i];
         } else if (a == "--grammar" && i + 1 < argc) {
@@ -227,6 +228,18 @@ int main(int argc, char** argv) {
                 ::shm_unlink(unlink_name.c_str());
             }
         };
+        auto unlink_shm_list = [&](const std::string& raw_list) {
+            size_t start = 0;
+            while (start <= raw_list.size()) {
+                size_t bar = raw_list.find('|', start);
+                std::string tok = (bar == std::string::npos)
+                    ? raw_list.substr(start)
+                    : raw_list.substr(start, bar - start);
+                if (!tok.empty()) unlink_vis_shm_safe(tok);
+                if (bar == std::string::npos) break;
+                start = bar + 1;
+            }
+        };
 
         zako_ipc::ZkipHeader hdr{};
         std::vector<uint8_t> payload;
@@ -249,8 +262,14 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (areq.prompt_ids.empty() || static_cast<int>(areq.prompt_ids.size()) >= engine.max_seq) {
-                if (!areq.vis_shm.empty()) unlink_vis_shm_safe(areq.vis_shm);
+                if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
                 if (!client.send_err(hdr.req_id, 3u, "invalid_prompt_length")) break;
+                continue;
+            }
+            if (std::any_of(areq.prompt_ids.begin(), areq.prompt_ids.end(),
+                            [&](uint32_t id) { return id >= static_cast<uint32_t>(engine.cfg.vocab_size); })) {
+                if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
+                if (!client.send_err(hdr.req_id, 3u, "invalid_prompt_token")) break;
                 continue;
             }
 
@@ -631,7 +650,7 @@ int main(int argc, char** argv) {
                 else if (k == "pres" || k == "presence_penalty") req_sp.pres = std::strtof(v.c_str(), nullptr);
                 else if (k == "freq" || k == "frequency_penalty") req_sp.freq = std::strtof(v.c_str(), nullptr);
                 else if (k == "rep" || k == "repetition_penalty") req_sp.rep = std::strtof(v.c_str(), nullptr);
-                else if (k == "seed") req_sp.seed = std::strtoull(v.c_str(), nullptr, 10);
+                else if (k == "seed") { req_sp.seed = std::strtoull(v.c_str(), nullptr, 10); req_sp.has_seed = true; }
                 else if (k == "grammar") req_sp.grammar_mode = gemma4::Gemma4Engine::parse_grammar_mode_str(v);
                 else if (k == "schema_keys") gemma4::Gemma4Engine::parse_csv_strings(v, req_sp.schema_keys);
                 else if (k == "vis_shm") vis_shm = v;
@@ -647,7 +666,9 @@ int main(int argc, char** argv) {
             };
 
             std::vector<int32_t> pids;
-            if (!gemma4::parse_i32_csv(ids_csv, pids)) {
+            if (!gemma4::parse_i32_csv(ids_csv, pids) ||
+                std::any_of(pids.begin(), pids.end(),
+                            [&](int32_t id) { return id < 0 || id >= engine.cfg.vocab_size; })) {
                 if (!vis_shm.empty()) unlink_vis_shm_safe(vis_shm);
                 if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                 std::printf("ERR invalid_prompt_ids\n");

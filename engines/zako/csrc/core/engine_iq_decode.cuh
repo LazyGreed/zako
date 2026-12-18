@@ -449,7 +449,11 @@ inline std::vector<int64_t> Qwen4IQEngine::generate_spec(
                 else if (T == 32)  g = sparse ? graph_t32_sparse  : graph_t32_dense;
                 else if (T == 16)  g = sparse ? graph_t16_sparse  : graph_t16_dense;
                 else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
-                CUDA_CHECK(cudaGraphLaunch(g, stream));
+                if (g) {
+                    CUDA_CHECK(cudaGraphLaunch(g, stream));
+                } else {
+                    forward_target_body(T, true, sparse, d_pos, 0, true, false, nullptr, nullptr, nullptr, 0, NUM_LAYERS, false);
+                }
             }
             if (use_gpu_top32) {
                 CUDA_CHECK(cudaStreamSynchronize(stream));

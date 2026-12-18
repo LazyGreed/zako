@@ -611,6 +611,7 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
             int n_acc = 0;
             bool hit_stop = false;
             if (sp.is_greedy()) {
+                apply_gpu_penalties_and_suppress(d_logits, B, sp, token_counts, nullptr);
                 argmax_batch(B, target_preds.data());
                 for (int k = 0; k < d_len; ++k) {
                     if (drafted[k] == target_preds[k]) {
@@ -631,6 +632,7 @@ inline Gemma4Engine::GenStats Gemma4Engine::generate(
                 // Lossless speculative rejection sampling over filtered (top_k/top_p/min_p/penalty) target dist
                 const bool use_gpu_topk = can_use_gpu_topk(sp);
                 if (use_gpu_topk) {
+                    apply_gpu_penalties_and_suppress(d_logits, B, sp, token_counts, drafted.data());
                     run_gpu_topk_batch(B, sp.top_k);
                 } else {
                     if (static_cast<int>(h_logits.size()) < B * cfg.vocab_size) {
@@ -763,7 +765,7 @@ inline void sample_batch_slots(
     for (int b = 0; b < B; ++b) {
         const auto& ref = slot_refs[b];
         const bool has_g = (ref.grammar != nullptr && ref.grammar->mode() != zako_grammar::GrammarMode::NONE);
-        if (has_g || !ref.sp->is_greedy()) {
+        if (has_g || !ref.sp->is_greedy() || ref.sp->has_penalties()) {
             all_greedy = false;
             break;
         }

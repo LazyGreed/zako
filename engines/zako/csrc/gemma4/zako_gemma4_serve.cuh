@@ -696,7 +696,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                 else if (k == "vis_shm") vis_shm = v;
                 else if (k == "aud_shm") aud_shm = v;
             }
-            if (!parse_i32_csv_local(ids_csv, req.prompt)) {
+            if (!parse_i32_csv_local(ids_csv, req.prompt) ||
+                std::any_of(req.prompt.begin(), req.prompt.end(),
+                            [this](int32_t id) { return id < 0 || id >= cfg.vocab_size; })) {
                 if (!vis_shm.empty()) unlink_vis_shm_safe(vis_shm);
                 if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
                 std::printf("ERR %s invalid_prompt_ids\n", rid.c_str());

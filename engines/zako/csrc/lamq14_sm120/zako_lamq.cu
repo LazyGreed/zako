@@ -580,6 +580,11 @@ int main(int argc, char** argv) {
                 if (!client.send_err(hdr.req_id, 3u, "context_length_exceeded")) break;
                 continue;
             }
+            if (std::any_of(areq.prompt_ids.begin(), areq.prompt_ids.end(),
+                            [](uint32_t id) { return id >= static_cast<uint32_t>(BlackwellLAMQEngine::VOCAB); })) {
+                if (!client.send_err(hdr.req_id, 3u, "invalid_prompt_token")) break;
+                continue;
+            }
 
             std::vector<int64_t> pids;
             pids.reserve(areq.prompt_ids.size());
@@ -799,6 +804,12 @@ int main(int argc, char** argv) {
             if (pids.empty() || (int)pids.size() >= max_prompt_len) {
                 printf("ERR context_length_exceeded prompt_len=%zu max_seq=%d safety_margin=%d\n",
                        pids.size(), eng.cache.max_seq, CONTEXT_SAFETY_MARGIN);
+                fflush(stdout);
+                continue;
+            }
+            if (std::any_of(pids.begin(), pids.end(),
+                            [](int64_t id) { return id < 0 || id >= static_cast<int64_t>(BlackwellLAMQEngine::VOCAB); })) {
+                printf("ERR invalid_prompt_token\n");
                 fflush(stdout);
                 continue;
             }

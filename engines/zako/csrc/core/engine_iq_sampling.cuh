@@ -108,7 +108,10 @@ inline int64_t Qwen4IQEngine::prefill(const std::vector<int64_t>& ids) {
         if (has_dflash && p < checkpoint && p < df_win_start) {
             const int begin = std::max(p, checkpoint_win_start);
             const int end = std::min(p + B, df_win_start);
-            if (begin < end) dflash2_commit_ctx(end - begin, nullptr, begin, begin - p);
+            if (begin < end) {
+                dflash2_commit_ctx(end - begin, nullptr, begin, begin - p);
+                df_ctx_len = std::max(df_ctx_len, end);
+            }
         }
         if (has_dflash && p + B > df_win_start) {
             int skip = std::max(0, df_win_start - p);

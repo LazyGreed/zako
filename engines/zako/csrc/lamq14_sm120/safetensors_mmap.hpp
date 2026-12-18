@@ -51,14 +51,27 @@ public:
         if (fd_ < 0) throw std::runtime_error("SafetensorsFile: cannot open " + path);
         struct stat st{};
         if (fstat(fd_, &st) != 0) { ::close(fd_); fd_ = -1; throw std::runtime_error("fstat failed: " + path); }
+        if (st.st_size < 8) {
+            ::close(fd_); fd_ = -1;
+            throw std::runtime_error("SafetensorsFile: file too small (< 8 bytes): " + path);
+        }
         size_ = static_cast<size_t>(st.st_size);
         base_ = static_cast<const uint8_t*>(::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0));
-        if (base_ == MAP_FAILED) { base_ = nullptr; ::close(fd_); fd_ = -1; throw std::runtime_error("mmap failed: " + path); }
+        if (base_ == MAP_FAILED) { base_ = nullptr; ::close(fd_); fd_ = -1; size_ = 0; throw std::runtime_error("mmap failed: " + path); }
         uint64_t hdr_len = 0;
         std::memcpy(&hdr_len, base_, 8);
+        if (hdr_len > size_ - 8) {
+            close();
+            throw std::runtime_error("SafetensorsFile: header length exceeds file size: " + path);
+        }
         data_offset_ = 8 + static_cast<size_t>(hdr_len);
         std::string hdr(reinterpret_cast<const char*>(base_ + 8), static_cast<size_t>(hdr_len));
-        parse_header(hdr);
+        try {
+            parse_header(hdr);
+        } catch (...) {
+            close();
+            throw;
+        }
     }
 
     void close() {
@@ -166,6 +179,9 @@ private:
                         skip_val(s, i);
                     }
                     skip_ws(s, i); if (s[i] == ',') ++i;
+                }
+                if (off0 > off1 || off1 > size_ - data_offset_) {
+                    throw std::runtime_error("SafetensorsFile: tensor data_offsets out of bounds for " + key);
                 }
                 tv.data = base_ + data_offset_ + off0;
                 tv.nbytes = static_cast<size_t>(off1 - off0);
