@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -201,8 +201,67 @@ pub struct WindowUsage {
 struct KeyWindowState {
     rpm: VecDeque<f64>,
     tpm: VecDeque<(f64, u64)>,
+    /// Estimated tokens held by requests that have been admitted but not settled.
+    inflight: Vec<(u64, u64)>,
+    next_reservation: u64,
 }
 
+/// In-flight quota reservation for one admitted request.
+///
+/// Settlement or release happens at most once: `settle`/`release` consume the
+/// value and `Drop` releases anything still unsettled. A reservation is never
+/// duplicated across retries; the same handle travels with the request until a
+/// terminal outcome.
+pub struct QuotaReservation {
+    enforcer: Arc<KeyPolicyEnforcer>,
+    key_id: String,
+    id: u64,
+    done: bool,
+}
+
+impl std::fmt::Debug for QuotaReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuotaReservation")
+            .field("key_id", &self.key_id)
+            .field("id", &self.id)
+            .field("done", &self.done)
+            .finish()
+    }
+}
+
+impl Drop for QuotaReservation {
+    fn drop(&mut self) {
+        if !self.done {
+            self.enforcer.release(&self.key_id, self.id);
+            self.done = true;
+        }
+    }
+}
+
+impl QuotaReservation {
+    /// Replace the estimate with the terminal observed usage exactly once.
+    pub fn settle(mut self, tokens: u64, now: f64) {
+        if tokens > 0 {
+            self.enforcer.settle(&self.key_id, self.id, tokens, now);
+        } else {
+            self.enforcer.release(&self.key_id, self.id);
+        }
+        self.done = true;
+    }
+
+    /// Drop the reservation without recording usage (unknown output).
+    pub fn release(mut self) {
+        self.enforcer.release(&self.key_id, self.id);
+        self.done = true;
+    }
+}
+
+/// In-process key policy state.
+///
+/// Reservations and window counters live in this process only. Multiple
+/// frontend processes do not share quota state: limits are enforced per
+/// process, and committed usage is reconciled only through the usage buffer
+/// flush. That is the intended single-process design limit.
 pub struct KeyPolicyEnforcer {
     window_seconds: f64,
     state: Mutex<HashMap<String, KeyWindowState>>,
@@ -235,39 +294,77 @@ impl KeyPolicyEnforcer {
         total_tokens_used: u64,
         now: f64,
     ) -> PolicyDecision {
+        match self.admit(
+            key_id,
+            policy,
+            model,
+            estimated_tokens,
+            total_tokens_used,
+            now,
+        ) {
+            Ok(id) => {
+                self.release(key_id, id);
+                PolicyDecision::allow()
+            }
+            Err(decision) => decision,
+        }
+    }
+
+    /// Atomically checks the policy and reserves estimated prompt tokens.
+    /// RPM is counted exactly once here, before any upstream retry.
+    pub fn reserve(
+        self: &Arc<Self>,
+        key_id: &str,
+        policy: &KeyPolicy,
+        model: Option<&str>,
+        estimated_tokens: u64,
+        total_tokens_used: u64,
+        now: f64,
+    ) -> Result<QuotaReservation, PolicyDecision> {
+        let id = self.admit(
+            key_id,
+            policy,
+            model,
+            estimated_tokens,
+            total_tokens_used,
+            now,
+        )?;
+        Ok(QuotaReservation {
+            enforcer: Arc::clone(self),
+            key_id: key_id.to_string(),
+            id,
+            done: false,
+        })
+    }
+
+    fn admit(
+        &self,
+        key_id: &str,
+        policy: &KeyPolicy,
+        model: Option<&str>,
+        estimated_tokens: u64,
+        total_tokens_used: u64,
+        now: f64,
+    ) -> Result<u64, PolicyDecision> {
         if policy.is_expired(now) {
-            return PolicyDecision {
+            return Err(PolicyDecision {
                 allowed: false,
                 status_code: 401,
                 error_code: "key_expired",
                 message: "API key has expired.".into(),
                 retry_after_s: None,
-            };
+            });
         }
 
         if let Some(m) = model {
             if !policy.allows_model(m) {
-                return PolicyDecision {
+                return Err(PolicyDecision {
                     allowed: false,
                     status_code: 403,
                     error_code: "model_not_allowed",
                     message: format!("Model '{m}' is not allowed for this API key."),
                     retry_after_s: None,
-                };
-            }
-        }
-
-        if let Some(max_total) = policy.max_total_tokens {
-            if total_tokens_used >= max_total {
-                return PolicyDecision {
-                    allowed: false,
-                    status_code: 429,
-                    error_code: "token_budget_exceeded",
-                    message: format!(
-                        "Cumulative token budget exceeded ({total_tokens_used}/{max_total} tokens)."
-                    ),
-                    retry_after_s: None,
-                };
+                });
             }
         }
 
@@ -276,11 +373,28 @@ impl KeyPolicyEnforcer {
         let entry = map.entry(key_id.to_string()).or_default();
         prune_entry(entry, cutoff);
 
+        let inflight: u64 = entry.inflight.iter().map(|(_, tokens)| *tokens).sum();
+        let pending_total = total_tokens_used.saturating_add(inflight);
+
+        if let Some(max_total) = policy.max_total_tokens {
+            if pending_total >= max_total {
+                return Err(PolicyDecision {
+                    allowed: false,
+                    status_code: 429,
+                    error_code: "token_budget_exceeded",
+                    message: format!(
+                        "Cumulative token budget exceeded ({pending_total}/{max_total} tokens)."
+                    ),
+                    retry_after_s: None,
+                });
+            }
+        }
+
         if let Some(rpm_limit) = policy.rpm_limit {
             if entry.rpm.len() as u64 >= rpm_limit {
                 let oldest = entry.rpm.front().copied().unwrap_or(now);
                 let retry_after = ceil_positive_seconds((oldest + self.window_seconds) - now);
-                return PolicyDecision {
+                return Err(PolicyDecision {
                     allowed: false,
                     status_code: 429,
                     error_code: "rate_limit_rpm",
@@ -289,36 +403,59 @@ impl KeyPolicyEnforcer {
                         entry.rpm.len()
                     ),
                     retry_after_s: Some(retry_after),
-                };
+                });
             }
         }
 
         if let Some(tpm_limit) = policy.tpm_limit {
             let current_tpm: u64 = entry.tpm.iter().map(|(_, tok)| *tok).sum();
-            let exceeded = (estimated_tokens > 0 && current_tpm.saturating_add(estimated_tokens) > tpm_limit)
-                || current_tpm >= tpm_limit;
+            let pending_tpm = current_tpm.saturating_add(inflight);
+            let exceeded = (estimated_tokens > 0
+                && pending_tpm.saturating_add(estimated_tokens) > tpm_limit)
+                || pending_tpm >= tpm_limit;
             if exceeded {
                 let retry_after = self.compute_tpm_retry_after(
                     &entry.tpm,
                     current_tpm,
-                    estimated_tokens,
+                    estimated_tokens.saturating_add(inflight),
                     tpm_limit,
                     now,
                 );
-                return PolicyDecision {
+                return Err(PolicyDecision {
                     allowed: false,
                     status_code: 429,
                     error_code: "rate_limit_tpm",
                     message: format!(
-                        "TPM rate limit exceeded ({current_tpm}/{tpm_limit} tokens/min)."
+                        "TPM rate limit exceeded ({pending_tpm}/{tpm_limit} tokens/min)."
                     ),
                     retry_after_s: Some(retry_after),
-                };
+                });
             }
         }
 
+        let id = entry.next_reservation;
+        entry.next_reservation += 1;
+        entry.inflight.push((id, estimated_tokens));
         entry.rpm.push_back(now);
-        PolicyDecision::allow()
+        Ok(id)
+    }
+
+    fn release(&self, key_id: &str, id: u64) {
+        let mut map = self.state.lock().expect("policy enforcer mutex poisoned");
+        if let Some(entry) = map.get_mut(key_id) {
+            entry.inflight.retain(|(reservation, _)| *reservation != id);
+        }
+    }
+
+    fn settle(&self, key_id: &str, id: u64, tokens: u64, now: f64) {
+        let mut map = self.state.lock().expect("policy enforcer mutex poisoned");
+        let cutoff = now - self.window_seconds;
+        let entry = map.entry(key_id.to_string()).or_default();
+        prune_entry(entry, cutoff);
+        entry.inflight.retain(|(reservation, _)| *reservation != id);
+        if tokens > 0 {
+            entry.tpm.push_back((now, tokens));
+        }
     }
 
     pub fn record_tokens(&self, key_id: &str, tokens: u64, now: f64) {
@@ -346,7 +483,7 @@ impl KeyPolicyEnforcer {
             rpm_used: entry.rpm.len() as u64,
             tpm_used: entry.tpm.iter().map(|(_, t)| *t).sum(),
         };
-        if entry.rpm.is_empty() && entry.tpm.is_empty() {
+        if entry.rpm.is_empty() && entry.tpm.is_empty() && entry.inflight.is_empty() {
             map.remove(key_id);
         }
         usage
@@ -463,5 +600,68 @@ mod tests {
         assert!(!d.allowed);
         assert_eq!(d.error_code, "rate_limit_tpm");
         assert_eq!(d.retry_after_s, Some(45));
+    }
+
+    #[test]
+    fn reservations_are_atomic_and_settle_once() {
+        let enforcer = Arc::new(KeyPolicyEnforcer::new(60.0));
+        let policy = KeyPolicy {
+            tpm_limit: Some(100),
+            max_total_tokens: Some(1_000),
+            ..Default::default()
+        };
+
+        let first = enforcer
+            .reserve("k", &policy, None, 60, 0, 1_000.0)
+            .unwrap();
+        // The in-flight estimate blocks a second request before any usage lands.
+        let d = enforcer
+            .reserve("k", &policy, None, 50, 0, 1_000.0)
+            .unwrap_err();
+        assert_eq!(d.error_code, "rate_limit_tpm");
+
+        // Dropping an unsettled reservation releases it.
+        drop(first);
+        let second = enforcer
+            .reserve("k", &policy, None, 50, 0, 1_000.0)
+            .unwrap();
+        // Settlement replaces the estimate with the observed usage exactly once.
+        second.settle(20, 1_001.0);
+        assert_eq!(enforcer.get_window_usage("k", 1_001.0).tpm_used, 20);
+
+        // The old estimate is gone: 20 committed + 80 fits, 20 + 81 does not.
+        let third = enforcer
+            .reserve("k", &policy, None, 80, 0, 1_001.0)
+            .unwrap();
+        third.release();
+        let d = enforcer
+            .reserve("k", &policy, None, 81, 0, 1_001.0)
+            .unwrap_err();
+        assert_eq!(d.error_code, "rate_limit_tpm");
+    }
+
+    #[test]
+    fn reservations_count_against_total_budget_and_rpm_once() {
+        let enforcer = Arc::new(KeyPolicyEnforcer::new(60.0));
+        let policy = KeyPolicy {
+            rpm_limit: Some(1),
+            max_total_tokens: Some(100),
+            ..Default::default()
+        };
+
+        let held = enforcer
+            .reserve("k", &policy, None, 10, 90, 1_000.0)
+            .unwrap();
+        // 90 committed + 10 in flight exhausts the budget.
+        let d = enforcer
+            .reserve("k", &policy, None, 1, 90, 1_000.0)
+            .unwrap_err();
+        assert_eq!(d.error_code, "token_budget_exceeded");
+        // RPM was charged once for the admitted request, not per retry attempt.
+        let d = enforcer
+            .reserve("k", &policy, None, 1, 0, 1_000.0)
+            .unwrap_err();
+        assert_eq!(d.error_code, "rate_limit_rpm");
+        held.release();
     }
 }

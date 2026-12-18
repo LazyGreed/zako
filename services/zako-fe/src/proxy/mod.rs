@@ -11,7 +11,7 @@ use hyper::header::{
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use serde_json::{json, Value};
 
-use crate::auth::policy::glob_match;
+use crate::auth::policy::{glob_match, QuotaReservation};
 use crate::auth::{AuthContext, AuthError, AuthRequirements, Authenticator};
 use crate::cluster::{unix_now_f64, DispatchError, NodeLease};
 use crate::protocol::anthropic::{
@@ -61,6 +61,16 @@ pub fn extract_api_key(headers: &HeaderMap) -> Option<String> {
         .or_else(|| headers.get("x-goog-api-key"))
         .and_then(|v| v.to_str().ok());
     crate::auth::session::extract_bearer_or_api_key(auth_hdr, x_api_key)
+}
+
+fn is_forwardable_header(name: &hyper::header::HeaderName) -> bool {
+    !(is_hop_by_hop(name)
+        || *name == HOST
+        || *name == CONTENT_LENGTH
+        || *name == AUTHORIZATION
+        || name.as_str().eq_ignore_ascii_case("cookie")
+        || name.as_str().eq_ignore_ascii_case("x-api-key")
+        || name.as_str().eq_ignore_ascii_case("x-goog-api-key"))
 }
 
 fn auth_err_response(err: AuthError) -> Response<RespBody> {
@@ -566,6 +576,7 @@ pub async fn handle_inference(
 
     let model_ref = requested_model.as_deref().unwrap_or("");
     let est_tokens = crate::router::estimate_prompt_tokens_from_json(&forward_bytes) as u64;
+    let mut quota: Option<QuotaReservation> = None;
 
     if let (Some(auth), Some(c)) = (&state.auth, &ctx) {
         if !model_ref.is_empty() && !is_model_allowed(c, model_ref) {
@@ -579,13 +590,17 @@ pub async fn handle_inference(
         if let Err(e) = check_serial_model(Some(c), model_ref, canonical.as_deref()) {
             return auth_err_response(e);
         }
-        let decision = auth.enforce_key_policy(c, requested_model.as_deref(), est_tokens, None);
-        if !decision.allowed {
-            let status = StatusCode::from_u16(decision.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
-            return json_response(
-                status,
-                json!({"error": {"message": decision.message, "type": "policy_error"}}).to_string(),
-            );
+        match auth.reserve_key_policy(c, requested_model.as_deref(), est_tokens, None) {
+            Ok(reservation) => quota = reservation,
+            Err(decision) => {
+                let status = StatusCode::from_u16(decision.status_code)
+                    .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+                return json_response(
+                    status,
+                    json!({"error": {"message": decision.message, "type": "policy_error"}})
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -622,14 +637,7 @@ pub async fn handle_inference(
 
         let mut builder = Request::builder().method(method.clone()).uri(target_uri);
         for (name, val) in &headers {
-            if is_hop_by_hop(name)
-                || *name == HOST
-                || *name == CONTENT_LENGTH
-                || *name == AUTHORIZATION
-                || name.as_str().eq_ignore_ascii_case("cookie")
-                || name.as_str().eq_ignore_ascii_case("x-api-key")
-                || name.as_str().eq_ignore_ascii_case("x-goog-api-key")
-            {
+            if !is_forwardable_header(name) {
                 continue;
             }
             builder = builder.header(name, val.clone());
@@ -702,7 +710,8 @@ pub async fn handle_inference(
                             state.usage_buffer.clone(),
                             ctx,
                             model_ref.to_string(),
-                        );
+                        )
+                        .with_quota(quota.take());
                         return out_builder.body(body.boxed()).expect("valid sse response");
                     }
                     let body_bytes = upstream_resp
@@ -711,13 +720,14 @@ pub async fn handle_inference(
                         .await
                         .map(|b| b.to_bytes())
                         .unwrap_or_default();
-                    record_usage_from_json(
+                    let usage_tokens = record_usage_from_json(
                         &state.usage_buffer,
                         &ctx,
                         model_ref,
                         &body_bytes,
                         &mut lease,
                     );
+                    settle_quota(quota.take(), usage_tokens);
                     return Response::builder()
                         .status(status)
                         .header(CONTENT_TYPE, "application/json")
@@ -747,7 +757,8 @@ pub async fn handle_inference(
                         state.usage_buffer.clone(),
                         ctx,
                         model_ref.to_string(),
-                    );
+                    )
+                    .with_quota(quota.take());
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "text/event-stream")
@@ -770,13 +781,14 @@ pub async fn handle_inference(
                     }
                     val
                 }).unwrap_or_else(|_| json!({}));
-                record_usage_from_value(
+                let usage_tokens = record_usage_from_value(
                     &state.usage_buffer,
                     &ctx,
                     model_ref,
                     &oai_resp,
                     lease.elapsed_ms(),
                 );
+                settle_quota(quota.take(), usage_tokens);
                 let translated = match kind {
                     ProtocolKind::Anthropic => {
                         openai_to_anthropic_response(&oai_resp, requested_model.as_deref())
@@ -913,15 +925,15 @@ fn record_usage_from_json(
     model: &str,
     body: &[u8],
     lease: &mut NodeLease,
-) {
-    if !lease.has_hint() && (usage_buffer.is_none() || ctx.is_none()) {
-        return;
+) -> Option<u64> {
+    if !lease.has_hint() && usage_buffer.is_none() && ctx.is_none() {
+        return None;
     }
     let val: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if val.is_object() && val["error"].is_null() {
         lease.success();
     }
-    record_usage_from_value(usage_buffer, ctx, model, &val, lease.elapsed_ms());
+    record_usage_from_value(usage_buffer, ctx, model, &val, lease.elapsed_ms())
 }
 
 fn record_usage_from_value(
@@ -930,10 +942,7 @@ fn record_usage_from_value(
     model: &str,
     val: &Value,
     latency_ms: f64,
-) {
-    let (Some(buf), Some(c)) = (usage_buffer, ctx) else {
-        return;
-    };
+) -> Option<u64> {
     let usage = val.get("usage");
     let pt = usage
         .and_then(|u| u.get("prompt_tokens"))
@@ -943,16 +952,31 @@ fn record_usage_from_value(
         .and_then(|u| u.get("completion_tokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    buf.record(UsageEvent {
-        user_id: c.user_id.clone(),
-        key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
-        model: model.to_string(),
-        prompt_tokens: pt,
-        completion_tokens: ct,
-        error: false,
-        latency_ms,
-        timestamp: unix_now_f64(),
-    });
+    if let (Some(buf), Some(c)) = (usage_buffer, ctx) {
+        buf.record(UsageEvent {
+            user_id: c.user_id.clone(),
+            key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
+            model: model.to_string(),
+            prompt_tokens: pt,
+            completion_tokens: ct,
+            error: false,
+            latency_ms,
+            timestamp: unix_now_f64(),
+        });
+    }
+    usage.map(|_| (pt.max(0) + ct.max(0)) as u64)
+}
+
+/// Settle an in-flight reservation exactly once from terminal observed usage.
+/// Unknown usage releases the reservation instead of inventing an estimate.
+fn settle_quota(quota: Option<QuotaReservation>, tokens: Option<u64>) {
+    let Some(quota) = quota else {
+        return;
+    };
+    match tokens {
+        Some(tokens) if tokens > 0 => quota.settle(tokens, unix_now_f64()),
+        _ => quota.release(),
+    }
 }
 
 enum StreamTranslator {
@@ -993,6 +1017,7 @@ struct TranslatedSseBody<B> {
     model: String,
     prompt_tokens: i64,
     completion_tokens: i64,
+    quota: Option<QuotaReservation>,
 }
 
 impl<B> TranslatedSseBody<B> {
@@ -1017,7 +1042,13 @@ impl<B> TranslatedSseBody<B> {
             model,
             prompt_tokens: 0,
             completion_tokens: 0,
+            quota: None,
         }
+    }
+
+    fn with_quota(mut self, quota: Option<QuotaReservation>) -> Self {
+        self.quota = quota;
+        self
     }
 
     fn translated(
@@ -1034,7 +1065,10 @@ impl<B> TranslatedSseBody<B> {
     }
 
     fn flush_usage(&mut self) {
-        if let (Some(buf), Some(c), Some(lease)) = (&self.usage_buffer, &self.ctx, self.lease.take()) {
+        let lease = self.lease.take();
+        let now = unix_now_f64();
+        let tokens = (self.prompt_tokens.max(0) + self.completion_tokens.max(0)) as u64;
+        if let (Some(buf), Some(c), Some(lease)) = (&self.usage_buffer, &self.ctx, lease) {
             buf.record(UsageEvent {
                 user_id: c.user_id.clone(),
                 key_id: if c.key_id.is_empty() { None } else { Some(c.key_id.clone()) },
@@ -1043,10 +1077,15 @@ impl<B> TranslatedSseBody<B> {
                 completion_tokens: self.completion_tokens,
                 error: false,
                 latency_ms: lease.elapsed_ms(),
-                timestamp: unix_now_f64(),
+                timestamp: now,
             });
-        } else {
-            self.lease.take();
+        }
+        if let Some(quota) = self.quota.take() {
+            if tokens > 0 {
+                quota.settle(tokens, now);
+            } else {
+                quota.release();
+            }
         }
     }
 
@@ -1379,5 +1418,99 @@ mod tests {
         );
         assert_eq!(qwen["context_window"], 131072);
         assert_eq!(qwen["engine_loaded"], true);
+    }
+
+    #[test]
+    fn forwarded_headers_strip_client_credentials() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "x-goog-api-key",
+            "host",
+            "content-length",
+            "connection",
+            "content-type",
+            "x-zako-routing-group",
+        ] {
+            headers.insert(
+                name.parse::<hyper::header::HeaderName>().unwrap(),
+                "v".parse().unwrap(),
+            );
+        }
+        let mut forwarded: Vec<&str> = headers
+            .keys()
+            .filter(|n| is_forwardable_header(n))
+            .map(|n| n.as_str())
+            .collect();
+        forwarded.sort_unstable();
+        assert_eq!(forwarded, vec!["content-type", "x-zako-routing-group"]);
+    }
+
+    #[tokio::test]
+    async fn sse_settles_reservation_once_with_observed_usage() {
+        use crate::auth::policy::{KeyPolicy, KeyPolicyEnforcer};
+        use crate::storage::usage::UsageBuffer;
+
+        let enforcer = Arc::new(KeyPolicyEnforcer::new(60.0));
+        let policy = KeyPolicy {
+            tpm_limit: Some(100),
+            ..Default::default()
+        };
+        let buffer = Arc::new(UsageBuffer::new());
+        let ctx: AuthContext = serde_json::from_value(json!({
+            "user_id":"u", "username":"u", "role":"user", "key_id":"k",
+            "eff_max_ctx":0, "eff_max_tokens":0, "eff_max_rpm":0, "eff_max_concurrent":1,
+            "allowed_models":["*"], "must_change_password":false, "auth_method":"api_key",
+            "total_tokens_used":0, "policy":null
+        }))
+        .unwrap();
+        let cluster = crate::cluster::ClusterState::with_serial_models("q");
+        for name in ["a", "b"] {
+            cluster.apply_heartbeat(
+                name,
+                &json!({"url": format!("http://{name}"), "models": ["q"]}),
+                1.0,
+            );
+        }
+
+        let quota = enforcer.reserve("k", &policy, None, 60, 0, 1.0).unwrap();
+        let (_, lease) = cluster
+            .reserve("q", None, &[], Some(("user", 1)), b"{}")
+            .await
+            .unwrap();
+        let data =
+            b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n";
+        let mut body = TranslatedSseBody::passthrough(
+            Full::new(Bytes::from_static(data)),
+            lease,
+            Some(buffer.clone()),
+            Some(ctx),
+            "q".into(),
+        )
+        .with_quota(Some(quota));
+        while body.frame().await.is_some() {}
+
+        // The 60-token estimate was replaced by 15 observed tokens, not added.
+        assert_eq!(enforcer.get_window_usage("k", 2.0).tpm_used, 15);
+        assert_eq!(buffer.pending_key_tokens("k"), 15);
+
+        // A stream that ends without usage releases the reservation.
+        let quota = enforcer.reserve("k", &policy, None, 60, 0, 2.0).unwrap();
+        let (_, lease) = cluster
+            .reserve("q", None, &[], Some(("user", 1)), b"{}")
+            .await
+            .unwrap();
+        let mut body = TranslatedSseBody::passthrough(
+            Full::new(Bytes::from_static(b"data: [DONE]\n\n")),
+            lease,
+            None,
+            None,
+            "q".into(),
+        )
+        .with_quota(Some(quota));
+        while body.frame().await.is_some() {}
+        assert_eq!(enforcer.get_window_usage("k", 3.0).tpm_used, 15);
     }
 }
