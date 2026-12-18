@@ -304,8 +304,9 @@ inline void Qwen4IQEngine::matmul_iq(
         return;
     }
 
-    // P0 Blackwell FP8-E4M3 cuBLASLt Prefill Fast Path (2x Tensor Core TFLOPS + 2x less W/X DRAM traffic!)
-    if (apx_fp8_prefill && !out_f32 && B >= 128) {
+    // P0 Blackwell FP8-E4M3 cuBLASLt Prefill Fast Path (2x Tensor Core TFLOPS + 2x less W/X DRAM traffic,
+    // also avoids sm_120a CUBLAS_COMPUTE_16F 13.7x cliff on gdn_qkvz at B=65..127!)
+    if (apx_fp8_prefill && !out_f32 && B > 64) {
         if (matmul_fp8_lt_blackwell(W, X_bf16, Y, B, out_f32, reuse_x_fp8)) {
             fp8_x_valid = true;
             return;

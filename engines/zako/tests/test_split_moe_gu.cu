@@ -442,11 +442,242 @@ static void run_gpu_tests() {
     cudaFree(d_n_tiles);
 }
 
+static void run_prefill_wl_64_tests() {
+    // Exercises both m>32 (m=64: fused m0+m1 MMA) and m<=32 (m=19: double-buffered cp.async)
+    constexpr int H = 2048;
+    constexpr int INTER = 512;
+    constexpr int N_Q4_BLKS_H = H / QK_K;         // 8
+    constexpr int N_Q4_BLKS_I = INTER / QK_K;     // 2
+    constexpr size_t G_RB = N_Q4_BLKS_H * sizeof(block_q4_K); // 1152
+    constexpr size_t U_RB = N_Q4_BLKS_H * sizeof(block_q5_K); // 1408
+    constexpr size_t UP_OFF = INTER * G_RB;
+    constexpr size_t D_Q4_RB = N_Q4_BLKS_I * sizeof(block_q4_K); // 288
+    constexpr size_t D_Q5_RB = N_Q4_BLKS_I * sizeof(block_q5_K); // 352
+    constexpr int M_TOTAL = 83; // tile 0: 64 rows (m>32), tile 1: 19 rows (m<=32)
+
+    uint32_t rng = 0x51a7f00du;
+
+    // 1 expert weights: fused GU (Q4_K/Q4_K), split GU (Q4_K/Q5_K), down Q4_K, down Q5_K
+    std::vector<uint8_t> h_fused(INTER * G_RB + INTER * G_RB, 0);
+    std::vector<uint8_t> h_split(INTER * G_RB + INTER * U_RB, 0);
+    std::vector<uint8_t> h_dn_q4(H * D_Q4_RB, 0);
+    std::vector<uint8_t> h_dn_q5(H * D_Q5_RB, 0);
+
+    fill_synthetic_q4_K(reinterpret_cast<block_q4_K*>(h_fused.data()), INTER * N_Q4_BLKS_H, rng);
+    fill_synthetic_q4_K(reinterpret_cast<block_q4_K*>(h_fused.data() + UP_OFF), INTER * N_Q4_BLKS_H, rng);
+    std::memcpy(h_split.data(), h_fused.data(), UP_OFF);
+    fill_synthetic_q5_K(reinterpret_cast<block_q5_K*>(h_split.data() + UP_OFF), INTER * N_Q4_BLKS_H, rng);
+    fill_synthetic_q4_K(reinterpret_cast<block_q4_K*>(h_dn_q4.data()), H * N_Q4_BLKS_I, rng);
+    fill_synthetic_q5_K(reinterpret_cast<block_q5_K*>(h_dn_q5.data()), H * N_Q4_BLKS_I, rng);
+
+    // Dequantized host weights for FP32 reference
+    std::vector<float> wf_g(INTER * H), wf_u(INTER * H), ws_u(INTER * H);
+    for (int r = 0; r < INTER; ++r) {
+        dequant_q4_K_row(reinterpret_cast<const block_q4_K*>(h_fused.data() + r * G_RB), N_Q4_BLKS_H, &wf_g[r * H]);
+        dequant_q4_K_row(reinterpret_cast<const block_q4_K*>(h_fused.data() + UP_OFF + r * G_RB), N_Q4_BLKS_H, &wf_u[r * H]);
+        dequant_q5_K_row(reinterpret_cast<const block_q5_K*>(h_split.data() + UP_OFF + r * U_RB), N_Q4_BLKS_H, &ws_u[r * H]);
+    }
+    std::vector<float> wd_q4(H * INTER), wd_q5(H * INTER);
+    for (int r = 0; r < H; ++r) {
+        dequant_q4_K_row(reinterpret_cast<const block_q4_K*>(h_dn_q4.data() + r * D_Q4_RB), N_Q4_BLKS_I, &wd_q4[r * INTER]);
+        dequant_q5_K_row(reinterpret_cast<const block_q5_K*>(h_dn_q5.data() + r * D_Q5_RB), N_Q4_BLKS_I, &wd_q5[r * INTER]);
+    }
+
+    // Inputs: M_TOTAL rows of Q8_1 (dim H for GU, dim INTER for DOWN)
+    std::vector<block_q8_1> h_x_q8(M_TOTAL * (H / QK8_1));
+    std::vector<float> h_x_f32(M_TOTAL * H);
+    fill_synthetic_q8_1(h_x_q8.data(), (int)h_x_q8.size(), h_x_f32.data(), rng);
+
+    std::vector<block_q8_1> h_i_q8(M_TOTAL * (INTER / QK8_1));
+    std::vector<float> h_i_f32(M_TOTAL * INTER);
+    fill_synthetic_q8_1(h_i_q8.data(), (int)h_i_q8.size(), h_i_f32.data(), rng);
+
+    // Host FP32 references
+    std::vector<float> ref_gu_fused(M_TOTAL * INTER), ref_gu_split(M_TOTAL * INTER);
+    for (int t = 0; t < M_TOTAL; ++t) {
+        const float* xt = &h_x_f32[t * H];
+        for (int r = 0; r < INTER; ++r) {
+            float sg = 0.0f, suf = 0.0f, sus = 0.0f;
+            const float* wg = &wf_g[r * H];
+            const float* wuf = &wf_u[r * H];
+            const float* wus = &ws_u[r * H];
+            for (int k = 0; k < H; ++k) {
+                float xv = xt[k];
+                sg += wg[k] * xv;
+                suf += wuf[k] * xv;
+                sus += wus[k] * xv;
+            }
+            float silu = sg / (1.0f + expf(-sg));
+            ref_gu_fused[t * INTER + r] = silu * suf;
+            ref_gu_split[t * INTER + r] = silu * sus;
+        }
+    }
+
+    std::vector<float> h_topk_w(M_TOTAL * 8, 0.0f);
+    for (int t = 0; t < M_TOTAL; ++t) h_topk_w[t * 8] = 0.25f + 0.5f * ((t % 5) / 4.0f);
+    std::vector<float> ref_dn_q4(M_TOTAL * H, 0.0f), ref_dn_q5(M_TOTAL * H, 0.0f);
+    for (int t = 0; t < M_TOTAL; ++t) {
+        const float* it = &h_i_f32[t * INTER];
+        float w = h_topk_w[t * 8];
+        for (int r = 0; r < H; ++r) {
+            float s4 = 0.0f, s5 = 0.0f;
+            const float* w4 = &wd_q4[r * INTER];
+            const float* w5 = &wd_q5[r * INTER];
+            for (int k = 0; k < INTER; ++k) {
+                s4 += w4[k] * it[k];
+                s5 += w5[k] * it[k];
+            }
+            ref_dn_q4[t * H + r] = w * s4;
+            ref_dn_q5[t * H + r] = w * s5;
+        }
+    }
+
+    // Device allocations
+    uint8_t *d_fused = nullptr, *d_split = nullptr, *d_dn_q4 = nullptr, *d_dn_q5 = nullptr;
+    const uint8_t **d_ptrs_fused = nullptr, **d_ptrs_split = nullptr, **d_ptrs_dn_q4 = nullptr, **d_ptrs_dn_q5 = nullptr;
+    block_q8_1 *d_x_q8 = nullptr, *d_i_q8 = nullptr, *d_inter_q8 = nullptr;
+    float *d_topk_w = nullptr, *d_out_f32 = nullptr;
+    int *d_tile_exp = nullptr, *d_tile_start = nullptr, *d_tile_cnt = nullptr, *d_n_tiles = nullptr;
+    int *d_sorted_tok = nullptr, *d_sorted_slot = nullptr;
+
+    CHECK_CUDA(cudaMalloc(&d_fused, h_fused.size()));
+    CHECK_CUDA(cudaMalloc(&d_split, h_split.size()));
+    CHECK_CUDA(cudaMalloc(&d_dn_q4, h_dn_q4.size()));
+    CHECK_CUDA(cudaMalloc(&d_dn_q5, h_dn_q5.size()));
+    CHECK_CUDA(cudaMalloc(&d_ptrs_fused, sizeof(uint8_t*)));
+    CHECK_CUDA(cudaMalloc(&d_ptrs_split, sizeof(uint8_t*)));
+    CHECK_CUDA(cudaMalloc(&d_ptrs_dn_q4, sizeof(uint8_t*)));
+    CHECK_CUDA(cudaMalloc(&d_ptrs_dn_q5, sizeof(uint8_t*)));
+    CHECK_CUDA(cudaMalloc(&d_x_q8, h_x_q8.size() * sizeof(block_q8_1)));
+    CHECK_CUDA(cudaMalloc(&d_i_q8, h_i_q8.size() * sizeof(block_q8_1)));
+    CHECK_CUDA(cudaMalloc(&d_inter_q8, M_TOTAL * 16 * sizeof(block_q8_1)));
+    CHECK_CUDA(cudaMalloc(&d_topk_w, h_topk_w.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_out_f32, (size_t)M_TOTAL * 8 * H * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_tile_exp, 2 * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_tile_start, 2 * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_tile_cnt, 2 * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_n_tiles, sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_sorted_tok, M_TOTAL * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_sorted_slot, M_TOTAL * sizeof(int)));
+
+    CHECK_CUDA(cudaMemcpy(d_fused, h_fused.data(), h_fused.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_split, h_split.data(), h_split.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_dn_q4, h_dn_q4.data(), h_dn_q4.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_dn_q5, h_dn_q5.data(), h_dn_q5.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ptrs_fused, &d_fused, sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ptrs_split, &d_split, sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ptrs_dn_q4, &d_dn_q4, sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ptrs_dn_q5, &d_dn_q5, sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_x_q8, h_x_q8.data(), h_x_q8.size() * sizeof(block_q8_1), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_i_q8, h_i_q8.data(), h_i_q8.size() * sizeof(block_q8_1), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_topk_w, h_topk_w.data(), h_topk_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    int h_tile_exp[2] = {0, 0};
+    int h_tile_start[2] = {0, 64};
+    int h_tile_cnt[2] = {64, M_TOTAL - 64};
+    int h_n_tiles = 2;
+    std::vector<int> h_st(M_TOTAL), h_ss(M_TOTAL, 0);
+    for (int i = 0; i < M_TOTAL; ++i) h_st[i] = i;
+    CHECK_CUDA(cudaMemcpy(d_tile_exp, h_tile_exp, sizeof(h_tile_exp), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_tile_start, h_tile_start, sizeof(h_tile_start), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_tile_cnt, h_tile_cnt, sizeof(h_tile_cnt), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_n_tiles, &h_n_tiles, sizeof(int), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_sorted_tok, h_st.data(), M_TOTAL * sizeof(int), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_sorted_slot, h_ss.data(), M_TOTAL * sizeof(int), cudaMemcpyHostToDevice));
+
+    std::vector<block_q8_1> h_inter_out(M_TOTAL * 16);
+    std::vector<float> h_dn_out((size_t)M_TOTAL * 8 * H);
+    std::vector<__nv_bfloat16> h_dn_bf16((size_t)M_TOTAL * 8 * H);
+
+    // 1. Fused GU s8tc_pf_wl (Q4_K/Q4_K, m=64 + m=19)
+    CHECK_CUDA(cudaMemset(d_inter_q8, 0, M_TOTAL * 16 * sizeof(block_q8_1)));
+    k_moe_gu_silu_s8tc_pf_wl<GGML_TYPE_Q4_K><<<dim3(2, 16), 256>>>(
+        d_ptrs_fused, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_x_q8, d_inter_q8, G_RB, UP_OFF);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(h_inter_out.data(), d_inter_q8, h_inter_out.size() * sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+    {
+        AccuracyStats st = eval_inter_q8_vs_ref(h_inter_out.data(), ref_gu_fused, M_TOTAL);
+        printf("  %-36s M=%d max_abs_err=%.6e nan_inf=%d\n", "s8tc_pf_wl_64+19 fused (Q4_K/Q4_K)", M_TOTAL, st.max_abs_err, st.nan_inf_cnt);
+        CHECK_TRUE(st.nan_inf_cnt == 0, "s8tc_pf_wl_64 fused nan_inf");
+        CHECK_TRUE(st.max_abs_err < 2e-3f, "s8tc_pf_wl_64 fused err");
+    }
+
+    // 2. Split GU s8tc_pf_wl_split (Q4_K/Q5_K, m=64 + m=19)
+    CHECK_CUDA(cudaMemset(d_inter_q8, 0, M_TOTAL * 16 * sizeof(block_q8_1)));
+    k_moe_gu_silu_s8tc_pf_wl_split<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K><<<dim3(2, 16), 256>>>(
+        d_ptrs_split, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_x_q8, d_inter_q8, G_RB, U_RB, UP_OFF);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(h_inter_out.data(), d_inter_q8, h_inter_out.size() * sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+    {
+        AccuracyStats st = eval_inter_q8_vs_ref(h_inter_out.data(), ref_gu_split, M_TOTAL);
+        printf("  %-36s M=%d max_abs_err=%.6e nan_inf=%d\n", "s8tc_pf_wl_64+19 split (Q4_K/Q5_K)", M_TOTAL, st.max_abs_err, st.nan_inf_cnt);
+        CHECK_TRUE(st.nan_inf_cnt == 0, "s8tc_pf_wl_64 split nan_inf");
+        CHECK_TRUE(st.max_abs_err < 2e-3f, "s8tc_pf_wl_64 split err");
+    }
+
+    auto eval_dn = [&](const char* label, const std::vector<float>& ref, bool bf16_out) {
+        CHECK_CUDA(cudaDeviceSynchronize());
+        if (bf16_out) {
+            CHECK_CUDA(cudaMemcpy(h_dn_bf16.data(), d_out_f32, h_dn_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        } else {
+            CHECK_CUDA(cudaMemcpy(h_dn_out.data(), d_out_f32, h_dn_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        float max_err = 0.0f;
+        int nan_inf = 0;
+        for (int t = 0; t < M_TOTAL; ++t) {
+            for (int r = 0; r < H; ++r) {
+                size_t idx = ((size_t)t * 8 + 0) * H + r;
+                float v = bf16_out ? __bfloat162float(h_dn_bf16[idx]) : h_dn_out[idx];
+                if (!std::isfinite(v)) { ++nan_inf; continue; }
+                max_err = std::max(max_err, std::fabs(v - ref[(size_t)t * H + r]));
+            }
+        }
+        printf("  %-36s M=%d max_abs_err=%.6e nan_inf=%d\n", label, M_TOTAL, max_err, nan_inf);
+        CHECK_TRUE(nan_inf == 0, label);
+        CHECK_TRUE(max_err < (bf16_out ? 2e-3f : 1e-4f), label);
+    };
+
+    // 3. Down s8tc_pf_wl (Q4_K, BF16_OUT=true, m=64 + m=19)
+    CHECK_CUDA(cudaMemset(d_out_f32, 0, (size_t)M_TOTAL * 8 * H * sizeof(float)));
+    k_moe_down_s8tc_pf_wl<GGML_TYPE_Q4_K, true><<<dim3(2, 64), 256>>>(
+        d_ptrs_dn_q4, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot,
+        d_topk_w, d_i_q8, d_out_f32, D_Q4_RB, 0);
+    eval_dn("down_s8tc_pf_wl_64+19 (Q4_K bf16)", ref_dn_q4, true);
+
+    // 4. Down s8tc_pf_wl (Q5_K, BF16_OUT=false, m=64 + m=19)
+    CHECK_CUDA(cudaMemset(d_out_f32, 0, (size_t)M_TOTAL * 8 * H * sizeof(float)));
+    k_moe_down_s8tc_pf_wl<GGML_TYPE_Q5_K, false><<<dim3(2, 64), 256>>>(
+        d_ptrs_dn_q5, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot,
+        d_topk_w, d_i_q8, d_out_f32, D_Q5_RB, 0);
+    eval_dn("down_s8tc_pf_wl_64+19 (Q5_K fp32)", ref_dn_q5, false);
+
+    cudaFree(d_fused);
+    cudaFree(d_split);
+    cudaFree(d_dn_q4);
+    cudaFree(d_dn_q5);
+    cudaFree(d_ptrs_fused);
+    cudaFree(d_ptrs_split);
+    cudaFree(d_ptrs_dn_q4);
+    cudaFree(d_ptrs_dn_q5);
+    cudaFree(d_x_q8);
+    cudaFree(d_i_q8);
+    cudaFree(d_inter_q8);
+    cudaFree(d_topk_w);
+    cudaFree(d_out_f32);
+    cudaFree(d_tile_exp);
+    cudaFree(d_tile_start);
+    cudaFree(d_tile_cnt);
+    cudaFree(d_n_tiles);
+    cudaFree(d_sorted_tok);
+    cudaFree(d_sorted_slot);
+}
+
 } // namespace
 
 int main() {
     test_metadata_and_layout();
     run_gpu_tests();
+    run_prefill_wl_64_tests();
     printf("PASS: test_split_moe_gu\n");
     return 0;
 }
