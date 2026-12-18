@@ -4,7 +4,19 @@ Start with the [production profiles](11-production-tuning.md). Track how many co
 
 ## Current coverage and planned work
 
-The replay and equivalence tools below exist today. The timeout in phase 1 is an observation with an unresolved cause. The release gates and all 34 [dispatch tasks](#dispatch-plan) are proposed work. A passing fixture alone does not qualify a release.
+The replay and equivalence tools below exist today. The timeout in phase 1 is an observation with an unresolved cause. All 34 [dispatch tasks](#dispatch-plan) are implemented offline as code, fixtures and tests at the v58 baseline (`2f7d661`); that is repository evidence, not a live GPU run, a promotion or a measured speedup. The release gates and the live work in sections 0-4 remain open as promotion gates. A passing fixture alone does not qualify a release.
+
+### v59 priorities
+
+v59 keeps the offline fixtures green and spends live effort on gates that fixtures cannot settle:
+
+1. **Paired throughput.** Alternate baseline and candidate on one host per backend over the phase 0 workload matrix. Apply the paired confidence-interval rule in the release gates and report delivered tokens/s together with goodput. A single unpaired run is not a promotion result.
+2. **Cancellation.** Reproduce the phase 1 timeout through the gateway and directly against the worker. Then check queued, loading, prefilling and decoding disconnects, exactly one slot release per acquisition and abort-to-release latency.
+3. **Long context.** Exercise the 512 to 120K prefill ladder, long-prefix decode and retrieval at multiple offsets. Keep configured context, processed context and output budget distinct.
+4. **Opt-in experiments.** Profile before changing defaults: phase timers (M0d), DFlash2 draft lengths, chunked WY GDN, grouped MoE tiles and bounded read-ahead stay behind explicit flags until paired results clear the gates.
+5. **Later goals.** Memory (slot isolation, KV pages, paged sparse parity), distributed serving (pool drain, routing, release and rollback) and agent workloads (tool selection, argument schemas, streamed client behavior) follow only after the earlier gates pass.
+
+This document records no v59 measurement and promotes nothing; no item above changes a default.
 
 ## 0. Establish a baseline per backend
 
@@ -27,7 +39,7 @@ The client, `zako-fe`, `zako-worker` and native engine need a shared opaque requ
 
 ## Release gates for every phase
 
-These are proposed acceptance criteria. Start with the [equivalence harness](../scripts/verify_equivalence_gates.py) for parity and sampling checks and the [cross-engine suite](../benchmarks/bench_cross_engine.py) for matched workloads. Their hardware contracts and the [historical benchmarks](04-benchmarks.md) differ from these worker budgets. Record actual backend coverage and skipped cases. Add live cancellation, mixed traffic and multimodal replays separately.
+These acceptance criteria remain the promotion gates; the offline fixtures alone do not satisfy them. Start with the [equivalence harness](../scripts/verify_equivalence_gates.py) for parity and sampling checks and the [cross-engine suite](../benchmarks/bench_cross_engine.py) for matched workloads. Their hardware contracts and the [historical benchmarks](04-benchmarks.md) differ from these worker budgets. Record actual backend coverage and skipped cases. Add live cancellation, mixed traffic and multimodal replays separately.
 
 1. At `T=0`, compare every generated token ID and stop reason with a deterministic, non-speculative reference on the same backend and weights. Require exact matches across batching, prefix reuse, eviction, speculation rejection and slot reuse. Investigate any unstable reference before promotion.
 2. For sampling, freeze production parameters and use independent seed sets. Compare next-token frequencies on fixed prefixes, output lengths and EOS rates against repeated reference runs. Predeclare bins, sample size and 95% reference-to-reference variation bounds. Block unexplained drift or underpowered results. Matching one seed cannot establish distribution equivalence.
@@ -36,7 +48,7 @@ These are proposed acceptance criteria. Start with the [equivalence harness](../
 
 ## 1. Recover capacity after cancellation
 
-On worker revision `70673a0`, the client timed out 100 seconds after submission. Around cancellation, the single-slot RTX 5070 Ti worker’s completed-request counter advanced. The completion-token counter delta attributed 7063 tokens to the request. These counters cannot establish whether generation continued after abort. The cause remains unknown. Reproduce through the gateway and directly against the worker before changing scheduling.
+On worker revision `70673a0`, the client timed out 100 seconds after submission. Around cancellation, the single-slot RTX 5070 Ti worker’s completed-request counter advanced. The completion-token counter delta attributed 7063 tokens to the request. These counters cannot establish whether generation continued after abort. The cause remains unknown. Checked-in cancellation and admission fixtures cover parts of this path, but they are not a live reproduction. Reproduce through the gateway and directly against the worker before changing scheduling.
 
 Trace downstream close, upstream body drop, worker HTTP stream drop, `send_cancel` in `services/zako-worker/src/engine/mod.rs`, IPC receipt, final engine step, accounting and pool release. Disconnect while queued, loading, prefilling and decoding, including a slow reader. Keep a second request waiting. Verify the shared load and unrelated streams survive.
 
@@ -64,7 +76,7 @@ Profile MoE separately in `core` and `lamq14_sm120`. Test candidate grouped MoE 
 
 ## Dispatch plan
 
-Start the 23 wave 1 tasks independently. Wave gives the earliest start. Only the listed dependencies must finish first, including handoffs for shared source and test files. Use inline tests in the named files where no separate test is listed. Keep each change independently reversible.
+All 34 tasks below landed as offline code, fixtures and tests before the v58 baseline. The dependency order and exclusive write files remain the acceptance record: re-run each check after changing a shared file, and keep each change independently reversible. A green fixture is evidence for its stated check only. Live GPU, service and end-to-end gates are tracked in sections 0-4 and the release gates.
 
 M0h owns the measurement schedule and device records. Give one benchmark owner exclusive use of each GPU through paired runs and cooldown. Run independent devices concurrently and keep their results separate. Offline fixtures can proceed during measurement.
 
