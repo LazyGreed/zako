@@ -221,3 +221,120 @@ def test_main_runs_both_endpoints(endpoint, capsys):
     out = capsys.readouterr().out
     assert "# Serving Comparison" in out
     assert "## Baseline vs candidate" in out
+
+
+def _pair(trial, *, ttft=10.0, throughput=100.0, base_errors=0, cand_errors=0):
+    return {
+        "trial": trial,
+        "baseline": {
+            "ok": 2,
+            "errors": base_errors,
+            "throughput_tps": throughput,
+            "ttft_ms": {"p50": ttft},
+        },
+        "candidate": {
+            "ok": 2,
+            "errors": cand_errors,
+            "throughput_tps": throughput - 10.0,
+            "ttft_ms": {"p50": ttft - 2.0},
+        },
+    }
+
+
+def test_bootstrap_mean_ci_reproducible_and_brackets_mean():
+    values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    first = cs.bootstrap_mean_ci(values, resamples=500, seed=7)
+    second = cs.bootstrap_mean_ci(values, resamples=500, seed=7)
+    assert first == second
+    assert first["n"] == 6
+    assert first["ci_low"] <= first["mean"] <= first["ci_high"]
+
+
+def test_bootstrap_mean_ci_requires_five_values():
+    stats = cs.bootstrap_mean_ci([1.0, 2.0, 3.0, 4.0], resamples=100, seed=0)
+    assert stats["n"] == 4
+    assert stats["mean"] == 2.5
+    assert stats["ci_low"] is None and stats["ci_high"] is None
+    assert "at least 5" in stats["reason"]
+
+
+def test_paired_intervals_rejects_invalid_pairs():
+    pairs = [_pair(trial) for trial in range(1, 6)] + [_pair(6, cand_errors=1)]
+    summary = cs.paired_intervals(pairs, resamples=300, seed=3)
+    assert summary["pairs"] == 6
+    assert summary["valid_pairs"] == 5
+    assert summary["rejected_pairs"] == [{"trial": 6, "reason": "failed requests"}]
+    throughput = summary["metrics"]["throughput_tps"]
+    assert throughput["n"] == 5
+    assert throughput["mean"] == -10.0
+    assert throughput["ci_low"] is not None
+    assert summary["metrics"]["ttft_ms.p50"]["mean"] == -2.0
+
+
+def test_paired_intervals_no_inference_under_five_pairs():
+    summary = cs.paired_intervals([_pair(trial) for trial in range(1, 5)], resamples=100, seed=0)
+    assert summary["valid_pairs"] == 4
+    assert summary["metrics"]["throughput_tps"]["ci_low"] is None
+    assert "at least 5" in summary["metrics"]["ttft_ms.p50"]["reason"]
+
+
+def test_run_paired_endpoints_alternates_order(endpoint):
+    baseline, candidate, paired = cs.run_paired_endpoints(
+        "base",
+        endpoint,
+        "cand",
+        endpoint,
+        "fixture",
+        "hello",
+        levels=[2],
+        trials=5,
+        requests=2,
+        warmup=0,
+        max_tokens=4,
+        timeout_s=5,
+        bootstrap_seed=11,
+        include_requests=True,
+    )
+    level = paired[0]
+    assert [record["order"] for record in level["records"]] == ["AB", "BA", "AB", "BA", "AB"]
+    assert level["valid_pairs"] == 5
+    assert level["metrics"]["throughput_tps"]["ci_low"] is not None
+    assert level["metrics"] == cs.paired_intervals(level["records"], seed=11)["metrics"]
+    assert baseline["levels"][0]["requests"] == candidate["levels"][0]["requests"] == 10
+    assert baseline["levels"][0]["ok"] == candidate["levels"][0]["ok"] == 10
+
+
+def test_main_paired_mode_renders_intervals(endpoint, capsys):
+    code = cs.main(
+        [
+            "--baseline-url",
+            endpoint,
+            "--candidate-url",
+            endpoint,
+            "--concurrency",
+            "1",
+            "--requests",
+            "2",
+            "--warmup",
+            "0",
+            "--max-tokens",
+            "4",
+            "--paired-trials",
+            "5",
+            "--bootstrap-seed",
+            "5",
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "## Paired AB/BA trials" in out
+    assert "| 1 | throughput_tps | tok/s | 5/5 |" in out
+    assert "insufficient" not in out
+
+
+def test_main_rejects_negative_paired_trials(capsys):
+    code = cs.main(
+        ["--baseline-url", "http://127.0.0.1:1/v1", "--candidate-url", "http://127.0.0.1:1/v1", "--paired-trials", "-1"]
+    )
+    assert code == 2
+    assert "--paired-trials" in capsys.readouterr().err

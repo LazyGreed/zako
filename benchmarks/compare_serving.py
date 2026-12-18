@@ -26,6 +26,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import random
 import statistics
 import sys
 import threading
@@ -73,6 +74,14 @@ COMPARE_METRICS: Tuple[Tuple[str, str, str], ...] = (
     ("memory.rss_mib_max", "MiB", "lower"),
     ("memory.gpu_mem_mib_max", "MiB", "lower"),
 )
+
+# Paired AB/BA inference is only reported for these named metrics.
+PAIRED_METRICS: Tuple[Tuple[str, str], ...] = (
+    ("throughput_tps", "tok/s"),
+    ("ttft_ms.p50", "ms"),
+)
+MIN_PAIRED_TRIALS = 5
+BOOTSTRAP_RESAMPLES = 2000
 
 
 def _int_or_none(value: Any) -> Optional[int]:
@@ -461,6 +470,22 @@ class MemorySampler:
         }
 
 
+def _run_round(
+    base_url: str,
+    model: str,
+    prompt: str,
+    concurrency: int,
+    requests: int,
+    kwargs: Mapping[str, Any],
+) -> Tuple[List[RequestSample], float]:
+    """Run one concurrent round and return its samples plus wall time."""
+    started = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(concurrency, requests))) as pool:
+        futures = [pool.submit(measure_request, base_url, model, prompt, **kwargs) for _ in range(requests)]
+        samples = [future.result() for future in futures]
+    return samples, time.perf_counter() - started
+
+
 def run_endpoint(
     name: str,
     base_url: str,
@@ -494,13 +519,7 @@ def run_endpoint(
         for _ in range(max(0, warmup)):
             measure_request(base_url, model, prompt, **kwargs)
         with MemorySampler(pid=pid, gpu_index=gpu_index) as sampler:
-            started = time.perf_counter()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(concurrency, requests))) as pool:
-                futures = [
-                    pool.submit(measure_request, base_url, model, prompt, **kwargs) for _ in range(requests)
-                ]
-                samples = [future.result() for future in futures]
-            wall_s = time.perf_counter() - started
+            samples, wall_s = _run_round(base_url, model, prompt, concurrency, requests, kwargs)
         out_levels.append(
             aggregate_level(
                 samples, concurrency, wall_s, sampler.result(), include_requests=include_requests
@@ -551,6 +570,189 @@ def compare_endpoints(baseline: Mapping[str, Any], candidate: Mapping[str, Any])
                 }
             )
     return rows
+
+
+def bootstrap_mean_ci(
+    values: Iterable[Optional[float]],
+    *,
+    confidence: float = 0.95,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = 0,
+) -> Dict[str, Any]:
+    """Seeded percentile-bootstrap interval for the mean.
+
+    Returns null bounds with a reason when fewer than ``MIN_PAIRED_TRIALS``
+    values are available, so no inference is claimed from tiny samples.
+    """
+    clean = [float(v) for v in values if v is not None]
+    stats: Dict[str, Any] = {
+        "n": len(clean),
+        "mean": round(statistics.mean(clean), 4) if clean else None,
+        "ci_low": None,
+        "ci_high": None,
+        "confidence": confidence,
+    }
+    if len(clean) < MIN_PAIRED_TRIALS:
+        stats["reason"] = f"needs at least {MIN_PAIRED_TRIALS} valid pairs"
+        return stats
+    rng = random.Random(seed)
+    means = [
+        statistics.mean(clean[rng.randrange(len(clean))] for _ in range(len(clean)))
+        for _ in range(resamples)
+    ]
+    tail = (1.0 - confidence) / 2.0 * 100.0
+    stats["ci_low"] = round(percentile(means, tail), 4)
+    stats["ci_high"] = round(percentile(means, 100.0 - tail), 4)
+    return stats
+
+
+def paired_intervals(
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    confidence: float = 0.95,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = 0,
+) -> Dict[str, Any]:
+    """Reject invalid AB/BA pairs and bootstrap candidate - baseline deltas.
+
+    A pair is invalid when either side had a failed request or no successful
+    request.  Each metric additionally skips pairs where it is missing.
+    """
+    valid: List[Mapping[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    for pair in pairs:
+        base = pair.get("baseline") or {}
+        cand = pair.get("candidate") or {}
+        if base.get("errors") or cand.get("errors") or not base.get("ok") or not cand.get("ok"):
+            rejected.append({"trial": pair.get("trial"), "reason": "failed requests"})
+        else:
+            valid.append(pair)
+    metrics: Dict[str, Dict[str, Any]] = {}
+    for dotted, unit in PAIRED_METRICS:
+        diffs = []
+        for pair in valid:
+            base_value = _lookup(pair["baseline"], dotted)
+            cand_value = _lookup(pair["candidate"], dotted)
+            if base_value is not None and cand_value is not None:
+                diffs.append(cand_value - base_value)
+        stats = bootstrap_mean_ci(diffs, confidence=confidence, resamples=resamples, seed=seed)
+        stats.update({"metric": dotted, "unit": unit})
+        metrics[dotted] = stats
+    return {
+        "pairs": len(pairs),
+        "valid_pairs": len(valid),
+        "rejected_pairs": rejected,
+        "metrics": metrics,
+    }
+
+
+def _compact_level(level: Mapping[str, Any]) -> Dict[str, Any]:
+    ttft = level.get("ttft_ms") or {}
+    return {
+        "ok": level.get("ok", 0),
+        "errors": level.get("errors", 0),
+        "throughput_tps": level.get("throughput_tps"),
+        "ttft_ms": {"p50": ttft.get("p50")},
+    }
+
+
+def run_paired_endpoints(
+    baseline_name: str,
+    baseline_url: str,
+    candidate_name: str,
+    candidate_url: str,
+    model: str,
+    prompt: str,
+    *,
+    levels: Sequence[int],
+    trials: int,
+    requests: int = 8,
+    warmup: int = 1,
+    max_tokens: int = 128,
+    temperature: float = 0.0,
+    seed: Optional[int] = None,
+    api_key: Optional[str] = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    include_usage: bool = True,
+    baseline_pid: Optional[int] = None,
+    candidate_pid: Optional[int] = None,
+    gpu_index: Optional[int] = None,
+    bootstrap_seed: int = 0,
+    include_requests: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
+    """Run alternating AB/BA paired trials and summarize per level.
+
+    Odd trials run baseline then candidate (AB); even trials run BA, so slow
+    drift affects both endpoints symmetrically.  Endpoint levels pool every
+    trial's samples so the existing comparison table keeps working.
+    """
+    kwargs = {
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "seed": seed,
+        "api_key": api_key,
+        "timeout_s": timeout_s,
+        "include_usage": include_usage,
+    }
+    roles = {
+        "baseline": (baseline_name, baseline_url, baseline_pid),
+        "candidate": (candidate_name, candidate_url, candidate_pid),
+    }
+    endpoint_reports = {
+        role: {"name": name, "url": url, "levels": []} for role, (name, url, _) in roles.items()
+    }
+    paired_levels: List[Dict[str, Any]] = []
+    for concurrency in levels:
+        for _, url, _ in roles.values():
+            for _ in range(max(0, warmup)):
+                measure_request(url, model, prompt, **kwargs)
+        samples_by_role: Dict[str, List[RequestSample]] = {"baseline": [], "candidate": []}
+        wall_by_role = {"baseline": 0.0, "candidate": 0.0}
+        memory_by_role: Dict[str, Dict[str, Optional[float]]] = {
+            role: {"rss_mib_max": None, "gpu_mem_mib_max": None} for role in roles
+        }
+        pairs: List[Dict[str, Any]] = []
+        for trial in range(trials):
+            order = ["baseline", "candidate"] if trial % 2 == 0 else ["candidate", "baseline"]
+            round_levels: Dict[str, Dict[str, Any]] = {}
+            for role in order:
+                _, url, pid = roles[role]
+                with MemorySampler(pid=pid, gpu_index=gpu_index) as sampler:
+                    samples, wall_s = _run_round(url, model, prompt, concurrency, requests, kwargs)
+                memory = sampler.result()
+                samples_by_role[role].extend(samples)
+                wall_by_role[role] += wall_s
+                for key, value in memory.items():
+                    if value is not None:
+                        current = memory_by_role[role][key]
+                        memory_by_role[role][key] = value if current is None else max(current, value)
+                round_levels[role] = aggregate_level(
+                    samples, concurrency, wall_s, memory, include_requests=include_requests
+                )
+            pairs.append(
+                {
+                    "trial": trial + 1,
+                    "order": "AB" if order[0] == "baseline" else "BA",
+                    "baseline": _compact_level(round_levels["baseline"]),
+                    "candidate": _compact_level(round_levels["candidate"]),
+                }
+            )
+        for role in roles:
+            endpoint_reports[role]["levels"].append(
+                aggregate_level(
+                    samples_by_role[role],
+                    concurrency,
+                    wall_by_role[role],
+                    memory_by_role[role],
+                    include_requests=include_requests,
+                )
+            )
+        summary = paired_intervals(pairs, seed=bootstrap_seed)
+        summary.update({"concurrency": concurrency, "trials": trials})
+        if include_requests:
+            summary["records"] = pairs
+        paired_levels.append(summary)
+    return endpoint_reports["baseline"], endpoint_reports["candidate"], paired_levels
 
 
 def _fmt(value: Optional[float], digits: int = 2) -> str:
@@ -607,6 +809,31 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"| {row['concurrency']} | {row['metric']} | {row['unit']} | "
                 f"{row['baseline']} | {row['candidate']} | {delta} | {row['verdict']} |"
             )
+
+    paired = report.get("paired") or []
+    if paired:
+        lines += [
+            "",
+            "## Paired AB/BA trials",
+            "",
+            "Alternating order per trial.  Deltas are candidate - baseline; intervals are seeded "
+            f"bootstrap {int(round(report.get('paired_confidence', 0.95) * 100))}% (seed {config.get('bootstrap_seed', 0)}). "
+            f"Inference requires at least {MIN_PAIRED_TRIALS} valid pairs.",
+            "",
+            "| Conc | Metric | Unit | Valid/All | Mean diff | 95% CI |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for level in paired:
+            for metric, stats in level["metrics"].items():
+                mean = "n/a" if stats["mean"] is None else f"{stats['mean']:+.3f}"
+                if stats["ci_low"] is None or stats["ci_high"] is None:
+                    interval = "insufficient"
+                else:
+                    interval = f"[{stats['ci_low']:+.3f}, {stats['ci_high']:+.3f}]"
+                lines.append(
+                    f"| {level['concurrency']} | {metric} | {stats['unit']} | "
+                    f"{level['valid_pairs']}/{level['pairs']} | {mean} | {interval} |"
+                )
     lines.append("")
     return "\n".join(lines)
 
@@ -634,6 +861,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-pid", type=int, default=None, help="Candidate server PID for RSS sampling")
     parser.add_argument("--gpu-index", type=int, default=None, help="NVML GPU index for memory sampling")
     parser.add_argument("--per-request", action="store_true", help="Embed raw per-request samples in JSON")
+    parser.add_argument(
+        "--paired-trials",
+        type=int,
+        default=0,
+        help="Alternating AB/BA paired trials per concurrency level (0 disables)",
+    )
+    parser.add_argument(
+        "--bootstrap-seed", type=int, default=0, help="Seed for reproducible paired bootstrap intervals"
+    )
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--out-md", type=Path, default=None)
     return parser
@@ -656,6 +892,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.requests < 1:
         print("error: --requests must be >= 1", file=sys.stderr)
         return 2
+    if args.paired_trials < 0:
+        print("error: --paired-trials must be >= 0", file=sys.stderr)
+        return 2
 
     prompt = args.prompt_file.read_text(encoding="utf-8") if args.prompt_file else args.prompt
     common = {
@@ -671,12 +910,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "gpu_index": args.gpu_index,
         "include_requests": args.per_request,
     }
-    baseline = run_endpoint(
-        args.baseline_name, args.baseline_url, args.model, prompt, pid=args.baseline_pid, **common
-    )
-    candidate = run_endpoint(
-        args.candidate_name, args.candidate_url, args.model, prompt, pid=args.candidate_pid, **common
-    )
+    paired: List[Dict[str, Any]] = []
+    if args.paired_trials:
+        baseline, candidate, paired = run_paired_endpoints(
+            args.baseline_name,
+            args.baseline_url,
+            args.candidate_name,
+            args.candidate_url,
+            args.model,
+            prompt,
+            trials=args.paired_trials,
+            baseline_pid=args.baseline_pid,
+            candidate_pid=args.candidate_pid,
+            bootstrap_seed=args.bootstrap_seed,
+            **common,
+        )
+    else:
+        baseline = run_endpoint(
+            args.baseline_name, args.baseline_url, args.model, prompt, pid=args.baseline_pid, **common
+        )
+        candidate = run_endpoint(
+            args.candidate_name, args.candidate_url, args.model, prompt, pid=args.candidate_pid, **common
+        )
     report: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -696,10 +951,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "baseline_pid": args.baseline_pid,
             "candidate_pid": args.candidate_pid,
             "gpu_index": args.gpu_index,
+            "paired_trials": args.paired_trials,
+            "bootstrap_seed": args.bootstrap_seed,
         },
         "endpoints": [baseline, candidate],
         "comparison": compare_endpoints(baseline, candidate),
     }
+    if paired:
+        report["paired"] = paired
+        report["paired_confidence"] = 0.95
     markdown = render_markdown(report)
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
