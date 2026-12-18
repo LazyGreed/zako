@@ -514,3 +514,94 @@ def test_models_panel_hides_non_enforced_worker_fields():
         "mc-enabled",
     ):
         assert f'id="{kept_id}"' in html
+
+
+def test_overview_worker_load_meter_replaces_native_meter():
+    overview = (WEB / "admin" / "overview.js").read_text()
+    css = (WEB / "admin_ui.css").read_text()
+    assert 'el("meter"' not in overview
+    assert "worker-load-meter" in overview
+    assert "worker-load-meter-fill" in overview
+    assert "worker-active-cell" in overview
+    assert '.worker-load-meter {' in css
+    assert ':root[data-theme="dark"] .worker-load-meter {' in css
+    assert '.worker-load-meter-fill {' in css
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    fn = overview[overview.index("  function workerLoadMeter("):
+                  overview.index("  function renderOverviewQuickTables(")]
+    checks = """
+const assert = require("node:assert/strict");
+function el(tag, props = {}, children = []) {
+  return {tag, style: {}, ...props, children};
+}
+const idle = workerLoadMeter("dgx", 0, 8);
+assert.equal(idle.tag, "span");
+assert.equal(idle.className, "worker-load-meter");
+assert.equal(idle.role, "meter");
+assert.equal(idle.dataset.loadState, "idle");
+assert.equal(idle.children[0].className, "worker-load-meter-fill");
+assert.equal(idle.children[0].style.width, "0%");
+assert.equal(workerLoadMeter("dgx", 4, 8).dataset.loadState, "normal");
+assert.equal(workerLoadMeter("dgx", 7, 8).dataset.loadState, "high");
+const full = workerLoadMeter("dgx", 10, 8);
+assert.equal(full.dataset.loadState, "full");
+assert.equal(full["aria-valuenow"], "8");
+assert.equal(full.children[0].style.width, "100%");
+assert.equal(workerLoadMeter("dgx", 1, 0), null);
+"""
+    subprocess.run([node, "-e", fn + checks], check=True, timeout=10)
+
+
+def test_access_policy_divider_and_save_button_alignment():
+    html = (WEB / "admin_ui.html").read_text()
+    ops_js = (WEB / "admin" / "operations.js").read_text()
+    css = (WEB / "admin_ui.css").read_text()
+    assert 'class="panel-head policy-panel-head"' in html
+    assert 'id="save-settings-btn" class="btn-primary btn-sm" type="submit" form="settings-form">Save Policy</button>' in html
+    assert 'saveBtn.textContent = "Save Policy";' in ops_js
+    assert 'saveBtn.textContent = "Save settings";' not in ops_js
+    assert "#panel-settings .panel-head,\n.policy-panel-head {\n  align-items: center;\n}" in css
+    toggle_rule = css.split(".policy-toggle-row {", 1)[1].split("}", 1)[0]
+    assert "width: 100%;" in toggle_rule
+    assert "align-items: center;" in toggle_rule
+    assert "border-bottom: 1px solid var(--rules);" in toggle_rule
+
+
+def test_pi_setup_labels_and_mint_user_select_width():
+    pi_js = (WEB / "admin" / "pi_setup.js").read_text()
+    css = (WEB / "admin_ui.css").read_text()
+    assert 'textContent: "Context window"' in pi_js
+    assert 'textContent: "Max tokens"' in pi_js
+    assert 'textContent: "contextWindow"' not in pi_js
+    assert 'textContent: "maxTokens"' not in pi_js
+    mint_box = css.split(".pi-mint-box {", 1)[1].split("}", 1)[0]
+    assert "minmax(180px, 1.4fr)" in mint_box
+    mint_select = css.split(".pi-mint-user-field select,\n.pi-mint-user-field .ln-select {", 1)[1].split("}", 1)[0]
+    assert "min-width: 180px;" in mint_select
+
+
+def test_sticky_shell_and_scrollable_operations_tables():
+    html = (WEB / "admin_ui.html").read_text()
+    admin_css = (WEB / "admin_ui.css").read_text()
+    console_css = (WEB / "console.css").read_text()
+    for sheet in (admin_css, console_css):
+        sidebar = sheet.split(".dash-sidebar {", 1)[1].split("}", 1)[0]
+        assert "position: sticky" in sidebar or "position:sticky" in sidebar
+        assert "height: 100vh" in sidebar or "height:100vh" in sidebar
+        assert "height: 100dvh" in sidebar or "height:100dvh" in sidebar
+        assert "align-self: start" in sidebar or "align-self:start" in sidebar
+        topbar = sheet.split(".topbar {", 1)[1].split("}", 1)[0]
+        assert "position: sticky" in topbar or "position:sticky" in topbar
+        assert "top: 0" in topbar or "top:0" in topbar
+        assert "z-index: 30" in topbar or "z-index:30" in topbar
+        assert "background: var(" in topbar or "background:var(" in topbar
+    scroll = admin_css.split(".ops-table-scroll {", 1)[1].split("}", 1)[0]
+    assert "max-height: 420px;" in scroll
+    assert "overflow-y: auto;" in scroll
+    thead = admin_css.split(".ops-table-scroll .data-table thead th {", 1)[1].split("}", 1)[0]
+    assert "position: sticky;" in thead
+    assert "top: 0;" in thead
+    assert "background: var(--paper-alt);" in thead
+    assert html.count('class="table-wrap ops-table-scroll"') == 4
