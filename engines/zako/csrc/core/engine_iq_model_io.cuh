@@ -1,6 +1,14 @@
 #pragma once
 // .q4iq binary reader, GMat/LayerWeights/DFlashLayer descriptors, GGUF helpers, and utility kernels.
 
+#include <atomic>
+
+#if defined(__linux__)
+#include <sys/types.h>
+// Declared explicitly: glibc only exposes it under _GNU_SOURCE.
+extern "C" ssize_t readahead(int fd, off_t offset, size_t count);
+#endif
+
 __global__ void k_qsa_tile_pos_offset(const int* __restrict__ base_pos, int offset, int* __restrict__ out_pos) {
     out_pos[0] = base_pos[0] + offset;
 }
@@ -46,8 +54,33 @@ struct Q4IQFile {
 
     bool has(const std::string& name) const { return map.find(name) != map.end(); }
 
-    void read_slice(uint64_t file_off, void* dst, size_t nbytes) {
-        fseeko(fp, (int64_t)file_off, SEEK_SET);
+    // Opt-in bounded single-buffer read-ahead. Disabled by default, so
+    // read_slice keeps the synchronous 64 MiB loop. When enabled, one staging
+    // buffer bounded by `readahead_cap` is reused: the next chunk is hinted to
+    // the page cache while the current chunk is copied out. Cancellation is
+    // polled between chunks and releases the staging buffer.
+    size_t readahead_cap = 0;
+    std::vector<uint8_t> readahead_staging;
+
+    bool readahead_enabled() const { return readahead_cap != 0; }
+    size_t readahead_staging_bytes() const { return readahead_staging.size(); }
+
+    void release_readahead_staging() { std::vector<uint8_t>().swap(readahead_staging); }
+
+    void enable_readahead(size_t cap_bytes) {
+        readahead_cap = cap_bytes;
+        if (cap_bytes == 0 || readahead_staging.capacity() > cap_bytes) release_readahead_staging();
+    }
+
+    void configure_readahead_from_env() {
+        const char* e = std::getenv("BW_TENSOR_READAHEAD_MB");
+        if (!e || !e[0]) return;
+        const int mb = std::atoi(e);
+        if (mb > 0) enable_readahead((size_t)mb << 20);
+    }
+
+    // Synchronous body; assumes fp is positioned at file_off.
+    void read_slice_sync(void* dst, size_t nbytes) {
         size_t done = 0;
         uint8_t* p = reinterpret_cast<uint8_t*>(dst);
         while (done < nbytes) {
@@ -58,13 +91,63 @@ struct Q4IQFile {
         }
     }
 
+    // Cancelled is any callable returning true when the caller wants to stop.
+    // Returns the bytes delivered; a cancelled read leaves the staging buffer
+    // released and the file positioned after the last staged chunk.
+    template <class Cancelled>
+    size_t read_slice_buffered_until(uint64_t file_off, void* dst, size_t nbytes, Cancelled&& cancelled) {
+        fseeko(fp, (int64_t)file_off, SEEK_SET);
+        if (nbytes == 0) return 0;
+        if (!readahead_enabled()) { read_slice_sync(dst, nbytes); return nbytes; }
+        const size_t chunk_cap = std::min<size_t>(readahead_cap, nbytes ? nbytes : 1);
+        if (readahead_staging.capacity() < chunk_cap) readahead_staging.reserve(chunk_cap);
+        readahead_staging.resize(chunk_cap);
+        uint8_t* p = reinterpret_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            if (cancelled()) { release_readahead_staging(); break; }
+            const size_t chunk = std::min<size_t>(nbytes - done, chunk_cap);
+            const size_t got = fread(readahead_staging.data(), 1, chunk, fp);
+            if (got == 0) { fprintf(stderr, "Short read in %s\n", path.c_str()); std::exit(1); }
+#if defined(__linux__)
+            // Hint the next chunk while this one is copied out; the single
+            // staging buffer never grows past chunk_cap.
+            if (done + got < nbytes)
+                ::readahead(fileno(fp), (off_t)(file_off + done + got),
+                            std::min<size_t>(nbytes - done - got, chunk_cap));
+#endif
+            memcpy(p + done, readahead_staging.data(), got);
+            done += got;
+        }
+        return done;
+    }
+
+    size_t read_slice_buffered(uint64_t file_off, void* dst, size_t nbytes, const std::atomic<bool>* cancel) {
+        return read_slice_buffered_until(file_off, dst, nbytes,
+                                         [cancel] { return cancel && cancel->load(std::memory_order_relaxed); });
+    }
+
+    void read_slice(uint64_t file_off, void* dst, size_t nbytes) {
+        if (readahead_enabled()) {
+            if (read_slice_buffered_until(file_off, dst, nbytes, [] { return false; }) != nbytes) {
+                fprintf(stderr, "Short read in %s\n", path.c_str()); std::exit(1);
+            }
+        } else {
+            fseeko(fp, (int64_t)file_off, SEEK_SET);
+            read_slice_sync(dst, nbytes);
+        }
+    }
+
     void read_tensor_host(const std::string& name, void* dst) {
         const auto& e = entry(name);
         read_slice(e.offset, dst, e.nbytes);
     }
 
-    void close() { if (fp) { fclose(fp); fp = nullptr; } }
+    void close() { if (fp) { fclose(fp); fp = nullptr; } release_readahead_staging(); }
 };
+
+// Host-only read-ahead tests compile just the reader above.
+#ifndef ZAKO_TENSOR_READAHEAD_ONLY
 
 // Lightweight tensor descriptor (device or zero-copy UVA pointer + GGML type + shape)
 struct GMat {
@@ -283,4 +366,6 @@ __global__ void k_df_pack_step_res(
         h_out_dev->n_acc = n_acc;
     }
 }
+
+#endif // ZAKO_TENSOR_READAHEAD_ONLY
 

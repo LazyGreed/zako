@@ -179,6 +179,7 @@ inline void Qwen4IQEngine::init(
 
     Q4IQFile mf;
     mf.open(model_path);
+    mf.configure_readahead_from_env();
 
     // Decide VRAM tier: 24GB+ gets full s8tc_packed + T=64 hybrid + pf_chunk=1024 + Q4_0 DF2 LM-head;
     // 16GB gets s8tc_packed + T=16 + pf_chunk=512; 12GB keeps exact 11.63 GiB footprint!
@@ -473,6 +474,7 @@ inline void Qwen4IQEngine::init(
     if (!dflash_path.empty()) {
         Q4IQFile df;
         df.open(dflash_path);
+        df.configure_readahead_from_env();
         size_t df_gpu_bytes = 0, df_max_raw = 0;
         std::vector<std::string> df_gpu_names;
         for (const auto& kv : df.map) {
@@ -567,6 +569,7 @@ inline void Qwen4IQEngine::init(
     if (!cvec_path.empty()) {
         Q4IQFile cf;
         cf.open(cvec_path);
+        cf.configure_readahead_from_env();
         std::vector<float> dirs(NUM_LAYERS * HIDDEN_SIZE);
         cf.read_tensor_host("cvec.dirs", dirs.data());
         cf.read_tensor_host("cvec.scales", h_cvec_scales);
