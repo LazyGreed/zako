@@ -4,9 +4,10 @@
 #include <atomic>
 
 #if defined(__linux__)
-#include <sys/types.h>
-// Declared explicitly: glibc only exposes it under _GNU_SOURCE.
-extern "C" ssize_t readahead(int fd, off_t offset, size_t count);
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <fcntl.h>
 #endif
 
 __global__ void k_qsa_tile_pos_offset(const int* __restrict__ base_pos, int offset, int* __restrict__ out_pos) {

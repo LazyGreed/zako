@@ -352,7 +352,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         float*         ba_buf   = is_verify ? d_gdn_ba_save[gi]   : d_gdn_ba_f32;
         matmul_iq(lw.gdn_qkvz, d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, qkvz_buf, B, false, false, exact_path);
         matmul_iq(lw.gdn_ba,   d_mixed, need_dense_q8 ? d_q8_2048 : nullptr, ba_buf,   B, true,  false, exact_path);
-        if (!is_verify && B >= 64 && d_wy_W != nullptr) {
+        if (!is_verify && B >= 32 && d_wy_W != nullptr) {
             if (gi == 0 && replayssm_ready()) {
                 q4iq::launch_replayssm_flush_single_slot_fp32(
                     d_gdn_commit_desc, d_gdn_conv_state_all[0],
@@ -458,7 +458,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gi],
                 is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B,
                 tree_on ? d_tree_parent : nullptr, tree_on ? d_tree_depth : nullptr);
-            if (is_verify && B >= 64 && d_wy_W != nullptr && !tree_on) {
+            if (is_verify && B >= 32 && d_wy_W != nullptr && !tree_on) {
                 int n_ch  = (B + 63) / 64;
                 int C_pad = n_ch * 64;
                 k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(

@@ -164,6 +164,9 @@ void run_case(int C, bool verbose, bool bench) {
     float* d_rec_in = dalloc<float>(kStateElems);
     float* d_rec_out = dalloc<float>(kStateElems);
     float* d_state0 = dalloc<float>(kStateElems);
+    const size_t out_elems = (size_t)C * kHeads * kHeadDim;
+    __nv_bfloat16* d_wy_core = dalloc<__nv_bfloat16>(out_elems);
+    __nv_bfloat16* d_rec_core = dalloc<__nv_bfloat16>(out_elems);
 
     CHECK_CUDA(cudaMemcpy(d_qkvz, h_qkvz.data(), h_qkvz.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_ba, h_ba.data(), h_ba.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -174,41 +177,62 @@ void run_case(int C, bool verbose, bool bench) {
     CHECK_CUDA(cudaMemcpy(d_state0, h_state.data(), kStateElems * sizeof(float), cudaMemcpyHostToDevice));
 
     const size_t state_bytes = kStateElems * sizeof(float);
-    auto launch_wy = [&] {
-        k_pf_gdn_wy_state_and_out_iq<<<dim3(kHeads, 4), 256>>>(
-            d_W, d_U, d_Q, d_K, d_M, d_Glast, d_wy_in, d_wy_out, nullptr,
+    auto launch_wy_prep = [&] {
+        k_pf_gdn_wy_prep_iq<<<dim3(kHeads, n_chunks), 128>>>(
+            d_qkvz, d_ba, d_neg_A, d_dt_bias, d_W, d_U, d_Q, d_K, d_M, d_Glast,
             C, C_pad, n_chunks);
         CHECK_CUDA(cudaGetLastError());
+    };
+    auto launch_wy = [&] {
+        k_pf_gdn_wy_state_and_out_iq<<<dim3(kHeads, 4), 256>>>(
+            d_W, d_U, d_Q, d_K, d_M, d_Glast, d_wy_in, d_wy_out, d_wy_core,
+            C, C_pad, n_chunks);
+        CHECK_CUDA(cudaGetLastError());
+    };
+    auto launch_wy_full = [&] {
+        launch_wy_prep();
+        launch_wy();
     };
     auto launch_rec = [&] {
         k_gdn_recurrence_iq<<<dim3(kHeads, 16), 128>>>(
             d_qkvz, d_ba, d_neg_A, d_dt_bias, d_rec_in, d_rec_out,
-            nullptr, nullptr, C);
+            nullptr, d_rec_core, C);
         CHECK_CUDA(cudaGetLastError());
     };
 
-    k_pf_gdn_wy_prep_iq<<<dim3(kHeads, n_chunks), 128>>>(
-        d_qkvz, d_ba, d_neg_A, d_dt_bias, d_W, d_U, d_Q, d_K, d_M, d_Glast,
-        C, C_pad, n_chunks);
-    CHECK_CUDA(cudaGetLastError());
+    launch_wy_prep();
     CHECK_CUDA(cudaMemset(d_wy_out, 0, kStateElems * sizeof(float)));
+    CHECK_CUDA(cudaMemset(d_wy_core, 0, out_elems * sizeof(__nv_bfloat16)));
     launch_wy();
 
     CHECK_CUDA(cudaMemset(d_rec_out, 0, kStateElems * sizeof(float)));
+    CHECK_CUDA(cudaMemset(d_rec_core, 0, out_elems * sizeof(__nv_bfloat16)));
     launch_rec();
     CHECK_CUDA(cudaDeviceSynchronize());
 
     std::vector<float> h_wy(kStateElems), h_rec(kStateElems);
+    std::vector<__nv_bfloat16> h_wy_core_bf(out_elems), h_rec_core_bf(out_elems);
     CHECK_CUDA(cudaMemcpy(h_wy.data(), d_wy_out, kStateElems * sizeof(float), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(h_rec.data(), d_rec_out, kStateElems * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_wy_core_bf.data(), d_wy_core, out_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_rec_core_bf.data(), d_rec_core, out_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+    std::vector<float> h_wy_core(out_elems), h_rec_core(out_elems);
+    for (size_t i = 0; i < out_elems; ++i) {
+        h_wy_core[i] = __bfloat162float(h_wy_core_bf[i]);
+        h_rec_core[i] = __bfloat162float(h_rec_core_bf[i]);
+    }
 
     const Diff d = compare_states(h_wy, h_rec, kAtol, kRtol);
+    const Diff dc = compare_states(h_wy_core, h_rec_core, kAtol, kRtol);
     if (verbose) {
-        printf("  T=%3d max_abs=%.3e max_rel=%.3e nonfinite=%d violations=%d\n",
-               C, d.max_abs, d.max_rel, d.nonfinite, d.violations);
+        printf("  T=%3d state max_abs=%.3e nonfinite=%d violations=%d | core_out max_abs=%.3e nonfinite=%d violations=%d\n",
+               C, d.max_abs, d.nonfinite, d.violations, dc.max_abs, dc.nonfinite, dc.violations);
     }
     CHECK_TRUE(d.nonfinite == 0, "WY/recurrence state must be finite");
     CHECK_TRUE(d.violations == 0, "WY state must match recurrence within declared tolerance");
+    CHECK_TRUE(dc.nonfinite == 0, "WY/recurrence core_out must be finite");
+    CHECK_TRUE(dc.violations == 0, "WY core_out must match recurrence within declared tolerance");
 
     // Negative control: one perturbed WY input state element must be detected.
     std::vector<float> h_wy_base = h_wy;
@@ -236,6 +260,9 @@ void run_case(int C, bool verbose, bool bench) {
             printf("  bench T=%3d %-3s median=%.3f us (warmup=%d iters=%d)\n",
                    C, label, us, kWarmup, kIters);
         };
+        bench_path("wy_full", [&] {
+            CHECK_CUDA(cudaMemcpyAsync(d_wy_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
+        }, launch_wy_full);
         bench_path("wy", [&] {
             CHECK_CUDA(cudaMemcpyAsync(d_wy_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
         }, launch_wy);
@@ -247,7 +274,7 @@ void run_case(int C, bool verbose, bool bench) {
     cudaFree(d_qkvz); cudaFree(d_ba); cudaFree(d_neg_A); cudaFree(d_dt_bias);
     cudaFree(d_W); cudaFree(d_U); cudaFree(d_Q); cudaFree(d_K); cudaFree(d_M); cudaFree(d_Glast);
     cudaFree(d_wy_in); cudaFree(d_wy_out); cudaFree(d_rec_in); cudaFree(d_rec_out);
-    cudaFree(d_state0);
+    cudaFree(d_state0); cudaFree(d_wy_core); cudaFree(d_rec_core);
 }
 
 } // namespace
@@ -270,6 +297,7 @@ int main(int argc, char** argv) {
     }
     CHECK_CUDA(cudaSetDevice(0));
     printf("gdn_prefill_parity: atol=%g rtol=%g bench=%s\n", kAtol, kRtol, bench ? "on" : "off");
+    run_case(32, true, bench);
     run_case(64, true, bench);
     run_case(65, true, bench);
     run_case(128, true, bench);
