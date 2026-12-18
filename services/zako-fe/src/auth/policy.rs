@@ -203,6 +203,9 @@ struct KeyWindowState {
     tpm: VecDeque<(f64, u64)>,
     /// Estimated tokens held by requests that have been admitted but not settled.
     inflight: Vec<(u64, u64)>,
+    /// Monotonic lower bound of the key's settled total tokens in this process.
+    /// Authentication snapshots can lag settlement; the floor never regresses.
+    settled_total: u64,
     next_reservation: u64,
 }
 
@@ -374,7 +377,11 @@ impl KeyPolicyEnforcer {
         prune_entry(entry, cutoff);
 
         let inflight: u64 = entry.inflight.iter().map(|(_, tokens)| *tokens).sum();
-        let pending_total = total_tokens_used.saturating_add(inflight);
+        // Reconcile the (possibly stale) authentication snapshot with locally
+        // settled usage. Never add them: the snapshot may already include the
+        // same settled tokens once the usage buffer or DB was updated.
+        entry.settled_total = entry.settled_total.max(total_tokens_used);
+        let pending_total = entry.settled_total.saturating_add(inflight);
 
         if let Some(max_total) = policy.max_total_tokens {
             if pending_total >= max_total {
@@ -454,6 +461,7 @@ impl KeyPolicyEnforcer {
         prune_entry(entry, cutoff);
         entry.inflight.retain(|(reservation, _)| *reservation != id);
         if tokens > 0 {
+            entry.settled_total = entry.settled_total.saturating_add(tokens);
             entry.tpm.push_back((now, tokens));
         }
     }
@@ -483,7 +491,11 @@ impl KeyPolicyEnforcer {
             rpm_used: entry.rpm.len() as u64,
             tpm_used: entry.tpm.iter().map(|(_, t)| *t).sum(),
         };
-        if entry.rpm.is_empty() && entry.tpm.is_empty() && entry.inflight.is_empty() {
+        if entry.rpm.is_empty()
+            && entry.tpm.is_empty()
+            && entry.inflight.is_empty()
+            && entry.settled_total == 0
+        {
             map.remove(key_id);
         }
         usage
@@ -557,6 +569,63 @@ mod tests {
     }
 
     #[test]
+    fn stale_snapshot_after_settlement_cannot_overspend_total_budget() {
+        let enforcer = Arc::new(KeyPolicyEnforcer::new(60.0));
+        let policy = KeyPolicy {
+            max_total_tokens: Some(100),
+            ..Default::default()
+        };
+
+        // A authenticates with total 0, reserves, then settles 100 observed tokens.
+        let first = enforcer.reserve("k", &policy, None, 10, 0, 1.0).unwrap();
+        first.settle(100, 1.1);
+
+        // B authenticated before A settled, so it still carries the stale snapshot 0.
+        // Without a settled floor it would be admitted and overspend the budget.
+        let d = enforcer.reserve("k", &policy, None, 5, 0, 1.2).unwrap_err();
+        assert_eq!(d.error_code, "token_budget_exceeded");
+    }
+
+    #[test]
+    fn snapshot_reconciles_once_without_double_counting_settlement() {
+        let enforcer = Arc::new(KeyPolicyEnforcer::new(60.0));
+        let policy = KeyPolicy {
+            max_total_tokens: Some(100),
+            ..Default::default()
+        };
+
+        // Snapshot 60 already includes 20 tokens settled earlier in this process
+        // (they reached the usage buffer), so the floor must stay at 80, not 100.
+        let first = enforcer.reserve("k", &policy, None, 10, 60, 1.0).unwrap();
+        first.settle(20, 1.1);
+        let second = enforcer.reserve("k", &policy, None, 10, 80, 1.2).unwrap();
+        second.release();
+        // Double counting the settlement would leave only 0 headroom and reject this.
+        let third = enforcer.reserve("k", &policy, None, 10, 80, 1.3).unwrap();
+        third.release();
+    }
+
+    #[test]
+    fn reservation_settles_once_across_retries_and_releases_on_exhaustion() {
+        let enforcer = Arc::new(KeyPolicyEnforcer::new(60.0));
+        let policy = KeyPolicy {
+            max_total_tokens: Some(100),
+            tpm_limit: Some(100),
+            ..Default::default()
+        };
+
+        // One reservation travels across retries; settlement happens once.
+        let held = enforcer.reserve("k", &policy, None, 30, 0, 1.0).unwrap();
+        held.settle(25, 1.1);
+        assert_eq!(enforcer.get_window_usage("k", 1.1).tpm_used, 25);
+
+        // Exhaustion drops the unsettled reservation: nothing is recorded.
+        let exhausted = enforcer.reserve("k", &policy, None, 75, 25, 1.2).unwrap();
+        drop(exhausted);
+        assert_eq!(enforcer.get_window_usage("k", 1.2).tpm_used, 25);
+    }
+
+    #[test]
     fn enforcer_checks_expiry_model_budget_rpm_tpm_and_retry_after() {
         let enforcer = KeyPolicyEnforcer::new(60.0);
         let policy = KeyPolicy {
@@ -585,11 +654,12 @@ mod tests {
         assert_eq!(d.status_code, 429);
         assert_eq!(d.error_code, "token_budget_exceeded");
 
-        // RPM window
-        assert!(enforcer.check_request("k1", &policy, Some("qwen4-35b-a3b"), 10, 0, 1_000.0).allowed);
-        enforcer.record_tokens("k1", 60, 1_000.0);
-        assert!(enforcer.check_request("k1", &policy, Some("qwen4-35b-a3b"), 10, 60, 1_010.0).allowed);
-        let d = enforcer.check_request("k1", &policy, Some("qwen4-35b-a3b"), 10, 60, 1_020.0);
+        // RPM window (fresh key: the rejected 500-token snapshot above must not
+        // leak into this scenario through the monotonic settled floor).
+        assert!(enforcer.check_request("krpm", &policy, Some("qwen4-35b-a3b"), 10, 0, 1_000.0).allowed);
+        enforcer.record_tokens("krpm", 60, 1_000.0);
+        assert!(enforcer.check_request("krpm", &policy, Some("qwen4-35b-a3b"), 10, 60, 1_010.0).allowed);
+        let d = enforcer.check_request("krpm", &policy, Some("qwen4-35b-a3b"), 10, 60, 1_020.0);
         assert!(!d.allowed);
         assert_eq!(d.error_code, "rate_limit_rpm");
         assert_eq!(d.retry_after_s, Some(40));
@@ -658,10 +728,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(d.error_code, "token_budget_exceeded");
         // RPM was charged once for the admitted request, not per retry attempt.
+        held.release();
         let d = enforcer
             .reserve("k", &policy, None, 1, 0, 1_000.0)
             .unwrap_err();
         assert_eq!(d.error_code, "rate_limit_rpm");
-        held.release();
     }
 }

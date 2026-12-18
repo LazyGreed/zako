@@ -720,14 +720,14 @@ pub async fn handle_inference(
                         .await
                         .map(|b| b.to_bytes())
                         .unwrap_or_default();
-                    let usage_tokens = record_usage_from_json(
+                    record_usage_from_json(
                         &state.usage_buffer,
                         &ctx,
                         model_ref,
                         &body_bytes,
                         &mut lease,
+                        &mut quota,
                     );
-                    settle_quota(quota.take(), usage_tokens);
                     return Response::builder()
                         .status(status)
                         .header(CONTENT_TYPE, "application/json")
@@ -781,14 +781,14 @@ pub async fn handle_inference(
                     }
                     val
                 }).unwrap_or_else(|_| json!({}));
-                let usage_tokens = record_usage_from_value(
+                record_usage_from_value(
                     &state.usage_buffer,
                     &ctx,
                     model_ref,
                     &oai_resp,
                     lease.elapsed_ms(),
+                    &mut quota,
                 );
-                settle_quota(quota.take(), usage_tokens);
                 let translated = match kind {
                     ProtocolKind::Anthropic => {
                         openai_to_anthropic_response(&oai_resp, requested_model.as_deref())
@@ -925,6 +925,7 @@ fn record_usage_from_json(
     model: &str,
     body: &[u8],
     lease: &mut NodeLease,
+    quota: &mut Option<QuotaReservation>,
 ) -> Option<u64> {
     if !lease.has_hint() && usage_buffer.is_none() && ctx.is_none() {
         return None;
@@ -933,7 +934,7 @@ fn record_usage_from_json(
     if val.is_object() && val["error"].is_null() {
         lease.success();
     }
-    record_usage_from_value(usage_buffer, ctx, model, &val, lease.elapsed_ms())
+    record_usage_from_value(usage_buffer, ctx, model, &val, lease.elapsed_ms(), quota)
 }
 
 fn record_usage_from_value(
@@ -942,6 +943,7 @@ fn record_usage_from_value(
     model: &str,
     val: &Value,
     latency_ms: f64,
+    quota: &mut Option<QuotaReservation>,
 ) -> Option<u64> {
     let usage = val.get("usage");
     let pt = usage
@@ -952,6 +954,9 @@ fn record_usage_from_value(
         .and_then(|u| u.get("completion_tokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let tokens = usage.map(|_| (pt.max(0) + ct.max(0)) as u64);
+    // Settle before recording: the buffer snapshot must never lead the floor.
+    settle_quota(quota.take(), tokens);
     if let (Some(buf), Some(c)) = (usage_buffer, ctx) {
         buf.record(UsageEvent {
             user_id: c.user_id.clone(),
@@ -964,7 +969,7 @@ fn record_usage_from_value(
             timestamp: unix_now_f64(),
         });
     }
-    usage.map(|_| (pt.max(0) + ct.max(0)) as u64)
+    tokens
 }
 
 /// Settle an in-flight reservation exactly once from terminal observed usage.
@@ -1068,6 +1073,15 @@ impl<B> TranslatedSseBody<B> {
         let lease = self.lease.take();
         let now = unix_now_f64();
         let tokens = (self.prompt_tokens.max(0) + self.completion_tokens.max(0)) as u64;
+        // Settle before publishing usage to the buffer so a concurrent
+        // authentication snapshot never counts the same tokens twice.
+        if let Some(quota) = self.quota.take() {
+            if tokens > 0 {
+                quota.settle(tokens, now);
+            } else {
+                quota.release();
+            }
+        }
         if let (Some(buf), Some(c), Some(lease)) = (&self.usage_buffer, &self.ctx, lease) {
             buf.record(UsageEvent {
                 user_id: c.user_id.clone(),
@@ -1079,13 +1093,6 @@ impl<B> TranslatedSseBody<B> {
                 latency_ms: lease.elapsed_ms(),
                 timestamp: now,
             });
-        }
-        if let Some(quota) = self.quota.take() {
-            if tokens > 0 {
-                quota.settle(tokens, now);
-            } else {
-                quota.release();
-            }
         }
     }
 
@@ -1456,6 +1463,7 @@ mod tests {
         let enforcer = Arc::new(KeyPolicyEnforcer::new(60.0));
         let policy = KeyPolicy {
             tpm_limit: Some(100),
+            max_total_tokens: Some(20),
             ..Default::default()
         };
         let buffer = Arc::new(UsageBuffer::new());
@@ -1495,6 +1503,12 @@ mod tests {
         // The 60-token estimate was replaced by 15 observed tokens, not added.
         assert_eq!(enforcer.get_window_usage("k", 2.0).tpm_used, 15);
         assert_eq!(buffer.pending_key_tokens("k"), 15);
+        // The buffer snapshot and the settled floor describe the same 15 tokens:
+        // reconciling them twice would exhaust the 20-token total budget.
+        let next = enforcer
+            .reserve("k", &policy, None, 1, 15, 2.0)
+            .unwrap();
+        next.release();
 
         // A stream that ends without usage releases the reservation.
         let quota = enforcer.reserve("k", &policy, None, 60, 0, 2.0).unwrap();
