@@ -10,6 +10,25 @@ struct Progress {
     bool bypassed = false;
 };
 
+// Time bounds for one interactive prefill round, in seconds. Both origins are
+// monotonic timestamps: `slice` counts from the start of the round, `decode`
+// from the last completed decode step. A bound <= 0 is disabled.
+struct Deadline {
+    double slice = 0.0;
+    double decode = 0.0;
+};
+
+// Predicate evaluated before each prefill chunk. A waiting decode step always
+// wins at equality; with nothing decoding, prefill is the only progress and is
+// never time-blocked.
+inline bool may_dispatch(double now, double slice_start, double last_decode, bool decode_waiting,
+                         const Deadline& deadline) {
+    if (!decode_waiting) return true;
+    if (deadline.slice > 0.0 && !(now < slice_start + deadline.slice)) return false;
+    if (deadline.decode > 0.0 && !(now < last_decode + deadline.decode)) return false;
+    return true;
+}
+
 inline bool enabled(const char* flag, bool fair, bool explicit_chunk, int slots) {
     return flag && std::strcmp(flag, "1") == 0 && fair && !explicit_chunk && slots > 1;
 }
