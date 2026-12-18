@@ -423,6 +423,78 @@ async fn reload_waits_for_socket_shutdown() {
     pool.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn aborted_unload_keeps_reservation_until_shutdown_completes() {
+    let factory = Arc::new(MockEngineFactory::new(vec![1]));
+    // Each model reserves the whole budget, so only one can be loaded at a time.
+    let qwen = make_entry("qwen4-35b-a3b", 6.0, false, 1, false, false);
+    let gemma = make_entry("gemma4-hybrid", 6.0, false, 1, false, false);
+    let budget = qwen.estimated_memory_gib(1);
+    let pool = ModelPool::new(budget, None, vec![qwen, gemma], factory.clone());
+
+    let (_, engine) = pool.acquire("qwen4-35b-a3b", false, false).await.unwrap();
+    let socket = engine.uds_path().to_path_buf();
+    pool.release("qwen4-35b-a3b").await;
+
+    // Hold the engine IPC lock so unload blocks inside shutdown.
+    let mut ping = std::pin::pin!(engine.ping(vec![1]));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(ping.as_mut().poll(&mut cx).is_pending());
+
+    // First poll starts the unload, then the caller is aborted.
+    let mut unload = std::pin::pin!(pool.unload("qwen4-35b-a3b"));
+    assert!(unload.as_mut().poll(&mut cx).is_pending());
+    drop(unload);
+
+    let state_of = |models: &[zako_worker::ModelInfo], id: &str| {
+        models.iter().find(|m| m.id == id).unwrap().engine_state
+    };
+    assert_eq!(
+        state_of(&pool.list_models().await, "qwen4-35b-a3b"),
+        SlotState::Evicting,
+        "aborted unload must keep the reservation while the child shuts down"
+    );
+
+    // A budget competitor must stay out until the child is actually stopped.
+    assert!(matches!(
+        pool.acquire("gemma4-hybrid", false, false).await,
+        Err(WorkerError::InsufficientMemory { .. })
+    ));
+    assert_eq!(
+        factory.loads.load(Ordering::Relaxed),
+        1,
+        "gemma entered early"
+    );
+
+    // Let shutdown proceed; the aborted caller no longer owns it.
+    ping.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_of(&pool.list_models().await, "qwen4-35b-a3b") == SlotState::Unloaded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("shutdown never completed after the caller was aborted");
+    assert!(!socket.exists(), "child socket survived shutdown");
+    let qwen_info = &pool.list_models().await[1];
+    assert_eq!(qwen_info.unload_count, 1, "completion ran exactly once");
+
+    let (_, gemma_engine) = tokio::time::timeout(
+        Duration::from_secs(3),
+        pool.acquire("gemma4-hybrid", false, false),
+    )
+    .await
+    .expect("gemma never entered after shutdown")
+    .unwrap();
+    assert_eq!(factory.loads.load(Ordering::Relaxed), 2);
+    pool.release("gemma4-hybrid").await;
+    drop(gemma_engine);
+    pool.shutdown_all().await;
+}
+
 struct GatedFactory {
     started: tokio::sync::Notify,
     resume: tokio::sync::Notify,
