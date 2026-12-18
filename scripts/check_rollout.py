@@ -264,8 +264,15 @@ def _check_greedy(pf: Preflight, baseline: Any, candidate: Any) -> None:
             f"candidate total_diffs={c_diffs} baseline={b_diffs}",
         )
         cases = _get(cand, "cases")
-        bad_cases = sorted(k for k, v in cases.items() if not (isinstance(v, dict) and v.get("exact_match") is True)) if isinstance(cases, dict) else []
-        pf.check(f"greedy.{mode}.cases", bool(cases) and not bad_cases, f"non-parity cases={bad_cases[:5]}" if bad_cases else "all cases exact")
+        if isinstance(cases, dict) and cases:
+            bad_cases = sorted(k for k, v in cases.items() if not (isinstance(v, dict) and v.get("exact_match") is True))
+            pf.check(
+                f"greedy.{mode}.cases",
+                not bad_cases,
+                f"non-parity cases={bad_cases[:5]}" if bad_cases else "all cases exact",
+            )
+        else:
+            pf.check(f"greedy.{mode}.cases", False, f"cases={cases!r} (expected non-empty mapping)")
 
     b_exc = _get(baseline, "gates.greedy_parity.documented_exceptions")
     c_exc = _get(candidate, "gates.greedy_parity.documented_exceptions")
@@ -288,7 +295,7 @@ def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
     alpha = _num(candidate, "gates.statistical_equivalence.config.alpha")
     min_power = _num(candidate, "gates.statistical_equivalence.config.min_power")
     max_v = _num(candidate, "gates.statistical_equivalence.config.max_cramers_v")
-    pf.check("statistical.config.delta_tvd.sane", delta is not None and delta > 0, f"delta_tvd={delta}")
+    pf.check("statistical.config.delta_tvd.sane", delta is not None and 0 < delta <= 1, f"delta_tvd={delta}")
     pf.check(
         "statistical.config.delta_entropy.sane",
         delta_entropy is not None and delta_entropy > 0,
@@ -333,7 +340,8 @@ def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
         upper = _num(cand, "tvd_bootstrap.ci90.1")
         pf.check(
             f"statistical.{mode}.tvd_ci",
-            lower is not None and upper is not None and 0.0 <= lower <= upper
+            lower is not None and upper is not None and 0.0 <= lower <= upper <= 1.0
+            and upper > 0.0
             and delta is not None and upper <= delta,
             f"ci90={[lower, upper]} delta_tvd={delta}",
         )
@@ -400,7 +408,11 @@ def _check_rollback(pf: Preflight, baseline: Any, candidate: Any) -> None:
     )
     if isinstance(rollback_modes, dict):
         bad = sorted(k for k, v in rollback_modes.items() if not (isinstance(v, dict) and v.get("exact_match") is True))
-        pf.check("candidate.rollback.modes.exact", not bad, f"non-exact modes={bad}" if bad else "all modes exact")
+        pf.check(
+            "candidate.rollback.modes.exact",
+            bool(rollback_modes) and not bad,
+            f"non-exact modes={bad}" if bad else f"modes={sorted(rollback_modes)}",
+        )
     repeat = _get(candidate, "gates.rollback_edge_cases.checks.prefix_cache_multi_turn_reuse.cases.nospec_repeat")
     cached = _get(repeat, "warm_cached_tokens") if isinstance(repeat, dict) else _MISSING
     prompt_len = _get(repeat, "prompt_len") if isinstance(repeat, dict) else _MISSING
@@ -526,10 +538,12 @@ def _check_resources(pf: Preflight, baseline: Any, candidate: Any) -> None:
         if combined is None:
             combined = max(ram_peak or 0.0, ledger or 0.0) if vram_na else (vram or 0.0) + (ram_peak or 0.0)
         cap = _num(candidate, "gates.resource_and_fallback.contract.max_vram_cap_mb")
+        components = [value for value in (vram, ram_peak, ledger) if value is not None]
+        floor = max(components) if components else 0.0
         pf.check(
             "candidate.resource.unified_peak",
-            cap is not None and cap > 0 and combined <= cap,
-            f"combined_peak={combined} cap={cap}",
+            cap is not None and cap > 0 and combined >= 0 and combined >= floor and combined <= cap,
+            f"combined_peak={combined} components={components} cap={cap}",
         )
 
 
