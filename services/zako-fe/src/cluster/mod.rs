@@ -343,7 +343,9 @@ impl ClusterState {
             inner: Arc::new(RwLock::new(ClusterInner {
                 nodes,
                 policies: HashMap::new(),
-                serial: serial::Dispatcher::default(),
+                serial: serial::Dispatcher::with_shadow(serial::parse_shadow(
+                    &std::env::var("ZAKO_SERIAL_SHADOW_ESTIMATES").unwrap_or_default(),
+                )),
                 routing_groups: BTreeMap::new(),
             })),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
