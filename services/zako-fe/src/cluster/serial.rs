@@ -839,6 +839,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evicted_prefix_uses_eligible_cursor() {
+        let c = pool(2);
+        let mut oldest = String::new();
+        for i in 0..=MAX_HINTS {
+            let (node, mut lease) = request(&c, &format!("user-{i}"), 0).await;
+            if i == 0 {
+                oldest = node.base_url.clone();
+            }
+            lease.success();
+            drop(lease);
+        }
+        let evicted = prefix("user-0", "q", PROMPT).unwrap();
+        {
+            let inner = c.inner.read().unwrap();
+            assert_eq!(inner.serial.hints.len(), MAX_HINTS);
+            assert_eq!(
+                inner.serial.hints.front().map(|(k, _, _)| *k),
+                prefix("user-1", "q", PROMPT)
+            );
+            assert!(!inner.serial.hints.iter().any(|(k, _, _)| *k == evicted));
+        }
+        // Force the round-robin cursor onto the worker opposite the evicted hint.
+        let (index, expected) = {
+            let inner = c.inner.read().unwrap();
+            let order: Vec<String> = inner.nodes.values().map(|n| n.base_url.clone()).collect();
+            let index = order.iter().position(|url| *url != oldest).unwrap();
+            (index, order[index].clone())
+        };
+        c.rr_cursor.store(index, Ordering::Relaxed);
+        let (node, lease) = request(&c, "user-0", 0).await;
+        assert_eq!(node.base_url, expected);
+        assert_ne!(node.base_url, oldest);
+        assert!(c.inner.read().unwrap().serial.pending.is_empty());
+        drop(lease);
+    }
+
+    #[tokio::test]
     async fn routing_groups_retries_and_operator_controls_are_strict() {
         let c = pool(2);
         let group = |strategy: &str, members: &str| {
