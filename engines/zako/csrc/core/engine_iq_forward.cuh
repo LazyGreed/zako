@@ -220,6 +220,70 @@ inline bool qsa_phase_prof_enabled() {
     return enabled;
 }
 
+// FP4 Tensor Core GQA split count: small batches split the KV scan more ways.
+// Batch 8 -> 4, 16 -> 2, 32+ -> 1.
+inline int qsa_fp4_splits(int B) {
+    return (B >= 32) ? 1 : ((B >= 16) ? 2 : 4);
+}
+
+// Nonzero request-slot prefill is opt-in: the default stays on the legacy slot 0
+// path, and callers that stage a prompt into another slot set this flag.
+inline bool qsa_slot_prefill_enabled() {
+    static const bool enabled = []() {
+        const char* value = std::getenv("ZAKO_QSA_SLOT_PREFILL");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+// Resolve the indexer request slot from the bound KV base. Slot 0 is the legacy
+// contiguous base; a nonzero base is accepted only when opted in, unpaged, and
+// exactly on a slot boundary inside the KV allocation.
+inline bool qsa_slot_from_kv_base(bool opt_in, int cur_kv_base, int slot_max_seq,
+                                  int max_slots, int max_seq, bool paged, int* slot) {
+    if (slot == nullptr || cur_kv_base < 0 || paged) return false;
+    if (cur_kv_base == 0) { *slot = 0; return true; }
+    if (!opt_in || slot_max_seq <= 0 || max_slots <= 1) return false;
+    if ((cur_kv_base % slot_max_seq) != 0) return false;
+    const int s = cur_kv_base / slot_max_seq;
+    if (s <= 0 || s >= max_slots) return false;
+    if ((long long)cur_kv_base + (long long)slot_max_seq > (long long)max_seq) return false;
+    *slot = s;
+    return true;
+}
+
+// Prepared QSA sparse dispatch. The indexer writes per-request/per-layer slot
+// windows (QsaSlotView), while d_qsa_scores keeps its legacy [idx_batch, max_groups]
+// row stride. Sparse staging consumes top-k groups only for contiguous KV without a
+// page table: a page table, an out-of-range slot bound, or a top-k buffer aliased
+// with the score/staging buffers would reinterpret slot-local groups as absolute
+// positions, so those inputs are rejected instead of silently dispatched.
+struct QsaSparsePlan {
+    bool       sparse       = false;
+    const int* topk         = nullptr;
+    int        group_bound  = 0; // slot-local grouped keys for union mark/remap
+    int        score_stride = 0; // legacy groups per query row for d_qsa_scores
+};
+
+inline QsaSparsePlan qsa_sparse_plan(bool indexer_active, bool use_sparse, bool paged,
+                                     int slot_groups, int max_groups,
+                                     const int* topk, const void* scores,
+                                     const void* gmap, const void* glist) {
+    QsaSparsePlan plan;
+    plan.score_stride = max_groups; // scores are never re-strided to the slot window
+    if (!indexer_active || !use_sparse || paged || topk == nullptr || scores == nullptr ||
+        slot_groups <= 0 || slot_groups > max_groups ||
+        static_cast<const void*>(topk) == scores ||
+        static_cast<const void*>(topk) == gmap ||
+        static_cast<const void*>(topk) == glist) {
+        return plan;
+    }
+    plan.sparse      = true;
+    plan.topk        = topk;
+    plan.group_bound = slot_groups;
+    return plan;
+}
+
 } // namespace q4iq
 
 #if !defined(ZAKO_QSA_PROFILE_STANDALONE)
@@ -444,9 +508,28 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 kv_pt_slots = nullptr;
             }
         }
-        // QSA indexer is only active on single-slot contiguous KV (slot 0); in paged / multi-slot mode
-        // d_idx_qk is never consumed, so skip attn_idx_qk matmul & indexer kernels cleanly (100% lossless!).
-        const bool need_qsa_idx = (!is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr);
+        // QSA indexer runs on contiguous KV only. Request slot 0 is the legacy path;
+        // nonzero request slots are opt-in and must land exactly on an unpaged slot
+        // boundary. In paged / multi-slot mode d_idx_qk is never consumed, so the
+        // attn_idx_qk matmul and indexer kernels are skipped cleanly.
+        QsaSlotView qsa_slot;
+        int qsa_slot_id = 0;
+        const bool qsa_slot_ok =
+            qsa_slot_from_kv_base(qsa_slot_prefill_enabled(), cur_kv_base, slot_max_seq,
+                                  max_slots, max_seq, kv_pt_arg != nullptr, &qsa_slot_id) &&
+            idx_slot_view(qi, qsa_slot_id, &qsa_slot);
+        const bool qsa_nonzero_slot = qsa_slot_ok && qsa_slot_id > 0;
+        const bool need_qsa_idx = (!is_multi_slot && qsa_slot_ok);
+        int8_t*        idx_k_grp = qsa_slot_ok ? qsa_slot.k_grp     : d_idx_k_grp[qi];
+        float*         idx_k_sc  = qsa_slot_ok ? qsa_slot.k_sc      : d_idx_k_sc[qi];
+        __nv_bfloat16* idx_tail  = qsa_slot_ok ? qsa_slot.tail      : d_idx_tail[qi];
+        __nv_bfloat16* idx_raw   = qsa_slot_ok ? qsa_slot.raw_save  : d_idx_raw_save[qi];
+        const QsaSparsePlan qsa_plan = qsa_sparse_plan(
+            need_qsa_idx, use_sparse, kv_pt_arg != nullptr,
+            qsa_slot_ok ? (int)qsa_slot.groups : 0, max_groups,
+            d_qsa_topk, d_qsa_scores, d_kv_stage_gmap, d_kv_stage_glist);
+        const int* topk_arg = qsa_plan.topk;
+        const int sparse_groups = qsa_plan.sparse ? qsa_plan.group_bound : max_groups;
         const bool use_exact_idx = exact_path || (B <= 64);
         const bool idx_uses_direct_kernel =
             (use_exact_idx && (lw.attn_idx_qk.gtype == GGML_TYPE_BF16 || lw.attn_idx_qk.gtype == GGML_TYPE_F32)) ||
@@ -461,13 +544,13 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
 
         auto launch_qsa_indexer_post = [&]() {
             k_qsa_idx_rope_store_iq<<<dim3(B, 5), 128, 0, idx_s>>>(
-                d_idx_qk, lw.attn_idx_qn, lw.attn_idx_kn, d_idx_tail[qi],
-                d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                is_verify ? d_idx_raw_save[qi] : nullptr,
+                d_idx_qk, lw.attn_idx_qn, lw.attn_idx_kn, idx_tail,
+                d_idx_q_s8, d_idx_q_sc, idx_k_grp, idx_k_sc,
+                is_verify ? idx_raw : nullptr,
                 pos_ptr, pos_imm, tree_on ? d_tree_rope_pos : nullptr);
             if (!is_verify) {
                 k_qsa_idx_tail_commit<<<1, 128, 0, idx_s>>>(
-                    d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
+                    idx_tail, d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
             }
             if (use_sparse) {
                 // Phases this branch is known to execute, declared before any launch so a
@@ -593,10 +676,10 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 20), 256, 0, stream>>>(
             d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
             lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
-            d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
+            idx_tail, d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
             d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
-            d_idx_k_grp[qi], d_idx_k_sc[qi],
-            is_verify ? d_idx_raw_save[qi] : nullptr,
+            idx_k_grp, idx_k_sc,
+            is_verify ? idx_raw : nullptr,
             pos_ptr, pos_imm, kv_mode,
             is_multi_slot ? d_batch_pos : nullptr,
             is_multi_slot ? d_batch_kv_base : nullptr,
@@ -610,7 +693,6 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         } else if (need_qsa_idx) {
             launch_qsa_indexer_post();
         }
-        const int* topk_arg = (need_qsa_idx && use_sparse) ? d_qsa_topk : nullptr;
         double tqsa_mid = 0.0;
         if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); tqsa_mid = now_sec(); prof_qsa_idx_ms += (tqsa_mid - pt0) * 1e3; }
 
@@ -621,7 +703,9 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         }();
         const bool fp4_slot_prefill = batch_fp4_gqa && kv_mode == 3 && !is_verify && !is_multi_slot && !use_sparse &&
                                       kv_pt_arg == nullptr && cur_kv_base > 0 && pos_ptr == nullptr && B >= 8;
-        const bool use_f16tc_gqa = fp4_slot_prefill ||
+        const bool can_stage_kv = (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && d_kv_stage_k != nullptr &&
+                                   !is_multi_slot && (cur_kv_base == 0 || qsa_nonzero_slot) && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
+        const bool use_f16tc_gqa = fp4_slot_prefill || (qsa_nonzero_slot && can_stage_kv) ||
             ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot &&
              (kv_pt_arg != nullptr ? kv_pool.host_pages() == 0 : cur_kv_base == 0));
         const bool use_ms_verify_qt = (is_multi_slot && is_verify && batch_verify_vt > 1 && (B % batch_verify_vt) == 0 && topk_arg == nullptr);
@@ -629,24 +713,25 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         const int ms_qt_grid_x = use_ms_verify_qt ? ((B / batch_verify_vt) * ms_qt_tiles_per_slot) : B;
         const int est_ctx = is_multi_slot ? slot_max_seq : ((pos_ptr == nullptr) ? (pos_imm + B) : max_seq);
         const int ar_splits = (est_ctx >= 1024) ? std::max(1, std::min(16, 40 / (B * 2))) : 1;
-        int n_splits = use_f16tc_gqa ? ((B >= 32) ? 1 : ((B >= 16) ? 2 : 4))
+        int n_splits = use_f16tc_gqa ? qsa_fp4_splits(B)
                      : (use_ms_verify_qt ? ((ms_qt_grid_x <= 4) ? 16 : ((ms_qt_grid_x <= 8) ? 8 : ((ms_qt_grid_x <= 16) ? 4 : ((ms_qt_grid_x <= 32) ? 2 : 1))))
                      : ((is_multi_slot && is_verify) ? ((B <= 16) ? 8 : ((B <= 32) ? 4 : ((B <= 64) ? 2 : 1)))
                      : ((is_verify || B == 1) ? 16 : ar_splits)));
-        bool can_stage_kv = (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && d_kv_stage_k != nullptr &&
-                             !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
         if (can_stage_kv) {
             // Declared up front: both phases run in every staged iteration.
             qsa_prof.expect(QSA_PHASE_STAGE);
             qsa_prof.expect(QSA_PHASE_ATTN);
-            const uint8_t* src_k = reinterpret_cast<const uint8_t*>(d_k_cache[qi]);
-            const uint8_t* src_v = reinterpret_cast<const uint8_t*>(d_v_cache[qi]);
+            const size_t qsa_tok_base = qsa_nonzero_slot ? (size_t)cur_kv_base : 0;
+            const uint8_t* src_k = reinterpret_cast<const uint8_t*>(d_k_cache[qi]) + qsa_tok_base * 256;
+            const uint8_t* src_v = reinterpret_cast<const uint8_t*>(d_v_cache[qi]) + qsa_tok_base * 256;
+            const half* src_ks = d_k_scales[qi] + qsa_tok_base * 16;
+            const half* src_vs = d_v_scales[qi] + qsa_tok_base * 16;
             auto qsa_stage_prof_begin = [&](int phase) { if (qsa_prof.enabled()) qsa_prof.begin(phase, stream); };
             auto qsa_stage_prof_end   = [&](int phase) { if (qsa_prof.enabled()) qsa_prof.end(phase, stream); };
             if (!use_sparse) {
                 qsa_stage_prof_begin(QSA_PHASE_STAGE);
                 k_qsa_stage_contig_kv_int4_iq<<<80, 256, 0, stream>>>(
-                    src_k, src_v, d_k_scales[qi], d_v_scales[qi],
+                    src_k, src_v, src_ks, src_vs,
                     d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs,
                     pos_ptr, pos_imm, B, kv_stage_max_groups * 4);
                 qsa_stage_prof_end(QSA_PHASE_STAGE);
@@ -697,12 +782,12 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     qsa_stage_prof_begin(QSA_PHASE_STAGE);
                     k_qsa_union_mark_iq<<<qb, 256, 0, stream>>>(
                         d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u,
-                        tile_pos_ptr, pos_imm + q0, max_groups);
+                        tile_pos_ptr, pos_imm + q0, sparse_groups);
                     k_qsa_union_remap_iq<<<qb, 256, 0, stream>>>(
                         d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_topk,
-                        tile_pos_ptr, pos_imm + q0, max_groups);
+                        tile_pos_ptr, pos_imm + q0, sparse_groups);
                     k_qsa_gather_kv_int4_iq<<<80, 256, 0, stream>>>(
-                        src_k, src_v, d_k_scales[qi], d_v_scales[qi],
+                        src_k, src_v, src_ks, src_vs,
                         d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs,
                         d_kv_stage_glist, d_kv_stage_num_u);
                     qsa_stage_prof_end(QSA_PHASE_STAGE);
@@ -716,7 +801,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                                 d_part_m + (size_t)q0 * 16 * n_splits,
                                 d_part_l + (size_t)q0 * 16 * n_splits,
                                 tile_pos_ptr, pos_imm + q0, n_splits, nullptr,
-                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi]);
+                                src_k, src_v, src_ks, src_vs);
                         } else {
                             k_qsa_gqa8_f16tc_iq<2><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(
                                 d_q_rot + (size_t)q0 * 16 * 256,
@@ -725,7 +810,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                                 d_part_m + (size_t)q0 * 16 * n_splits,
                                 d_part_l + (size_t)q0 * 16 * n_splits,
                                 tile_pos_ptr, pos_imm + q0, n_splits, nullptr,
-                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi]);
+                                src_k, src_v, src_ks, src_vs);
                         }
                     } else {
                         if (kv_mode == 3) {
@@ -737,7 +822,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                                 d_part_l + (size_t)q0 * 16 * n_splits,
                                 tile_pos_ptr, pos_imm + q0, n_splits,
                                 nullptr, nullptr, 0, nullptr, 0, nullptr,
-                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                                src_k, src_v, src_ks, src_vs,
                                 nullptr, nullptr, nullptr, nullptr);
                         } else {
                             k_qsa_splitkv_gqa8_iq<2><<<dim3(qb, 2, n_splits), 256, 0, stream>>>(
@@ -748,7 +833,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                                 d_part_l + (size_t)q0 * 16 * n_splits,
                                 tile_pos_ptr, pos_imm + q0, n_splits,
                                 nullptr, nullptr, 0, nullptr, 0, nullptr,
-                                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                                src_k, src_v, src_ks, src_vs,
                                 nullptr, nullptr, nullptr, nullptr);
                         }
                     }
