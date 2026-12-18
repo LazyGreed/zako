@@ -965,6 +965,12 @@ inline void Gemma4Engine::forward_decode_b1_slot(int slot_id, int32_t tok, int p
 inline void Gemma4Engine::forward_verify_batch(const int32_t* ids, int B, int pos) {
     if (B >= 2 && B <= 8) {
         if (verify_graph_exec[B] == nullptr) {
+            // Rare shapes stay eager on first sighting; only a recurring shape
+            // justifies graph instantiation.
+            if (!verify_graph_shapes.should_capture(B)) {
+                forward_chunk(ids, B, pos, true, true);
+                return;
+            }
             CUDA_CHECK(cudaStreamSynchronize(stream));
             cudaGraph_t graph = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
