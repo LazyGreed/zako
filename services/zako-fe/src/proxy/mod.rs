@@ -1212,6 +1212,22 @@ mod tests {
     use crate::config::FeConfig;
 
     #[test]
+    fn dispatch_failures_map_to_503_or_429() {
+        assert_eq!(
+            dispatch_error(DispatchError::Timeout).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            dispatch_error(DispatchError::Unavailable).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            dispatch_error(DispatchError::Full).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[test]
     fn serial_alias_requires_both_requested_and_canonical_permissions() {
         let mut ctx: AuthContext = serde_json::from_value(json!({
             "user_id":"u", "username":"u", "role":"user", "key_id":"k",
