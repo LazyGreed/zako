@@ -191,6 +191,8 @@ int main() {
     const size_t q8_bytes = prefix_gdn_state_bytes(false, 30, gdn_l, gdn_rows_l);
     const size_t fp32_bytes = prefix_gdn_state_bytes(true, 30, gdn_l, gdn_rows_l);
     expect(fp32_bytes - q8_bytes == 46694400ULL, "FP32 snapshot accounts +44.53 MiB");
+    expect(prefix_gdn_state_shape_bytes(false) == 16220160ULL, "Q8 GDN snapshot shape is 16220160 bytes");
+    expect(prefix_gdn_state_shape_bytes(true) == 62914560ULL, "FP32 GDN snapshot shape is 62914560 bytes");
     float row[128], back[128];
     int8_t qrow[128];
     float scale = 0.0f;

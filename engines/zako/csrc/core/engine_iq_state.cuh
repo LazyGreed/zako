@@ -364,6 +364,11 @@ inline size_t prefix_gdn_state_bytes(bool exact, int layers, size_t gdn_l, size_
     return (size_t)layers * (gdn_l * sizeof(int8_t) + gdn_rows_l * sizeof(float));
 }
 
+// Production GDN snapshot shape (30 layers, 32x128 rows, 128-wide keys).
+inline size_t prefix_gdn_state_shape_bytes(bool exact) {
+    return prefix_gdn_state_bytes(exact, 30, 32ULL * 128ULL * 128ULL, 32ULL * 128ULL);
+}
+
 inline void gdn_quantize_row_f32_to_q8(const float* row, int8_t* qrow, float* scale) {
     float amax = 0.0f;
     for (int k = 0; k < 128; ++k) {

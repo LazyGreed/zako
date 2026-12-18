@@ -1731,10 +1731,9 @@ inline bool Qwen4IQEngine::qsa_prefill_sparse(int tokens) const {
 inline size_t Qwen4IQEngine::prefix_snapshot_bytes(int pos, int df_len, bool include_idx, PrefixLayout layout) const {
     size_t b = sizeof(PrefixCacheEntry) + (size_t)pos * sizeof(int64_t);
     b += 9ULL * HC_DIM * sizeof(uint16_t);
-    constexpr size_t rows = 30ULL * 32ULL * 128ULL;
     const bool serial = layout == PrefixLayout::SerialContiguous;
     const bool paged = !serial && d_kv_page_table != nullptr;
-    b += prefix_gdn_state_bytes(prefix_gdn_exact_fp32(serial, paged), 30, rows * 128ULL, rows);
+    b += prefix_gdn_state_shape_bytes(prefix_gdn_exact_fp32(serial, paged));
     b += 30ULL * 3ULL * GDN_QKV_DIM * sizeof(float);
     size_t kv_b = (size_t)pos * kv_token_bytes_per_layer();
     b += (size_t)NUM_QSA_LAYERS * 2ULL * kv_b;
@@ -2124,7 +2123,9 @@ inline bool Qwen4IQEngine::restore_prefix_cache_slot(PrefixLayout layout, int sl
     QsaIndexRef idx_refs[NUM_QSA_LAYERS];
     bool restore_idx = false;
     if (!use_paged) {
-        const bool idx_required = (slot == 0 || qsa_slot_prefill_opt_in());
+        // Legacy dense batch saves no index outside slot 0, so restoring into
+        // slot 0 must not require one; serial and opt-in paths still do.
+        const bool idx_required = serial || qsa_slot_prefill_opt_in();
         if (idx_required || c.idx.valid) {
             bool refs_ok = true;
             for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
