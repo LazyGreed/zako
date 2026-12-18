@@ -1,6 +1,7 @@
 #pragma once
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
+#include "fp8_weight_cache.hpp"
 #include "kernels_iq_replayssm.cuh"
 #include "kernels_iq_dflash_tree.cuh"
 
@@ -22,6 +23,14 @@ struct Qwen4IQEngine {
     cublasLtMatmulDesc_t lt_fp8_op_desc = nullptr;
     void* d_lt_ws = nullptr;
     size_t lt_ws_bytes = 0;
+    struct CachedWeight {
+        GMat source;
+        uint8_t* data;
+        float* scale;
+    };
+    uint8_t* d_fp8_weight_cache = nullptr;
+    std::unordered_map<const GMat*, CachedWeight> fp8_weights;
+    void convert_fp8_weight(const GMat& W, uint8_t* dst, float* scale);
     float* d_fp8_w_scale = nullptr;
     float* d_fp8_x_scale = nullptr;
     uint32_t* d_fp8_w_amax_u32 = nullptr;
@@ -258,6 +267,7 @@ struct Qwen4IQEngine {
         graph_batch_verify_commit.clear();
         for (auto& kv : graph_batch_df_commit)     if (kv.second) cudaGraphExecDestroy(kv.second);
         graph_batch_df_commit.clear();
+        vram_free(d_fp8_weight_cache);
         clr_g(graph_df_draft_tree);
         for (int s = 0; s < MAX_BATCH_SLOTS; ++s) clr_g(graph_df_draft_tree_slot[s]);
         if (d_tree_plans)           { cudaFree(d_tree_plans);           d_tree_plans = nullptr; }

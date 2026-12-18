@@ -691,6 +691,7 @@ inline void Qwen4IQEngine::init(
             fclose(mf);
         }
     }
+    size_t dense_cache_cap = eff_total_b;
     size_t avail_for_exp = 0;
     size_t res_b = (size_t)vram_reserve_mb << 20;
     if (force_vram_mb > 0) {
@@ -725,6 +726,7 @@ inline void Qwen4IQEngine::init(
             if (req_v >= 1024) hard_vcap_mb = std::min(req_v, upper_cap_mb);
         }
         size_t cap_b = (size_t)hard_vcap_mb << 20;
+        dense_cache_cap = std::min(dense_cache_cap, cap_b);
         // On unified memory (GB10), measure our own combined allocations rather than system-wide used RAM.
         size_t used_now = hw_profile.unified_memory ? alloc_ledger.combined_bytes() : (total_b - free_b);
         // Reserve 256 MiB (200 MiB on 6GB sm_86 when max_verify_T<=16 skips T=32..256 CUDA graphs) so NVML peak VRAM <= 5050 MiB!
@@ -1217,6 +1219,10 @@ inline void Qwen4IQEngine::init(
                         reg_mat(lw.attn_o);
                         reg_mat(lw.attn_idx_qk);
                     }
+                }
+                const size_t dense_count = fp8_mats.size();
+                for (int l = 0; l < NUM_LAYERS; ++l) {
+                    auto& lw = layers[l];
                     reg_mat(lw.moe_sh_g);
                     reg_mat(lw.moe_sh_u);
                     reg_mat(lw.moe_sh_d);
@@ -1249,6 +1255,52 @@ inline void Qwen4IQEngine::init(
                         fp8_mats[i]->fp8_scale = std::max(amax * (1.0f / 448.0f), 1e-12f);
                     }
                     vram_free(d_all_amax);
+                }
+                const size_t requested = fp8_weight_cache::requested_bytes(std::getenv("ZAKO_FP8_WEIGHT_CACHE_MIB"));
+                if (requested) {
+                    namespace cache = fp8_weight_cache;
+                    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                    const bool unified = alloc_ledger.unified_memory;
+                    const size_t used = unified ? alloc_ledger.combined_bytes() : total_b - free_b;
+                    const size_t ledger_free = unified
+                        ? cache::remaining(alloc_ledger.unified_cap_bytes, used)
+                        : cache::remaining(alloc_ledger.vram_cap_bytes, alloc_ledger.vram_bytes);
+                    const size_t limit = cache::budget(requested, free_b, res_b,
+                        cache::remaining(dense_cache_cap, used), ledger_free);
+                    size_t bytes = 0;
+                    std::vector<const GMat*> selected;
+                    for (size_t i = 0; i < dense_count; ++i) {
+                        const GMat& m = *fp8_mats[i];
+                        size_t cost = cache::select_bytes(m.N, m.K, m.is_s8tc, m.fp8_scale, limit - bytes);
+                        if (!cost) continue;
+                        selected.push_back(&m);
+                        bytes += cost;
+                    }
+                    const char* tag = "d_fp8_weight_cache";
+                    if (bytes && alloc_ledger.check_before_alloc(bytes, true, tag)) {
+                        uint8_t* slab = nullptr;
+                        cudaError_t status = cudaMalloc(&slab, bytes);
+                        if (status == cudaSuccess) {
+                            alloc_ledger.record_alloc(slab, bytes, true, tag);
+                            d_fp8_weight_cache = slab;
+                            // N*K is a multiple of 256. Keep scales at the end to preserve Lt alignment.
+                            float* scale = reinterpret_cast<float*>(slab + bytes - selected.size() * sizeof(float));
+                            for (const GMat* m : selected) {
+                                convert_fp8_weight(*m, slab, scale);
+                                fp8_weights.emplace(m, CachedWeight{*m, slab, scale});
+                                slab += size_t(m->N) * m->K;
+                                ++scale;
+                            }
+                            CUDA_CHECK(cudaStreamSynchronize(stream));
+                        } else if (status == cudaErrorMemoryAllocation) {
+                            (void)cudaGetLastError();
+                            fprintf(stderr, "[zako] FP8 weight cache allocation failed, using scratch\n");
+                        } else {
+                            CUDA_CHECK(status);
+                        }
+                    }
+                    printf("[zako] FP8 weight cache: %zu/%zu dense matrices, %zu bytes used (budget %zu, requested %zu)\n",
+                           fp8_weights.size(), dense_count, d_fp8_weight_cache ? bytes : 0, limit, requested);
                 }
                 printf("  Blackwell FP8-E4M3 cuBLASLt prefill enabled (%zu dense matrices pre-scaled, pf_chunk=%d, 16 MiB Lt WS)\n",
                        fp8_mats.size(), pf_chunk);

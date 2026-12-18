@@ -1,6 +1,39 @@
 #pragma once
 // Universal IQ/s8tc/BF16-TC matmul dispatcher, DFlash2 draft/commit, and CUDA graph capture.
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+inline void Qwen4IQEngine::convert_fp8_weight(const GMat& W, uint8_t* dst, float* scale) {
+    if (W.is_s8tc) {
+        int n_tiles = (W.N + 15) >> 4;
+        int total_w = n_tiles * (W.K >> 5);
+        if (W.fp8_scale <= 0.0f) {
+            CUDA_CHECK(cudaMemsetAsync(d_fp8_w_amax_u32, 0, sizeof(uint32_t), stream));
+            int blk_r = std::min(512, (total_w + 3) / 4);
+            #define CALL_WA_S8(GT) k_s8tc_amax_reduce<GT><<<blk_r, 128, 0, stream>>>(W.ptr, d_fp8_w_amax_u32, W.N, W.K)
+            DISPATCH_S8TC_TYPE(W.gtype, CALL_WA_S8);
+            #undef CALL_WA_S8
+        }
+        #define CALL_DQ_S8FP8(GT) k_dequant_s8tc_to_fp8<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(             W.ptr, dst, W.fp8_scale, d_fp8_w_amax_u32, scale, W.N, W.K, W.N)
+        DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8FP8);
+        #undef CALL_DQ_S8FP8
+    } else {
+        int64_t nw = (int64_t)W.N * W.K;
+        if (W.fp8_scale > 0.0f) {
+            int blk_q = (int)std::min<int64_t>(1024, ((nw >> 3) + 255) / 256 + 1);
+            k_bf16_to_fp8_static<<<blk_q, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(W.ptr), dst, W.fp8_scale, scale, nw);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(d_fp8_w_amax_u32, 0, sizeof(uint32_t), stream));
+            int blk_r = (int)std::min<int64_t>(256, ((nw >> 3) + 255) / 256 + 1);
+            k_bf16_amax_reduce<<<blk_r, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(W.ptr), d_fp8_w_amax_u32, nw);
+            int blk_q = (int)std::min<int64_t>(1024, ((nw >> 3) + 255) / 256 + 1);
+            k_bf16_to_fp8_quant<<<blk_q, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(W.ptr), dst, d_fp8_w_amax_u32, scale, W.N, W.N, W.K);
+        }
+    }
+}
+#endif
+
 // ========================================================================
 // Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
 // ========================================================================
@@ -39,34 +72,21 @@ inline bool Qwen4IQEngine::matmul_fp8_lt_blackwell(
         k_bf16_to_fp8_quant<<<blk_q, 256, 0, stream>>>(X_bf16, d_x_fp8, d_fp8_x_amax_u32, d_fp8_x_scale, B, B_pad, W.K);
     }
 
-    // 2. Direct single-pass W -> FP8 E4M3 (uses precomputed W.fp8_scale when available!)
-    if (W.is_s8tc) {
-        int n_tiles = (W.N + 15) >> 4;
-        int total_w = n_tiles * (W.K >> 5);
-        if (W.fp8_scale <= 0.0f) {
-            CUDA_CHECK(cudaMemsetAsync(d_fp8_w_amax_u32, 0, sizeof(uint32_t), stream));
-            int blk_r = std::min(512, (total_w + 3) / 4);
-            #define CALL_WA_S8(GT) k_s8tc_amax_reduce<GT><<<blk_r, 128, 0, stream>>>(W.ptr, d_fp8_w_amax_u32, W.N, W.K)
-            DISPATCH_S8TC_TYPE(W.gtype, CALL_WA_S8);
-            #undef CALL_WA_S8
+    const CachedWeight* cached = nullptr;
+    if (d_fp8_weight_cache) {
+        auto hit = fp8_weights.find(&W);
+        if (hit != fp8_weights.end()) {
+            const GMat& src = hit->second.source;
+            if (src.ptr == W.ptr && src.N == W.N && src.K == W.K && src.gtype == W.gtype &&
+                src.is_s8tc == W.is_s8tc && src.fp8_scale == W.fp8_scale) cached = &hit->second;
         }
-        #define CALL_DQ_S8FP8(GT) k_dequant_s8tc_to_fp8<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(             W.ptr, d_w_fp8, W.fp8_scale, d_fp8_w_amax_u32, d_fp8_w_scale, W.N, W.K, W.N)
-        DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8FP8);
-        #undef CALL_DQ_S8FP8
+    }
+    if (cached) {
+        d_w_fp8 = cached->data;
+        // The shared Lt descriptor always reads this address, including on graph replay.
+        CUDA_CHECK(cudaMemcpyAsync(d_fp8_w_scale, cached->scale, sizeof(float), cudaMemcpyDeviceToDevice, stream));
     } else {
-        int64_t nw = (int64_t)W.N * W.K;
-        if (W.fp8_scale > 0.0f) {
-            int blk_q = (int)std::min<int64_t>(1024, ((nw >> 3) + 255) / 256 + 1);
-            k_bf16_to_fp8_static<<<blk_q, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(W.ptr), d_w_fp8, W.fp8_scale, d_fp8_w_scale, nw);
-        } else {
-            CUDA_CHECK(cudaMemsetAsync(d_fp8_w_amax_u32, 0, sizeof(uint32_t), stream));
-            int blk_r = (int)std::min<int64_t>(256, ((nw >> 3) + 255) / 256 + 1);
-            k_bf16_amax_reduce<<<blk_r, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(W.ptr), d_fp8_w_amax_u32, nw);
-            int blk_q = (int)std::min<int64_t>(1024, ((nw >> 3) + 255) / 256 + 1);
-            k_bf16_to_fp8_quant<<<blk_q, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(W.ptr), d_w_fp8, d_fp8_w_amax_u32, d_fp8_w_scale, W.N, W.N, W.K);
-        }
+        convert_fp8_weight(W, d_w_fp8, d_fp8_w_scale);
     }
 
     // 3. cuBLASLt FP8 E4M3 x FP8 E4M3 -> BF16 (FP32 accum, cached heuristic algo)

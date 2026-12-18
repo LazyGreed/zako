@@ -29,6 +29,7 @@ CXXFLAGS_LAMQ14 ?= -O3 -std=c++17 -march=native -pthread
 
 CORE_DEPS := csrc/core/engine_iq.cu $(wildcard csrc/core/engine_iq_*.cuh) $(wildcard csrc/core/kernels_iq_*.cuh) \
              csrc/core/engine_contracts.hpp \
+             csrc/core/fp8_weight_cache.hpp \
              csrc/core/interactive_prefill.hpp \
              csrc/core/cpu_cold_moe.hpp \
              csrc/core/cpu_cold_lamq.hpp \
