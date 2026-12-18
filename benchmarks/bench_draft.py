@@ -2,7 +2,8 @@
 """Greedy draft/verify sweep against the Qwen native batch CLI.
 
 Spawns one ``zako-core --serve-batch`` process per configuration (nospec,
-fixed ``--df-verify-t`` 2/4/8, adaptive) and drives the ADD/TOK/DONE protocol.
+fixed ``--df-verify-t`` 2/4/8, adaptive via ``ZAKO_ADAPTIVE_SPEC=1``) and
+drives the ADD/TOK/DONE protocol.
 Greedy token ids must match the nospec baseline exactly. Decode throughput is
 measured client-side; the engine-reported decode rate and ``avg_accept`` are
 recorded when the DONE line exposes them.
@@ -51,6 +52,7 @@ class DraftConfig:
     name: str
     mode: Optional[str] = None
     verify_t: Optional[int] = None
+    env: Dict[str, str] = field(default_factory=dict)
 
     def cli_args(self) -> List[str]:
         args: List[str] = []
@@ -70,17 +72,6 @@ class DoneStats:
     cached_tokens: Optional[int] = None
     extras: Dict[str, str] = field(default_factory=dict)
 
-    @property
-    def accepted(self) -> Optional[int]:
-        for key in ("accepted", "accepted_tokens", "accept_count"):
-            raw = self.extras.get(key)
-            if raw is not None:
-                try:
-                    return int(raw)
-                except ValueError:
-                    return None
-        return None
-
 
 @dataclass
 class RunResult:
@@ -92,7 +83,6 @@ class RunResult:
     measured_decode_tps: Optional[float]
     e2e_tps: Optional[float]
     avg_accept: Optional[float]
-    accepted: Optional[int]
     done_extras: Dict[str, str]
 
     @property
@@ -108,7 +98,7 @@ def sweep_configs(verify_ts: Iterable[int] = DEFAULT_VERIFY_TS) -> List[DraftCon
         raise ValueError(f"verify T outside {MIN_VERIFY_T}..{MAX_VERIFY_T}: {bad}")
     configs = [DraftConfig("nospec", mode="nospec")]
     configs += [DraftConfig(f"t{t}", verify_t=t) for t in ts]
-    configs.append(DraftConfig("adaptive"))
+    configs.append(DraftConfig("adaptive", env={"ZAKO_ADAPTIVE_SPEC": "1"}))
     return configs
 
 
@@ -264,7 +254,9 @@ def run_config(
     if max_new < 1:
         raise ValueError("max_new must be >= 1")
     cmd = list(engine_cmd) + ["--serve-batch", "--max-slots", str(DEFAULT_MAX_SLOTS)] + config.cli_args()
-    proc = _BatchEngine(cmd, env if env is not None else clean_env())
+    child_env = dict(env if env is not None else clean_env())
+    child_env.update(config.env)
+    proc = _BatchEngine(cmd, child_env)
     rid = f"draft-{config.name}"
     try:
         ready = proc.readline(timeout_s)
@@ -311,7 +303,6 @@ def run_config(
             measured_decode_tps=measured,
             e2e_tps=(len(tokens) / wall_s) if wall_s > 0 else None,
             avg_accept=done.avg_accept,
-            accepted=done.accepted,
             done_extras=done.extras,
         )
     finally:
@@ -323,6 +314,16 @@ def first_divergence(baseline: Sequence[int], other: Sequence[int]) -> Optional[
         if left != right:
             return index
     return None if len(baseline) == len(other) else min(len(baseline), len(other))
+
+
+def _check_greedy_parity(result: RunResult, baseline: RunResult) -> None:
+    index = first_divergence(baseline.token_ids, result.token_ids)
+    if index is not None:
+        raise DraftMismatchError(
+            f"{result.config.name}: greedy tokens diverged from nospec at index {index} "
+            f"(baseline={baseline.token_ids[index] if index < len(baseline.token_ids) else 'EOF'}, "
+            f"{result.config.name}={result.token_ids[index] if index < len(result.token_ids) else 'EOF'})"
+        )
 
 
 def run_sweep(
@@ -341,7 +342,8 @@ def run_sweep(
         raise ValueError("sweep needs the nospec config as the greedy baseline")
     child_env = env if env is not None else clean_env()
     results: List[RunResult] = []
-    baseline: Optional[List[int]] = None
+    baseline: Optional[RunResult] = None
+    pending: List[RunResult] = []
     for config in selected:
         result = run_config(
             engine_cmd,
@@ -353,17 +355,16 @@ def run_sweep(
             stop_ids=stop_ids,
             seed=seed,
         )
-        if config.mode == "nospec":
-            baseline = result.token_ids
-        elif baseline is not None:
-            index = first_divergence(baseline, result.token_ids)
-            if index is not None:
-                raise DraftMismatchError(
-                    f"{config.name}: greedy tokens diverged from nospec at index {index} "
-                    f"(baseline={baseline[index] if index < len(baseline) else 'EOF'}, "
-                    f"{config.name}={result.token_ids[index] if index < len(result.token_ids) else 'EOF'})"
-                )
         results.append(result)
+        if config.mode == "nospec":
+            baseline = result
+            for earlier in pending:
+                _check_greedy_parity(earlier, baseline)
+            pending.clear()
+        elif baseline is None:
+            pending.append(result)
+        else:
+            _check_greedy_parity(result, baseline)
     return results
 
 
@@ -392,7 +393,6 @@ def build_payload(results: Sequence[RunResult], prompt_ids: Sequence[int], max_n
                 ),
                 "e2e_tps": round(r.e2e_tps, 3) if r.e2e_tps is not None else None,
                 "avg_accept": r.avg_accept,
-                "accepted": r.accepted,
                 "done_extras": r.done_extras,
             }
             for r in results
@@ -440,13 +440,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
 
-    print(f"{'config':10s} {'tokens':>6s} {'decode':>8s} {'measured':>9s} {'e2e':>8s} {'accept':>6s} {'accepted':>8s}")
+    print(f"{'config':10s} {'tokens':>6s} {'decode':>8s} {'measured':>9s} {'e2e':>8s} {'accept':>6s}")
     for result in results:
         print(
             f"{result.config.name:10s} {len(result.token_ids):6d} "
             f"{_fmt(result.decode_tps):>8s} {_fmt(result.measured_decode_tps):>9s} "
-            f"{_fmt(result.e2e_tps):>8s} {_fmt(result.avg_accept, 3):>6s} "
-            f"{'-' if result.accepted is None else result.accepted:>8}"
+            f"{_fmt(result.e2e_tps):>8s} {_fmt(result.avg_accept, 3):>6s}"
         )
     payload = build_payload(results, prompt_ids, args.max_new)
     if args.json_out is not None:
