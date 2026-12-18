@@ -8,8 +8,15 @@
 //   * all visible devices must report one architecture (no mixed-arch timing),
 //   * the fastest correct tile must beat the generic production baseline.
 //
+// Routing workloads are opt-in and reproducible: --workload=default keeps the
+// original uniform round-robin, while skewed and sparse stress imbalanced and
+// low-coverage expert grouping with a fixed --seed. Every candidate is reported
+// against both the generic baseline and the current production tile.
+//
 // Tiles are the real kernels from kernels_iq_sm86_moe_ops.cuh; no simulated
 // copies. Runtime is skipped accurately when no CUDA device is available.
+// --self-test exercises workload generation and the negative mismatch paths
+// without touching a GPU.
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -48,12 +55,85 @@ namespace {
 constexpr int N_TOKENS = 32;   // B: verify batch, > 4 so the SM121 group tile is the current one
 constexpr int N_ACT_EXP = 32;  // experts actually routed to (of NUM_EXPERTS)
 constexpr int N_ITER = 40;
+constexpr uint32_t DEFAULT_SEED = 0xC0FFEE15u;
+constexpr int SKEW_HOT_EXPERTS = 2;      // skewed: experts taking most assignments
+constexpr int SKEW_HOT_PCT = 75;         // skewed: share of assignments to hot experts
+constexpr int SPARSE_ACTIVE_EXPERTS = 4; // sparse: experts with any assignment
 
 static inline uint32_t xorshift32(uint32_t& state) {
     state ^= state << 13;
     state ^= state >> 17;
     state ^= state << 5;
     return state;
+}
+
+enum class Workload { Default, Skewed, Sparse };
+
+static const char* workload_name(Workload w) {
+    switch (w) {
+        case Workload::Skewed: return "skewed";
+        case Workload::Sparse: return "sparse";
+        default: return "default";
+    }
+}
+
+static bool parse_workload(const char* s, Workload& out) {
+    if (std::strcmp(s, "default") == 0) { out = Workload::Default; return true; }
+    if (std::strcmp(s, "skewed") == 0) { out = Workload::Skewed; return true; }
+    if (std::strcmp(s, "sparse") == 0) { out = Workload::Sparse; return true; }
+    return false;
+}
+
+// Routing for one workload. Default reproduces the original round-robin exactly;
+// skewed and sparse are deterministic in `seed`.
+static void fill_topk_ids(Workload w, uint32_t seed, int n_tokens, int topk, int n_exp,
+                          std::vector<int>& ids) {
+    ids.resize((size_t)n_tokens * topk);
+    if (w == Workload::Default) {
+        for (int t = 0; t < n_tokens; ++t)
+            for (int k = 0; k < topk; ++k) ids[(size_t)t * topk + k] = (k * 3 + t * 5) % n_exp;
+        return;
+    }
+    uint32_t rng = seed != 0 ? seed : DEFAULT_SEED;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (w == Workload::Skewed && (xorshift32(rng) % 100u) < (uint32_t)SKEW_HOT_PCT)
+            ids[i] = (int)(xorshift32(rng) % (uint32_t)SKEW_HOT_EXPERTS);
+        else if (w == Workload::Sparse)
+            ids[i] = (int)(xorshift32(rng) % (uint32_t)SPARSE_ACTIVE_EXPERTS);
+        else
+            ids[i] = (int)(xorshift32(rng) % (uint32_t)n_exp);
+    }
+}
+
+struct RoutingStats {
+    int total = 0;
+    int active = 0;
+    int max_count = 0;
+};
+
+static bool routing_stats(const std::vector<int>& ids, int n_exp, RoutingStats& s) {
+    std::vector<int> cnt((size_t)n_exp, 0);
+    for (int id : ids) {
+        if (id < 0 || id >= n_exp) return false;
+        ++cnt[id];
+    }
+    s = {};
+    s.total = (int)ids.size();
+    for (int c : cnt) {
+        if (c > 0) ++s.active;
+        s.max_count = std::max(s.max_count, c);
+    }
+    return true;
+}
+
+// Shape each workload promises; a routing that violates it is a regression.
+static bool workload_shape_ok(Workload w, const RoutingStats& s, int n_exp) {
+    if (s.total <= 0 || s.active <= 0 || s.active > n_exp) return false;
+    switch (w) {
+        case Workload::Sparse: return s.active <= SPARSE_ACTIVE_EXPERTS;
+        case Workload::Skewed: return s.active >= 8 && s.max_count * 4 >= s.total;
+        default: return s.active == n_exp && s.max_count * n_exp == s.total;
+    }
 }
 
 static void fill_synthetic_q4_K(block_q4_K* blks, int n_blks, uint32_t& rng) {
@@ -194,7 +274,56 @@ static uint64_t group_hash(const std::vector<int>& exp_off, const std::vector<in
     return h;
 }
 
-void run_bench() {
+// CPU-only regression checks for the opt-in workloads, including the negative
+// mismatch paths. Run with --self-test before any CUDA device is touched.
+static int run_self_test() {
+    int checks = 0;
+    auto expect = [&](bool cond, const char* what) {
+        ++checks;
+        if (!cond) { fprintf(stderr, "SELF-TEST FAIL: %s\n", what); std::exit(1); }
+    };
+    const int B = N_TOKENS, K = TOP_K, E = N_ACT_EXP;
+    std::vector<int> a, b;
+
+    // Default workload must stay byte-identical to the original formula.
+    fill_topk_ids(Workload::Default, DEFAULT_SEED, B, K, E, a);
+    bool same = true;
+    for (int t = 0; t < B; ++t)
+        for (int k = 0; k < K; ++k) same = same && a[(size_t)t * K + k] == (k * 3 + t * 5) % E;
+    expect(same, "default workload changed");
+
+    // Opt-in workloads are reproducible and keep their promised shape.
+    for (Workload w : {Workload::Skewed, Workload::Sparse}) {
+        fill_topk_ids(w, 1234u, B, K, E, a);
+        fill_topk_ids(w, 1234u, B, K, E, b);
+        expect(a == b, "workload not reproducible for a fixed seed");
+        RoutingStats s;
+        expect(routing_stats(a, E, s), "workload produced an out-of-range expert id");
+        expect(workload_shape_ok(w, s, E), "workload shape not honored");
+    }
+
+    // Negative: a routing that breaks the sparse shape or range is rejected.
+    fill_topk_ids(Workload::Sparse, 1234u, B, K, E, a);
+    RoutingStats s;
+    b = a;
+    for (size_t i = 0; i < b.size(); ++i) b[i] = (int)(i % 8);
+    expect(routing_stats(b, E, s) && !workload_shape_ok(Workload::Sparse, s, E),
+           "negative: non-sparse routing accepted");
+    b = a;
+    b[0] = E;
+    expect(!routing_stats(b, E, s), "negative: out-of-range expert accepted");
+
+    // Negative: changed expert ids must change the grouping fingerprint.
+    std::vector<int> off = {0, 3, 6}, act = {1, 4}, tok = {0, 1, 2}, slot = {0, 0, 1};
+    uint64_t h0 = group_hash(off, act, 2, tok, slot);
+    act[0] = 2;
+    expect(group_hash(off, act, 2, tok, slot) != h0, "negative: routing hash ignored changed expert");
+
+    printf("SELF-TEST: PASS (%d checks)\n", checks);
+    return 0;
+}
+
+void run_bench(Workload workload, uint32_t seed) {
     constexpr int B = N_TOKENS;
     constexpr int ASSIGN = B * TOP_K;
     constexpr int NKB = HIDDEN_SIZE / QK_K;                     // q4_K blocks per HIDDEN_SIZE row
@@ -204,7 +333,7 @@ void run_bench() {
     constexpr size_t DN_RB = (size_t)(MOE_INTER / QK_K) * sizeof(block_q4_K);
     constexpr size_t DN_EXP_BYTES = (size_t)HIDDEN_SIZE * DN_RB;
 
-    uint32_t rng = 0xC0FFEE15u;
+    uint32_t rng = DEFAULT_SEED;
 
     // Synthetic expert weights, deterministic and only for routed experts.
     std::vector<uint8_t> h_gu_blobs((size_t)N_ACT_EXP * EXP_BYTES, 0);
@@ -225,9 +354,13 @@ void run_bench() {
     std::vector<block_q8_1> h_x_q8(B * (HIDDEN_SIZE / QK8_1));
     for (int t = 0; t < B; ++t) fill_synthetic_q8_1(&h_x_q8[t * (HIDDEN_SIZE / QK8_1)], HIDDEN_SIZE / QK8_1, rng);
 
-    std::vector<int> h_topk_ids(ASSIGN);
-    for (int t = 0; t < B; ++t)
-        for (int k = 0; k < TOP_K; ++k) h_topk_ids[t * TOP_K + k] = (k * 3 + t * 5) % N_ACT_EXP;
+    std::vector<int> h_topk_ids;
+    fill_topk_ids(workload, seed, B, TOP_K, N_ACT_EXP, h_topk_ids);
+    RoutingStats route_stats;
+    CHECK_TRUE(routing_stats(h_topk_ids, N_ACT_EXP, route_stats), "routing expert id out of range");
+    CHECK_TRUE(workload_shape_ok(workload, route_stats, N_ACT_EXP), "routing workload shape mismatch");
+    printf("ROUTING: %s seed=0x%08x active=%d max=%d assignments=%d\n", workload_name(workload), seed,
+           route_stats.active, route_stats.max_count, route_stats.total);
 
     std::vector<float> h_topk_w(ASSIGN);
     for (int i = 0; i < ASSIGN; ++i) h_topk_w[i] = 0.1f + 0.8f * ((xorshift32(rng) & 1023u) / 1023.0f);
@@ -388,9 +521,9 @@ void run_bench() {
 
     // ---- Decision ----
     // A tile is ACCEPTED only when its outputs match and its median latency is
-    // lower than the generic production baseline. The run itself is invalid
-    // (exit 1) when the current production tile is wrong, the expert grouping
-    // changed, or no tile is correct.
+    // lower than the generic production baseline; every candidate is also
+    // reported against the current production tile. The run itself is invalid
+    // (exit 1) on any output or expert-grouping mismatch.
     bool ok = true;
     auto decide = [&](const std::vector<TileResult>& tiles, const char* op) {
         const TileResult* best = nullptr;
@@ -405,14 +538,16 @@ void run_bench() {
             if (!r.outputs_match || !r.ids_match) {
                 printf("%s %-34s REJECT (%s)\n", op, r.name.c_str(),
                        !r.outputs_match ? "output mismatch" : "expert ids changed");
-                if (r.current) ok = false;
+                ok = false;
                 continue;
             }
             if (!best || r.median_ms < best->median_ms) best = &r;
             bool faster = r.median_ms < baseline->median_ms;
-            printf("%s %-34s %s (%s median=%.4f ms vs baseline %.4f ms)\n", op, r.name.c_str(),
-                   faster ? "ACCEPT" : "REJECT", faster ? "lower" : "not lower",
-                   r.median_ms, baseline->median_ms);
+            double vs_generic = r.median_ms > 0 ? baseline->median_ms / r.median_ms : 0.0;
+            double vs_current = r.median_ms > 0 ? current->median_ms / r.median_ms : 0.0;
+            printf("%s %-34s %s (%s median=%.4f ms vs generic %.4f ms x%.2f, vs current %.4f ms x%.2f)\n",
+                   op, r.name.c_str(), faster ? "ACCEPT" : "REJECT", faster ? "lower" : "not lower",
+                   r.median_ms, baseline->median_ms, vs_generic, current->median_ms, vs_current);
         }
         printf("%s tuning: current=%s best=%s current_is_best=%s\n", op, current->name.c_str(),
                best ? best->name.c_str() : "none",
@@ -433,13 +568,36 @@ void run_bench() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    Workload workload = Workload::Default;
+    uint32_t seed = DEFAULT_SEED;
+    bool self_test = false;
+    for (int i = 1; i < argc; ++i) {
+        const char* arg = argv[i];
+        if (std::strcmp(arg, "--self-test") == 0) {
+            self_test = true;
+        } else if (std::strncmp(arg, "--workload=", 11) == 0) {
+            if (!parse_workload(arg + 11, workload)) {
+                fprintf(stderr, "unknown workload '%s'\n", arg + 11);
+                return 2;
+            }
+        } else if (std::strncmp(arg, "--seed=", 7) == 0) {
+            seed = (uint32_t)strtoul(arg + 7, nullptr, 0);
+        } else {
+            fprintf(stderr, "usage: %s [--workload=default|skewed|sparse] [--seed=N] [--self-test]\n",
+                    argv[0]);
+            return 2;
+        }
+    }
+    if (self_test) return run_self_test();
+
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
         printf("SKIP: bench_grouped_moe (no CUDA device available)\n");
         return 0;
     }
     print_arch();
-    run_bench();
+    printf("WORKLOAD: %s seed=0x%08x\n", workload_name(workload), seed);
+    run_bench(workload, seed);
     return 0;
 }
