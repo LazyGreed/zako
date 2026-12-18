@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::gpu_profile::{select_gpu_profile, GpuProfile, GpuProfileSelection};
+
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Gemma 4 5:1 hybrid attention geometry (only 8 of 48 layers scale KV with `max_seq`).
@@ -71,6 +73,9 @@ pub struct WorkerConfig {
     pub shm_dir: PathBuf,
     #[serde(default)]
     pub models: Vec<ModelPoolEntry>,
+    /// Explicit hardware profile override. When unset, detection may fill it.
+    #[serde(default)]
+    pub gpu_profile: Option<GpuProfile>,
 }
 
 fn default_memory_budget_gib() -> f64 {
@@ -91,6 +96,7 @@ impl Default for WorkerConfig {
             whisper_model: None,
             shm_dir: default_shm_dir(),
             models: Vec::new(),
+            gpu_profile: None,
         }
     }
 }
@@ -101,6 +107,32 @@ impl WorkerConfig {
             .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
         serde_json::from_str(&raw)
             .map_err(|e| format!("failed to parse config {}: {e}", path.display()))
+    }
+
+    /// Resolve the hardware profile without mutating configuration. An explicit
+    /// `gpu_profile` wins; missing or conflicting signals preserve it.
+    pub fn resolve_gpu_profile(
+        &self,
+        identity: Option<&str>,
+        capability: Option<(u32, u32)>,
+        track: Option<&str>,
+    ) -> GpuProfileSelection {
+        select_gpu_profile(identity, capability, track, self.gpu_profile)
+    }
+
+    /// Fill `gpu_profile` only from agreeing hardware signals. Explicit overrides
+    /// and missing or conflicting signals leave the configuration untouched.
+    pub fn apply_detected_gpu_profile(
+        &mut self,
+        identity: Option<&str>,
+        capability: Option<(u32, u32)>,
+        track: Option<&str>,
+    ) -> GpuProfileSelection {
+        let selection = self.resolve_gpu_profile(identity, capability, track);
+        if let GpuProfileSelection::Selected(profile) = selection {
+            self.gpu_profile = Some(profile);
+        }
+        selection
     }
 }
 
@@ -193,7 +225,8 @@ fn default_idle_timeout_sec() -> u64 {
 
 impl ModelPoolEntry {
     pub fn supports_vision(&self) -> bool {
-        self.supports_vision.unwrap_or_else(|| self.vision.is_some())
+        self.supports_vision
+            .unwrap_or_else(|| self.vision.is_some())
     }
 
     pub fn supports_audio(&self) -> bool {
@@ -400,7 +433,8 @@ impl ModelPoolEntry {
         let mut cfg = if self.is_gemma4_hybrid() {
             gemma4_hybrid_config(
                 self.weights_gib.unwrap_or(8.6),
-                self.dflash_gib.unwrap_or(if self.assistant.is_some() { 0.8 } else { 0.0 }),
+                self.dflash_gib
+                    .unwrap_or(if self.assistant.is_some() { 0.8 } else { 0.0 }),
                 self.max_seq,
                 self.kv,
             )
@@ -461,7 +495,8 @@ impl ModelPoolEntry {
         let fam = self.family.as_deref().unwrap_or("").to_ascii_lowercase();
         let is_gemma = id.contains("gemma") || fam.contains("gemma");
         let is_12b = id.contains("12b") || fam.contains("12b");
-        let is_large = id.contains("26b") || id.contains("27b") || id.contains("31b") || id.contains("35b");
+        let is_large =
+            id.contains("26b") || id.contains("27b") || id.contains("31b") || id.contains("35b");
         is_gemma && is_12b && !is_large
     }
 
@@ -566,8 +601,11 @@ pub fn calculate_model_resources(
 ) -> ModelResources {
     let bytes_per_elem = cfg.kv_mode.bytes_per_element();
     // 2 tensors per layer per token (Key + Value)
-    let kv_bytes_per_token =
-        2.0 * (cfg.num_layers as f64) * (cfg.num_kv_heads as f64) * (cfg.head_dim as f64) * bytes_per_elem;
+    let kv_bytes_per_token = 2.0
+        * (cfg.num_layers as f64)
+        * (cfg.num_kv_heads as f64)
+        * (cfg.head_dim as f64)
+        * bytes_per_elem;
     let kv_per_slot_gib = (kv_bytes_per_token * (cfg.max_ctx as f64)) / GIB;
     let kv_total_gib = kv_per_slot_gib * (cfg.max_slots as f64);
     let runtime_overhead_gib = cfg
@@ -576,7 +614,11 @@ pub fn calculate_model_resources(
     let total_memory_gib = cfg.weights_gib + kv_total_gib + cfg.dflash_gib + runtime_overhead_gib;
 
     let (host_vram_gib, headroom_gib, fits_host) = match host_vram_gib {
-        Some(h) if h > 0.0 => (Some(round4(h)), Some(round4(h - total_memory_gib)), Some(total_memory_gib <= h)),
+        Some(h) if h > 0.0 => (
+            Some(round4(h)),
+            Some(round4(h - total_memory_gib)),
+            Some(total_memory_gib <= h),
+        ),
         _ => (None, None, None),
     };
 
@@ -721,4 +763,60 @@ fn find_family_tokenizer_dir(models_dir: &std::path::Path, is_gemma4: bool) -> O
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::gpu_profile::GpuProfilePreserved;
+
+    #[test]
+    fn detected_profile_fills_unset_config() {
+        let mut cfg = WorkerConfig::default();
+        let selection =
+            cfg.apply_detected_gpu_profile(Some("NVIDIA GB10"), Some((12, 1)), Some("core"));
+        assert_eq!(selection, GpuProfileSelection::Selected(GpuProfile::Gb10));
+        assert_eq!(cfg.gpu_profile, Some(GpuProfile::Gb10));
+    }
+
+    #[test]
+    fn explicit_override_is_preserved() {
+        let mut cfg = WorkerConfig {
+            gpu_profile: Some(GpuProfile::Sm120a),
+            ..WorkerConfig::default()
+        };
+        let selection = cfg.apply_detected_gpu_profile(Some("NVIDIA GB10"), Some((12, 1)), None);
+        assert_eq!(
+            selection,
+            GpuProfileSelection::Overridden(GpuProfile::Sm120a)
+        );
+        assert_eq!(cfg.gpu_profile, Some(GpuProfile::Sm120a));
+    }
+
+    #[test]
+    fn missing_or_conflicting_signals_preserve_config() {
+        let mut cfg = WorkerConfig::default();
+        let missing = cfg.apply_detected_gpu_profile(Some("NVIDIA GB10"), None, None);
+        assert!(matches!(missing, GpuProfileSelection::Preserved(_)));
+        assert_eq!(cfg.gpu_profile, None);
+
+        let conflict = cfg.apply_detected_gpu_profile(Some("NVIDIA GB10"), Some((12, 0)), None);
+        assert_eq!(
+            conflict,
+            GpuProfileSelection::Preserved(GpuProfilePreserved::ConflictingSignals)
+        );
+        assert_eq!(cfg.gpu_profile, None);
+    }
+
+    #[test]
+    fn gpu_profile_round_trips_through_json() {
+        let cfg: WorkerConfig =
+            serde_json::from_str(r#"{"gpu_profile":"gb10"}"#).expect("parse config");
+        assert_eq!(cfg.gpu_profile, Some(GpuProfile::Gb10));
+        let back = serde_json::to_string(&cfg).expect("serialize config");
+        assert!(back.contains("\"gpu_profile\":\"gb10\""));
+
+        let unset: WorkerConfig = serde_json::from_str("{}").expect("parse config");
+        assert_eq!(unset.gpu_profile, None);
+    }
 }
