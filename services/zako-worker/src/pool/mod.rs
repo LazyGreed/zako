@@ -448,7 +448,21 @@ impl ModelPool {
     }
 
     // Keep memory reserved until all child processes and sockets are gone.
+    //
+    // The completion runs in its own task: if the caller is aborted (dropped
+    // future) the child shutdown still finishes and the slot still leaves
+    // `Evicting`, so the reservation is never leaked and waiters wake.
     async fn finish_evictions(&self, handles: Vec<(String, EngineHandle)>) {
+        if handles.is_empty() {
+            return;
+        }
+        let pool = self.clone();
+        let completion = tokio::spawn(async move { pool.complete_evictions(handles).await });
+        let _ = completion.await;
+    }
+
+    // Already owned by a detached task; callers await it only for ordering.
+    async fn complete_evictions(&self, handles: Vec<(String, EngineHandle)>) {
         for (id, handle) in handles {
             handle.shutdown().await;
             let mut guard = self.inner.lock().await;
@@ -634,7 +648,7 @@ impl ModelPool {
                     // caller disconnects, shutdown and load still finish and wake all waiters.
                     let pool = self.clone();
                     tokio::spawn(async move {
-                        pool.finish_evictions(evict_handles).await;
+                        pool.complete_evictions(evict_handles).await;
                         if let Some(dead) = dead {
                             dead.shutdown().await;
                         }
