@@ -1,9 +1,15 @@
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import bench_protocol_v2 as bp
+
+DOCS_DIR = Path(__file__).resolve().parents[1] / "docs"
+REQUIRED_PROFILES = {"rtx5070ti": "release_cert_256k_sm120.json", "rtx3050": "release_cert_256k_sm86.json"}
+REQUIRED_V010_GATES = ("full_256k", "heldout", "quality", "soak", "spec_distribution", "manifest")
 
 
 def _passing_results(profile="rtx5070ti"):
@@ -57,6 +63,92 @@ def _passing_results(profile="rtx5070ti"):
                 "fidelity_gate": {"passed": True, "checks": 5},
             },
         },
+    }
+
+
+def _stored_receipt(name):
+    return json.loads((DOCS_DIR / name).read_text(encoding="utf-8"))
+
+
+def replay_certificate(receipt, profile):
+    """Offline replay of one stored GPU certificate against the release-gate contract.
+
+    Reads stored JSON only: it never samples hardware and the result is stamped as
+    replay evidence so a passing replay cannot be counted as a GPU run.
+    """
+    failures = []
+    if receipt.get("profile") != profile:
+        failures.append(f"certificate: profile={receipt.get('profile')} != {profile}")
+    if receipt.get("passed") is not True:
+        failures.append("certificate: passed is not True")
+    for recorded in receipt.get("failures") or []:
+        failures.append(f"certificate: recorded failure: {recorded}")
+    manifest = receipt.get("manifest") if isinstance(receipt.get("manifest"), dict) else {}
+    if not manifest.get("git_sha") or manifest.get("git_sha") == "unknown":
+        failures.append("manifest: missing git_sha")
+    gates = (receipt.get("v010_gates") or {}).get("gates") or {}
+    for name in REQUIRED_V010_GATES:
+        if gates.get(name) is not True:
+            failures.append(f"gate[{name}]: missing or failed")
+    return {
+        "passed": not failures,
+        "profile": profile,
+        "gates": {name: gates.get(name) is True for name in REQUIRED_V010_GATES},
+        "failures": failures,
+        "evidence_kind": "offline_replay",
+        "gpu_run": False,
+    }
+
+
+def replay_stored_certificates(receipts):
+    """Replay stored certificates for every required profile; missing profiles reject."""
+    replayed = {}
+    failures = []
+    for profile in REQUIRED_PROFILES:
+        receipt = receipts.get(profile)
+        if receipt is None:
+            failures.append(f"{profile}: missing stored receipt")
+            continue
+        result = replay_certificate(receipt, profile)
+        replayed[profile] = result
+        failures.extend(f"{profile}: {failure}" for failure in result["failures"])
+    return {
+        "passed": not failures,
+        "profiles": replayed,
+        "failures": failures,
+        "evidence_kind": "offline_replay",
+        "gpu_run": False,
+    }
+
+
+def replay_gate_inputs(receipt, profile):
+    """Re-check a stored GPU receipt's raw gate inputs with the release-gate checkers."""
+    budget = bp.get_budget(profile)
+    failures = []
+    gates = {}
+
+    def run(name, data, checker):
+        if data is None:
+            failures.append(f"{name}: missing stored gate input")
+            gates[name] = False
+            return
+        before = len(failures)
+        checker(data)
+        gates[name] = len(failures) == before
+
+    run("full_256k", receipt.get("full_256k_32k"), lambda d: bp._check_full_256k_gate(d, budget, failures))
+    run("heldout", receipt.get("heldout_coding_12"), lambda d: bp._check_heldout_gate(d, failures))
+    quality = receipt.get("quality_20_pass_at_1", receipt.get("quality_pass_at_1_20"))
+    run("quality", quality, lambda d: bp._check_quality_gate(d, failures))
+    soak = receipt.get("http_soak", receipt.get("soak_serve"))
+    run("soak", soak, lambda d: bp._check_soak_gate(d, failures))
+    return {
+        "passed": not failures,
+        "profile": profile,
+        "gates": gates,
+        "failures": failures,
+        "evidence_kind": "offline_replay",
+        "gpu_run": False,
     }
 
 
@@ -203,6 +295,67 @@ class TestReleaseGate(unittest.TestCase):
         gate_s = bp.evaluate_release_gate(res_16k, profile="rtx3050")
         self.assertFalse(gate_s["passed"])
         self.assertTrue(any("max_seq" in f for f in gate_s["failures"]), gate_s["failures"])
+
+
+class TestStoredReceiptReplay(unittest.TestCase):
+    def _required_receipts(self):
+        return {profile: _stored_receipt(name) for profile, name in REQUIRED_PROFILES.items()}
+
+    def test_required_profiles_replay_offline(self):
+        replay = replay_stored_certificates(self._required_receipts())
+        self.assertTrue(replay["passed"], replay["failures"])
+        for profile, result in replay["profiles"].items():
+            self.assertTrue(all(result["gates"].values()), f"{profile}: {result['gates']}")
+
+    def test_missing_profile_rejects(self):
+        replay = replay_stored_certificates({"rtx5070ti": _stored_receipt(REQUIRED_PROFILES["rtx5070ti"])})
+        self.assertFalse(replay["passed"])
+        self.assertTrue(any("rtx3050" in f and "missing" in f for f in replay["failures"]), replay["failures"])
+
+    def test_missing_or_failed_gate_rejects(self):
+        for mutation in ("missing", "failed", "certificate"):
+            with self.subTest(mutation=mutation):
+                cert = _stored_receipt(REQUIRED_PROFILES["rtx3050"])
+                if mutation == "missing":
+                    cert["v010_gates"]["gates"].pop("soak")
+                elif mutation == "failed":
+                    cert["v010_gates"]["gates"]["heldout"] = False
+                else:
+                    cert["passed"] = False
+                replay = replay_stored_certificates({"rtx3050": cert, "rtx5070ti": _stored_receipt(REQUIRED_PROFILES["rtx5070ti"])})
+                self.assertFalse(replay["passed"], mutation)
+
+    def test_stored_raw_gate_inputs_pass_and_tamper_rejects(self):
+        replay = replay_gate_inputs(_stored_receipt("eval_v010_sm86.json"), "rtx3050")
+        self.assertTrue(replay["passed"], replay["failures"])
+        self.assertTrue(all(replay["gates"].values()), replay["gates"])
+
+        tampered = _stored_receipt("eval_v010_sm86.json")
+        tampered["full_256k_32k"]["needle_256k"]["exact_match"] = False
+        self.assertFalse(replay_gate_inputs(tampered, "rtx3050")["passed"])
+
+        tampered = _stored_receipt("eval_v010_sm86.json")
+        tampered["heldout_coding_12"]["summary_by_mode"]["hybrid"]["pass_rate"] = 0.1
+        self.assertFalse(replay_gate_inputs(tampered, "rtx3050")["passed"])
+
+        tampered = _stored_receipt("eval_v010_sm86.json")
+        tampered["soak_serve"]["counts"]["observed_cancels"] += 1
+        self.assertFalse(replay_gate_inputs(tampered, "rtx3050")["passed"])
+
+    def test_offline_replay_never_counts_as_gpu_run(self):
+        class _NoGpu:
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("offline replay must not sample the GPU")
+
+        with mock.patch.object(bp, "GpuMonitor", _NoGpu):
+            cert_replay = replay_stored_certificates(self._required_receipts())
+            raw_replay = replay_gate_inputs(_stored_receipt("eval_v010_sm86.json"), "rtx3050")
+        for replay in (cert_replay, raw_replay):
+            self.assertTrue(replay["passed"], replay["failures"])
+            self.assertFalse(replay["gpu_run"])
+            self.assertEqual(replay["evidence_kind"], "offline_replay")
+            for field in ("samples", "ram_samples", "vram_peak_mib", "telemetry"):
+                self.assertNotIn(field, replay)
 
 
 if __name__ == "__main__":
