@@ -991,6 +991,18 @@ int main(int argc, char** argv) {
         }
         const bool interactive_prefill = zako_prefill::enabled(
             std::getenv("ZAKO_BATCH_INTERACTIVE_PREFILL"), fair_prefill, pf_interleave_user_set, eng.max_slots);
+        // Time bounds for one interactive prefill round (0 disables a bound).
+        double pf_slice_ms = 8.0;
+        double pf_decode_ms = 8.0;
+        if (const char* e = std::getenv("ZAKO_BATCH_INTERACTIVE_PREFILL_SLICE_MS")) {
+            double v = std::atof(e);
+            if (v >= 0.0 && v <= 600000.0) pf_slice_ms = v;
+        }
+        if (const char* e = std::getenv("ZAKO_BATCH_INTERACTIVE_PREFILL_DECODE_MS")) {
+            double v = std::atof(e);
+            if (v >= 0.0 && v <= 600000.0) pf_decode_ms = v;
+        }
+        const zako_prefill::Deadline pf_deadline{pf_slice_ms / 1000.0, pf_decode_ms / 1000.0};
         if (const char* epc = std::getenv("ZAKO_PREFIX_CACHE")) {
             eng.use_prefix_cache = (std::atoi(epc) != 0);
         }
@@ -1043,6 +1055,7 @@ int main(int argc, char** argv) {
         };
         bool inflight_batch = false;
         bool inflight_topk32 = false;
+        auto last_decode_tp = std::chrono::steady_clock::now();
         while (true) {
             if (!inflight_batch) {
             if (ipc_batch && quit_flag.load()) break;
@@ -1278,8 +1291,19 @@ int main(int argc, char** argv) {
                     return 1024;
                 };
                 int pf_budget = std::min(eng.pf_chunk, prefill_cap());
-                if (interactive_prefill) pf_budget = zako_prefill::begin_round(prefilling, pf_budget);
+                const auto pf_slice_tp = std::chrono::steady_clock::now();
+                const auto pf_time_left = [&]() {
+                    if (!interactive_prefill) return true;
+                    const auto now_tp = std::chrono::steady_clock::now();
+                    const double now_s = std::chrono::duration<double>(now_tp - pf_slice_tp).count();
+                    const double dec_s = std::chrono::duration<double>(now_tp - last_decode_tp).count();
+                    return zako_prefill::may_dispatch(now_s, 0.0, dec_s, !active.empty(), pf_deadline);
+                };
+                if (interactive_prefill) {
+                    pf_budget = pf_time_left() ? zako_prefill::begin_round(prefilling, pf_budget) : 0;
+                }
                 while (!prefilling.empty() && pf_budget > 0 && !cancel_pending.load()) {
+                    if (interactive_prefill && !pf_time_left()) break;
                     auto& pr = prefilling.front();
                     const int n = (int)pr.prompt.size();
                     // Size a fair chunk as if the peer started with a fresh round budget.
@@ -1437,6 +1461,7 @@ int main(int argc, char** argv) {
                                 r0.sp, r0.rng, r0.gen_counts, r0.recent_set,
                                 r0.in_think, r0.think_tokens_generated, h_batch_logits, df_toks)
                             : eng.forward_slot_dflash_step(r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops, df_toks));
+                    last_decode_tp = std::chrono::steady_clock::now();
                     if (cancelled(r0)) continue;
                     if (n_acc > 0) {
                         auto t_now = std::chrono::high_resolution_clock::now();
@@ -1519,6 +1544,7 @@ int main(int argc, char** argv) {
                             B_df, b_slots, b_pos, b_anchors, b_max_acc,
                             b_stops, b_sps, b_rngs, b_gc, b_rs, b_in_th, b_th_gen,
                             h_batch_logits, b_n_acc, b_out_toks, b_tree_rngs)) {
+                        last_decode_tp = std::chrono::steady_clock::now();
                         std::vector<Req> still_active;
                         still_active.reserve(B_df);
                         auto t_now = std::chrono::high_resolution_clock::now();
@@ -1652,6 +1678,7 @@ int main(int argc, char** argv) {
                     eng.forward_batch_decode(B, slots, toks, pos, out_toks);
                 }
             }
+            last_decode_tp = std::chrono::steady_clock::now();
             if (allow_batch_dflash) {
                 eng.commit_batch_decode_dflash_taps(B, slots, pos);
             }
