@@ -301,3 +301,148 @@ def test_rejects_missing_or_insane_prefix_cache_hit(tmp_path):
         report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
         assert report["passed"] is False
         assert any("candidate.prefix_cache.hit" in f for f in report["failures"])
+
+
+def test_rejects_cross_backend_contract_mismatch(tmp_path):
+    candidate = _evidence()
+    candidate["gates"]["resource_and_fallback"]["contract"]["default_track"] = "lamq14"
+    report = _run(tmp_path, candidate=candidate)
+    assert report["passed"] is False
+    assert any("identity.contract" in f for f in report["failures"])
+
+
+def test_rejects_profile_contract_disagreement(tmp_path):
+    candidate = _evidence()
+    candidate["hardware_profile"] = "sm_120a"
+    report = _run(tmp_path, candidate=candidate)
+    assert report["passed"] is False
+    assert any("identity.candidate.profile" in f for f in report["failures"])
+
+
+def test_rejects_boolean_schema_version(tmp_path):
+    candidate = _evidence()
+    candidate["schema_version"] = True
+    report = _run(tmp_path, candidate=candidate)
+    assert report["passed"] is False
+    assert any("candidate.schema_version" in f for f in report["failures"])
+
+
+def test_rejects_nonfinite_metrics(tmp_path):
+    release, _ = _release(tmp_path)
+    mutations = (
+        lambda doc: doc["gates"]["statistical_equivalence"]["modes"]["hybrid"].update(tvd_pool=float("nan")),
+        lambda doc: doc["gates"]["resource_and_fallback"]["telemetry"].update(vram_peak_mib=float("inf")),
+        lambda doc: doc["gates"]["resource_and_fallback"]["telemetry"].update(cpu_threads=float("nan")),
+    )
+    for mutate in mutations:
+        candidate = _evidence()
+        mutate(candidate)
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+
+
+def test_rejects_incomplete_statistical_evidence(tmp_path):
+    release, _ = _release(tmp_path)
+    mutations = (
+        lambda mode: mode.pop("tost_length"),
+        lambda mode: mode["tvd_bootstrap"]["ci90"].pop(0),
+    )
+    for mutate in mutations:
+        candidate = _evidence()
+        mutate(candidate["gates"]["statistical_equivalence"]["modes"]["hybrid"])
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+
+
+def test_rejects_impossible_statistical_values(tmp_path):
+    release, _ = _release(tmp_path)
+    mutations = (
+        lambda mode: mode.update(tvd_pool=-0.01),
+        lambda mode: mode.update(tvd_power={"achieved_power": 1.5}),
+        lambda mode: mode.update(chi2_g_pool={"k_categories": 2, "cramers_v": 1.5}),
+    )
+    for mutate in mutations:
+        candidate = _evidence()
+        mutate(candidate["gates"]["statistical_equivalence"]["modes"]["hybrid"])
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+
+
+def test_rejects_impossible_quality_counts(tmp_path):
+    release, _ = _release(tmp_path)
+    mutations = (
+        lambda mode: mode.update(passed_cases=5),
+        lambda mode: mode.update(pass_rate=1.5),
+        lambda mode: mode.update(pass_rate=0.5),
+    )
+    for mutate in mutations:
+        candidate = _evidence()
+        mutate(candidate["gates"]["task_quality"]["modes"]["hybrid"])
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+
+
+def test_rejects_negative_resource_values_and_thread_overflow(tmp_path):
+    release, _ = _release(tmp_path)
+    mutations = (
+        lambda telemetry: telemetry.update(vram_peak_mib=-1.0),
+        lambda telemetry: telemetry.update(cpu_threads=-1),
+        lambda telemetry: telemetry.update(cpu_threads=16),
+    )
+    for mutate in mutations:
+        candidate = _evidence()
+        mutate(candidate["gates"]["resource_and_fallback"]["telemetry"])
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+
+
+def test_rejects_negative_greedy_diffs(tmp_path):
+    candidate = _evidence()
+    candidate["gates"]["greedy_parity"]["modes"]["hybrid"]["total_diffs"] = -1
+    report = _run(tmp_path, candidate=candidate)
+    assert report["passed"] is False
+    assert any("greedy.hybrid.total_diffs" in f for f in report["failures"])
+
+
+def test_rejects_extra_candidate_mode(tmp_path):
+    candidate = _evidence()
+    modes = candidate["gates"]["greedy_parity"]["modes"]
+    modes["lookup"] = dict(modes["hybrid"])
+    report = _run(tmp_path, candidate=candidate)
+    assert report["passed"] is False
+    assert any("greedy_parity.modes.unexpected" in f for f in report["failures"])
+
+
+def test_rejects_loosened_thresholds_in_both_documents(tmp_path):
+    release, _ = _release(tmp_path)
+    baseline, candidate = _evidence(), _evidence()
+    for doc in (baseline, candidate):
+        doc["gates"]["statistical_equivalence"]["config"]["delta_tvd"] = 0.0
+    report = cr.check_rollout(baseline, candidate, rollback_ref=str(release))
+    assert report["passed"] is False
+    assert any("statistical.config.delta_tvd.sane" in f for f in report["failures"])
+
+
+def test_rejects_prefix_cache_divergence_with_hit(tmp_path):
+    candidate = _evidence()
+    repeat = candidate["gates"]["rollback_edge_cases"]["checks"]["prefix_cache_multi_turn_reuse"]["cases"]["nospec_repeat"]
+    repeat["exact_match"] = False
+    report = _run(tmp_path, candidate=candidate)
+    assert report["passed"] is False
+    assert any("candidate.prefix_cache.repeat_exact" in f for f in report["failures"])
+
+
+def test_cli_rejects_nonfinite_evidence(tmp_path):
+    release, _ = _release(tmp_path)
+    baseline = tmp_path / "baseline.json"
+    candidate = tmp_path / "candidate.json"
+    baseline.write_text(json.dumps(_evidence()))
+    bad = _evidence()
+    bad["gates"]["statistical_equivalence"]["modes"]["hybrid"]["tvd_pool"] = float("nan")
+    candidate.write_text(json.dumps(bad))
+    assert cr.main([
+        "--baseline", str(baseline),
+        "--candidate", str(candidate),
+        "--rollback-ref", str(release),
+        "--quiet",
+    ]) == 2
