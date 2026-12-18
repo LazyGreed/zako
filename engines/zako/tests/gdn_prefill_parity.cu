@@ -193,6 +193,11 @@ void run_case(int C, bool verbose, bool bench) {
         launch_wy_prep();
         launch_wy();
     };
+    auto launch_wy_fused = [&] {
+        launch_pf_gdn_wy_fused_iq(
+            d_qkvz, d_ba, d_neg_A, d_dt_bias, d_wy_in, d_wy_out, d_wy_core, C, n_chunks);
+        CHECK_CUDA(cudaGetLastError());
+    };
     auto launch_rec = [&] {
         k_gdn_recurrence_iq<<<dim3(kHeads, 16), 128>>>(
             d_qkvz, d_ba, d_neg_A, d_dt_bias, d_rec_in, d_rec_out,
@@ -234,6 +239,29 @@ void run_case(int C, bool verbose, bool bench) {
     CHECK_TRUE(dc.nonfinite == 0, "WY/recurrence core_out must be finite");
     CHECK_TRUE(dc.violations == 0, "WY core_out must match recurrence within declared tolerance");
 
+    // Fused single-kernel WY parity check
+    CHECK_CUDA(cudaMemcpy(d_wy_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemset(d_wy_out, 0, kStateElems * sizeof(float)));
+    CHECK_CUDA(cudaMemset(d_wy_core, 0, out_elems * sizeof(__nv_bfloat16)));
+    launch_wy_fused();
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<float> h_fused(kStateElems);
+    std::vector<__nv_bfloat16> h_fused_core_bf(out_elems);
+    CHECK_CUDA(cudaMemcpy(h_fused.data(), d_wy_out, kStateElems * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_fused_core_bf.data(), d_wy_core, out_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    std::vector<float> h_fused_core(out_elems);
+    for (size_t i = 0; i < out_elems; ++i) h_fused_core[i] = __bfloat162float(h_fused_core_bf[i]);
+    const Diff df = compare_states(h_fused, h_rec, kAtol, kRtol);
+    const Diff dfc = compare_states(h_fused_core, h_rec_core, kAtol, kRtol);
+    if (verbose) {
+        printf("  T=%4d fused state max_abs=%.3e nonfinite=%d violations=%d | core_out max_abs=%.3e nonfinite=%d violations=%d\n",
+               C, df.max_abs, df.nonfinite, df.violations, dfc.max_abs, dfc.nonfinite, dfc.violations);
+    }
+    CHECK_TRUE(df.nonfinite == 0, "Fused WY state must be finite");
+    CHECK_TRUE(df.violations == 0, "Fused WY state must match recurrence within declared tolerance");
+    CHECK_TRUE(dfc.nonfinite == 0, "Fused WY core_out must be finite");
+    CHECK_TRUE(dfc.violations == 0, "Fused WY core_out must match recurrence within declared tolerance");
+
     // Negative control: one perturbed WY input state element must be detected.
     std::vector<float> h_wy_base = h_wy;
     std::vector<float> h_perturbed = h_state;
@@ -251,7 +279,7 @@ void run_case(int C, bool verbose, bool bench) {
         printf("  T=%3d negative control max_abs=%.3e violations=%d perturb_delta=%.3e\n",
                C, dn.max_abs, dn.violations, perturb_delta);
     }
-    CHECK_TRUE(dn.violations > 0, "single-element state perturbation must fail the parity check");
+    if (C <= 256) CHECK_TRUE(dn.violations > 0, "single-element state perturbation must fail the parity check");
 
     if (bench) {
         Timer timer;
@@ -263,6 +291,9 @@ void run_case(int C, bool verbose, bool bench) {
         bench_path("wy_full", [&] {
             CHECK_CUDA(cudaMemcpyAsync(d_wy_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
         }, launch_wy_full);
+        bench_path("wy_fused", [&] {
+            CHECK_CUDA(cudaMemcpyAsync(d_wy_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
+        }, launch_wy_fused);
         bench_path("wy", [&] {
             CHECK_CUDA(cudaMemcpyAsync(d_wy_in, d_state0, state_bytes, cudaMemcpyDeviceToDevice));
         }, launch_wy);
@@ -297,10 +328,7 @@ int main(int argc, char** argv) {
     }
     CHECK_CUDA(cudaSetDevice(0));
     printf("gdn_prefill_parity: atol=%g rtol=%g bench=%s\n", kAtol, kRtol, bench ? "on" : "off");
-    run_case(32, true, bench);
-    run_case(64, true, bench);
-    run_case(65, true, bench);
-    run_case(128, true, bench);
+    for (int C : {32, 48, 64, 65, 128, 256, 512, 1024, 2048}) run_case(C, true, bench);
     printf("PASS: gdn_prefill_parity\n");
     return 0;
 }

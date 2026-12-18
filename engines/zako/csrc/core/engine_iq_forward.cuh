@@ -369,12 +369,18 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                 k_pf_gdn_conv1d_silu_par_iq<<<dim3(64, n_ch), 128, 0, stream>>>(
                     qkvz_buf, lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
             }
-            k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
-                qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
-            k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
-                d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
-                d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
+            if (B <= kWyFusedMaxTokens) {
+                launch_pf_gdn_wy_fused_iq(
+                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                    d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, n_ch, stream);
+            } else {
+                k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
+                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                    d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
+                k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
+                    d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
+                    d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
+            }
         } else if (is_multi_slot && is_verify && batch_verify_vt > 1) {
             int B_slots = B / batch_verify_vt;
             if (gi == 0 && replayssm_ready()) {
@@ -461,12 +467,18 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             if (is_verify && B >= 32 && d_wy_W != nullptr && !tree_on) {
                 int n_ch  = (B + 63) / 64;
                 int C_pad = n_ch * 64;
-                k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
-                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                    d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
-                k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
-                    d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
-                    d_gdn_state[gi], nullptr, d_gdn_core, B, C_pad, n_ch);
+                if (B <= kWyFusedMaxTokens) {
+                    launch_pf_gdn_wy_fused_iq(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_gdn_state[gi], nullptr, d_gdn_core, B, n_ch, stream);
+                } else {
+                    k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
+                    k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
+                        d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
+                        d_gdn_state[gi], nullptr, d_gdn_core, B, C_pad, n_ch);
+                }
             } else if (tree_on) {
                 k_gdn_recurrence_iq<true><<<dim3(32, 16), 128, 0, stream>>>(
                     qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
