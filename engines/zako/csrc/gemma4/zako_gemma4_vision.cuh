@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -110,7 +111,7 @@ struct VisionImageEntryWire {
     uint32_t grid_h;         // patch rows (divisible by pooling_kernel_size)
     uint32_t grid_w;         // patch cols (divisible by pooling_kernel_size)
     uint32_t n_patches;      // grid_h * grid_w
-    uint32_t n_soft_tokens;  // (grid_h / K) * (grid_w / K) <= 280
+    uint32_t n_soft_tokens;  // (grid_h / K) * (grid_w / K), or zero to infer
 };
 
 struct VisionPatchCoord {
@@ -128,11 +129,21 @@ static_assert(sizeof(AudioShmHeader) == 24, "AudioShmHeader must be 24 bytes");
 static_assert(sizeof(VisionImageEntryWire) == 16, "VisionImageEntryWire must be 16 bytes");
 static_assert(sizeof(VisionPatchCoord) == 8, "VisionPatchCoord must be 8 bytes");
 
+constexpr int kMaxImageTokens = 1120;
+
 struct VisionImageGrid {
     int32_t h_patches    = 0;
     int32_t w_patches    = 0;
     int32_t patch_offset = 0;
     int32_t soft_tokens  = 0;
+
+    int pooled_tokens(int k) const {
+        if (k <= 0 || h_patches <= 0 || w_patches <= 0 || h_patches % k || w_patches % k)
+            return -1;
+        const int64_t count = int64_t(h_patches / k) * (w_patches / k);
+        if (count > kMaxImageTokens || (soft_tokens != 0 && soft_tokens != count)) return -1;
+        return static_cast<int>(count);
+    }
 };
 
 struct Gemma4VisionConfig {
@@ -225,11 +236,49 @@ struct VisionShmPacket {
     int total_soft_tokens(int pooling_kernel = 3) const {
         int total = 0;
         for (const auto& img : images) {
-            int k = pooling_kernel > 0 ? pooling_kernel : 3;
-            int expected = (img.h_patches / k) * (img.w_patches / k);
-            total += (img.soft_tokens > 0) ? img.soft_tokens : expected;
+            const int count = img.pooled_tokens(pooling_kernel);
+            if (count <= 0 || total > INT32_MAX - count) return -1;
+            total += count;
         }
         return total;
+    }
+};
+
+// Each contiguous run is one attention mask in build_vision_bidir_max_pos_kernel.
+class VisionPrefillPlan {
+    struct Span { int begin, end; };
+    std::vector<Span> spans;
+    int hard_cap = INT32_MAX;
+
+public:
+    bool prepare(const std::vector<int32_t>& ids, const VisionShmPacket& pkt,
+                 const Gemma4VisionConfig& cfg, int max_seq, int chunk_cap) {
+        spans.clear();
+        hard_cap = chunk_cap;
+        if (pkt.images.empty() || max_seq <= 0 || ids.size() >= static_cast<size_t>(max_seq))
+            return false;
+        int pos = 0;
+        const int n = static_cast<int>(ids.size());
+        for (const auto& img : pkt.images) {
+            const int count = img.pooled_tokens(cfg.pooling_kernel_size);
+            if (count <= 0 || count > chunk_cap) return false;
+            while (pos < n && ids[pos] != cfg.image_token_id) ++pos;
+            const int begin = pos;
+            while (pos < n && ids[pos] == cfg.image_token_id) ++pos;
+            if (pos - begin != count) return false;
+            spans.push_back({begin, pos});
+        }
+        return std::find(ids.begin() + pos, ids.end(), cfg.image_token_id) == ids.end();
+    }
+
+    // Call only from a validated boundary. A front image may exceed the scheduler target.
+    int step(int pos, int n, int target) const {
+        const int end = pos + std::min(std::clamp(target, 1, hard_cap), n - pos);
+        auto it = std::lower_bound(spans.begin(), spans.end(), end,
+            [](const Span& span, int cut) { return span.end < cut; });
+        if (it != spans.end() && it->begin < end && end < it->end)
+            return (it->begin == pos ? it->end : it->begin) - pos;
+        return end - pos;
     }
 };
 
@@ -336,7 +385,7 @@ inline bool parse_g4vis_file_meta(
 inline bool read_vis_shm(
     const std::string& shm_name,
     VisionShmPacket& out_pkt,
-    std::string* err_out = nullptr)
+    std::string* err_out = nullptr, int pooling_kernel = 3)
 {
     std::string clean = vis_detail::sanitize_shm_name(shm_name);
     if (clean.empty()) {
@@ -411,13 +460,18 @@ inline bool read_vis_shm(
     out_pkt.version     = hdr.version;
     out_pkt.patch_dim   = hdr.patch_dim;
     out_pkt.patch_dtype = is_bf16 ? G4VIS_DTYPE_BF16 : G4VIS_DTYPE_F32;
+    if (!hdr.num_images || hdr.num_images > hdr.total_patches || hdr.total_patches > INT32_MAX) {
+        cleanup();
+        if (err_out) *err_out = "invalid ZKVI image or patch count";
+        return false;
+    }
     out_pkt.images.resize(hdr.num_images);
     uint64_t running_off = 0;
     for (uint32_t i = 0; i < hdr.num_images; ++i) {
         VisionImageEntryWire w{};
         std::memcpy(&w, ptr + grids_off + static_cast<uint64_t>(i) * sizeof(VisionImageEntryWire),
                     sizeof(VisionImageEntryWire));
-        if (w.grid_h == 0 || w.grid_w == 0 || w.n_patches != w.grid_h * w.grid_w) {
+        if (w.grid_h == 0 || w.grid_w == 0 || w.n_patches != uint64_t(w.grid_h) * w.grid_w) {
             cleanup();
             if (err_out) *err_out = "invalid image grid dimensions in " + shm_path;
             return false;
@@ -436,6 +490,11 @@ inline bool read_vis_shm(
         running_off += w.n_patches;
     }
 
+    if (running_off != hdr.total_patches || out_pkt.total_soft_tokens(pooling_kernel) <= 0) {
+        cleanup();
+        if (err_out) *err_out = "ZKVI grids disagree with patch or pooled token counts";
+        return false;
+    }
     out_pkt.pos_row.resize(hdr.total_patches);
     out_pkt.pos_col.resize(hdr.total_patches);
     const auto* coords = reinterpret_cast<const VisionPatchCoord*>(ptr + coord_off);
@@ -1402,12 +1461,12 @@ public:
         return true;
     }
 
-    static bool read_vis_shm(
+    bool read_vis_shm(
         const std::string& shm_name,
         VisionShmPacket& out_pkt,
         std::string* err_out = nullptr)
     {
-        return ::gemma4::read_vis_shm(shm_name, out_pkt, err_out);
+        return ::gemma4::read_vis_shm(shm_name, out_pkt, err_out, cfg_.pooling_kernel_size);
     }
 
     static bool read_aud_shm(
@@ -1450,21 +1509,11 @@ public:
         const int K  = cfg_.pooling_kernel_size;
         const int D_out = cfg_.proj_out_dim;
 
-        int total_vis = 0;
-        for (const auto& img : pkt.images) {
-            if ((img.h_patches % K) != 0 || (img.w_patches % K) != 0) {
-                if (err_out) *err_out = "image patch grid not divisible by pooling_kernel_size";
-                return false;
-            }
-            const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
-            const int max_vis_img = std::max(cfg_.default_output_length, 1120);
-            if (n_vis_img > max_vis_img) {
-                if (err_out) *err_out = "pooled soft tokens exceed max supported budget (1120)";
-                return false;
-            }
-            total_vis += n_vis_img;
+        const int total_vis = pkt.total_soft_tokens(K);
+        if (total_vis <= 0) {
+            if (err_out) *err_out = "invalid pooled image token count";
+            return false;
         }
-
         if (!ensure_scratch(N_p, total_vis, err_out)) return false;
         if (!vis_detail::check_cublas(cublasSetStream(cublas_, stream), __FILE__, __LINE__, err_out)) {
             return false;
@@ -1808,21 +1857,11 @@ private:
         const int D_in  = cfg_.patch_in_dim;
         const int D_out = cfg_.proj_out_dim;
 
-        int total_vis = 0;
-        for (const auto& img : pkt.images) {
-            if ((img.h_patches % K) != 0 || (img.w_patches % K) != 0) {
-                if (err_out) *err_out = "image patch grid not divisible by pooling_kernel_size";
-                return false;
-            }
-            const int n_vis_img = (img.h_patches / K) * (img.w_patches / K);
-            const int max_vis_img = std::max(cfg_.default_output_length, 1120);
-            if (n_vis_img > max_vis_img) {
-                if (err_out) *err_out = "pooled soft tokens exceed max supported budget (1120)";
-                return false;
-            }
-            total_vis += n_vis_img;
+        const int total_vis = pkt.total_soft_tokens(K);
+        if (total_vis <= 0) {
+            if (err_out) *err_out = "invalid pooled image token count";
+            return false;
         }
-
         if (!ensure_unified_scratch(N_p, total_vis, err_out)) return false;
         if (!vis_detail::check_cublas(cublasSetStream(cublas_, stream), __FILE__, __LINE__, err_out)) {
             return false;

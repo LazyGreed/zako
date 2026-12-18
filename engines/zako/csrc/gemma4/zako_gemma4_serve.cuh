@@ -138,6 +138,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         std::chrono::steady_clock::time_point t_pf0{};
 
         // Multimodal vision/audio prefill state (nullptr/false for text-only requests)
+        VisionPrefillPlan plan;
         bool            has_vision = false;
         VisionShmPacket vis_pkt{};
         __nv_bfloat16*  d_vis_emb  = nullptr;
@@ -192,6 +193,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
         std::vector<int32_t> prompt;
         std::vector<int32_t> stops;
         SamplingParams sp{};
+        VisionPrefillPlan plan;
         bool has_vision = false;
         VisionShmPacket vis_pkt{};
         bool has_audio = false;
@@ -514,6 +516,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             r.prefill_started = false;
             r.prefill_cached_len = 0;
             r.prefill_pos = 0;
+            r.plan = std::move(req.plan);
             r.has_vision = req.has_vision;
             r.vis_pkt = std::move(req.vis_pkt);
             r.d_vis_emb = nullptr;
@@ -717,6 +720,12 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
                     std::fflush(stdout);
                     return;
                 }
+                if (!req.plan.prepare(req.prompt, req.vis_pkt, vision->config(), slot_seq_cap, chunk_cap)) {
+                    if (!aud_shm.empty()) unlink_vis_shm_safe(aud_shm);
+                    std::printf("ERR %s invalid_vision_span\n", rid.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
                 req.has_vision = true;
             }
             if (!aud_shm.empty()) {
@@ -894,21 +903,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp) {
             bool prefill_oom       = false;
 
             while (r.prefill_pos < prompt_len) {
-                int c = std::min(step_cap, prompt_len - r.prefill_pos);
-                if (r.d_vis_emb != nullptr && r.n_vis > r.vis_offset && r.prefill_pos + c < prompt_len) {
-                    const int img_tok = vision ? vision->config().image_token_id : 258880;
-                    if (s.prompt_tokens[static_cast<size_t>(r.prefill_pos + c - 1)] == img_tok &&
-                        s.prompt_tokens[static_cast<size_t>(r.prefill_pos + c)] == img_tok) {
-                        int split = c - 1;
-                        while (split > 0 &&
-                               s.prompt_tokens[static_cast<size_t>(r.prefill_pos + split - 1)] == img_tok) {
-                            --split;
-                        }
-                        if (split > 0) {
-                            c = split;
-                        }
-                    }
-                }
+                const int c = r.plan.step(r.prefill_pos, prompt_len, step_cap);
                 bool compute_last = (r.prefill_pos + c == prompt_len);
                 if (!prepare_global_write_range(sid, r.prefill_pos, c)) {
                     std::fprintf(stderr,

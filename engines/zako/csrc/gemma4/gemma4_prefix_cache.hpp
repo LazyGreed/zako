@@ -44,6 +44,14 @@ struct Gemma4PrefixCache {
         written_len = 0;
     }
 
+    // Embeddings are absent from token keys, including those of subsequent decode steps.
+    Gemma4PrefixCache* begin_request(bool multimodal) {
+        load_env_override();
+        if (!multimodal) return this;
+        reset();
+        return nullptr;
+    }
+
     // Longest common prefix between cached_tokens[0..valid_len) and prompt_ids[0..limit).
     int compute_lcp(const std::vector<int32_t>& prompt_ids, int max_len = -1) const {
         const int n_prompt = (max_len >= 0)
