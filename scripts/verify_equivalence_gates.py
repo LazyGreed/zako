@@ -1155,6 +1155,20 @@ def evaluate_statistical_equivalence_pair(
             "chi2": 0.0, "p_chi2": 1.0, "g_stat": 0.0, "p_g": 1.0, "df": 0, "cramers_v": 0.0, "k_categories": 0
         }
 
+    # Power for the first speculative verify token (s[1]) must use draw counts: one s[1]
+    # per draw. Pooling sequence tokens inflates N and can hide an underpowered step 1.
+    if ref_step1 and cand_step1:
+        tvd_power_step1: Optional[Dict[str, Any]] = compute_tvd_power(
+            len(ref_step1),
+            len(cand_step1),
+            delta_tvd=config.delta_tvd,
+            k_categories=max(2, chi_g_s1["k_categories"]),
+            alpha=config.alpha,
+            target_power=config.min_power,
+        )
+    else:
+        tvd_power_step1 = None
+
     # Per-draw continuous metrics for TOST + empirical bootstrap CIs
     ref_entropies = [shannon_entropy(s) for s in ref_seqs]
     cand_entropies = [shannon_entropy(s) for s in cand_seqs]
@@ -1197,6 +1211,18 @@ def evaluate_statistical_equivalence_pair(
         reasons.append(
             f"INSUFFICIENT_POWER: TVD power={tvd_power['achieved_power']:.3f} < {config.min_power:.2f} "
             f"(need ~{tvd_power['required_n_per_group']} tokens/group for delta_tvd={config.delta_tvd})"
+        )
+    if tvd_power_step1 is None:
+        insufficient_power = True
+        reasons.append(
+            "INSUFFICIENT_POWER: no step-1 (s[1]) first speculative verify token draws to test"
+        )
+    elif tvd_power_step1["achieved_power"] < config.min_power:
+        insufficient_power = True
+        reasons.append(
+            f"INSUFFICIENT_POWER: step-1 TVD power={tvd_power_step1['achieved_power']:.3f} < {config.min_power:.2f} "
+            f"(draws ref={len(ref_step1)}, cand={len(cand_step1)}; "
+            f"need ~{tvd_power_step1['required_n_per_group']} draws/group for delta_tvd={config.delta_tvd})"
         )
     if tost_entropy["status"] == "INSUFFICIENT_POWER":
         insufficient_power = True
@@ -1265,6 +1291,7 @@ def evaluate_statistical_equivalence_pair(
         "raw_unbinned_tvd_step1": round(raw_tvd_s1, 6),
         "tvd_bootstrap": tvd_boot,
         "tvd_power": tvd_power,
+        "tvd_power_step1": tvd_power_step1,
         "chi2_g_pool": chi_g_pool,
         "chi2_g_step1": chi_g_s1,
         "tost_entropy": tost_entropy,

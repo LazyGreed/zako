@@ -48,8 +48,8 @@ def _draw_categorical_seqs(
 
 def test_statistical_equivalence_passes_for_same_distribution():
     weights = [0.25, 0.20, 0.15, 0.12, 0.10, 0.08, 0.06, 0.04]
-    ref = _draw_categorical_seqs(weights, n_draws=120, seq_len=16, seed=1001)
-    cand = _draw_categorical_seqs(weights, n_draws=120, seq_len=16, seed=2002)
+    ref = _draw_categorical_seqs(weights, n_draws=1000, seq_len=16, seed=1001)
+    cand = _draw_categorical_seqs(weights, n_draws=1000, seq_len=16, seed=2002)
     cfg = veg.StatisticalEquivalenceConfig(
         delta_tvd=0.10,
         delta_entropy=0.25,
@@ -330,7 +330,7 @@ def test_dry_run_cli_json_output_and_exit_code(tmp_path: Path):
             "--dry-run",
             "--profile", "sm_120a",
             "--mode", "all",
-            "--draws", "128",
+            "--draws", "1000",
             "--max-new", "16",
             "--n-boot", "150",
             "--out", str(out_file),
@@ -389,7 +389,7 @@ def test_top_k_binned_multinomial_eliminates_sparse_vocab_bias_and_keeps_shift_d
     total_w = sum(weights)
     probs = [w / total_w for w in weights]
 
-    def _draw_seqs(p_vec, seed_base, n_draws=64, seq_len=32):
+    def _draw_seqs(p_vec, seed_base, n_draws=1200, seq_len=32):
         r = random.Random(seed_base)
         return [r.choices(vocab, weights=p_vec, k=seq_len) for _ in range(n_draws)]
 
@@ -569,3 +569,59 @@ def test_greedy_reference_stability():
     )
     assert res_absent["passed"] is False
     assert "short_prompt" in res_absent["unstable_reference_cases"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 M0f: Step-1 (first speculative verify token, s[1]) power uses draw counts
+# ---------------------------------------------------------------------------
+
+def _alternating_binary_seqs(n_draws: int, seq_len: int = 100) -> list[list[int]]:
+    """Balanced first speculative draws (s[1] alternates) inside long binary sequences."""
+    return [[(i % 2 + j) % 2 for j in range(seq_len)] for i in range(n_draws)]
+
+
+def test_step1_power_uses_draw_boundaries_not_pooled_tokens():
+    """32 long balanced draws: pooled power ~0.947 but step-1 power ~0.049 -> INSUFFICIENT_POWER."""
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.05, n_boot=100)
+    res = veg.evaluate_statistical_equivalence_pair(
+        _alternating_binary_seqs(32), _alternating_binary_seqs(32), config=cfg
+    )
+    assert res["status"] == "INSUFFICIENT_POWER", res["reasons"]
+    assert res["equivalent"] is False
+    # Pooled token power stays high; the step-1 check is what catches the shortfall.
+    assert res["tvd_power"]["achieved_power"] == pytest.approx(0.947352, abs=1e-5)
+    assert res["tvd_power_step1"]["achieved_power"] == pytest.approx(0.049438, abs=1e-5)
+    # Step 1 is s[1], not s[0]: the power is computed on one draw per sequence.
+    assert res["tvd_power_step1"]["noncentrality"] == pytest.approx(64 * 0.05 ** 2, rel=1e-6)
+
+
+def test_step1_power_passes_at_2000_balanced_draws():
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.05, n_boot=50)
+    res = veg.evaluate_statistical_equivalence_pair(
+        _alternating_binary_seqs(2000, seq_len=2),
+        _alternating_binary_seqs(2000, seq_len=2),
+        config=cfg,
+    )
+    assert res["tvd_power_step1"]["achieved_power"] == pytest.approx(0.865331, abs=1e-5)
+    assert res["status"] == "EQUIVALENT", res["reasons"]
+
+
+def test_missing_step1_stays_inconclusive():
+    """Sequences with only s[0] cannot establish step-1 equivalence."""
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.20, n_boot=50)
+    ref = [[i % 2] for i in range(64)]
+    cand = [[i % 2] for i in range(64)]
+    res = veg.evaluate_statistical_equivalence_pair(ref, cand, config=cfg)
+    assert res["tvd_power_step1"] is None
+    assert res["status"] == "INSUFFICIENT_POWER", res["reasons"]
+    assert res["equivalent"] is False
+    assert any("step-1" in r for r in res["reasons"])
+
+
+def test_shifted_step1_draws_are_not_declared_equivalent():
+    ref = _alternating_binary_seqs(32)
+    cand = [[s[0], 0] + s[2:] for s in _alternating_binary_seqs(32)]
+    cfg = veg.StatisticalEquivalenceConfig(delta_tvd=0.05, n_boot=100)
+    res = veg.evaluate_statistical_equivalence_pair(ref, cand, config=cfg)
+    assert res["tvd_step1"] == pytest.approx(0.5, abs=1e-6)
+    assert res["equivalent"] is False
