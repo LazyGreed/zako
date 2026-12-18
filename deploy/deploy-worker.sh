@@ -48,7 +48,7 @@ if [[ -z "$REVISION" || -z "$BINARY" || -z "$DIGEST" ]]; then
     usage
     exit 2
 fi
-if [[ ! "$REVISION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+if [[ ! "$REVISION" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$REVISION" =~ ^\.+$ ]]; then
     echo "deploy-worker: invalid revision name: $REVISION" >&2
     exit 2
 fi
@@ -89,21 +89,67 @@ prev=""
 if [[ -L "$CURRENT" ]]; then
     prev="$(readlink "$CURRENT")"
 fi
+prior_revision=""
+[[ -r "$REVISION_FILE" ]] && prior_revision="$(cat "$REVISION_FILE")"
+prior_previous=""
+[[ -r "$PREVIOUS" ]] && prior_previous="$(cat "$PREVIOUS")"
+
+restore_on_failure() {
+    local reason="$1"
+    rm -f "$CURRENT.tmp"
+    if [[ -n "$prev" && -x "$prev/zako-worker" ]]; then
+        if "$SELF_DIR/rollback-worker.sh" --to "$prev" --reason "$reason"; then
+            echo "deploy-worker: rollback to $(basename "$prev") succeeded" >&2
+            return 0
+        fi
+        echo "deploy-worker: ROLLBACK FAILED for $prev ($reason)" >&2
+        return 1
+    fi
+    # First deploy or a broken pre-existing link: restore the exact prior state.
+    rm -f "$CURRENT"
+    if [[ -n "$prev" ]]; then
+        ln -s "$prev" "$CURRENT"
+    fi
+    if [[ -n "$prior_revision" ]]; then
+        printf '%s\n' "$prior_revision" > "$REVISION_FILE"
+    else
+        rm -f "$REVISION_FILE"
+    fi
+    if [[ -n "$prior_previous" ]]; then
+        printf '%s\n' "$prior_previous" > "$PREVIOUS"
+    else
+        rm -f "$PREVIOUS"
+    fi
+    if [[ -n "$prev" ]]; then
+        if "$SYSTEMCTL" --user restart "$SERVICE"; then
+            echo "deploy-worker: restored prior link $prev ($reason)" >&2
+            return 0
+        fi
+        echo "deploy-worker: ROLLBACK FAILED: restart of restored $prev failed ($reason)" >&2
+        return 1
+    fi
+    echo "deploy-worker: no previous release; restored empty install state ($reason)" >&2
+    return 0
+}
 
 mkdir -p "$RELEASES"
-staging="$RELEASES/.staging.$$"
-rm -rf "$staging"
-mkdir -p "$staging"
+staging="$(mktemp -d "$RELEASES/.staging.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 
 install -m 0755 "$BINARY" "$staging/zako-worker"
+staged_actual="$(sha256sum "$staging/zako-worker" | awk '{print $1}')"
+if [[ "$staged_actual" != "$DIGEST" ]]; then
+    echo "deploy-worker: staged binary digest mismatch: expected $DIGEST, got $staged_actual" >&2
+    exit 1
+fi
 printf '%s\n' "$DIGEST" > "$staging/SHA256"
 printf '%s\n' "$REVISION" > "$staging/REVISION"
 
 target="$RELEASES/$REVISION"
 if [[ -e "$target" ]]; then
     staged_digest="$(cat "$target/SHA256" 2>/dev/null || true)"
-    if [[ "$staged_digest" != "$DIGEST" ]]; then
+    existing_actual="$(sha256sum "$target/zako-worker" 2>/dev/null | awk '{print $1}')"
+    if [[ "$staged_digest" != "$DIGEST" || "$existing_actual" != "$DIGEST" ]]; then
         echo "deploy-worker: release $REVISION already exists with a different digest" >&2
         exit 1
     fi
@@ -111,7 +157,8 @@ else
     mv "$staging" "$target"
 fi
 
-if [[ -n "$prev" && -x "$prev/zako-worker" ]]; then
+# A redeploy of the active release must not clobber the rollback target.
+if [[ -n "$prev" && "$prev" != "$target" && -x "$prev/zako-worker" ]]; then
     printf '%s\n' "$prev" > "$PREVIOUS"
 fi
 
@@ -121,14 +168,12 @@ printf '%s\n' "$REVISION" > "$REVISION_FILE"
 
 if ! restart_service; then
     echo "deploy-worker: service restart failed; restoring previous release" >&2
-    "$SELF_DIR/rollback-worker.sh" --reason restart-failed || true
-    exit 1
+    if restore_on_failure restart-failed; then exit 1; else exit 3; fi
 fi
 
 if ! probe_health "$target" "$REVISION"; then
     echo "deploy-worker: revision $REVISION failed its health probe; restoring previous release" >&2
-    "$SELF_DIR/rollback-worker.sh" --reason health-failed || true
-    exit 1
+    if restore_on_failure health-failed; then exit 1; else exit 3; fi
 fi
 
 echo "deploy-worker: revision $REVISION is staged at $target and healthy"

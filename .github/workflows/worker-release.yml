@@ -27,6 +27,16 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Validate revision matches checkout
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          if [ "$REVISION" != "$GITHUB_SHA" ]; then
+            echo "revision $REVISION does not match checked-out $GITHUB_SHA" >&2
+            exit 1
+          fi
+
       - name: Build worker
         run: cargo build --manifest-path services/Cargo.toml --release -p zako-worker -j1
 
@@ -42,7 +52,7 @@ jobs:
           fi
 
       - name: Run deploy flow tests
-        run: python -m pytest -q tests/test_worker_deploy.py
+        run: python -m unittest discover -s tests -p 'test_worker_deploy.py' -v
 
       - name: Simulate staging and restart
         env:

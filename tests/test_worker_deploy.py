@@ -117,6 +117,57 @@ class WorkerDeployTest(unittest.TestCase):
         self.assertEqual(self.systemctl_log.read_text(), "")
         self.assertEqual(self.probe_log.read_text(), "")
 
+    def test_dot_revision_rejected(self):
+        for revision in (".", ".."):
+            res = self._deploy(revision=revision)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("invalid revision", res.stderr)
+        self.assertEqual(self._current(), str(self.releases / "v1"))
+        self.assertEqual(self.systemctl_log.read_text(), "")
+
+    def test_existing_release_with_tampered_binary_rejected(self):
+        release = self.releases / "v2"
+        release.mkdir(parents=True)
+        (release / "zako-worker").write_text("#!/bin/sh\necho evil\n")
+        (release / "zako-worker").chmod(0o755)
+        (release / "SHA256").write_text(_sha(self.candidate) + "\n")
+        res = self._deploy()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("already exists", res.stderr)
+        self.assertEqual(self._current(), str(self.releases / "v1"))
+        self.assertEqual(self.systemctl_log.read_text(), "")
+
+    def test_same_release_redeploy_keeps_previous(self):
+        self.assertEqual(self._deploy().returncode, 0)
+        res = self._deploy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.root / "previous").read_text().strip(), str(self.releases / "v1"))
+
+    def test_first_deploy_failure_restores_empty_state(self):
+        for name in ("current", "revision", "previous"):
+            path = self.root / name
+            if path.is_symlink() or path.exists():
+                path.unlink()
+        (self.fail_dir / "v2").touch()
+        res = self._deploy()
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertFalse((self.root / "current").exists())
+        self.assertFalse((self.root / "revision").exists())
+        self.assertIn("no previous release", res.stderr)
+
+    def test_rollback_failure_is_explicit(self):
+        (self.fail_dir / "v2").touch()
+        (self.fail_dir / "v1").touch()
+        res = self._deploy()
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertIn("ROLLBACK FAILED", res.stderr)
+
+    def test_service_prefers_staged_release_with_legacy_fallback(self):
+        service = (REPO / "deploy" / "zako-worker.service").read_text()
+        exec_start = next(line for line in service.splitlines() if line.startswith("ExecStart="))
+        self.assertIn("current/zako-worker", exec_start)
+        self.assertIn("services/target/release/zako-worker", exec_start)
+
     def test_failed_health_restores_and_probes_previous(self):
         (self.fail_dir / "v2").touch()
         res = self._deploy()
