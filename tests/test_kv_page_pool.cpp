@@ -1,4 +1,5 @@
 #include <cassert>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -314,6 +315,154 @@ static void test_slot_growth_rollback_on_exhaustion() {
     assert(pool.vram_free_count() == 2);
 }
 
+static void test_cow_failure_retry_and_neighbor_isolation() {
+    PagedKvPool pool;
+    // Two VRAM pages, host overflow disabled.
+    pool.init(/*page_tokens=*/256,
+              /*max_slots=*/4,
+              /*max_logical_pages_per_slot=*/8,
+              /*vram_pages=*/2,
+              /*slab_pages=*/0,
+              /*bytes_per_page_all_layers=*/1024);
+
+    // Slot 0 owns page 0 and registers its prefix hash.
+    assert(pool.ensure_slot_pages(0, 256));
+    const int32_t p0 = pool.slot_page_table_row(0)[0];
+    assert(p0 == 0);
+    const std::vector<int32_t> toks(256, 11);
+    const uint64_t h = hash_prefix_page(0ULL, toks.data(), toks.size());
+    assert(pool.register_prefix_page(0, 0, h));
+
+    // Slot 1 forks the prefix page -> refcount 2.
+    assert(pool.attach_prefix_page(1, 0, h));
+    assert(pool.page_refcount(p0) == 2);
+    assert(pool.slot_page_table_row(1)[0] == p0);
+
+    // Slot 2 consumes the last VRAM page: CoW has no page to allocate.
+    assert(pool.ensure_slot_pages(2, 256));
+    const int32_t p1 = pool.slot_page_table_row(2)[0];
+    assert(pool.vram_free_count() == 0);
+
+    // Allocation failure is atomic: no copy, no remap, no refcount change.
+    int copy_calls = 0;
+    assert(pool.prepare_write_page(1, 0, [&](int32_t, int32_t) { ++copy_calls; }) == -1);
+    assert(copy_calls == 0);
+    assert(pool.slot_page_table_row(1)[0] == p0);
+    assert(pool.page_refcount(p0) == 2);
+    assert(pool.vram_free_count() == 0);
+
+    // Invalid coordinates and ranges are rejected without mutation.
+    assert(pool.prepare_write_page(-1, 0, nullptr) == -1);
+    assert(pool.prepare_write_page(1, -1, nullptr) == -1);
+    assert(pool.prepare_write_page(1, 8, nullptr) == -1);
+    assert(pool.prepare_write_page(1, 1, nullptr) == -1); // beyond reserved pages
+    assert(!pool.attach_prefix_page(1, 8, h));
+    assert(!pool.register_prefix_page(1, 8, h));
+    assert(!pool.attach_phys_page(1, 8, p0));
+    assert(pool.page_refcount(p0) == 2);
+
+    // The untouched prefix page still resolves for a neighbor after the failure.
+    assert(pool.attach_prefix_page(3, 0, h));
+    assert(pool.slot_page_table_row(3)[0] == p0);
+    assert(pool.page_refcount(p0) == 3);
+
+    // Free the neighbor page and retry: CoW succeeds and copies exactly once.
+    pool.release_slot(2);
+    assert(pool.vram_free_count() == 1);
+    int32_t copied_dst = -1;
+    int32_t copied_src = -1;
+    const int32_t p_new = pool.prepare_write_page(1, 0, [&](int32_t dst, int32_t src) {
+        ++copy_calls;
+        copied_dst = dst;
+        copied_src = src;
+    });
+    assert(copy_calls == 1);
+    assert(p_new == p1);
+    assert(copied_dst == p_new && copied_src == p0);
+    assert(pool.slot_page_table_row(1)[0] == p_new);
+    assert(pool.page_refcount(p0) == 2); // slots 0 and 3 still share
+    assert(pool.page_refcount(p_new) == 1);
+    assert(pool.slot_page_table_row(0)[0] == p0);
+    assert(pool.slot_page_table_row(3)[0] == p0);
+    assert(pool.vram_free_count() == 0);
+
+    // The CoW target is now exclusive: a second write does not copy again.
+    assert(pool.prepare_write_page(1, 0, [&](int32_t, int32_t) { ++copy_calls; }) == p_new);
+    assert(copy_calls == 1);
+    assert(pool.page_refcount(p_new) == 1);
+
+    pool.release_slot(0);
+    pool.release_slot(1);
+    pool.release_slot(3);
+    assert(pool.vram_free_count() == 2);
+}
+
+static void test_prefix_fork_hole_fill_atomicity() {
+    PagedKvPool pool;
+    pool.init(/*page_tokens=*/256,
+              /*max_slots=*/3,
+              /*max_logical_pages_per_slot=*/8,
+              /*vram_pages=*/3,
+              /*slab_pages=*/0,
+              /*bytes_per_page_all_layers=*/1024);
+
+    // Slot 0 owns page 0 and registers its prefix hash.
+    assert(pool.ensure_slot_pages(0, 256));
+    const int32_t p0 = pool.slot_page_table_row(0)[0];
+    const std::vector<int32_t> toks(256, 21);
+    const uint64_t h = hash_prefix_page(0ULL, toks.data(), toks.size());
+    assert(pool.register_prefix_page(0, 0, h));
+
+    // Out-of-order prefix fork at logical page 3 leaves holes 1 and 2.
+    assert(pool.attach_prefix_page(0, 3, h));
+    assert(pool.slot_reserved_pages(0) == 4);
+    assert(pool.page_refcount(p0) == 2);
+    assert(pool.slot_page_table_row(0)[1] == -1);
+    assert(pool.slot_page_table_row(0)[2] == -1);
+
+    // Neighbor takes one VRAM page, leaving exactly one free page.
+    assert(pool.ensure_slot_pages(1, 256));
+    const int32_t neighbor = pool.slot_page_table_row(1)[0];
+    assert(pool.vram_free_count() == 1);
+
+    // Four logical pages need holes 1 and 2 but only one page is free:
+    // must fail atomically, preserving existing/shared/neighbor pages.
+    assert(!pool.ensure_slot_pages(0, 4 * 256));
+    assert(pool.slot_reserved_pages(0) == 4);
+    assert(pool.slot_page_table_row(0)[0] == p0);
+    assert(pool.slot_page_table_row(0)[1] == -1);
+    assert(pool.slot_page_table_row(0)[2] == -1);
+    assert(pool.slot_page_table_row(0)[3] == p0);
+    assert(pool.page_refcount(p0) == 2);
+    assert(pool.slot_page_table_row(1)[0] == neighbor);
+    assert(pool.page_refcount(neighbor) == 1);
+    assert(pool.vram_free_count() == 1);
+
+    // Huge token counts must be rejected by range, not wrap into a no-op success.
+    assert(!pool.ensure_slot_pages(0, INT_MAX));
+    assert(pool.slot_reserved_pages(0) == 4);
+
+    // Free the neighbor and retry: both holes fill, shared pages untouched.
+    pool.release_slot(1);
+    assert(pool.vram_free_count() == 2);
+    assert(pool.ensure_slot_pages(0, 4 * 256));
+    assert(pool.slot_reserved_pages(0) == 4);
+    assert(pool.slot_page_table_row(0)[0] == p0);
+    assert(pool.slot_page_table_row(0)[3] == p0);
+    const int32_t hole1 = pool.slot_page_table_row(0)[1];
+    const int32_t hole2 = pool.slot_page_table_row(0)[2];
+    assert(hole1 >= 0 && hole2 >= 0 && hole1 != hole2);
+    assert(pool.page_refcount(p0) == 2);
+    assert(pool.vram_free_count() == 0);
+
+    // Filled holes are writable.
+    assert(pool.prepare_write_page(0, 1, nullptr) == hole1);
+    assert(pool.prepare_write_page(0, 2, nullptr) == hole2);
+
+    pool.release_slot(0);
+    assert(pool.vram_free_count() == 3);
+}
+
 static void test_parked_slot_scheduler() {
     ParkedSlotScheduler sched;
     sched.init(16, 48);
@@ -478,6 +627,8 @@ int main() {
     test_vram_first_and_lazy_host_overflow();
     test_cow_prefix_sharing_and_release();
     test_slot_growth_rollback_on_exhaustion();
+    test_cow_failure_retry_and_neighbor_isolation();
+    test_prefix_fork_hole_fill_atomicity();
     test_parked_slot_scheduler();
     test_zero_nvme_telemetry_and_pool_writes();
     std::printf("test_kv_page_pool: ALL TESTS PASSED\n");
