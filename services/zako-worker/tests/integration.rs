@@ -1091,6 +1091,166 @@ impl EngineFactory for ReplicaFactory {
 }
 
 #[tokio::test]
+async fn qwen_native_dispatch() {
+    use std::os::unix::fs::PermissionsExt;
+    use zako_worker::{EngineEvent, SubprocessEngineFactory};
+
+    // Run the test executable as the child so the real spawn, env and timeout paths are exercised.
+    if let Ok(path) = std::env::var("TEST_QWEN_SOCKET") {
+        assert_eq!(std::env::var("BW_PAGED_KV").unwrap(), "0");
+        assert_eq!(std::env::var("ZAKO_BATCH_FAIR_PREFILL").unwrap(), "1");
+        assert_eq!(
+            std::env::var("ZAKO_BATCH_INTERACTIVE_PREFILL").unwrap(),
+            "1"
+        );
+        assert!(std::env::var_os("ZAKO_CHUNKED_PREFILL_TOKENS").is_none());
+        let args = std::env::var("TEST_QWEN_ARGS").unwrap();
+        for flag in [
+            "--ipc-batch",
+            "--max-seq 262144",
+            "--max-slots 2",
+            "--mode hybrid",
+        ] {
+            assert!(args.contains(flag), "{args}");
+        }
+        let server = ZkipServer::bind_path(path).unwrap();
+        let mut clients = Vec::new();
+        for i in 0..2 {
+            let mut conn = server.accept().await.unwrap();
+            if i == 1 && args.contains("stall") {
+                std::future::pending::<()>().await;
+            }
+            let ready = ReadyInfo {
+                max_slots: 2,
+                max_ctx: if i == 1 && args.contains("short") {
+                    65536
+                } else {
+                    131072
+                },
+                caps_flags: if args.contains(&format!("nocap{i}")) {
+                    0
+                } else {
+                    256
+                },
+            };
+            conn.write_frame(&ZkipFrame::new(0, 0, ZkipMessage::Ready(ready)))
+                .await
+                .unwrap();
+            clients.push(conn);
+        }
+        for conn in &mut clients {
+            let frame = conn.read_frame().await.unwrap();
+            assert!(matches!(frame.message, ZkipMessage::Add(_)));
+            conn.write_frame(&ZkipFrame::new(frame.req_id, 0, ZkipMessage::Tok(vec![1])))
+                .await
+                .unwrap();
+        }
+        return; // Simulate shared process failure with both requests in flight.
+    }
+    if std::env::var_os("TEST_QWEN_PARENT").is_none() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "qwen_native_dispatch"])
+            .env("TEST_QWEN_PARENT", "1")
+            .env("ZAKO_QWEN4_REPLICAS", "2")
+            .env("ZAKO_QWEN4_NATIVE_BATCH", "1")
+            .env("TEST_QWEN_BINARY", std::env::current_exe().unwrap())
+            .env("ZAKO_CHUNKED_PREFILL_TOKENS", "512")
+            .env("BW_PAGED_KV", "1")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("native_qwen_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let bin = dir.join("zako-core");
+    let launches = dir.join("launches");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+printf '%s\n' "$$" >> "$(dirname "$0")/launches"
+export TEST_QWEN_ARGS="$*" TEST_QWEN_SOCKET="$2"
+exec "$TEST_QWEN_BINARY" --exact qwen_native_dispatch
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "qwen4-35b-a3b";
+    let mut entry = make_entry(id, 10.0, true, 1, false, false);
+    entry.engine = Some(bin.clone());
+    entry.max_seq = 131072;
+    entry.mode = Some("lookup".into());
+    let budget = entry.estimated_memory_gib(2);
+    let factory = Arc::new(SubprocessEngineFactory::new(Duration::from_secs(1)));
+    let mut other = entry.clone();
+    other.supports_vision = Some(true);
+    assert!(!zako_worker::build_engine_args(&bin, &other, &dir).contains(&"--ipc-batch".into()));
+    other = entry.clone();
+    other.max_memory_gib = Some(entry.estimated_memory_gib(1));
+    let capped = ModelPool::new(budget, None, vec![other], factory.clone());
+    assert!(matches!(
+        capped.acquire(id, false, false).await,
+        Err(WorkerError::InsufficientMemory { .. })
+    ));
+    assert!(!launches.exists());
+    for case in ["nocap0", "nocap1", "short", "stall", "ok"] {
+        entry.extra_args = vec![case.into()];
+        let pool = ModelPool::new(budget, None, vec![entry.clone()], factory.clone());
+        assert_eq!(
+            pool.health_snapshot().await.models[0].dispatch_concurrency,
+            None
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), pool.acquire(id, false, false))
+            .await
+            .unwrap();
+        if case != "ok" {
+            let err = result.err().expect("bad native Ready accepted").to_string();
+            let expected = if case == "stall" {
+                "timed out waiting"
+            } else {
+                "expected native batch Ready"
+            };
+            assert!(err.contains(expected), "{case}: {err}");
+            assert_eq!(
+                pool.health_snapshot().await.models[0].dispatch_concurrency,
+                None
+            );
+            continue;
+        }
+        let (_, handle) = result.unwrap();
+        let model = &pool.health_snapshot().await.models[0];
+        assert_eq!(model.dispatch_concurrency, Some(2));
+        assert_eq!(model.context_window, 131072);
+        assert_eq!(model.estimated_memory_gib, budget);
+        let (_, mut a) = handle.generate_stream(stream_request()).await.unwrap();
+        let (_, mut b) = handle.generate_stream(stream_request()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for rx in [&mut a, &mut b] {
+                assert!(matches!(rx.recv().await, Some(EngineEvent::Tokens { .. })));
+                assert!(matches!(rx.recv().await, Some(EngineEvent::Error { .. })));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!handle.is_alive());
+        assert_eq!(
+            pool.health_snapshot().await.models[0].dispatch_concurrency,
+            None
+        );
+        pool.shutdown_all().await;
+    }
+    let pids = std::fs::read_to_string(launches).unwrap();
+    assert_eq!(pids.lines().count(), 5);
+    for pid in pids.lines() {
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} survived"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn qwen_replica_dispatch() {
     // Isolate the worker opt-in from every other pool constructed by the test harness.
     if std::env::var("ZAKO_QWEN4_REPLICAS").as_deref() != Ok("2") {

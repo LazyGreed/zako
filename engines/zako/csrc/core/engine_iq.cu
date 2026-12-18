@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <cstdlib>
 #include "../include/zako_ipc_uds.hpp"
+#include "qwen_batch_ipc.hpp"
 #include <cstring>
 #include <cstdint>
 #include <cmath>
@@ -288,6 +289,7 @@ int main(int argc, char** argv) {
     bool ignore_eos = false;
     bool serve_stdin = false;
     bool serve_batch = false;
+    bool ipc_batch = false;
     std::string ipc_uds_path = "";
     int max_slots = 1;
     int max_parked_slots = 0;
@@ -322,6 +324,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--serve-batch")     serve_batch  = true;
+        else if (a == "--ipc-batch")       ipc_batch = true;
         else if (a == "--ipc-uds")         ipc_uds_path = next();
         else if (a == "--max-slots")       max_slots    = std::max(1, std::min(Qwen4IQEngine::MAX_BATCH_SLOTS, std::stoi(next())));
         else if (a == "--max-parked-slots") max_parked_slots = std::max(0, std::min(48, std::stoi(next())));
@@ -359,6 +362,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (ipc_batch) {
+        if (ipc_uds_path.empty() || max_slots != 2 || serve_stdin || bench_batch) {
+            fprintf(stderr, "--ipc-batch requires --ipc-uds and --max-slots 2\n");
+            return 1;
+        }
+        setenv("BW_PAGED_KV", "0", 1);
+        serve_batch = true;
+    }
     int saved_proto_stdout_fd = -1;
     if (serve_stdin || serve_batch) {
         fflush(stdout);
@@ -520,7 +531,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (!ipc_uds_path.empty()) {
+    if (!ipc_batch && !ipc_uds_path.empty()) {
         std::vector<int64_t> w_ids = {9707, 1879};
         double wp = 0.0, wd = 0.0, wa = 1.0;
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
@@ -689,6 +700,7 @@ int main(int argc, char** argv) {
             int64_t cur_tok = 0;
             int start_in_think = -1;
             bool in_think = false;
+            bool emit_think = false;
             int think_tokens_generated = 0;
             int think_budget = Qwen4IQEngine::SamplingParams::default_thinking_token_budget();
             Qwen4IQEngine::SamplingParams sp;
@@ -782,7 +794,90 @@ int main(int argc, char** argv) {
         std::atomic<bool> cancel_pending{false};
         std::atomic<int> pending_count{0};
         std::atomic<bool> quit_flag{false};
-        std::thread reader([&]() {
+        zako_ipc::BatchBridge bridge;
+        auto enqueue = [&](Req r, int req_max_new) {
+            r.sp.thinking_token_budget = r.think_budget;
+            r.sp.start_in_think = r.start_in_think;
+            r.in_think = r.sp.detect_in_think_from_prompt(r.prompt);
+            r.emit_think = r.in_think;
+            {
+                uint64_t seed_val = r.sp.seed;
+                if (seed_val == 0) {
+                    uint64_t ts = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+                    uint64_t h  = (uint64_t)std::hash<std::string>{}(r.id);
+                    seed_val = ts ^ (h * 0x9e3779b97f4a7c15ULL);
+                    if (seed_val == 0) seed_val = 0x5a6b7c8d9e0f1234ULL;
+                }
+                r.rng.seed(seed_val);
+                r.tree_rng_state = r.rng();
+                if (r.sp.repetition_penalty != 1.0f && r.sp.repetition_penalty > 0.0f) {
+                    size_t start_i = (r.prompt.size() > 64) ? (r.prompt.size() - 64) : 0;
+                    for (size_t i = start_i; i < r.prompt.size(); ++i) r.recent_set.insert(r.prompt[i]);
+                }
+            }
+            int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
+            char ctx_err[256] = {};
+            if (!bw_contract::HardwareProfile::validate_context_bounds((int)r.prompt.size(), req_max_new, max_ctx_limit, false, ctx_err, sizeof(ctx_err))) {
+                if (ipc_batch) bridge.error(r.id, std::string("context_overflow: ") + ctx_err);
+                else proto_writer.push(fmt_proto("ERR %s context_overflow %s\n", r.id.c_str(), ctx_err));
+                return;
+            }
+            int batch_avail = max_ctx_limit - (int)r.prompt.size() - 16;
+            r.max_new = std::max(1, std::min(batch_avail, req_max_new));
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                r.enqueue_seq = next_enqueue_seq++;
+                r.enqueued_at = std::chrono::steady_clock::now();
+                pending.push_back(std::move(r));
+                pending_count.fetch_add(1, std::memory_order_release);
+            }
+            q_cv.notify_one();
+        };
+        auto cancel_request = [&](const std::string& id) {
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                cancel_before[id] = next_enqueue_seq;
+                cancel_pending.store(true);
+            }
+            q_cv.notify_one();
+        };
+        auto quit = [&]() {
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                quit_flag.store(true);
+            }
+            q_cv.notify_all();
+        };
+        int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
+        std::thread reader;
+        if (ipc_batch) {
+            auto add = [enqueue, &bridge](const std::string& id, uint32_t flags, const zako_ipc::ZkipAddReq& req) {
+                if (std::any_of(req.prompt_ids.begin(), req.prompt_ids.end(),
+                                [](uint32_t token) { return token >= VOCAB_SIZE; })) {
+                    bridge.error(id, "invalid_prompt_token");
+                    return;
+                }
+                Req r;
+                r.id = id;
+                r.prompt.assign(req.prompt_ids.begin(), req.prompt_ids.end());
+                r.stops.assign(req.stop_ids.begin(), req.stop_ids.end());
+                const auto& h = req.hdr;
+                r.sp.temperature = std::max(0.0f, h.temperature);
+                r.sp.think_temperature = h.think_temperature;
+                r.sp.top_p = h.top_p;
+                r.sp.top_k = static_cast<int>(h.top_k);
+                r.sp.min_p = std::clamp(h.min_p, 0.0f, 1.0f);
+                r.sp.presence_penalty = h.presence_penalty;
+                r.sp.frequency_penalty = h.frequency_penalty;
+                r.sp.repetition_penalty = h.repetition_penalty;
+                r.sp.seed = h.seed;
+                r.think_budget = static_cast<int>(h.think_budget);
+                r.start_in_think = (flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
+                enqueue(std::move(r), static_cast<int>(h.max_new));
+            };
+            if (eng.use_paged_kv || eng.d_kv_page_table || !bridge.start(ipc_uds_path, max_ctx_limit, eng.has_dflash ? 1u : 0u,
+                                                     add, cancel_request, quit)) return 1;
+        } else reader = std::thread([&]() {
             std::string line;
             while (std::getline(std::cin, line)) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -793,12 +888,7 @@ int main(int argc, char** argv) {
                 int req_max_new = 512;
                 iss >> cmd >> req_id;
                 if (cmd == "CANCEL" && !req_id.empty() && (iss >> std::ws).eof()) {
-                    {
-                        std::lock_guard<std::mutex> lk(q_mtx);
-                        cancel_before[req_id] = next_enqueue_seq;
-                        cancel_pending.store(true);
-                    }
-                    q_cv.notify_one();
+                    cancel_request(req_id);
                     continue;
                 }
                 if (cmd != "ADD" || !(iss >> req_max_new >> req_stops_str >> req_ids_str)) {
@@ -835,50 +925,11 @@ int main(int argc, char** argv) {
                         }
                     } catch (...) {}
                 }
-                r.sp.thinking_token_budget = r.think_budget;
-                r.sp.start_in_think = r.start_in_think;
-                r.in_think = r.sp.detect_in_think_from_prompt(r.prompt);
-                r.think_tokens_generated = 0;
-                {
-                    uint64_t seed_val = r.sp.seed;
-                    if (seed_val == 0) {
-                        uint64_t ts = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
-                        uint64_t h  = (uint64_t)std::hash<std::string>{}(r.id);
-                        seed_val = ts ^ (h * 0x9e3779b97f4a7c15ULL);
-                        if (seed_val == 0) seed_val = 0x5a6b7c8d9e0f1234ULL;
-                    }
-                    r.rng.seed(seed_val);
-                    r.tree_rng_state = r.rng();
-                    if (r.sp.repetition_penalty != 1.0f && r.sp.repetition_penalty > 0.0f) {
-                        size_t start_i = (r.prompt.size() > 64) ? (r.prompt.size() - 64) : 0;
-                        for (size_t i = start_i; i < r.prompt.size(); ++i) r.recent_set.insert(r.prompt[i]);
-                    }
-                }
-                int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
-                char ctx_err[256] = {};
-                if (!bw_contract::HardwareProfile::validate_context_bounds((int)r.prompt.size(), req_max_new, max_ctx_limit, false, ctx_err, sizeof(ctx_err))) {
-                    proto_writer.push(fmt_proto("ERR %s context_overflow %s\n", req_id.c_str(), ctx_err));
-                    continue;
-                }
-                int batch_avail = max_ctx_limit - (int)r.prompt.size() - 16;
-                r.max_new = std::max(1, std::min(batch_avail, req_max_new));
-                {
-                    std::lock_guard<std::mutex> lk(q_mtx);
-                    r.enqueue_seq = next_enqueue_seq++;
-                    r.enqueued_at = std::chrono::steady_clock::now();
-                    pending.push_back(std::move(r));
-                    pending_count.fetch_add(1, std::memory_order_release);
-                }
-                q_cv.notify_one();
+                enqueue(std::move(r), req_max_new);
             }
-            {
-                std::lock_guard<std::mutex> lk(q_mtx);
-                quit_flag.store(true);
-            }
-            q_cv.notify_all();
+            quit();
         });
 
-        int max_ctx_limit = (eng.d_kv_page_table != nullptr) ? eng.max_seq : eng.slot_max_seq;
         if (saved_proto_stdout_fd >= 0) {
             fflush(stdout);
             dup2(saved_proto_stdout_fd, STDOUT_FILENO);
@@ -886,12 +937,13 @@ int main(int argc, char** argv) {
             saved_proto_stdout_fd = -1;
         }
         proto_writer.start_after_dup2();
-        proto_writer.push(fmt_proto("READY %d %d\n", eng.max_slots, max_ctx_limit));
+        if (!ipc_batch) proto_writer.push(fmt_proto("READY %d %d\n", eng.max_slots, max_ctx_limit));
         {
             bool radix_telemetry = true;
             if (const char* env_rt = std::getenv("ZAKO_RADIX_TELEMETRY")) {
                 radix_telemetry = (std::atoi(env_rt) != 0);
             }
+            if (ipc_batch) radix_telemetry = false;
             eng.radix_telemetry_enabled = radix_telemetry;
             eng.radix_kv.set_delta_tracking(radix_telemetry);
         }
@@ -971,6 +1023,13 @@ int main(int argc, char** argv) {
             auto it = cancel_before.find(r.id);
             return it != cancel_before.end() && r.enqueue_seq < it->second;
         };
+        auto emit_token = [&](Req& r) -> std::string {
+            if (!ipc_batch) return fmt_proto("TOK %s %lld\n", r.id.c_str(), (long long)r.cur_tok);
+            // A speculative step can cross a think boundary before its tokens are emitted.
+            r.sp.update_think_state(r.emit_think, r.cur_tok);
+            bridge.token(r.id, r.cur_tok, r.emit_think);
+            return {};
+        };
         auto finish_cancel = [&](const Req& r) {
             if (r.slot >= 0) {
                 eng.release_slot_kv_pages(r.slot);
@@ -978,13 +1037,15 @@ int main(int argc, char** argv) {
                 eng.slot_df_ctx_len[r.slot] = 0;
                 eng.slot_scheduler.release_slot(r.slot);
             }
-            proto_writer.push(fmt_proto("DONE %s %d 0.0 0.0 1.0 cached_tokens=%d cancelled=1\n",
+            if (ipc_batch) bridge.done(r.id, r.gen_cnt, r.cached_tokens, 0, 0, 1, true);
+            else proto_writer.push(fmt_proto("DONE %s %d 0.0 0.0 1.0 cached_tokens=%d cancelled=1\n",
                                         r.id.c_str(), r.gen_cnt, r.cached_tokens));
         };
         bool inflight_batch = false;
         bool inflight_topk32 = false;
         while (true) {
             if (!inflight_batch) {
+            if (ipc_batch && quit_flag.load()) break;
             // Keep the launch row mapping intact until forward_batch_decode_sync retires it.
             if (cancel_pending.load()) {
                 std::lock_guard<std::mutex> lk(q_mtx);
@@ -1082,7 +1143,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (kv_impossible) {
-                    proto_writer.push(fmt_proto("ERR %s oom_kv\n", next_r.id.c_str()));
+                    if (ipc_batch) bridge.error(next_r.id, "oom_kv");
+                    else proto_writer.push(fmt_proto("ERR %s oom_kv\n", next_r.id.c_str()));
                     continue;
                 }
                 if (kv_wait) break;
@@ -1175,12 +1237,13 @@ int main(int argc, char** argv) {
                     next_r.recent_set.insert(next_r.cur_tok);
                     next_r.gen_cnt = 1;
                     next_r.t_dec0 = std::chrono::high_resolution_clock::now();
-                    std::string out_msg = fmt_proto("TOK %s %lld\n", next_r.id.c_str(), (long long)next_r.cur_tok);
+                    std::string out_msg = emit_token(next_r);
                     bool hit_stop = false;
                     for (auto st : next_r.stops) if (next_r.cur_tok == st) hit_stop = true;
                     if (hit_stop || next_r.gen_cnt >= next_r.max_new || next_r.pos >= max_ctx_limit - 2) {
                         double pf_tps = (double)next_r.prompt.size() / std::max(1e-9, next_r.pf_s);
-                        out_msg += fmt_proto("DONE %s %d %.1f 0.0 cached_tokens=%d\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps, next_r.cached_tokens);
+                        if (ipc_batch) bridge.done(next_r.id, next_r.gen_cnt, next_r.cached_tokens, pf_tps, 0, 1);
+                        else out_msg += fmt_proto("DONE %s %d %.1f 0.0 cached_tokens=%d\n", next_r.id.c_str(), next_r.gen_cnt, pf_tps, next_r.cached_tokens);
                         eng.release_slot_kv_pages(free_sl);
                         eng.slot_scheduler.release_slot(free_sl);
                         if (free_sl >= 0 && free_sl < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[free_sl] = false;
@@ -1245,7 +1308,8 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (!pf_ok) {
-                        proto_writer.push(fmt_proto("ERR %s oom_kv\n", pr.id.c_str()));
+                        if (ipc_batch) bridge.error(pr.id, "oom_kv");
+                        else proto_writer.push(fmt_proto("ERR %s oom_kv\n", pr.id.c_str()));
                         eng.release_slot_kv_pages(pr.slot);
                         eng.slot_scheduler.release_slot(pr.slot);
                         if (pr.slot >= 0 && pr.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[pr.slot] = false;
@@ -1272,12 +1336,13 @@ int main(int argc, char** argv) {
                         done_pf.recent_set.insert(done_pf.cur_tok);
                         done_pf.gen_cnt = 1;
                         done_pf.t_dec0 = std::chrono::high_resolution_clock::now();
-                        std::string out_msg = fmt_proto("TOK %s %lld\n", done_pf.id.c_str(), (long long)done_pf.cur_tok);
+                        std::string out_msg = emit_token(done_pf);
                         bool hit_stop = false;
                         for (auto st : done_pf.stops) if (done_pf.cur_tok == st) hit_stop = true;
                         if (hit_stop || done_pf.gen_cnt >= done_pf.max_new || done_pf.pos >= max_ctx_limit - 2) {
                             double pf_tps = (double)done_pf.prompt.size() / std::max(1e-9, done_pf.pf_s);
-                            out_msg += fmt_proto("DONE %s %d %.1f 0.0 cached_tokens=%d\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps, done_pf.cached_tokens);
+                            if (ipc_batch) bridge.done(done_pf.id, done_pf.gen_cnt, done_pf.cached_tokens, pf_tps, 0, 1);
+                            else out_msg += fmt_proto("DONE %s %d %.1f 0.0 cached_tokens=%d\n", done_pf.id.c_str(), done_pf.gen_cnt, pf_tps, done_pf.cached_tokens);
                             eng.release_slot_kv_pages(done_pf.slot);
                             eng.slot_scheduler.release_slot(done_pf.slot);
                             if (done_pf.slot >= 0 && done_pf.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[done_pf.slot] = false;
@@ -1310,7 +1375,8 @@ int main(int argc, char** argv) {
                         double dec_s = std::chrono::duration<double>(t_chk - r.t_dec0).count();
                         double pf_tps = (double)r.prompt.size() / std::max(1e-9, r.pf_s);
                         double dec_tps = (r.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r.gen_cnt - 1) / dec_s) : 0.0;
-                        freed_msg += fmt_proto("DONE %s %d %.1f %.1f cached_tokens=%d\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, r.cached_tokens);
+                        if (ipc_batch) bridge.done(r.id, r.gen_cnt, r.cached_tokens, pf_tps, dec_tps, 1);
+                        else freed_msg += fmt_proto("DONE %s %d %.1f %.1f cached_tokens=%d\n", r.id.c_str(), r.gen_cnt, pf_tps, dec_tps, r.cached_tokens);
                         eng.release_slot_kv_pages(r.slot);
                         eng.slot_scheduler.release_slot(r.slot);
                         if (r.slot >= 0 && r.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[r.slot] = false;
@@ -1391,7 +1457,7 @@ int main(int argc, char** argv) {
                                 r0.recent_set.insert(r0.cur_tok);
                             }
                             r0.gen_cnt++;
-                            proto_writer.push(fmt_proto("TOK %s %lld\n", r0.id.c_str(), (long long)r0.cur_tok));
+                            proto_writer.push(emit_token(r0));
                             for (auto st : r0.stops) if (r0.cur_tok == st) hit_stop = true;
                         }
                         r0.df_steps++;
@@ -1401,7 +1467,8 @@ int main(int argc, char** argv) {
                             double pf_tps = (double)r0.prompt.size() / std::max(1e-9, r0.pf_s);
                             double dec_tps = (r0.gen_cnt > 1 && dec_s > 0.0) ? ((double)(r0.gen_cnt - 1) / dec_s) : 0.0;
                             double avg_acc = (r0.df_steps > 0) ? ((double)r0.df_acc_sum / (double)r0.df_steps) : 1.0;
-                            proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n", r0.id.c_str(), r0.gen_cnt, pf_tps, dec_tps, avg_acc, r0.cached_tokens));
+                            if (ipc_batch) bridge.done(r0.id, r0.gen_cnt, r0.cached_tokens, pf_tps, dec_tps, avg_acc);
+                            else proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n", r0.id.c_str(), r0.gen_cnt, pf_tps, dec_tps, avg_acc, r0.cached_tokens));
                             eng.release_slot_kv_pages(r0.slot);
                             eng.slot_scheduler.release_slot(r0.slot);
                             eng.slot_df_valid[r0.slot] = false;
@@ -1467,7 +1534,7 @@ int main(int argc, char** argv) {
                                 rb.pos++;
                                 rb.cur_tok = b_out_toks[(size_t)b * 8 + k];
                                 rb.gen_cnt++;
-                                proto_writer.push(fmt_proto("TOK %s %lld\n", rb.id.c_str(), (long long)rb.cur_tok));
+                                proto_writer.push(emit_token(rb));
                                 for (auto st : rb.stops) if (rb.cur_tok == st) hit_stop = true;
                             }
                             rb.df_steps++;
@@ -1477,7 +1544,8 @@ int main(int argc, char** argv) {
                                 double pf_tps = (double)rb.prompt.size() / std::max(1e-9, rb.pf_s);
                                 double dec_tps = (rb.gen_cnt > 1 && dec_s > 0.0) ? ((double)(rb.gen_cnt - 1) / dec_s) : 0.0;
                                 double avg_acc = (rb.df_steps > 0) ? ((double)rb.df_acc_sum / (double)rb.df_steps) : 1.0;
-                                proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc, rb.cached_tokens));
+                                if (ipc_batch) bridge.done(rb.id, rb.gen_cnt, rb.cached_tokens, pf_tps, dec_tps, avg_acc);
+                                else proto_writer.push(fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n", rb.id.c_str(), rb.gen_cnt, pf_tps, dec_tps, avg_acc, rb.cached_tokens));
                                 eng.release_slot_kv_pages(rb.slot);
                                 eng.slot_scheduler.release_slot(rb.slot);
                                 if (rb.slot >= 0 && rb.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[rb.slot] = false;
@@ -1593,6 +1661,7 @@ int main(int argc, char** argv) {
                 std::string id;
                 int64_t tok = 0;
                 bool is_done = false;
+                bool in_think = false;
                 int gen_cnt = 0;
                 int cached_tokens = 0;
                 double pf_tps = 0.0;
@@ -1621,6 +1690,7 @@ int main(int argc, char** argv) {
                 EmitRec er;
                 er.id = r.id;
                 er.tok = r.cur_tok;
+                er.in_think = r.emit_think = r.in_think;
                 bool hit_stop = false;
                 for (auto st : r.stops) if (r.cur_tok == st) hit_stop = true;
                 if (hit_stop || r.gen_cnt >= r.max_new || r.pos >= max_ctx_limit - 2) {
@@ -1642,7 +1712,8 @@ int main(int argc, char** argv) {
             active.swap(still_active);
 
             // Pre-launch next GPU decode step immediately when no arrivals/prefills/KV-pressure block us!
-            if (!active.empty() && prefilling.empty() && !cancel_pending.load() && pending_count.load(std::memory_order_acquire) == 0) {
+            if (!(ipc_batch && quit_flag.load()) && !active.empty() && prefilling.empty() &&
+                !cancel_pending.load() && pending_count.load(std::memory_order_acquire) == 0) {
                 const int next_B = (int)active.size();
                 bool kv_safe = (eng.d_kv_page_table == nullptr) || (eng.kv_total_free_and_expandable_pages() >= next_B);
                 bool next_any_sample = false;
@@ -1686,6 +1757,11 @@ int main(int argc, char** argv) {
             std::string proto_batch;
             proto_batch.reserve(emit_recs.size() * 48);
             for (const auto& er : emit_recs) {
+                if (ipc_batch) {
+                    bridge.token(er.id, er.tok, er.in_think);
+                    if (er.is_done) bridge.done(er.id, er.gen_cnt, er.cached_tokens, er.pf_tps, er.dec_tps, er.avg_acc);
+                    continue;
+                }
                 proto_batch += fmt_proto("TOK %s %lld\n", er.id.c_str(), (long long)er.tok);
                 if (er.is_done) {
                     proto_batch += fmt_proto("DONE %s %d %.1f %.1f %.3f cached_tokens=%d\n",

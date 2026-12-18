@@ -83,12 +83,20 @@ fn replica_candidate(entry: &ModelPoolEntry) -> bool {
         && !entry.extra_args.iter().any(|arg| {
             matches!(
                 arg.split('=').next(),
-                Some("--max-slots" | "--ipc-uds" | "--max-seq" | "--vision")
+                Some(
+                    "--max-slots" | "--ipc-uds" | "--max-seq" | "--vision" | "--ipc-batch"
+                        | "--serve-batch" | "--serve-stdin"
+                )
             )
         })
 }
 
+pub(crate) fn native_batch(entry: &ModelPoolEntry) -> bool {
+    std::env::var("ZAKO_QWEN4_NATIVE_BATCH").as_deref() == Ok("1") && replica_candidate(entry)
+}
+
 struct PoolSlot {
+    native: bool,
     replicate: bool,
     entry: ModelPoolEntry,
     effective_max_slots: u32,
@@ -127,8 +135,14 @@ impl PoolSlot {
         };
         let default_max_tokens = self.entry.default_max_tokens();
         let max_output_tokens = default_max_tokens.min(32768);
-        let paired = self.replicate && loaded && self.engine.as_ref().is_some_and(EngineHandle::has_live_pair);
-        let slots = if self.replicate { 1 + u32::from(paired) } else { self.effective_max_slots };
+        let paired = (self.replicate || self.native)
+            && loaded
+            && self.engine.as_ref().is_some_and(EngineHandle::has_live_pair);
+        let slots = if self.replicate || self.native {
+            1 + u32::from(paired)
+        } else {
+            self.effective_max_slots
+        };
         let available_slots = slots
             .saturating_sub(self.active_requests as u32);
         let kv_str = self.entry.kv.as_str().to_string();
@@ -289,8 +303,11 @@ impl ModelPool {
 
         let opted_in = std::env::var("ZAKO_QWEN4_REPLICAS").as_deref() == Ok("2");
         for entry in entries {
-            let replicate = opted_in && replica_candidate(&entry);
-            let effective_max_slots = if replicate {
+            let native = native_batch(&entry);
+            let replicate = !native && opted_in && replica_candidate(&entry);
+            let effective_max_slots = if native {
+                2
+            } else if replicate {
                 1
             } else {
                 entry.effective_max_slots(memory_budget_gib)
@@ -306,6 +323,7 @@ impl ModelPool {
             slots.insert(
                 entry.model_id.clone(),
                 PoolSlot {
+                    native,
                     replicate,
                     entry,
                     effective_max_slots,
@@ -565,13 +583,17 @@ impl ModelPool {
                     wait.await;
                     continue;
                 } else {
+                    let native = guard.slots[&canonical].native;
                     let replicate = guard.slots[&canonical].replicate;
                     let single = if replicate {
                         entry.estimated_memory_gib(1)
                     } else {
                         needed_gib
                     };
-                    if let Some(cap) = entry.max_memory_gib.filter(|&cap| replicate && single > cap) {
+                    if let Some(cap) = entry
+                        .max_memory_gib
+                        .filter(|&cap| (replicate || native) && single > cap)
+                    {
                         return Err(WorkerError::InsufficientMemory {
                             needed_gib: single,
                             budget_gib: cap,
@@ -615,6 +637,14 @@ impl ModelPool {
                             dead.shutdown().await;
                         }
                         let mut result = factory.load(&load_entry).await;
+                        if native {
+                            if let Ok(first) = &mut result {
+                                if let Err(err) = first.connect_batch_peer(load_entry.max_seq).await {
+                                    first.shutdown().await;
+                                    result = Err(err);
+                                }
+                            }
+                        }
                         let mut reserved = single;
                         if let Ok(first) = &mut result {
                             if launch_pair {

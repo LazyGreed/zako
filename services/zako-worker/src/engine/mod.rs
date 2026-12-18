@@ -31,7 +31,8 @@ struct EngineInner {
     ready_info: ReadyInfo,
     client: Mutex<ZkipClient>,
     next_req_id: AtomicU64,
-    alive: AtomicBool,
+    alive: Arc<AtomicBool>,
+    ready_deadline: tokio::time::Instant,
     child: Mutex<Option<Child>>,
     restart_count: AtomicU64,
 }
@@ -80,13 +81,29 @@ impl EngineHandle {
     /// Connect to an already-running `ZKIP` v1 UDS engine server and wait for `Ready`.
     pub async fn connect_uds(
         uds_path: impl Into<PathBuf>,
-        mut child: Option<Child>,
+        child: Option<Child>,
         ready_timeout: Duration,
     ) -> WorkerResult<Self> {
-        let uds_path = uds_path.into();
-        let deadline = tokio::time::Instant::now() + ready_timeout;
+        Self::connect_until(
+            uds_path.into(),
+            child,
+            tokio::time::Instant::now() + ready_timeout,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+    }
+
+    async fn connect_until(
+        uds_path: PathBuf,
+        mut child: Option<Child>,
+        deadline: tokio::time::Instant,
+        alive: Arc<AtomicBool>,
+    ) -> WorkerResult<Self> {
         let mut client = loop {
-            match ZkipClient::connect(&uds_path).await {
+            match tokio::time::timeout_at(deadline, ZkipClient::connect(&uds_path))
+                .await
+                .map_err(|_| WorkerError::Internal("timed out connecting to ZKIP".into()))?
+            {
                 Ok(c) => break c,
                 Err(e) => {
                     if let Some(process) = child.as_mut() {
@@ -99,7 +116,10 @@ impl EngineHandle {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(WorkerError::Ipc(e));
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    tokio::time::sleep_until(
+                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(25)),
+                    )
+                    .await;
                 }
             }
         };
@@ -131,7 +151,8 @@ impl EngineHandle {
                 ready_info,
                 client: Mutex::new(client),
                 next_req_id: AtomicU64::new(1),
-                alive: AtomicBool::new(true),
+                alive,
+                ready_deadline: deadline,
                 child: Mutex::new(child),
                 restart_count: AtomicU64::new(0),
             }),
@@ -153,7 +174,14 @@ impl EngineHandle {
         let uds_path = uds_path.into();
         let _ = std::fs::remove_file(&uds_path);
         let child = spawn_engine_child(&engine_bin, entry, &uds_path)?;
-        let result = Self::connect_uds(&uds_path, Some(child), ready_timeout).await;
+        let result = async {
+            let mut handle = Self::connect_uds(&uds_path, Some(child), ready_timeout).await?;
+            if crate::pool::native_batch(entry) {
+                handle.connect_batch_peer(entry.max_seq).await?;
+            }
+            Ok(handle)
+        }
+        .await;
         if result.is_err() {
             let _ = std::fs::remove_file(uds_path);
         }
@@ -170,6 +198,39 @@ impl EngineHandle {
 
     pub fn is_alive(&self) -> bool {
         self.inner.live() || self.replica.as_ref().is_some_and(|r| r.live())
+    }
+
+    pub(crate) async fn connect_batch_peer(&mut self, ctx: u32) -> WorkerResult<()> {
+        const CAP_NATIVE_BATCH: u32 = 1 << 8;
+        let validate = |info: ReadyInfo| {
+            if info.caps_flags & CAP_NATIVE_BATCH == 0 || info.max_slots != 2 || info.max_ctx != ctx
+            {
+                return Err(WorkerError::Internal(format!(
+                    "expected native batch Ready with two {ctx}-token slots, got {info:?}"
+                )));
+            }
+            Ok(())
+        };
+        validate(self.ready_info())?;
+        if let Some(peer) = &self.replica {
+            return validate(peer.ready_info);
+        }
+        // Both transports die with the same child. Only the primary owns the process.
+        let peer = Self::connect_until(
+            self.inner.uds_path.clone(),
+            None,
+            self.inner.ready_deadline,
+            self.inner.alive.clone(),
+        )
+        .await?;
+        validate(peer.ready_info())?;
+        self.pair(peer);
+        if !self.has_live_pair() {
+            return Err(WorkerError::Internal(
+                "native batch child exited during startup".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn pair(&mut self, other: Self) {
@@ -441,6 +502,7 @@ pub fn build_engine_args_in(
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.to_ascii_lowercase().contains("lamq14"));
 
+    let native = crate::pool::native_batch(entry);
     let mut args = vec![
         "--ipc-uds".to_string(),
         uds_path.to_string_lossy().into_owned(),
@@ -469,23 +531,26 @@ pub fn build_engine_args_in(
     }
 
     args.push("--max-seq".to_string());
-    args.push(entry.max_seq.to_string());
+    if native {
+        args.push((u64::from(entry.max_seq) * 2).to_string());
+        args.push("--ipc-batch".into());
+    } else {
+        args.push(entry.max_seq.to_string());
+    }
 
     if !is_lamq14 || entry.max_slots > 1 {
         args.push("--max-slots".to_string());
-        args.push(entry.max_slots.to_string());
+        args.push(if native { 2 } else { entry.max_slots }.to_string());
     }
 
     args.push("--kv".to_string());
     args.push(entry.kv.as_str().to_string());
 
-    if let Some(mode) = &entry.mode {
-        if is_lamq14 {
-            args.push("--spec-mode".to_string());
-        } else {
-            args.push("--mode".to_string());
+    if !native {
+        if let Some(mode) = &entry.mode {
+            args.push(if is_lamq14 { "--spec-mode" } else { "--mode" }.into());
+            args.push(mode.clone());
         }
-        args.push(mode.clone());
     }
 
     if is_lamq14 {
@@ -501,6 +566,9 @@ pub fn build_engine_args_in(
         args.push(extra.clone());
     }
 
+    if native {
+        args.extend(["--mode".into(), "hybrid".into()]);
+    }
     args
 }
 
@@ -563,7 +631,23 @@ fn spawn_engine_child(
     entry: &ModelPoolEntry,
     uds_path: &Path,
 ) -> WorkerResult<Child> {
+    if entry.extra_args.iter().any(|arg| arg == "--ipc-batch") {
+        return Err(WorkerError::BadRequest(
+            "--ipc-batch is reserved for native dispatch".into(),
+        ));
+    }
     let mut cmd = Command::new(engine_bin);
+    if crate::pool::native_batch(entry) {
+        if entry.max_seq <= 16 || entry.max_seq > i32::MAX as u32 / 2 || entry.max_seq % 16 != 0 {
+            return Err(WorkerError::BadRequest(
+                "invalid native batch slot context".into(),
+            ));
+        }
+        cmd.env("BW_PAGED_KV", "0")
+            .env("ZAKO_BATCH_FAIR_PREFILL", "1")
+            .env("ZAKO_BATCH_INTERACTIVE_PREFILL", "1")
+            .env_remove("ZAKO_CHUNKED_PREFILL_TOKENS");
+    }
     for arg in build_engine_args(engine_bin, entry, uds_path) {
         cmd.arg(arg);
     }

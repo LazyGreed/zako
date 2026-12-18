@@ -1,0 +1,131 @@
+#pragma once
+
+#include "../include/zako_ipc_uds.hpp"
+#include <algorithm>
+#include <atomic>
+#include <csignal>
+#include <mutex>
+#include <thread>
+
+namespace zako_ipc {
+
+constexpr uint32_t CAP_NATIVE_BATCH = 1u << 8;
+
+// A connection owns one request until its terminal frame has been written.
+// Scheduler IDs include a generation so late cancellation cannot affect reuse.
+class BatchBridge {
+    struct Peer {
+        ZkipUdsClient socket;
+        std::thread reader;
+        std::mutex mutex;
+        std::string active;
+        uint64_t wire_id = 0;
+    } peers[2];
+    ZkipUdsServer server;
+    std::atomic<bool> stopped{false};
+
+    void stop() {
+        if (!stopped.exchange(true)) {
+            for (auto& p : peers) if (p.socket.is_open()) ::shutdown(p.socket.fd(), SHUT_RDWR);
+        }
+    }
+
+    template<class Send>
+    void emit(const std::string& id, bool terminal, Send send) {
+        auto& p = peers[id.at(0) - '0'];
+        std::lock_guard<std::mutex> lock(p.mutex);
+        if (p.active != id || stopped.load()) return;
+        if (!send(p.socket, p.wire_id)) stop();
+        if (terminal) p.active.clear();
+    }
+
+    template<class Add, class Cancel>
+    void read_requests(int index, Add add, Cancel cancel) {
+        auto& p = peers[index];
+        auto& client = p.socket;
+        ZkipHeader h{};
+        std::vector<uint8_t> payload;
+        uint64_t generation = 0;
+        while (!stopped.load() && poll_readable(client.fd(), -1) && client.recv_frame(h, payload)) {
+            auto op = static_cast<Opcode>(h.msg_type);
+            if (op == Opcode::QUIT) break;
+            std::unique_lock<std::mutex> lock(p.mutex);
+            if (op == Opcode::PING) {
+                if (!client.send_pong(h.req_id, payload.data(), h.payload_len)) break;
+            } else if (op == Opcode::CANCEL) {
+                if (!p.active.empty() && (h.req_id == p.wire_id || h.req_id == 0)) {
+                    auto id = p.active;
+                    lock.unlock();
+                    cancel(id);
+                }
+            } else if (op != Opcode::ADD) {
+                if (!client.send_err(h.req_id, 1, "unsupported_opcode")) break;
+            } else if (!p.active.empty()) {
+                // Duplicate IDs cannot be rejected with an unambiguous terminal frame.
+                if (p.wire_id == h.req_id || !client.send_err(h.req_id, 5, "busy")) break;
+            } else {
+                ZkipAddReq req;
+                if (!decode_add_payload(payload.data(), payload.size(), req) || req.prompt_ids.empty()) {
+                    if (!client.send_err(h.req_id, 2, "bad_add_payload")) break;
+                    continue;
+                }
+                if (req.hdr.mode_id || req.hdr.grammar_mode || !req.vis_shm.empty() ||
+                    !req.schema_keys.empty() || (h.flags & (FLAG_HAS_GRAMMAR | FLAG_HAS_VIS_SHM))) {
+                    if (!client.send_err(h.req_id, 3, "unsupported_batch_options")) break;
+                    continue;
+                }
+                auto id = std::to_string(index) + ":" + std::to_string(++generation);
+                p.active = id;
+                p.wire_id = h.req_id;
+                lock.unlock(); // Scheduler callbacks may take the queue lock or emit an error.
+                add(id, h.flags, req);
+            }
+        }
+    }
+
+public:
+    template<class Add, class Cancel, class Quit>
+    bool start(const std::string& path, uint32_t ctx, uint32_t caps, Add add, Cancel cancel, Quit quit) {
+        std::signal(SIGPIPE, SIG_IGN);
+        if (!server.listen_path(path)) return false;
+        for (int i = 0; i < 2; ++i) {
+            auto& client = peers[i].socket;
+            pollfd fds[] = {{server.fd(), POLLIN, 0}, {peers[0].socket.fd(), 0, 0}};
+            if (::poll(fds, i + 1, 30000) <= 0 || !(fds[0].revents & POLLIN) ||
+                !server.accept_client(client)) return false;
+            const timeval timeout{5, 0};
+            if (::setsockopt(client.fd(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+                ::setsockopt(client.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+                !client.send_ready(0, 2, ctx, caps | CAP_NATIVE_BATCH)) return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            peers[i].reader = std::thread([this, i, add, cancel, quit]() {
+                read_requests(i, add, cancel);
+                stop();
+                quit();
+            });
+        }
+        return true;
+    }
+
+    void token(const std::string& id, uint32_t tok, bool thinking) {
+        emit(id, false, [&](auto& client, uint64_t wire) {
+            return client.send_tok(wire, thinking ? FLAG_IN_THINK : 0, &tok, 1);
+        });
+    }
+    void done(const std::string& id, int count, int cached, double pf, double dec, double avg, bool cancelled = false) {
+        ZkipDone stats{uint32_t(count), uint32_t(cached), float(pf), float(dec), float(avg)};
+        emit(id, true, [&](auto& client, uint64_t wire) {
+            return client.send_done(wire, cancelled ? FLAG_CANCELLED : 0, stats);
+        });
+    }
+    void error(const std::string& id, const std::string& message) {
+        emit(id, true, [&](auto& client, uint64_t wire) { return client.send_err(wire, 4, message); });
+    }
+    ~BatchBridge() {
+        stop();
+        for (auto& p : peers) if (p.reader.joinable()) p.reader.join();
+    }
+};
+
+} // namespace zako_ipc
