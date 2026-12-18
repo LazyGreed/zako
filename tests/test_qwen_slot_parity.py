@@ -10,9 +10,11 @@ Opt-in real fixture (IPC + GPU engine). Set ``ZAKO_QWEN_SLOT_PARITY_CMD`` to a
 The fixture prefills 2051 and 2052 tokens concurrently (both straddle the
 2048-token QSA block boundary), submits the pair in both orders so the two
 requests swap slots, cancels one request, and reuses its slot for a
-replacement. Survivor and replacement greedy token IDs must match isolated
-single-request runs. The cancelled stream's stale token is injected at a
-reused index to prove the parity check can fail.
+replacement with a distinct prompt. Survivor and replacement greedy token IDs
+must each match their own isolated single-request run. When the cancelled
+stream's stale token would be observable at a reused index it is injected to
+prove the parity check can fail; the helper's negative control is a clearly
+synthetic mismatch, not a stale-KV claim.
 """
 from __future__ import annotations
 
@@ -29,11 +31,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "engines/zako/tools"))
 
 PREFILL_LENS = (2051, 2052)
-MAX_NEW = 12
+MAX_NEW = int(os.environ.get("ZAKO_QWEN_SLOT_PARITY_MAX_NEW", "64"))
 TIMEOUT_S = float(os.environ.get("ZAKO_QWEN_SLOT_PARITY_TIMEOUT_S", "900"))
 CMD_ENV = "ZAKO_QWEN_SLOT_PARITY_CMD"
 TOKEN_ID_ENV = "ZAKO_QWEN_SLOT_TOKEN_ID"
 DEFAULT_TOKEN_ID = 9707
+REPLACEMENT_TOKEN_ID = 4823
 
 
 def _assert_token_parity(label, observed, reference):
@@ -42,31 +45,34 @@ def _assert_token_parity(label, observed, reference):
         f"{label}: got {len(observed)} tokens, isolated run produced {len(reference)}")
     for index, (got, want) in enumerate(zip(observed, reference)):
         assert got == want, (
-            f"{label}: stale slot at index {index}: got {got}, isolated {want}")
+            f"{label}: mismatch at index {index}: got {got}, isolated {want}")
 
 
 def _stale_injection(replacement, victim, reference):
-    """Replace one reused index with the cancelled request's stale token."""
-    injected = list(replacement)
-    limit = min(len(injected), len(reference))
-    assert limit > 0, "replacement produced no tokens"
-    for index in range(min(limit, len(victim))):
+    """Inject a genuinely stale victim token; never fabricate a mismatch.
+
+    Returns ``(None, None)`` when the cancelled stream is observationally
+    identical to the isolated reference, so a synthetic sentinel cannot be
+    mistaken for stale-KV evidence.
+    """
+    for index in range(min(len(replacement), len(victim), len(reference))):
         if victim[index] != reference[index]:
+            injected = list(replacement)
             injected[index] = victim[index]
             return injected, index
-    # The cancelled stream is observationally identical; force the sentinel.
-    index = min(limit, max(1, len(victim))) - 1
-    injected[index] = reference[index] + 1
-    return injected, index
+    return None, None
 
 
-def test_parity_check_rejects_injected_stale_index():
+def test_parity_check_rejects_synthetic_mismatch():
     reference = [11, 22, 33, 44]
     _assert_token_parity("clean", list(reference), reference)
-    injected, index = _stale_injection(list(reference), [11, 999, 33, 44], reference)
-    assert index == 1
-    with pytest.raises(AssertionError, match="stale slot at index 1"):
-        _assert_token_parity("stale", injected, reference)
+    # Synthetic mismatch proves the helper rejects a wrong token. It is not a
+    # stale-KV injection and says nothing about engine behavior.
+    injected = [11, 999, 33, 44]
+    with pytest.raises(AssertionError, match="mismatch at index 1"):
+        _assert_token_parity("synthetic", injected, reference)
+    # No artificial sentinel when the victim is observationally identical.
+    assert _stale_injection(list(reference), list(reference), reference) == (None, None)
 
 
 class _Stream:
@@ -80,16 +86,21 @@ class _Stream:
         self.thread = None
 
 
-def _prompt(length):
-    token_id = int(os.environ.get(TOKEN_ID_ENV, str(DEFAULT_TOKEN_ID)))
+def _prompt(length, token_id=None):
+    if token_id is None:
+        token_id = int(os.environ.get(TOKEN_ID_ENV, str(DEFAULT_TOKEN_ID)))
     return [token_id] * length
 
 
 def _wait(rec, event, what):
-    if not event.wait(TIMEOUT_S):
-        raise TimeoutError(f"{what} timed out")
-    if rec.error is not None:
-        raise rec.error
+    try:
+        if not event.wait(TIMEOUT_S):
+            raise TimeoutError(f"{what} timed out")
+        if rec.error is not None:
+            raise rec.error
+    except BaseException:
+        _stop(rec)
+        raise
 
 
 def _start(worker, prompt, max_new):
@@ -120,41 +131,81 @@ def _start(worker, prompt, max_new):
     return rec
 
 
-def _isolated(worker, length):
-    rec = _start(worker, _prompt(length), MAX_NEW)
-    _wait(rec, rec.started, f"isolated prefill {length}")
-    rec.thread.join(TIMEOUT_S)
-    assert rec.finished.is_set(), f"isolated run {length} did not finish"
-    if rec.error is not None:
-        raise rec.error
+def _isolated(worker, prompt):
+    rec = _start(worker, prompt, MAX_NEW)
+    try:
+        _wait(rec, rec.started, f"isolated prefill {len(prompt)}")
+        rec.thread.join(TIMEOUT_S)
+        assert rec.finished.is_set(), f"isolated run {len(prompt)} did not finish"
+        if rec.error is not None:
+            raise rec.error
+    finally:
+        _stop(rec)
     return rec.tokens
 
 
+def _stop(rec):
+    if rec.thread is None or rec.finished.is_set():
+        return
+    rec.cancel.set()
+    rec.thread.join(TIMEOUT_S)
+
+
+def _require_running(rec, what):
+    if rec.error is not None:
+        raise rec.error
+    if rec.finished.is_set() or rec.done:
+        pytest.skip(
+            f"{what} finished before cancel/reuse; raise "
+            f"ZAKO_QWEN_SLOT_PARITY_MAX_NEW (currently {MAX_NEW})")
+
+
 def _round(worker, survivor_len, victim_len):
+    replacement_prompt = _prompt(victim_len, REPLACEMENT_TOKEN_ID)
     survivor = _start(worker, _prompt(survivor_len), MAX_NEW)
     victim = _start(worker, _prompt(victim_len), MAX_NEW)
-    _wait(survivor, survivor.started, f"survivor prefill {survivor_len}")
-    _wait(victim, victim.started, f"victim prefill {victim_len}")
-    victim.cancel.set()
-    victim.thread.join(TIMEOUT_S)
-    assert victim.finished.is_set(), "cancelled request did not finish"
-    # stream_tokens wrote CANCEL before returning, so the replacement ADD is
-    # read after it and the engine holds the draining slot against reuse.
-    assert not survivor.finished.is_set(), (
-        "survivor finished before slot reuse; raise MAX_NEW for a valid round")
-    replacement = _start(worker, _prompt(victim_len), MAX_NEW)
+    replacement = None
     try:
+        _wait(survivor, survivor.started, f"survivor prefill {survivor_len}")
+        _wait(victim, victim.started, f"victim prefill {victim_len}")
+        _require_running(victim, "victim")
+        _require_running(survivor, "survivor")
+        victim.cancel.set()
+        victim.thread.join(TIMEOUT_S)
+        assert victim.finished.is_set(), "cancelled request did not finish"
+        if victim.error is not None:
+            raise victim.error
+        _require_running(survivor, "survivor")
+        # stream_tokens wrote CANCEL before returning, so this ADD is read
+        # after it and the engine holds the draining slot against reuse.
+        replacement = _start(worker, replacement_prompt, MAX_NEW)
         _wait(replacement, replacement.started, f"replacement prefill {victim_len}")
+        _require_running(survivor, "survivor")
         for rec in (survivor, replacement):
             rec.thread.join(TIMEOUT_S)
             assert rec.finished.is_set(), "request did not finish"
             if rec.error is not None:
                 raise rec.error
     finally:
-        if not replacement.finished.is_set():
-            replacement.cancel.set()
-            replacement.thread.join(TIMEOUT_S)
+        for rec in (survivor, victim, replacement):
+            if rec is not None:
+                _stop(rec)
     return survivor, victim, replacement
+
+
+def _max_slots(cmd):
+    for index, token in enumerate(cmd):
+        if token == "--max-slots" and index + 1 < len(cmd):
+            value = cmd[index + 1]
+        elif token.startswith("--max-slots="):
+            value = token.split("=", 1)[1]
+        else:
+            continue
+        try:
+            return int(value)
+        except ValueError:
+            pytest.fail(f"{CMD_ENV}: invalid --max-slots value {value!r}")
+    return None
 
 
 def _engine_cmd():
@@ -163,12 +214,15 @@ def _engine_cmd():
         pytest.skip(f"set {CMD_ENV} to run the real Qwen QSA slot-parity fixture")
     cmd = shlex.split(raw)
     if "--serve-batch" not in cmd:
-        pytest.skip(f"{CMD_ENV} must contain --serve-batch")
+        pytest.fail(f"{CMD_ENV} must contain --serve-batch")
     exe = cmd[0]
     if not (Path(exe).is_file() or shutil.which(exe)):
-        pytest.skip(f"engine binary not found: {exe}")
-    if "--max-slots" not in cmd and not any(t.startswith("--max-slots=") for t in cmd):
+        pytest.fail(f"engine binary not found: {exe}")
+    slots = _max_slots(cmd)
+    if slots is None:
         cmd += ["--max-slots", "2"]
+    elif slots < 2:
+        pytest.fail(f"{CMD_ENV} needs --max-slots >= 2, got {slots}")
     return cmd
 
 
@@ -181,8 +235,8 @@ def _engine_worker_class():
 
 
 def test_qwen_qsa_slot_parity_after_cancel_and_reuse():
-    engine_worker = _engine_worker_class()
     cmd = _engine_cmd()
+    engine_worker = _engine_worker_class()
     worker = engine_worker(
         cmd,
         max_inflight=2,
@@ -190,7 +244,14 @@ def test_qwen_qsa_slot_parity_after_cancel_and_reuse():
         extra_env={"ZAKO_PREFIX_CACHE": "0"},
     )
     try:
-        reference = {length: _isolated(worker, length) for length in PREFILL_LENS}
+        reference = {}
+        for prompt in (
+            _prompt(PREFILL_LENS[0]),
+            _prompt(PREFILL_LENS[1]),
+            _prompt(PREFILL_LENS[0], REPLACEMENT_TOKEN_ID),
+            _prompt(PREFILL_LENS[1], REPLACEMENT_TOKEN_ID),
+        ):
+            reference[tuple(prompt)] = _isolated(worker, prompt)
         for survivor_len, victim_len in (
             (PREFILL_LENS[0], PREFILL_LENS[1]),
             (PREFILL_LENS[1], PREFILL_LENS[0]),
@@ -198,12 +259,19 @@ def test_qwen_qsa_slot_parity_after_cancel_and_reuse():
             survivor, victim, replacement = _round(
                 worker, survivor_len, victim_len)
             _assert_token_parity(
-                f"survivor {survivor_len}", survivor.tokens, reference[survivor_len])
+                f"survivor {survivor_len}", survivor.tokens,
+                reference[tuple(_prompt(survivor_len))])
+            replacement_reference = reference[
+                tuple(_prompt(victim_len, REPLACEMENT_TOKEN_ID))]
             _assert_token_parity(
-                f"replacement {victim_len}", replacement.tokens, reference[victim_len])
+                f"replacement {victim_len}", replacement.tokens,
+                replacement_reference)
             injected, index = _stale_injection(
-                replacement.tokens, victim.tokens, reference[victim_len])
-            with pytest.raises(AssertionError, match=f"stale slot at index {index}"):
-                _assert_token_parity("injected stale index", injected, reference[victim_len])
+                replacement.tokens, victim.tokens, replacement_reference)
+            if injected is not None:
+                with pytest.raises(
+                        AssertionError, match=f"mismatch at index {index}"):
+                    _assert_token_parity(
+                        "victim stale token", injected, replacement_reference)
     finally:
         worker.stop()
