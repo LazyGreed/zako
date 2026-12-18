@@ -1029,6 +1029,187 @@ fn stream_request() -> zako_ipc::AddRequest {
     }
 }
 
+struct ReplicaFactory {
+    loads: AtomicUsize,
+    fail_second: bool,
+    events: tokio::sync::mpsc::UnboundedSender<(usize, u64, &'static str)>,
+    drain: Arc<tokio::sync::Notify>,
+}
+
+impl EngineFactory for ReplicaFactory {
+    fn load<'a>(
+        &'a self,
+        entry: &'a ModelPoolEntry,
+    ) -> Pin<Box<dyn Future<Output = WorkerResult<EngineHandle>> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!((entry.max_slots, entry.max_seq), (1, 16384));
+            let index = self.loads.fetch_add(1, Ordering::Relaxed);
+            if index == 1 && self.fail_second {
+                return Err(WorkerError::Internal("mock launch failed".into()));
+            }
+            let path =
+                std::env::temp_dir().join(format!("pair_{}_{index}.sock", std::process::id()));
+            let server = ZkipServer::bind_path(&path).unwrap();
+            let events = self.events.clone();
+            let drain = self.drain.clone();
+            tokio::spawn(async move {
+                let mut conn = server.accept().await.unwrap();
+                let ready = ReadyInfo {
+                    max_slots: 1,
+                    max_ctx: 16384,
+                    caps_flags: 0,
+                };
+                conn.write_frame(&ZkipFrame::new(0, 0, ZkipMessage::Ready(ready)))
+                    .await
+                    .unwrap();
+                while let Ok(frame) = conn.read_frame().await {
+                    let id = frame.req_id;
+                    match frame.message {
+                        ZkipMessage::Add(req) => {
+                            events.send((index, id, "add")).unwrap();
+                            if req.prompt_ids == [99] {
+                                break;
+                            }
+                        }
+                        ZkipMessage::Cancel => {
+                            events.send((index, id, "cancel")).unwrap();
+                            drain.notified().await;
+                            let err = ZkipMessage::Err {
+                                code: 499,
+                                message: "cancelled".into(),
+                            };
+                            conn.write_frame(&ZkipFrame::new(id, 0, err)).await.unwrap();
+                        }
+                        ZkipMessage::Quit => break,
+                        _ => panic!("unexpected frame"),
+                    }
+                }
+            });
+            EngineHandle::connect_uds(path, None, Duration::from_secs(2)).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn qwen_replica_dispatch() {
+    // Isolate the worker opt-in from every other pool constructed by the test harness.
+    if std::env::var("ZAKO_QWEN4_REPLICAS").as_deref() != Ok("2") {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "qwen_replica_dispatch"])
+            .env("ZAKO_QWEN4_REPLICAS", "2")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let id = "qwen4-35b-a3b";
+        let entry = make_entry(id, 10.0, true, 24, false, false);
+        let one = entry.estimated_memory_gib(1);
+        for (budget, cap, fail, attempts) in [
+            (one, None, false, 1),
+            (one * 2.0, Some(one), false, 1),
+            (one * 2.0, None, true, 2),
+            (one * 2.0, None, false, 2),
+        ] {
+            let mut entry = entry.clone();
+            entry.max_memory_gib = cap;
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let drain = Arc::new(tokio::sync::Notify::new());
+            let factory = Arc::new(ReplicaFactory {
+                loads: AtomicUsize::new(0),
+                fail_second: fail,
+                events,
+                drain: drain.clone(),
+            });
+            let pool = ModelPool::new(budget, None, vec![entry], factory.clone());
+            assert_eq!(
+                pool.health_snapshot().await.models[0].dispatch_concurrency,
+                None
+            );
+            let (_, handle) = pool.acquire(id, false, false).await.unwrap();
+            assert_eq!(factory.loads.load(Ordering::Relaxed), attempts);
+            let model = &pool.health_snapshot().await.models[0];
+            let pair = attempts == 2 && !fail;
+            assert_eq!(model.dispatch_concurrency, pair.then_some(2));
+            assert_eq!(
+                model.estimated_memory_gib,
+                if pair { 2.0 * one } else { one }
+            );
+            assert_eq!(handle.ready_info().max_ctx, 16384);
+            let (a, first) = handle.generate_stream(stream_request()).await.unwrap();
+            let (child, request, event) = rx.recv().await.unwrap();
+            assert_eq!((request, event), (a, "add"));
+            if pair {
+                let (b, second) = handle.generate_stream(stream_request()).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), (1 - child, b, "add"));
+                drop(handle.generate_stream(stream_request()).await.unwrap());
+                let (c, third) = handle.generate_stream(stream_request()).await.unwrap();
+                drop(first);
+                assert_eq!(rx.recv().await.unwrap(), (child, a, "cancel"));
+                assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                    .await
+                    .is_err());
+                drain.notify_one();
+                assert_eq!(rx.recv().await.unwrap(), (child, c, "add"));
+                drop(second);
+                assert_eq!(rx.recv().await.unwrap(), (1 - child, b, "cancel"));
+                drain.notify_one();
+                let mut crash = stream_request();
+                crash.prompt_ids = vec![99];
+                let (d, mut failed) = handle.generate_stream(crash).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), (1 - child, d, "add"));
+                assert!(matches!(
+                    failed.recv().await,
+                    Some(zako_worker::EngineEvent::Error { .. })
+                ));
+                assert_eq!(
+                    pool.health_snapshot().await.models[0].dispatch_concurrency,
+                    None
+                );
+                drop(third);
+                assert_eq!(rx.recv().await.unwrap(), (child, c, "cancel"));
+                drain.notify_one();
+                let (e, survivor) = handle.generate_stream(stream_request()).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), (child, e, "add"));
+                drop(survivor);
+                assert_eq!(rx.recv().await.unwrap(), (child, e, "cancel"));
+            } else {
+                drop(first);
+                assert_eq!(rx.recv().await.unwrap(), (child, a, "cancel"));
+            }
+            drain.notify_one();
+            pool.release(id).await;
+            pool.shutdown_all().await;
+            assert!(!handle.is_alive());
+            for index in 0..attempts {
+                assert!(!std::env::temp_dir()
+                    .join(format!("pair_{}_{index}.sock", std::process::id()))
+                    .exists());
+            }
+        }
+        for case in 0..5 {
+            let mut excluded = entry.clone();
+            match case {
+                0 => excluded.track = Some("lamq14".into()),
+                1 => excluded.engine = Some("zako-other".into()),
+                2 => excluded.supports_vision = Some(true),
+                3 => excluded.supports_audio = Some(true),
+                _ => excluded.model_id = "other".into(),
+            }
+            let factory = Arc::new(MockEngineFactory::new(vec![]));
+            let model = excluded.model_id.clone();
+            let pool = ModelPool::new(128.0, None, vec![excluded], factory.clone());
+            pool.acquire(&model, false, false).await.unwrap();
+            assert_eq!(factory.loads.load(Ordering::Relaxed), 1);
+            pool.release(&model).await;
+            pool.shutdown_all().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn zkip_foreign_frames_cannot_finish_generation_or_cancel_drain() {
     use zako_worker::EngineEvent;

@@ -339,6 +339,8 @@ pub struct ModelInfo {
     pub default_max_tokens: u32,
     pub max_slots: u32,
     pub execution_slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_concurrency: Option<u32>,
     pub max_concurrent: u32,
     pub available_slots: u32,
     pub estimated_memory_gib: f64,

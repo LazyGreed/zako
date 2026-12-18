@@ -38,9 +38,12 @@ impl EngineFactory for SubprocessEngineFactory {
             self.ready_timeout
         };
         Box::pin(async move {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
             let uds_path = format!(
-                "/dev/shm/zako_ipc_{}_{}.sock",
+                "/dev/shm/zako_ipc_{}_{}_{}.sock",
                 std::process::id(),
+                NEXT_SOCKET.fetch_add(1, Ordering::Relaxed),
                 entry.model_id.replace('/', "_")
             );
             EngineHandle::spawn_subprocess(entry, uds_path, timeout).await
@@ -66,7 +69,27 @@ pub struct PoolHealthSnapshot {
     pub models: Vec<ModelInfo>,
 }
 
+fn replica_candidate(entry: &ModelPoolEntry) -> bool {
+    entry.model_id == "qwen4-35b-a3b"
+        && !entry.is_lamq14()
+        && !entry.supports_audio()
+        && !entry.supports_vision()
+        && entry.vision.is_none()
+        && entry
+            .resolve_engine_binary()
+            .as_deref()
+            .and_then(|p| p.file_name())
+            == Some(std::ffi::OsStr::new("zako-core"))
+        && !entry.extra_args.iter().any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some("--max-slots" | "--ipc-uds" | "--max-seq" | "--vision")
+            )
+        })
+}
+
 struct PoolSlot {
+    replicate: bool,
     entry: ModelPoolEntry,
     effective_max_slots: u32,
     estimated_memory_gib: f64,
@@ -104,8 +127,9 @@ impl PoolSlot {
         };
         let default_max_tokens = self.entry.default_max_tokens();
         let max_output_tokens = default_max_tokens.min(32768);
-        let available_slots = self
-            .effective_max_slots
+        let paired = self.replicate && loaded && self.engine.as_ref().is_some_and(EngineHandle::has_live_pair);
+        let slots = if self.replicate { 1 + u32::from(paired) } else { self.effective_max_slots };
+        let available_slots = slots
             .saturating_sub(self.active_requests as u32);
         let kv_str = self.entry.kv.as_str().to_string();
         ModelInfo {
@@ -128,9 +152,10 @@ impl PoolSlot {
             context_window: self.entry.max_seq,
             max_output_tokens,
             default_max_tokens,
-            max_slots: self.effective_max_slots,
-            execution_slots: self.effective_max_slots,
-            max_concurrent: self.effective_max_slots,
+            max_slots: slots,
+            execution_slots: slots,
+            dispatch_concurrency: paired.then_some(2),
+            max_concurrent: slots,
             available_slots,
             estimated_memory_gib: self.estimated_memory_gib,
             max_memory_gib: self.entry.max_memory_gib,
@@ -262,8 +287,14 @@ impl ModelPool {
         let mut aliases = HashMap::new();
         let now = Instant::now();
 
+        let opted_in = std::env::var("ZAKO_QWEN4_REPLICAS").as_deref() == Ok("2");
         for entry in entries {
-            let effective_max_slots = entry.effective_max_slots(memory_budget_gib);
+            let replicate = opted_in && replica_candidate(&entry);
+            let effective_max_slots = if replicate {
+                1
+            } else {
+                entry.effective_max_slots(memory_budget_gib)
+            };
             let estimated_memory_gib = entry.estimated_memory_gib(effective_max_slots);
             let capabilities = ModelCapabilities {
                 supports_vision: entry.supports_vision(),
@@ -275,6 +306,7 @@ impl ModelPool {
             slots.insert(
                 entry.model_id.clone(),
                 PoolSlot {
+                    replicate,
                     entry,
                     effective_max_slots,
                     estimated_memory_gib,
@@ -395,8 +427,7 @@ impl ModelPool {
         }
     }
 
-    // A reload reuses the engine's socket path. Keep the slot reserved until shutdown
-    // has removed the old socket, including during idle and LRU eviction.
+    // Keep memory reserved until all child processes and sockets are gone.
     async fn finish_evictions(&self, handles: Vec<(String, EngineHandle)>) {
         for (id, handle) in handles {
             handle.shutdown().await;
@@ -534,7 +565,24 @@ impl ModelPool {
                     wait.await;
                     continue;
                 } else {
-                    let evict_ids = guard.pick_lru_evictions(&canonical, needed_gib)?;
+                    let replicate = guard.slots[&canonical].replicate;
+                    let single = if replicate {
+                        entry.estimated_memory_gib(1)
+                    } else {
+                        needed_gib
+                    };
+                    let pair = single * 2.0;
+                    let pair_evictions =
+                        if replicate && entry.max_memory_gib.is_none_or(|cap| pair <= cap) {
+                            guard.pick_lru_evictions(&canonical, pair).ok()
+                        } else {
+                            None
+                        };
+                    let launch_pair = pair_evictions.is_some();
+                    let evict_ids = match pair_evictions {
+                        Some(ids) => ids,
+                        None => guard.pick_lru_evictions(&canonical, single)?,
+                    };
                     let mut evict_handles = Vec::with_capacity(evict_ids.len());
                     for eid in evict_ids {
                         if let Some(eslot) = guard.slots.get_mut(&eid) {
@@ -546,6 +594,8 @@ impl ModelPool {
                     }
 
                     let slot = guard.slots.get_mut(&canonical).unwrap();
+                    let dead = slot.engine.take();
+                    slot.estimated_memory_gib = if launch_pair { pair } else { single };
                     slot.state = SlotState::Loading;
                     let factory = Arc::clone(&guard.factory);
                     let mut load_entry = entry;
@@ -555,9 +605,27 @@ impl ModelPool {
                     let pool = self.clone();
                     tokio::spawn(async move {
                         pool.finish_evictions(evict_handles).await;
-                        let result = factory.load(&load_entry).await;
+                        if let Some(dead) = dead {
+                            dead.shutdown().await;
+                        }
+                        let mut result = factory.load(&load_entry).await;
+                        let mut reserved = single;
+                        if let Ok(first) = &mut result {
+                            if launch_pair {
+                                match factory.load(&load_entry).await {
+                                    Ok(second) => {
+                                        first.pair(second);
+                                        reserved = pair;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "second Qwen4 process failed, using one")
+                                    }
+                                }
+                            }
+                        }
                         let mut guard = pool.inner.lock().await;
                         let slot = guard.slots.get_mut(&canonical).unwrap();
+                        slot.estimated_memory_gib = reserved;
                         let status = match result {
                             Ok(handle) => {
                                 slot.engine = Some(handle);

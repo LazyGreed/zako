@@ -23,6 +23,7 @@ pub enum EngineEvent {
 #[derive(Clone)]
 pub struct EngineHandle {
     inner: Arc<EngineInner>,
+    replica: Option<Arc<EngineInner>>,
 }
 
 struct EngineInner {
@@ -33,6 +34,20 @@ struct EngineInner {
     alive: AtomicBool,
     child: Mutex<Option<Child>>,
     restart_count: AtomicU64,
+}
+
+impl EngineInner {
+    fn live(&self) -> bool {
+        if let Ok(mut child) = self.child.try_lock() {
+            if child
+                .as_mut()
+                .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
+            {
+                self.alive.store(false, Ordering::Release);
+            }
+        }
+        self.alive.load(Ordering::Acquire)
+    }
 }
 
 // A slow prefill has no deadline. Once a foreign response arrives, bound the
@@ -65,7 +80,7 @@ impl EngineHandle {
     /// Connect to an already-running `ZKIP` v1 UDS engine server and wait for `Ready`.
     pub async fn connect_uds(
         uds_path: impl Into<PathBuf>,
-        child: Option<Child>,
+        mut child: Option<Child>,
         ready_timeout: Duration,
     ) -> WorkerResult<Self> {
         let uds_path = uds_path.into();
@@ -74,6 +89,13 @@ impl EngineHandle {
             match ZkipClient::connect(&uds_path).await {
                 Ok(c) => break c,
                 Err(e) => {
+                    if let Some(process) = child.as_mut() {
+                        if let Ok(Some(status)) = process.try_wait() {
+                            return Err(WorkerError::Internal(format!(
+                                "engine exited before Ready: {status}"
+                            )));
+                        }
+                    }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(WorkerError::Ipc(e));
                     }
@@ -103,6 +125,7 @@ impl EngineHandle {
         };
 
         Ok(Self {
+            replica: None,
             inner: Arc::new(EngineInner {
                 uds_path,
                 ready_info,
@@ -130,7 +153,11 @@ impl EngineHandle {
         let uds_path = uds_path.into();
         let _ = std::fs::remove_file(&uds_path);
         let child = spawn_engine_child(&engine_bin, entry, &uds_path)?;
-        Self::connect_uds(uds_path, Some(child), ready_timeout).await
+        let result = Self::connect_uds(&uds_path, Some(child), ready_timeout).await;
+        if result.is_err() {
+            let _ = std::fs::remove_file(uds_path);
+        }
+        result
     }
 
     pub fn uds_path(&self) -> &Path {
@@ -142,7 +169,38 @@ impl EngineHandle {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.inner.alive.load(Ordering::Acquire)
+        self.inner.live() || self.replica.as_ref().is_some_and(|r| r.live())
+    }
+
+    pub(crate) fn pair(&mut self, other: Self) {
+        self.replica = Some(other.inner);
+    }
+
+    pub(crate) fn has_live_pair(&self) -> bool {
+        self.replica
+            .as_ref()
+            .is_some_and(|r| r.live() && self.inner.live())
+    }
+
+    // The client lock is the one generation permit for each socket. Race both
+    // locks so a queued request can use whichever child drains first.
+    async fn idle_client(&self) -> Option<(&EngineInner, tokio::sync::MutexGuard<'_, ZkipClient>)> {
+        loop {
+            let first = &*self.inner;
+            let second = self.replica.as_deref().filter(|r| r.live());
+            let (engine, client) = match (first.live(), second) {
+                (true, Some(other)) => tokio::select! {
+                    lock = first.client.lock() => (first, lock),
+                    lock = other.client.lock() => (other, lock),
+                },
+                (true, None) => (first, first.client.lock().await),
+                (false, Some(other)) => (other, other.client.lock().await),
+                (false, None) => return None,
+            };
+            if engine.live() {
+                return Some((engine, client));
+            }
+        }
     }
 
     pub fn restart_count(&self) -> u64 {
@@ -196,21 +254,24 @@ impl EngineHandle {
         }
 
         let (tx, rx) = mpsc::channel(64);
-        let inner = Arc::clone(&self.inner);
+        let handle = self.clone();
 
         tokio::spawn(async move {
-            let mut client = inner.client.lock().await;
-            if tx.is_closed() {
-                return;
-            }
-            // A previous request may have lost synchronization while we waited for the lock.
-            if !inner.alive.load(Ordering::Acquire) {
+            let selected = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                selected = handle.idle_client() => selected,
+            };
+            let Some((inner, mut client)) = selected else {
                 let _ = tx
                     .send(EngineEvent::Error {
                         code: 500,
                         message: "engine process is not alive".into(),
                     })
                     .await;
+                return;
+            };
+            if tx.is_closed() {
                 return;
             }
             if let Err(e) = client.send_add(req_id, flags, req).await {
@@ -320,13 +381,22 @@ impl EngineHandle {
 
     /// Graceful `Quit` followed by child exit wait and kill fallback.
     pub async fn shutdown(&self) {
-        self.inner.alive.store(false, Ordering::Release);
-        {
-            let mut client = self.inner.client.lock().await;
-            let req_id = self.inner.next_req_id.fetch_add(1, Ordering::Relaxed);
-            let _ = tokio::time::timeout(Duration::from_secs(2), client.send_quit(req_id)).await;
+        self.mark_dead();
+        if let Some(other) = &self.replica {
+            tokio::join!(Self::stop(&self.inner), Self::stop(other));
+        } else {
+            Self::stop(&self.inner).await;
         }
-        let mut child_guard = self.inner.child.lock().await;
+    }
+
+    async fn stop(inner: &EngineInner) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut client = inner.client.lock().await;
+            let req_id = inner.next_req_id.fetch_add(1, Ordering::Relaxed);
+            client.send_quit(req_id).await
+        })
+        .await;
+        let mut child_guard = inner.child.lock().await;
         if let Some(mut child) = child_guard.take() {
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                 Ok(_) => {}
@@ -336,12 +406,15 @@ impl EngineHandle {
                 }
             }
         }
-        let _ = std::fs::remove_file(&self.inner.uds_path);
+        let _ = std::fs::remove_file(&inner.uds_path);
     }
 
     /// Mark engine crashed (used by supervisor/tests).
     pub fn mark_dead(&self) {
         self.inner.alive.store(false, Ordering::Release);
+        if let Some(other) = &self.replica {
+            other.alive.store(false, Ordering::Release);
+        }
     }
 
     /// Send a raw frame directly (helper for advanced control/tests).

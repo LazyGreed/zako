@@ -5,6 +5,7 @@ use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::{atomic::Ordering, Arc, LockResult, OnceLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+const QWEN4: &str = "qwen4-35b-a3b";
 const MAX_PENDING: usize = 64;
 const FIFO_AFTER: u64 = 16;
 const MAX_HINTS: usize = 256;
@@ -76,7 +77,8 @@ struct Waiter {
 #[derive(Debug, Default)]
 pub(super) struct Dispatcher {
     // Endpoint identity survives a bootstrap node being renamed by its first heartbeat.
-    pub(super) active: HashMap<String, String>,
+    active: HashMap<String, Vec<Arc<Waiter>>>,
+    ordinary: HashMap<String, usize>,
     pending: Vec<Arc<Waiter>>,
     served: VecDeque<String>,
     turn: u64,
@@ -84,10 +86,40 @@ pub(super) struct Dispatcher {
 }
 
 impl Dispatcher {
-    pub(super) fn idle(&self, node: &ClusterNode) -> bool {
-        node.active_requests == 0
-            && node.free_slots > 0
-            && !self.active.contains_key(&node.base_url)
+    pub(super) fn count(&self, url: &str) -> usize {
+        self.active.get(url).map_or(0, Vec::len) + self.ordinary.get(url).copied().unwrap_or(0)
+    }
+
+    pub(super) fn holds_qwen(&self, url: &str) -> bool {
+        self.active
+            .get(url)
+            .is_some_and(|leases| leases.iter().any(|w| w.model == QWEN4))
+    }
+
+    pub(super) fn available(&self, node: &ClusterNode, model: &str) -> bool {
+        if node.free_slots == 0 || self.ordinary.contains_key(&node.base_url) {
+            return false;
+        }
+        let Some(leases) = self.active.get(&node.base_url) else {
+            return node.active_requests == 0;
+        };
+        model == QWEN4
+            && leases.len() == 1
+            && leases[0].model == model
+            && node.active_requests == 1
+            && node.gateway_active == 1
+            && node.model_metadata.get(model).is_some_and(|meta| {
+                meta["dispatch_concurrency"]
+                    .as_u64()
+                    .is_some_and(|n| n >= 2)
+                    && meta["engine_loaded"] != false
+                    && meta["ready"] != false
+                    && !meta["track"]
+                        .as_str()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("lamq14"))
+                    && meta["supports_audio"] != true
+                    && meta["supports_vision"] != true
+            })
     }
 }
 
@@ -129,9 +161,9 @@ impl ClusterInner {
         })
     }
 
-    fn idle<'a>(&'a self, w: &'a Waiter) -> impl Iterator<Item = &'a ClusterNode> {
+    fn available<'a>(&'a self, w: &'a Waiter) -> impl Iterator<Item = &'a ClusterNode> {
         self.candidates(w)
-            .filter(|n| self.serial.idle(n) && n.is_routable())
+            .filter(|n| self.serial.available(n, &w.model) && n.is_routable())
     }
 
     fn next(&self) -> Option<&Arc<Waiter>> {
@@ -139,8 +171,15 @@ impl ClusterInner {
         d.pending
             .iter()
             .filter_map(|w| {
-                let running = d.active.values().filter(|u| **u == w.user).count();
-                if (w.limit > 0 && running >= w.limit as usize) || self.idle(w).next().is_none() {
+                let running = d
+                    .active
+                    .values()
+                    .flatten()
+                    .filter(|lease| lease.user == w.user)
+                    .count();
+                if (w.limit > 0 && running >= w.limit as usize)
+                    || self.available(w).next().is_none()
+                {
                     return None;
                 }
                 // Reserve periodic FIFO turns without letting an aged burst monopolize the pool.
@@ -163,13 +202,16 @@ impl ClusterInner {
     }
 
     fn choose(&self, w: &Waiter, hint: Option<u64>, cluster: &ClusterState) -> ClusterNode {
-        let mut nodes: Vec<_> = self.idle(w).collect();
+        let mut nodes: Vec<_> = self.available(w).collect();
         let group = self.group(w);
         if let Some(g) = group {
             nodes.sort_by_key(|n| g.members.iter().position(|name| name == &n.name));
             if g.strategy == "priority" {
                 return nodes[0].clone();
             }
+        }
+        if nodes.iter().any(|n| n.active_requests == 0) {
+            nodes.retain(|n| n.active_requests == 0);
         }
         let cursor = cluster.rr_cursor.fetch_add(1, Ordering::Relaxed);
         if !group.is_some_and(|g| g.strategy == "round_robin") {
@@ -267,14 +309,20 @@ impl ClusterState {
     ) -> Result<(ClusterNode, NodeLease), DispatchError> {
         let model = model.trim();
         let Some(canonical) = self.serial_model(model) else {
+            let mut inner = self.update().map_err(|_| DispatchError::Unavailable)?;
             let node = self
-                .select_snapshot(Some(model), group, exclude, true)
+                .select_snapshot(&inner, Some(model), group, exclude, true)
                 .ok_or(DispatchError::Unavailable)?;
-            self.inc_active(&node.name);
+            *inner
+                .serial
+                .ordinary
+                .entry(node.base_url.clone())
+                .or_default() += 1;
+            inner.nodes.get_mut(&node.name).unwrap().acquire();
             let lease = NodeLease {
                 cluster: self.clone(),
-                name: node.name.clone(),
-                serial_url: None,
+                url: node.base_url.clone(),
+                reservation: None,
                 serial_model: None,
                 hint: None,
                 started_at: Instant::now(),
@@ -334,12 +382,15 @@ impl ClusterState {
                         d.served.pop_front();
                     }
                     d.served.push_back(user.to_owned());
-                    d.active.insert(node.base_url.clone(), user.to_owned());
+                    d.active
+                        .entry(node.base_url.clone())
+                        .or_default()
+                        .push(ticket.waiter.clone());
                     inner.nodes.get_mut(&node.name).unwrap().acquire();
                     let lease = NodeLease {
                         cluster: self.clone(),
-                        name: node.name.clone(),
-                        serial_url: Some(node.base_url.clone()),
+                        url: node.base_url.clone(),
+                        reservation: Some(ticket.waiter.clone()),
                         serial_model: Some(ticket.waiter.model.clone()),
                         hint,
                         started_at: Instant::now(),
@@ -372,8 +423,8 @@ impl ClusterState {
 
 pub(crate) struct NodeLease {
     cluster: ClusterState,
-    name: String,
-    serial_url: Option<String>,
+    url: String,
+    reservation: Option<Arc<Waiter>>,
     pub(crate) serial_model: Option<String>,
     hint: Option<u64>,
     started_at: Instant,
@@ -389,13 +440,13 @@ impl NodeLease {
     }
 
     pub(crate) fn success(&mut self) {
-        if let (Some(key), Some(url)) = (self.hint.take(), &self.serial_url) {
+        if let Some(key) = self.hint.take() {
             if let Ok(mut inner) = self.cluster.inner.write() {
                 let hints = &mut inner.serial.hints;
                 if hints.len() == MAX_HINTS {
                     hints.pop_front();
                 }
-                hints.push_back((key, url.clone(), Instant::now()));
+                hints.push_back((key, self.url.clone(), Instant::now()));
             }
         }
     }
@@ -403,16 +454,24 @@ impl NodeLease {
 
 impl Drop for NodeLease {
     fn drop(&mut self) {
-        let Some(url) = &self.serial_url else {
-            self.cluster.dec_active(&self.name);
-            return;
-        };
         if let Ok(mut inner) = self.cluster.update() {
-            inner.serial.active.remove(url);
+            if let Some(lease) = &self.reservation {
+                if let Some(leases) = inner.serial.active.get_mut(&self.url) {
+                    leases.retain(|other| !Arc::ptr_eq(other, lease));
+                    if leases.is_empty() {
+                        inner.serial.active.remove(&self.url);
+                    }
+                }
+            } else if let Some(count) = inner.serial.ordinary.get_mut(&self.url) {
+                *count -= 1;
+                if *count == 0 {
+                    inner.serial.ordinary.remove(&self.url);
+                }
+            }
             for node in inner
                 .nodes
                 .values_mut()
-                .filter(|n| n.base_url == *url && n.gateway_active != 0)
+                .filter(|n| n.base_url == self.url && n.gateway_active != 0)
             {
                 // Only a worker observation can restore zero reported capacity.
                 node.release();
@@ -606,6 +665,75 @@ mod tests {
         pending(third.as_mut());
         c.apply_heartbeat("real", &json!({"active_requests":0,"free_slots":24}), 5.0);
         drop(third.await);
+    }
+
+    #[tokio::test]
+    async fn qwen_pair_requires_current_capability_and_releases_each_lease() {
+        let c = ClusterState::with_serial_models("qwen4-35b-a3b,other");
+        let mut report = json!({
+            "url":"http://a", "models":[QWEN4,"other","ordinary"], "free_slots":24,
+            "active_requests":0, "model_metadata":[{"id":QWEN4,"execution_slots":24}]
+        });
+        c.apply_heartbeat("worker-0", &report, 1.0);
+        let first = c
+            .reserve(QWEN4, None, &[], Some(("a", 1)), PROMPT)
+            .await
+            .unwrap();
+        assert!(c.select_node(Some(QWEN4), None, &[]).is_none());
+        report["model_metadata"][0]["dispatch_concurrency"] = json!(24);
+        report["model_metadata"][0]["track"] = json!("lamq14");
+        c.apply_heartbeat("worker-0", &report, 1.5);
+        assert!(c.select_node(Some(QWEN4), None, &[]).is_none());
+        report["model_metadata"][0]["track"] = json!("core");
+        c.apply_heartbeat("worker-0", &report, 2.0);
+        let mut capped = Box::pin(c.reserve(QWEN4, None, &[], Some(("a", 1)), PROMPT));
+        pending(capped.as_mut());
+        c.update_node_fields("worker-0", &json!({"max_concurrent":1}));
+        assert!(c.select_node(Some(QWEN4), None, &[]).is_none());
+        c.update_node_fields("worker-0", &json!({"max_concurrent":2}));
+        assert!(c.select_node(Some("ordinary"), None, &[]).is_none());
+        assert!(c.select_node(Some("other"), None, &[]).is_none());
+        let second = c
+            .reserve(QWEN4, None, &[], Some(("b", 1)), PROMPT)
+            .await
+            .unwrap();
+        c.apply_heartbeat("real", &report, 3.0);
+        assert_eq!(c.status().total_active_requests, 2);
+        let mut third = Box::pin(c.reserve(QWEN4, None, &[], Some(("c", 1)), PROMPT));
+        pending(third.as_mut());
+        drop(second);
+        assert_eq!(c.status().total_active_requests, 1);
+        pending(capped.as_mut());
+        c.apply_heartbeat("real", &json!({"active_requests":0}), 4.0);
+        c.apply_heartbeat("real", &report, 3.5);
+        pending(third.as_mut());
+        c.apply_heartbeat("real", &report, 5.0);
+        let third = third.await.unwrap();
+        drop(first);
+        drop(capped.await.unwrap());
+        assert_eq!(c.status().total_active_requests, 1);
+        drop(third);
+        assert_eq!(c.status().total_active_requests, 0);
+        assert!(c.inner.read().unwrap().serial.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn qwen_prefers_idle_and_blocks_behind_ordinary_work() {
+        let c = ClusterState::with_serial_models(QWEN4);
+        let report = json!({"url":"http://a", "models":[
+            {"id":QWEN4,"dispatch_concurrency":2}, "ordinary"
+        ]});
+        c.apply_heartbeat("worker-0", &report, 1.0);
+        let ordinary = c.reserve("ordinary", None, &[], None, &[]).await.unwrap();
+        c.apply_heartbeat("a", &report, 1.5);
+        assert_eq!(c.status().total_active_requests, 1);
+        assert!(c.select_node(Some(QWEN4), None, &[]).is_none());
+        drop(ordinary);
+        let first = c.reserve(QWEN4, None, &[], None, &[]).await.unwrap();
+        c.apply_heartbeat("b", &json!({"url":"http://b", "models":[QWEN4]}), 2.0);
+        let second = c.reserve(QWEN4, None, &[], None, &[]).await.unwrap();
+        assert_eq!(second.0.name, "b");
+        drop((first, second));
     }
 
     #[tokio::test]

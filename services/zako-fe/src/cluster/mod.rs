@@ -161,6 +161,14 @@ impl ClusterNode {
     }
 
     fn update_models(&mut self, payload: &Value) {
+        // Thin observations cannot vouch for a previously healthy pair.
+        for meta in self
+            .model_metadata
+            .values_mut()
+            .filter_map(Value::as_object_mut)
+        {
+            meta.remove("dispatch_concurrency");
+        }
         self.replace_models(
             payload.get("models").and_then(Value::as_array).map(Vec::as_slice),
             payload.get("model_metadata").and_then(Value::as_array).map(Vec::as_slice),
@@ -417,6 +425,11 @@ impl ClusterState {
         let Ok(mut inner) = self.update() else {
             return ClusterNode::from_url(node_name.to_string(), String::new(), "decode");
         };
+        if let Some(node) = inner.nodes.get(node_name) {
+            if node.last_heartbeat.is_some_and(|last| last > now_secs) {
+                return node.clone();
+            }
+        }
         let url_from_payload = payload
             .get("url")
             .or_else(|| payload.get("base_url"))
@@ -485,9 +498,7 @@ impl ClusterState {
         if let Some(active) = payload.get("active_requests").and_then(Value::as_u64) {
             node.active_requests = active as usize;
         }
-        if serial.active.contains_key(&node.base_url) {
-            node.gateway_active = node.gateway_active.max(1);
-        }
+        node.gateway_active = node.gateway_active.max(serial.count(&node.base_url));
         if !self.serial_models.is_empty() {
             node.active_requests = node.active_requests.max(node.gateway_active);
         }
@@ -638,8 +649,8 @@ impl ClusterState {
                     node.active_requests = (active as usize).max(node.gateway_active);
                 }
             }
-            node.update_models(val);
         }
+        node.update_models(body.unwrap_or(&Value::Null));
         Some(node.clone())
     }
 
@@ -660,7 +671,7 @@ impl ClusterState {
         let Ok(mut inner) = self.update() else { return };
         let Some(node) = inner.accept_observation(target) else { return };
         for meta in node.model_metadata.values_mut().filter_map(Value::as_object_mut) {
-            for key in ["engine_state", "state", "engine_loaded", "active_requests", "available_slots"] {
+            for key in ["engine_state", "state", "engine_loaded", "active_requests", "available_slots", "dispatch_concurrency"] {
                 meta.remove(key);
             }
         }
@@ -870,19 +881,20 @@ impl ClusterState {
         group_hint: Option<&str>,
         exclude: &[String],
     ) -> Option<ClusterNode> {
-        self.select_snapshot(model, group_hint, exclude, false)
+        let inner = self.inner.read().ok()?;
+        self.select_snapshot(&inner, model, group_hint, exclude, false)
     }
 
     fn select_snapshot(
         &self,
+        inner: &ClusterInner,
         model: Option<&str>,
         group_hint: Option<&str>,
         exclude: &[String],
         ordinary_only: bool,
     ) -> Option<ClusterNode> {
-        let inner = self.inner.read().ok()?;
         let requested = model.unwrap_or("").trim();
-        let canonical = self.serial_id(&inner, requested);
+        let canonical = self.serial_id(inner, requested);
         let serial = canonical.is_some();
         if serial && ordinary_only {
             // An alias appeared between classification and selection. Fail closed.
@@ -892,6 +904,9 @@ impl ClusterState {
         // Thin observations can omit aliases. Do not forward an unknown name to
         // an unprobed or serial-capable node through the ordinary fallback.
         let ordinary_target = |node: &ClusterNode| {
+            if inner.serial.holds_qwen(&node.base_url) {
+                return false;
+            }
             if requested.is_empty() || self.serial_models.is_empty() {
                 return true;
             }
@@ -914,7 +929,7 @@ impl ClusterState {
             (inner.nodes.keys().cloned().collect(), "least_loaded".into())
         };
 
-        let candidates: Vec<&ClusterNode> = ordered_names
+        let mut candidates: Vec<&ClusterNode> = ordered_names
             .iter()
             .filter_map(|name| inner.nodes.get(name))
             .filter(|n| !n.base_url.is_empty() && n.role != "prefill")
@@ -922,7 +937,7 @@ impl ClusterState {
             .filter(|n| n.is_routable())
             .filter(|n| model_str.is_empty() || n.supports_model(model_str))
             .filter(|n| if serial {
-                !n.models.is_empty() && inner.serial.idle(n) && n.advertises(model_str, requested)
+                !n.models.is_empty() && inner.serial.available(n, model_str) && n.advertises(model_str, requested)
             } else {
                 ordinary_target(n)
             })
@@ -946,6 +961,9 @@ impl ClusterState {
                 .cloned();
         }
 
+        if serial && strategy != "priority" && candidates.iter().any(|n| n.active_requests == 0) {
+            candidates.retain(|n| n.active_requests == 0);
+        }
         match strategy.as_str() {
             "priority" => candidates.first().cloned().cloned(),
             "round_robin" => {
