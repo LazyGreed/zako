@@ -775,6 +775,9 @@ int main(int argc, char** argv) {
         std::condition_variable q_cv;
         std::deque<Req> pending;
         uint64_t next_enqueue_seq = 0;
+        // A CANCEL only covers ADDs already read, even if the ID is immediately reused.
+        std::unordered_map<std::string, uint64_t> cancel_before;
+        std::atomic<bool> cancel_pending{false};
         std::atomic<int> pending_count{0};
         std::atomic<bool> quit_flag{false};
         std::thread reader([&]() {
@@ -786,7 +789,17 @@ int main(int argc, char** argv) {
                 std::istringstream iss(line);
                 std::string cmd, req_id, req_stops_str, req_ids_str;
                 int req_max_new = 512;
-                if (!(iss >> cmd >> req_id >> req_max_new >> req_stops_str >> req_ids_str) || cmd != "ADD") {
+                iss >> cmd >> req_id;
+                if (cmd == "CANCEL" && !req_id.empty() && (iss >> std::ws).eof()) {
+                    {
+                        std::lock_guard<std::mutex> lk(q_mtx);
+                        cancel_before[req_id] = next_enqueue_seq;
+                        cancel_pending.store(true);
+                    }
+                    q_cv.notify_one();
+                    continue;
+                }
+                if (cmd != "ADD" || !(iss >> req_max_new >> req_stops_str >> req_ids_str)) {
                     proto_writer.push(fmt_proto("ERR %s bad_request\n", req_id.empty() ? "-" : req_id.c_str()));
                     continue;
                 }
@@ -946,10 +959,44 @@ int main(int argc, char** argv) {
         std::vector<Req> active;
         std::deque<Req> prefilling;
         std::vector<float> h_batch_logits;
+        auto cancelled = [&](const Req& r) {
+            if (!cancel_pending.load()) return false;
+            std::lock_guard<std::mutex> lk(q_mtx);
+            auto it = cancel_before.find(r.id);
+            return it != cancel_before.end() && r.enqueue_seq < it->second;
+        };
+        auto finish_cancel = [&](const Req& r) {
+            if (r.slot >= 0) {
+                eng.release_slot_kv_pages(r.slot);
+                eng.slot_df_valid[r.slot] = false;
+                eng.slot_df_ctx_len[r.slot] = 0;
+                eng.slot_scheduler.release_slot(r.slot);
+            }
+            proto_writer.push(fmt_proto("DONE %s %d 0.0 0.0 1.0 cached_tokens=%d cancelled=1\n",
+                                        r.id.c_str(), r.gen_cnt, r.cached_tokens));
+        };
         bool inflight_batch = false;
         bool inflight_topk32 = false;
         while (true) {
             if (!inflight_batch) {
+            // Keep the launch row mapping intact until forward_batch_decode_sync retires it.
+            if (cancel_pending.load()) {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                auto retire = [&](auto& requests) {
+                    requests.erase(std::remove_if(requests.begin(), requests.end(), [&](const Req& r) {
+                        auto it = cancel_before.find(r.id);
+                        if (it == cancel_before.end() || r.enqueue_seq >= it->second) return false;
+                        finish_cancel(r);
+                        return true;
+                    }), requests.end());
+                };
+                retire(active);
+                retire(prefilling);
+                retire(pending);
+                pending_count.store((int)pending.size());
+                cancel_before.clear();
+                cancel_pending.store(false);
+            }
             // 1. Admit pending requests into free slots (prefix-clustered admission w/ anti-starvation + headroom-bounded KV!)
             while (pending_count.load(std::memory_order_acquire) > 0 && (int)(active.size() + prefilling.size()) < eng.max_slots) {
                 Req next_r;
@@ -957,7 +1004,7 @@ int main(int argc, char** argv) {
                 bool kv_impossible = false;
                 {
                     std::lock_guard<std::mutex> lk(q_mtx);
-                    if (pending.empty()) break;
+                    if (pending.empty() || cancel_pending.load()) break;
 
                     // Prefix-Clustered Pending Queue Selection with hard anti-starvation ceiling:
                     //   - Starved requests (wait_ms >= max_wait_ms OR admit_skips >= max_skips) win unconditionally in FIFO order.
@@ -1045,13 +1092,6 @@ int main(int argc, char** argv) {
                 next_r.slot = free_sl;
                 next_r.pop_df = allow_batch_dflash;
 
-                if (eng.d_kv_page_table != nullptr) {
-                    int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + std::min(next_r.max_new, kv_admit_headroom) + 1);
-                    if (free_sl < (int)eng.slot_kv_reserved_pages.size()) {
-                        eng.slot_kv_reserved_pages[free_sl] = eng.kv_pages_needed_for(peak_toks);
-                    }
-                }
-
                 auto t_admit0 = std::chrono::high_resolution_clock::now();
                 bool exact_hit_done = false;
                 bool radix_restored = false;
@@ -1113,7 +1153,17 @@ int main(int argc, char** argv) {
                     next_r.matched_prefix_idx = -1;
                 }
 
-                if (exact_hit_done) {
+                // reset_slot (also used by radix restore) clears the previous reservation.
+                if (eng.d_kv_page_table != nullptr) {
+                    int peak_toks = std::min(max_ctx_limit, (int)next_r.prompt.size() + std::min(next_r.max_new, kv_admit_headroom) + 1);
+                    if (free_sl < (int)eng.slot_kv_reserved_pages.size()) {
+                        eng.slot_kv_reserved_pages[free_sl] = eng.kv_pages_needed_for(peak_toks);
+                    }
+                }
+
+                if (cancelled(next_r)) {
+                    finish_cancel(next_r);
+                } else if (exact_hit_done) {
                     next_r.sp.apply_think_budget(next_r.in_think, next_r.think_tokens_generated, next_r.cur_tok);
                     next_r.gen_counts[next_r.cur_tok]++;
                     next_r.recent_set.insert(next_r.cur_tok);
@@ -1140,7 +1190,7 @@ int main(int argc, char** argv) {
 
             if (active.empty() && prefilling.empty()) {
                 std::unique_lock<std::mutex> lk(q_mtx);
-                q_cv.wait(lk, [&]() { return !pending.empty() || quit_flag.load(); });
+                q_cv.wait(lk, [&]() { return !pending.empty() || cancel_pending.load() || quit_flag.load(); });
                 if (pending.empty() && quit_flag.load()) break;
                 continue;
             }
@@ -1149,13 +1199,9 @@ int main(int argc, char** argv) {
             //     short/warm-prefix prefilling suffixes so they finish together and immediately join
             //     the upcoming active decode step without stalling ITL on long prefills!
             if (!prefilling.empty()) {
-                int eff_interleave = pf_interleave_chunk;
-                if (!pf_interleave_user_set && !active.empty()) {
-                    // Adaptive preemption chunk: keep decode ITL snappy under higher concurrency
-                    eff_interleave = (active.size() >= 5) ? 256 : ((active.size() >= 3) ? 512 : 1024);
-                }
-                int pf_budget = active.empty() ? eng.pf_chunk : std::min(eng.pf_chunk, eff_interleave);
-                while (!prefilling.empty() && pf_budget > 0) {
+                const int chunk = (!pf_interleave_user_set && !active.empty()) ? 256 : pf_interleave_chunk;
+                int pf_budget = std::min(eng.pf_chunk, chunk);
+                while (!prefilling.empty() && pf_budget > 0 && !cancel_pending.load()) {
                     auto& pr = prefilling.front();
                     const int n = (int)pr.prompt.size();
                     int B = std::min(pf_budget, n - pr.pf_off);
@@ -1173,6 +1219,11 @@ int main(int argc, char** argv) {
                         pr.slot, pr.prompt, pr.pf_off, B, is_last, do_df, &first_tok, pr.matched_prefix_idx);
                     pr.pf_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_pf0).count();
                     pf_budget -= B;
+                    if (cancelled(pr)) {
+                        finish_cancel(pr);
+                        prefilling.pop_front();
+                        continue;
+                    }
                     if (!pf_ok) {
                         proto_writer.push(fmt_proto("ERR %s oom_kv\n", pr.id.c_str()));
                         eng.release_slot_kv_pages(pr.slot);
@@ -1212,10 +1263,14 @@ int main(int argc, char** argv) {
                             if (done_pf.slot >= 0 && done_pf.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[done_pf.slot] = false;
                         } else {
                             active.push_back(std::move(done_pf));
+                            if (!pf_interleave_user_set) pf_budget = std::min(pf_budget, 256);
                         }
                         proto_writer.push(std::move(out_msg));
                     } else {
-                        // Long prefill still has remaining tokens: yield immediately to interleave decode.
+                        if (prefilling.size() > 1) {
+                            prefilling.push_back(std::move(pr));
+                            prefilling.pop_front();
+                        }
                         break;
                     }
                 }
@@ -1223,6 +1278,7 @@ int main(int argc, char** argv) {
                 if (active.empty()) continue;
             }
 
+            if (cancel_pending.load()) continue;
             // 1b. Pre-step dynamic KV page growth check (gracefully finish if shared pool is 100% full)
             if (eng.d_kv_page_table != nullptr) {
                 std::vector<Req> runnable;
@@ -1295,6 +1351,7 @@ int main(int argc, char** argv) {
                                 r0.sp, r0.rng, r0.gen_counts, r0.recent_set,
                                 r0.in_think, r0.think_tokens_generated, h_batch_logits, df_toks)
                             : eng.forward_slot_dflash_step(r0.slot, r0.pos, r0.cur_tok, max_acc, r0.stops, df_toks));
+                    if (cancelled(r0)) continue;
                     if (n_acc > 0) {
                         auto t_now = std::chrono::high_resolution_clock::now();
                         if (eng.use_hybridspec_adaptive) {
@@ -1380,6 +1437,10 @@ int main(int argc, char** argv) {
                         auto t_now = std::chrono::high_resolution_clock::now();
                         for (int b = 0; b < B_df; ++b) {
                             auto& rb = active[b];
+                            if (cancelled(rb)) {
+                                finish_cancel(rb);
+                                continue;
+                            }
                             int na = b_n_acc[b];
                             bool hit_stop = false;
                             for (int k = 0; k < na; ++k) {
@@ -1529,6 +1590,10 @@ int main(int argc, char** argv) {
             }
             for (int b = 0; b < B; ++b) {
                 auto& r = active[b];
+                if (cancelled(r)) {
+                    finish_cancel(r);
+                    continue;
+                }
                 r.pos++;
                 r.cur_tok = out_toks[b];
                 r.sp.apply_think_budget(r.in_think, r.think_tokens_generated, r.cur_tok);
@@ -1557,7 +1622,7 @@ int main(int argc, char** argv) {
             active.swap(still_active);
 
             // Pre-launch next GPU decode step immediately when no arrivals/prefills/KV-pressure block us!
-            if (!active.empty() && prefilling.empty() && pending_count.load(std::memory_order_acquire) == 0) {
+            if (!active.empty() && prefilling.empty() && !cancel_pending.load() && pending_count.load(std::memory_order_acquire) == 0) {
                 const int next_B = (int)active.size();
                 bool kv_safe = (eng.d_kv_page_table == nullptr) || (eng.kv_total_free_and_expandable_pages() >= next_B);
                 bool next_any_sample = false;
