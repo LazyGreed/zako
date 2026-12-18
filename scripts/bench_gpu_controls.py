@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""GPU controls preflight for benchmark runs.
+
+Opt-in preflight that pins down *what* a benchmark ran on before trusting its
+numbers. It records the requested and actually visible compute backend, GPU
+UUID, driver, firmware revision, SM/memory clocks and temperature, then
+rejects a run whose provenance is incomplete, whose backend does not match the
+request, whose clocks are missing, or which is thermally throttling or
+unstable.
+
+Telemetry reuse: clocks/temperature/throttle flags come from the existing
+``bench_energy_thermal`` GPU reader and thermal detectors, so this harness
+does not grow a second NVML/nvidia-smi implementation.
+
+Usage::
+
+    python scripts/bench_gpu_controls.py --preflight
+    python scripts/bench_gpu_controls.py --preflight --samples 8 --json out.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from bench_energy_thermal import (  # noqa: E402
+    TelemetrySample,
+    _GpuSensorReader,
+    _find_nvidia_smi,
+    check_thermal_stabilization,
+    detect_thermal_throttling,
+)
+
+KNOWN_BACKENDS = ("cuda", "rocm", "metal", "none")
+
+SMI_QUERY_FIELDS = (
+    "name",
+    "uuid",
+    "driver_version",
+    "vbios_version",
+    "clocks.current.sm",
+    "clocks.current.memory",
+    "temperature.gpu",
+)
+
+
+# ---------------------------------------------------------------------------
+# Provenance
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GpuProvenance:
+    """Identity of the device a benchmark actually ran on."""
+
+    requested_backend: str
+    actual_backend: str
+    gpu_name: Optional[str] = None
+    gpu_uuid: Optional[str] = None
+    driver_version: Optional[str] = None
+    gpu_revision: Optional[str] = None
+    sm_clock_mhz: Optional[float] = None
+    mem_clock_mhz: Optional[float] = None
+    temperature_c: Optional[float] = None
+
+    def missing_fields(self) -> List[str]:
+        required = {
+            "gpu_name": self.gpu_name,
+            "gpu_uuid": self.gpu_uuid,
+            "driver_version": self.driver_version,
+            "gpu_revision": self.gpu_revision,
+        }
+        return [name for name, value in required.items() if not value]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def classify_backend(nvidia_visible: bool, amd_visible: bool, apple_visible: bool = False) -> str:
+    """Map visible devices to the compute backend they imply."""
+    if nvidia_visible:
+        return "cuda"
+    if amd_visible:
+        return "rocm"
+    if apple_visible:
+        return "metal"
+    return "none"
+
+
+def _parse_optional_float(raw: str) -> Optional[float]:
+    s = raw.strip()
+    if not s or s.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NOT SUPPORTED", "NONE"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_smi_gpu_row(row: str) -> Dict[str, Any]:
+    """Parse one ``nvidia-smi --format=csv,noheader,nounits`` row for SMI_QUERY_FIELDS."""
+    parts = [p.strip() for p in row.strip().splitlines()[0].split(",")]
+    if len(parts) < len(SMI_QUERY_FIELDS):
+        raise ValueError(f"nvidia-smi row has {len(parts)} fields, expected {len(SMI_QUERY_FIELDS)}")
+    return {
+        "gpu_name": parts[0] or None,
+        "gpu_uuid": parts[1] or None,
+        "driver_version": parts[2] or None,
+        "gpu_revision": parts[3] or None,
+        "sm_clock_mhz": _parse_optional_float(parts[4]),
+        "mem_clock_mhz": _parse_optional_float(parts[5]),
+        "temperature_c": _parse_optional_float(parts[6]),
+    }
+
+
+def _default_smi_runner(cmd: Sequence[str]) -> str:
+    env = os.environ.copy()
+    env["PATH"] = "/usr/lib/wsl/lib:/usr/local/cuda/bin:" + env.get("PATH", "")
+    return subprocess.check_output(
+        list(cmd), env=env, text=True, timeout=5.0, stderr=subprocess.DEVNULL
+    )
+
+
+def _amd_gpu_present() -> bool:
+    root = "/sys/class/drm"
+    try:
+        for entry in os.listdir(root):
+            vendor_path = os.path.join(root, entry, "device", "vendor")
+            try:
+                with open(vendor_path, encoding="ascii") as fh:
+                    if fh.read().strip().lower() == "0x1002":
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def collect_gpu_provenance(
+    gpu_index: int = 0,
+    requested_backend: str = "cuda",
+    runner: Optional[Callable[[Sequence[str]], str]] = None,
+    amd_probe: Optional[Callable[[], bool]] = None,
+) -> GpuProvenance:
+    """Read device identity; falls back to backend=none when no SMI answers."""
+    run = runner or _default_smi_runner
+    smi = _find_nvidia_smi() or "nvidia-smi"
+    query = ",".join(SMI_QUERY_FIELDS)
+    nvidia_visible = False
+    fields: Dict[str, Any] = {}
+    try:
+        out = run([smi, f"--id={gpu_index}", f"--query-gpu={query}", "--format=csv,noheader,nounits"])
+        if out.strip():
+            fields = parse_smi_gpu_row(out)
+            nvidia_visible = True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        fields = {}
+
+    actual = classify_backend(
+        nvidia_visible=nvidia_visible,
+        amd_visible=bool((amd_probe or _amd_gpu_present)()) if not nvidia_visible else False,
+    )
+    return GpuProvenance(
+        requested_backend=requested_backend,
+        actual_backend=actual,
+        gpu_name=fields.get("gpu_name"),
+        gpu_uuid=fields.get("gpu_uuid"),
+        driver_version=fields.get("driver_version"),
+        gpu_revision=fields.get("gpu_revision"),
+        sm_clock_mhz=fields.get("sm_clock_mhz"),
+        mem_clock_mhz=fields.get("mem_clock_mhz"),
+        temperature_c=fields.get("temperature_c"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sampling
+# ---------------------------------------------------------------------------
+
+
+def collect_samples(
+    reader: Any,
+    count: int = 5,
+    interval_s: float = 0.05,
+    clock: Callable[[], float] = time.perf_counter,
+    sleep: Callable[[float], None] = time.sleep,
+) -> List[TelemetrySample]:
+    """Sample an existing GPU reader (anything exposing ``read() -> dict``)."""
+    if count <= 0:
+        raise ValueError("count must be positive")
+    samples: List[TelemetrySample] = []
+    for i in range(count):
+        if i:
+            sleep(interval_s)
+        reading = reader.read()
+        samples.append(
+            TelemetrySample(
+                timestamp_s=clock(),
+                gpu_temp_c=reading.get("gpu_temp_c"),
+                sm_clock_mhz=reading.get("sm_clock_mhz"),
+                mem_clock_mhz=reading.get("mem_clock_mhz"),
+                pstate=reading.get("pstate"),
+                throttle_reasons=list(reading.get("throttle_reasons") or []),
+                measurement_scope="gpu_only",
+            )
+        )
+    return samples
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GpuControlPreflight:
+    accepted: bool
+    reasons: List[str]
+    provenance: GpuProvenance
+    throttle_reasons: List[str] = field(default_factory=list)
+    sm_clock_spread_pct: Optional[float] = None
+    temp_drift_c: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out = asdict(self)
+        out["provenance"] = self.provenance.to_dict()
+        return out
+
+    def summary(self) -> str:
+        p = self.provenance
+        return (
+            f"backend requested={p.requested_backend} actual={p.actual_backend} "
+            f"gpu={p.gpu_name} uuid={p.gpu_uuid} driver={p.driver_version} "
+            f"revision={p.gpu_revision} sm_clock={p.sm_clock_mhz}MHz "
+            f"mem_clock={p.mem_clock_mhz}MHz temp={p.temperature_c}C "
+            f"accepted={self.accepted}"
+        )
+
+
+def evaluate_gpu_controls(
+    provenance: GpuProvenance,
+    samples: Sequence[TelemetrySample],
+    max_start_temp_c: float = 82.0,
+    max_temp_drift_c: float = 2.0,
+    max_clock_spread_pct: float = 5.0,
+    min_samples: int = 3,
+) -> GpuControlPreflight:
+    """Fail closed unless the run is matched, fully attributed, clocked and stable."""
+    reasons: List[str] = []
+
+    if provenance.requested_backend != provenance.actual_backend:
+        reasons.append(
+            f"backend_mismatch:requested={provenance.requested_backend},actual={provenance.actual_backend}"
+        )
+    missing = provenance.missing_fields()
+    if missing:
+        reasons.append("missing_provenance:" + ",".join(missing))
+
+    if len(samples) < min_samples:
+        reasons.append(f"insufficient_samples:{len(samples)}<{min_samples}")
+
+    temps = [s.gpu_temp_c for s in samples if s.gpu_temp_c is not None]
+    clocks = [s.sm_clock_mhz for s in samples if s.sm_clock_mhz is not None]
+    if not temps:
+        reasons.append("missing_temperature")
+    if not clocks:
+        reasons.append("missing_sm_clock")
+    elif len(clocks) != len(samples):
+        reasons.append(f"missing_sm_clock_samples:{len(samples) - len(clocks)}")
+
+    clock_spread_pct: Optional[float] = None
+    if clocks:
+        lo, hi = min(clocks), max(clocks)
+        if hi > 0:
+            clock_spread_pct = round(((hi - lo) / hi) * 100.0, 2)
+            if clock_spread_pct > max_clock_spread_pct:
+                reasons.append(
+                    f"unstable_sm_clock:{clock_spread_pct:.1f}%>{max_clock_spread_pct:.1f}%"
+                    f"({lo:.0f}->{hi:.0f}MHz)"
+                )
+
+    temp_drift: Optional[float] = None
+    if temps:
+        thermal = check_thermal_stabilization(samples, max_start_temp_c, max_temp_drift_c)
+        if thermal.temp_drift_c is not None:
+            temp_drift = thermal.temp_drift_c
+        if not thermal.stabilized:
+            reasons.append(f"unstable_temperature:{thermal.reason}")
+
+    throttle = detect_thermal_throttling(samples, temp_threshold_c=max_start_temp_c)
+    if throttle.throttled:
+        reasons.extend(f"throttled:{r}" for r in throttle.reasons)
+
+    return GpuControlPreflight(
+        accepted=not reasons,
+        reasons=reasons,
+        provenance=provenance,
+        throttle_reasons=list(throttle.reasons),
+        sm_clock_spread_pct=clock_spread_pct,
+        temp_drift_c=temp_drift,
+    )
+
+
+def run_preflight(
+    gpu_index: int = 0,
+    requested_backend: str = "cuda",
+    samples: int = 5,
+    interval_s: float = 0.05,
+    reader: Any = None,
+    provenance: Optional[GpuProvenance] = None,
+    **eval_kwargs: Any,
+) -> GpuControlPreflight:
+    """Collect live provenance/telemetry and evaluate it."""
+    prov = provenance or collect_gpu_provenance(
+        gpu_index=gpu_index, requested_backend=requested_backend
+    )
+    sensor = reader
+    if sensor is None:
+        sensor = _GpuSensorReader(gpu_index=gpu_index)
+        try:
+            observed = collect_samples(sensor, count=samples, interval_s=interval_s)
+        finally:
+            sensor.close()
+    else:
+        observed = collect_samples(sensor, count=samples, interval_s=interval_s)
+    return evaluate_gpu_controls(prov, observed, **eval_kwargs)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Opt-in GPU controls preflight (backend/identity/clocks/thermal)."
+    )
+    ap.add_argument("--preflight", action="store_true", help="run the preflight (opt-in)")
+    ap.add_argument("--gpu-index", type=int, default=0)
+    ap.add_argument("--requested-backend", default="cuda", choices=list(KNOWN_BACKENDS))
+    ap.add_argument("--samples", type=int, default=5)
+    ap.add_argument("--interval-ms", type=float, default=50.0)
+    ap.add_argument("--max-start-temp-c", type=float, default=82.0)
+    ap.add_argument("--max-temp-drift-c", type=float, default=2.0)
+    ap.add_argument("--max-clock-spread-pct", type=float, default=5.0)
+    ap.add_argument("--json", dest="json_path", default=None, help="write the report JSON here")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if not args.preflight:
+        print("gpu controls preflight disabled (pass --preflight to run)", file=sys.stderr)
+        return 0
+
+    result = run_preflight(
+        gpu_index=args.gpu_index,
+        requested_backend=args.requested_backend,
+        samples=args.samples,
+        interval_s=args.interval_ms / 1000.0,
+        max_start_temp_c=args.max_start_temp_c,
+        max_temp_drift_c=args.max_temp_drift_c,
+        max_clock_spread_pct=args.max_clock_spread_pct,
+    )
+    print(result.summary())
+    for reason in result.reasons:
+        print(f"  reject: {reason}", file=sys.stderr)
+    serialized = json.dumps(result.to_dict(), indent=2)
+    if args.json_path:
+        with open(args.json_path, "w", encoding="utf-8") as fh:
+            fh.write(serialized + "\n")
+    else:
+        print(serialized)
+    return 0 if result.accepted else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
