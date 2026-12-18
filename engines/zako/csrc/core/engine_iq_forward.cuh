@@ -363,7 +363,11 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); tqsa_mid = now_sec(); prof_qsa_idx_ms += (tqsa_mid - pt0) * 1e3; }
 
         static const bool qsa_verify_f16tc = (std::getenv("QWEN4_QSA_VERIFY_F16TC") && atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
-        bool use_f16tc_gqa = ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot && (kv_pt_arg != nullptr ? (kv_pool.host_pages() == 0) : (cur_kv_base == 0)));
+        const bool fp4_slot_prefill = kv_mode == 3 && !is_verify && !is_multi_slot && !use_sparse &&
+                                      kv_pt_arg == nullptr && cur_kv_base > 0 && pos_ptr == nullptr && B >= 8;
+        const bool use_f16tc_gqa = fp4_slot_prefill ||
+            ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot &&
+             (kv_pt_arg != nullptr ? kv_pool.host_pages() == 0 : cur_kv_base == 0));
         const bool use_ms_verify_qt = (is_multi_slot && is_verify && batch_verify_vt > 1 && (B % batch_verify_vt) == 0 && topk_arg == nullptr);
         const int ms_qt_tiles_per_slot = use_ms_verify_qt ? ((batch_verify_vt + 3) / 4) : 1;
         const int ms_qt_grid_x = use_ms_verify_qt ? ((B / batch_verify_vt) * ms_qt_tiles_per_slot) : B;
@@ -523,13 +527,19 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                         tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                 }
             } else {
+                // GQA reads slot-local positions. Each FP4 token has two heads of 128 bytes and 8 scales each.
+                const size_t slot_base = fp4_slot_prefill ? cur_kv_base : 0;
+                const auto* k = static_cast<const uint8_t*>(d_k_cache[qi]) + slot_base * 256;
+                const auto* v = static_cast<const uint8_t*>(d_v_cache[qi]) + slot_base * 256;
+                const half* ks = d_k_scales[qi] + slot_base * 16;
+                const half* vs = d_v_scales[qi] + slot_base * 16;
                 if (use_qt4_pf) {
                     k_qsa_gqa8_f16tc_qt_iq<3, 4><<<dim3((B + 3) / 4, 2, 1), 128, 0, stream>>>(
-                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                        d_q_rot, k, v, ks, vs,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, B, kv_pt_arg);
                 } else {
                     k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                        d_q_rot, k, v, ks, vs, topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, kv_pt_arg,
                         nullptr, nullptr, nullptr, nullptr,
                         tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
