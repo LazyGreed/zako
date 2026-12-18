@@ -56,7 +56,7 @@ The two Qwen tracks share memory contracts and speculative verification machiner
 
 ## Repository boundaries
 
-The native engine owns inference and hardware constraints; Python owns serving and model lifecycle. Keep these boundaries explicit instead of adding generic framework layers.
+The native engine owns inference and hardware constraints; Rust (`zako-fe` and `zako-worker`) owns HTTP/SSE serving, cluster scheduling, and model lifecycle over the `ZKIP` Unix domain socket (`--ipc-uds`). Keep these boundaries explicit instead of adding generic framework layers.
 
 | Area | Responsibility |
 | --- | --- |
@@ -73,14 +73,13 @@ The native engine owns inference and hardware constraints; Python owns serving a
 
 ### Serving modules
 
-| Module | Owns |
+| Component | Owns |
 | --- | --- |
-| `configuration.py` | Hardware discovery, model resolution and engine command construction. |
-| `conversation.py` | Message normalization, tokenizers, tool-call parsing and incremental decoding. |
-| `telemetry.py` | Native DONE extras, usage accounting, cache provenance and metrics. |
-| `native.py` | Subprocess lifecycle, stdin protocol, cancellation and resource observation. |
-| `service.py` | Admission control, runtime state, model pool routing and request policy. |
-| `http_adapter.py` + `web/` | HTTP/SSE endpoints, API envelopes and browser client. |
+| `services/zako-fe/` | Rust HTTP/SSE gateway, RBAC, session/API-key auth, web console (`/admin`, `/account`, `/chat`, `/docs`), protocol translation, PD/radix routing, and batched SQLite WAL usage accounting. |
+| `services/zako-worker/` | Rust multi-model inference worker, `ModelPool` lifecycle (`pin`, `lazy_load`, `idle_timeout_sec`), tokenizer/chat-template handling, prefix-cache tracking, and streaming SSE. |
+| `services/zako-ipc/` | Binary `ZKIP` Unix domain socket (`--ipc-uds`) framing between `zako-worker` and native C++/CUDA engine subprocesses (`ADD`, `CANCEL`, token/metric frames). |
+| `services/zako-mm/` | Rust multimodal preprocessing (vision/audio shared-memory payloads and STT). |
+| `engines/zako/tools/zako_serving/web/` | Static web console and chat UI assets served by `zako-fe`. |
 
 Dependency direction: the CLI assembles components; HTTP calls the serving service; the service uses conversation, telemetry and native transport. Native transport uses telemetry. Configuration, conversation and telemetry never import HTTP or the composition root. Concrete components are injected at construction; no container, service locator or speculative abstraction is required.
 
@@ -134,7 +133,7 @@ Both `zako-core` and `zako-lamq14` run a single verification pipeline merging tw
 
 - **Bounded Prefix Cache (`<= 512 MiB` Host RAM, `0` VRAM) + `PrefixCacheTracker` LRU:** Snapshots full GDN/PLE/KV/QSA/DFlash state at `prompt_len - 1` (`64K` prefix-cached prefill reaches `409,453.9 tok/s` / `0.157s` on `sm_120a`). `zako-worker` tracks multi-session LRU state, reports OpenAI-compatible `usage.prompt_tokens_details.cached_tokens` (both sync and SSE `stream_options.include_usage`), and exposes `/health` `prefix_cache` telemetry.
 - **Incremental `<tool_call>` SSE Streaming (`StreamingToolCallParser`, `d22f090`) & Keepalives:** Streams tool-call parameter deltas incrementally as JSON-escaped chunks with schema-aware coercion for non-string types, and emits periodic `: keepalive` SSE comments every `>= 2.0s` during long prefill or reasoning spans, eliminating multi-second client stalls.
-- **Official Qwen4 Sampling & Cooperative `CANCEL`:** Defaults to Qwen4 Thinking (`1.0 / 0.95 / 20 / pres=0.0`) and Non-Thinking (`0.7 / 0.80 / 20 / pres=1.5`, with explicit `temperature=0` preserving `0-DIFF` greedy). Mid-stream client disconnect sends cooperative `CANCEL` over stdin to both `zako-core` and `zako-lamq14`, preserving warm KV with `engine_restarts=0`. Production deployment uses `deploy/zako-fe.service` and `deploy/zako-worker.service`.
+- **Official Qwen4 Sampling & Cooperative `CANCEL`:** Defaults to Qwen4 Thinking (`1.0 / 0.95 / 20 / pres=0.0`) and Non-Thinking (`0.7 / 0.80 / 20 / pres=1.5`, with explicit `temperature=0` preserving `0-DIFF` greedy). Mid-stream client disconnect sends cooperative `CANCEL` over the `ZKIP` Unix domain socket (`--ipc-uds`) from `zako-worker` to native engines (`zako-core`, `zako-lamq14`, `zako-gemma4`), preserving warm KV with `engine_restarts=0`. Production deployment uses `deploy/zako-fe.service` and `deploy/zako-worker.service`.
 
 ## 5. Hardware Capability Detection & Verification Status (`v0.1.0`)
 
@@ -143,7 +142,7 @@ Both `zako-core` and `zako-lamq14` run a single verification pipeline merging tw
   - **`sm_121a` (GB10 host, `aarch64`):** `Swift-Qwen4-35B-A3B-Q5_K_M` + `DFlash2` live-verified at `256K` context / `32K` output inside `<= 30,720 MiB` (`29,137.0` / `29,873.1 MiB`), `4,149.8–4,248.4 tok/s` 2K prefill, `98.1–160.4 tok/s` `hybrid` `T=0` (`128/128 0-DIFF`), `86.8 tok/s` at 22.4K `T>0` `hybrid`, `104.7–105.9 tok/s` with `think_temp=0.7`, and 64K/128K NIAH PASS.
   - **`sm_120a` (RTX 5070 Ti 16 GB):** 6/6 release gates PASS, Wave 18 `1,503.2–3,303.6 tok/s` `+DFlash2` prefill, `3,056.8–3,544.0 tok/s` 16K no-DFlash2, `153.5–337.1 tok/s` `HYBRID` `T=0`, `81.9–234.5 tok/s` `T>0`, `4/4 test-gpu` PASS, `STACK:0 LOCAL:0`.
   - **`sm_86` (RTX 3050 host, 6 GB):** 6/6 release gates PASS, `930b98a` `128/128 0-DIFF`, DFlash2 inside 6 GB (`40.5 tok/s` `dflash`, `40.0 tok/s` `hybrid`, `46.0 tok/s` `T>0` via fused GPU Top-32 verify, `4.60 GiB` ledger / `4.90 GiB` `nvidia-smi`), 24K NIAH PASS (`228` pf / `29.9` dec), `4/4` CPU tests PASS.
-  - **`zako-gemma4` (`sm_121a` / `sm_120a` / `sm_86`, isolated in `engines/zako/csrc/gemma4/`):** Native NVFP4 + FP8 KV + on-load Q4_0 tied LM-head + cuBLAS FA2 prefill + `Gemma4AssistantDrafter` (`gamma=4`, `0/64 DIFF`) engine for `Gemma-4-26B-A4B-IT-NVFP4`, reaching **`70.4 tok/s`** `nospec` and **`87.5–101.3 tok/s`** `hybrid` on GB10 (`HOST=0.0.0.0 PORT=8989 TRACK=dgx-dual ./scripts/launch.sh`).
+  - **`zako-gemma4` (`sm_121a` / `sm_120a`, isolated in `engines/zako/csrc/gemma4/`):** Native NVFP4 + FP8 KV + on-load Q4_0 tied LM-head + cuBLAS FA2 prefill + `Gemma4AssistantDrafter` (`gamma=4`, `0/64 DIFF`) engine for `Gemma-4-26B-A4B-IT-NVFP4`, reaching **`70.4 tok/s`** `nospec` and **`87.5–101.3 tok/s`** `hybrid` on GB10 (`HOST=0.0.0.0 PORT=8989 TRACK=dgx-dual ./scripts/launch.sh`).
 - **Out-of-Scope for `v0.1.0`:** Independent third-party LLM engine baseline on identical hardware.
 
 ## Kernel and cache reference
@@ -212,7 +211,7 @@ Both `zako-core` and `zako-lamq14` run a single verification pipeline merging tw
 
 - **Bounded Multi-Session Prefix Cache (`e7bb2f0`)**: Stores KV/recurrent snapshots in a `<= 512 MiB` host-RAM LRU cache, reporting `prompt_tokens_details.cached_tokens` in OpenAI responses and LRU telemetry on `/health` (`409.5K tok/s` cached 64K prefill on `sm_120a`).
 - **Incremental Tool-Call Streaming & SSE Keepalives (`d22f090`)**: `StreamingToolCallParser` emits `<tool_call>` JSON deltas incrementally as tokens arrive while periodic `: keepalive` SSE comments prevent proxy/client idle timeouts during long prefills or deep thinking.
-- **Cooperative `CANCEL` & Scale-to-Zero (`201e2e8`)**: Propagates client disconnects via `stdin` `CANCEL` directly into the native decode loop for immediate preemption, paired with `--lazy-load`, `--idle-timeout`, per-request `reasoning_effort` (`xhigh`/`high`/`low`/`off`), and `systemd` user services (`deploy/zako-fe.service`, `deploy/zako-worker.service`).
+- **Cooperative `CANCEL` & Scale-to-Zero (`201e2e8`)**: Propagates client disconnects via `ZKIP` UDS (`--ipc-uds`) `CANCEL` directly into the native decode loop for immediate preemption, paired with `worker-pool.json` `lazy_load` / `idle_timeout_sec`, per-request `reasoning_effort` (`xhigh`/`high`/`low`/`off`), and `systemd` user services (`deploy/zako-fe.service`, `deploy/zako-worker.service`).
 
 ### 7. Verification Gates & Negative Findings
 
@@ -236,7 +235,7 @@ Rejected or falsified experiments (e.g. non-beneficial tile sizes, divergent war
 1. **Gemma 4 Prefix KV Caching (`zako-gemma4`):** Multi-turn KV reuse guarded against sliding-window ring-buffer overwrites (`ZAKO_GEMMA4_PREFIX_CACHE=0` to disable), feeding `cached_tokens` into OpenAI `usage.prompt_tokens_details.cached_tokens`. Verified on DGX GB10: **4.53x–6.54x faster Turn-2 TTFT** (`10,297 tok/s` cached prefill, `cached_tokens=1386`), **32/32 0-DIFF**.
 2. **Gemma 4 Long-Context FlashDecoding Split-KV (`gemma4_flash_decode.cuh`):** GQA-8 grouped CTA + vectorized `uint4` FP8/BF16 loads + CUDA-graph-safe split-KV online softmax. Verified on DGX GB10 at 250K context: **2.06x faster** exact single-layer FP8 decode (`4.702 ms -> 2.280 ms`, **224.6 GB/s** = 82% of GB10 raw DRAM roof), plus optional `ZAKO_GEMMA4_SPARSE_TOPK=64` block-max sparse mode (`0.159 ms`, **29.51x**).
 3. **Gemma 4 on RTX 5070 Ti `sm_120a` via UVA Cold-Expert Spill (`gemma4_uva_spill.cuh`):** Fits `14.68 GiB` NVFP4 weights inside RTX 5070 Ti's `11,412 MiB` VRAM cap (`11,408.96 MiB` planned: 59–66% hot experts in GDDR7 VRAM, 34–41% cold experts in mapped UVA pinned host RAM), **0-DIFF bit-exact** on production NVFP4 MoE kernels.
-4. **GPU-Side JSON/Grammar Constrained Decoding + 2–4 Slot Continuous Batching (`gpu_grammar_mask.cuh`, `zako_serving`):** Fused bitmask masking directly inside Phase 1's GPU Top-64 kernel (zero full-vocab D2H transfer), OpenAI `response_format` (`json_object` / `json_schema`), and `--serve-batch --max-slots 2..4` continuous batching for multi-agent coding harnesses.
+4. **GPU-Side JSON/Grammar Constrained Decoding + 2–4 Slot Continuous Batching (`gpu_grammar_mask.cuh`, `zako-worker`):** Fused bitmask masking directly inside Phase 1's GPU Top-64 kernel (zero full-vocab D2H transfer), OpenAI `response_format` (`json_object` / `json_schema`), and `--serve-batch --max-slots 2..4` continuous batching for multi-agent coding harnesses.
 5. **Qwen4 (`zako-lamq14`) GPU Top-64 + `select_apx_precision()`:** Ported Phase 1 GPU Top-64 (`+0.00 MiB` VRAM, **64/64 0-DIFF**, **+17.7%** sampled decode `70.88 -> 83.45 tok/s` on RTX 5070 Ti `sm_120a`) and Phase 3/4 static APX precision dispatch with `ZAKO_APX_FORCE`.
 
 ## Historical APX specification

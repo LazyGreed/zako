@@ -18,7 +18,7 @@ The gateway owns accounts, API keys, browser sessions, model policy, aggregated 
 | Gateway | Default port 8990 |
 | Standalone / worker | Default port 8989 |
 
-Only expose the gateway to inference clients in a cluster. For public inference via Tailscale Funnel, bind the gateway on port `8990` with `ZAKO_GATEWAY_HOST=0.0.0.0` (and `ZAKO_FAST_CTX_THRESHOLD=131072` in `~/.config/zako/gateway.env`) and publish only `/v1` (`tailscale funnel --bg --set-path=/v1 http://127.0.0.1:8990/v1`) so `/admin` and `/account` remain private to the tailnet. Direct workers belong on a private network. Administrative routes on cluster workers return 404 by design. The shared machine credential is not a user API key. Use TLS for browser credentials; do not trust arbitrary client-provided proxy headers.
+Only expose the gateway (`zako-fe`) to inference clients in a cluster. For public inference via Tailscale Funnel, bind `zako-fe` on port `8990` with `ZAKO_FE_LISTEN=0.0.0.0:8990` in `~/.config/zako/fe.env` and publish only `/v1` (`tailscale funnel --bg --set-path=/v1 http://127.0.0.1:8990/v1`) so `/admin` and `/account` remain private to the tailnet. Direct workers belong on a private network. Administrative routes on cluster workers return 404 by design. The shared machine credential is not a user API key. Use TLS for browser credentials; do not trust arbitrary client-provided proxy headers.
 
 ## Identity and credentials
 
@@ -66,7 +66,7 @@ Global defaults plus user-specific overrides determine effective context, genera
 - HTTP 429 can reflect rate/quota or saturated concurrency. Back off and reduce concurrency.
 - Already admitted work can continue after limits are lowered or credentials revoked.
 - Streaming holds a slot until completion/release. Avoid retry storms after disconnect.
-- Usage is aggregate counters, not stored chat history. Default flush interval is 10 s; abrupt failure can lose the unflushed tail. Manual flush is available.
+- Usage is aggregate counters, not stored chat history. Default flush interval is 5 s; abrupt failure can lose the unflushed tail. Manual flush is available.
 - Changes to credentials, sessions and routing policies are immediate DB writes, independent of batched inference usage.
 
 ## Live worker state
@@ -128,7 +128,7 @@ Zako enforces capacity across three distinct layers; diagnose `429` and `503` er
 | Layer | Config source | Live telemetry field | Behavior when exceeded |
 | --- | --- | --- | --- |
 | Physical worker slots | `--max-slots` or `max_slots` in `worker-pool.json` (RTX 5070 Ti defaults to `1` slot; DGX GB10 scales concurrency within its `max_memory_gib` budget via `--serve-batch`) | Worker `GET /health` -> `active_requests` / `max_concurrent` | Additional arrivals wait in the worker queue |
-| Worker pending queue | `--max-queue` or `max_queue` in `worker-pool.json` (default `16`) | Worker `GET /health` -> `queued_requests` / `max_queue` | Worker returns `429` (`Server overloaded: X active, Y/Z queued requests`) |
+| Worker pending queue | `max_queue` in `worker-pool.json` (default `16`) | Worker `GET /health` -> `queued_requests` / `max_queue` | Worker returns `429` (`Server overloaded: X active, Y/Z queued requests`) |
 | Gateway policy ceilings | `global_max_concurrent`, per-user `max_concurrent`, per-node `concurrency_cap` | `/admin/api/operations/overview`, `GET /v1/models` (`available_slots`) | Gateway spills to another eligible node or returns `429` / `503` |
 
 Standard model defaults are `131072` context / `32768` `max_tokens` for Qwen 4 (`32768` context on a 16 GB RTX 5070 Ti running `lamq14` with `1` slot by default) and `65536` context / `8192` `max_tokens` for Gemma 4. On DGX unified-memory hosts, size concurrent slots against `max_memory_gib` so active KV allocations stay inside the host memory budget.
@@ -184,7 +184,7 @@ Do not mirror gateway identity state by blindly copying worker databases. Single
 ### Systemd service recovery and host isolation
 
 - **Single worker per port:** Ensure only one `zako-worker.service` binds port `8989` per GPU host, alongside `zako-fe.service` on port `8990` on the gateway host.
-- **Enforce `UMask=0077` and file modes:** All `deploy/zako-*.service` units run with `UMask=0077` so new SQLite WAL/SHM files stay `0600`. If a service fails with permission errors after a manual copy or restore, verify `~/.config/zako` is `0700` and `gateway.env`, `worker.env`, `worker-pool.json`, and `access.db*` are `0600` owned by the service user.
+- **Enforce `UMask=0077` and file modes:** Both `deploy/zako-*.service` units run with `UMask=0077` so new SQLite WAL/SHM files stay `0600`. If a service fails with permission errors after a manual copy or restore, verify `~/.config/zako` is `0700` and `fe.env`, `worker.env`, `worker-pool.json`, and `access.db*` are `0600` owned by the service user.
 - **Crash-loop and journal recovery:** Units set `StartLimitIntervalSec=120` and `StartLimitBurst=5`. Inspect logs with `journalctl --user -u zako-fe.service -n 100 --no-pager` or `journalctl --user -u zako-worker.service -n 100 --no-pager`, resolve the underlying error (missing weight path, mismatched `ZAKO_WORKER_SECRET`, port conflict, or malformed `worker-pool.json`), then run `systemctl --user reset-failed <unit>` and `systemctl --user restart <unit>`.
 
 ## Troubleshooting matrix
@@ -220,4 +220,4 @@ The console does not provide arbitrary host shell execution, remote filesystem b
 
 ## HTTP origin policy
 
-Browser administration and sessions are same-origin. Cross-origin inference with bearer keys is opt-in: set ZAKO_CORS_ORIGINS to comma-separated exact HTTP(S) origins, then restart. No wildcard or credentialed cross-origin access is granted. Native SDK and Pi clients are not affected by browser CORS. Duplicate Content-Length and any Transfer-Encoding request framing are rejected before dispatch.
+Browser administration and sessions use `SameSite=Strict` cookies and require same-origin credentials. In gateway mode, `zako-fe` responds to `OPTIONS` CORS preflight requests with `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS`, and `Access-Control-Allow-Headers: authorization, content-type, x-api-key, x-goog-api-key, x-zako-routing-group` (without `Access-Control-Allow-Credentials`). If you need stricter origin allowlisting for internet-facing deployments, enforce it at your TLS reverse proxy. Native SDK and Pi clients are not affected by browser CORS. Duplicate `Content-Length` and any `Transfer-Encoding` request framing are rejected before dispatch.

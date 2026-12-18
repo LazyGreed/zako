@@ -59,7 +59,7 @@
     "Qwen DFlash2 and Gemma MTP speculation, prefix caching, continuous batching and constrained decoding on supported paths.",
     "OpenAI-compatible streaming API and browser chat; lazy model loading and server telemetry.",
     "Distributed gateway with dynamic registration, heartbeats, capacity-aware routing, worker authentication and rolling drain.",
-    "Centralized accounts and API keys; SQLite WAL usage counters flushed every 60 seconds by default. Worker KV and chat state are not persisted by the gateway."
+    "Centralized accounts and API keys; SQLite WAL usage counters flushed every 5 seconds by default. Worker KV and chat state are not persisted by the gateway."
   ],
   "setup": "git clone https://github.com/LazyGreed/zako.git\ncd zako\nuv sync --locked --no-dev",
   "serve": "cargo run --manifest-path services/Cargo.toml --release -p zako-worker -- --host 127.0.0.1 --port 8989",

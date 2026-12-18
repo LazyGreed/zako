@@ -28,7 +28,9 @@ jobs:
         run: uv run --locked pytest -q tests --ignore=tests/test_gpu_regression.py
 
       - name: Check generated documentation
-        run: uv run --locked python scripts/sync_docs.py --check
+        run: |
+          uv run --locked python scripts/sync_docs.py --check
+          uv run --locked python scripts/build_console_docs.py --check
 
       - name: Check Markdown relative links and pre-release labels
         run: |
@@ -67,6 +69,21 @@ jobs:
           print(f"OK: checked {len(docs)} markdown files, 0 broken links, 0 v1.0.0 remnants.")
           PY
 
+
+  rust-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services -> target
+
+      - name: Run Rust workspace tests
+        working-directory: services
+        run: cargo test --workspace
 
   website:
     runs-on: ubuntu-latest

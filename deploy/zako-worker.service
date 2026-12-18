@@ -8,9 +8,10 @@
 #   #   deploy/deploy-worker.sh --revision <rev> --binary services/target/release/zako-worker \
 #   #       --sha256 "$(sha256sum services/target/release/zako-worker | cut -d' ' -f1)"
 #   # Roll back with deploy/rollback-worker.sh if the candidate is unhealthy.
-#   # Create ~/.config/zako/worker.env with cluster & node overrides:
-#   #   cat <<'EOF' > ~/.config/zako/worker.env
-#   #   ZAKO_POOL_CONFIG=%h/.config/zako/worker-pool.json
+#   # Create ~/.config/zako/worker.env with cluster & node overrides
+#   # (systemd EnvironmentFile does not expand %h; use unquoted EOF so the shell expands $HOME):
+#   #   cat <<EOF > ~/.config/zako/worker.env
+#   #   ZAKO_POOL_CONFIG=$HOME/.config/zako/worker-pool.json
 #   #   ZAKO_GATEWAY_URL=http://127.0.0.1:8990
 #   #   ZAKO_NODE_NAME=gpu-node-01
 #   #   ZAKO_NODE_TIER=capacity

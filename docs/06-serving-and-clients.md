@@ -1,6 +1,6 @@
 # Serving and deployment
 
-Read the [administrator handbook](07-administrator.md) for current operator controls, sessions, security, recovery and persistent maintenance holds. The built-in documentation is served at /docs on the gateway and standalone service.
+Read the [administrator handbook](07-administrator.md) for current operator controls, sessions, security, recovery and persistent maintenance holds. The built-in documentation and browser chat UI are served at `/docs` and `/chat` on the gateway (`zako-fe`, default port `8990`).
 
 ## Choose a topology
 
@@ -17,15 +17,16 @@ Prepare weights and build the backend on each worker using the [model guide](05-
 
 ```sh
 cargo run --manifest-path services/Cargo.toml --release -p zako-fe -- \
-  --host 0.0.0.0 --port 8990 --require-auth
+  --listen 0.0.0.0:8990 --access-db ~/.config/zako/access.db
 ```
 
-On each worker, with the same ZAKO_WORKER_SECRET in its environment:
+On each worker, with the same `ZAKO_WORKER_SECRET` in its environment:
 
 ```sh
 cargo run --manifest-path services/Cargo.toml --release -p zako-worker -- \
-  --host 0.0.0.0 --port 8989 --track auto \
-  --gateway-url http://GATEWAY:8990 --node-tier auto
+  --pool-config ~/.config/zako/worker-pool.json \
+  --host 0.0.0.0 --port 8989 \
+  --gateway-url http://GATEWAY:8990 --node-tier capacity
 ```
 
 Replace GATEWAY with a reachable hostname. Configure a unique node name and reachable advertised URL per host; inspect each entry point with --help. Keep direct worker endpoints on a private network. The gateway is the account and usage authority.
@@ -38,7 +39,7 @@ The Rust [`services/zako-worker`](../services/zako-worker/src/main.rs) and [`ser
 
 ## Built-in chat interface
 
-Start the usual server and open `http://127.0.0.1:8989/` (or the configured host and port). The same server hosts the browser client and OpenAI-compatible API; no Node.js, CDN, or separate frontend build is needed. Use `--open` to open a browser when launching locally.
+Start `zako-fe` and open `http://127.0.0.1:8990/` (or the configured `--listen` host and port). `zako-fe` hosts the browser client (`/chat`), admin console (`/admin`, `/account`), built-in docs (`/docs`), and OpenAI-compatible API; no Node.js, CDN, or separate frontend build is needed.
 
 - Model selector works with both a single worker and a multi-model pool. Merely opening chat or refreshing models does not load a lazy worker.
 - System / Light / Dark preferences persist locally; conversations are stored in browser session storage, not server-side. Clear them from the sidebar. Prompts still go to the selected inference server.
@@ -59,12 +60,12 @@ The engine and context-inspection control routes are standalone/local interfaces
 
 | Method & Path | Behavior |
 | :--- | :--- |
-| `POST /v1/chat/completions` | OpenAI chat completions (`stream: true/false`, tool calls, `reasoning_content`, `usage.prompt_tokens_details.cached_tokens` on sync & SSE `stream_options.include_usage`). Triggers cold-start if `--lazy-load` / unloaded. |
+| `POST /v1/chat/completions` | OpenAI chat completions (`stream: true/false`, tool calls, `reasoning_content`, `usage.prompt_tokens_details.cached_tokens` on sync & SSE `stream_options.include_usage`). Triggers cold-start if `lazy_load: true` / unloaded. |
 | `POST /v1/completions` | Raw text completions (includes `usage.prompt_tokens_details.cached_tokens`). Triggers cold-start if unloaded. |
-| `GET /v1/models` | Lists served model ID. **Non-waking** (does not spawn the engine). |
+| `GET /v1/models` | Lists served model IDs. **Non-waking** (does not spawn the engine). |
 | `GET /health` | Server + engine lifecycle status (`loaded`, `idle_seconds`, `active_requests`, `engine_restarts`, and `prefix_cache` LRU hit/cached-token metrics). **Non-waking**. |
-| `POST /v1/engine/load` | Explicitly warms/spawns the engine subprocess (single-flight). |
-| `POST /v1/engine/unload` | Gracefully stops the engine (`QUIT -> SIGTERM -> SIGKILL`) to free VRAM/RAM. Returns `409 Conflict` if a request is active. |
+| `POST /internal/models/warm` | Worker internal route to explicitly warm/spawn a pooled model engine (single-flight; requires `X-Zako-Worker-Secret`). |
+| `POST /internal/models/unload` | Worker internal route to gracefully stop an idle model engine to free VRAM/RAM (`409 Conflict` if active or pinned; requires `X-Zako-Worker-Secret`). |
 
 ## Production Features (`e7bb2f0` / `8864719`)
 
@@ -75,13 +76,13 @@ The engine and context-inspection control routes are standalone/local interfaces
 - **OpenAI `cached_tokens` & Multi-Session `PrefixCacheTracker` LRU:**
   - Every sync response and SSE stream with `"stream_options": {"include_usage": true}` reports `usage.prompt_tokens_details.cached_tokens`.
   - `PrefixCacheTracker` tracks multi-session LRU prefix reuse (`ZAKO_PREFIX_CACHE=1`, `ZAKO_PREFIX_CACHE_SESSIONS=8`) and surfaces live hit/miss and `cached_tokens_total` / `last_cached_tokens` counters in `GET /health` under `prefix_cache`.
-- **Cooperative Stdin `CANCEL` (`engine_restarts=0`):** Mid-stream SSE client disconnect sends cooperative `CANCEL` over stdin to both `zako-core` and `zako-lamq14`, aborting active generation cleanly while preserving the warm KV prefix cache with `0` worker restarts.
+- **Cooperative `ZKIP` UDS `CANCEL` (`engine_restarts=0`):** Mid-stream SSE client disconnect sends cooperative `CANCEL` over the `ZKIP` Unix domain socket (`--ipc-uds`) to native engines, aborting active generation cleanly while preserving the warm KV prefix cache with `0` worker restarts.
 
 ## v0.1.2 Serving Upgrades (Grammar Masking, Continuous Batching & Gemma 4 Prefix Cache)
 
 - **Gemma 4 Multi-Turn Prefix KV Caching (`zako-gemma4`):** Reuses multi-turn KV state with a sliding-window ring-buffer overwrite guard and reports `cached_tokens` directly into OpenAI `usage.prompt_tokens_details.cached_tokens`. Set `ZAKO_GEMMA4_PREFIX_CACHE=0` to disable. Verified on DGX GB10: **4.53x–6.54x faster Turn-2 TTFT** (`10,297 tok/s` cached prefill, `cached_tokens=1386`), **32/32 0-DIFF**.
-- **GPU-Side JSON/Grammar Constrained Decoding (`gpu_grammar_mask.cuh`, `zako_serving`):** Accepts OpenAI `response_format` (`{"type": "json_object"}` and `{"type": "json_schema", ...}`) and applies fused bitmask masking directly inside Phase 1's GPU Top-64 kernel with zero full-vocab D2H transfer.
-- **2–4 Slot Continuous Batching (`--serve-batch --max-slots 2..4`):** Enables concurrent multi-slot request scheduling in `zako_serving` for multi-agent coding harnesses without spinning up duplicate model copies.
+- **GPU-Side JSON/Grammar Constrained Decoding (`gpu_grammar_mask.cuh`, `zako-worker`):** Accepts OpenAI `response_format` (`{"type": "json_object"}` and `{"type": "json_schema", ...}`) and applies fused bitmask masking directly inside Phase 1's GPU Top-64 kernel with zero full-vocab D2H transfer.
+- **2–4 Slot Continuous Batching (`--serve-batch --max-slots 2..4`):** Enables concurrent multi-slot request scheduling in `zako-worker` for multi-agent coding harnesses without spinning up duplicate model copies.
 
 ## Systemd User Service (`deploy/zako-worker.service`)
 
@@ -91,12 +92,15 @@ Install and run `zako-worker` as a managed Linux user service using [`deploy/zak
 mkdir -p ~/.config/systemd/user ~/.config/zako
 cp deploy/zako-worker.service ~/.config/systemd/user/zako-worker.service
 
-# Optional per-host overrides (ZAKO_PROFILE, OMP_NUM_THREADS, ZAKO_PORT, ZAKO_EXTRA_ARGS)
-cat <<'EOF' > ~/.config/zako/serve.env
-ZAKO_PROFILE=rtx3050-6gb
-OMP_NUM_THREADS=8
+# Per-host overrides (unquoted EOF so shell expands $HOME; systemd EnvironmentFile does not expand %h)
+cat <<EOF > ~/.config/zako/worker.env
+ZAKO_HOST=127.0.0.1
 ZAKO_PORT=8989
-ZAKO_EXTRA_ARGS=--mode hybrid --dflash models/DFlash2/dflash2_q4.q4iq --kv int8 --idle-timeout 600 --lazy-load
+ZAKO_GATEWAY_URL=http://127.0.0.1:8990
+ZAKO_NODE_NAME=gpu-node-01
+ZAKO_NODE_TIER=capacity
+ZAKO_WORKER_SECRET=change-me-worker-secret
+ZAKO_WORKER_EXTRA_ARGS=--pool-config $HOME/.config/zako/worker-pool.json
 EOF
 
 systemctl --user daemon-reload
@@ -106,34 +110,29 @@ journalctl --user -u zako-worker.service -f
 
 ## DGX Spark (`gb10-30gb` / `sm_121a`) Quickstart
 
-On a GB10 host (NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), `--track auto` or `--track gb10` launches `zako-core` with `ZAKO_PROFILE=gb10` (`<= 30 GiB` / `30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `128K` default / `256K` max context, `32K` max output `32,768`, `int8` KV `2.66 GiB`, `10,240/10,240` 100% VRAM experts, zero discrete PCIe staging). Serving `Swift-Qwen4-35B-A3B-Q5_K_M` (`swift_q5km.q4iq` + `io_uring` `O_DIRECT` `Q5_1` PLE + `dflash2_q4.q4iq` `403 MiB`) auto-defaults to `reasoning_effort=xhigh` with full `off`/`low`/`high`/`xhigh` per-request override support:
+On a GB10 host (NVIDIA GB10 `sm_121a`, `aarch64` Grace CPU), configure `zako-core` in `~/.config/zako/worker-pool.json` with `ZAKO_PROFILE=gb10` (`<= 30 GiB` / `30,720 MiB` unified cap, `OMP_NUM_THREADS=8`, `128K` default / `256K` max context, `32K` max output `32,768`, `int8` KV `2.66 GiB`, `10,240/10,240` 100% VRAM experts, zero discrete PCIe staging). Serving `Swift-Qwen4-35B-A3B-Q5_K_M` (`swift_q5km.q4iq` + `io_uring` `O_DIRECT` `Q5_1` PLE + `dflash2_q4.q4iq` `403 MiB`) auto-defaults to `reasoning_effort=xhigh` with full `off`/`low`/`high`/`xhigh` per-request override support:
 
 ```bash
 ZAKO_PROFILE=gb10 OMP_NUM_THREADS=4 ./services/target/release/zako-worker \
-  --track gb10 \
-  --model Swift-Qwen4-35B-A3B-Q4_K_XL \
-  --dflash models/DFlash2/dflash2_q4.q4iq \
-  --kv int8 --mode hybrid --sampling-preset qwen4 \
-  --host 127.0.0.1 --port 8989 \
-  --lazy-load --idle-timeout 300
+  --pool-config ~/.config/zako/worker-pool.json \
+  --default-model swift-qwen4-35b-a3b-q4_k_xl \
+  --host 127.0.0.1 --port 8989
 ```
 
 > **Live-verified on DGX Spark (`8864719`):** `29,873.1 MiB <= 30,720 MiB` unified peak, `4,149.8–4,248.4 tok/s` 2K prefill (`nospec`) / `3,697.3 tok/s` (`hybrid`), `98.1–160.4 tok/s` `hybrid` `T=0` (`128/128 0-DIFF`), `75.5–103.9 tok/s` `T>0` `hybrid`, `105.9 tok/s` `think_temp=1.0 -> 0.7`, 64K & 128K NIAH PASS, plus live SSE `reasoning_content`, tool calls, and mid-stream `CANCEL` (`engine_restarts=0`). See [`07-gb10-sm121a-dgx.md`](https://github.com/LazyGreed/zako/blob/085779be6bff71f56881e07f22bb14875b48f0f8/docs/07-gb10-sm121a-dgx.md).
 
-## Dynamic Scale-to-Zero (`--lazy-load` & `--idle-timeout`)
+## Dynamic Scale-to-Zero (`lazy_load` & `idle_timeout_sec`)
 
-To keep GPU VRAM and host RAM completely free when idle and only load the engine on demand:
+To keep GPU VRAM and host RAM completely free when idle and only load an engine on demand, set `"pin": false`, `"lazy_load": true`, and `"idle_timeout_sec": 300` on the model entry in `~/.config/zako/worker-pool.json` and pass `--pool-config`:
 
 ```bash
 ./services/target/release/zako-worker \
-  --track auto \
-  --host 0.0.0.0 --port 8989 \
-  --lazy-load \
-  --idle-timeout 300
+  --pool-config ~/.config/zako/worker-pool.json \
+  --host 0.0.0.0 --port 8989
 ```
 
-- `--lazy-load` (env `ZAKO_LAZY_LOAD=1`): starts the HTTP server immediately with **0 MiB GPU VRAM** used; spawns the engine on the first inference request (concurrent arrivals share a single-flight load).
-- `--idle-timeout <seconds>` (env `ZAKO_IDLE_TIMEOUT`, default `0.0` = disabled): watchdog automatically unloads the engine after `<seconds>` with `0` active requests.
+- `lazy_load: true`: starts the HTTP server immediately with **0 MiB GPU VRAM** used for that model; spawns the engine on the first inference request (concurrent arrivals share a single-flight load).
+- `idle_timeout_sec` (default `0` = disabled): watchdog automatically unloads the engine after `<seconds>` with `0` active requests.
 - `GET /health` and `GET /v1/models` never reset or wake an unloaded engine, so health checks and model pickers won't keep VRAM pinned.
 
 ## Reasoning Effort Control
@@ -156,22 +155,22 @@ To keep GPU VRAM and host RAM completely free when idle and only load the engine
 
 ## Key CLI Flags (`zako-worker`)
 
-| Flag | Default | Description |
+| Flag | Default / Env | Description |
 | :--- | :--- | :--- |
-| `--track` | `auto` | `auto`, `core`, `lamq14`, `gb10` (`zako-core` + `ZAKO_PROFILE=gb10`), `nvfp4`, `iq3_xxs` |
-| `--model` | `None` | Registered model ID/alias or direct weight path |
-| `--models-dir` | `<repo_root>/models` | Root directory for weights and tokenizer |
-| `--max-seq` | Track default (`131072` Qwen 4, `65536` Gemma 4, `32768` 16 GB `lamq14`) | Context window limit |
-| `--max-tokens` | `32768` (`8192` Gemma 4 default) | Default `max_tokens` when omitted (auto-clamped with 16-tok safety margin) |
-| `--kv` | `int8` | KV cache precision (`bf16`, `fp8`, `int8` [`2.66 GiB` at `256K` on `gb10-30gb`], `int4`) |
-| `--mode` | `hybrid` | Speculative mode (`hybrid`, `hybrid-copy`, `dflash2`, `lookup`, `nospec`) |
-| `--dflash` | Auto-matched | Path to packed DFlash2 `.q4iq` drafter (pass explicitly for CLI `--mode hybrid` / `--mode dflash`) |
-| `--reasoning-effort` | Auto (`high` / `xhigh`) | Server fallback reasoning effort |
-| `--sampling-preset` | `qwen4` | `qwen4` (Thinking ON `1.0/0.95/20/0.0`, OFF `0.0`) or `greedy` (`0-DIFF`) |
-| `--think-temp` | `None` | Optional phase-split temperature inside `<think>...</think>` (switches after `</think>` `248069`) |
-| `--vram-target-mib` | `12350.0` | `lamq14` VRAM allocator target (use `11000` for `<= 11,412 MiB` / `70%` NVML cap on 16 GB) |
-| `--lazy-load` | `false` | Defer engine spawn until first inference request |
-| `--idle-timeout` | `0.0` | Auto-unload engine after N idle seconds (`0` = disabled) |
+| `--pool-config` / `--config` | `ZAKO_POOL_CONFIG` | Path to JSON worker pool definition (`worker-pool.json`) |
+| `--host` | `127.0.0.1` (`ZAKO_HOST`) | Bind host address |
+| `--port` | `8989` (`ZAKO_PORT`) | Bind port |
+| `--listen` | `<host>:<port>` | Explicit `HOST:PORT` bind override |
+| `--default-model` | `ZAKO_DEFAULT_MODEL` | Default model ID when requests omit `model` |
+| `--max-memory-gib` | `ZAKO_MAX_MEMORY_GIB` | Host memory budget in GiB for pool eviction/concurrency |
+| `--gateway-url` | `ZAKO_GATEWAY_URL` | Control-plane gateway URL for registration & heartbeats |
+| `--node-name` | Hostname (`ZAKO_NODE_NAME`) | Unique worker node identifier |
+| `--node-tier` | `capacity` (`ZAKO_NODE_TIER`) | Routing tier (`fast`, `capacity`, `auto`) |
+| `--advertise-url` | `ZAKO_ADVERTISE_URL` | Reachable worker URL advertised to the gateway |
+| `--heartbeat-interval` | `5.0` (`ZAKO_HEARTBEAT_INTERVAL`) | Heartbeat cadence in seconds |
+| `--worker-secret` | `ZAKO_WORKER_SECRET` | Shared secret for `X-Zako-Worker-Secret` auth |
+
+Per-model engine parameters (`track`, `kv`, `max_seq`, `max_tokens`, `max_slots`, `max_queue`, `mode`, `dflash`, `sampling_preset`, `reasoning_effort`, `pin`, `lazy_load`, `idle_timeout_sec`) are configured per entry inside `worker-pool.json`.
 
 ## Client Setup: `pi` (`~/.pi/agent/models.json`)
 
@@ -333,7 +332,7 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
 
 - **Stateless inference:** Neither the gateway nor workers persist chat transcripts. Always send the complete `messages[]` history and preserve `tool_call_id` plus `tool` role outputs across turns. After a worker restart or pre-stream failover, the surviving worker reconstructs KV state from `messages[]` transparently. Never blindly retry a partially delivered SSE stream.
 - **Effective quotas via `/v1/models`:** Inspect `GET /v1/models` with your bearer key to see exact served model IDs, `context_window`, `max_output_tokens`, `max_concurrent`, `available_slots`, and your account's effective `limits` object. Do not rely on static catalog estimates.
-- **Context-aware routing:** The gateway routes requests whose estimated `required_ctx` (prompt tokens + `max_tokens`) fits within `--fast-ctx-threshold` (`ZAKO_FAST_CTX_THRESHOLD`, default `32768`; set `ZAKO_FAST_CTX_THRESHOLD=131072` in `gateway.env` when routing up to 128K on fast-tier hosts) to `fast`-tier workers (e.g. RTX 5070 Ti, `1` slot default), spilling automatically to `capacity`/`auto`-tier workers (e.g. DGX GB10 `128K` Qwen 4 / `64K` Gemma 4 default, `max_memory_gib`-scaled concurrency) on context overflow or fast-tier saturation. If a request fails with `503` even though workers are healthy, lower `max_tokens` so `prompt_tokens + max_tokens` fits within the model's `context_window`.
+- **Context-aware routing:** The gateway routes requests whose estimated `required_ctx` (prompt tokens + `max_tokens`) fits within the worker's advertised context window, applying `--pd-threshold-tokens` (`ZAKO_FE_PD_THRESHOLD_TOKENS` in `~/.config/zako/fe.env`) for prefill/decode disaggregation when prefill workers are configured, and spilling automatically to `capacity`/`auto`-tier workers (e.g. DGX GB10 `128K` Qwen 4 / `64K` Gemma 4 default, `max_memory_gib`-scaled concurrency) on context overflow or fast-tier saturation. If a request fails with `503` even though workers are healthy, lower `max_tokens` so `prompt_tokens + max_tokens` fits within the model's `context_window`.
 - **Common client errors:** `401` means missing/invalid API key; `403` means account disabled, `password_change_required`, or model excluded from `allowed_models`; `429` means RPM, account concurrency, or worker queue saturation (honor `Retry-After` and reduce parallel agent calls); `503` means no eligible un-held worker satisfies the model and context window.
 
 ## Cluster operations and storage
@@ -345,11 +344,11 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
 | **Chat history** | Browser storage (`localStorage` / client-provided `messages[]`) |
 | **KV cache** | VRAM + pinned host RAM only (no NVMe spill / no swap) |
 | **Model weights** | NVMe reads allowed (read-only) |
-| **Usage counters** | RAM accumulation + batched SQLite WAL flush every **10 seconds** (`--usage-flush-interval 10.0`, `ZAKO_USAGE_FLUSH_INTERVAL`) and on graceful shutdown (`--flush-usage-on-shutdown`, enabled by default) |
+| **Usage counters** | RAM accumulation + batched SQLite WAL flush every **5 seconds** (default in `zako-fe`) and on graceful shutdown |
 | **Accounts and API keys** | Immediate SQLite WAL persistence on mutation |
 | **CUDA JIT cache** | Disabled (`CUDA_CACHE_DISABLE=1`) or tmpfs (`CUDA_CACHE_PATH=/dev/shm/zako-cuda-cache`) |
 
-**Design rationale (usage counters)**: Stop pursuing absolute zero writes for usage counters—the NVMe endurance cost of a 1-minute batched WAL flush (~28 KiB per active window, `0 B` when idle) is trivial compared with losing usage records after a crash.
+**Design rationale (usage counters)**: Stop pursuing absolute zero writes for usage counters—the NVMe endurance cost of a 5-second batched WAL flush (~28 KiB per active window, `0 B` when idle) is trivial compared with losing usage records after a crash.
 
 ## 1. Account Model & RBAC (Centralized in `zako-gateway`)
 
@@ -364,16 +363,16 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
   - `/account` includes an **Available models** table (showing `Model ID`, `Context`, `Max output`, and `Residency` with one-click copyable IDs) and an auto-filled **Pi setup** quickstart JSON under **API keys** populated from the user's allowed models (no manual `REPLACE_WITH_MODEL_ID` placeholder).
   - Users can never modify their own `role`, `enabled`, or quota limits (`max_ctx`, `max_tokens`, `max_rpm`, `max_concurrent`, `allowed_models`).
 
-## 2. Usage Accounting & 10-Second Batched SQLite WAL Persistence
+## 2. Usage Accounting & 5-Second Batched SQLite WAL Persistence
 
-- **RAM Accumulation**: During request handling, `AccessController` accumulates deltas exclusively in RAM (`_user_usage_ram`, `_key_usage_ram`, `_model_usage_ram`) with zero per-request disk I/O.
+- **RAM Accumulation**: During request handling, `zako-fe` accumulates deltas exclusively in RAM with zero per-request disk I/O.
 - **Tracked Dimensions & Metrics**:
   - **Per-user** (`users`), **per-API-key** (`api_keys`), and **per-user-per-model** (`usage_by_model`).
   - Persists `total_requests`, `total_prompt_tokens`, `total_completion_tokens`, `total_errors`, `total_latency_ms`, `avg_latency_ms`, `max_latency_ms`, and `last_seen_at` / `last_used_at`.
 - **Batched Flush Policy**:
-  - `zako-fe` runs a background periodic flusher committing all pending user, key, and model deltas in a **single SQLite WAL transaction** (no-op / `0 B` written when idle).
-  - **Graceful shutdown flushing is enabled by default** (`flush_on_close=True`, `--flush-usage-on-shutdown`, opt-out via `--no-flush-usage-on-shutdown` or `ZAKO_FLUSH_USAGE_ON_SHUTDOWN=0`), and `AccessController.close()` flushes pending RAM deltas before closing SQLite.
-  - **Rationale**: Absolute zero writes is not pursued for usage counters; the endurance cost of a 1-minute batched WAL flush is trivial compared with losing usage records after a crash.
+  - `zako-fe` runs a background periodic flusher every **5 seconds** committing all pending user, key, and model deltas in a **single SQLite WAL transaction** (no-op / `0 B` written when idle).
+  - **Graceful shutdown flushing is enabled by default**, flushing pending RAM deltas before closing SQLite.
+  - **Rationale**: Absolute zero writes is not pursued for usage counters; the endurance cost of a 5-second batched WAL flush is trivial compared with losing usage records after a crash.
 
 ## 3. Reduced-NVMe-Write Inference Workers & Memory Ceilings
 
@@ -401,17 +400,17 @@ models = client.models.list()  # non-waking; returns account-filtered models + e
 
 - **Durable Immediately on Mutation**:
   - User accounts, emails, `scrypt` password hashes, `must_change_password` flags, API key hashes/revocations, global settings, and quota edits are committed immediately to SQLite WAL.
-- **Durable Within <= 60 Seconds (1 minute) (and on Graceful Shutdown)**:
+- **Durable Within <= 5 Seconds (and on Graceful Shutdown)**:
   - Per-user, per-model, and per-API-key request counts, input/output tokens, error counts, and latency statistics.
 - **Recovery Limitations (Explicit Trade-Offs)**:
-  - **Hard crash / `SIGKILL` / power loss**: Up to **60 seconds** of in-RAM usage counters since the last batched WAL flush may be lost.
+  - **Hard crash / `SIGKILL` / power loss**: Up to **5 seconds** of in-RAM usage counters since the last batched WAL flush may be lost.
   - **Ephemeral Runtime State**: KV/prefix caches (VRAM+RAM), active concurrency slots, 60s RPM sliding windows, and login brute-force windows reset on restart; clients reconstruct conversation context by resending client-side history.
-  - **Single-Writer Gateway**: SQLite WAL assumes a single `zako-gateway` writer process per DB file; do not share one SQLite file across multiple concurrent writers over NFS/SMB.
+  - **Single-Writer Gateway**: SQLite WAL assumes a single `zako-fe` writer process per DB file; do not share one SQLite file across multiple concurrent writers over NFS/SMB.
 
 ## 6. Distributed Cluster Architecture, Rolling Upgrades & Failover
 
 - **Control Plane vs. Stateless Workers**:
-  - **`zako-gateway`** is the centralized control plane owning RBAC, API key verification, quota/RPM enforcement, and 10-second batched SQLite WAL usage accounting (`AccessController`, single writer, `flush_interval_s=10.0`, `flush_on_close=True`).
+  - **`zako-fe`** is the centralized control plane owning RBAC, API key verification, quota/RPM enforcement, and 5-second batched SQLite WAL usage accounting (single writer, flushed on shutdown).
   - **Inference workers (`zako-worker`, `zako-core`, `zako-gemma4`, `zako-lamq14`)** are stateless and independently restartable with zero NVMe writes during inference: `zako-fe` owns usage accounting, while workers retain only ephemeral KV/prefix caches in VRAM + pinned host RAM.
 - **Dynamic Worker Lifecycle & Zero-Downtime Rolling Upgrades**:
   - **Registration (`POST /internal/cluster/register`)**: Workers self-register their endpoint, tier, `max_ctx`, `max_concurrent`, and served models on startup.
@@ -462,7 +461,7 @@ systemctl --user enable --now zako-fe.service
 systemctl --user enable --now zako-fe.service zako-worker.service
 ```
 
-- **Permissions & `UMask=0077`:** All three unit templates set `UMask=0077` so newly created SQLite files (`access.db`, `-wal`, `-shm`) and runtime state stay `0600` owner-only. Keep `~/.config/zako` at `0700` and all `*.env` / `worker-pool.json` / `access.db*` files at `0600`.
+- **Permissions & `UMask=0077`:** Both unit templates set `UMask=0077` so newly created SQLite files (`access.db`, `-wal`, `-shm`) and runtime state stay `0600` owner-only. Keep `~/.config/zako` at `0700` and all `*.env` / `worker-pool.json` / `access.db*` files at `0600`.
 - **Inspecting failures & crash-loop recovery:** All units enforce `StartLimitIntervalSec=120` and `StartLimitBurst=5`. If a bad env var or missing weight path trips the start limit, inspect logs, fix the config, reset the failure counter, and restart:
 
 ```bash
@@ -478,12 +477,12 @@ The write figures above are recorded workload observations, not a guarantee of p
 ## 8. Authentication, RBAC, 2FA, Model Config & Hardening
 
 - **Bootstrap Admin (`super_admin`)**: On a fresh database, `zako-gateway` creates the default `admin` account with role `super_admin` and password `admin` (`ZAKO_ADMIN_PASSWORD` overrides). When using the default password without an explicit `ZAKO_ADMIN_PASSWORD` or `ZAKO_ADMIN_KEY`, `must_change_password=1` is enforced on first interactive login and **no** bootstrap API key is auto-minted.
-- **Role Hierarchy**: `super_admin` > `admin` > `user`. Only `super_admin` can create, promote, demote, or delete `admin`/`super_admin` accounts or link/promote an account via `POST /admin/api/super-admin/link`. Admins change their own password via `POST /admin/api/password` (or `/auth/password`).
+- **Role Hierarchy**: `super_admin` > `admin` > `user`. Only `super_admin` can create, promote, demote, or delete `admin`/`super_admin` accounts. Users and admins change their own password via `POST /auth/password`.
 - **Password + TOTP 2FA Login (`/admin`, `/account`)**: Both web dashboards use the Living Notebook design system (left sidebar navigation, vertical reading order, System/Light/Dark 3-state theme preference) and authenticate strictly via username/email + password session cookies (`POST /auth/login`). When RFC 6238 TOTP 2FA is enabled (`POST /api/me/2fa/{setup,enable,disable}` with pure-stdlib QR SVG enrollment), the 6-digit TOTP input appears only after username/password verification succeeds (`401 totp_required`).
 - **Per-Model Gateway Policy (`/admin` -> Models)**: Configure gateway-enforced model policy (`Model ID`, `Display name`, `Max Context`, `Max Output Tokens`, `RPM Limit`, `TPM Limit`, `Idle Timeout (s)`, `Keep hot`, and `Enabled`) via `/admin/api/models*` and LiteLLM-compatible `/model/{info,new,update,delete}` endpoints. Saving `keep_hot` or `idle_timeout_sec` syncs live to registered workers on save and on cluster probe. Per-worker quantization, KV cache mode, and slot counts are configured on each worker (`worker-pool.json` / `worker.env`).
 - **Per-Worker Model Controls (`/admin` -> Workers)**: Displays per-worker model status (`Loaded` / `Unloaded`) with one-click **Warm** and **Unload** controls (`POST /admin/api/cluster/nodes/<name>/models/<model>/warm` and `/unload`).
-- **Tailscale Funnel & Gateway Environment (`~/.config/zako/gateway.env`)**:
-  - Bind the gateway on port `8990` with `ZAKO_GATEWAY_HOST=0.0.0.0` (so Tailscale/LAN workers and local proxies can reach it) and set `ZAKO_FAST_CTX_THRESHOLD=131072` in `~/.config/zako/gateway.env`.
+- **Tailscale Funnel & Frontend Environment (`~/.config/zako/fe.env`)**:
+  - Bind `zako-fe` on port `8990` with `ZAKO_FE_LISTEN=0.0.0.0:8990` in `~/.config/zako/fe.env` (so Tailscale/LAN workers and local proxies can reach it).
   - Expose only the OpenAI-compatible `/v1` endpoint publicly via Tailscale Funnel while keeping `/admin` and `/account` restricted to your private tailnet:
 
 ```bash

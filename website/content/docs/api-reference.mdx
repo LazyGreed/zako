@@ -35,8 +35,6 @@ Role is resolved on each request. Forced-password and disabled-account checks ap
 | PATCH /admin/api/users/&#123;id&#125; | Partial supported account fields | Null quota overrides restore inheritance where supported |
 | DELETE /admin/api/users/&#123;id&#125; | Target ID | Destructive; last-super-admin protections |
 | POST /admin/api/users/&#123;id&#125;/reset-password | Optional password, must_change_password | Revokes prior sessions |
-| POST /admin/api/password | current_password, new_password | Changes admin's own password |
-| POST /admin/api/super-admin/link | See account-link workflow | Super-admin promotion/linking only through authorized workflow |
 | GET /admin/api/keys | Optional user_id | Filter metadata by account |
 | POST /admin/api/keys | user_id, name, optional expires_at | One-time raw key; keep private |
 | DELETE /admin/api/keys/&#123;id&#125; | Target key ID | Revokes key |
@@ -75,11 +73,11 @@ Internal machine routes require the matching worker secret, not a user's admin k
 | GET /v1/models or /models | Non-waking live model discovery (gateway aggregates eligible workers); not model catalog |
 | POST /v1/chat/completions | OpenAI-style messages and optional tools; stream or synchronous |
 | POST /v1/completions | Text prompt; stream or synchronous |
-| POST /v1/context/inspect or /context/inspect | Standalone prompt/context diagnostic; backend support varies |
-| POST /v1/engine/load or /engine/load | Standalone local engine warm/load |
-| POST /v1/engine/unload or /engine/unload | Standalone local graceful unload; may conflict if busy/pinned |
-| GET /v1/node/capabilities | Worker/standalone live capability metadata |
-| POST /internal/drain | Worker internal drain signal; requires configured machine credential |
+| POST /v1/messages | Anthropic Messages API translation (`x-api-key` or bearer); stream or synchronous |
+| POST /v1/responses | OpenAI Responses API translation (text, image, audio, tool calls); stream or synchronous |
+| POST /v1beta/models/* | Gemini `generateContent` / `streamGenerateContent` API translation (`x-goog-api-key` or bearer) |
+| POST /v1/audio/transcriptions | OpenAI multipart WAV speech-to-text transcription |
+| POST /internal/models/&#123;warm,unload&#125; | Worker internal model warm/unload control (`409` if busy/pinned); requires `X-Zako-Worker-Secret` |
 
 Inference payloads normally include model, messages (chat) or prompt (text), max_tokens, stream and sampling settings. Model/backend-dependent options include reasoning_effort, tool calls, response format, grammar and speculation settings; unsupported forms are not guaranteed to match every OpenAI feature. Optional stream_options.include_usage requests usage and include_zako_metrics requests Zako-specific telemetry. A missing metric means unavailable, not zero. Read the full serving guide for backend constraints, reasoning aliases and sampling defaults.
 

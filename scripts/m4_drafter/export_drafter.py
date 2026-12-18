@@ -63,7 +63,7 @@ def main():
     if out_p == base_p:
         raise ValueError("Refusing to overwrite baseline Q4IQ file! Choose a distinct --out-q4iq path.")
 
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=True)
     state_dict = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
     print(f"[export] Loaded {len(state_dict)} BF16 tensors from {args.ckpt}", flush=True)
 

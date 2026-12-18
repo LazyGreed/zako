@@ -115,7 +115,7 @@ def grade_stdin_tests(code, tests, timeout=5):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8989")
-    ap.add_argument("--jsonl", default="/nixcord/data/qwen4/datasets/lcb_v6/test6.jsonl")
+    ap.add_argument("--jsonl", default="datasets/lcb_v6/test6.jsonl")
     ap.add_argument("--effort", default="high", choices=["low", "high", "xhigh"])
     ap.add_argument("--limit", type=int, default=0, help="0 = full dataset")
     ap.add_argument("--out", default="benchmarks/lcb_v6_gsq_256k_dflash2.jsonl")

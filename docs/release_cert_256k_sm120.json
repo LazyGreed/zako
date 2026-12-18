@@ -43,7 +43,7 @@
       "machine": "x86_64",
       "os": "Linux",
       "python_version": "3.12.3",
-      "release": "6.18.33.2-microsoft-standard-WSL2"
+      "release": "Linux-WSL2"
     },
     "release_track": "v0.1.0-dev",
     "schema_version": "1.0",
