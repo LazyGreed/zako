@@ -147,7 +147,9 @@ static void test_fp4_gqa_nonzero_base() {
                     d_k + (size_t)slot * slot_kv, d_v + (size_t)slot * slot_kv,
                     d_ks + (size_t)slot * slot_sc, d_vs + (size_t)slot * slot_sc,
                     topk, d_o, d_m, d_l, nullptr, BASE_POS, ns, nullptr,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0);
+                    d_k + (size_t)slot * slot_kv, d_v + (size_t)slot * slot_kv,
+                    d_ks + (size_t)slot * slot_sc, d_vs + (size_t)slot * slot_sc,
+                    nullptr, 0, 0);
                 CUDA_OK(cudaDeviceSynchronize());
             };
             auto collect = [&](std::vector<float>& o, std::vector<float>& m, std::vector<float>& l) {
@@ -281,30 +283,46 @@ static void test_sparse_group_offsets() {
         download(h_glist.data(), d_glist, MG * sizeof(int));
 
         // One group stages 4 tokens x 2 heads: 64 uint4 of KV and 8 uint4 of scales.
-        std::vector<uint8_t> sk((size_t)MG * 1024), sv((size_t)MG * 1024);
-        std::vector<half> sks((size_t)MG * 64), svs((size_t)MG * 64);
-        for (size_t i = 0; i < sk.size(); ++i) { sk[i] = (uint8_t)(i * 13 + 7); sv[i] = (uint8_t)(i * 29 + 3); }
-        for (size_t i = 0; i < sks.size(); ++i) { sks[i] = __float2half((float)i * 0.5f); svs[i] = __float2half((float)i * 0.25f); }
-        uint8_t *dk = dev_alloc<uint8_t>(sk.size()), *dv = dev_alloc<uint8_t>(sv.size());
-        half *dks = dev_alloc<half>(sks.size()), *dvs = dev_alloc<half>(svs.size());
-        uint8_t *ok = dev_alloc<uint8_t>(sk.size()), *ov = dev_alloc<uint8_t>(sv.size());
-        half *oks = dev_alloc<half>(sks.size()), *ovs = dev_alloc<half>(svs.size());
-        upload(dk, sk.data(), sk.size()); upload(dv, sv.data(), sv.size());
-        upload(dks, sks.data(), sks.size() * sizeof(half));
-        upload(dvs, svs.data(), svs.size() * sizeof(half));
-        k_qsa_gather_kv_int4_iq<<<80, 256>>>(dk, dv, dks, dvs, ok, ov, oks, ovs, d_glist, d_num_u);
-        CUDA_OK(cudaDeviceSynchronize());
-        std::vector<uint8_t> hok(sk.size()), hov(sv.size());
-        std::vector<half> hoks(sks.size()), hovs(svs.size());
-        download(hok.data(), ok, hok.size()); download(hov.data(), ov, hov.size());
-        download(hoks.data(), oks, hoks.size() * sizeof(half));
-        download(hovs.data(), ovs, hovs.size() * sizeof(half));
-        for (int u = 0; u < num_u; ++u) {
-            const int g = h_glist[u];
-            expect(std::memcmp(&hok[(size_t)u * 1024], &sk[(size_t)g * 1024], 1024) == 0, "gather K bytes match source group");
-            expect(std::memcmp(&hov[(size_t)u * 1024], &sv[(size_t)g * 1024], 1024) == 0, "gather V bytes match source group");
-            expect(std::memcmp(&hoks[(size_t)u * 64], &sks[(size_t)g * 64], 64 * sizeof(half)) == 0, "gather K scales match");
-            expect(std::memcmp(&hovs[(size_t)u * 64], &svs[(size_t)g * 64], 64 * sizeof(half)) == 0, "gather V scales match");
+        // Two source slot windows with different bytes: gathering from slot 1
+        // must never return slot 0 data.
+        std::vector<uint8_t> sk0((size_t)MG * 1024), sv0((size_t)MG * 1024);
+        std::vector<half> sks0((size_t)MG * 64), svs0((size_t)MG * 64);
+        for (size_t i = 0; i < sk0.size(); ++i) { sk0[i] = (uint8_t)(i * 13 + 7); sv0[i] = (uint8_t)(i * 29 + 3); }
+        for (size_t i = 0; i < sks0.size(); ++i) { sks0[i] = __float2half((float)i * 0.5f); svs0[i] = __float2half((float)i * 0.25f); }
+        std::vector<uint8_t> sk1(sk0), sv1(sv0);
+        std::vector<half> sks1(sks0), svs1(svs0);
+        for (auto& x : sk1) x = (uint8_t)(x ^ 0xA5);
+        for (auto& x : sv1) x = (uint8_t)(x ^ 0x5A);
+        for (size_t i = 0; i < sks1.size(); ++i) { sks1[i] = __float2half((float)i * 0.75f + 1.0f); svs1[i] = __float2half((float)i * 0.125f + 2.0f); }
+        const size_t slot_k = sk0.size(), slot_v = sv0.size(), slot_ks = sks0.size(), slot_vs = svs0.size();
+        uint8_t *dk = dev_alloc<uint8_t>(2 * slot_k), *dv = dev_alloc<uint8_t>(2 * slot_v);
+        half *dks = dev_alloc<half>(2 * slot_ks), *dvs = dev_alloc<half>(2 * slot_vs);
+        uint8_t *ok = dev_alloc<uint8_t>(slot_k), *ov = dev_alloc<uint8_t>(slot_v);
+        half *oks = dev_alloc<half>(slot_ks), *ovs = dev_alloc<half>(slot_vs);
+        upload(dk, sk0.data(), slot_k); upload(dk + slot_k, sk1.data(), slot_k);
+        upload(dv, sv0.data(), slot_v); upload(dv + slot_v, sv1.data(), slot_v);
+        upload(dks, sks0.data(), slot_ks * sizeof(half)); upload(dks + slot_ks, sks1.data(), slot_ks * sizeof(half));
+        upload(dvs, svs0.data(), slot_vs * sizeof(half)); upload(dvs + slot_vs, svs1.data(), slot_vs * sizeof(half));
+        for (int slot = 0; slot < 2; ++slot) {
+            k_qsa_gather_kv_int4_iq<<<80, 256>>>(dk + (size_t)slot * slot_k, dv + (size_t)slot * slot_v,
+                                               dks + (size_t)slot * slot_ks, dvs + (size_t)slot * slot_vs,
+                                               ok, ov, oks, ovs, d_glist, d_num_u);
+            CUDA_OK(cudaDeviceSynchronize());
+            std::vector<uint8_t> hok(slot_k), hov(slot_v);
+            std::vector<half> hoks(slot_ks), hovs(slot_vs);
+            download(hok.data(), ok, slot_k); download(hov.data(), ov, slot_v);
+            download(hoks.data(), oks, slot_ks * sizeof(half)); download(hovs.data(), ovs, slot_vs * sizeof(half));
+            const std::vector<uint8_t>& want_k = (slot == 0) ? sk0 : sk1;
+            const std::vector<uint8_t>& want_v = (slot == 0) ? sv0 : sv1;
+            const std::vector<half>& want_ks = (slot == 0) ? sks0 : sks1;
+            const std::vector<half>& want_vs = (slot == 0) ? svs0 : svs1;
+            for (int u = 0; u < num_u; ++u) {
+                const int g = h_glist[u];
+                expect(std::memcmp(&hok[(size_t)u * 1024], &want_k[(size_t)g * 1024], 1024) == 0, "gather K bytes match source slot group");
+                expect(std::memcmp(&hov[(size_t)u * 1024], &want_v[(size_t)g * 1024], 1024) == 0, "gather V bytes match source slot group");
+                expect(std::memcmp(&hoks[(size_t)u * 64], &want_ks[(size_t)g * 64], 64 * sizeof(half)) == 0, "gather K scales match source slot");
+                expect(std::memcmp(&hovs[(size_t)u * 64], &want_vs[(size_t)g * 64], 64 * sizeof(half)) == 0, "gather V scales match source slot");
+            }
         }
         CUDA_OK(cudaFree(dk)); CUDA_OK(cudaFree(dv));
         CUDA_OK(cudaFree(dks)); CUDA_OK(cudaFree(dvs));
@@ -334,6 +352,21 @@ static void test_dispatch_plan() {
     expect(qsa_slot_view(arena, sizeof(arena), cfg, 1, 0, &v0), "view layer 1 request 0");
     expect(qsa_slot_view(arena, sizeof(arena), cfg, 1, 1, &v1), "view layer 1 request 1");
     expect(v0.groups == 128 && v1.groups == 32, "request 0 keeps max_groups, request 1 is local");
+    QsaSlotView v0s1, v1s0;
+    expect(qsa_slot_view(arena, sizeof(arena), cfg, 0, 1, &v0s1), "view layer 0 request 1");
+    expect(qsa_slot_view(arena, sizeof(arena), cfg, 1, 0, &v1s0), "view layer 1 request 0");
+    expect(v0s1.k_grp != v1.k_grp && v0s1.k_grp != v1s0.k_grp, "layer and request both select the arena window");
+
+    // Slot resolution from the bound KV base: exact boundaries, opt-in, no paging.
+    int slot = -1;
+    expect(qsa_slot_from_kv_base(true, 0, 4096, 4, 16384, false, &slot) && slot == 0, "zero base resolves slot 0");
+    expect(qsa_slot_from_kv_base(true, 8192, 4096, 4, 16384, false, &slot) && slot == 2, "exact boundary resolves slot 2");
+    expect(!qsa_slot_from_kv_base(false, 8192, 4096, 4, 16384, false, &slot), "nonzero slot requires opt-in");
+    expect(!qsa_slot_from_kv_base(true, 8193, 4096, 4, 16384, false, &slot), "reject unaligned KV base");
+    expect(!qsa_slot_from_kv_base(true, 16384, 4096, 4, 16384, false, &slot), "reject slot past max_slots");
+    expect(!qsa_slot_from_kv_base(true, 12288, 4096, 4, 12288, false, &slot), "reject slot past KV allocation");
+    expect(!qsa_slot_from_kv_base(true, 8192, 4096, 1, 16384, false, &slot), "reject single-slot engine");
+    expect(!qsa_slot_from_kv_base(true, 0, 4096, 4, 16384, true, &slot), "reject paged KV");
 
     int scores[128] = {}, topk[128] = {}, gmap[128] = {}, glist[128] = {};
     QsaSparsePlan p = qsa_sparse_plan(true, true, false, (int)v1.groups, 128, topk, scores, gmap, glist);
