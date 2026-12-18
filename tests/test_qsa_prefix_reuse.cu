@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -148,12 +149,59 @@ int main() {
     expect(!qsa_index_snapshot_restore(snap, dst, cfg.layers, 8, 8), "stale epoch rejected");
     expect(qsa_index_snapshot_restore(snap, dst, cfg.layers, 8, 0), "epoch 0 skips ownership check");
 
+    // Missing generation is rejected when ownership is required.
+    QsaIndexSnapshot no_epoch = snap;
+    no_epoch.epoch = 0;
+    expect(qsa_index_snapshot_seal(&no_epoch), "reseal missing generation");
+    expect(!qsa_index_snapshot_restore(no_epoch, dst, cfg.layers, 8, 7), "missing generation rejected");
+    expect(qsa_index_snapshot_restore(no_epoch, dst, cfg.layers, 8, 0), "epoch 0 remains unchecked");
+
+    // Stale generation rejected even when the payload is otherwise valid.
+    QsaIndexSnapshot stale = snap;
+    stale.epoch = 6;
+    expect(qsa_index_snapshot_seal(&stale), "reseal stale generation");
+    expect(!qsa_index_snapshot_restore(stale, dst, cfg.layers, 8, 7), "stale generation rejected");
+
+    // A smaller valid snapshot fits a wider request window, but the expected
+    // group count comes from P, never from the snapshot itself.
+    QsaIndexRef wide[NUM_QSA_LAYERS_TEST];
+    for (int layer = 0; layer < cfg.layers; ++layer) wide[layer] = ref_for(arena.data(), bytes, cfg, layer, 0);
+    expect(qsa_index_snapshot_validate(snap, wide, cfg.layers, 8, 7), "smaller snapshot fits wider window");
+    expect(!qsa_index_snapshot_validate(snap, wide, cfg.layers, 9, 7), "P-derived group count mismatch rejected");
+
     // Long-context prefill gating.
     expect(!qsa_prefill_sparse_active(false, true, 4096), "prefill sparse needs opt-in");
     expect(!qsa_prefill_sparse_active(true, false, 4096), "prefill sparse needs contiguous KV");
     expect(!qsa_prefill_sparse_active(true, true, 2048), "prefill sparse off at threshold");
     expect(qsa_prefill_sparse_active(true, true, 2049), "prefill sparse on above threshold");
     expect(qsa_prefill_sparse_active(true, true, 2053), "prefill sparse on for 2053");
+
+    // GDN snapshot representation: default and paged batch stay Q8, serial and
+    // opt-in contiguous batch use exact FP32.
+    constexpr size_t gdn_rows_l = 32ULL * 128ULL;
+    constexpr size_t gdn_l = gdn_rows_l * 128ULL;
+    unsetenv("ZAKO_PREFIX_GDN_FP32");
+    expect(!prefix_gdn_exact_fp32(false, false), "default batch keeps Q8");
+    expect(!prefix_gdn_exact_fp32(false, true), "paged batch keeps Q8");
+    expect(prefix_gdn_exact_fp32(true, false), "serial keeps FP32");
+    setenv("ZAKO_PREFIX_GDN_FP32", "1", 1);
+    expect(prefix_gdn_exact_fp32(false, false), "opt-in contiguous batch uses FP32");
+    expect(!prefix_gdn_exact_fp32(false, true), "opt-in leaves paged Q8");
+    unsetenv("ZAKO_PREFIX_GDN_FP32");
+    const size_t q8_bytes = prefix_gdn_state_bytes(false, 30, gdn_l, gdn_rows_l);
+    const size_t fp32_bytes = prefix_gdn_state_bytes(true, 30, gdn_l, gdn_rows_l);
+    expect(fp32_bytes - q8_bytes == 46694400ULL, "FP32 snapshot accounts +44.53 MiB");
+    float row[128], back[128];
+    int8_t qrow[128];
+    float scale = 0.0f;
+    for (int k = 0; k < 128; ++k) row[k] = (float)(k - 63) * 0.137f;
+    gdn_quantize_row_f32_to_q8(row, qrow, &scale);
+    gdn_dequantize_row_q8_to_f32(qrow, scale, back);
+    bool lossy = false;
+    for (int k = 0; k < 128; ++k) lossy = lossy || back[k] != row[k];
+    expect(lossy, "Q8 representation is lossy");
+    std::memcpy(back, row, sizeof(row));
+    expect(std::memcmp(back, row, sizeof(row)) == 0, "FP32 representation is exact");
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

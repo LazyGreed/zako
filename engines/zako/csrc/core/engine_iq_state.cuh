@@ -1,8 +1,10 @@
 #pragma once
 // Qwen4IQEngine state layout, nested descriptors, alloc/query helpers, and method declarations.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <cuda_bf16.h>
@@ -279,7 +281,7 @@ inline bool qsa_index_snapshot_seal(QsaIndexSnapshot* s) {
 inline bool qsa_index_snapshot_validate(const QsaIndexSnapshot& s, const QsaIndexRef* dsts,
                                         int layers, int groups, uint64_t epoch) {
     if (!dsts || !s.valid || layers <= 0 || layers != s.layers || groups != s.groups) return false;
-    if (epoch != 0 && s.epoch != 0 && s.epoch != epoch) return false;
+    if (epoch != 0 && (s.epoch == 0 || s.epoch != epoch)) return false;
     size_t bytes = 0;
     if (!qsa_index_snapshot_bytes(s.layers, s.groups, &bytes) || bytes != s.bytes) return false;
     const size_t tail_n = (size_t)s.layers * QSA_INDEX_TAIL_TOKENS * QSA_INDEX_KEY_DIM;
@@ -339,6 +341,52 @@ inline bool qsa_index_snapshot_restore(const QsaIndexSnapshot& s, QsaIndexRef* d
 // pointless below the dense threshold.
 inline bool qsa_prefill_sparse_active(bool opt_in, bool contiguous, int tokens) {
     return opt_in && contiguous && tokens > QSA_PREFILL_SPARSE_MIN_TOKENS;
+}
+
+// --- GDN prefix snapshot representation -------------------------------------
+// Serial prefill always keeps exact FP32 GDN state. Contiguous batch slots can
+// opt into the same representation with ZAKO_PREFIX_GDN_FP32=1; the default and
+// every paged slot keep the compact Q8 form.
+inline bool prefix_gdn_fp32_opt_in() {
+    const char* value = std::getenv("ZAKO_PREFIX_GDN_FP32");
+    return value != nullptr && std::atoi(value) != 0;
+}
+
+inline bool prefix_gdn_exact_fp32(bool serial, bool paged) {
+    return serial || (!paged && prefix_gdn_fp32_opt_in());
+}
+
+// Host bytes for one entry's GDN state, shared by snapshot accounting and the
+// restore-side size check.
+inline size_t prefix_gdn_state_bytes(bool exact, int layers, size_t gdn_l, size_t gdn_rows_l) {
+    if (layers <= 0) return 0;
+    if (exact) return (size_t)layers * gdn_l * sizeof(float);
+    return (size_t)layers * (gdn_l * sizeof(int8_t) + gdn_rows_l * sizeof(float));
+}
+
+inline void gdn_quantize_row_f32_to_q8(const float* row, int8_t* qrow, float* scale) {
+    float amax = 0.0f;
+    for (int k = 0; k < 128; ++k) {
+        const float a = std::fabs(row[k]);
+        if (a > amax) amax = a;
+    }
+    const float sc = amax / 127.0f;
+    *scale = sc;
+    if (sc > 0.0f) {
+        const float inv = 127.0f / amax;
+        for (int k = 0; k < 128; ++k) {
+            int v = (int)std::lrintf(row[k] * inv);
+            if (v > 127) v = 127;
+            else if (v < -127) v = -127;
+            qrow[k] = static_cast<int8_t>(v);
+        }
+    } else {
+        std::memset(qrow, 0, 128);
+    }
+}
+
+inline void gdn_dequantize_row_q8_to_f32(const int8_t* qrow, float scale, float* row) {
+    for (int k = 0; k < 128; ++k) row[k] = static_cast<float>(qrow[k]) * scale;
 }
 
 // Tiny i64->i32 argmax narrowing helper for T=0 tree verify fast-path (100% CUDA-Graph-safe)
@@ -1130,6 +1178,7 @@ struct Qwen4IQEngine {
         std::vector<float> gdn_state_sc;   // Per-row FP32 absmax scale [30 * 32 * 128] (~0.47 MiB)
         std::vector<float> gdn_conv;
         QsaIndexSnapshot idx;
+        uint64_t idx_generation = 0; // entry-local ownership generation for idx
         std::vector<uint8_t> k_cache, v_cache;
         std::vector<uint16_t> k_scales, v_scales;
         std::vector<uint16_t> df_k, df_v;
@@ -1138,7 +1187,7 @@ struct Qwen4IQEngine {
     };
     std::vector<PrefixCacheEntry> prefix_cache_pool;
     uint64_t prefix_cache_lru_clock = 0;
-    uint64_t qsa_index_epoch = 1;  // bumped when index owners are invalidated
+    uint64_t prefix_cache_generation_clock = 0; // allocates entry-local idx generations
     bool use_prefix_cache = true;
     uint64_t prefix_cache_hits = 0;
     uint64_t prefix_cache_misses = 0;
