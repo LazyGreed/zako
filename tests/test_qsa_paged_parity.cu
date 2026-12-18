@@ -182,6 +182,15 @@ int main() {
 
     for (const Cfg& cfg : cfgs) {
         const bool growth = cfg.growth;
+        const int fail_before = g_failures;
+        // Growth must exercise a complete selected group on the appended page,
+        // not just the partial tail. Group 641 covers positions 2564..2567.
+        if (growth) {
+            std::vector<int> h_topk_growth = h_topk;
+            for (int b = 0; b < B; ++b) h_topk_growth[(size_t)b * 512 + 511] = 641;
+            CUDA_OK(cudaMemcpy(g_topk, h_topk_growth.data(),
+                               h_topk_growth.size() * sizeof(int), cudaMemcpyHostToDevice));
+        }
         const int* tab_main = growth ? tab_growth.data() : tab_fixed.data();
         const int* tab_bad  = tab_wrong.data();
         const int* tab_shift = tab_drift.data();
@@ -227,6 +236,14 @@ int main() {
         CUDA_OK(cudaMemcpy(g_vs, h_vs_perm.data(), sc_total * sizeof(half), cudaMemcpyHostToDevice));
         check(same(ref_dense, paged(tab_main, nullptr)), "dense permuted pages match contiguous");
         check(!same(ref_dense, paged(tab_bad, nullptr)), "dense wrong mapping differs");
+
+        // Explicit anti-bypass control: with top-k active the sparse result must
+        // not coincide with the dense result, otherwise ignoring top-k passes.
+        if (cfg.base == 2101 || growth)
+            check(!same(got_sparse, ref_dense), "sparse result differs from dense (top-k honored)");
+
+        printf("case %s: %s (base=%d, growth=%d)\n", cfg.name,
+               (g_failures == fail_before) ? "PASS" : "FAIL", cfg.base, (int)growth);
     }
 
     if (g_failures == 0) printf("PASS: all paged parity checks\n");
