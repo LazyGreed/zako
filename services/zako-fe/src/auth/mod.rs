@@ -14,7 +14,7 @@ use crate::storage::usage::UsageBuffer;
 use crate::storage::{AccessStore, StorageError};
 
 use self::crypto::{constant_time_eq_str, hash_api_key, verify_worker_secret};
-use self::policy::{KeyPolicy, KeyPolicyEnforcer, PolicyDecision};
+use self::policy::{KeyPolicy, KeyPolicyEnforcer, PolicyDecision, QuotaReservation};
 use self::session::verify_session_token;
 
 #[derive(Debug, Error)]
@@ -182,6 +182,31 @@ impl Authenticator {
         ))
     }
 
+    /// Atomically admits the request and reserves estimated prompt tokens.
+    /// The returned handle must be settled or released at the terminal outcome.
+    pub fn reserve_key_policy(
+        &self,
+        ctx: &AuthContext,
+        model: Option<&str>,
+        estimated_tokens: u64,
+        now_secs: Option<f64>,
+    ) -> Result<Option<QuotaReservation>, PolicyDecision> {
+        let Some(policy) = &ctx.policy else {
+            return Ok(None);
+        };
+        let now = now_secs.unwrap_or_else(unix_now_f64);
+        self.enforcer
+            .reserve(
+                &ctx.key_id,
+                policy,
+                model,
+                estimated_tokens,
+                ctx.total_tokens_used,
+                now,
+            )
+            .map(Some)
+    }
+
     pub fn enforce_key_policy(
         &self,
         ctx: &AuthContext,
@@ -189,18 +214,14 @@ impl Authenticator {
         estimated_tokens: u64,
         now_secs: Option<f64>,
     ) -> PolicyDecision {
-        let Some(policy) = &ctx.policy else {
-            return PolicyDecision::allow();
-        };
-        let now = now_secs.unwrap_or_else(unix_now_f64);
-        self.enforcer.check_request(
-            &ctx.key_id,
-            policy,
-            model,
-            estimated_tokens,
-            ctx.total_tokens_used,
-            now,
-        )
+        match self.reserve_key_policy(ctx, model, estimated_tokens, now_secs) {
+            Ok(Some(reservation)) => {
+                reservation.release();
+                PolicyDecision::allow()
+            }
+            Ok(None) => PolicyDecision::allow(),
+            Err(decision) => decision,
+        }
     }
 }
 
