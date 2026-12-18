@@ -99,6 +99,12 @@ restore_on_failure() {
     rm -f "$CURRENT.tmp"
     if [[ -n "$prev" && -x "$prev/zako-worker" ]]; then
         if "$SELF_DIR/rollback-worker.sh" --to "$prev" --reason "$reason"; then
+            # The rollback target is current again; put the pre-deploy pointer back.
+            if [[ -n "$prior_previous" ]]; then
+                printf '%s\n' "$prior_previous" > "$PREVIOUS"
+            else
+                rm -f "$PREVIOUS"
+            fi
             echo "deploy-worker: rollback to $(basename "$prev") succeeded" >&2
             return 0
         fi

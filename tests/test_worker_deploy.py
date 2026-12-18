@@ -7,6 +7,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 DEPLOY = REPO / "deploy" / "deploy-worker.sh"
+ROLLBACK = REPO / "deploy" / "rollback-worker.sh"
 
 
 def _sha(path):
@@ -56,7 +57,7 @@ class WorkerDeployTest(unittest.TestCase):
         self.candidate = base / "candidate"
         self.candidate.write_text("#!/bin/sh\necho v2\n")
 
-    def _env(self):
+    def _env(self, **overrides):
         env = os.environ.copy()
         env.update(
             {
@@ -70,6 +71,7 @@ class WorkerDeployTest(unittest.TestCase):
                 "PROBE_FAIL_DIR": str(self.fail_dir),
             }
         )
+        env.update(overrides)
         return env
 
     def _deploy(self, revision="v2", digest=None):
@@ -88,6 +90,24 @@ class WorkerDeployTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def _rollback(self, *args, **env):
+        return subprocess.run(
+            ["bash", str(ROLLBACK), *args],
+            env=self._env(**env),
+            capture_output=True,
+            text=True,
+        )
+
+    def _add_release(self, name):
+        release = self.releases / name
+        release.mkdir(parents=True)
+        binary = release / "zako-worker"
+        binary.write_text(f"#!/bin/sh\necho {name}\n")
+        binary.chmod(0o755)
+        (release / "SHA256").write_text(_sha(binary) + "\n")
+        (release / "REVISION").write_text(name + "\n")
+        return release
 
     def _current(self):
         return os.readlink(self.root / "current")
@@ -167,6 +187,53 @@ class WorkerDeployTest(unittest.TestCase):
         exec_start = next(line for line in service.splitlines() if line.startswith("ExecStart="))
         self.assertIn("current/zako-worker", exec_start)
         self.assertIn("services/target/release/zako-worker", exec_start)
+
+    def test_failed_health_restores_previous_pointer(self):
+        v0 = self._add_release("v0")
+        (self.root / "previous").write_text(str(v0) + "\n")
+        (self.fail_dir / "v2").touch()
+        res = self._deploy()
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(self._current(), str(self.releases / "v1"))
+        self.assertEqual((self.root / "previous").read_text().strip(), str(v0))
+
+    def test_retry_after_failed_deploy_succeeds(self):
+        (self.fail_dir / "v2").touch()
+        self.assertEqual(self._deploy().returncode, 1)
+        (self.fail_dir / "v2").unlink()
+        res = self._deploy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._current(), str(self.releases / "v2"))
+        self.assertEqual(
+            (self.root / "previous").read_text().strip(), str(self.releases / "v1")
+        )
+
+    def test_rollback_rejects_tampered_release(self):
+        v0 = self._add_release("v0")
+        (v0 / "zako-worker").write_text("#!/bin/sh\necho tampered\n")
+        (self.root / "previous").write_text(str(v0) + "\n")
+        res = self._rollback()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("digest mismatch", res.stderr)
+        self.assertEqual(self._current(), str(self.releases / "v1"))
+        self.assertEqual((self.root / "revision").read_text().strip(), "v1")
+        self.assertEqual(self.systemctl_log.read_text(), "")
+
+    def test_rollback_missing_target_fails_safely(self):
+        (self.root / "previous").write_text(str(self.releases / "missing") + "\n")
+        res = self._rollback()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("missing or not executable", res.stderr)
+        self.assertEqual(self._current(), str(self.releases / "v1"))
+        self.assertEqual(self.systemctl_log.read_text(), "")
+
+    def test_rollback_restart_failure_is_explicit(self):
+        v0 = self._add_release("v0")
+        (self.root / "previous").write_text(str(v0) + "\n")
+        res = self._rollback(SYSTEMCTL_EXIT="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("service restart failed", res.stderr)
+        self.assertNotIn("healthy", res.stderr)
 
     def test_failed_health_restores_and_probes_previous(self):
         (self.fail_dir / "v2").touch()
