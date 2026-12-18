@@ -5,70 +5,139 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 
-// Checked slot views for the QSA indexer scratch. One slot holds grouped INT8
-// keys [groups][128], FP32 group scales [groups] and the three-token BF16 tail
-// [3][128]. Slots are packed into one arena; slot 0 keeps the historical
-// [keys][scales][tail] layout. Every section starts 256-byte aligned.
+// Checked per-request slot views for the QSA indexer scratch. One layer owns
+// `slots` request windows. Each request gets an equal partition of the layer's
+// grouped INT8 keys [groups][128] and FP32 scales [groups], plus its own
+// three-token BF16 tail [3][128] and verify scratch [verify_tokens][128].
+// Sections are 256-byte aligned; slot 0 keeps the historical base layout.
+constexpr int QSA_SLOT_KEY_DIM     = 128;
+constexpr int QSA_SLOT_TAIL_TOKENS = 3;
+
+struct QsaSlotConfig {
+    size_t groups        = 0;  // grouped-key capacity for one layer (max_groups)
+    int    slots         = 0;  // concurrent request slots (max_slots)
+    int    verify_tokens = 0;  // verify scratch rows per request (max_verify_T)
+    int    layers        = 0;  // QSA layers
+};
+
 struct QsaSlotView {
-    int8_t*        k_grp = nullptr;
-    float*         k_sc  = nullptr;
-    __nv_bfloat16* tail  = nullptr;
+    int8_t*        k_grp    = nullptr;
+    float*         k_sc     = nullptr;
+    __nv_bfloat16* tail     = nullptr;
+    __nv_bfloat16* raw_save = nullptr;
+    size_t groups = 0;         // grouped keys available to this request
+    int    layer  = -1;
+    int    slot   = -1;
 };
 
 struct QsaSlotLayout {
+    size_t groups_per_slot = 0;
     size_t k_grp_off = 0;
     size_t k_sc_off  = 0;
     size_t tail_off  = 0;
-    size_t stride    = 0;
-    size_t slots_bytes(size_t slots) const { return slots * stride; }
+    size_t raw_off   = 0;
+    size_t slot_stride  = 0;
+    size_t layer_stride = 0;
+    size_t total_bytes  = 0;
 };
 
-constexpr int QSA_SLOT_KEY_DIM    = 128;
-constexpr int QSA_SLOT_TAIL_TOKENS = 3;
+inline bool qsa_slot_add(size_t a, size_t b, size_t* out) {
+    if (a > SIZE_MAX - b) return false;
+    *out = a + b;
+    return true;
+}
 
-inline size_t qsa_slot_align_up(size_t v) { return (v + 255) & ~size_t(255); }
+inline bool qsa_slot_mul(size_t a, size_t b, size_t* out) {
+    if (a != 0 && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
 
-inline bool qsa_slot_layout(size_t groups, QsaSlotLayout* out) {
-    if (!out || groups == 0 || groups > (SIZE_MAX >> 8)) return false;
+inline bool qsa_slot_align_up(size_t v, size_t* out) {
+    if (v > SIZE_MAX - 255) return false;
+    *out = (v + 255) & ~size_t(255);
+    return true;
+}
+
+inline bool qsa_slot_config_valid(const QsaSlotConfig& c) {
+    if (c.groups == 0 || c.slots <= 0 || c.verify_tokens <= 0 || c.layers <= 0) return false;
+    return (size_t)c.slots <= c.groups;
+}
+
+inline bool qsa_slot_layout(const QsaSlotConfig& cfg, QsaSlotLayout* out) {
+    if (!out || !qsa_slot_config_valid(cfg)) return false;
     QsaSlotLayout l;
+    l.groups_per_slot = cfg.groups / (size_t)cfg.slots;
+    if (l.groups_per_slot == 0) return false;
+    size_t key_bytes, scale_bytes, tail_bytes, raw_bytes;
+    if (!qsa_slot_mul(l.groups_per_slot, QSA_SLOT_KEY_DIM, &key_bytes) ||
+        !qsa_slot_mul(l.groups_per_slot, sizeof(float), &scale_bytes) ||
+        !qsa_slot_mul((size_t)QSA_SLOT_TAIL_TOKENS * QSA_SLOT_KEY_DIM,
+                      sizeof(__nv_bfloat16), &tail_bytes) ||
+        !qsa_slot_mul((size_t)cfg.verify_tokens * QSA_SLOT_KEY_DIM,
+                      sizeof(__nv_bfloat16), &raw_bytes)) return false;
+    size_t key_span, scale_span, tail_span, raw_span;
+    if (!qsa_slot_align_up(key_bytes, &key_span) ||
+        !qsa_slot_align_up(scale_bytes, &scale_span) ||
+        !qsa_slot_align_up(tail_bytes, &tail_span) ||
+        !qsa_slot_align_up(raw_bytes, &raw_span)) return false;
     l.k_grp_off = 0;
-    l.k_sc_off  = qsa_slot_align_up(groups * QSA_SLOT_KEY_DIM);
-    l.tail_off  = l.k_sc_off + qsa_slot_align_up(groups * sizeof(float));
-    l.stride    = l.tail_off + qsa_slot_align_up(
-        (size_t)QSA_SLOT_TAIL_TOKENS * QSA_SLOT_KEY_DIM * sizeof(__nv_bfloat16));
-    if (l.stride < l.tail_off) return false;
+    if (!qsa_slot_add(l.k_grp_off, key_span, &l.k_sc_off) ||
+        !qsa_slot_add(l.k_sc_off, scale_span, &l.tail_off) ||
+        !qsa_slot_add(l.tail_off, tail_span, &l.raw_off) ||
+        !qsa_slot_add(l.raw_off, raw_span, &l.slot_stride) ||
+        !qsa_slot_mul(l.slot_stride, (size_t)cfg.slots, &l.layer_stride) ||
+        !qsa_slot_mul(l.layer_stride, (size_t)cfg.layers, &l.total_bytes)) return false;
     *out = l;
     return true;
 }
 
-inline bool qsa_slot_view(uint8_t* arena, size_t arena_bytes, size_t groups, int slot, QsaSlotView* out) {
-    if (!arena || !out || slot < 0) return false;
+inline bool qsa_slot_view(uint8_t* arena, size_t arena_bytes, const QsaSlotConfig& cfg,
+                          int layer, int slot, QsaSlotView* out) {
+    if (!arena || !out || layer < 0 || slot < 0) return false;
+    if ((size_t)layer >= (size_t)cfg.layers || (size_t)slot >= (size_t)cfg.slots) return false;
     QsaSlotLayout l;
-    if (!qsa_slot_layout(groups, &l)) return false;
-    const size_t off = (size_t)slot * l.stride;
-    if (l.stride == 0 || off / l.stride != (size_t)slot) return false; // slot * stride overflow
-    if (off > arena_bytes || l.stride > arena_bytes - off) return false;
-    uint8_t* base = arena + off;
-    out->k_grp = reinterpret_cast<int8_t*>(base + l.k_grp_off);
-    out->k_sc  = reinterpret_cast<float*>(base + l.k_sc_off);
-    out->tail  = reinterpret_cast<__nv_bfloat16*>(base + l.tail_off);
+    if (!qsa_slot_layout(cfg, &l)) return false;
+    size_t layer_off, slot_off, base_off;
+    if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off) ||
+        !qsa_slot_mul((size_t)slot, l.slot_stride, &slot_off) ||
+        !qsa_slot_add(layer_off, slot_off, &base_off)) return false;
+    if (base_off > arena_bytes || l.slot_stride > arena_bytes - base_off) return false;
+    uint8_t* base = arena + base_off;
+    QsaSlotView v;
+    v.k_grp    = reinterpret_cast<int8_t*>(base + l.k_grp_off);
+    v.k_sc     = reinterpret_cast<float*>(base + l.k_sc_off);
+    v.tail     = reinterpret_cast<__nv_bfloat16*>(base + l.tail_off);
+    v.raw_save = reinterpret_cast<__nv_bfloat16*>(base + l.raw_off);
+    v.groups   = l.groups_per_slot;
+    v.layer    = layer;
+    v.slot     = slot;
+    *out = v;
     return true;
 }
 
-// Verify a packed arena: every slot resolves to its own non-overlapping window
-// and the whole scratch fits in arena_bytes.
-inline bool qsa_slot_verify(uint8_t* arena, size_t arena_bytes, size_t groups, int slots) {
-    if (!arena || slots < 0) return false;
+// Verify a packed arena: every layer/request window resolves to its exact
+// non-overlapping span and the whole scratch fits in arena_bytes.
+inline bool qsa_slot_verify(uint8_t* arena, size_t arena_bytes, const QsaSlotConfig& cfg) {
+    if (!arena) return false;
     QsaSlotLayout l;
-    if (!qsa_slot_layout(groups, &l)) return false;
-    if (l.slots_bytes((size_t)slots) > arena_bytes) return false;
-    for (int s = 0; s < slots; ++s) {
-        QsaSlotView v;
-        if (!qsa_slot_view(arena, arena_bytes, groups, s, &v)) return false;
-        uint8_t* base = arena + (size_t)s * l.stride;
-        if (v.k_grp != reinterpret_cast<int8_t*>(base + l.k_grp_off) ||
-            v.k_sc  != reinterpret_cast<float*>(base + l.k_sc_off) ||
-            v.tail  != reinterpret_cast<__nv_bfloat16*>(base + l.tail_off)) return false;
+    if (!qsa_slot_layout(cfg, &l)) return false;
+    if (l.total_bytes > arena_bytes) return false;
+    for (int layer = 0; layer < cfg.layers; ++layer) {
+        for (int slot = 0; slot < cfg.slots; ++slot) {
+            QsaSlotView v;
+            if (!qsa_slot_view(arena, arena_bytes, cfg, layer, slot, &v)) return false;
+            size_t layer_off, slot_off, base_off;
+            if (!qsa_slot_mul((size_t)layer, l.layer_stride, &layer_off) ||
+                !qsa_slot_mul((size_t)slot, l.slot_stride, &slot_off) ||
+                !qsa_slot_add(layer_off, slot_off, &base_off)) return false;
+            uint8_t* base = arena + base_off;
+            if (v.k_grp != reinterpret_cast<int8_t*>(base + l.k_grp_off) ||
+                v.k_sc != reinterpret_cast<float*>(base + l.k_sc_off) ||
+                v.tail != reinterpret_cast<__nv_bfloat16*>(base + l.tail_off) ||
+                v.raw_save != reinterpret_cast<__nv_bfloat16*>(base + l.raw_off) ||
+                v.groups != l.groups_per_slot || v.layer != layer || v.slot != slot) return false;
+        }
     }
     return true;
 }
@@ -528,8 +597,16 @@ struct Qwen4IQEngine {
     int8_t* d_idx_k_grp[NUM_QSA_LAYERS]{};
     float*  d_idx_k_sc[NUM_QSA_LAYERS]{};
     __nv_bfloat16* d_idx_tail[NUM_QSA_LAYERS]{};      // [3, 128]
-    __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // [8, 128]
-    uint8_t* d_idx_slot_arena = nullptr;              // [NUM_QSA_LAYERS] checked slot views
+    __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // slot 0 verify scratch
+    uint8_t* d_idx_slot_arena = nullptr;              // layers * request slots
+    QsaSlotConfig idx_slot_cfg{};                     // arena geometry
+    QsaSlotLayout idx_slot_layout{};
+    size_t idx_slot_arena_bytes = 0;
+
+    bool idx_slot_view(int layer, int slot, QsaSlotView* out) const {
+        return qsa_slot_view(d_idx_slot_arena, idx_slot_arena_bytes, idx_slot_cfg,
+                             layer, slot, out);
+    }
 
     // DFlash2 KV Cache (per-slot circular window 2048: 10 MiB/slot!)
     __nv_bfloat16* d_df_k_cache_all[DF_NUM_LAYERS]{};

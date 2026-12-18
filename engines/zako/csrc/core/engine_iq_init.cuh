@@ -1435,15 +1435,19 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             vram_alloc(d_ptr, bytes, "d_ptr");
         }
     };
-    // Wave 723: one checked arena for the QSA indexer scratch; slot q = QSA layer q.
-    QsaSlotLayout idx_slot_layout;
-    if (!qsa_slot_layout((size_t)max_groups, &idx_slot_layout)) {
-        fprintf(stderr, "[QSA] invalid indexer slot layout (max_groups=%d)\n", max_groups);
+    // One checked arena for every QSA layer and request slot.
+    idx_slot_cfg.groups        = (size_t)max_groups;
+    idx_slot_cfg.slots         = max_slots;
+    idx_slot_cfg.verify_tokens = max_verify_T;
+    idx_slot_cfg.layers        = NUM_QSA_LAYERS;
+    if (!qsa_slot_layout(idx_slot_cfg, &idx_slot_layout)) {
+        fprintf(stderr, "[QSA] invalid indexer slot layout (max_groups=%d, max_slots=%d)\n",
+                max_groups, max_slots);
         std::exit(1);
     }
-    const size_t idx_slot_arena_bytes = idx_slot_layout.slots_bytes((size_t)NUM_QSA_LAYERS);
+    idx_slot_arena_bytes = idx_slot_layout.total_bytes;
     vram_alloc(&d_idx_slot_arena, idx_slot_arena_bytes, "d_idx_slot_arena");
-    if (!qsa_slot_verify(d_idx_slot_arena, idx_slot_arena_bytes, (size_t)max_groups, NUM_QSA_LAYERS)) {
+    if (!qsa_slot_verify(d_idx_slot_arena, idx_slot_arena_bytes, idx_slot_cfg)) {
         fprintf(stderr, "[QSA] indexer slot scratch verification failed\n");
         std::exit(1);
     }
@@ -1472,14 +1476,14 @@ inline void Qwen4IQEngine::allocate_states_and_scratch(bool enable_wy) {
             d_v_scales[q] = reinterpret_cast<half*>(vs);
         }
         QsaSlotView idx_slot;
-        if (!qsa_slot_view(d_idx_slot_arena, idx_slot_arena_bytes, (size_t)max_groups, q, &idx_slot)) {
-            fprintf(stderr, "[QSA] rejected indexer slot %d\n", q);
+        if (!idx_slot_view(q, 0, &idx_slot)) {
+            fprintf(stderr, "[QSA] rejected indexer slot 0 of layer %d\n", q);
             std::exit(1);
         }
-        d_idx_k_grp[q] = idx_slot.k_grp;
-        d_idx_k_sc[q]  = idx_slot.k_sc;
-        d_idx_tail[q]  = idx_slot.tail;
-        vram_alloc(&d_idx_raw_save[q], (size_t)max_verify_T * 128 * sizeof(__nv_bfloat16), "d_idx_raw_save[q]");
+        d_idx_k_grp[q]    = idx_slot.k_grp;
+        d_idx_k_sc[q]     = idx_slot.k_sc;
+        d_idx_tail[q]     = idx_slot.tail;
+        d_idx_raw_save[q] = idx_slot.raw_save;
     }
 
     if (total_slots > 1 && use_paged_kv && kv_num_pages > 0) {
