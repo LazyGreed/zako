@@ -880,6 +880,27 @@
         int snap_boundary = want_snapshot
             ? ((total - 1 >= MAX_CHUNK) ? (((total - 1) / MAX_CHUNK) * MAX_CHUNK) : (total - 1))
             : total;
+        int base_boundary = -1;
+        if (want_snapshot && !cache_hit && total >= 2 * MAX_CHUNK) {
+            static constexpr int64_t IM_START_ID = 248045;
+            int im_seen = 0;
+            int turn_pos = -1;
+            for (int i = total - 1; i >= 0; --i) {
+                if (prompt_ids[i] == IM_START_ID) {
+                    if (++im_seen == 2) { turn_pos = i; break; }
+                }
+            }
+            if (turn_pos >= MAX_CHUNK) {
+                int cand = (turn_pos / MAX_CHUNK) * MAX_CHUNK;
+                if (cand >= MAX_CHUNK && cand < snap_boundary && prefix_cache_fits(cand)) {
+                    if (snap_boundary - cand < 256) {
+                        snap_boundary = cand;
+                    } else {
+                        base_boundary = cand;
+                    }
+                }
+            }
+        }
         if (dump_dflash_fp) dump_dflash_seq_start();
         int df_win_start = dump_dflash_fp ? 0 : std::max(0, total - DF_SLIDING_WIN);
 
@@ -891,6 +912,9 @@
             if (dflash.enabled && dump_dflash_fp) {
                 if (off >= df_win_start) step_cap = MAX_CHUNK;
                 else if (off + step_cap > df_win_start) step_cap = df_win_start - off;
+            }
+            if (base_boundary > 0 && off < base_boundary && off + step_cap > base_boundary) {
+                step_cap = base_boundary - off;
             }
             if (want_snapshot && off < snap_boundary && off + step_cap > snap_boundary) {
                 step_cap = snap_boundary - off;
@@ -971,6 +995,13 @@
                 if (dump_dflash_fp) dump_dflash_tokens(prompt_ids.data() + off, chunk, 1);
             }
             cache.seen_tokens += chunk;
+            if (base_boundary > 0 && cache.seen_tokens == base_boundary) {
+                save_prefix_snapshot(prompt_ids.data(), base_boundary, -1);
+                if (!prefix_cache_pool.empty() && prefix_cache_pool.back().valid &&
+                    prefix_cache_pool.back().prefix_len == base_boundary) {
+                    matched_idx = (int)prefix_cache_pool.size() - 1;
+                }
+            }
             if (want_snapshot && cache.seen_tokens == snap_boundary) {
                 save_prefix_snapshot(prompt_ids.data(), snap_boundary, matched_idx);
             }
