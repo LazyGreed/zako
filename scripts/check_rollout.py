@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -74,7 +75,23 @@ def _num(doc: Any, dotted: str) -> Optional[float]:
     value = _get(doc, dotted)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _count(doc: Any, dotted: str) -> Optional[int]:
+    number = _num(doc, dotted)
+    if number is None or number < 0 or not number.is_integer():
+        return None
+    return int(number)
+
+
+def _is_sha256(value: Optional[str]) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value.lower())
+    )
 
 
 def _text(doc: Any, dotted: str) -> Optional[str]:
@@ -95,21 +112,14 @@ class Preflight:
             self.failures.append(f"{name}: {detail}")
         return ok
 
-    def require(self, name: str, doc: Any, dotted: str) -> Any:
-        value = _get(doc, dotted)
-        ok = value is not _MISSING and value is not None
-        self.check(name, ok, "present" if ok else f"missing required metric {dotted!r}")
-        return value if ok else None
 
-    def require_number(self, name: str, doc: Any, dotted: str) -> Optional[float]:
-        value = _num(doc, dotted)
-        self.check(name, value is not None, "numeric" if value is not None else f"missing numeric metric {dotted!r}")
-        return value
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON number {value!r} is not valid evidence")
 
 
 def _load_json(path: Path) -> Any:
     with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
+        return json.load(fh, parse_constant=_reject_json_constant)
 
 
 def _sha256_file(path: Path) -> str:
@@ -129,10 +139,11 @@ def _check_evidence_header(pf: Preflight, label: str, doc: Any) -> None:
         _text(doc, "schema") == EVIDENCE_SCHEMA,
         f"expected {EVIDENCE_SCHEMA!r}, got {_get(doc, 'schema')!r}",
     )
+    version = _get(doc, "schema_version")
     pf.check(
         f"{label}.schema_version",
-        _get(doc, "schema_version") == EVIDENCE_SCHEMA_VERSION,
-        f"expected {EVIDENCE_SCHEMA_VERSION}, got {_get(doc, 'schema_version')!r}",
+        isinstance(version, int) and not isinstance(version, bool) and version == EVIDENCE_SCHEMA_VERSION,
+        f"expected {EVIDENCE_SCHEMA_VERSION}, got {version!r}",
     )
     pf.check(f"{label}.passed", _get(doc, "passed") is True, f"passed={_get(doc, 'passed')!r}")
     failures = _get(doc, "failures")
@@ -167,22 +178,56 @@ def _check_gate_headers(pf: Preflight, baseline: Any, candidate: Any) -> None:
             )
 
 
+def _mode_set(value: Any) -> Optional[set]:
+    if not isinstance(value, list) or not value:
+        return None
+    if any(not isinstance(mode, str) or not mode for mode in value):
+        return None
+    if len(set(value)) != len(value):
+        return None
+    return set(value)
+
+
 def _check_identity(pf: Preflight, baseline: Any, candidate: Any) -> None:
     for key in ("hardware_profile", "corpus_sha256"):
         b, c = _text(baseline, key), _text(candidate, key)
+        ok = b is not None and b == c
+        if key == "corpus_sha256":
+            ok = ok and _is_sha256(b)
         pf.check(
             f"identity.{key}",
-            b is not None and b == c,
+            ok,
             f"baseline={b!r} candidate={c!r}",
         )
     b_modes, c_modes = _get(baseline, "spec_modes"), _get(candidate, "spec_modes")
-    b_set = set(b_modes) if isinstance(b_modes, list) else None
-    c_set = set(c_modes) if isinstance(c_modes, list) else None
+    b_set, c_set = _mode_set(b_modes), _mode_set(c_modes)
     pf.check(
         "identity.spec_modes",
-        bool(b_set) and b_set == c_set,
+        b_set is not None and c_set is not None and "nospec" in b_set and b_set == c_set,
         f"baseline={sorted(b_set) if b_set else b_modes!r} candidate={sorted(c_set) if c_set else c_modes!r}",
     )
+    b_contract = _get(baseline, "gates.resource_and_fallback.contract")
+    c_contract = _get(candidate, "gates.resource_and_fallback.contract")
+    pf.check(
+        "identity.contract",
+        isinstance(b_contract, dict) and isinstance(c_contract, dict) and b_contract == c_contract,
+        f"baseline={b_contract!r} candidate={c_contract!r}",
+    )
+    for label, doc in (("baseline", baseline), ("candidate", candidate)):
+        contract = _get(doc, "gates.resource_and_fallback.contract")
+        profile = _text(doc, "hardware_profile")
+        pf.check(
+            f"identity.{label}.profile",
+            isinstance(contract, dict) and profile is not None and profile == contract.get("profile"),
+            f"hardware_profile={profile!r} contract_profile={contract.get('profile') if isinstance(contract, dict) else None!r}",
+        )
+        top_contract = _get(doc, "contract")
+        if top_contract is not _MISSING:
+            pf.check(
+                f"identity.{label}.contract",
+                top_contract == contract,
+                "top-level contract disagrees with resource gate contract",
+            )
 
 
 def _common_modes(pf: Preflight, gate: str, baseline: Any, candidate: Any) -> List[str]:
@@ -193,13 +238,15 @@ def _common_modes(pf: Preflight, gate: str, baseline: Any, candidate: Any) -> Li
     pf.check(f"{gate}.modes", bool(b_keys) and bool(c_keys), f"baseline={sorted(b_keys)} candidate={sorted(c_keys)}")
     missing = sorted(b_keys - c_keys)
     pf.check(f"{gate}.modes.complete", not missing, f"missing candidate modes {missing}" if missing else "all baseline modes present")
+    unexpected = sorted(c_keys - b_keys)
+    pf.check(f"{gate}.modes.unexpected", not unexpected, f"unexpected candidate modes {unexpected}" if unexpected else "no extra modes")
     return sorted(b_keys & c_keys)
 
 
 def _check_greedy(pf: Preflight, baseline: Any, candidate: Any) -> None:
     for label, doc in (("baseline", baseline), ("candidate", candidate)):
-        cases = pf.require_number(f"{label}.greedy.case_count", doc, "gates.greedy_parity.corpus.case_count")
-        pf.check(f"{label}.greedy.corpus", bool(cases and cases > 0), f"case_count={cases}")
+        cases = _count(doc, "gates.greedy_parity.corpus.case_count")
+        pf.check(f"{label}.greedy.corpus", cases is not None and cases > 0, f"case_count={cases}")
         pf.check(
             f"{label}.greedy.corpus_verified",
             _get(doc, "gates.greedy_parity.corpus.verified") is True,
@@ -208,8 +255,8 @@ def _check_greedy(pf: Preflight, baseline: Any, candidate: Any) -> None:
     for mode in _common_modes(pf, "greedy_parity", baseline, candidate):
         base = _get(baseline, f"gates.greedy_parity.modes.{mode}")
         cand = _get(candidate, f"gates.greedy_parity.modes.{mode}")
-        b_diffs = _num(base, "total_diffs")
-        c_diffs = _num(cand, "total_diffs")
+        b_diffs = _count(base, "total_diffs")
+        c_diffs = _count(cand, "total_diffs")
         pf.check(f"greedy.{mode}.total_diffs", c_diffs is not None and b_diffs is not None, f"baseline={b_diffs} candidate={c_diffs}")
         pf.check(
             f"greedy.{mode}.no_regression",
@@ -222,9 +269,13 @@ def _check_greedy(pf: Preflight, baseline: Any, candidate: Any) -> None:
 
     b_exc = _get(baseline, "gates.greedy_parity.documented_exceptions")
     c_exc = _get(candidate, "gates.greedy_parity.documented_exceptions")
-    b_n = len(b_exc) if isinstance(b_exc, list) else 0
-    c_n = len(c_exc) if isinstance(c_exc, list) else 0
-    pf.check("greedy.documented_exceptions", c_n <= b_n, f"candidate={c_n} baseline={b_n}")
+    b_n = len(b_exc) if isinstance(b_exc, list) else None
+    c_n = len(c_exc) if isinstance(c_exc, list) else None
+    pf.check(
+        "greedy.documented_exceptions",
+        b_n is not None and c_n is not None and c_n <= b_n,
+        f"candidate={c_n} baseline={b_n}",
+    )
 
 
 def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
@@ -232,6 +283,28 @@ def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
         b = _num(baseline, f"gates.statistical_equivalence.config.{key}")
         c = _num(candidate, f"gates.statistical_equivalence.config.{key}")
         pf.check(f"statistical.config.{key}", b is not None and b == c, f"baseline={b} candidate={c}")
+    delta = _num(candidate, "gates.statistical_equivalence.config.delta_tvd")
+    delta_entropy = _num(candidate, "gates.statistical_equivalence.config.delta_entropy")
+    alpha = _num(candidate, "gates.statistical_equivalence.config.alpha")
+    min_power = _num(candidate, "gates.statistical_equivalence.config.min_power")
+    max_v = _num(candidate, "gates.statistical_equivalence.config.max_cramers_v")
+    pf.check("statistical.config.delta_tvd.sane", delta is not None and delta > 0, f"delta_tvd={delta}")
+    pf.check(
+        "statistical.config.delta_entropy.sane",
+        delta_entropy is not None and delta_entropy > 0,
+        f"delta_entropy={delta_entropy}",
+    )
+    pf.check("statistical.config.alpha.sane", alpha is not None and 0 < alpha < 1, f"alpha={alpha}")
+    pf.check(
+        "statistical.config.min_power.sane",
+        min_power is not None and 0 < min_power <= 1,
+        f"min_power={min_power}",
+    )
+    pf.check(
+        "statistical.config.max_cramers_v.sane",
+        max_v is not None and 0 <= max_v <= 1,
+        f"max_cramers_v={max_v}",
+    )
     for mode in _common_modes(pf, "statistical_equivalence", baseline, candidate):
         base = _get(baseline, f"gates.statistical_equivalence.modes.{mode}")
         cand = _get(candidate, f"gates.statistical_equivalence.modes.{mode}")
@@ -240,10 +313,12 @@ def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
         reasons = _get(cand, "reasons")
         pf.check(f"statistical.{mode}.reasons", isinstance(reasons, list) and not reasons, f"reasons={reasons!r}")
 
-        delta = _num(candidate, "gates.statistical_equivalence.config.delta_tvd")
-        min_power = _num(candidate, "gates.statistical_equivalence.config.min_power")
         b_tvd, c_tvd = _num(base, "tvd_pool"), _num(cand, "tvd_pool")
-        pf.check(f"statistical.{mode}.tvd_pool", c_tvd is not None, f"tvd_pool={c_tvd}")
+        pf.check(
+            f"statistical.{mode}.tvd_pool",
+            c_tvd is not None and 0.0 <= c_tvd <= 1.0,
+            f"tvd_pool={c_tvd}",
+        )
         pf.check(
             f"statistical.{mode}.tvd_within_bound",
             c_tvd is not None and delta is not None and c_tvd <= delta,
@@ -254,17 +329,19 @@ def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
             b_tvd is not None and c_tvd is not None and c_tvd <= b_tvd + 1e-9,
             f"candidate={c_tvd} baseline={b_tvd}",
         )
+        lower = _num(cand, "tvd_bootstrap.ci90.0")
         upper = _num(cand, "tvd_bootstrap.ci90.1")
         pf.check(
             f"statistical.{mode}.tvd_ci",
-            upper is not None and delta is not None and upper <= delta,
-            f"ci90_upper={upper} delta_tvd={delta}",
+            lower is not None and upper is not None and 0.0 <= lower <= upper
+            and delta is not None and upper <= delta,
+            f"ci90={[lower, upper]} delta_tvd={delta}",
         )
         power = _num(cand, "tvd_power.achieved_power")
         b_power = _num(base, "tvd_power.achieved_power")
         pf.check(
             f"statistical.{mode}.power",
-            power is not None and min_power is not None and power >= min_power,
+            power is not None and 0.0 <= power <= 1.0 and min_power is not None and power >= min_power,
             f"achieved_power={power} min_power={min_power}",
         )
         pf.check(
@@ -275,14 +352,14 @@ def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
         step1_power = _num(cand, "tvd_power_step1.achieved_power")
         pf.check(
             f"statistical.{mode}.step1_power",
-            step1_power is not None and min_power is not None and step1_power >= min_power,
+            step1_power is not None and 0.0 <= step1_power <= 1.0
+            and min_power is not None and step1_power >= min_power,
             f"achieved_power={step1_power} min_power={min_power}",
         )
-        max_v = _num(candidate, "gates.statistical_equivalence.config.max_cramers_v")
         cramers = _num(cand, "chi2_g_pool.cramers_v")
         pf.check(
             f"statistical.{mode}.cramers_v",
-            cramers is not None and (max_v is None or cramers <= max_v),
+            cramers is not None and 0.0 <= cramers <= 1.0 and (max_v is None or cramers <= max_v),
             f"cramers_v={cramers} max={max_v}",
         )
         entropy_status = _text(cand, "tost_entropy.status")
@@ -294,7 +371,7 @@ def _check_statistical(pf: Preflight, baseline: Any, candidate: Any) -> None:
         length_status = _text(cand, "tost_length.status")
         pf.check(
             f"statistical.{mode}.tost_length",
-            length_status not in (None, "NOT_EQUIVALENT"),
+            length_status in ("EQUIVALENT", "INSUFFICIENT_POWER"),
             f"status={length_status!r}",
         )
         pf.check(
@@ -328,6 +405,12 @@ def _check_rollback(pf: Preflight, baseline: Any, candidate: Any) -> None:
     cached = _get(repeat, "warm_cached_tokens") if isinstance(repeat, dict) else _MISSING
     prompt_len = _get(repeat, "prompt_len") if isinstance(repeat, dict) else _MISSING
     observed = _get(repeat, "cache_hit_observed") if isinstance(repeat, dict) else _MISSING
+    exact = _get(repeat, "exact_match") if isinstance(repeat, dict) else _MISSING
+    pf.check(
+        "candidate.prefix_cache.repeat_exact",
+        exact is True,
+        f"exact_match={exact!r}",
+    )
     sane_hit = (
         observed is True
         and isinstance(cached, int) and not isinstance(cached, bool)
@@ -345,11 +428,25 @@ def _check_quality(pf: Preflight, baseline: Any, candidate: Any) -> None:
     for mode in _common_modes(pf, "task_quality", baseline, candidate):
         b_rate = _num(baseline, f"gates.task_quality.modes.{mode}.pass_rate")
         c_rate = _num(candidate, f"gates.task_quality.modes.{mode}.pass_rate")
-        total = _num(candidate, f"gates.task_quality.modes.{mode}.total_cases")
-        passed = _num(candidate, f"gates.task_quality.modes.{mode}.passed_cases")
+        total = _count(candidate, f"gates.task_quality.modes.{mode}.total_cases")
+        passed = _count(candidate, f"gates.task_quality.modes.{mode}.passed_cases")
         min_rate = _num(candidate, "gates.task_quality.min_pass_rate")
-        pf.check(f"quality.{mode}.counts", total is not None and total > 0 and passed is not None, f"total={total} passed={passed}")
-        pf.check(f"quality.{mode}.pass_rate", c_rate is not None, f"pass_rate={c_rate}")
+        pf.check(
+            f"quality.{mode}.counts",
+            total is not None and total > 0 and passed is not None and passed <= total,
+            f"total={total} passed={passed}",
+        )
+        pf.check(
+            f"quality.{mode}.pass_rate",
+            c_rate is not None and 0.0 <= c_rate <= 1.0,
+            f"pass_rate={c_rate}",
+        )
+        pf.check(
+            f"quality.{mode}.pass_rate_consistent",
+            c_rate is not None and total is not None and total > 0 and passed is not None
+            and abs(c_rate - passed / total) <= 1e-4,
+            f"pass_rate={c_rate} passed={passed} total={total}",
+        )
         pf.check(
             f"quality.{mode}.no_regression",
             b_rate is not None and c_rate is not None and c_rate + 1e-12 >= b_rate,
@@ -357,7 +454,8 @@ def _check_quality(pf: Preflight, baseline: Any, candidate: Any) -> None:
         )
         pf.check(
             f"quality.{mode}.threshold",
-            c_rate is not None and min_rate is not None and c_rate + 1e-12 >= min_rate,
+            min_rate is not None and 0.0 <= min_rate <= 1.0
+            and c_rate is not None and c_rate + 1e-12 >= min_rate,
             f"candidate={c_rate} min_pass_rate={min_rate}",
         )
     pf.check(
@@ -372,35 +470,67 @@ def _check_resources(pf: Preflight, baseline: Any, candidate: Any) -> None:
         b = _get(baseline, f"gates.resource_and_fallback.contract.{key}")
         c = _get(candidate, f"gates.resource_and_fallback.contract.{key}")
         pf.check(f"resource.contract.{key}", b is not None and b == c, f"baseline={b!r} candidate={c!r}")
-    profile = _text(candidate, "hardware_profile")
-    unified = bool(_get(candidate, "gates.resource_and_fallback.contract.unified_memory"))
+    contract = _get(candidate, "gates.resource_and_fallback.contract")
+    unified = isinstance(contract, dict) and contract.get("unified_memory") is True
     for key in REQUIRED_TELEMETRY:
-        pf.require_number(f"candidate.resource.{key}", candidate, f"gates.resource_and_fallback.telemetry.{key}")
+        value = _num(candidate, f"gates.resource_and_fallback.telemetry.{key}")
+        pf.check(f"candidate.resource.{key}", value is not None and value >= 0, f"{key}={value}")
+    gpu = _count(candidate, "gates.resource_and_fallback.telemetry.gpu_samples")
+    ram = _count(candidate, "gates.resource_and_fallback.telemetry.ram_samples")
     pf.check(
         "candidate.resource.gpu_samples",
-        unified or (_num(candidate, "gates.resource_and_fallback.telemetry.gpu_samples") or 0) > 0,
-        f"profile={profile} unified={unified} gpu_samples={_get(candidate, 'gates.resource_and_fallback.telemetry.gpu_samples')}",
+        gpu is not None and (gpu > 0 or unified),
+        f"gpu_samples={gpu} unified={unified}",
     )
+    pf.check("candidate.resource.ram_samples", ram is not None and ram > 0, f"ram_samples={ram}")
+    threads = _count(candidate, "gates.resource_and_fallback.telemetry.cpu_threads")
+    thread_cap = _count(candidate, "gates.resource_and_fallback.contract.max_cpu_threads")
     pf.check(
-        "candidate.resource.ram_samples",
-        (_num(candidate, "gates.resource_and_fallback.telemetry.ram_samples") or 0) > 0,
-        f"ram_samples={_get(candidate, 'gates.resource_and_fallback.telemetry.ram_samples')}",
+        "candidate.resource.cpu_threads",
+        threads is not None and threads > 0 and thread_cap is not None and threads <= thread_cap,
+        f"cpu_threads={threads} cap={thread_cap}",
     )
     for key in ("oom_events", "crashes", "silent_fallbacks"):
-        value = _num(candidate, f"gates.resource_and_fallback.telemetry.{key}")
+        value = _count(candidate, f"gates.resource_and_fallback.telemetry.{key}")
         pf.check(f"candidate.resource.{key}", value == 0, f"{key}={value}")
     for key in ("vram_peak_mib", "ram_peak_mib"):
         b = _num(baseline, f"gates.resource_and_fallback.telemetry.{key}")
         c = _num(candidate, f"gates.resource_and_fallback.telemetry.{key}")
         pf.check(
             f"resource.{key}.no_regression",
-            b is not None and c is not None and c <= b + 1.0,
+            b is not None and b >= 0 and c is not None and c >= 0 and c <= b + 1.0,
             f"candidate={c} baseline={b}",
         )
     for key in ("max_vram_cap_mb", "max_ram_cap_mb"):
         cap = _num(candidate, f"gates.resource_and_fallback.contract.{key}")
         tele = _num(candidate, f"gates.resource_and_fallback.telemetry.{'vram_peak_mib' if key == 'max_vram_cap_mb' else 'ram_peak_mib'}")
-        pf.check(f"resource.{key}.bound", cap is not None and tele is not None and tele <= cap, f"peak={tele} cap={cap}")
+        pf.check(
+            f"resource.{key}.bound",
+            cap is not None and cap > 0 and tele is not None and 0 <= tele <= cap,
+            f"peak={tele} cap={cap}",
+        )
+    pct = _num(candidate, "gates.resource_and_fallback.telemetry.vram_peak_pct")
+    pct_cap = _num(candidate, "gates.resource_and_fallback.contract.vram_cap_pct")
+    if pct is not None:
+        pf.check(
+            "candidate.resource.vram_peak_pct",
+            pct_cap is not None and 0 <= pct <= pct_cap,
+            f"vram_peak_pct={pct} cap={pct_cap}",
+        )
+    if unified:
+        vram = _num(candidate, "gates.resource_and_fallback.telemetry.vram_peak_mib")
+        ram_peak = _num(candidate, "gates.resource_and_fallback.telemetry.ram_peak_mib")
+        combined = _num(candidate, "gates.resource_and_fallback.telemetry.combined_peak_mib")
+        ledger = _num(candidate, "gates.resource_and_fallback.telemetry.ledger_vram_peak_mib")
+        vram_na = _get(candidate, "gates.resource_and_fallback.telemetry.unified_vram_na") is True
+        if combined is None:
+            combined = max(ram_peak or 0.0, ledger or 0.0) if vram_na else (vram or 0.0) + (ram_peak or 0.0)
+        cap = _num(candidate, "gates.resource_and_fallback.contract.max_vram_cap_mb")
+        pf.check(
+            "candidate.resource.unified_peak",
+            cap is not None and cap > 0 and combined <= cap,
+            f"combined_peak={combined} cap={cap}",
+        )
 
 
 def _resolve_rollback_ref(
@@ -514,7 +644,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         baseline = _load_json(Path(args.baseline))
         candidate = _load_json(Path(args.candidate))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"check-rollout: cannot read evidence: {exc}", file=sys.stderr)
         return 2
     report = check_rollout(
