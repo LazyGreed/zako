@@ -1,6 +1,229 @@
 #pragma once
 // Canonical GDN/attention/MoE layer forward pass, target body, and output HC/LM-head launchers.
 
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdlib>
+#include <new>
+
+namespace q4iq {
+
+// Opt-in QSA phase timing (ZAKO_QSA_PHASE_PROF=1). Event pairs are recorded on the stream that
+// actually executes each phase, so overlapped indexer work keeps its own phase ID. Collection is
+// deferred to the end of the step, after the participating streams have joined.
+enum QsaPhase : int {
+    QSA_PHASE_SCORE = 0,
+    QSA_PHASE_TOPK  = 1,
+    QSA_PHASE_STAGE = 2,
+    QSA_PHASE_ATTN  = 3,
+    QSA_PHASE_COUNT = 4,
+};
+
+inline const char* qsa_phase_name(int phase) {
+    switch (phase) {
+        case QSA_PHASE_SCORE: return "score";
+        case QSA_PHASE_TOPK:  return "topk";
+        case QSA_PHASE_STAGE: return "staging";
+        case QSA_PHASE_ATTN:  return "attention";
+        default:              return "unknown";
+    }
+}
+
+enum QsaProfileStatus : int {
+    QSA_PROFILE_OK = 0,
+    QSA_PROFILE_DISABLED,
+    QSA_PROFILE_MISSING_PHASE,
+    QSA_PROFILE_DRIFT,
+    QSA_PROFILE_INVALID_TIME,
+    QSA_PROFILE_EVENT_ERROR,
+    QSA_PROFILE_OVERFLOW,
+};
+
+inline const char* qsa_profile_status_name(int status) {
+    switch (status) {
+        case QSA_PROFILE_OK:            return "ok";
+        case QSA_PROFILE_DISABLED:      return "disabled";
+        case QSA_PROFILE_MISSING_PHASE: return "missing_phase";
+        case QSA_PROFILE_DRIFT:         return "drift";
+        case QSA_PROFILE_INVALID_TIME:  return "invalid_time";
+        case QSA_PROFILE_EVENT_ERROR:   return "event_error";
+        case QSA_PROFILE_OVERFLOW:      return "overflow";
+        default:                       return "unknown";
+    }
+}
+
+constexpr int QSA_PHASE_MAX_SAMPLES = 256;
+
+struct QsaPhaseSample {
+    int   id    = -1;   // unique within a step, assigned in record order
+    int   phase = -1;   // QsaPhase
+    int   step  = -1;
+    float ms    = 0.0f;
+    bool  valid = false;
+};
+
+struct QsaPhaseTotals {
+    int   count    = 0;
+    float total_ms = 0.0f;
+    float max_ms   = 0.0f;
+};
+
+struct QsaProfileReport {
+    int            status    = QSA_PROFILE_DISABLED;
+    int            step      = -1;
+    int            n_samples = 0;
+    const char*    phase     = nullptr;  // phase named by a rejection
+    QsaPhaseTotals totals[QSA_PHASE_COUNT];
+    QsaPhaseSample samples[QSA_PHASE_MAX_SAMPLES];
+};
+
+class QsaPhaseProfiler {
+public:
+    QsaPhaseProfiler() = default;
+    ~QsaPhaseProfiler() { release(); }
+    QsaPhaseProfiler(const QsaPhaseProfiler&) = delete;
+    QsaPhaseProfiler& operator=(const QsaPhaseProfiler&) = delete;
+
+    // Event/sample storage is heap-backed and exists only while enabled, so the disabled hot
+    // path carries one pointer instead of ~10 KiB of stack per layer.
+    void begin_step(int step, bool opt_in) {
+        release();
+        step_    = step;
+        impl_    = opt_in ? new (std::nothrow) Impl() : nullptr;
+        enabled_ = impl_ != nullptr;
+    }
+
+    bool enabled() const { return enabled_; }
+    int  step() const { return step_; }
+
+    // Declare a phase as required for this step even before it is recorded.
+    void expect(int phase) {
+        if (enabled_ && phase >= 0 && phase < QSA_PHASE_COUNT) impl_->expected_mask |= (1 << phase);
+    }
+
+    void begin(int phase, cudaStream_t stream) {
+        if (!enabled_ || phase < 0 || phase >= QSA_PHASE_COUNT) return;
+        Impl& s = *impl_;
+        expect(phase);
+        if (s.n >= QSA_PHASE_MAX_SAMPLES) { s.overflow = true; return; }
+        if (!s.ensure_events(s.n)) { s.ok = false; return; }
+        if (cudaEventRecord(s.start[s.n], stream) != cudaSuccess) { s.ok = false; return; }
+        s.samples[s.n].id      = s.n;
+        s.samples[s.n].phase   = phase;
+        s.samples[s.n].step    = step_;
+        s.samples[s.n].started = true;
+        s.samples[s.n].stopped = false;
+        ++s.n;
+    }
+
+    void end(int phase, cudaStream_t stream) {
+        if (!enabled_ || phase < 0 || phase >= QSA_PHASE_COUNT) return;
+        Impl& s = *impl_;
+        for (int i = s.n - 1; i >= 0; --i) {
+            if (s.samples[i].phase == phase && s.samples[i].started && !s.samples[i].stopped) {
+                if (cudaEventRecord(s.stop[i], stream) != cudaSuccess) s.ok = false;
+                s.samples[i].stopped = true;
+                return;
+            }
+        }
+        s.ok = false;  // unmatched stop
+    }
+
+    // Call once the participating streams have joined. Rejects overflow, missing phases,
+    // stale step bindings (drift), and non-finite or negative event times.
+    QsaProfileReport collect(int expected_step) {
+        QsaProfileReport r;
+        r.step = expected_step;
+        if (!enabled_) { r.status = QSA_PROFILE_DISABLED; return r; }
+        const Impl& st = *impl_;
+        // Overflow first: a full buffer also leaves later stops unmatched, which must not
+        // mask the real cause as a generic event error.
+        if (st.overflow) { r.status = QSA_PROFILE_OVERFLOW; return r; }
+        if (!st.ok)      { r.status = QSA_PROFILE_EVENT_ERROR; return r; }
+        for (int i = 0; i < st.n; ++i) {
+            const Sample& s = st.samples[i];
+            if (s.id != i || s.phase < 0 || s.phase >= QSA_PHASE_COUNT) {
+                r.status = QSA_PROFILE_DRIFT; r.phase = qsa_phase_name(s.phase); return r;
+            }
+            if (s.step != expected_step) {
+                r.status = QSA_PROFILE_DRIFT; r.phase = qsa_phase_name(s.phase); return r;
+            }
+            if (!s.started || !s.stopped) {
+                r.status = QSA_PROFILE_MISSING_PHASE; r.phase = qsa_phase_name(s.phase); return r;
+            }
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, st.start[i], st.stop[i]) != cudaSuccess) {
+                r.status = QSA_PROFILE_EVENT_ERROR; r.phase = qsa_phase_name(s.phase); return r;
+            }
+            if (!std::isfinite(ms) || ms < 0.0f) {
+                r.status = QSA_PROFILE_INVALID_TIME; r.phase = qsa_phase_name(s.phase); return r;
+            }
+            r.samples[i].id = s.id; r.samples[i].phase = s.phase; r.samples[i].step = s.step;
+            r.samples[i].ms = ms;   r.samples[i].valid = true;
+            QsaPhaseTotals& t = r.totals[s.phase];
+            t.count += 1; t.total_ms += ms;
+            if (ms > t.max_ms) t.max_ms = ms;
+        }
+        for (int p = 0; p < QSA_PHASE_COUNT; ++p) {
+            if ((st.expected_mask & (1 << p)) && r.totals[p].count == 0) {
+                r.status = QSA_PROFILE_MISSING_PHASE; r.phase = qsa_phase_name(p); return r;
+            }
+        }
+        r.n_samples = st.n;
+        r.status    = QSA_PROFILE_OK;
+        return r;
+    }
+
+private:
+    struct Sample { int id = -1, phase = -1, step = -1; bool started = false, stopped = false; };
+
+    // Heap-only while enabled; the destructor destroys any events created for the step.
+    struct Impl {
+        cudaEvent_t start[QSA_PHASE_MAX_SAMPLES]{};
+        cudaEvent_t stop[QSA_PHASE_MAX_SAMPLES]{};
+        Sample      samples[QSA_PHASE_MAX_SAMPLES];
+        int         n             = 0;
+        int         expected_mask = 0;
+        bool        overflow      = false;
+        bool        ok            = true;
+
+        ~Impl() {
+            for (int i = 0; i < QSA_PHASE_MAX_SAMPLES; ++i) {
+                if (start[i] != nullptr) cudaEventDestroy(start[i]);
+                if (stop[i]  != nullptr) cudaEventDestroy(stop[i]);
+            }
+        }
+
+        bool ensure_events(int i) {
+            if (start[i] == nullptr && cudaEventCreateWithFlags(&start[i], cudaEventDefault) != cudaSuccess) return false;
+            if (stop[i]  == nullptr && cudaEventCreateWithFlags(&stop[i],  cudaEventDefault) != cudaSuccess) return false;
+            return true;
+        }
+    };
+
+    void release() {
+        delete impl_;
+        impl_    = nullptr;
+        enabled_ = false;
+    }
+
+    Impl* impl_    = nullptr;
+    int   step_    = -1;
+    bool  enabled_ = false;
+};
+
+inline bool qsa_phase_prof_enabled() {
+    static const bool enabled = []() {
+        const char* value = std::getenv("ZAKO_QSA_PHASE_PROF");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+} // namespace q4iq
+
+#if !defined(ZAKO_QSA_PROFILE_STANDALONE)
+
 // Wave 99: Per-layer CUDA Graph body helpers (100% identical kernels to eager decode/verify!)
 // Canonical single-source-of-truth layer execution helpers (called by BOTH eager path and CUDA Graph capture).
 inline void Qwen4IQEngine::run_layer_hc_down_inj(const GMat& W, int B, bool exact_path, bool need_dense_q8) {
@@ -199,6 +422,13 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         }
         matmul_iq(lw.gdn_out, d_gdn_core, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
     } else {
+        // Never record events during CUDA graph capture: capture must stay event-free.
+        const bool qsa_prof_on = qsa_phase_prof_enabled() && !in_graph_capture;
+        // Per-layer invocation sequence, not a decode step; binds samples to this call only.
+        static thread_local int qsa_prof_seq_next = 0;
+        const int qsa_prof_seq = qsa_prof_on ? ++qsa_prof_seq_next : -1;
+        QsaPhaseProfiler qsa_prof;
+        qsa_prof.begin_step(qsa_prof_seq, qsa_prof_on);
         int qi = l >> 2;
         const int* kv_pt_arg = nullptr;
         int kv_pt_stride = 0;
@@ -226,6 +456,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         const bool overlap_idx_full = need_qsa_idx && use_indexer_stream && (indexer_stream != nullptr) && idx_uses_direct_kernel;
         const bool overlap_idx_post = need_qsa_idx && use_indexer_stream && (indexer_stream != nullptr) && !idx_uses_direct_kernel;
         cudaStream_t idx_s = (overlap_idx_full || overlap_idx_post) ? indexer_stream : stream;
+        auto qsa_prof_begin = [&](int phase) { if (qsa_prof.enabled()) qsa_prof.begin(phase, idx_s); };
+        auto qsa_prof_end   = [&](int phase) { if (qsa_prof.enabled()) qsa_prof.end(phase, idx_s); };
 
         auto launch_qsa_indexer_post = [&]() {
             k_qsa_idx_rope_store_iq<<<dim3(B, 5), 128, 0, idx_s>>>(
@@ -238,35 +470,55 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                     d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
             }
             if (use_sparse) {
+                // Phases this branch is known to execute, declared before any launch so a
+                // silently skipped kernel is reported instead of passing as OK.
+                qsa_prof.expect(QSA_PHASE_SCORE);
+                qsa_prof.expect(QSA_PHASE_TOPK);
                 if (B == 1) {
+                    qsa_prof_begin(QSA_PHASE_SCORE);
                     k_qsa_idx_score_s8tc<1><<<256, 128, 0, idx_s>>>(
                         d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
                         d_qsa_scores, pos_ptr, pos_imm, max_groups, 1);
+                    qsa_prof_end(QSA_PHASE_SCORE);
+                    qsa_prof_begin(QSA_PHASE_TOPK);
                     k_qsa_topk_512grp_iq<<<1, 512, 0, idx_s>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups);
+                    qsa_prof_end(QSA_PHASE_TOPK);
                 } else if (B <= 8) {
+                    qsa_prof_begin(QSA_PHASE_SCORE);
                     k_qsa_idx_score_s8tc<8><<<256, 128, 0, idx_s>>>(
                         d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
                         d_qsa_scores, pos_ptr, pos_imm, max_groups, B);
+                    qsa_prof_end(QSA_PHASE_SCORE);
+                    qsa_prof_begin(QSA_PHASE_TOPK);
                     k_qsa_topk_512grp_iq<<<B, 512, 0, idx_s>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups);
+                    qsa_prof_end(QSA_PHASE_TOPK);
                 } else if (idx_batch >= 64) {
                     for (int q0 = 0; q0 < B; q0 += 64) {
                         int qb = std::min(64, B - q0);
+                        qsa_prof_begin(QSA_PHASE_SCORE);
                         k_qsa_idx_score_s8tc_b64<<<256, 256, 0, idx_s>>>(
                             d_idx_q_s8 + (size_t)q0 * 512, d_idx_q_sc + (size_t)q0 * 4,
                             d_idx_k_grp[qi], d_idx_k_sc[qi],
                             d_qsa_scores, pos_ptr, pos_imm + q0, max_groups, qb);
+                        qsa_prof_end(QSA_PHASE_SCORE);
+                        qsa_prof_begin(QSA_PHASE_TOPK);
                         k_qsa_topk_512grp_iq<<<qb, 512, 0, idx_s>>>(
                             d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups);
+                        qsa_prof_end(QSA_PHASE_TOPK);
                     }
                 } else {
                     for (int q0 = 0; q0 < B; q0 += 16) {
                         int qb = std::min(16, B - q0);
+                        qsa_prof_begin(QSA_PHASE_SCORE);
                         k_qsa_idx_score_s8tc<16><<<256, 128, 0, idx_s>>>(
                             d_idx_q_s8 + (size_t)q0 * 512, d_idx_q_sc + (size_t)q0 * 4,
                             d_idx_k_grp[qi], d_idx_k_sc[qi],
                             d_qsa_scores, pos_ptr, pos_imm + q0, max_groups, qb);
+                        qsa_prof_end(QSA_PHASE_SCORE);
+                        qsa_prof_begin(QSA_PHASE_TOPK);
                         k_qsa_topk_512grp_iq<<<qb, 512, 0, idx_s>>>(
                             d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups);
+                        qsa_prof_end(QSA_PHASE_TOPK);
                     }
                 }
             }
@@ -384,13 +636,21 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         bool can_stage_kv = (use_kv_stage && kv_in_uva && (kv_mode == 2 || kv_mode == 3) && d_kv_stage_k != nullptr &&
                              !is_multi_slot && cur_kv_base == 0 && kv_pt_arg == nullptr && B >= (use_sparse ? 4 : 2));
         if (can_stage_kv) {
+            // Declared up front: both phases run in every staged iteration.
+            qsa_prof.expect(QSA_PHASE_STAGE);
+            qsa_prof.expect(QSA_PHASE_ATTN);
             const uint8_t* src_k = reinterpret_cast<const uint8_t*>(d_k_cache[qi]);
             const uint8_t* src_v = reinterpret_cast<const uint8_t*>(d_v_cache[qi]);
+            auto qsa_stage_prof_begin = [&](int phase) { if (qsa_prof.enabled()) qsa_prof.begin(phase, stream); };
+            auto qsa_stage_prof_end   = [&](int phase) { if (qsa_prof.enabled()) qsa_prof.end(phase, stream); };
             if (!use_sparse) {
+                qsa_stage_prof_begin(QSA_PHASE_STAGE);
                 k_qsa_stage_contig_kv_int4_iq<<<80, 256, 0, stream>>>(
                     src_k, src_v, d_k_scales[qi], d_v_scales[qi],
                     d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs,
                     pos_ptr, pos_imm, B, kv_stage_max_groups * 4);
+                qsa_stage_prof_end(QSA_PHASE_STAGE);
+                qsa_stage_prof_begin(QSA_PHASE_ATTN);
                 if (use_f16tc_gqa) {
                     if (kv_mode == 3) {
                         k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
@@ -424,6 +684,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                             tree_on ? d_tree_anc_mask : nullptr, -1, tree_on ? B : 0);
                     }
                 }
+                qsa_stage_prof_end(QSA_PHASE_ATTN);
             } else {
                 int qt = (B <= kv_stage_max_qt) ? B : kv_stage_max_qt;
                 for (int q0 = 0; q0 < B; q0 += qt) {
@@ -433,6 +694,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                         k_qsa_tile_pos_offset<<<1, 1, 0, stream>>>(pos_ptr, q0, d_kv_stage_num_u + 1);
                         tile_pos_ptr = d_kv_stage_num_u + 1;
                     }
+                    qsa_stage_prof_begin(QSA_PHASE_STAGE);
                     k_qsa_union_mark_iq<<<qb, 256, 0, stream>>>(
                         d_qsa_topk + (size_t)q0 * 512, d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u,
                         tile_pos_ptr, pos_imm + q0, max_groups);
@@ -443,6 +705,8 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                         src_k, src_v, d_k_scales[qi], d_v_scales[qi],
                         d_kv_stage_k, d_kv_stage_v, d_kv_stage_ks, d_kv_stage_vs,
                         d_kv_stage_glist, d_kv_stage_num_u);
+                    qsa_stage_prof_end(QSA_PHASE_STAGE);
+                    qsa_stage_prof_begin(QSA_PHASE_ATTN);
                     if (use_f16tc_gqa) {
                         if (kv_mode == 3) {
                             k_qsa_gqa8_f16tc_iq<3><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(
@@ -488,6 +752,7 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
                                 nullptr, nullptr, nullptr, nullptr);
                         }
                     }
+                    qsa_stage_prof_end(QSA_PHASE_ATTN);
                     k_qsa_union_clear_iq<<<1, 256, 0, stream>>>(
                         d_kv_stage_gmap, d_kv_stage_glist, d_kv_stage_num_u);
                 }
@@ -630,6 +895,24 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
             d_part_O, d_part_m, d_part_l, d_q_gate, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, n_splits);
         matmul_iq(lw.attn_o, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
         if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); prof_qsa_attn_ms += (now_sec() - tqsa_mid) * 1e3; }
+        if (qsa_prof.enabled()) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (indexer_stream != nullptr) CUDA_CHECK(cudaStreamSynchronize(indexer_stream));
+            QsaProfileReport qsa_report = qsa_prof.collect(qsa_prof_seq);
+            if (qsa_report.status == QSA_PROFILE_OK) {
+                fprintf(stderr, "[QSA-PHASE layer=%d seq=%d B=%d samples=%d]", l, qsa_prof_seq, B, qsa_report.n_samples);
+                for (int p = 0; p < QSA_PHASE_COUNT; ++p) {
+                    fprintf(stderr, " %s=%.3fms(%d)", qsa_phase_name(p),
+                            qsa_report.totals[p].total_ms, qsa_report.totals[p].count);
+                }
+                fprintf(stderr, "\n");
+            } else {
+                fprintf(stderr, "[QSA-PHASE layer=%d seq=%d B=%d] REJECT status=%s phase=%s\n",
+                        l, qsa_prof_seq, B, qsa_profile_status_name(qsa_report.status),
+                        qsa_report.phase != nullptr ? qsa_report.phase : "-");
+            }
+            fflush(stderr);
+        }
     }
 
     // Attn HC Combine + Next FFN HC Norm + Inline Q8_1
@@ -1702,3 +1985,4 @@ inline void Qwen4IQEngine::launch_output_hc_and_lmhead_topk32(const __nv_bfloat1
     run_lmhead_topk32_from_q8(lm_B);
 }
 
+#endif // !ZAKO_QSA_PROFILE_STANDALONE
