@@ -224,10 +224,9 @@
         bars.appendChild(buildMetricRow("Utilization", utilPct == null ? "Not reported" : fmtNum1(utilPct)+"%", utilPct));
 
         if (g.unified_memory) {
-          const usedGiB = g.memory_used_mib != null ? (Number(g.memory_used_mib) / 1024).toFixed(1) : null;
-          const vramTxt = usedGiB !== null ? `${usedGiB} GiB · Unified Memory` : "Unified Memory (shared RAM)";
-          // Shared system RAM is not dedicated VRAM utilization.
-          bars.appendChild(buildMetricRow("VRAM", vramTxt, null));
+          const usage = Number.isFinite(g.memory_used_mib) && g.memory_used_mib >= 0
+            ? " · " + fmtNum1(g.memory_used_mib / 1024) + " GiB in use by GPU" : "";
+          bars.appendChild(el("div", {className: "muted-text", textContent: "Uses shared system RAM" + usage}));
         } else {
           const usedGiB = (Number(g.memory_used_mib) || 0) / 1024;
           const totalGiB = (Number(g.memory_total_mib) || 0) / 1024;
@@ -275,7 +274,7 @@
     if (data.host) add({name: "Gateway", status: "online", gateway: true}, data.host);
     for (const n of (Array.isArray(data.nodes) ? data.nodes : [])) {
       add({name: n.name || "Worker", status: String(n.status || "unknown").toLowerCase(),
-        tier: n.tier, gateway: false}, n.system_resources);
+        healthy: n.healthy, tier: n.tier, gateway: false}, n.system_resources);
     }
     return groups;
   }
@@ -313,12 +312,16 @@
       for (const group of groups) {
         const sr = group.sample;
         const services = group.services;
-        const badges = services.map(service => ({
-          text: service.name + " · " + service.status,
-          cls: ["healthy", "online"].includes(service.status) ? "badge-online" :
-            ["draining", "degraded"].includes(service.status) ? "badge-degraded" : "badge-offline",
-        }));
-        const healthy = services.some(service => ["healthy", "online"].includes(service.status));
+        const badges = services.map(service => {
+          const held = service.status === "degraded";
+          const label = held ? (service.healthy === false ? "Routing held · unhealthy" : "Routing held") : service.status;
+          const online = ["healthy", "online"].includes(service.status);
+          const warning = service.status === "draining" || (held && service.healthy !== false);
+          return {text: service.name + " · " + label,
+            cls: online ? "badge-online" : warning ? "badge-degraded" : "badge-offline"};
+        });
+        const healthy = sr && services.some(service => ["healthy", "online"].includes(service.status) ||
+          (service.status === "degraded" && service.healthy === true));
         const sampleAge = sr && Number.isFinite(sr.timestamp) ?
           Math.max(0, Math.floor((Date.now() / 1000) - sr.timestamp)) : null;
         const sub = [

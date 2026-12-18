@@ -48,6 +48,51 @@ assert.equal(groupTelemetryHosts({host}).length,1);
     subprocess.run([node, "-e", helpers + checks], check=True, timeout=10)
 
 
+def test_system_resources_routing_hold_and_shared_gpu_memory():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for browser JavaScript regression")
+    checks = """
+const assert = require("node:assert/strict");
+const rendered = [];
+const grid = {appendChild(card){ this.card = card; }};
+global.document = {getElementById: id => id === "overview-sysres-grid" ? grid : null};
+const Z = {
+  _loaded:{}, state:{}, clearNode(){ rendered.length = 0; },
+  el(tag, props) {
+    const item = {dataset:{}, ...props, appendChild(){}};
+    rendered.push(item);
+    return item;
+  }
+};
+global.window = {ZakoAdmin:Z};
+require(process.argv[1]);
+function render(status, healthy, system_resources) {
+  Z.state.sysRes = {nodes:[{name:"dgx", status, healthy, system_resources}]};
+  Z.renderSystemResources();
+  return rendered.map(item => item.textContent).filter(Boolean).join("|");
+}
+const shared = {unified_memory:true, utilization_pct:35};
+const text = render("degraded", true, {gpus:[shared]});
+assert.match(text, /dgx · Routing held/);
+assert.doesNotMatch(grid.card.className, /is-offline/);
+assert.match(text, /shared system RAM/);
+assert.doesNotMatch(text, /VRAM|GiB/);
+assert.equal(rendered.filter(e => e.className === "sysres-bar").length, 1);
+const unhealthy = render("degraded", false, {gpus:[{...shared, memory_used_mib:1536}]});
+assert.match(unhealthy, /dgx · Routing held · unhealthy/);
+assert.match(unhealthy, /1[.]5 GiB in use by GPU/);
+assert.match(grid.card.className, /is-offline/);
+assert.match(render("degraded", true, null), /Telemetry not reported/);
+assert.match(grid.card.className, /is-offline/);
+assert.match(render("draining", true, {}), /dgx · draining/);
+const dedicated = {utilization_pct:35, memory_used_mib:1024, memory_total_mib:4096, memory_pct:25};
+assert.match(render("healthy", true, {gpus:[dedicated]}), /dgx · healthy.*VRAM/);
+assert.deepEqual(rendered.filter(e => e.role === "meter").map(e => e["aria-valuenow"]), ["35", "25"]);
+"""
+    subprocess.run([node, "-e", checks, str(WEB / "admin" / "workers.js")], check=True, timeout=10)
+
+
 def test_cluster_model_states_actions_and_hash_aliases():
     node = shutil.which("node")
     if node is None:
