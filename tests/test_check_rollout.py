@@ -432,6 +432,77 @@ def test_rejects_prefix_cache_divergence_with_hit(tmp_path):
     assert any("candidate.prefix_cache.repeat_exact" in f for f in report["failures"])
 
 
+def test_rejects_implausible_combined_peak(tmp_path):
+    release, _ = _release(tmp_path)
+    for value in (-1.0, 500.0):
+        baseline, candidate = _evidence(), _evidence()
+        for doc in (baseline, candidate):
+            doc["gates"]["resource_and_fallback"]["contract"]["unified_memory"] = True
+        candidate["gates"]["resource_and_fallback"]["telemetry"]["combined_peak_mib"] = value
+        report = cr.check_rollout(baseline, candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+        assert any("candidate.resource.unified_peak" in f for f in report["failures"])
+
+
+def test_accepts_combined_peak_derived_from_components(tmp_path):
+    baseline, candidate = _evidence(), _evidence()
+    for doc in (baseline, candidate):
+        doc["gates"]["resource_and_fallback"]["contract"]["unified_memory"] = True
+    release, _ = _release(tmp_path)
+    report = cr.check_rollout(baseline, candidate, rollback_ref=str(release))
+    assert report["passed"] is True, report["failures"]
+
+
+def test_rejects_empty_or_nonmapping_exact_match_sets(tmp_path):
+    release, _ = _release(tmp_path)
+    for value in ({}, ["short"]):
+        candidate = _evidence()
+        candidate["gates"]["greedy_parity"]["modes"]["hybrid"]["cases"] = value
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+        assert any("greedy.hybrid.cases" in f for f in report["failures"])
+
+
+def test_rejects_empty_rollback_exact_modes(tmp_path):
+    release, _ = _release(tmp_path)
+    candidate = _evidence()
+    candidate["gates"]["rollback_edge_cases"]["checks"]["gdn_ple_kv_qsa_rollback"]["modes"] = {}
+    report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+    assert report["passed"] is False
+    assert any("candidate.rollback.modes.exact" in f for f in report["failures"])
+
+
+def test_rejects_out_of_range_tvd_delta(tmp_path):
+    release, _ = _release(tmp_path)
+    for value in (0.0, 1.5):
+        baseline, candidate = _evidence(), _evidence()
+        for doc in (baseline, candidate):
+            doc["gates"]["statistical_equivalence"]["config"]["delta_tvd"] = value
+        report = cr.check_rollout(baseline, candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+        assert any("statistical.config.delta_tvd.sane" in f for f in report["failures"])
+
+
+def test_rejects_degenerate_tvd_ci(tmp_path):
+    release, _ = _release(tmp_path)
+    for ci in ([0.0, 0.0], [0.0, 1.5], [0.05, 0.01]):
+        candidate = _evidence()
+        candidate["gates"]["statistical_equivalence"]["modes"]["hybrid"]["tvd_bootstrap"]["ci90"] = ci
+        report = cr.check_rollout(_evidence(), candidate, rollback_ref=str(release))
+        assert report["passed"] is False
+        assert any("statistical.hybrid.tvd_ci" in f for f in report["failures"])
+
+
+def test_accepts_tvd_delta_and_ci_at_upper_bound(tmp_path):
+    release, _ = _release(tmp_path)
+    baseline, candidate = _evidence(), _evidence()
+    for doc in (baseline, candidate):
+        doc["gates"]["statistical_equivalence"]["config"]["delta_tvd"] = 1.0
+    candidate["gates"]["statistical_equivalence"]["modes"]["hybrid"]["tvd_bootstrap"]["ci90"] = [0.5, 1.0]
+    report = cr.check_rollout(baseline, candidate, rollback_ref=str(release))
+    assert report["passed"] is True, report["failures"]
+
+
 def test_cli_rejects_nonfinite_evidence(tmp_path):
     release, _ = _release(tmp_path)
     baseline = tmp_path / "baseline.json"
