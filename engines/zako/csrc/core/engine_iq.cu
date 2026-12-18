@@ -924,6 +924,8 @@ int main(int argc, char** argv) {
             int v = std::atoi(env_hr);
             if (v >= 64 && v <= max_ctx_limit) kv_admit_headroom = v;
         }
+        const char* fair_env = std::getenv("ZAKO_BATCH_FAIR_PREFILL");
+        const bool fair_prefill = fair_env && std::strcmp(fair_env, "1") == 0;
         int pf_interleave_chunk = 1024;
         bool pf_interleave_user_set = false;
         if (const char* env_pfc = std::getenv("ZAKO_CHUNKED_PREFILL_TOKENS")) {
@@ -1199,8 +1201,16 @@ int main(int argc, char** argv) {
             //     short/warm-prefix prefilling suffixes so they finish together and immediately join
             //     the upcoming active decode step without stalling ITL on long prefills!
             if (!prefilling.empty()) {
-                const int chunk = (!pf_interleave_user_set && !active.empty()) ? 256 : pf_interleave_chunk;
-                int pf_budget = std::min(eng.pf_chunk, chunk);
+                const auto prefill_cap = [&]() {
+                    // Legacy scheduling only interleaves when decode is already active.
+                    if (active.empty() && !fair_prefill) return eng.pf_chunk;
+                    if (pf_interleave_user_set) return pf_interleave_chunk;
+                    if (active.empty() && prefilling.size() == 1) return eng.pf_chunk;
+                    if (active.size() >= 5) return 256;
+                    if (active.size() >= 3) return 512;
+                    return 1024;
+                };
+                int pf_budget = std::min(eng.pf_chunk, prefill_cap());
                 while (!prefilling.empty() && pf_budget > 0 && !cancel_pending.load()) {
                     auto& pr = prefilling.front();
                     const int n = (int)pr.prompt.size();
@@ -1263,11 +1273,11 @@ int main(int argc, char** argv) {
                             if (done_pf.slot >= 0 && done_pf.slot < Qwen4IQEngine::MAX_BATCH_SLOTS) eng.slot_df_valid[done_pf.slot] = false;
                         } else {
                             active.push_back(std::move(done_pf));
-                            if (!pf_interleave_user_set) pf_budget = std::min(pf_budget, 256);
+                            if (fair_prefill) pf_budget = std::min(pf_budget, prefill_cap());
                         }
                         proto_writer.push(std::move(out_msg));
                     } else {
-                        if (prefilling.size() > 1) {
+                        if (fair_prefill && prefilling.size() > 1) {
                             prefilling.push_back(std::move(pr));
                             prefilling.pop_front();
                         }

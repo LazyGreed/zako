@@ -363,7 +363,11 @@ inline void Qwen4IQEngine::run_layer_pre_canonical(
         if (do_prof && profile_layers >= 2) { CUDA_CHECK(cudaStreamSynchronize(stream)); tqsa_mid = now_sec(); prof_qsa_idx_ms += (tqsa_mid - pt0) * 1e3; }
 
         static const bool qsa_verify_f16tc = (std::getenv("QWEN4_QSA_VERIFY_F16TC") && atoi(std::getenv("QWEN4_QSA_VERIFY_F16TC")) != 0);
-        const bool fp4_slot_prefill = kv_mode == 3 && !is_verify && !is_multi_slot && !use_sparse &&
+        static const bool batch_fp4_gqa = [] {
+            const char* value = std::getenv("ZAKO_BATCH_FP4_GQA");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        const bool fp4_slot_prefill = batch_fp4_gqa && kv_mode == 3 && !is_verify && !is_multi_slot && !use_sparse &&
                                       kv_pt_arg == nullptr && cur_kv_base > 0 && pos_ptr == nullptr && B >= 8;
         const bool use_f16tc_gqa = fp4_slot_prefill ||
             ((!is_verify || qsa_verify_f16tc) && B >= 8 && !is_multi_slot &&

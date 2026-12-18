@@ -144,7 +144,8 @@ def test_batch_cancel_and_fair_prefill():
     """Set ZAKO_BATCH_TEST_CMD to the binary and model arguments, without serving flags."""
     args = shlex.split(os.environ.get("ZAKO_BATCH_TEST_CMD", "")) or BASE_ARGS
     mode = os.environ.get("ZAKO_BATCH_TEST_MODE", "nospec")
-    env = dict(os.environ, ZAKO_CHUNKED_PREFILL_TOKENS="64", ZAKO_PREFIX_CACHE="0",
+    env = dict(os.environ, ZAKO_BATCH_FAIR_PREFILL="1", ZAKO_CHUNKED_PREFILL_TOKENS="64",
+               ZAKO_PREFIX_CACHE="0",
                ZAKO_RADIX_TELEMETRY="0", ZAKO_PREFIX_SCHED="0")
     proc = subprocess.Popen(args + ["--serve-batch", "--max-slots", "2", "--mode", mode],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
