@@ -7,6 +7,10 @@ description: "Workloads and quality gates for throughput, latency and concurrenc
 
 Start with the [production profiles](/docs/production-tuning). Track how many correct replies meet a deadline as load rises. A faster kernel can still leave the next request waiting for a slot.
 
+## Current coverage and planned work
+
+The replay and equivalence tools below exist today. The timeout in phase 1 is an observation with an unresolved cause. The release gates and all 34 [dispatch tasks](#dispatch-plan) are proposed work. A passing fixture alone does not qualify a release.
+
 ## 0. Establish a baseline per backend
 
 Keep `sm_121a` GB10 and `sm_120a` LAMQ14 results separate. Isolate each GPU, record clocks, thermals, driver, CUDA, revision, binary and weight hashes, KV format, memory peaks and CPU use. Freeze tokenizer, template, reasoning, sampling, stop rules and request order. Alternate baseline and candidate on the same host over at least five paired runs. Change one variable at a time.
@@ -45,9 +49,9 @@ Across 1000 trials per stage, require zero starts for cancelled queued work, no 
 
 ## 2. Route by measured service time
 
-After phase 1, replay the same arrivals against `services/zako-fe/src/cluster/mod.rs` and a shadow policy. The existing load score divides active requests by weight. Estimate finish time from observed queue, load penalty, prompt length, prefix reuse and decode rate by batch size. Respect model eligibility, holds, health and effective free slots. Reserve admission atomically and release on every terminal path.
+Trace ordinary routing through `select_snapshot` in `services/zako-fe/src/cluster/mod.rs` (line 888). Serial Qwen reservations go through `reserve` in `services/zako-fe/src/cluster/serial.rs`. After waiter selection, `ClusterInner::choose` (line 205) filters available nodes and honors priority groups. Compare shadow choices on the same arrivals using queue delay, load penalty, prompt length, prefix reuse and decode rate by batch size.
 
-Keep the LAMQ14 Qwen cap at one. Sweep GB10 admission up to its effective limit, at most 24. Calibrate weights from sustainable goodput by workload. A configured slot ratio alone cannot predict throughput. Test stale heartbeats, saturation, starvation and failover. Promote only if mixed goodput improves under the release gates with bounded queue age for both models.
+Serial admission defaults to one per worker. Only opted-in Qwen with current eligible metadata can reach two. LAMQ14 stays at one. Higher offered loads test queueing. Keep the existing serial dispatcher as an independent fallback. Before live routing require phase 1 cancellation checks, bounded queue age for both models and higher mixed goodput under the release gates. Test stale heartbeats, saturation, starvation and failover.
 
 ## 3. Reduce engine cold time and prefill stalls
 
@@ -62,3 +66,65 @@ Use phase 0 traces to choose the larger cost. Test independently before combinin
 After reference parity, sweep DFlash2 draft length `L` independently on each supported backend. Compare speculation off, current default and supported lengths among 2, 4, 8 and 16 at `T=0` and production sampling. Measure accepted tokens per verification, rejection depth, draft and verify time, rollback cost, peak memory, decode tokens/s and mixed goodput. Keep the default if acceptance rises without a measured speed gain.
 
 Profile MoE separately in `core` and `lamq14_sm120`. Test candidate grouped MoE tiles of 8 and 16 tokens per expert against the existing path. Measure register spills, occupancy and tail padding before trying bounded transfer overlap. Check router top-k IDs, weights, accumulation precision and spill traffic. Exercise skewed and sparse batches. Reject dropped experts, stale buffers or changed token decisions. Repeat the full mixed replay before adopting any combination.
+
+## Dispatch plan
+
+Start the 23 wave 1 tasks independently. Wave gives the earliest start. Only the listed dependencies must finish first, including handoffs for shared source and test files. Use inline tests in the named files where no separate test is listed. Keep each change independently reversible.
+
+M0h owns the measurement schedule and device records. Give one benchmark owner exclusive use of each GPU through paired runs and cooldown. Run independent devices concurrently and keep their results separate. Offline fixtures can proceed during measurement.
+
+Before switching on any fast path, profile the baseline, demonstrate a parity fixture that fails on the target defect or an injected mismatch, then pass it with the candidate and run the release gates. Keep the original path available for rollback. For M1c, `include_idx` at line 1848 currently excludes paged KV and nonzero slots. After M1a storage, M1b dispatch and verified snapshot restore, enable contiguous sparse calls to `forward_target_body` in `prefill_slot_chunk` and `prefill_slot` in `engine_iq_kv_cache.cuh` (lines 561 and 675). Keep paged KV dense until separate parity checks pass.
+
+### Wave 1 · Measurement and slot isolation
+
+| Task | Wave | Depends on | Write files | First change | Pass and failure checks |
+| --- | --- | --- | --- | --- | --- |
+| M0a | 1 | none | `scripts/bench_workloads.py` `benchmarks/bench_cross_engine.py` `benchmarks/test_bench_replay.py` (new) | Pair validated finite trials by corpus version, mode, workload, trial and metric unit. | Reordering preserves per-metric counts. Reject duplicates and report N/A for empty pairs. |
+| M0b | 1 | none | `scripts/verify_equivalence_gates.py` `tests/test_equivalence_gates.py` | Repeat greedy NOSPEC before candidate exceptions. | Stable IDs and stops pass. Changed or missing tokens fail with case and first index. |
+| M0c | 1 | none | `services/zako-worker/src/engine/mod.rs` `services/zako-worker/tests/integration.rs` | Time idle wait, ZKIP Add, first token and Done on one monotonic clock. | Mock replies emit ordered spans once. Cancel emits no false completion. |
+| M0d | 1 | none | `engines/zako/csrc/core/engine_iq_forward.cuh` `tests/test_qsa_profile.cu` (new) | Bracket score, top-k, staging and attention with opt-in events on their own streams. Collect later. | Overlap preserves IDs with finite nonnegative times. Reject missing phases or drift. |
+| M0e | 1 | none | `benchmarks/bench_sustained_decode.py` (new) `benchmarks/test_sustained_decode.py` (new) | Validate backend usage and finish reason for sustained decode. | Require 98,043 prompt and 32,768 completion tokens ending by length. Early EOS is inconclusive. Reject missing usage. |
+| M0g | 1 | none | `tests/test_gemma_modalities.py` (new) `tests/fixtures/m0g/red.png` (new) `tests/fixtures/m0g/seven.wav` (new) | Probe Gemma image and audio capabilities before sending fixed fixtures. | Require red and seven respectively. Unsupported input skips without inference. Wrong answers fail. |
+| M0h | 1 | none | `scripts/bench_gpu_controls.py` (new) `tests/test_gpu_controls.py` (new) | Reuse thermal telemetry to log requested and actual backend, GPU UUID, driver, revision, clocks and temperature. | Accept stable matched runs. Reject throttling, missing clocks or backend mismatch. |
+| M1a | 1 | none | `engines/zako/csrc/core/engine_iq_state.cuh` `engines/zako/csrc/core/engine_iq_init.cuh` `tests/test_qsa_slots.cu` (new) | Allocate checked slot views for grouped keys, scales, three-token tails and verify scratch. | Slot zero retains layout. Two distinct sentinels survive neighbor writes. Reject invalid slots. |
+| M1d | 1 | none | `tests/test_qwen_slot_parity.py` (new) | Run Qwen QSA prefill at 2051 and 2052 tokens, swap slots, cancel one request and reuse its slot. | Match isolated greedy token IDs for the survivor and replacement. An injected stale index must trigger a mismatch. |
+
+### Wave 1 · Scheduling and engine tests
+
+| Task | Wave | Depends on | Write files | First change | Pass and failure checks |
+| --- | --- | --- | --- | --- | --- |
+| M2a | 1 | none | `engines/zako/csrc/core/interactive_prefill.hpp` `engines/zako/csrc/core/engine_iq.cu` `engines/zako/tests/interactive_prefill_deadline.cpp` (new) | Test a monotonic predicate before each chunk using slice start and last decode time. | Fake clock allows early work and idle progress. Forbid another chunk at either active deadline. |
+| M3a | 1 | none | `services/zako-worker/src/pool/mod.rs` `services/zako-worker/src/cluster/mod.rs` `services/zako-fe/src/cluster/mod.rs` | Round-trip execution slots separately from dispatch concurrency in heartbeat tests. | A synthetic one-slot, two-dispatch report stays distinct. Legacy updates clear stale dispatch without losing capacity. |
+| M3c | 1 | none | `services/zako-fe/src/cluster/serial.rs` | Insert 257 successful affinity hints, then force the cursor opposite the oldest hint. | Oldest key immediately follows eligible cursor. Stale preference or waiting fails. |
+| M4a | 1 | none | `engines/zako/csrc/include/kv_page_pool.hpp` `tests/test_kv_page_pool.cpp` | Unwind only pages appended by a failed growth request, clearing table entries and restoring counts. | With two pages and no spill, growth from one to three fails intact. Retry to two succeeds. |
+| M5a | 1 | none | `tests/test_dflash_tree.cu` | Batch immediate and partial rejection across warps with padded strides and a partial last block. | Match isolated nodes, tokens, correction-inclusive counts and anchors. Reject sentinel writes. |
+| M5b | 1 | none | `services/zako-worker/src/domain/config.rs` `services/zako-worker/src/domain/gpu_profile.rs` (new) `services/zako-worker/src/domain/mod.rs` | Add a pure profile selector with explicit GPU identity, capability and track inputs. | Match GB10 12.1 and RTX 5070 Ti 12.0. Missing or conflicting data must preserve config and overrides. |
+| M5c | 1 | none | `engines/zako/csrc/gemma4/zako_gemma4_forward.cuh` `engines/zako/csrc/gemma4/zako_gemma4_types.cuh` `tests/test_gemma4_graph_shapes.cu` (new) | Count verification shapes on stable buffers and test deferred capture for rare shapes. | Common B=4 captures once and replays. First rare B=7 stays eager. Reject extra captures or logit drift. |
+| M5d | 1 | none | `engines/zako/tests/gdn_prefill_parity.cu` (new) | Clone nonzero GDN state and compare WY with recurrence at 64, 65 and 128 tokens. | Require finite matching boundary and tail states within declared tolerance. Perturb one element to prove failure. |
+| M5e | 1 | none | `engines/zako/tests/bench_grouped_moe.cu` (new) | Time current and candidate grouped MoE tiles with CUDA events per architecture. | Require matching outputs and lower median latency. Reject mixed architectures or changed expert IDs. |
+
+### Wave 1 · Service and release tests
+
+| Task | Wave | Depends on | Write files | First change | Pass and failure checks |
+| --- | --- | --- | --- | --- | --- |
+| M6b | 1 | none | `services/zako-fe/src/proxy/mod.rs` | Extend retry and SSE tests at lines 1185 and 1207 around response handoff at 650–750. | Pre-stream transport failure can retry on an eligible peer. After output, terminate without replay. Fail on drained targets or leaked leases. |
+| M7a | 1 | none | `engines/zako/tools/zako_serving/web/admin/overview.js` | Add a native meter beside each worker count using effective concurrency then configured maximum. | Render 2 of 4 half full and 5 of 4 capped with exact text. Unknown capacity must hide the meter. |
+| M8a | 1 | none | `deploy/zako-worker.service` `deploy/deploy-worker.sh` (new) `deploy/rollback-worker.sh` (new) `.github/workflows/worker-release.yml` (new) `tests/test_worker_deploy.py` (new) | Stage a revision-bound, digest-checked binary and simulate service restart with fake controls. | Healthy candidate persists. Bad digest leaves current untouched. Failed health restores and probes previous binary, then exits nonzero. |
+| M8b | 1 | none | `tests/test_client_streaming.py` (new) | Replay fragmented Pi reasoning and indexed tool arguments over two SSE streams, then abort one. | Exact arguments and separate reasoning survive. Fail on lost fragments or interrupted peer. |
+| M8c | 1 | none | `tests/test_release_gate.py` `docs/04-benchmarks.md` `website/content/docs/benchmarks.mdx` | Exercise stored GPU receipts offline against the release gate and sync the coverage table. | Complete required profiles pass. Reject missing or failed gates. Never count offline replay as a GPU run. |
+
+### Waves 2–4 · Follow-up work
+
+| Task | Wave | Depends on | Write files | First change | Pass and failure checks |
+| --- | --- | --- | --- | --- | --- |
+| M0f | 2 | M0b | `scripts/verify_equivalence_gates.py` `tests/test_equivalence_gates.py` | Apply compute_tvd_power separately to first tokens with draw boundaries intact. | Balanced identical binary draws at 2,000 per arm pass. Require INSUFFICIENT_POWER for 32 long draws despite pooled power. |
+| M1b | 2 | M0b, M0d, M1a, M1d | `engines/zako/csrc/core/engine_iq_forward.cuh` `tests/test_qsa_dispatch.cu` (new) | Test nonzero-base FP4 Tensor Core GQA and sparse group offsets separately against slot zero. | Match token IDs, selected groups and FP4 splits 4, 2, 1 at batches 8, 16, 32. Reject aliasing or paged sparse dispatch. |
+| M2b | 2 | M0c | `services/zako-worker/tests/integration.rs` | Run A and B in one native process, then repeat on independent replicas. Queue C, D, E and disconnect D then A. | Cancel A once. B progresses. Admit C after matching drain, then E. Fail on D admission or premature reuse. |
+| M3b | 2 | M3a, M3c, M0c | `services/zako-fe/src/cluster/serial.rs` `services/zako-fe/src/cluster/mod.rs` | Trace reserve to ClusterInner::choose after fairness. Shadow-score only available nodes by predicted finish time. Keep priority groups intact. | Warm eligible peer wins a shorter estimate. Reject stale or held picks, changed live order or extra leases. |
+| M6c | 2 | M1a | `engines/zako/csrc/core/engine_iq_init.cuh` `engines/zako/csrc/core/engine_iq_model_io.cuh` `tests/test_tensor_readahead.cu` (new) | Test one bounded read-ahead buffer with a caller cancellation signal between chunks. | Match synchronous bytes within cap. Mid-read cancel stops further reads and frees staging. |
+| M7b | 2 | M6b | `services/zako-fe/src/proxy/mod.rs` `services/zako-fe/src/storage/usage.rs` | Bind trusted account identity and reserve quota atomically before retries. Record terminal usage once. | Retry then SSE success debits once. Exhaustion dispatches nothing. Reject duplicate charges or forwarded credentials. |
+| M8d | 2 | M3a | `services/zako-worker/src/pool/mod.rs` | Inject startup failure, shared process exit and independent replica loss. | Shared exit must fail both streams and release each lease once. An independent sibling must finish. Reject leaked reservations or dispatch to dead engines. |
+| M1c | 3 | M1a, M1b, M1d, M2a | `engines/zako/csrc/core/engine_iq_kv_cache.cuh` `engines/zako/csrc/core/engine_iq_state.cuh` `engines/zako/csrc/core/engine_iq.cu` `tests/test_qsa_prefix_reuse.cu` (new) | For contiguous KV only, account for slot-local index snapshots and radix ownership, restore tails and invalidate on eviction. Wire prefill last. | Restore 2053 tokens across slots and compare with fresh prefill. Evict, poison and reuse. Reject incomplete hits or stale bytes. |
+| M6a | 3 | M2b, M8d | `services/zako-worker/src/pool/mod.rs` `services/zako-worker/tests/integration.rs` | Detach explicit unload completion before awaiting shutdown. Hold reservation through shutdown and wake waiters. | Abort blocked Qwen unload under a one-model budget. Gemma enters only after shutdown. Early entry or timeout fails. |
+| M6d | 3 | M3b, M7b | `services/zako-fe/src/cluster/serial.rs` `services/zako-fe/src/proxy/mod.rs` | Recheck serial deadline under the write lock before admission. | Timely waiter acquires once. Expiry returns 503 without a lease. Full queue returns 429. |
+| M4b | 4 | M1b, M1c, M4a | `engines/zako/csrc/core/engine_iq_forward.cuh` `tests/test_qsa_paged_parity.cu` (new) | In a test-only path, map logical sparse groups through fixed slot-zero pages before testing dynamic growth. | Permuted pages across a boundary match contiguous groups and attention. Reject dense bypass, stale reads or drift. |
