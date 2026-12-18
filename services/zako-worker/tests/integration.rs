@@ -134,6 +134,137 @@ fn spawn_mock_zkip_server(
     (path, jh)
 }
 
+/// Mock ZKIP engine that delays the terminal ack of `Cancel` until `ack`, then serves
+/// one survivor request. Returns the socket path and a notify fired when `Cancel` arrives.
+fn spawn_delayed_cancel_server(
+    tag: &str,
+    ack: Arc<tokio::sync::Notify>,
+) -> (
+    PathBuf,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!(
+        "/dev/shm/zako_worker_drain_{}_{}_{}.sock",
+        std::process::id(),
+        tag,
+        id
+    ));
+    let server = ZkipServer::bind_path(&path).expect("bind drain mock uds");
+    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+    let seen = cancel_seen.clone();
+    let jh = tokio::spawn(async move {
+        let Ok(mut conn) = server.accept().await else {
+            return;
+        };
+        let ready = ZkipFrame::new(
+            0,
+            0,
+            ZkipMessage::Ready(ReadyInfo {
+                max_slots: 4,
+                max_ctx: 65536,
+                caps_flags: 0,
+            }),
+        );
+        if conn.write_frame(&ready).await.is_err() {
+            return;
+        }
+        let done = || DoneStats {
+            completion_tokens: 1,
+            cached_tokens: 0,
+            prefill_tps: 1000.0,
+            decode_tps: 100.0,
+            avg_accept: 1.0,
+            prefix_hit_ns: 0,
+            vram_mib: 1024.0,
+        };
+        let first = match conn.read_frame().await {
+            Ok(frame) => frame,
+            Err(_) => return,
+        };
+        assert!(matches!(first.message, ZkipMessage::Add(_)));
+        let _ = conn
+            .write_frame(&ZkipFrame::new(first.req_id, 0, ZkipMessage::Tok(vec![1])))
+            .await;
+        let cancel = conn.read_frame().await.unwrap();
+        assert_eq!(cancel.req_id, first.req_id);
+        assert!(matches!(cancel.message, ZkipMessage::Cancel));
+        seen.notify_one();
+        ack.notified().await;
+        let _ = conn
+            .write_frame(&ZkipFrame::new(
+                first.req_id,
+                zako_ipc::FLAG_CANCELLED,
+                ZkipMessage::Done(done()),
+            ))
+            .await;
+        let second = conn.read_frame().await.unwrap();
+        assert!(matches!(second.message, ZkipMessage::Add(_)));
+        assert_ne!(second.req_id, first.req_id);
+        let _ = conn
+            .write_frame(&ZkipFrame::new(second.req_id, 0, ZkipMessage::Tok(vec![2])))
+            .await;
+        let _ = conn
+            .write_frame(&ZkipFrame::new(second.req_id, 0, ZkipMessage::Done(done())))
+            .await;
+        let _ = conn.read_frame().await;
+    });
+    (path, cancel_seen, jh)
+}
+
+/// Mock ZKIP engine that closes the connection on `Cancel` without a terminal ack.
+fn spawn_cancel_hangup_server(
+    tag: &str,
+) -> (
+    PathBuf,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!(
+        "/dev/shm/zako_worker_hangup_{}_{}_{}.sock",
+        std::process::id(),
+        tag,
+        id
+    ));
+    let server = ZkipServer::bind_path(&path).expect("bind hangup mock uds");
+    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+    let seen = cancel_seen.clone();
+    let jh = tokio::spawn(async move {
+        let Ok(mut conn) = server.accept().await else {
+            return;
+        };
+        let ready = ZkipFrame::new(
+            0,
+            0,
+            ZkipMessage::Ready(ReadyInfo {
+                max_slots: 4,
+                max_ctx: 65536,
+                caps_flags: 0,
+            }),
+        );
+        if conn.write_frame(&ready).await.is_err() {
+            return;
+        }
+        let first = match conn.read_frame().await {
+            Ok(frame) => frame,
+            Err(_) => return,
+        };
+        assert!(matches!(first.message, ZkipMessage::Add(_)));
+        let _ = conn
+            .write_frame(&ZkipFrame::new(first.req_id, 0, ZkipMessage::Tok(vec![1])))
+            .await;
+        let cancel = conn.read_frame().await.unwrap();
+        assert!(matches!(cancel.message, ZkipMessage::Cancel));
+        seen.notify_one();
+        // Drop the connection without the terminal frame.
+    });
+    (path, cancel_seen, jh)
+}
+
 struct MockEngineFactory {
     reply_tokens: Vec<u32>,
     wait_for_cancel: Option<Arc<tokio::sync::Notify>>,
@@ -2030,10 +2161,92 @@ async fn zkip_cancel_records_no_completion_span() {
         .await
         .expect("timings recorded after cancel");
     let phases: Vec<StreamPhase> = spans.iter().map(|span| span.phase).collect();
-    assert_eq!(phases, vec![StreamPhase::IdleWait, StreamPhase::Add]);
+    assert_eq!(phases, vec![StreamPhase::IdleWait, StreamPhase::Add, StreamPhase::Drain]);
     assert!(
         !phases.contains(&StreamPhase::Done),
         "cancel must not report completion: {spans:?}"
+    );
+}
+
+#[tokio::test]
+async fn zkip_cancel_drain_holds_the_slot_until_the_terminal_ack() {
+    use zako_worker::engine::StreamPhase;
+    use zako_worker::EngineEvent;
+
+    let ack = Arc::new(tokio::sync::Notify::new());
+    let (path, cancel_seen, _jh) = spawn_delayed_cancel_server("ack", ack.clone());
+    let handle = EngineHandle::connect_uds(path, None, Duration::from_secs(3))
+        .await
+        .expect("connect drain mock");
+
+    let (cancelled_id, mut rx) = handle.generate_stream(stream_request()).await.unwrap();
+    assert!(matches!(rx.recv().await, Some(EngineEvent::Tokens { tokens, .. }) if tokens == [1]));
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(2), cancel_seen.notified())
+        .await
+        .expect("cancel reached the engine");
+
+    let (survivor_id, mut survivor) = handle.generate_stream(stream_request()).await.unwrap();
+    assert_ne!(cancelled_id, survivor_id);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), survivor.recv())
+            .await
+            .is_err(),
+        "survivor reused the ZKIP slot before the cancelled request's terminal frame"
+    );
+    assert!(
+        handle
+            .take_stream_timings(cancelled_id, Duration::from_millis(50))
+            .await
+            .is_none(),
+        "cancel timing published before the terminal frame"
+    );
+
+    ack.notify_one();
+    let spans = handle
+        .take_stream_timings(cancelled_id, Duration::from_secs(2))
+        .await
+        .expect("drain timing recorded");
+    let phases: Vec<StreamPhase> = spans.iter().map(|span| span.phase).collect();
+    assert_eq!(
+        phases,
+        vec![
+            StreamPhase::IdleWait,
+            StreamPhase::Add,
+            StreamPhase::FirstToken,
+            StreamPhase::Drain
+        ]
+    );
+    assert!(
+        matches!(survivor.recv().await, Some(EngineEvent::Tokens { tokens, .. }) if tokens == [2])
+    );
+    assert!(matches!(survivor.recv().await, Some(EngineEvent::Done(_))));
+}
+
+#[tokio::test]
+async fn zkip_cancel_drain_failure_retires_the_engine_instead_of_reusing_it() {
+    use zako_worker::engine::StreamPhase;
+
+    let (path, cancel_seen, _jh) = spawn_cancel_hangup_server("hangup");
+    let handle = EngineHandle::connect_uds(path, None, Duration::from_secs(3))
+        .await
+        .expect("connect hangup mock");
+    let (req_id, mut rx) = handle.generate_stream(stream_request()).await.unwrap();
+    assert!(rx.recv().await.is_some());
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(2), cancel_seen.notified())
+        .await
+        .expect("cancel reached the engine");
+
+    let spans = handle
+        .take_stream_timings(req_id, Duration::from_secs(2))
+        .await
+        .expect("drain timing recorded");
+    assert!(spans.iter().any(|span| span.phase == StreamPhase::Drain));
+    assert!(!handle.is_alive(), "failed drain must retire the engine");
+    assert!(
+        handle.generate_stream(stream_request()).await.is_err(),
+        "survivor must not silently reuse an undrained connection"
     );
 }
 

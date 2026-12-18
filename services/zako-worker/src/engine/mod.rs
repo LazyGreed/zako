@@ -31,6 +31,8 @@ pub enum StreamPhase {
     FirstToken,
     /// Waiting for the terminal `Done` frame.
     Done,
+    /// Waiting for the terminal frame after a dropped consumer sent `Cancel`.
+    Drain,
 }
 
 /// One timed phase. `start`/`end` are offsets from the request's monotonic origin.
@@ -100,10 +102,15 @@ impl SpanRecorder {
     }
 
     fn mark(&mut self, phase: StreamPhase) {
+        let start = self.phase_start;
+        self.mark_from(phase, start);
+    }
+
+    fn mark_from(&mut self, phase: StreamPhase, start: Instant) {
         let now = Instant::now();
         self.spans.push(StreamSpan {
             phase,
-            start: self.phase_start.duration_since(self.origin),
+            start: start.duration_since(self.origin),
             end: now.duration_since(self.origin),
         });
         self.phase_start = now;
@@ -533,8 +540,8 @@ impl EngineHandle {
                 }
             }
 
-            recorder.publish();
             // Both receiver-drop paths keep the lock through the matching terminal frame.
+            let cancel_at = Instant::now();
             let drain = tokio::time::timeout(Duration::from_secs(5), async {
                 client.send_cancel(req_id).await?;
                 loop {
@@ -548,7 +555,13 @@ impl EngineHandle {
                 }
             })
             .await;
+            recorder.mark_from(StreamPhase::Drain, cancel_at);
+            // Publish only after the terminal frame (or failed drain), so timings
+            // cannot be taken while the engine slot is still reserved.
+            recorder.publish();
             if !matches!(drain, Ok(Ok(()))) {
+                // Without a terminal frame the connection may still carry the old
+                // request; never hand it to the next request.
                 inner.alive.store(false, Ordering::Release);
             }
         });
