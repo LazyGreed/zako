@@ -357,7 +357,11 @@
         bool use_dflash = (spec_mode == "hybrid" || spec_mode == "dflash2") && dflash.enabled;
         bool need_sample = !sp.is_greedy_unpenalized();
         bool in_think = sp.detect_in_think_from_prompt(prompt_ids);
-        sp.update_think_state(in_think, first_tok);
+        int think_tokens_generated = 0;
+        {
+            int64_t ftok64 = first_tok;
+            sp.apply_think_budget(in_think, think_tokens_generated, ftok64);
+        }
         const float filter_temp = (sp.think_temperature >= 0.0f)
             ? std::max(sp.temperature, sp.think_temperature)
             : sp.temperature;
@@ -443,7 +447,7 @@
             auto tar0 = std::chrono::steady_clock::now();
             int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
             if (nt >= 0) {
-                sp.update_think_state(in_think, nt);
+                { int64_t nt64 = nt; sp.apply_think_budget(in_think, think_tokens_generated, nt64); nt = (int)nt64; }
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
@@ -474,7 +478,7 @@
                 if (commit_pending) { CUDA_CHECK(cudaStreamSynchronize(stream)); commit_pending = false; }
                 int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
                 if (nt < 0) break;
-                sp.update_think_state(in_think, nt);
+                { int64_t nt64 = nt; sp.apply_think_budget(in_think, think_tokens_generated, nt64); nt = (int)nt64; }
                 out.push_back(nt);
                 hist.push_back(nt); if (use_lookup) ngram_idx.push(hist);
                 token_counts[nt]++;
@@ -534,7 +538,7 @@
                 auto tar0 = std::chrono::steady_clock::now();
                 int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
                 if (nt < 0) break;
-                sp.update_think_state(in_think, nt);
+                { int64_t nt64 = nt; sp.apply_think_budget(in_think, think_tokens_generated, nt64); nt = (int)nt64; }
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
@@ -716,7 +720,7 @@
                 auto tar0 = std::chrono::steady_clock::now();
                 int nt = decode_step(cur_tok, sp, token_counts, rng, graph_ready, in_think);
                 if (nt < 0) break;
-                sp.update_think_state(in_think, nt);
+                { int64_t nt64 = nt; sp.apply_think_budget(in_think, think_tokens_generated, nt64); nt = (int)nt64; }
                 if (dflash.enabled) {
                     dflash.commit_ctx(1, d_pos_t1, 0, stream, 0);
                     dflash.ctx_len = cache.seen_tokens;
@@ -808,6 +812,7 @@
             st.verify_ms += step_ver_ms;
 
             // 4. Acceptance (Exact Lossless Greedy OR Exact Leviathan Distribution-Preserving Rejection Sampling!)
+            const bool step_in_think = in_think;
             int n_acc = 1;
             int next_tok = 0;
             if (!need_sample) {
@@ -864,6 +869,36 @@
                     next_tok = sample_from_dist(p_dist, rng);
                     token_counts[next_tok]++;
                     sp.update_think_state(in_think, next_tok);
+                }
+            }
+
+            // 4b. Enforce thinking_token_budget before committing GPU state (never over-commit past forced </think>)
+            {
+                in_think = step_in_think;
+                bool budget_forced = false;
+                for (int k = 1; k < n_acc; ++k) {
+                    int64_t tk64 = draft[k];
+                    if (sp.apply_think_budget(in_think, think_tokens_generated, tk64)) {
+                        if (need_sample) {
+                            for (int j = k; j < n_acc; ++j) token_counts[(int)draft[j]]--;
+                            token_counts[next_tok]--;
+                            token_counts[(int)tk64]++;
+                        }
+                        next_tok = (int)tk64;
+                        n_acc = k;
+                        budget_forced = true;
+                        break;
+                    }
+                }
+                if (!budget_forced) {
+                    int64_t nt64 = next_tok;
+                    if (sp.apply_think_budget(in_think, think_tokens_generated, nt64)) {
+                        if (need_sample) {
+                            token_counts[next_tok]--;
+                            token_counts[(int)nt64]++;
+                        }
+                        next_tok = (int)nt64;
+                    }
                 }
             }
 

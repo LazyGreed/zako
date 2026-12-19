@@ -371,6 +371,7 @@ int main(int argc, char** argv) {
         else if (a == "--temperature" && i + 1 < argc) default_sp.temperature = std::stof(argv[++i]);
         else if (a == "--think-temp" && i + 1 < argc) default_sp.think_temperature = std::stof(argv[++i]);
         else if (a == "--in-think" && i + 1 < argc) default_sp.start_in_think = std::stoi(argv[++i]);
+        else if ((a == "--think-budget" || a == "--thinking-token-budget") && i + 1 < argc) default_sp.thinking_token_budget = std::max(0, std::stoi(argv[++i]));
         else if (a == "--top-p" && i + 1 < argc) default_sp.top_p = std::stof(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) default_sp.top_k = std::stoi(argv[++i]);
         else if (a == "--min-p" && i + 1 < argc) default_sp.min_p = std::stof(argv[++i]);
@@ -598,6 +599,7 @@ int main(int argc, char** argv) {
                 std::mt19937_64 rng;
                 std::vector<int> stop_ids;
                 bool in_think = false;
+                int think_tokens_generated = 0;
                 bool has_grammar = false;
                 zako_grammar::JsonGrammarMask grammar;
             };
@@ -704,6 +706,8 @@ int main(int argc, char** argv) {
                     st.sp.repetition_penalty = areq.hdr.repetition_penalty;
                     st.sp.seed               = areq.hdr.seed;
                     st.sp.start_in_think     = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
+                    st.sp.thinking_token_budget = static_cast<int>(areq.hdr.think_budget);
+                    st.think_tokens_generated = 0;
                     st.sp.stop_on_eos        = !st.stop_ids.empty();
                     st.token_counts.clear();
                     st.rng.seed(st.sp.seed);
@@ -746,6 +750,13 @@ int main(int argc, char** argv) {
                         if (!client.send_err(hdr.req_id, 6u, "prefill_failed")) running = false;
                         continue;
                     }
+                    st.in_think = st.sp.detect_in_think_from_prompt(pids);
+                    st.think_tokens_generated = 0;
+                    {
+                        int64_t tok64 = tok;
+                        st.sp.apply_think_budget(st.in_think, st.think_tokens_generated, tok64);
+                        tok = static_cast<int>(tok64);
+                    }
                     if (active_grammar) active_grammar->advance(tok);
                     const double pf_s = std::chrono::duration<double>(tp1 - tp0).count();
                     st.pf_tps = static_cast<double>(pids.size()) / std::max(1e-6, pf_s);
@@ -753,8 +764,6 @@ int main(int argc, char** argv) {
                     st.emitted = 1;
                     st.last_tok = tok;
                     st.token_counts[tok]++;
-                    st.in_think = st.sp.detect_in_think_from_prompt(pids);
-                    st.sp.update_think_state(st.in_think, tok);
                     st.t_dec0 = std::chrono::steady_clock::now();
                     st.active = true;
 
@@ -794,13 +803,17 @@ int main(int argc, char** argv) {
                 for (size_t bi = 0; bi < b_slots.size(); ++bi) {
                     const int si = b_slots[bi];
                     IpcSlot& st = slots[si];
-                    const int tok = next_toks[bi];
+                    int tok = next_toks[bi];
                     if (tok < 0) {
                         if (!finish_slot(si, false)) { running = false; break; }
                         continue;
                     }
+                    {
+                        int64_t tok64 = tok;
+                        st.sp.apply_think_budget(st.in_think, st.think_tokens_generated, tok64);
+                        tok = static_cast<int>(tok64);
+                    }
                     if (st.has_grammar) st.grammar.advance(tok);
-                    st.sp.update_think_state(st.in_think, tok);
                     st.last_tok = tok;
                     st.emitted++;
                     st.token_counts[tok]++;
@@ -866,6 +879,7 @@ int main(int argc, char** argv) {
             sp.repetition_penalty = areq.hdr.repetition_penalty;
             sp.seed               = areq.hdr.seed;
             sp.start_in_think     = (hdr.flags & zako_ipc::FLAG_IN_THINK) ? 1 : -1;
+            sp.thinking_token_budget = static_cast<int>(areq.hdr.think_budget);
             sp.stop_on_eos        = !stop_ids.empty();
 
             std::string eff_mode = spec_mode;
@@ -915,6 +929,13 @@ int main(int argc, char** argv) {
             if (tok < 0) {
                 if (!client.send_err(hdr.req_id, 6u, "prefill_failed")) break;
                 continue;
+            }
+            bool in_think = sp.detect_in_think_from_prompt(pids);
+            int think_tokens_generated = 0;
+            {
+                int64_t tok64 = tok;
+                sp.apply_think_budget(in_think, think_tokens_generated, tok64);
+                tok = static_cast<int>(tok64);
             }
             if (active_grammar) active_grammar->advance(tok);
             const double pf_s = std::chrono::duration<double>(tp1 - tp0).count();
@@ -973,14 +994,16 @@ int main(int argc, char** argv) {
                     eng.run_spec_decode(pids, tok, n_gen, eff_mode, sp, token_counts, rng, stop_ids, out, sst, on_toks, structured_flag, check_ipc_cancel);
                     avg_acc = static_cast<double>(sst.total_emitted) / std::max(1, sst.steps);
                 } else {
-                    bool in_think = sp.detect_in_think_from_prompt(pids);
-                    sp.update_think_state(in_think, tok);
                     for (int s = 1; s < n_gen; ++s) {
                         if (check_ipc_cancel()) break;
                         tok = eng.decode_step(tok, sp, token_counts, rng, use_graph, in_think, active_grammar);
                         if (tok < 0) break;
+                        {
+                            int64_t tok64 = tok;
+                            sp.apply_think_budget(in_think, think_tokens_generated, tok64);
+                            tok = static_cast<int>(tok64);
+                        }
                         if (active_grammar) active_grammar->advance(tok);
-                        sp.update_think_state(in_think, tok);
                         out.push_back(tok);
                         token_counts[tok]++;
                         tok_u32 = static_cast<uint32_t>(tok);

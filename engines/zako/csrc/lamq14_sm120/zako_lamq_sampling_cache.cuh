@@ -12,9 +12,21 @@
         float repetition_penalty = 1.0f;
         uint64_t seed = 42;
         bool stop_on_eos = false;
+        static constexpr int DEFAULT_THINKING_TOKEN_BUDGET = 65536;
+        static int default_thinking_token_budget() {
+            int b = DEFAULT_THINKING_TOKEN_BUDGET;
+            if (const char* env = std::getenv("ZAKO_THINKING_TOKEN_BUDGET")) {
+                if (env[0] != '\0') {
+                    int v = std::atoi(env);
+                    b = (v <= 0) ? 0 : v;
+                }
+            }
+            return b;
+        }
         int start_in_think = -1;         // -1 auto-detect from prompt, 0 false, 1 true
         int64_t think_start_id = 248068; // Qwen4 <think>
         int64_t think_end_id = 248069;   // Qwen4 </think>
+        int thinking_token_budget = default_thinking_token_budget(); // >0 forces </think> after N think tokens; 0 = unlimited
 
         float effective_temperature(bool in_think) const {
             return (in_think && think_temperature >= 0.0f) ? think_temperature : temperature;
@@ -31,6 +43,21 @@
         void update_think_state(bool& in_think, int64_t tok) const {
             if (tok == think_start_id) in_think = true;
             else if (tok == think_end_id) in_think = false;
+        }
+        bool apply_think_budget(bool& in_think, int& think_tokens_generated, int64_t& tok) const {
+            if (in_think && thinking_token_budget > 0 && think_tokens_generated >= thinking_token_budget) {
+                tok = think_end_id;
+                in_think = false;
+                return true;
+            }
+            if (tok == think_start_id) {
+                in_think = true;
+            } else if (tok == think_end_id) {
+                in_think = false;
+            } else if (in_think) {
+                think_tokens_generated++;
+            }
+            return false;
         }
         bool has_penalties() const {
             return (presence_penalty != 0.0f) || (frequency_penalty != 0.0f) ||

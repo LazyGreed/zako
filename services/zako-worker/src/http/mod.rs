@@ -591,8 +591,9 @@ pub fn resolve_sampling_for_mode(
     }
 }
 
-/// Resolve effective `think_budget` token cap for Gemma 4 5-tier reasoning effort and
-/// apply answer-headroom clamping when thinking is enabled and `max_tokens > 256`.
+/// Resolve effective `think_budget` token cap for Gemma 4 (512/1024/2048/unlimited)
+/// and Qwen 4 (1024/2048/4096/8192) reasoning-effort tiers, then clamp to leave
+/// at least 20% (min 256) answer headroom when thinking is enabled and `max_tokens > 256`.
 pub fn resolve_think_budget(
     is_gemma4: bool,
     thinking_enabled: bool,
@@ -613,7 +614,14 @@ pub fn resolve_think_budget(
             Some("xhigh") => 0, // unlimited before headroom clamp
             Some(_) => 2048,
         },
-        None => 0,
+        None => match normalize_reasoning_effort(effort) {
+            Some("off") => 0,
+            Some("low") => 1024,
+            Some("medium") => 2048,
+            Some("high") | None => 4096,
+            Some("xhigh") => 8192,
+            Some(_) => 4096,
+        },
     };
     if max_tokens > 256 {
         let headroom = (max_tokens / 5).max(256);

@@ -37,6 +37,7 @@
 ### Key Extensions
 
 - **`reasoning_effort`**: `"off"` (direct answer) or `"low" | "medium" | "high" | "xhigh"` (enables thinking/reasoning trace returned in `reasoning_content`).
+  - Default `think_budget` caps per tier: Qwen 4 (`low=1024`, `medium=2048`, `high=4096`, `xhigh=8192`) and Gemma 4 (`low=512`, `medium=1024`, `high=2048`, `xhigh` headroom-clamped), enforced across `zako-core`, `zako-lamq14`, and `zako-gemma4`. Caps leave at least 20% (min 256 tokens) answer headroom when `max_tokens > 256`, and can be overridden per request via `think_budget` or `thinking_token_budget`.
 - **`response_format`**:
   - `{"type": "json_object"}` — activates native JSON grammar constraint in `zako-worker`.
   - `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}}}` — passes schema keys to constrained decoding.
