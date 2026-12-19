@@ -527,13 +527,23 @@ pub struct ResolvedSampling {
 }
 
 pub fn resolve_sampling(entry: &ModelPoolEntry, req: &ChatCompletionRequest) -> ResolvedSampling {
-    let (def_temp, def_top_p, def_top_k, def_min_p, def_rep) = match entry.effective_sampling_preset()
-    {
-        "gemma4" => (1.0f32, 0.95f32, 64u32, 0.0f32, 1.08f32),
-        "qwen4" => (0.6f32, 0.95f32, 20u32, 0.0f32, 1.0f32),
-        _ => (0.7f32, 0.95f32, 0u32, 0.0f32, 1.0f32),
+    resolve_sampling_for_mode(entry, req, true)
+}
+
+pub fn resolve_sampling_for_mode(
+    entry: &ModelPoolEntry,
+    req: &ChatCompletionRequest,
+    thinking_enabled: bool,
+) -> ResolvedSampling {
+    let preset = entry.effective_sampling_preset();
+    let (def_temp, def_top_p, def_top_k, def_min_p, def_pres, def_rep) = match (preset, thinking_enabled) {
+        ("gemma4", _) => (1.0f32, 0.95f32, 64u32, 0.0f32, 0.0f32, 1.08f32),
+        ("qwen4", true) => (1.0f32, 0.95f32, 20u32, 0.0f32, 0.0f32, 1.0f32),
+        ("qwen4", false) => (0.7f32, 0.80f32, 20u32, 0.0f32, 1.5f32, 1.0f32),
+        _ => (0.7f32, 0.95f32, 0u32, 0.0f32, 0.0f32, 1.0f32),
     };
     let temperature = req.temperature.unwrap_or(def_temp);
+    let eff_def_pres = if temperature <= 0.0 { 0.0f32 } else { def_pres };
     let max_new = req
         .max_completion_tokens
         .or(req.max_tokens)
@@ -547,7 +557,7 @@ pub fn resolve_sampling(entry: &ModelPoolEntry, req: &ChatCompletionRequest) -> 
         top_p: req.top_p.unwrap_or(def_top_p),
         min_p: req.min_p.unwrap_or(def_min_p),
         top_k: req.top_k.unwrap_or(def_top_k),
-        presence_penalty: req.presence_penalty.unwrap_or(0.0),
+        presence_penalty: req.presence_penalty.unwrap_or(eff_def_pres),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(def_rep),
     }
@@ -1078,13 +1088,13 @@ async fn handle_chat_completions(
         (None, None) => String::new(),
     };
 
-    let sampling = resolve_sampling(&entry, &req);
-    let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
-    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let thinking_enabled = match eff_enable_thinking {
         Some(flag) => flag,
         None => eff_reasoning_effort != Some("off"),
     };
+    let sampling = resolve_sampling_for_mode(&entry, &req, thinking_enabled);
+    let stop_ids = resolve_stop_ids(&tok, req.stop.as_ref());
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let explicit_think_budget = req.thinking_token_budget.or(req.think_budget);
     let think_budget = resolve_think_budget(
         entry.is_gemma4(),

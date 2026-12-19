@@ -2645,3 +2645,54 @@ fn lamq14_cli_args_and_logical_model_tokenizer_resolution() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn qwen4_sampling_defaults_match_thinking_and_non_thinking_presets() {
+    let raw = r#"{
+        "default_model": "qwen4-35b-a3b",
+        "models": [{
+            "model_id": "qwen4-35b-a3b",
+            "track": "gb10",
+            "engine": "/bin/true",
+            "model": "/tmp/qwen4.q4iq",
+            "sampling_preset": "qwen4",
+            "max_seq": 131072,
+            "max_slots": 8
+        }]
+    }"#;
+    let cfg: WorkerConfig = serde_json::from_str(raw).unwrap();
+    let entry = &cfg.models[0];
+
+    let req: zako_worker::domain::types::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let think_sp = zako_worker::resolve_sampling_for_mode(entry, &req, true);
+    assert!((think_sp.temperature - 1.0).abs() < 1e-6);
+    assert!((think_sp.think_temperature - 1.0).abs() < 1e-6);
+    assert!((think_sp.top_p - 0.95).abs() < 1e-6);
+    assert_eq!(think_sp.top_k, 20);
+    assert!((think_sp.min_p - 0.0).abs() < 1e-6);
+    assert!((think_sp.presence_penalty - 0.0).abs() < 1e-6);
+    assert!((think_sp.repetition_penalty - 1.0).abs() < 1e-6);
+
+    let non_think_sp = zako_worker::resolve_sampling_for_mode(entry, &req, false);
+    assert!((non_think_sp.temperature - 0.7).abs() < 1e-6);
+    assert!((non_think_sp.think_temperature - 0.7).abs() < 1e-6);
+    assert!((non_think_sp.top_p - 0.80).abs() < 1e-6);
+    assert_eq!(non_think_sp.top_k, 20);
+    assert!((non_think_sp.presence_penalty - 1.5).abs() < 1e-6);
+    assert!((non_think_sp.repetition_penalty - 1.0).abs() < 1e-6);
+
+    // Explicit temperature=0 preserves 0-DIFF greedy (presence_penalty stays 0.0)
+    let greedy_req: zako_worker::domain::types::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "qwen4-35b-a3b",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let greedy_sp = zako_worker::resolve_sampling_for_mode(entry, &greedy_req, false);
+    assert!((greedy_sp.temperature - 0.0).abs() < 1e-6);
+    assert!((greedy_sp.presence_penalty - 0.0).abs() < 1e-6);
+}
