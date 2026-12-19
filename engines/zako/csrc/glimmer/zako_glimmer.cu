@@ -4,6 +4,7 @@
 
 #include "glimmer_kernels.cuh"
 #include "glimmer_dflash2.cuh"
+#include "glimmer_vision.cuh"
 #include "../gemma4/gemma4_format.hpp"
 #include "../include/zako_ipc_uds.hpp"
 #include "../include/zako_think_guard.hpp"
@@ -168,10 +169,21 @@ public:
     std::vector<float>   h_logits;
     std::vector<int32_t> cached_tokens_hist;
 
-    BlackwellFp4Lt   fp4_lt;
-    DFlash2Assistant assistant;
+    BlackwellFp4Lt       fp4_lt;
+    DFlash2Assistant     assistant;
+    GlimmerVisionEncoder vision;
+    float*               d_vis_embeds     = nullptr;
+    int                  vis_embeds_cap   = 0;
+
+    void ensure_vis_embeds(int total_tokens) {
+        if (total_tokens <= vis_embeds_cap) return;
+        if (d_vis_embeds) cudaFree(d_vis_embeds);
+        vis_embeds_cap = std::max(total_tokens, 1024);
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_vis_embeds, static_cast<size_t>(vis_embeds_cap) * cfg.hidden_size * sizeof(float)));
+    }
 
     ~GlimmerEngine() {
+        if (d_vis_embeds) cudaFree(d_vis_embeds);
         for (void* p : gpu_allocs) if (p) cudaFree(p);
         if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
@@ -233,7 +245,7 @@ public:
         }
     }
 
-    void load_model(const std::string& path, const std::string& assistant_path, int max_seq_in, int max_slots_in = 1) {
+    void load_model(const std::string& path, const std::string& assistant_path, int max_seq_in, int max_slots_in = 1, const std::string& vision_path = "") {
         max_seq   = max_seq_in;
         max_slots = std::max(1, std::min(max_slots_in, 64));
         GLIMMER_CUDA_CHECK(cudaStreamCreate(&stream));
@@ -338,11 +350,15 @@ public:
         if (!assistant_path.empty()) {
             assistant.load(assistant_path, chunk_cap, &fp4_lt, stream);
         }
+        if (!vision_path.empty()) {
+            vision.load(vision_path);
+        }
 
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[zako-glimmer] Loaded in %.2fs | max_seq=%d | KV=%.2f GiB | dflash2=%s\n",
+        std::fprintf(stderr, "[zako-glimmer] Loaded in %.2fs | max_seq=%d | KV=%.2f GiB | dflash2=%s | vision=%s\n",
                      dt, max_seq, static_cast<double>(total_kv_bytes) / (1024.0 * 1024.0 * 1024.0),
-                     assistant.loaded ? "ON" : "OFF");
+                     assistant.loaded ? "ON" : "OFF",
+                     vision.loaded ? "ON" : "OFF");
     }
 
     // Y[M, N] = X[M, K] @ W[N, K]^T
@@ -378,7 +394,7 @@ public:
         forward_batch_slot(0, h_tokens, B, pos_start, compute_logits_count, capture_dflash);
     }
 
-    void forward_batch_slot(int slot, const int32_t* h_tokens, int B, int pos_start, int compute_logits_count = 1, bool capture_dflash = false) {
+    void forward_batch_slot(int slot, const int32_t* h_tokens, int B, int pos_start, int compute_logits_count = 1, bool capture_dflash = false, const float* d_vis_all = nullptr, int total_vis = 0, int* vis_cursor = nullptr) {
         auto& sk = slot_k_caches[slot];
         auto& sv = slot_v_caches[slot];
         const int D = cfg.hidden_size;
@@ -392,6 +408,28 @@ public:
             d_tok_ids, embed_tokens.w_packed, embed_tokens.w_scale,
             d_hidden, B, D, cfg.vocab_size, embed_tokens.scale2, stream);
         launch_glimmer_centered_rmsnorm(d_hidden, nullptr, d_hidden, B, D, cfg.rms_norm_eps, stream, 0.0f);
+
+        if (d_vis_all && vis_cursor && total_vis > 0) {
+            constexpr int32_t kImagePatchTokenId = 200092;
+            int i = 0;
+            while (i < B) {
+                if (h_tokens[i] == kImagePatchTokenId && *vis_cursor < total_vis) {
+                    int run = 0;
+                    while (i + run < B && h_tokens[i + run] == kImagePatchTokenId && (*vis_cursor + run) < total_vis) {
+                        ++run;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        d_hidden + static_cast<size_t>(i) * D,
+                        d_vis_all + static_cast<size_t>(*vis_cursor) * D,
+                        static_cast<size_t>(run) * D * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream));
+                    *vis_cursor += run;
+                    i += run;
+                } else {
+                    ++i;
+                }
+            }
+        }
 
         for (int l = 0; l < cfg.num_layers; ++l) {
             const auto& lw = layers[l];
@@ -523,13 +561,16 @@ public:
             cfg.output_mult, cfg.logit_softcap, stream);
     }
 
-    int prefill_slot_with_prefix(int slot, const std::vector<int32_t>& prompt, uint64_t& prefix_hit_ns, bool capture_dflash) {
+    int prefill_slot_with_prefix(int slot, const std::vector<int32_t>& prompt, uint64_t& prefix_hit_ns, bool capture_dflash,
+                                 const float* d_vis_all = nullptr, int total_vis = 0) {
         auto t0 = std::chrono::steady_clock::now();
         auto& hist = slot_cached_tokens[slot];
         int n = static_cast<int>(prompt.size());
         int match = 0;
-        int lim = std::min(n - 1, static_cast<int>(hist.size()));
-        while (match < lim && hist[match] == prompt[match]) ++match;
+        if (!d_vis_all || total_vis == 0) {
+            int lim = std::min(n - 1, static_cast<int>(hist.size()));
+            while (match < lim && hist[match] == prompt[match]) ++match;
+        }
         if (match > 0) {
             prefix_hit_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -540,17 +581,24 @@ public:
         if (capture_dflash && assistant.loaded) {
             assistant.reset_context();
         }
+        int vis_cursor = 0;
         int pos = match;
         while (pos < n) {
             int B = std::min(chunk_cap, n - pos);
             int compute_logits = (pos + B == n) ? 1 : 0;
-            forward_batch_slot(slot, prompt.data() + pos, B, pos, compute_logits, capture_dflash && assistant.loaded);
+            forward_batch_slot(slot, prompt.data() + pos, B, pos, compute_logits,
+                               capture_dflash && assistant.loaded,
+                               d_vis_all, total_vis, &vis_cursor);
             if (capture_dflash && assistant.loaded) {
                 assistant.materialize_context(B, pos, stream);
             }
             pos += B;
         }
-        hist = prompt;
+        if (d_vis_all && total_vis > 0) {
+            hist.clear();
+        } else {
+            hist = prompt;
+        }
         return match;
     }
 
@@ -1059,9 +1107,61 @@ public:
                 as.rng = as.sp.seed;
                 as.think_guard.reset();
 
-                bool single_dflash = active.empty() && !more_pending && assistant.loaded;
+                const float* req_vis_ptr = nullptr;
+                int req_vis_tokens = 0;
+                if (!pa.req.vis_shm.empty()) {
+                    std::string vis_shm_name;
+                    size_t start = 0;
+                    while (start <= pa.req.vis_shm.size()) {
+                        size_t bar = pa.req.vis_shm.find('|', start);
+                        std::string tok = (bar == std::string::npos)
+                            ? pa.req.vis_shm.substr(start)
+                            : pa.req.vis_shm.substr(start, bar - start);
+                        if (!tok.empty() && tok.rfind("zako_aud_", 0) != 0) {
+                            vis_shm_name = tok;
+                        }
+                        if (bar == std::string::npos) break;
+                        start = bar + 1;
+                    }
+                    if (!vis_shm_name.empty()) {
+                        if (!vision.loaded) {
+                            std::string full_p = (vis_shm_name[0] == '/') ? vis_shm_name : ("/dev/shm/" + vis_shm_name);
+                            ::unlink(full_p.c_str());
+                            slot_used[sid] = false;
+                            safe_send_err(pa.req_id, 400, "vision_not_loaded");
+                            continue;
+                        }
+                        ZkviPayload zkvi;
+                        if (!read_zkvi_shm(vis_shm_name, zkvi)) {
+                            slot_used[sid] = false;
+                            safe_send_err(pa.req_id, 500, "vision_shm_error");
+                            continue;
+                        }
+                        int total_soft = 0;
+                        for (const auto& img : zkvi.grids) total_soft += static_cast<int>(img.n_soft_tokens);
+                        if (total_soft > 0) {
+                            ensure_vis_embeds(total_soft);
+                            size_t patch_off = 0;
+                            int soft_off = 0;
+                            for (const auto& img : zkvi.grids) {
+                                const __nv_bfloat16* p_ptr = reinterpret_cast<const __nv_bfloat16*>(
+                                    zkvi.patches_bf16.data() + patch_off * GlimmerVisionEncoder::kPatchDim);
+                                vision.encode_image(
+                                    p_ptr, static_cast<int>(img.grid_h), static_cast<int>(img.grid_w),
+                                    d_vis_embeds + static_cast<size_t>(soft_off) * cfg.hidden_size,
+                                    cublas, stream);
+                                patch_off += img.n_patches;
+                                soft_off  += static_cast<int>(img.n_soft_tokens);
+                            }
+                            req_vis_ptr    = d_vis_embeds;
+                            req_vis_tokens = total_soft;
+                        }
+                    }
+                }
+
+                bool single_dflash = active.empty() && !more_pending && assistant.loaded && (req_vis_tokens == 0);
                 auto t_pf0 = std::chrono::steady_clock::now();
-                int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash);
+                int cached = prefill_slot_with_prefix(sid, prompt, as.prefix_hit_ns, single_dflash, req_vis_ptr, req_vis_tokens);
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
                 double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
                 as.cached_tokens = static_cast<uint32_t>(cached);
@@ -1231,6 +1331,7 @@ int main(int argc, char** argv) {
 
     std::string model_path;
     std::string assistant_path;
+    std::string vision_path;
     std::string serve_uds;
     std::string prompt_csv;
     int max_seq = 32768;
@@ -1257,7 +1358,8 @@ int main(int argc, char** argv) {
         else if (a == "--top-k")       sp.top_k       = std::stoi(next_val());
         else if (a == "--seed")        sp.seed        = std::stoull(next_val());
         else if (a == "--max-slots")    max_slots      = std::stoi(next_val());
-        else if (a == "--kv-cache-dtype" || a == "--kv-budget-gib" || a == "--kv" || a == "--mode" || a == "--dflash" || a == "--vision") {
+        else if (a == "--vision")      vision_path    = next_val();
+        else if (a == "--kv-cache-dtype" || a == "--kv-budget-gib" || a == "--kv" || a == "--mode" || a == "--dflash") {
             (void)next_val();
         } else if (a == "--ipc-batch") {
             // single-slot native engine
@@ -1270,7 +1372,7 @@ int main(int argc, char** argv) {
     }
 
     glimmer::GlimmerEngine eng;
-    eng.load_model(model_path, assistant_path, max_seq, max_slots);
+    eng.load_model(model_path, assistant_path, max_seq, max_slots, vision_path);
 
     if (!serve_uds.empty()) {
         return eng.run_serve_uds(serve_uds);

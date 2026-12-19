@@ -448,7 +448,7 @@ impl ModelPoolEntry {
             )
         } else if self.is_glimmer() {
             ModelResourceConfig {
-                weights_gib: self.weights_gib.unwrap_or(14.6),
+                weights_gib: self.weights_gib.unwrap_or(if self.vision.is_some() { 18.2 } else { 14.6 }),
                 num_layers: 13,
                 num_kv_heads: 2,
                 head_dim: 128,

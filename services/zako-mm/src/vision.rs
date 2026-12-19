@@ -784,3 +784,139 @@ mod qwen4_vision_tests {
         assert!(g.n_soft_tokens <= 1024);
     }
 }
+
+/// Muse Glimmer 1.5 ViT patch edge size in pixels.
+pub const GLIMMER_PATCH_SIZE: u32 = 14;
+/// Muse Glimmer 1.5 spatial merge factor (`2x2` patches -> 1 visual token, 28px stride).
+pub const GLIMMER_SPATIAL_MERGE: u32 = 2;
+/// Muse Glimmer 1.5 temporal patch size (static image frame duplicated twice).
+pub const GLIMMER_TEMPORAL_PATCH: u32 = 2;
+/// Muse Glimmer 1.5 flattened patch dimension: `2 * 3 * 14 * 14 = 1176`.
+pub const GLIMMER_PATCH_DIM: u32 =
+    GLIMMER_TEMPORAL_PATCH * 3 * GLIMMER_PATCH_SIZE * GLIMMER_PATCH_SIZE;
+/// Default upper bound on merged visual tokens per Muse Glimmer image.
+pub const GLIMMER_DEFAULT_MAX_SOFT_TOKENS: u32 = 1_024;
+/// Hard ceiling on merged visual tokens per Muse Glimmer image (`max_image_tokens`).
+pub const GLIMMER_MAX_SOFT_TOKENS: u32 = 4_096;
+
+/// Compute aspect-preserving `28px`-aligned grid dimensions for Muse Glimmer ViT (`patch=14, merge=2`).
+pub fn compute_glimmer_grid(orig_h: u32, orig_w: u32, max_soft_tokens: u32) -> Result<Gemma4Grid> {
+    if orig_h == 0 || orig_w == 0 {
+        return Err(MmError::invalid_image_data("Image has zero width or height"));
+    }
+    let stride = GLIMMER_PATCH_SIZE * GLIMMER_SPATIAL_MERGE; // 28px
+    let cap = max_soft_tokens.clamp(1, GLIMMER_MAX_SOFT_TOKENS) as f64;
+    let max_pixels = cap * (stride as f64) * (stride as f64);
+    let orig_pixels = (orig_h as f64) * (orig_w as f64);
+    let scale = if orig_pixels > max_pixels {
+        (max_pixels / orig_pixels).sqrt()
+    } else {
+        1.0
+    };
+    let mut merge_h = ((orig_h as f64 * scale) / stride as f64).round().max(1.0) as u32;
+    let mut merge_w = ((orig_w as f64 * scale) / stride as f64).round().max(1.0) as u32;
+    let cap_u32 = max_soft_tokens.clamp(1, GLIMMER_MAX_SOFT_TOKENS);
+    while merge_h.saturating_mul(merge_w) > cap_u32 {
+        if merge_h >= merge_w && merge_h > 1 {
+            merge_h -= 1;
+        } else if merge_w > 1 {
+            merge_w -= 1;
+        } else {
+            break;
+        }
+    }
+    let grid_h = merge_h * GLIMMER_SPATIAL_MERGE;
+    let grid_w = merge_w * GLIMMER_SPATIAL_MERGE;
+    Ok(Gemma4Grid {
+        target_h: grid_h * GLIMMER_PATCH_SIZE,
+        target_w: grid_w * GLIMMER_PATCH_SIZE,
+        grid_h,
+        grid_w,
+        n_soft_tokens: merge_h * merge_w,
+    })
+}
+
+/// Preprocess an image for Muse Glimmer 1.5 Vision (`patch=14, merge=2, temporal=2`).
+///
+/// Matches HuggingFace `MuseGlimmerImageProcessor`:
+/// - Aspect-preserving resize to multiples of `28px` (`<= max_soft_tokens` merged tokens)
+/// - Normalize `[-1, 1]` (`mean=0.5, std=0.5`)
+/// - Row-major `(py, px)` patch order, each patch laid out `[t=2, C=3, ph=14, pw=14]` (`1176` floats)
+///   with the static RGB frame duplicated across `t=0` and `t=1`.
+pub fn preprocess_glimmer_image(
+    image_bytes: &[u8],
+    max_soft_tokens: u32,
+) -> Result<ProcessedImage> {
+    let t0 = Instant::now();
+    let img = decode_image_bounded(image_bytes)?.to_rgb8();
+    let t_dec = Instant::now();
+
+    let (orig_w, orig_h) = img.dimensions();
+    check_decoded_image_dimensions(orig_w, orig_h)?;
+    let grid = compute_glimmer_grid(orig_h, orig_w, max_soft_tokens)?;
+
+    let src = Image::from_vec_u8(orig_w, orig_h, img.into_raw(), PixelType::U8x3)
+        .map_err(|e| MmError::invalid_image_data(format!("Invalid RGB buffer: {e}")))?;
+    let mut dst = Image::new(grid.target_w, grid.target_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+    resizer
+        .resize(&src, &mut dst, Some(&opts))
+        .map_err(|e| MmError::invalid_image_data(format!("Resize failed: {e}")))?;
+    let t_res = Instant::now();
+
+    let rgb = dst.buffer();
+    let w = grid.target_w as usize;
+    let gh = grid.grid_h as usize;
+    let gw = grid.grid_w as usize;
+    let ps = GLIMMER_PATCH_SIZE as usize; // 14
+    let plane = ps * ps; // 196
+    let frame_dim = 3 * plane; // 588
+    let patch_dim = GLIMMER_PATCH_DIM as usize; // 1176
+    let n_patches = gh * gw;
+    let mut patches_f32 = vec![0.0f32; n_patches * patch_dim];
+    let mut coords_i32 = vec![[0i32; 2]; n_patches];
+
+    let mut p_idx = 0usize;
+    for py in 0..gh {
+        for px in 0..gw {
+            coords_i32[p_idx] = [py as i32, px as i32];
+            let dst_off = p_idx * patch_dim;
+            for y in 0..ps {
+                let row_off = ((py * ps + y) * w + px * ps) * 3;
+                for x in 0..ps {
+                    let s = row_off + x * 3;
+                    let pix = y * ps + x;
+                    let r = (rgb[s] as f32) * (1.0 / 127.5) - 1.0;
+                    let g = (rgb[s + 1] as f32) * (1.0 / 127.5) - 1.0;
+                    let b = (rgb[s + 2] as f32) * (1.0 / 127.5) - 1.0;
+                    // t = 0
+                    patches_f32[dst_off + pix] = r;
+                    patches_f32[dst_off + plane + pix] = g;
+                    patches_f32[dst_off + 2 * plane + pix] = b;
+                    // t = 1 (static frame duplicate)
+                    patches_f32[dst_off + frame_dim + pix] = r;
+                    patches_f32[dst_off + frame_dim + plane + pix] = g;
+                    patches_f32[dst_off + frame_dim + 2 * plane + pix] = b;
+                }
+            }
+            p_idx += 1;
+        }
+    }
+    let t_end = Instant::now();
+    Ok(ProcessedImage {
+        patches_f32,
+        coords_i32,
+        grid_h: grid.grid_h,
+        grid_w: grid.grid_w,
+        n_patches: n_patches as u32,
+        n_soft_tokens: grid.n_soft_tokens,
+        patch_dim: GLIMMER_PATCH_DIM,
+        profile_ns: VisionProfileNs {
+            decode_ns: (t_dec - t0).as_nanos() as u64,
+            resize_ns: (t_res - t_dec).as_nanos() as u64,
+            patchify_ns: (t_end - t_res).as_nanos() as u64,
+            total_ns: (t_end - t0).as_nanos() as u64,
+        },
+    })
+}

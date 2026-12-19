@@ -9,6 +9,7 @@ pub const G4AS_MAGIC: u64 = u64::from_le_bytes(*b"ZKG4AS01");
 pub const G4VIS_MAGIC: u64 = u64::from_le_bytes(*b"ZKG4VIS1");
 pub const GLFP4_MAGIC: u64 = u64::from_le_bytes(*b"ZKGLFP41");
 pub const GLAS_MAGIC: u64 = u64::from_le_bytes(*b"ZKGLAS01");
+pub const GLVIS_MAGIC: u64 = u64::from_le_bytes(*b"ZKGLVIS1");
 pub const Q4IQ_MAGIC: u64 = u64::from_le_bytes(*b"NCNQ4IQ1");
 
 pub const FORMAT_VERSION: u32 = 1;

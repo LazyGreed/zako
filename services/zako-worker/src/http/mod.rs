@@ -16,13 +16,13 @@ use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use zako_ipc::{AddRequest, DoneStats};
 use zako_mm::{
-    expand_audio_tokens, expand_image_tokens, expand_qwen4_image_tokens,
+    expand_audio_tokens, expand_glimmer_image_tokens, expand_image_tokens, expand_qwen4_image_tokens,
     extract_multimodal_from_messages_with_native_audio, has_multimodal_blocks,
-    preprocess_gemma4_audio, preprocess_gemma4_image_with, preprocess_qwen4_image,
+    preprocess_gemma4_audio, preprocess_gemma4_image_with, preprocess_glimmer_image, preprocess_qwen4_image,
     IMAGE_PLACEHOLDER_STR,
     validate_wav_bytes, write_audio_shm_with, write_vision_shm_with, AudioShmHandle, SttBackend,
     VisionShmHandle, GEMMA4_AUDIO_FRAME_DIM, GEMMA4_PATCH_DIM, GEMMA4_PATCH_SIZE,
-    GEMMA4_POOLING_KERNEL, ZKVI_FLAG_BF16,
+    GEMMA4_POOLING_KERNEL, GLIMMER_DEFAULT_MAX_SOFT_TOKENS, GLIMMER_PATCH_DIM, ZKVI_FLAG_BF16,
 };
 
 use crate::domain::{
@@ -471,6 +471,7 @@ fn prepare_multimodal(
     req_id: &str,
     native_audio: bool,
     is_gemma4: bool,
+    is_glimmer: bool,
 ) -> WorkerResult<PreparedMultimodal> {
     if !has_multimodal_blocks(raw_msgs) {
         return Ok(PreparedMultimodal {
@@ -502,8 +503,9 @@ fn prepare_multimodal(
             if !is_gemma4 {
                 if let Some(s) = content.as_str() {
                     if s.contains(IMAGE_PLACEHOLDER_STR) {
+                        let repl = if is_glimmer { "<|patch|>" } else { "<|image_pad|>" };
                         content = serde_json::Value::String(
-                            s.replace(IMAGE_PLACEHOLDER_STR, "<|image_pad|>"),
+                            s.replace(IMAGE_PLACEHOLDER_STR, repl),
                         );
                     }
                 }
@@ -544,15 +546,25 @@ fn prepare_multimodal(
                     GEMMA4_POOLING_KERNEL,
                     560,
                 )?);
+            } else if is_glimmer {
+                processed.push(preprocess_glimmer_image(
+                    &img.data,
+                    GLIMMER_DEFAULT_MAX_SOFT_TOKENS,
+                )?);
             } else {
                 processed.push(preprocess_qwen4_image(&img.data, 1024)?);
             }
         }
+        let patch_dim = if is_glimmer {
+            GLIMMER_PATCH_DIM
+        } else {
+            GEMMA4_PATCH_DIM as u32
+        };
         let handle = write_vision_shm_with(
             &processed,
             Some(req_id),
             shm_dir,
-            GEMMA4_PATCH_DIM as u32,
+            patch_dim,
             ZKVI_FLAG_BF16,
         )?;
         let counts = handle.soft_token_counts.clone();
@@ -1237,6 +1249,7 @@ async fn handle_chat_completions(
         let req_id_owned = req_id_str.clone();
         let native_audio = entry.supports_audio();
         let is_gemma4 = entry.is_gemma4();
+        let is_glimmer = entry.is_glimmer();
         let res = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             prepare_multimodal(
@@ -1246,6 +1259,7 @@ async fn handle_chat_completions(
                 &req_id_owned,
                 native_audio,
                 is_gemma4,
+                is_glimmer,
             )
         })
         .await;
@@ -1343,6 +1357,8 @@ async fn handle_chat_completions(
     if !mm.vis_soft_counts.is_empty() {
         let expanded = if entry.is_gemma4() {
             expand_image_tokens(&prompt_ids, &mm.vis_soft_counts)
+        } else if entry.is_glimmer() {
+            expand_glimmer_image_tokens(&prompt_ids, &mm.vis_soft_counts)
         } else {
             expand_qwen4_image_tokens(&prompt_ids, &mm.vis_soft_counts)
         };
@@ -2543,7 +2559,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&shm_dir).expect("create temp shm dir");
 
-        let prepared = prepare_multimodal(&messages, &raw_msgs, &shm_dir, "req-mm-1", false, true)
+        let prepared = prepare_multimodal(&messages, &raw_msgs, &shm_dir, "req-mm-1", false, true, false)
             .expect("prepare_multimodal should succeed");
         assert_eq!(prepared.messages.len(), 2);
         assert_eq!(

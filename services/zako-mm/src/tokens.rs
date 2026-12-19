@@ -58,6 +58,41 @@ pub fn expand_qwen4_image_tokens(token_ids: &[u32], soft_token_counts: &[u32]) -
     )
 }
 
+
+/// Beginning-of-image token ID for Muse Glimmer 1.5 (`<|image_start|>`).
+pub const GLIMMER_BOI_TOKEN_ID: u32 = 200_080;
+/// End-of-image token ID for Muse Glimmer 1.5 (`<|image_end|>`).
+pub const GLIMMER_EOI_TOKEN_ID: u32 = 200_081;
+/// Image placeholder token ID for Muse Glimmer 1.5 (`<|image|>`).
+pub const GLIMMER_PLACEHOLDER_TOKEN_ID: u32 = 200_090;
+/// Image patch token ID for Muse Glimmer 1.5 (`<|patch|>`).
+pub const GLIMMER_IMAGE_TOKEN_ID: u32 = 200_092;
+/// Maximum supported merged visual tokens per Muse Glimmer image.
+pub const GLIMMER_MAX_SUPPORTED_SOFT_TOKENS: u32 = 4_096;
+
+/// Expand each placeholder token into `[GLIMMER_BOI, GLIMMER_IMAGE * N_soft, GLIMMER_EOI]`.
+pub fn expand_glimmer_image_tokens(
+    token_ids: &[u32],
+    soft_token_counts: &[u32],
+) -> Result<Vec<u32>> {
+    let placeholder = if token_ids.contains(&GLIMMER_IMAGE_TOKEN_ID) {
+        GLIMMER_IMAGE_TOKEN_ID
+    } else if token_ids.contains(&GLIMMER_PLACEHOLDER_TOKEN_ID) {
+        GLIMMER_PLACEHOLDER_TOKEN_ID
+    } else {
+        GLIMMER_BOI_TOKEN_ID
+    };
+    expand_image_tokens_with(
+        token_ids,
+        soft_token_counts,
+        placeholder,
+        GLIMMER_BOI_TOKEN_ID,
+        GLIMMER_IMAGE_TOKEN_ID,
+        GLIMMER_EOI_TOKEN_ID,
+        GLIMMER_MAX_SUPPORTED_SOFT_TOKENS,
+    )
+}
+
 /// Expand each `placeholder_token_id` into `[boi_token_id, soft_token_id * N_soft, eoi_token_id]`.
 ///
 /// Prepend missing placeholders so spans consume counts in embedding payload order.
@@ -173,5 +208,23 @@ mod tests {
         assert_eq!(ok_hi.len(), 2 + 2 + 1120);
         let err2 = expand_image_tokens(&[10, GEMMA4_IMAGE_SOFT_TOKEN_ID], &[1, 1121]).unwrap_err();
         assert_eq!(err2.code(), "invalid_image_tokens");
+    }
+
+    #[test]
+    fn expand_glimmer_image_tokens_wraps_boi_and_eoi() {
+        let ids = [1, GLIMMER_IMAGE_TOKEN_ID, 2];
+        let expanded = expand_glimmer_image_tokens(&ids, &[3]).unwrap();
+        assert_eq!(
+            expanded,
+            vec![
+                1,
+                GLIMMER_BOI_TOKEN_ID,
+                GLIMMER_IMAGE_TOKEN_ID,
+                GLIMMER_IMAGE_TOKEN_ID,
+                GLIMMER_IMAGE_TOKEN_ID,
+                GLIMMER_EOI_TOKEN_ID,
+                2
+            ]
+        );
     }
 }

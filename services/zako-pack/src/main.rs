@@ -56,6 +56,13 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Pack Muse Glimmer 1.5 vision encoder/adapter/projection -> .glvis (BF16)
+    GlimmerVision {
+        #[arg(long)]
+        src: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Pack Gemma-4 Vision tower + projector safetensors -> .g4vis
     Gemma4Vision {
         #[arg(long)]
@@ -134,10 +141,11 @@ fn main() -> Result<()> {
         } => gemma4::pack_gemma4_assistant(&src, &out, num_layers),
         Commands::GlimmerNvfp4 { src, out } => glimmer::pack_glimmer_nvfp4(&src, &out),
         Commands::GlimmerAssistant { src, out } => glimmer::pack_glimmer_assistant(&src, &out),
+        Commands::GlimmerVision { src, out } => glimmer::pack_glimmer_vision(&src, &out),
         Commands::Gemma4Vision { src, out } => gemma4::pack_gemma4_vision(&src, &out),
         Commands::Verify { packed, src } => {
             let ext = packed.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "glfp4" | "glas") {
+            if matches!(ext, "glfp4" | "glas" | "glvis") {
                 glimmer::verify_glimmer_file(&packed)
             } else {
                 gemma4::verify_packed_file(&packed, src.as_deref())
