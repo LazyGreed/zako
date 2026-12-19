@@ -91,10 +91,33 @@ impl FeConfig {
                 .parse()
                 .map_err(|e| format!("invalid ZAKO_PROBE_INTERVAL_SECS: {e}"))?;
         }
+        if let Ok(v) = std::env::var("ZAKO_FE_TRUST_PROXY")
+            .or_else(|_| std::env::var("ZAKO_TRUST_PROXY"))
+        {
+            let norm = v.trim().to_ascii_lowercase();
+            cfg.trust_proxy = matches!(norm.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(v) = std::env::var("ZAKO_FE_DRAIN_TIMEOUT_SECS")
+            .or_else(|_| std::env::var("ZAKO_DRAIN_TIMEOUT_SECS"))
+        {
+            cfg.drain_timeout_secs = v
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid ZAKO_FE_DRAIN_TIMEOUT_SECS: {e}"))?;
+        }
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--trust-proxy" => {
+                    cfg.trust_proxy = true;
+                }
+                "--drain-timeout-secs" | "--drain-timeout" => {
+                    let val = args.next().ok_or("--drain-timeout-secs requires a value")?;
+                    cfg.drain_timeout_secs = val
+                        .parse()
+                        .map_err(|e| format!("invalid --drain-timeout-secs: {e}"))?;
+                }
                 "--listen" => {
                     let val = args.next().ok_or("--listen requires a value")?;
                     cfg.listen_addr = val.parse().map_err(|e| format!("invalid --listen: {e}"))?;

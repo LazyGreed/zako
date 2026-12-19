@@ -230,6 +230,30 @@ fn check_decoded_image_dimensions(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
+fn decode_image_bounded(image_bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS.saturating_mul(4));
+
+    let mut dim_reader = image::ImageReader::new(std::io::Cursor::new(image_bytes))
+        .with_guessed_format()
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to sniff image format: {e}")))?;
+    dim_reader.limits(limits.clone());
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to read image dimensions: {e}")))?;
+    check_decoded_image_dimensions(w, h)?;
+
+    let mut dec_reader = image::ImageReader::new(std::io::Cursor::new(image_bytes))
+        .with_guessed_format()
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to sniff image format: {e}")))?;
+    dec_reader.limits(limits);
+    dec_reader
+        .decode()
+        .map_err(|e| MmError::invalid_image_data(format!("Failed to decode image: {e}")))
+}
+
 pub fn preprocess_gemma4_image(image_bytes: &[u8]) -> Result<ProcessedImage> {
     preprocess_gemma4_image_with(
         image_bytes,
@@ -253,8 +277,7 @@ pub fn preprocess_gemma4_image_with(
     let t_total = Instant::now();
 
     let t_dec = Instant::now();
-    let decoded = image::load_from_memory(image_bytes)
-        .map_err(|e| MmError::invalid_image_data(format!("Failed to decode image: {e}")))?;
+    let decoded = decode_image_bounded(image_bytes)?;
     let rgb_img = decoded.to_rgb8();
     let (orig_w, orig_h) = rgb_img.dimensions();
     check_decoded_image_dimensions(orig_w, orig_h)?;
@@ -672,9 +695,7 @@ pub fn compute_qwen4_grid(orig_h: u32, orig_w: u32, max_soft_tokens: u32) -> Res
 /// aligned to `32px` spatial-merge blocks (`2x2` patches per visual token).
 pub fn preprocess_qwen4_image(image_bytes: &[u8], max_soft_tokens: u32) -> Result<ProcessedImage> {
     let t0 = Instant::now();
-    let img = image::load_from_memory(image_bytes)
-        .map_err(|e| MmError::invalid_image_data(format!("Failed to decode image: {e}")))?
-        .to_rgb8();
+    let img = decode_image_bounded(image_bytes)?.to_rgb8();
     let t_dec = Instant::now();
 
     let (orig_w, orig_h) = img.dimensions();

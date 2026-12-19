@@ -223,8 +223,85 @@ async fn control_model(
     })).into_response()
 }
 
+
+const TTFT_BUCKETS_SECS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+const TPOT_BUCKETS_SECS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
+
+struct AtomicHistogram<const N: usize> {
+    buckets: [AtomicU64; N],
+    count: AtomicU64,
+    sum_micros: AtomicU64,
+}
+
+impl<const N: usize> AtomicHistogram<N> {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; N],
+            count: AtomicU64::new(0),
+            sum_micros: AtomicU64::new(0),
+        }
+    }
+
+    fn observe(&self, bounds: &[f64], secs: f64) {
+        if !secs.is_finite() || secs < 0.0 {
+            return;
+        }
+        for (i, &le) in bounds.iter().enumerate() {
+            if secs <= le {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_micros
+            .fetch_add((secs * 1_000_000.0).round() as u64, Ordering::Relaxed);
+    }
+
+    fn render(&self, name: &str, help: &str, bounds: &[f64], out: &mut String) {
+        use std::fmt::Write;
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        for (i, &le) in bounds.iter().enumerate() {
+            let v = self.buckets[i].load(Ordering::Relaxed);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {v}");
+        }
+        let cnt = self.count.load(Ordering::Relaxed);
+        let sum = self.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cnt}");
+        let _ = writeln!(out, "{name}_sum {sum:.6}");
+        let _ = writeln!(out, "{name}_count {cnt}");
+    }
+}
+
+static WORKER_TTFT_HIST: AtomicHistogram<9> = AtomicHistogram::new();
+static WORKER_TPOT_HIST: AtomicHistogram<8> = AtomicHistogram::new();
+static WORKER_CACHED_TOKENS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static WORKER_THINK_LOOP_CUTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+async fn live() -> Response {
+    (StatusCode::OK, Json(serde_json::json!({"status": "alive"}))).into_response()
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    let snap = state.pool.health_snapshot().await;
+    let code = if snap.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(serde_json::json!({
+            "status": if snap.ready { "ready" } else { "not_ready" },
+            "ready": snap.ready,
+            "loaded_models": snap.loaded_models,
+        })),
+    )
+        .into_response()
+}
+
 pub fn build_router(state: AppState) -> Router {
     let v1 = Router::new()
+        .route("/metrics", get(metrics))
         .route("/internal/models/{action}", post(control_model))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -233,8 +310,9 @@ pub fn build_router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     Router::new()
+        .route("/live", get(live))
+        .route("/ready", get(ready))
         .route("/health", get(health))
-        .route("/metrics", get(metrics))
         .merge(v1)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
@@ -310,6 +388,38 @@ async fn metrics(State(state): State<AppState>) -> Response {
         snap.memory_used_gib,
         snap.memory_budget_gib,
         snap.evictions,
+    );
+
+    let mut body = body;
+    let cached_toks = WORKER_CACHED_TOKENS_TOTAL.load(Ordering::Relaxed);
+    let loop_cuts = WORKER_THINK_LOOP_CUTS_TOTAL.load(Ordering::Relaxed);
+    let kv_hit_ratio = if prompt_toks > 0 {
+        (cached_toks as f64 / prompt_toks as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    body.push_str(&format!(
+        "# HELP zako_worker_cached_tokens_total Total prompt tokens served from prefix KV cache.\n\
+         # TYPE zako_worker_cached_tokens_total counter\n\
+         zako_worker_cached_tokens_total {cached_toks}\n\
+         # HELP zako_worker_kv_cache_hit_ratio Ratio of cached prompt tokens to total prompt tokens.\n\
+         # TYPE zako_worker_kv_cache_hit_ratio gauge\n\
+         zako_worker_kv_cache_hit_ratio {kv_hit_ratio:.6}\n\
+         # HELP zako_worker_think_loop_cuts_total Total ThinkLoopGuard n-gram loop cuts triggered.\n\
+         # TYPE zako_worker_think_loop_cuts_total counter\n\
+         zako_worker_think_loop_cuts_total {loop_cuts}\n"
+    ));
+    WORKER_TTFT_HIST.render(
+        "zako_worker_ttft_seconds",
+        "Time to first token in seconds (OTel GenAI buckets).",
+        TTFT_BUCKETS_SECS,
+        &mut body,
+    );
+    WORKER_TPOT_HIST.render(
+        "zako_worker_tpot_seconds",
+        "Time per output token in seconds (OTel GenAI buckets).",
+        TPOT_BUCKETS_SECS,
+        &mut body,
     );
 
     (
@@ -670,7 +780,7 @@ pub fn prune_historical_reasoning(
 
 /// Resolve effective `think_budget` token cap for Gemma 4 (512/1024/2048/unlimited)
 /// and Qwen 4 (2048/8192/16384/32768) reasoning-effort tiers, then clamp to leave
-/// at least 20% (min 256) answer headroom when thinking is enabled and `max_tokens > 256`.
+/// a monotonic 20% (`(max_tokens / 5).max(1)`) answer headroom when thinking is enabled.
 pub fn resolve_think_budget(
     is_gemma4: bool,
     thinking_enabled: bool,
@@ -875,6 +985,22 @@ fn log_request_completion(
         completion_tokens,
         done_stats,
     );
+    if let Some(t_ms) = latency.ttft_ms {
+        WORKER_TTFT_HIST.observe(TTFT_BUCKETS_SECS, t_ms / 1000.0);
+    }
+    if let Some(tps) = latency.decode_tok_s {
+        if tps > 0.0 {
+            WORKER_TPOT_HIST.observe(TPOT_BUCKETS_SECS, 1.0 / tps);
+        }
+    }
+    if let Some(ds) = done_stats {
+        if ds.cached_tokens > 0 {
+            WORKER_CACHED_TOKENS_TOTAL.fetch_add(ds.cached_tokens as u64, Ordering::Relaxed);
+        }
+        if ds.think_loop_cuts > 0 {
+            WORKER_THINK_LOOP_CUTS_TOTAL.fetch_add(ds.think_loop_cuts as u64, Ordering::Relaxed);
+        }
+    }
     let cached_tokens = done_stats
         .map(|s| s.cached_tokens.min(prompt_tokens))
         .unwrap_or(0);
@@ -1700,9 +1826,14 @@ async fn handle_chat_completions(
         });
 
         let stream = ReceiverStream::new(sse_rx);
-        return Ok(Sse::new(stream)
+        let mut resp = Sse::new(stream)
             .keep_alive(KeepAlive::default())
-            .into_response());
+            .into_response();
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-accel-buffering"),
+            header::HeaderValue::from_static("no"),
+        );
+        return Ok(resp);
     }
 
     let _vis_guard = mm.vis_handle;
@@ -2101,9 +2232,14 @@ async fn handle_completions(
             lease.release().await;
         });
         let stream = ReceiverStream::new(sse_rx);
-        return Ok(Sse::new(stream)
+        let mut resp = Sse::new(stream)
             .keep_alive(KeepAlive::default())
-            .into_response());
+            .into_response();
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-accel-buffering"),
+            header::HeaderValue::from_static("no"),
+        );
+        return Ok(resp);
     }
 
     let (all_tokens, done_stats, first_token_ms, done_comp) =

@@ -102,7 +102,7 @@ impl FeState {
                 saved.into_bytes()
             } else {
                 let hex: String = state.session_secret.iter().map(|b| format!("{b:02x}")).collect();
-                let _ = store.set_setting("_session_secret", &hex);
+                if let Err(e) = store.set_setting("_session_secret", &hex) { eprintln!("[zako-fe] warning: failed to persist _session_secret: {e}"); }
                 hex.into_bytes()
             };
             let auth = Arc::new(Authenticator::new(
@@ -263,7 +263,7 @@ async fn handle_request(
     if method == Method::GET && path == "/ready" {
         let draining = state.draining.load(Ordering::Acquire);
         let status = state.cluster.status();
-        let ready = !draining && (status.healthy_count >= 1 || status.node_count == 0);
+        let ready = !draining && status.healthy_count >= 1;
         let body = serde_json::json!({
             "status": if draining { "draining" } else if ready { "ready" } else { "degraded" },
             "draining": draining,
@@ -600,7 +600,7 @@ async fn handle_request(
 
     Ok(json_response(
         StatusCode::BAD_GATEWAY,
-        format!("{{\"error\":{{\"message\":\"all upstream workers failed: {last_err}\"}}}}"),
+        serde_json::json!({"error": {"message": format!("all upstream workers failed: {last_err}")}}).to_string(),
     ))
 }
 
@@ -623,10 +623,16 @@ pub async fn spawn_server_with_shutdown(
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+                _ = async {
+                    loop {
+                        match shutdown_rx.changed().await {
+                            Ok(()) if *shutdown_rx.borrow() => break,
+                            Ok(()) => continue,
+                            Err(_) => std::future::pending::<()>().await,
+                        }
                     }
+                } => {
+                    break;
                 }
                 accept_res = listener.accept() => {
                     let Ok((stream, _peer)) = accept_res else {
@@ -635,15 +641,38 @@ pub async fn spawn_server_with_shutdown(
                     let _ = stream.set_nodelay(true);
                     let io = TokioIo::new(stream);
                     let st = Arc::clone(&state);
+                    let mut conn_shutdown_rx = shutdown_rx.clone();
+                    struct ActiveConnGuard(Arc<FeState>);
+                    impl Drop for ActiveConnGuard {
+                        fn drop(&mut self) {
+                            self.0.active_connections.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
                     st.active_connections.fetch_add(1, Ordering::AcqRel);
                     tokio::spawn(async move {
-                        let st_dec = Arc::clone(&st);
+                        let _guard = ActiveConnGuard(Arc::clone(&st));
                         let svc = service_fn(move |req| handle_request(req, Arc::clone(&st)));
-                        let _ = http1::Builder::new()
-                            .keep_alive(true)
-                            .serve_connection(io, svc)
-                            .await;
-                        st_dec.active_connections.fetch_sub(1, Ordering::AcqRel);
+                        let mut conn = Box::pin(
+                            http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, svc),
+                        );
+                        let wait_shutdown = async {
+                            loop {
+                                match conn_shutdown_rx.changed().await {
+                                    Ok(()) if *conn_shutdown_rx.borrow() => break,
+                                    Ok(()) => continue,
+                                    Err(_) => std::future::pending::<()>().await,
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = &mut conn => {}
+                            _ = wait_shutdown => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
+                        }
                     });
                 }
             }

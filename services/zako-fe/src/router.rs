@@ -213,8 +213,6 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
     chars / 4
 }
 
-/// Default output token headroom reserved when routing requests that omit `max_tokens`.
-
 /// Return true when an OpenAI-normalized request body contains any image content part.
 pub fn request_has_vision_from_json(body: &[u8]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {

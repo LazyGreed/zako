@@ -936,15 +936,45 @@ async fn http_health_models_auth_and_sse_streaming() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // /metrics is open
+    // /live and /ready are open probes
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/live").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // /metrics requires auth when worker_secret is configured
     let resp = app
         .clone()
         .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(WORKER_SECRET_HEADER, "secret123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let metrics_body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert!(String::from_utf8_lossy(&metrics_body).contains("zako_worker_memory_budget_gib"));
+    let metrics_text = String::from_utf8_lossy(&metrics_body);
+    assert!(metrics_text.contains("zako_worker_memory_budget_gib"));
+    assert!(metrics_text.contains("zako_worker_ttft_seconds_bucket"));
+    assert!(metrics_text.contains("zako_worker_think_loop_cuts_total"));
 
     // /v1/models rejects missing secret
     let resp = app

@@ -167,7 +167,7 @@ def build_manifest(
             "python_version": platform.python_version(),
             "release": platform.release(),
         },
-        "release_track": "v0.1.0-dev",
+        "release_track": "v0.1.6",
         "schema_version": "1.0",
         "toolchain": {
             "cxx": cxx,

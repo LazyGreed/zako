@@ -1,7 +1,7 @@
 //! ZKVI POSIX shared memory (`/dev/shm/zako_vis_<rid>`) serializer, reader, and RAII handle.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -307,7 +307,15 @@ pub fn read_vision_shm(path_or_name: &str, shm_dir: impl AsRef<Path>) -> Result<
         }
         shm_root.join(clean)
     };
-    let raw = fs::read(&full_path).map_err(|e| {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&full_path)
+        .map_err(|e| {
+            MmError::shm_io(format!("Failed opening vision SHM {}: {e}", full_path.display()))
+        })?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| {
         MmError::shm_io(format!("Failed reading vision SHM {}: {e}", full_path.display()))
     })?;
     parse_zkvi_bytes(&raw)
@@ -332,6 +340,11 @@ pub fn parse_zkvi_bytes(raw: &[u8]) -> Result<ParsedVisionShm> {
     let total_patches = u32::from_le_bytes(raw[12..16].try_into().unwrap());
     let patch_dim = u32::from_le_bytes(raw[16..20].try_into().unwrap());
     let flags = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+    if flags & !ZKVI_FLAG_BF16 != 0 {
+        return Err(MmError::shm_io(format!(
+            "Unsupported ZKVI flags: 0x{flags:x}"
+        )));
+    }
 
     let mut offset = ZKVI_HEADER_SIZE;
     let grids_end = offset

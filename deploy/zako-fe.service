@@ -41,12 +41,18 @@ EnvironmentFile=-%h/.config/zako/fe.env
 
 ExecStart=/bin/sh -c 'exec "$PWD/services/target/release/zako-fe" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" --pd-threshold-tokens "${ZAKO_FE_PD_THRESHOLD_TOKENS:-${ZAKO_FE_PD_THRESHOLD}}" ${ZAKO_FE_EXTRA_ARGS}'
 
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateDevices=no
 Restart=on-failure
 LimitNOFILE=65536
 MemoryMax=4G
 RestartSec=5
 TimeoutStartSec=60
-TimeoutStopSec=30
+TimeoutStopSec=135
 KillMode=mixed
 StandardOutput=journal
 StandardError=journal
