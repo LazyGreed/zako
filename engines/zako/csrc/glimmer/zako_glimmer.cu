@@ -153,6 +153,11 @@ public:
     float**         d_batch_ks_fp8_ptrs_all  = nullptr;
     float**         d_batch_vs_fp8_ptrs_all  = nullptr;
     int*            d_batch_positions  = nullptr; // [max_slots]
+    int*            d_pos_start        = nullptr; // [1] device pos_start for CUDA Graph capture
+    std::unordered_map<uint64_t, cudaGraphExec_t> decode_graphs;
+    std::unordered_map<uint64_t, int>             decode_graph_state; // 0=unseen, 1=warmed, 2=captured, -1=disabled
+    std::unordered_map<int, cudaGraphExec_t>      batched_graphs;
+    std::unordered_map<int, int>                  batched_graph_state;
     std::vector<__nv_bfloat16*> h_batch_k_ptrs;
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
     std::vector<uint8_t*>       h_batch_k_fp8_ptrs;
@@ -197,6 +202,10 @@ public:
     }
 
     ~GlimmerEngine() {
+        for (auto& kv : decode_graphs)  if (kv.second) cudaGraphExecDestroy(kv.second);
+        for (auto& kv : batched_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+        decode_graphs.clear();
+        batched_graphs.clear();
         if (d_vis_embeds) cudaFree(d_vis_embeds);
         for (void* p : gpu_allocs) if (p) cudaFree(p);
         if (cublas) cublasDestroy(cublas);
@@ -364,6 +373,7 @@ public:
             h_batch_v_ptrs.resize(batch_ptr_n, nullptr);
         }
         d_batch_positions  = gpu_alloc<int>(max_slots);
+        d_pos_start        = gpu_alloc<int>(1);
 
         d_tok_ids  = gpu_alloc<int32_t>(chunk_cap);
         d_hidden   = gpu_alloc<float>(static_cast<size_t>(chunk_cap) * D);
@@ -472,6 +482,23 @@ public:
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             d_tok_ids, h_tokens, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
+        bool graph_eligible = (d_vis_all == nullptr) &&
+            ((B == 1 && compute_logits_count == 1) || (B == 16 && compute_logits_count == 16));
+        const int* dev_pos_ptr = nullptr;
+        uint64_t gkey = 0;
+        if (graph_eligible) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_pos_start, &pos_start, sizeof(int), cudaMemcpyHostToDevice, stream));
+            dev_pos_ptr = d_pos_start;
+            gkey = (static_cast<uint64_t>(slot) << 16) | (static_cast<uint64_t>(B) << 2) | (capture_dflash ? 1u : 0u);
+            auto git = decode_graphs.find(gkey);
+            if (git != decode_graphs.end()) {
+                GLIMMER_CUDA_CHECK(cudaGraphLaunch(git->second, stream));
+                return;
+            }
+        }
+
+        auto run_body = [&]() {
         launch_glimmer_embed_nvfp4(
             d_tok_ids, embed_tokens.w_packed, embed_tokens.w_scale,
             d_hidden, B, D, cfg.vocab_size, embed_tokens.scale2, stream);
@@ -515,22 +542,22 @@ public:
                 launch_glimmer_qk_norm_rope_kv_write_fp8(
                     d_q, d_k, d_v, sk8[l], sv8[l], sks[l], svs[l],
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    pos_start, kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    pos_start, kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream, dev_pos_ptr);
 
                 launch_glimmer_attention_gated_fp8(
                     d_q, d_agate, sk8[l], sv8[l], sks[l], svs[l], d_attn_out,
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    pos_start, kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+                    pos_start, kv_cap, sliding, cfg.sliding_window, attn_scale, stream, dev_pos_ptr);
             } else {
                 launch_glimmer_qk_norm_rope_kv_write(
                     d_q, d_k, d_v, sk[l], sv[l],
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    pos_start, kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    pos_start, kv_cap, sliding, cfg.rope_theta, cfg.rms_norm_eps, stream, dev_pos_ptr);
 
                 launch_glimmer_attention_gated(
                     d_q, d_agate, sk[l], sv[l], d_attn_out,
                     B, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim,
-                    pos_start, kv_cap, sliding, cfg.sliding_window, attn_scale, stream);
+                    pos_start, kv_cap, sliding, cfg.sliding_window, attn_scale, stream, dev_pos_ptr);
             }
 
             linear_nvfp4(d_attn_out, lw.o_proj, d_proj_out, B);
@@ -563,6 +590,40 @@ public:
                 d_logits, static_cast<int64_t>(compute_logits_count) * cfg.vocab_size,
                 cfg.output_mult, cfg.logit_softcap, stream);
         }
+        };
+
+        if (graph_eligible) {
+            int& st = decode_graph_state[gkey];
+            if (st == 0) {
+                // First call: warm up cuBLASLt algo_cache eagerly before capturing.
+                run_body();
+                st = 1;
+                return;
+            }
+            if (st == 1) {
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                    run_body();
+                    cudaGraph_t graph = nullptr;
+                    cudaError_t ce = cudaStreamEndCapture(stream, &graph);
+                    if (ce == cudaSuccess && graph != nullptr) {
+                        cudaGraphExec_t exec = nullptr;
+                        if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+                            decode_graphs.emplace(gkey, exec);
+                            st = 2;
+                            cudaGraphDestroy(graph);
+                            GLIMMER_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                            return;
+                        }
+                        cudaGraphDestroy(graph);
+                    }
+                }
+                // Fallback safely if capture is unsupported
+                st = -1;
+                cudaGetLastError();
+            }
+        }
+        run_body();
     }
 
     // Batched decode across B active slots simultaneously in ONE FP4 Tensor Core pass!
@@ -616,6 +677,13 @@ public:
                 cudaMemcpyHostToDevice, stream));
         }
 
+        auto bgit = batched_graphs.find(B);
+        if (bgit != batched_graphs.end()) {
+            GLIMMER_CUDA_CHECK(cudaGraphLaunch(bgit->second, stream));
+            return;
+        }
+
+        auto run_batched_body = [&]() {
         launch_glimmer_embed_nvfp4(
             d_tok_ids, embed_tokens.w_packed, embed_tokens.w_scale,
             d_hidden, B, D, cfg.vocab_size, embed_tokens.scale2, stream);
@@ -680,6 +748,36 @@ public:
         launch_glimmer_logit_softcap(
             d_logits, static_cast<int64_t>(B) * cfg.vocab_size,
             cfg.output_mult, cfg.logit_softcap, stream);
+        };
+
+        int& bst = batched_graph_state[B];
+        if (bst == 0) {
+            run_batched_body();
+            bst = 1;
+            return;
+        }
+        if (bst == 1) {
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                run_batched_body();
+                cudaGraph_t graph = nullptr;
+                cudaError_t ce = cudaStreamEndCapture(stream, &graph);
+                if (ce == cudaSuccess && graph != nullptr) {
+                    cudaGraphExec_t exec = nullptr;
+                    if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+                        batched_graphs.emplace(B, exec);
+                        bst = 2;
+                        cudaGraphDestroy(graph);
+                        GLIMMER_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                        return;
+                    }
+                    cudaGraphDestroy(graph);
+                }
+            }
+            bst = -1;
+            cudaGetLastError();
+        }
+        run_batched_body();
     }
 
     int prefill_slot_with_prefix(int slot, const std::vector<int32_t>& prompt, uint64_t& prefix_hit_ns, bool capture_dflash,

@@ -174,7 +174,7 @@ __global__ void glimmer_qk_norm_rope_kv_write_kernel(
     __nv_bfloat16* __restrict__ K_cache,  // [kv_cap, 2, 128]
     __nv_bfloat16* __restrict__ V_cache,  // [kv_cap, 2, 128]
     int B, int n_q_heads, int n_kv_heads, int head_dim,
-    int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps)
+    int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps, const int* d_pos_start = nullptr)
 {
     // Grid: (n_q_heads + n_kv_heads, B), Block: 64 threads (each thread handles pair (d, d + half_d))
     int h_idx = blockIdx.x;
@@ -185,7 +185,7 @@ __global__ void glimmer_qk_norm_rope_kv_write_kernel(
     int tid = threadIdx.x;
     if (tid >= half_d) return;
 
-    int pos = pos_start + b;
+    int pos = (d_pos_start ? d_pos_start[0] : pos_start) + b;
     bool is_q = (h_idx < n_q_heads);
 
     float x0, x1;
@@ -251,13 +251,13 @@ inline void launch_glimmer_qk_norm_rope_kv_write(
     __nv_bfloat16* K_cache, __nv_bfloat16* V_cache,
     int B, int n_q_heads, int n_kv_heads, int head_dim,
     int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps,
-    cudaStream_t stream)
+    cudaStream_t stream, const int* d_pos_start = nullptr)
 {
     dim3 grid(n_q_heads + n_kv_heads, B);
     dim3 block(head_dim >> 1); // 64
     glimmer_qk_norm_rope_kv_write_kernel<<<grid, block, 0, stream>>>(
         Q, K, V, K_cache, V_cache, B, n_q_heads, n_kv_heads, head_dim,
-        pos_start, kv_cap, is_sliding, rope_theta, qk_eps);
+        pos_start, kv_cap, is_sliding, rope_theta, qk_eps, d_pos_start);
 }
 
 // ============================================================================
@@ -274,7 +274,7 @@ __global__ void glimmer_attention_gated_kernel(
     const __nv_bfloat16* __restrict__ V_cache,  // [kv_cap, 2, 128]
     float*               __restrict__ Out,      // [B, 32, 128]
     int B, int n_q_heads, int n_kv_heads, int head_dim,
-    int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale)
+    int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale, const int* d_pos_start = nullptr)
 {
     constexpr int kWarps = 4;
     int hq = blockIdx.x;
@@ -287,7 +287,7 @@ __global__ void glimmer_attention_gated_kernel(
     int warp_id = threadIdx.x >> 5;
     int lane_id = threadIdx.x & 31;
 
-    int pos = pos_start + b;
+    int pos = (d_pos_start ? d_pos_start[0] : pos_start) + b;
     int t_start = is_sliding ? max(0, pos + 1 - sliding_window) : 0;
     int t_end   = pos + 1;
 
@@ -380,13 +380,13 @@ inline void launch_glimmer_attention_gated(
     const __nv_bfloat16* K_cache, const __nv_bfloat16* V_cache,
     float* Out, int B, int n_q_heads, int n_kv_heads, int head_dim,
     int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale,
-    cudaStream_t stream)
+    cudaStream_t stream, const int* d_pos_start = nullptr)
 {
     dim3 grid(n_q_heads, B);
     dim3 block(128);
     glimmer_attention_gated_kernel<<<grid, block, 0, stream>>>(
         Q, G, K_cache, V_cache, Out, B, n_q_heads, n_kv_heads, head_dim,
-        pos_start, kv_cap, is_sliding, sliding_window, attn_scale);
+        pos_start, kv_cap, is_sliding, sliding_window, attn_scale, d_pos_start);
 }
 
 // ============================================================================
@@ -945,7 +945,7 @@ __global__ void glimmer_qk_norm_rope_kv_write_fp8_kernel(
     float*       __restrict__ K_scale,  // [kv_cap, 2] FP32
     float*       __restrict__ V_scale,  // [kv_cap, 2] FP32
     int B, int n_q_heads, int n_kv_heads, int head_dim,
-    int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps)
+    int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps, const int* d_pos_start = nullptr)
 {
     int h_idx = blockIdx.x;
     int b     = blockIdx.y;
@@ -955,7 +955,7 @@ __global__ void glimmer_qk_norm_rope_kv_write_fp8_kernel(
     int tid = threadIdx.x;
     if (tid >= half_d) return;
 
-    int pos = pos_start + b;
+    int pos = (d_pos_start ? d_pos_start[0] : pos_start) + b;
     bool is_q = (h_idx < n_q_heads);
 
     float x0, x1;
@@ -1045,14 +1045,14 @@ inline void launch_glimmer_qk_norm_rope_kv_write_fp8(
     uint8_t* K_cache, uint8_t* V_cache, float* K_scale, float* V_scale,
     int B, int n_q_heads, int n_kv_heads, int head_dim,
     int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps,
-    cudaStream_t stream)
+    cudaStream_t stream, const int* d_pos_start = nullptr)
 {
     dim3 grid(n_q_heads + n_kv_heads, B);
     dim3 block(head_dim >> 1);
     glimmer_qk_norm_rope_kv_write_fp8_kernel<<<grid, block, 0, stream>>>(
         Q, K, V, K_cache, V_cache, K_scale, V_scale,
         B, n_q_heads, n_kv_heads, head_dim,
-        pos_start, kv_cap, is_sliding, rope_theta, qk_eps);
+        pos_start, kv_cap, is_sliding, rope_theta, qk_eps, d_pos_start);
 }
 
 __global__ void glimmer_attention_gated_fp8_kernel(
@@ -1064,7 +1064,7 @@ __global__ void glimmer_attention_gated_fp8_kernel(
     const float*   __restrict__ V_scale,
     float*         __restrict__ Out,
     int B, int n_q_heads, int n_kv_heads, int head_dim,
-    int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale)
+    int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale, const int* d_pos_start = nullptr)
 {
     constexpr int kWarps = 4;
     int hq = blockIdx.x;
@@ -1077,7 +1077,7 @@ __global__ void glimmer_attention_gated_fp8_kernel(
     int warp_id = threadIdx.x >> 5;
     int lane_id = threadIdx.x & 31;
 
-    int pos = pos_start + b;
+    int pos = (d_pos_start ? d_pos_start[0] : pos_start) + b;
     int t_start = is_sliding ? max(0, pos + 1 - sliding_window) : 0;
     int t_end   = pos + 1;
 
@@ -1172,14 +1172,14 @@ inline void launch_glimmer_attention_gated_fp8(
     const float* K_scale, const float* V_scale,
     float* Out, int B, int n_q_heads, int n_kv_heads, int head_dim,
     int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale,
-    cudaStream_t stream)
+    cudaStream_t stream, const int* d_pos_start = nullptr)
 {
     dim3 grid(n_q_heads, B);
     dim3 block(128);
     glimmer_attention_gated_fp8_kernel<<<grid, block, 0, stream>>>(
         Q, G, K_cache, V_cache, K_scale, V_scale, Out,
         B, n_q_heads, n_kv_heads, head_dim,
-        pos_start, kv_cap, is_sliding, sliding_window, attn_scale);
+        pos_start, kv_cap, is_sliding, sliding_window, attn_scale, d_pos_start);
 }
 
 __global__ void glimmer_batched_qk_norm_rope_kv_write_fp8_kernel(
