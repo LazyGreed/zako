@@ -614,6 +614,24 @@ pub fn resolve_sampling_for_mode(
 /// keeps the prompt strictly append-only (preserving 99% Radix KV prefix cache
 /// hits), prevents +5K/turn context bloat in long agentic tool loops, and
 /// breaks Qwen4 in-context self-copying of long/aborted thinking turns.
+fn strip_inline_think_blocks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            // Unclosed historical <think> block: drop trailing stale thought.
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 pub fn prune_historical_reasoning(
     messages: &[ChatMessage],
     preserve_thinking: Option<bool>,
@@ -627,6 +645,23 @@ pub fn prune_historical_reasoning(
             let mut mc = m.clone();
             if mc.role == "assistant" {
                 mc.reasoning_content = None;
+                match &mut mc.content {
+                    serde_json::Value::String(s) if s.contains("<think>") => {
+                        *s = strip_inline_think_blocks(s);
+                    }
+                    serde_json::Value::Array(arr) => {
+                        for item in arr.iter_mut() {
+                            if let Some(t) = item.get_mut("text").and_then(|v| v.as_str().map(str::to_string)) {
+                                if t.contains("<think>") {
+                                    if let Some(obj) = item.as_object_mut() {
+                                        obj.insert("text".to_string(), serde_json::Value::String(strip_inline_think_blocks(&t)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             mc
         })
@@ -668,21 +703,13 @@ pub fn resolve_think_budget(
             Some(_) => 16384,
         },
     };
-    if max_tokens > 256 {
-        let headroom = (max_tokens / 5).max(256);
-        let max_think = max_tokens.saturating_sub(headroom);
-        if base == 0 {
-            max_think
-        } else {
-            base.min(max_think)
-        }
+    // Monotonic 20% answer headroom (at least 1 token) across all max_tokens values.
+    let headroom = (max_tokens / 5).max(1);
+    let max_think = max_tokens.saturating_sub(headroom);
+    if base == 0 {
+        max_think
     } else {
-        let max_think = max_tokens.saturating_sub(1);
-        if base == 0 {
-            max_think
-        } else {
-            base.min(max_think)
-        }
+        base.min(max_think)
     }
 }
 
@@ -939,6 +966,7 @@ fn build_timings(stats: Option<DoneStats>) -> CompletionTimings {
         avg_accept: 1.0,
         prefix_hit_ns: 0,
         vram_mib: 0.0,
+        think_loop_cuts: 0,
     });
     CompletionTimings {
         prefill_tokens_per_second: finite_non_neg(s.prefill_tps).unwrap_or(0.0),
@@ -2413,6 +2441,7 @@ mod tests {
             avg_accept: 3.456,
             vram_mib: 0.0,
             prefix_hit_ns: 0,
+            think_loop_cuts: 0,
         };
         let m = compute_request_latency(Some(500.0), 2500.0, 240, 51, Some(stats));
         assert_eq!(m.prefill_tok_s, Some(1234.6));
@@ -2427,6 +2456,7 @@ mod tests {
             avg_accept: 1.0,
             vram_mib: 0.0,
             prefix_hit_ns: 0,
+            think_loop_cuts: 0,
         };
         let m2 = compute_request_latency(Some(100.0), 1100.0, 240, 51, Some(stats_cached));
         // (240 - 200) / 0.100s = 400.0 tok/s

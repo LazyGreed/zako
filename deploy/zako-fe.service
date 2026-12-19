@@ -33,7 +33,7 @@ WorkingDirectory=%h/zako
 # Default frontend proxy parameters (override in ~/.config/zako/fe.env)
 Environment=ZAKO_NO_NVME_WRITES=1
 Environment=TMPDIR=/dev/shm
-Environment=ZAKO_FE_LISTEN=0.0.0.0:8990
+Environment=ZAKO_FE_LISTEN=127.0.0.1:8990
 Environment=ZAKO_FE_WORKERS=http://127.0.0.1:18990
 Environment=ZAKO_FE_PD_THRESHOLD=16384
 Environment=ZAKO_FE_EXTRA_ARGS=
@@ -42,6 +42,8 @@ EnvironmentFile=-%h/.config/zako/fe.env
 ExecStart=/bin/sh -c 'exec "$PWD/services/target/release/zako-fe" --listen "${ZAKO_FE_LISTEN}" --workers "${ZAKO_FE_WORKERS}" --pd-threshold-tokens "${ZAKO_FE_PD_THRESHOLD_TOKENS:-${ZAKO_FE_PD_THRESHOLD}}" ${ZAKO_FE_EXTRA_ARGS}'
 
 Restart=on-failure
+LimitNOFILE=65536
+MemoryMax=4G
 RestartSec=5
 TimeoutStartSec=60
 TimeoutStopSec=30

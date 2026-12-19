@@ -110,6 +110,7 @@ fn spawn_mock_zkip_server(
                         avg_accept: 1.0,
                         prefix_hit_ns: 0,
                         vram_mib: 1024.0,
+                        think_loop_cuts: 0,
                     };
                     let _ = conn
                         .write_frame(&ZkipFrame::new(frame.req_id, 0, ZkipMessage::Done(done)))
@@ -179,7 +180,8 @@ fn spawn_delayed_cancel_server(
             avg_accept: 1.0,
             prefix_hit_ns: 0,
             vram_mib: 1024.0,
-        };
+            think_loop_cuts: 0,
+                    };
         let first = match conn.read_frame().await {
             Ok(frame) => frame,
             Err(_) => return,
@@ -2030,7 +2032,8 @@ async fn zkip_foreign_frames_cannot_finish_generation_or_cancel_drain() {
             avg_accept: 1.0,
             prefix_hit_ns: 0,
             vram_mib: 0.0,
-        });
+            think_loop_cuts: 0,
+                });
         let err = ZkipMessage::Err {
             code: 409,
             message: "stale".into(),
@@ -2153,7 +2156,8 @@ async fn zkip_cancel_propagates_immediately_on_stream_drop() {
                             avg_accept: 1.0,
                             prefix_hit_ns: 0,
                             vram_mib: 0.0,
-                        }),
+                            think_loop_cuts: 0,
+                                                }),
                     ))
                     .await;
             }
@@ -2583,7 +2587,8 @@ impl EngineFactory for CaptureEngineFactory {
                                         avg_accept: 1.0,
                                         prefix_hit_ns: 0,
                                         vram_mib: 512.0,
-                                    }),
+                                        think_loop_cuts: 0,
+                                                                        }),
                                 ))
                                 .await;
                         }
@@ -2810,7 +2815,9 @@ fn wave2_xml_schema_indentation_gemma4_and_think_budget_regressions() {
 
     // 1. Explicit think_budget = Some(0) stays 0, and small max_tokens <= 256 is clamped.
     assert_eq!(resolve_think_budget(false, true, Some("high"), Some(0), 4096), 0);
-    assert_eq!(resolve_think_budget(false, true, Some("high"), None, 128), 127);
+    assert_eq!(resolve_think_budget(false, true, Some("high"), None, 128), 103);
+    // Monotonicity across the old 256->257 cliff:
+    assert!(resolve_think_budget(false, true, Some("high"), None, 256) <= resolve_think_budget(false, true, Some("high"), None, 257));
 
     // 2. Schema-aware XML tool parser preserves string types & code indentation & embedded tags.
     let tools = vec![serde_json::json!({
@@ -2887,6 +2894,10 @@ fn prune_historical_reasoning_default_and_opt_in() {
     ];
     let pruned_default = prune_historical_reasoning(&msgs, None);
     assert_eq!(pruned_default[1].reasoning_content, None);
+    let mut inline_msgs = msgs.clone();
+    inline_msgs[1].content = serde_json::json!("<think>stale inline</think>calling tool");
+    let pruned_inline = prune_historical_reasoning(&inline_msgs, None);
+    assert_eq!(pruned_inline[1].content, serde_json::json!("calling tool"));
     let pruned_false = prune_historical_reasoning(&msgs, Some(false));
     assert_eq!(pruned_false[1].reasoning_content, None);
     let kept = prune_historical_reasoning(&msgs, Some(true));

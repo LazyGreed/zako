@@ -25,6 +25,7 @@ constexpr uint32_t ZKIP_MAX_PAYLOAD  = 16u * 1024u * 1024u;
 constexpr size_t   ADD_HEADER_LEN    = 64u;
 constexpr size_t   READY_PAYLOAD_LEN = 12u;
 constexpr size_t   DONE_PAYLOAD_LEN  = 32u;
+constexpr size_t   DONE_PAYLOAD_LEN_EXT  = 36u;
 constexpr size_t   KV_DELTA_HDR_LEN  = 12u;
 
 // Header flags
@@ -278,6 +279,7 @@ struct ZkipDone {
     float    avg_accept        = 0.0f;
     uint64_t prefix_hit_ns     = 0;
     float    vram_mib          = 0.0f;
+    uint32_t think_loop_cuts   = 0;
 };
 
 struct ZkipKvDelta {
@@ -379,7 +381,7 @@ inline bool decode_tok_payload(const uint8_t* data, size_t len, std::vector<uint
 }
 
 inline bool decode_done_payload(const uint8_t* data, size_t len, ZkipDone& out) {
-    if (len != DONE_PAYLOAD_LEN) return false;
+    if (len != DONE_PAYLOAD_LEN && len != DONE_PAYLOAD_LEN_EXT) return false;
     out.completion_tokens = get_le32(data + 0);
     out.cached_tokens     = get_le32(data + 4);
     out.prefill_tps       = get_f32_le(data + 8);
@@ -387,6 +389,7 @@ inline bool decode_done_payload(const uint8_t* data, size_t len, ZkipDone& out) 
     out.avg_accept        = get_f32_le(data + 16);
     out.prefix_hit_ns     = get_le64(data + 20);
     out.vram_mib          = get_f32_le(data + 28);
+    out.think_loop_cuts   = (len == DONE_PAYLOAD_LEN_EXT) ? get_le32(data + 32) : 0u;
     return true;
 }
 
@@ -577,7 +580,7 @@ public:
     }
 
     bool send_done(uint64_t req_id, uint32_t flags, const ZkipDone& done) {
-        uint8_t buf[DONE_PAYLOAD_LEN];
+        uint8_t buf[DONE_PAYLOAD_LEN_EXT];
         put_le32(buf + 0, done.completion_tokens);
         put_le32(buf + 4, done.cached_tokens);
         put_f32_le(buf + 8, done.prefill_tps);
@@ -585,7 +588,9 @@ public:
         put_f32_le(buf + 16, done.avg_accept);
         put_le64(buf + 20, done.prefix_hit_ns);
         put_f32_le(buf + 28, done.vram_mib);
-        return send_frame(Opcode::DONE, req_id, flags, buf, DONE_PAYLOAD_LEN);
+        const bool ext = done.think_loop_cuts > 0u;
+        if (ext) put_le32(buf + 32, done.think_loop_cuts);
+        return send_frame(Opcode::DONE, req_id, flags, buf, ext ? DONE_PAYLOAD_LEN_EXT : DONE_PAYLOAD_LEN);
     }
 
     bool send_err(uint64_t req_id, uint16_t code, const std::string& msg) {

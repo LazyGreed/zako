@@ -121,6 +121,13 @@ pub fn build_clear_session_cookie_header(secure: bool) -> String {
 /// Detect whether the client-facing request arrived over HTTPS via reverse-proxy
 /// forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Ssl`, or RFC 7239 `Forwarded`).
 /// Returns `false` for plain HTTP (e.g. direct `http://127.0.0.1:8990` access).
+pub fn request_is_https_with_trust(headers: &hyper::HeaderMap, trust_proxy: bool) -> bool {
+    if !trust_proxy {
+        return false;
+    }
+    request_is_https(headers)
+}
+
 pub fn request_is_https(headers: &hyper::HeaderMap) -> bool {
     if let Some(xfp) = headers
         .get("x-forwarded-proto")

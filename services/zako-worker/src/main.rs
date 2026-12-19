@@ -39,7 +39,7 @@ fn default_hostname() -> String {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut config: Option<PathBuf> = None;
+    let mut config: Option<PathBuf> = env_non_empty("ZAKO_POOL_CONFIG").map(PathBuf::from);
     let mut listen_override: Option<SocketAddr> = None;
     let mut host = env_non_empty("ZAKO_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
     let mut port: u16 = env_non_empty("ZAKO_PORT")

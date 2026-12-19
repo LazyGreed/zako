@@ -1,7 +1,7 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::frame::{
-    AddHeader, Opcode, ZkipError, ZkipHeader, ADD_HEADER_LEN, DONE_PAYLOAD_LEN,
+    AddHeader, Opcode, ZkipError, ZkipHeader, ADD_HEADER_LEN, DONE_PAYLOAD_LEN, DONE_PAYLOAD_LEN_EXT,
     KV_DELTA_HEADER_LEN, READY_PAYLOAD_LEN, ZKIP_HEADER_LEN, ZKIP_MAX_PAYLOAD,
 };
 
@@ -42,6 +42,7 @@ pub struct DoneStats {
     pub avg_accept: f32,
     pub prefix_hit_ns: u64,
     pub vram_mib: f32,
+    pub think_loop_cuts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,7 +269,8 @@ pub fn encode_payload(
             write_u32_slice_le(dst, tokens);
         }
         ZkipMessage::Done(stats) => {
-            dst.reserve(DONE_PAYLOAD_LEN);
+            let ext = stats.think_loop_cuts > 0;
+            dst.reserve(if ext { DONE_PAYLOAD_LEN_EXT } else { DONE_PAYLOAD_LEN });
             dst.put_u32_le(stats.completion_tokens);
             dst.put_u32_le(stats.cached_tokens);
             dst.put_u32_le(stats.prefill_tps.to_bits());
@@ -276,6 +278,9 @@ pub fn encode_payload(
             dst.put_u32_le(stats.avg_accept.to_bits());
             dst.put_u64_le(stats.prefix_hit_ns);
             dst.put_u32_le(stats.vram_mib.to_bits());
+            if ext {
+                dst.put_u32_le(stats.think_loop_cuts);
+            }
         }
         ZkipMessage::Err { code, message } => {
             let total_len = 2usize
@@ -475,7 +480,7 @@ pub fn decode_payload_ref<'a>(
             })
         }
         Opcode::Done => {
-            if payload.len() != DONE_PAYLOAD_LEN {
+            if payload.len() != DONE_PAYLOAD_LEN && payload.len() != DONE_PAYLOAD_LEN_EXT {
                 return Err(if payload.len() < DONE_PAYLOAD_LEN {
                     ZkipError::TruncatedPayload {
                         expected: DONE_PAYLOAD_LEN,
@@ -491,6 +496,11 @@ pub fn decode_payload_ref<'a>(
             let u32_at = |o: usize| u32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
             let f32_at = |o: usize| f32::from_bits(u32_at(o));
             let prefix_hit_ns = u64::from_le_bytes(payload[20..28].try_into().unwrap());
+            let think_loop_cuts = if payload.len() == DONE_PAYLOAD_LEN_EXT {
+                u32_at(32)
+            } else {
+                0
+            };
             Ok(ZkipPayloadRef::Done(DoneStats {
                 completion_tokens: u32_at(0),
                 cached_tokens: u32_at(4),
@@ -499,6 +509,7 @@ pub fn decode_payload_ref<'a>(
                 avg_accept: f32_at(16),
                 prefix_hit_ns,
                 vram_mib: f32_at(28),
+                think_loop_cuts,
             }))
         }
         Opcode::Err => {

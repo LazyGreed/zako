@@ -18,7 +18,7 @@ use crate::auth::crypto::{
 use crate::auth::policy::KeyPolicy;
 use crate::auth::session::{
     build_clear_session_cookie_header, build_session_cookie_header, extract_session_cookie,
-    request_is_https, sign_session_token, verify_session_token, SessionPayload, DEFAULT_SESSION_TTL_S,
+    request_is_https_with_trust, sign_session_token, verify_session_token, SessionPayload, DEFAULT_SESSION_TTL_S,
 };
 use crate::auth::totp::{generate_totp_secret, verify_and_consume_totp};
 use crate::auth::{AuthContext, AuthError, AuthRequirements};
@@ -942,7 +942,7 @@ pub fn handle_admin_route(
         let cookie = build_session_cookie_header(
             &token,
             DEFAULT_SESSION_TTL_S,
-            request_is_https(headers),
+            request_is_https_with_trust(headers, state.config.trust_proxy),
         );
         return Some(
             Response::builder()
@@ -982,7 +982,7 @@ pub fn handle_admin_route(
                 }
             }
         }
-        let clear = build_clear_session_cookie_header(request_is_https(headers));
+        let clear = build_clear_session_cookie_header(request_is_https_with_trust(headers, state.config.trust_proxy));
         return Some(
             Response::builder()
                 .status(StatusCode::OK)
@@ -2825,7 +2825,10 @@ mod tests {
 
     #[tokio::test]
     async fn login_and_logout_respect_x_forwarded_proto_for_secure_cookie() {
-        let state = login_fixture();
+        let mut state = login_fixture();
+        // Verify spoofed X-Forwarded-Proto is ignored by default (trust_proxy = false)
+        assert!(!state.config.trust_proxy);
+        Arc::get_mut(&mut state).unwrap().config.trust_proxy = true;
         let login_body = Bytes::from(
             json!({"username": "https_user", "password": "correct-horse-battery"}).to_string(),
         );

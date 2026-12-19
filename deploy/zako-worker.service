@@ -54,6 +54,7 @@ EnvironmentFile=-%h/.config/zako/worker.env
 ExecStart=/bin/sh -c 'bin="${ZAKO_DEPLOY_ROOT}/current/zako-worker"; [ -x "$bin" ] || bin="$PWD/services/target/release/zako-worker"; exec "$bin" --host "${ZAKO_HOST}" --port "${ZAKO_PORT}" --gateway-url "${ZAKO_GATEWAY_URL}" --node-tier "${ZAKO_NODE_TIER}" --heartbeat-interval "${ZAKO_HEARTBEAT_INTERVAL}" ${ZAKO_WORKER_EXTRA_ARGS}'
 
 Restart=on-failure
+LimitNOFILE=65536
 RestartSec=5
 TimeoutStartSec=180
 TimeoutStopSec=45

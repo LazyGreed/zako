@@ -1267,6 +1267,7 @@ mod tests {
             avg_accept: 1.0,
             prefix_hit_ns: 0,
             vram_mib: 0.0,
+            think_loop_cuts: 0,
         }
     }
 

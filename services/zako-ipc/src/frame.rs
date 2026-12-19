@@ -10,6 +10,7 @@ pub const ZKIP_MAX_PAYLOAD: u32 = 16 * 1024 * 1024;
 pub const ADD_HEADER_LEN: usize = 64;
 pub const READY_PAYLOAD_LEN: usize = 12;
 pub const DONE_PAYLOAD_LEN: usize = 32;
+pub const DONE_PAYLOAD_LEN_EXT: usize = 36;
 pub const KV_DELTA_HEADER_LEN: usize = 12;
 
 pub const FLAG_CANCELLED: u32 = 1 << 0;

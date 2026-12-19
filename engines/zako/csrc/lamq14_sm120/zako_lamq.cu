@@ -619,6 +619,7 @@ int main(int argc, char** argv) {
                 done.avg_accept        = 1.0f;
                 done.prefix_hit_ns     = 0u;
                 done.vram_mib          = static_cast<float>(static_cast<double>(lamq_alloc_ledger().vram_peak_bytes) / (1024.0 * 1024.0));
+                done.think_loop_cuts   = static_cast<uint32_t>(std::max(0, st.sp.think_loop_guard.loop_cuts));
                 const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
                 const bool ok = client.send_done(st.req_id, done_flags, done);
                 st.active = false;
@@ -1043,6 +1044,7 @@ int main(int argc, char** argv) {
             done.avg_accept        = static_cast<float>(avg_acc);
             done.prefix_hit_ns     = 0u;
             done.vram_mib          = static_cast<float>(static_cast<double>(lamq_alloc_ledger().vram_peak_bytes) / (1024.0 * 1024.0));
+            done.think_loop_cuts   = static_cast<uint32_t>(std::max(0, sp.think_loop_guard.loop_cuts));
             const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
             if (!client.send_done(hdr.req_id, done_flags, done) || quit_during_gen) break;
         }

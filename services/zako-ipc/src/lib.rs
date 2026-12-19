@@ -104,6 +104,7 @@ mod tests {
                     avg_accept: 3.125,
                     prefix_hit_ns: 987_654_321,
                     vram_mib: 24_626.25,
+                    think_loop_cuts: 0,
                 }),
             ),
             ZkipFrame::new(
@@ -286,6 +287,7 @@ mod tests {
                                 avg_accept: 3.1,
                                 prefix_hit_ns: 45_000,
                                 vram_mib: 24_050.0,
+                                think_loop_cuts: 0,
                             }),
                         ))
                         .await
@@ -491,6 +493,7 @@ mod tests {
                 avg_accept: 3.25,
                 prefix_hit_ns: 123_456_789,
                 vram_mib: 24_576.5,
+                think_loop_cuts: 0,
             })
         );
 

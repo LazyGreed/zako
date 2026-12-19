@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 use zako_fe::config::FeConfig;
-use zako_fe::server::{spawn_server, FeState};
+use std::sync::atomic::Ordering;
+use zako_fe::server::{spawn_server_with_shutdown, FeState};
 
 #[tokio::main]
 async fn main() {
@@ -41,7 +42,7 @@ async fn main() {
         None
     };
 
-    let (addr, server_handle) = match spawn_server(Arc::clone(&state)).await {
+    let (addr, server_handle) = match spawn_server_with_shutdown(Arc::clone(&state), shutdown_tx.subscribe()).await {
         Ok(x) => x,
         Err(e) => {
             eprintln!("[zako-fe] failed to bind {}: {e}", cfg.listen_addr);
@@ -57,12 +58,13 @@ async fn main() {
     );
 
     shutdown_signal().await;
-    eprintln!("[zako-fe] shutdown signal received, draining");
-    server_handle.abort();
+    eprintln!("[zako-fe] shutdown signal received, draining (timeout={}s)", cfg.drain_timeout_secs);
+    state.draining.store(true, Ordering::SeqCst);
+    let _ = shutdown_tx.send(true);
+    let _ = server_handle.await;
     if let Some(h) = probe_handle {
         h.abort();
     }
-    let _ = shutdown_tx.send(true);
     if let Some(h) = flush_handle {
         let _ = h.await;
     }

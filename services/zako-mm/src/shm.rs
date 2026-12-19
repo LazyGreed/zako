@@ -249,8 +249,7 @@ pub fn write_vision_shm_with(
     let write_res: std::io::Result<()> = (|| {
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&shm_path)?;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -284,8 +283,20 @@ pub fn write_vision_shm_with(
 
 /// Read and validate a `ZKVI` binary SHM file (supports both `flags=0` FP32 and `flags=1` BF16).
 pub fn read_vision_shm(path_or_name: &str, shm_dir: impl AsRef<Path>) -> Result<ParsedVisionShm> {
-    let p = Path::new(path_or_name);
+    let shm_root = shm_dir.as_ref();
+    let p = Path::new(path_or_name.trim());
     let full_path = if p.is_absolute() {
+        let parent_ok = p.parent().is_some_and(|par| par == shm_root);
+        let name_ok = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_safe_shm_name);
+        if !parent_ok || !name_ok {
+            return Err(MmError::shm_io(format!(
+                "Unsafe absolute vision SHM path rejected: {}",
+                p.display()
+            )));
+        }
         p.to_path_buf()
     } else {
         let clean = path_or_name.trim();
@@ -294,7 +305,7 @@ pub fn read_vision_shm(path_or_name: &str, shm_dir: impl AsRef<Path>) -> Result<
                 "Unsafe vision SHM name rejected: {clean}"
             )));
         }
-        shm_dir.as_ref().join(clean)
+        shm_root.join(clean)
     };
     let raw = fs::read(&full_path).map_err(|e| {
         MmError::shm_io(format!("Failed reading vision SHM {}: {e}", full_path.display()))

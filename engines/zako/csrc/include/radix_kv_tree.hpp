@@ -449,8 +449,13 @@ private:
         recompute_gd_priority(node);
     }
 
+    // SLRU + GD-Size: evict probationary leaves (hit_count < 2) before
+    // protected hot system/tool prefix leaves (hit_count >= 2), then GD-Size + LRU.
     static bool is_better_leaf_victim(const Node* cand, const Node* best) noexcept {
         if (!best) return true;
+        const bool cand_protected = (cand->hit_count >= 2U);
+        const bool best_protected = (best->hit_count >= 2U);
+        if (cand_protected != best_protected) return !cand_protected;
         if (cand->gd_priority != best->gd_priority) return cand->gd_priority < best->gd_priority;
         return cand->last_used < best->last_used;
     }

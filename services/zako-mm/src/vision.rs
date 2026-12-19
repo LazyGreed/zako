@@ -215,6 +215,21 @@ pub fn patchify_rgb8(
 }
 
 /// Preprocess raw image bytes (PNG/JPEG/WebP/GIF) for Gemma 4 vision encoder using defaults.
+
+/// Maximum decoded pixel area (4096x4096 = 16.7M pixels) to prevent
+/// decompression bombs and ViT head-of-line blocking.
+pub const MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
+
+fn check_decoded_image_dimensions(w: u32, h: u32) -> Result<()> {
+    let area = (w as u64).saturating_mul(h as u64);
+    if w == 0 || h == 0 || area > MAX_IMAGE_PIXELS {
+        return Err(MmError::image_too_large(format!(
+            "Image dimensions {w}x{h} ({area} px) exceed maximum allowed {MAX_IMAGE_PIXELS} px"
+        )));
+    }
+    Ok(())
+}
+
 pub fn preprocess_gemma4_image(image_bytes: &[u8]) -> Result<ProcessedImage> {
     preprocess_gemma4_image_with(
         image_bytes,
@@ -242,6 +257,7 @@ pub fn preprocess_gemma4_image_with(
         .map_err(|e| MmError::invalid_image_data(format!("Failed to decode image: {e}")))?;
     let rgb_img = decoded.to_rgb8();
     let (orig_w, orig_h) = rgb_img.dimensions();
+    check_decoded_image_dimensions(orig_w, orig_h)?;
     let decode_ns = t_dec.elapsed().as_nanos() as u64;
 
     let grid = compute_gemma4_grid_with(
@@ -662,6 +678,7 @@ pub fn preprocess_qwen4_image(image_bytes: &[u8], max_soft_tokens: u32) -> Resul
     let t_dec = Instant::now();
 
     let (orig_w, orig_h) = img.dimensions();
+    check_decoded_image_dimensions(orig_w, orig_h)?;
     let grid = compute_qwen4_grid(orig_h, orig_w, max_soft_tokens)?;
 
     let src = Image::from_vec_u8(orig_w, orig_h, img.into_raw(), PixelType::U8x3)

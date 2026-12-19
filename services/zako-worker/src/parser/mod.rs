@@ -197,6 +197,8 @@ impl ReasoningToolParser {
                         "<end_of_turn>",
                         "<eos>",
                         "<|eot_id|>",
+                        "</function>",
+                        "</tool_call>",
                     ];
                     if let Some((pos, tag)) = find_earliest_tag(&self.buf, tags) {
                         // Prefer the longer GEMMA_CHANNEL_OPEN if it matches at same pos

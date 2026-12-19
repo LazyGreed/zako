@@ -99,4 +99,41 @@ struct ThinkLoopGuard {
     }
 };
 
+
+// Unified thinking-budget + repetition-loop enforcement shared by all engines.
+inline bool apply_think_budget_guarded(
+    ThinkLoopGuard& guard,
+    int thinking_token_budget,
+    int64_t think_start_id,
+    int64_t think_end_id,
+    bool& in_think,
+    int& think_tokens_generated,
+    int64_t& tok
+) {
+    if (think_tokens_generated == 0 && !guard.recent.empty()) {
+        guard.reset();
+    }
+    if (in_think && thinking_token_budget > 0 && think_tokens_generated >= thinking_token_budget) {
+        tok = think_end_id;
+        in_think = false;
+        guard.reset();
+        return true;
+    }
+    if (tok == think_start_id) {
+        in_think = true;
+        guard.reset();
+    } else if (tok == think_end_id) {
+        in_think = false;
+        guard.reset();
+    } else if (in_think) {
+        if (guard.observe_and_detect(tok)) {
+            tok = think_end_id;
+            in_think = false;
+            return true;
+        }
+        think_tokens_generated++;
+    }
+    return false;
+}
+
 } // namespace zako_think_guard

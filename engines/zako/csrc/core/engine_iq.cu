@@ -716,6 +716,7 @@ int main(int argc, char** argv) {
             done.avg_accept        = static_cast<float>(avg_acc);
             done.prefix_hit_ns     = 0u;
             done.vram_mib          = 0.0f;
+            done.think_loop_cuts   = static_cast<uint32_t>(std::max(0, sp.think_loop_guard.loop_cuts));
             const uint32_t done_flags = cancelled ? zako_ipc::FLAG_CANCELLED : 0u;
             if (!client.send_done(hdr.req_id, done_flags, done) || quit_during_gen) break;
             eng.rebalance_experts(6);

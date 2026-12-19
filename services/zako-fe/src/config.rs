@@ -17,6 +17,8 @@ pub struct FeConfig {
     pub web_dir: Option<PathBuf>,
     pub health_probe_interval_secs: u64,
     pub usage_flush_interval_secs: u64,
+    pub trust_proxy: bool,
+    pub drain_timeout_secs: u64,
 }
 
 impl Default for FeConfig {
@@ -35,6 +37,8 @@ impl Default for FeConfig {
             web_dir: None,
             health_probe_interval_secs: 15,
             usage_flush_interval_secs: 5,
+            trust_proxy: false,
+            drain_timeout_secs: 120,
         }
     }
 }

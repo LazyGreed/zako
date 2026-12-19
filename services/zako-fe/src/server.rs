@@ -15,6 +15,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rand::RngCore;
 use serde::Serialize;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -43,6 +44,8 @@ pub struct FeState {
     pub usage_buffer: Option<Arc<UsageBuffer>>,
     session_secret: Vec<u8>,
     pub client: Client<HttpConnector, Full<Bytes>>,
+    pub draining: AtomicBool,
+    pub active_connections: AtomicUsize,
 }
 
 impl FeState {
@@ -68,6 +71,8 @@ impl FeState {
             usage_buffer: None,
             session_secret,
             client,
+            draining: AtomicBool::new(false),
+            active_connections: AtomicUsize::new(0),
         }
     }
 
@@ -96,7 +101,9 @@ impl FeState {
             {
                 saved.into_bytes()
             } else {
-                state.session_secret.clone()
+                let hex: String = state.session_secret.iter().map(|b| format!("{b:02x}")).collect();
+                let _ = store.set_setting("_session_secret", &hex);
+                hex.into_bytes()
             };
             let auth = Arc::new(Authenticator::new(
                 Arc::clone(&store),
@@ -169,6 +176,34 @@ pub fn is_hop_by_hop(name: &HeaderName) -> bool {
         || name.as_str().eq_ignore_ascii_case("keep-alive")
 }
 
+
+fn prom_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn ops_authorized(req: &Request<Incoming>, state: &FeState) -> bool {
+    if let Some(ref auth) = state.auth {
+        if let Some(ref ws) = state.config.worker_secret {
+            if let Some(hdr) = req.headers().get("x-zako-worker-secret").and_then(|v| v.to_str().ok()) {
+                if crate::auth::crypto::constant_time_eq_str(hdr.trim(), ws.trim()) {
+                    return true;
+                }
+            }
+        }
+        return crate::proxy::authenticate_request(auth, req.headers(), crate::auth::AuthRequirements::default()).is_ok();
+    }
+    check_auth(req, &state.config.api_key)
+}
+
 fn check_auth(req: &Request<Incoming>, expected: &Option<String>) -> bool {
     let Some(secret) = expected else {
         return true;
@@ -177,7 +212,7 @@ fn check_auth(req: &Request<Incoming>, expected: &Option<String>) -> bool {
         return false;
     };
     hdr.strip_prefix("Bearer ")
-        .map(|tok| tok.trim() == secret.as_str())
+        .map(|tok| crate::auth::crypto::constant_time_eq_str(tok.trim(), secret.as_str()))
         .unwrap_or(false)
 }
 
@@ -221,36 +256,94 @@ async fn handle_request(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
+    if method == Method::GET && path == "/live" {
+        return Ok(json_response(StatusCode::OK, r#"{"status":"alive"}"#.to_string()));
+    }
+
+    if method == Method::GET && path == "/ready" {
+        let draining = state.draining.load(Ordering::Acquire);
+        let status = state.cluster.status();
+        let ready = !draining && (status.healthy_count >= 1 || status.node_count == 0);
+        let body = serde_json::json!({
+            "status": if draining { "draining" } else if ready { "ready" } else { "degraded" },
+            "draining": draining,
+        })
+        .to_string();
+        return Ok(json_response(
+            if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
+            body,
+        ));
+    }
+
     if method == Method::GET && path == "/healthz" {
+        let draining = state.draining.load(Ordering::Acquire);
+        let auth_configured = state.auth.is_some() || state.config.api_key.is_some();
+        if auth_configured && !ops_authorized(&req, &state) {
+            let status = state.cluster.status();
+            let is_ok = !draining && (status.healthy_count >= 1 || status.node_count == 0);
+            let body = serde_json::json!({
+                "status": if draining { "draining" } else if is_ok { "ok" } else { "degraded" },
+                "draining": draining,
+                "healthy_nodes": status.healthy_count,
+                "total_nodes": status.node_count,
+            })
+            .to_string();
+            return Ok(json_response(
+                if is_ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
+                body,
+            ));
+        }
         let payload = HealthResponse {
-            status: "ok",
+            status: if draining { "draining" } else { "ok" },
             pd_threshold_tokens: state.config.pd_threshold_tokens,
             workers: state.decode_pool.snapshots(),
             prefill_workers: state.prefill_pool.snapshots(),
         };
         let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{\"status\":\"ok\"}".into());
-        return Ok(json_response(StatusCode::OK, body));
+        return Ok(json_response(
+            if draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK },
+            body,
+        ));
     }
 
     if method == Method::GET && path == "/metrics" {
+        let auth_configured = state.auth.is_some() || state.config.api_key.is_some();
+        if auth_configured && !ops_authorized(&req, &state) {
+            return Ok(json_response(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"message":"unauthorized","type":"auth_error"}}"#.to_string(),
+            ));
+        }
         let mut out = String::new();
-        for w in state.decode_pool.snapshots() {
-            out.push_str(&format!(
-                "zako_fe_worker_in_flight{{worker=\"{}\"}} {}\n",
-                w.base_url, w.in_flight
-            ));
-            out.push_str(&format!(
-                "zako_fe_worker_requests_total{{worker=\"{}\"}} {}\n",
-                w.base_url, w.total_requests
-            ));
-            out.push_str(&format!(
-                "zako_fe_sse_chunks_total{{worker=\"{}\"}} {}\n",
-                w.base_url, w.total_sse_chunks
-            ));
-            out.push_str(&format!(
-                "zako_fe_bytes_streamed_total{{worker=\"{}\"}} {}\n",
-                w.base_url, w.total_bytes_streamed
-            ));
+        let cstatus = state.cluster.status();
+        out.push_str("# HELP zako_fe_cluster_healthy_nodes Number of healthy cluster nodes.\n# TYPE zako_fe_cluster_healthy_nodes gauge\n");
+        out.push_str(&format!("zako_fe_cluster_healthy_nodes {}\n", cstatus.healthy_count));
+        out.push_str("# HELP zako_fe_cluster_active_requests Total active in-flight requests across cluster nodes.\n# TYPE zako_fe_cluster_active_requests gauge\n");
+        out.push_str(&format!("zako_fe_cluster_active_requests {}\n", cstatus.total_active_requests));
+        out.push_str("# HELP zako_fe_cluster_free_slots Total free execution slots across cluster nodes.\n# TYPE zako_fe_cluster_free_slots gauge\n");
+        out.push_str(&format!("zako_fe_cluster_free_slots {}\n", cstatus.total_free_slots));
+        out.push_str("# HELP zako_fe_node_active_requests Active requests per cluster node.\n# TYPE zako_fe_node_active_requests gauge\n");
+        out.push_str("# HELP zako_fe_node_free_slots Free slots per cluster node.\n# TYPE zako_fe_node_free_slots gauge\n");
+        out.push_str("# HELP zako_fe_node_healthy Node health status (1=healthy, 0=unhealthy).\n# TYPE zako_fe_node_healthy gauge\n");
+        for n in &cstatus.nodes {
+            let nm = prom_escape(&n.name);
+            let rl = prom_escape(&n.role);
+            out.push_str(&format!("zako_fe_node_active_requests{{node=\"{nm}\",role=\"{rl}\"}} {}\n", n.active_requests));
+            out.push_str(&format!("zako_fe_node_free_slots{{node=\"{nm}\",role=\"{rl}\"}} {}\n", n.free_slots));
+            out.push_str(&format!("zako_fe_node_healthy{{node=\"{nm}\",role=\"{rl}\"}} {}\n", if n.healthy { 1 } else { 0 }));
+        }
+        out.push_str("# HELP zako_fe_worker_in_flight In-flight proxy requests per worker.\n# TYPE zako_fe_worker_in_flight gauge\n");
+        out.push_str("# HELP zako_fe_worker_requests_total Total proxy requests per worker.\n# TYPE zako_fe_worker_requests_total counter\n");
+        out.push_str("# HELP zako_fe_sse_chunks_total Total SSE chunks streamed per worker.\n# TYPE zako_fe_sse_chunks_total counter\n");
+        out.push_str("# HELP zako_fe_bytes_streamed_total Total bytes streamed per worker.\n# TYPE zako_fe_bytes_streamed_total counter\n");
+        for (pool_name, snaps) in [("decode", state.decode_pool.snapshots()), ("prefill", state.prefill_pool.snapshots())] {
+            for w in snaps {
+                let wu = prom_escape(&w.base_url);
+                out.push_str(&format!("zako_fe_worker_in_flight{{pool=\"{pool_name}\",worker=\"{wu}\"}} {}\n", w.in_flight));
+                out.push_str(&format!("zako_fe_worker_requests_total{{pool=\"{pool_name}\",worker=\"{wu}\"}} {}\n", w.total_requests));
+                out.push_str(&format!("zako_fe_sse_chunks_total{{pool=\"{pool_name}\",worker=\"{wu}\"}} {}\n", w.total_sse_chunks));
+                out.push_str(&format!("zako_fe_bytes_streamed_total{{pool=\"{pool_name}\",worker=\"{wu}\"}} {}\n", w.total_bytes_streamed));
+            }
         }
         return Ok(text_response(StatusCode::OK, out));
     }
@@ -269,19 +362,32 @@ async fn handle_request(
                 .expect("valid cors response"));
         }
         if method == Method::GET && (path == "/health" || path == "/v1/health") {
+            let draining = state.draining.load(Ordering::Acquire);
             let status = state.cluster.status();
             let healthy_nodes = status.healthy_count;
             let total_nodes = status.node_count;
-            let is_ok = healthy_nodes >= 1 || total_nodes == 0;
-            let body = serde_json::json!({
-                "status": if is_ok { "ok" } else { "degraded" },
-                "role": "gateway",
-                "mode": "gateway",
-                "healthy_nodes": healthy_nodes,
-                "total_nodes": total_nodes,
-                "cluster": status,
-            })
-            .to_string();
+            let is_ok = !draining && (healthy_nodes >= 1 || total_nodes == 0);
+            let authorized = ops_authorized(&req, &state);
+            let body = if authorized {
+                serde_json::json!({
+                    "status": if draining { "draining" } else if is_ok { "ok" } else { "degraded" },
+                    "draining": draining,
+                    "role": "gateway",
+                    "mode": "gateway",
+                    "healthy_nodes": healthy_nodes,
+                    "total_nodes": total_nodes,
+                    "cluster": status,
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "status": if draining { "draining" } else if is_ok { "ok" } else { "degraded" },
+                    "draining": draining,
+                    "healthy_nodes": healthy_nodes,
+                    "total_nodes": total_nodes,
+                })
+                .to_string()
+            };
             return Ok(json_response(
                 if is_ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
                 body,
@@ -502,24 +608,51 @@ async fn handle_request(
 pub async fn spawn_server(
     state: Arc<FeState>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    spawn_server_with_shutdown(state, rx).await
+}
+
+pub async fn spawn_server_with_shutdown(
+    state: Arc<FeState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(state.config.listen_addr).await?;
     let local_addr = listener.local_addr()?;
+    let drain_timeout = std::time::Duration::from_secs(state.config.drain_timeout_secs.max(1));
 
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((stream, _peer)) = listener.accept().await else {
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let io = TokioIo::new(stream);
-            let st = Arc::clone(&state);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req| handle_request(req, Arc::clone(&st)));
-                let _ = http1::Builder::new()
-                    .keep_alive(true)
-                    .serve_connection(io, svc)
-                    .await;
-            });
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((stream, _peer)) = accept_res else {
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let io = TokioIo::new(stream);
+                    let st = Arc::clone(&state);
+                    st.active_connections.fetch_add(1, Ordering::AcqRel);
+                    tokio::spawn(async move {
+                        let st_dec = Arc::clone(&st);
+                        let svc = service_fn(move |req| handle_request(req, Arc::clone(&st)));
+                        let _ = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(io, svc)
+                            .await;
+                        st_dec.active_connections.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        while state.active_connections.load(Ordering::Acquire) > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     });
 

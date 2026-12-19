@@ -162,6 +162,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         bool   in_think          = false;
         int    think_tokens      = 0;
         bool   force_close_think = false;
+        uint32_t loop_cuts       = 0;
 
         // Assistant speculative decoding state (active_decode == 1)
         long   spec_drafted     = 0;
@@ -417,8 +418,9 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             r.force_close_think = false;
         } else if (r.in_think) {
             r.think_tokens += 1;
-            if ((r.sp.think_budget > 0 && r.think_tokens >= r.sp.think_budget) ||
-                detect_exact_repeat_loop(s.generated_history)) {
+            const bool rep_loop = detect_exact_repeat_loop(s.generated_history);
+            if ((r.sp.think_budget > 0 && r.think_tokens >= r.sp.think_budget) || rep_loop) {
+                if (rep_loop) r.loop_cuts += 1;
                 r.force_close_think = true;
             }
         } else if (detect_exact_repeat_loop(s.generated_history)) {
@@ -627,6 +629,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             d.avg_accept        = static_cast<float>(acc);
             d.prefix_hit_ns     = static_cast<uint64_t>(std::max<int64_t>(0, r.prefix_hit_ns));
             d.vram_mib          = 0.0f;
+            d.think_loop_cuts   = r.loop_cuts;
             std::lock_guard<std::mutex> lk(uds_write_mu);
             uds_client->send_done(r.uds_req_id, cancelled ? zako_ipc::FLAG_CANCELLED : 0u, d);
         } else {

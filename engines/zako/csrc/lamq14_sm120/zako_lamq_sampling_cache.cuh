@@ -46,30 +46,9 @@
         }
         mutable zako_think_guard::ThinkLoopGuard think_loop_guard;
         bool apply_think_budget(bool& in_think, int& think_tokens_generated, int64_t& tok) const {
-            if (think_tokens_generated == 0 && !think_loop_guard.recent.empty()) {
-                think_loop_guard.reset();
-            }
-            if (in_think && thinking_token_budget > 0 && think_tokens_generated >= thinking_token_budget) {
-                tok = think_end_id;
-                in_think = false;
-                think_loop_guard.reset();
-                return true;
-            }
-            if (tok == think_start_id) {
-                in_think = true;
-                think_loop_guard.reset();
-            } else if (tok == think_end_id) {
-                in_think = false;
-                think_loop_guard.reset();
-            } else if (in_think) {
-                if (think_loop_guard.observe_and_detect(tok)) {
-                    tok = think_end_id;
-                    in_think = false;
-                    return true;
-                }
-                think_tokens_generated++;
-            }
-            return false;
+            return zako_think_guard::apply_think_budget_guarded(
+                think_loop_guard, thinking_token_budget, think_start_id, think_end_id,
+                in_think, think_tokens_generated, tok);
         }
         bool has_penalties() const {
             return (presence_penalty != 0.0f) || (frequency_penalty != 0.0f) ||
