@@ -38,3 +38,4 @@ engines/zako/zako-apx-bench
 # Rust build artifacts
 target/
 services/zako-fe/target/
+engines/zako/zako-glimmer

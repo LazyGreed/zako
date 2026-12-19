@@ -1,0 +1,703 @@
+#pragma once
+
+#include "../gemma4/gemma4_kernels.cuh"
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cmath>
+#include <cublasLt.h>
+#include <unordered_map>
+
+namespace glimmer {
+
+__device__ __forceinline__ float glimmer_block_reduce_sum(float val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, off);
+    }
+    __shared__ float s_buf[8];
+    int wid = threadIdx.x >> 5;
+    int lid = threadIdx.x & 31;
+    if (lid == 0) s_buf[wid] = val;
+    __syncthreads();
+    if (wid == 0) {
+        int nwarps = blockDim.x >> 5;
+        val = (lid < nwarps) ? s_buf[lid] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            val += __shfl_xor_sync(0xffffffffu, val, off);
+        }
+        if (lid == 0) s_buf[0] = val;
+    }
+    __syncthreads();
+    return s_buf[0];
+}
+
+
+// ============================================================================
+// 1. NVFP4 Token Embedding Lookup (unscaled, rms ~0.0625)
+//    W_packed: [V, D/2] U8, W_scale: [V, D/16] F8_E4M3, inv_global_scale: F32
+// ============================================================================
+__global__ void glimmer_embed_nvfp4_kernel(
+    const int32_t* __restrict__ token_ids,   // [B]
+    const uint8_t* __restrict__ W_packed,    // [V, D/2]
+    const uint8_t* __restrict__ W_scale,     // [V, D/16]
+    float*         __restrict__ out,         // [B, D]
+    int B, int D, int V, float inv_global_scale)
+{
+    int b = blockIdx.y;
+    if (b >= B) return;
+    int tok = token_ids[b];
+    if (tok < 0 || tok >= V) tok = 0;
+
+    int n_blk16 = D >> 4;
+    int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blk >= n_blk16) return;
+
+    int64_t row_blk = static_cast<int64_t>(tok) * n_blk16 + blk;
+    uint2 wp = reinterpret_cast<const uint2*>(W_packed)[row_blk];
+    float sc = gemma4::fp8_e4m3_to_f32(W_scale[row_blk]) * inv_global_scale;
+
+    float* dst = out + static_cast<int64_t>(b) * D + (blk << 4);
+    uint32_t lo = wp.x;
+    uint32_t hi = wp.y;
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = gemma4::e2m1_nibble_to_f32((lo >> (i * 4)) & 0xfu) * sc;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst[8 + i] = gemma4::e2m1_nibble_to_f32((hi >> (i * 4)) & 0xfu) * sc;
+    }
+}
+
+inline void launch_glimmer_embed_nvfp4(
+    const int32_t* token_ids, const uint8_t* W_packed, const uint8_t* W_scale,
+    float* out, int B, int D, int V, float inv_global_scale, cudaStream_t stream)
+{
+    int n_blk16 = D >> 4;
+    dim3 block(256);
+    dim3 grid((n_blk16 + 255) / 256, B);
+    glimmer_embed_nvfp4_kernel<<<grid, block, 0, stream>>>(
+        token_ids, W_packed, W_scale, out, B, D, V, inv_global_scale);
+}
+
+// ============================================================================
+// 2. CenteredRMSNorm: y = (x / sqrt(mean(x^2) + eps)) * (1.0f + w)
+//    All 5 norms in Muse Glimmer 1.5 use (1 + w) centering!
+//    Pre-norms & final norm: eps = 1e-5; Post-norms: eps = 1e-8.
+// ============================================================================
+__global__ void glimmer_centered_rmsnorm_kernel(
+    const float*         __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float*               __restrict__ y,
+    int D, float eps, float weight_offset)
+{
+    int row = blockIdx.x;
+    const float* xr = x + static_cast<int64_t>(row) * D;
+    float*       yr = y + static_cast<int64_t>(row) * D;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = xr[i];
+        sum_sq += v * v;
+    }
+    sum_sq = glimmer_block_reduce_sum(sum_sq);
+    __shared__ float s_inv;
+    if (threadIdx.x == 0) {
+        s_inv = rsqrtf(sum_sq / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    float inv = s_inv;
+
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float wi = w ? (weight_offset + __bfloat162float(w[i])) : 1.0f;
+        yr[i] = xr[i] * inv * wi;
+    }
+}
+
+inline void launch_glimmer_centered_rmsnorm(
+    const float* x, const __nv_bfloat16* w, float* y,
+    int B, int D, float eps, cudaStream_t stream, float weight_offset = 1.0f)
+{
+    glimmer_centered_rmsnorm_kernel<<<B, 256, 0, stream>>>(x, w, y, D, eps, weight_offset);
+}
+
+// Fused: residual += CenteredRMSNorm(x, w, eps)
+__global__ void glimmer_centered_rmsnorm_residual_add_kernel(
+    const float*         __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float*               __restrict__ residual,
+    int D, float eps)
+{
+    int row = blockIdx.x;
+    const float* xr = x + static_cast<int64_t>(row) * D;
+    float*       rr = residual + static_cast<int64_t>(row) * D;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = xr[i];
+        sum_sq += v * v;
+    }
+    sum_sq = glimmer_block_reduce_sum(sum_sq);
+    __shared__ float s_inv;
+    if (threadIdx.x == 0) {
+        s_inv = rsqrtf(sum_sq / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    float inv = s_inv;
+
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float wi = 1.0f + __bfloat162float(w[i]);
+        rr[i] += xr[i] * inv * wi;
+    }
+}
+
+inline void launch_glimmer_centered_rmsnorm_residual_add(
+    const float* x, const __nv_bfloat16* w, float* residual,
+    int B, int D, float eps, cudaStream_t stream)
+{
+    glimmer_centered_rmsnorm_residual_add_kernel<<<B, 256, 0, stream>>>(x, w, residual, D, eps);
+}
+
+// ============================================================================
+// 3. Weightless QK-RMSNorm + Split-Half NeoX RoPE (sliding only) + BF16 KV Write
+//    Q: [B, n_q_heads, head_dim] (32 x 128)
+//    K: [B, n_kv_heads, head_dim] (2 x 128)
+//    V: [B, n_kv_heads, head_dim] (2 x 128)
+// ============================================================================
+__global__ void glimmer_qk_norm_rope_kv_write_kernel(
+    float*         __restrict__ Q,        // [B, 32, 128]
+    const float*   __restrict__ K,        // [B, 2, 128]
+    const float*   __restrict__ V,        // [B, 2, 128]
+    __nv_bfloat16* __restrict__ K_cache,  // [kv_cap, 2, 128]
+    __nv_bfloat16* __restrict__ V_cache,  // [kv_cap, 2, 128]
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps)
+{
+    // Grid: (n_q_heads + n_kv_heads, B), Block: 64 threads (each thread handles pair (d, d + half_d))
+    int h_idx = blockIdx.x;
+    int b     = blockIdx.y;
+    if (b >= B) return;
+
+    int half_d = head_dim >> 1; // 64
+    int tid = threadIdx.x;
+    if (tid >= half_d) return;
+
+    int pos = pos_start + b;
+    bool is_q = (h_idx < n_q_heads);
+
+    float x0, x1;
+    if (is_q) {
+        float* qh = Q + (static_cast<int64_t>(b) * n_q_heads + h_idx) * head_dim;
+        x0 = qh[tid];
+        x1 = qh[tid + half_d];
+    } else {
+        int kh_idx = h_idx - n_q_heads;
+        const float* kh = K + (static_cast<int64_t>(b) * n_kv_heads + kh_idx) * head_dim;
+        x0 = kh[tid];
+        x1 = kh[tid + half_d];
+    }
+
+    // Weightless per-head FP32 RMSNorm across 64 threads (2 warps)
+    float sq = x0 * x0 + x1 * x1;
+    // Warp reduce
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    }
+    __shared__ float s_w[2];
+    int warp_id = tid >> 5;
+    int lane_id = tid & 31;
+    if (lane_id == 0) s_w[warp_id] = sq;
+    __syncthreads();
+    float inv_rms = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + qk_eps);
+
+    x0 *= inv_rms;
+    x1 *= inv_rms;
+
+    // Split-half NeoX RoPE on sliding layers ONLY (global layers are NoPE!)
+    if (is_sliding) {
+        float inv_freq = powf(rope_theta, -static_cast<float>(2 * tid) / static_cast<float>(head_dim));
+        float angle = static_cast<float>(pos) * inv_freq;
+        float c, s;
+        __sincosf(angle, &s, &c);
+        float rx0 = x0 * c - x1 * s;
+        float rx1 = x1 * c + x0 * s;
+        x0 = rx0;
+        x1 = rx1;
+    }
+
+    if (is_q) {
+        float* qh = Q + (static_cast<int64_t>(b) * n_q_heads + h_idx) * head_dim;
+        qh[tid]          = x0;
+        qh[tid + half_d] = x1;
+    } else {
+        int kh_idx = h_idx - n_q_heads;
+        int kv_slot = is_sliding ? (pos % kv_cap) : pos;
+        __nv_bfloat16* kc = K_cache + (static_cast<int64_t>(kv_slot) * n_kv_heads + kh_idx) * head_dim;
+        __nv_bfloat16* vc = V_cache + (static_cast<int64_t>(kv_slot) * n_kv_heads + kh_idx) * head_dim;
+        const float* vh = V + (static_cast<int64_t>(b) * n_kv_heads + kh_idx) * head_dim;
+        kc[tid]          = __float2bfloat16_rn(x0);
+        kc[tid + half_d] = __float2bfloat16_rn(x1);
+        vc[tid]          = __float2bfloat16_rn(vh[tid]);
+        vc[tid + half_d] = __float2bfloat16_rn(vh[tid + half_d]);
+    }
+}
+
+inline void launch_glimmer_qk_norm_rope_kv_write(
+    float* Q, const float* K, const float* V,
+    __nv_bfloat16* K_cache, __nv_bfloat16* V_cache,
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int pos_start, int kv_cap, bool is_sliding, float rope_theta, float qk_eps,
+    cudaStream_t stream)
+{
+    dim3 grid(n_q_heads + n_kv_heads, B);
+    dim3 block(head_dim >> 1); // 64
+    glimmer_qk_norm_rope_kv_write_kernel<<<grid, block, 0, stream>>>(
+        Q, K, V, K_cache, V_cache, B, n_q_heads, n_kv_heads, head_dim,
+        pos_start, kv_cap, is_sliding, rope_theta, qk_eps);
+}
+
+// ============================================================================
+// 4. Online-Softmax GQA Attention + Fused Output Sigmoid Gate
+//    Q: [B, 32, 128], G: [B, 32, 128], K/V cache: [kv_cap, 2, 128] BF16
+//    scale = 3.87f / sqrtf(128.0f) = 0.34206289f
+//    4 warps per block (128 threads); each warp strides over KV positions t,
+//    32 lanes x 4 dims/lane = 128 dims, then cross-warp online softmax merge.
+// ============================================================================
+__global__ void glimmer_attention_gated_kernel(
+    const float*         __restrict__ Q,        // [B, 32, 128]
+    const float*         __restrict__ G,        // [B, 32, 128]
+    const __nv_bfloat16* __restrict__ K_cache,  // [kv_cap, 2, 128]
+    const __nv_bfloat16* __restrict__ V_cache,  // [kv_cap, 2, 128]
+    float*               __restrict__ Out,      // [B, 32, 128]
+    int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale)
+{
+    constexpr int kWarps = 4;
+    int hq = blockIdx.x;
+    int b  = blockIdx.y;
+    if (b >= B || hq >= n_q_heads) return;
+
+    int group_size = n_q_heads / n_kv_heads; // 16
+    int hkv = hq / group_size;
+
+    int warp_id = threadIdx.x >> 5;
+    int lane_id = threadIdx.x & 31;
+
+    int pos = pos_start + b;
+    int t_start = is_sliding ? max(0, pos + 1 - sliding_window) : 0;
+    int t_end   = pos + 1;
+
+    // Load 4 Q elements per lane (total 128)
+    const float* q_ptr = Q + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim;
+    int d0 = lane_id * 4;
+    float q0 = q_ptr[d0 + 0] * attn_scale;
+    float q1 = q_ptr[d0 + 1] * attn_scale;
+    float q2 = q_ptr[d0 + 2] * attn_scale;
+    float q3 = q_ptr[d0 + 3] * attn_scale;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (int t = t_start + warp_id; t < t_end; t += kWarps) {
+        int slot = is_sliding ? (t % kv_cap) : t;
+        const __nv_bfloat16* k_ptr = K_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
+        const __nv_bfloat16* v_ptr = V_cache + (static_cast<int64_t>(slot) * n_kv_heads + hkv) * head_dim + d0;
+
+        float dot = q0 * __bfloat162float(k_ptr[0]) +
+                    q1 * __bfloat162float(k_ptr[1]) +
+                    q2 * __bfloat162float(k_ptr[2]) +
+                    q3 * __bfloat162float(k_ptr[3]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+
+        float m_new = fmaxf(m_w, dot);
+        float exp_old = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        float exp_cur = expf(dot - m_new);
+
+        o0 = o0 * exp_old + exp_cur * __bfloat162float(v_ptr[0]);
+        o1 = o1 * exp_old + exp_cur * __bfloat162float(v_ptr[1]);
+        o2 = o2 * exp_old + exp_cur * __bfloat162float(v_ptr[2]);
+        o3 = o3 * exp_old + exp_cur * __bfloat162float(v_ptr[3]);
+        l_w = l_w * exp_old + exp_cur;
+        m_w = m_new;
+    }
+
+    // Merge across the 4 warps in shared memory
+    __shared__ float s_m[kWarps];
+    __shared__ float s_l[kWarps];
+    __shared__ float s_o[kWarps][128];
+
+    if (lane_id == 0) {
+        s_m[warp_id] = m_w;
+        s_l[warp_id] = l_w;
+    }
+    s_o[warp_id][d0 + 0] = o0;
+    s_o[warp_id][d0 + 1] = o1;
+    s_o[warp_id][d0 + 2] = o2;
+    s_o[warp_id][d0 + 3] = o3;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float m_all = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+        }
+        float l_all = 0.0f;
+        float fo0 = 0.0f, fo1 = 0.0f, fo2 = 0.0f, fo3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (s_l[w] > 0.0f) {
+                float sc = expf(s_m[w] - m_all);
+                l_all += s_l[w] * sc;
+                fo0 += s_o[w][d0 + 0] * sc;
+                fo1 += s_o[w][d0 + 1] * sc;
+                fo2 += s_o[w][d0 + 2] * sc;
+                fo3 += s_o[w][d0 + 3] * sc;
+            }
+        }
+        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+
+        // Fused sigmoid output gate: out = attn_out * sigmoid(G)
+        const float* g_ptr = G + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+        float* o_ptr = Out + (static_cast<int64_t>(b) * n_q_heads + hq) * head_dim + d0;
+        o_ptr[0] = (fo0 * inv_l) / (1.0f + expf(-g_ptr[0]));
+        o_ptr[1] = (fo1 * inv_l) / (1.0f + expf(-g_ptr[1]));
+        o_ptr[2] = (fo2 * inv_l) / (1.0f + expf(-g_ptr[2]));
+        o_ptr[3] = (fo3 * inv_l) / (1.0f + expf(-g_ptr[3]));
+    }
+}
+
+inline void launch_glimmer_attention_gated(
+    const float* Q, const float* G,
+    const __nv_bfloat16* K_cache, const __nv_bfloat16* V_cache,
+    float* Out, int B, int n_q_heads, int n_kv_heads, int head_dim,
+    int pos_start, int kv_cap, bool is_sliding, int sliding_window, float attn_scale,
+    cudaStream_t stream)
+{
+    dim3 grid(n_q_heads, B);
+    dim3 block(128);
+    glimmer_attention_gated_kernel<<<grid, block, 0, stream>>>(
+        Q, G, K_cache, V_cache, Out, B, n_q_heads, n_kv_heads, head_dim,
+        pos_start, kv_cap, is_sliding, sliding_window, attn_scale);
+}
+
+// ============================================================================
+// 5. SwiGLU: out[i] = silu(gate[i]) * up[i]
+// ============================================================================
+__global__ void glimmer_swiglu_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float*       __restrict__ out,
+    int64_t N)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+inline void launch_glimmer_swiglu(
+    const float* gate, const float* up, float* out, int64_t N, cudaStream_t stream)
+{
+    int blocks = static_cast<int>((N + 255) / 256);
+    glimmer_swiglu_kernel<<<blocks, 256, 0, stream>>>(gate, up, out, N);
+}
+
+// ============================================================================
+// 6. Logit Softcap: logits = softcap * tanh((logits * out_mult) / softcap)
+//    out_mult = 0.19611613513818404f, softcap = 20.0f
+// ============================================================================
+__global__ void glimmer_logit_softcap_kernel(
+    float* __restrict__ logits, int64_t N, float out_mult, float softcap)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float x = logits[i] * out_mult;
+    logits[i] = softcap * tanhf(x / softcap);
+}
+
+inline void launch_glimmer_logit_softcap(
+    float* logits, int64_t N, float out_mult, float softcap, cudaStream_t stream)
+{
+    int blocks = static_cast<int>((N + 255) / 256);
+    glimmer_logit_softcap_kernel<<<blocks, 256, 0, stream>>>(logits, N, out_mult, softcap);
+}
+
+// ============================================================================
+// 7. Fast GPU Argmax over [V] FP32 logits
+// ============================================================================
+__global__ void glimmer_argmax_stage1_kernel(
+    const float* __restrict__ logits, float* __restrict__ blk_val, int32_t* __restrict__ blk_idx, int V)
+{
+    int tid = threadIdx.x;
+    int bid = blockIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int i = bid * blockDim.x + tid; i < V; i += stride) {
+        float v = logits[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    s_v[tid] = best_v;
+    s_i[tid] = best_i;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (s_v[tid + s] > s_v[tid]) {
+                s_v[tid] = s_v[tid + s];
+                s_i[tid] = s_i[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        blk_val[bid] = s_v[0];
+        blk_idx[bid] = s_i[0];
+    }
+}
+
+__global__ void glimmer_argmax_stage2_kernel(
+    const float* __restrict__ blk_val, const int32_t* __restrict__ blk_idx, int32_t* __restrict__ out_idx, int n_blk)
+{
+    int tid = threadIdx.x;
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int i = tid; i < n_blk; i += blockDim.x) {
+        if (blk_val[i] > best_v) { best_v = blk_val[i]; best_i = blk_idx[i]; }
+    }
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    s_v[tid] = best_v;
+    s_i[tid] = best_i;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (s_v[tid + s] > s_v[tid]) {
+                s_v[tid] = s_v[tid + s];
+                s_i[tid] = s_i[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out_idx[0] = s_i[0];
+}
+
+inline void launch_glimmer_argmax(
+    const float* logits, float* d_blk_val, int32_t* d_blk_idx, int32_t* d_out_idx,
+    int V, cudaStream_t stream)
+{
+    constexpr int kBlocks = 128;
+    glimmer_argmax_stage1_kernel<<<kBlocks, 256, 0, stream>>>(logits, d_blk_val, d_blk_idx, V);
+    glimmer_argmax_stage2_kernel<<<1, 256, 0, stream>>>(d_blk_val, d_blk_idx, d_out_idx, kBlocks);
+}
+
+
+// ============================================================================
+// 8. Single-Pass Batched NVFP4 GEMM (M in 1..16): reads W_packed & W_scale ONCE!
+//    Each warp computes 1 output row n for all M batch rows simultaneously.
+// ============================================================================
+template <int kWarps>
+__global__ void glimmer_gemm_nvfp4_m16_kernel(
+    const float*   __restrict__ X,        // [M, K]
+    const uint8_t* __restrict__ W_packed, // [N, K/2]
+    const uint8_t* __restrict__ W_scale,  // [N, K/16]
+    float*         __restrict__ Y,        // [M, N]
+    int M, int N, int K, float scale2)
+{
+    int warp_id = threadIdx.x >> 5;
+    int lane_id = threadIdx.x & 31;
+    int n = blockIdx.x * kWarps + warp_id;
+    if (n >= N) return;
+
+    int n_blk16 = K >> 4;
+    const uint2*   w_row = reinterpret_cast<const uint2*>(W_packed) + static_cast<int64_t>(n) * n_blk16;
+    const uint8_t* s_row = W_scale + static_cast<int64_t>(n) * n_blk16;
+
+    float acc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+    for (int blk = lane_id; blk < n_blk16; blk += 32) {
+        uint2 wp = w_row[blk];
+        float sc = gemma4::fp8_e4m3_to_f32(s_row[blk]);
+        uint32_t lo = wp.x;
+        uint32_t hi = wp.y;
+
+        float wv[16];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            wv[i]     = gemma4::e2m1_nibble_to_f32((lo >> (i * 4)) & 0xfu) * sc;
+            wv[8 + i] = gemma4::e2m1_nibble_to_f32((hi >> (i * 4)) & 0xfu) * sc;
+        }
+
+        int k_base = blk << 4;
+        for (int m = 0; m < M; ++m) {
+            const float4* xm4 = reinterpret_cast<const float4*>(X + static_cast<int64_t>(m) * K + k_base);
+            float4 a = xm4[0], b = xm4[1], c = xm4[2], d = xm4[3];
+            acc[m] += a.x * wv[0]  + a.y * wv[1]  + a.z * wv[2]  + a.w * wv[3]
+                    + b.x * wv[4]  + b.y * wv[5]  + b.z * wv[6]  + b.w * wv[7]
+                    + c.x * wv[8]  + c.y * wv[9]  + c.z * wv[10] + c.w * wv[11]
+                    + d.x * wv[12] + d.y * wv[13] + d.z * wv[14] + d.w * wv[15];
+        }
+    }
+
+    for (int m = 0; m < M; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, off);
+        }
+        if (lane_id == 0) {
+            Y[static_cast<int64_t>(m) * N + n] = v * scale2;
+        }
+    }
+}
+
+inline void launch_glimmer_gemm_nvfp4_m16(
+    const float* X, const uint8_t* W_packed, const uint8_t* W_scale, float* Y,
+    int M, int N, int K, float scale2, cudaStream_t stream)
+{
+    constexpr int kWarps = 8;
+    dim3 block(kWarps * 32);
+    dim3 grid((N + kWarps - 1) / kWarps);
+    glimmer_gemm_nvfp4_m16_kernel<kWarps><<<grid, block, 0, stream>>>(
+        X, W_packed, W_scale, Y, M, N, K, scale2);
+}
+
+
+// ============================================================================
+// 9. Blackwell Native cublasLt NVFP4 x NVFP4 Tensor Core Runner (sm_120a/sm_121a)
+// ============================================================================
+
+struct BlackwellFp4Lt {
+    static constexpr size_t kWsBytes = 32ULL * 1024ULL * 1024ULL;
+    cublasLtHandle_t     handle  = nullptr;
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    uint8_t*             d_x_fp4 = nullptr;        // [max_M, max_K / 2]
+    uint8_t*             d_x_scale_swiz = nullptr; // swizzled activation scales
+    uint8_t*             d_w_scale_swiz = nullptr; // scratch for non-inplace swizzle
+    void*                d_ws    = nullptr;
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> algo_cache;
+    bool ready = false;
+
+    void init(int max_M, int max_N, int max_K) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+        if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) return;
+        if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return;
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
+
+        int max_M_pad = (max_M + 127) & ~127;
+        int max_N_pad = (max_N + 127) & ~127;
+        int max_K_blk = ((max_K >> 4) + 3) & ~3;
+
+        cudaMalloc(&d_x_fp4,        static_cast<size_t>(max_M_pad) * (max_K >> 1));
+        cudaMalloc(&d_x_scale_swiz, static_cast<size_t>(max_M_pad) * max_K_blk);
+        cudaMalloc(&d_w_scale_swiz, static_cast<size_t>(max_N_pad) * max_K_blk);
+        cudaMalloc(&d_ws,           kWsBytes);
+
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_scale_swiz, sizeof(d_x_scale_swiz));
+        ready = true;
+#else
+        (void)max_M; (void)max_N; (void)max_K;
+#endif
+    }
+
+    ~BlackwellFp4Lt() {
+        if (d_x_fp4)        cudaFree(d_x_fp4);
+        if (d_x_scale_swiz) cudaFree(d_x_scale_swiz);
+        if (d_w_scale_swiz) cudaFree(d_w_scale_swiz);
+        if (d_ws)           cudaFree(d_ws);
+        if (op_desc)        cublasLtMatmulDescDestroy(op_desc);
+        if (handle)         cublasLtDestroy(handle);
+    }
+
+    static bool can_swizzle_inplace(int N, int K) {
+        return ((N & 127) == 0) && (((K >> 4) & 3) == 0);
+    }
+
+    void swizzle_inplace(uint8_t* w_scale, int N, int K, cudaStream_t stream) {
+        if (!ready || !can_swizzle_inplace(N, K)) return;
+        size_t bytes = static_cast<size_t>(N) * (K >> 4);
+        gemma4::launch_swizzle_nvfp4_scales(w_scale, d_w_scale_swiz, N, K >> 4, stream);
+        cudaMemcpyAsync(w_scale, d_w_scale_swiz, bytes, cudaMemcpyDeviceToDevice, stream);
+    }
+
+    // Computes Y[M_pad, N] = X[M_valid, K] @ W[N, K]^T using native FP4xFP4 Tensor Cores!
+    // NOTE: Y must have room for M_pad * N floats (M_pad = (M_valid + 15) & ~15).
+    bool gemm(
+        const float* X, const uint8_t* W_packed, const uint8_t* W_scale, bool w_swizzled,
+        float* Y, int M_valid, int M_pad, int N, int K, float scale2, cudaStream_t stream)
+    {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+        if (!ready || M_pad <= 0 || (M_pad & 15) != 0 || (N & 15) != 0 || (K & 63) != 0) return false;
+        gemma4::launch_quantize_to_nvfp4_swiz<float>(X, d_x_fp4, d_x_scale_swiz, M_valid, K, stream);
+
+        const uint8_t* a_scale = w_swizzled ? W_scale : d_w_scale_swiz;
+        if (!w_swizzled) {
+            gemma4::launch_swizzle_nvfp4_scales(W_scale, d_w_scale_swiz, N, K >> 4, stream);
+        }
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale, sizeof(a_scale));
+
+        cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+        cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_4F_E2M1, K, N, K);
+        cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_4F_E2M1, K, M_pad, K);
+        cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F, N, M_pad, N);
+
+        uint64_t key = (static_cast<uint64_t>(N) << 40) | (static_cast<uint64_t>(M_pad) << 20) | static_cast<uint64_t>(K);
+        auto it = algo_cache.find(key);
+        cublasLtMatmulAlgo_t algo{};
+        bool have_algo = (it != algo_cache.end());
+        if (have_algo) {
+            algo = it->second;
+        } else {
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            size_t ws = kWsBytes;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            cublasLtMatmulHeuristicResult_t heur{};
+            int ret = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(handle, op_desc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+                algo = heur.algo;
+                algo_cache.emplace(key, algo);
+                have_algo = true;
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+
+        bool ok = false;
+        if (have_algo) {
+            float alpha = scale2, beta = 0.0f;
+            ok = (cublasLtMatmul(
+                handle, op_desc, &alpha,
+                W_packed, aDesc, d_x_fp4, bDesc, &beta,
+                Y, cDesc, Y, cDesc,
+                &algo, d_ws, kWsBytes, stream) == CUBLAS_STATUS_SUCCESS);
+        }
+        cublasLtMatrixLayoutDestroy(aDesc);
+        cublasLtMatrixLayoutDestroy(bDesc);
+        cublasLtMatrixLayoutDestroy(cDesc);
+        return ok;
+#else
+        (void)X; (void)W_packed; (void)W_scale; (void)w_swizzled;
+        (void)Y; (void)M_valid; (void)M_pad; (void)N; (void)K; (void)scale2; (void)stream;
+        return false;
+#endif
+    }
+};
+
+} // namespace glimmer

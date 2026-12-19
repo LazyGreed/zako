@@ -13,6 +13,18 @@ const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const GEMMA_TOOL_CALL_OPEN: &str = "<|tool_call>";
 const GEMMA_TOOL_CALL_CLOSE: &str = "<tool_call|>";
+const GLIMMER_SELF_OPEN: &str = " to=self<|message|>";
+const GLIMMER_SELF_OPEN_NOSPC: &str = "to=self<|message|>";
+const GLIMMER_COMMENTARY_OPEN: &str = " to=commentary<|message|>";
+const GLIMMER_USER_OPEN: &str = " to=user<|message|>";
+const GLIMMER_USER_OPEN_NOSPC: &str = "to=user<|message|>";
+const GLIMMER_START_ASSISTANT: &str = "<|start|>assistant";
+const GLIMMER_EOM: &str = "<|eom|>";
+const GLIMMER_EOT: &str = "<|eot|>";
+const GLIMMER_END_TEXT: &str = "<|end_of_text|>";
+const GLIMMER_MSG_DELIM: &str = "<|message|>";
+const ATEM_FC_OPEN: &str = "<atem:function_calls>";
+const ATEM_FC_CLOSE: &str = "</atem:function_calls>";
 
 const SPECIAL_STOP_TOKENS: &[&str] = &[
     "<|im_end|>",
@@ -31,6 +43,9 @@ enum ParserMode {
     InGemmaChannel,
     InToolCall,
     InGemmaToolCall,
+    InGlimmerHeader,
+    InGlimmerSelf,
+    InAtemToolCall,
 }
 
 /// Output emitted by a single incremental `push()` or `finish()` step.
@@ -111,7 +126,16 @@ impl ReasoningToolParser {
     pub fn finish(&mut self) -> ParsedDelta {
         let mut out = ParsedDelta::default();
         self.drain(true, &mut out);
-        if matches!(self.mode, ParserMode::InToolCall | ParserMode::InGemmaToolCall) {
+        if self.mode == ParserMode::InAtemToolCall {
+            let body = std::mem::take(&mut self.tool_buf);
+            let calls = self.parse_atem_function_calls(&body);
+            if !calls.is_empty() {
+                out.tool_calls.extend(calls);
+            } else if !body.is_empty() {
+                out.content.push_str(&body);
+            }
+            self.mode = ParserMode::Normal;
+        } else if matches!(self.mode, ParserMode::InToolCall | ParserMode::InGemmaToolCall) {
             // An unclosed `<tool_call>` at EOF means generation was truncated (e.g. max_tokens).
             // Only emit a tool_call if the body is already a complete JSON object or closed `</function>`;
             // otherwise flush as raw content so `finish_reason: "length"` is not masked as `"tool_calls"`.
@@ -191,6 +215,16 @@ impl ReasoningToolParser {
                         GEMMA_CHANNEL_OPEN_SHORT,
                         TOOL_CALL_OPEN,
                         GEMMA_TOOL_CALL_OPEN,
+                        GLIMMER_SELF_OPEN,
+                        GLIMMER_SELF_OPEN_NOSPC,
+                        GLIMMER_COMMENTARY_OPEN,
+                        GLIMMER_USER_OPEN,
+                        GLIMMER_USER_OPEN_NOSPC,
+                        GLIMMER_START_ASSISTANT,
+                        GLIMMER_EOM,
+                        GLIMMER_EOT,
+                        GLIMMER_END_TEXT,
+                        ATEM_FC_OPEN,
                         "<|im_end|>",
                         "<|endoftext|>",
                         "<turn|>",
@@ -237,6 +271,17 @@ impl ReasoningToolParser {
                             GEMMA_TOOL_CALL_OPEN => {
                                 self.tool_buf.clear();
                                 self.mode = ParserMode::InGemmaToolCall;
+                            }
+                            GLIMMER_SELF_OPEN | GLIMMER_SELF_OPEN_NOSPC | GLIMMER_COMMENTARY_OPEN => {
+                                self.mode = ParserMode::InGlimmerSelf;
+                            }
+                            GLIMMER_START_ASSISTANT => {
+                                self.tool_buf.clear();
+                                self.mode = ParserMode::InGlimmerHeader;
+                            }
+                            ATEM_FC_OPEN => {
+                                self.tool_buf.clear();
+                                self.mode = ParserMode::InAtemToolCall;
                             }
                             _ => {
                                 // Stop special token stripped silently
@@ -328,6 +373,89 @@ impl ReasoningToolParser {
                     }
                     break;
                 }
+                ParserMode::InGlimmerHeader => {
+                    let close_tags = &[GLIMMER_MSG_DELIM, GLIMMER_EOM, GLIMMER_EOT, GLIMMER_END_TEXT];
+                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
+                        self.tool_buf.push_str(&self.buf[..pos]);
+                        self.buf.drain(..pos + tag.len());
+                        let hdr = self.tool_buf.trim();
+                        if tag == GLIMMER_MSG_DELIM && (hdr == "to=self" || hdr == "to=commentary") {
+                            self.mode = ParserMode::InGlimmerSelf;
+                        } else {
+                            self.mode = ParserMode::Normal;
+                        }
+                        self.tool_buf.clear();
+                        continue;
+                    }
+                    if flush_all {
+                        self.tool_buf.clear();
+                        self.buf.clear();
+                        self.mode = ParserMode::Normal;
+                        break;
+                    }
+                    let keep = longest_partial_suffix(&self.buf, close_tags);
+                    let emit_len = self.buf.len().saturating_sub(keep);
+                    if emit_len > 0 {
+                        self.tool_buf.push_str(&self.buf[..emit_len]);
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
+                ParserMode::InGlimmerSelf => {
+                    let close_tags = &[GLIMMER_EOM, GLIMMER_EOT, GLIMMER_END_TEXT, GLIMMER_START_ASSISTANT];
+                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
+                        if pos > 0 {
+                            out.reasoning.push_str(&self.buf[..pos]);
+                        }
+                        self.buf.drain(..pos + tag.len());
+                        self.mode = ParserMode::Normal;
+                        continue;
+                    }
+                    if flush_all {
+                        out.reasoning.push_str(&self.buf);
+                        self.buf.clear();
+                        break;
+                    }
+                    let keep = longest_partial_suffix(&self.buf, close_tags);
+                    let emit_len = self.buf.len().saturating_sub(keep);
+                    if emit_len > 0 {
+                        out.reasoning.push_str(&self.buf[..emit_len]);
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
+                ParserMode::InAtemToolCall => {
+                    let close_tags = &[ATEM_FC_CLOSE, GLIMMER_EOM, GLIMMER_EOT];
+                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
+                        if pos > 0 {
+                            self.tool_buf.push_str(&self.buf[..pos]);
+                        }
+                        self.buf.drain(..pos + tag.len());
+                        let body = std::mem::take(&mut self.tool_buf);
+                        let calls = self.parse_atem_function_calls(&body);
+                        if !calls.is_empty() {
+                            out.tool_calls.extend(calls);
+                        } else if !body.is_empty() {
+                            out.content.push_str(ATEM_FC_OPEN);
+                            out.content.push_str(&body);
+                            out.content.push_str(ATEM_FC_CLOSE);
+                        }
+                        self.mode = ParserMode::Normal;
+                        continue;
+                    }
+                    if flush_all {
+                        self.tool_buf.push_str(&self.buf);
+                        self.buf.clear();
+                        break;
+                    }
+                    let keep = longest_partial_suffix(&self.buf, close_tags);
+                    let emit_len = self.buf.len().saturating_sub(keep);
+                    if emit_len > 0 {
+                        self.tool_buf.push_str(&self.buf[..emit_len]);
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
                 ParserMode::InToolCall => {
                     let close_tags = &[TOOL_CALL_CLOSE];
                     if let Some((pos, tag)) = find_earliest_tag(&self.buf, close_tags) {
@@ -408,6 +536,73 @@ impl ReasoningToolParser {
 
     /// Parse inner `<tool_call>...</tool_call>` body as either JSON (`{"name": ..., "arguments": ...}`)
     /// or Qwen4 XML (`<function=name><parameter=k>v</parameter></function>`).
+    fn parse_atem_function_calls(&mut self, body: &str) -> Vec<Value> {
+        let mut calls = Vec::new();
+        let mut rest = body;
+        while let Some(inv_idx) = rest.find("<atem:invoke") {
+            rest = &rest[inv_idx + "<atem:invoke".len()..];
+            let Some(gt_idx) = rest.find('>') else { break };
+            let attr = &rest[..gt_idx];
+            let name = attr
+                .find("name=\"")
+                .and_then(|i| {
+                    let s = &attr[i + 6..];
+                    s.find('"').map(|e| s[..e].to_string())
+                })
+                .unwrap_or_default();
+            rest = &rest[gt_idx + 1..];
+            let (inner, next_rest) = if let Some(end_idx) = rest.find("</atem:invoke>") {
+                (&rest[..end_idx], &rest[end_idx + "</atem:invoke>".len()..])
+            } else {
+                (rest, "")
+            };
+            let mut args = serde_json::Map::new();
+            let mut p_rest = inner;
+            while let Some(p_idx) = p_rest.find("<atem:parameter") {
+                p_rest = &p_rest[p_idx + "<atem:parameter".len()..];
+                let Some(pgt) = p_rest.find('>') else { break };
+                let pattr = &p_rest[..pgt];
+                let pname = pattr
+                    .find("name=\"")
+                    .and_then(|i| {
+                        let s = &pattr[i + 6..];
+                        s.find('"').map(|e| s[..e].to_string())
+                    })
+                    .unwrap_or_default();
+                p_rest = &p_rest[pgt + 1..];
+                let (pval_raw, p_next) = if let Some(pe) = p_rest.find("</atem:parameter>") {
+                    (&p_rest[..pe], &p_rest[pe + "</atem:parameter>".len()..])
+                } else {
+                    (p_rest, "")
+                };
+                if !pname.is_empty() {
+                    let trimmed = pval_raw.trim();
+                    let val = serde_json::from_str::<Value>(trimmed)
+                        .unwrap_or_else(|_| Value::String(pval_raw.to_string()));
+                    args.insert(pname, val);
+                }
+                p_rest = p_next;
+            }
+            if !name.is_empty() {
+                let id = format!("call_{}", self.tool_call_seq);
+                let index = self.tool_call_seq;
+                self.tool_call_seq += 1;
+                let arguments = Value::Object(args).to_string();
+                calls.push(serde_json::json!({
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments,
+                    }
+                }));
+            }
+            rest = next_rest;
+        }
+        calls
+    }
+
     fn parse_tool_call_body(&mut self, raw: &str) -> Option<Value> {
         let body = strip_special_tokens(raw).trim().to_string();
         if body.is_empty() {
@@ -705,4 +900,47 @@ fn longest_partial_suffix(s: &str, tags: &[&str]) -> usize {
         }
     }
     max_keep
+}
+
+#[cfg(test)]
+mod glimmer_tests {
+    use super::*;
+
+    #[test]
+    fn parses_glimmer_self_user_and_parallel_atem_tool_calls() {
+        let mut p = ReasoningToolParser::new(false, false);
+        let stream = [
+            " to=self",
+            "<|message|>Need weather.",
+            "<|eom|><|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Phnom Penh</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "<atem:invoke name=\"get_time\">\n",
+            "<atem:parameter name=\"tz\">Asia/Phnom_Penh</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls><|eom|>",
+            "<|start|>assistant to=user<|message|>Checking now.<|eot|>",
+        ];
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tcs = Vec::new();
+        for chunk in stream {
+            let d = p.push(chunk);
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+            tcs.extend(d.tool_calls);
+        }
+        let tail = p.finish();
+        reasoning.push_str(&tail.reasoning);
+        content.push_str(&tail.content);
+        tcs.extend(tail.tool_calls);
+
+        assert_eq!(reasoning, "Need weather.");
+        assert_eq!(content, "Checking now.");
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["function"]["name"], "get_weather");
+        assert_eq!(tcs[1]["function"]["name"], "get_time");
+    }
 }

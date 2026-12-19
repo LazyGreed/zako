@@ -18,6 +18,8 @@ static constexpr char G4FP4_MAGIC[8]   = {'G', '4', 'F', 'P', '4', 'V', '1', '\0
 static constexpr char G4AS_MAGIC[8]    = {'G', '4', 'A', 'S', 'V', '1', '\0', '\0'};
 static constexpr char ZKG4FP4_MAGIC[8] = {'Z', 'K', 'G', '4', 'F', 'P', '4', '1'};
 static constexpr char ZKG4AS_MAGIC[8]  = {'Z', 'K', 'G', '4', 'A', 'S', '0', '1'};
+static constexpr char ZKGLFP4_MAGIC[8] = {'Z', 'K', 'G', 'L', 'F', 'P', '4', '1'};
+static constexpr char ZKGLAS_MAGIC[8]  = {'Z', 'K', 'G', 'L', 'A', 'S', '0', '1'};
 static constexpr uint32_t G4FP4_VERSION = 1;
 static constexpr uint64_t G4_TENSOR_ALIGN = 64;
 
@@ -142,7 +144,9 @@ public:
         bool magic_ok = (std::memcmp(header_.magic, G4FP4_MAGIC, 8) == 0) ||
                         (std::memcmp(header_.magic, G4AS_MAGIC, 8) == 0) ||
                         (std::memcmp(header_.magic, ZKG4FP4_MAGIC, 8) == 0) ||
-                        (std::memcmp(header_.magic, ZKG4AS_MAGIC, 8) == 0);
+                        (std::memcmp(header_.magic, ZKG4AS_MAGIC, 8) == 0) ||
+                        (std::memcmp(header_.magic, ZKGLFP4_MAGIC, 8) == 0) ||
+                        (std::memcmp(header_.magic, ZKGLAS_MAGIC, 8) == 0);
         if (!magic_ok) {
             if (err_out) *err_out = "Invalid G4FP4/G4AS magic in: " + path;
             close_file();

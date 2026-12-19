@@ -1947,7 +1947,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "zako-fe"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1971,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "zako-ipc"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "tokio",
@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "zako-mm"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "fast_image_resize",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "zako-pack"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2008,7 +2008,7 @@ dependencies = [
 
 [[package]]
 name = "zako-worker"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",

@@ -94,10 +94,10 @@ impl GpuProfile {
         match self {
             Self::Sm86 => &["core", "gguf", "lamq14", "iq3 xxs", "nvfp4", "auto"],
             Self::Sm120a => &[
-                "core", "lamq14", "gemma4", "nvfp4", "gguf", "iq3 xxs", "auto",
+                "core", "lamq14", "gemma4", "glimmer", "nvfp4", "glfp4", "gguf", "iq3 xxs", "auto",
             ],
             Self::Gb10 => &[
-                "core", "lamq14", "gemma4", "gb10", "nvfp4", "g4fp4", "gguf", "iq3 xxs", "auto",
+                "core", "lamq14", "gemma4", "glimmer", "gb10", "nvfp4", "g4fp4", "glfp4", "gguf", "iq3 xxs", "auto",
             ],
         }
     }

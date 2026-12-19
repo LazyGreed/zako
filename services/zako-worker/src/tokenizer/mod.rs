@@ -374,6 +374,157 @@ pub fn apply_chat_template_with_options(
 
     let mut out = String::new();
 
+    let is_glimmer = model_id.to_ascii_lowercase().contains("glimmer");
+    if is_glimmer {
+        out.push_str("<|begin_of_text|>");
+        let strength: u32 = if !thinking_on {
+            8
+        } else {
+            match norm_effort {
+                Some("low") | Some("minimal") => 8,
+                Some("medium") => 32,
+                Some("high") => 256,
+                _ => 512,
+            }
+        };
+        let mut idx = 0usize;
+        let has_leading_sys = messages
+            .first()
+            .is_some_and(|m| matches!(m.role.as_str(), "system" | "developer"));
+
+        out.push_str("<|start|>system<|message|>Reasoning strength: ");
+        out.push_str(&strength.to_string());
+        out.push('\n');
+        if has_leading_sys {
+            out.push_str(messages[0].content_text().trim());
+            idx = 1;
+        } else {
+            out.push_str("You are a helpful AI assistant.");
+        }
+        if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+            out.push_str("\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:");
+            for tool in tool_list {
+                let func = tool.get("function").unwrap_or(tool);
+                let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let desc = func.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let params = func
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}));
+                let line = serde_json::json!({
+                    "name": name,
+                    "description": desc,
+                    "parameters": params,
+                });
+                out.push('\n');
+                out.push_str(&line.to_string());
+            }
+        }
+        out.push_str("<|eot|>");
+
+        let rest_msgs = &messages[idx..];
+        let mut tc_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for msg in rest_msgs {
+            if msg.role == "tool" {
+                let tname = msg
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| tc_names.get(id).map(String::as_str))
+                    .or(msg.name.as_deref())
+                    .unwrap_or("tool");
+                out.push_str("<|start|>tool ");
+                out.push_str(tname);
+                out.push_str("<|message|><tool_output name=\"");
+                out.push_str(tname);
+                out.push_str("\">\n");
+                out.push_str(&msg.content_text());
+                out.push_str("\n</tool_output><|eot|>");
+                continue;
+            }
+            if msg.role == "assistant" {
+                let mut emitted_part = false;
+                if let Some(ref r) = msg.reasoning_content {
+                    let rt = r.trim();
+                    if !rt.is_empty() {
+                        out.push_str("<|start|>assistant to=self<|message|>");
+                        out.push_str(rt);
+                        emitted_part = true;
+                    }
+                }
+                if let Some(ref tcs) = msg.tool_calls {
+                    if !tcs.is_empty() {
+                        if emitted_part {
+                            out.push_str("<|eom|>");
+                        }
+                        let mut first_name = String::new();
+                        let mut calls_xml = String::from("<atem:function_calls>\n");
+                        for tc in tcs {
+                            let (fname, args) = extract_tool_call_parts(tc);
+                            if first_name.is_empty() && !fname.is_empty() {
+                                first_name = fname.to_string();
+                            }
+                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                if !fname.is_empty() {
+                                    tc_names.insert(id.to_string(), fname.to_string());
+                                }
+                            }
+                            calls_xml.push_str("<atem:invoke name=\"");
+                            calls_xml.push_str(fname);
+                            calls_xml.push_str("\">\n");
+                            if let Some(obj) = args.as_ref().and_then(Value::as_object) {
+                                for (k, v) in obj {
+                                    calls_xml.push_str("<atem:parameter name=\"");
+                                    calls_xml.push_str(k);
+                                    calls_xml.push_str("\">");
+                                    match v {
+                                        Value::String(s) => calls_xml.push_str(s),
+                                        other => calls_xml.push_str(&other.to_string()),
+                                    }
+                                    calls_xml.push_str("</atem:parameter>\n");
+                                }
+                            }
+                            calls_xml.push_str("</atem:invoke>\n");
+                        }
+                        calls_xml.push_str("</atem:function_calls>");
+                        out.push_str("<|start|>assistant to=");
+                        out.push_str(if first_name.is_empty() { "tool" } else { &first_name });
+                        out.push_str("<|message|>");
+                        out.push_str(&calls_xml);
+                        emitted_part = true;
+                    }
+                }
+                let txt = msg.content_text();
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() || !emitted_part {
+                    if emitted_part {
+                        out.push_str("<|eom|>");
+                    }
+                    out.push_str("<|start|>assistant to=user<|message|>");
+                    out.push_str(trimmed);
+                }
+                out.push_str("<|eot|>");
+                continue;
+            }
+            let role = match msg.role.as_str() {
+                "developer" => "system",
+                other => other,
+            };
+            out.push_str("<|start|>");
+            out.push_str(role);
+            out.push_str("<|message|>");
+            out.push_str(msg.content_text().trim());
+            out.push_str("<|eot|>");
+        }
+
+        if add_generation_prompt {
+            out.push_str("<|start|>assistant");
+            if !thinking_on {
+                out.push_str(" to=user<|message|>");
+            }
+        }
+        return (out, false);
+    }
+
     if is_gemma {
         out.push_str("<bos>");
         let mut idx = 0usize;

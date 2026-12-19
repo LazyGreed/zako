@@ -265,7 +265,9 @@ impl ModelPoolEntry {
             return Some(p.clone());
         }
         let track = self.track.as_deref().unwrap_or("").to_ascii_lowercase();
-        let bin_name = if track == "gemma4" || self.is_gemma4() {
+        let bin_name = if track == "glimmer" || self.is_glimmer() {
+            "zako-glimmer"
+        } else if track == "gemma4" || self.is_gemma4() {
             "zako-gemma4"
         } else if self.is_lamq14() {
             "zako-lamq14"
@@ -299,6 +301,10 @@ impl ModelPoolEntry {
                 if self.is_lamq14() {
                     if let Some(dir) = find_lamq14_dir(models_dir) {
                         return Some(dir);
+                    }
+                } else if self.is_glimmer() {
+                    if let Some(found) = find_glimmer_model_path(models_dir) {
+                        return Some(found);
                     }
                 } else if self.is_gemma4() {
                     if let Some(found) = find_gemma4_model_path(models_dir, self.is_gemma4_hybrid())
@@ -342,7 +348,7 @@ impl ModelPoolEntry {
                 }
             }
         }
-        find_family_tokenizer_dir(models_dir, self.is_gemma4())
+        find_family_tokenizer_dir(models_dir, self.is_gemma4(), self.is_glimmer())
     }
 
     pub fn resolve_tokenizer_path(&self) -> Option<PathBuf> {
@@ -357,7 +363,9 @@ impl ModelPoolEntry {
                 return trimmed;
             }
         }
-        if self.is_gemma4() {
+        if self.is_glimmer() {
+            "glimmer"
+        } else if self.is_gemma4() {
             "gemma4"
         } else {
             "qwen4"
@@ -438,6 +446,19 @@ impl ModelPoolEntry {
                 self.max_seq,
                 self.kv,
             )
+        } else if self.is_glimmer() {
+            ModelResourceConfig {
+                weights_gib: self.weights_gib.unwrap_or(14.6),
+                num_layers: 13,
+                num_kv_heads: 2,
+                head_dim: 128,
+                max_ctx: self.max_seq,
+                max_slots: self.max_slots.max(1),
+                kv_mode: self.kv,
+                dflash_gib: self.dflash_gib.unwrap_or(if self.assistant.is_some() { 1.75 } else { 0.0 }),
+                runtime_overhead_gib: self.runtime_overhead_gib.or(Some(1.5)),
+                base_overhead_gib: self.base_overhead_gib.unwrap_or(0.5),
+            }
         } else if self.is_gemma4() {
             ModelResourceConfig {
                 weights_gib: self.weights_gib.unwrap_or(15.2),
@@ -482,6 +503,13 @@ impl ModelPoolEntry {
             cfg.max_slots = self.max_slots.max(1);
         }
         cfg
+    }
+
+    pub fn is_glimmer(&self) -> bool {
+        let id = self.model_id.to_ascii_lowercase();
+        let fam = self.family.as_deref().unwrap_or("").to_ascii_lowercase();
+        let trk = self.track.as_deref().unwrap_or("").to_ascii_lowercase();
+        id.contains("glimmer") || fam.contains("glimmer") || trk == "glimmer"
     }
 
     pub fn is_gemma4(&self) -> bool {
@@ -745,7 +773,29 @@ fn find_gemma4_model_path(models_dir: &std::path::Path, is_hybrid: bool) -> Opti
     None
 }
 
-fn find_family_tokenizer_dir(models_dir: &std::path::Path, is_gemma4: bool) -> Option<PathBuf> {
+fn find_glimmer_model_path(models_dir: &std::path::Path) -> Option<PathBuf> {
+    let names = ["muse_glimmer_1_5_30b.glfp4"];
+    for name in names {
+        let direct = models_dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    for entry in sorted_dir_entries(models_dir) {
+        if !entry.is_dir() {
+            continue;
+        }
+        for name in names {
+            let cand = entry.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_family_tokenizer_dir(models_dir: &std::path::Path, is_gemma4: bool, is_glimmer: bool) -> Option<PathBuf> {
     for cand in sorted_dir_entries(models_dir) {
         if !has_tokenizer_json(&cand) {
             continue;
@@ -755,10 +805,13 @@ fn find_family_tokenizer_dir(models_dir: &std::path::Path, is_gemma4: bool) -> O
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if is_glimmer && name.contains("glimmer") {
+            return Some(cand);
+        }
         if is_gemma4 && name.contains("gemma") {
             return Some(cand);
         }
-        if !is_gemma4 && (name.contains("qwen") || name.contains("lookatmyquant")) {
+        if !is_gemma4 && !is_glimmer && (name.contains("qwen") || name.contains("lookatmyquant")) {
             return Some(cand);
         }
     }

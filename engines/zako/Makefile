@@ -69,7 +69,7 @@ GEMMA4_DEPS := csrc/gemma4/zako_gemma4.cu $(wildcard csrc/gemma4/zako_gemma4_*.c
 # Build zako-lamq14 and zako-gemma4 automatically on Blackwell (sm_120*, sm_121*)
 TARGETS := zako zako-core
 ifneq ($(filter sm_120% sm_121%,$(ARCH)),)
-  TARGETS += zako-lamq14 zako-gemma4
+  TARGETS += zako-lamq14 zako-gemma4 zako-glimmer
 endif
 
 .PHONY: all core core-sm120a lamq14 test test_expert_residency test-gpu clean info
@@ -88,8 +88,15 @@ zako-core: $(CORE_DEPS)
 zako-lamq14: $(LAMQ14_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/lamq14_sm120/zako_lamq.cu -lcublas -lpthread
 
+GLIMMER_DEPS := csrc/glimmer/zako_glimmer.cu csrc/glimmer/glimmer_kernels.cuh csrc/glimmer/glimmer_dflash2.cuh \
+                csrc/gemma4/gemma4_format.hpp csrc/gemma4/gemma4_kernels.cuh \
+                csrc/include/zako_ipc_uds.hpp csrc/include/zako_think_guard.hpp
+
 zako-gemma4: $(GEMMA4_DEPS)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/gemma4/zako_gemma4.cu -lcublas -lcublasLt -lpthread
+
+zako-glimmer: $(GLIMMER_DEPS)
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/glimmer/zako_glimmer.cu -lcublas -lcublasLt -lpthread
 
 zako-apx-bench: csrc/apx/bench_apx_gemm.cu
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -diag-suppress 177 -Xcompiler "$(CXXFLAGS_LAMQ14)" -o $@ csrc/apx/bench_apx_gemm.cu -lcublas -lcublasLt
@@ -139,7 +146,7 @@ test-gpu: lamq14
 	../../tests/test_lamq14_gpu.sh
 
 clean:
-	rm -f zako zako-core zako-lamq14 zako-gemma4 zako-apx-bench
+	rm -f zako zako-core zako-lamq14 zako-gemma4 zako-glimmer zako-apx-bench
 
 test_expert_residency:
 	@echo "=== Running expert residency unit tests ==="

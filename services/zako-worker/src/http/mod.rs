@@ -694,6 +694,7 @@ pub fn resolve_sampling_for_mode(
     let preset = entry.effective_sampling_preset();
     let (def_temp, def_top_p, def_top_k, def_min_p, def_pres, def_rep) = match (preset, thinking_enabled) {
         ("gemma4", _) => (1.0f32, 0.95f32, 64u32, 0.0f32, 0.0f32, 1.08f32),
+        ("glimmer", _) => (1.0f32, 0.95f32, 64u32, 0.0f32, 0.0f32, 1.0f32),
         ("qwen4", true) => (1.0f32, 0.95f32, 20u32, 0.0f32, 0.0f32, 1.0f32),
         ("qwen4", false) => (0.7f32, 0.80f32, 20u32, 0.0f32, 1.5f32, 1.0f32),
         _ => (0.7f32, 0.95f32, 0u32, 0.0f32, 0.0f32, 1.0f32),
