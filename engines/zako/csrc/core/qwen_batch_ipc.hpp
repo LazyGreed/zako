@@ -139,10 +139,39 @@ class MuxBatchBridge {
     ZkipUdsServer server;
     ZkipUdsClient client;
     std::thread reader;
-    std::mutex mutex;
+    std::mutex state_mu; // guards active, by_wire (never held across UDS I/O)
+    std::mutex write_mu; // serializes client.send_* and client.scratch_
     std::unordered_map<std::string, uint64_t> active;
     std::unordered_map<uint64_t, std::string> by_wire;
     std::atomic<bool> stopped{false};
+
+    static bool is_fatal_write_errno(int err) {
+        return err != EAGAIN && err != EWOULDBLOCK && err != ENOBUFS && err != ENOMEM;
+    }
+
+    template<class Fn>
+    bool send_locked(Fn&& fn, bool* fatal_out = nullptr) {
+        if (stopped.load(std::memory_order_acquire)) {
+            if (fatal_out) *fatal_out = true;
+            return false;
+        }
+        std::lock_guard<std::mutex> wlock(write_mu);
+        if (stopped.load(std::memory_order_acquire)) {
+            if (fatal_out) *fatal_out = true;
+            return false;
+        }
+        errno = 0;
+        const bool ok = fn(client);
+        if (!ok) {
+            const int err = errno;
+            const bool fatal = is_fatal_write_errno(err);
+            if (fatal_out) *fatal_out = fatal;
+            if (fatal) stop();
+        } else if (fatal_out) {
+            *fatal_out = false;
+        }
+        return ok;
+    }
 
     void stop() {
         if (!stopped.exchange(true)) {
@@ -152,14 +181,23 @@ class MuxBatchBridge {
 
     template<class Send>
     void emit(const std::string& id, bool terminal, Send send) {
-        std::lock_guard<std::mutex> lock(mutex);
-        auto it = active.find(id);
-        if (it == active.end() || stopped.load()) return;
-        const uint64_t wire_id = it->second;
-        if (!send(client, wire_id)) stop();
+        uint64_t wire_id = 0;
+        {
+            std::lock_guard<std::mutex> slock(state_mu);
+            auto it = active.find(id);
+            if (it == active.end() || stopped.load(std::memory_order_acquire)) return;
+            wire_id = it->second;
+        }
+        bool fatal = false;
+        (void)send_locked([&](ZkipUdsClient& c) { return send(c, wire_id); }, &fatal);
         if (terminal) {
-            by_wire.erase(wire_id);
-            active.erase(it);
+            std::lock_guard<std::mutex> slock(state_mu);
+            auto it = active.find(id);
+            if (it != active.end()) {
+                auto bit = by_wire.find(wire_id);
+                if (bit != by_wire.end() && bit->second == id) by_wire.erase(bit);
+                active.erase(it);
+            }
         }
     }
 
@@ -168,48 +206,79 @@ class MuxBatchBridge {
         ZkipHeader h{};
         std::vector<uint8_t> payload;
         uint64_t generation = 0;
-        while (!stopped.load() && poll_readable(client.fd(), -1) && client.recv_frame(h, payload)) {
+        while (!stopped.load(std::memory_order_acquire) &&
+               poll_readable(client.fd(), -1) && client.recv_frame(h, payload)) {
             auto op = static_cast<Opcode>(h.msg_type);
             if (op == Opcode::QUIT) break;
-            std::unique_lock<std::mutex> lock(mutex);
             if (op == Opcode::PING) {
-                if (!client.send_pong(h.req_id, payload.data(), h.payload_len)) break;
-            } else if (op == Opcode::CANCEL) {
+                bool fatal = false;
+                if (!send_locked([&](ZkipUdsClient& c) {
+                        return c.send_pong(h.req_id, payload.data(), h.payload_len);
+                    }, &fatal) && fatal) break;
+                continue;
+            }
+            if (op == Opcode::CANCEL) {
                 if (h.req_id == 0) {
                     std::vector<std::string> ids;
-                    ids.reserve(active.size());
-                    for (const auto& kv : active) ids.push_back(kv.first);
-                    lock.unlock();
+                    {
+                        std::lock_guard<std::mutex> slock(state_mu);
+                        ids.reserve(active.size());
+                        for (const auto& kv : active) ids.push_back(kv.first);
+                    }
                     for (const auto& id : ids) cancel(id);
                 } else {
-                    auto it = by_wire.find(h.req_id);
-                    if (it != by_wire.end()) {
-                        auto id = it->second;
-                        lock.unlock();
-                        cancel(id);
+                    std::string id;
+                    {
+                        std::lock_guard<std::mutex> slock(state_mu);
+                        auto it = by_wire.find(h.req_id);
+                        if (it != by_wire.end()) id = it->second;
                     }
+                    if (!id.empty()) cancel(id);
                 }
-            } else if (op != Opcode::ADD) {
-                if (!client.send_err(h.req_id, 1, "unsupported_opcode")) break;
-            } else if (by_wire.find(h.req_id) != by_wire.end()) {
-                if (!client.send_err(h.req_id, 5, "busy")) break;
-            } else {
-                ZkipAddReq req;
-                if (!decode_add_payload(payload.data(), payload.size(), req) || req.prompt_ids.empty()) {
-                    if (!client.send_err(h.req_id, 2, "bad_add_payload")) break;
-                    continue;
-                }
-                if (req.hdr.mode_id || req.hdr.grammar_mode || !req.vis_shm.empty() ||
-                    !req.schema_keys.empty() || (h.flags & (FLAG_HAS_GRAMMAR | FLAG_HAS_VIS_SHM))) {
-                    if (!client.send_err(h.req_id, 3, "unsupported_batch_options")) break;
-                    continue;
-                }
-                auto id = "m:" + std::to_string(++generation);
+                continue;
+            }
+            if (op != Opcode::ADD) {
+                bool fatal = false;
+                if (!send_locked([&](ZkipUdsClient& c) {
+                        return c.send_err(h.req_id, 1, "unsupported_opcode");
+                    }, &fatal) && fatal) break;
+                continue;
+            }
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> slock(state_mu);
+                busy = (by_wire.find(h.req_id) != by_wire.end());
+            }
+            if (busy) {
+                bool fatal = false;
+                if (!send_locked([&](ZkipUdsClient& c) {
+                        return c.send_err(h.req_id, 5, "busy");
+                    }, &fatal) && fatal) break;
+                continue;
+            }
+            ZkipAddReq req;
+            if (!decode_add_payload(payload.data(), payload.size(), req) || req.prompt_ids.empty()) {
+                bool fatal = false;
+                if (!send_locked([&](ZkipUdsClient& c) {
+                        return c.send_err(h.req_id, 2, "bad_add_payload");
+                    }, &fatal) && fatal) break;
+                continue;
+            }
+            if (req.hdr.mode_id || req.hdr.grammar_mode || !req.vis_shm.empty() ||
+                !req.schema_keys.empty() || (h.flags & (FLAG_HAS_GRAMMAR | FLAG_HAS_VIS_SHM))) {
+                bool fatal = false;
+                if (!send_locked([&](ZkipUdsClient& c) {
+                        return c.send_err(h.req_id, 3, "unsupported_batch_options");
+                    }, &fatal) && fatal) break;
+                continue;
+            }
+            auto id = "m:" + std::to_string(++generation);
+            {
+                std::lock_guard<std::mutex> slock(state_mu);
                 active.emplace(id, h.req_id);
                 by_wire.emplace(h.req_id, id);
-                lock.unlock();
-                add(id, h.flags, req);
             }
+            add(id, h.flags, req);
         }
     }
 

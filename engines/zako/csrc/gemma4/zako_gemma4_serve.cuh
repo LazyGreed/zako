@@ -7,6 +7,7 @@
 #include <csignal>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 
 namespace gemma4 {
 
@@ -209,6 +210,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
     };
     std::deque<PendingReq> pending;
     std::mutex uds_write_mu;
+    std::mutex uds_q_mu;
+    std::unordered_set<uint64_t> uds_live_ids;
+    size_t uds_main_pending_count = 0;
+    const size_t uds_pending_cap = static_cast<size_t>(std::max(1, total_kv_slots)) * 4u;
     auto emit_err = [&](const std::string& rid, uint64_t req_id, uint16_t code, const char* msg) {
         if (uds_client) {
             std::lock_guard<std::mutex> lk(uds_write_mu);
@@ -347,6 +352,11 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
         r.aud_offset = 0;
         r.aud_pkt = AudioShmPacket{};
         r.in_think = false;
+        if (uds_client && r.uds_req_id != 0) {
+            std::lock_guard<std::mutex> lk(uds_q_mu);
+            uds_live_ids.erase(r.uds_req_id);
+        }
+        r.uds_req_id = 0;
         r.think_tokens = 0;
         r.force_close_think = false;
         if (r.has_vision || r.has_audio) {
@@ -423,6 +433,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             const int prompt_len = static_cast<int>(front.prompt.size());
             if (prompt_len <= 0 || prompt_len >= slot_seq_cap) {
                 emit_err(front.rid, front.uds_req_id, 3u, "prompt_too_long");
+                if (uds_client && front.uds_req_id != 0) {
+                    std::lock_guard<std::mutex> lk(uds_q_mu);
+                    uds_live_ids.erase(front.uds_req_id);
+                }
                 pending.pop_front();
                 continue;
             }
@@ -482,6 +496,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                     }
                     if (avail_pages() < inc_needed) {
                         emit_err(front.rid, front.uds_req_id, 8u, "kv_oom");
+                        if (uds_client && front.uds_req_id != 0) {
+                            std::lock_guard<std::mutex> lk(uds_q_mu);
+                            uds_live_ids.erase(front.uds_req_id);
+                        }
                         pending.pop_front();
                         continue;
                     }
@@ -565,6 +583,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
             r.spec_skip_rounds = 0;
             r.backbone_h_row = 0;
         }
+        if (uds_client) {
+            std::lock_guard<std::mutex> lk(uds_q_mu);
+            uds_main_pending_count = pending.size();
+        }
     };
 
     auto emit_done = [&](int sid, bool cancelled) {
@@ -618,7 +640,6 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
     bool stdin_eof = false;
     bool quit_requested = false;
 
-    std::mutex uds_q_mu;
     std::condition_variable uds_q_cv;
     std::deque<PendingReq> uds_incoming;
     std::vector<uint64_t> uds_cancels;
@@ -694,6 +715,34 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                     if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
                     std::lock_guard<std::mutex> lk(uds_write_mu);
                     if (!uds_client->send_err(hdr.req_id, 3u, "invalid_prompt_token")) break;
+                    continue;
+                }
+                if (hdr.req_id == 0) {
+                    if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_err(hdr.req_id, 11u, "invalid_req_id")) break;
+                    continue;
+                }
+                bool is_dup = false;
+                bool is_full = false;
+                {
+                    std::lock_guard<std::mutex> lk(uds_q_mu);
+                    if (uds_live_ids.find(hdr.req_id) != uds_live_ids.end()) {
+                        is_dup = true;
+                    } else if ((uds_incoming.size() + uds_main_pending_count) >= uds_pending_cap) {
+                        is_full = true;
+                    }
+                }
+                if (is_dup) {
+                    if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_err(hdr.req_id, 11u, "duplicate_req_id")) break;
+                    continue;
+                }
+                if (is_full) {
+                    if (!areq.vis_shm.empty()) unlink_shm_list(areq.vis_shm);
+                    std::lock_guard<std::mutex> lk(uds_write_mu);
+                    if (!uds_client->send_err(hdr.req_id, 12u, "queue_full")) break;
                     continue;
                 }
                 PendingReq req;
@@ -788,6 +837,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                 }
                 {
                     std::lock_guard<std::mutex> lk(uds_q_mu);
+                    uds_live_ids.insert(req.uds_req_id);
                     uds_incoming.push_back(std::move(req));
                 }
                 uds_q_cv.notify_one();
@@ -1000,6 +1050,7 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                     pending.push_back(std::move(uds_incoming.front()));
                     uds_incoming.pop_front();
                 }
+                uds_main_pending_count = pending.size();
                 cancels_now.swap(uds_cancels);
             }
             for (uint64_t cid : cancels_now) {
@@ -1010,6 +1061,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                         {
                             std::lock_guard<std::mutex> lk(uds_write_mu);
                             uds_client->send_done(it->uds_req_id, zako_ipc::FLAG_CANCELLED, d);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(uds_q_mu);
+                            uds_live_ids.erase(it->uds_req_id);
                         }
                         it = pending.erase(it);
                     } else {
@@ -1028,6 +1083,10 @@ inline int Gemma4Engine::run_serve_batch(const SamplingParams& default_sp, zako_
                         release_batch_slot(sid, kv_consistent);
                     }
                 }
+            }
+            if (uds_client) {
+                std::lock_guard<std::mutex> lk(uds_q_mu);
+                uds_main_pending_count = pending.size();
             }
             if (uds_quit.load()) {
                 quit_requested = true;

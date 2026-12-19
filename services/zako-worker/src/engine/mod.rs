@@ -141,9 +141,13 @@ pub struct EngineHandle {
 }
 
 const CAP_NATIVE_BATCH: u32 = 1 << 8;
+const STREAM_FRAME_CHAN_CAP: usize = 64;
 
 enum PendingReq {
-    Stream(mpsc::UnboundedSender<Result<ZkipFrame, String>>),
+    Stream {
+        tx: mpsc::Sender<Result<ZkipFrame, String>>,
+        overflowed: Arc<AtomicBool>,
+    },
     Control(oneshot::Sender<WorkerResult<ZkipFrame>>),
 }
 
@@ -204,7 +208,8 @@ impl EngineInner {
     fn register_stream(
         &self,
         req_id: u64,
-        tx: mpsc::UnboundedSender<Result<ZkipFrame, String>>,
+        tx: mpsc::Sender<Result<ZkipFrame, String>>,
+        overflowed: Arc<AtomicBool>,
     ) -> Result<(), String> {
         let mut table = self
             .pending
@@ -213,7 +218,7 @@ impl EngineInner {
         if let Some(err) = &table.closed_error {
             return Err(err.clone());
         }
-        table.map.insert(req_id, PendingReq::Stream(tx));
+        table.map.insert(req_id, PendingReq::Stream { tx, overflowed });
         Ok(())
     }
 
@@ -243,8 +248,8 @@ impl EngineInner {
 fn fail_pending_waiters(drained: HashMap<u64, PendingReq>, err_msg: &str) {
     for (_, waiter) in drained {
         match waiter {
-            PendingReq::Stream(tx) => {
-                let _ = tx.send(Err(err_msg.to_string()));
+            PendingReq::Stream { tx, .. } => {
+                let _ = tx.try_send(Err(err_msg.to_string()));
             }
             PendingReq::Control(tx) => {
                 let _ = tx.send(Err(WorkerError::Internal(err_msg.to_string())));
@@ -275,27 +280,45 @@ fn spawn_reader_task(
                             | ZkipMessage::Parked
                             | ZkipMessage::Resumed
                     );
-                    let target = {
+                    let control_target = {
                         let Ok(mut table) = pending.lock() else {
                             break;
                         };
                         if is_terminal {
-                            table.map.remove(&req_id)
+                            match table.map.remove(&req_id) {
+                                Some(PendingReq::Stream { tx, overflowed }) => {
+                                    if matches!(
+                                        tx.try_send(Ok(frame)),
+                                        Err(mpsc::error::TrySendError::Full(_))
+                                    ) {
+                                        overflowed.store(true, Ordering::Release);
+                                    }
+                                    None
+                                }
+                                Some(PendingReq::Control(tx)) => Some((tx, frame)),
+                                None => None,
+                            }
                         } else {
                             match table.map.get(&req_id) {
-                                Some(PendingReq::Stream(tx)) => Some(PendingReq::Stream(tx.clone())),
+                                Some(PendingReq::Stream { tx, overflowed }) => {
+                                    match tx.try_send(Ok(frame)) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            overflowed.store(true, Ordering::Release);
+                                            table.map.remove(&req_id);
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            table.map.remove(&req_id);
+                                        }
+                                    }
+                                    None
+                                }
                                 _ => None,
                             }
                         }
                     };
-                    match target {
-                        Some(PendingReq::Stream(tx)) => {
-                            let _ = tx.send(Ok(frame));
-                        }
-                        Some(PendingReq::Control(tx)) => {
-                            let _ = tx.send(Ok(frame));
-                        }
-                        None => {}
+                    if let Some((tx, frame)) = control_target {
+                        let _ = tx.send(Ok(frame));
                     }
                 }
                 Err(e) => {
@@ -700,8 +723,9 @@ impl EngineHandle {
                 return;
             }
 
-            let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
-            if let Err(msg) = inner.register_stream(req_id, frame_tx) {
+            let (frame_tx, mut frame_rx) = mpsc::channel(STREAM_FRAME_CHAN_CAP);
+            let overflowed = Arc::new(AtomicBool::new(false));
+            if let Err(msg) = inner.register_stream(req_id, frame_tx, Arc::clone(&overflowed)) {
                 let _ = tx
                     .send(EngineEvent::Error {
                         code: 500,
@@ -748,6 +772,24 @@ impl EngineHandle {
                         return;
                     }
                     None => {
+                        if overflowed.load(Ordering::Acquire) {
+                            let cancel_res = tokio::time::timeout(Duration::from_secs(2), async {
+                                let mut writer = inner.writer.lock().await;
+                                writer.send_cancel(req_id).await
+                            })
+                            .await;
+                            if let Ok(Err(e)) = cancel_res {
+                                inner.mark_dead_with_error(e.to_string());
+                            }
+                            recorder.publish();
+                            let _ = tx
+                                .send(EngineEvent::Error {
+                                    code: 503,
+                                    message: "slow consumer: stream buffer overflow".into(),
+                                })
+                                .await;
+                            return;
+                        }
                         let msg = "engine UDS stream closed".to_string();
                         inner.mark_dead_with_error(msg.clone());
                         let _ = tx
@@ -790,11 +832,22 @@ impl EngineHandle {
             }
 
             // Receiver dropped: keep the slot permit through the matching terminal frame.
+            enum DrainErr {
+                Write(WorkerError),
+                Transport(String),
+                Overflowed,
+            }
             let cancel_at = Instant::now();
             let drain = tokio::time::timeout(Duration::from_secs(5), async {
                 {
                     let mut writer = inner.writer.lock().await;
-                    writer.send_cancel(req_id).await?;
+                    writer
+                        .send_cancel(req_id)
+                        .await
+                        .map_err(|e| DrainErr::Write(WorkerError::Ipc(e)))?;
+                }
+                if overflowed.load(Ordering::Acquire) {
+                    return Err(DrainErr::Overflowed);
                 }
                 loop {
                     match frame_rx.recv().await {
@@ -803,12 +856,15 @@ impl EngineHandle {
                                 frame.message,
                                 ZkipMessage::Done(_) | ZkipMessage::Err { .. }
                             ) {
-                                return Ok::<_, WorkerError>(());
+                                return Ok::<_, DrainErr>(());
                             }
                         }
-                        Some(Err(msg)) => return Err(WorkerError::Internal(msg)),
+                        Some(Err(msg)) => return Err(DrainErr::Transport(msg)),
                         None => {
-                            return Err(WorkerError::Internal(
+                            if overflowed.load(Ordering::Acquire) {
+                                return Err(DrainErr::Overflowed);
+                            }
+                            return Err(DrainErr::Transport(
                                 "engine UDS stream closed during cancel drain".into(),
                             ));
                         }
@@ -820,11 +876,26 @@ impl EngineHandle {
             // Publish only after the terminal frame (or failed drain), so timings
             // cannot be taken while the engine slot is still reserved.
             recorder.publish();
-            if !matches!(drain, Ok(Ok(()))) {
-                // Without a terminal frame the connection may still carry the old
-                // request; never hand it to the next request.
-                inner.remove_pending(req_id);
-                inner.mark_dead_with_error("cancel drain failed".to_string());
+            match drain {
+                Ok(Ok(())) | Ok(Err(DrainErr::Overflowed)) => {
+                    inner.remove_pending(req_id);
+                }
+                Ok(Err(DrainErr::Write(e))) => {
+                    inner.remove_pending(req_id);
+                    inner.mark_dead_with_error(e.to_string());
+                }
+                Ok(Err(DrainErr::Transport(msg))) => {
+                    inner.remove_pending(req_id);
+                    inner.mark_dead_with_error(msg);
+                }
+                Err(_elapsed) => {
+                    // Timeout on a multiplexed UDS connection drops only this req_id;
+                    // late frames are ignored via next_req_id monotonicity.
+                    inner.remove_pending(req_id);
+                    if inner.conn_slots == 1 {
+                        inner.mark_dead_with_error("cancel drain timed out".to_string());
+                    }
+                }
             }
         });
 

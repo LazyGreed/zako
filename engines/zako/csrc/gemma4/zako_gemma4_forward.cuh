@@ -1162,6 +1162,7 @@ struct MultiSlotKvIndirection {
     std::vector<void*>          h_k_ptrs;
     std::vector<void*>          h_v_ptrs;
     std::vector<const int32_t*> h_pt_ptrs;
+    int                         last_ind_b = 0;
 
     // Lazy batch logits / sampling / SplitK scratch when B exceeds engine defaults
     float*   d_batch_logits       = nullptr; // [cap_logits_b * vocab]
@@ -1209,6 +1210,7 @@ struct MultiSlotKvIndirection {
             h_pt_ptrs.resize(total);
             cap_b      = new_b;
             cap_layers = L;
+            last_ind_b = 0;
             batch_decode_graphs.clear();
         }
         if (needed_b > 16 && needed_b > cap_split_b) {
@@ -1707,22 +1709,31 @@ inline void forward_decode_batch_slots(
         CUDA_CHECK(cudaEventRecord(ind.ev_step_start, eng.stream));
     }
 
-    // Populate per-layer KV indirection tables on host and upload once before graph/kernel launch
+    // Populate per-layer KV indirection tables on host; skip the 3 L*B H2D copies when unchanged
+    bool ptrs_dirty = (ind.last_ind_b != B);
     for (int l = 0; l < L; ++l) {
         for (int b = 0; b < B; ++b) {
             const LayerKVCache& kv = eng.slot_kv_caches[static_cast<size_t>(h_slots[b])][static_cast<size_t>(l)];
             const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(B) + static_cast<size_t>(b);
-            ind.h_k_ptrs[idx]  = kv.k_cache;
-            ind.h_v_ptrs[idx]  = kv.v_cache;
-            ind.h_pt_ptrs[idx] = kv.d_page_table;
+            if (ind.h_k_ptrs[idx] != kv.k_cache ||
+                ind.h_v_ptrs[idx] != kv.v_cache ||
+                ind.h_pt_ptrs[idx] != kv.d_page_table) {
+                ind.h_k_ptrs[idx]  = kv.k_cache;
+                ind.h_v_ptrs[idx]  = kv.v_cache;
+                ind.h_pt_ptrs[idx] = kv.d_page_table;
+                ptrs_dirty = true;
+            }
         }
     }
-    const size_t lb_count = static_cast<size_t>(L) * static_cast<size_t>(B);
     CUDA_CHECK(cudaMemcpyAsync(eng.d_token_ids, h_tokens, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
     CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_pos, h_positions, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, eng.stream));
-    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_k_sliding, ind.h_k_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
-    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_v_sliding, ind.h_v_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
-    CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_page_tables, ind.h_pt_ptrs.data(), lb_count * sizeof(const int32_t*), cudaMemcpyHostToDevice, eng.stream));
+    if (ptrs_dirty) {
+        const size_t lb_count = static_cast<size_t>(L) * static_cast<size_t>(B);
+        CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_k_sliding, ind.h_k_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
+        CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_v_sliding, ind.h_v_ptrs.data(), lb_count * sizeof(void*), cudaMemcpyHostToDevice, eng.stream));
+        CUDA_CHECK(cudaMemcpyAsync(ind.d_batch_page_tables, ind.h_pt_ptrs.data(), lb_count * sizeof(const int32_t*), cudaMemcpyHostToDevice, eng.stream));
+        ind.last_ind_b = B;
+    }
 
     if (gexec != nullptr) {
         CUDA_CHECK(cudaGraphLaunch(gexec, eng.stream));
