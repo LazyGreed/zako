@@ -1,5 +1,6 @@
 mod format;
 mod gemma4;
+mod glimmer;
 mod gguf;
 mod q4iq;
 mod quant;
@@ -40,6 +41,20 @@ enum Commands {
         out: PathBuf,
         #[arg(long)]
         num_layers: Option<usize>,
+    },
+    /// Pack Muse Glimmer 1.5 NVFP4 text safetensors -> .glfp4
+    GlimmerNvfp4 {
+        #[arg(long)]
+        src: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Pack Muse Glimmer 1.5 DFlash-2 assistant safetensors -> .glas
+    GlimmerAssistant {
+        #[arg(long)]
+        src: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Pack Gemma-4 Vision tower + projector safetensors -> .g4vis
     Gemma4Vision {
@@ -117,8 +132,17 @@ fn main() -> Result<()> {
             out,
             num_layers,
         } => gemma4::pack_gemma4_assistant(&src, &out, num_layers),
+        Commands::GlimmerNvfp4 { src, out } => glimmer::pack_glimmer_nvfp4(&src, &out),
+        Commands::GlimmerAssistant { src, out } => glimmer::pack_glimmer_assistant(&src, &out),
         Commands::Gemma4Vision { src, out } => gemma4::pack_gemma4_vision(&src, &out),
-        Commands::Verify { packed, src } => gemma4::verify_packed_file(&packed, src.as_deref()),
+        Commands::Verify { packed, src } => {
+            let ext = packed.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "glfp4" | "glas") {
+                glimmer::verify_glimmer_file(&packed)
+            } else {
+                gemma4::verify_packed_file(&packed, src.as_deref())
+            }
+        }
         Commands::Q4iqTarget { gguf, out } => q4iq::pack_q4iq_target(&gguf, &out),
         Commands::Q4iqDflashSt { src, out, q8 } => q4iq::pack_q4iq_dflash_st(&src, &out, q8),
         Commands::Q4iqDflashGguf { gguf, out } => q4iq::pack_q4iq_dflash_gguf(&gguf, &out),
