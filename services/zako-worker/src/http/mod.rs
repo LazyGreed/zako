@@ -752,6 +752,25 @@ fn format_request_log_line(
 }
 
 #[allow(clippy::too_many_arguments)]
+
+fn compute_finish_reason(
+    has_tool_calls: bool,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    max_output_tokens: u32,
+    max_seq: u32,
+) -> &'static str {
+    if has_tool_calls {
+        "tool_calls"
+    } else if (max_output_tokens > 0 && completion_tokens >= max_output_tokens)
+        || (max_seq > 0 && prompt_tokens.saturating_add(completion_tokens) >= max_seq)
+    {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
 fn log_request_completion(
     endpoint: &'static str,
     model: &str,
@@ -1430,13 +1449,13 @@ async fn handle_chat_completions(
                                         let _ = sse_tx.send(Ok(Event::default().data(j))).await;
                                     }
                                 }
-                                let finish_reason = if saw_tool_calls {
-                                    "tool_calls"
-                                } else if max_output_tokens > 0 && comp_count >= max_output_tokens {
-                                    "length"
-                                } else {
-                                    "stop"
-                                };
+                                let finish_reason = compute_finish_reason(
+                                    saw_tool_calls,
+                                    prompt_tokens,
+                                    comp_count,
+                                    max_output_tokens,
+                                    context_window as u32,
+                                );
                                 finish_reason_log = finish_reason;
                                 stream_status = StatusCode::OK.as_u16();
                                 let stop = ChatCompletionChunk {
@@ -1570,13 +1589,14 @@ async fn handle_chat_completions(
     parsed.tool_calls.extend(tail.tool_calls);
 
     let completion_tokens = done_comp.max(all_tokens.len() as u32);
-    let finish_reason = if !parsed.tool_calls.is_empty() {
-        "tool_calls".to_string()
-    } else if max_output_tokens > 0 && completion_tokens >= max_output_tokens {
-        "length".to_string()
-    } else {
-        "stop".to_string()
-    };
+    let finish_reason = compute_finish_reason(
+        !parsed.tool_calls.is_empty(),
+        prompt_tokens,
+        completion_tokens,
+        max_output_tokens,
+        context_window as u32,
+    )
+    .to_string();
 
     let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
     let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
@@ -1679,6 +1699,7 @@ async fn drive_completion_stream(
     model: String,
     prompt_tokens: u32,
     max_tokens: u32,
+    max_seq: u32,
     request_started: Instant,
     completed_requests: Arc<AtomicU64>,
     failed_requests: Arc<AtomicU64>,
@@ -1779,11 +1800,13 @@ async fn drive_completion_stream(
                                 }
                             }
                         }
-                        let finish_reason = if max_tokens > 0 && comp_count >= max_tokens {
-                            "length"
-                        } else {
-                            "stop"
-                        };
+                        let finish_reason = compute_finish_reason(
+                            false,
+                            prompt_tokens,
+                            comp_count,
+                            max_tokens,
+                            max_seq,
+                        );
                         finish_reason_log = finish_reason;
                         stream_status = StatusCode::OK.as_u16();
                         let stop = CompletionChunk {
@@ -1875,6 +1898,7 @@ async fn handle_completions(
         }
     };
     let prompt_tokens = prompt_ids.len() as u32;
+    let comp_context_window = entry.max_seq as u32;
     state
         .total_prompt_tokens
         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
@@ -1927,7 +1951,8 @@ async fn handle_completions(
                 canonical,
                 prompt_tokens,
                 max_tokens,
-                request_started,
+                comp_context_window,
+                    request_started,
                 state_cl.completed_requests.clone(),
                 state_cl.failed_requests.clone(),
                 state_cl.total_completion_tokens.clone(),
@@ -1953,11 +1978,14 @@ async fn handle_completions(
 
     let text = tok.decode(&all_tokens, true).unwrap_or_default();
     let completion_tokens = done_comp.max(all_tokens.len() as u32);
-    let finish_reason = if req.max_tokens > 0 && completion_tokens >= req.max_tokens {
-        "length".to_string()
-    } else {
-        "stop".to_string()
-    };
+    let finish_reason = compute_finish_reason(
+        false,
+        prompt_tokens,
+        completion_tokens,
+        req.max_tokens,
+        comp_context_window,
+    )
+    .to_string();
     let elapsed_ms = request_started.elapsed().as_secs_f64() * 1000.0;
     let cached_tokens = done_stats.map(|s| s.cached_tokens).unwrap_or(0);
     log_request_completion(
@@ -2171,6 +2199,7 @@ mod tests {
             "test-model".to_string(),
             8,
             64,
+            4096,
             Instant::now(),
             completed.clone(),
             failed.clone(),
@@ -2406,5 +2435,23 @@ mod tests {
             }))),
             (1, "answer,score".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod finish_reason_tests {
+    use super::compute_finish_reason;
+
+    #[test]
+    fn finish_reason_reports_length_on_max_seq_truncation() {
+        // Exact FTC truncation case: prompt=18270 + comp=9106 == max_seq=27376 (< max_tokens=32768)
+        assert_eq!(compute_finish_reason(false, 18_270, 9_106, 32_768, 27_376), "length");
+        assert_eq!(compute_finish_reason(false, 17_769, 9_607, 32_768, 27_376), "length");
+        // Explicit max_tokens hit
+        assert_eq!(compute_finish_reason(false, 1_000, 4_096, 4_096, 131_072), "length");
+        // Normal EOS before both limits
+        assert_eq!(compute_finish_reason(false, 1_000, 500, 32_768, 27_376), "stop");
+        // Tool calls take precedence
+        assert_eq!(compute_finish_reason(true, 18_270, 9_106, 32_768, 27_376), "tool_calls");
     }
 }

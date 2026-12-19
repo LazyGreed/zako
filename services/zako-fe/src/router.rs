@@ -206,3 +206,56 @@ pub fn estimate_prompt_tokens_from_json(body: &[u8]) -> usize {
     }
     chars / 4
 }
+
+/// Default output token headroom reserved when routing requests that omit `max_tokens`.
+pub const DEFAULT_MIN_OUTPUT_RESERVE_TOKENS: u64 = 16_384;
+
+/// Extract requested output token budget (`max_completion_tokens` / `max_tokens` / `max_output_tokens`),
+/// falling back to `DEFAULT_MIN_OUTPUT_RESERVE_TOKENS` when omitted.
+pub fn estimate_output_reserve_tokens_from_json(body: &[u8]) -> u64 {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return DEFAULT_MIN_OUTPUT_RESERVE_TOKENS;
+    };
+    val.get("max_completion_tokens")
+        .or_else(|| val.get("max_tokens"))
+        .or_else(|| val.get("max_output_tokens"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MIN_OUTPUT_RESERVE_TOKENS)
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn output_reserve_routes_18k_prompt_past_27k_worker() {
+        let no_max = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "x".repeat(72_000)}]
+        }))
+        .unwrap();
+        let est = estimate_prompt_tokens_from_json(&no_max) as u64;
+        let res = estimate_output_reserve_tokens_from_json(&no_max);
+        assert!(est >= 18_000);
+        assert_eq!(res, DEFAULT_MIN_OUTPUT_RESERVE_TOKENS);
+        assert!(est + res > 27_376);
+
+        let small_explicit = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "x".repeat(72_000)}]
+        }))
+        .unwrap();
+        assert_eq!(estimate_output_reserve_tokens_from_json(&small_explicit), 4096);
+
+        let completion_cap = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "max_completion_tokens": 12288,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(estimate_output_reserve_tokens_from_json(&completion_cap), 12288);
+    }
+}

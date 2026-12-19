@@ -609,7 +609,8 @@ pub async fn handle_inference(
     let mut exclude = Vec::new();
     let max_attempts = state.cluster.list_nodes().len().max(1);
     let mut last_err = String::new();
-    let mut min_ctx_tokens = est_tokens;
+    let output_reserve = crate::router::estimate_output_reserve_tokens_from_json(&forward_bytes);
+    let mut min_ctx_tokens = est_tokens.saturating_add(output_reserve);
     let mut last_ctx_err: Option<(StatusCode, Bytes)> = None;
 
     for attempt in 0..max_attempts {
